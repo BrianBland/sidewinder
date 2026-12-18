@@ -1,0 +1,7 @@
+/bazel-*
+/toolchain/rattle
+/user.bazelrc
+/fixtures/large/
+/target/
+*.o
+/MODULE.bazel.lock
