@@ -1,0 +1,71 @@
+# Conventions (read before writing any crate)
+
+## Crate layout
+
+```
+crates/NAME/
+  BUILD.bazel
+  src/lib.rs            wave A: Rust dialect, safety proved automatically by Rattle
+  src/*.rs
+  src/fast/*.rt         wave B: plain Rattle fast paths with contracts (later)
+  specs/*.antt          wave B
+  proofs/*.antt         wave B
+```
+
+`BUILD.bazel`:
+
+```
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "NAME",
+    deps = ["@rattle//library/std", "//crates/OTHER"],
+)
+
+rattle_test(
+    name = "NAME_test",
+    size = "small",
+    crate = ":NAME",
+)
+```
+
+The crate name equals the directory name (snake_case). Other crates refer to it as `NAME::`.
+
+## Waves
+
+- **Wave A (now):** Rust dialect (`.rs` files). In this dialect Rattle proves memory safety automatically. Overflow, bad indices and bad shifts panic, and casts truncate. No contracts are allowed in `.rs` files. Write ordinary, simple, idiomatic Rust: a subset that is obviously supported.
+- **Wave B (once the compiler runs):** profile, then re-implement hot paths as plain Rattle `.rt` modules with `requires`/`ensures` and AnTT proofs. The wave A code is the oracle.
+
+## The Rust dialect is not Rust: rules for blind authoring (no compiler yet)
+
+Read `.claude/skills/rattle/SKILL.md`, `toolchain/rattle/rattle/docs/GUIDE.md` (sections "Starting without proofs", "What is missing") and `toolchain/rattle/rattle/tests/dialect/README.md` (at least "Settings", "What has no size" and "Gotchas in lookup").
+
+- **Missing:** `static mut`, `union`, `repr(packed)`, `asm!`, `core::arch`, `include_bytes!`, `include_str!`, proc macros, `build.rs`, unwinding. There are no crates.io crates at all.
+- `str`, `[T]` and `dyn Trait` are not types. Write `&str`, `&[T]`, `Box<dyn Trait>`. Don't write `impl Trait for [T]` or `impl Trait for str`. Avoid `?Sized` generics.
+- Before calling any library method, grep for it in `toolchain/rattle/rattle/library/{core,alloc,std}/src`. The library lacks many rarer methods, and lookup can silently pick a different method with the same name. Prefer explicit loops and indices over iterator-adapter chains. Prefer free functions and inherent methods over traits. Avoid trait objects.
+- Prefer fixed arrays `[u64; 4]`, `[u8; 32]`, slices and `Vec`. Avoid `HashMap` in hot code. Its `new()` uses a fixed seed.
+- Integer ops: use `wrapping_*`, `overflowing_*`, `carrying_add`, `borrowing_sub`, `carrying_mul`, `rotate_left`, `from_be_bytes`/`to_be_bytes`, `leading_zeros` and `u128` where the semantics need them. Plain `+`/`-`/`*` abort on overflow.
+- Consts: `const` arrays are fine. Large tables can be `const` arrays or `static` (immutable) arrays. Generating tables at startup is fine too.
+- Panics abort the process (SIGILL). Return `Option`/`Result` for input-dependent failure; never panic on untrusted input.
+- No comments anywhere: no `//`, no `///`, no `//!`. Names must carry the meaning.
+- `#[cfg(test)] mod tests;` in `lib.rs`, with tests in `src/tests.rs` as `#[test] fn name() { assert!(..); }`.
+
+## Stand-in check with rustc (mandatory until Rattle builds)
+
+Wave A code must also be valid Rust. Before reporting, copy the crate (and the crates it depends on, as path dependencies) into a throwaway cargo workspace in your scratchpad or under `/tmp/sw-rustc-NAME`. Never put it in the repo. Run `cargo test` (debug, so overflow checks are on) and `cargo test --release`. Code that passes rustc still has to respect the Rattle library surface: grep for every method. Code that fails rustc is certainly broken. Don't add Cargo files to the repo.
+
+## Tests and vectors
+
+- Never write an expected value from memory. Every expected value comes from a deterministic oracle script committed as `crates/NAME/vectors/gen.py` (stdlib only, run with `python3 -I`) or from a tool invocation recorded in that script, using `cast` (foundry) or the local node's RPC (`web3_sha3`, block data). The script emits Rust source: `src/vectors.rs` with `pub const CASES: &[(...)]` (`#[cfg(test)]` gated). Commit both the script and its output.
+- Tests must be able to fail for a real bug: official vectors, edge cases at limb and word boundaries, round trips through independent code, and cross-checks against mainnet data. No tautologies.
+- Cover adversarial inputs for decoders: truncation, non-canonical encodings, oversized lengths.
+
+## Performance-shaped APIs (even in wave A)
+
+- Hot functions take `&[u8]`, `&mut [u8; N]` or `&[u64; 4]`, and don't allocate. Return fixed arrays.
+- Provide batch entry points where SIMD will later apply: `keccak256_batch`, `recover_batch`.
+- Zero-copy decoding: decoders return views (offsets and lengths into the input) and never copy payloads.
+
+## Ownership when several agents work in parallel
+
+Each agent owns exactly the directories its task names. It touches nothing else, never commits and never pushes. The lead reviews and lands the changes.

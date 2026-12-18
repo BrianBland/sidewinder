@@ -1,0 +1,64 @@
+# State store design ("coil")
+
+## Requirements
+- Scale: order 10^9 accounts and 10^10 storage slots, growing. 125 GB RAM and about 1.9 TB of free NVMe on the dev box.
+- Execution reads are point lookups by plain address and slot. A cold read must cost at most one NVMe I/O per table, with no index walk.
+- A state root every 200 ms, incremental over the block's write set, with hashing batched per level for SIMD keccak.
+- Writes are async. A block is durable through a WAL append, and pages are applied in the background.
+- Import from reth's `HashedAccounts`/`HashedStorages` tables, which are already hashed and sorted, by streaming.
+
+## Key insight
+Trie keys are keccak outputs, so they are uniformly distributed. Bucketing leaves by key **prefix** gives balanced buckets, like hashing, and keeps range locality, like sorting. With a bucket count of 2^b, a key's bucket is `prefix_b(key)`, so locating a leaf needs no index. Pages kept sorted inside give ordered iteration. The MPT above the bucket layer is then a dense, implicit 16-ary tree.
+
+## Layout
+
+### Leaf pages
+- A fixed-size page (4 KiB, tunable to 8–16 KiB) holds the leaves of one bucket, sorted by key suffix, with a checksum and the LSN of the last applied WAL record.
+- An overflow chain is allowed but rare. Buckets split by doubling: a segment rewrites itself in the background once the mean fill passes a threshold.
+- **Account segment:** buckets on `keccak(address)`. A record holds the key suffix, nonce, balance (trimmed), code hash id and storage root, plus a storage locator: segment id, bucket bits and base page.
+- **Storage segments**, one per account with storage:
+  - Small tries (fewer than ~64 slots) share packed pages through a slab locator.
+  - Large tries get a contiguous extent of 2^b pages bucketed on `keccak(slot)`.
+  - A cold slot read is the account record (usually hot) followed by one page read, at `extent_base + prefix_b(keccak(slot))`.
+
+### Code store
+An append-only file holds code. The code-hash-to-offset map lives in RAM (about 10^7 codes). Analysis and JIT caches are keyed by code hash.
+
+### Frontier arena (hugepages)
+- For a trie with n leaves, choose a frontier depth `D = max(0, floor(log16(n / L)))` with target leaves per frontier prefix `L` around 16–64.
+- The arena stores, for every nibble prefix at depth D, the exact child reference of the subtrie rooted there (hash, inline RLP or empty), plus node hashes at depths 0..D-1 in implicit dense arrays (`level[d][prefix]`).
+- Accounts: about 10^9 leaves with L = 64 gives D = 6, so 16.7M frontier refs (537 MB). Storage: about 1–2 bytes per leaf summed over large tries.
+- The entire arena lives in 1 GiB or 2 MiB hugepages, `MAP_POPULATE`d, laid out level-major so that a parent's 16 children are contiguous: one 512-byte span, 8 cache lines. Persist it as a snapshot file at checkpoints. It can also be rebuilt from leaves.
+- **Correctness:** above D every node must be a branch with at least 2 non-empty children for the dense arithmetic to hold. That holds with overwhelming probability at mainnet scale but is checked exactly. A node with fewer than 2 children takes a general sparse-trie path for that subtree, and the frontier is lowered when a trie shrinks.
+
+### Root update per block
+1. Group the write set by trie and by frontier prefix.
+2. For each dirty frontier prefix, read its bucket page (it is in the page cache, since execution touched it), apply the changes in an overlay, and recompute the subtrie reference from the leaves under the prefix. That is a small HashBuilder pass over about L leaves, with leaf hashes batched.
+3. Recompute dirty arena levels bottom-up from D-1 to 0. Each level is a batch of independent `keccak(rlp(branch))` jobs, fed to 8-way AVX-512 keccak.
+4. Storage roots feed the account leaves, so storage tries finish before the account trie.
+5. Pipelining: per-tx write sets stream to the hash workers during execution. Frontier recomputation starts as soon as a prefix's final value for the block is known, either speculatively at every tx boundary or at block end. Only the top levels remain after the last tx.
+
+## Durability
+- WAL: one record per block (state diff plus header hash), group-committed, with fsync batched (`IORING_OP_FSYNC` with DATASYNC). The builder never waits on it.
+- Page apply: a background io_uring writer copies dirty pages out with their LSN. A double-write area guards against torn pages. A checkpoint writes the arena snapshot plus the superblock.
+- Recovery: load the checkpoint, then replay WAL records newer than each page's LSN. Replay is idempotent because records are "set" operations.
+- A reorg keeps reverse diffs for the last N blocks (N ≈ 2048) to unwind unsafe-head reorgs.
+
+## Caches
+- Hot plain-key cache in RAM, keyed by plain address and (address, slot) with keccak precomputed, holding about 32 GB of hottest state with CLOCK eviction. Prefetch fills it ahead of execution.
+- Page cache: our own buffer pool over `O_DIRECT` reads through io_uring, with registered buffers in hugepages. The kernel page cache is avoided for leaf pages.
+
+## Sizes (estimates)
+- Accounts: about 10^9 × (key suffix 26 + value about 40 + locator 8) ≈ 80 GB.
+- Storage: about 10^10 × (key suffix about 30 + value about 12) ≈ 420 GB, plus fill slack, for about 600 GB total.
+- Arena: about 10–20 GB RAM.
+
+## Import
+1. Stream reth `HashedAccounts` and `HashedStorages` with a read-only MDBX reader (our own implementation, crate `mdbx`) or from a frozen copy.
+2. Run a streaming HashBuilder to verify the root against the header, and write pages and arena levels in one sequential pass.
+3. Verify against the snapshot block's `stateRoot`.
+
+## Crates
+- `trie`: node encoding, HashBuilder over sorted leaves, sparse general trie, the frontier arena algorithms and batched level hashing.
+- `coil`: pages, segments, buffer pool, WAL, checkpoints, the io_uring reactor, import sink.
+- `mdbx`: read-only reader of the reth DB format plus reth's Compact codecs for the hashed tables.

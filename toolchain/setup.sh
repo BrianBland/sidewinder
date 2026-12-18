@@ -18,3 +18,5 @@ if [ ! -x "$dir/rattle/build/rattle" ]; then
   (cd "$dir/rattle" && ./bootstrap.sh)
 fi
 "$dir/rattle/build/rattle" --version 2>/dev/null || true
+mkdir -p "$here/../.claude/skills"
+cp -r "$dir/skills/rattle" "$dir/skills/antt" "$here/../.claude/skills/"

@@ -5,3 +5,5 @@
 /target/
 *.o
 /MODULE.bazel.lock
+/.claude/skills/rattle
+/.claude/skills/antt

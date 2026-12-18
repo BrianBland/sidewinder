@@ -1,0 +1,241 @@
+use crate::vectors::CASES;
+use crate::vectors::PERMUTED_TWICE_ZERO_STATE;
+use crate::vectors::PERMUTED_ZERO_STATE;
+use crate::Keccak256;
+use crate::keccak256;
+use crate::keccak256_20;
+use crate::keccak256_32;
+use crate::keccak256_64;
+use crate::keccak256_batch;
+use crate::keccak_f1600;
+
+const LARGEST: usize = 4096;
+const SPLIT_LENGTHS: [usize; 14] = [0, 1, 7, 8, 9, 64, 135, 136, 137, 200, 271, 272, 273, 300];
+const CHUNK_SIZES: [usize; 10] = [1, 3, 7, 8, 9, 17, 135, 136, 137, 200];
+const BATCH_LENGTHS: [usize; 8] = [0, 1, 32, 135, 136, 137, 272, 300];
+
+fn fill(buffer: &mut [u8], length: usize) {
+    let mut state = ((length as u64) + 1).wrapping_mul(0x9E3779B97F4A7C15);
+    let mut index = 0;
+    while index < length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        buffer[index] = (state >> 32) as u8;
+        index += 1;
+    }
+}
+
+fn same(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut index = 0;
+    while index < 32 {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn expected(length: usize) -> [u8; 32] {
+    let mut index = 0;
+    while index < CASES.len() {
+        if CASES[index].0 == length {
+            return CASES[index].1;
+        }
+        index += 1;
+    }
+    panic!("no vector for this length");
+}
+
+#[test]
+fn permutation_matches_reference() {
+    let mut state = [0u64; 25];
+    keccak_f1600(&mut state);
+    let mut lane = 0;
+    while lane < 25 {
+        assert!(state[lane] == PERMUTED_ZERO_STATE[lane]);
+        lane += 1;
+    }
+    keccak_f1600(&mut state);
+    lane = 0;
+    while lane < 25 {
+        assert!(state[lane] == PERMUTED_TWICE_ZERO_STATE[lane]);
+        lane += 1;
+    }
+}
+
+#[test]
+fn one_shot_matches_oracle() {
+    let mut buffer = [0u8; LARGEST];
+    let mut case = 0;
+    while case < CASES.len() {
+        let length = CASES[case].0;
+        fill(&mut buffer, length);
+        let digest = keccak256(&buffer[0..length]);
+        assert!(same(&digest, &CASES[case].1));
+        case += 1;
+    }
+}
+
+#[test]
+fn incremental_matches_oracle_at_every_split() {
+    let mut buffer = [0u8; LARGEST];
+    let mut chosen = 0;
+    while chosen < SPLIT_LENGTHS.len() {
+        let length = SPLIT_LENGTHS[chosen];
+        let digest = expected(length);
+        fill(&mut buffer, length);
+        let mut split = 0;
+        while split <= length {
+            let mut hasher = Keccak256::new();
+            hasher.update(&buffer[0..split]);
+            hasher.update(&buffer[split..length]);
+            assert!(same(&hasher.finalize(), &digest));
+            split += 1;
+        }
+        chosen += 1;
+    }
+}
+
+#[test]
+fn incremental_matches_oracle_at_every_pair_of_splits() {
+    let mut buffer = [0u8; LARGEST];
+    let length = 273;
+    let digest = expected(length);
+    fill(&mut buffer, length);
+    let mut first = 0;
+    while first <= length {
+        let mut second = first;
+        while second <= length {
+            let mut hasher = Keccak256::new();
+            hasher.update(&buffer[0..first]);
+            hasher.update(&buffer[first..second]);
+            hasher.update(&buffer[second..length]);
+            assert!(same(&hasher.finalize(), &digest));
+            second += 1;
+        }
+        first += 1;
+    }
+}
+
+#[test]
+fn incremental_matches_oracle_in_chunks() {
+    let mut buffer = [0u8; LARGEST];
+    let mut case = 0;
+    while case < CASES.len() {
+        let length = CASES[case].0;
+        fill(&mut buffer, length);
+        let mut chosen = 0;
+        while chosen < CHUNK_SIZES.len() {
+            let chunk = CHUNK_SIZES[chosen];
+            let mut hasher = Keccak256::new();
+            let mut at = 0;
+            while at < length {
+                let mut end = at + chunk;
+                if end > length {
+                    end = length;
+                }
+                hasher.update(&buffer[at..end]);
+                at = end;
+            }
+            assert!(same(&hasher.finalize(), &CASES[case].1));
+            chosen += 1;
+        }
+        case += 1;
+    }
+}
+
+#[test]
+fn batch_matches_oracle() {
+    let mut buffers = [[0u8; 300]; 8];
+    let mut index = 0;
+    while index < 8 {
+        fill(&mut buffers[index], BATCH_LENGTHS[index]);
+        index += 1;
+    }
+    let inputs: [&[u8]; 8] = [
+        &buffers[0][0..BATCH_LENGTHS[0]],
+        &buffers[1][0..BATCH_LENGTHS[1]],
+        &buffers[2][0..BATCH_LENGTHS[2]],
+        &buffers[3][0..BATCH_LENGTHS[3]],
+        &buffers[4][0..BATCH_LENGTHS[4]],
+        &buffers[5][0..BATCH_LENGTHS[5]],
+        &buffers[6][0..BATCH_LENGTHS[6]],
+        &buffers[7][0..BATCH_LENGTHS[7]],
+    ];
+    let mut digests = [[0u8; 32]; 8];
+    keccak256_batch(&inputs, &mut digests);
+    index = 0;
+    while index < 8 {
+        assert!(same(&digests[index], &expected(BATCH_LENGTHS[index])));
+        index += 1;
+    }
+}
+
+#[test]
+fn batch_leaves_spare_outputs_untouched() {
+    let mut buffer = [0u8; 300];
+    fill(&mut buffer, 137);
+    let inputs: [&[u8]; 1] = [&buffer[0..137]];
+    let mut digests = [[0x5au8; 32]; 2];
+    keccak256_batch(&inputs, &mut digests);
+    assert!(same(&digests[0], &expected(137)));
+    assert!(same(&digests[1], &[0x5au8; 32]));
+}
+
+#[test]
+fn specialized_lengths_match_oracle() {
+    let mut buffer = [0u8; LARGEST];
+    let mut short = [0u8; 20];
+    fill(&mut buffer, 20);
+    let mut index = 0;
+    while index < 20 {
+        short[index] = buffer[index];
+        index += 1;
+    }
+    assert!(same(&keccak256_20(&short), &expected(20)));
+    let mut word = [0u8; 32];
+    fill(&mut buffer, 32);
+    index = 0;
+    while index < 32 {
+        word[index] = buffer[index];
+        index += 1;
+    }
+    assert!(same(&keccak256_32(&word), &expected(32)));
+    let mut pair = [0u8; 64];
+    fill(&mut buffer, 64);
+    index = 0;
+    while index < 64 {
+        pair[index] = buffer[index];
+        index += 1;
+    }
+    assert!(same(&keccak256_64(&pair), &expected(64)));
+}
+
+#[test]
+fn specialized_lengths_match_one_shot_on_other_contents() {
+    let mut buffer = [0u8; LARGEST];
+    let mut seed = 65;
+    while seed <= 300 {
+        fill(&mut buffer, seed);
+        let mut short = [0u8; 20];
+        let mut word = [0u8; 32];
+        let mut pair = [0u8; 64];
+        let mut index = 0;
+        while index < 64 {
+            if index < 20 {
+                short[index] = buffer[index];
+            }
+            if index < 32 {
+                word[index] = buffer[index];
+            }
+            pair[index] = buffer[index];
+            index += 1;
+        }
+        assert!(same(&keccak256_20(&short), &keccak256(&buffer[0..20])));
+        assert!(same(&keccak256_32(&word), &keccak256(&buffer[0..32])));
+        assert!(same(&keccak256_64(&pair), &keccak256(&buffer[0..64])));
+        seed += 1;
+    }
+}
