@@ -32,14 +32,17 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 ## Known gaps
 - End-to-end node: coil overlay + rootd, resumable. Synced 72131932..~72.42M (all roots verified), then follows the tip (--follow): CL gossip payloads -> header/body RLP (keccak block hash, clnet signer check) -> execute -> root -> commit; elnet fills gossip gaps optimistically (gossip proves existence). 20 min live: 6853 blocks, receive->commit p50 16 ms, p90 61 ms. Missing: destroy+recreate in one block (follow::WipedAndRecreated), per-tx sender recovery at tip (recovery not ahead of a just-received block), reorg handling beyond parent-hash candidate choice.
 - coil: density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
-- rootd keccak-bound; needs 8-way keccak and batched sub-frontier hashing.
+- rootd: 8-way AVX-512 keccak landed (rustc build); bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
 - secp256k1 recover still behind libsecp256k1; zstd behind reference.
 - Toolchain = rattle 3237c149 + toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels need runtime cpuid dispatch; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.
 - sched: builder speculation slower than serial (nonce-chain aborts).
 
+## Measured bottleneck (2000 cold mainnet blocks, 4 GB pool)
+exec 41 s: main thread blocked on synchronous page reads 27.8 s (EVM 21.9, rootd 5.8), ~110 us/read at QD1; user CPU ~15 s. Execution misses: slots 85% (35% of all are absent-slot reads), accounts 15%, code 0. Warm tip (16 GB pool): ~47 misses/block. Probe-then-execute with zero guesses: break-even (diverges).
+
 ## Next
-1. Root+commit cost (40% of sync wall): profile rootd apply vs coil commit; keccak x8 for level hashing.
-2. Tip latency: per-tx parallel sender recovery and prefetch on gossip receipt; persist off the critical path. Mainnet rootd frontier: arena need 18.7 GB, build ~40 min on 8 threads.
-3. Land ready patches one at a time (txpool on sched, clause stripping, keccak256_many, JIT block-boundary handoff).
-4. ISA kernels on the patched toolchain: 8-lane IFMA ecrecover behind recover_many, keccak x8 (vprolq), then ADX/VAES/SHA-NI model work.
-5. Pre-execute pool txs against predicted next state every 200 ms tick, keep RW-sets; block build = mostly validation.
+1. Node parallel execution with IO parking (plan, Fable-reviewed): during a block, main thread = coil IO server (try_account/try_storage, prefetch_poll at high QD); sched::speculate_all workers read a shared value cache (sharded, write-through from each commit's ChangeSet) and on miss post a request and park; then the serial commit loop (BlockExecutor::commit, authority) runs over the now-warm pool; then rootd + coil commit. Steps: (a) shared cache + request queue + StateReader impl (code by hash via Arc); (b) engine variant where the caller runs a service closure instead of being worker 0; (c) driver --parallel N, serial fallback unchanged; (d) measure cold bench and tip.
+2. rootd: batch prefetch of storage ranges as writes land; tune storage_leaves vs memory.
+3. Envelope prefetch at block arrival (senders, to, access lists); absent-slot filter for hot contracts.
+4. JIT block-boundary handoff (next-jit patch) on the same host ABI; IFMA ecrecover; Rattle asm keccak x8.
+5. Startup: parallel chunked verify of the rootd snapshot (format-compatible); 14 s sys at load.
