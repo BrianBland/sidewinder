@@ -1757,3 +1757,61 @@ fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
     sieve.warm(&account(2));
     assert_eq!(sieve.hottest(), Some(account(2)));
 }
+
+#[test]
+fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
+    let mut rng = Rng(4242);
+    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(4) + 12345;
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let deep = frontier.create(5).unwrap();
+    let wide = frontier.create(4).unwrap();
+    assert!(frontier.used() > 20 << 20);
+    let mut refs: BTreeMap<(u32, usize, usize), (u8, [u8; 32])> = BTreeMap::new();
+    for _ in 0..20000 {
+        let (trie, limit) = if rng.below(3) == 0 { (wide, 4usize) } else { (deep, 5usize) };
+        let depth = rng.below(limit as u64 + 1) as usize;
+        let index = rng.below(1u64 << (4 * depth)) as usize;
+        let tag = if rng.below(3) == 0 { 1 + rng.below(31) as u8 } else { TAG_HASH };
+        let mut bytes = rng.bytes32();
+        frontier.set(trie, depth, index, tag, bytes.as_slice());
+        bytes[tag as usize..32].fill(0);
+        refs.insert((trie, depth, index), (tag, bytes));
+    }
+    let path = crate::io::path(prefix(31).as_slice(), b".frontier");
+    frontier.save(path.as_slice(), 901).unwrap();
+    let (loaded, stamp) = Frontier::load(path.as_slice(), capacity, PageBacking::Base).unwrap();
+    assert_eq!(stamp, 901);
+    assert_eq!(loaded.used(), frontier.used());
+    for ((trie, depth, index), (tag, bytes)) in refs.iter() {
+        let (got_tag, got) = loaded.get(*trie, *depth, *index);
+        assert!(got_tag == *tag && got == bytes.as_slice());
+    }
+    let size = std::fs::metadata(std::str::from_utf8(&path[..path.len() - 1]).unwrap()).unwrap().len();
+    let payload = size - frontier.used() as u64;
+    let file = std::fs::read(std::str::from_utf8(&path[..path.len() - 1]).unwrap()).unwrap();
+    let mut serial = 0u64;
+    for chunk in file[payload as usize..].chunks(1 << 20) {
+        serial = serial.rotate_left(7) ^ crate::codec::checksum(chunk);
+    }
+    assert_eq!(serial, u64::from_le_bytes(file[32..40].try_into().unwrap()));
+    for fraction in [0u64, 3, 7] {
+        let at = payload + (frontier.used() as u64 - 1) * fraction / 7;
+        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+        let mut byte = [0u8; 1];
+        sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
+        byte[0] ^= 0x40;
+        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+        sys::file::close(fd).unwrap();
+        assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
+        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+        byte[0] ^= 0x40;
+        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+        sys::file::close(fd).unwrap();
+        assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_ok());
+    }
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    sys::file::ftruncate(fd, size - 1).unwrap();
+    sys::file::close(fd).unwrap();
+    assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
+    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}

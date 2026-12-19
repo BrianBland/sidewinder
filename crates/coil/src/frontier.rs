@@ -10,6 +10,23 @@ pub const TAG_HASH: u8 = 32;
 const SNAPSHOT_MAGIC: u64 = 0x3154_4e4f_5246_4f43;
 const SNAPSHOT_HEADER: usize = 48;
 const CHUNK: usize = 1 << 20;
+const LANES: usize = 8;
+
+fn lane_span(used: usize) -> usize {
+    let chunks = (used + CHUNK - 1) / CHUNK;
+    let lanes = if chunks < LANES { if chunks == 0 { 1 } else { chunks } } else { LANES };
+    ((chunks + lanes - 1) / lanes).max(1) * CHUNK
+}
+
+fn fold_sums(lanes: Vec<Result<Vec<u64>, Error>>) -> Result<u64, Error> {
+    let mut sum = 0u64;
+    for lane in lanes {
+        for chunk in lane? {
+            sum = sum.rotate_left(7) ^ chunk;
+        }
+    }
+    Ok(sum)
+}
 pub const PAGE: usize = 4096;
 const META_ENTRY: usize = 16;
 
@@ -453,15 +470,31 @@ impl Frontier {
         }
         io(sys::file::ftruncate(fd, 0))?;
         let payload_at = head.len() as u64;
-        let bytes = self.bytes();
-        let mut sum = 0u64;
-        let mut at = 0usize;
-        while at < self.used {
-            let len = if self.used - at < CHUNK { self.used - at } else { CHUNK };
-            sum = sum.rotate_left(7) ^ checksum(&bytes[at..at + len]);
-            write_all(fd, &bytes[at..at + len], payload_at + at as u64)?;
-            at += len;
-        }
+        let used = self.used;
+        let bytes = &self.bytes()[0..used];
+        let per = lane_span(used);
+        let lanes: Vec<Result<Vec<u64>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bytes
+                .chunks(per)
+                .enumerate()
+                .map(|(lane, part)| {
+                    scope.spawn(move || -> Result<Vec<u64>, Error> {
+                        let start = lane * per;
+                        let mut sums = Vec::new();
+                        let mut at = 0usize;
+                        while at < part.len() {
+                            let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
+                            sums.push(checksum(&part[at..at + len]));
+                            write_all(fd, &part[at..at + len], payload_at + (start + at) as u64)?;
+                            at += len;
+                        }
+                        Ok(sums)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap_or(Err(Error::Poisoned))).collect()
+        });
+        let sum = fold_sums(lanes)?;
         io(sys::file::fsync(fd))?;
         put_u64(head.as_mut_slice(), 0, SNAPSHOT_MAGIC);
         put_u64(head.as_mut_slice(), 8, stamp);
@@ -522,17 +555,32 @@ impl Frontier {
             return Err(corrupt);
         }
         let payload_at = head.len() as u64;
-        let mut sum = 0u64;
-        let mut at = 0usize;
-        while at < used {
-            let len = if used - at < CHUNK { used - at } else { CHUNK };
-            let bytes = frontier.bytes_mut();
-            if read_full(fd, &mut bytes[at..at + len], payload_at + at as u64)? != len {
-                return Err(corrupt);
-            }
-            sum = sum.rotate_left(7) ^ checksum(&bytes[at..at + len]);
-            at += len;
-        }
+        let per = lane_span(used);
+        let bytes = &mut frontier.bytes_mut()[0..used];
+        let lanes: Vec<Result<Vec<u64>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bytes
+                .chunks_mut(per)
+                .enumerate()
+                .map(|(lane, part)| {
+                    scope.spawn(move || -> Result<Vec<u64>, Error> {
+                        let start = lane * per;
+                        let mut sums = Vec::new();
+                        let mut at = 0usize;
+                        while at < part.len() {
+                            let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
+                            if read_full(fd, &mut part[at..at + len], payload_at + (start + at) as u64)? != len {
+                                return Err(Error::Corrupt(CORRUPT_FRONTIER));
+                            }
+                            sums.push(checksum(&part[at..at + len]));
+                            at += len;
+                        }
+                        Ok(sums)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap_or(Err(Error::Poisoned))).collect()
+        });
+        let sum = fold_sums(lanes)?;
         if sum != get_u64(head.as_slice(), 32) {
             return Err(corrupt);
         }
