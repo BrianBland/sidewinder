@@ -972,7 +972,7 @@ impl Store {
             background: None,
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            sieve: Sieve::new(config.sieve_bytes),
+            sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -2414,7 +2414,7 @@ impl Store {
         let mut tries = 0u32;
         while tries < 8 {
             tries += 1;
-            let account = match self.sieve.hottest(self.config.sieve_heat) {
+            let account = match self.sieve.hottest() {
                 Some(account) => account,
                 None => return Ok(false),
             };

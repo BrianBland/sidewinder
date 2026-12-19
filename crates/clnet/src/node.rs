@@ -288,6 +288,9 @@ pub struct Node {
     next_lookup_ms: u64,
     active_lookups: usize,
     sessions: Vec<[u8; 32]>,
+    session_set: std::collections::HashSet<[u8; 32]>,
+    candidate_ids: std::collections::HashMap<[u8; 32], usize>,
+    unqueried: Vec<usize>,
     probes: u32,
     external: Option<([u8; 4], u16)>,
     record_seq: u64,
@@ -482,6 +485,9 @@ impl Node {
             next_lookup_ms: 0,
             active_lookups: 0,
             sessions: Vec::new(),
+            session_set: std::collections::HashSet::new(),
+            candidate_ids: std::collections::HashMap::new(),
+            unqueried: Vec::new(),
             probes: 0,
             external: None,
             record_seq: 1,
@@ -592,14 +598,7 @@ impl Node {
     }
 
     fn candidate_index(&self, node_id: &[u8; 32]) -> Option<usize> {
-        let mut index: usize = 0;
-        while index < self.candidates.len() {
-            if self.candidates[index].node_id == *node_id {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+        self.candidate_ids.get(node_id).copied()
     }
 
     pub fn add_record(&mut self, enr: &Enr) -> bool {
@@ -628,6 +627,8 @@ impl Node {
                 if self.candidates.len() >= MAX_CANDIDATES {
                     return false;
                 }
+                self.candidate_ids.insert(found.node_id, self.candidates.len());
+                self.unqueried.push(self.candidates.len());
                 self.candidates.push(Candidate {
                     node_id: found.node_id,
                     peer: Some(found.peer),
@@ -649,6 +650,7 @@ impl Node {
     pub fn add_static_peer(&mut self, peer: Option<PeerId>, ip: [u8; 4], port: u16) {
         let mut node_id = [0u8; 32];
         self.entropy.fill(node_id.as_mut_slice());
+        self.candidate_ids.insert(node_id, self.candidates.len());
         self.candidates.push(Candidate {
             node_id: node_id,
             peer: peer,
@@ -678,9 +680,11 @@ impl Node {
                 discv5::Event::SessionEstablished { node_id, endpoint: _ } => {
                     if !self.has_session(node_id) {
                         if self.sessions.len() >= MAX_SESSIONS {
-                            self.sessions.swap_remove(0);
+                            let evicted = self.sessions.swap_remove(0);
+                            self.session_set.remove(&evicted);
                         }
                         self.sessions.push(*node_id);
+                        self.session_set.insert(*node_id);
                     }
                     if self.external.is_none() && self.probes < MAX_ADDRESS_PROBES {
                         let contact = match self.discovery.table().get(node_id) {
@@ -735,14 +739,7 @@ impl Node {
     }
 
     fn has_session(&self, node_id: &[u8; 32]) -> bool {
-        let mut index: usize = 0;
-        while index < self.sessions.len() {
-            if self.sessions[index] == *node_id {
-                return true;
-            }
-            index += 1;
-        }
-        false
+        self.session_set.contains(node_id)
     }
 
     fn harvest_table(&mut self) {
@@ -760,26 +757,31 @@ impl Node {
             return;
         }
         let mut sent: usize = 0;
+        let mut keep: usize = 0;
         let mut index: usize = 0;
-        while index < self.candidates.len() && sent < 4 {
-            let ready = !self.candidates[index].queried
-                && (self.active_lookups == 0 || self.has_session(&self.candidates[index].node_id));
-            if ready {
-                self.candidates[index].queried = true;
-                let contact = match &self.candidates[index].record {
-                    Some(enr) => Contact::from_enr(enr),
-                    None => None,
-                };
-                match contact {
-                    Some(contact) => {
-                        self.discovery.find_node(&contact, &[256, 255, 254], now.mono_ms);
-                        sent += 1;
-                    }
-                    None => {}
-                }
-            }
+        while index < self.unqueried.len() {
+            let candidate = self.unqueried[index];
             index += 1;
+            if self.candidates[candidate].queried {
+                continue;
+            }
+            let ready = sent < 4 && (self.active_lookups == 0 || self.has_session(&self.candidates[candidate].node_id));
+            if !ready {
+                self.unqueried[keep] = candidate;
+                keep += 1;
+                continue;
+            }
+            self.candidates[candidate].queried = true;
+            let contact = match &self.candidates[candidate].record {
+                Some(enr) => Contact::from_enr(enr),
+                None => None,
+            };
+            if let Some(contact) = contact {
+                self.discovery.find_node(&contact, &[256, 255, 254], now.mono_ms);
+                sent += 1;
+            }
         }
+        self.unqueried.truncate(keep);
     }
 
     fn start(&mut self, now: Now) {

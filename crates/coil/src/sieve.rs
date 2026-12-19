@@ -84,11 +84,13 @@ pub struct Sieve {
     filters: HashMap<[u8; 32], Filter>,
     pub building: Option<Build>,
     heat: HashMap<[u8; 32], u32>,
+    floor: u32,
+    ready: Vec<[u8; 32]>,
     pub stats: SieveStats,
 }
 
 impl Sieve {
-    pub fn new(budget: usize) -> Sieve {
+    pub fn new(budget: usize, floor: u32) -> Sieve {
         Sieve {
             budget,
             answering: true,
@@ -96,6 +98,8 @@ impl Sieve {
             filters: HashMap::new(),
             building: None,
             heat: HashMap::new(),
+            floor: if floor == 0 { 1 } else { floor },
+            ready: Vec::new(),
             stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0 },
         }
     }
@@ -148,26 +152,38 @@ impl Sieve {
         }
         if self.heat.len() >= HEAT_LIMIT && !self.heat.contains_key(account) {
             self.heat.clear();
+            self.ready.clear();
         }
-        *self.heat.entry(*account).or_insert(0) += 1;
+        let heat = self.heat.entry(*account).or_insert(0);
+        *heat += 1;
+        if *heat == self.floor {
+            self.ready.push(*account);
+        }
     }
 
-    pub fn hottest(&self, at_least: u32) -> Option<[u8; 32]> {
-        let mut best: Option<([u8; 32], u32)> = None;
-        for (account, heat) in self.heat.iter() {
-            if *heat < at_least || self.filters.contains_key(account) {
-                continue;
-            }
+    pub fn hottest(&mut self) -> Option<[u8; 32]> {
+        let mut best: Option<(usize, u32)> = None;
+        let mut index = 0usize;
+        while index < self.ready.len() {
+            let account = self.ready[index];
+            let heat = match self.heat.get(&account) {
+                Some(heat) if *heat >= self.floor && !self.filters.contains_key(&account) => *heat,
+                _ => {
+                    self.ready.swap_remove(index);
+                    continue;
+                }
+            };
             let better = match best {
-                Some((_, top)) => *heat > top,
+                Some((_, top)) => heat > top,
                 None => true,
             };
             if better {
-                best = Some((*account, *heat));
+                best = Some((index, heat));
             }
+            index += 1;
         }
         match best {
-            Some((account, _)) => Some(account),
+            Some((index, _)) => Some(self.ready[index]),
             None => None,
         }
     }

@@ -1724,3 +1724,36 @@ fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
         remove_files(prefix.as_slice());
     }
 }
+
+#[test]
+fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
+    use crate::sieve::{Build, Filter, Sieve};
+    let mut sieve = Sieve::new(1 << 20, 3);
+    let account = |tag: u8| [tag; 32];
+    assert_eq!(sieve.hottest(), None);
+    for _ in 0..2 {
+        sieve.warm(&account(1));
+    }
+    assert_eq!(sieve.hottest(), None);
+    sieve.warm(&account(1));
+    for _ in 0..4 {
+        sieve.warm(&account(3));
+    }
+    for _ in 0..5 {
+        sieve.warm(&account(2));
+    }
+    assert_eq!(sieve.hottest(), Some(account(2)));
+    sieve.forget(&account(2));
+    assert_eq!(sieve.hottest(), Some(account(3)));
+    sieve.install(Build { account: account(3), base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(64) });
+    sieve.warm(&account(3));
+    assert_eq!(sieve.hottest(), Some(account(1)));
+    sieve.forget(&account(1));
+    assert_eq!(sieve.hottest(), None);
+    for _ in 0..2 {
+        sieve.warm(&account(2));
+    }
+    assert_eq!(sieve.hottest(), None);
+    sieve.warm(&account(2));
+    assert_eq!(sieve.hottest(), Some(account(2)));
+}
