@@ -97,6 +97,7 @@ def main():
     parser.add_argument("--roots", default="")
     parser.add_argument("--pool-gb", type=int, default=4)
     parser.add_argument("--recover-threads", type=int, default=2)
+    parser.add_argument("--arena-gb", type=int, default=48)
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -129,7 +130,7 @@ def main():
                     out.write("%d %s\n" % (number, call(args.rpc, "eth_getBlockByNumber", [hex(number), False])["hash"]))
             os.rename(hashes + ".tmp", hashes)
         command += ["--coil", os.path.expanduser(args.coil), "--overlay", os.path.expanduser(args.overlay), "--roots",
-                    os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb)]
+                    os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb)]
     for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
         command += ["--bootnode", enode]
     for enode in enodes(default_compose, "", ""):

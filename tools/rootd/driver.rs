@@ -225,6 +225,12 @@ fn build_state(prefix: &str, overlay: &str, store: &mut Store, config: Config, t
         slots.load(Ordering::Relaxed),
         threads
     );
+    let mut need = state.arena_used();
+    for part in parts.iter() {
+        need += part.arena_used();
+    }
+    println!("build arena need_mb {} capacity_mb {}", need >> 20, config.arena_bytes >> 20);
+    std::io::stdout().flush().unwrap();
     let absorb_started = Instant::now();
     for part in parts.iter() {
         state.absorb_storage(part).expect("absorb");

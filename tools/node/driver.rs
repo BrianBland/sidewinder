@@ -193,7 +193,7 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize, arena_gb: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.backing = sysraw::PageBacking::Transparent;
@@ -203,7 +203,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize) -> Coil
     let mut root_config = rootd::Config::new();
     root_config.account_leaves = 1;
     root_config.storage_leaves = 8;
-    root_config.arena_bytes = 16 << 30;
+    root_config.arena_bytes = arena_gb << 30;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
     let roots = rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot");
@@ -270,6 +270,7 @@ fn main() {
     let mut coil_hashes = String::new();
     let mut pool_gb: usize = 4;
     let mut recover_threads: usize = 2;
+    let mut arena_gb: usize = 48;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -290,6 +291,7 @@ fn main() {
             "--hashes" => coil_hashes = value(),
             "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
+            "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
             other => panic!("unknown argument {}", other),
         }
     }
@@ -302,7 +304,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, pool_gb);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, pool_gb, arena_gb);
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
         assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");
