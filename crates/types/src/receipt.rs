@@ -1,0 +1,111 @@
+use crate::deps;
+
+pub struct Log<'a> {
+    pub address: [u8; 20],
+    pub topics: &'a [[u8; 32]],
+    pub data: &'a [u8],
+}
+
+pub struct Receipt<'a> {
+    pub type_byte: u8,
+    pub success: bool,
+    pub cumulative_gas_used: u64,
+    pub logs: &'a [Log<'a>],
+    pub deposit_nonce: Option<u64>,
+    pub deposit_receipt_version: Option<u64>,
+}
+
+pub fn bloom_add(bloom: &mut [u8; 256], member: &[u8]) {
+    let digest = deps::keccak256(member);
+    let mut pair: usize = 0;
+    while pair < 3 {
+        let high = digest[pair * 2] as usize;
+        let low = digest[pair * 2 + 1] as usize;
+        let bit = ((high << 8) | low) & 2047;
+        bloom[255 - bit / 8] |= 1u8 << ((bit % 8) as u32);
+        pair += 1;
+    }
+}
+
+pub fn bloom_add_log<'a>(bloom: &mut [u8; 256], log: &Log<'a>) {
+    bloom_add(bloom, log.address.as_slice());
+    let mut i: usize = 0;
+    while i < log.topics.len() {
+        bloom_add(bloom, log.topics[i].as_slice());
+        i += 1;
+    }
+}
+
+pub fn logs_bloom<'a>(logs: &[Log<'a>]) -> [u8; 256] {
+    let mut bloom = [0u8; 256];
+    let mut i: usize = 0;
+    while i < logs.len() {
+        bloom_add_log(&mut bloom, &logs[i]);
+        i += 1;
+    }
+    bloom
+}
+
+pub fn bloom_union(into: &mut [u8; 256], other: &[u8; 256]) {
+    let mut i: usize = 0;
+    while i < 256 {
+        into[i] |= other[i];
+        i += 1;
+    }
+}
+
+pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>) {
+    let mut topics: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < log.topics.len() {
+        deps::put_bytes(&mut topics, log.topics[i].as_slice());
+        i += 1;
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    deps::put_bytes(&mut payload, log.address.as_slice());
+    deps::put_list(&mut payload, topics.as_slice());
+    deps::put_bytes(&mut payload, log.data);
+    deps::put_list(out, payload.as_slice());
+}
+
+impl<'a> Receipt<'a> {
+    pub fn bloom(&self) -> [u8; 256] {
+        logs_bloom(self.logs)
+    }
+
+    pub fn encode_for_root_with_bloom(&self, bloom: &[u8; 256], out: &mut Vec<u8>) {
+        let mut logs: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.logs.len() {
+            encode_log(&self.logs[i], &mut logs);
+            i += 1;
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let status: u64 = if self.success { 1 } else { 0 };
+        deps::put_u64(&mut payload, status);
+        deps::put_u64(&mut payload, self.cumulative_gas_used);
+        deps::put_bytes(&mut payload, bloom.as_slice());
+        deps::put_list(&mut payload, logs.as_slice());
+        match self.deposit_receipt_version {
+            None => {}
+            Some(version) => {
+                match self.deposit_nonce {
+                    None => {}
+                    Some(nonce) => {
+                        deps::put_u64(&mut payload, nonce);
+                    }
+                }
+                deps::put_u64(&mut payload, version);
+            }
+        }
+        if self.type_byte != 0 {
+            out.push(self.type_byte);
+        }
+        deps::put_list(out, payload.as_slice());
+    }
+
+    pub fn encode_for_root(&self, out: &mut Vec<u8>) {
+        let bloom = self.bloom();
+        self.encode_for_root_with_bloom(&bloom, out);
+    }
+}

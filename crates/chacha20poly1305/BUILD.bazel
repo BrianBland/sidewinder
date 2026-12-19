@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "chacha20poly1305",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "chacha20poly1305_test",
+    size = "small",
+    crate = ":chacha20poly1305",
+)

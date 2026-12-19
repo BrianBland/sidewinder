@@ -4,3 +4,5 @@ Every crate is proved unless listed here with a reason and an exit plan.
 
 | Crate | Reason | Exit plan |
 |---|---|---|
+| sys | generic libc `syscall` imports are `unsafe` (proved code cannot call them); raw-pointer slices over mmap memory | per-syscall `safe` imports with contracts as axioms; hand-prove `Mapping` |
+| uring | raw-pointer + atomic access to kernel-shared ring memory | split SQE encoding into a proved module; hand-prove ring index arithmetic once sys has contracts |

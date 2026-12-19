@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "secp256k1",
+    deps = ["@rattle//library/std", "//crates/hmac", "//crates/keccak"],
+)
+
+rattle_test(
+    name = "secp256k1_test",
+    size = "small",
+    crate = ":secp256k1",
+)

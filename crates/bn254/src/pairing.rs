@@ -1,0 +1,138 @@
+use crate::constants::{ATE_LOOP_NAF, ATE_LOOP_NAF_LEN, BN_X, BN_X_BITS};
+use crate::fp::Fp;
+use crate::fp12::{
+    fp12_conjugate, fp12_cyclotomic_square, fp12_frobenius_1, fp12_frobenius_2,
+    fp12_frobenius_3, fp12_inv, fp12_is_one, fp12_mul, fp12_mul_by_line, fp12_square, Fp12,
+    FP12_ONE,
+};
+use crate::fp2::{fp2_add, fp2_double, fp2_mul, fp2_mul_fp, fp2_neg, fp2_square, fp2_sub};
+use crate::g1::G1Affine;
+use crate::g2::{g2_affine_neg, g2_affine_psi, g2_from_affine, G2Affine, G2Jacobian};
+
+#[derive(Clone, Copy)]
+pub struct MillerPair {
+    pub g1_x: Fp,
+    pub g1_y: Fp,
+    pub g2: G2Affine,
+    pub g2_negated: G2Affine,
+    pub running: G2Jacobian,
+}
+
+pub fn miller_pair(g1: &G1Affine, g2: &G2Affine) -> MillerPair {
+    MillerPair {
+        g1_x: g1.x,
+        g1_y: g1.y,
+        g2: *g2,
+        g2_negated: g2_affine_neg(g2),
+        running: g2_from_affine(g2),
+    }
+}
+
+fn double_step(f: &Fp12, pair: &mut MillerPair) -> Fp12 {
+    let t = pair.running;
+    let a = fp2_square(&t.x);
+    let b = fp2_square(&t.y);
+    let c = fp2_square(&b);
+    let zz = fp2_square(&t.z);
+    let x_plus_b = fp2_add(&t.x, &b);
+    let d = fp2_double(&fp2_sub(&fp2_sub(&fp2_square(&x_plus_b), &a), &c));
+    let e = fp2_add(&fp2_double(&a), &a);
+    let x3 = fp2_sub(&fp2_square(&e), &fp2_double(&d));
+    let eight_c = fp2_double(&fp2_double(&fp2_double(&c)));
+    let y3 = fp2_sub(&fp2_mul(&e, &fp2_sub(&d, &x3)), &eight_c);
+    let z3 = fp2_double(&fp2_mul(&t.y, &t.z));
+    pair.running = G2Jacobian { x: x3, y: y3, z: z3 };
+    let constant = fp2_mul_fp(&fp2_mul(&z3, &zz), &pair.g1_y);
+    let w1 = fp2_neg(&fp2_mul_fp(&fp2_mul(&e, &zz), &pair.g1_x));
+    let w3 = fp2_sub(&fp2_mul(&e, &t.x), &fp2_double(&b));
+    fp12_mul_by_line(f, &constant, &w1, &w3)
+}
+
+fn add_step(f: &Fp12, pair: &mut MillerPair, q: &G2Affine) -> Fp12 {
+    let t = pair.running;
+    let zz = fp2_square(&t.z);
+    let h = fp2_sub(&fp2_mul(&q.x, &zz), &t.x);
+    let r = fp2_sub(&fp2_mul(&q.y, &fp2_mul(&zz, &t.z)), &t.y);
+    let hh = fp2_square(&h);
+    let hhh = fp2_mul(&hh, &h);
+    let v = fp2_mul(&t.x, &hh);
+    let x3 = fp2_sub(&fp2_sub(&fp2_square(&r), &hhh), &fp2_double(&v));
+    let y3 = fp2_sub(&fp2_mul(&r, &fp2_sub(&v, &x3)), &fp2_mul(&t.y, &hhh));
+    let z3 = fp2_mul(&t.z, &h);
+    pair.running = G2Jacobian { x: x3, y: y3, z: z3 };
+    let constant = fp2_mul_fp(&z3, &pair.g1_y);
+    let w1 = fp2_neg(&fp2_mul_fp(&r, &pair.g1_x));
+    let w3 = fp2_sub(&fp2_mul(&r, &q.x), &fp2_mul(&z3, &q.y));
+    fp12_mul_by_line(f, &constant, &w1, &w3)
+}
+
+pub fn multi_miller_loop(pairs: &mut [MillerPair]) -> Fp12 {
+    let count = pairs.len();
+    let mut f = FP12_ONE;
+    let mut digit = ATE_LOOP_NAF_LEN - 1;
+    while digit > 0 {
+        digit -= 1;
+        f = fp12_square(&f);
+        let naf = ATE_LOOP_NAF[digit];
+        let mut i = 0;
+        while i < count {
+            f = double_step(&f, &mut pairs[i]);
+            if naf == 1 {
+                let q = pairs[i].g2;
+                f = add_step(&f, &mut pairs[i], &q);
+            } else if naf == 2 {
+                let q = pairs[i].g2_negated;
+                f = add_step(&f, &mut pairs[i], &q);
+            }
+            i += 1;
+        }
+    }
+    let mut i = 0;
+    while i < count {
+        let q1 = g2_affine_psi(&pairs[i].g2);
+        let q2 = g2_affine_neg(&g2_affine_psi(&q1));
+        f = add_step(&f, &mut pairs[i], &q1);
+        f = add_step(&f, &mut pairs[i], &q2);
+        i += 1;
+    }
+    f
+}
+
+fn cyclotomic_pow_x(a: &Fp12) -> Fp12 {
+    let mut acc = *a;
+    let mut bit = BN_X_BITS - 1;
+    while bit > 0 {
+        bit -= 1;
+        acc = fp12_cyclotomic_square(&acc);
+        if (BN_X >> bit) & 1 == 1 {
+            acc = fp12_mul(&acc, a);
+        }
+    }
+    acc
+}
+
+pub fn final_exponentiation(f: &Fp12) -> Fp12 {
+    let easy_1 = fp12_mul(&fp12_conjugate(f), &fp12_inv(f));
+    let m = fp12_mul(&fp12_frobenius_2(&easy_1), &easy_1);
+    let m_x = cyclotomic_pow_x(&m);
+    let m_2x = fp12_cyclotomic_square(&m_x);
+    let m_4x = fp12_cyclotomic_square(&m_2x);
+    let m_6x = fp12_mul(&m_4x, &m_2x);
+    let m_6x2 = cyclotomic_pow_x(&m_6x);
+    let m_12x2 = fp12_cyclotomic_square(&m_6x2);
+    let m_12x3 = cyclotomic_pow_x(&m_12x2);
+    let a = fp12_mul(&fp12_mul(&m_12x3, &m_6x2), &m_4x);
+    let part_0 = fp12_mul(&fp12_mul(&a, &m_6x2), &fp12_mul(&m_2x, &m));
+    let part_1 = fp12_frobenius_1(&a);
+    let part_2 = fp12_frobenius_2(&fp12_mul(&a, &m_2x));
+    let part_3 = fp12_frobenius_3(&fp12_mul(&a, &fp12_conjugate(&m)));
+    fp12_mul(&fp12_mul(&part_0, &part_1), &fp12_mul(&part_2, &part_3))
+}
+
+pub fn pairing_product_is_one(pairs: &mut [MillerPair]) -> bool {
+    if pairs.len() == 0 {
+        return true;
+    }
+    let f = multi_miller_loop(pairs);
+    fp12_is_one(&final_exponentiation(&f))
+}
