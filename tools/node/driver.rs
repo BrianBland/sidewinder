@@ -46,6 +46,36 @@ fn unhex32(text: &str) -> [u8; 32] {
     out
 }
 
+static KEEPALIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_keepalive(path: String, period_ms: u64, toggle_s: u64) {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(0x4000).open(&path).expect("keepalive open");
+    let pages = file.metadata().expect("keepalive size").len() / 4096;
+    std::thread::spawn(move || {
+        let mut raw = vec![0u8; 8192];
+        let offset = raw.as_ptr().align_offset(4096);
+        let mut state = now_ns() | 1;
+        let began = now_ns();
+        let mut last = 2u64;
+        loop {
+            let phase = if toggle_s == 0 { 0 } else { ((now_ns() - began) / 1_000_000_000 / toggle_s) % 2 };
+            if phase != last {
+                KEEPALIVE_ON.store(phase == 0, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("I\tkeepalive\ton={}", phase == 0);
+                last = phase;
+            }
+            if phase == 0 && pages > 0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let _ = file.read_at(&mut raw[offset..offset + 4096], (state % pages) * 4096);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(period_ms));
+        }
+    });
+}
+
 fn now_ns() -> u64 {
     sys::time::monotonic_nanos()
 }
@@ -682,6 +712,8 @@ fn main() {
     let mut parallel: usize = 0;
     let mut miss_profile = false;
     let mut sync_checkpoints = false;
+    let mut keepalive_ms: u64 = 0;
+    let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -712,6 +744,8 @@ fn main() {
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
             "--sync-checkpoints" => sync_checkpoints = true,
+            "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
+            "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -726,6 +760,9 @@ fn main() {
         None
     } else {
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints);
+        if keepalive_ms > 0 {
+            start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
+        }
         run.persist_every = persist_every;
         run.parallel = parallel;
         run.lookahead = lookahead;
@@ -1034,7 +1071,7 @@ fn main() {
                             gossip_executed += 1;
                             gossip_lags.push(wall.saturating_sub(block.received_ms));
                             slot_lags.push(wall.saturating_sub(block.slot_ms));
-                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms)).unwrap();
+                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8).unwrap();
                         }
                     } else {
                         halted = Some(format!("{} verification mismatch", report.number));
