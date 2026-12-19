@@ -1,5 +1,8 @@
 use crate::consts::LAMBDA;
+use crate::compress_pubkey;
+use crate::decompress_pubkey;
 use crate::ecdh;
+use crate::ecdh_compressed;
 use crate::ecrecover_precompile;
 use crate::field::Fe;
 use crate::group::ecmult;
@@ -12,7 +15,9 @@ use crate::recover_batch;
 use crate::recover_pubkey;
 use crate::scalar::Scalar;
 use crate::sign_recoverable;
+use crate::vectors::COMPRESS_CASES;
 use crate::vectors::ECDH_CASES;
+use crate::vectors::ECDH_POINT_CASES;
 use crate::vectors::ECMULT_CASES;
 use crate::vectors::FIELD_CASES;
 use crate::vectors::FIELD_PARSE_CASES;
@@ -417,6 +422,50 @@ fn precompile_matches_oracle() {
         match ecrecover_precompile(&input) {
             Some(output) => assert!(same(&output, &decode(expected))),
             None => assert!(expected.len() == 0),
+        }
+        index += 1;
+    }
+}
+
+#[test]
+fn compressed_keys_match_oracle() {
+    let mut index = 0;
+    while index < COMPRESS_CASES.len() {
+        let (compressed_text, pubkey_text) = COMPRESS_CASES[index];
+        let compressed: [u8; 33] = fixed(compressed_text);
+        let decoded = decompress_pubkey(&compressed);
+        if pubkey_text.len() == 0 {
+            assert!(decoded.is_none());
+        } else {
+            let pubkey: [u8; 64] = fixed(pubkey_text);
+            match decoded {
+                Some(value) => assert!(same(&value, &pubkey)),
+                None => assert!(false),
+            }
+            match compress_pubkey(&pubkey) {
+                Some(value) => assert!(same(&value, &compressed)),
+                None => assert!(false),
+            }
+        }
+        index += 1;
+    }
+}
+
+#[test]
+fn compressed_shared_points_match_oracle() {
+    let mut index = 0;
+    while index < ECDH_POINT_CASES.len() {
+        let (secret_text, pubkey_text, expected_text) = ECDH_POINT_CASES[index];
+        let secret: [u8; 32] = fixed(secret_text);
+        let pubkey: [u8; 64] = fixed(pubkey_text);
+        let expected = decode(expected_text);
+        match ecdh_compressed(&secret, &pubkey) {
+            Some(value) => assert!(same(&value, &expected)),
+            None => assert!(false),
+        }
+        match ecdh(&secret, &pubkey) {
+            Some(value) => assert!(same(&value, &expected[1..])),
+            None => assert!(false),
         }
         index += 1;
     }

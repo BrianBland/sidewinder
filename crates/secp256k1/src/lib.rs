@@ -247,6 +247,58 @@ pub fn ecdh(secret: &[u8; 32], pubkey: &[u8; 64]) -> Option<[u8; 32]> {
     }
 }
 
+pub fn compress_pubkey(pubkey: &[u8; 64]) -> Option<[u8; 33]> {
+    let point = match Affine::from_bytes(pubkey) {
+        Some(value) => value,
+        None => return None,
+    };
+    let mut out = [0u8; 33];
+    out[0] = if point.y.is_odd() { 3 } else { 2 };
+    let x_bytes = point.x.to_be_bytes();
+    let mut i = 0;
+    while i < 32 {
+        out[1 + i] = x_bytes[i];
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn decompress_pubkey(compressed: &[u8; 33]) -> Option<[u8; 64]> {
+    let prefix = compressed[0];
+    if prefix != 2 && prefix != 3 {
+        return None;
+    }
+    let mut x_bytes = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        x_bytes[i] = compressed[1 + i];
+        i += 1;
+    }
+    let x = match Fe::from_be_bytes(&x_bytes) {
+        Some(value) => value,
+        None => return None,
+    };
+    match Affine::lift_x(&x, prefix == 3) {
+        Some(point) => Some(point.to_bytes()),
+        None => None,
+    }
+}
+
+pub fn ecdh_compressed(secret: &[u8; 32], pubkey: &[u8; 64]) -> Option<[u8; 33]> {
+    let scalar = match Scalar::from_be_bytes_nonzero(secret) {
+        Some(value) => value,
+        None => return None,
+    };
+    let point = match Affine::from_bytes(pubkey) {
+        Some(value) => value,
+        None => return None,
+    };
+    match group::ecmult_const(&point, &scalar).to_affine() {
+        Some(shared) => compress_pubkey(&shared.to_bytes()),
+        None => None,
+    }
+}
+
 pub fn sign_recoverable(secret: &[u8; 32], msg_hash: &[u8; 32]) -> Option<([u8; 64], u8)> {
     let d = match Scalar::from_be_bytes_nonzero(secret) {
         Some(value) => value,

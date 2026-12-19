@@ -636,6 +636,32 @@ def ecdh_cases():
     return table("ECDH_CASES", "(&str, &str, &str)", rows)
 
 
+def compress_cases():
+    rows = []
+    points = [G, mul(N - 1, G), mul(2, G), mul(LAMBDA, G)]
+    for _ in range(24):
+        points.append(mul(rng.randrange(1, N), G))
+    for pt in points:
+        comp = bytes([2 + (pt[1] & 1)]) + b32(pt[0])
+        assert lift_x(pt[0], pt[1] & 1) == pt
+        rows.append((h(comp), h(pub_bytes(pt))))
+    x = 0
+    while lift_x(x, 0) is not None:
+        x += 1
+    rows.append((h(bytes([2]) + b32(x)), '""'))
+    rows.append((h(bytes([3]) + b32(P)), '""'))
+    rows.append((h(bytes([2]) + b32(2**256 - 1)), '""'))
+    for prefix in (0, 1, 4, 5, 6, 7, 0xFF):
+        rows.append((h(bytes([prefix]) + b32(G[0])), '""'))
+    shared_rows = []
+    for _ in range(8):
+        a = rng.randrange(1, N)
+        pub = mul(rng.randrange(1, N), G)
+        shared = mul(a, pub)
+        shared_rows.append((hv(a), h(pub_bytes(pub)), h(bytes([2 + (shared[1] & 1)]) + b32(shared[0]))))
+    return table("COMPRESS_CASES", "(&str, &str)", rows) + "\n\n" + table("ECDH_POINT_CASES", "(&str, &str, &str)", shared_rows)
+
+
 def precompile_cases(signed):
     inputs = []
     for secret, msg, r, s, recid, pub in signed[:12]:
@@ -823,6 +849,7 @@ def main():
         ecdh_cases(),
         precompile_cases(signed),
         mainnet_cases(),
+        compress_cases(),
     ]
     with open(os.path.join(CRATE, "src", "vectors.rs"), "w") as f:
         f.write("\n\n".join(parts) + "\n")
