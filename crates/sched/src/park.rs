@@ -1,0 +1,426 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Condvar;
+use std::sync::Mutex;
+
+use evm::AccountInfo;
+use evm::Address;
+use evm::B256;
+use u256::U256;
+
+use crate::engine::Serve;
+use crate::shared::locked;
+use crate::shared::shard_of;
+use crate::state::StateReader;
+
+const PARK_SHARDS: usize = 64;
+
+pub enum Fetch<T> {
+    Ready(T),
+    Pending,
+}
+
+pub trait Source {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>>;
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>>;
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>>;
+    fn block_hash(&mut self, number: u64) -> Option<B256>;
+    fn progress(&mut self, wait: bool);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Key {
+    Account(Address),
+    Slot(Address, [u64; 4]),
+    Code(B256),
+    Hash(u64),
+}
+
+#[derive(Clone)]
+enum Value {
+    Account(Option<Option<AccountInfo>>),
+    Slot(Option<U256>),
+    Code(Option<Vec<u8>>),
+    Hash(Option<B256>),
+}
+
+struct Cells {
+    accounts: HashMap<Address, Option<Option<Option<AccountInfo>>>>,
+    slots: HashMap<(Address, [u64; 4]), Option<Option<U256>>>,
+    codes: HashMap<B256, Option<Option<Vec<u8>>>>,
+    hashes: HashMap<u64, Option<Option<B256>>>,
+}
+
+enum Look {
+    Found(Value),
+    Waiting,
+    Absent,
+}
+
+impl Cells {
+    fn new() -> Cells {
+        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new() }
+    }
+
+    fn look(&self, key: &Key) -> Look {
+        match key {
+            Key::Account(address) => match self.accounts.get(address) {
+                Some(Some(value)) => Look::Found(Value::Account(*value)),
+                Some(None) => Look::Waiting,
+                None => Look::Absent,
+            },
+            Key::Slot(address, slot) => match self.slots.get(&(*address, *slot)) {
+                Some(Some(value)) => Look::Found(Value::Slot(*value)),
+                Some(None) => Look::Waiting,
+                None => Look::Absent,
+            },
+            Key::Code(hash) => match self.codes.get(hash) {
+                Some(Some(value)) => Look::Found(Value::Code(value.clone())),
+                Some(None) => Look::Waiting,
+                None => Look::Absent,
+            },
+            Key::Hash(number) => match self.hashes.get(number) {
+                Some(Some(value)) => Look::Found(Value::Hash(*value)),
+                Some(None) => Look::Waiting,
+                None => Look::Absent,
+            },
+        }
+    }
+
+    fn reserve(&mut self, key: &Key) {
+        match key {
+            Key::Account(address) => {
+                self.accounts.insert(*address, None);
+            }
+            Key::Slot(address, slot) => {
+                self.slots.insert((*address, *slot), None);
+            }
+            Key::Code(hash) => {
+                self.codes.insert(*hash, None);
+            }
+            Key::Hash(number) => {
+                self.hashes.insert(*number, None);
+            }
+        }
+    }
+
+    fn fill(&mut self, value: Value, key: &Key) {
+        match (key, value) {
+            (Key::Account(address), Value::Account(value)) => {
+                self.accounts.insert(*address, Some(value));
+            }
+            (Key::Slot(address, slot), Value::Slot(value)) => {
+                self.slots.insert((*address, *slot), Some(value));
+            }
+            (Key::Code(hash), Value::Code(value)) => {
+                self.codes.insert(*hash, Some(value));
+            }
+            (Key::Hash(number), Value::Hash(value)) => {
+                self.hashes.insert(*number, Some(value));
+            }
+            _ => {}
+        }
+    }
+
+    fn forget(&mut self, key: &Key) {
+        match key {
+            Key::Account(address) => {
+                self.accounts.remove(address);
+            }
+            Key::Slot(address, slot) => {
+                self.slots.remove(&(*address, *slot));
+            }
+            Key::Code(hash) => {
+                self.codes.remove(hash);
+            }
+            Key::Hash(number) => {
+                self.hashes.remove(number);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.accounts.clear();
+        self.slots.clear();
+        self.codes.clear();
+        self.hashes.clear();
+    }
+}
+
+struct Queue {
+    keys: Vec<Key>,
+    left: u32,
+}
+
+pub struct Parked {
+    shards: Vec<Mutex<Cells>>,
+    filled: Vec<Condvar>,
+    queue: Mutex<Queue>,
+    ring: Condvar,
+    reads: AtomicU64,
+    parks: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParkStats {
+    pub reads: u64,
+    pub parks: u64,
+}
+
+fn shard_of_key(key: &Key) -> usize {
+    match key {
+        Key::Account(address) => shard_of(address) % PARK_SHARDS,
+        Key::Slot(address, slot) => (shard_of(address) ^ (slot[0] as usize)) % PARK_SHARDS,
+        Key::Code(hash) => (hash[0] as usize) % PARK_SHARDS,
+        Key::Hash(number) => (*number as usize) % PARK_SHARDS,
+    }
+}
+
+fn fetch<S: Source>(source: &mut S, key: &Key) -> Fetch<Value> {
+    match key {
+        Key::Account(address) => match source.account(address) {
+            Fetch::Ready(value) => Fetch::Ready(Value::Account(value)),
+            Fetch::Pending => Fetch::Pending,
+        },
+        Key::Slot(address, slot) => match source.storage(address, &U256(*slot)) {
+            Fetch::Ready(value) => Fetch::Ready(Value::Slot(value)),
+            Fetch::Pending => Fetch::Pending,
+        },
+        Key::Code(hash) => Fetch::Ready(Value::Code(source.code(hash))),
+        Key::Hash(number) => Fetch::Ready(Value::Hash(source.block_hash(*number))),
+    }
+}
+
+impl Parked {
+    pub fn new() -> Parked {
+        let mut shards: Vec<Mutex<Cells>> = Vec::with_capacity(PARK_SHARDS);
+        let mut filled: Vec<Condvar> = Vec::with_capacity(PARK_SHARDS);
+        let mut index: usize = 0;
+        while index < PARK_SHARDS {
+            shards.push(Mutex::new(Cells::new()));
+            filled.push(Condvar::new());
+            index += 1;
+        }
+        Parked {
+            shards,
+            filled,
+            queue: Mutex::new(Queue { keys: Vec::new(), left: 0 }),
+            ring: Condvar::new(),
+            reads: AtomicU64::new(0),
+            parks: AtomicU64::new(0),
+        }
+    }
+
+    pub fn stats(&self) -> ParkStats {
+        ParkStats { reads: self.reads.load(Ordering::Relaxed), parks: self.parks.load(Ordering::Relaxed) }
+    }
+
+    pub fn clear(&self) {
+        let mut index: usize = 0;
+        while index < PARK_SHARDS {
+            locked(&self.shards[index]).clear();
+            index += 1;
+        }
+    }
+
+    pub fn put_account(&self, address: &Address, value: Option<AccountInfo>) {
+        let key = Key::Account(*address);
+        locked(&self.shards[shard_of_key(&key)]).fill(Value::Account(Some(value)), &key);
+    }
+
+    pub fn put_slot(&self, address: &Address, slot: &U256, value: U256) {
+        let key = Key::Slot(*address, slot.0);
+        locked(&self.shards[shard_of_key(&key)]).fill(Value::Slot(Some(value)), &key);
+    }
+
+    fn get(&self, key: Key) -> Value {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let shard = shard_of_key(&key);
+        let mut cells = locked(&self.shards[shard]);
+        match cells.look(&key) {
+            Look::Found(value) => return value,
+            Look::Waiting => {}
+            Look::Absent => {
+                cells.reserve(&key);
+                let mut queue = locked(&self.queue);
+                queue.keys.push(key);
+                self.ring.notify_one();
+            }
+        }
+        self.parks.fetch_add(1, Ordering::Relaxed);
+        loop {
+            cells = match self.filled[shard].wait(cells) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match cells.look(&key) {
+                Look::Found(value) => return value,
+                _ => {}
+            }
+        }
+    }
+
+    fn peek(&self, key: &Key) -> Option<Value> {
+        match locked(&self.shards[shard_of_key(key)]).look(key) {
+            Look::Found(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn fill(&self, key: &Key, value: Value) {
+        let shard = shard_of_key(key);
+        locked(&self.shards[shard]).fill(value, key);
+        self.filled[shard].notify_all();
+    }
+
+    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32) {
+        let mut waiting: Vec<Key> = Vec::new();
+        loop {
+            let done = {
+                let mut queue = locked(&self.queue);
+                while queue.keys.len() == 0 && queue.left < workers && waiting.len() == 0 {
+                    queue = match self.ring.wait(queue) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+                waiting.append(&mut queue.keys);
+                queue.left >= workers
+            };
+            if done {
+                break;
+            }
+            let mut source = source.borrow_mut();
+            let mut index: usize = 0;
+            while index < waiting.len() {
+                match fetch(&mut *source, &waiting[index]) {
+                    Fetch::Ready(value) => {
+                        let key = waiting.swap_remove(index);
+                        self.fill(&key, value);
+                    }
+                    Fetch::Pending => index += 1,
+                }
+            }
+            if waiting.len() > 0 {
+                let fresh = locked(&self.queue).keys.len() > 0;
+                source.progress(!fresh);
+            }
+        }
+        let mut queue = locked(&self.queue);
+        waiting.append(&mut queue.keys);
+        queue.left = 0;
+        drop(queue);
+        let mut index: usize = 0;
+        while index < waiting.len() {
+            locked(&self.shards[shard_of_key(&waiting[index])]).forget(&waiting[index]);
+            index += 1;
+        }
+    }
+
+    pub fn settled<'a, S: Source>(&'a self, source: &'a RefCell<S>) -> Settled<'a, S> {
+        Settled { parked: self, source }
+    }
+}
+
+impl StateReader for Parked {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.get(Key::Account(*address)) {
+            Value::Account(value) => value,
+            _ => None,
+        }
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        match self.get(Key::Slot(*address, slot.0)) {
+            Value::Slot(value) => value,
+            _ => None,
+        }
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        match self.get(Key::Code(*code_hash)) {
+            Value::Code(value) => value,
+            _ => None,
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        match self.get(Key::Hash(number)) {
+            Value::Hash(value) => value,
+            _ => None,
+        }
+    }
+
+    fn leave(&self) {
+        let mut queue = locked(&self.queue);
+        queue.left += 1;
+        self.ring.notify_one();
+    }
+}
+
+pub struct Server<'a, S> {
+    pub parked: &'a Parked,
+    pub source: &'a RefCell<S>,
+}
+
+impl<'a, S: Source> Serve for Server<'a, S> {
+    fn serve(&mut self, workers: u32) {
+        self.parked.serve(self.source, workers);
+    }
+}
+
+pub struct Settled<'a, S> {
+    parked: &'a Parked,
+    source: &'a RefCell<S>,
+}
+
+impl<'a, S: Source> Settled<'a, S> {
+    fn get(&self, key: Key) -> Value {
+        match self.parked.peek(&key) {
+            Some(value) => return value,
+            None => {}
+        }
+        let mut source = self.source.borrow_mut();
+        loop {
+            match fetch(&mut *source, &key) {
+                Fetch::Ready(value) => {
+                    self.parked.fill(&key, value.clone());
+                    return value;
+                }
+                Fetch::Pending => source.progress(true),
+            }
+        }
+    }
+}
+
+impl<'a, S: Source> StateReader for Settled<'a, S> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.get(Key::Account(*address)) {
+            Value::Account(value) => value,
+            _ => None,
+        }
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        match self.get(Key::Slot(*address, slot.0)) {
+            Value::Slot(value) => value,
+            _ => None,
+        }
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        match self.get(Key::Code(*code_hash)) {
+            Value::Code(value) => value,
+            _ => None,
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        match self.get(Key::Hash(number)) {
+            Value::Hash(value) => value,
+            _ => None,
+        }
+    }
+}

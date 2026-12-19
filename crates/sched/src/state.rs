@@ -19,8 +19,9 @@ use u256::U256;
 pub trait StateReader {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>>;
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256>;
-    fn code(&self, code_hash: &B256) -> Option<&[u8]>;
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
+    fn leave(&self) {}
 }
 
 pub trait Lane: NativeSet {
@@ -121,7 +122,7 @@ pub fn load_code<S: StateReader>(
     }
     match base.code(code_hash) {
         Some(bytes) => {
-            let code = Rc::new(Bytecode::new(bytes));
+            let code = Rc::new(Bytecode::new(bytes.as_slice()));
             cache.insert(*code_hash, Rc::clone(&code));
             Some(code)
         }

@@ -1,6 +1,12 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use crate::execute_block;
+use crate::execute_block_served;
+use crate::Fetch;
+use crate::Parked;
+use crate::Source;
 use crate::vectors::BlockVector;
 use crate::vectors::BLOCKS;
 use crate::vectors::CODES;
@@ -267,9 +273,9 @@ impl StateReader for VectorState {
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<&[u8]> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
         match self.codes.get(code_hash) {
-            Some(code) => Some(code.as_slice()),
+            Some(code) => Some(code.clone()),
             None => None,
         }
     }
@@ -316,7 +322,58 @@ fn shared_state(vector: &BlockVector) -> VectorState {
     state
 }
 
+struct LaggingSource<'a> {
+    state: &'a VectorState,
+    issued: HashSet<Vec<u8>>,
+    landed: HashSet<Vec<u8>>,
+    progressed: u64,
+}
+
+impl<'a> LaggingSource<'a> {
+    fn arrived(&mut self, key: Vec<u8>) -> bool {
+        if self.landed.contains(&key) {
+            return true;
+        }
+        self.issued.insert(key);
+        false
+    }
+}
+
+impl<'a> Source for LaggingSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        let mut key = vec![0u8];
+        key.extend_from_slice(address);
+        if self.arrived(key) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        let mut key = vec![1u8];
+        key.extend_from_slice(address);
+        key.extend_from_slice(&slot.to_be_bytes());
+        if self.arrived(key) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.state.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.state.block_hash(number)
+    }
+
+    fn progress(&mut self, _wait: bool) {
+        self.progressed += 1;
+        for key in self.issued.drain() {
+            self.landed.insert(key);
+        }
+    }
+}
+
 fn replays_to_node(workers: usize) {
+    replays(workers, false);
+}
+
+fn replays(workers: usize, served: bool) {
     assert!(BLOCKS.len() >= 2);
     let mut index: usize = 0;
     while index < BLOCKS.len() {
@@ -332,11 +389,23 @@ fn replays_to_node(workers: usize) {
         let state = shared_state(vector);
         let natives = NoNatives;
         let lanes = SharedNatives { natives: &natives };
-        let (output, report) =
-            match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers) {
-                Ok(done) => done,
-                Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
-            };
+        let parked = Parked::new();
+        let source =
+            RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+        let result = if served {
+            execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers)
+        } else {
+            execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers)
+        };
+        let (output, report) = match result {
+            Ok(done) => done,
+            Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+        };
+        if served {
+            assert!(parked.stats().parks > 0, "no worker parked in block {}", vector.number);
+            assert!(source.borrow().progressed > 0);
+            assert_eq!(source.borrow().issued.len(), 0);
+        }
         assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
         assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
         let mut db = prestate(vector);
@@ -362,6 +431,12 @@ fn four_workers_replay_mainnet_blocks_to_node_receipts_and_state() {
 #[test]
 fn sixteen_workers_replay_mainnet_blocks_to_node_receipts_and_state() {
     replays_to_node(16);
+}
+
+#[test]
+fn workers_parked_on_lagging_reads_replay_mainnet_blocks_to_node_receipts_and_state() {
+    replays(4, true);
+    replays(16, true);
 }
 
 #[test]

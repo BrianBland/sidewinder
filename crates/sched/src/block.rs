@@ -8,8 +8,15 @@ use executor::BlockInput;
 use executor::BlockOutput;
 use l1fee::L1BlockInfo;
 
-use crate::engine::speculate_all;
+use std::cell::RefCell;
+
+use crate::engine::speculate_served;
 use crate::engine::Report;
+use crate::engine::Serve;
+use crate::engine::Unserved;
+use crate::park::Parked;
+use crate::park::Server;
+use crate::park::Source;
 use crate::state::Lanes;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
@@ -51,8 +58,35 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
 ) -> Result<(BlockOutput, Report), BlockError> {
+    run(config, base, base, None::<&mut Unserved>, natives, lanes, block, workers)
+}
+
+pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
+    config: &ChainConfig,
+    parked: &Parked,
+    source: &RefCell<S>,
+    natives: &N,
+    lanes: &L,
+    block: &BlockInput,
+    workers: usize,
+) -> Result<(BlockOutput, Report), BlockError> {
+    let settled = parked.settled(source);
+    let mut server = Server { parked, source };
+    run(config, &settled, parked, Some(&mut server), natives, lanes, block, workers)
+}
+
+fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes + Sync>(
+    config: &ChainConfig,
+    serial: &C,
+    base: &S,
+    serve: Option<&mut V>,
+    natives: &N,
+    lanes: &L,
+    block: &BlockInput,
+    workers: usize,
+) -> Result<(BlockOutput, Report), BlockError> {
     let l1_info = l1_info_of(block.transactions);
-    let db = ReaderDb::new(base);
+    let db = ReaderDb::new(serial);
     let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
         Ok(executor) => executor,
         Err(error) => return Err(BlockError { transaction_index: 0, error }),
@@ -84,7 +118,7 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     }
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
-    let (speculations, mut report) = speculate_all(
+    let (speculations, mut report) = speculate_served(
         executor.context(),
         base,
         lanes,
@@ -96,6 +130,7 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
             None => None,
         },
         workers,
+        serve,
     );
     let mut position: usize = 0;
     let mut pending = speculations.into_iter();

@@ -261,6 +261,30 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
     senders: Option<&[Address]>,
     workers: usize,
 ) -> (Vec<Option<Speculation>>, Report) {
+    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, workers, None)
+}
+
+pub trait Serve {
+    fn serve(&mut self, workers: u32);
+}
+
+pub struct Unserved;
+
+impl Serve for Unserved {
+    fn serve(&mut self, _workers: u32) {}
+}
+
+pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
+    context: &BlockContext,
+    base: &S,
+    lanes: &L,
+    overlay: &[AccountWrite],
+    overlay_codes: &[(B256, Vec<u8>)],
+    transactions: &[&[u8]],
+    senders: Option<&[Address]>,
+    workers: usize,
+    serve: Option<&mut V>,
+) -> (Vec<Option<Speculation>>, Report) {
     let count = transactions.len();
     let mut report = Report::empty();
     report.transactions = count as u32;
@@ -302,7 +326,20 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
         threads = count;
     }
     report.workers = threads as u32;
-    if threads == 1 {
+    if let Some(serve) = serve {
+        let shared_ref = &shared;
+        std::thread::scope(|scope| {
+            let mut spawned: usize = 0;
+            while spawned < threads {
+                let _ = scope.spawn(move || {
+                    work(shared_ref);
+                    shared_ref.base.leave();
+                });
+                spawned += 1;
+            }
+            serve.serve(threads as u32);
+        });
+    } else if threads == 1 {
         work(&shared);
     } else {
         let shared_ref = &shared;

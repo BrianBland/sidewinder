@@ -92,9 +92,9 @@ impl sched::StateReader for WindowState {
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<&[u8]> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
         match self.codes.get(code_hash) {
-            Some(code) => Some(code.as_slice()),
+            Some(code) => Some(code.to_vec()),
             None => None,
         }
     }
