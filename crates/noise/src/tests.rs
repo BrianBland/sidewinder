@@ -284,3 +284,33 @@ fn der_signatures_match_the_oracle_and_reject_malformed_input() {
         assert_eq!(decode_ecdsa_signature(malformed), None);
     }
 }
+
+#[test]
+fn identity_payloads_match_cast_signatures() {
+    let mut index = 0;
+    while index < crate::vectors::IDENTITY_CASES.len() {
+        let (secret, static_public, key, expected) = crate::vectors::IDENTITY_CASES[index];
+        let mut payload = Vec::new();
+        assert!(crate::encode_identity_payload(&secret, &static_public, &mut payload).is_ok());
+        assert!(payload.as_slice() == expected);
+        let peer = match crate::verify_identity_payload(expected, &static_public) {
+            Ok(value) => value,
+            Err(_) => panic!("identity rejected"),
+        };
+        assert!(peer.as_bytes() == multiaddr::PeerId::from_public_key_protobuf(key).as_bytes());
+        let mut other_static = static_public;
+        other_static[index % 32] ^= 1;
+        assert!(crate::verify_identity_payload(expected, &other_static).is_err());
+        let mut position = 0;
+        while position < expected.len() {
+            let mut corrupted = Vec::new();
+            corrupted.extend_from_slice(expected);
+            corrupted[position] ^= 0x10;
+            if let Ok(other) = crate::verify_identity_payload(&corrupted, &static_public) {
+                assert!(other.as_bytes() == peer.as_bytes());
+            }
+            position += 1;
+        }
+        index += 1;
+    }
+}

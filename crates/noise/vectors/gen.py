@@ -346,6 +346,23 @@ def main():
     lines.append(f"pub const SIGNING_STATIC_PUBLIC: [u8; 32] = {rust_array(static_public)};")
     lines.append(f"pub const SIGNING_MESSAGE: &[u8] = {rust_bytes(message)};")
     lines.append(f"pub const SIGNING_DIGEST: [u8; 32] = {rust_array(hashlib.sha256(message).digest())};")
+    cast = os.path.expanduser(os.environ.get("CAST", "~/.foundry/bin/cast"))
+    identity_rows = []
+    for index in range(4):
+        secret = hashlib.sha256(b"sidewinder-noise-identity" + bytes([index])).digest()
+        static_public = x25519(hashlib.sha256(b"sidewinder-noise-static" + bytes([index])).digest(), BASE)
+        digest = hashlib.sha256(b"noise-libp2p-static-key:" + static_public).digest()
+        signature = bytes.fromhex(subprocess.run([cast, "wallet", "sign", "--no-hash", "--private-key", "0x" + secret.hex(), "0x" + digest.hex()], capture_output=True, check=True, text=True).stdout.strip()[2:])
+        uncompressed = bytes.fromhex(subprocess.run([cast, "wallet", "public-key", "--private-key", "0x" + secret.hex()], capture_output=True, check=True, text=True).stdout.strip()[2:])
+        compressed = bytes([2 + (uncompressed[63] & 1)]) + uncompressed[:32]
+        key_protobuf = varint(8) + varint(2) + bytes_field(2, compressed)
+        r = int.from_bytes(signature[:32], "big")
+        s_value = int.from_bytes(signature[32:64], "big")
+        body = bytes_field(1, key_protobuf) + bytes_field(2, der_signature(r, s_value))
+        identity_rows.append(f"    ({rust_array(secret)}, {rust_array(static_public)}, {rust_bytes(key_protobuf)}, {rust_bytes(body)}),")
+    lines.append("pub const IDENTITY_CASES: &[([u8; 32], [u8; 32], &[u8], &[u8])] = &[")
+    lines.extend(identity_rows)
+    lines.append("];")
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "vectors.rs")
     with open(path, "w") as handle:
         handle.write("\n".join(lines) + "\n")

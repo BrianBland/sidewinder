@@ -1,4 +1,5 @@
 mod der;
+mod identity;
 mod payload;
 #[cfg(test)]
 mod tests;
@@ -6,6 +7,7 @@ mod tests;
 mod vectors;
 
 pub use der::{decode_ecdsa_signature, encode_ecdsa_signature};
+pub use identity::{encode_identity_payload, verify_identity_payload};
 pub use payload::{
     decode_handshake_payload, encode_handshake_payload, static_key_signing_digest, static_key_signing_message, HandshakePayloadView,
     MAX_STREAM_MUXERS, SIGNING_MESSAGE_BYTES, STATIC_KEY_DOMAIN,
@@ -30,6 +32,7 @@ pub enum Error {
     PayloadTooLarge,
     WrongState,
     NonceExhausted,
+    InvalidIdentity,
     Failed,
 }
 
