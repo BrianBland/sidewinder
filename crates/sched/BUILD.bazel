@@ -10,6 +10,7 @@ rattle_library(
         "//crates/types",
         "//crates/chainspec",
         "//crates/l1fee",
+        "//crates/rlp",
         "//crates/u256",
         "//crates/keccak",
     ],

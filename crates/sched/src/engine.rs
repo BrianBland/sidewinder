@@ -173,7 +173,13 @@ fn execute<'a, S: StateReader, L: Lanes>(
             None => {}
         }
         let tainted = lane.tainted() || view.missing != 0;
-        let credits = merge_credits(&shared.context.block.coinbase, &speculation.fees);
+        let mut credits = merge_credits(&shared.context.block.coinbase, &speculation.fees);
+        for (address, amount) in speculation.credits.iter() {
+            match credits.iter_mut().find(|credit| credit.0 == *address) {
+                Some(credit) => credit.1 = credit.1.add(*amount),
+                None => credits.push((*address, *amount)),
+            }
+        }
         let mut locations: Vec<Location> = Vec::new();
         let mut slot = locked(&shared.board.slots[tx as usize]);
         let wrote_new_location = shared.board.memory.record(

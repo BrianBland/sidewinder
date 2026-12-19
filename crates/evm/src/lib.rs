@@ -21,7 +21,7 @@ pub use db::{DbAccount, InMemoryDb};
 pub use gas::{intrinsic_gas, IntrinsicGas};
 pub use journal::{
     Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead,
-    FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_NONCE,
+    FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE,
 };
 pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message};
 pub use precompile::{

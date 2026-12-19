@@ -776,3 +776,170 @@ fn crew_reports_a_panicked_worker_and_replaces_it_for_the_next_block() {
     assert_eq!(crew.spawned(), 5);
     assert_eq!(lanes.seen.lock().unwrap().len(), 5);
 }
+
+fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    rlp::encode_u64(&mut body, chainspec::BASE_MAINNET.chain_id);
+    rlp::encode_u64(&mut body, nonce);
+    rlp::encode_u64(&mut body, 0);
+    rlp::encode_be_trimmed(&mut body, &max_fee.to_be_bytes());
+    rlp::encode_u64(&mut body, gas);
+    rlp::encode_bytes(&mut body, to);
+    rlp::encode_be_trimmed(&mut body, &value.to_be_bytes());
+    rlp::encode_bytes(&mut body, &[]);
+    rlp::encode_list_header(&mut body, 0);
+    rlp::encode_u64(&mut body, 0);
+    rlp::encode_u64(&mut body, 1);
+    rlp::encode_u64(&mut body, 1);
+    let mut raw: Vec<u8> = vec![2];
+    rlp::encode_list_header(&mut raw, body.len());
+    raw.extend_from_slice(body.as_slice());
+    raw
+}
+
+struct CreditBlock {
+    state: VectorState,
+    db: InMemoryDb,
+    raws: Vec<Vec<u8>>,
+    senders: Vec<Address>,
+    hot: Address,
+    void: Address,
+    fresh: Address,
+}
+
+fn credit_block() -> CreditBlock {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let mut db = prestate(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let hot: Address = [0xd2; 20];
+    let void: Address = [0xd3; 20];
+    let sink: Address = [0xd4; 20];
+    let fresh: Address = [0xd5; 20];
+    let mut code: Vec<u8> = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 1, 0x73];
+    code.extend_from_slice(&fresh);
+    code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+    let code_hash = keccak::keccak256(code.as_slice());
+    state.codes.insert(code_hash, code.clone());
+    let payers: [Address; 2] = [[0xc0; 20], [0xc1; 20]];
+    for payer in payers.iter() {
+        state.accounts.insert(*payer, Some(AccountInfo { balance: ether, nonce: 1, code_hash }));
+        db.set_account(payer, ether, 1);
+        let _ = db.set_code(payer, code.as_slice());
+    }
+    state.accounts.insert(hot, Some(AccountInfo { balance: U256::from_u64(1), nonce: 1, code_hash: KECCAK_EMPTY }));
+    db.set_account(&hot, U256::from_u64(1), 1);
+    for absent in [void, sink, fresh] {
+        state.accounts.insert(absent, None);
+    }
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let mut raws: Vec<Vec<u8>> = vec![deposit];
+    let mut senders: Vec<Address> = vec![first];
+    let mut index: u8 = 0;
+    while index < 9 {
+        let sender: Address = [0x50 + index; 20];
+        state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+        db.set_account(&sender, ether, 0);
+        let (to, gas) = if index < 5 {
+            (hot, 21000)
+        } else if index < 7 {
+            (void, 21000)
+        } else {
+            (payers[index as usize - 7], 100000)
+        };
+        raws.push(transfer_tx(0, max_fee, &to, U256::from_u64(1_000_000_000_000_000 * (index as u64 + 1)), gas));
+        senders.push(sender);
+        index += 1;
+    }
+    raws.push(transfer_tx(1, max_fee, &sink, U256::from_u64(2_000_000_000_000_000), 21000));
+    senders.push(hot);
+    CreditBlock { state, db, raws, senders, hot, void, fresh }
+}
+
+fn credit_executor<'a>(
+    block: &'a CreditBlock,
+    input: &'a BlockInput<'a>,
+    natives: &'a NoNatives,
+) -> executor::BlockExecutor<'a, crate::ReaderDb<'a, VectorState>, NoNatives> {
+    let l1_info = match types::decode(block.raws[0].as_slice()) {
+        Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+        Err(_) => None,
+    };
+    match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&block.state), natives, input, l1_info) {
+        Ok(executor) => executor,
+        Err(_) => panic!("unsupported fork"),
+    }
+}
+
+#[test]
+fn transfers_to_one_recipient_commute_as_credits_and_match_serial_execution() {
+    let block = credit_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let mut serial = credit_executor(&block, &input, &natives);
+    let mut position: usize = 0;
+    while position < transactions.len() {
+        assert_eq!(serial.execute(transactions[position], Some(&block.senders[position])), Ok(()));
+        position += 1;
+    }
+    let (expected, _) = serial.finish();
+    let (parallel, _) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &lanes, &input, 4) {
+        Ok(done) => done,
+        Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    assert_eq!(parallel.receipts_root, expected.receipts_root);
+    assert_eq!(parallel.gas_used, expected.gas_used);
+    let mut expected_db = credit_block().db;
+    let mut parallel_db = credit_block().db;
+    expected_db.apply(&expected.state);
+    parallel_db.apply(&parallel.state);
+    for address in block.senders.iter().chain([block.hot, block.void, block.fresh].iter()) {
+        assert_eq!(evm::Database::basic(&mut parallel_db, address), evm::Database::basic(&mut expected_db, address));
+    }
+    let void_after = evm::Database::basic(&mut parallel_db, &block.void).map(|info| info.balance);
+    assert_eq!(void_after, Some(U256::from_u64(13_000_000_000_000_000)));
+    let fresh_after = evm::Database::basic(&mut parallel_db, &block.fresh).map(|info| info.balance);
+    assert_eq!(fresh_after, Some(U256::from_u64(2)));
+}
+
+#[test]
+fn credits_speculated_against_the_same_base_commit_in_order_unless_the_recipient_comes_alive() {
+    let block = credit_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let mut executor = credit_executor(&block, &input, &natives);
+    assert_eq!(executor.execute(transactions[0], Some(&block.senders[0])), Ok(()));
+    let mut alone: Vec<Option<executor::Speculation>> = Vec::new();
+    for position in 1..10 {
+        let (mut speculations, _) = crate::speculate_all(
+            executor.context(),
+            &block.state,
+            &lanes,
+            &[],
+            &[],
+            &transactions[position..position + 1],
+            Some(&block.senders[position..position + 1]),
+            1,
+        );
+        alone.push(speculations.remove(0));
+    }
+    let mut committed: Vec<bool> = Vec::new();
+    for speculation in alone {
+        committed.push(match speculation {
+            Some(speculation) => executor.commit(speculation),
+            None => false,
+        });
+    }
+    assert_eq!(committed, vec![true, true, true, true, true, true, true, true, false]);
+}

@@ -11,6 +11,7 @@ use evm::ReadSet;
 use evm::B256;
 use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
+use evm::FIELD_LIVE;
 use evm::FIELD_NONCE;
 use evm::KECCAK_EMPTY;
 use u256::U256;
@@ -39,6 +40,7 @@ pub struct Speculation {
     pub gas_limit: u64,
     pub reads: ReadSet,
     pub writes: Vec<AccountWrite>,
+    pub credits: Vec<(Address, U256)>,
     pub codes: Vec<(B256, Vec<u8>)>,
 }
 
@@ -62,6 +64,9 @@ pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>,
     if seen_void != now_void {
         return false;
     }
+    if (fields & FIELD_LIVE) != 0 && before.is_empty() != after.is_empty() {
+        return false;
+    }
     if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
         return false;
     }
@@ -74,7 +79,12 @@ pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>,
     true
 }
 
-pub fn capture_writes<D: Database>(journal: &Journal<D>, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
+pub fn capture_writes<D: Database>(
+    journal: &Journal<D>,
+    codes: &mut Vec<(B256, Vec<u8>)>,
+    credits: Option<&mut Vec<(Address, U256)>>,
+) -> Vec<AccountWrite> {
+    let mut credits = credits;
     let mut writes: Vec<AccountWrite> = Vec::new();
     let mut index: usize = 0;
     while index < journal.account_count() {
@@ -84,7 +94,16 @@ pub fn capture_writes<D: Database>(journal: &Journal<D>, codes: &mut Vec<(B256, 
             None => AccountInfo::empty(),
         };
         let after = if account.exists { account.info } else { AccountInfo::empty() };
-        let balance = if after.balance != before.balance { Some(after.balance) } else { None };
+        let mut balance = if after.balance != before.balance { Some(after.balance) } else { None };
+        if after.balance.gt(before.balance) {
+            match &mut credits {
+                Some(credits) => {
+                    credits.push((account.address, after.balance.sub(before.balance)));
+                    balance = None;
+                }
+                None => {}
+            }
+        }
         let nonce = if after.nonce != before.nonce { Some(after.nonce) } else { None };
         let mut code: Option<B256> = None;
         if after.code_hash != before.code_hash {
@@ -222,6 +241,7 @@ pub fn speculate<D: Database, N: NativeSet>(
                     gas_limit: 0,
                     reads: empty,
                     writes: Vec::new(),
+                    credits: Vec::new(),
                     codes: Vec::new(),
                 },
                 db,
@@ -244,6 +264,7 @@ pub fn speculate<D: Database, N: NativeSet>(
                     gas_limit: tx.gas_limit,
                     reads: empty,
                     writes: Vec::new(),
+                    credits: Vec::new(),
                     codes: Vec::new(),
                 },
                 db,
@@ -253,18 +274,19 @@ pub fn speculate<D: Database, N: NativeSet>(
     let mut journal = Journal::new(db);
     let block_gas = context.block.gas_limit;
     let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true);
-    let reads = journal.take_read_set();
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let mut fees: Option<FeeCredits> = None;
     let mut writes: Vec<AccountWrite> = Vec::new();
+    let mut credits: Vec<(Address, U256)> = Vec::new();
     let result = match executed {
         Ok((outcome, deferred)) => {
             fees = deferred;
-            writes = capture_writes(&journal, &mut codes);
+            writes = capture_writes(&journal, &mut codes, Some(&mut credits));
             Ok(outcome)
         }
         Err(error) => Err(error),
     };
+    let reads = journal.take_read_set();
     (
         Speculation {
             sender: Some(sender),
@@ -274,6 +296,7 @@ pub fn speculate<D: Database, N: NativeSet>(
             gas_limit: tx.gas_limit,
             reads,
             writes,
+            credits,
             codes,
         },
         journal.into_db(),

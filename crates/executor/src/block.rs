@@ -272,11 +272,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn overlay(&self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
-        capture_writes(&self.journal, codes)
+        capture_writes(&self.journal, codes, None)
     }
 
     pub fn commit(&mut self, speculation: Speculation) -> bool {
-        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, codes } = speculation;
+        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, codes } = speculation;
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(_) => return false,
@@ -295,6 +295,10 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             return false;
         }
         apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
+        for (address, amount) in credits.iter() {
+            let account = self.journal.load_account(address);
+            self.journal.credit(account, *amount);
+        }
         match fees {
             Some(fees) => credit_fees(&mut self.journal, &self.context.block.coinbase, &fees),
             None => {}

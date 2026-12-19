@@ -11,6 +11,8 @@ use evm::Bytecode;
 use evm::Database;
 use evm::ReadSet;
 use evm::B256;
+use evm::FIELD_ALL;
+use evm::FIELD_LIVE;
 use executor::account_read_holds;
 use executor::AccountWrite;
 use executor::FeeCredits;
@@ -212,7 +214,7 @@ impl Memory {
             let read = &reads.accounts[index];
             let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
             let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false };
-            if (now.estimates & read.fields) != 0 {
+            if (now.estimates & estimated(read.fields)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
             if !only_blockers && !account_read_holds(&read.info, &now.info, read.fields) {
@@ -235,6 +237,14 @@ impl Memory {
             index += 1;
         }
         Check::Holds
+    }
+}
+
+fn estimated(fields: u8) -> u8 {
+    if (fields & FIELD_LIVE) != 0 {
+        fields | FIELD_ALL
+    } else {
+        fields
     }
 }
 
@@ -325,7 +335,7 @@ impl<'a, S: StateReader> View<'a, S> {
             }
             let mut at: usize = 0;
             while at < reads.accounts.len() {
-                if reads.accounts[at].address == hit.address && (reads.accounts[at].fields & hit.estimates) != 0 {
+                if reads.accounts[at].address == hit.address && (estimated(reads.accounts[at].fields) & hit.estimates) != 0 {
                     return Some(hit.blocker);
                 }
                 at += 1;

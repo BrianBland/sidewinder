@@ -8,6 +8,7 @@ pub const FIELD_BALANCE: u8 = 1;
 pub const FIELD_NONCE: u8 = 2;
 pub const FIELD_CODE: u8 = 4;
 pub const FIELD_ALL: u8 = 7;
+pub const FIELD_LIVE: u8 = 8;
 
 pub struct Slot {
     pub key: U256,
@@ -219,7 +220,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn is_empty(&mut self, account: usize) -> bool {
-        self.observe(account, FIELD_ALL);
+        self.observe(account, FIELD_LIVE);
         self.accounts[account].info.is_empty()
     }
 
@@ -277,6 +278,16 @@ impl<D: Database> Journal<D> {
         self.set_balance(account, balance);
     }
 
+    pub fn credit(&mut self, account: usize, amount: U256) {
+        self.touch(account);
+        let previous = self.accounts[account].info.balance;
+        let balance = previous.add(amount);
+        if previous != balance {
+            self.undo.push(Undo::Balance { account, previous });
+            self.accounts[account].info.balance = balance;
+        }
+    }
+
     pub fn sub_balance(&mut self, account: usize, amount: U256) -> bool {
         self.observe(account, FIELD_BALANCE);
         let balance = self.accounts[account].info.balance;
@@ -300,7 +311,7 @@ impl<D: Database> Journal<D> {
             return true;
         }
         let _ = self.sub_balance(from, amount);
-        self.add_balance(to, amount);
+        self.credit(to, amount);
         true
     }
 
@@ -454,7 +465,7 @@ impl<D: Database> Journal<D> {
         self.touch(beneficiary);
         if account != beneficiary {
             self.set_balance(account, U256::ZERO);
-            self.add_balance(beneficiary, balance);
+            self.credit(beneficiary, balance);
         }
         if self.accounts[account].created_tx == self.tx {
             self.set_balance(account, U256::ZERO);
