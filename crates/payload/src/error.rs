@@ -1,0 +1,23 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Snappy(snappy::SnappyError),
+    DecompressedTooLarge,
+    EnvelopeTooShort,
+    InvalidSignatureV,
+    SignatureUnrecoverable,
+    WrongSigner,
+    Ssz(ssz::Error),
+    ExtraDataTooLong,
+    BaseFeeOverflow,
+    MissingBaseFee,
+    MissingParentBeaconBlockRoot,
+    UnexpectedParentBeaconBlockRoot,
+    MissingWithdrawalsRoot,
+    MissingBlobGas,
+    BlockHashMismatch,
+    NonZeroBlobGasUsed,
+    NonZeroExcessBlobGas,
+    BlobTransaction,
+    HeaderShapeMismatch,
+    NotMerkleizable,
+}
