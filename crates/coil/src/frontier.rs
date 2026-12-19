@@ -1,4 +1,4 @@
-use crate::codec::{checksum, get_u64, put_u64};
+use crate::codec::{checksum, get_u64, put_u64, wide_sum};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::{HugeArena, PageBacking};
@@ -50,7 +50,7 @@ pub struct Frontier {
 }
 
 pub fn page_hash(index: usize, bytes: &[u8]) -> u64 {
-    checksum(bytes) ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+    wide_sum(bytes) ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
 }
 
 fn align(value: usize, to: usize) -> usize {
@@ -520,7 +520,7 @@ impl Frontier {
                         let mut at = 0usize;
                         while at < part.len() {
                             let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
-                            sums.push(checksum(&part[at..at + len]));
+                            sums.push(wide_sum(&part[at..at + len]));
                             write_all(fd, &part[at..at + len], payload_at + (start + at) as u64)?;
                             at += len;
                         }
@@ -607,7 +607,7 @@ impl Frontier {
                             if read_full(fd, &mut part[at..at + len], payload_at + (start + at) as u64)? != len {
                                 return Err(Error::Corrupt(CORRUPT_FRONTIER));
                             }
-                            sums.push(checksum(&part[at..at + len]));
+                            sums.push(wide_sum(&part[at..at + len]));
                             at += len;
                         }
                         Ok(sums)

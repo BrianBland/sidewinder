@@ -1791,7 +1791,7 @@ fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
     let file = std::fs::read(std::str::from_utf8(&path[..path.len() - 1]).unwrap()).unwrap();
     let mut serial = 0u64;
     for chunk in file[payload as usize..].chunks(1 << 20) {
-        serial = serial.rotate_left(7) ^ crate::codec::checksum(chunk);
+        serial = serial.rotate_left(7) ^ crate::codec::wide_sum(chunk);
     }
     assert_eq!(serial, u64::from_le_bytes(file[32..40].try_into().unwrap()));
     for fraction in [0u64, 3, 7] {
@@ -1901,4 +1901,25 @@ fn multi_lane_frontier_pages_resume_with_the_sealed_sum_and_reject_damage() {
     assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
     sys::file::close(fd).unwrap();
     sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}
+
+#[test]
+fn wide_sum_changes_with_every_single_bit_flip_and_with_length() {
+    let mut rng = Rng(0x5eed);
+    for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 200, 4096, 4100] {
+        let mut bytes: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+        let sum = crate::codec::wide_sum(bytes.as_slice());
+        for bit in 0..len * 8 {
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            assert_ne!(crate::codec::wide_sum(bytes.as_slice()), sum, "len {} bit {}", len, bit);
+            bytes[bit / 8] ^= 1 << (bit % 8);
+        }
+        bytes.push(0);
+        assert_ne!(crate::codec::wide_sum(bytes.as_slice()), sum);
+    }
+    let zeros = [0u8; 4096];
+    let mut seen = BTreeSet::new();
+    for len in 0..=4096usize {
+        assert!(seen.insert(crate::codec::wide_sum(&zeros[0..len])));
+    }
 }
