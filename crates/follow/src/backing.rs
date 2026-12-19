@@ -1,0 +1,81 @@
+use std::collections::HashMap;
+
+use coil::Error;
+use coil::Store;
+use evm::AccountInfo;
+use evm::Address;
+use evm::B256;
+use node::Backing;
+use u256::U256;
+
+pub struct CoilBacking<'a> {
+    store: &'a mut Store,
+    hashes: &'a HashMap<u64, B256>,
+    pub failure: Option<Error>,
+    pub account_reads: u64,
+    pub storage_reads: u64,
+    pub code_reads: u64,
+}
+
+impl<'a> CoilBacking<'a> {
+    pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilBacking<'a> {
+        CoilBacking { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0 }
+    }
+
+    fn fail(&mut self, error: Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        }
+    }
+}
+
+impl<'a> Backing for CoilBacking<'a> {
+    fn account(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.account_reads += 1;
+        match self.store.account(address) {
+            Ok(Some(value)) => Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash }),
+            Ok(None) => None,
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        self.storage_reads += 1;
+        match self.store.storage(address, &slot.to_be_bytes()) {
+            Ok(value) => value,
+            Err(error) => {
+                self.fail(error);
+                U256::ZERO
+            }
+        }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Vec<u8> {
+        self.code_reads += 1;
+        let mut out = Vec::new();
+        match self.store.code(code_hash, &mut out) {
+            Ok(true) => out,
+            Ok(false) => {
+                self.fail(Error::Missing);
+                Vec::new()
+            }
+            Err(error) => {
+                self.fail(error);
+                Vec::new()
+            }
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        match self.hashes.get(&number) {
+            Some(hash) => *hash,
+            None => {
+                self.fail(Error::Missing);
+                [0u8; 32]
+            }
+        }
+    }
+}

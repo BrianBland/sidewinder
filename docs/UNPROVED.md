@@ -9,5 +9,6 @@ Every crate is proved unless listed here with a reason and an exit plan.
 | coil | whole crate | raw frame pointers into hugepage buffer pool, io_uring shared buffers | isolate page codec (safe slices) into a proved module; pool stays unproved |
 | import | whole crate | hugepage scratch slices (sysraw), O_DIRECT bulk page writes, concurrent page allocator | move page encoding to coil's proved codec module once split; allocator behind a proved interface |
 | rootd | whole crate | depends on unproved coil/sysraw (PageBacking, frontier arena) | prove pure `subtrie` module standalone; drop once coil's codec is split out |
+| follow | whole crate | glue over unproved coil/rootd (CoilBacking, diff -> ChangeSet, root check + commit); a proved crate may not depend on an unproved one | proved once coil exposes a proved read/commit interface |
 
 `sched` has no unproved scope: scheduler, MV memory and the thread glue (`std::thread::scope`, `Mutex`, `Condvar`, atomics) are Rust-dialect code proved safe. Pinning and futex waits would go through `sysraw` and add a row here.

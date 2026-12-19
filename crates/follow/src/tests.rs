@@ -1,0 +1,234 @@
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use coil::io::path;
+use coil::BlockInfo;
+use coil::ChangeSet;
+use coil::Store;
+use evm::AccountDiff;
+use evm::AccountInfo;
+use evm::Address;
+use evm::Bytecode;
+use evm::StateDiff;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use node::Backing;
+use rootd::RootState;
+use sys::numbers::AT_FDCWD;
+use sysraw::PageBacking;
+use trie::HashBuilder;
+use u256::U256;
+
+use crate::backing::CoilBacking;
+use crate::commit::changes_from_diff;
+use crate::commit::commit_block;
+use crate::commit::CommitError;
+
+fn prefix(tag: u32) -> Vec<u8> {
+    format!("/tmp/follow-test-{}-{}", sys::thread::getpid(), tag).into_bytes()
+}
+
+fn remove_files(prefix: &[u8]) {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code"] {
+        let name = path(prefix, suffix.as_bytes());
+        let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
+    }
+    let mut seq = 1u64;
+    while seq < 64 {
+        coil::wal::remove_segment(prefix, seq);
+        seq += 1;
+    }
+}
+
+fn store_config() -> coil::Config {
+    let mut config = coil::Config::new();
+    config.pool_pages = 2048;
+    config.ring_entries = 32;
+    config.backing = PageBacking::Base;
+    config.account_bits = 1;
+    config.small_bits = 0;
+    config.hot_account_sets = 16;
+    config.hot_slot_sets = 16;
+    config.undo_blocks = 4;
+    config.wal_segment_bytes = 1 << 20;
+    config
+}
+
+fn root_config() -> rootd::Config {
+    let mut config = rootd::Config::new();
+    config.account_leaves = 2;
+    config.storage_leaves = 2;
+    config.arena_bytes = 64 << 20;
+    config.backing = PageBacking::Base;
+    config
+}
+
+struct Model {
+    accounts: BTreeMap<Address, (AccountInfo, BTreeMap<[u8; 32], U256>)>,
+}
+
+impl Model {
+    fn apply(&mut self, diff: &StateDiff) {
+        for address in diff.destroyed.iter() {
+            self.accounts.remove(address);
+        }
+        for account in diff.accounts.iter() {
+            let mut slots = match self.accounts.remove(&account.address) {
+                Some((_, slots)) => slots,
+                None => BTreeMap::new(),
+            };
+            for (slot, value) in account.storage.iter() {
+                if value.is_zero() {
+                    slots.remove(&slot.to_be_bytes());
+                } else {
+                    slots.insert(slot.to_be_bytes(), *value);
+                }
+            }
+            self.accounts.insert(account.address, (account.info, slots));
+        }
+    }
+
+    fn root(&self) -> [u8; 32] {
+        let mut hashed: BTreeMap<[u8; 32], (AccountInfo, [u8; 32])> = BTreeMap::new();
+        for (address, (info, slots)) in self.accounts.iter() {
+            let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            for (slot, value) in slots.iter() {
+                let bytes = value.to_be_bytes();
+                let mut skip = 0usize;
+                while skip < 31 && bytes[skip] == 0 {
+                    skip += 1;
+                }
+                let mut leaf = Vec::new();
+                rlp::encode_bytes(&mut leaf, &bytes[skip..32]);
+                sorted.insert(keccak::keccak256(slot.as_slice()), leaf);
+            }
+            let mut builder = HashBuilder::new();
+            for (key, leaf) in sorted.iter() {
+                builder.add_leaf(key.as_slice(), leaf.as_slice()).unwrap();
+            }
+            hashed.insert(keccak::keccak256(address.as_slice()), (*info, builder.root()));
+        }
+        let mut top = HashBuilder::new();
+        for (key, (info, storage_root)) in hashed.iter() {
+            let balance = info.balance.to_be_bytes();
+            let mut skip = 0usize;
+            while skip < 32 && balance[skip] == 0 {
+                skip += 1;
+            }
+            let mut leaf = Vec::new();
+            let marker = rlp::begin_list(&mut leaf);
+            rlp::encode_u64(&mut leaf, info.nonce);
+            rlp::encode_bytes(&mut leaf, &balance[skip..32]);
+            rlp::encode_bytes(&mut leaf, storage_root.as_slice());
+            rlp::encode_bytes(&mut leaf, info.code_hash.as_slice());
+            rlp::end_list(&mut leaf, marker);
+            top.add_leaf(key.as_slice(), leaf.as_slice()).unwrap();
+        }
+        top.root()
+    }
+}
+
+fn account(address: Address, nonce: u64, balance: u64, code_hash: B256, slots: &[(u64, u64)]) -> AccountDiff {
+    AccountDiff {
+        address,
+        info: AccountInfo { balance: U256::from_u64(balance), nonce, code_hash },
+        storage: slots.iter().map(|(slot, value)| (U256::from_u64(*slot), U256::from_u64(*value))).collect(),
+        storage_wiped: false,
+    }
+}
+
+fn block(number: u64) -> BlockInfo {
+    let mut hash = [0u8; 32];
+    hash[0..8].copy_from_slice(&number.to_le_bytes());
+    let mut parent_hash = [0u8; 32];
+    parent_hash[0..8].copy_from_slice(&(number - 1).to_le_bytes());
+    BlockInfo { number, hash, parent_hash }
+}
+
+fn step(store: &mut Store, roots: &mut RootState, diff: &StateDiff, number: u64, root: &[u8; 32]) -> Result<[u8; 32], CommitError> {
+    let mut changes = ChangeSet::new();
+    changes_from_diff(diff, &mut changes)?;
+    commit_block(store, roots, &mut changes, &block(number), root)
+}
+
+#[test]
+fn diffs_commit_against_header_roots_and_read_back() {
+    let prefix = prefix(1);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let a = [0x11u8; 20];
+    let b = [0x22u8; 20];
+    let c = [0x33u8; 20];
+    let d = [0x44u8; 20];
+    let code: Vec<u8> = vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+    let code_hash = keccak::keccak256(code.as_slice());
+    let first = StateDiff {
+        accounts: vec![
+            account(a, 1, 1_000, KECCAK_EMPTY, &[(1, 7), (2, 9), (3, 11)]),
+            account(b, 1, 0, code_hash, &[(5, 1)]),
+            account(c, 0, 5, KECCAK_EMPTY, &[]),
+        ],
+        destroyed: vec![],
+        code: vec![(code_hash, Rc::new(Bytecode::new(code.as_slice())))],
+    };
+    model.apply(&first);
+    let expected = model.root();
+    assert_eq!(step(&mut store, &mut roots, &first, 1, &expected), Ok(expected));
+    let mut hashes: HashMap<u64, B256> = HashMap::new();
+    hashes.insert(1, block(1).hash);
+    {
+        let mut backing = CoilBacking::new(&mut store, &hashes);
+        assert_eq!(backing.account(&a), Some(AccountInfo { balance: U256::from_u64(1_000), nonce: 1, code_hash: KECCAK_EMPTY }));
+        assert_eq!(backing.account(&b).unwrap().code_hash, code_hash);
+        assert_eq!(backing.account(&d), None);
+        assert_eq!(backing.storage(&a, &U256::from_u64(2)), U256::from_u64(9));
+        assert_eq!(backing.storage(&a, &U256::from_u64(4)), U256::ZERO);
+        assert!(backing.code(&code_hash) == code);
+        assert_eq!(backing.block_hash(1), block(1).hash);
+        assert!(backing.failure.is_none());
+        assert_eq!(backing.block_hash(2), [0u8; 32]);
+        assert_eq!(backing.failure, Some(coil::Error::Missing));
+    }
+    let second = StateDiff {
+        accounts: vec![
+            account(a, 2, 900, KECCAK_EMPTY, &[(1, 0), (3, 12), (4, 13)]),
+            account(c, 0, 6, KECCAK_EMPTY, &[]),
+            account(d, 0, 1, KECCAK_EMPTY, &[(9, 9)]),
+        ],
+        destroyed: vec![b],
+        code: vec![],
+    };
+    model.apply(&second);
+    let expected = model.root();
+    assert_eq!(step(&mut store, &mut roots, &second, 2, &expected), Ok(expected));
+    assert_eq!(store.account(&b).unwrap(), None);
+    assert_eq!(store.storage(&b, &U256::from_u64(5).to_be_bytes()).unwrap(), U256::ZERO);
+    assert_eq!(store.account(&a).unwrap().unwrap().storage_root, {
+        let mut builder = HashBuilder::new();
+        let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        for (slot, value) in model.accounts.get(&a).unwrap().1.iter() {
+            let mut leaf = Vec::new();
+            rlp::encode_bytes(&mut leaf, &value.to_be_bytes()[31..32]);
+            sorted.insert(keccak::keccak256(slot.as_slice()), leaf);
+        }
+        for (key, leaf) in sorted.iter() {
+            builder.add_leaf(key.as_slice(), leaf.as_slice()).unwrap();
+        }
+        builder.root()
+    });
+    let third = StateDiff { accounts: vec![account(c, 1, 6, KECCAK_EMPTY, &[])], destroyed: vec![], code: vec![] };
+    let wrong = [0xabu8; 32];
+    model.apply(&third);
+    assert_eq!(step(&mut store, &mut roots, &third, 3, &wrong), Err(CommitError::RootMismatch(model.root())));
+    assert_eq!(store.lsn(), 2);
+    let mut wiped = account(d, 0, 2, KECCAK_EMPTY, &[]);
+    wiped.storage_wiped = true;
+    let fourth = StateDiff { accounts: vec![wiped], destroyed: vec![], code: vec![] };
+    let mut changes = ChangeSet::new();
+    assert_eq!(changes_from_diff(&fourth, &mut changes), Err(CommitError::WipedAndRecreated(d)));
+    drop(store);
+    remove_files(prefix.as_slice());
+}

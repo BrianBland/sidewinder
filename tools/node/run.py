@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "discv5", "elnet", "ethwire", "evm", "keccak", "native", "node", "sys", "u256"]
+DIRECT = ["chainspec", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256"]
 
 
 def deps_of(name):
@@ -92,17 +92,26 @@ def main():
     parser.add_argument("--log", default="")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--coil", default="")
+    parser.add_argument("--overlay", default="")
+    parser.add_argument("--roots", default="")
+    parser.add_argument("--pool-gb", type=int, default=4)
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
         print(driver)
         return
-    stages = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
-    if stages["Execution"] != stages["AccountHashing"] or stages["Execution"] != stages["StorageHashing"]:
-        sys.exit("oracle plain state is moving: %r" % stages)
-    anchor = args.anchor or stages["Execution"]
-    if anchor != stages["Execution"]:
-        sys.exit("oracle plain state is at %d, not at anchor %d" % (stages["Execution"], anchor))
+    if args.coil:
+        if not args.anchor or not args.overlay or not args.roots:
+            sys.exit("--coil needs --anchor, --overlay and --roots")
+        anchor = args.anchor
+    else:
+        stages = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
+        if stages["Execution"] != stages["AccountHashing"] or stages["Execution"] != stages["StorageHashing"]:
+            sys.exit("oracle plain state is moving: %r" % stages)
+        anchor = args.anchor or stages["Execution"]
+        if anchor != stages["Execution"]:
+            sys.exit("oracle plain state is at %d, not at anchor %d" % (stages["Execution"], anchor))
     header = call(args.rpc, "eth_getBlockByNumber", [hex(anchor), False])
     host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1")
     command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
@@ -110,6 +119,16 @@ def main():
                "--duration-ms", str(args.duration * 1000)]
     if args.quiet:
         command.append("--quiet")
+    if args.coil:
+        os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
+        hashes = os.path.join(args.work, "hashes-%d.txt" % anchor)
+        if not os.path.exists(hashes):
+            with open(hashes + ".tmp", "w") as out:
+                for number in range(max(0, anchor - 256), anchor):
+                    out.write("%d %s\n" % (number, call(args.rpc, "eth_getBlockByNumber", [hex(number), False])["hash"]))
+            os.rename(hashes + ".tmp", hashes)
+        command += ["--coil", os.path.expanduser(args.coil), "--overlay", os.path.expanduser(args.overlay), "--roots",
+                    os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb)]
     for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
         command += ["--bootnode", enode]
     for enode in enodes(default_compose, "", ""):
@@ -125,8 +144,9 @@ def main():
             sys.stdout.write(line)
             sys.stdout.flush()
     process.wait()
-    after = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
-    print("oracle execution stage after run: %d (%s)" % (after["Execution"], "stable" if after["Execution"] == anchor else "MOVED"))
+    if not args.coil:
+        after = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
+        print("oracle execution stage after run: %d (%s)" % (after["Execution"], "stable" if after["Execution"] == anchor else "MOVED"))
     sys.exit(process.returncode)
 
 

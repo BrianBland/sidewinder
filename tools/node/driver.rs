@@ -14,6 +14,8 @@ use evm::KECCAK_EMPTY;
 use node::Backing;
 use node::Failure;
 use node::Overlay;
+use node::BlockReport;
+use node::ExecHeader;
 use u256::U256;
 
 fn hex(bytes: &[u8]) -> String {
@@ -173,6 +175,81 @@ impl Backing for Rpc {
     }
 }
 
+struct CoilRun {
+    store: coil::Store,
+    roots: rootd::RootState,
+    hashes: HashMap<u64, B256>,
+    changes: coil::ChangeSet,
+    account_reads: u64,
+    storage_reads: u64,
+    code_reads: u64,
+    commit_nanos: u64,
+}
+
+fn failure_label(failure: Failure) -> String {
+    match failure {
+        Failure::Body => "body undecodable".to_string(),
+        Failure::Execution(error) => format!("execution error tx {} {:?}", error.transaction_index, error.error),
+    }
+}
+
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize) -> CoilRun {
+    let mut config = coil::Config::new();
+    config.pool_pages = pool_gb << 18;
+    config.backing = sysraw::PageBacking::Transparent;
+    let started = now_ns();
+    let store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
+    let opened = now_ns();
+    let mut root_config = rootd::Config::new();
+    root_config.account_leaves = 1;
+    root_config.storage_leaves = 8;
+    root_config.arena_bytes = 16 << 30;
+    root_config.backing = sysraw::PageBacking::Transparent;
+    root_config.account_hint = 733_000_000;
+    let roots = rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot");
+    println!("I	coil	head	{}	roots_block	{}	open_ms	{}	roots_ms	{}", store.head().number, roots.block(), (opened - started) / 1_000_000, (now_ns() - opened) / 1_000_000);
+    CoilRun { store, roots, hashes: HashMap::new(), changes: coil::ChangeSet::new(), account_reads: 0, storage_reads: 0, code_reads: 0, commit_nanos: 0 }
+}
+
+fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8]) -> Result<BlockReport, String> {
+    let (report, diff) = {
+        let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
+        let (report, diff, mut overlay) = match node::execute(chain, Overlay::new(backing), natives, header, body) {
+            Ok(done) => done,
+            Err(failure) => return Err(failure_label(failure)),
+        };
+        let backing = overlay.backing_mut();
+        if let Some(error) = backing.failure {
+            return Err(format!("store read failed {:?}", error));
+        }
+        run.account_reads += backing.account_reads;
+        run.storage_reads += backing.storage_reads;
+        run.code_reads += backing.code_reads;
+        (report, diff)
+    };
+    if !report.verified() {
+        return Ok(report);
+    }
+    if let Err(error) = follow::changes_from_diff(&diff, &mut run.changes) {
+        return Err(format!("diff {:?}", error));
+    }
+    let began = now_ns();
+    let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
+    let result = follow::commit_block(&mut run.store, &mut run.roots, &mut run.changes, &info, &header.state_root);
+    run.commit_nanos += now_ns() - began;
+    match result {
+        Ok(_) => {
+            run.hashes.insert(header.number, *hash);
+            if header.number > 300 {
+                run.hashes.remove(&(header.number - 300));
+            }
+            Ok(report)
+        }
+        Err(follow::CommitError::RootMismatch(root)) => Err(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root))),
+        Err(error) => Err(format!("commit {:?}", error)),
+    }
+}
+
 fn main() {
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
@@ -187,6 +264,11 @@ fn main() {
     let mut peers: Vec<String> = Vec::new();
     let mut duration_ms: u64 = 600_000;
     let mut quiet = false;
+    let mut coil_snapshot = String::new();
+    let mut coil_overlay = String::new();
+    let mut coil_roots = String::new();
+    let mut coil_hashes = String::new();
+    let mut pool_gb: usize = 4;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -201,6 +283,11 @@ fn main() {
             "--peer" => peers.push(value()),
             "--duration-ms" => duration_ms = value().parse().expect("duration"),
             "--quiet" => quiet = true,
+            "--coil" => coil_snapshot = value(),
+            "--overlay" => coil_overlay = value(),
+            "--roots" => coil_roots = value(),
+            "--hashes" => coil_hashes = value(),
+            "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
             other => panic!("unknown argument {}", other),
         }
     }
@@ -210,6 +297,21 @@ fn main() {
     let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::new(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
     state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
+    let mut coil_run = if coil_snapshot.is_empty() {
+        None
+    } else {
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, pool_gb);
+        assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
+        assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
+        assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");
+        for line in std::fs::read_to_string(&coil_hashes).expect("hashes file").lines() {
+            let mut parts = line.split_whitespace();
+            let number: u64 = parts.next().expect("number").parse().expect("number");
+            run.hashes.insert(number, unhex32(parts.next().expect("hash")));
+        }
+        run.hashes.insert(anchor_number, anchor_hash);
+        Some(run)
+    };
     let mut net = Node::new(config).expect("node");
     for text in &bootnodes {
         if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
@@ -303,7 +405,18 @@ fn main() {
             }
             let natives = native::BaseNatives::for_chain(chain, header.timestamp);
             let began = now_ns();
-            let outcome = node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice());
+            let outcome = match coil_run.as_mut() {
+                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice()) {
+                    Ok(report) => Ok((report, state.take().unwrap())),
+                    Err(reason) => {
+                        let spent = now_ns() - began;
+                        writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, reason).unwrap();
+                        halted = Some(format!("{} {}", block.number, reason));
+                        break;
+                    }
+                },
+                None => node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice()),
+            };
             let spent = now_ns() - began;
             match outcome {
                 Ok((report, next_state)) => {
@@ -402,6 +515,14 @@ fn main() {
         let sync_nanos = (finished - backfill_started_at).max(1);
         println!("F\tsync_blocks_per_s\t{:.1}", verified as f64 * 1e9 / sync_nanos as f64);
         println!("F\tsync_mgas_per_s\t{:.1}", gas as f64 * 1e3 / sync_nanos as f64);
+    }
+    if let Some(run) = coil_run.as_mut() {
+        println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
+        println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
+        println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
+        let stats = run.store.stats();
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes);
+        run.store.sync().expect("coil sync");
     }
     if let Some(overlay) = overlay.as_mut() {
         println!("F\tbacking_reads\taccounts={} storage={} code={}", overlay.backing_account_reads, overlay.backing_storage_reads, overlay.backing_code_reads);

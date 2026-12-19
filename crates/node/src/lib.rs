@@ -11,6 +11,7 @@ pub use header::parse_header;
 pub use header::ExecHeader;
 pub use state::Backing;
 pub use state::Overlay;
+pub use sync::execute;
 pub use sync::process_block;
 pub use sync::transactions_of;
 pub use sync::BlockReport;

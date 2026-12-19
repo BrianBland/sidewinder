@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "follow",
+    proved = False,
+    deps = [
+        "@rattle//library/std",
+        "//crates/coil",
+        "//crates/evm",
+        "//crates/keccak",
+        "//crates/node",
+        "//crates/rlp",
+        "//crates/rootd",
+        "//crates/sys",
+        "//crates/sysraw",
+        "//crates/trie",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "follow_test",
+    size = "small",
+    cc_deps = [],
+    crate = ":follow",
+    proved = False,
+)

@@ -1,5 +1,6 @@
 use chainspec::ChainConfig;
 use evm::NativeSet;
+use evm::StateDiff;
 use executor::BlockError;
 use executor::BlockInput;
 
@@ -69,6 +70,21 @@ pub fn process_block<B: Backing, N: NativeSet>(
     block_hash: &[u8; 32],
     body: &[u8],
 ) -> Result<(BlockReport, Overlay<B>), Failure> {
+    let (report, diff, mut state) = execute(config, state, natives, header, body)?;
+    if report.verified() {
+        state.apply(&diff);
+        state.set_block_hash(header.number, block_hash);
+    }
+    Ok((report, state))
+}
+
+pub fn execute<B: Backing, N: NativeSet>(
+    config: &ChainConfig,
+    state: Overlay<B>,
+    natives: &N,
+    header: &ExecHeader,
+    body: &[u8],
+) -> Result<(BlockReport, StateDiff, Overlay<B>), Failure> {
     let transactions = match transactions_of(body) {
         Some(transactions) => transactions,
         None => return Err(Failure::Body),
@@ -85,7 +101,7 @@ pub fn process_block<B: Backing, N: NativeSet>(
         transactions: transactions.as_slice(),
         senders: None,
     };
-    let (output, mut state) = match executor::execute_block(config, state, natives, &input) {
+    let (output, state) = match executor::execute_block(config, state, natives, &input) {
         Ok(done) => done,
         Err(error) => return Err(Failure::Execution(error)),
     };
@@ -112,9 +128,5 @@ pub fn process_block<B: Backing, N: NativeSet>(
         computed_receipts_root: output.receipts_root,
         receipts,
     };
-    if report.verified() {
-        state.apply(&output.state);
-        state.set_block_hash(header.number, block_hash);
-    }
-    Ok((report, state))
+    Ok((report, output.state, state))
 }

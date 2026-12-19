@@ -21,6 +21,7 @@ evm
 evmbench
 executor
 fastlz
+follow
 gossipsub
 hex
 hmac
