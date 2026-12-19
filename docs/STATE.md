@@ -44,7 +44,7 @@ Parallel (`--parallel N`, sched::Parked + follow::CoilSource, 1000 cold blocks):
 
 ## Next
 1. Break intra-tx read chains: (a) done: lookahead; next: per-key wake instead of shard notify_all, warm during rootd window; (b) tip/builder: prewarm all txs on arrival; (c) learned access prediction per (to, selector)/code hash with mapping-slot templates from KECCAK preimage logging. Prereqs: Sync analyzed-code cache (per-worker clones), persistent worker pool, cache absent slots.
-2. rootd: batch prefetch of storage ranges as writes land (trie-path prefetch from speculative write sets); tune storage_leaves vs memory.
+2. rootd: done: apply prefetches every dirty storage/account prefix range (coil prefetch_range) before scanning: apply 6.4 -> 2.8 ms/block, its read stalls 3.75 -> 0.27 (1000 cold blocks). Next: issue the same prefetch from speculative write sets during execution; persist_begin stall (~140 ms per persist: reseal 45, sidecar 25-30, image copy 50-65) -> lazy CoW of touched pages + 8-lane checksum.
 3. Envelope prefetch at block arrival (senders, to, access lists); absent-slot filter for hot contracts.
 4. JIT block-boundary handoff (next-jit patch) on the same host ABI; IFMA ecrecover; Rattle asm keccak x8.
 5. Startup: parallel chunked verify of the rootd snapshot (format-compatible); 14 s sys at load.

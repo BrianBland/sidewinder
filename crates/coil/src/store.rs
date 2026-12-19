@@ -1163,6 +1163,47 @@ impl Store {
         self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
     }
 
+    pub fn prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<u64, Error> {
+        let target = match account_key {
+            None => self.accounts,
+            Some(account_key) => {
+                let locator = match self.read_account(account_key)? {
+                    Some((_, locator)) => locator,
+                    None => return Ok(0),
+                };
+                if locator.kind == LOCATOR_SMALL {
+                    let page = self.small.page_of(account_key);
+                    return match self.pool.prefetch(page) {
+                        Ok(()) => Ok(1),
+                        Err(Error::PoolFull) => Ok(0),
+                        Err(error) => Err(error),
+                    };
+                }
+                if locator.kind != LOCATOR_EXTENT {
+                    return Ok(0);
+                }
+                Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }
+            }
+        };
+        let first = target.bucket(start);
+        let last = match end {
+            Some(end) => target.bucket(end),
+            None => target.buckets() - 1,
+        };
+        let mut bucket = first;
+        let mut issued = 0u64;
+        while bucket <= last && issued < limit {
+            match self.pool.prefetch(target.base + bucket) {
+                Ok(()) => {}
+                Err(Error::PoolFull) => return Ok(issued),
+                Err(error) => return Err(error),
+            }
+            issued += 1;
+            bucket += 1;
+        }
+        Ok(issued)
+    }
+
     pub fn reads_inflight(&self) -> u32 {
         self.pool.reads_inflight()
     }

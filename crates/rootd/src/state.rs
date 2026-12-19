@@ -183,6 +183,8 @@ struct AccountOverlay {
     slot_end: usize,
 }
 
+const PREFETCH_PAGES: u64 = 16;
+
 enum Source<'a> {
     Accounts(&'a mut [AccountOverlay]),
     Storage(&'a [u8; 32], &'a [SlotChange]),
@@ -1120,6 +1122,7 @@ impl RootState {
             entry.slot_end = s;
             overlay.push(entry);
         }
+        self.prefetch_refreshes(store, changes, overlay);
         let mut index = 0usize;
         while index < overlay.len() {
             let entry = overlay[index];
@@ -1182,6 +1185,49 @@ impl RootState {
             changes.accounts.sort_by(|left, right| key_order(&left.key, &right.key));
         }
         Ok(root)
+    }
+
+    fn prefetch_refreshes(&mut self, store: &mut Store, changes: &ChangeSet, overlay: &[AccountOverlay]) {
+        let mut index = 0usize;
+        while index < overlay.len() {
+            let entry = overlay[index];
+            index += 1;
+            if entry.mode == MODE_DELETE || entry.slot_end == entry.slot_start {
+                continue;
+            }
+            let depth = match self.storage.get(&entry.key) {
+                Some(state) => state.depth,
+                None => 0,
+            };
+            if depth == 0 {
+                let _ = store.prefetch_range(Some(&entry.key), &[0u8; 32], None, PREFETCH_PAGES);
+                continue;
+            }
+            let mut at = entry.slot_start;
+            while at < entry.slot_end {
+                let prefix = prefix_of(&changes.slots[at].slot_key, depth);
+                at += 1;
+                while at < entry.slot_end && prefix_of(&changes.slots[at].slot_key, depth) == prefix {
+                    at += 1;
+                }
+                let end = prefix_end(prefix, depth);
+                let _ = store.prefetch_range(Some(&entry.key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+            }
+        }
+        let depth = self.accounts.depth;
+        if depth == 0 {
+            return;
+        }
+        index = 0;
+        while index < overlay.len() {
+            let prefix = prefix_of(&overlay[index].key, depth);
+            index += 1;
+            while index < overlay.len() && prefix_of(&overlay[index].key, depth) == prefix {
+                index += 1;
+            }
+            let end = prefix_end(prefix, depth);
+            let _ = store.prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+        }
     }
 
     pub fn save(&self, prefix: &[u8]) -> Result<(), Error> {

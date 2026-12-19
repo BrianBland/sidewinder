@@ -219,6 +219,7 @@ struct CoilRun {
     persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64), String>>>,
     persist_background_nanos: u64,
     persist_join_nanos: u64,
+    persist_split: [u64; 3],
     changes: coil::ChangeSet,
     account_reads: u64,
     storage_reads: u64,
@@ -324,6 +325,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         persist_thread: None,
         persist_background_nanos: 0,
         persist_join_nanos: 0,
+        persist_split: [0u64; 3],
         changes: coil::ChangeSet::new(),
         account_reads: 0,
         storage_reads: 0,
@@ -386,8 +388,14 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
         text.push_str(&format!("{} 0x{} {}\n", number, hex(&run.hashes[&number]), run.stamps.get(&number).copied().unwrap_or(0)));
     }
     let name = format!("{}.hashes", run.persist);
+    let text_done = now_ns();
     run.store.sync().expect("coil sync");
+    let synced = now_ns();
     let job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
+    run.persist_split[0] += text_done - began;
+    run.persist_split[1] += synced - text_done;
+    run.persist_split[2] += now_ns() - synced;
+    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}", run.roots.block(), job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000);
     run.last_persist = run.roots.block();
     run.persists += 1;
     let work = move || -> Result<(usize, u64), String> {
@@ -1119,6 +1127,7 @@ fn main() {
         println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2}", run.parallel, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64);
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
+        println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
         let stats = run.store.stats();

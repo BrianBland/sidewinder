@@ -1367,3 +1367,79 @@ fn try_reads_never_block_and_agree_after_prefetch() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn prefetched_ranges_scan_without_blocking_misses() {
+    let prefix = prefix(932);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(3232);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<[u8; 20]> = Vec::new();
+    for _ in 0..400 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        changes.set_account(&address, &random_account(&mut rng, false));
+        addresses.push(address);
+    }
+    let holder = addresses[0];
+    for _ in 0..2000 {
+        let slot = rng.bytes32();
+        changes.set_slot(&holder, &slot, rng.word());
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let holder_key = keccak::keccak256_20(&holder);
+    let mut start = [0u8; 32];
+    start[0] = 0x40;
+    let mut end = [0u8; 32];
+    end[0] = 0x80;
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    cold.account_hashed(&holder_key).unwrap();
+    cold.reset_stats();
+    let mut cold_accounts = 0usize;
+    cold.scan_accounts(&start, Some(&end), |_, _| {
+        cold_accounts += 1;
+        true
+    })
+    .unwrap();
+    let mut cold_slots = 0usize;
+    cold.scan_storage(&holder_key, &start, Some(&end), |_, _| {
+        cold_slots += 1;
+        true
+    })
+    .unwrap();
+    assert!(cold.stats().page_misses > 0);
+    drop(cold);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    store.account_hashed(&holder_key).unwrap();
+    store.reset_stats();
+    let accounts_issued = store.prefetch_range(None, &start, Some(&end), 1000).unwrap();
+    let slots_issued = store.prefetch_range(Some(&holder_key), &start, Some(&end), 1000).unwrap();
+    assert!(accounts_issued > 0 && slots_issued > 0);
+    assert_eq!(store.prefetch_range(Some(&holder_key), &start, Some(&end), 2).unwrap(), 2);
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    let mut accounts = 0usize;
+    store.scan_accounts(&start, Some(&end), |_, _| {
+        accounts += 1;
+        true
+    })
+    .unwrap();
+    let mut slots = 0usize;
+    store.scan_storage(&holder_key, &start, Some(&end), |_, _| {
+        slots += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(accounts, cold_accounts);
+    assert_eq!(slots, cold_slots);
+    assert!(accounts > 0 && slots > 0);
+    assert_eq!(store.stats().page_misses, 0);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
