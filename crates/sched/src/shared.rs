@@ -301,6 +301,10 @@ impl<'a, S: StateReader> View<'a, S> {
         }
     }
 
+    pub fn publish(&self) {
+        crate::state::publish_codes(self.base, &self.codes);
+    }
+
     pub fn begin(&mut self, tx: u32) {
         self.tx = tx;
         self.missing = 0;

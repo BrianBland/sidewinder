@@ -232,6 +232,11 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
 }
 
 fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) {
+    let view = run_tasks(shared);
+    view.publish();
+}
+
+fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View<'a, S> {
     let lane = shared.lanes.open();
     let mut machine = Machine::new(shared.context.spec);
     let mut view = View::new(&shared.memory, shared.base);
@@ -246,11 +251,12 @@ fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) {
             Task::Validate { tx, incarnation } => validate(shared, tx, incarnation),
             Task::Wait => match next_task(shared) {
                 Some(next) => next,
-                None => return,
+                None => break,
             },
-            Task::Done => return,
+            Task::Done => break,
         };
     }
+    view
 }
 
 pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(

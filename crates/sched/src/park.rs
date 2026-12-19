@@ -3,11 +3,13 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 
 use evm::AccountInfo;
 use evm::Address;
+use evm::FrozenCode;
 use evm::B256;
 use u256::U256;
 
@@ -133,6 +135,40 @@ impl Cells {
     }
 }
 
+struct Images {
+    young: HashMap<B256, Arc<FrozenCode>>,
+    old: HashMap<B256, Arc<FrozenCode>>,
+    young_bytes: usize,
+    budget: usize,
+}
+
+impl Images {
+    fn get(&mut self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        match self.young.get(code_hash) {
+            Some(image) => return Some(Arc::clone(image)),
+            None => {}
+        }
+        let promoted = match self.old.remove(code_hash) {
+            Some(image) => image,
+            None => return None,
+        };
+        self.put(code_hash, Arc::clone(&promoted));
+        Some(promoted)
+    }
+
+    fn put(&mut self, code_hash: &B256, image: Arc<FrozenCode>) {
+        if self.budget == 0 {
+            return;
+        }
+        self.young_bytes += image.bytes();
+        self.young.insert(*code_hash, image);
+        if self.young_bytes > self.budget / 2 {
+            self.old = std::mem::replace(&mut self.young, HashMap::new());
+            self.young_bytes = 0;
+        }
+    }
+}
+
 struct Queue {
     keys: Vec<Key>,
     left: u32,
@@ -143,11 +179,13 @@ pub struct Parked {
     filled: Vec<Condvar>,
     queue: Mutex<Queue>,
     ring: Condvar,
+    images: Mutex<Images>,
     reads: AtomicU64,
     parks: AtomicU64,
     probing: AtomicBool,
     missed: AtomicU64,
     probes: AtomicU64,
+    thaws: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,6 +193,7 @@ pub struct ParkStats {
     pub reads: u64,
     pub parks: u64,
     pub probes: u64,
+    pub thaws: u64,
 }
 
 fn shard_of_key(key: &Key) -> usize {
@@ -196,11 +235,13 @@ impl Parked {
             filled,
             queue: Mutex::new(Queue { keys: Vec::new(), left: 0 }),
             ring: Condvar::new(),
+            images: Mutex::new(Images { young: HashMap::new(), old: HashMap::new(), young_bytes: 0, budget: 512 << 20 }),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
             probing: AtomicBool::new(false),
             missed: AtomicU64::new(0),
             probes: AtomicU64::new(0),
+            thaws: AtomicU64::new(0),
         }
     }
 
@@ -209,6 +250,7 @@ impl Parked {
             reads: self.reads.load(Ordering::Relaxed),
             parks: self.parks.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
+            thaws: self.thaws.load(Ordering::Relaxed),
         }
     }
 
@@ -240,6 +282,23 @@ impl Parked {
 
     pub fn missed(&self) -> u64 {
         self.missed.load(Ordering::Acquire)
+    }
+
+    pub fn images(&self) -> usize {
+        let images = locked(&self.images);
+        images.young.len() + images.old.len()
+    }
+
+    fn image_of(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        let found = locked(&self.images).get(code_hash);
+        if found.is_some() {
+            self.thaws.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    fn publish_image(&self, code_hash: &B256, image: FrozenCode) {
+        locked(&self.images).put(code_hash, Arc::new(image));
     }
 
     pub fn wake(&self) {
@@ -395,6 +454,14 @@ impl StateReader for Parked {
         queue.left += 1;
         self.ring.notify_one();
     }
+
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        self.image_of(code_hash)
+    }
+
+    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+        self.publish_image(code_hash, image);
+    }
 }
 
 pub struct Warm<'a> {
@@ -443,6 +510,14 @@ impl<'a> StateReader for Warm<'a> {
             Some(Value::Hash(value)) => value,
             _ => None,
         }
+    }
+
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        self.parked.image_of(code_hash)
+    }
+
+    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+        self.parked.publish_image(code_hash, image);
     }
 }
 
@@ -518,5 +593,13 @@ impl<'a, S: Source> StateReader for Settled<'a, S> {
             Value::Hash(value) => value,
             _ => None,
         }
+    }
+
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        self.parked.image_of(code_hash)
+    }
+
+    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+        self.parked.publish_image(code_hash, image);
     }
 }

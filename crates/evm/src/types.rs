@@ -52,7 +52,53 @@ pub struct Bytecode {
     analysis_clz: OnceCell<Analysis>,
 }
 
+pub struct FrozenCode {
+    padded: Vec<u8>,
+    len: usize,
+    analysis: Option<Analysis>,
+    analysis_clz: Option<Analysis>,
+}
+
+impl FrozenCode {
+    pub fn bytes(&self) -> usize {
+        self.padded.len() * 2
+    }
+}
+
+fn thawed(analysis: &Option<Analysis>) -> OnceCell<Analysis> {
+    let cell = OnceCell::new();
+    match analysis {
+        Some(analysis) => {
+            let _ = cell.set(analysis.clone());
+        }
+        None => {}
+    }
+    cell
+}
+
 impl Bytecode {
+    pub fn freeze(&self) -> FrozenCode {
+        FrozenCode {
+            padded: self.padded.clone(),
+            len: self.len,
+            analysis: self.analysis.get().cloned(),
+            analysis_clz: self.analysis_clz.get().cloned(),
+        }
+    }
+
+    pub fn thaw(image: &FrozenCode) -> Bytecode {
+        Bytecode {
+            padded: image.padded.clone(),
+            len: image.len,
+            analysis: thawed(&image.analysis),
+            analysis_clz: thawed(&image.analysis_clz),
+        }
+    }
+
+    pub fn analyzed(&self) -> bool {
+        self.analysis.get().is_some() || self.analysis_clz.get().is_some()
+    }
+
     pub fn new(code: &[u8]) -> Bytecode {
         let len = code.len();
         let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);

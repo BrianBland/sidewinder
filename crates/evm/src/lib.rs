@@ -27,6 +27,6 @@ pub use precompile::{
     IdentityOnly, NativeCall, NativeResult, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
 };
 pub use types::{
-    address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork,
+    address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork, FrozenCode,
     HaltReason, Log, Spec, TxEnv, B256, KECCAK_EMPTY,
 };

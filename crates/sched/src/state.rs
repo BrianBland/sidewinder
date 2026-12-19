@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use evm::AccountInfo;
 use evm::Address;
 use evm::Bytecode;
 use evm::Database;
 use evm::Env;
+use evm::FrozenCode;
 use evm::Journal;
 use evm::NativeCall;
 use evm::NativeResult;
@@ -22,6 +24,18 @@ pub trait StateReader {
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
     fn leave(&self) {}
+    fn image(&self, _code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        None
+    }
+    fn publish(&self, _code_hash: &B256, _image: FrozenCode) {}
+}
+
+pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode>>) {
+    for (code_hash, code) in codes.iter() {
+        if code.analyzed() && base.image(code_hash).is_none() {
+            base.publish(code_hash, code.freeze());
+        }
+    }
 }
 
 pub trait Lane: NativeSet {
@@ -118,6 +132,14 @@ pub fn load_code<S: StateReader>(
     };
     match cached {
         Some(code) => return Some(code),
+        None => {}
+    }
+    match base.image(code_hash) {
+        Some(image) => {
+            let code = Rc::new(Bytecode::thaw(&image));
+            cache.insert(*code_hash, Rc::clone(&code));
+            return Some(code);
+        }
         None => {}
     }
     match base.code(code_hash) {

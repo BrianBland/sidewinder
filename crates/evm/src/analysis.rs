@@ -7,6 +7,7 @@ pub const GROWTH_SHIFT: u32 = 51;
 pub const HEIGHT_MASK: u64 = 0x7ff;
 const HEIGHT_CAP: i64 = 1025;
 
+#[derive(Clone)]
 pub struct Analysis {
     starts: Vec<u64>,
     ranks: Vec<u32>,

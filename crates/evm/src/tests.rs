@@ -464,3 +464,32 @@ fn read_set_records_first_observation_of_database_values() {
     }
     assert_eq!(executed_code_reads, 2);
 }
+
+#[test]
+fn thawed_code_keeps_bytes_and_every_analysis_entry() {
+    let code = unhex("6080604052348015600f57600080fd5b5060043610603c5760003560e01c80633fb5c1cb1460415780638381f58a14605357005b600080fd5b6051604c36600460a0565b600055565b005b605b60005481565b60405190815260200160405180910390f35b5b5b5b");
+    let original = crate::Bytecode::new(code.as_slice());
+    let cancun = crate::opcode::build_table(&Spec::cancun());
+    let osaka = crate::opcode::build_table(&Spec::osaka());
+    assert!(!original.analyzed());
+    let plain = original.analysis(&cancun, false);
+    let image = original.freeze();
+    let thawed = crate::Bytecode::thaw(&image);
+    assert!(thawed.analyzed());
+    assert!(same(thawed.bytes(), code.as_slice()));
+    assert_eq!(thawed.padded().len(), original.padded().len());
+    let thawed_plain = thawed.analysis(&cancun, false);
+    let mut pc: usize = 0;
+    while pc < code.len() + 8 {
+        assert_eq!(thawed_plain.lookup(pc), plain.lookup(pc));
+        pc += 1;
+    }
+    let clz = original.analysis(&osaka, true);
+    let both = crate::Bytecode::thaw(&original.freeze());
+    let thawed_clz = both.analysis(&cancun, true);
+    pc = 0;
+    while pc < code.len() + 8 {
+        assert_eq!(thawed_clz.lookup(pc), clz.lookup(pc));
+        pc += 1;
+    }
+}

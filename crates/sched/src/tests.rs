@@ -599,3 +599,38 @@ fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale(
     });
     assert!(parked.stats().reads > 0);
 }
+
+#[test]
+fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
+    let vector = &BLOCKS[0];
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let input = block_input(vector, transactions.as_slice());
+    let state = shared_state(vector);
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let parked = Parked::new();
+    let mut round = 0;
+    while round < 2 {
+        parked.clear();
+        let source =
+            RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+        let thaws_before = parked.stats().thaws;
+        let (output, report) =
+            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
+                Ok(done) => done,
+                Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
+            };
+        assert!(header_matches(vector, &output));
+        assert!(receipts_match(vector, &output));
+        let mut db = prestate(vector);
+        db.apply(&output.state);
+        assert_eq!(post_state_mismatches(vector, &db), 0);
+        assert_eq!(report.fallbacks, 0);
+        assert!(parked.images() > 0);
+        if round == 1 {
+            assert!(parked.stats().thaws > thaws_before);
+        }
+        round += 1;
+    }
+}
