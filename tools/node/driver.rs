@@ -39,6 +39,8 @@ fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
+const WARM_PAGES: usize = 1 << 18;
+
 type Book = std::collections::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
 
 fn book_load(path: &str) -> Book {
@@ -1353,9 +1355,14 @@ fn main() {
         let stats = run.store.stats();
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_sync_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_sync_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
+        let final_began = now_ns();
+        run.store.checkpoint().expect("coil final checkpoint");
+        run.store.checkpoint_settle().expect("coil checkpoint settle");
+        println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
         run.store.sync().expect("coil sync");
         if !run.persist.is_empty() {
-            let pages = run.store.warm_pages();
+            let mut pages = run.store.warm_pages();
+            pages.truncate(WARM_PAGES);
             let mut bytes = Vec::with_capacity(pages.len() * 8);
             for page in pages.iter() {
                 bytes.extend_from_slice(&page.to_le_bytes());
