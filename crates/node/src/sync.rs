@@ -1,4 +1,5 @@
 use chainspec::ChainConfig;
+use evm::Address;
 use evm::NativeSet;
 use evm::StateDiff;
 use executor::BlockError;
@@ -69,8 +70,9 @@ pub fn process_block<B: Backing, N: NativeSet>(
     header: &ExecHeader,
     block_hash: &[u8; 32],
     body: &[u8],
+    senders: Option<&[Address]>,
 ) -> Result<(BlockReport, Overlay<B>), Failure> {
-    let (report, diff, mut state) = execute(config, state, natives, header, body)?;
+    let (report, diff, mut state) = execute(config, state, natives, header, body, senders)?;
     if report.verified() {
         state.apply(&diff);
         state.set_block_hash(header.number, block_hash);
@@ -84,6 +86,7 @@ pub fn execute<B: Backing, N: NativeSet>(
     natives: &N,
     header: &ExecHeader,
     body: &[u8],
+    senders: Option<&[Address]>,
 ) -> Result<(BlockReport, StateDiff, Overlay<B>), Failure> {
     let transactions = match transactions_of(body) {
         Some(transactions) => transactions,
@@ -99,7 +102,10 @@ pub fn execute<B: Backing, N: NativeSet>(
         parent_hash: header.parent_hash,
         parent_beacon_block_root: header.parent_beacon_block_root,
         transactions: transactions.as_slice(),
-        senders: None,
+        senders: match senders {
+            Some(senders) if senders.len() == transactions.len() => Some(senders),
+            _ => None,
+        },
     };
     let (output, state) = match executor::execute_block(config, state, natives, &input) {
         Ok(done) => done,

@@ -1,4 +1,5 @@
 pub mod header;
+pub mod recover;
 pub mod state;
 pub mod sync;
 
@@ -9,6 +10,8 @@ mod vectors;
 
 pub use header::parse_header;
 pub use header::ExecHeader;
+pub use recover::senders_of;
+pub use recover::Recovery;
 pub use state::Backing;
 pub use state::Overlay;
 pub use sync::execute;

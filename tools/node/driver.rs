@@ -211,10 +211,10 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize) -> Coil
     CoilRun { store, roots, hashes: HashMap::new(), changes: coil::ChangeSet::new(), account_reads: 0, storage_reads: 0, code_reads: 0, commit_nanos: 0 }
 }
 
-fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8]) -> Result<BlockReport, String> {
+fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let (report, diff) = {
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
-        let (report, diff, mut overlay) = match node::execute(chain, Overlay::new(backing), natives, header, body) {
+        let (report, diff, mut overlay) = match node::execute(chain, Overlay::new(backing), natives, header, body, senders) {
             Ok(done) => done,
             Err(failure) => return Err(failure_label(failure)),
         };
@@ -269,6 +269,7 @@ fn main() {
     let mut coil_roots = String::new();
     let mut coil_hashes = String::new();
     let mut pool_gb: usize = 4;
+    let mut recover_threads: usize = 2;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -288,6 +289,7 @@ fn main() {
             "--roots" => coil_roots = value(),
             "--hashes" => coil_hashes = value(),
             "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
+            "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             other => panic!("unknown argument {}", other),
         }
     }
@@ -341,6 +343,8 @@ fn main() {
     let mut transactions = 0u64;
     let mut gas = 0u64;
     let mut exec_nanos = 0u64;
+    let mut recover_wait_nanos = 0u64;
+    let mut recovery = node::Recovery::new(recover_threads);
     let mut halted: Option<String> = None;
     let mut last_report = started;
     loop {
@@ -380,6 +384,7 @@ fn main() {
         }
         for block in net.take_blocks() {
             fetched += 1;
+            recovery.submit(block.number, block.body.as_slice());
             queue.push_back(block);
         }
         if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
@@ -404,9 +409,12 @@ fn main() {
                 break;
             }
             let natives = native::BaseNatives::for_chain(chain, header.timestamp);
+            let waited = now_ns();
+            let senders = recovery.take(block.number);
             let began = now_ns();
+            recover_wait_nanos += began - waited;
             let outcome = match coil_run.as_mut() {
-                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice()) {
+                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()) {
                     Ok(report) => Ok((report, state.take().unwrap())),
                     Err(reason) => {
                         let spent = now_ns() - began;
@@ -415,7 +423,7 @@ fn main() {
                         break;
                     }
                 },
-                None => node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice()),
+                None => node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()),
             };
             let spent = now_ns() - began;
             match outcome {
@@ -507,6 +515,7 @@ fn main() {
     println!("F\tgas\t{}", gas);
     println!("F\twall_ms\t{}", (finished - started) / 1_000_000);
     println!("F\texec_ms\t{}", exec_nanos / 1_000_000);
+    println!("F\trecovery\tthreads={} hits={} misses={} wait_ms={}", recover_threads, recovery.hits, recovery.misses, recover_wait_nanos / 1_000_000);
     if exec_nanos > 0 {
         println!("F\texec_blocks_per_s\t{:.1}", executed as f64 * 1e9 / exec_nanos as f64);
         println!("F\texec_mgas_per_s\t{:.1}", gas as f64 * 1e3 / exec_nanos as f64);

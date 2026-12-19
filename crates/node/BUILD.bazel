@@ -10,6 +10,7 @@ rattle_library(
         "//crates/executor",
         "//crates/keccak",
         "//crates/rlp",
+        "//crates/secp256k1",
         "//crates/u256",
     ],
 )

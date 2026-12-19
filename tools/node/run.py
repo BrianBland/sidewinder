@@ -96,6 +96,7 @@ def main():
     parser.add_argument("--overlay", default="")
     parser.add_argument("--roots", default="")
     parser.add_argument("--pool-gb", type=int, default=4)
+    parser.add_argument("--recover-threads", type=int, default=2)
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -116,7 +117,7 @@ def main():
     host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1")
     command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
                "--anchor-timestamp", str(int(header["timestamp"], 16)), "--count", str(args.count),
-               "--duration-ms", str(args.duration * 1000)]
+               "--duration-ms", str(args.duration * 1000), "--recover-threads", str(args.recover_threads)]
     if args.quiet:
         command.append("--quiet")
     if args.coil:

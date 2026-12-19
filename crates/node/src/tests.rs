@@ -10,6 +10,8 @@ use evm::B256;
 use u256::U256;
 
 use crate::header::parse_header;
+use crate::recover::senders_of;
+use crate::recover::Recovery;
 use crate::state::Backing;
 use crate::state::Overlay;
 use crate::sync::transactions_of;
@@ -153,4 +155,105 @@ fn body_transactions_split_legacy_and_typed() {
     assert!(transactions[1] == [0x02u8, 0x07].as_slice());
     assert!(transactions_of(&body[0..8]).is_none());
     assert!(transactions_of(&[0x80u8]).is_none());
+}
+
+fn legacy_fields(out: &mut Vec<u8>, nonce: u64) {
+    rlp::encode_u64(out, nonce);
+    rlp::encode_u64(out, 1_000_000);
+    rlp::encode_u64(out, 21_000);
+    rlp::encode_bytes(out, &[0x11u8; 20]);
+    rlp::encode_u64(out, 5);
+    rlp::encode_bytes(out, &[]);
+}
+
+fn legacy_transaction(secret: &[u8; 32], nonce: u64, broken: bool) -> Vec<u8> {
+    let mut unsigned: Vec<u8> = Vec::new();
+    let marker = rlp::begin_list(&mut unsigned);
+    legacy_fields(&mut unsigned, nonce);
+    rlp::encode_u64(&mut unsigned, 8453);
+    rlp::encode_u64(&mut unsigned, 0);
+    rlp::encode_u64(&mut unsigned, 0);
+    rlp::end_list(&mut unsigned, marker);
+    let digest = keccak::keccak256(unsigned.as_slice());
+    let (signature, recid) = secp256k1::sign_recoverable(secret, &digest).unwrap();
+    let mut signed: Vec<u8> = Vec::new();
+    let marker = rlp::begin_list(&mut signed);
+    legacy_fields(&mut signed, nonce);
+    rlp::encode_u64(&mut signed, recid as u64 + 35 + 2 * 8453);
+    if broken {
+        rlp::encode_be_trimmed(&mut signed, &[0u8; 32]);
+    } else {
+        rlp::encode_be_trimmed(&mut signed, &signature[0..32]);
+    }
+    rlp::encode_be_trimmed(&mut signed, &signature[32..64]);
+    rlp::end_list(&mut signed, marker);
+    signed
+}
+
+fn signer(seed: u64) -> ([u8; 32], Address) {
+    let mut secret = [0u8; 32];
+    secret[24..32].copy_from_slice(&(seed * 0x9e37_79b9 + 1).to_be_bytes());
+    let public = secp256k1::public_key(&secret).unwrap();
+    let hash = keccak::keccak256(&public);
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hash[12..32]);
+    (secret, address)
+}
+
+fn body_of(transactions: &[Vec<u8>]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    let outer = rlp::begin_list(&mut body);
+    let inner = rlp::begin_list(&mut body);
+    let mut index = 0usize;
+    while index < transactions.len() {
+        body.extend_from_slice(transactions[index].as_slice());
+        index += 1;
+    }
+    rlp::end_list(&mut body, inner);
+    let ommers = rlp::begin_list(&mut body);
+    rlp::end_list(&mut body, ommers);
+    let withdrawals = rlp::begin_list(&mut body);
+    rlp::end_list(&mut body, withdrawals);
+    rlp::end_list(&mut body, outer);
+    body
+}
+
+#[test]
+fn pipelined_recovery_returns_each_blocks_signers_in_order() {
+    let mut recovery = Recovery::new(3);
+    let mut expected: Vec<Vec<Address>> = Vec::new();
+    let mut number = 0u64;
+    while number < 12 {
+        let mut transactions: Vec<Vec<u8>> = Vec::new();
+        let mut senders: Vec<Address> = Vec::new();
+        let mut index = 0u64;
+        while index < number % 5 + 1 {
+            let (secret, address) = signer(number * 7 + index);
+            transactions.push(legacy_transaction(&secret, index, false));
+            senders.push(address);
+            index += 1;
+        }
+        recovery.submit(100 + number, body_of(transactions.as_slice()).as_slice());
+        expected.push(senders);
+        number += 1;
+    }
+    let (secret, _) = signer(99);
+    let good = legacy_transaction(&secret, 0, false);
+    let bad = legacy_transaction(&secret, 1, true);
+    recovery.submit(200, body_of(&[good.clone(), bad]).as_slice());
+    recovery.submit(201, &[0x80u8]);
+    number = 0;
+    while number < 12 {
+        assert_eq!(recovery.take(100 + number), Some(expected[number as usize].clone()));
+        number += 1;
+    }
+    assert_eq!(recovery.take(201), None);
+    assert_eq!(recovery.take(200), None);
+    assert_eq!(recovery.take(300), None);
+    assert_eq!(recovery.take(100), None);
+    assert_eq!((recovery.hits, recovery.misses), (12, 4));
+    assert_eq!(senders_of(body_of(&[good]).as_slice()), Some(vec![signer(99).1]));
+    let mut idle = Recovery::new(0);
+    idle.submit(1, body_of(&[legacy_transaction(&secret, 0, false)]).as_slice());
+    assert_eq!(idle.take(1), None);
 }
