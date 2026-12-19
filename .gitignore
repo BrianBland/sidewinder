@@ -7,3 +7,4 @@
 /MODULE.bazel.lock
 /.claude/skills/rattle
 /.claude/skills/antt
+__pycache__/
