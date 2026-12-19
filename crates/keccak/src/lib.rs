@@ -1,10 +1,20 @@
+mod many;
 mod permutation;
+#[cfg(not(feature = "rattle"))]
+mod wide;
+#[cfg(feature = "rattle")]
+mod narrow;
+#[cfg(not(feature = "rattle"))]
+use crate::wide as group;
+#[cfg(feature = "rattle")]
+use crate::narrow as group;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use crate::many::keccak256_many;
 pub use crate::permutation::keccak_f1600;
 
 const RATE: usize = 136;
@@ -12,6 +22,33 @@ const RATE_LANES: usize = 17;
 const FINAL_LANE: usize = 16;
 const FINAL_BIT: u64 = 0x8000000000000000;
 const DOMAIN_BYTE: u8 = 0x01;
+
+pub(crate) const ROUND_CONSTANTS: [u64; 24] = [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+];
 
 fn load_lane(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([
@@ -143,11 +180,7 @@ pub fn keccak256_64(data: &[u8; 64]) -> [u8; 32] {
 }
 
 pub fn keccak256_batch(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
-    let mut index = 0;
-    while index < inputs.len() {
-        out[index] = keccak256(inputs[index]);
-        index += 1;
-    }
+    keccak256_many(inputs, out);
 }
 
 pub struct Keccak256 {

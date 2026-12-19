@@ -7,6 +7,7 @@ use crate::keccak256_20;
 use crate::keccak256_32;
 use crate::keccak256_64;
 use crate::keccak256_batch;
+use crate::keccak256_many;
 use crate::keccak_f1600;
 
 const LARGEST: usize = 4096;
@@ -237,5 +238,82 @@ fn specialized_lengths_match_one_shot_on_other_contents() {
         assert!(same(&keccak256_32(&word), &keccak256(&buffer[0..32])));
         assert!(same(&keccak256_64(&pair), &keccak256(&buffer[0..64])));
         seed += 1;
+    }
+}
+
+#[test]
+fn many_matches_scalar_on_ragged_lengths() {
+    let mut buffer = [0u8; 1100];
+    let mut i = 0;
+    while i < buffer.len() {
+        buffer[i] = ((i * 131 + 7) ^ (i >> 3)) as u8;
+        i += 1;
+    }
+    let mut lengths = [0usize; 1110];
+    let mut n = 0;
+    while n < 1100 {
+        lengths[n] = n;
+        n += 1;
+    }
+    let edges = [135usize, 136, 137, 271, 272, 273, 0, 1099, 544, 408];
+    let mut e = 0;
+    while e < edges.len() {
+        lengths[1100 + e] = edges[e];
+        e += 1;
+    }
+    let mut stride = 1;
+    while stride <= 7 {
+        let mut start = 0;
+        while start < lengths.len() {
+            let mut inputs: [&[u8]; 9] = [&[]; 9];
+            let mut count = 0;
+            while count < 9 && start + count < lengths.len() {
+                let len = lengths[(start + count * stride * 97) % lengths.len()];
+                let offset = (start + count) % 3;
+                let end = if offset + len > buffer.len() { buffer.len() } else { offset + len };
+                inputs[count] = &buffer[end - len..end];
+                count += 1;
+            }
+            let mut take = 0;
+            while take <= count {
+                let mut out = [[0u8; 32]; 9];
+                keccak256_many(&inputs[0..take], &mut out[0..take]);
+                let mut k = 0;
+                while k < take {
+                    assert!(same(&out[k], &keccak256(inputs[k])));
+                    k += 1;
+                }
+                take += if take < 5 { 1 } else { 4 };
+            }
+            start += 9;
+        }
+        stride += 2;
+    }
+}
+
+#[test]
+fn many_keeps_input_order_across_sorted_chunks() {
+    let mut buffer = [0u8; 2000];
+    let mut i = 0;
+    while i < buffer.len() {
+        buffer[i] = ((i * 197 + 3) ^ (i >> 4)) as u8;
+        i += 1;
+    }
+    let mut inputs: [&[u8]; 150] = [&[]; 150];
+    let mut n = 0;
+    while n < 150 {
+        let len = (n * 389 + 11) % 700;
+        inputs[n] = &buffer[n..n + len];
+        n += 1;
+    }
+    let mut out = [[0u8; 32]; 150];
+    keccak256_many(&inputs, &mut out);
+    let mut batch = [[0u8; 32]; 150];
+    keccak256_batch(&inputs, &mut batch);
+    let mut k = 0;
+    while k < 150 {
+        assert!(same(&out[k], &keccak256(inputs[k])));
+        assert!(same(&batch[k], &out[k]));
+        k += 1;
     }
 }
