@@ -1,0 +1,434 @@
+use std::collections::HashMap;
+
+use evm::Address;
+use evm::B256;
+use executor::recover_sender;
+use types::TxType;
+use u256::U256;
+
+use crate::rejection::RejectReason;
+use crate::rejection::RejectionCache;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoolError {
+    Malformed,
+    UnsupportedType,
+    InvalidSignature,
+    Duplicate,
+}
+
+pub struct Candidate {
+    pub raw_at: usize,
+    pub raw_len: usize,
+    pub hash: B256,
+    pub sender: Address,
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub max_fee: U256,
+    pub max_priority_fee: U256,
+    pub fee_market: bool,
+    pub chain_id: Option<u64>,
+    pub fastlz_size: u32,
+    pub arrival: u64,
+    pub chain: u32,
+}
+
+pub struct Chain {
+    pub sender: Address,
+    pub members: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Head {
+    pub tip: U256,
+    pub arrival: u64,
+    pub candidate: u32,
+    pub chain: u32,
+}
+
+pub(crate) struct ScanContext {
+    pub visible_until: u64,
+    pub base_fee: U256,
+    pub chain_id: u64,
+    pub gas_limit_cap: Option<u64>,
+    pub by_tip: bool,
+}
+
+pub(crate) struct ScanCounters {
+    pub rejected: [u32; crate::rejection::REJECT_REASON_COUNT],
+    pub not_visible: u32,
+    pub considered: u32,
+}
+
+pub struct Pool {
+    arena: Vec<u8>,
+    candidates: Vec<Candidate>,
+    chains: Vec<Chain>,
+    chain_of: HashMap<Address, u32>,
+    by_hash: HashMap<B256, u32>,
+    rejections: RejectionCache,
+    pub(crate) cursor: Vec<u32>,
+    pub(crate) expected: Vec<u64>,
+    pub(crate) heap: Vec<Head>,
+}
+
+pub fn effective_tip(candidate: &Candidate, base_fee: U256) -> Option<U256> {
+    if candidate.max_fee.lt(base_fee) {
+        return None;
+    }
+    let headroom = candidate.max_fee.sub(base_fee);
+    if candidate.fee_market && candidate.max_priority_fee.lt(headroom) {
+        return Some(candidate.max_priority_fee);
+    }
+    Some(headroom)
+}
+
+fn ranks_before(left: &Head, right: &Head, by_tip: bool) -> bool {
+    if by_tip {
+        if left.tip.gt(right.tip) {
+            return true;
+        }
+        if left.tip.lt(right.tip) {
+            return false;
+        }
+        if left.arrival != right.arrival {
+            return left.arrival < right.arrival;
+        }
+    }
+    left.candidate < right.candidate
+}
+
+impl Pool {
+    pub fn new() -> Pool {
+        Pool {
+            arena: Vec::new(),
+            candidates: Vec::new(),
+            chains: Vec::new(),
+            chain_of: HashMap::new(),
+            by_hash: HashMap::new(),
+            rejections: RejectionCache::new(),
+            cursor: Vec::new(),
+            expected: Vec::new(),
+            heap: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    pub fn candidate(&self, id: u32) -> &Candidate {
+        &self.candidates[id as usize]
+    }
+
+    pub fn raw(&self, id: u32) -> &[u8] {
+        let candidate = &self.candidates[id as usize];
+        &self.arena[candidate.raw_at..candidate.raw_at + candidate.raw_len]
+    }
+
+    pub fn chain_count(&self) -> usize {
+        self.chains.len()
+    }
+
+    pub fn chain(&self, index: usize) -> &Chain {
+        &self.chains[index]
+    }
+
+    pub fn chain_index(&self, sender: &Address) -> Option<u32> {
+        match self.chain_of.get(sender) {
+            Some(index) => Some(*index),
+            None => None,
+        }
+    }
+
+    pub fn find(&self, hash: &B256) -> Option<u32> {
+        match self.by_hash.get(hash) {
+            Some(id) => Some(*id),
+            None => None,
+        }
+    }
+
+    pub fn rejections(&self) -> &RejectionCache {
+        &self.rejections
+    }
+
+    pub fn rejections_mut(&mut self) -> &mut RejectionCache {
+        &mut self.rejections
+    }
+
+    pub fn insert(&mut self, raw: &[u8], arrival: u64) -> Result<u32, PoolError> {
+        let tx = match types::decode(raw) {
+            Ok(tx) => tx,
+            Err(_) => return Err(PoolError::Malformed),
+        };
+        if tx.is_deposit() || tx.tx_type == TxType::Eip4844 {
+            return Err(PoolError::UnsupportedType);
+        }
+        let sender = match recover_sender(&tx) {
+            Some(sender) => sender,
+            None => return Err(PoolError::InvalidSignature),
+        };
+        self.insert_recovered(raw, &sender, arrival)
+    }
+
+    pub fn insert_recovered(&mut self, raw: &[u8], sender: &Address, arrival: u64) -> Result<u32, PoolError> {
+        let tx = match types::decode(raw) {
+            Ok(tx) => tx,
+            Err(_) => return Err(PoolError::Malformed),
+        };
+        if tx.is_deposit() || tx.tx_type == TxType::Eip4844 {
+            return Err(PoolError::UnsupportedType);
+        }
+        let hash = keccak::keccak256(raw);
+        if self.by_hash.contains_key(&hash) {
+            return Err(PoolError::Duplicate);
+        }
+        let id = self.candidates.len() as u32;
+        let chain = match self.chain_of.get(sender) {
+            Some(index) => *index,
+            None => {
+                let index = self.chains.len() as u32;
+                self.chains.push(Chain { sender: *sender, members: Vec::new() });
+                self.chain_of.insert(*sender, index);
+                index
+            }
+        };
+        let raw_at = self.arena.len();
+        let mut index: usize = 0;
+        while index < raw.len() {
+            self.arena.push(raw[index]);
+            index += 1;
+        }
+        self.candidates.push(Candidate {
+            raw_at,
+            raw_len: raw.len(),
+            hash,
+            sender: *sender,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            max_fee: tx.max_fee_per_gas,
+            max_priority_fee: tx.max_priority_fee_per_gas,
+            fee_market: tx.uses_fee_market(),
+            chain_id: tx.chain_id,
+            fastlz_size: fastlz::flz_compress_len(raw),
+            arrival,
+            chain,
+        });
+        self.by_hash.insert(hash, id);
+        let members = &mut self.chains[chain as usize].members;
+        members.push(id);
+        let mut at = members.len() - 1;
+        while at > 0 && self.candidates[members[at - 1] as usize].nonce > tx.nonce {
+            members[at] = members[at - 1];
+            at -= 1;
+        }
+        members[at] = id;
+        Ok(id)
+    }
+
+    pub(crate) fn reset_scan(&mut self) {
+        self.cursor.clear();
+        self.expected.clear();
+        self.heap.clear();
+        let mut index: usize = 0;
+        while index < self.chains.len() {
+            self.cursor.push(0);
+            self.expected.push(0);
+            index += 1;
+        }
+    }
+
+    pub(crate) fn head_of(&self, chain: usize) -> Option<u32> {
+        let position = self.cursor[chain] as usize;
+        if position < self.chains[chain].members.len() {
+            Some(self.chains[chain].members[position])
+        } else {
+            None
+        }
+    }
+
+    fn reject(&mut self, id: u32, reason: RejectReason, counters: &mut ScanCounters) {
+        counters.rejected[reason.ordinal()] += 1;
+        if reason.is_permanent() {
+            let hash = self.candidates[id as usize].hash;
+            self.rejections.insert(&hash, reason);
+        }
+    }
+
+    pub(crate) fn reject_head(
+        &mut self,
+        chain: usize,
+        reason: RejectReason,
+        context: &ScanContext,
+        counters: &mut ScanCounters,
+    ) {
+        match self.head_of(chain) {
+            Some(id) => {
+                self.reject(id, reason, counters);
+                self.cursor[chain] += 1;
+                self.drop_tail(chain, context, counters);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn drop_tail(&mut self, chain: usize, context: &ScanContext, counters: &mut ScanCounters) {
+        loop {
+            let id = match self.head_of(chain) {
+                Some(id) => id,
+                None => return,
+            };
+            if self.candidates[id as usize].arrival > context.visible_until {
+                counters.not_visible += 1;
+            } else {
+                counters.considered += 1;
+                counters.rejected[RejectReason::ChainDropped.ordinal()] += 1;
+            }
+            self.cursor[chain] += 1;
+        }
+    }
+
+    pub(crate) fn count_tail(&self, chain: usize, context: &ScanContext) -> (u32, u32) {
+        let members = &self.chains[chain].members;
+        let mut position = self.cursor[chain] as usize;
+        let mut visible: u32 = 0;
+        let mut hidden: u32 = 0;
+        while position < members.len() {
+            if self.candidates[members[position] as usize].arrival > context.visible_until {
+                hidden += 1;
+            } else {
+                visible += 1;
+            }
+            position += 1;
+        }
+        (visible, hidden)
+    }
+
+    fn static_rejection(&self, id: u32, context: &ScanContext) -> Option<RejectReason> {
+        let candidate = &self.candidates[id as usize];
+        match candidate.chain_id {
+            Some(chain_id) => {
+                if chain_id != context.chain_id {
+                    return Some(RejectReason::ChainIdMismatch);
+                }
+            }
+            None => {}
+        }
+        match context.gas_limit_cap {
+            Some(cap) => {
+                if candidate.gas_limit > cap {
+                    return Some(RejectReason::GasLimitAboveCap);
+                }
+            }
+            None => {}
+        }
+        if candidate.fee_market && candidate.max_fee.lt(candidate.max_priority_fee) {
+            return Some(RejectReason::TipAboveFeeCap);
+        }
+        None
+    }
+
+    pub(crate) fn schedule(&mut self, chain: usize, context: &ScanContext, counters: &mut ScanCounters) {
+        loop {
+            let id = match self.head_of(chain) {
+                Some(id) => id,
+                None => return,
+            };
+            let index = id as usize;
+            if self.candidates[index].arrival > context.visible_until {
+                counters.not_visible += 1;
+                self.cursor[chain] += 1;
+                continue;
+            }
+            counters.considered += 1;
+            if self.rejections.contains(&self.candidates[index].hash) {
+                counters.rejected[RejectReason::Cached.ordinal()] += 1;
+                self.cursor[chain] += 1;
+                continue;
+            }
+            let nonce = self.candidates[index].nonce;
+            let expected = self.expected[chain];
+            if nonce < expected {
+                self.reject(id, RejectReason::NonceTooLow, counters);
+                self.cursor[chain] += 1;
+                continue;
+            }
+            if nonce > expected {
+                self.reject_head(chain, RejectReason::NonceGap, context, counters);
+                return;
+            }
+            match self.static_rejection(id, context) {
+                Some(reason) => {
+                    self.reject_head(chain, reason, context, counters);
+                    return;
+                }
+                None => {}
+            }
+            let tip = match effective_tip(&self.candidates[index], context.base_fee) {
+                Some(tip) => tip,
+                None => {
+                    self.reject_head(chain, RejectReason::FeeCapBelowBaseFee, context, counters);
+                    return;
+                }
+            };
+            let head = Head {
+                tip: if context.by_tip { tip } else { U256::ZERO },
+                arrival: self.candidates[index].arrival,
+                candidate: id,
+                chain: chain as u32,
+            };
+            self.push_head(head, context.by_tip);
+            return;
+        }
+    }
+
+    fn push_head(&mut self, head: Head, by_tip: bool) {
+        self.heap.push(head);
+        let mut at = self.heap.len() - 1;
+        while at > 0 {
+            let parent = (at - 1) / 2;
+            if !ranks_before(&self.heap[at], &self.heap[parent], by_tip) {
+                break;
+            }
+            let moved = self.heap[parent];
+            self.heap[parent] = self.heap[at];
+            self.heap[at] = moved;
+            at = parent;
+        }
+    }
+
+    pub(crate) fn pop_head(&mut self, by_tip: bool) -> Option<Head> {
+        let count = self.heap.len();
+        if count == 0 {
+            return None;
+        }
+        let best = self.heap[0];
+        let last = self.heap[count - 1];
+        let _ = self.heap.pop();
+        let remaining = count - 1;
+        if remaining == 0 {
+            return Some(best);
+        }
+        self.heap[0] = last;
+        let mut at: usize = 0;
+        loop {
+            let left = 2 * at + 1;
+            if left >= remaining {
+                break;
+            }
+            let right = left + 1;
+            let mut child = left;
+            if right < remaining && ranks_before(&self.heap[right], &self.heap[left], by_tip) {
+                child = right;
+            }
+            if !ranks_before(&self.heap[child], &self.heap[at], by_tip) {
+                break;
+            }
+            let moved = self.heap[child];
+            self.heap[child] = self.heap[at];
+            self.heap[at] = moved;
+            at = child;
+        }
+        Some(best)
+    }
+}

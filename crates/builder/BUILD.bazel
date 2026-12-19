@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "builder",
+    deps = [
+        "@rattle//library/std",
+        "//crates/executor",
+        "//crates/evm",
+        "//crates/types",
+        "//crates/chainspec",
+        "//crates/l1fee",
+        "//crates/fastlz",
+        "//crates/u256",
+        "//crates/keccak",
+    ],
+)
+
+rattle_test(
+    name = "builder_test",
+    size = "medium",
+    crate = ":builder",
+)

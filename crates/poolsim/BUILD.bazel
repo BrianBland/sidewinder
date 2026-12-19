@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "poolsim",
+    deps = [
+        "@rattle//library/std",
+        "//crates/builder",
+        "//crates/executor",
+        "//crates/evm",
+        "//crates/types",
+        "//crates/chainspec",
+        "//crates/u256",
+        "//crates/keccak",
+    ],
+)
+
+rattle_test(
+    name = "poolsim_test",
+    size = "medium",
+    crate = ":poolsim",
+)

@@ -1,0 +1,591 @@
+use chainspec::ChainConfig;
+use chainspec::Feature;
+use chainspec::HeaderFields;
+use evm::Address;
+use evm::Database;
+use evm::NativeSet;
+use evm::StateDiff;
+use evm::B256;
+use executor::BlockExecutor;
+use executor::BlockInput;
+use executor::ExecutedReceipt;
+use executor::TxError;
+use executor::TX_GAS_LIMIT_CAP;
+use l1fee::L1BlockInfo;
+use u256::U256;
+
+use crate::pool::effective_tip;
+use crate::pool::Pool;
+use crate::pool::ScanContext;
+use crate::pool::ScanCounters;
+use crate::rejection::RejectReason;
+use crate::rejection::REJECT_REASON_COUNT;
+use crate::seal::BuiltHeader;
+use crate::seal::RootHook;
+
+pub const MIN_TRANSACTION_GAS: u64 = 21_000;
+
+pub trait Clock {
+    fn nanos(&self) -> u64;
+}
+
+pub struct NoClock;
+
+impl Clock for NoClock {
+    fn nanos(&self) -> u64 {
+        0
+    }
+}
+
+pub trait CommitGate {
+    fn begin(&self);
+    fn veto(&self) -> Option<RejectReason>;
+}
+
+pub struct OpenGate;
+
+impl CommitGate for OpenGate {
+    fn begin(&self) {}
+
+    fn veto(&self) -> Option<RejectReason> {
+        None
+    }
+}
+
+pub struct ParentHeader<'a> {
+    pub hash: B256,
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub base_fee: Option<u64>,
+    pub blob_gas_used: Option<u64>,
+    pub extra_data: &'a [u8],
+}
+
+pub struct PayloadAttributes<'a> {
+    pub timestamp: u64,
+    pub prev_randao: B256,
+    pub fee_recipient: Address,
+    pub gas_limit: u64,
+    pub eip1559_denominator: u32,
+    pub eip1559_elasticity: u32,
+    pub min_base_fee: u64,
+    pub parent_beacon_block_root: Option<B256>,
+    pub sequencer_transactions: &'a [&'a [u8]],
+    pub no_tx_pool: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanOrder {
+    TipDescending,
+    Insertion,
+}
+
+#[derive(Clone, Copy)]
+pub struct BuildSettings {
+    pub order: PlanOrder,
+    pub visible_until: u64,
+    pub gas_limit_cap: Option<u64>,
+    pub max_uncompressed_block_size: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StageNanos {
+    pub pre: u64,
+    pub plan: u64,
+    pub exec: u64,
+    pub seal: u64,
+    pub seal_finish: u64,
+    pub seal_transactions_root: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FeeTotals {
+    pub priority: U256,
+    pub base: U256,
+    pub l1: U256,
+    pub operator: U256,
+}
+
+pub struct BuildStats {
+    pub rejected: [u32; REJECT_REASON_COUNT],
+    pub not_visible: u32,
+    pub considered: u32,
+    pub executed: u32,
+    pub included: u32,
+    pub unreached: u32,
+    pub pool_gas_used: u64,
+    pub stages: StageNanos,
+    pub fees: FeeTotals,
+}
+
+impl BuildStats {
+    pub fn rejected_for(&self, reason: RejectReason) -> u32 {
+        self.rejected[reason.ordinal()]
+    }
+
+    pub fn rejected_total(&self) -> u32 {
+        let mut total: u32 = 0;
+        let mut index: usize = 0;
+        while index < REJECT_REASON_COUNT {
+            total += self.rejected[index];
+            index += 1;
+        }
+        total
+    }
+}
+
+pub struct BuiltBlock {
+    pub header: BuiltHeader,
+    pub hash: Option<B256>,
+    pub transaction_bytes: Vec<u8>,
+    pub transaction_spans: Vec<(usize, usize)>,
+    pub sequencer_count: usize,
+    pub included: Vec<u32>,
+    pub receipts: Vec<ExecutedReceipt>,
+    pub state: StateDiff,
+}
+
+impl BuiltBlock {
+    pub fn transaction_count(&self) -> usize {
+        self.transaction_spans.len()
+    }
+
+    pub fn transaction(&self, index: usize) -> &[u8] {
+        let (at, len) = self.transaction_spans[index];
+        &self.transaction_bytes[at..at + len]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildError {
+    UnsupportedFork,
+    ParentBaseFee,
+    Eip1559Params,
+    MissingL1Info,
+    Executor(TxError),
+    SequencerTransaction { index: usize, error: TxError },
+    SequencerVetoed { index: usize, reason: RejectReason },
+}
+
+pub enum Outcome {
+    Sealed(BuiltBlock),
+    Vetoed { candidate: u32, reason: RejectReason },
+    Failed(BuildError),
+}
+
+pub struct BuildResult<D> {
+    pub db: Option<D>,
+    pub outcome: Outcome,
+    pub stats: BuildStats,
+}
+
+fn reason_for(error: TxError) -> RejectReason {
+    match error {
+        TxError::Malformed => RejectReason::Invalid,
+        TxError::UnsupportedFork => RejectReason::Unexecutable,
+        TxError::UnsupportedType => RejectReason::Invalid,
+        TxError::InvalidSignature => RejectReason::Invalid,
+        TxError::ChainIdMismatch => RejectReason::ChainIdMismatch,
+        TxError::GasLimitAboveBlockRemainder => RejectReason::BlockGasLimit,
+        TxError::GasLimitAboveCap => RejectReason::GasLimitAboveCap,
+        TxError::DaFootprintAboveBlockRemainder => RejectReason::DaFootprintLimit,
+        TxError::FeeCapBelowBaseFee => RejectReason::FeeCapBelowBaseFee,
+        TxError::TipAboveFeeCap => RejectReason::TipAboveFeeCap,
+        TxError::IntrinsicGasAboveLimit => RejectReason::IntrinsicGas,
+        TxError::InitcodeTooLarge => RejectReason::InitcodeTooLarge,
+        TxError::NonceMismatch => RejectReason::NonceMismatch,
+        TxError::NonceOverflow => RejectReason::Invalid,
+        TxError::SenderHasCode => RejectReason::SenderHasCode,
+        TxError::InsufficientFunds => RejectReason::InsufficientFunds,
+        TxError::EmptyAuthorizationList => RejectReason::Invalid,
+        TxError::AuthorizationCreate => RejectReason::Invalid,
+        TxError::MissingL1Info => RejectReason::Unexecutable,
+    }
+}
+
+fn empty_stats() -> BuildStats {
+    BuildStats {
+        rejected: [0u32; REJECT_REASON_COUNT],
+        not_visible: 0,
+        considered: 0,
+        executed: 0,
+        included: 0,
+        unreached: 0,
+        pool_gas_used: 0,
+        stages: StageNanos { pre: 0, plan: 0, exec: 0, seal: 0, seal_finish: 0, seal_transactions_root: 0 },
+        fees: FeeTotals { priority: U256::ZERO, base: U256::ZERO, l1: U256::ZERO, operator: U256::ZERO },
+    }
+}
+
+fn failed<D>(db: Option<D>, error: BuildError, stats: BuildStats) -> BuildResult<D> {
+    BuildResult { db, outcome: Outcome::Failed(error), stats }
+}
+
+fn times_gas(price: U256, gas: u64) -> U256 {
+    let (product, carry) = price.mul_u64(gas);
+    if carry != 0 {
+        U256::MAX
+    } else {
+        product
+    }
+}
+
+fn sequencer_l1_info(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
+    if transactions.len() == 0 {
+        return None;
+    }
+    let first = match types::decode(transactions[0]) {
+        Ok(first) => first,
+        Err(_) => return None,
+    };
+    if !first.is_deposit() {
+        return None;
+    }
+    match l1fee::parse_l1_info(first.input()) {
+        Ok(info) => Some(info),
+        Err(_) => None,
+    }
+}
+
+fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
+    stats.rejected = counters.rejected;
+    stats.not_visible = counters.not_visible;
+    stats.considered = counters.considered;
+}
+
+pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
+    config: &ChainConfig,
+    mut db: D,
+    natives: &N,
+    gate: &G,
+    roots: &mut R,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+) -> BuildResult<D> {
+    let mut stats = empty_stats();
+    let fork = config.fork_at(attributes.timestamp);
+    if executor::evm_spec_for(fork).is_none() || !fork.has(Feature::MinBaseFee) {
+        return failed(Some(db), BuildError::UnsupportedFork, stats);
+    }
+    let parent_fields = HeaderFields {
+        timestamp: parent.timestamp,
+        gas_limit: parent.gas_limit,
+        gas_used: parent.gas_used,
+        base_fee_per_gas: parent.base_fee,
+        blob_gas_used: parent.blob_gas_used,
+        extra_data: parent.extra_data,
+    };
+    let base_fee = match config.next_base_fee(&parent_fields, attributes.timestamp) {
+        Some(base_fee) => base_fee,
+        None => return failed(Some(db), BuildError::ParentBaseFee, stats),
+    };
+    let extra_data = match chainspec::encode_jovian_extra_data(
+        attributes.eip1559_denominator,
+        attributes.eip1559_elasticity,
+        config.base_fee_params(attributes.timestamp),
+        attributes.min_base_fee,
+    ) {
+        Some(extra_data) => extra_data,
+        None => return failed(Some(db), BuildError::Eip1559Params, stats),
+    };
+    let l1_info = sequencer_l1_info(attributes.sequencer_transactions);
+    let base_fee_word = U256::from_u64(base_fee);
+    let by_tip = settings.order == PlanOrder::TipDescending;
+    let context = ScanContext {
+        visible_until: settings.visible_until,
+        base_fee: base_fee_word,
+        chain_id: config.chain_id,
+        gas_limit_cap: if fork.has(Feature::TransactionGasLimitCap) { Some(TX_GAS_LIMIT_CAP) } else { None },
+        by_tip,
+    };
+    let mut counters = ScanCounters { rejected: [0u32; REJECT_REASON_COUNT], not_visible: 0, considered: 0 };
+    let use_pool = !attributes.no_tx_pool;
+
+    let plan_started = clock.nanos();
+    pool.reset_scan();
+    if use_pool {
+        let mut chain: usize = 0;
+        while chain < pool.chain_count() {
+            let sender = pool.chain(chain).sender;
+            pool.expected[chain] = match db.basic(&sender) {
+                Some(info) => info.nonce,
+                None => 0,
+            };
+            chain += 1;
+        }
+    }
+    let pre_started = clock.nanos();
+    stats.stages.plan = pre_started - plan_started;
+
+    let number = parent.number + 1;
+    let block = BlockInput {
+        number,
+        timestamp: attributes.timestamp,
+        gas_limit: attributes.gas_limit,
+        base_fee: base_fee_word,
+        coinbase: attributes.fee_recipient,
+        prevrandao: attributes.prev_randao,
+        parent_hash: parent.hash,
+        parent_beacon_block_root: attributes.parent_beacon_block_root,
+        transactions: attributes.sequencer_transactions,
+        senders: None,
+    };
+    let mut block_executor = match BlockExecutor::new(config, db, natives, &block, l1_info) {
+        Ok(block_executor) => block_executor,
+        Err(error) => return failed(None, BuildError::Executor(error), stats),
+    };
+    let mut uncompressed: u64 = 0;
+    let mut sequencer_failure: Option<BuildError> = None;
+    let mut index: usize = 0;
+    while index < attributes.sequencer_transactions.len() {
+        let raw = attributes.sequencer_transactions[index];
+        gate.begin();
+        match block_executor.execute(raw, None) {
+            Ok(()) => {}
+            Err(error) => {
+                sequencer_failure = Some(BuildError::SequencerTransaction { index, error });
+                break;
+            }
+        }
+        match gate.veto() {
+            Some(reason) => {
+                sequencer_failure = Some(BuildError::SequencerVetoed { index, reason });
+                break;
+            }
+            None => {}
+        }
+        uncompressed += raw.len() as u64;
+        if use_pool {
+            match types::decode(raw) {
+                Ok(tx) => {
+                    if tx.is_deposit() {
+                        match pool.chain_index(&tx.from) {
+                            Some(chain) => {
+                                pool.expected[chain as usize] += 1;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        index += 1;
+    }
+    match sequencer_failure {
+        Some(error) => {
+            let (_, db) = block_executor.finish();
+            return failed(Some(db), error, stats);
+        }
+        None => {}
+    }
+    let sequencer_gas_used = block_executor.gas_used();
+    let schedule_started = clock.nanos();
+    stats.stages.pre = schedule_started - pre_started;
+
+    if use_pool {
+        let mut chain: usize = 0;
+        while chain < pool.chain_count() {
+            pool.schedule(chain, &context, &mut counters);
+            chain += 1;
+        }
+    }
+    let exec_started = clock.nanos();
+    stats.stages.plan += exec_started - schedule_started;
+
+    let gas_limit = match settings.gas_limit_cap {
+        Some(cap) => {
+            if cap < attributes.gas_limit {
+                cap
+            } else {
+                attributes.gas_limit
+            }
+        }
+        None => attributes.gas_limit,
+    };
+    let operator_fee_active = fork.has(Feature::OperatorFee);
+    let da_footprint_active = fork.has(Feature::DaFootprint);
+    let mut included: Vec<u32> = Vec::new();
+    let mut vetoed: Option<(u32, RejectReason)> = None;
+    loop {
+        if gas_limit.saturating_sub(block_executor.gas_used()) < MIN_TRANSACTION_GAS {
+            break;
+        }
+        let head = match pool.pop_head(by_tip) {
+            Some(head) => head,
+            None => break,
+        };
+        let chain = head.chain as usize;
+        let id = head.candidate;
+        let gas_remaining = gas_limit - block_executor.gas_used();
+        if pool.candidate(id).gas_limit > gas_remaining {
+            pool.reject_head(chain, RejectReason::BlockGasLimit, &context, &mut counters);
+            continue;
+        }
+        let info = match &l1_info {
+            Some(info) => info,
+            None => {
+                pool.reject_head(chain, RejectReason::Unexecutable, &context, &mut counters);
+                continue;
+            }
+        };
+        let fastlz_size = pool.candidate(id).fastlz_size;
+        if da_footprint_active {
+            let footprint = l1fee::da_footprint_from_fastlz_size(fastlz_size, info.da_footprint_gas_scalar);
+            if footprint > gas_limit.saturating_sub(block_executor.da_footprint_used()) {
+                pool.reject_head(chain, RejectReason::DaFootprintLimit, &context, &mut counters);
+                continue;
+            }
+        }
+        let raw_len = pool.candidate(id).raw_len as u64;
+        match settings.max_uncompressed_block_size {
+            Some(limit) => {
+                if uncompressed.saturating_add(raw_len) > limit {
+                    pool.reject_head(chain, RejectReason::UncompressedSizeLimit, &context, &mut counters);
+                    continue;
+                }
+            }
+            None => {}
+        }
+        let sender = pool.candidate(id).sender;
+        gate.begin();
+        match block_executor.execute(pool.raw(id), Some(&sender)) {
+            Ok(()) => {}
+            Err(error) => {
+                pool.reject_head(chain, reason_for(error), &context, &mut counters);
+                continue;
+            }
+        }
+        stats.executed += 1;
+        match gate.veto() {
+            Some(reason) => {
+                let hash = pool.candidate(id).hash;
+                pool.rejections_mut().insert(&hash, reason);
+                counters.rejected[reason.ordinal()] += 1;
+                vetoed = Some((id, reason));
+                break;
+            }
+            None => {}
+        }
+        let receipts = block_executor.receipts();
+        let gas_used = receipts[receipts.len() - 1].gas_used;
+        let tip = match effective_tip(pool.candidate(id), base_fee_word) {
+            Some(tip) => tip,
+            None => U256::ZERO,
+        };
+        stats.fees.priority = stats.fees.priority.add(times_gas(tip, gas_used));
+        stats.fees.base = stats.fees.base.add(times_gas(base_fee_word, gas_used));
+        let l1_fee = l1fee::l1_data_fee_from_fastlz_size(info, pool.raw(id), fastlz_size);
+        stats.fees.l1 = stats.fees.l1.add(U256::from_be_bytes(&l1_fee));
+        if operator_fee_active {
+            stats.fees.operator = stats.fees.operator.add(U256::from_u128(l1fee::operator_fee(info, gas_used, fork)));
+        }
+        uncompressed += raw_len;
+        included.push(id);
+        pool.expected[chain] = pool.candidate(id).nonce + 1;
+        pool.cursor[chain] += 1;
+        pool.schedule(chain, &context, &mut counters);
+    }
+    loop {
+        let head = match pool.pop_head(by_tip) {
+            Some(head) => head,
+            None => break,
+        };
+        let (visible, hidden) = pool.count_tail(head.chain as usize, &context);
+        stats.unreached += visible;
+        counters.considered += visible - 1;
+        counters.not_visible += hidden;
+    }
+    absorb(&mut stats, &counters);
+    stats.included = included.len() as u32;
+    stats.pool_gas_used = block_executor.gas_used() - sequencer_gas_used;
+    let seal_started = clock.nanos();
+    stats.stages.exec = seal_started - exec_started;
+
+    let (output, db) = block_executor.finish();
+    let finished = clock.nanos();
+    stats.stages.seal_finish = finished - seal_started;
+    match vetoed {
+        Some((candidate, reason)) => {
+            return BuildResult { db: Some(db), outcome: Outcome::Vetoed { candidate, reason }, stats };
+        }
+        None => {}
+    }
+    let sequencer_count = attributes.sequencer_transactions.len();
+    let total = sequencer_count + included.len();
+    let mut items: Vec<&[u8]> = Vec::with_capacity(total);
+    let mut total_bytes: usize = 0;
+    index = 0;
+    while index < sequencer_count {
+        items.push(attributes.sequencer_transactions[index]);
+        total_bytes += attributes.sequencer_transactions[index].len();
+        index += 1;
+    }
+    index = 0;
+    while index < included.len() {
+        let raw = pool.raw(included[index]);
+        items.push(raw);
+        total_bytes += raw.len();
+        index += 1;
+    }
+    let root_started = clock.nanos();
+    let transactions_root = types::ordered_trie_root(items.as_slice());
+    stats.stages.seal_transactions_root = clock.nanos() - root_started;
+    let mut transaction_bytes: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut transaction_spans: Vec<(usize, usize)> = Vec::with_capacity(total);
+    index = 0;
+    while index < items.len() {
+        let item = items[index];
+        transaction_spans.push((transaction_bytes.len(), item.len()));
+        let mut at: usize = 0;
+        while at < item.len() {
+            transaction_bytes.push(item[at]);
+            at += 1;
+        }
+        index += 1;
+    }
+    let sealed_roots = roots.roots(&output.state);
+    let mut header = BuiltHeader {
+        parent_hash: parent.hash,
+        beneficiary: attributes.fee_recipient,
+        state_root: [0u8; 32],
+        transactions_root,
+        receipts_root: output.receipts_root,
+        logs_bloom: output.logs_bloom,
+        number,
+        gas_limit: attributes.gas_limit,
+        gas_used: output.gas_used,
+        timestamp: attributes.timestamp,
+        extra_data,
+        mix_hash: attributes.prev_randao,
+        base_fee,
+        withdrawals_root: [0u8; 32],
+        blob_gas_used: output.blob_gas_used,
+        parent_beacon_block_root: attributes.parent_beacon_block_root,
+    };
+    let hash = match sealed_roots {
+        Some(sealed) => {
+            header.state_root = sealed.state_root;
+            header.withdrawals_root = sealed.withdrawals_root;
+            Some(header.hash())
+        }
+        None => None,
+    };
+    let built = BuiltBlock {
+        header,
+        hash,
+        transaction_bytes,
+        transaction_spans,
+        sequencer_count,
+        included,
+        receipts: output.receipts,
+        state: output.state,
+    };
+    stats.stages.seal = clock.nanos() - seal_started;
+    BuildResult { db: Some(db), outcome: Outcome::Sealed(built), stats }
+}
