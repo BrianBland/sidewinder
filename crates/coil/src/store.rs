@@ -337,7 +337,7 @@ fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
 }
 
 fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
-    let from = match wal::open_segment(base, seq)? {
+    let from = match wal::open_segment_with(base, seq, O_RDONLY)? {
         Some(fd) => fd,
         None => return Ok(false),
     };

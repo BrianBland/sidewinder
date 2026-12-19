@@ -29,8 +29,12 @@ pub fn segment_path(prefix: &[u8], seq: u64) -> Vec<u8> {
 }
 
 pub fn open_segment(prefix: &[u8], seq: u64) -> Result<Option<i32>, Error> {
+    open_segment_with(prefix, seq, O_RDWR)
+}
+
+pub fn open_segment_with(prefix: &[u8], seq: u64, access: i64) -> Result<Option<i32>, Error> {
     let path = segment_path(prefix, seq);
-    match sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0) {
+    match sys::file::openat(AT_FDCWD, path.as_slice(), access | O_CLOEXEC, 0) {
         Ok(fd) => {
             let mut header = [0u8; 16];
             let got = read_full(fd, header.as_mut_slice(), 0)?;

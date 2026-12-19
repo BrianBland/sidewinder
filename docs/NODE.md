@@ -15,20 +15,20 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - Tests: header vector from mainnet 72131931 (`vectors/gen.py`, self-certified by keccak == block hash), overlay shadowing, destroy/recreate, body split.
 
 ## Driver `tools/node` (rustc stand-in)
-- `run.py`: builds under `$SW_NODE_DIR` (default `~/work/sidewinder-node/build`), reads `eth_syncing`, refuses to run unless Execution == AccountHashing == StorageHashing == anchor, passes anchor number/hash/timestamp plus bootnodes and trusted peers, re-checks the Execution stage after the run.
+- `run.py`: builds under `$SW_NODE_DIR`, reads `eth_syncing`, refuses to run unless Execution == AccountHashing == StorageHashing == anchor, passes anchor number/hash/timestamp plus bootnodes and trusted peers, re-checks the Execution stage after the run.
 - `driver.rs`: single thread. elnet `poll`, tip = max `latest_block` over accepted eth/69 statuses, `start_backfill(anchor+1, min(tip, anchor+count), None)`, executes queued blocks in 30 ms slices between polls. Fetch validation shares the thread, so execution is slow until the fetch completes.
 - State source today: `Rpc` backing = lazy `eth_getBalance`/`eth_getTransactionCount`/`eth_getCode`/`eth_getStorageAt` at tag `latest` over one keep-alive socket. Valid only while reth sits in MerkleExecute with plain state frozen at the anchor (history indices end earlier, so `latest` reads plain state). This is an oracle read, a stand-in for the coil snapshot, and it bounds throughput.
 - Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `P` progress every 5 s, `T`/`W` per-tx summary and raw receipts/body on mismatch, `F` final counters. Exit 1 on any mismatch or error; execution halts at the first one.
 
 ## Commands
 ```
-python3 -I tools/node/run.py --count 3000 --duration 300 --log ~/work/sidewinder-node/run.log
+python3 -I tools/node/run.py --count 3000 --duration 300 --log run.log
 python3 -I tools/node/run.py --build-only
 python3 -I crates/node/vectors/gen.py
-SW_RUSTC_DIR=~/work/sidewinder-node/rustc-gate python3 -I tools/rustc_check.py node native
+python3 -I tools/rustc_check.py node native
 ```
 
-## Measured (2026-12-18, shared 32-core box, load 100-180, rustc release, target-cpu=native)
+## Measured (2026-12-18, loaded shared host, rustc release, target-cpu=native)
 - Run A: anchor 72131931, 300 s budget. 1270 consecutive blocks 72131932..72133201 verified (gas, receipts root, bloom, blob gas), 44286 txs, 6285.0 Mgas, 0 mismatches.
 - Wall: 4.3 blocks/s, 21.3 Mgas/s. Execute loop 288.2 s, of which 261.3 s inside 208966 backing RPC calls (1.25 ms each under load). Excluding backing reads: about 27 s, about 47 blocks/s, about 233 Mgas/s (derived, not separately timed).
 - Backing reads: 19773 accounts, 149647 slots, 4374 codes.
@@ -42,7 +42,7 @@ SW_RUSTC_DIR=~/work/sidewinder-node/rustc-gate python3 -I tools/rustc_check.py n
 - Fix: both methods implemented on `BaseNatives` (fixed warm list; target/storage address split; refund passed through). Regression test `mainnet_token_address_is_native_but_not_prewarmed`.
 
 ## Next
-1. `Backing` over coil (`Store::account`/`storage`/`code`) once `~/work/coil/mainnet-72131931.READY` exists. The snapshot is 1.3 TB on ext4 (no reflink): no copy. coil opens files `O_RDWR|O_CREAT`, truncates `.code` to the meta length and writes extents directly, so it needs a read-only open mode before pointing it at the original.
-2. State root: rootd needs prior blocks committed to the store it reads; with a read-only snapshot that means a private WAL plus never-checkpointed pool, or rootd reading through an overlay.
+1. `Backing` over coil (`Store::account`/`storage`/`code`) via `Store::open_overlay(snapshot, top)`: the verified snapshot stays read-only, blocks commit into the overlay.
+2. State root: rootd applies each block's ChangeSet against the same overlay store; compare with the header root.
 3. Persist the overlay (restart currently replays from the anchor). Move network polling off the execute thread; prefetch backing reads.
 4. clnet tip following with per-block latency; Rattle o3 `rattle_binary`.

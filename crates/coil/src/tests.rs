@@ -1063,6 +1063,28 @@ fn file_digest(name: &[u8]) -> [u8; 32] {
     }
 }
 
+fn base_names(prefix: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for suffix in [".pages", ".code", ".meta", ".journal", ".dwb"] {
+        out.push(crate::io::path(prefix, suffix.as_bytes()));
+    }
+    let mut seq = 1u64;
+    while seq < 64 {
+        out.push(wal::segment_path(prefix, seq));
+        seq += 1;
+    }
+    out
+}
+
+fn set_mode(prefix: &[u8], mode: u32) {
+    for name in base_names(prefix) {
+        if let Ok(fd) = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
+            sysraw::file::fchmod(fd, mode).unwrap();
+            sys::file::close(fd).unwrap();
+        }
+    }
+}
+
 fn digest(prefix: &[u8]) -> Vec<[u8; 32]> {
     let mut out = Vec::new();
     for suffix in [".pages", ".code", ".meta", ".journal", ".dwb"] {
@@ -1116,6 +1138,7 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     drop(store);
     let base_model = model.clone();
     let before = digest(base.as_slice());
+    set_mode(base.as_slice(), 0o444);
     let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
     assert_eq!(store.lsn(), 254);
     assert_eq!(store.head(), block_info(254));
@@ -1164,6 +1187,7 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     assert!(out == base_code);
     drop(store);
     assert!(digest(base.as_slice()) == before);
+    set_mode(base.as_slice(), 0o644);
     assert_eq!(Store::open(top.as_slice(), config).err(), Some(Error::Corrupt(CORRUPT_BASE)));
     assert_eq!(Store::create(base.as_slice(), config).err(), Some(Error::Exists));
     let mut original = Store::open(base.as_slice(), config).unwrap();

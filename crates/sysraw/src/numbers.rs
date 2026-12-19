@@ -22,6 +22,7 @@ pub const SYS_GETSOCKNAME: i64 = 51;
 pub const SYS_SETSOCKOPT: i64 = 54;
 pub const SYS_GETSOCKOPT: i64 = 55;
 pub const SYS_FSYNC: i64 = 74;
+pub const SYS_FCHMOD: i64 = 91;
 pub const SYS_FTRUNCATE: i64 = 77;
 pub const SYS_PRCTL: i64 = 157;
 pub const SYS_GETTID: i64 = 186;

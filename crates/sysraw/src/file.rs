@@ -1,4 +1,4 @@
-use crate::errno::{Errno, check};
+use crate::errno::{Errno, check, check_unit};
 use crate::numbers::*;
 use crate::raw;
 
@@ -42,4 +42,8 @@ pub fn seek_hole(fd: i32, offset: u64) -> Result<u64, Errno> {
 
 pub fn size(fd: i32) -> Result<u64, Errno> {
     lseek(fd, 0, SEEK_END)
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> Result<(), Errno> {
+    check_unit(unsafe { raw::syscall2(SYS_FCHMOD, fd as i64, mode as i64) })
 }

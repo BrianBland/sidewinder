@@ -20,6 +20,14 @@ impl Rng {
         mix(self.0)
     }
 
+    fn bytes32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for lane in 0..4 {
+            out[lane * 8..lane * 8 + 8].copy_from_slice(&self.next().to_le_bytes());
+        }
+        out
+    }
+
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
@@ -110,8 +118,15 @@ fn store_config(pool_pages: usize) -> coil::Config {
     config
 }
 
-fn open_store(prefix: &str, pool_pages: usize) -> Store {
-    Store::open(prefix.as_bytes(), store_config(pool_pages)).expect("open store")
+fn open_store(prefix: &str, overlay: &str, pool_pages: usize) -> Store {
+    let started = Instant::now();
+    let store = if overlay.is_empty() {
+        Store::open(prefix.as_bytes(), store_config(pool_pages)).expect("open store")
+    } else {
+        Store::open_overlay(prefix.as_bytes(), overlay.as_bytes(), store_config(pool_pages)).expect("open overlay")
+    };
+    println!("store open {:.2}s layered_pages {}", started.elapsed().as_secs_f64(), store.layered_pages());
+    store
 }
 
 fn root_config(args: &Args) -> Config {
@@ -152,7 +167,7 @@ fn shard_bounds(shard: usize, shards: usize) -> ([u8; 32], Option<[u8; 32]>) {
     (start, Some(end))
 }
 
-fn build_state(prefix: &str, store: &mut Store, config: Config, threads: usize, block: u64) -> RootState {
+fn build_state(prefix: &str, overlay: &str, store: &mut Store, config: Config, threads: usize, block: u64) -> RootState {
     let started = Instant::now();
     if threads <= 1 || !config.eager_storage {
         let state = RootState::build(store, config, block).expect("build");
@@ -164,15 +179,16 @@ fn build_state(prefix: &str, store: &mut Store, config: Config, threads: usize, 
     let slots = Arc::new(AtomicU64::new(0));
     let tries = Arc::new(AtomicU64::new(0));
     let mut workers = Vec::new();
-    for _ in 0..threads {
+    for index in 0..threads {
         let next = next.clone();
+        let overlay = if overlay.is_empty() { String::new() } else { format!("{}.w{}", overlay, index) };
         let slots = slots.clone();
         let tries = tries.clone();
         let prefix = prefix.to_string();
         let mut worker_config = config;
         worker_config.arena_bytes = config.arena_bytes;
         workers.push(std::thread::spawn(move || {
-            let mut store = open_store(&prefix, 1 << 16);
+            let mut store = open_store(&prefix, &overlay, 1 << 16);
             let mut state = RootState::empty(worker_config).expect("worker arena");
             loop {
                 let shard = next.fetch_add(16, Ordering::Relaxed);
@@ -576,7 +592,7 @@ fn synth(args: &Args) {
         std::io::stdout().flush().unwrap();
     }
     store.checkpoint().expect("checkpoint");
-    let mut state = build_state(&prefix, &mut store, config, threads, block);
+    let mut state = build_state(&prefix, "", &mut store, config, threads, block);
     report_state("built", &state);
     let started = Instant::now();
     state.save(prefix.as_bytes()).expect("save");
@@ -649,7 +665,7 @@ fn synth(args: &Args) {
     store.checkpoint().expect("checkpoint");
     let mut rebuilt_config = config;
     rebuilt_config.account_hint = 0;
-    let rebuilt = build_state(&prefix, &mut store, rebuilt_config, threads, block);
+    let rebuilt = build_state(&prefix, "", &mut store, rebuilt_config, threads, block);
     let same = rebuilt.root() == state.root();
     println!("rebuild from leaves equals incremental root: {}", same);
     println!("RESULT {}", if same && all_ok { "ok" } else { "FAILED" });
@@ -728,7 +744,8 @@ fn bench(args: &Args) {
     let do_commit = args.number("commit", 0) == 1;
     let write_percent = args.number("write-percent", 100);
     let config = root_config(args);
-    let mut store = open_store(&prefix, (args.number("pool-gb", 8) as usize) << 18);
+    let overlay = args.text("overlay", "");
+    let mut store = open_store(&prefix, &overlay, (args.number("pool-gb", 8) as usize) << 18);
     let head = store.head();
     println!("store head {} hash 0x{} account_buckets {}", head.number, hex(&head.hash), store.account_buckets());
     let mut state = if args.number("load", 0) == 1 {
@@ -737,7 +754,7 @@ fn bench(args: &Args) {
         println!("snapshot load {:.2}s", started.elapsed().as_secs_f64());
         state
     } else {
-        build_state(&prefix, &mut store, config, threads, head.number)
+        build_state(&prefix, &overlay, &mut store, config, threads, head.number)
     };
     report_state("built", &state);
     let stats = state.stats();
@@ -905,7 +922,7 @@ fn micro(args: &Args) {
     println!("hash builder 70B leaves {:.0} ns per leaf ({})", started.elapsed().as_secs_f64() * 1e9 / rounds as f64, root[0]);
     let prefix = args.text("store", "");
     if prefix.len() > 0 {
-        let mut store = open_store(&prefix, 1 << 19);
+        let mut store = open_store(&prefix, &args.text("overlay", ""), 1 << 19);
         for pass in 0..2 {
             let started = Instant::now();
             let mut count = 0u64;
@@ -950,6 +967,36 @@ fn micro(args: &Args) {
     }
 }
 
+fn open_probe(args: &Args) {
+    let prefix = args.text("store", "");
+    let mut store = open_store(&prefix, &args.text("overlay", ""), (args.number("pool-gb", 1) as usize) << 18);
+    let head = store.head();
+    println!("head {} hash 0x{} lsn {} checkpoint {} account_buckets {}", head.number, hex(&head.hash), store.lsn(), store.checkpoint_lsn(), store.account_buckets());
+    let mut rng = Rng(args.number("seed", 3));
+    let probes = args.number("probes", 10_000);
+    let started = Instant::now();
+    let mut found = 0u64;
+    let mut code_bytes = 0u64;
+    let mut code = Vec::new();
+    for _ in 0..probes {
+        let start = rng.bytes32();
+        let mut hit: Option<AccountValue> = None;
+        store.scan_accounts(&start, None, |_, value| { hit = Some(*value); false }).unwrap();
+        if let Some(value) = hit {
+            found += 1;
+            if value.code_hash != coil::EMPTY_CODE_HASH {
+                assert!(store.code(&value.code_hash, &mut code).unwrap());
+                assert!(keccak::keccak256(code.as_slice()) == value.code_hash);
+                code_bytes += code.len() as u64;
+            }
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    println!("probes {} found {} code_bytes {} {:.1} us per probe", probes, found, code_bytes, elapsed * 1e6 / probes as f64);
+    let stats = store.stats();
+    println!("page_reads {} code_reads {} layered_pages {}", stats.page_reads, stats.code_reads, store.layered_pages());
+}
+
 fn main() {
     let (mode, args) = Args::parse();
     if mode == "synth" {
@@ -958,6 +1005,8 @@ fn main() {
         bench(&args);
     } else if mode == "micro" {
         micro(&args);
+    } else if mode == "open" {
+        open_probe(&args);
     } else {
         eprintln!("usage: rootd_driver synth|bench --flag value ...");
         std::process::exit(2);

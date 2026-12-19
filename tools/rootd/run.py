@@ -79,17 +79,12 @@ def write_keys(path, limit):
     return len(names)
 
 
-def shadow(prefix):
-    directory = os.path.join(WORK, "shadow-" + os.path.basename(os.path.dirname(prefix)))
+def overlay(prefix):
+    directory = os.path.join(WORK, "overlay-" + os.path.basename(os.path.dirname(prefix)))
     os.makedirs(directory, exist_ok=True)
-    twin = os.path.join(directory, os.path.basename(prefix))
     for name in os.listdir(directory):
         os.unlink(os.path.join(directory, name))
-    for suffix in (".pages", ".code"):
-        os.symlink(prefix + suffix, twin + suffix)
-    with open(prefix + ".meta", "rb") as source, open(twin + ".meta", "wb") as target:
-        target.write(source.read())
-    return twin
+    return os.path.join(directory, os.path.basename(prefix))
 
 
 def take(arguments, name, default):
@@ -103,7 +98,7 @@ def take(arguments, name, default):
 
 def main():
     arguments = sys.argv[1:]
-    if not arguments or arguments[0] not in ("synth", "bench", "build"):
+    if not arguments or arguments[0] not in ("synth", "bench", "build", "open"):
         sys.exit("usage: run.py build | synth --out PREFIX ... | bench --store PREFIX [--header BLOCK] [--key-blocks N] ...")
     mode = arguments.pop(0)
     binary = build()
@@ -111,10 +106,12 @@ def main():
         print(binary)
         return
     command = [binary, mode]
+    if mode in ("bench", "open"):
+        at = arguments.index("--store")
+        arguments[at + 1] = os.path.expanduser(arguments[at + 1])
+        if take(arguments, "--overlay", "1") == "1":
+            command += ["--overlay", overlay(arguments[at + 1])]
     if mode == "bench":
-        if take(arguments, "--shadow", "1") == "1":
-            at = arguments.index("--store")
-            arguments[at + 1] = shadow(os.path.expanduser(arguments[at + 1]))
         header = take(arguments, "--header", None)
         if header is not None:
             command += ["--expected", rpc("eth_getBlockByNumber", [hex(int(header)), False])["stateRoot"]]
