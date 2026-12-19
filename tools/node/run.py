@@ -111,6 +111,7 @@ def main():
     parser.add_argument("--sieve-mb", type=int, default=0)
     parser.add_argument("--sieve-step", type=int, default=16)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
+    parser.add_argument("--parallel-toggle-s", type=int, default=0)
     parser.add_argument("--checkpoint-pages", type=int, default=0)
     parser.add_argument("--keepalive-toggle-s", type=int, default=0)
     parser.add_argument("--lookahead", type=int, default=0)
@@ -167,6 +168,8 @@ def main():
         command.extend(["--probe-rounds", str(args.probe_rounds)])
     if args.parallel:
         command.extend(["--parallel", str(args.parallel)])
+    if args.parallel_toggle_s:
+        command.extend(["--parallel-toggle-s", str(args.parallel_toggle_s)])
     if args.miss_profile:
         command.append("--miss-profile")
     if args.sync_checkpoints:

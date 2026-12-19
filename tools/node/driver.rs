@@ -311,6 +311,8 @@ struct CoilRun {
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
     sieve_toggle_s: u64,
+    parallel_toggle_s: u64,
+    parallel_set: usize,
     sieve_on: bool,
     sieve_epoch: u64,
     probe_rounds: u32,
@@ -457,6 +459,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         miss_mix: HashMap::new(),
         sieve_step: 16,
         sieve_toggle_s: 0,
+        parallel_toggle_s: 0,
+        parallel_set: 0,
         sieve_on: true,
         sieve_epoch: now_ns(),
         probe_rounds,
@@ -650,6 +654,14 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
         run.sieve_on = on;
         run.store.sieve_answering(on);
     }
+    if run.parallel_toggle_s > 0 {
+        let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.parallel_toggle_s) % 2 == 0;
+        let workers = if on { run.parallel_set } else { 0 };
+        if workers != run.parallel {
+            eprintln!("I\tparallel\tworkers={}", workers);
+        }
+        run.parallel = workers;
+    }
     let (report, diff) = {
         if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
             let probe_began = now_ns();
@@ -842,6 +854,7 @@ fn main() {
     let mut sieve_mb: usize = 0;
     let mut sieve_step: usize = 16;
     let mut sieve_toggle_s: u64 = 0;
+    let mut parallel_toggle_s: u64 = 0;
     let mut checkpoint_pages: usize = 0;
     let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
@@ -879,6 +892,7 @@ fn main() {
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
+            "--parallel-toggle-s" => parallel_toggle_s = value().parse().expect("parallel toggle"),
             "--checkpoint-pages" => checkpoint_pages = value().parse().expect("checkpoint pages"),
             "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
@@ -902,6 +916,8 @@ fn main() {
         run.sieve_step = sieve_step;
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
+        run.parallel_set = parallel;
+        run.parallel_toggle_s = parallel_toggle_s;
         run.lookahead = lookahead;
         if parallel > 0 && lookahead > 0 {
             start_warmers(&mut run, chain, lookahead as usize, warm_workers);
@@ -1235,11 +1251,11 @@ fn main() {
                             gossip_executed += 1;
                             gossip_lags.push(wall.saturating_sub(block.received_ms));
                             slot_lags.push(wall.saturating_sub(block.slot_ms));
-                            let sieve_tag = match coil_run.as_ref() {
-                                Some(run) => run.sieve_on as u8,
-                                None => 0,
+                            let (sieve_tag, workers_tag) = match coil_run.as_ref() {
+                                Some(run) => (run.sieve_on as u8, run.parallel),
+                                None => (0, 0),
                             };
-                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag).unwrap();
+                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag).unwrap();
                             if let Some(run) = coil_run.as_ref() {
                                 let ms = |nanos: u64| nanos as f64 / 1e6;
                                 writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5]).unwrap();
@@ -1342,7 +1358,7 @@ fn main() {
         let mp = &run.profile;
         println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
         let ps = run.parked.stats();
-        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2}", run.parallel, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64);
+        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64);
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
         println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
