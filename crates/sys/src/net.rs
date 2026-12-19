@@ -142,3 +142,84 @@ pub fn sockaddr_port(address: &[u8]) -> Option<u16> {
     }
     Some(u16::from_be_bytes([address[SOCKADDR_IN_PORT], address[SOCKADDR_IN_PORT + 1]]))
 }
+
+pub const POLLFD_SIZE: usize = 8;
+
+pub fn pollfd(fd: i32, events: i64) -> [u8; POLLFD_SIZE] {
+    let mut entry = [0u8; POLLFD_SIZE];
+    let fd_bytes = fd.to_le_bytes();
+    let event_bytes = (events as u16).to_le_bytes();
+    entry[0] = fd_bytes[0];
+    entry[1] = fd_bytes[1];
+    entry[2] = fd_bytes[2];
+    entry[3] = fd_bytes[3];
+    entry[4] = event_bytes[0];
+    entry[5] = event_bytes[1];
+    entry
+}
+
+pub fn pollfd_revents(entry: &[u8; POLLFD_SIZE]) -> i64 {
+    (entry[6] as i64) | ((entry[7] as i64) << 8)
+}
+
+pub fn poll(entries: &mut [[u8; POLLFD_SIZE]], timeout_ms: i32) -> Result<usize, Errno> {
+    let pointer = if entries.len() == 0 { 0 } else { entries[0].as_mut_slice().as_mut_ptr() as usize as i64 };
+    match check(unsafe { raw::syscall3(SYS_POLL, pointer, entries.len() as i64, timeout_ms as i64) }) {
+        Ok(ready) => Ok(ready as usize),
+        Err(errno) => Err(errno),
+    }
+}
+
+pub fn send(fd: i32, data: &[u8], flags: i64) -> Result<usize, Errno> {
+    match check(unsafe {
+        raw::syscall6(SYS_SENDTO, fd as i64, data.as_ptr() as usize as i64, data.len() as i64, flags, 0, 0)
+    }) {
+        Ok(count) => Ok(count as usize),
+        Err(errno) => Err(errno),
+    }
+}
+
+pub fn recv(fd: i32, buffer: &mut [u8], flags: i64) -> Result<usize, Errno> {
+    match check(unsafe {
+        raw::syscall6(SYS_RECVFROM, fd as i64, buffer.as_mut_ptr() as usize as i64, buffer.len() as i64, flags, 0, 0)
+    }) {
+        Ok(count) => Ok(count as usize),
+        Err(errno) => Err(errno),
+    }
+}
+
+pub fn sendto(fd: i32, data: &[u8], flags: i64, address: &[u8]) -> Result<usize, Errno> {
+    match check(unsafe {
+        raw::syscall6(
+            SYS_SENDTO,
+            fd as i64,
+            data.as_ptr() as usize as i64,
+            data.len() as i64,
+            flags,
+            address.as_ptr() as usize as i64,
+            address.len() as i64,
+        )
+    }) {
+        Ok(count) => Ok(count as usize),
+        Err(errno) => Err(errno),
+    }
+}
+
+pub fn recvfrom(fd: i32, buffer: &mut [u8], flags: i64, address: &mut [u8]) -> Result<(usize, usize), Errno> {
+    let mut len = [address.len() as u32; 1];
+    let result = unsafe {
+        raw::syscall6(
+            SYS_RECVFROM,
+            fd as i64,
+            buffer.as_mut_ptr() as usize as i64,
+            buffer.len() as i64,
+            flags,
+            address.as_mut_ptr() as usize as i64,
+            len.as_mut_slice().as_mut_ptr() as usize as i64,
+        )
+    };
+    match check(result) {
+        Ok(count) => Ok((count as usize, len[0] as usize)),
+        Err(errno) => Err(errno),
+    }
+}
