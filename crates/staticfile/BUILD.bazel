@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "staticfile",
+    deps = [
+        "@rattle//library/std",
+        "//crates/mdbx",
+        "//crates/rlp",
+        "//crates/sys",
+        "//crates/types",
+        "//crates/zstd",
+    ],
+)
+
+rattle_test(
+    name = "staticfile_test",
+    size = "small",
+    crate = ":staticfile",
+)
