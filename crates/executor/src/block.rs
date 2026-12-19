@@ -1,0 +1,301 @@
+use chainspec::ChainConfig;
+use chainspec::Feature;
+use evm::Address;
+use evm::BlockEnv;
+use evm::Database;
+use evm::Env;
+use evm::Journal;
+use evm::Machine;
+use evm::Message;
+use evm::NativeSet;
+use evm::StateDiff;
+use evm::TxEnv;
+use evm::B256;
+use l1fee::L1BlockInfo;
+use precompiles::BasePrecompiles;
+use u256::U256;
+
+use crate::receipt::bloom_of;
+use crate::receipt::receipts_root;
+use crate::receipt::ExecutedReceipt;
+use crate::transaction::evm_spec_for;
+use crate::transaction::execute_transaction;
+use crate::transaction::recover_sender;
+use crate::transaction::BlockContext;
+use crate::transaction::TxError;
+
+pub const SYSTEM_ADDRESS: Address = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xfe,
+];
+pub const BEACON_ROOTS_ADDRESS: Address = [
+    0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22, 0xd0, 0xbe, 0xac,
+    0x02,
+];
+pub const HISTORY_STORAGE_ADDRESS: Address = [
+    0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29,
+    0x35,
+];
+pub const SYSTEM_CALL_GAS_LIMIT: u64 = 30_000_000;
+
+pub struct BlockInput<'a> {
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub base_fee: U256,
+    pub coinbase: Address,
+    pub prevrandao: B256,
+    pub parent_hash: B256,
+    pub parent_beacon_block_root: Option<B256>,
+    pub transactions: &'a [&'a [u8]],
+    pub senders: Option<&'a [Address]>,
+}
+
+pub struct BlockOutput {
+    pub receipts: Vec<ExecutedReceipt>,
+    pub gas_used: u64,
+    pub blob_gas_used: Option<u64>,
+    pub logs_bloom: [u8; 256],
+    pub receipts_root: B256,
+    pub state: StateDiff,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlockError {
+    pub transaction_index: usize,
+    pub error: TxError,
+}
+
+fn system_call<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    natives: &N,
+    target: &Address,
+    input: &[u8],
+) {
+    let target_account = journal.load_account(target);
+    if journal.code(target_account).is_empty() {
+        return;
+    }
+    let env = Env {
+        chain_id: context.chain_id,
+        block: context.block.clone(),
+        tx: TxEnv { origin: SYSTEM_ADDRESS, gas_price: U256::ZERO, blob_hashes: Vec::new() },
+    };
+    let message = Message {
+        caller: SYSTEM_ADDRESS,
+        to: Some(*target),
+        value: U256::ZERO,
+        input,
+        gas_limit: SYSTEM_CALL_GAS_LIMIT,
+    };
+    let _ = machine.transact(journal, &env, &context.precompiles, natives, &message);
+    let _ = journal.take_logs();
+    journal.end_tx();
+}
+
+pub struct BlockExecutor<'a, D, N> {
+    context: BlockContext,
+    natives: &'a N,
+    machine: Machine,
+    journal: Journal<D>,
+    receipts: Vec<ExecutedReceipt>,
+    gas_used: u64,
+    da_footprint_used: u64,
+    logs_bloom: [u8; 256],
+}
+
+fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
+    if transactions.len() == 0 {
+        return None;
+    }
+    let first = match types::decode(transactions[0]) {
+        Ok(first) => first,
+        Err(_) => return None,
+    };
+    if !first.is_deposit() {
+        return None;
+    }
+    match l1fee::parse_l1_info(first.input()) {
+        Ok(info) => Some(info),
+        Err(_) => None,
+    }
+}
+
+impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
+    pub fn new(
+        config: &ChainConfig,
+        db: D,
+        natives: &'a N,
+        block: &BlockInput,
+        l1_info: Option<L1BlockInfo>,
+    ) -> Result<BlockExecutor<'a, D, N>, TxError> {
+        let fork = config.fork_at(block.timestamp);
+        let spec = match evm_spec_for(fork) {
+            Some(spec) => spec,
+            None => return Err(TxError::UnsupportedFork),
+        };
+        let context = BlockContext {
+            chain_id: config.chain_id,
+            fork,
+            spec,
+            block: BlockEnv {
+                number: block.number,
+                coinbase: block.coinbase,
+                timestamp: block.timestamp,
+                gas_limit: block.gas_limit,
+                basefee: block.base_fee,
+                prevrandao: block.prevrandao,
+                blob_basefee: U256::ONE,
+            },
+            precompiles: BasePrecompiles::new(fork),
+            l1_info,
+        };
+        let mut executor = BlockExecutor {
+            context,
+            natives,
+            machine: Machine::new(spec),
+            journal: Journal::new(db),
+            receipts: Vec::new(),
+            gas_used: 0,
+            da_footprint_used: 0,
+            logs_bloom: [0u8; 256],
+        };
+        if fork.has(Feature::HistoryStorage) && block.number != 0 {
+            system_call(
+                &mut executor.machine,
+                &mut executor.journal,
+                &executor.context,
+                natives,
+                &HISTORY_STORAGE_ADDRESS,
+                block.parent_hash.as_slice(),
+            );
+        }
+        if fork.has(Feature::BeaconRoots) && block.number != 0 {
+            match &block.parent_beacon_block_root {
+                Some(root) => {
+                    system_call(
+                        &mut executor.machine,
+                        &mut executor.journal,
+                        &executor.context,
+                        natives,
+                        &BEACON_ROOTS_ADDRESS,
+                        root.as_slice(),
+                    );
+                }
+                None => {}
+            }
+        }
+        Ok(executor)
+    }
+
+    pub fn gas_used(&self) -> u64 {
+        self.gas_used
+    }
+
+    pub fn da_footprint_used(&self) -> u64 {
+        self.da_footprint_used
+    }
+
+    pub fn receipts(&self) -> &[ExecutedReceipt] {
+        self.receipts.as_slice()
+    }
+
+    pub fn set_l1_info(&mut self, l1_info: Option<L1BlockInfo>) {
+        self.context.l1_info = l1_info;
+    }
+
+    pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError> {
+        let tx = match types::decode(raw) {
+            Ok(tx) => tx,
+            Err(_) => return Err(TxError::Malformed),
+        };
+        let sender = match known_sender {
+            Some(sender) => *sender,
+            None => match recover_sender(&tx) {
+                Some(sender) => sender,
+                None => return Err(TxError::InvalidSignature),
+            },
+        };
+        let gas_limit = self.context.block.gas_limit;
+        let outcome = match execute_transaction(
+            &mut self.machine,
+            &mut self.journal,
+            &self.context,
+            self.natives,
+            &tx,
+            &sender,
+            gas_limit - self.gas_used,
+            gas_limit.saturating_sub(self.da_footprint_used),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(error),
+        };
+        self.gas_used += outcome.gas_used;
+        if self.context.fork.has(Feature::DaFootprint) {
+            self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
+        }
+        let bloom = bloom_of(outcome.logs.as_slice());
+        types::bloom_union(&mut self.logs_bloom, &bloom);
+        self.receipts.push(ExecutedReceipt {
+            type_byte: tx.tx_type.type_byte(),
+            success: outcome.success,
+            gas_used: outcome.gas_used,
+            cumulative_gas_used: self.gas_used,
+            logs: outcome.logs,
+            bloom,
+            deposit_nonce: outcome.deposit_nonce,
+            deposit_receipt_version: outcome.deposit_receipt_version,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> (BlockOutput, D) {
+        let fork = self.context.fork;
+        let blob_gas_used = if fork.has(Feature::DaFootprint) {
+            Some(self.da_footprint_used)
+        } else if fork.has(Feature::BlobHeader) {
+            Some(0)
+        } else {
+            None
+        };
+        let root = receipts_root(self.receipts.as_slice());
+        let state = self.journal.finalize();
+        let output = BlockOutput {
+            receipts: self.receipts,
+            gas_used: self.gas_used,
+            blob_gas_used,
+            logs_bloom: self.logs_bloom,
+            receipts_root: root,
+            state,
+        };
+        (output, self.journal.into_db())
+    }
+}
+
+pub fn execute_block<D: Database, N: NativeSet>(
+    config: &ChainConfig,
+    db: D,
+    natives: &N,
+    block: &BlockInput,
+) -> Result<(BlockOutput, D), BlockError> {
+    let l1_info = l1_info_from_first_transaction(block.transactions);
+    let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
+        Ok(executor) => executor,
+        Err(error) => return Err(BlockError { transaction_index: 0, error }),
+    };
+    let mut index: usize = 0;
+    while index < block.transactions.len() {
+        let known_sender = match block.senders {
+            Some(senders) => Some(&senders[index]),
+            None => None,
+        };
+        match executor.execute(block.transactions[index], known_sender) {
+            Ok(()) => {}
+            Err(error) => return Err(BlockError { transaction_index: index, error }),
+        }
+        index += 1;
+    }
+    Ok(executor.finish())
+}

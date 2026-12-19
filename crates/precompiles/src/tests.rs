@@ -1,0 +1,133 @@
+use crate::vectors::Case;
+use crate::vectors::BASELINE;
+use crate::vectors::CASES;
+use crate::vectors::CONTROL;
+use crate::BasePrecompiles;
+use chainspec::Fork;
+use evm::PrecompileStatus;
+
+fn hex_digit(byte: u8) -> u8 {
+    if byte >= 0x30 && byte <= 0x39 {
+        byte - 0x30
+    } else {
+        byte - 0x61 + 10
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
+    let mut index: usize = 0;
+    while index + 1 < bytes.len() {
+        out.push((hex_digit(bytes[index]) << 4) | hex_digit(bytes[index + 1]));
+        index += 2;
+    }
+    out
+}
+
+fn find(name: &str, rank: u8) -> &'static Case {
+    let mut index: usize = 0;
+    while index < CASES.len() {
+        if CASES[index].0 == name && CASES[index].1 == rank {
+            return &CASES[index];
+        }
+        index += 1;
+    }
+    panic!("missing oracle case");
+}
+
+fn case_matches(case: &Case) -> bool {
+    let fork = match Fork::from_rank(case.1) {
+        Some(fork) => fork,
+        None => return false,
+    };
+    let precompiles = BasePrecompiles::new(fork);
+    let mut input = unhex(case.4);
+    input.resize(input.len() + case.5, 0u8);
+    let baseline = find(BASELINE, case.1);
+    if !precompiles.contains_index(case.2) {
+        let control = find(CONTROL, case.1);
+        return case.6 && case.8.len() == 0 && case.7 == control.7;
+    }
+    let baseline_run = precompiles.run_index(baseline.2, &[], baseline.3);
+    let result = precompiles.run_index(case.2, input.as_slice(), case.3);
+    let succeeded = result.status == PrecompileStatus::Success;
+    let consumed = if succeeded { result.gas_used } else { case.3 };
+    if succeeded != case.6 {
+        return false;
+    }
+    if consumed + baseline.7 != case.7 + baseline_run.gas_used {
+        return false;
+    }
+    let expected = unhex(case.8);
+    if succeeded {
+        result.output == expected
+    } else {
+        expected.len() == 0
+    }
+}
+
+fn mismatches(rank: u8) -> Vec<&'static str> {
+    let mut failed: Vec<&'static str> = Vec::new();
+    let mut seen: usize = 0;
+    let mut index: usize = 0;
+    while index < CASES.len() {
+        if CASES[index].1 == rank {
+            seen += 1;
+            if !case_matches(&CASES[index]) {
+                failed.push(CASES[index].0);
+            }
+        }
+        index += 1;
+    }
+    assert!(seen > 50);
+    failed
+}
+
+#[test]
+fn denim_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Denim.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn azul_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Azul.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn jovian_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Jovian.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn isthmus_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Isthmus.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn granite_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Granite.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn fjord_oracle_cases_match_base_node() {
+    assert_eq!(mismatches(Fork::Fjord.rank()), Vec::<&'static str>::new());
+}
+
+#[test]
+fn fork_rules_change_oracle_outcomes() {
+    let p256_fjord = find("p256_fjord_gas_exact", Fork::Fjord.rank());
+    let p256_azul = find("p256_fjord_gas_exact", Fork::Azul.rank());
+    assert!(p256_fjord.6 && !p256_azul.6);
+    let pairing_fjord = find("bn254_pairing_587_pairs", Fork::Fjord.rank());
+    let pairing_granite = find("bn254_pairing_587_pairs", Fork::Granite.rank());
+    let pairing_granite_allowed = find("bn254_pairing_586_pairs", Fork::Granite.rank());
+    let pairing_jovian = find("bn254_pairing_428_pairs", Fork::Jovian.rank());
+    assert!(pairing_fjord.6 && !pairing_granite.6 && pairing_granite_allowed.6 && !pairing_jovian.6);
+    let msm_isthmus = find("bls_g1_msm_3211_items", Fork::Isthmus.rank());
+    let msm_jovian = find("bls_g1_msm_3211_items", Fork::Jovian.rank());
+    assert!(msm_isthmus.6 && !msm_jovian.6);
+    let modexp_jovian = find("modexp_base_1025", Fork::Jovian.rank());
+    let modexp_azul = find("modexp_base_1025", Fork::Azul.rank());
+    assert!(modexp_jovian.6 && !modexp_azul.6);
+}

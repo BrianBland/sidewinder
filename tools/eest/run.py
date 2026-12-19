@@ -1,0 +1,179 @@
+import argparse
+import collections
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
+crates_dir = os.path.join(root, "crates")
+default_fixtures = os.environ.get(
+    "EEST_FIXTURES", os.path.expanduser("~/work/eest-fixtures/v5.4.0-develop/fixtures/state_tests")
+)
+default_work = os.environ.get("SW_EEST_DIR", "/tmp/sw-eest")
+default_out = os.environ.get("SW_EEST_OUT", "/tmp/sw-eest-out")
+
+
+def deps_of(name):
+    text = open(os.path.join(crates_dir, name, "BUILD.bazel")).read()
+    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
+
+
+def closure(name, seen):
+    if name in seen:
+        return
+    seen.add(name)
+    for dep in deps_of(name):
+        closure(dep, seen)
+
+
+def build(work):
+    names = set()
+    closure("eest", names)
+    os.makedirs(work, exist_ok=True)
+    for name in sorted(names):
+        d = os.path.join(work, name)
+        os.makedirs(d, exist_ok=True)
+        lines = [
+            "[package]",
+            f'name = "{name}"',
+            'version = "0.0.0"',
+            'edition = "2024"',
+            "",
+            "[lib]",
+            f'path = "{os.path.join(crates_dir, name, "src", "lib.rs")}"',
+            "",
+            "[dependencies]",
+        ]
+        for dep in deps_of(name):
+            lines.append(f'{dep} = {{ path = "../{dep}" }}')
+        lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
+        open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    d = os.path.join(work, "eest_driver")
+    os.makedirs(d, exist_ok=True)
+    lines = [
+        "[package]",
+        'name = "eest_driver"',
+        'version = "0.0.0"',
+        'edition = "2024"',
+        "",
+        "[[bin]]",
+        'name = "eest_driver"',
+        f'path = "{os.path.join(here, "driver.rs")}"',
+        "",
+        "[dependencies]",
+        'eest = { path = "../eest" }',
+    ]
+    open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    members = sorted(names) + ["eest_driver"]
+    ws = [
+        "[workspace]",
+        'resolver = "2"',
+        "members = [" + ", ".join(f'"{m}"' for m in members) + "]",
+        "",
+        "[profile.release]",
+        "opt-level = 3",
+        "overflow-checks = true",
+        "debug = 1",
+        "",
+    ]
+    open(os.path.join(work, "Cargo.toml"), "w").write("\n".join(ws))
+    env = dict(os.environ)
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
+    r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "eest_driver"], cwd=work, env=env)
+    if r.returncode != 0:
+        sys.exit("eest: driver build failed")
+    return os.path.join(work, "target", "release", "eest_driver")
+
+
+def run_file(driver, path, extra, timeout):
+    rows = []
+    note = None
+    try:
+        r = subprocess.run(
+            [driver] + extra + [path], capture_output=True, timeout=timeout, env={"RUST_MIN_STACK": "67108864"}
+        )
+        text = r.stdout.decode("utf-8", "replace")
+        if r.returncode != 0:
+            tail = r.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+            note = f"crash exit={r.returncode} {tail[0]}"
+    except subprocess.TimeoutExpired as e:
+        text = (e.stdout or b"").decode("utf-8", "replace")
+        note = "timeout"
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if parts[0] == "R" and len(parts) >= 7:
+            rows.append(parts[1:7])
+    if note is not None:
+        rows.append(["FAIL", "-", path, "-", "0", note])
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixtures", default=default_fixtures)
+    parser.add_argument("--work", default=default_work)
+    parser.add_argument("--out", default=default_out)
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--filter", default="")
+    parser.add_argument("--fork", default="")
+    parser.add_argument("--only", default="")
+    parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--depth", type=int, default=3)
+    args = parser.parse_args()
+    driver = build(args.work)
+    files = []
+    for d, _, names in os.walk(args.fixtures):
+        for name in names:
+            path = os.path.join(d, name)
+            if name.endswith(".json") and args.filter in path:
+                files.append(path)
+    files.sort(key=lambda p: -os.path.getsize(p))
+    extra = []
+    if args.explain:
+        extra.append("--explain")
+    if args.fork:
+        extra += ["--fork", args.fork]
+    if args.only:
+        extra += ["--only", args.only]
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for found in pool.map(lambda p: run_file(driver, p, extra, args.timeout), files):
+            rows += found
+    by_fork = collections.defaultdict(lambda: [0, 0])
+    by_dir = collections.defaultdict(lambda: [0, 0])
+    failures = []
+    for status, fork, path, name, ordinal, detail in rows:
+        rel = os.path.relpath(path, args.fixtures)
+        group = "/".join(rel.split(os.sep)[:-1][: args.depth])
+        ok = status == "PASS"
+        by_fork[fork][0 if ok else 1] += 1
+        by_dir[group][0 if ok else 1] += 1
+        if not ok:
+            failures.append("\t".join([fork, rel, name, ordinal, detail]))
+    os.makedirs(args.out, exist_ok=True)
+    failures.sort()
+    open(os.path.join(args.out, "failures.tsv"), "w").write("\n".join(failures) + ("\n" if failures else ""))
+    lines = [f"files {len(files)} cases {len(rows)}"]
+    total = [0, 0]
+    for fork in sorted(by_fork):
+        ok, bad = by_fork[fork]
+        total[0] += ok
+        total[1] += bad
+        lines.append(f"fork {fork:8} pass {ok:6} fail {bad:6} rate {100.0 * ok / max(1, ok + bad):.3f}%")
+    lines.append(f"total         pass {total[0]:6} fail {total[1]:6} rate {100.0 * total[0] / max(1, sum(total)):.3f}%")
+    for group in sorted(by_dir):
+        ok, bad = by_dir[group]
+        lines.append(f"dir {ok:6} {bad:6} {group}")
+    summary = "\n".join(lines) + "\n"
+    open(os.path.join(args.out, "summary.txt"), "w").write(summary)
+    sys.stdout.write(summary)
+    print(f"failures: {os.path.join(args.out, 'failures.tsv')}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "executor",
+    deps = [
+        "@rattle//library/std",
+        "//crates/evm",
+        "//crates/types",
+        "//crates/chainspec",
+        "//crates/l1fee",
+        "//crates/precompiles",
+        "//crates/secp256k1",
+        "//crates/u256",
+        "//crates/keccak",
+    ],
+)
+
+rattle_test(
+    name = "executor_test",
+    size = "medium",
+    crate = ":executor",
+)

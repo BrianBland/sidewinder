@@ -1,0 +1,346 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Read;
+use std::io::Write;
+use std::rc::Rc;
+
+use evm::AccountInfo;
+use evm::Address;
+use evm::Bytecode;
+use evm::Database;
+use evm::Env;
+use evm::Journal;
+use evm::NativeCall;
+use evm::NativeSet;
+use evm::PrecompileResult;
+use evm::PrecompileStatus;
+use evm::Spec;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use executor::BlockExecutor;
+use executor::BlockInput;
+use u256::U256;
+
+enum Miss {
+    Account(Address),
+    Storage(Address, U256),
+    BlockHash(u64),
+}
+
+struct ReplayDb {
+    accounts: HashMap<Address, Option<AccountInfo>>,
+    codes: HashMap<B256, Rc<Bytecode>>,
+    storage: HashMap<(Address, [u64; 4]), U256>,
+    hashes: HashMap<u64, B256>,
+    misses: Rc<RefCell<Vec<Miss>>>,
+    empty: Rc<Bytecode>,
+}
+
+impl Database for ReplayDb {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        match self.accounts.get(address) {
+            Some(found) => *found,
+            None => {
+                self.misses.borrow_mut().push(Miss::Account(*address));
+                self.accounts.insert(*address, None);
+                None
+            }
+        }
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        match self.codes.get(code_hash) {
+            Some(code) => Rc::clone(code),
+            None => Rc::clone(&self.empty),
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        match self.storage.get(&(*address, slot.0)) {
+            Some(value) => *value,
+            None => {
+                self.misses.borrow_mut().push(Miss::Storage(*address, *slot));
+                self.storage.insert((*address, slot.0), U256::ZERO);
+                U256::ZERO
+            }
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        match self.hashes.get(&number) {
+            Some(hash) => *hash,
+            None => {
+                self.misses.borrow_mut().push(Miss::BlockHash(number));
+                self.hashes.insert(number, [0u8; 32]);
+                [0u8; 32]
+            }
+        }
+    }
+
+    fn has_storage(&mut self, _address: &Address) -> bool {
+        false
+    }
+}
+
+struct NativeProbe {
+    touched: RefCell<Vec<Address>>,
+    all: RefCell<Vec<Address>>,
+}
+
+fn is_native_address(address: &Address) -> bool {
+    if address[0] == 0xb2 && address[1..10] == [0u8; 9] {
+        return true;
+    }
+    let reserved = (address[0] == 0xb2 && address[1] == 0x0f)
+        || (address[0] == 0x84 && address[1] == 0x53)
+        || (address[0] == 0x81 && address[1] == 0x30);
+    reserved && address[2..18] == [0u8; 16]
+}
+
+impl NativeSet for NativeProbe {
+    fn contains(&self, address: &Address) -> bool {
+        if is_native_address(address) {
+            let mut touched = self.touched.borrow_mut();
+            if !touched.contains(address) {
+                touched.push(*address);
+            }
+        }
+        false
+    }
+
+    fn run<D: Database>(
+        &self,
+        _journal: &mut Journal<D>,
+        _env: &Env,
+        _spec: &Spec,
+        _call: &NativeCall,
+        _input: &[u8],
+    ) -> PrecompileResult {
+        PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let trimmed = text.strip_prefix("0x").unwrap_or(text);
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        let pair = std::str::from_utf8(&bytes[index..index + 2]).unwrap();
+        out.push(u8::from_str_radix(pair, 16).unwrap());
+        index += 2;
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+fn address(text: &str) -> Address {
+    let bytes = unhex(text);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+fn hash(text: &str) -> B256 {
+    let bytes = unhex(text);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+fn word(text: &str) -> U256 {
+    let trimmed = text.strip_prefix("0x").unwrap_or(text);
+    let padded = format!("{:0>64}", trimmed);
+    U256::from_be_bytes(&hash(&padded))
+}
+
+fn word_hex(value: U256) -> String {
+    hex(&value.to_be_bytes())
+}
+
+fn optional(value: Option<u64>) -> String {
+    match value {
+        Some(number) => number.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn main() {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap();
+    let misses: Rc<RefCell<Vec<Miss>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut db = ReplayDb {
+        accounts: HashMap::new(),
+        codes: HashMap::new(),
+        storage: HashMap::new(),
+        hashes: HashMap::new(),
+        misses: Rc::clone(&misses),
+        empty: Rc::new(Bytecode::empty()),
+    };
+    let mut raw_transactions: Vec<Vec<u8>> = Vec::new();
+    let mut header: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        match fields[0] {
+            "block" => {
+                header = fields[1..].iter().map(|field| field.to_string()).collect();
+            }
+            "tx" => raw_transactions.push(unhex(fields[1])),
+            "absent" => {
+                db.accounts.insert(address(fields[1]), None);
+            }
+            "account" => {
+                let code = if fields[4] == "-" { Vec::new() } else { unhex(fields[4]) };
+                let code_hash = if code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(&code) };
+                if !code.is_empty() {
+                    db.codes.insert(code_hash, Rc::new(Bytecode::new(&code)));
+                }
+                let info = AccountInfo { balance: word(fields[2]), nonce: fields[3].parse().unwrap(), code_hash };
+                db.accounts.insert(address(fields[1]), Some(info));
+            }
+            "storage" => {
+                db.storage.insert((address(fields[1]), word(fields[2]).0), word(fields[3]));
+            }
+            "blockhash" => {
+                db.hashes.insert(fields[1].parse().unwrap(), hash(fields[2]));
+            }
+            other => panic!("unknown record {}", other),
+        }
+    }
+    let transactions: Vec<&[u8]> = raw_transactions.iter().map(|raw| raw.as_slice()).collect();
+    let input = BlockInput {
+        number: header[0].parse().unwrap(),
+        timestamp: header[1].parse().unwrap(),
+        gas_limit: header[2].parse().unwrap(),
+        base_fee: word(&header[3]),
+        coinbase: address(&header[4]),
+        prevrandao: hash(&header[5]),
+        parent_hash: hash(&header[6]),
+        parent_beacon_block_root: if header[7] == "-" { None } else { Some(hash(&header[7])) },
+        transactions: &transactions,
+        senders: None,
+    };
+    let chain_id: u64 = header[8].parse().unwrap();
+    let config = chainspec::chain_config_by_id(chain_id).unwrap();
+    let natives = NativeProbe { touched: RefCell::new(Vec::new()), all: RefCell::new(Vec::new()) };
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut failure: Option<String> = None;
+    let mut native_transactions: Vec<usize> = Vec::new();
+    let l1_info = if transactions.is_empty() {
+        None
+    } else {
+        match types::decode(transactions[0]) {
+            Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+            Err(_) => None,
+        }
+    };
+    let mut finished = None;
+    match BlockExecutor::new(config, db, &natives, &input, l1_info) {
+        Ok(mut block_executor) => {
+            for (index, raw) in transactions.iter().enumerate() {
+                natives.touched.borrow_mut().clear();
+                match block_executor.execute(raw, None) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        failure = Some(format!("{} {:?}", index, error));
+                        break;
+                    }
+                }
+                if !natives.touched.borrow().is_empty() {
+                    native_transactions.push(index);
+                    natives.all.borrow_mut().extend(natives.touched.borrow().iter().cloned());
+                }
+            }
+            if failure.is_none() {
+                finished = Some(block_executor.finish());
+            }
+        }
+        Err(error) => failure = Some(format!("0 {:?}", error)),
+    }
+    for miss in misses.borrow().iter() {
+        match miss {
+            Miss::Account(account) => writeln!(out, "miss account {}", hex(account)).unwrap(),
+            Miss::Storage(account, slot) => {
+                writeln!(out, "miss storage {} {}", hex(account), word_hex(*slot)).unwrap()
+            }
+            Miss::BlockHash(number) => writeln!(out, "miss blockhash {}", number).unwrap(),
+        }
+    }
+    let mut all = natives.all.borrow().clone();
+    all.sort();
+    all.dedup();
+    for touched in all.iter() {
+        writeln!(out, "native {}", hex(touched)).unwrap();
+    }
+    for index in native_transactions.iter() {
+        writeln!(out, "native_tx {}", index).unwrap();
+    }
+    let (output, _) = match finished {
+        Some(done) => done,
+        None => {
+            writeln!(out, "error {}", failure.unwrap_or_default()).unwrap();
+            return;
+        }
+    };
+    writeln!(out, "gas_used {}", output.gas_used).unwrap();
+    writeln!(out, "blob_gas_used {}", optional(output.blob_gas_used)).unwrap();
+    writeln!(out, "receipts_root {}", hex(&output.receipts_root)).unwrap();
+    writeln!(out, "logs_bloom {}", hex(&output.logs_bloom)).unwrap();
+    for (index, receipt) in output.receipts.iter().enumerate() {
+        writeln!(
+            out,
+            "receipt {} {} {} {} {} {} {} {}",
+            index,
+            receipt.type_byte,
+            if receipt.success { 1 } else { 0 },
+            receipt.cumulative_gas_used,
+            optional(receipt.deposit_nonce),
+            optional(receipt.deposit_receipt_version),
+            hex(&receipt.bloom),
+            receipt.gas_used
+        )
+        .unwrap();
+        for log in receipt.logs.iter() {
+            let topics: Vec<String> = log.topics().iter().map(|topic| hex(topic)).collect();
+            writeln!(out, "log {} {} {} {}", index, hex(&log.address), format!("[{}]", topics.join(",")), hex(&log.data))
+                .unwrap();
+        }
+    }
+    let mut changed_code: HashMap<B256, Rc<Bytecode>> = HashMap::new();
+    for (code_hash, code) in output.state.code.iter() {
+        changed_code.insert(*code_hash, Rc::clone(code));
+    }
+    for account in output.state.destroyed.iter() {
+        writeln!(out, "post destroyed {}", hex(account)).unwrap();
+    }
+    for account in output.state.accounts.iter() {
+        writeln!(
+            out,
+            "post account {} {} {} {} {}",
+            hex(&account.address),
+            word_hex(account.info.balance),
+            account.info.nonce,
+            hex(&account.info.code_hash),
+            if account.storage_wiped { 1 } else { 0 }
+        )
+        .unwrap();
+        match changed_code.get(&account.info.code_hash) {
+            Some(code) => writeln!(out, "post code {} {}", hex(&account.address), hex(code.bytes())).unwrap(),
+            None => {}
+        }
+        for (slot, value) in account.storage.iter() {
+            writeln!(out, "post storage {} {} {}", hex(&account.address), word_hex(*slot), word_hex(*value)).unwrap();
+        }
+    }
+}

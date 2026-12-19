@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "precompiles",
+    deps = [
+        "@rattle//library/std",
+        "//crates/evm",
+        "//crates/chainspec",
+        "//crates/secp256k1",
+        "//crates/sha256",
+        "//crates/ripemd160",
+        "//crates/modexp",
+        "//crates/bn254",
+        "//crates/blake2f",
+        "//crates/kzg",
+        "//crates/bls12_381",
+        "//crates/p256",
+    ],
+)
+
+rattle_test(
+    name = "precompiles_test",
+    size = "small",
+    crate = ":precompiles",
+)

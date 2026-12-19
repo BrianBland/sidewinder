@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "eest",
+    deps = [
+        "@rattle//library/std",
+        "//crates/blake2f",
+        "//crates/bls12_381",
+        "//crates/bn254",
+        "//crates/evm",
+        "//crates/json",
+        "//crates/keccak",
+        "//crates/kzg",
+        "//crates/modexp",
+        "//crates/p256",
+        "//crates/ripemd160",
+        "//crates/rlp",
+        "//crates/secp256k1",
+        "//crates/sha256",
+        "//crates/trie",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "eest_test",
+    size = "medium",
+    crate = ":eest",
+)
