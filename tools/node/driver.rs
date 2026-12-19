@@ -395,6 +395,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         (loader.join().expect("rootd loader"), warm_report)
     });
     println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
+    let split = store.open_nanos();
+    println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000);
     let loaded = now_ns();
     let head = store.head().number;
     assert!(head >= roots.block(), "coil head {} is behind rootd {}", head, roots.block());

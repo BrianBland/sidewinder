@@ -212,6 +212,7 @@ pub struct Store {
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sieve: Sieve,
+    open_nanos: [u64; 4],
 }
 
 struct Written {
@@ -925,13 +926,17 @@ impl Store {
             Some(name) => Some(name.as_slice()),
             None => None,
         };
+        let opened_files = sys::time::monotonic_nanos();
         let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code, Some(own_index.as_slice()), base_index)?;
+        let code_done = sys::time::monotonic_nanos();
         let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
+        let pool_done = sys::time::monotonic_nanos();
         if files.base_pages >= 0 {
             let mut bits = Vec::new();
             data_pages(files.pages, layer_pages, &mut bits)?;
             pool.layer(files.base_pages, layer_pages, bits);
         }
+        let layer_done = sys::time::monotonic_nanos();
         let mut owned = Vec::new();
         owned.extend_from_slice(prefix);
         let mut store = Store {
@@ -973,6 +978,7 @@ impl Store {
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
+            open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -982,11 +988,16 @@ impl Store {
         } else {
             store.replay()?;
         }
+        store.open_nanos[3] = sys::time::monotonic_nanos() - layer_done;
         Ok(store)
     }
 
     pub fn stats(&self) -> Stats {
         self.pool.stats
+    }
+
+    pub fn open_nanos(&self) -> [u64; 4] {
+        self.open_nanos
     }
 
     pub fn reset_stats(&mut self) {
