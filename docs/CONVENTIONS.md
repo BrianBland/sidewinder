@@ -75,3 +75,10 @@ Each agent owns exactly the directories its task names. It touches nothing else,
 - Rattle runs each test in its own process with a 60 s cap (`run_tests.sh` arg 4); long randomized tests set `args = ["300"]` on `rattle_test`, not `slow`.
 - `sys` is proved over `std::os::linux` (stand-in impl in `sys/src/standin.rs` behind `cfg(not(feature = "rattle"))`); anything needing raw memory, io_uring, O_DIRECT or futex goes in unproved `sysraw`, never back into `sys`.
 - Statics with `Option` fields or referencing other consts need `const_eval = True`; write shifted consts as literals (`1_048_576`, not `1 << 20`).
+
+## Performance bar
+- Hot paths (EVM interp/JIT, u256, keccak, secp256k1, pairings, AEAD, codecs, trie hashing, MV-memory, coil lookups) must beat the best human-written implementations. Measured, not argued.
+- Use the host's full ISA (Zen 5: AVX-512 F/DQ/BW/VL/IFMA/VBMI/VBMI2/VPOPCNTDQ/BITALG, GFNI, VAES, VPCLMULQDQ, SHA-NI, ADX, BMI2) through proved `asm fn` kernels with cpuid dispatch and a proved portable fallback.
+- Generate kernels from deterministic generator scripts (schedule + proof), autotune variants by measurement; never hand-maintain long asm.
+- Missing instructions/codegen go into the Rattle fork (`toolchain/` patch), validated byte-exact vs GNU as and differentially vs the CPU.
+- Every perf change records before/after (Rattle O3 proved, rustc release, best-known external) in the owning doc.
