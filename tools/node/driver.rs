@@ -376,11 +376,25 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
     let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes());
-    let roots = if resumed {
-        rootd::RootState::resume(persist.as_bytes(), root_config).expect("rootd persisted state")
+    let manifest: Vec<u64> = if persist.is_empty() {
+        Vec::new()
     } else {
-        rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot")
+        std::fs::read(format!("{}.warm", persist)).unwrap_or_default().chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect()
     };
+    let (roots, warm_report) = std::thread::scope(|scope| {
+        let loader = scope.spawn(move || {
+            if resumed {
+                rootd::RootState::resume(persist.as_bytes(), root_config).expect("rootd persisted state")
+            } else {
+                rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot")
+            }
+        });
+        let began = now_ns();
+        let warmed = store.prewarm(manifest.as_slice()).expect("coil prewarm");
+        let warm_report = (manifest.len(), warmed, (now_ns() - began) / 1_000_000);
+        (loader.join().expect("rootd loader"), warm_report)
+    });
+    println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
     let loaded = now_ns();
     let head = store.head().number;
     assert!(head >= roots.block(), "coil head {} is behind rootd {}", head, roots.block());
@@ -1338,6 +1352,18 @@ fn main() {
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_sync_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_sync_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
         run.store.sync().expect("coil sync");
+        if !run.persist.is_empty() {
+            let pages = run.store.warm_pages();
+            let mut bytes = Vec::with_capacity(pages.len() * 8);
+            for page in pages.iter() {
+                bytes.extend_from_slice(&page.to_le_bytes());
+            }
+            let staging = format!("{}.warm.tmp", run.persist);
+            if std::fs::write(&staging, bytes).is_ok() {
+                let _ = std::fs::rename(&staging, format!("{}.warm", run.persist));
+            }
+            println!("F\twarm_saved\tpages={}", pages.len());
+        }
     }
     if let Some(overlay) = overlay.as_mut() {
         println!("F\tbacking_reads\taccounts={} storage={} code={}", overlay.backing_account_reads, overlay.backing_storage_reads, overlay.backing_code_reads);

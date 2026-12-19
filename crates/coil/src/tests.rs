@@ -1815,3 +1815,46 @@ fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
     assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
     sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
 }
+
+#[test]
+fn prewarm_from_a_saved_manifest_serves_the_hot_set_without_misses() {
+    let prefix = prefix(970);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x3a12);
+    let mut config = small_config();
+    config.pool_pages = 2048;
+    config.hot_slot_sets = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = [0x33u8; 20];
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let writes: Vec<(u64, u64)> = (0..3000u64).map(|index| (index * 5, index + 7)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    sieve_check(&mut store, &address, &model, 15_000);
+    let manifest = store.warm_pages();
+    assert!(manifest.len() > 32);
+    drop(store);
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    let before = cold.stats();
+    sieve_check(&mut cold, &address, &model, 15_000);
+    let cold_misses = cold.stats().page_misses - before.page_misses;
+    assert!(cold_misses > 16);
+    drop(cold);
+    let mut warm = Store::open(prefix.as_slice(), config).unwrap();
+    let mut noisy = manifest.clone();
+    noisy.push(1 << 40);
+    noisy.push(manifest[0]);
+    assert_eq!(warm.prewarm(noisy.as_slice()).unwrap(), noisy.len());
+    let before = warm.stats();
+    sieve_check(&mut warm, &address, &model, 15_000);
+    assert_eq!(warm.stats().page_misses - before.page_misses, 0);
+    drop(warm);
+    let mut tight = config;
+    tight.pool_pages = 64;
+    let mut small = Store::open(prefix.as_slice(), tight).unwrap();
+    assert_eq!(small.prewarm(manifest.as_slice()).unwrap(), 56);
+    sieve_check(&mut small, &address, &model, 15_000);
+    drop(small);
+    remove_files(prefix.as_slice());
+}

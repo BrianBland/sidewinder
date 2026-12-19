@@ -202,6 +202,19 @@ impl Pool {
         self.page(frame)
     }
 
+    pub fn resident(&self, out: &mut Vec<u64>) {
+        for referenced in [REFERENCED, 0] {
+            let mut frame = 0usize;
+            while frame < self.frames {
+                let state = self.state[frame];
+                if state & VALID != 0 && state & REFERENCED == referenced {
+                    out.push(self.page_of[frame]);
+                }
+                frame += 1;
+            }
+        }
+    }
+
     pub fn page_id(&self, frame: usize) -> u64 {
         self.page_of[frame]
     }

@@ -2437,6 +2437,28 @@ impl Store {
         Ok(false)
     }
 
+    pub fn warm_pages(&self) -> Vec<u64> {
+        let mut pages = Vec::new();
+        self.pool.resident(&mut pages);
+        pages
+    }
+
+    pub fn prewarm(&mut self, pages: &[u64]) -> Result<usize, Error> {
+        let limit = self.pool.frames() - self.pool.frames() / 8;
+        let mut started = 0usize;
+        for page in pages.iter() {
+            if started >= limit {
+                break;
+            }
+            self.pool.prefetch(*page)?;
+            started += 1;
+        }
+        while self.pool.reads_inflight() > 0 {
+            self.pool.drain(1)?;
+        }
+        Ok(started)
+    }
+
     pub fn hold_checkpoints(&self, hold: bool) {
         self.hold.store(hold, std::sync::atomic::Ordering::Release);
     }
