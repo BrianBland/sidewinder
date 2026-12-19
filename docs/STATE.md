@@ -19,10 +19,17 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 - Local data sources: node RPC serves plain historical state for blocks ~71988785..71990672 only (window may move); `fixtures/large/window-71988786.jsonl` holds block data for that window; static files hold all history to ~72.13M.
 - Private notes repo `$SIDEWINDER_NOTES` (default `../sidewinder-notes`).
 
+## Verified against mainnet (rustc stand-in builds)
+- EEST state tests v5.4.0 develop: 55233/55233 (Cancun/Prague/Osaka); tests@v21.0.3 40161/40161. `tools/eest/run.py`.
+- Replay 71988786..71990672 (1887 blocks, 61477 txs) exact incl. natives: `tools/replay/replay.py --offline` over `fixtures/large/prestate`.
+- Full state root at 72131931 from mdbx hashed tables: 733M accounts, 8.66B slots, 17.6 min/32 threads. `tools/stateroot/run.py`.
+- staticfile: 216k blocks header/tx/receipt roots. derive: real blob channel -> 170 blocks tx roots. elnet: 20k live blocks via basev0 peers in 15.5 s. clnet: 757 live gossip blocks verified (signer + hash).
+- Rattle: compiler built; keccak builds, proves, tests pass. Others: campaign in progress (vectors too large to prove -> `unproved_tests`; `#![targets("x86_64-linux")]`; `const_eval`; sys-dependents vs proved).
+
 ## In flight
-- Rattle bootstrap: `~/work/prior/rattle/rattle/bootstrap.sh`, log `~/work/prior/rattle-bootstrap.log`, output `build/rattle`. Started 2026-12-18 ~15:05 PT.
+- Rattle compile campaign in 3 worktrees (groups: crypto/codecs, chain/evm, sys/net/rpc/storage).
+- Import mdbx state -> coil at `~/work/coil/mainnet-72131931`; incremental root (`rootd`); serial builder + poolsim; Rattle perf probes (-> docs/RATTLE_PERF.md).
 - Local Base node (reth, `localhost:18545`) still in MerkleExecute; prestate and executionWitness RPCs fail until done.
-- Agent-authored, not yet landed: native (Base stateful precompiles), precompiles + executor + tools/replay (RPC-state iterative prestate capture), eest runner, derive (L1 derivation), clnet (live CL gossip), elnet (live EL backfill).
 
 ## Known gaps
 - chainspec fork timestamps are static; base/base has a `RuntimeUpgradeRegistry` driven by an L1 upgrade signal.
