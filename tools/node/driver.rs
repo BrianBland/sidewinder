@@ -258,6 +258,7 @@ struct CoilRun {
     root_nanos: u64,
     miss_kinds: [u64; 6],
     exec_settle_mark: u64,
+    phase: [u64; 6],
     probe_rounds: u32,
     probe_passes: u64,
     probe_misses: u64,
@@ -365,6 +366,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         root_nanos: 0,
         miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
+        phase: [0u64; 6],
         probe_rounds,
         probe_passes: 0,
         probe_misses: 0,
@@ -544,6 +546,8 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
 }
 
 fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
+    let entered = now_ns();
+    run.phase = [0u64; 6];
     let (report, diff) = {
         if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
             let probe_began = now_ns();
@@ -649,6 +653,8 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
     let settled = run.store.stats().settle_nanos;
     run.exec_settle_nanos += settled - run.exec_settle_mark;
     let began = now_ns();
+    run.phase[0] = began - entered;
+    run.phase[4] = settled - run.exec_settle_mark;
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
     let result = match run.roots.apply(&mut run.store, &mut run.changes, header.number) {
         Err(error) => Err(follow::CommitError::Root(error)),
@@ -656,6 +662,8 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
         Ok(root) => {
             run.root_nanos += now_ns() - began;
             run.root_settle_nanos += run.store.stats().settle_nanos - settled;
+            run.phase[1] = now_ns() - began;
+            run.phase[5] = run.store.stats().settle_nanos - settled;
             match run.store.commit(&info, &mut run.changes) {
                 Ok(_) => Ok(root),
                 Err(error) => Err(follow::CommitError::Store(error)),
@@ -663,6 +671,7 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
         }
     };
     run.commit_nanos += now_ns() - began;
+    run.phase[2] = (now_ns() - began).saturating_sub(run.phase[1]);
     match result {
         Ok(_) => {
             run.hashes.insert(header.number, *hash);
@@ -672,7 +681,9 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
                 run.stamps.remove(&(header.number - 1100));
             }
             if header.number - run.last_persist >= run.persist_every {
+                let persist_began = now_ns();
                 coil_persist(run, true);
+                run.phase[3] = now_ns() - persist_began;
             }
             Ok(report)
         }
@@ -1072,6 +1083,10 @@ fn main() {
                             gossip_lags.push(wall.saturating_sub(block.received_ms));
                             slot_lags.push(wall.saturating_sub(block.slot_ms));
                             writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8).unwrap();
+                            if let Some(run) = coil_run.as_ref() {
+                                let ms = |nanos: u64| nanos as f64 / 1e6;
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5])).unwrap();
+                            }
                         }
                     } else {
                         halted = Some(format!("{} verification mismatch", report.number));
