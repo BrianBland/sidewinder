@@ -48,6 +48,10 @@ pub struct Config {
     pub handshake_timeout_ms: u64,
     pub redial_backoff_ms: u64,
     pub full_redial_ms: u64,
+    pub full_backoff_cap_ms: u64,
+    pub dial_interval_ms: u64,
+    pub full_high_water: usize,
+    pub full_low_water: usize,
     pub max_backoff_ms: u64,
     pub stable_connection_ms: u64,
     pub lookup_interval_ms: u64,
@@ -77,6 +81,10 @@ impl Config {
             handshake_timeout_ms: 15_000,
             redial_backoff_ms: 120_000,
             full_redial_ms: 45_000,
+            full_backoff_cap_ms: 900_000,
+            dial_interval_ms: 1_000,
+            full_high_water: 12,
+            full_low_water: 8,
             max_backoff_ms: 3_600_000,
             stable_connection_ms: 30_000,
             lookup_interval_ms: 2_000,
@@ -247,6 +255,7 @@ struct Candidate {
     record: Option<Enr>,
     next_dial_ms: u64,
     failures: u32,
+    full: u32,
     active: bool,
     queried: bool,
 }
@@ -282,6 +291,79 @@ pub struct Node {
     probes: u32,
     external: Option<([u8; 4], u16)>,
     record_seq: u64,
+    budget: DialBudget,
+    full_paused: bool,
+}
+
+pub(crate) fn full_backoff_ms(config: &Config, node_id: &[u8; 32], attempt: u32) -> u64 {
+    let mut backoff = config.full_redial_ms;
+    let mut doubling: u32 = 1;
+    while doubling < attempt && backoff < config.full_backoff_cap_ms {
+        backoff = backoff.saturating_mul(2);
+        doubling += 1;
+    }
+    if backoff > config.full_backoff_cap_ms {
+        backoff = config.full_backoff_cap_ms;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index: usize = 0;
+    while index < 32 {
+        hash = (hash ^ node_id[index] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    let attempt_bytes = attempt.to_le_bytes();
+    index = 0;
+    while index < 4 {
+        hash = (hash ^ attempt_bytes[index] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    let spread = backoff / 4 + 1;
+    backoff - hash % spread
+}
+
+pub(crate) struct DialBudget {
+    credit: u64,
+    credit_ms: u64,
+}
+
+impl DialBudget {
+    pub(crate) fn new() -> DialBudget {
+        DialBudget { credit: u64::MAX, credit_ms: 0 }
+    }
+
+    pub(crate) fn take(&mut self, now_ms: u64, interval_ms: u64, burst: u64) -> bool {
+        if interval_ms == 0 {
+            return true;
+        }
+        if self.credit == u64::MAX {
+            self.credit = burst;
+            self.credit_ms = now_ms;
+        }
+        if now_ms > self.credit_ms {
+            let earned = (now_ms - self.credit_ms) / interval_ms;
+            self.credit = self.credit.saturating_add(earned);
+            self.credit_ms += earned * interval_ms;
+        }
+        if self.credit >= burst {
+            self.credit = burst;
+            self.credit_ms = now_ms;
+        }
+        if self.credit == 0 {
+            return false;
+        }
+        self.credit -= 1;
+        true
+    }
+}
+
+pub(crate) fn full_dialing_paused(paused: bool, established: usize, high: usize, low: usize) -> bool {
+    if established >= high {
+        return true;
+    }
+    if established < low {
+        return false;
+    }
+    paused
 }
 
 fn same_bytes(left: &[u8], right: &[u8]) -> bool {
@@ -370,6 +452,8 @@ impl Node {
             peers: Vec::new(),
             candidates: Vec::new(),
             next_conn: 1,
+            budget: DialBudget::new(),
+            full_paused: false,
             actions: Vec::new(),
             events: Vec::new(),
             datagrams: Vec::new(),
@@ -552,6 +636,7 @@ impl Node {
                     record: Some(enr.clone()),
                     next_dial_ms: 0,
                     failures: 0,
+                    full: 0,
                     active: false,
                     queried: false,
                 });
@@ -572,6 +657,7 @@ impl Node {
             record: None,
             next_dial_ms: 0,
             failures: 0,
+            full: 0,
             active: false,
             queried: true,
         });
@@ -773,12 +859,25 @@ impl Node {
             }
             index += 1;
         }
+        self.full_paused = full_dialing_paused(
+            self.full_paused,
+            self.established_count(),
+            self.config.full_high_water,
+            self.config.full_low_water,
+        );
+        let burst = self.config.max_dials as u64;
         index = 0;
         while index < self.candidates.len() {
             if dialing >= self.config.max_dials || self.peers.len() >= self.config.target_peers {
                 return;
             }
-            if !self.candidates[index].active && self.candidates[index].next_dial_ms <= now.mono_ms {
+            let eligible = !self.candidates[index].active
+                && self.candidates[index].next_dial_ms <= now.mono_ms
+                && !(self.full_paused && self.candidates[index].full > 0);
+            if eligible {
+                if !self.budget.take(now.mono_ms, self.config.dial_interval_ms, burst) {
+                    return;
+                }
                 let conn = self.next_conn;
                 self.next_conn += 1;
                 self.candidates[index].active = true;
@@ -883,10 +982,15 @@ impl Node {
                     && reason == CloseReason::Protocol(Failure::RemoteGoAway)
                     && now.mono_ms.saturating_sub(peer.started_ms) < self.config.stable_connection_ms;
                 if peer_full {
-                    entry.next_dial_ms = now.mono_ms.saturating_add(self.config.full_redial_ms);
+                    if entry.full < 16 {
+                        entry.full += 1;
+                    }
+                    let backoff = full_backoff_ms(&self.config, &entry.node_id, entry.full);
+                    entry.next_dial_ms = now.mono_ms.saturating_add(backoff);
                 } else if reason != CloseReason::Duplicate {
                     if established && now.mono_ms.saturating_sub(peer.started_ms) >= self.config.stable_connection_ms {
                         entry.failures = 0;
+                        entry.full = 0;
                     }
                     if entry.failures < 16 {
                         entry.failures += 1;

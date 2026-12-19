@@ -6,6 +6,9 @@ use crate::connection::Failure;
 use crate::connection::Keys;
 use crate::node::CloseReason;
 use crate::node::Config;
+use crate::node::DialBudget;
+use crate::node::full_backoff_ms;
+use crate::node::full_dialing_paused;
 use crate::node::Event;
 use crate::node::Node;
 use crate::node::Now;
@@ -500,4 +503,83 @@ fn sepolia_node_subscribes_the_sepolia_topic_and_takes_only_sepolia_records() {
     assert!(node.add_record(&sepolia[1]));
     assert!(!node.add_record(&mainnet[0]));
     assert!(node.candidate_count() == 2);
+}
+
+#[test]
+fn full_peer_redial_schedule_backs_off_under_budget() {
+    let config = Config::base_mainnet();
+    let candidates: usize = 40;
+    let mut next_dial: Vec<u64> = Vec::new();
+    let mut attempts: Vec<u32> = Vec::new();
+    let mut last_gap: Vec<u64> = Vec::new();
+    let mut ids: Vec<[u8; 32]> = Vec::new();
+    let mut index: usize = 0;
+    while index < candidates {
+        let mut id = [0u8; 32];
+        id[0] = index as u8;
+        id[31] = 0x5a;
+        ids.push(id);
+        next_dial.push(0);
+        attempts.push(0);
+        last_gap.push(0);
+        index += 1;
+    }
+    let mut budget = DialBudget::new();
+    let mut dials: u64 = 0;
+    let mut window_start: u64 = 0;
+    let mut window_dials: u64 = 0;
+    let end_ms: u64 = 30 * 60 * 1000;
+    let mut now: u64 = 0;
+    while now < end_ms {
+        if now >= window_start + 60_000 {
+            assert!(window_dials <= 60 + config.max_dials as u64);
+            window_start = now;
+            window_dials = 0;
+        }
+        index = 0;
+        while index < candidates {
+            if next_dial[index] <= now {
+                if !budget.take(now, config.dial_interval_ms, config.max_dials as u64) {
+                    break;
+                }
+                dials += 1;
+                window_dials += 1;
+                attempts[index] += 1;
+                let gap = full_backoff_ms(&config, &ids[index], attempts[index]);
+                assert!(gap >= config.full_redial_ms * 3 / 4);
+                assert!(gap <= config.full_backoff_cap_ms);
+                if attempts[index] > 1 && last_gap[index] < config.full_backoff_cap_ms * 3 / 4 {
+                    assert!(gap > last_gap[index]);
+                }
+                last_gap[index] = gap;
+                next_dial[index] = now + gap;
+            }
+            index += 1;
+        }
+        now += 100;
+    }
+    let flat: u64 = candidates as u64 * (end_ms / config.full_redial_ms);
+    assert!(dials <= end_ms / config.dial_interval_ms + config.max_dials as u64);
+    assert!(dials * 4 < flat);
+    index = 0;
+    while index < candidates {
+        assert!(attempts[index] >= 4);
+        assert!(attempts[index] <= 8);
+        index += 1;
+    }
+    let a = full_backoff_ms(&config, &ids[0], 3);
+    let b = full_backoff_ms(&config, &ids[1], 3);
+    assert_eq!(a, full_backoff_ms(&config, &ids[0], 3));
+    assert!(a != b);
+    assert!(full_backoff_ms(&config, &ids[0], 16) <= config.full_backoff_cap_ms);
+    assert!(full_backoff_ms(&config, &ids[0], 16) >= config.full_backoff_cap_ms * 3 / 4);
+    let mut paused = false;
+    paused = full_dialing_paused(paused, 11, 12, 8);
+    assert!(!paused);
+    paused = full_dialing_paused(paused, 12, 12, 8);
+    assert!(paused);
+    paused = full_dialing_paused(paused, 9, 12, 8);
+    assert!(paused);
+    paused = full_dialing_paused(paused, 7, 12, 8);
+    assert!(!paused);
 }
