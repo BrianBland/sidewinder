@@ -2,7 +2,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "rlpx",
-    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/aes",
@@ -19,5 +18,4 @@ rattle_test(
     name = "rlpx_test",
     size = "small",
     crate = ":rlpx",
-    proved = False,
 )

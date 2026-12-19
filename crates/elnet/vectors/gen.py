@@ -140,9 +140,9 @@ def main():
         "pub struct BlockVector {",
         "    pub number: u64,",
         "    pub hash: &'static str,",
-        "    pub header: &'static str,",
-        "    pub body: &'static str,",
-        "    pub receipts: &'static str,",
+        "    pub header: &'static [u8],",
+        "    pub body: &'static [u8],",
+        "    pub receipts: &'static [u8],",
         "}",
         "",
         "pub const BLOCKS: &[BlockVector] = &[",
@@ -155,9 +155,9 @@ def main():
         lines.append("    BlockVector {")
         lines.append("        number: %d," % int(block["number"], 16))
         lines.append('        hash: "%s",' % block["hash"][2:])
-        lines.append('        header: "%s",' % header_rlp(block).hex())
-        lines.append('        body: "%s",' % body_rlp(record).hex())
-        lines.append('        receipts: "%s",' % receipts.hex())
+        lines.append('        header: b"%s",' % header_rlp(block).hex())
+        lines.append('        body: b"%s",' % body_rlp(record).hex())
+        lines.append('        receipts: b"%s",' % receipts.hex())
         lines.append("    },")
     lines.append("];")
     open(OUTPUT, "w").write("\n".join(lines) + "\n")

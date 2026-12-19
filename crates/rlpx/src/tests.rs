@@ -15,7 +15,10 @@ fn hex_digit(digit: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
+    unhex_bytes(text.as_bytes())
+}
+
+fn unhex_bytes(digits: &[u8]) -> Vec<u8> {
     assert!(digits.len() % 2 == 0);
     let mut bytes = Vec::with_capacity(digits.len() / 2);
     let mut index = 0;
@@ -563,8 +566,8 @@ fn compressed_messages_from_the_python_oracle_are_read_and_round_trip() {
     while index < SNAPPY_FRAMES.len() {
         let (message_id, data, wire) = SNAPPY_FRAMES[index];
         let mut found = Vec::new();
-        assert!(read_message(&mut reader, unhex(wire).as_slice(), &mut found) == Ok(message_id));
-        assert!(found == unhex(data));
+        assert!(read_message(&mut reader, unhex_bytes(wire).as_slice(), &mut found) == Ok(message_id));
+        assert!(found == unhex_bytes(data));
         let mut rewritten = Vec::new();
         assert!(writer.write_message(message_id, found.as_slice(), &mut rewritten).is_ok());
         let mut echoed = Vec::new();

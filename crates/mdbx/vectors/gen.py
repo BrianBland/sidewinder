@@ -406,13 +406,13 @@ def main():
         out.append("    %s," % q(database[at:at + PAGE_SIZE]))
     out.append("];")
     out.append("")
-    out.append("pub const STATES: &[(u64, &[(&str, u16, &[(&str, &str)])])] = &[")
+    out.append("pub const STATES: &[(u64, &[(&str, u16, &[(&[u8], &[u8])])])] = &[")
     for txnid, state in list(zip(txnids, script.states))[-2:]:
         out.append("    (%d, &[" % txnid)
         for name, flags, rows in state:
             out.append('        ("%s", %d, &[' % (name, flags))
             for key, value in rows:
-                out.append("            (%s, %s)," % (q(key), q(value)))
+                out.append("            (b%s, b%s)," % (q(key), q(value)))
             out.append("        ]),")
         out.append("    ]),")
     out.append("];")

@@ -11,12 +11,12 @@ use ethwire::message;
 
 const DEADLINE_MS: u64 = 30_000;
 
-fn unhex(text: &str) -> Vec<u8> {
-    hex::decode(text.as_bytes()).unwrap()
+fn unhex(text: &[u8]) -> Vec<u8> {
+    hex::decode(text).unwrap()
 }
 
 fn hash_of(text: &str) -> [u8; 32] {
-    let bytes = unhex(text);
+    let bytes = unhex(text.as_bytes());
     let mut hash = [0u8; 32];
     hash.copy_from_slice(bytes.as_slice());
     hash

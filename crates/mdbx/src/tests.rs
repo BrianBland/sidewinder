@@ -11,7 +11,10 @@ fn nibble(digit: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
+    unhex_bytes(text.as_bytes())
+}
+
+fn unhex_bytes(digits: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(digits.len() / 2);
     let mut at = 0;
     while at + 1 < digits.len() {
@@ -29,10 +32,10 @@ fn fixture() -> Vec<u8> {
     out
 }
 
-fn model(rows: &[(&str, &str)]) -> Rows {
+fn model(rows: &[(&[u8], &[u8])]) -> Rows {
     let mut out = Vec::new();
     for (key, value) in rows {
-        out.push((unhex(key), unhex(value)));
+        out.push((unhex_bytes(key), unhex_bytes(value)));
     }
     out
 }
@@ -63,7 +66,7 @@ fn scan_everything(bytes: &[u8]) -> Result<usize, Error> {
     scan_tables(&env)
 }
 
-fn check_state(env: &Env, state: &(u64, &[(&str, u16, &[(&str, &str)])])) {
+fn check_state(env: &Env, state: &(u64, &[(&str, u16, &[(&[u8], &[u8])])])) {
     let snapshot = env.snapshot().unwrap();
     assert_eq!(snapshot.meta.txnid, state.0);
     assert_eq!(env.page_size(), vectors::FIXTURE_PAGE_SIZE);

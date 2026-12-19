@@ -2,7 +2,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "elnet",
-    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/discv5",
@@ -21,5 +20,4 @@ rattle_test(
     name = "elnet_test",
     size = "medium",
     crate = ":elnet",
-    proved = False,
 )

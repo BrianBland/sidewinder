@@ -376,11 +376,11 @@ def main():
     rows = []
     for message_id, data in [(16, rng.randbytes(300)), (0x21, b""), (2, oracle.rlp([])), (0x7F, bytes(5000))]:
         wire = sender.frame(oracle.rlp(message_id) + literal_snappy(data))
-        rows.append('    (%d, "%s", "%s"),\n' % (message_id, data.hex(), wire.hex()))
+        rows.append('    (%d, b"%s", b"%s"),\n' % (message_id, data.hex(), wire.hex()))
     out.append(oracle.rust_hex("SNAPPY_AES_SECRET", aes_secret))
     out.append(oracle.rust_hex("SNAPPY_MAC_SECRET", mac_secret))
     out.append(oracle.rust_hex("SNAPPY_MAC_SEED", seed_out))
-    out.append("pub const SNAPPY_FRAMES: &[(u64, &str, &str)] = &[\n%s];\n" % "".join(rows))
+    out.append("pub const SNAPPY_FRAMES: &[(u64, &[u8], &[u8])] = &[\n%s];\n" % "".join(rows))
 
     with open(os.path.join(os.path.dirname(HERE), "src", "vectors.rs"), "w") as handle:
         handle.write("".join(out))

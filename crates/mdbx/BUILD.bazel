@@ -2,7 +2,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "mdbx",
-    unproved_tests = ["tests", "vectors"],
     deps = ["@rattle//library/std", "//crates/sys"],
 )
 
@@ -10,5 +9,4 @@ rattle_test(
     name = "mdbx_test",
     size = "small",
     crate = ":mdbx",
-    proved = False,
 )
