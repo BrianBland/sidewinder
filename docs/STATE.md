@@ -31,15 +31,15 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 
 ## Known gaps
 - No end-to-end node: node executes from RPC state; needs coil backing, per-block rootd root, persistence, tip follow.
-- coil: code index rebuilt by scanning the whole code file at every open; density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
+- coil: density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
 - rootd keccak-bound; needs 8-way keccak and batched sub-frontier hashing.
 - secp256k1 recover still behind libsecp256k1; zstd behind reference.
-- Rattle asm model lacks vprolq/vpmadd52/ADX/SHA-NI/VAES/CLMUL/GFNI and the backend emits no zmm; an ISA fork exists privately, not adopted.
+- Toolchain = rattle 3237c149 + toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels need runtime cpuid dispatch; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.
 - sched: builder speculation slower than serial (nonce-chain aborts).
 
 ## Next
-1. Persistent code index (mmap, verified by header hash) so opens are O(1).
-2. rootd over the mainnet overlay: build once, snapshot frontier, per-block apply.
-3. node on coil overlay + rootd: execute blocks 72131932.. with state root checks, then follow tip via clnet.
-4. Land ready patches one at a time (txpool on sched, batched sender recovery, clnet dial budget, clause stripping, keccak256_many, JIT block-boundary handoff).
-5. Adopt the Rattle ISA fork once the whole tree is green under it; then keccak x8, IFMA ecrecover, VAES-GCM, ADX u256.
+1. rootd over the mainnet overlay: build once (arena >= ~30 GB: account frontier ~11 GB at depth 7 plus storage frontiers), snapshot frontier, per-block apply.
+2. node on coil overlay + rootd: execute blocks 72131932.. with state root checks, then follow tip via clnet. Senders are recovered by node::Recovery workers ahead of execution.
+3. Land ready patches one at a time (txpool on sched, clause stripping, keccak256_many, JIT block-boundary handoff).
+4. ISA kernels on the patched toolchain: 8-lane IFMA ecrecover behind recover_many, keccak x8 (vprolq), then ADX/VAES/SHA-NI model work.
+5. Pre-execute pool txs against predicted next state every 200 ms tick, keep RW-sets; block build = mostly validation.

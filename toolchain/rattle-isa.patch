@@ -1,0 +1,395 @@
+diff --git a/rattle/compiler/backend/refinement/assembly/specs/Direct.antt b/rattle/compiler/backend/refinement/assembly/specs/Direct.antt
+index ace319023..a40b81e97 100644
+--- a/rattle/compiler/backend/refinement/assembly/specs/Direct.antt
++++ b/rattle/compiler/backend/refinement/assembly/specs/Direct.antt
+@@ -7,7 +7,7 @@ from Prim.Native.Nat use ℕ
+ from Rattle.assembly_theory.specs.Translation use
+     to_mem, to_reg, to_rm, to_shift, to_size, to_width, to_xm
+ from Rattle.x64.specs.Floats use across, ints_to, to_ints, to_whole
+-from Rattle.x64.specs.Operand use addr, byte, gpr, lanes, lz, rm, sl, sw, sz, xm
++from Rattle.x64.specs.Operand use addr, byte, gpr, lanes, lz, rm, sl, su, sw, sz, xm
+ from Rattle.x64.specs.Packed use lane_shift, sign
+ use RattleAssembly.Floats as F
+ from RattleAssembly.Forms use place_of
+@@ -22,7 +22,7 @@ from X86.Base.Bits use ofNat
+ use X86.Base.Size as Z
+ from X86.State.Mxcsr use RoundMode
+ from X86.State.Regs use KReg, VReg
+-from X86.Syntax.General use BitOps, Direction, FlagEffect, Move, Sign
++from X86.Syntax.General use BitOps, Direction, FlagEffect, Move, ShiftOp, Sign
+ from X86.Syntax.Instr use Instr
+ use X86.Syntax.Operand as O
+ use X86.Syntax.Simd as S
+@@ -248,6 +248,12 @@ on_blocks (V.pack is_signed size8) to a b =
+ on_blocks (V.pack is_signed _) to a b =
+     S.SimdShuffle.pack (sign is_signed) S.PackSize.dw (O.OrMmx.vec (two to a (source b)))
+ 
++abbrev pub turning : (is_left : Bool) → ShiftOp
++turning is_left = cond is_left ShiftOp.rol ShiftOp.ror
++
++abbrev pub toward : (is_left : Bool) → Direction
++toward is_left = cond is_left Direction.left Direction.right
++
+ abbrev pub wide_instr : W.Wide → Instr
+ wide_instr (W.copy to (V.vreg from)) =
+     Instr.simdMove
+@@ -283,6 +289,21 @@ wide_instr (W.look_up size to indices table) = permuting size to indices table S
+ wide_instr (W.look_up_in_two size to indices high) =
+     permuting size to indices high S.VpermOp.vpermt2
+ wide_instr (W.look_up_in_place size to low high) = permuting size to low high S.VpermOp.vpermi2
++wide_instr (W.rotate is_left w to from count) = Instr.simdInt (
++    S.SimdInt.shiftImm (turning is_left) (su (to_size w))
++      (S.Shifted.evex O.Length.v512 O.Masking.none (zmm to) (O.VecSource.reg (zmm from)))
++      (byte count))
++wide_instr (W.rotate_by is_left w to a b) = Instr.simdInt (
++    S.SimdInt.binary (S.PackedOp.shiftv (turning is_left)) (of_size (size_of w))
++      (O.OrMmx.vec (two to a (source b))))
++wide_instr (W.funnel_shift is_left w to a b count) = Instr.simdInt (
++    S.SimdInt.doubleShiftImm (toward is_left) (su (to_size w)) (two to a (source b)) (byte count))
++wide_instr (W.funnel_shift_by is_left w to a b) =
++    Instr.simdInt (S.SimdInt.doubleShift (toward is_left) (su (to_size w)) (two to a (source b)))
++wide_instr (W.add_product_52 is_high to a b) =
++    Instr.simdInt (S.SimdInt.vpmadd52 (cond is_high O.Half.high O.Half.low) (two to a (source b)))
++wide_instr (W.pick_bytes to a b) =
++    Instr.simdShuffle (S.SimdShuffle.vpmultishiftqb (two to a (source b)))
+ wide_instr (W.count_bits o w to from) =
+     Instr.simdInt
+       (S.SimdInt.unary (count_op o) (of_size (size_of w)) (O.OrMmx.vec (one to (source from))))
+diff --git a/rattle/logic/assembly/src/Forms.antt b/rattle/logic/assembly/src/Forms.antt
+index 347108605..0f560514f 100644
+--- a/rattle/logic/assembly/src/Forms.antt
++++ b/rattle/logic/assembly/src/Forms.antt
+@@ -592,6 +592,17 @@ wide_form (W.look_up_in_place size to low high) =
+     paired prefix_66 size 0x275 0x276 to low 0 (source_place high) []
+ wide_form (W.count_bits o w to from) =
+     evex prefix_66 (is_wide w) (wide_count_opcode o) to 0 0 (source_place from) []
++wide_form (W.rotate is_left w to from count) =
++    evex prefix_66 (is_wide w) 0x172 (cond is_left 1 0) to 0 (direct from) [ count ]
++wide_form (W.rotate_by is_left w to a b) =
++    evex prefix_66 (is_wide w) (cond is_left 0x215 0x214) to a 0 (source_place b) []
++wide_form (W.funnel_shift is_left w to a b count) =
++    evex prefix_66 (is_wide w) (cond is_left 0x371 0x373) to a 0 (source_place b) [ count ]
++wide_form (W.funnel_shift_by is_left w to a b) =
++    evex prefix_66 (is_wide w) (cond is_left 0x271 0x273) to a 0 (source_place b) []
++wide_form (W.add_product_52 is_high to a b) =
++    evex prefix_66 true (cond is_high 0x2b5 0x2b4) to a 0 (source_place b) []
++wide_form (W.pick_bytes to a b) = evex prefix_66 true 0x283 to a 0 (source_place b) []
+ wide_form (W.broadcast size to from) =
+     evex prefix_66 (is_64 size) (by_size size 0x278 0x279 0x258 0x259) to 0 0 (source_place from) []
+ wide_form (W.broadcast_general size to r) =
+@@ -649,6 +660,12 @@ wide_exists (W.look_up_in_two _ to indices high) = are_far to indices high
+ wide_exists (W.look_up_in_place _ to low high) = are_far to low high
+ wide_exists (W.count_bits o _ to from) =
+     ltb 0 (wide_count_opcode o) && is_far to && is_far_source from
++wide_exists (W.rotate _ _ to from count) = is_far to && is_far from && ltb count 256
++wide_exists (W.rotate_by _ _ to a b) = are_far to a b
++wide_exists (W.funnel_shift _ _ to a b count) = are_far to a b && ltb count 256
++wide_exists (W.funnel_shift_by _ _ to a b) = are_far to a b
++wide_exists (W.add_product_52 _ to a b) = are_far to a b
++wide_exists (W.pick_bytes to a b) = are_far to a b
+ wide_exists (W.broadcast _ to from) = is_far to && is_far_source from
+ wide_exists (W.broadcast_general _ to _) = is_far to
+ wide_exists (W.broadcast_block to a) = is_far to && is_address a
+diff --git a/rattle/logic/assembly/src/Mnemonics/Avx512.antt b/rattle/logic/assembly/src/Mnemonics/Avx512.antt
+index ce2a2fc3b..b1e0c5d88 100644
+--- a/rattle/logic/assembly/src/Mnemonics/Avx512.antt
++++ b/rattle/logic/assembly/src/Mnemonics/Avx512.antt
+@@ -9,6 +9,7 @@ from RattleAssembly.Mnemonics.Places use
+     Place, Three, Two, all_of, as_general, as_mask, as_source, as_vector, between, if_same, mask,
+     memory, refused, to_mask, vector
+ use RattleAssembly.Notation as N
++from RattleAssembly.Operands use width32, width64
+ from RattleAssembly.State use Size, size16, size32, size64, size8
+ from RattleAssembly.Vector use Source, bits128, bits256, bits512
+ use RattleAssembly.WideNotation as W
+@@ -108,6 +109,66 @@ valignq = by_constant W.valignq
+ abbrev pub vshufi64x2 : Place → Place → Place → ℕ → Instruction
+ vshufi64x2 = by_constant W.vshufi64x2
+ 
++abbrev turn : (ℕ → ℕ → ℕ → Instruction) → Place → Place → ℕ → Instruction
++turn make to from count = between bits512 bits512 (λ x y. make x y count) to from
++
++abbrev pub vprold : Place → Place → ℕ → Instruction
++vprold = turn (W.vprol width32)
++
++abbrev pub vprord : Place → Place → ℕ → Instruction
++vprord = turn (W.vpror width32)
++
++abbrev pub vprolvd : Three
++vprolvd = all_of bits512 (W.vprolv width32)
++
++abbrev pub vprorvd : Three
++vprorvd = all_of bits512 (W.vprorv width32)
++
++abbrev pub vpshldd : Place → Place → Place → ℕ → Instruction
++vpshldd = by_constant (W.vpshld width32)
++
++abbrev pub vpshrdd : Place → Place → Place → ℕ → Instruction
++vpshrdd = by_constant (W.vpshrd width32)
++
++abbrev pub vpshldvd : Three
++vpshldvd = all_of bits512 (W.vpshldv width32)
++
++abbrev pub vpshrdvd : Three
++vpshrdvd = all_of bits512 (W.vpshrdv width32)
++
++abbrev pub vprolq : Place → Place → ℕ → Instruction
++vprolq = turn (W.vprol width64)
++
++abbrev pub vprorq : Place → Place → ℕ → Instruction
++vprorq = turn (W.vpror width64)
++
++abbrev pub vprolvq : Three
++vprolvq = all_of bits512 (W.vprolv width64)
++
++abbrev pub vprorvq : Three
++vprorvq = all_of bits512 (W.vprorv width64)
++
++abbrev pub vpshldq : Place → Place → Place → ℕ → Instruction
++vpshldq = by_constant (W.vpshld width64)
++
++abbrev pub vpshrdq : Place → Place → Place → ℕ → Instruction
++vpshrdq = by_constant (W.vpshrd width64)
++
++abbrev pub vpshldvq : Three
++vpshldvq = all_of bits512 (W.vpshldv width64)
++
++abbrev pub vpshrdvq : Three
++vpshrdvq = all_of bits512 (W.vpshrdv width64)
++
++abbrev pub vpmadd52luq : Three
++vpmadd52luq = all_of bits512 W.vpmadd52luq
++
++abbrev pub vpmadd52huq : Three
++vpmadd52huq = all_of bits512 W.vpmadd52huq
++
++abbrev pub vpmultishiftqb : Three
++vpmultishiftqb = all_of bits512 W.vpmultishiftqb
++
+ abbrev pub vplzcntd : Two
+ vplzcntd = two W.vplzcntd
+ 
+diff --git a/rattle/logic/assembly/src/Wide.antt b/rattle/logic/assembly/src/Wide.antt
+index 378f47585..019b08a62 100644
+--- a/rattle/logic/assembly/src/Wide.antt
++++ b/rattle/logic/assembly/src/Wide.antt
+@@ -56,6 +56,30 @@ selected size (suc count) first mask vector =
+     let rest = selected size count (suc first) mask vector in
+     cond (has_bit mask first) (lane size first vector + 2 ^ bits size * rest) rest
+ 
++-- The high bits of `high` and then `low`, moved left by `count`, which wraps at `n` bits.
++abbrev pub funnel_left : (n high low count : ℕ) → ℕ
++funnel_left n high low count = high * 2 ^ (count % n) % 2 ^ n + low / 2 ^ (n - count % n)
++
++-- The low bits of `high` and then `low`, moved right by `count`, which wraps at `n` bits.
++abbrev pub funnel_right : (n low high count : ℕ) → ℕ
++funnel_right n low high count = low / 2 ^ (count % n) + high * 2 ^ (n - count % n) % 2 ^ n
++
++abbrev pub funnel : (is_left : Bool) → (n first second count : ℕ) → ℕ
++funnel is_left n first second count =
++    cond is_left (funnel_left n first second count) (funnel_right n first second count)
++
++-- The low `n` bits of `x`, turned by `count`, which wraps at `n`.
++abbrev pub rotated : (is_left : Bool) → (n x count : ℕ) → ℕ
++rotated is_left n x count =
++    cond is_left ((x * 2 ^ (count % n) + x / 2 ^ (n - count % n)) % 2 ^ n)
++      ((x * 2 ^ (n - count % n) + x / 2 ^ (count % n)) % 2 ^ n)
++
++-- The sum of `sum` and 52 bits of the product of the low 52 bits of `a` and `b`.
++abbrev pub with_product_52 : (is_high : Bool) → (sum a b : ℕ) → ℕ
++with_product_52 is_high sum a b =
++    let product = a % 2 ^ 52 * (b % 2 ^ 52) in
++    (sum + cond is_high (product / 2 ^ 52) (product % 2 ^ 52)) % 2 ^ 64
++
+ pub data Order : Type 0 where
+   same different before not_after not_before after : Order
+ 
+@@ -92,6 +116,19 @@ pub data Wide : Type 0 where
+   -- The destination holds the indices.
+   look_up_in_place : Size → (to low : ℕ) → Source → Wide
+   count_bits : Count → Width → (to : ℕ) → Source → Wide
++  -- Each lane turns by the count, which wraps at the lane's bits.
++  rotate : (is_left : Bool) → Width → (to from count : ℕ) → Wide
++  -- Each lane of `a` turns by the source's lane.
++  rotate_by : (is_left : Bool) → Width → (to a : ℕ) → Source → Wide
++  -- Each lane of `a` moves by the count, and takes the bits that it lacks from the source's lane.
++  funnel_shift : (is_left : Bool) → Width → (to a : ℕ) → Source → (count : ℕ) → Wide
++  -- Each lane of the destination moves by the source's lane, and takes its bits from `a`.
++  funnel_shift_by : (is_left : Bool) → Width → (to a : ℕ) → Source → Wide
++  -- It adds to the destination's lanes of 64 bits.
++  add_product_52 : (is_high : Bool) → (to a : ℕ) → Source → Wide
++  -- Each byte is eight bits of the source's lane of 64 bits, from the bit that the byte of `a`
++  -- names, and they wrap.
++  pick_bytes : (to a : ℕ) → Source → Wide
+   broadcast : Size → (to : ℕ) → Source → Wide
+   broadcast_general : Size → (to : ℕ) → Register → Wide
+   broadcast_block : (to : ℕ) → Address → Wide
+@@ -153,6 +190,30 @@ wide_step (look_up_in_place size to low from) s = fetch 64 from s λ high. fill
+ wide_step (count_bits o w to from) s =
+     fetch 64 from s
+       λ n. fill to s (size_of w) λ k. counted o (bits (size_of w)) (lane (size_of w) k n)
++wide_step (rotate is_left w to from count) s =
++    let at = lane (size_of w) in
++    fill to s (size_of w)
++      λ k. rotated is_left (bits (size_of w)) (at k (s.vector from)) count
++wide_step (rotate_by is_left w to a from) s = fetch 64 from s λ b.
++    let at = lane (size_of w) in
++    fill to s (size_of w)
++      λ k. rotated is_left (bits (size_of w)) (at k (s.vector a)) (at k b)
++wide_step (funnel_shift is_left w to a from count) s = fetch 64 from s λ b.
++    let at = lane (size_of w) in
++    fill to s (size_of w)
++      λ k. funnel is_left (bits (size_of w)) (at k (s.vector a)) (at k b) count
++wide_step (funnel_shift_by is_left w to a from) s = fetch 64 from s λ b.
++    let at = lane (size_of w) in
++    fill to s (size_of w)
++      λ k. funnel is_left (bits (size_of w)) (at k (s.vector to)) (at k (s.vector a)) (at k b)
++wide_step (add_product_52 is_high to a from) s = fetch 64 from s λ b.
++    fill to s size64 λ k.
++      with_product_52 is_high (lane size64 k (s.vector to)) (lane size64 k (s.vector a))
++        (lane size64 k b)
++wide_step (pick_bytes to a from) s = fetch 64 from s λ b.
++    fill to s size8 λ k.
++      funnel_right 64 (lane size64 (k / 8) b) (lane size64 (k / 8) b) (lane size8 k (s.vector a))
++        % 2 ^ 8
+ wide_step (broadcast size to from) s =
+     fetch (bytes size) from s λ n. fill to s size λ _. lane size 0 n
+ wide_step (broadcast_general size to r) s = fill to s size λ _. low_part size r s
+diff --git a/rattle/logic/assembly/src/WideNotation.antt b/rattle/logic/assembly/src/WideNotation.antt
+index 9d4fd81e5..5f7f71633 100644
+--- a/rattle/logic/assembly/src/WideNotation.antt
++++ b/rattle/logic/assembly/src/WideNotation.antt
+@@ -80,6 +80,42 @@ vpopcntd to from = on_wide (W.count_bits S.of_ones width32 to from)
+ abbrev pub vpopcntq : (to : ℕ) → V.Source → Instruction
+ vpopcntq to from = on_wide (W.count_bits S.of_ones width64 to from)
+ 
++abbrev pub vprol : Width → (to from count : ℕ) → Instruction
++vprol w to from count = on_wide (W.rotate true w to from count)
++
++abbrev pub vpror : Width → (to from count : ℕ) → Instruction
++vpror w to from count = on_wide (W.rotate false w to from count)
++
++abbrev pub vprolv : Width → Three
++vprolv w to a b = on_wide (W.rotate_by true w to a b)
++
++abbrev pub vprorv : Width → Three
++vprorv w to a b = on_wide (W.rotate_by false w to a b)
++
++-- Each lane of `a` moves left, and its low bits are the high ones of `b`'s lane.
++abbrev pub vpshld : Width → WithConstant
++vpshld w to a b count = on_wide (W.funnel_shift true w to a b count)
++
++-- Each lane of `a` moves right, and its high bits are the low ones of `b`'s lane.
++abbrev pub vpshrd : Width → WithConstant
++vpshrd w to a b count = on_wide (W.funnel_shift false w to a b count)
++
++-- The destination's lanes move by `b`'s, and take their bits from `a`.
++abbrev pub vpshldv : Width → Three
++vpshldv w to a b = on_wide (W.funnel_shift_by true w to a b)
++
++abbrev pub vpshrdv : Width → Three
++vpshrdv w to a b = on_wide (W.funnel_shift_by false w to a b)
++
++abbrev pub vpmadd52luq : Three
++vpmadd52luq to a b = on_wide (W.add_product_52 false to a b)
++
++abbrev pub vpmadd52huq : Three
++vpmadd52huq to a b = on_wide (W.add_product_52 true to a b)
++
++abbrev pub vpmultishiftqb : Three
++vpmultishiftqb to a b = on_wide (W.pick_bytes to a b)
++
+ abbrev pub vpbroadcast_general : Size → (to : ℕ) → Register → Instruction
+ vpbroadcast_general size to r = on_wide (W.broadcast_general size to r)
+ 
+diff --git a/rattle/tests/programs/assembly/avx512_instructions/proofs/Lib.antt b/rattle/tests/programs/assembly/avx512_instructions/proofs/Lib.antt
+index db94dde93..2e82ae8ec 100644
+--- a/rattle/tests/programs/assembly/avx512_instructions/proofs/Lib.antt
++++ b/rattle/tests/programs/assembly/avx512_instructions/proofs/Lib.antt
+@@ -44,3 +44,14 @@ masks-asm-by_hand _ _ _ = record {
+   is_only = λ _ _ _ allowed. (allowed, refl);
+   computes = begin omega λ _ _. (refl, refl, tt);
+ }
++
++pub turns-asm-by_hand {𝓁} : assembly.turns {𝓁}
++unfolding joined lane
++turns-asm-by_hand _ _ _ = record {
++  result = 0x6244_fbca_79eb_b524;
++  left = tt;
++  is_valid = (omega, tt);
++  is_allowed = refl;
++  is_only = λ _ _ _ allowed. (allowed, refl);
++  computes = begin omega λ _ _. (refl, refl, tt);
++}
+diff --git a/rattle/tests/programs/assembly/avx512_instructions/specs/Lib.antt b/rattle/tests/programs/assembly/avx512_instructions/specs/Lib.antt
+index 59c08988c..cb9094134 100644
+--- a/rattle/tests/programs/assembly/avx512_instructions/specs/Lib.antt
++++ b/rattle/tests/programs/assembly/avx512_instructions/specs/Lib.antt
+@@ -11,13 +11,15 @@ from RattleAssembly.Notation use
+     vpadd, vpalignr, vpbroadcast, vpermq, vpmaddubsw, vpmaddwd, vpmaxs, vpminu, vpmovsx, vpmovzx,
+     vpmull, vpmuludq, vpsadbw, vpshufb, vpshufd, vpsll, vpsllv, vpsra, vpsrl, vpsub, vpunpckh,
+     vpunpckl, vreg, vxor, vzeroupper
++from RattleAssembly.Operands use width32, width64
+ from RattleAssembly.Scalar use Condition
+ from RattleAssembly.Wide use after, before, different, not_after, not_before, same
+ from RattleAssembly.WideNotation use
+     kand, kandn, kmovq, kmovq_out, kor, kortest, kshiftl, kshiftr, kxor, valignd, valignq,
+     vextract_low, vextracti32x4, vinserti32x4, vpblendm, vpbroadcast_general, vpcmp, vpcmpu,
+     vpcompress, vpdpbusd, vperm, vpermi2, vpermt2, vplzcntd, vplzcntq, vpmov, vpmov2m, vpmovm2,
+-    vpopcntd, vpopcntq, vpternlogd, vpternlogq, vptestm, vshufi64x2, wide
++    vpmadd52huq, vpmadd52luq, vpmultishiftqb, vpopcntd, vpopcntq, vprol, vprolv, vpror, vprorv,
++    vpshld, vpshldv, vpshrd, vpshrdv, vpternlogd, vpternlogq, vptestm, vshufi64x2, wide
+ from std.List use List, [], ◌++◌, ◌∷◌
+ 
+ abbrev pub each : {A : Type 0} → (A → List Instruction) → List A → List Instruction
+@@ -87,6 +89,23 @@ moves = body (
+         vextracti32x4 28 17 2, vinserti32x4 28 17 (vreg 10) 3, vpmovm2 size8 28 1,
+         vpblendm size16 28 2 17 10, vpcompress size8 28 1 17, vpcompress size32 28 2 17 ])
+ 
++-- Rotations, shifts of two lanes into one, products of 52 bits, and bytes picked by position.
++abbrev pub turns : Body
++turns = body (
++    numbers
++    ++ each mix_wide [ vprol width64 28 17 13, vprol width32 28 17 31, vprol width64 28 10 64,
++        vprol width32 28 10 0, vpror width64 28 17 63, vpror width32 28 17 7,
++        vpror width64 28 10 200, vprolv width64 28 17 (vreg 10), vprolv width32 28 17 (vreg 10),
++        vprorv width64 28 17 (vreg 10), vprorv width32 28 10 (vreg 17),
++        vpshld width64 28 17 (vreg 10) 23, vpshld width32 28 17 (vreg 10) 5,
++        vpshld width64 28 10 (vreg 17) 64, vpshrd width64 28 17 (vreg 10) 41,
++        vpshrd width32 28 17 (vreg 10) 255, vpshrd width32 28 10 (vreg 17) 0,
++        vpshldv width64 28 17 (vreg 10), vpshldv width32 28 17 (vreg 10),
++        vpshrdv width64 28 17 (vreg 10), vpshrdv width32 28 10 (vreg 17),
++        vpmadd52luq 28 17 (vreg 10), vpmadd52huq 28 17 (vreg 10), vpmadd52luq 28 10 (vreg 10),
++        vpmadd52huq 28 10 (vreg 10), vpmultishiftqb 28 17 (vreg 10),
++        vpmultishiftqb 28 10 (vreg 17) ])
++
+ abbrev pub masks : Body
+ masks = body (
+     numbers
+diff --git a/rattle/tests/programs/assembly/avx512_instructions/src/main.rt b/rattle/tests/programs/assembly/avx512_instructions/src/main.rt
+index 3991a9559..81e026e20 100644
+--- a/rattle/tests/programs/assembly/avx512_instructions/src/main.rt
++++ b/rattle/tests/programs/assembly/avx512_instructions/src/main.rt
+@@ -26,6 +26,13 @@ asm fn masks() -> u64
+     0x5377_9467_3df2_5bf3
+ }
+ 
++asm fn turns() -> u64
++    ensures { result ≡ 0x6244_fbca_79eb_b524 }
++    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { specs.turns }
++{
++    0x6244_fbca_79eb_b524
++}
++
+ fn main() -> u8
+     ensures { result ≡ 7 }
+ {
+@@ -38,5 +45,8 @@ fn main() -> u8
+     if masks() != 0x5377_9467_3df2_5bf3 {
+         return 3;
+     }
++    if turns() != 0x6244_fbca_79eb_b524 {
++        return 4;
++    }
+     7
+ }
