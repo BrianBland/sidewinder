@@ -437,17 +437,53 @@ impl Frontier {
             return Err(corrupt);
         }
         let end = frontier.pages_in_use() * PAGE;
-        let mut at = 0usize;
-        while at < end {
-            let len = if end - at < CHUNK { end - at } else { CHUNK };
-            let bytes = frontier.bytes_mut();
-            if read_full(fd, &mut bytes[at..at + len], at as u64)? != len {
-                return Err(corrupt);
-            }
-            at += len;
+        let per = lane_span(end);
+        let mut sums: Vec<u64> = Vec::new();
+        sums.resize(end / PAGE, 0u64);
+        let bytes = &mut frontier.bytes_mut()[0..end];
+        let lanes: Vec<Result<u64, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bytes
+                .chunks_mut(per)
+                .zip(sums.chunks_mut(per / PAGE))
+                .enumerate()
+                .map(|(lane, (part, sums))| {
+                    scope.spawn(move || -> Result<u64, Error> {
+                        let start = lane * per;
+                        let mut at = 0usize;
+                        while at < part.len() {
+                            let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
+                            if read_full(fd, &mut part[at..at + len], (start + at) as u64)? != len {
+                                return Err(Error::Corrupt(CORRUPT_FRONTIER));
+                            }
+                            at += len;
+                        }
+                        let mut folded = 0u64;
+                        let mut page = 0usize;
+                        while page < sums.len() {
+                            let fresh = page_hash(start / PAGE + page, &part[page * PAGE..page * PAGE + PAGE]);
+                            sums[page] = fresh;
+                            folded ^= fresh;
+                            page += 1;
+                        }
+                        Ok(folded)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap_or(Err(Error::Poisoned))).collect()
+        });
+        let mut sum = 0u64;
+        for lane in lanes {
+            sum ^= lane?;
         }
-        if frontier.seal_all() != expected {
+        if sum != expected {
             return Err(corrupt);
+        }
+        frontier.sums = sums;
+        frontier.sum = sum;
+        let mut word = 0usize;
+        while word < frontier.touched.len() {
+            frontier.touched[word] = 0;
+            word += 1;
         }
         Ok(frontier)
     }

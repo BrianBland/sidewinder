@@ -1858,3 +1858,47 @@ fn prewarm_from_a_saved_manifest_serves_the_hot_set_without_misses() {
     drop(small);
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn multi_lane_frontier_pages_resume_with_the_sealed_sum_and_reject_damage() {
+    let mut rng = Rng(5151);
+    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(3) + 777;
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let deep = frontier.create(5).unwrap();
+    let shallow = frontier.create(3).unwrap();
+    for _ in 0..15000 {
+        let (trie, limit) = if rng.below(4) == 0 { (shallow, 3usize) } else { (deep, 5usize) };
+        let depth = rng.below(limit as u64 + 1) as usize;
+        let index = rng.below(1u64 << (4 * depth)) as usize;
+        let bytes = rng.bytes32();
+        frontier.set(trie, depth, index, TAG_HASH, bytes.as_slice());
+    }
+    let expected = frontier.seal_all();
+    let pages = frontier.pages_in_use();
+    assert!(pages * 4096 > 20 << 20);
+    let mut meta = vec![0u8; frontier.meta_len()];
+    frontier.meta(meta.as_mut_slice());
+    let path = crate::io::path(prefix(32).as_slice(), b".fpages");
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    frontier.write_all_pages(fd).unwrap();
+    let loaded = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).unwrap();
+    for page in 0..pages {
+        assert!(loaded.page(page) == frontier.page(page));
+        assert_eq!(loaded.page_sum(page), frontier.page_sum(page));
+    }
+    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected ^ 1).is_err());
+    for page in [1usize, pages / 2, pages - 1] {
+        let at = (page * 4096 + 100) as u64;
+        let mut byte = [0u8; 1];
+        sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
+        byte[0] ^= 0x08;
+        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+        assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
+        byte[0] ^= 0x08;
+        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+    }
+    sys::file::ftruncate(fd, (pages * 4096 - 1) as u64).unwrap();
+    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
+    sys::file::close(fd).unwrap();
+    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}
