@@ -1,0 +1,466 @@
+use crate::vectors::*;
+use crate::{
+    apply_authorization, authorization_digest, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Env,
+    ExitStatus, IdentityOnly, InMemoryDb, Journal, Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
+    FIELD_CODE, KECCAK_EMPTY,
+};
+use u256::U256;
+
+fn hex_digit(byte: u8) -> u8 {
+    if byte >= 0x30 && byte <= 0x39 {
+        byte - 0x30
+    } else {
+        byte - 0x61 + 10
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
+    let mut index: usize = 0;
+    while index + 1 < bytes.len() {
+        out.push((hex_digit(bytes[index]) << 4) | hex_digit(bytes[index + 1]));
+        index += 2;
+    }
+    out
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn vector_env(mode: u8) -> Env {
+    let gas_price = if mode == MODE_CALL { ENV_CALL_GAS_PRICE } else { ENV_SIM_GAS_PRICE };
+    Env {
+        chain_id: ENV_CHAIN_ID,
+        block: BlockEnv {
+            number: ENV_NUMBER,
+            coinbase: ENV_COINBASE,
+            timestamp: ENV_TIMESTAMP,
+            gas_limit: ENV_GAS_LIMIT,
+            basefee: U256::from_u64(ENV_BASEFEE),
+            prevrandao: ENV_PREVRANDAO,
+            blob_basefee: U256::from_u64(ENV_BLOB_BASEFEE),
+        },
+        tx: TxEnv { origin: ENV_CALLER, gas_price: U256::from_u64(gas_price), blob_hashes: Vec::new() },
+    }
+}
+
+type AccountVector = ([u8; 20], [u64; 4], u64, &'static str, &'static [([u64; 4], [u64; 4])]);
+type LogVector = ([u8; 20], &'static [[u8; 32]], &'static str);
+type AccessVector = ([u8; 20], &'static [[u64; 4]]);
+type CallVector = (
+    bool,
+    [u8; 20],
+    [u64; 4],
+    &'static str,
+    u64,
+    u8,
+    &'static str,
+    u64,
+    &'static [LogVector],
+    &'static [AccessVector],
+);
+type CaseVector = (&'static str, u8, &'static [AccountVector], &'static [CallVector]);
+
+fn vector_db(accounts: &[AccountVector]) -> InMemoryDb {
+    let mut db = InMemoryDb::new();
+    let mut index: usize = 0;
+    while index < accounts.len() {
+        let entry = &accounts[index];
+        let code = unhex(entry.3);
+        let balance = U256(entry.1);
+        if !balance.is_zero() || entry.2 != 0 || code.len() != 0 || entry.4.len() != 0 {
+            db.set_account(&entry.0, balance, entry.2);
+            if code.len() != 0 {
+                db.set_code(&entry.0, code.as_slice());
+            }
+            let mut at: usize = 0;
+            while at < entry.4.len() {
+                db.set_storage(&entry.0, U256(entry.4[at].0), U256(entry.4[at].1));
+                at += 1;
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < BLOCK_HASHES.len() {
+        db.set_block_hash(BLOCK_HASHES[index].0, BLOCK_HASHES[index].1);
+        index += 1;
+    }
+    db
+}
+
+fn status_code(status: ExitStatus) -> u8 {
+    match status {
+        ExitStatus::Success => STATUS_SUCCESS,
+        ExitStatus::Revert => STATUS_REVERT,
+        ExitStatus::Halt(_) => STATUS_HALT,
+    }
+}
+
+fn stub_precompiles(spec: &Spec) -> IdentityOnly {
+    if spec.eip7702_delegation {
+        IdentityOnly { warm_low_addresses: 0x11, warm_p256: spec.eip7939_clz }
+    } else {
+        IdentityOnly { warm_low_addresses: 0x0a, warm_p256: false }
+    }
+}
+
+fn settled_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> u64 {
+    let mut used = gas_limit - gas_left;
+    let mut refund: u64 = 0;
+    if refund_counter > 0 {
+        refund = refund_counter as u64;
+    }
+    if refund > used / 5 {
+        refund = used / 5;
+    }
+    used -= refund;
+    if used < floor {
+        used = floor;
+    }
+    used
+}
+
+fn run_call(
+    machine: &mut Machine,
+    journal: &mut Journal<InMemoryDb>,
+    env: &Env,
+    mode: u8,
+    call: &CallVector,
+) -> bool {
+    let spec = *machine.spec();
+    let precompiles = stub_precompiles(&spec);
+    let natives = NoNatives;
+    let input = unhex(call.3);
+    let mut listed_slots: u64 = 0;
+    let mut listed: usize = 0;
+    while listed < call.9.len() {
+        let entry = &call.9[listed];
+        let _ = journal.warm_address(&entry.0);
+        let mut at: usize = 0;
+        while at < entry.1.len() {
+            journal.warm_slot(&entry.0, U256(entry.1[at]));
+            listed_slots += 1;
+            at += 1;
+        }
+        listed += 1;
+    }
+    let intrinsic = intrinsic_gas(&spec, input.as_slice(), call.0, call.9.len() as u64, listed_slots, 0);
+    if !call.0 {
+        let caller = journal.load_account(&ENV_CALLER);
+        let nonce = journal.nonce(caller);
+        journal.set_nonce(caller, nonce + 1);
+    }
+    let message = Message {
+        caller: ENV_CALLER,
+        to: if call.0 { None } else { Some(call.1) },
+        value: U256(call.2),
+        input: input.as_slice(),
+        gas_limit: call.4 - intrinsic.standard,
+    };
+    let result = machine.transact(journal, env, &precompiles, &natives, &message);
+    let mut matches = true;
+    if status_code(result.status) != call.5 {
+        matches = false;
+    }
+    let expected_output = unhex(call.6);
+    if !same(result.output.as_slice(), expected_output.as_slice()) {
+        matches = false;
+    }
+    let logs = journal.take_logs();
+    if mode == MODE_SIM {
+        if settled_gas(call.4, result.gas_left, result.gas_refund, intrinsic.floor) != call.7 {
+            matches = false;
+        }
+        if logs.len() != call.8.len() {
+            matches = false;
+        } else {
+            let mut index: usize = 0;
+            while index < logs.len() {
+                let expected = &call.8[index];
+                let data = unhex(expected.2);
+                if logs[index].address != expected.0 || !same(logs[index].data.as_slice(), data.as_slice()) {
+                    matches = false;
+                }
+                let topics = logs[index].topics();
+                if topics.len() != expected.1.len() {
+                    matches = false;
+                } else {
+                    let mut at: usize = 0;
+                    while at < topics.len() {
+                        if topics[at] != expected.1[at] {
+                            matches = false;
+                        }
+                        at += 1;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn run_case_shared_journal(case: &CaseVector, spec: &Spec) -> bool {
+    let env = vector_env(case.1);
+    let mut machine = Machine::new(*spec);
+    let mut journal = Journal::new(vector_db(case.2));
+    let mut matches = true;
+    let mut index: usize = 0;
+    while index < case.3.len() {
+        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]) {
+            matches = false;
+        }
+        journal.end_tx();
+        index += 1;
+    }
+    matches
+}
+
+fn run_case_committed_diffs(case: &CaseVector, spec: &Spec) -> bool {
+    let env = vector_env(case.1);
+    let mut machine = Machine::new(*spec);
+    let mut db = vector_db(case.2);
+    let mut matches = true;
+    let mut index: usize = 0;
+    while index < case.3.len() {
+        let mut journal = Journal::new(db);
+        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]) {
+            matches = false;
+        }
+        let diff = journal.finalize();
+        db = journal.into_db();
+        db.apply(&diff);
+        index += 1;
+    }
+    matches
+}
+
+fn count_mismatches(cases: &[CaseVector], spec: &Spec, committed: bool) -> usize {
+    let mut failures: usize = 0;
+    let mut index: usize = 0;
+    while index < cases.len() {
+        let matches = if committed {
+            run_case_committed_diffs(&cases[index], spec)
+        } else {
+            run_case_shared_journal(&cases[index], spec)
+        };
+        if !matches {
+            eprintln!("mismatch {}", cases[index].0);
+            failures += 1;
+        }
+        index += 1;
+    }
+    failures
+}
+
+#[test]
+fn base_oracle_vectors_with_shared_journal() {
+    assert!(CASES.len() > 300);
+    assert_eq!(count_mismatches(CASES, &Spec::base_current(), false), 0);
+}
+
+#[test]
+fn base_oracle_vectors_with_committed_diffs() {
+    assert_eq!(count_mismatches(CASES, &Spec::base_current(), true), 0);
+}
+
+#[test]
+fn prague_oracle_vectors() {
+    assert!(PRAGUE_CASES.len() > 5);
+    assert_eq!(count_mismatches(PRAGUE_CASES, &Spec::prague(), false), 0);
+    assert_eq!(count_mismatches(PRAGUE_CASES, &Spec::prague(), true), 0);
+}
+
+#[test]
+fn cancun_oracle_vectors() {
+    assert!(CANCUN_CASES.len() > 4);
+    assert_eq!(count_mismatches(CANCUN_CASES, &Spec::cancun(), false), 0);
+    assert_eq!(count_mismatches(CANCUN_CASES, &Spec::cancun(), true), 0);
+}
+
+#[test]
+fn fork_rules_change_oracle_outcomes() {
+    assert!(count_mismatches(PRAGUE_CASES, &Spec::osaka(), false) > 0);
+    assert!(count_mismatches(CASES, &Spec::prague(), false) > 0);
+    assert!(count_mismatches(CASES, &Spec::cancun(), false) > 0);
+}
+
+#[test]
+fn empty_code_hash_matches_keccak_of_nothing() {
+    let digest = keccak::keccak256(&[]);
+    assert!(same(digest.as_slice(), KECCAK_EMPTY.as_slice()));
+}
+
+struct VectorRecoverer {
+    digest: B256,
+    y_parity: u8,
+    r: U256,
+    s: U256,
+    authority: Address,
+}
+
+impl RecoverAuthority for VectorRecoverer {
+    fn recover(&self, digest: &B256, y_parity: u8, r: &U256, s: &U256) -> Option<Address> {
+        if *digest == self.digest && y_parity == self.y_parity && *r == self.r && *s == self.s {
+            Some(self.authority)
+        } else {
+            None
+        }
+    }
+}
+
+fn run_authorized_transaction(
+    journal: &mut Journal<InMemoryDb>,
+    env: &Env,
+    authorization: &Authorization,
+    recoverer: &VectorRecoverer,
+) -> u64 {
+    let spec = Spec::base_current();
+    let precompiles = stub_precompiles(&spec);
+    let natives = NoNatives;
+    let intrinsic = intrinsic_gas(&spec, &[], false, 0, 0, 1);
+    let caller = journal.load_account(&ENV_CALLER);
+    let nonce = journal.nonce(caller);
+    journal.set_nonce(caller, nonce + 1);
+    let mut refund: i64 = 0;
+    match apply_authorization(journal, env.chain_id, authorization, recoverer) {
+        AuthOutcome::Applied { authority, refund: amount } => {
+            assert!(authority == recoverer.authority);
+            refund = amount as i64;
+        }
+        AuthOutcome::Invalid => {}
+    }
+    let message = Message {
+        caller: ENV_CALLER,
+        to: Some(AUTH_TARGET),
+        value: U256::ZERO,
+        input: &[],
+        gas_limit: AUTH_GAS - intrinsic.standard,
+    };
+    let mut machine = Machine::new(spec);
+    let result = machine.transact(journal, env, &precompiles, &natives, &message);
+    assert!(result.status == ExitStatus::Success);
+    let used = settled_gas(AUTH_GAS, result.gas_left, result.gas_refund + refund, intrinsic.floor);
+    journal.end_tx();
+    used
+}
+
+#[test]
+fn authorization_vectors_match_base_node() {
+    let target_code = unhex(AUTH_TARGET_CODE);
+    let env = vector_env(MODE_SIM);
+    let mut index: usize = 0;
+    while index < AUTH_CASES.len() {
+        let case = &AUTH_CASES[index];
+        let tuple = &case.1;
+        let authority = case.3;
+        let mut db = InMemoryDb::new();
+        db.set_account(&ENV_CALLER, U256::from_u64(1_000_000_000), 0);
+        db.set_account(&AUTH_TARGET, U256::ZERO, 1);
+        db.set_code(&AUTH_TARGET, target_code.as_slice());
+        let authority_code = unhex((case.4).1);
+        if (case.4).0 != 0 || authority_code.len() != 0 {
+            db.set_account(&authority, U256::from_u64((case.4).0), 0);
+            db.set_code(&authority, authority_code.as_slice());
+        }
+        let digest = authorization_digest(U256::from_u64(tuple.0), &tuple.1, tuple.2);
+        assert!(same(digest.as_slice(), case.2.as_slice()));
+        let authorization = Authorization {
+            chain_id: U256::from_u64(tuple.0),
+            address: tuple.1,
+            nonce: tuple.2,
+            y_parity: tuple.3,
+            r: U256(tuple.4),
+            s: U256(tuple.5),
+        };
+        let recoverer =
+            VectorRecoverer { digest: case.2, y_parity: tuple.3, r: U256(tuple.4), s: U256(tuple.5), authority };
+        let mut journal = Journal::new(db);
+        let expected = &case.5;
+        let first = run_authorized_transaction(&mut journal, &env, &authorization, &recoverer);
+        if first != expected.0 {
+            eprintln!("first gas mismatch {} {} {}", case.0, first, expected.0);
+        }
+        assert_eq!(first, expected.0);
+        let account = journal.load_account(&authority);
+        let code_now = journal.code(account);
+        let code_after = unhex(expected.1);
+        assert!(same(code_now.bytes(), code_after.as_slice()));
+        let replay = run_authorized_transaction(&mut journal, &env, &authorization, &recoverer);
+        if replay != expected.2 {
+            eprintln!("replay gas mismatch {} {} {}", case.0, replay, expected.2);
+        }
+        assert_eq!(replay, expected.2);
+        index += 1;
+    }
+    assert!(AUTH_CASES.len() >= 8);
+}
+
+fn find_case(name: &str) -> &'static CaseVector {
+    let mut index: usize = 0;
+    while index < CASES.len() {
+        if same(CASES[index].0.as_bytes(), name.as_bytes()) {
+            return &CASES[index];
+        }
+        index += 1;
+    }
+    &CASES[0]
+}
+
+#[test]
+fn read_set_records_first_observation_of_database_values() {
+    let case = find_case("sload_cold_then_warm");
+    assert!(same(case.0.as_bytes(), "sload_cold_then_warm".as_bytes()));
+    let env = vector_env(case.1);
+    let mut machine = Machine::new(Spec::base_current());
+    let mut journal = Journal::new(vector_db(case.2));
+    assert!(run_call(&mut machine, &mut journal, &env, case.1, &case.3[0]));
+    let reference = vector_db(case.2);
+    let reads = journal.take_read_set();
+    let mut storage_reads_of_target: usize = 0;
+    let mut index: usize = 0;
+    while index < reads.storage.len() {
+        let read = &reads.storage[index];
+        assert!(read.value == reference.storage_value(&read.address, read.slot));
+        let mut earlier: usize = 0;
+        while earlier < index {
+            assert!(!(reads.storage[earlier].address == read.address && reads.storage[earlier].slot == read.slot));
+            earlier += 1;
+        }
+        if !read.value.is_zero() {
+            storage_reads_of_target += 1;
+        }
+        index += 1;
+    }
+    assert_eq!(reads.storage.len(), 2);
+    assert_eq!(storage_reads_of_target, 2);
+    let mut executed_code_reads: usize = 0;
+    index = 0;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        assert!(read.info == reference.account_info(&read.address));
+        let mut earlier: usize = 0;
+        while earlier < index {
+            assert!(reads.accounts[earlier].address != read.address);
+            earlier += 1;
+        }
+        if (read.fields & FIELD_CODE) != 0 {
+            executed_code_reads += 1;
+        }
+        index += 1;
+    }
+    assert_eq!(executed_code_reads, 2);
+}

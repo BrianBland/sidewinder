@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "discv5",
+    deps = [
+        "@rattle//library/std",
+        "//crates/aes",
+        "//crates/aesgcm",
+        "//crates/hex",
+        "//crates/hmac",
+        "//crates/keccak",
+        "//crates/rlp",
+        "//crates/secp256k1",
+        "//crates/sha256",
+    ],
+)
+
+rattle_test(
+    name = "discv5_test",
+    size = "medium",
+    crate = ":discv5",
+)

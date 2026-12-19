@@ -1,0 +1,31 @@
+mod auth;
+mod db;
+mod gas;
+mod host;
+mod interpreter;
+mod journal;
+mod machine;
+mod opcode;
+mod precompile;
+mod types;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+pub use auth::{apply_authorization, authorization_digest, AuthOutcome, Authorization, RecoverAuthority};
+pub use db::{DbAccount, InMemoryDb};
+pub use gas::{intrinsic_gas, IntrinsicGas};
+pub use journal::{
+    Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead,
+    FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_NONCE,
+};
+pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message};
+pub use precompile::{
+    IdentityOnly, NativeCall, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
+};
+pub use types::{
+    address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork,
+    HaltReason, Log, Spec, TxEnv, B256, KECCAK_EMPTY,
+};
