@@ -15,7 +15,7 @@ use crate::page;
 use crate::pool::Pool;
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
-use crate::sieve::{Build, Filter, Sieve, SieveStats};
+use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use uring::layout::IORING_FSYNC_DATASYNC;
@@ -2448,6 +2448,27 @@ impl Store {
 
     pub fn sieve_answering(&mut self, on: bool) {
         self.sieve.answering = on;
+    }
+
+    pub fn save_sieve(&mut self) -> Result<usize, Error> {
+        if self.sieve.budget == 0 {
+            return Ok(0);
+        }
+        self.sync()?;
+        self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
+    }
+
+    pub fn restore_sieve(&mut self, image: SieveImage) -> usize {
+        if image.lsn != self.lsn || image.head != self.head.hash {
+            return 0;
+        }
+        let mut restored = 0usize;
+        for (account, filter) in image.filters {
+            if self.sieve.restore(account, filter) {
+                restored += 1;
+            }
+        }
+        restored
     }
 
     pub fn sieve_stats(&self) -> SieveStats {

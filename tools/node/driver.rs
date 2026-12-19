@@ -383,7 +383,12 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     } else {
         std::fs::read(format!("{}.warm", persist)).unwrap_or_default().chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect()
     };
-    let (roots, warm_report) = std::thread::scope(|scope| {
+    let (roots, warm_report, sieve_image) = std::thread::scope(|scope| {
+        let sieve_reader = scope.spawn(move || {
+            let began = now_ns();
+            let image = if sieve_mb > 0 { coil::sieve::read_image(overlay.as_bytes()).unwrap_or(None) } else { None };
+            (image, (now_ns() - began) / 1_000_000)
+        });
         let loader = scope.spawn(move || {
             if resumed {
                 rootd::RootState::resume(persist.as_bytes(), root_config).expect("rootd persisted state")
@@ -394,9 +399,16 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         let began = now_ns();
         let warmed = store.prewarm(manifest.as_slice()).expect("coil prewarm");
         let warm_report = (manifest.len(), warmed, (now_ns() - began) / 1_000_000);
-        (loader.join().expect("rootd loader"), warm_report)
+        (loader.join().expect("rootd loader"), warm_report, sieve_reader.join().expect("sieve reader"))
     });
     println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
+    let (sieve_image, sieve_read_ms) = sieve_image;
+    let sieve_found = sieve_image.as_ref().map(|image| (image.filters.len(), image.bytes())).unwrap_or((0, 0));
+    let sieve_restored = match sieve_image {
+        Some(image) => store.restore_sieve(image),
+        None => 0,
+    };
+    println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms);
     let split = store.open_nanos();
     println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tcover={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.cover_loaded() as u8);
     let loaded = now_ns();
@@ -1363,6 +1375,9 @@ fn main() {
         let cover_began = now_ns();
         let cover = run.store.save_cover().expect("coil cover");
         println!("F\tcover_saved\t{}\tms={}", cover as u8, (now_ns() - cover_began) / 1_000_000);
+        let sieve_began = now_ns();
+        let sieve_saved = run.store.save_sieve().expect("coil sieve save");
+        println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
         if !run.persist.is_empty() {
             let mut pages = run.store.warm_pages();
             pages.truncate(WARM_PAGES);

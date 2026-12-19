@@ -56,7 +56,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover", ".sieve"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -2050,4 +2050,87 @@ fn saved_overlay_coverage_reopens_without_a_scan_only_when_it_matches_the_checkp
     set_mode(base.as_slice(), 0o644);
     remove_files(base.as_slice());
     remove_files(top.as_slice());
+}
+
+fn sieve_build_all(store: &mut Store, addresses: &[[u8; 20]], span: u64) {
+    for address in addresses.iter() {
+        let mut probe = 1u64;
+        while probe < span {
+            let _ = store.poke_storage(address, &sieve_slot(probe)).unwrap();
+            probe += 2;
+        }
+        store.prefetch_poll(true).unwrap();
+    }
+    let mut steps = 0u32;
+    while store.sieve_stats().built < addresses.len() as u64 {
+        store.sieve_step(7).unwrap();
+        steps += 1;
+        assert!(steps < 20_000);
+    }
+}
+
+#[test]
+fn saved_sieve_filters_answer_after_reopen_only_for_the_exact_saved_state() {
+    let prefix = prefix(992);
+    remove_files(prefix.as_slice());
+    let sieve_file = crate::io::path(prefix.as_slice(), b".sieve");
+    let sieve_name = std::str::from_utf8(&sieve_file[0..sieve_file.len() - 1]).unwrap().to_string();
+    let mut rng = Rng(0x5a7e);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let addresses = [[0x31u8; 20], [0x32u8; 20], [0x33u8; 20]];
+    let mut models: Vec<BTreeMap<u64, u64>> = (0..3).map(|_| BTreeMap::new()).collect();
+    for (index, address) in addresses.iter().enumerate() {
+        let writes: Vec<(u64, u64)> = (0..900u64 + index as u64 * 400).map(|slot| (slot * 4, slot + 7)).collect();
+        sieve_commit(&mut store, 1 + index as u64, address, &mut rng, writes.as_slice(), &mut models[index]);
+    }
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    sieve_build_all(&mut store, &addresses, 6000);
+    assert_eq!(store.sieve_stats().filters, 3);
+    assert_eq!(store.save_sieve().unwrap(), 3);
+    let saved = std::fs::read(&sieve_name).unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
+    assert_eq!(image.filters.len(), 3);
+    assert_eq!(std::fs::metadata(&sieve_name).unwrap().len(), 0);
+    assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
+    assert_eq!(store.restore_sieve(image), 3);
+    assert_eq!(store.sieve_stats().filters, 3);
+    assert_eq!(store.sieve_stats().built, 0);
+    let answered = store.sieve_stats().answered;
+    for (index, address) in addresses.iter().enumerate() {
+        sieve_check(&mut store, address, &models[index], 6000);
+    }
+    assert!(store.sieve_stats().answered > answered + 4000);
+    let late: Vec<(u64, u64)> = (0..200u64).map(|slot| (slot * 4 + 1, 50_000 + slot)).collect();
+    sieve_commit(&mut store, 4, &addresses[1], &mut rng, late.as_slice(), &mut models[1]);
+    sieve_check(&mut store, &addresses[1], &models[1], 6000);
+    drop(store);
+    std::fs::write(&sieve_name, &saved).unwrap();
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let stale = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
+    assert_eq!(store.restore_sieve(stale), 0);
+    assert_eq!(store.sieve_stats().filters, 0);
+    sieve_check(&mut store, &addresses[1], &models[1], 6000);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    sieve_build_all(&mut store, &addresses, 6000);
+    assert_eq!(store.save_sieve().unwrap(), 3);
+    let fresh = std::fs::read(&sieve_name).unwrap();
+    drop(store);
+    for at in [3usize, 20, 70, fresh.len() / 2, fresh.len() - 1] {
+        let mut damaged = fresh.clone();
+        damaged[at] ^= 0x04;
+        std::fs::write(&sieve_name, &damaged).unwrap();
+        assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
+    }
+    std::fs::write(&sieve_name, &fresh[0..fresh.len() - 9]).unwrap();
+    assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
+    remove_files(prefix.as_slice());
 }

@@ -1,8 +1,15 @@
+use crate::codec::{get_u64, put_u64, wide_sum};
+use crate::io::{Error, io, path, read_full, write_all};
 use std::collections::HashMap;
+use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 const SALTS: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31];
 const BITS_PER_KEY: u64 = 12;
 const HEAT_LIMIT: usize = 1 << 16;
+const IMAGE_MAGIC: u64 = 0x4547_414d_4945_5653;
+const IMAGE_FIXED: usize = 64;
+const IMAGE_ENTRY: usize = 48;
+const IMAGE_LANES: usize = 8;
 
 pub struct Filter {
     words: Vec<u32>,
@@ -31,6 +38,20 @@ impl Filter {
 
     pub fn bytes(&self) -> usize {
         self.words.len() * 4
+    }
+
+    fn zeroed(blocks: u64) -> Filter {
+        let mut words: Vec<u32> = Vec::new();
+        words.resize(blocks as usize * 8, 0u32);
+        Filter { words, blocks }
+    }
+
+    fn raw(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.words.len() * 4) }
+    }
+
+    fn raw_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.words.len() * 4) }
     }
 
     pub fn insert(&mut self, key: &[u8; 32]) {
@@ -203,10 +224,228 @@ impl Sieve {
         self.filters.insert(build.account, build.filter);
     }
 
+    pub fn restore(&mut self, account: [u8; 32], filter: Filter) -> bool {
+        if self.filters.contains_key(&account) || !self.fits(filter.bytes()) {
+            return false;
+        }
+        self.heat.remove(&account);
+        self.used += filter.bytes();
+        self.filters.insert(account, filter);
+        true
+    }
+
+    pub fn save(&self, prefix: &[u8], lsn: u64, head: &[u8; 32]) -> Result<usize, Error> {
+        let mut order: Vec<(&[u8; 32], &Filter)> = self.filters.iter().collect();
+        order.sort_by(|left, right| right.1.bytes().cmp(&left.1.bytes()));
+        let body = IMAGE_FIXED + order.len() * IMAGE_ENTRY;
+        let mut offsets = Vec::with_capacity(order.len());
+        let mut at = body as u64;
+        for (_, filter) in order.iter() {
+            offsets.push(at);
+            at += filter.bytes() as u64;
+        }
+        let lanes = lane_split(order.iter().map(|(_, filter)| filter.bytes()).collect::<Vec<usize>>().as_slice());
+        let name = path(prefix, b".sieve".as_slice());
+        let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
+        let result = save_into(fd, &order, &offsets, &lanes, at, lsn, head);
+        let _ = sys::file::close(fd);
+        result.map(|()| order.len())
+    }
+
     pub fn snapshot(&self) -> SieveStats {
         let mut stats = self.stats;
         stats.filters = self.filters.len() as u64;
         stats.bytes = self.used as u64;
         stats
     }
+}
+
+pub struct SieveImage {
+    pub lsn: u64,
+    pub head: [u8; 32],
+    pub filters: Vec<([u8; 32], Filter)>,
+}
+
+impl SieveImage {
+    pub fn bytes(&self) -> usize {
+        self.filters.iter().map(|(_, filter)| filter.bytes()).sum()
+    }
+}
+
+fn lane_split(sizes: &[usize]) -> Vec<Vec<usize>> {
+    let mut lanes: Vec<Vec<usize>> = (0..IMAGE_LANES).map(|_| Vec::new()).collect();
+    let mut loads = [0usize; IMAGE_LANES];
+    for (index, size) in sizes.iter().enumerate() {
+        let mut lightest = 0usize;
+        let mut lane = 1usize;
+        while lane < IMAGE_LANES {
+            if loads[lane] < loads[lightest] {
+                lightest = lane;
+            }
+            lane += 1;
+        }
+        loads[lightest] += *size;
+        lanes[lightest].push(index);
+    }
+    lanes
+}
+
+fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[Vec<usize>], total: u64, lsn: u64, head: &[u8; 32]) -> Result<(), Error> {
+    io(sys::file::ftruncate(fd, 0))?;
+    io(sys::file::ftruncate(fd, total))?;
+    let mut sums = vec![0u64; order.len()];
+    let outcome: Result<Vec<Vec<(usize, u64)>>, Error> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for lane in lanes.iter() {
+            handles.push(scope.spawn(move || -> Result<Vec<(usize, u64)>, Error> {
+                let mut done = Vec::with_capacity(lane.len());
+                for index in lane.iter() {
+                    let raw = order[*index].1.raw();
+                    write_all(fd, raw, offsets[*index])?;
+                    done.push((*index, wide_sum(raw)));
+                }
+                Ok(done)
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(lane) => all.push(lane?),
+                Err(_) => return Err(Error::Io(EIO)),
+            }
+        }
+        Ok(all)
+    });
+    for lane in outcome?.iter() {
+        for (index, sum) in lane.iter() {
+            sums[*index] = *sum;
+        }
+    }
+    let mut index_bytes = vec![0u8; order.len() * IMAGE_ENTRY];
+    for (index, (account, filter)) in order.iter().enumerate() {
+        let entry = &mut index_bytes[index * IMAGE_ENTRY..(index + 1) * IMAGE_ENTRY];
+        entry[0..32].copy_from_slice(account.as_slice());
+        put_u64(entry, 32, filter.blocks);
+        put_u64(entry, 40, sums[index]);
+    }
+    write_all(fd, index_bytes.as_slice(), IMAGE_FIXED as u64)?;
+    io(sys::file::fsync(fd))?;
+    let mut fixed = [0u8; IMAGE_FIXED];
+    put_u64(&mut fixed, 0, IMAGE_MAGIC);
+    put_u64(&mut fixed, 8, lsn);
+    fixed[16..48].copy_from_slice(head.as_slice());
+    put_u64(&mut fixed, 48, order.len() as u64);
+    let seal = wide_sum(index_bytes.as_slice()) ^ wide_sum(&fixed[0..56]);
+    put_u64(&mut fixed, 56, seal);
+    write_all(fd, fixed.as_slice(), 0)?;
+    io(sys::file::fsync(fd))
+}
+
+pub fn read_image(prefix: &[u8]) -> Result<Option<SieveImage>, Error> {
+    let name = path(prefix, b".sieve".as_slice());
+    let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            if errno.0 == ENOENT {
+                return Ok(None);
+            }
+            return Err(Error::Io(errno.0));
+        }
+    };
+    let image = read_from(fd);
+    let _ = sys::file::close(fd);
+    let image = image?;
+    if image.is_some() {
+        let writer = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0))?;
+        let cleared = io(sys::file::ftruncate(writer, 0)).and_then(|()| io(sys::file::fsync(writer)));
+        let _ = sys::file::close(writer);
+        cleared?;
+    }
+    Ok(image)
+}
+
+fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
+    let mut fixed = [0u8; IMAGE_FIXED];
+    if read_full(fd, fixed.as_mut_slice(), 0)? != IMAGE_FIXED || get_u64(&fixed, 0) != IMAGE_MAGIC {
+        return Ok(None);
+    }
+    let count = get_u64(&fixed, 48);
+    if count > (1 << 24) {
+        return Ok(None);
+    }
+    let mut index_bytes = vec![0u8; count as usize * IMAGE_ENTRY];
+    if read_full(fd, index_bytes.as_mut_slice(), IMAGE_FIXED as u64)? != index_bytes.len() {
+        return Ok(None);
+    }
+    if wide_sum(index_bytes.as_slice()) ^ wide_sum(&fixed[0..56]) != get_u64(&fixed, 56) {
+        return Ok(None);
+    }
+    let mut accounts = Vec::with_capacity(count as usize);
+    let mut sizes = Vec::with_capacity(count as usize);
+    let mut sums = Vec::with_capacity(count as usize);
+    let mut offsets = Vec::with_capacity(count as usize);
+    let mut at = (IMAGE_FIXED + index_bytes.len()) as u64;
+    for entry in index_bytes.chunks_exact(IMAGE_ENTRY) {
+        let mut account = [0u8; 32];
+        account.copy_from_slice(&entry[0..32]);
+        let blocks = get_u64(entry, 32);
+        if blocks == 0 || blocks > (1 << 40) {
+            return Ok(None);
+        }
+        accounts.push(account);
+        sizes.push(blocks as usize * 32);
+        sums.push(get_u64(entry, 40));
+        offsets.push(at);
+        at += blocks * 32;
+    }
+    let lanes = lane_split(sizes.as_slice());
+    let outcome: Result<Vec<Vec<(usize, Filter)>>, Error> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for lane in lanes.iter() {
+            let sizes = &sizes;
+            let sums = &sums;
+            let offsets = &offsets;
+            handles.push(scope.spawn(move || -> Result<Vec<(usize, Filter)>, Error> {
+                let mut done = Vec::with_capacity(lane.len());
+                for index in lane.iter() {
+                    let mut filter = Filter::zeroed((sizes[*index] / 32) as u64);
+                    let raw = filter.raw_mut();
+                    if read_full(fd, raw, offsets[*index])? != raw.len() || wide_sum(raw) != sums[*index] {
+                        return Err(Error::Corrupt(0));
+                    }
+                    done.push((*index, filter));
+                }
+                Ok(done)
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(lane) => all.push(lane?),
+                Err(_) => return Err(Error::Io(EIO)),
+            }
+        }
+        Ok(all)
+    });
+    let lanes = match outcome {
+        Ok(lanes) => lanes,
+        Err(Error::Corrupt(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut slots: Vec<Option<Filter>> = (0..accounts.len()).map(|_| None).collect();
+    for lane in lanes {
+        for (index, filter) in lane {
+            slots[index] = Some(filter);
+        }
+    }
+    let mut head = [0u8; 32];
+    head.copy_from_slice(&fixed[16..48]);
+    let mut filters = Vec::with_capacity(accounts.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Some(filter) => filters.push((accounts[index], filter)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(SieveImage { lsn: get_u64(&fixed, 8), head, filters }))
 }
