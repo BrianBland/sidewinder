@@ -13,6 +13,7 @@ pub use header::ExecHeader;
 pub use recover::senders_of;
 pub use recover::Recovery;
 pub use state::Backing;
+pub use state::CodeCache;
 pub use state::Overlay;
 pub use sync::execute;
 pub use sync::process_block;

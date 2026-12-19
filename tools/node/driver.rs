@@ -221,6 +221,7 @@ struct CoilRun {
     storage_reads: u64,
     code_reads: u64,
     commit_nanos: u64,
+    codes: node::CodeCache,
 }
 
 fn failure_label(failure: Failure) -> String {
@@ -281,6 +282,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         storage_reads: 0,
         code_reads: 0,
         commit_nanos: 0,
+        codes: node::CodeCache::new(512 << 20),
     }
 }
 
@@ -314,10 +316,12 @@ fn coil_persist(run: &mut CoilRun) {
 fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let (report, diff) = {
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
-        let (report, diff, mut overlay) = match node::execute(chain, Overlay::new(backing), natives, header, body, senders) {
+        let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
+        let (report, diff, mut overlay) = match node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders) {
             Ok(done) => done,
             Err(failure) => return Err(failure_label(failure)),
         };
+        run.codes = overlay.take_cache();
         let backing = overlay.backing_mut();
         if let Some(error) = backing.failure {
             return Err(format!("store read failed {:?}", error));
@@ -781,6 +785,7 @@ fn main() {
     }
     if let Some(run) = coil_run.as_mut() {
         println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
+        println!("F\tcode_cache\tentries={} hits={} misses={}", run.codes.len(), run.codes.hits, run.codes.misses);
         println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());

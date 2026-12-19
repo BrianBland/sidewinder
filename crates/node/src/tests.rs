@@ -13,6 +13,7 @@ use crate::header::parse_header;
 use crate::recover::senders_of;
 use crate::recover::Recovery;
 use crate::state::Backing;
+use crate::state::CodeCache;
 use crate::state::Overlay;
 use crate::sync::transactions_of;
 use crate::vectors;
@@ -117,6 +118,36 @@ fn overlay_shadows_backing_after_diff() {
     assert!(overlay.code_by_hash(&[0xabu8; 32]).bytes() == [0x60u8, 0x01].as_slice());
     assert!(overlay.code_by_hash(&[0x5bu8; 32]).bytes() == [0x5bu8, 0x00].as_slice());
     assert!(overlay.code_by_hash(&evm::KECCAK_EMPTY).bytes().len() == 0);
+}
+
+#[test]
+fn code_cache_survives_overlays_and_ages_out_cold_code() {
+    let unit = Bytecode::new(&[0u8, 0u8]).padded().len() * 2;
+    let mut first = Overlay::with_cache(Fixed { storage_reads: 0 }, CodeCache::new(unit * 6));
+    let a = first.code_by_hash(&[1u8; 32]);
+    first.code_by_hash(&[2u8; 32]);
+    assert!(first.backing_code_reads == 2);
+    let mut second = Overlay::with_cache(Fixed { storage_reads: 0 }, first.take_cache());
+    assert!(Rc::ptr_eq(&second.code_by_hash(&[1u8; 32]), &a));
+    second.code_by_hash(&[3u8; 32]);
+    second.code_by_hash(&[4u8; 32]);
+    assert!(second.backing_code_reads == 2);
+    let mut third = Overlay::with_cache(Fixed { storage_reads: 0 }, second.take_cache());
+    assert!(Rc::ptr_eq(&third.code_by_hash(&[1u8; 32]), &a));
+    let mut key: u8 = 5;
+    while key <= 8 {
+        third.code_by_hash(&[key; 32]);
+        key += 1;
+    }
+    assert!(third.backing_code_reads == 4);
+    let mut fourth = Overlay::with_cache(Fixed { storage_reads: 0 }, third.take_cache());
+    assert!(Rc::ptr_eq(&fourth.code_by_hash(&[1u8; 32]), &a));
+    assert!(fourth.code_by_hash(&[8u8; 32]).bytes() == [8u8, 0u8].as_slice());
+    assert!(fourth.backing_code_reads == 0);
+    assert!(fourth.code_by_hash(&[2u8; 32]).bytes() == [2u8, 0u8].as_slice());
+    assert!(fourth.backing_code_reads == 1);
+    let cache = fourth.take_cache();
+    assert!(cache.hits == 4 && cache.misses == 9);
 }
 
 #[test]

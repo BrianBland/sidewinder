@@ -3,9 +3,9 @@
 Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 
 ## Status
-- Works: anchor at reth's Execution checkpoint, EL backfill (elnet, basev0 peers), serial execution (executor), per-block check of gasUsed, receiptsRoot, logsBloom, blobGasUsed against the peer-served header, forward parent-hash chain from the anchor hash.
-- Not done: coil-backed state, rootd state root, clnet tip following, Rattle o3 `rattle_binary`, persistence/restart. The driver is a rustc stand-in only.
-- State root is NOT verified. Post-state is checked only indirectly: every later block's receipts depend on it.
+- Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), serial execution, per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
+- The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
+- Not done: parallel/speculative execution, RPC, reorg handling beyond parent choice among pending candidates, destroy+recreate in one block (`WipedAndRecreated` halts).
 
 ## Crate `node` (proved, Rust dialect)
 - `header::parse_header(raw) -> Option<ExecHeader>`: header RLP fields needed for execution and checks (parent, coinbase, stateRoot, receiptsRoot, bloom, number, gasLimit, gasUsed, timestamp, mixHash, baseFee, blobGasUsed, parentBeaconBlockRoot).
@@ -15,17 +15,22 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - Tests: header vector from mainnet 72131931 (`vectors/gen.py`, self-certified by keccak == block hash), overlay shadowing, destroy/recreate, body split.
 
 ## Driver `tools/node` (rustc stand-in)
-- `run.py`: builds under `$SW_NODE_DIR`, reads `eth_syncing`, refuses to run unless Execution == AccountHashing == StorageHashing == anchor, passes anchor number/hash/timestamp plus bootnodes and trusted peers, re-checks the Execution stage after the run.
-- `driver.rs`: single thread. elnet `poll`, tip = max `latest_block` over accepted eth/69 statuses, `start_backfill(anchor+1, min(tip, anchor+count), None)`, executes queued blocks in 30 ms slices between polls. Fetch validation shares the thread, so execution is slow until the fetch completes.
-- State source today: `Rpc` backing = lazy `eth_getBalance`/`eth_getTransactionCount`/`eth_getCode`/`eth_getStorageAt` at tag `latest` over one keep-alive socket. Valid only while reth sits in MerkleExecute with plain state frozen at the anchor (history indices end earlier, so `latest` reads plain state). This is an oracle read, a stand-in for the coil snapshot, and it bounds throughput.
-- Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `P` progress every 5 s, `T`/`W` per-tx summary and raw receipts/body on mismatch, `F` final counters. Exit 1 on any mismatch or error; execution halts at the first one.
+- `run.py` builds the driver (cargo, `DIRECT` crates) under `--work`, then runs it. Two state modes:
+  - coil (`--coil SNAPSHOT --overlay TOP --roots ROOTD`): `Store::open_overlay` over the read-only snapshot, `follow::CoilBacking`, rootd over the read-only frontier snapshot. Each block: execute, `changes_from_diff`, `commit_block` (coil commit + rootd apply, root compared with header).
+  - rpc (default): lazy `eth_get*` reads at `latest` from a frozen local reth (oracle; slow, historical).
+- `--persist PREFIX` (+ `--persist-every N`, default 512): coil sync + rootd incremental frontier persist (`.fpages/.fstate/.fjournal`) + `PREFIX.hashes` (last 1100 `number hash timestamp`). Restart with the same flags resumes: rootd block from `.fstate`, coil unwound to it.
+- `--follow`: clnet reactor in the loop. Gossip V4 envelopes -> `follow::block_from_envelope` (header keccak == block hash) -> pending map keyed by number, candidate whose parent matches the head wins. Gaps go to elnet `start_backfill_known`; the proven tip is the lowest pending gossip block, else the time estimate head + (wall - head_ts - 2 s) * observed block rate (covers silent gossip), else peers' advertised latest.
+- `--recover-threads N`: `node::Recovery` workers recover senders when a block arrives; execution takes them in order.
+- `--arena-gb`, `--pool-gb`: rootd arena and coil page pool sizes. `--wrap CMD`: prefix the driver (e.g. `perf record ... --`). `--cl-peer ip:port`: static clnet peer.
+- Analyzed bytecode is cached across blocks by code hash (`node::CodeCache`, two generations, 512 MB budget).
+- Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `G number txs exec_ms receive_to_commit_ms slot_to_commit_ms` (gossip blocks), `P` progress every 5 s, `C` clnet counters every 5 s, `T`/`W` mismatch triage, `F` final counters. Execution halts at the first mismatch or error.
 
 ## Commands
 ```
-python3 -I tools/node/run.py --count 3000 --duration 300 --log run.log
+python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --anchor 72131931 --count 2000 --pool-gb 4 --quiet
+python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --persist R/rootd --count 1000000 --duration 3600 --pool-gb 16 --quiet --follow
 python3 -I tools/node/run.py --build-only
 python3 -I crates/node/vectors/gen.py
-python3 -I tools/rustc_check.py node native
 ```
 
 ## Measured (2026-12-18, loaded shared host, rustc release, target-cpu=native)
@@ -42,7 +47,7 @@ python3 -I tools/rustc_check.py node native
 - Fix: both methods implemented on `BaseNatives` (fixed warm list; target/storage address split; refund passed through). Regression test `mainnet_token_address_is_native_but_not_prewarmed`.
 
 ## Next
-1. `Backing` over coil (`Store::account`/`storage`/`code`) via `Store::open_overlay(snapshot, top)`: the verified snapshot stays read-only, blocks commit into the overlay.
-2. State root: rootd applies each block's ChangeSet against the same overlay store; compare with the header root.
-3. Persist the overlay (restart currently replays from the anchor). Move network polling off the execute thread; prefetch backing reads.
-4. clnet tip following with per-block latency; Rattle o3 `rattle_binary`.
+1. Parallel/speculative execution; per-tx sender recovery at the tip; persist off the critical path.
+2. Parallel startup verification of the rootd snapshot (chunk sums are independent).
+3. Inbound clnet reachability (CL mesh starves behind NAT; most op-nodes refuse at their connection limit).
+4. Rattle o3 `rattle_binary` replacing the rustc stand-in.

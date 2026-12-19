@@ -17,12 +17,69 @@ pub trait Backing {
     fn block_hash(&mut self, number: u64) -> B256;
 }
 
+pub struct CodeCache {
+    young: HashMap<B256, Rc<Bytecode>>,
+    old: HashMap<B256, Rc<Bytecode>>,
+    young_bytes: usize,
+    budget: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl CodeCache {
+    pub fn new(budget: usize) -> CodeCache {
+        CodeCache { young: HashMap::new(), old: HashMap::new(), young_bytes: 0, budget, hits: 0, misses: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.young.len() + self.old.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>> {
+        match self.young.get(code_hash) {
+            Some(code) => {
+                self.hits += 1;
+                return Some(Rc::clone(code));
+            }
+            None => {}
+        }
+        match self.old.remove(code_hash) {
+            Some(code) => {
+                self.hits += 1;
+                self.insert(code_hash, Rc::clone(&code));
+                Some(code)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    pub fn insert(&mut self, code_hash: &B256, code: Rc<Bytecode>) {
+        if self.budget == 0 {
+            return;
+        }
+        self.young_bytes += code.padded().len() * 2;
+        self.young.insert(*code_hash, code);
+        if self.young_bytes > self.budget / 2 {
+            self.old = std::mem::take(&mut self.young);
+            self.young_bytes = 0;
+        }
+    }
+}
+
 pub struct Overlay<B> {
     backing: B,
     accounts: HashMap<Address, Option<AccountInfo>>,
     storage: HashMap<Address, HashMap<[u64; 4], U256>>,
     wiped: HashMap<Address, bool>,
     codes: HashMap<B256, Rc<Bytecode>>,
+    cache: CodeCache,
     hashes: HashMap<u64, B256>,
     empty: Rc<Bytecode>,
     pub backing_account_reads: u64,
@@ -32,18 +89,27 @@ pub struct Overlay<B> {
 
 impl<B: Backing> Overlay<B> {
     pub fn new(backing: B) -> Overlay<B> {
+        Overlay::with_cache(backing, CodeCache::new(0))
+    }
+
+    pub fn with_cache(backing: B, cache: CodeCache) -> Overlay<B> {
         Overlay {
             backing,
             accounts: HashMap::new(),
             storage: HashMap::new(),
             wiped: HashMap::new(),
             codes: HashMap::new(),
+            cache,
             hashes: HashMap::new(),
             empty: Rc::new(Bytecode::empty()),
             backing_account_reads: 0,
             backing_storage_reads: 0,
             backing_code_reads: 0,
         }
+    }
+
+    pub fn take_cache(&mut self) -> CodeCache {
+        std::mem::replace(&mut self.cache, CodeCache::new(0))
     }
 
     pub fn backing_mut(&mut self) -> &mut B {
@@ -125,10 +191,18 @@ impl<B: Backing> Database for Overlay<B> {
             Some(code) => return Rc::clone(code),
             None => {}
         }
+        match self.cache.get(code_hash) {
+            Some(code) => {
+                self.codes.insert(*code_hash, Rc::clone(&code));
+                return code;
+            }
+            None => {}
+        }
         self.backing_code_reads += 1;
         let bytes = self.backing.code(code_hash);
         let code = Rc::new(Bytecode::new(bytes.as_slice()));
         self.codes.insert(*code_hash, Rc::clone(&code));
+        self.cache.insert(code_hash, Rc::clone(&code));
         code
     }
 
