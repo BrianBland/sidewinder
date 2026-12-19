@@ -260,6 +260,10 @@ struct CoilRun {
     exec_settle_mark: u64,
     phase: [u64; 6],
     miss_mix: HashMap<Address, [u64; 4]>,
+    sieve_step: usize,
+    sieve_toggle_s: u64,
+    sieve_on: bool,
+    sieve_epoch: u64,
     probe_rounds: u32,
     probe_passes: u64,
     probe_misses: u64,
@@ -306,10 +310,11 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
+    config.sieve_bytes = sieve_mb << 20;
     config.backing = sysraw::PageBacking::Transparent;
     let started = now_ns();
     let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
@@ -369,6 +374,10 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         exec_settle_mark: 0,
         phase: [0u64; 6],
         miss_mix: HashMap::new(),
+        sieve_step: 16,
+        sieve_toggle_s: 0,
+        sieve_on: true,
+        sieve_epoch: now_ns(),
         probe_rounds,
         probe_passes: 0,
         probe_misses: 0,
@@ -550,6 +559,14 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
 fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
+    if run.sieve_toggle_s > 0 {
+        let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.sieve_toggle_s) % 2 == 0;
+        if on != run.sieve_on {
+            eprintln!("I\tsieve\tanswering={}", on);
+        }
+        run.sieve_on = on;
+        run.store.sieve_answering(on);
+    }
     let (report, diff) = {
         if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
             let probe_began = now_ns();
@@ -685,6 +702,9 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
                 run.hashes.remove(&(header.number - 1100));
                 run.stamps.remove(&(header.number - 1100));
             }
+            if let Err(error) = run.store.sieve_step(run.sieve_step) {
+                return Err(format!("sieve {:?}", error));
+            }
             if header.number - run.last_persist >= run.persist_every {
                 let persist_began = now_ns();
                 coil_persist(run, true);
@@ -729,6 +749,9 @@ fn main() {
     let mut miss_profile = false;
     let mut sync_checkpoints = false;
     let mut keepalive_ms: u64 = 0;
+    let mut sieve_mb: usize = 0;
+    let mut sieve_step: usize = 16;
+    let mut sieve_toggle_s: u64 = 0;
     let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -761,6 +784,9 @@ fn main() {
             "--miss-profile" => miss_profile = true,
             "--sync-checkpoints" => sync_checkpoints = true,
             "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
+            "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
+            "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
+            "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
             "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
@@ -775,11 +801,13 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
         run.persist_every = persist_every;
+        run.sieve_step = sieve_step;
+        run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
         run.lookahead = lookahead;
         if parallel > 0 && lookahead > 0 {
@@ -858,7 +886,13 @@ fn main() {
     let mut halted: Option<String> = None;
     let mut last_report = started;
     loop {
-        net.poll(if pending.is_empty() { if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
+        let mut sieved = 0usize;
+        if pending.is_empty() {
+            if let Some(run) = coil_run.as_mut() {
+                sieved = run.store.sieve_step(64).expect("sieve step");
+            }
+        }
+        net.poll(if pending.is_empty() && sieved == 0 { if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
         if let Some(reactor) = reactor.as_mut() {
             reactor.run_once(0);
             for event in reactor.take_events() {
@@ -1087,7 +1121,11 @@ fn main() {
                             gossip_executed += 1;
                             gossip_lags.push(wall.saturating_sub(block.received_ms));
                             slot_lags.push(wall.saturating_sub(block.slot_ms));
-                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8).unwrap();
+                            let sieve_tag = match coil_run.as_ref() {
+                                Some(run) => run.sieve_on as u8,
+                                None => 0,
+                            };
+                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag).unwrap();
                             if let Some(run) = coil_run.as_ref() {
                                 let ms = |nanos: u64| nanos as f64 / 1e6;
                                 writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5])).unwrap();
@@ -1201,6 +1239,8 @@ fn main() {
                 kind += 1;
             }
         }
+        let sieve = run.store.sieve_stats();
+        println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages);
         println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
         ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
         for (address, counts) in ranked.iter().take(25) {

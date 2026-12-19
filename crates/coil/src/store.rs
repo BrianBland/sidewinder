@@ -14,6 +14,7 @@ use crate::page;
 use crate::pool::Pool;
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
+use crate::sieve::{Build, Filter, Sieve, SieveStats};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use uring::layout::IORING_FSYNC_DATASYNC;
@@ -60,6 +61,8 @@ pub struct Config {
     pub checkpoint_blocks: u64,
     pub checkpoint_background: bool,
     pub background_fault: u8,
+    pub sieve_bytes: usize,
+    pub sieve_heat: u32,
 }
 
 impl Config {
@@ -80,6 +83,8 @@ impl Config {
             checkpoint_blocks: 0,
             checkpoint_background: false,
             background_fault: FAULT_NONE,
+            sieve_bytes: 0,
+            sieve_heat: 32,
         }
     }
 }
@@ -206,6 +211,7 @@ pub struct Store {
     background: Option<Background>,
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sieve: Sieve,
 }
 
 struct Written {
@@ -910,6 +916,7 @@ impl Store {
             background: None,
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sieve: Sieve::new(config.sieve_bytes),
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -1109,6 +1116,10 @@ impl Store {
             None => keccak::keccak256_20(address),
         };
         let slot_key = keccak::keccak256_32(slot);
+        if self.sieve.absent(&account_key, &slot_key) {
+            self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
+            return Ok(U256::ZERO);
+        }
         let value = self.storage_hashed(&account_key, &slot_key)?;
         self.hot.put_slot(address, slot, &account_key, &slot_key, value);
         Ok(value)
@@ -1260,9 +1271,14 @@ impl Store {
             None => keccak::keccak256_20(address),
         };
         let slot_key = keccak::keccak256_32(slot);
+        if self.sieve.absent(&account_key, &slot_key) {
+            self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
+            return Ok(Some(U256::ZERO));
+        }
         let item = Pending { account_key, slot_key, slot: true, tries: 0 };
         match self.needed_page(&item)? {
             Some(page) => {
+                self.sieve.warm(&account_key);
                 self.defer(item, page, follow)?;
                 Ok(None)
             }
@@ -1641,8 +1657,11 @@ impl Store {
                     if segment::delete(&mut self.pool, &mut self.alloc, &extent, &slot_key, lsn)?.is_some() {
                         count -= 1;
                     }
-                } else if !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &extent, &slot_key, new, lsn)?.existed {
-                    count += 1;
+                } else {
+                    self.sieve.insert(account_key, &slot_key);
+                    if !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &extent, &slot_key, new, lsn)?.existed {
+                        count += 1;
+                    }
                 }
             }
             if count == 0 {
@@ -1746,6 +1765,9 @@ impl Store {
             }
         }
         let locator = if count > 0 { self.apply_slots(&key, old_locator, slots, lsn)? } else { old_locator };
+        if locator.kind != LOCATOR_EXTENT {
+            self.sieve.drop_account(&key);
+        }
         let accounts = self.accounts;
         if deleting {
             if locator.kind != LOCATOR_NONE {
@@ -2213,6 +2235,131 @@ impl Store {
         self.wal_first = job.keep;
         self.pool.stats.checkpoints += 1;
         Ok(())
+    }
+
+    pub fn sieve_answering(&mut self, on: bool) {
+        self.sieve.answering = on;
+    }
+
+    pub fn sieve_stats(&self) -> SieveStats {
+        self.sieve.snapshot()
+    }
+
+    pub fn sieve_step(&mut self, max_pages: usize) -> Result<usize, Error> {
+        if self.sieve.budget == 0 {
+            return Ok(0);
+        }
+        if self.sieve.building.is_none() && !self.sieve_begin()? {
+            return Ok(0);
+        }
+        let account = match &self.sieve.building {
+            Some(build) => build.account,
+            None => return Ok(0),
+        };
+        let locator = match self.read_account(&account)? {
+            Some((_, locator)) => locator,
+            None => Locator::none(),
+        };
+        if locator.kind != LOCATOR_EXTENT {
+            self.sieve.building = None;
+            self.sieve.forget(&account);
+            return Ok(0);
+        }
+        let mut build = match self.sieve.building.take() {
+            Some(build) => build,
+            None => return Ok(0),
+        };
+        if build.base != locator.base || build.bits != locator.bits {
+            build.base = locator.base;
+            build.bits = locator.bits;
+            build.bucket = 0;
+            build.overflow.clear();
+            self.sieve.stats.restarts += 1;
+        }
+        let segment = Segment { base: build.base, bits: build.bits, kind: page::KIND_SLOT };
+        let buckets = segment.buckets();
+        let limit = if max_pages > SCRATCH_PAGES - 1 { SCRATCH_PAGES - 1 } else { max_pages };
+        let mut done = 0usize;
+        while done < limit {
+            let (first, count, chained) = match build.overflow.pop() {
+                Some((id, bucket)) => (id, 1usize, Some(bucket)),
+                None => {
+                    if build.bucket >= buckets {
+                        break;
+                    }
+                    let left = (buckets - build.bucket) as usize;
+                    let room = limit - done;
+                    (segment.base + build.bucket, if left < room { left } else { room }, None)
+                }
+            };
+            let scratch = unsafe { self.scratch.as_mut_slice() };
+            if !self.pool.read_run(first, count, &mut scratch[0..count * PAGE_SIZE])? {
+                self.sieve.forget(&account);
+                return Ok(done);
+            }
+            let mut index = 0usize;
+            while index < count {
+                let bytes = &scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
+                if page::kind(bytes) != page::KIND_SLOT || page::skip(bytes) != segment.skip() {
+                    self.sieve.forget(&account);
+                    return Ok(done);
+                }
+                let bucket = match chained {
+                    Some(bucket) => bucket,
+                    None => build.bucket + index as u64,
+                };
+                let entries = page::count(bytes);
+                let mut entry = 0usize;
+                while entry < entries {
+                    let key = segment::full_key(&segment, bucket, page::key_at(bytes, entry));
+                    build.filter.insert(&key);
+                    entry += 1;
+                }
+                let next = page::next(bytes);
+                if next != 0 {
+                    build.overflow.push((next, bucket));
+                }
+                index += 1;
+            }
+            if chained.is_none() {
+                build.bucket += count as u64;
+            }
+            done += count;
+        }
+        self.sieve.stats.pages += done as u64;
+        if build.bucket >= buckets && build.overflow.is_empty() {
+            self.sieve.install(build);
+        } else {
+            self.sieve.building = Some(build);
+        }
+        Ok(done)
+    }
+
+    fn sieve_begin(&mut self) -> Result<bool, Error> {
+        let mut tries = 0u32;
+        while tries < 8 {
+            tries += 1;
+            let account = match self.sieve.hottest(self.config.sieve_heat) {
+                Some(account) => account,
+                None => return Ok(false),
+            };
+            let locator = match self.read_account(&account)? {
+                Some((_, locator)) => locator,
+                None => Locator::none(),
+            };
+            if locator.kind != LOCATOR_EXTENT {
+                self.sieve.forget(&account);
+                continue;
+            }
+            let filter = Filter::with_capacity(locator.count + locator.count / 2 + 64);
+            if !self.sieve.fits(filter.bytes()) {
+                self.sieve.forget(&account);
+                continue;
+            }
+            self.sieve.building = Some(Build { account, base: locator.base, bits: locator.bits, bucket: 0, overflow: Vec::new(), filter });
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn hold_checkpoints(&self, hold: bool) {

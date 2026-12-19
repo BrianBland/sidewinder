@@ -385,6 +385,49 @@ impl Pool {
         Ok(())
     }
 
+    fn valid_frame(&self, page: u64) -> Option<usize> {
+        match self.lookup(page) {
+            Some(frame) if self.state[frame] & VALID != 0 => Some(frame),
+            _ => None,
+        }
+    }
+
+    pub fn read_run(&mut self, first: u64, count: usize, out: &mut [u8]) -> Result<bool, Error> {
+        let mut index = 0usize;
+        while index < count {
+            let page = first + index as u64;
+            if let Some(frame) = self.valid_frame(page) {
+                out[index * PAGE_SIZE..(index + 1) * PAGE_SIZE].copy_from_slice(self.page(frame));
+                index += 1;
+                continue;
+            }
+            let fd = self.source(page);
+            let mut end = index + 1;
+            while end < count && self.valid_frame(first + end as u64).is_none() && self.source(first + end as u64) == fd {
+                end += 1;
+            }
+            let span = &mut out[index * PAGE_SIZE..end * PAGE_SIZE];
+            let mut filled = 0usize;
+            while filled < span.len() {
+                let got = io(sys::file::pread(fd, &mut span[filled..], page * PAGE_SIZE as u64 + filled as u64))?;
+                if got == 0 {
+                    span[filled..].fill(0);
+                    break;
+                }
+                filled += got;
+            }
+            let mut at = index;
+            while at < end {
+                if !page::verify(&out[at * PAGE_SIZE..(at + 1) * PAGE_SIZE], first + at as u64) {
+                    return Ok(false);
+                }
+                at += 1;
+            }
+            index = end;
+        }
+        Ok(true)
+    }
+
     pub fn peek(&mut self, page: u64) -> Option<usize> {
         match self.lookup(page) {
             Some(frame) => {

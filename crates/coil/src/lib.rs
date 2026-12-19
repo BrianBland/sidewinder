@@ -10,6 +10,7 @@ pub mod page;
 pub mod pool;
 pub mod record;
 pub mod segment;
+pub mod sieve;
 pub mod store;
 pub mod wal;
 

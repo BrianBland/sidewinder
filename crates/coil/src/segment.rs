@@ -282,7 +282,7 @@ pub fn delete(
     Ok(Some(removed))
 }
 
-fn full_key(segment: &Segment, bucket: u64, suffix: &[u8]) -> [u8; 32] {
+pub fn full_key(segment: &Segment, bucket: u64, suffix: &[u8]) -> [u8; 32] {
     let mut key = [0u8; 32];
     let skip = segment.skip();
     if skip > 0 {

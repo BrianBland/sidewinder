@@ -1303,6 +1303,122 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
     remove_files(top.as_slice());
 }
 
+fn sieve_slot(index: u64) -> [u8; 32] {
+    let mut slot = [0u8; 32];
+    slot[24..32].copy_from_slice(&index.to_be_bytes());
+    slot[0] = 0x5e;
+    slot
+}
+
+fn sieve_value(value: u64) -> U256 {
+    if value >= 1 << 40 { U256([value, value, value, value]) } else { U256::from_u64(value) }
+}
+
+fn sieve_commit(store: &mut Store, number: u64, address: &[u8; 20], rng: &mut Rng, writes: &[(u64, u64)], model: &mut BTreeMap<u64, u64>) {
+    let mut changes = ChangeSet::new();
+    changes.set_account(address, &random_account(rng, false));
+    for (index, value) in writes.iter() {
+        changes.set_slot(address, &sieve_slot(*index), sieve_value(*value));
+        if *value == 0 {
+            model.remove(index);
+        } else {
+            model.insert(*index, *value);
+        }
+    }
+    store.commit(&block_info(number), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+}
+
+fn sieve_check(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>, span: u64) {
+    let mut index = 0u64;
+    while index < span {
+        let expected = match model.get(&index) {
+            Some(value) => sieve_value(*value),
+            None => U256::ZERO,
+        };
+        assert_eq!(store.storage(address, &sieve_slot(index)).unwrap(), expected, "slot {}", index);
+        index += 1;
+    }
+}
+
+#[test]
+fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
+    let prefix = prefix(960);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x51e7e);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = [0x11u8; 20];
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let first: Vec<(u64, u64)> = (0..1000u64).map(|index| (index * 2, index + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
+    store.checkpoint().unwrap();
+    let mut probe = 1u64;
+    let mut deferred = false;
+    while !deferred && probe < 8001 {
+        deferred = store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_none();
+        probe += 2;
+    }
+    assert!(deferred);
+    store.prefetch_poll(true).unwrap();
+    assert!(store.sieve_step(7).unwrap() > 0);
+    assert!(store.sieve_stats().built == 0);
+    let middle: Vec<(u64, u64)> = (0..4500u64).map(|index| (index * 3 + 1, 9_000 + index)).collect();
+    sieve_commit(&mut store, 2, &address, &mut rng, middle.as_slice(), &mut model);
+    let mut steps = 0u32;
+    while store.sieve_stats().built == 0 {
+        store.sieve_step(7).unwrap();
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    assert!(store.sieve_stats().restarts >= 1);
+    let answered = store.sieve_stats().answered;
+    sieve_check(&mut store, &address, &model, 14_000);
+    assert!(store.sieve_stats().answered > answered + 1000);
+    let late: Vec<(u64, u64)> = (0..300u64).map(|index| (index * 13 + 3, 20_000 + index)).collect();
+    sieve_commit(&mut store, 3, &address, &mut rng, late.as_slice(), &mut model);
+    sieve_check(&mut store, &address, &model, 14_000);
+    let doomed: Vec<(u64, u64)> = model.keys().skip(10).map(|index| (*index, 0u64)).collect();
+    sieve_commit(&mut store, 4, &address, &mut rng, doomed.as_slice(), &mut model);
+    assert_eq!(store.sieve_stats().dropped, 1);
+    assert_eq!(store.sieve_stats().filters, 0);
+    let regrown: Vec<(u64, u64)> = (0..500u64).map(|index| (index * 7 + 5, 30_000 + index)).collect();
+    sieve_commit(&mut store, 5, &address, &mut rng, regrown.as_slice(), &mut model);
+    sieve_check(&mut store, &address, &model, 14_000);
+    let crowded = [0x22u8; 20];
+    let mut packed: BTreeMap<u64, u64> = BTreeMap::new();
+    let base: Vec<(u64, u64)> = (0..1000u64).map(|index| (index * 3, (1 << 50) + index)).collect();
+    sieve_commit(&mut store, 6, &crowded, &mut rng, base.as_slice(), &mut packed);
+    let more: Vec<(u64, u64)> = (0..1040u64).map(|index| (index * 3 + 1, (1 << 51) + index)).collect();
+    sieve_commit(&mut store, 7, &crowded, &mut rng, more.as_slice(), &mut packed);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut probe = 2u64;
+    let mut deferred = false;
+    while !deferred && probe < 6200 {
+        deferred = store.poke_storage(&crowded, &sieve_slot(probe)).unwrap().is_none();
+        probe += 3;
+    }
+    assert!(deferred);
+    store.prefetch_poll(true).unwrap();
+    let pages_before = store.sieve_stats().pages;
+    let built = store.sieve_stats().built;
+    let mut steps = 0u32;
+    while store.sieve_stats().built == built {
+        store.sieve_step(5).unwrap();
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    assert!(store.sieve_stats().pages - pages_before > 32);
+    sieve_check(&mut store, &crowded, &packed, 6200);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
     let mut changes = ChangeSet::new();
     let mut made = 0usize;
