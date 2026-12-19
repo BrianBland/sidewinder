@@ -1,5 +1,5 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
@@ -172,6 +172,36 @@ impl Backing for Rpc {
     fn block_hash(&mut self, number: u64) -> B256 {
         let text = self.call("eth_getBlockByNumber", &format!("\"0x{:x}\",false", number));
         unhex32(&Rpc::text_field(&text, "hash"))
+    }
+}
+
+struct Item {
+    number: u64,
+    hash: B256,
+    parent_hash: B256,
+    header: Vec<u8>,
+    body: Vec<u8>,
+    receipts: Vec<u8>,
+    transaction_count: usize,
+    received_ms: u64,
+    slot_ms: u64,
+}
+
+fn take_next(pending: &mut BTreeMap<u64, Vec<Item>>, next_number: u64, parent: &B256) -> Result<Option<Item>, usize> {
+    while let Some((&number, _)) = pending.iter().next() {
+        if number >= next_number {
+            break;
+        }
+        pending.remove(&number);
+    }
+    let mut candidates = match pending.remove(&next_number) {
+        Some(candidates) => candidates,
+        None => return Ok(None),
+    };
+    let count = candidates.len();
+    match candidates.iter().position(|item| item.parent_hash == *parent) {
+        Some(at) => Ok(Some(candidates.swap_remove(at))),
+        None => Err(count),
     }
 }
 
@@ -348,6 +378,7 @@ fn main() {
     let mut arena_gb: usize = 48;
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
+    let mut follow = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -370,6 +401,7 @@ fn main() {
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
             "--persist" => persist = value(),
+            "--follow" => follow = true,
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -418,7 +450,22 @@ fn main() {
     let mut ready = 0u64;
     let mut first_ready_at: Option<u64> = None;
     let mut last: u64 = 0;
-    let mut queue: VecDeque<elnet::Block> = VecDeque::new();
+    let mut pending: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
+    let mut reactor = if follow {
+        let mut seed = [0u8; 32];
+        sys::file::fill_random(&mut seed).expect("random");
+        let cl = clnet::Node::new(clnet::Config::base_mainnet(), &seed).expect("clnet node");
+        Some(clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).expect("clnet sockets"))
+    } else {
+        None
+    };
+    let mut backfill_end: u64 = 0;
+    let mut gap_requested_at: u64 = 0;
+    let mut gossip_received = 0u64;
+    let mut gossip_unusable = 0u64;
+    let mut gossip_executed = 0u64;
+    let mut gossip_lags: Vec<u64> = Vec::new();
+    let mut slot_lags: Vec<u64> = Vec::new();
     let mut fetched = 0u64;
     let mut fetch_done_at: Option<u64> = None;
     let mut backfill_started_at = 0u64;
@@ -434,7 +481,36 @@ fn main() {
     let mut halted: Option<String> = None;
     let mut last_report = started;
     loop {
-        net.poll(if queue.is_empty() { 20 } else { 0 }).expect("poll");
+        net.poll(if pending.is_empty() { if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
+        if let Some(reactor) = reactor.as_mut() {
+            reactor.run_once(0);
+            for event in reactor.take_events() {
+                if let clnet::Event::Block(gossip) = event {
+                    gossip_received += 1;
+                    if gossip.number < next_number {
+                        continue;
+                    }
+                    if let Some(block) = follow::block_from_envelope(gossip.version, gossip.envelope.as_slice()) {
+                        recovery.submit(block.number, block.body.as_slice());
+                        let slot_ms = gossip.timestamp * 1000 + gossip.millis_part.map(|part| part as u64).unwrap_or(0);
+                        pending.entry(block.number).or_insert_with(Vec::new).push(Item {
+                            number: block.number,
+                            hash: block.hash,
+                            parent_hash: block.parent_hash,
+                            header: block.header,
+                            body: block.body,
+                            receipts: Vec::new(),
+                            transaction_count: gossip.transaction_count,
+                            received_ms: gossip.received_wall_ms,
+                            slot_ms,
+                        });
+                    } else {
+                        gossip_unusable += 1;
+                        writeln!(out.lock(), "I\tgossip_unusable\t{}", gossip.number).unwrap();
+                    }
+                }
+            }
+        }
         let now = now_ns();
         let mut lock = out.lock();
         for event in net.take_events() {
@@ -464,6 +540,7 @@ fn main() {
             if settled {
                 last = if tip - anchor_number > count { anchor_number + count } else { tip };
                 net.start_backfill(anchor_number + 1, last, None);
+                backfill_end = last;
                 backfill_started_at = now;
                 writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", anchor_number + 1, last, tip, ready, (now - started) / 1_000_000).unwrap();
             }
@@ -471,7 +548,38 @@ fn main() {
         for block in net.take_blocks() {
             fetched += 1;
             recovery.submit(block.number, block.body.as_slice());
-            queue.push_back(block);
+            let parent_hash = match node::parse_header(block.header.as_slice()) {
+                Some(header) => header.parent_hash,
+                None => [0u8; 32],
+            };
+            pending.entry(block.number).or_insert_with(Vec::new).push(Item {
+                number: block.number,
+                hash: block.hash,
+                parent_hash,
+                header: block.header,
+                body: block.body,
+                receipts: block.receipts,
+                transaction_count: block.transaction_count,
+                received_ms: 0,
+                slot_ms: 0,
+            });
+        }
+        if follow && last != 0 && now - gap_requested_at > 2_000_000_000 && (next_number > backfill_end || net.is_done()) {
+            let first = pending.keys().next().copied();
+            let peer_latest = net.peer_latest();
+            let wanted = match first {
+                Some(first) if first > next_number => first - 1,
+                Some(_) => 0,
+                None => peer_latest,
+            };
+            let proven = first.is_some() && wanted != 0;
+            let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
+            if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
+                net.start_backfill_known(next_number, gap_end, None, if proven { gap_end } else { 0 });
+                backfill_end = gap_end;
+                gap_requested_at = now;
+                writeln!(lock, "I	gap	{}..{}", next_number, gap_end).unwrap();
+            }
         }
         if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
             fetch_done_at = Some(now);
@@ -479,9 +587,17 @@ fn main() {
         }
         let slice_started = now_ns();
         while halted.is_none() && now_ns() - slice_started < 30_000_000 {
-            let block = match queue.pop_front() {
-                Some(block) => block,
-                None => break,
+            let block = match take_next(&mut pending, next_number, &parent) {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(count) => {
+                    if !follow {
+                        halted = Some(format!("{} does not extend {} 0x{}", next_number, next_number - 1, hex(&parent)));
+                    } else {
+                        writeln!(lock, "I	dropped	{}	candidates	{}", next_number, count).unwrap();
+                    }
+                    break;
+                }
             };
             let header = match node::parse_header(block.header.as_slice()) {
                 Some(header) => header,
@@ -546,6 +662,13 @@ fn main() {
                         verified += 1;
                         parent = block.hash;
                         next_number += 1;
+                        if block.received_ms != 0 {
+                            let wall = clnet::reactor::clock().wall_ms;
+                            gossip_executed += 1;
+                            gossip_lags.push(wall.saturating_sub(block.received_ms));
+                            slot_lags.push(wall.saturating_sub(block.slot_ms));
+                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms)).unwrap();
+                        }
                     } else {
                         halted = Some(format!("{} verification mismatch", report.number));
                     }
@@ -566,11 +689,12 @@ fn main() {
             let stats = net.stats();
             writeln!(
                 lock,
-                "P\tt_ms={}\tpeers={}\tfetched={}\tqueued={}\tverified={}\thead={}\texec_s={:.1}\tmgas={:.1}",
+                "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\texec_s={:.1}\tmgas={:.1}",
                 (now - started) / 1_000_000,
                 stats.ready,
+                net.peer_latest(),
                 fetched,
-                queue.len(),
+                pending.len(),
                 verified,
                 next_number - 1,
                 exec_nanos as f64 / 1e9,
@@ -582,7 +706,7 @@ fn main() {
         if halted.is_some() {
             break;
         }
-        if last != 0 && next_number > last {
+        if !follow && last != 0 && next_number > last {
             break;
         }
         if (now - started) / 1_000_000 >= duration_ms {
@@ -598,6 +722,12 @@ fn main() {
     println!("F\ttarget\t{}", last);
     println!("F\thead\t{}\t0x{}", next_number - 1, hex(&parent));
     println!("F\tfetched\t{}", fetched);
+    if follow {
+        gossip_lags.sort();
+        slot_lags.sort();
+        let pick = |list: &Vec<u64>, q: usize| if list.is_empty() { 0 } else { list[(list.len() - 1) * q / 100] };
+        println!("F\tgossip\treceived={} unusable={} executed={} receive_to_commit_ms p50={} p90={} p99={} slot_to_commit_ms p50={} p90={} p99={}", gossip_received, gossip_unusable, gossip_executed, pick(&gossip_lags, 50), pick(&gossip_lags, 90), pick(&gossip_lags, 99), pick(&slot_lags, 50), pick(&slot_lags, 90), pick(&slot_lags, 99));
+    }
     println!("F\texecuted\t{}", executed);
     println!("F\tverified_gas_receipts_bloom\t{}", verified);
     println!("F\ttransactions\t{}", transactions);

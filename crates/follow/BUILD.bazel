@@ -9,11 +9,13 @@ rattle_library(
         "//crates/evm",
         "//crates/keccak",
         "//crates/node",
+        "//crates/payload",
         "//crates/rlp",
         "//crates/rootd",
         "//crates/sys",
         "//crates/sysraw",
         "//crates/trie",
+        "//crates/types",
         "//crates/u256",
     ],
 )

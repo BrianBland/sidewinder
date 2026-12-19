@@ -474,11 +474,16 @@ impl Node {
     }
 
     pub fn start_backfill(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>) {
+        self.start_backfill_known(first, last, anchor, 0);
+    }
+
+    pub fn start_backfill_known(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>, known_latest: u64) {
         let mut scheduler = Scheduler::new(first, last, anchor, self.config.sched);
         let mut index: usize = 0;
         while index < self.peers.len() {
             if self.peers[index].ready && self.peers[index].dead.is_none() {
-                let (earliest, latest) = remote_range(&self.peers[index].remote);
+                let (earliest, advertised) = remote_range(&self.peers[index].remote);
+                let latest = if known_latest > advertised && advertised != 0xffff_ffff_ffff_ffff { known_latest } else { advertised };
                 scheduler.add_peer(self.peers[index].conn.id, self.peers[index].conn.eth_version, earliest, latest);
             }
             index += 1;
@@ -486,7 +491,22 @@ impl Node {
         self.scheduler = Some(scheduler);
     }
 
-    pub fn is_done(&self) -> bool {
+    pub fn peer_latest(&self) -> u64 {
+        let mut best = 0u64;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].ready && self.peers[index].dead.is_none() {
+                let (_, latest) = remote_range(&self.peers[index].remote);
+                if latest != 0xffff_ffff_ffff_ffff && latest > best {
+                    best = latest;
+                }
+            }
+            index += 1;
+        }
+        best
+    }
+
+        pub fn is_done(&self) -> bool {
         match &self.scheduler {
             Some(scheduler) => scheduler.is_done(),
             None => true,

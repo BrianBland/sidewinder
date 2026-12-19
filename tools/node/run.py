@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256"]
+DIRECT = ["chainspec", "clnet", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256"]
 
 
 def deps_of(name):
@@ -100,6 +100,7 @@ def main():
     parser.add_argument("--arena-gb", type=int, default=48)
     parser.add_argument("--persist", default="")
     parser.add_argument("--persist-every", type=int, default=512)
+    parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -141,6 +142,8 @@ def main():
                "--duration-ms", str(args.duration * 1000), "--recover-threads", str(args.recover_threads)]
     if args.quiet:
         command.append("--quiet")
+    if args.follow:
+        command.append("--follow")
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

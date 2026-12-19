@@ -232,3 +232,62 @@ fn diffs_commit_against_header_roots_and_read_back() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+fn unsigned_header<'a>(extra: &'a [u8]) -> types::Header<'a> {
+    types::Header {
+        parent_hash: [3u8; 32],
+        ommers_hash: payload::EMPTY_OMMERS_HASH,
+        beneficiary: [0x42u8; 20],
+        state_root: [4u8; 32],
+        transactions_root: [0u8; 32],
+        receipts_root: [5u8; 32],
+        logs_bloom: [0u8; 256],
+        difficulty: types::U256([0u64; 4]),
+        number: 72_500_000,
+        gas_limit: 150_000_000,
+        gas_used: 21_000,
+        timestamp: 1_797_700_000,
+        extra_data: extra,
+        mix_hash: [6u8; 32],
+        nonce: [0u8; 8],
+        base_fee: Some(types::U256([1_000_000u64, 0, 0, 0])),
+        withdrawals_root: Some(payload::EMPTY_TRIE_ROOT),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        parent_beacon_block_root: Some([7u8; 32]),
+        requests_hash: Some(payload::EMPTY_REQUESTS_HASH),
+    }
+}
+
+fn envelope_of(transactions: &[&[u8]], block_hash: &[u8; 32]) -> Vec<u8> {
+    let extra = [0u8, 0, 0, 0, 50, 0, 0, 0, 6];
+    let header = unsigned_header(extra.as_slice());
+    let mut ssz = Vec::new();
+    payload::encode_payload(payload::Version::V4, &header, block_hash, transactions, &mut ssz).unwrap();
+    let mut out = Vec::new();
+    payload::encode_envelope(payload::Version::V4, &[0u8; 65], Some([7u8; 32]), ssz.as_slice(), &mut out).unwrap();
+    out
+}
+
+#[test]
+fn gossip_envelope_becomes_hash_checked_header_and_body() {
+    let legacy: [u8; 3] = [0xc2, 0x01, 0x02];
+    let typed: [u8; 4] = [0x02, 0xc2, 0x05, 0x06];
+    let transactions: [&[u8]; 2] = [legacy.as_slice(), typed.as_slice()];
+    let draft = envelope_of(transactions.as_slice(), &[0u8; 32]);
+    let decoded = payload::Envelope::decode(payload::Version::V4, draft.as_slice()).unwrap();
+    let hash = decoded.payload.compute_block_hash(decoded.parent_beacon_block_root).unwrap();
+    let plain = envelope_of(transactions.as_slice(), &hash);
+    let block = crate::block_from_envelope(payload::Version::V4, plain.as_slice()).unwrap();
+    assert!(block.hash == hash && block.number == 72_500_000 && block.parent_hash == [3u8; 32]);
+    assert!(keccak::keccak256(block.header.as_slice()) == hash);
+    let header = node::parse_header(block.header.as_slice()).unwrap();
+    assert!(header.number == 72_500_000 && header.gas_used == 21_000 && header.state_root == [4u8; 32]);
+    assert!(header.parent_beacon_block_root == Some([7u8; 32]) && header.coinbase == [0x42u8; 20]);
+    let body = node::transactions_of(block.body.as_slice()).unwrap();
+    assert!(body.len() == 2 && body[0] == legacy.as_slice() && body[1] == typed.as_slice());
+    let mut wrong = hash;
+    wrong[0] ^= 1;
+    let forged = envelope_of(transactions.as_slice(), &wrong);
+    assert!(crate::block_from_envelope(payload::Version::V4, forged.as_slice()).is_none());
+}
