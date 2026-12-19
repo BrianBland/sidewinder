@@ -9,7 +9,7 @@ use coil::io::{path, read_full, write_all};
 use coil::{AccountValue, ChangeSet, Frontier, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
-use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR};
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::PageBacking;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
 
@@ -1115,7 +1115,7 @@ impl RootState {
 
     pub fn load(prefix: &[u8], config: Config) -> Result<RootState, Error> {
         let name = path(prefix, b".rootd".as_slice());
-        let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0) {
+        let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
             Ok(fd) => fd,
             Err(errno) => return Err(Error::Store(coil::Error::Io(errno.0))),
         };

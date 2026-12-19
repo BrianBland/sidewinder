@@ -1,6 +1,6 @@
 use crate::codec::{checksum, get_u64, put_u64};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
-use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR};
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
@@ -237,7 +237,7 @@ impl Frontier {
     }
 
     pub fn load(path_with_nul: &[u8], capacity: usize, backing: PageBacking) -> Result<(Frontier, u64), Error> {
-        let fd = io(sys::file::openat(AT_FDCWD, path_with_nul, O_RDWR | O_CLOEXEC, 0))?;
+        let fd = io(sys::file::openat(AT_FDCWD, path_with_nul, O_RDONLY | O_CLOEXEC, 0))?;
         let result = Frontier::load_from(fd, capacity, backing);
         let _ = sys::file::close(fd);
         result

@@ -354,7 +354,9 @@ impl Harness {
 
     fn reload(&mut self) {
         self.state.save(self.prefix.as_slice()).unwrap();
+        snapshot_mode(self.prefix.as_slice(), 0o444);
         let loaded = RootState::load(self.prefix.as_slice(), self.config).unwrap();
+        snapshot_mode(self.prefix.as_slice(), 0o644);
         assert!(loaded.root() == self.state.root());
         assert!(loaded.block() == self.block);
         assert!(loaded.account_trie() == self.state.account_trie());
@@ -756,5 +758,16 @@ fn level_refs_compose_to_builder_root() {
             assert!(keccak::keccak256(node.as_slice()) == expected);
         }
         round += 1;
+    }
+}
+
+fn snapshot_mode(prefix: &[u8], mode: u32) {
+    for suffix in [".rootd", ".frontier"] {
+        let mut name = prefix.to_vec();
+        name.extend_from_slice(suffix.as_bytes());
+        name.push(0);
+        let fd = sys::file::openat(sys::numbers::AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | sys::numbers::O_CLOEXEC, 0).unwrap();
+        sysraw::file::fchmod(fd, mode).unwrap();
+        sys::file::close(fd).unwrap();
     }
 }
