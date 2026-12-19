@@ -24,6 +24,15 @@ pub trait StateReader {
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
     fn leave(&self) {}
+    fn patience(&self) -> u32 {
+        u32::MAX
+    }
+    fn account_within(&self, address: &Address, _patience: &mut u32) -> Option<Option<AccountInfo>> {
+        self.account(address)
+    }
+    fn storage_within(&self, address: &Address, slot: &U256, _patience: &mut u32) -> Option<U256> {
+        self.storage(address, slot)
+    }
     fn image(&self, _code_hash: &B256) -> Option<Arc<FrozenCode>> {
         None
     }

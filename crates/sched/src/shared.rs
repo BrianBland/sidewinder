@@ -85,12 +85,12 @@ impl Memory {
         Memory { shards, cleared: AtomicU32::new(0), codes: Mutex::new(Vec::new()) }
     }
 
-    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> AccountResolution {
+    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, patience: &mut u32) -> AccountResolution {
         let view = {
             let shard = locked(&self.shards[shard_of(address)]);
             shard.account(address, tx)
         };
-        let (known, missing) = match base.account(address) {
+        let (known, missing) = match base.account_within(address, patience) {
             Some(found) => (found, false),
             None => (None, true),
         };
@@ -111,7 +111,7 @@ impl Memory {
         }
     }
 
-    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> SlotResolution {
+    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, patience: &mut u32) -> SlotResolution {
         let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
         let view = {
             let shard = locked(&self.shards[shard_of(address)]);
@@ -119,7 +119,7 @@ impl Memory {
         };
         match view.value {
             Some(value) => SlotResolution { value, blocker: view.blocker, missing: false },
-            None => match base.storage(address, key) {
+            None => match base.storage_within(address, key, patience) {
                 Some(value) => SlotResolution { value, blocker: None, missing: false },
                 None => SlotResolution { value: U256::ZERO, blocker: None, missing: true },
             },
@@ -205,10 +205,11 @@ impl Memory {
     }
 
     pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, tx: u32, only_blockers: bool) -> Check {
+        let mut unbounded = u32::MAX;
         let mut index: usize = 0;
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
-            let now = self.resolve_account(base, &read.address, tx);
+            let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
             let conflict = Conflict { address: read.address, slot: None, fields: read.fields };
             if (now.estimates & read.fields) != 0 {
                 return Check::Blocked(now.blocker, conflict);
@@ -221,7 +222,7 @@ impl Memory {
         index = 0;
         while index < reads.storage.len() {
             let read = &reads.storage[index];
-            let now = self.resolve_slot(base, &read.address, &read.slot, tx);
+            let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut unbounded);
             let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0 };
             match now.blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
@@ -285,6 +286,7 @@ pub struct View<'a, S> {
     codes: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
     pub missing: u32,
+    pub patience: u32,
     pub hits: Vec<Hit>,
 }
 
@@ -297,6 +299,7 @@ impl<'a, S: StateReader> View<'a, S> {
             codes: HashMap::new(),
             empty: Rc::new(Bytecode::empty()),
             missing: 0,
+            patience: u32::MAX,
             hits: Vec::new(),
         }
     }
@@ -308,6 +311,7 @@ impl<'a, S: StateReader> View<'a, S> {
     pub fn begin(&mut self, tx: u32) {
         self.tx = tx;
         self.missing = 0;
+        self.patience = self.base.patience();
         self.hits.clear();
     }
 
@@ -333,7 +337,7 @@ impl<'a, S: StateReader> View<'a, S> {
 
 impl<'a, S: StateReader> Database for View<'a, S> {
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
-        let resolved = self.memory.resolve_account(self.base, address, self.tx);
+        let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.patience);
         if resolved.missing {
             self.missing += 1;
         }
@@ -367,7 +371,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
-        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx);
+        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.patience);
         if resolved.missing {
             self.missing += 1;
         }

@@ -634,3 +634,66 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
         round += 1;
     }
 }
+
+struct SlowSource<'a> {
+    inner: LaggingSource<'a>,
+}
+
+impl<'a> Source for SlowSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.inner.storage(address, slot)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        if self.inner.issued.len() > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(400));
+        }
+        self.inner.progress(wait)
+    }
+}
+
+#[test]
+fn impatient_workers_run_ahead_past_slow_reads_and_still_replay_to_node_results() {
+    let mut hastened: u64 = 0;
+    let mut fallbacks: u32 = 0;
+    for vector in BLOCKS.iter() {
+        let raws = raw_transactions(vector);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let input = block_input(vector, transactions.as_slice());
+        let state = shared_state(vector);
+        let natives = NoNatives;
+        let lanes = SharedNatives { natives: &natives };
+        let parked = Parked::new();
+        parked.set_patience(1);
+        let source = RefCell::new(SlowSource {
+            inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
+        });
+        let (output, report) =
+            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
+                Ok(done) => done,
+                Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+            };
+        assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
+        assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+        let mut db = prestate(vector);
+        db.apply(&output.state);
+        assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+        assert!(report.fallbacks >= report.tainted);
+        hastened += parked.hastened();
+        fallbacks += report.fallbacks;
+    }
+    assert!(hastened > 0);
+    assert!(fallbacks > 0);
+}

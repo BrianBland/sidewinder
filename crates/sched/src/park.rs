@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -190,6 +191,8 @@ pub struct Parked {
     reads: AtomicU64,
     parks: AtomicU64,
     probing: AtomicBool,
+    patience: AtomicU32,
+    hastened: AtomicU64,
     missed: AtomicU64,
     probes: AtomicU64,
     thaws: AtomicU64,
@@ -252,6 +255,8 @@ impl Parked {
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
             probing: AtomicBool::new(false),
+            patience: AtomicU32::new(u32::MAX),
+            hastened: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             probes: AtomicU64::new(0),
             thaws: AtomicU64::new(0),
@@ -294,6 +299,14 @@ impl Parked {
         }
     }
 
+    pub fn set_patience(&self, naps: u32) {
+        self.patience.store(if naps == 0 { u32::MAX } else { naps }, Ordering::Release);
+    }
+
+    pub fn hastened(&self) -> u64 {
+        self.hastened.load(Ordering::Relaxed)
+    }
+
     pub fn missed(&self) -> u64 {
         self.missed.load(Ordering::Acquire)
     }
@@ -329,6 +342,11 @@ impl Parked {
     }
 
     fn get_until(&self, key: Key, stale: Option<(&AtomicU64, u64)>) -> Option<Value> {
+        let mut unbounded = u32::MAX;
+        self.get_within(key, stale, &mut unbounded)
+    }
+
+    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, patience: &mut u32) -> Option<Value> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
@@ -342,6 +360,10 @@ impl Parked {
         }
         if self.probing.load(Ordering::Acquire) {
             self.missed.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        if *patience == 0 {
+            self.hastened.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
@@ -363,6 +385,13 @@ impl Parked {
             }
             std::hint::spin_loop();
             spins += 1;
+        }
+        if *patience != u32::MAX {
+            *patience -= 1;
+            if *patience == 0 {
+                self.hastened.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
         }
         self.naps.fetch_add(1, Ordering::Relaxed);
         cells = locked(&self.shards[shard]);
@@ -506,6 +535,24 @@ impl StateReader for Parked {
     fn block_hash(&self, number: u64) -> Option<B256> {
         match self.get(Key::Hash(number)) {
             Some(Value::Hash(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn patience(&self) -> u32 {
+        self.patience.load(Ordering::Acquire)
+    }
+
+    fn account_within(&self, address: &Address, patience: &mut u32) -> Option<Option<AccountInfo>> {
+        match self.get_within(Key::Account(*address), None, patience) {
+            Some(Value::Account(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn storage_within(&self, address: &Address, slot: &U256, patience: &mut u32) -> Option<U256> {
+        match self.get_within(Key::Slot(*address, slot.0), None, patience) {
+            Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
