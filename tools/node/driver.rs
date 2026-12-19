@@ -216,7 +216,7 @@ struct CoilRun {
     persist_nanos: u64,
     persists: u64,
     persisted_pages: u64,
-    persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64), String>>>,
+    persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64, Vec<u8>), String>>>,
     persist_background_nanos: u64,
     persist_join_nanos: u64,
     persist_split: [u64; 3],
@@ -368,7 +368,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
 fn persist_join(run: &mut CoilRun) {
     if let Some(handle) = run.persist_thread.take() {
         let waited = now_ns();
-        let (pages, nanos) = handle.join().expect("persist thread").expect("rootd persist");
+        let (pages, nanos, image) = handle.join().expect("persist thread").expect("rootd persist");
+        run.roots.recycle(image);
         run.persisted_pages += pages as u64;
         run.persist_background_nanos += nanos;
         run.persist_join_nanos += now_ns() - waited;
@@ -399,7 +400,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}", run.roots.block(), job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000);
     run.last_persist = run.roots.block();
     run.persists += 1;
-    let work = move || -> Result<(usize, u64), String> {
+    let work = move || -> Result<(usize, u64, Vec<u8>), String> {
         let started = now_ns();
         let temporary = format!("{}.tmp", name);
         {
@@ -409,12 +410,13 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
         }
         std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
         let pages = job.run().map_err(|error| format!("{:?}", error))?;
-        Ok((pages, now_ns() - started))
+        Ok((pages, now_ns() - started, job.into_image()))
     };
     if background {
         run.persist_thread = Some(std::thread::spawn(work));
     } else {
-        let (pages, nanos) = work().expect("rootd persist");
+        let (pages, nanos, image) = work().expect("rootd persist");
+        run.roots.recycle(image);
         run.persisted_pages += pages as u64;
         run.persist_background_nanos += nanos;
     }

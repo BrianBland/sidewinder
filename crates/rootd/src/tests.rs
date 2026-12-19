@@ -838,7 +838,11 @@ fn background_persist_captures_the_block_it_began_at() {
     harness.state.persist(saved.as_slice()).unwrap();
     let mut round = 0u32;
     while round < 4 {
-        harness.block(12, 30, 4, 50, 2, 1);
+        if round % 2 == 0 {
+            harness.block(3000, 60, 8, 80, 40, 1);
+        } else {
+            harness.block(12, 30, 4, 50, 2, 1);
+        }
         let root = harness.state.root();
         let block = harness.state.block();
         let trie = harness.state.account_trie();
@@ -847,6 +851,7 @@ fn background_persist_captures_the_block_it_began_at() {
         harness.block(10, 25, 3, 40, 2, 1);
         assert!(harness.state.root() != root);
         assert!(job.run().unwrap() == job.pages() && job.pages() > 0);
+        harness.state.recycle(job.into_image());
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
         assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
         round += 1;
@@ -861,4 +866,36 @@ fn background_persist_captures_the_block_it_began_at() {
     harness.rebuild_matches();
     remove_files(saved.as_slice());
     harness.finish();
+}
+
+#[test]
+fn lane_split_copies_and_hashes_every_page_like_a_serial_pass() {
+    let page = coil::frontier::PAGE;
+    let mut rng = 0x1a4e_5eedu64;
+    let mut arena: Vec<u8> = Vec::new();
+    arena.resize(64 * page, 0u8);
+    let mut index = 0usize;
+    while index < arena.len() {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        arena[index] = (rng >> 56) as u8;
+        index += 1;
+    }
+    let pages: Vec<u32> = vec![63, 0, 17, 18, 5, 40, 41, 2, 33, 9, 60, 1, 22, 50, 7, 31, 12, 44, 3, 58, 26, 37, 11, 48, 19, 55, 6, 29, 14, 61, 35, 24, 52, 8, 46, 21, 39];
+    let mut lanes = 1usize;
+    while lanes <= 9 {
+        let mut data: Vec<u8> = Vec::new();
+        data.resize(pages.len() * page, 0xeeu8);
+        let mut fresh: Vec<u64> = Vec::new();
+        fresh.resize(pages.len(), 0u64);
+        crate::state::copy_and_hash(arena.as_slice(), pages.as_slice(), data.as_mut_slice(), fresh.as_mut_slice(), lanes);
+        let mut at = 0usize;
+        while at < pages.len() {
+            let id = pages[at] as usize;
+            let source = &arena[id * page..id * page + page];
+            assert!(&data[at * page..at * page + page] == source);
+            assert!(fresh[at] == coil::frontier::page_hash(id, source));
+            at += 1;
+        }
+        lanes += 1;
+    }
 }

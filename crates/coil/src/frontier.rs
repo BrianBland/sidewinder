@@ -286,6 +286,25 @@ impl Frontier {
         out
     }
 
+    pub fn arena_bytes(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    pub fn resealed(&mut self, pages: &[u32], fresh: &[u64]) -> u64 {
+        let wanted = self.pages_in_use();
+        if self.sums.len() < wanted {
+            self.sums.resize(wanted, 0u64);
+        }
+        let mut index = 0usize;
+        while index < pages.len() {
+            let page = pages[index] as usize;
+            self.sum ^= self.sums[page] ^ fresh[index];
+            self.sums[page] = fresh[index];
+            index += 1;
+        }
+        self.sum
+    }
+
     pub fn page_sum(&self, index: usize) -> u64 {
         self.sums[index]
     }

@@ -780,6 +780,10 @@ impl PersistJob {
         self.pages
     }
 
+    pub fn into_image(self) -> Vec<u8> {
+        self.image
+    }
+
     pub fn run(&self) -> Result<usize, Error> {
         self.run_with(0)
     }
@@ -865,6 +869,39 @@ pub struct RootState {
     root: [u8; 32],
     block: u64,
     poisoned: bool,
+    spare: Vec<u8>,
+}
+
+const COPY_LANES: usize = 8;
+
+pub(crate) fn copy_and_hash(arena: &[u8], pages: &[u32], data: &mut [u8], fresh: &mut [u64], lanes: usize) {
+    let page = coil::frontier::PAGE;
+    let count = pages.len();
+    let per = (count + lanes - 1) / lanes;
+    std::thread::scope(|scope| {
+        let mut data_rest = data;
+        let mut fresh_rest = fresh;
+        let mut start = 0usize;
+        while start < count {
+            let take = if count - start < per { count - start } else { per };
+            let (data_lane, data_next) = data_rest.split_at_mut(take * page);
+            let (fresh_lane, fresh_next) = fresh_rest.split_at_mut(take);
+            data_rest = data_next;
+            fresh_rest = fresh_next;
+            let ids = &pages[start..start + take];
+            scope.spawn(move || {
+                let mut index = 0usize;
+                while index < ids.len() {
+                    let at = ids[index] as usize;
+                    let target = &mut data_lane[index * page..index * page + page];
+                    target.copy_from_slice(&arena[at * page..at * page + page]);
+                    fresh_lane[index] = coil::frontier::page_hash(at, target);
+                    index += 1;
+                }
+            });
+            start += take;
+        }
+    });
 }
 
 fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
@@ -913,6 +950,7 @@ impl RootState {
             overlay: Vec::new(),
             root: EMPTY_ROOT,
             block: 0,
+            spare: Vec::new(),
             poisoned: false,
         }
     }
@@ -1241,19 +1279,31 @@ impl RootState {
     }
 
     fn sidecar(&self, frontier_sum: Option<u64>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.resize(self.sidecar_len(frontier_sum.is_some()), 0u8);
+        self.sidecar_into(out.as_mut_slice(), frontier_sum);
+        out
+    }
+
+    fn sidecar_len(&self, frontier: bool) -> usize {
         let mut free_count = 0usize;
         let mut depth = 0usize;
         while depth <= MAX_DEPTH {
             free_count += self.core.free[depth].len();
             depth += 1;
         }
-        let extra = match frontier_sum {
-            Some(_) => self.core.frontier.meta_len() + 8,
-            None => 0,
-        };
-        let mut out = Vec::new();
-        out.resize(SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + extra + 8, 0u8);
-        let bytes = out.as_mut_slice();
+        let extra = if frontier { self.core.frontier.meta_len() + 8 } else { 0 };
+        SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + extra + 8
+    }
+
+    fn sidecar_into(&self, bytes: &mut [u8], frontier_sum: Option<u64>) {
+        bytes[0..SIDECAR_FIXED].fill(0u8);
+        let mut free_count = 0usize;
+        let mut depth = 0usize;
+        while depth <= MAX_DEPTH {
+            free_count += self.core.free[depth].len();
+            depth += 1;
+        }
         put_u64(bytes, 0, if frontier_sum.is_some() { SIDECAR2_MAGIC } else { SIDECAR_MAGIC });
         put_u64(bytes, 8, self.block);
         bytes[16..48].copy_from_slice(self.root.as_slice());
@@ -1296,7 +1346,12 @@ impl RootState {
         }
         let sum = checksum(&bytes[0..at]);
         put_u64(bytes, at, sum);
-        out
+    }
+
+    pub fn recycle(&mut self, image: Vec<u8>) {
+        if image.capacity() > self.spare.capacity() {
+            self.spare = image;
+        }
     }
 
     pub fn persist(&mut self, prefix: &[u8]) -> Result<usize, Error> {
@@ -1355,30 +1410,46 @@ impl RootState {
             return Ok(PersistJob { prefix: prefix.to_vec(), image: Vec::new(), pages: self.core.frontier.pages_in_use() });
         }
         let pages = self.core.frontier.take_touched();
-        let frontier_sum = self.core.frontier.reseal(pages.as_slice());
-        let side = self.sidecar(Some(frontier_sum));
         let page = coil::frontier::PAGE;
-        let data_at = JOURNAL_HEADER + pages.len() * 8;
-        let side_at = data_at + pages.len() * page;
-        let mut image: Vec<u8> = Vec::with_capacity(side_at + side.len());
-        image.resize(side_at, 0u8);
+        let count = pages.len();
+        let data_at = JOURNAL_HEADER + count * 8;
+        let side_at = data_at + count * page;
+        let side_len = self.sidecar_len(true);
+        let total = side_at + side_len;
+        let mut image = std::mem::take(&mut self.spare);
+        if image.len() > total {
+            image.truncate(total);
+        } else {
+            image.resize(total, 0u8);
+        }
+        let mut fresh: Vec<u64> = Vec::new();
+        fresh.resize(count, 0u64);
+        {
+            let (head, rest) = image.split_at_mut(data_at);
+            head[0..JOURNAL_HEADER].fill(0u8);
+            let mut index = 0usize;
+            while index < count {
+                put_u64(head, JOURNAL_HEADER + index * 8, pages[index] as u64);
+                index += 1;
+            }
+            let lanes = if count / 256 < COPY_LANES { count / 256 + 1 } else { COPY_LANES };
+            copy_and_hash(self.core.frontier.arena_bytes(), pages.as_slice(), &mut rest[0..count * page], fresh.as_mut_slice(), lanes);
+        }
+        let frontier_sum = self.core.frontier.resealed(pages.as_slice(), fresh.as_slice());
         let mut page_sums = 0u64;
         let mut index = 0usize;
-        while index < pages.len() {
-            let at = pages[index] as usize;
-            put_u64(image.as_mut_slice(), JOURNAL_HEADER + index * 8, at as u64);
-            image[data_at + index * page..data_at + index * page + page].copy_from_slice(self.core.frontier.page(at));
-            page_sums ^= self.core.frontier.page_sum(at);
+        while index < count {
+            page_sums ^= fresh[index];
             index += 1;
         }
-        image.extend_from_slice(side.as_slice());
+        self.sidecar_into(&mut image[side_at..total], Some(frontier_sum));
         put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
         put_u64(image.as_mut_slice(), 8, self.block);
-        put_u64(image.as_mut_slice(), 16, pages.len() as u64);
-        put_u64(image.as_mut_slice(), 24, side.len() as u64);
-        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], side.as_slice(), page_sums);
+        put_u64(image.as_mut_slice(), 16, count as u64);
+        put_u64(image.as_mut_slice(), 24, side_len as u64);
+        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], &image[side_at..total], page_sums);
         put_u64(image.as_mut_slice(), 32, sum);
-        Ok(PersistJob { prefix: prefix.to_vec(), image, pages: pages.len() })
+        Ok(PersistJob { prefix: prefix.to_vec(), image, pages: count })
     }
 
     fn redo_journal(prefix: &[u8]) -> Result<bool, Error> {
