@@ -122,7 +122,7 @@ pub fn validate_body<'a>(header: &HeaderInfo, body: &Rlp<'a>) -> Result<usize, F
     Ok(envelopes.len())
 }
 
-fn add_log_to_bloom<'a>(bloom: &mut [u8; 256], log: &Rlp<'a>) -> Result<(), Fault> {
+fn add_log_to_bloom<'a>(members: &mut Vec<&'a [u8]>, log: &Rlp<'a>) -> Result<(), Fault> {
     let mut fields = match log.items() {
         Ok(fields) => fields,
         Err(_) => return Err(Fault::Malformed),
@@ -137,7 +137,7 @@ fn add_log_to_bloom<'a>(bloom: &mut [u8; 256], log: &Rlp<'a>) -> Result<(), Faul
     if address.len() != 20 {
         return Err(Fault::Malformed);
     }
-    types::bloom_add(bloom, address);
+    members.push(address);
     let mut topics = match fields.next() {
         Some(Ok(item)) => match item.items() {
             Ok(topics) => topics,
@@ -157,7 +157,7 @@ fn add_log_to_bloom<'a>(bloom: &mut [u8; 256], log: &Rlp<'a>) -> Result<(), Faul
                 if bytes.len() != 32 {
                     return Err(Fault::Malformed);
                 }
-                types::bloom_add(bloom, bytes);
+                members.push(bytes);
             }
         }
     }
@@ -176,16 +176,20 @@ fn add_log_to_bloom<'a>(bloom: &mut [u8; 256], log: &Rlp<'a>) -> Result<(), Faul
 }
 
 fn logs_bloom<'a>(logs: &Rlp<'a>) -> Result<[u8; 256], Fault> {
-    let mut bloom = [0u8; 256];
+    let mut members: Vec<&'a [u8]> = Vec::new();
     let mut cursor = match logs.items() {
         Ok(cursor) => cursor,
         Err(_) => return Err(Fault::Malformed),
     };
     loop {
         match cursor.next() {
-            None => return Ok(bloom),
+            None => {
+                let mut bloom = [0u8; 256];
+                types::bloom_add_many(&mut bloom, members.as_slice());
+                return Ok(bloom);
+            }
             Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(log)) => add_log_to_bloom(&mut bloom, &log)?,
+            Some(Ok(log)) => add_log_to_bloom(&mut members, &log)?,
         }
     }
 }

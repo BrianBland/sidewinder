@@ -16,7 +16,10 @@ pub struct Receipt<'a> {
 }
 
 pub fn bloom_add(bloom: &mut [u8; 256], member: &[u8]) {
-    let digest = deps::keccak256(member);
+    bloom_set(bloom, &deps::keccak256(member));
+}
+
+fn bloom_set(bloom: &mut [u8; 256], digest: &[u8; 32]) {
     let mut pair: usize = 0;
     while pair < 3 {
         let high = digest[pair * 2] as usize;
@@ -24,6 +27,16 @@ pub fn bloom_add(bloom: &mut [u8; 256], member: &[u8]) {
         let bit = ((high << 8) | low) & 2047;
         bloom[255 - bit / 8] |= 1u8 << ((bit % 8) as u32);
         pair += 1;
+    }
+}
+
+pub fn bloom_add_many(bloom: &mut [u8; 256], members: &[&[u8]]) {
+    let mut digests: Vec<[u8; 32]> = vec![[0u8; 32]; members.len()];
+    deps::keccak256_many(members, digests.as_mut_slice());
+    let mut index: usize = 0;
+    while index < digests.len() {
+        bloom_set(bloom, &digests[index]);
+        index += 1;
     }
 }
 
@@ -37,12 +50,19 @@ pub fn bloom_add_log<'a>(bloom: &mut [u8; 256], log: &Log<'a>) {
 }
 
 pub fn logs_bloom<'a>(logs: &[Log<'a>]) -> [u8; 256] {
-    let mut bloom = [0u8; 256];
+    let mut members: Vec<&[u8]> = Vec::new();
     let mut i: usize = 0;
     while i < logs.len() {
-        bloom_add_log(&mut bloom, &logs[i]);
+        members.push(logs[i].address.as_slice());
+        let mut topic: usize = 0;
+        while topic < logs[i].topics.len() {
+            members.push(logs[i].topics[topic].as_slice());
+            topic += 1;
+        }
         i += 1;
     }
+    let mut bloom = [0u8; 256];
+    bloom_add_many(&mut bloom, members.as_slice());
     bloom
 }
 

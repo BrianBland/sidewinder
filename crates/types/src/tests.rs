@@ -702,3 +702,38 @@ fn keyed_trie_roots_match_reference() {
         c += 1;
     }
 }
+
+#[test]
+fn batched_bloom_equals_member_by_member() {
+    let mut words = [[0u8; 32]; 140];
+    let mut index: usize = 0;
+    while index < words.len() {
+        let mut byte: usize = 0;
+        while byte < 32 {
+            words[index][byte] = ((index * 37 + byte * 11) ^ (index >> 2)) as u8;
+            byte += 1;
+        }
+        index += 1;
+    }
+    let mut members: Vec<&[u8]> = Vec::new();
+    index = 0;
+    while index < words.len() {
+        let len = if index % 3 == 0 { 20 } else { 32 };
+        members.push(&words[index][0..len]);
+        index += 1;
+    }
+    let mut expected = [0u8; 256];
+    index = 0;
+    while index < members.len() {
+        crate::bloom_add(&mut expected, members[index]);
+        index += 1;
+    }
+    let mut batched = [0u8; 256];
+    crate::bloom_add_many(&mut batched, members.as_slice());
+    assert!(batched == expected);
+    let mut single = [0u8; 256];
+    crate::bloom_add_many(&mut single, &members[0..1]);
+    let mut one = [0u8; 256];
+    crate::bloom_add(&mut one, members[0]);
+    assert!(single == one && single != [0u8; 256]);
+}

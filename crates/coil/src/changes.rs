@@ -33,6 +33,8 @@ pub struct ChangeSet {
     pub codes: Vec<CodeChange>,
     pub code_bytes: Vec<u8>,
     sealed: bool,
+    unhashed_accounts: Vec<usize>,
+    unhashed_slots: Vec<usize>,
 }
 
 fn ordering(order: i32) -> Ordering {
@@ -55,7 +57,15 @@ fn slot_order(left: &SlotChange, right: &SlotChange) -> i32 {
 
 impl ChangeSet {
     pub fn new() -> ChangeSet {
-        ChangeSet { accounts: Vec::new(), slots: Vec::new(), codes: Vec::new(), code_bytes: Vec::new(), sealed: true }
+        ChangeSet {
+            accounts: Vec::new(),
+            slots: Vec::new(),
+            codes: Vec::new(),
+            code_bytes: Vec::new(),
+            sealed: true,
+            unhashed_accounts: Vec::new(),
+            unhashed_slots: Vec::new(),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -63,6 +73,8 @@ impl ChangeSet {
         self.slots.clear();
         self.codes.clear();
         self.code_bytes.clear();
+        self.unhashed_accounts.clear();
+        self.unhashed_slots.clear();
         self.sealed = true;
     }
 
@@ -71,14 +83,14 @@ impl ChangeSet {
     }
 
     pub fn set_account(&mut self, address: &[u8; 20], value: &AccountValue) {
-        let key = keccak::keccak256_20(address);
-        self.accounts.push(AccountChange { key, address: *address, plain: true, value: Some(*value) });
+        self.unhashed_accounts.push(self.accounts.len());
+        self.accounts.push(AccountChange { key: [0u8; 32], address: *address, plain: true, value: Some(*value) });
         self.sealed = false;
     }
 
     pub fn delete_account(&mut self, address: &[u8; 20]) {
-        let key = keccak::keccak256_20(address);
-        self.accounts.push(AccountChange { key, address: *address, plain: true, value: None });
+        self.unhashed_accounts.push(self.accounts.len());
+        self.accounts.push(AccountChange { key: [0u8; 32], address: *address, plain: true, value: None });
         self.sealed = false;
     }
 
@@ -93,10 +105,48 @@ impl ChangeSet {
     }
 
     pub fn set_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], value: U256) {
-        let account_key = keccak::keccak256_20(address);
-        let slot_key = keccak::keccak256_32(slot);
-        self.slots.push(SlotChange { account_key, slot_key, address: *address, slot: *slot, plain: true, value });
+        self.unhashed_slots.push(self.slots.len());
+        self.slots.push(SlotChange { account_key: [0u8; 32], slot_key: [0u8; 32], address: *address, slot: *slot, plain: true, value });
         self.sealed = false;
+    }
+
+    fn hash_keys(&mut self) {
+        let accounts = self.unhashed_accounts.len();
+        let slots = self.unhashed_slots.len();
+        if accounts + slots == 0 {
+            return;
+        }
+        let mut digests: Vec<[u8; 32]> = vec![[0u8; 32]; accounts + 2 * slots];
+        {
+            let mut inputs: Vec<&[u8]> = Vec::with_capacity(accounts + 2 * slots);
+            let mut index = 0usize;
+            while index < accounts {
+                inputs.push(self.accounts[self.unhashed_accounts[index]].address.as_slice());
+                index += 1;
+            }
+            index = 0;
+            while index < slots {
+                let change = &self.slots[self.unhashed_slots[index]];
+                inputs.push(change.address.as_slice());
+                inputs.push(change.slot.as_slice());
+                index += 1;
+            }
+            keccak::keccak256_many(inputs.as_slice(), digests.as_mut_slice());
+        }
+        let mut index = 0usize;
+        while index < accounts {
+            self.accounts[self.unhashed_accounts[index]].key = digests[index];
+            index += 1;
+        }
+        index = 0;
+        while index < slots {
+            let change = &mut self.slots[self.unhashed_slots[index]];
+            change.account_key = digests[accounts + 2 * index];
+            change.slot_key = digests[accounts + 2 * index + 1];
+            index += 1;
+        }
+        self.unhashed_accounts.clear();
+        self.unhashed_slots.clear();
     }
 
     pub fn set_slot_prehashed(
@@ -139,6 +189,7 @@ impl ChangeSet {
         if self.sealed {
             return;
         }
+        self.hash_keys();
         self.accounts.sort_by(|left, right| ordering(compare(left.key.as_slice(), right.key.as_slice())));
         let mut kept = 0usize;
         let mut index = 0usize;

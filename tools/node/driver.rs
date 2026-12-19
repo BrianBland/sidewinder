@@ -772,6 +772,13 @@ fn main() {
     println!("F\ttransactions\t{}", transactions);
     println!("F\tgas\t{}", gas);
     println!("F\twall_ms\t{}", (finished - started) / 1_000_000);
+    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+        let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
+        if fields.len() > 13 {
+            let ticks = |field: &str| field.parse::<u64>().unwrap_or(0) * 10;
+            println!("F\tcpu_ms\tuser={} sys={}", ticks(fields[11]), ticks(fields[12]));
+        }
+    }
     println!("F\texec_ms\t{}", exec_nanos / 1_000_000);
     println!("F\trecovery\tthreads={} hits={} misses={} wait_ms={}", recover_threads, recovery.hits, recovery.misses, recover_wait_nanos / 1_000_000);
     if exec_nanos > 0 {

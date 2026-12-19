@@ -56,7 +56,7 @@ def build(work):
     env = dict(os.environ)
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = "-C target-cpu=native -A warnings"
+    env["RUSTFLAGS"] = ("-C target-cpu=native -A warnings " + os.environ.get("SW_NODE_RUSTFLAGS", "")).strip()
     r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
     if r.returncode != 0:
         sys.exit("node: driver build failed")

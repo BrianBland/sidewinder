@@ -12,18 +12,20 @@ pub struct ExecutedReceipt {
 }
 
 pub fn bloom_of(logs: &[Log]) -> [u8; 256] {
-    let mut bloom = [0u8; 256];
+    let mut members: Vec<&[u8]> = Vec::new();
     let mut index: usize = 0;
     while index < logs.len() {
-        types::bloom_add(&mut bloom, logs[index].address.as_slice());
+        members.push(logs[index].address.as_slice());
         let topics = logs[index].topics();
         let mut at: usize = 0;
         while at < topics.len() {
-            types::bloom_add(&mut bloom, topics[at].as_slice());
+            members.push(topics[at].as_slice());
             at += 1;
         }
         index += 1;
     }
+    let mut bloom = [0u8; 256];
+    types::bloom_add_many(&mut bloom, members.as_slice());
     bloom
 }
 

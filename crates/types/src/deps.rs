@@ -6,6 +6,10 @@ pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
     keccak::keccak256(bytes)
 }
 
+pub fn keccak256_many(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
+    keccak::keccak256_many(inputs, out)
+}
+
 pub struct Hasher {
     inner: keccak::Keccak256,
 }

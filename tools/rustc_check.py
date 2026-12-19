@@ -55,7 +55,10 @@ def main():
     failed = []
     for name in selected:
         for mode in ([], ["--release"]):
-            r = subprocess.run(["cargo", "test", "-q", "-p", name] + mode, cwd=work, env=env)
+            run_env = dict(env)
+            if mode:
+                run_env["RUSTFLAGS"] = "-C target-cpu=native"
+            r = subprocess.run(["cargo", "test", "-q", "-p", name] + mode, cwd=work, env=run_env)
             if r.returncode != 0:
                 failed.append(f"{name}{' release' if mode else ''}")
     if failed:

@@ -11,6 +11,7 @@ pub use error::Error;
 pub use header::Header;
 pub use reader::Span;
 pub use receipt::bloom_add;
+pub use receipt::bloom_add_many;
 pub use receipt::bloom_add_log;
 pub use receipt::bloom_union;
 pub use receipt::encode_log;
