@@ -110,6 +110,7 @@ def main():
     parser.add_argument("--sieve-mb", type=int, default=0)
     parser.add_argument("--sieve-step", type=int, default=16)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
+    parser.add_argument("--checkpoint-pages", type=int, default=0)
     parser.add_argument("--keepalive-toggle-s", type=int, default=0)
     parser.add_argument("--lookahead", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
@@ -167,6 +168,8 @@ def main():
         command.append("--miss-profile")
     if args.sync_checkpoints:
         command.append("--sync-checkpoints")
+    if args.checkpoint_pages:
+        command += ["--checkpoint-pages", str(args.checkpoint_pages)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]
     if args.keepalive_ms:

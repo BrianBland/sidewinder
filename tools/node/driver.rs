@@ -310,11 +310,14 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
+    if checkpoint_pages > 0 {
+        config.checkpoint_dirty_pages = checkpoint_pages;
+    }
     config.backing = sysraw::PageBacking::Transparent;
     let started = now_ns();
     let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
@@ -752,6 +755,7 @@ fn main() {
     let mut sieve_mb: usize = 0;
     let mut sieve_step: usize = 16;
     let mut sieve_toggle_s: u64 = 0;
+    let mut checkpoint_pages: usize = 0;
     let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -787,6 +791,7 @@ fn main() {
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
+            "--checkpoint-pages" => checkpoint_pages = value().parse().expect("checkpoint pages"),
             "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
@@ -801,7 +806,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -1247,7 +1252,7 @@ fn main() {
             println!("F\tmiss_top\t0x{}\tslots={}\tzero_slots={}\taccount={}", hex(address), counts[2], counts[3], counts[0] + counts[1]);
         }
         let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages);
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_sync_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_sync_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
         run.store.sync().expect("coil sync");
     }

@@ -230,9 +230,12 @@ struct Background {
     lsn: u64,
     keep: u64,
     released: usize,
+    durable: (u64, u64),
 }
 
 struct Snapshot {
+    wal_prefix: Vec<u8>,
+    wal_seq: u64,
     images: i32,
     journal: i32,
     pages: i32,
@@ -286,12 +289,43 @@ fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
     if failed { Err(Error::Io(EIO)) } else { Ok(()) }
 }
 
+const COPY_LANES: usize = 8;
+
+fn copy_frames(sources: &[&[u8]], target: &mut [u8]) {
+    let count = sources.len();
+    let lanes = if count / 1024 < COPY_LANES { count / 1024 + 1 } else { COPY_LANES };
+    let per = (count + lanes - 1) / lanes;
+    std::thread::scope(|scope| {
+        let mut rest = target;
+        let mut start = 0usize;
+        while start < count {
+            let take = if count - start < per { count - start } else { per };
+            let (lane, next) = rest.split_at_mut(take * PAGE_SIZE);
+            rest = next;
+            let pages = &sources[start..start + take];
+            scope.spawn(move || {
+                let mut index = 0usize;
+                while index < pages.len() {
+                    lane[index * PAGE_SIZE..(index + 1) * PAGE_SIZE].copy_from_slice(pages[index]);
+                    index += 1;
+                }
+            });
+            start += take;
+        }
+    });
+}
+
 fn write_snapshot(mut snapshot: Snapshot) -> Written {
     let result = write_snapshot_inner(&mut snapshot);
     Written { staging: snapshot.staging, head: snapshot.head, result }
 }
 
 fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
+    if let Some(fd) = wal::open_segment(snapshot.wal_prefix.as_slice(), snapshot.wal_seq)? {
+        let synced = io(sys::file::fsync(fd));
+        let _ = sys::file::close(fd);
+        synced?;
+    }
     let count = snapshot.ids.len();
     let base = snapshot.base;
     let mut index = 0usize;
@@ -2118,7 +2152,8 @@ impl Store {
     }
 
     fn background_start(&mut self) -> Result<(), Error> {
-        self.sync()?;
+        let began = sys::time::monotonic_nanos();
+        let durable = (self.wal.seq(), self.wal.offset());
         io(sys::file::fsync(self.code.fd()))?;
         self.code.persist_index()?;
         if self.pages_unsynced {
@@ -2130,6 +2165,8 @@ impl Store {
         if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
             keep = self.undo[self.undo_head].seq;
         }
+        let synced = sys::time::monotonic_nanos();
+        self.pool.stats.start_sync_nanos += synced - began;
         let mut frames: Vec<u32> = Vec::new();
         self.pool.collect_dirty(&mut frames);
         let epoch = self.pool.begin_epoch();
@@ -2144,15 +2181,19 @@ impl Store {
         let mut head = std::mem::take(&mut self.journal_head);
         head.clear();
         head.resize(JOURNAL_FIXED + count * 16, 0);
+        let mut sources: Vec<&[u8]> = Vec::with_capacity(count);
         let mut index = 0usize;
         while index < count {
             let frame = frames[index] as usize;
-            staging[base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE].copy_from_slice(self.pool.frame_bytes(frame));
+            sources.push(self.pool.frame_bytes(frame));
             let id = self.pool.page_id(frame);
             ids.push(id);
             put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, id);
             index += 1;
         }
+        copy_frames(sources.as_slice(), &mut staging[base..base + count * PAGE_SIZE]);
+        drop(sources);
+        self.pool.stats.start_copy_nanos += sys::time::monotonic_nanos() - synced;
         let meta_at = head.len();
         self.encode_meta_with(&mut head, seq, keep, true);
         put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
@@ -2161,6 +2202,8 @@ impl Store {
         let meta_len = (head.len() - meta_at) as u64;
         put_u64(head.as_mut_slice(), 24, meta_len);
         let snapshot = Snapshot {
+            wal_prefix: self.prefix.clone(),
+            wal_seq: durable.0,
             images: self.files.images,
             journal: self.files.journal,
             pages: self.files.pages,
@@ -2193,8 +2236,10 @@ impl Store {
             lsn: self.lsn,
             keep,
             released: self.alloc.pending_len(),
+            durable,
         });
         self.blocks_since_checkpoint = 0;
+        self.pool.stats.start_nanos += sys::time::monotonic_nanos() - began;
         Ok(())
     }
 
@@ -2227,6 +2272,10 @@ impl Store {
         self.pool.stats.page_writes += 2 * job.ids.len() as u64;
         self.checkpoint_seq = job.seq;
         self.checkpoint_lsn = job.lsn;
+        if job.durable > self.durable {
+            self.durable = job.durable;
+        }
+        self.pool.stats.wal_syncs += 1;
         let mut stale = self.wal_first;
         while stale < job.keep {
             wal::remove_segment(self.prefix.as_slice(), stale);
