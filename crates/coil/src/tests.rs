@@ -1777,7 +1777,7 @@ fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
         bytes[tag as usize..32].fill(0);
         refs.insert((trie, depth, index), (tag, bytes));
     }
-    let path = crate::io::path(prefix(31).as_slice(), b".frontier");
+    let path = crate::io::path(prefix(980).as_slice(), b".frontier");
     frontier.save(path.as_slice(), 901).unwrap();
     let (loaded, stamp) = Frontier::load(path.as_slice(), capacity, PageBacking::Base).unwrap();
     assert_eq!(stamp, 901);
@@ -1878,7 +1878,7 @@ fn multi_lane_frontier_pages_resume_with_the_sealed_sum_and_reject_damage() {
     assert!(pages * 4096 > 20 << 20);
     let mut meta = vec![0u8; frontier.meta_len()];
     frontier.meta(meta.as_mut_slice());
-    let path = crate::io::path(prefix(32).as_slice(), b".fpages");
+    let path = crate::io::path(prefix(981).as_slice(), b".fpages");
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
     frontier.write_all_pages(fd).unwrap();
     let loaded = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).unwrap();
@@ -1921,5 +1921,51 @@ fn wide_sum_changes_with_every_single_bit_flip_and_with_length() {
     let mut seen = BTreeSet::new();
     for len in 0..=4096usize {
         assert!(seen.insert(crate::codec::wide_sum(&zeros[0..len])));
+    }
+}
+
+#[test]
+fn fiemap_coverage_matches_seek_coverage_on_a_sparse_file() {
+    let mut rng = Rng(0xf1e3);
+    let count = 300_000u64;
+    let disk = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/var/tmp".to_string());
+    let mut paths = vec![format!("{}/coil-test-{}-sparse", disk, sys::thread::getpid()), format!("/tmp/coil-test-{}-sparse", sys::thread::getpid())];
+    for (index, name) in paths.drain(..).enumerate() {
+        let path = format!("{}\0", name).into_bytes();
+        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+        sys::file::ftruncate(fd, count * 4096).unwrap();
+        let page = [0x5au8; 4096];
+        let mut written = BTreeSet::new();
+        for _ in 0..3000 {
+            let first = rng.below(count - 40);
+            let long = rng.below(5) == 0;
+            let run = 1 + rng.below(if long { 40 } else { 2 });
+            for at in first..first + run {
+                sys::file::pwrite(fd, page.as_slice(), at * 4096).unwrap();
+                written.insert(at);
+            }
+        }
+        sys::file::pwrite(fd, page.as_slice(), (count - 1) * 4096).unwrap();
+        written.insert(count - 1);
+        let mut sought = Vec::new();
+        sought.resize(((count + 63) / 64) as usize, 0u64);
+        crate::store::sought_pages(fd, count, &mut sought).unwrap();
+        let mut found = Vec::new();
+        crate::store::data_pages(fd, count, &mut found).unwrap();
+        assert!(found == sought);
+        let mut mapped = Vec::new();
+        mapped.resize(((count + 63) / 64) as usize, 0u64);
+        let supported = crate::store::mapped_pages(fd, count, &mut mapped);
+        if index == 0 {
+            assert!(supported);
+            assert!(mapped == sought);
+        }
+        for at in written.iter() {
+            assert!(sought[(*at >> 6) as usize] & (1u64 << (*at & 63)) != 0);
+        }
+        let marked: u64 = sought.iter().map(|word| word.count_ones() as u64).sum();
+        assert!(marked >= written.len() as u64 && marked < written.len() as u64 * 2 + 4096);
+        sys::file::close(fd).unwrap();
+        sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
     }
 }

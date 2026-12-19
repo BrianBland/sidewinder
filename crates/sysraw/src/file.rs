@@ -47,3 +47,45 @@ pub fn size(fd: i32) -> Result<u64, Errno> {
 pub fn fchmod(fd: i32, mode: u32) -> Result<(), Errno> {
     check_unit(unsafe { raw::syscall2(SYS_FCHMOD, fd as i64, mode as i64) })
 }
+
+const FIEMAP_HEADER: usize = 32;
+const FIEMAP_EXTENT: usize = 56;
+const FIEMAP_BATCH: usize = 1024;
+
+pub fn fiemap(fd: i32, start: u64, length: u64, flags: u32, out: &mut Vec<(u64, u64, u32)>) -> Result<(), Errno> {
+    let mut buffer: Vec<u64> = Vec::new();
+    buffer.resize((FIEMAP_HEADER + FIEMAP_EXTENT * FIEMAP_BATCH) / 8, 0);
+    let end = start.saturating_add(length);
+    let mut at = start;
+    while at < end {
+        for word in buffer.iter_mut() {
+            *word = 0;
+        }
+        buffer[0] = at;
+        buffer[1] = end - at;
+        buffer[2] = flags as u64;
+        buffer[3] = FIEMAP_BATCH as u64;
+        let pointer = buffer.as_mut_ptr() as usize as i64;
+        check_unit(unsafe { raw::syscall3(SYS_IOCTL, fd as i64, FS_IOC_FIEMAP, pointer) })?;
+        let mapped = (buffer[2] >> 32) as usize;
+        if mapped == 0 {
+            return Ok(());
+        }
+        let mut last = false;
+        let mut next = at;
+        for index in 0..mapped {
+            let base = (FIEMAP_HEADER + index * FIEMAP_EXTENT) / 8;
+            let logical = buffer[base];
+            let extent_length = buffer[base + 2];
+            let extent_flags = buffer[base + 5] as u32;
+            out.push((logical, extent_length, extent_flags));
+            next = logical + extent_length;
+            last = extent_flags & FIEMAP_EXTENT_LAST != 0;
+        }
+        if last || next <= at {
+            return Ok(());
+        }
+        at = next;
+    }
+    Ok(())
+}

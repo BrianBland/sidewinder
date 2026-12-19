@@ -504,9 +504,75 @@ fn meta_blob(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes[24..bytes.len()].to_vec())
 }
 
-fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
+pub(crate) fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
     bits.clear();
     bits.resize(((count + 63) / 64) as usize, 0);
+    if mapped_pages(fd, count, bits) {
+        return Ok(());
+    }
+    bits.clear();
+    bits.resize(((count + 63) / 64) as usize, 0);
+    sought_pages(fd, count, bits)
+}
+
+fn mark_pages(bits: &mut [u64], first: u64, stop: u64) {
+    let mut page = first;
+    while page < stop {
+        if page & 63 == 0 && page + 64 <= stop {
+            bits[(page >> 6) as usize] = !0u64;
+            page += 64;
+        } else {
+            bits[(page >> 6) as usize] |= 1u64 << (page & 63);
+            page += 1;
+        }
+    }
+}
+
+pub(crate) fn mapped_pages(fd: i32, count: u64, bits: &mut [u64]) -> bool {
+    let end = count * PAGE_SIZE as u64;
+    let lanes = 8u64;
+    let span = ((end / lanes + (1 << 21) - 1) >> 21) << 21;
+    let span = if span == 0 { end.max(1) } else { span };
+    let results: Vec<Result<Vec<(u64, u64, u32)>, sysraw::Errno>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut start = 0u64;
+        let mut first = true;
+        while start < end || first {
+            first = false;
+            let length = if end - start < span { end - start } else { span };
+            let flags = if start == 0 { sysraw::numbers::FIEMAP_FLAG_SYNC } else { 0 };
+            handles.push(scope.spawn(move || {
+                let mut extents = Vec::new();
+                sysraw::file::fiemap(fd, start, length, flags, &mut extents).map(|_| extents)
+            }));
+            start += length;
+            if length == 0 {
+                break;
+            }
+        }
+        handles.into_iter().map(|handle| handle.join().unwrap_or(Err(sysraw::Errno(EIO)))).collect()
+    });
+    for result in results {
+        let extents = match result {
+            Ok(extents) => extents,
+            Err(_) => return false,
+        };
+        for (logical, length, flags) in extents {
+            if flags & sysraw::numbers::FIEMAP_EXTENT_UNWRITTEN != 0 || logical >= end {
+                continue;
+            }
+            let first = logical / PAGE_SIZE as u64;
+            let mut stop = (logical + length + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+            if stop > count {
+                stop = count;
+            }
+            mark_pages(bits, first, stop);
+        }
+    }
+    true
+}
+
+pub(crate) fn sought_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
     let end = count * PAGE_SIZE as u64;
     let mut at = 0u64;
     while at < end {
@@ -518,20 +584,11 @@ fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
             break;
         }
         let hole = io(sysraw::file::seek_hole(fd, data))?;
-        let mut page = data / PAGE_SIZE as u64;
         let mut stop = (hole + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
         if stop > count {
             stop = count;
         }
-        while page < stop {
-            if page & 63 == 0 && page + 64 <= stop {
-                bits[(page >> 6) as usize] = !0u64;
-                page += 64;
-            } else {
-                bits[(page >> 6) as usize] |= 1u64 << (page & 63);
-                page += 1;
-            }
-        }
+        mark_pages(bits, data / PAGE_SIZE as u64, stop);
         at = hole;
     }
     Ok(())
