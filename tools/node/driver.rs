@@ -235,7 +235,11 @@ struct CoilRun {
     root_settle_nanos: u64,
     codes: node::CodeCache,
     parallel: usize,
-    parked: sched::Parked,
+    parked: std::sync::Arc<sched::Parked>,
+    warm_head: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
+    warm_sent: u64,
+    lookahead: u64,
     par_blocks: u64,
     par_executions: u64,
     par_fallbacks: u64,
@@ -335,7 +339,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         exec_settle_nanos: 0,
         root_settle_nanos: 0,
         parallel: 0,
-        parked: sched::Parked::new(),
+        parked: std::sync::Arc::new(sched::Parked::new()),
+        warm_head: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        warm_jobs: None,
+        warm_sent: 0,
+        lookahead: 0,
         par_blocks: 0,
         par_executions: 0,
         par_fallbacks: 0,
@@ -402,6 +410,44 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
         run.persist_background_nanos += nanos;
     }
     run.persist_nanos += now_ns() - began;
+}
+
+struct WarmJob {
+    number: u64,
+    header: ExecHeader,
+    body: Vec<u8>,
+    senders: Option<Vec<Address>>,
+}
+
+fn start_warmers(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, threads: usize, workers: usize) {
+    let (jobs, inbox) = std::sync::mpsc::channel::<WarmJob>();
+    let inbox = std::sync::Arc::new(std::sync::Mutex::new(inbox));
+    let mut spawned = 0usize;
+    while spawned < threads {
+        let inbox = std::sync::Arc::clone(&inbox);
+        let parked = std::sync::Arc::clone(&run.parked);
+        let head = std::sync::Arc::clone(&run.warm_head);
+        let _ = std::thread::spawn(move || loop {
+            let job = match inbox.lock().unwrap().recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            };
+            if head.load(std::sync::atomic::Ordering::Acquire) >= job.number {
+                continue;
+            }
+            let transactions = match node::transactions_of(job.body.as_slice()) {
+                Some(transactions) => transactions,
+                None => continue,
+            };
+            let input = node::block_input(&job.header, transactions.as_slice(), job.senders.as_deref());
+            let natives = native::BaseNatives::for_chain(chain, job.header.timestamp);
+            let lanes = sched::SharedNatives { natives: &natives };
+            let warm = sched::Warm::new(&parked, &head, job.number);
+            let _ = sched::execute_block(chain, &warm, &natives, &lanes, &input, workers);
+        });
+        spawned += 1;
+    }
+    run.warm_jobs = Some(jobs);
 }
 
 struct MissProfile {
@@ -495,6 +541,8 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
         run.exec_settle_mark = run.store.stats().settle_nanos;
         if run.parallel > 0 {
             let began = now_ns();
+            run.warm_head.store(header.number, std::sync::atomic::Ordering::Release);
+            run.parked.wake();
             run.parked.clear();
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
             let result = follow::execute_parallel(chain, &run.parked, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
@@ -618,6 +666,8 @@ fn main() {
     let mut follow = false;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut probe_rounds: u32 = 0;
+    let mut lookahead: u64 = 0;
+    let mut warm_workers: usize = 4;
     let mut parallel: usize = 0;
     let mut miss_profile = false;
     let mut args = std::env::args().skip(1);
@@ -646,6 +696,8 @@ fn main() {
             "--cl-peer" => cl_peers.push(value()),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--parallel" => parallel = value().parse().expect("parallel"),
+            "--lookahead" => lookahead = value().parse().expect("lookahead"),
+            "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
@@ -663,6 +715,10 @@ fn main() {
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds);
         run.persist_every = persist_every;
         run.parallel = parallel;
+        run.lookahead = lookahead;
+        if parallel > 0 && lookahead > 0 {
+            start_warmers(&mut run, chain, lookahead as usize, warm_workers);
+        }
         run.miss_profile = miss_profile;
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
@@ -882,6 +938,30 @@ fn main() {
             }
             let natives = native::BaseNatives::for_chain(chain, header.timestamp);
             let waited = now_ns();
+            if let Some(run) = coil_run.as_mut() {
+                if let Some(jobs) = run.warm_jobs.as_ref() {
+                    let mut ahead = next_number + 1;
+                    while ahead <= next_number + run.lookahead {
+                        if ahead > run.warm_sent {
+                            let found = match pending.get(&ahead) {
+                                Some(items) if !items.is_empty() => match node::parse_header(items[0].header.as_slice()) {
+                                    Some(parsed) => Some((parsed, items[0].body.clone())),
+                                    None => None,
+                                },
+                                _ => None,
+                            };
+                            match found {
+                                Some((parsed, body)) => {
+                                    let _ = jobs.send(WarmJob { number: ahead, header: parsed, body, senders: recovery.peek(ahead) });
+                                    run.warm_sent = ahead;
+                                }
+                                None => break,
+                            }
+                        }
+                        ahead += 1;
+                    }
+                }
+            }
             let senders = recovery.take(block.number);
             let began = now_ns();
             recover_wait_nanos += began - waited;

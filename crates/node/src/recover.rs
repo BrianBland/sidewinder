@@ -93,6 +93,17 @@ impl Recovery {
         }
     }
 
+    pub fn peek(&mut self, number: u64) -> Option<Vec<Address>> {
+        while let Ok(done) = self.results.try_recv() {
+            self.pending.remove(&done.0);
+            self.ready.insert(done.0, done.1);
+        }
+        match self.ready.get(&number) {
+            Some(Some(senders)) => Some(senders.clone()),
+            _ => None,
+        }
+    }
+
     pub fn take(&mut self, number: u64) -> Option<Vec<Address>> {
         while self.pending.contains(&number) {
             let done = match self.results.recv() {

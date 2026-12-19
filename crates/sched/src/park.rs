@@ -125,28 +125,11 @@ impl Cells {
         }
     }
 
-    fn forget(&mut self, key: &Key) {
-        match key {
-            Key::Account(address) => {
-                self.accounts.remove(address);
-            }
-            Key::Slot(address, slot) => {
-                self.slots.remove(&(*address, *slot));
-            }
-            Key::Code(hash) => {
-                self.codes.remove(hash);
-            }
-            Key::Hash(number) => {
-                self.hashes.remove(number);
-            }
-        }
-    }
-
     fn clear(&mut self) {
-        self.accounts.clear();
-        self.slots.clear();
-        self.codes.clear();
-        self.hashes.clear();
+        self.accounts.retain(|_, cell| cell.is_none());
+        self.slots.retain(|_, cell| cell.is_none());
+        self.codes.retain(|_, cell| cell.is_none());
+        self.hashes.retain(|_, cell| cell.is_none());
     }
 }
 
@@ -259,7 +242,20 @@ impl Parked {
         self.missed.load(Ordering::Acquire)
     }
 
+    pub fn wake(&self) {
+        let mut index: usize = 0;
+        while index < PARK_SHARDS {
+            let _guard = locked(&self.shards[index]);
+            self.filled[index].notify_all();
+            index += 1;
+        }
+    }
+
     fn get(&self, key: Key) -> Option<Value> {
+        self.get_until(key, None)
+    }
+
+    fn get_until(&self, key: Key, stale: Option<(&AtomicU64, u64)>) -> Option<Value> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
@@ -279,6 +275,10 @@ impl Parked {
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
         loop {
+            match stale {
+                Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
+                _ => {}
+            }
             cells = match self.filled[shard].wait(cells) {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -352,14 +352,8 @@ impl Parked {
             }
         }
         let mut queue = locked(&self.queue);
-        waiting.append(&mut queue.keys);
+        queue.keys.append(&mut waiting);
         queue.left = 0;
-        drop(queue);
-        let mut index: usize = 0;
-        while index < waiting.len() {
-            locked(&self.shards[shard_of_key(&waiting[index])]).forget(&waiting[index]);
-            index += 1;
-        }
     }
 
     pub fn settled<'a, S: Source>(&'a self, source: &'a RefCell<S>) -> Settled<'a, S> {
@@ -400,6 +394,55 @@ impl StateReader for Parked {
         let mut queue = locked(&self.queue);
         queue.left += 1;
         self.ring.notify_one();
+    }
+}
+
+pub struct Warm<'a> {
+    parked: &'a Parked,
+    head: &'a AtomicU64,
+    number: u64,
+}
+
+impl<'a> Warm<'a> {
+    pub fn new(parked: &'a Parked, head: &'a AtomicU64, number: u64) -> Warm<'a> {
+        Warm { parked, head, number }
+    }
+
+    fn get(&self, key: Key) -> Option<Value> {
+        if self.head.load(Ordering::Acquire) >= self.number {
+            return None;
+        }
+        self.parked.get_until(key, Some((self.head, self.number)))
+    }
+}
+
+impl<'a> StateReader for Warm<'a> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.get(Key::Account(*address)) {
+            Some(Value::Account(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        match self.get(Key::Slot(*address, slot.0)) {
+            Some(Value::Slot(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        match self.get(Key::Code(*code_hash)) {
+            Some(Value::Code(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        match self.get(Key::Hash(number)) {
+            Some(Value::Hash(value)) => value,
+            _ => None,
+        }
     }
 }
 

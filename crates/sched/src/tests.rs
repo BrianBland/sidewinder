@@ -531,3 +531,71 @@ fn stale_speculation_is_refused_at_commit_and_serial_result_stands() {
     db.apply(&output.state);
     assert_eq!(post_state_mismatches(vector, &db), 0);
 }
+
+#[test]
+fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale() {
+    let first = &BLOCKS[0];
+    let next = &BLOCKS[1];
+    let first_raws = raw_transactions(first);
+    let next_raws = raw_transactions(next);
+    let first_transactions: Vec<&[u8]> = first_raws.iter().map(|raw| raw.as_slice()).collect();
+    let next_transactions: Vec<&[u8]> = next_raws.iter().map(|raw| raw.as_slice()).collect();
+    let first_input = block_input(first, first_transactions.as_slice());
+    let next_input = block_input(next, next_transactions.as_slice());
+    let replay_input = block_input(first, first_transactions.as_slice());
+    let state = shared_state(first);
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let parked = Parked::new();
+    let head = std::sync::atomic::AtomicU64::new(0);
+    let source =
+        RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+    std::thread::scope(|scope| {
+        let parked_ref = &parked;
+        let head_ref = &head;
+        let natives_ref = &natives;
+        let lanes_ref = &lanes;
+        let next_ref = &next_input;
+        let replay_ref = &replay_input;
+        let warmers = [
+            scope.spawn(move || {
+                let warm = crate::Warm::new(parked_ref, head_ref, 1);
+                let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, replay_ref, 4);
+            }),
+            scope.spawn(move || {
+                let warm = crate::Warm::new(parked_ref, head_ref, 1);
+                let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
+            }),
+        ];
+        let (output, report) =
+            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &first_input, 4, 0) {
+                Ok(done) => done,
+                Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
+            };
+        assert!(header_matches(first, &output));
+        assert!(receipts_match(first, &output));
+        let mut db = prestate(first);
+        db.apply(&output.state);
+        assert_eq!(post_state_mismatches(first, &db), 0);
+        assert_eq!(report.fallbacks, 0);
+        head.store(1, std::sync::atomic::Ordering::Release);
+        parked.wake();
+        for warmer in warmers {
+            assert!(warmer.join().is_ok());
+        }
+        parked.clear();
+        let parks_before = parked.stats().parks;
+        let stranded = scope.spawn(move || {
+            let warm = crate::Warm::new(parked_ref, head_ref, 2);
+            let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
+        });
+        while parked.stats().parks == parks_before {
+            std::thread::yield_now();
+        }
+        assert!(!stranded.is_finished());
+        head.store(2, std::sync::atomic::Ordering::Release);
+        parked.wake();
+        assert!(stranded.join().is_ok());
+    });
+    assert!(parked.stats().reads > 0);
+}

@@ -105,6 +105,8 @@ def main():
     parser.add_argument("--probe-rounds", type=int, default=0)
     parser.add_argument("--parallel", type=int, default=0)
     parser.add_argument("--miss-profile", action="store_true")
+    parser.add_argument("--lookahead", type=int, default=0)
+    parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
     driver = build(args.work)
@@ -157,6 +159,10 @@ def main():
         command.extend(["--parallel", str(args.parallel)])
     if args.miss_profile:
         command.append("--miss-profile")
+    if args.lookahead:
+        command.extend(["--lookahead", str(args.lookahead)])
+    if args.warm_workers:
+        command.extend(["--warm-workers", str(args.warm_workers)])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)
