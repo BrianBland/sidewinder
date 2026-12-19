@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.std.specs.System.Linux use AreUnanswered, ends_at_first_zero, is_string
+from Rattle.sys.crate.needs use
+    file-path_call-loop-byte-preserved-goal, file-path_call-memfd_create-requires-clause-string_1-goal,
+    file-path_call-openat-requires-clause-string_2-goal, file-path_call-unlinkat-requires-clause-string_2-goal,
+    net-poll-loop-entry-init-goal, net-poll-loop-entry-preserved-goal
+from RattleGenerated.Prelude use Bool, List, [], false, length, refl, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌
+from RattleLanguage.Options use all
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from native.Bool use ltb
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+all_of_both : (test : ℕ → Bool) (front back : List ℕ)
+    → all test (front ++ back) ≡ (all test front && all test back)
+all_of_both _ [] _ = refl
+all_of_both test (first ∷ front) back =
+    ap (λ later. test first && later) (all_of_both test front back) ∙ regroup (test first)
+  where
+    regroup : (b : Bool)
+        → (b && (all test front && all test back)) ≡ ((b && all test front) && all test back)
+    regroup true = refl
+    regroup false = refl
+
+with_zero : (text : List ℕ)
+    → all (ltb 0) text ≡ true
+    → (ends_at_first_zero (text ++ [ 0 ]) ≡ true) × (length (text ++ [ 0 ]) ≡ suc (length text))
+with_zero [] _ = (refl, refl)
+with_zero (zero ∷ _) no_zero = absurd (grind only (no_zero, all))
+with_zero (suc _ ∷ rest) no_zero =
+    let later = with_zero rest (grind only (no_zero, all)) in (later.0, ap suc later.1)
+
+terminated : (text : List ℕ) → all (ltb 0) text ≡ true → length text < 4096 → is_string (text ++ [ 0 ]) ≡ true
+terminated text no_zero short = grind only (with_zero text no_zero, short)
+
+pub file-path_call-loop-byte-preserved {𝓁} : file-path_call-loop-byte-preserved-goal {𝓁}
+file-path_call-loop-byte-preserved known =
+    let byte = known.in-Some.field-0.now in
+    let not_zero : ltb 0 byte ≡ true = grind only known.if-byte-eq0.is in
+    ap (all (ltb 0)) known.push.ensures.value
+      ∙ all_of_both (ltb 0) known.loop-byte.string [ byte ]
+      ∙ λ i. known.loop-byte.invariant i && (not_zero i && true)
+
+pub file-path_call-openat-requires-clause-string_2 {𝓁} : file-path_call-openat-requires-clause-string_2-goal {𝓁}
+file-path_call-openat-requires-clause-string_2 known =
+    let short : length known.loop-byte.string < 4096 = omega only (known.len.ensures.value, known.if-len-ge4096.is) in
+    ap is_string (known.as_slice.ensures.value ∙ known.push-2.ensures.value)
+      ∙ terminated known.loop-byte.string known.loop-byte.invariant short
+
+pub file-path_call-unlinkat-requires-clause-string_2 {𝓁} : file-path_call-unlinkat-requires-clause-string_2-goal {𝓁}
+file-path_call-unlinkat-requires-clause-string_2 known =
+    let short : length known.loop-byte.string < 4096 = omega only (known.len.ensures.value, known.if-len-ge4096.is) in
+    ap is_string (known.as_slice-in-Unlink.ensures.value ∙ known.push-2.ensures.value)
+      ∙ terminated known.loop-byte.string known.loop-byte.invariant short
+
+pub file-path_call-memfd_create-requires-clause-string_1 {𝓁} : file-path_call-memfd_create-requires-clause-string_1-goal {𝓁}
+file-path_call-memfd_create-requires-clause-string_1 known =
+    let short : length known.loop-byte.string < 4096 = omega only (known.len.ensures.value, known.if-len-ge4096.is) in
+    ap is_string (known.as_slice-then-flags-eq0.ensures.value ∙ known.push-2.ensures.value)
+      ∙ terminated known.loop-byte.string known.loop-byte.invariant short
+
+unanswered_more : {entries : List ℕ} (a b c d e f : ℕ)
+    → AreUnanswered entries
+    → AreUnanswered (entries ++ [ a, b, c, d, e, f, 0, 0 ])
+unanswered_more a b c d e f no_entries = next_entry no_entries
+unanswered_more a b c d e f (next_entry rest) = next_entry (unanswered_more a b c d e f rest)
+
+one_entry : (entries : List ℕ) (a b c d e f g h : ℕ)
+    → ((((((((entries ++ [ a ]) ++ [ b ]) ++ [ c ]) ++ [ d ]) ++ [ e ]) ++ [ f ]) ++ [ g ]) ++ [ h ])
+      ≡ entries ++ [ a, b, c, d, e, f, g, h ]
+one_entry entries a b c d e f g h = simp append_assoc refl
+
+pub net-poll-loop-entry-init {𝓁} : net-poll-loop-entry-init-goal {𝓁}
+net-poll-loop-entry-init known = subst AreUnanswered (sym known.new-buffer.ensures.value) no_entries
+
+pub net-poll-loop-entry-preserved {𝓁} : net-poll-loop-entry-preserved-goal {𝓁}
+net-poll-loop-entry-preserved known =
+    let grown : known.borrow-push-8.new
+        ≡ known.loop-entry.buffer ++ [ known.element-entry.value, known.element-entry-2.value, known.element-entry-3.value, known.element-entry-4.value, known.element-entry-5.value, known.element-entry-6.value, 0, 0 ] =
+      known.push-8.ensures.value
+      ∙ ap (λ list. list ++ [ 0 ]) known.push-7.ensures.value
+      ∙ ap (λ list. (list ++ [ 0 ]) ++ [ 0 ]) known.push-6.ensures.value
+      ∙ ap (λ list. ((list ++ [ known.element-entry-6.value ]) ++ [ 0 ]) ++ [ 0 ]) known.push-5.ensures.value
+      ∙ ap (λ list. (((list ++ [ known.element-entry-5.value ]) ++ [ known.element-entry-6.value ]) ++ [ 0 ]) ++ [ 0 ]) known.push-4.ensures.value
+      ∙ ap (λ list. ((((list ++ [ known.element-entry-4.value ]) ++ [ known.element-entry-5.value ]) ++ [ known.element-entry-6.value ]) ++ [ 0 ]) ++ [ 0 ]) known.push-3.ensures.value
+      ∙ ap (λ list. (((((list ++ [ known.element-entry-3.value ]) ++ [ known.element-entry-4.value ]) ++ [ known.element-entry-5.value ]) ++ [ known.element-entry-6.value ]) ++ [ 0 ]) ++ [ 0 ]) known.push-2.ensures.value
+      ∙ ap (λ list. ((((((list ++ [ known.element-entry-2.value ]) ++ [ known.element-entry-3.value ]) ++ [ known.element-entry-4.value ]) ++ [ known.element-entry-5.value ]) ++ [ known.element-entry-6.value ]) ++ [ 0 ]) ++ [ 0 ]) known.push.ensures.value
+      ∙ one_entry known.loop-entry.buffer known.element-entry.value known.element-entry-2.value known.element-entry-3.value known.element-entry-4.value known.element-entry-5.value known.element-entry-6.value 0 0 in
+    subst AreUnanswered (sym grown)
+      (unanswered_more known.element-entry.value known.element-entry-2.value known.element-entry-3.value known.element-entry-4.value known.element-entry-5.value known.element-entry-6.value known.loop-entry.invariant)

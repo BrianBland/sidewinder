@@ -365,6 +365,10 @@ def text(data):
     return '"' + data.hex() + '"'
 
 
+def long_text(data):
+    return 'b"' + data.hex() + '"'
+
+
 def option(data):
     return "None" if data is None else "Some(" + text(data) + ")"
 
@@ -462,7 +466,7 @@ def main():
     lines.append("pub struct BlockCase {")
     lines.append("    pub version: u8,")
     lines.append("    pub number: u64,")
-    lines.append("    pub ssz: &'static str,")
+    lines.append("    pub ssz: &'static [u8],")
     lines.append("    pub block_hash: &'static str,")
     lines.append("    pub parent_beacon_block_root: Option<&'static str>,")
     lines.append("    pub transactions_root: &'static str,")
@@ -475,7 +479,7 @@ def main():
     lines.append("")
     lines.append("pub struct GossipCase {")
     lines.append("    pub version: u8,")
-    lines.append("    pub compressed: &'static str,")
+    lines.append("    pub compressed: &'static [u8],")
     lines.append("    pub block_hash: &'static str,")
     lines.append("    pub signing_hash: &'static str,")
     lines.append("    pub recovery_byte: u8,")
@@ -483,14 +487,14 @@ def main():
     lines.append("")
     lines.append("pub struct ReferenceEnvelope {")
     lines.append("    pub version: u8,")
-    lines.append("    pub compressed: &'static str,")
+    lines.append("    pub compressed: &'static [u8],")
     lines.append("    pub timestamp: u64,")
     lines.append("    pub signers: &'static [(u64, &'static str)],")
     lines.append("}")
     lines.append("")
     lines.append("pub struct MutantCase {")
     lines.append("    pub version: u8,")
-    lines.append("    pub ssz: &'static str,")
+    lines.append("    pub ssz: &'static [u8],")
     lines.append("    pub verdict: &'static str,")
     lines.append("}")
     lines.append("")
@@ -512,7 +516,7 @@ def main():
         lines.append("    BlockCase {")
         lines.append(f"        version: {version[1]},")
         lines.append(f"        number: {number},")
-        lines.append(f"        ssz: {text(encode_payload(version, payload))},")
+        lines.append(f"        ssz: {long_text(encode_payload(version, payload))},")
         lines.append(f"        block_hash: {text(unhex(block['hash']))},")
         lines.append(f"        parent_beacon_block_root: {option(unhex(beacon_root) if beacon_root else None)},")
         lines.append(f"        transactions_root: {text(unhex(block['transactionsRoot']))},")
@@ -536,7 +540,7 @@ def main():
             signature[64] -= 27
         lines.append("    GossipCase {")
         lines.append(f"        version: {version[1]},")
-        lines.append(f"        compressed: {text(snappy_literals(bytes(signature) + signed))},")
+        lines.append(f"        compressed: {long_text(snappy_literals(bytes(signature) + signed))},")
         lines.append(f"        block_hash: {text(unhex(block['hash']))},")
         lines.append(f"        signing_hash: {text(digest)},")
         lines.append(f"        recovery_byte: {signature[64]},")
@@ -549,7 +553,7 @@ def main():
         pairs = ", ".join(f"({chain_id}, {text(address)})" for chain_id, address in signers)
         lines.append("    ReferenceEnvelope {")
         lines.append(f"        version: {version[1]},")
-        lines.append(f"        compressed: {text(data)},")
+        lines.append(f"        compressed: {long_text(data)},")
         lines.append(f"        timestamp: {timestamp},")
         lines.append(f"        signers: &[{pairs}],")
         lines.append("    },")
@@ -569,7 +573,7 @@ def main():
         change(changed)
         lines.append("    MutantCase {")
         lines.append(f"        version: {version[1]},")
-        lines.append(f"        ssz: {text(encode_payload(source_version, changed))},")
+        lines.append(f"        ssz: {long_text(encode_payload(source_version, changed))},")
         lines.append(f'        verdict: "{verdict}",')
         lines.append("    },")
 

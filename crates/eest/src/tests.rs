@@ -9,7 +9,7 @@ fn embedded_fixture_posts_match_expected_roots() {
     let mut rejections: usize = 0;
     let mut index: usize = 0;
     while index < FIXTURES.len() {
-        let decoded = decode_fixture_file(FIXTURES[index].1.as_bytes());
+        let decoded = decode_fixture_file(FIXTURES[index].1);
         assert!(decoded.is_ok(), "{}", FIXTURES[index].0);
         let tests = decoded.unwrap();
         let mut at: usize = 0;
@@ -46,7 +46,7 @@ fn perturbed_pre_state_changes_the_root() {
     let mut checked: usize = 0;
     let mut index: usize = 0;
     while index < FIXTURES.len() && checked < 12 {
-        let mut tests = decode_fixture_file(FIXTURES[index].1.as_bytes()).unwrap();
+        let mut tests = decode_fixture_file(FIXTURES[index].1).unwrap();
         let test = match &mut tests[0].test {
             Ok(test) => test,
             Err(error) => panic!("{}", error),
@@ -68,7 +68,7 @@ fn tampered_signature_is_rejected() {
     let mut checked: usize = 0;
     let mut index: usize = 0;
     while index < FIXTURES.len() && checked < 6 {
-        let mut tests = decode_fixture_file(FIXTURES[index].1.as_bytes()).unwrap();
+        let mut tests = decode_fixture_file(FIXTURES[index].1).unwrap();
         let test = match &mut tests[0].test {
             Ok(test) => test,
             Err(error) => panic!("{}", error),
@@ -105,11 +105,10 @@ fn malformed_fixtures_are_reported() {
     let missing = decode_fixture_file(b"{\"name\":{\"env\":{}}}").unwrap();
     assert_eq!(missing.len(), 1);
     assert!(missing[0].test.is_err());
-    let source = FIXTURES[0].1;
-    let truncated = &source.as_bytes()[0..source.len() / 2];
+    let bytes = FIXTURES[0].1;
+    let truncated = &bytes[0..bytes.len() / 2];
     assert!(decode_fixture_file(truncated).is_err());
     let needle = b"\"balance\":\"0x";
-    let bytes = source.as_bytes();
     let mut found: usize = 0;
     while found + needle.len() <= bytes.len() && &bytes[found..found + needle.len()] != needle.as_slice() {
         found += 1;

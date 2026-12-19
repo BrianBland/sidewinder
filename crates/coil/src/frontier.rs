@@ -1,7 +1,7 @@
 use crate::codec::{checksum, get_u64, put_u64};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR};
-use sys::{HugeArena, PageBacking};
+use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
 pub const REF_SIZE: usize = 32;

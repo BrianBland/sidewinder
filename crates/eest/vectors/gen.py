@@ -150,14 +150,14 @@ def main():
             for entries in body["post"].values():
                 posts += len(entries)
         text = json.dumps(chosen, separators=(",", ":"), sort_keys=True)
-        out.append("    (" + rust_string(relative) + ", " + rust_string(text) + "),")
+        out.append("    (" + rust_string(relative) + ", b" + rust_string(text) + "),")
         if os.environ.get("EEST_GEN_VERBOSE"):
             print(len(text), relative)
     lines = [
         "pub const SOURCE: &str = " + rust_string(RELEASE) + ";",
         "pub const CASE_COUNT: usize = %d;" % cases,
         "pub const POST_COUNT: usize = %d;" % posts,
-        "pub const FIXTURES: &[(&str, &str)] = &[",
+        "pub const FIXTURES: &[(&str, &[u8])] = &[",
     ]
     lines += out
     lines.append("];")

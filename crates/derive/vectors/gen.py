@@ -72,6 +72,7 @@ L1_RPC = os.environ.get("L1_RPC", "http://localhost:8545")
 BEACON = os.environ.get("BEACON", "http://localhost:5052")
 REFCHECK_DIR = os.path.expanduser(os.environ.get("SW_DERIVE_REFCHECK_DIR", "/tmp/sw-derive-refcheck"))
 HERE = os.path.dirname(os.path.abspath(__file__))
+LONG_PART_CHARACTERS = 60000
 SRC = os.path.join(HERE, "..", "src")
 CHAINSPEC = os.path.join(HERE, "..", "..", "chainspec", "src", "config.rs")
 BYTECODE = os.path.join(BASE_REPO, "crates", "consensus", "upgrades", "src", "bytecode")
@@ -1258,6 +1259,15 @@ def q(b):
     return '"%s"' % bytes(b).hex()
 
 
+def long_q(b):
+    return 'b"%s"' % bytes(b).hex()
+
+
+def long_base85_parts(b):
+    text = base64.b85encode(b).decode()
+    return "&[%s]" % ", ".join('b"%s"' % text[start:start + LONG_PART_CHARACTERS] for start in range(0, len(text), LONG_PART_CHARACTERS))
+
+
 def rust_bytes(data):
     lines = []
     for i in range(0, len(data), 32):
@@ -1312,14 +1322,14 @@ def main():
                "    pub tx_count: u32,\n    pub gas_limit: u64,\n    pub extra_data: &'static str,\n    pub mix_hash: &'static str,\n"
                "    pub parent_beacon_block_root: &'static str,\n}\n")
     out.append("pub struct EraCase {\n    pub label: &'static str,\n    pub real_header: bool,\n    pub parent: L2ParentVector,\n    pub l1: L1BlockVector,\n"
-               "    pub deposits: (usize, usize),\n    pub expect: L2ExpectVector,\n    pub deposit_txs: &'static [&'static str],\n}\n")
+               "    pub deposits: (usize, usize),\n    pub expect: L2ExpectVector,\n    pub deposit_txs: &'static [&'static [u8]],\n}\n")
 
     safe, l1_blocks, txs, sidecars, expects = channel_case()
     out.append("pub const CHANNEL_SAFE_HEAD: L2ParentVector = %s;\n" % rust_parent(safe))
     out.append("pub const CHANNEL_L1_BLOCKS: &[L1BlockVector] = &[\n%s\n];\n" % "\n".join("    %s," % rust_l1(h) for h in l1_blocks))
     out.append("pub const CHANNEL_INBOX_TXS: &[&str] = &[\n%s\n];\n" % "\n".join("    %s," % q(t) for t in txs))
-    out.append("pub const CHANNEL_SIDECARS: &[(&str, &str)] = &[\n%s\n];\n" % "\n".join(
-        '    (%s, "%s"),' % (q(c), base64.b85encode(b).decode()) for c, b in sidecars))
+    out.append("pub const CHANNEL_SIDECARS: &[(&str, &[&[u8]])] = &[\n%s\n];\n" % "\n".join(
+        '    (%s, %s),' % (q(c), long_base85_parts(b)) for c, b in sidecars))
     out.append("pub const CHANNEL_L2_BLOCKS: &[L2ExpectVector] = &[\n%s\n];\n" % "\n".join("    %s," % rust_expect(e) for e in expects))
 
     cases = deposit_cases()
@@ -1330,7 +1340,7 @@ def main():
     out.append("pub const ERA_CASES: &[EraCase] = &[\n%s\n];\n" % "\n".join(
         '    EraCase { label: "%s", real_header: %s, parent: %s, l1: %s, deposits: %s, expect: %s, deposit_txs: %s },' % (
             c["label"], "true" if c["real_header"] else "false", rust_parent(c["parent"]), rust_l1(c["l1"]),
-            "(%d, %d)" % c["deposits"], rust_expect(c["expect"]), rust_list([q(d) for d in c["deposit_txs"]])) for c in eras))
+            "(%d, %d)" % c["deposits"], rust_expect(c["expect"]), rust_list([long_q(d) for d in c["deposit_txs"]])) for c in eras))
 
     span = span_case()
     out.append("pub const SPAN_PARENT: L2ParentVector = %s;\n" % rust_parent(span["parent"]))

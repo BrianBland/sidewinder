@@ -1,7 +1,7 @@
 use crate::codec::PAGE_SIZE;
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::page;
-use sys::{HugeArena, PageBacking};
+use sysraw::{HugeArena, PageBacking};
 use uring::layout::IORING_FSYNC_DATASYNC;
 use uring::{Config, IoVec, Ring, Sqe, iovec};
 

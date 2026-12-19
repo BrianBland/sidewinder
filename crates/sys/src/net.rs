@@ -1,101 +1,134 @@
-use crate::errno::{Errno, check, check_unit};
+use crate::errno::{Errno, count, descriptor, refusal, unit};
+use crate::kernel;
 use crate::numbers::*;
-use crate::raw;
+use crate::time;
+
+const NAME_ROOM: usize = 128;
+const ADDRESS_LIMIT: usize = 128;
+const POLL_LIMIT: usize = 1 << 20;
 
 pub fn socket(domain: i64, kind: i64, protocol: i64) -> Result<i32, Errno> {
-    match check(unsafe { raw::syscall3(SYS_SOCKET, domain, kind, protocol) }) {
-        Ok(fd) => Ok(fd as i32),
-        Err(errno) => Err(errno),
+    let domain = domain as u32;
+    let kind = kind as u32;
+    let protocol = protocol as u32;
+    let family_known = domain == 1 || domain == 2 || domain == 10;
+    let stream = kind % 16 == 1 && (protocol == 0 || protocol == 6);
+    let datagram = kind % 16 == 2 && (protocol == 0 || protocol == 17);
+    if family_known && (stream || datagram) {
+        descriptor(kernel::socket(domain, kind, protocol))
+    } else {
+        Err(Errno(EINVAL))
     }
 }
 
 pub fn bind(fd: i32, address: &[u8]) -> Result<(), Errno> {
-    check_unit(unsafe {
-        raw::syscall3(SYS_BIND, fd as i64, address.as_ptr() as usize as i64, address.len() as i64)
-    })
+    let len = address.len();
+    if len == 0 || len > ADDRESS_LIMIT {
+        return Err(Errno(EINVAL));
+    }
+    unit(kernel::bind(fd as u32, Some(address), len as u32))
 }
 
 pub fn connect(fd: i32, address: &[u8]) -> Result<(), Errno> {
-    check_unit(unsafe {
-        raw::syscall3(SYS_CONNECT, fd as i64, address.as_ptr() as usize as i64, address.len() as i64)
-    })
+    let len = address.len();
+    if len == 0 || len > ADDRESS_LIMIT {
+        return Err(Errno(EINVAL));
+    }
+    unit(kernel::connect(fd as u32, Some(address), len as u32))
 }
 
 pub fn listen(fd: i32, backlog: u32) -> Result<(), Errno> {
-    check_unit(unsafe { raw::syscall2(SYS_LISTEN, fd as i64, backlog as i64) })
+    unit(kernel::listen(fd as u32, backlog))
+}
+
+fn name_len(room: &[u8; 4]) -> usize {
+    u32::from_ne_bytes(*room) as usize
+}
+
+fn copy_name(name: &[u8; NAME_ROOM], written: usize, out: &mut [u8]) {
+    let mut i = 0;
+    while i < written && i < NAME_ROOM && i < out.len() {
+        out[i] = name[i];
+        i += 1;
+    }
 }
 
 pub fn accept4(fd: i32, peer: &mut [u8], flags: i64) -> Result<(i32, usize), Errno> {
-    let mut len = [peer.len() as u32; 1];
-    let result = unsafe {
-        raw::syscall4(
-            SYS_ACCEPT4,
-            fd as i64,
-            peer.as_mut_ptr() as usize as i64,
-            len.as_mut_slice().as_mut_ptr() as usize as i64,
-            flags,
-        )
-    };
-    match check(result) {
-        Ok(accepted) => Ok((accepted as i32, len[0] as usize)),
+    let mut name = [0u8; NAME_ROOM];
+    let mut room = [128u8, 0, 0, 0];
+    match descriptor(kernel::accept4(fd as u32, &mut name, &mut room, flags as u32)) {
+        Ok(accepted) => {
+            let written = name_len(&room);
+            copy_name(&name, written, peer);
+            Ok((accepted, written))
+        }
         Err(errno) => Err(errno),
     }
 }
 
 pub fn getsockname(fd: i32, address: &mut [u8]) -> Result<usize, Errno> {
-    let mut len = [address.len() as u32; 1];
-    let result = unsafe {
-        raw::syscall3(
-            SYS_GETSOCKNAME,
-            fd as i64,
-            address.as_mut_ptr() as usize as i64,
-            len.as_mut_slice().as_mut_ptr() as usize as i64,
-        )
-    };
-    match check_unit(result) {
-        Ok(()) => Ok(len[0] as usize),
+    let mut name = [0u8; NAME_ROOM];
+    let mut room = [128u8, 0, 0, 0];
+    match unit(kernel::getsockname(fd as u32, &mut name, &mut room)) {
+        Ok(()) => {
+            let written = name_len(&room);
+            copy_name(&name, written, address);
+            Ok(written)
+        }
         Err(errno) => Err(errno),
     }
-}
-
-pub fn setsockopt(fd: i32, level: i64, name: i64, value: &[u8]) -> Result<(), Errno> {
-    check_unit(unsafe {
-        raw::syscall5(SYS_SETSOCKOPT, fd as i64, level, name, value.as_ptr() as usize as i64, value.len() as i64)
-    })
 }
 
 pub fn setsockopt_i32(fd: i32, level: i64, name: i64, value: i32) -> Result<(), Errno> {
-    setsockopt(fd, level, name, &value.to_ne_bytes())
-}
-
-pub fn getsockopt(fd: i32, level: i64, name: i64, value: &mut [u8]) -> Result<usize, Errno> {
-    let mut len = [value.len() as u32; 1];
-    let result = unsafe {
-        raw::syscall5(
-            SYS_GETSOCKOPT,
-            fd as i64,
-            level,
-            name,
-            value.as_mut_ptr() as usize as i64,
-            len.as_mut_slice().as_mut_ptr() as usize as i64,
-        )
+    let bytes = value.to_ne_bytes();
+    let fd = fd as u32;
+    let answer = if level == SOL_SOCKET && name == SO_REUSEADDR {
+        kernel::setsockopt_reuseaddr(fd, 1, 2, Some(bytes.as_slice()), 4)
+    } else if level == SOL_SOCKET && name == SO_REUSEPORT {
+        kernel::setsockopt_reuseport(fd, 1, 15, Some(bytes.as_slice()), 4)
+    } else if level == SOL_SOCKET && name == SO_KEEPALIVE {
+        kernel::setsockopt_keepalive(fd, 1, 9, Some(bytes.as_slice()), 4)
+    } else if level == SOL_SOCKET && name == SO_RCVBUF {
+        kernel::setsockopt_rcvbuf(fd, 1, 8, Some(bytes.as_slice()), 4)
+    } else if level == SOL_SOCKET && name == SO_SNDBUF {
+        kernel::setsockopt_sndbuf(fd, 1, 7, Some(bytes.as_slice()), 4)
+    } else if level == IPPROTO_TCP && name == TCP_NODELAY {
+        kernel::setsockopt_nodelay(fd, 6, 1, Some(bytes.as_slice()), 4)
+    } else if level == IPPROTO_TCP && name == TCP_QUICKACK {
+        kernel::setsockopt_quickack(fd, 6, 12, Some(bytes.as_slice()), 4)
+    } else if level == IPPROTO_IPV6 && name == IPV6_V6ONLY {
+        kernel::setsockopt_ipv6_v6only(fd, 41, 26, Some(bytes.as_slice()), 4)
+    } else {
+        refusal(ENOPROTOOPT)
     };
-    match check_unit(result) {
-        Ok(()) => Ok(len[0] as usize),
-        Err(errno) => Err(errno),
-    }
+    unit(answer)
 }
 
 pub fn getsockopt_i32(fd: i32, level: i64, name: i64) -> Result<i32, Errno> {
-    let mut value = [0u8; 4];
-    match getsockopt(fd, level, name, &mut value) {
-        Ok(_) => Ok(i32::from_ne_bytes(value)),
+    let mut value = [0u8; NAME_ROOM];
+    let mut room = [128u8, 0, 0, 0];
+    let fd = fd as u32;
+    let answer = if level == SOL_SOCKET && name == SO_ERROR {
+        kernel::getsockopt_error(fd, 1, 4, &mut value, &mut room)
+    } else if level == SOL_SOCKET && name == SO_REUSEADDR {
+        kernel::getsockopt_reuseaddr(fd, 1, 2, &mut value, &mut room)
+    } else if level == SOL_SOCKET && name == SO_RCVBUF {
+        kernel::getsockopt_rcvbuf(fd, 1, 8, &mut value, &mut room)
+    } else if level == SOL_SOCKET && name == SO_SNDBUF {
+        kernel::getsockopt_sndbuf(fd, 1, 7, &mut value, &mut room)
+    } else if level == IPPROTO_TCP && name == TCP_NODELAY {
+        kernel::getsockopt_nodelay(fd, 6, 1, &mut value, &mut room)
+    } else {
+        refusal(ENOPROTOOPT)
+    };
+    match unit(answer) {
+        Ok(()) => Ok(i32::from_ne_bytes([value[0], value[1], value[2], value[3]])),
         Err(errno) => Err(errno),
     }
 }
 
 pub fn shutdown(fd: i32, how: i64) -> Result<(), Errno> {
-    check_unit(unsafe { raw::syscall2(SYS_SHUTDOWN, fd as i64, how) })
+    unit(kernel::shutdown(fd as u32, how as u32))
 }
 
 pub fn sockaddr_in(ip: [u8; 4], port: u16) -> [u8; SOCKADDR_IN_SIZE] {
@@ -163,63 +196,88 @@ pub fn pollfd_revents(entry: &[u8; POLLFD_SIZE]) -> i64 {
 }
 
 pub fn poll(entries: &mut [[u8; POLLFD_SIZE]], timeout_ms: i32) -> Result<usize, Errno> {
-    let pointer = if entries.len() == 0 { 0 } else { entries[0].as_mut_slice().as_mut_ptr() as usize as i64 };
-    match check(unsafe { raw::syscall3(SYS_POLL, pointer, entries.len() as i64, timeout_ms as i64) }) {
-        Ok(ready) => Ok(ready as usize),
+    let entry_count = entries.len();
+    if entry_count == 0 {
+        if timeout_ms < 0 {
+            return Err(Errno(EINVAL));
+        }
+        let millis = timeout_ms as i64;
+        return match time::nanosleep(millis / 1000, (millis % 1000) * 1_000_000) {
+            Ok(()) => Ok(0),
+            Err(errno) => Err(errno),
+        };
+    }
+    if entry_count > POLL_LIMIT {
+        return Err(Errno(EINVAL));
+    }
+    let mut buffer = Vec::new();
+    for entry in entries.iter() {
+        buffer.push(entry[0]);
+        buffer.push(entry[1]);
+        buffer.push(entry[2]);
+        buffer.push(entry[3]);
+        buffer.push(entry[4]);
+        buffer.push(entry[5]);
+        buffer.push(0);
+        buffer.push(0);
+    }
+    let asked = entry_count as u32;
+    if buffer.len() != entry_count * POLLFD_SIZE || asked == 0 {
+        return Err(Errno(EINVAL));
+    }
+    let answer = kernel::poll(buffer.as_mut_slice(), asked, timeout_ms as u32);
+    match count(answer) {
+        Ok(ready) => {
+            let mut i = 0;
+            while i < entry_count {
+                entries[i][6] = buffer[i * POLLFD_SIZE + 6];
+                entries[i][7] = buffer[i * POLLFD_SIZE + 7];
+                i += 1;
+            }
+            Ok(ready)
+        }
         Err(errno) => Err(errno),
     }
 }
 
 pub fn send(fd: i32, data: &[u8], flags: i64) -> Result<usize, Errno> {
-    match check(unsafe {
-        raw::syscall6(SYS_SENDTO, fd as i64, data.as_ptr() as usize as i64, data.len() as i64, flags, 0, 0)
-    }) {
-        Ok(count) => Ok(count as usize),
-        Err(errno) => Err(errno),
+    let flags = flags as u32;
+    if flags & 0x8400_0010 != 0 || flags / 0x2000_0000 % 2 == 1 {
+        return Err(Errno(EINVAL));
     }
+    count(kernel::sendto(fd as u32, data, flags, None, 0))
 }
 
 pub fn recv(fd: i32, buffer: &mut [u8], flags: i64) -> Result<usize, Errno> {
-    match check(unsafe {
-        raw::syscall6(SYS_RECVFROM, fd as i64, buffer.as_mut_ptr() as usize as i64, buffer.len() as i64, flags, 0, 0)
-    }) {
-        Ok(count) => Ok(count as usize),
-        Err(errno) => Err(errno),
+    let flags = flags as u32;
+    if flags & 0x8200_0021 != 0 {
+        return Err(Errno(EINVAL));
     }
+    count(kernel::recvfrom_no_address(fd as u32, buffer, flags, 0))
 }
 
 pub fn sendto(fd: i32, data: &[u8], flags: i64, address: &[u8]) -> Result<usize, Errno> {
-    match check(unsafe {
-        raw::syscall6(
-            SYS_SENDTO,
-            fd as i64,
-            data.as_ptr() as usize as i64,
-            data.len() as i64,
-            flags,
-            address.as_ptr() as usize as i64,
-            address.len() as i64,
-        )
-    }) {
-        Ok(count) => Ok(count as usize),
-        Err(errno) => Err(errno),
+    let flags = flags as u32;
+    let len = address.len();
+    if flags & 0x8400_0010 != 0 || flags / 0x2000_0000 % 2 == 1 || len == 0 || len > ADDRESS_LIMIT {
+        return Err(Errno(EINVAL));
     }
+    count(kernel::sendto(fd as u32, data, flags, Some(address), len as u32))
 }
 
 pub fn recvfrom(fd: i32, buffer: &mut [u8], flags: i64, address: &mut [u8]) -> Result<(usize, usize), Errno> {
-    let mut len = [address.len() as u32; 1];
-    let result = unsafe {
-        raw::syscall6(
-            SYS_RECVFROM,
-            fd as i64,
-            buffer.as_mut_ptr() as usize as i64,
-            buffer.len() as i64,
-            flags,
-            address.as_mut_ptr() as usize as i64,
-            len.as_mut_slice().as_mut_ptr() as usize as i64,
-        )
-    };
-    match check(result) {
-        Ok(count) => Ok((count as usize, len[0] as usize)),
+    let flags = flags as u32;
+    if flags & 0x8200_0021 != 0 {
+        return Err(Errno(EINVAL));
+    }
+    let mut name = [0u8; NAME_ROOM];
+    let mut room = [128u8, 0, 0, 0];
+    match count(kernel::recvfrom(fd as u32, buffer, flags, &mut name, &mut room)) {
+        Ok(received) => {
+            let written = name_len(&room);
+            copy_name(&name, written, address);
+            Ok((received, written))
+        }
         Err(errno) => Err(errno),
     }
 }

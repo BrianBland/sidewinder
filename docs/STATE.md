@@ -4,7 +4,7 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 
 ## Exists
 - Repo rules (AGENTS.md), toolchain pin plus `toolchain/setup.sh`, Bazel module skeleton (untested under Rattle).
-- `tools/gate.sh [crates...]`: Rattle build+test when `build/rattle` exists, always the rustc stand-in (`tools/rustc_check.py`), then `tools/fixtures/*.sh`. Stand-in mode is the only working mode until bootstrap finishes.
+- `tools/gate.sh [crates...]`: Rattle build+test of `tools/rattle_green.txt` (all 65 tracked crates), the rustc stand-in (`tools/rustc_check.py`), then `tools/fixtures/*.sh`.
 - `tools/capture.py`: blocks, raw txs, receipts, optional prestate from local RPC into JSONL. Fixture `fixtures/large/b71990000.jsonl` (20 mainnet blocks, gitignored). Several `gen.py` generators read it.
 - docs: ARCHITECTURE, CONVENTIONS (crate template, stand-in rule, vector rule), EVM, STORE (coil), RATTLE_NOTES, UNPROVED.
 - Wave A crates (Rust dialect, rustc stand-in green, never Rattle-compiled):
@@ -24,10 +24,10 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 - Replay 71988786..71990672 (1887 blocks, 61477 txs) exact incl. natives: `tools/replay/replay.py --offline` over `fixtures/large/prestate`.
 - Full state root at 72131931 from mdbx hashed tables: 733M accounts, 8.66B slots, 17.6 min/32 threads. `tools/stateroot/run.py`.
 - staticfile: 216k blocks header/tx/receipt roots. derive: real blob channel -> 170 blocks tx roots. elnet: 20k live blocks via basev0 peers in 15.5 s. clnet: 757 live gossip blocks verified (signer + hash).
-- Rattle: compiler built; keccak builds, proves, tests pass. Others: campaign in progress (vectors too large to prove -> `unproved_tests`; `#![targets("x86_64-linux")]`; `const_eval`; sys-dependents vs proved).
+- Rattle: all 65 crates build, prove and pass tests (`bazel test //crates/...`). Unproved scope in docs/UNPROVED.md (sysraw, uring, coil; mdbx/rlpx/elnet test vectors). Rattle O3 is 13-32% faster than rustc release on evm/executor/eest tests; default dev level 1.0-1.6x slower than rustc.
 
 ## In flight
-- Rattle compile campaign in 3 worktrees (groups: crypto/codecs, chain/evm, sys/net/rpc/storage).
+- Rattle green; next: O3 node binary, drop remaining `unproved_tests`.
 - Import mdbx state -> coil at `~/work/coil/mainnet-72131931`; incremental root (`rootd`); serial builder + poolsim; Rattle perf probes (-> docs/RATTLE_PERF.md).
 - Local Base node (reth, `localhost:18545`) still in MerkleExecute; prestate and executionWitness RPCs fail until done.
 
@@ -39,6 +39,6 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 - p256 ~93 us verify; bn254 unmeasured; aes single-block pays a 4-block batch.
 
 ## Next
-1. When `build/rattle` exists: hello-world crate (prove plus run), then `bazel build //crates/...`; fix dialect issues crate by crate (each agent report lists its unverified constructs; common: inherent methods named like trait methods, const tuple slices, `u128` div, static nested arrays, `pub use`).
+1. Wire node binary (elnet backfill + clnet tip + executor + coil + rootd) as a Rattle `o3` binary; live-smoke elnet/clnet on the proved `sys` (offline tests only so far).
 2. Probes: FFI adapter ns/call; `Simd<u64,8>` O3 codegen; AVX-512 `asm fn` toy.
 3. Land in-flight crates; then state-root over coil+trie, importer (mdbx hashed state -> coil), node binary wiring (elnet backfill + clnet tip + executor + coil), poolsim + builder (docs/BUILDER.md), sched, jit.

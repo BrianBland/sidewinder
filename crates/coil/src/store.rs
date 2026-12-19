@@ -16,7 +16,7 @@ use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNW
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR};
-use sys::{HugeArena, PageBacking};
+use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
 pub const SMALL_MAX_SLOTS: usize = 64;
@@ -194,7 +194,7 @@ fn open_file(prefix: &[u8], suffix: &[u8], direct: bool) -> Result<i32, Error> {
     let name = path(prefix, suffix);
     let flags = O_RDWR | O_CREAT | O_CLOEXEC;
     if direct {
-        match sys::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
+        match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
             Ok(fd) => return Ok(fd),
             Err(errno) => {
                 if errno.0 != EINVAL {

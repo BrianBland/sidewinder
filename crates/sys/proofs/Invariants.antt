@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.std.specs.System.Linux use AreUnanswered
+from Rattle.sys.crate.given use file-path_call-given, net-poll-given
+from RattleGenerated.Prelude use true, ⊤, ◌≡◌
+from RattleLanguage.Options use all
+from native.Bool use ltb
+
+abbrev pub file-path_call {𝓁} : file-path_call-given {𝓁, _}
+file-path_call = record {
+  loop-byte = λ now. all (ltb 0) now.string ≡ true;
+}
+
+abbrev pub net-poll {𝓁} : net-poll-given {𝓁, _}
+net-poll = record {
+  loop-entry = λ now. AreUnanswered now.buffer;
+  loop-i = λ _. ⊤;
+}

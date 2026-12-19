@@ -76,6 +76,7 @@ SAMPLED_BLOCKS = [
 SAMPLED_TX_LIMIT = 8
 SAMPLED_TX_MAX_LEN = 600
 FIXTURE_TX_MAX_LEN = 200
+RAW_PART_BYTES = 32768
 MAX = (1 << 256) - 1
 MASK32 = 0xFFFFFFFF
 
@@ -620,9 +621,13 @@ def main():
         emit("    (%d, %d, %d, %d, %d, %d)," % (scalar, constant_, limit, spent, FORKS.index(fork), expected))
     emit("];")
     emit("")
-    emit("pub static RAW: [u8; %d] = [" % len(blob))
-    for start in range(0, len(blob), 32):
-        emit("    " + ", ".join("0x%02x" % byte for byte in blob[start:start + 32]) + ",")
+    emit("pub const RAW_PARTS: &[&[u8]] = &[")
+    for part_start in range(0, len(blob), RAW_PART_BYTES):
+        part = blob[part_start:part_start + RAW_PART_BYTES]
+        emit("    &[")
+        for start in range(0, len(part), 32):
+            emit("        " + ", ".join("0x%02x" % byte for byte in part[start:start + 32]) + ",")
+        emit("    ],")
     emit("];")
     with open(OUT, "w") as handle:
         handle.write("\n".join(out) + "\n")

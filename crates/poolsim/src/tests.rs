@@ -42,7 +42,10 @@ fn nibble(byte: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+    unhex_bytes(text.as_bytes())
+}
+
+fn unhex_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
     let mut index: usize = 0;
     while index + 1 < bytes.len() {
@@ -96,7 +99,7 @@ fn fixture() -> Fixture {
     let mut code_hashes: Vec<B256> = Vec::new();
     let mut index: usize = 0;
     while index < vectors::CODES.len() {
-        code_hashes.push(codes.add(unhex(vectors::CODES[index]).as_slice()));
+        code_hashes.push(codes.add(unhex_bytes(vectors::CODES[index]).as_slice()));
         index += 1;
     }
     let mut prestate = Prestate::new(vectors::ANCHOR.0);
@@ -127,7 +130,7 @@ fn fixture() -> Fixture {
     let mut senders: Vec<Address> = Vec::new();
     index = 0;
     while index < vectors::TRANSACTIONS.len() {
-        transactions.push(unhex(vectors::TRANSACTIONS[index].0));
+        transactions.push(unhex_bytes(vectors::TRANSACTIONS[index].0));
         senders.push(address(vectors::TRANSACTIONS[index].1));
         index += 1;
     }

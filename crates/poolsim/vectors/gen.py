@@ -217,7 +217,7 @@ def main():
     hidden = sum(1 for value in jitters if SLOT_MS - value > SEAL_OFFSET_MS)
     code_names = sorted(set(account["code"] for account in prestate["accounts"].values() if account and account["code"]))
     out = []
-    out.append("pub type TransactionVector = (&'static str, &'static str, &'static str, u64);")
+    out.append("pub type TransactionVector = (&'static [u8], &'static str, &'static str, u64);")
     out.append("pub type AccountVector = (&'static str, bool, &'static str, u64, usize);")
     out.append("pub type StorageVector = (&'static str, &'static str, &'static str);")
     out.append("pub type HeaderVector = (u64, &'static str, &'static str, u64, u64, u64, u64, u64, u64, &'static str);")
@@ -241,12 +241,12 @@ def main():
     out.append("pub const ACTUAL_L1_FEES: u128 = %d;" % l1)
     out.append("pub const TRANSACTIONS: &[TransactionVector] = &[")
     for raw, transaction, receipt in rows:
-        out.append("    (%s, %s, %s, %d)," % (text(strip(raw)), text(strip(receipt["from"])),
+        out.append("    (b%s, %s, %s, %d)," % (text(strip(raw)), text(strip(receipt["from"])),
                                              text(strip(transaction["hash"])), int(receipt["gasUsed"], 16)))
     out.append("];")
-    out.append("pub const CODES: &[&str] = &[")
+    out.append("pub const CODES: &[&[u8]] = &[")
     for name in code_names:
-        out.append("    %s," % text(load_code(name)))
+        out.append("    b%s," % text(load_code(name)))
     out.append("];")
     out.append("pub const ACCOUNTS: &[AccountVector] = &[")
     for address, account in prestate["accounts"].items():

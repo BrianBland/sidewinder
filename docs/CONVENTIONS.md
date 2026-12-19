@@ -72,3 +72,6 @@ Wave A code must also be valid Rust. Before reporting, copy the crate (and the c
 ## Ownership when several agents work in parallel
 
 Each agent owns exactly the directories its task names. It touches nothing else, never commits and never pushes. The lead reviews and lands the changes.
+- Rattle runs each test in its own process with a 60 s cap (`run_tests.sh` arg 4); long randomized tests set `args = ["300"]` on `rattle_test`, not `slow`.
+- `sys` is proved over `std::os::linux` (stand-in impl in `sys/src/standin.rs` behind `cfg(not(feature = "rattle"))`); anything needing raw memory, io_uring, O_DIRECT or futex goes in unproved `sysraw`, never back into `sys`.
+- Statics with `Option` fields or referencing other consts need `const_eval = True`; write shifted consts as literals (`1_048_576`, not `1 << 20`).

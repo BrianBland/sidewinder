@@ -11,13 +11,31 @@ use crate::vectors::LARGE_TX_CASES;
 use crate::vectors::NO_FOOTPRINT;
 use crate::vectors::OPERATOR_FEE_CASES;
 use crate::vectors::OPERATOR_REFUND_CASES;
-use crate::vectors::RAW;
+use crate::vectors::RAW_PARTS;
 use crate::vectors::SELECTORS;
 use crate::vectors::SYNTHETIC_CASES;
 use crate::vectors::TX_CASES;
 use crate::L1BlockInfo;
 use crate::L1InfoError;
 use crate::L1InfoVersion;
+
+fn raw_bytes(offset: usize, length: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(length);
+    let mut skipped: usize = 0;
+    for part in RAW_PARTS {
+        let mut index: usize = 0;
+        while index < part.len() {
+            let position = skipped + index;
+            if position >= offset && position < offset + length {
+                out.push(part[index]);
+            }
+            index += 1;
+        }
+        skipped += part.len();
+    }
+    assert!(out.len() == length);
+    out
+}
 
 fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -61,7 +79,7 @@ fn version_of(rank: u8) -> L1InfoVersion {
 }
 
 fn parsed(offset: usize, length: usize) -> L1BlockInfo {
-    match crate::parse_l1_info(&RAW[offset..offset + length]) {
+    match crate::parse_l1_info(raw_bytes(offset, length).as_slice()) {
         Ok(info) => info,
         Err(_) => panic!(),
     }
@@ -136,7 +154,7 @@ fn l1_info_rejects_malformed_calldata() {
             done[version as usize] = true;
             let mut cut = 0;
             while cut < length {
-                match crate::parse_l1_info(&RAW[offset..offset + cut]) {
+                match crate::parse_l1_info(raw_bytes(offset, cut).as_slice()) {
                     Ok(_) => panic!(),
                     Err(error) => {
                         if cut < 4 {
@@ -149,9 +167,10 @@ fn l1_info_rejects_malformed_calldata() {
                 cut += 1;
             }
             let mut longer = [0u8; 261];
+            let whole = raw_bytes(offset, length);
             let mut copy = 0;
             while copy < length {
-                longer[copy] = RAW[offset + copy];
+                longer[copy] = whole[copy];
                 copy += 1;
             }
             match crate::parse_l1_info(&longer[0..length + 1]) {
@@ -210,7 +229,8 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
         let (info_index, offset, length, fee, gas_used, footprint) = TX_CASES[index];
         let info = info_at(info_index);
         let fork = fork_of(INFO_CASES[info_index].1);
-        let raw = &RAW[offset..offset + length];
+        let owned = raw_bytes(offset, length);
+        let raw = owned.as_slice();
         assert!(!crate::is_fee_exempt(raw));
         assert!(crate::l1_data_fee_u128(&info, raw, fork) == fee);
         assert!(same_bytes(&crate::l1_data_fee(&info, raw, fork), &word_of(fee)));
@@ -297,7 +317,8 @@ fn wide_inputs_saturate_like_the_reference() {
         let (version, fork_rank, candidate, words, scalars, fee, gas_used) = SYNTHETIC_CASES[index];
         let info = synthetic_info(version, &words, &scalars);
         let (offset, length) = CANDIDATES[candidate];
-        let raw = &RAW[offset..offset + length];
+        let owned = raw_bytes(offset, length);
+        let raw = owned.as_slice();
         let fork = fork_of(fork_rank);
         let got = crate::l1_data_fee(&info, raw, fork);
         assert!(same_bytes(&got, &fee));
@@ -318,7 +339,8 @@ fn first_ecotone_block_uses_bedrock_pricing() {
     let mut index = 0;
     while index < FIRST_ECOTONE_CASES.len() {
         let (offset, length, fee) = FIRST_ECOTONE_CASES[index];
-        let raw = &RAW[offset..offset + length];
+        let owned = raw_bytes(offset, length);
+        let raw = owned.as_slice();
         assert!(crate::l1_data_fee_u128(&info, raw, Fork::Ecotone) == fee);
         assert!(crate::l1_data_fee_u128(&info, raw, Fork::Canyon) == fee);
         let mut scalars_set = info;
@@ -334,7 +356,7 @@ fn data_gas_matches_reference_cases() {
     let mut index = 0;
     while index < DATA_GAS_CASES.len() {
         let (offset, length, fork_rank, expected) = DATA_GAS_CASES[index];
-        assert!(crate::data_gas(&RAW[offset..offset + length], fork_of(fork_rank)) == expected);
+        assert!(crate::data_gas(raw_bytes(offset, length).as_slice(), fork_of(fork_rank)) == expected);
         index += 1;
     }
     assert!(DATA_GAS_CASES.len() >= 4);
@@ -373,7 +395,8 @@ fn operator_fee_matches_reference_formulas() {
 fn additional_cost_adds_the_operator_fee_from_isthmus() {
     let (info_index, offset, length, fee, _, _) = TX_CASES[TX_CASES.len() - 1];
     assert!(fee > 0);
-    let raw = &RAW[offset..offset + length];
+    let owned = raw_bytes(offset, length);
+    let raw = owned.as_slice();
     let mut info = info_at(info_index);
     let (scalar, constant, gas, _, _) = OPERATOR_FEE_CASES[0];
     info.operator_fee_scalar = scalar;

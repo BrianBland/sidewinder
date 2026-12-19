@@ -21,7 +21,10 @@ fn nibble(byte: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+    unhex_bytes(text.as_bytes())
+}
+
+fn unhex_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
     let mut index: usize = 0;
     while index + 1 < bytes.len() {
@@ -57,7 +60,7 @@ fn filled_pool() -> Pool {
     let mut pool = Pool::new();
     let mut index: usize = 0;
     while index < CANDIDATES.len() {
-        let raw = unhex(CANDIDATES[index].0);
+        let raw = unhex_bytes(CANDIDATES[index].0);
         let id = pool.insert(raw.as_slice(), CANDIDATES[index].6);
         assert!(id == Ok(index as u32));
         index += 1;
@@ -121,7 +124,7 @@ fn candidates_carry_the_fields_the_node_reports() {
         assert!(candidate.nonce == vector.3);
         assert!(candidate.gas_limit == vector.4);
         assert!(effective_tip(candidate, base_fee) == Some(U256::from_u128(vector.5)));
-        assert!(pool.raw(index as u32) == unhex(vector.0).as_slice());
+        assert!(pool.raw(index as u32) == unhex_bytes(vector.0).as_slice());
         assert!(pool.find(&candidate.hash) == Some(index as u32));
         assert!(candidate.fastlz_size == fastlz::flz_compress_len(pool.raw(index as u32)));
         index += 1;
@@ -161,7 +164,7 @@ fn reverse_insertion_still_orders_each_chain_by_nonce() {
     let mut index = CANDIDATES.len();
     while index > 0 {
         index -= 1;
-        let raw = unhex(CANDIDATES[index].0);
+        let raw = unhex_bytes(CANDIDATES[index].0);
         let _ = pool.insert_recovered(raw.as_slice(), &address(CANDIDATES[index].1), CANDIDATES[index].6);
     }
     let mut members_seen: usize = 0;
@@ -195,10 +198,10 @@ fn reverse_insertion_still_orders_each_chain_by_nonce() {
 #[test]
 fn pool_refuses_duplicates_and_truncated_transactions() {
     let mut pool = filled_pool();
-    let raw = unhex(CANDIDATES[3].0);
+    let raw = unhex_bytes(CANDIDATES[3].0);
     assert!(pool.insert(raw.as_slice(), 0) == Err(PoolError::Duplicate));
     assert!(pool.insert(&raw[0..raw.len() - 1], 0) == Err(PoolError::Malformed));
-    let mut damaged = unhex(CANDIDATES[3].0);
+    let mut damaged = unhex_bytes(CANDIDATES[3].0);
     let last = damaged.len() - 1;
     damaged[last] ^= 1;
     match pool.insert(damaged.as_slice(), 0) {

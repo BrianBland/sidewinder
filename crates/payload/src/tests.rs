@@ -18,7 +18,10 @@ fn hex_digit(character: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
+    unhex_ascii(text.as_bytes())
+}
+
+fn unhex_ascii(digits: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(digits.len() / 2);
     let mut i: usize = 0;
     while i + 1 < digits.len() {
@@ -92,7 +95,7 @@ fn constants_match_oracle_values() {
 fn mainnet_payloads_reproduce_node_block_hash() {
     for case in BLOCKS {
         let version = version_of(case.version);
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let payload = Payload::decode(version, raw.as_slice()).unwrap();
         let beacon_root = optional_word(case.parent_beacon_block_root);
         assert_eq!(payload.block_number(), case.number);
@@ -113,7 +116,7 @@ fn mainnet_payloads_reproduce_node_block_hash() {
 fn beacon_root_presence_is_enforced_per_version() {
     for case in BLOCKS {
         let version = version_of(case.version);
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let payload = Payload::decode(version, raw.as_slice()).unwrap();
         match optional_word(case.parent_beacon_block_root) {
             Some(root) => {
@@ -136,7 +139,7 @@ fn beacon_root_presence_is_enforced_per_version() {
 fn headers_reencode_to_generator_bytes() {
     for case in BLOCKS {
         let version = version_of(case.version);
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let payload = Payload::decode(version, raw.as_slice()).unwrap();
         let header = payload.to_header(optional_word(case.parent_beacon_block_root)).unwrap();
         let mut transactions: Vec<&[u8]> = Vec::new();
@@ -156,7 +159,7 @@ fn headers_reencode_to_generator_bytes() {
 #[test]
 fn hash_tree_roots_match_reference_merkleizer() {
     for case in BLOCKS {
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let payload = Payload::decode(version_of(case.version), raw.as_slice()).unwrap();
         assert_eq!(crate::hash_tree_root(&payload), Some(array::<32>(case.hash_tree_root)));
     }
@@ -195,7 +198,7 @@ fn signed_gossip_envelopes_validate_against_test_signer() {
     let signer = array::<20>(crate::vectors::TEST_SIGNER);
     for case in GOSSIP {
         let version = version_of(case.version);
-        let compressed = unhex(case.compressed);
+        let compressed = unhex_ascii(case.compressed);
         let mut plain: Vec<u8> = Vec::new();
         crate::decompress(compressed.as_slice(), &mut plain).unwrap();
         let envelope = Envelope::decode(version, plain.as_slice()).unwrap();
@@ -241,7 +244,7 @@ fn every_sampled_bit_flip_in_a_signed_envelope_is_rejected() {
             continue;
         }
         let version = version_of(case.version);
-        let compressed = unhex(case.compressed);
+        let compressed = unhex_ascii(case.compressed);
         let mut plain: Vec<u8> = Vec::new();
         crate::decompress(compressed.as_slice(), &mut plain).unwrap();
         let mut at: usize = 0;
@@ -265,7 +268,7 @@ fn every_truncation_fails_decode_or_block_hash() {
             continue;
         }
         let version = version_of(case.version);
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let mut len: usize = 0;
         while len < raw.len() {
             assert!(payload_verdict(version, &raw.as_slice()[0..len], true).is_err());
@@ -278,7 +281,7 @@ fn every_truncation_fails_decode_or_block_hash() {
 #[test]
 fn reference_client_envelopes_decode_and_recover_the_same_signers() {
     for case in REFERENCE_ENVELOPES {
-        let compressed = unhex(case.compressed);
+        let compressed = unhex_ascii(case.compressed);
         let mut plain: Vec<u8> = Vec::new();
         crate::decompress(compressed.as_slice(), &mut plain).unwrap();
         let envelope = Envelope::decode(version_of(case.version), plain.as_slice()).unwrap();
@@ -311,7 +314,7 @@ fn snappy_size_cap_applies_to_declared_length() {
 #[test]
 fn short_envelopes_and_bad_recovery_bytes_are_rejected() {
     let case = &GOSSIP[0];
-    let compressed = unhex(case.compressed);
+    let compressed = unhex_ascii(case.compressed);
     let mut plain: Vec<u8> = Vec::new();
     crate::decompress(compressed.as_slice(), &mut plain).unwrap();
     assert_eq!(Envelope::decode(Version::V1, &plain.as_slice()[0..65]).err(), Some(Error::EnvelopeTooShort));
@@ -337,7 +340,7 @@ fn short_envelopes_and_bad_recovery_bytes_are_rejected() {
 #[test]
 fn mutated_payloads_get_expected_verdicts() {
     for case in MUTANTS {
-        let raw = unhex(case.ssz);
+        let raw = unhex_ascii(case.ssz);
         let verdict = match payload_verdict(version_of(case.version), raw.as_slice(), false) {
             Ok(()) => String::from("Ok"),
             Err(error) => error_name(error),

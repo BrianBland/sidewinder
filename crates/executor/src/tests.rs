@@ -52,8 +52,7 @@ fn base64_value(byte: u8) -> u32 {
     }
 }
 
-fn unbase64(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+fn unbase64(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3);
     let mut index: usize = 0;
     while index + 3 < bytes.len() {

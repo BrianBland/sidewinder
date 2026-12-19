@@ -91,7 +91,7 @@ impl Config {
         max_ihave_length: 5000,
         max_ihave_messages: 10,
         gossip_retransmission: 3,
-        max_transmit_bytes: 10 * (1 << 20),
+        max_transmit_bytes: 10 * 1_048_576,
         strict_no_sign: true,
         penalty_threshold: 10,
         penalty_decay_heartbeats: 20,

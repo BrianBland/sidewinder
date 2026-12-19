@@ -25,7 +25,10 @@ fn digit(c: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+    unhex_ascii(text.as_bytes())
+}
+
+fn unhex_ascii(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
     let mut i: usize = 0;
     while i + 1 < bytes.len() {
@@ -46,6 +49,14 @@ fn unhex_all(texts: &[&str]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     for text in texts {
         out.push(unhex(text));
+    }
+    out
+}
+
+fn unhex_all_ascii(texts: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for text in texts {
+        out.push(unhex_ascii(text));
     }
     out
 }
@@ -238,9 +249,9 @@ fn subtrie_references_compose_into_the_root() {
 #[test]
 fn ordered_roots_match_mainnet_blocks() {
     for (_, tx_root, txs, receipt_root, receipts) in vectors::BLOCKS {
-        let owned = unhex_all(txs);
+        let owned = unhex_all_ascii(txs);
         assert_eq!(ordered_trie_root(slices(&owned).as_slice()), unhex32(tx_root));
-        let owned = unhex_all(receipts);
+        let owned = unhex_all_ascii(receipts);
         assert_eq!(ordered_trie_root(slices(&owned).as_slice()), unhex32(receipt_root));
     }
 }

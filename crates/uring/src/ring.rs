@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sys::errno::Errno;
-use sys::memory::Mapping;
-use sys::numbers::{EINTR, MAP_POPULATE};
+use sysraw::memory::Mapping;
+use sysraw::numbers::{EINTR, MAP_POPULATE};
 
 use crate::layout::*;
 use crate::sqe::{IoVec, Sqe};
@@ -135,7 +135,7 @@ impl Ring {
         put_u32(&mut params, PARAMS_SQ_THREAD_CPU, config.sq_thread_cpu);
         put_u32(&mut params, PARAMS_SQ_THREAD_IDLE, config.sq_thread_idle);
         let params_address = params.as_mut_slice().as_mut_ptr() as usize;
-        let fd = match unsafe { sys::ioring::io_uring_setup(config.entries, params_address) } {
+        let fd = match unsafe { sysraw::ioring::io_uring_setup(config.entries, params_address) } {
             Ok(fd) => fd,
             Err(errno) => return Err(errno),
         };
@@ -281,7 +281,7 @@ impl Ring {
             if !enter {
                 return Ok(to_submit);
             }
-            match unsafe { sys::ioring::io_uring_enter(self.fd, to_submit, wait_for, enter_flags, 0, 0) } {
+            match unsafe { sysraw::ioring::io_uring_enter(self.fd, to_submit, wait_for, enter_flags, 0, 0) } {
                 Ok(consumed) => return Ok(consumed),
                 Err(errno) => {
                     if errno.0 != EINTR {
@@ -327,29 +327,29 @@ impl Ring {
 
     pub unsafe fn register_buffers(&self, iovecs: &[IoVec]) -> Result<(), Errno> {
         let count = iovecs.len() as u32;
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_REGISTER_BUFFERS, iovecs.as_ptr() as usize, count) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_REGISTER_BUFFERS, iovecs.as_ptr() as usize, count) }
     }
 
     pub fn unregister_buffers(&self) -> Result<(), Errno> {
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_UNREGISTER_BUFFERS, 0, 0) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_UNREGISTER_BUFFERS, 0, 0) }
     }
 
     pub fn register_files(&self, fds: &[i32]) -> Result<(), Errno> {
         let count = fds.len() as u32;
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_REGISTER_FILES, fds.as_ptr() as usize, count) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_REGISTER_FILES, fds.as_ptr() as usize, count) }
     }
 
     pub fn unregister_files(&self) -> Result<(), Errno> {
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_UNREGISTER_FILES, 0, 0) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_UNREGISTER_FILES, 0, 0) }
     }
 
     pub fn register_eventfd(&self, eventfd: i32) -> Result<(), Errno> {
         let fds = [eventfd; 1];
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_REGISTER_EVENTFD, fds.as_slice().as_ptr() as usize, 1) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_REGISTER_EVENTFD, fds.as_slice().as_ptr() as usize, 1) }
     }
 
     pub fn unregister_eventfd(&self) -> Result<(), Errno> {
-        unsafe { sys::ioring::io_uring_register(self.fd, IORING_UNREGISTER_EVENTFD, 0, 0) }
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_UNREGISTER_EVENTFD, 0, 0) }
     }
 }
 

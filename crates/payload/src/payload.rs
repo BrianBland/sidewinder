@@ -118,7 +118,7 @@ pub struct Limits {
 
 pub const BASE_LIMITS: Limits = Limits {
     max_extra_data_bytes: 32,
-    max_transactions: 1 << 20,
+    max_transactions: 1_048_576,
     max_withdrawals: 0,
 };
 

@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "uring",
     proved = False,
-    deps = ["@rattle//library/std", "//crates/sys"],
+    deps = ["@rattle//library/std", "//crates/sys", "//crates/sysraw"],
 )
 
 rattle_test(

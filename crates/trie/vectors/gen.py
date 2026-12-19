@@ -908,14 +908,14 @@ def main():
     for node in pool:
         w(f"    {q(node)},\n")
     w("];\n\n")
-    w("pub const BLOCKS: &[(u64, &str, &[&str], &str, &[&str])] = &[\n")
+    w("pub const BLOCKS: &[(u64, &str, &[&[u8]], &str, &[&[u8]])] = &[\n")
     for number, tx_root, txs, receipt_root, receipts in blocks:
         w(f"    ({number}, {q(tx_root)}, &[\n")
         for tx in txs:
-            w(f"        {q(tx)},\n")
+            w(f"        b{q(tx)},\n")
         w(f"    ], {q(receipt_root)}, &[\n")
         for receipt in receipts:
-            w(f"        {q(receipt)},\n")
+            w(f"        b{q(receipt)},\n")
         w("    ]),\n")
     w("];\n\n")
     w("pub const SEQUENCES: &[&[(u8, &str, &str, &str)]] = &[\n")

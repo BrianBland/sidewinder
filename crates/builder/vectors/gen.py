@@ -69,10 +69,10 @@ def main():
                 "tip": int(receipt["effectiveGasPrice"], 16) - base_fee, "arrival": (len(rows) * 7) % 5,
             })
     order = plan_order(rows)
-    out = ["pub type CandidateVector = (&'static str, &'static str, &'static str, u64, u64, u128, u64);",
+    out = ["pub type CandidateVector = (&'static [u8], &'static str, &'static str, u64, u64, u128, u64);",
            "pub const BASE_FEE: u64 = %d;" % base_fee, "pub const CANDIDATES: &[CandidateVector] = &["]
     for row in rows:
-        out.append('    ("%s", "%s", "%s", %d, %d, %d, %d),' % (
+        out.append('    (b"%s", "%s", "%s", %d, %d, %d, %d),' % (
             row["raw"], row["sender"], row["hash"], row["nonce"], row["gas"], row["tip"], row["arrival"]))
     out.append("];")
     out.append("pub const TIP_ORDER: &[u32] = &[%s];" % ", ".join(str(index) for index in order))

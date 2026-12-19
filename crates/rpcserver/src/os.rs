@@ -1,8 +1,4 @@
-use sys::errno::check;
 use sys::Errno;
-
-const SYS_POLL: i64 = 7;
-const SYS_SENDTO: i64 = 44;
 
 pub const POLLIN: u64 = 0x001;
 pub const POLLOUT: u64 = 0x004;
@@ -19,22 +15,25 @@ pub fn returned_events(entry: u64) -> u64 {
 }
 
 pub fn poll(entries: &mut [u64], timeout_millis: i32) -> Result<usize, Errno> {
-    let result = unsafe {
-        sys::raw::syscall3(SYS_POLL, entries.as_mut_ptr() as usize as i64, entries.len() as i64, timeout_millis as i64)
-    };
-    match check(result) {
-        Ok(ready) => Ok(ready as usize),
+    let mut encoded = Vec::with_capacity(entries.len());
+    let mut i = 0;
+    while i < entries.len() {
+        encoded.push(entries[i].to_le_bytes());
+        i += 1;
+    }
+    match sys::net::poll(encoded.as_mut_slice(), timeout_millis) {
+        Ok(ready) => {
+            let mut j = 0;
+            while j < entries.len() {
+                entries[j] = u64::from_le_bytes(encoded[j]);
+                j += 1;
+            }
+            Ok(ready)
+        }
         Err(errno) => Err(errno),
     }
 }
 
 pub fn send(fd: i32, data: &[u8]) -> Result<usize, Errno> {
-    let flags = sys::numbers::MSG_NOSIGNAL | sys::numbers::MSG_DONTWAIT;
-    let result = unsafe {
-        sys::raw::syscall6(SYS_SENDTO, fd as i64, data.as_ptr() as usize as i64, data.len() as i64, flags, 0, 0)
-    };
-    match check(result) {
-        Ok(count) => Ok(count as usize),
-        Err(errno) => Err(errno),
-    }
+    sys::net::send(fd, data, sys::numbers::MSG_NOSIGNAL | sys::numbers::MSG_DONTWAIT)
 }

@@ -17,6 +17,10 @@ def quoted(items):
     return "&[" + ", ".join('"%s"' % item for item in items) + "]"
 
 
+def quoted_bytes(items):
+    return "&[" + ", ".join('b"%s"' % item for item in items) + "]"
+
+
 def trimmed(value):
     return "%x" % value
 
@@ -99,7 +103,7 @@ def main():
         "    pub prevrandao: &'static str,",
         "    pub parent_hash: &'static str,",
         "    pub parent_beacon_block_root: &'static str,",
-        "    pub transactions: &'static [&'static str],",
+        "    pub transactions: &'static [&'static [u8]],",
         "    pub senders: &'static [&'static str],",
         "    pub accounts: &'static [AccountVector],",
         "    pub absent: &'static [&'static str],",
@@ -116,10 +120,10 @@ def main():
         "",
         "pub const NO_CODE: usize = 0xffff_ffff;",
         "",
-        "pub const CODES: &[&str] = &[",
+        "pub const CODES: &[&[u8]] = &[",
     ]
     for name in code_names:
-        lines.append('    "%s",' % base64.b64encode(bytes.fromhex(replay.load_code(name))).decode())
+        lines.append('    b"%s",' % base64.b64encode(bytes.fromhex(replay.load_code(name))).decode())
     lines += ["];", "", "pub const BLOCKS: &[BlockVector] = &["]
     for number, record, prestate, (post_accounts, post_storage) in blocks:
         block = record["block"]
@@ -133,7 +137,7 @@ def main():
         lines.append('        parent_hash: "%s",' % replay.strip(block["parentHash"]))
         lines.append('        parent_beacon_block_root: "%s",' % replay.strip(block["parentBeaconBlockRoot"]))
         raws = [base64.b64encode(bytes.fromhex(replay.strip(raw))).decode() for raw in record["raw_transactions"]]
-        lines.append("        transactions: %s," % quoted(raws))
+        lines.append("        transactions: %s," % quoted_bytes(raws))
         lines.append("        senders: %s," % quoted(replay.strip(tx["from"]) for tx in block["transactions"]))
         accounts = []
         absent = []

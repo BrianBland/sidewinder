@@ -1,7 +1,7 @@
 use sys::file;
-use sys::memory::{Mapping, PAGE_4K};
+use sysraw::memory::{Mapping, PAGE_4K};
 use sys::net;
-use sys::numbers::*;
+use sysraw::numbers::*;
 use sys::time;
 
 use crate::layout::*;

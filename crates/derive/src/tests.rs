@@ -45,7 +45,10 @@ fn hex_digit(character: u8) -> u8 {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+    unhex_ascii(text.as_bytes())
+}
+
+fn unhex_ascii(bytes: &[u8]) -> Vec<u8> {
     assert!(bytes.len() % 2 == 0);
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut index = 0;
@@ -83,7 +86,18 @@ fn base85_value(character: u8) -> u32 {
 }
 
 fn unbase85(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+    unbase85_ascii(text.as_bytes())
+}
+
+fn unbase85_parts(parts: &[&[u8]]) -> Vec<u8> {
+    let mut joined: Vec<u8> = Vec::new();
+    for part in parts {
+        joined.extend_from_slice(part);
+    }
+    unbase85_ascii(joined.as_slice())
+}
+
+fn unbase85_ascii(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() / 5 * 4 + 4);
     let mut index = 0;
     while index < bytes.len() {
@@ -111,6 +125,14 @@ fn unhex_list(items: &[&str]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for item in items {
         out.push(unhex(item));
+    }
+    out
+}
+
+fn unhex_list_ascii(items: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for item in items {
+        out.push(unhex_ascii(item));
     }
     out
 }
@@ -319,7 +341,7 @@ fn channel_blobs() -> Vec<([u8; 48], Vec<u8>)> {
     for (commitment, blob) in vectors::CHANNEL_SIDECARS {
         let mut key = [0u8; 48];
         key.copy_from_slice(unhex(commitment).as_slice());
-        let mut data = unbase85(blob);
+        let mut data = unbase85_parts(blob);
         data.resize(BYTES_PER_BLOB, 0);
         out.push((key, data));
     }
@@ -486,10 +508,10 @@ fn attributes_match_base_blocks_of_every_era() {
     for case in vectors::ERA_CASES {
         let parent = parent_ref(&case.parent);
         let system_config = parent_system_config(cfg, &case.parent);
-        let epoch = L1Epoch { header: l1_header(&case.l1), deposits: Ok(unhex_list(&case.deposit_txs[case.deposits.0..case.deposits.1])), config_logs: Vec::new() };
+        let epoch = L1Epoch { header: l1_header(&case.l1), deposits: Ok(unhex_list_ascii(&case.deposit_txs[case.deposits.0..case.deposits.1])), config_logs: Vec::new() };
         let attributes = prepare_payload_attributes(cfg, &ETHEREUM_MAINNET_BLOB_SCHEDULE, &parent, &system_config, &epoch).unwrap();
         check_header_fields(cfg, case.label, &attributes, &case.expect);
-        let expected = unhex_list(case.deposit_txs);
+        let expected = unhex_list_ascii(case.deposit_txs);
         assert_eq!(attributes.transactions.len(), expected.len(), "{} deposit count", case.label);
         let mut index = 0;
         while index < expected.len() {

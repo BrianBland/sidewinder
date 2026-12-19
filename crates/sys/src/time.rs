@@ -1,14 +1,43 @@
-use crate::errno::{Errno, check_unit};
+use crate::errno::{Errno, unit};
+use crate::kernel;
 use crate::numbers::*;
-use crate::raw;
 
 pub const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
+fn word(bytes: &[u8; 16], at: usize) -> i64 {
+    let mut value = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        value[i] = bytes[at + i];
+        i += 1;
+    }
+    i64::from_ne_bytes(value)
+}
+
+fn timespec(seconds: i64, nanos: i64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    let first = seconds.to_ne_bytes();
+    let second = nanos.to_ne_bytes();
+    let mut i = 0;
+    while i < 8 {
+        bytes[TIMESPEC_SECONDS + i] = first[i];
+        bytes[TIMESPEC_NANOSECONDS + i] = second[i];
+        i += 1;
+    }
+    bytes
+}
+
 pub fn clock_gettime(clock: i64) -> Result<(i64, i64), Errno> {
-    let mut timespec = [0i64; 2];
-    let result = unsafe { raw::syscall2(SYS_CLOCK_GETTIME, clock, timespec.as_mut_slice().as_mut_ptr() as usize as i64) };
-    match check_unit(result) {
-        Ok(()) => Ok((timespec[0], timespec[1])),
+    if clock < 0 || clock > 7 {
+        return Err(Errno(EINVAL));
+    }
+    let id = clock as u32;
+    if id & 0xffff_fff8 != 0 {
+        return Err(Errno(EINVAL));
+    }
+    let mut bytes = [0u8; 16];
+    match unit(kernel::clock_gettime(id, &mut bytes)) {
+        Ok(()) => Ok((word(&bytes, TIMESPEC_SECONDS), word(&bytes, TIMESPEC_NANOSECONDS))),
         Err(errno) => Err(errno),
     }
 }
@@ -42,13 +71,10 @@ pub fn realtime_nanos() -> u64 {
 }
 
 pub fn nanosleep(seconds: i64, nanos: i64) -> Result<(), Errno> {
-    let mut wanted = [seconds, nanos];
+    let mut wanted = timespec(seconds, nanos);
     loop {
-        let mut left = [0i64; 2];
-        let result = unsafe {
-            raw::syscall2(SYS_NANOSLEEP, wanted.as_mut_slice().as_mut_ptr() as usize as i64, left.as_mut_slice().as_mut_ptr() as usize as i64)
-        };
-        match check_unit(result) {
+        let mut left = [0u8; 16];
+        match unit(kernel::nanosleep(Some(wanted.as_slice()), Some(left.as_mut_slice()))) {
             Ok(()) => return Ok(()),
             Err(errno) => {
                 if errno.0 != EINTR {
