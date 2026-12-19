@@ -5,6 +5,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//crates/builder",
+        "//crates/sched",
         "//crates/executor",
         "//crates/evm",
         "//crates/types",

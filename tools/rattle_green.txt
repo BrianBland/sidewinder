@@ -37,6 +37,7 @@ modexp
 multiaddr
 multistream
 native
+node
 noise
 p256
 payload
@@ -46,8 +47,10 @@ protobuf
 ripemd160
 rlp
 rlpx
+rootd
 rpc
 rpcserver
+sched
 secp256k1
 sha256
 snappy

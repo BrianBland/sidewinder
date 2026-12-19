@@ -1,0 +1,340 @@
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
+use std::sync::Condvar;
+use std::sync::Mutex;
+
+use evm::Address;
+use evm::Machine;
+use evm::B256;
+use executor::AccountWrite;
+use executor::BlockContext;
+use executor::Speculation;
+
+use crate::memory::Location;
+use crate::scheduler::Scheduler;
+use crate::scheduler::Task;
+use crate::shared::locked;
+use crate::shared::merge_credits;
+use crate::shared::Check;
+use crate::shared::Conflict;
+use crate::shared::Memory;
+use crate::shared::View;
+use crate::state::Lane;
+use crate::state::Lanes;
+use crate::state::StateReader;
+
+pub struct Report {
+    pub transactions: u32,
+    pub workers: u32,
+    pub executions: u32,
+    pub validations: u32,
+    pub aborts: u32,
+    pub suspensions: u32,
+    pub retries: u32,
+    pub tainted: u32,
+    pub fallbacks: u32,
+    pub conflicts: Vec<Conflict>,
+}
+
+impl Report {
+    pub fn empty() -> Report {
+        Report {
+            transactions: 0,
+            workers: 0,
+            executions: 0,
+            validations: 0,
+            aborts: 0,
+            suspensions: 0,
+            retries: 0,
+            tainted: 0,
+            fallbacks: 0,
+            conflicts: Vec::new(),
+        }
+    }
+}
+
+struct TxSlot {
+    speculation: Option<Speculation>,
+    locations: Vec<Location>,
+    sender: Option<Address>,
+    tainted: bool,
+}
+
+struct Shared<'a, S, L> {
+    context: &'a BlockContext,
+    base: &'a S,
+    lanes: &'a L,
+    transactions: &'a [&'a [u8]],
+    memory: Memory,
+    scheduler: Mutex<Scheduler>,
+    wake: Condvar,
+    slots: Vec<Mutex<TxSlot>>,
+    executions: AtomicU32,
+    validations: AtomicU32,
+    aborts: AtomicU32,
+    suspensions: AtomicU32,
+    retries: AtomicU32,
+    conflicts: Mutex<Vec<Conflict>>,
+}
+
+fn next_task<S, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
+    let mut scheduler = locked(&shared.scheduler);
+    loop {
+        match scheduler.next_task() {
+            Task::Done => {
+                shared.wake.notify_all();
+                return None;
+            }
+            Task::Wait => {
+                scheduler = match shared.wake.wait(scheduler) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            task => return Some(task),
+        }
+    }
+}
+
+fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, blocker: u32) -> bool {
+    if blocker == 0 {
+        return false;
+    }
+    let suspended = {
+        let mut scheduler = locked(&shared.scheduler);
+        scheduler.add_dependency(tx, blocker - 1)
+    };
+    if suspended {
+        let _ = shared.suspensions.fetch_add(1, Ordering::Relaxed);
+        shared.wake.notify_all();
+    }
+    suspended
+}
+
+fn execute<'a, S: StateReader, L: Lanes>(
+    shared: &'a Shared<'a, S, L>,
+    lane: &L::Lane,
+    machine: &mut Machine,
+    view: View<'a, S>,
+    tx: u32,
+    incarnation: u32,
+) -> (Task, View<'a, S>) {
+    let version = tx + 1;
+    let mut view = view;
+    let known_sender = {
+        let slot = locked(&shared.slots[tx as usize]);
+        let blocked = match &slot.speculation {
+            Some(previous) => match shared.memory.check(shared.base, &previous.reads, version, true) {
+                Check::Blocked(blocker, _) => Some(blocker),
+                _ => None,
+            },
+            None => None,
+        };
+        match blocked {
+            Some(blocker) => {
+                if suspend(shared, tx, blocker) {
+                    return (Task::Wait, view);
+                }
+            }
+            None => {}
+        }
+        slot.sender
+    };
+    loop {
+        lane.begin();
+        view.begin(version);
+        let (speculation, returned) = executor::speculate(
+            machine,
+            shared.context,
+            lane,
+            view,
+            shared.transactions[tx as usize],
+            match &known_sender {
+                Some(sender) => Some(sender),
+                None => None,
+            },
+        );
+        view = returned;
+        let _ = shared.executions.fetch_add(1, Ordering::Relaxed);
+        match view.blocker(&speculation.reads) {
+            Some(blocker) => {
+                if suspend(shared, tx, blocker) {
+                    return (Task::Wait, view);
+                }
+                let _ = shared.retries.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            None => {}
+        }
+        let tainted = lane.tainted() || view.missing != 0;
+        let credits = merge_credits(&shared.context.block.coinbase, &speculation.fees);
+        let mut locations: Vec<Location> = Vec::new();
+        let mut slot = locked(&shared.slots[tx as usize]);
+        let wrote_new_location = shared.memory.record(
+            version,
+            incarnation,
+            speculation.writes.as_slice(),
+            speculation.codes.as_slice(),
+            credits.as_slice(),
+            &mut locations,
+        );
+        shared.memory.sweep(version, incarnation, slot.locations.as_slice());
+        slot.locations = locations;
+        slot.sender = speculation.sender;
+        slot.tainted = tainted;
+        slot.speculation = Some(speculation);
+        let next = {
+            let mut scheduler = locked(&shared.scheduler);
+            scheduler.finish_execution(tx, wrote_new_location)
+        };
+        shared.wake.notify_all();
+        return (next, view);
+    }
+}
+
+fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> Task {
+    let version = tx + 1;
+    let _ = shared.validations.fetch_add(1, Ordering::Relaxed);
+    let slot = locked(&shared.slots[tx as usize]);
+    let verdict = match &slot.speculation {
+        Some(speculation) => shared.memory.check(shared.base, &speculation.reads, version, false),
+        None => Check::Holds,
+    };
+    let conflict = match verdict {
+        Check::Holds => None,
+        Check::Fails(conflict) => Some(conflict),
+        Check::Blocked(_, conflict) => Some(conflict),
+    };
+    let mut aborted = false;
+    match conflict {
+        Some(conflict) => {
+            aborted = {
+                let mut scheduler = locked(&shared.scheduler);
+                scheduler.try_validation_abort(tx, incarnation)
+            };
+            if aborted {
+                shared.memory.mark(version, slot.locations.as_slice());
+                let _ = shared.aborts.fetch_add(1, Ordering::Relaxed);
+                let mut conflicts = locked(&shared.conflicts);
+                conflicts.push(conflict);
+            }
+        }
+        None => {}
+    }
+    let next = {
+        let mut scheduler = locked(&shared.scheduler);
+        scheduler.finish_validation(tx, aborted)
+    };
+    shared.wake.notify_all();
+    next
+}
+
+fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) {
+    let lane = shared.lanes.open();
+    let mut machine = Machine::new(shared.context.spec);
+    let mut view = View::new(&shared.memory, shared.base);
+    let mut task = Task::Wait;
+    loop {
+        task = match task {
+            Task::Execute { tx, incarnation } => {
+                let (next, returned) = execute(shared, &lane, &mut machine, view, tx, incarnation);
+                view = returned;
+                next
+            }
+            Task::Validate { tx, incarnation } => validate(shared, tx, incarnation),
+            Task::Wait => match next_task(shared) {
+                Some(next) => next,
+                None => return,
+            },
+            Task::Done => return,
+        };
+    }
+}
+
+pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
+    context: &BlockContext,
+    base: &S,
+    lanes: &L,
+    overlay: &[AccountWrite],
+    overlay_codes: &[(B256, Vec<u8>)],
+    transactions: &[&[u8]],
+    senders: Option<&[Address]>,
+    workers: usize,
+) -> (Vec<Option<Speculation>>, Report) {
+    let count = transactions.len();
+    let mut report = Report::empty();
+    report.transactions = count as u32;
+    let mut speculations: Vec<Option<Speculation>> = Vec::with_capacity(count);
+    if count == 0 {
+        return (speculations, report);
+    }
+    let memory = Memory::new();
+    let mut ignored: Vec<Location> = Vec::new();
+    let _ = memory.record(0, 0, overlay, overlay_codes, &[], &mut ignored);
+    let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
+    let mut index: usize = 0;
+    while index < count {
+        let sender = match senders {
+            Some(senders) => Some(senders[index]),
+            None => None,
+        };
+        slots.push(Mutex::new(TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false }));
+        index += 1;
+    }
+    let shared = Shared {
+        context,
+        base,
+        lanes,
+        transactions,
+        memory,
+        scheduler: Mutex::new(Scheduler::new(count as u32)),
+        wake: Condvar::new(),
+        slots,
+        executions: AtomicU32::new(0),
+        validations: AtomicU32::new(0),
+        aborts: AtomicU32::new(0),
+        suspensions: AtomicU32::new(0),
+        retries: AtomicU32::new(0),
+        conflicts: Mutex::new(Vec::new()),
+    };
+    let mut threads = if workers < 1 { 1 } else { workers };
+    if threads > count {
+        threads = count;
+    }
+    report.workers = threads as u32;
+    if threads == 1 {
+        work(&shared);
+    } else {
+        let shared_ref = &shared;
+        std::thread::scope(|scope| {
+            let mut spawned: usize = 1;
+            while spawned < threads {
+                let _ = scope.spawn(move || work(shared_ref));
+                spawned += 1;
+            }
+            work(shared_ref);
+        });
+    }
+    report.executions = shared.executions.load(Ordering::Relaxed);
+    report.validations = shared.validations.load(Ordering::Relaxed);
+    report.aborts = shared.aborts.load(Ordering::Relaxed);
+    report.suspensions = shared.suspensions.load(Ordering::Relaxed);
+    report.retries = shared.retries.load(Ordering::Relaxed);
+    {
+        let mut conflicts = locked(&shared.conflicts);
+        report.conflicts = std::mem::replace(&mut *conflicts, Vec::new());
+    }
+    index = 0;
+    while index < count {
+        let mut slot = locked(&shared.slots[index]);
+        let speculation = std::mem::replace(&mut slot.speculation, None);
+        if slot.tainted {
+            report.tainted += 1;
+            speculations.push(None);
+        } else {
+            speculations.push(speculation);
+        }
+        index += 1;
+    }
+    (speculations, report)
+}

@@ -15,6 +15,7 @@ use crate::limbs::equal4;
 use crate::limbs::from_be_bytes32;
 use crate::limbs::is_zero4;
 use crate::limbs::less_than4;
+use crate::limbs::mac;
 use crate::limbs::mask_from_bit;
 use crate::limbs::mul_wide;
 use crate::limbs::select4;
@@ -25,29 +26,40 @@ use crate::modinv::invert_var;
 #[derive(Clone, Copy)]
 pub struct Scalar(pub [u64; 4]);
 
-fn fold_high_half(wide: &[u64; 8]) -> [u64; 8] {
-    let mut folded = [wide[0], wide[1], wide[2], wide[3], 0, 0, 0, 0];
-    let mut i = 0;
-    while i < 4 {
-        let high = wide[i + 4] as u128;
-        let mut carry = 0u64;
-        let mut j = 0;
-        while j < 3 {
-            let total = high * (ORDER_COMPLEMENT[j] as u128) + (folded[i + j] as u128) + (carry as u128);
-            folded[i + j] = total as u64;
-            carry = (total >> 64) as u64;
-            j += 1;
-        }
-        let mut k = i + 3;
-        while k < 8 {
-            let (limb, next) = adc(folded[k], carry, 0);
-            folded[k] = limb;
-            carry = next;
-            k += 1;
-        }
-        i += 1;
-    }
-    folded
+#[inline(always)]
+fn reduce_wide(wide: &[u64; 8]) -> [u64; 4] {
+    let c0 = ORDER_COMPLEMENT[0];
+    let c1 = ORDER_COMPLEMENT[1];
+    let (m0, carry) = mac(wide[0], wide[4], c0, 0);
+    let (m1, carry) = mac(wide[1], wide[5], c0, carry);
+    let (m2, carry) = mac(wide[2], wide[6], c0, carry);
+    let (m3, m4) = mac(wide[3], wide[7], c0, carry);
+    let (m1, carry) = mac(m1, wide[4], c1, 0);
+    let (m2, carry) = mac(m2, wide[5], c1, carry);
+    let (m3, carry) = mac(m3, wide[6], c1, carry);
+    let (m4, m5) = mac(m4, wide[7], c1, carry);
+    let (m2, carry) = adc(m2, wide[4], 0);
+    let (m3, carry) = adc(m3, wide[5], carry);
+    let (m4, carry) = adc(m4, wide[6], carry);
+    let (m5, m6) = adc(m5, wide[7], carry);
+    let (p0, carry) = mac(m0, m4, c0, 0);
+    let (p1, carry) = mac(m1, m5, c0, carry);
+    let (p2, carry) = mac(m2, m6, c0, carry);
+    let (p3, p4) = adc(m3, 0, carry);
+    let (p1, carry) = mac(p1, m4, c1, 0);
+    let (p2, carry) = mac(p2, m5, c1, carry);
+    let (p3, carry) = mac(p3, m6, c1, carry);
+    let p4 = p4.wrapping_add(carry);
+    let (p2, carry) = adc(p2, m4, 0);
+    let (p3, carry) = adc(p3, m5, carry);
+    let p4 = p4.wrapping_add(m6).wrapping_add(carry);
+    let (r0, carry) = mac(p0, p4, c0, 0);
+    let (r1, carry) = mac(p1, p4, c1, carry);
+    let (r2, carry) = adc(p2, p4, carry);
+    let (r3, top) = adc(p3, 0, carry);
+    let limbs = [r0, r1, r2, r3];
+    let (reduced, borrow) = sub4(&limbs, &ORDER_N);
+    select4(mask_from_bit(top | (1 - borrow)), &reduced, &limbs)
 }
 
 impl Scalar {
@@ -82,12 +94,7 @@ impl Scalar {
     }
 
     pub fn from_wide(wide: &[u64; 8]) -> Scalar {
-        let once = fold_high_half(wide);
-        let twice = fold_high_half(&once);
-        let thrice = fold_high_half(&twice);
-        let limbs = [thrice[0], thrice[1], thrice[2], thrice[3]];
-        let (reduced, borrow) = sub4(&limbs, &ORDER_N);
-        Scalar(select4(mask_from_bit(thrice[4] | (1 - borrow)), &reduced, &limbs))
+        Scalar(reduce_wide(wide))
     }
 
     pub fn to_be_bytes(&self) -> [u8; 32] {

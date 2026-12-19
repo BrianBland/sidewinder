@@ -1,5 +1,8 @@
 mod consts;
+mod fast;
 mod field;
+mod field5;
+mod g_table;
 mod group;
 mod limbs;
 mod modinv;
@@ -13,16 +16,18 @@ mod vectors;
 
 use consts::FIELD_P_MINUS_N;
 use consts::ORDER_N;
+use fast::Ge;
+use fast::Gej;
 use field::Fe;
+use field5::Fe5;
 use group::Affine;
-use group::Jacobian;
 use keccak::keccak256_64;
 use limbs::add4;
 use limbs::less_than4;
 use nonce::NonceGenerator;
 use scalar::Scalar;
 
-pub const RECOVER_BATCH_CHUNK: usize = 16;
+pub const RECOVER_BATCH_CHUNK: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct RecoverInput {
@@ -55,7 +60,15 @@ fn address_of(pubkey: &[u8; 64]) -> [u8; 20] {
     address
 }
 
-fn recover_point(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<Jacobian> {
+#[derive(Clone, Copy)]
+struct Prepared {
+    point: Ge,
+    r: Scalar,
+    s: Scalar,
+    z: Scalar,
+}
+
+fn prepare(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<Prepared> {
     if recid > 3 {
         return None;
     }
@@ -75,20 +88,17 @@ fn recover_point(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> 
         let (sum, _) = add4(&x, &ORDER_N);
         x = sum;
     }
-    let point = match Affine::lift_x(&Fe(x), (recid & 1) == 1) {
+    let point = match Ge::lift_x(&x, (recid & 1) == 1) {
         Some(value) => value,
         None => return None,
     };
-    let z = Scalar::from_be_bytes_reduced(msg_hash);
-    let r_inverse = r_scalar.inv_var();
-    let u1 = z.mul(&r_inverse).neg();
-    let u2 = s_scalar.mul(&r_inverse);
-    let result = group::ecmult(&u2, &point, &u1);
-    if result.infinity {
-        None
-    } else {
-        Some(result)
-    }
+    Some(Prepared { point, r: r_scalar, s: s_scalar, z: Scalar::from_be_bytes_reduced(msg_hash) })
+}
+
+fn combine(prepared: &Prepared, r_inverse: &Scalar) -> Gej {
+    let u1 = prepared.z.mul(r_inverse).neg();
+    let u2 = prepared.s.mul(r_inverse);
+    fast::ecmult(&u2, &prepared.point, &u1)
 }
 
 pub fn is_low_s(s: &[u8; 32]) -> bool {
@@ -99,11 +109,11 @@ pub fn is_low_s(s: &[u8; 32]) -> bool {
 }
 
 pub fn recover_pubkey(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<[u8; 64]> {
-    let point = match recover_point(msg_hash, r, s, recid) {
+    let prepared = match prepare(msg_hash, r, s, recid) {
         Some(value) => value,
         None => return None,
     };
-    match point.to_affine_var() {
+    match combine(&prepared, &prepared.r.inv_var()).to_ge_var() {
         Some(affine) => Some(affine.to_bytes()),
         None => None,
     }
@@ -154,6 +164,61 @@ pub fn ecrecover_precompile(input: &[u8]) -> Option<[u8; 32]> {
     Some(output)
 }
 
+fn recover_chunk(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
+    let size = items.len();
+    let one = Scalar([1, 0, 0, 0]);
+    let mut prepared = [Prepared { point: Ge { x: Fe5::one(), y: Fe5::one() }, r: one, s: one, z: one }; RECOVER_BATCH_CHUNK];
+    let mut live = [false; RECOVER_BATCH_CHUNK];
+    let mut scalar_prefix = [one; RECOVER_BATCH_CHUNK];
+    let mut running = one;
+    let mut i = 0;
+    while i < size {
+        let item = &items[i];
+        match prepare(&item.msg_hash, &item.r, &item.s, item.recid) {
+            Some(value) => {
+                prepared[i] = value;
+                live[i] = true;
+                scalar_prefix[i] = running;
+                running = running.mul(&value.r);
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    let mut inverse = running.inv_var();
+    let mut points = [Gej::infinity(); RECOVER_BATCH_CHUNK];
+    let mut field_prefix = [Fe5::one(); RECOVER_BATCH_CHUNK];
+    let mut field_running = Fe5::one();
+    i = size;
+    while i > 0 {
+        i -= 1;
+        if live[i] {
+            let r_inverse = inverse.mul(&scalar_prefix[i]);
+            inverse = inverse.mul(&prepared[i].r);
+            let point = combine(&prepared[i], &r_inverse);
+            if point.infinity {
+                live[i] = false;
+            } else {
+                points[i] = point;
+                field_prefix[i] = field_running;
+                field_running = field_running.mul(&point.z);
+            }
+        }
+    }
+    let mut field_inverse = field_running.inv_var();
+    i = 0;
+    while i < size {
+        if live[i] {
+            let z_inverse = field_inverse.mul(&field_prefix[i]);
+            field_inverse = field_inverse.mul(&points[i].z);
+            out[i] = Some(address_of(&points[i].scale_to_ge(&z_inverse).to_bytes()));
+        } else {
+            out[i] = None;
+        }
+        i += 1;
+    }
+}
+
 pub fn recover_batch(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     let mut count = items.len();
     if out.len() < count {
@@ -161,39 +226,24 @@ pub fn recover_batch(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     }
     let mut start = 0;
     while start < count {
-        let mut size = count - start;
-        if size > RECOVER_BATCH_CHUNK {
-            size = RECOVER_BATCH_CHUNK;
+        let mut end = count;
+        if end - start > RECOVER_BATCH_CHUNK {
+            end = start + RECOVER_BATCH_CHUNK;
         }
-        let placeholder = Affine::generator();
-        let mut points = [Jacobian::from_affine(&placeholder); RECOVER_BATCH_CHUNK];
-        let mut found = [false; RECOVER_BATCH_CHUNK];
-        let mut i = 0;
-        while i < size {
-            let item = &items[start + i];
-            match recover_point(&item.msg_hash, &item.r, &item.s, item.recid) {
-                Some(point) => {
-                    points[i] = point;
-                    found[i] = true;
-                }
-                None => {}
-            }
-            i += 1;
-        }
-        let mut prefix = [Fe::zero(); RECOVER_BATCH_CHUNK];
-        let mut affine = [placeholder; RECOVER_BATCH_CHUNK];
-        group::batch_normalize(&points, &mut prefix, &mut affine);
-        i = 0;
-        while i < size {
-            if found[i] {
-                out[start + i] = Some(address_of(&affine[i].to_bytes()));
-            } else {
-                out[start + i] = None;
-            }
-            i += 1;
-        }
-        start += size;
+        recover_chunk(&items[start..end], &mut out[start..end]);
+        start = end;
     }
+}
+
+pub fn recover_many(items: &[RecoverInput]) -> Vec<Option<[u8; 20]>> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        out.push(None);
+        i += 1;
+    }
+    recover_batch(items, &mut out);
+    out
 }
 
 pub fn verify(msg_hash: &[u8; 32], sig: &[u8; 64], pubkey: &[u8; 64]) -> bool {
@@ -214,7 +264,7 @@ pub fn verify(msg_hash: &[u8; 32], sig: &[u8; 64], pubkey: &[u8; 64]) -> bool {
     let s_inverse = s.inv_var();
     let u1 = z.mul(&s_inverse);
     let u2 = r.mul(&s_inverse);
-    let result = match group::ecmult(&u2, &point, &u1).to_affine_var() {
+    let result = match fast::ecmult(&u2, &Ge::from_limbs4(&point.x.0, &point.y.0), &u1).to_ge_var() {
         Some(value) => value,
         None => return false,
     };

@@ -267,6 +267,9 @@ fn keep_fastest(best: &mut Option<BuildStats>, stats: BuildStats) {
             if stats.stages.seal_transactions_root < current.stages.seal_transactions_root {
                 current.stages.seal_transactions_root = stats.stages.seal_transactions_root;
             }
+            if stats.stages.speculate < current.stages.speculate {
+                current.stages.speculate = stats.stages.speculate;
+            }
         }
         None => *best = Some(stats),
     }
@@ -294,6 +297,18 @@ fn write_stats(out: &mut String, prefix: &str, stats: &BuildStats) {
         stats.stages.seal_transactions_root,
         p = prefix,
     ));
+    out.push_str(&format!(
+        " {p}ns_speculate={} {p}spec_planned={} {p}spec_executions={} {p}spec_aborts={} {p}spec_tainted={} \
+         {p}spec_committed={} {p}spec_stale={}",
+        stats.stages.speculate,
+        stats.speculation.planned,
+        stats.speculation.executions,
+        stats.speculation.aborts,
+        stats.speculation.tainted,
+        stats.speculation.committed,
+        stats.speculation.stale,
+        p = prefix,
+    ));
     let mut ordinal = 0;
     while ordinal < REJECT_REASON_COUNT {
         if stats.rejected[ordinal] != 0 {
@@ -313,6 +328,8 @@ struct Options {
     order: PlanOrder,
     repeat: u32,
     gas_limit_cap: Option<u64>,
+    workers: usize,
+    budget_percent: u64,
 }
 
 fn main() {
@@ -332,7 +349,10 @@ fn main() {
         order: if arguments[10] == "fifo" { PlanOrder::Insertion } else { PlanOrder::TipDescending },
         repeat: arguments[11].parse().unwrap(),
         gas_limit_cap: if arguments[12] == "-" { None } else { Some(arguments[12].parse().unwrap()) },
+        workers: if arguments.len() > 13 { arguments[13].parse().unwrap() } else { 0 },
+        budget_percent: if arguments.len() > 14 { arguments[14].parse().unwrap() } else { 200 },
     };
+    let probe_lanes = poolsim::ProbeLanes;
     let mut codes = Codes { directory: arguments[2].clone(), store: CodeStore::new(), named: HashMap::new() };
     let config = chainspec::chain_config_by_id(8453).unwrap();
     let clock = WallClock { origin: Instant::now() };
@@ -490,17 +510,29 @@ fn main() {
         round = 0;
         while round < options.repeat {
             let db = WindowDb::merge(number, prestates.as_slice(), &codes.store, Rc::clone(&misses));
-            let outcome = poolsim::simulate(
-                config,
-                db,
-                &probe,
-                &mut NoRoots,
-                &clock,
-                &parent,
-                &attributes,
-                &mut pool,
-                &settings,
-            );
+            let shared = db.shared();
+            let outcome = if options.workers == 0 {
+                poolsim::simulate(config, db, &probe, &mut NoRoots, &clock, &parent, &attributes, &mut pool, &settings)
+            } else {
+                let speculator = builder::Parallel {
+                    base: &*shared,
+                    lanes: &probe_lanes,
+                    workers: options.workers,
+                    budget_percent: options.budget_percent,
+                };
+                poolsim::simulate_with(
+                    config,
+                    db,
+                    &probe,
+                    &mut NoRoots,
+                    &clock,
+                    &parent,
+                    &attributes,
+                    &mut pool,
+                    &settings,
+                    &speculator,
+                )
+            };
             let status = match &outcome.result.outcome {
                 Outcome::Failed(error) => format!("failed:{:?}", error).replace(' ', ""),
                 Outcome::Vetoed { candidate: _, reason } => format!("vetoed:{}", reason.name()),

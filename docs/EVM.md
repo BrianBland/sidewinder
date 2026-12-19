@@ -46,3 +46,4 @@ pub trait Database {
 - Warm-slot cache in the journal: a direct-mapped table in front of the HashMap.
 - Execution must never block on disk. Pool txs get their state prefetched before the slot.
 - The parallel scheduler wraps `Database` to record the read set per tx. Read and write sets come from the journal's undo log at tx commit.
+- Journal setters (`set_balance`, `set_nonce`, `set_code`) mark the field observed, so the read set covers every written field. `sched` relies on this; keep it when changing the journal.

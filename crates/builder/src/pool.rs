@@ -383,52 +383,133 @@ impl Pool {
     }
 
     fn push_head(&mut self, head: Head, by_tip: bool) {
-        self.heap.push(head);
-        let mut at = self.heap.len() - 1;
-        while at > 0 {
-            let parent = (at - 1) / 2;
-            if !ranks_before(&self.heap[at], &self.heap[parent], by_tip) {
-                break;
-            }
-            let moved = self.heap[parent];
-            self.heap[parent] = self.heap[at];
-            self.heap[at] = moved;
-            at = parent;
-        }
+        heap_push(&mut self.heap, head, by_tip);
     }
 
     pub(crate) fn pop_head(&mut self, by_tip: bool) -> Option<Head> {
-        let count = self.heap.len();
-        if count == 0 {
-            return None;
-        }
-        let best = self.heap[0];
-        let last = self.heap[count - 1];
-        let _ = self.heap.pop();
-        let remaining = count - 1;
-        if remaining == 0 {
-            return Some(best);
-        }
-        self.heap[0] = last;
-        let mut at: usize = 0;
-        loop {
-            let left = 2 * at + 1;
-            if left >= remaining {
-                break;
-            }
-            let right = left + 1;
-            let mut child = left;
-            if right < remaining && ranks_before(&self.heap[right], &self.heap[left], by_tip) {
-                child = right;
-            }
-            if !ranks_before(&self.heap[child], &self.heap[at], by_tip) {
-                break;
-            }
-            let moved = self.heap[child];
-            self.heap[child] = self.heap[at];
-            self.heap[at] = moved;
-            at = child;
-        }
-        Some(best)
+        heap_pop(&mut self.heap, by_tip)
     }
+
+    fn peek(&self, chain: usize, start: usize, expected: u64, context: &ScanContext) -> Option<(Head, usize)> {
+        let members = &self.chains[chain].members;
+        let mut position = start;
+        while position < members.len() {
+            let id = members[position];
+            let candidate = &self.candidates[id as usize];
+            if candidate.arrival > context.visible_until
+                || self.rejections.contains(&candidate.hash)
+                || candidate.nonce < expected
+            {
+                position += 1;
+                continue;
+            }
+            if candidate.nonce > expected {
+                return None;
+            }
+            match self.static_rejection(id, context) {
+                Some(_) => return None,
+                None => {}
+            }
+            let tip = match effective_tip(candidate, context.base_fee) {
+                Some(tip) => tip,
+                None => return None,
+            };
+            let head = Head {
+                tip: if context.by_tip { tip } else { U256::ZERO },
+                arrival: candidate.arrival,
+                candidate: id,
+                chain: chain as u32,
+            };
+            return Some((head, position));
+        }
+        None
+    }
+
+    pub(crate) fn plan(&self, context: &ScanContext, gas_budget: u64) -> Vec<u32> {
+        let mut plan: Vec<u32> = Vec::new();
+        let mut heap: Vec<Head> = Vec::with_capacity(self.heap.len());
+        let mut index: usize = 0;
+        while index < self.heap.len() {
+            heap.push(self.heap[index]);
+            index += 1;
+        }
+        let mut cursor: Vec<u32> = Vec::with_capacity(self.cursor.len());
+        index = 0;
+        while index < self.cursor.len() {
+            cursor.push(self.cursor[index]);
+            index += 1;
+        }
+        let mut gas: u64 = 0;
+        loop {
+            let head = match heap_pop(&mut heap, context.by_tip) {
+                Some(head) => head,
+                None => break,
+            };
+            let candidate = &self.candidates[head.candidate as usize];
+            gas = gas.saturating_add(candidate.gas_limit);
+            if gas > gas_budget {
+                break;
+            }
+            plan.push(head.candidate);
+            let chain = head.chain as usize;
+            match self.peek(chain, cursor[chain] as usize + 1, candidate.nonce + 1, context) {
+                Some((next, position)) => {
+                    cursor[chain] = position as u32;
+                    heap_push(&mut heap, next, context.by_tip);
+                }
+                None => {}
+            }
+        }
+        plan
+    }
+}
+
+fn heap_push(heap: &mut Vec<Head>, head: Head, by_tip: bool) {
+    heap.push(head);
+    let mut at = heap.len() - 1;
+    while at > 0 {
+        let parent = (at - 1) / 2;
+        if !ranks_before(&heap[at], &heap[parent], by_tip) {
+            break;
+        }
+        let moved = heap[parent];
+        heap[parent] = heap[at];
+        heap[at] = moved;
+        at = parent;
+    }
+}
+
+fn heap_pop(heap: &mut Vec<Head>, by_tip: bool) -> Option<Head> {
+    let count = heap.len();
+    if count == 0 {
+        return None;
+    }
+    let best = heap[0];
+    let last = heap[count - 1];
+    let _ = heap.pop();
+    let remaining = count - 1;
+    if remaining == 0 {
+        return Some(best);
+    }
+    heap[0] = last;
+    let mut at: usize = 0;
+    loop {
+        let left = 2 * at + 1;
+        if left >= remaining {
+            break;
+        }
+        let right = left + 1;
+        let mut child = left;
+        if right < remaining && ranks_before(&heap[right], &heap[left], by_tip) {
+            child = right;
+        }
+        if !ranks_before(&heap[child], &heap[at], by_tip) {
+            break;
+        }
+        let moved = heap[child];
+        heap[child] = heap[at];
+        heap[at] = moved;
+        at = child;
+    }
+    Some(best)
 }

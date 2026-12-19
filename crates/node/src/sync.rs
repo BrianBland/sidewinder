@@ -1,0 +1,120 @@
+use chainspec::ChainConfig;
+use evm::NativeSet;
+use executor::BlockError;
+use executor::BlockInput;
+
+use crate::header::ExecHeader;
+use crate::state::Backing;
+use crate::state::Overlay;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    Body,
+    Execution(BlockError),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReceiptSummary {
+    pub type_byte: u8,
+    pub success: bool,
+    pub cumulative_gas_used: u64,
+    pub log_count: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BlockReport {
+    pub number: u64,
+    pub transactions: usize,
+    pub gas_used: u64,
+    pub gas_ok: bool,
+    pub receipts_ok: bool,
+    pub bloom_ok: bool,
+    pub blob_gas_ok: bool,
+    pub computed_receipts_root: [u8; 32],
+    pub receipts: Vec<ReceiptSummary>,
+}
+
+impl BlockReport {
+    pub fn verified(&self) -> bool {
+        self.gas_ok && self.receipts_ok && self.bloom_ok && self.blob_gas_ok
+    }
+}
+
+pub fn transactions_of<'a>(body: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+    let item = match rlp::decode_exact(body) {
+        Ok(item) => item,
+        Err(_) => return None,
+    };
+    let decoded = match ethwire::message::decode_block_body(&item) {
+        Ok(decoded) => decoded,
+        Err(_) => return None,
+    };
+    let mut envelopes: Vec<&'a [u8]> = Vec::new();
+    let mut cursor = decoded.transactions;
+    loop {
+        match cursor.next() {
+            None => break,
+            Some(Err(_)) => return None,
+            Some(Ok(envelope)) => envelopes.push(envelope),
+        }
+    }
+    Some(envelopes)
+}
+
+pub fn process_block<B: Backing, N: NativeSet>(
+    config: &ChainConfig,
+    state: Overlay<B>,
+    natives: &N,
+    header: &ExecHeader,
+    block_hash: &[u8; 32],
+    body: &[u8],
+) -> Result<(BlockReport, Overlay<B>), Failure> {
+    let transactions = match transactions_of(body) {
+        Some(transactions) => transactions,
+        None => return Err(Failure::Body),
+    };
+    let input = BlockInput {
+        number: header.number,
+        timestamp: header.timestamp,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee,
+        coinbase: header.coinbase,
+        prevrandao: header.prevrandao,
+        parent_hash: header.parent_hash,
+        parent_beacon_block_root: header.parent_beacon_block_root,
+        transactions: transactions.as_slice(),
+        senders: None,
+    };
+    let (output, mut state) = match executor::execute_block(config, state, natives, &input) {
+        Ok(done) => done,
+        Err(error) => return Err(Failure::Execution(error)),
+    };
+    let mut receipts: Vec<ReceiptSummary> = Vec::new();
+    let mut index = 0usize;
+    while index < output.receipts.len() {
+        let receipt = &output.receipts[index];
+        receipts.push(ReceiptSummary {
+            type_byte: receipt.type_byte,
+            success: receipt.success,
+            cumulative_gas_used: receipt.cumulative_gas_used,
+            log_count: receipt.logs.len(),
+        });
+        index += 1;
+    }
+    let report = BlockReport {
+        number: header.number,
+        transactions: transactions.len(),
+        gas_used: output.gas_used,
+        gas_ok: output.gas_used == header.gas_used,
+        receipts_ok: output.receipts_root == header.receipts_root,
+        bloom_ok: output.logs_bloom == header.logs_bloom,
+        blob_gas_ok: output.blob_gas_used == header.blob_gas_used,
+        computed_receipts_root: output.receipts_root,
+        receipts,
+    };
+    if report.verified() {
+        state.apply(&output.state);
+        state.set_block_hash(header.number, block_hash);
+    }
+    Ok((report, state))
+}

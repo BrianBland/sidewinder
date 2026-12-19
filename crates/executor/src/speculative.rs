@@ -1,0 +1,281 @@
+use std::rc::Rc;
+
+use evm::AccountInfo;
+use evm::Address;
+use evm::Bytecode;
+use evm::Database;
+use evm::Journal;
+use evm::Machine;
+use evm::NativeSet;
+use evm::ReadSet;
+use evm::B256;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_NONCE;
+use evm::KECCAK_EMPTY;
+use u256::U256;
+
+use crate::transaction::execute_with_fees;
+use crate::transaction::recover_sender;
+use crate::transaction::BlockContext;
+use crate::transaction::FeeCredits;
+use crate::transaction::TxError;
+use crate::transaction::TxOutcome;
+
+pub struct AccountWrite {
+    pub address: Address,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub code: Option<B256>,
+    pub cleared: bool,
+    pub storage: Vec<(U256, U256)>,
+}
+
+pub struct Speculation {
+    pub sender: Option<Address>,
+    pub result: Result<TxOutcome, TxError>,
+    pub fees: Option<FeeCredits>,
+    pub type_byte: u8,
+    pub gas_limit: u64,
+    pub reads: ReadSet,
+    pub writes: Vec<AccountWrite>,
+    pub codes: Vec<(B256, Vec<u8>)>,
+}
+
+pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> bool {
+    let before = match seen {
+        Some(info) => *info,
+        None => AccountInfo::empty(),
+    };
+    let after = match now {
+        Some(info) => *info,
+        None => AccountInfo::empty(),
+    };
+    let seen_void = match seen {
+        Some(info) => info.is_empty(),
+        None => false,
+    };
+    let now_void = match now {
+        Some(info) => info.is_empty(),
+        None => false,
+    };
+    if seen_void != now_void {
+        return false;
+    }
+    if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
+        return false;
+    }
+    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
+        return false;
+    }
+    if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
+        return false;
+    }
+    true
+}
+
+pub fn capture_writes<D: Database>(journal: &Journal<D>, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
+    let mut writes: Vec<AccountWrite> = Vec::new();
+    let mut index: usize = 0;
+    while index < journal.account_count() {
+        let account = journal.account(index);
+        let before = match account.db_info {
+            Some(info) => info,
+            None => AccountInfo::empty(),
+        };
+        let after = if account.exists { account.info } else { AccountInfo::empty() };
+        let balance = if after.balance != before.balance { Some(after.balance) } else { None };
+        let nonce = if after.nonce != before.nonce { Some(after.nonce) } else { None };
+        let mut code: Option<B256> = None;
+        if after.code_hash != before.code_hash {
+            code = Some(after.code_hash);
+            if after.code_hash != KECCAK_EMPTY {
+                match &account.code {
+                    Some(bytecode) => {
+                        let mut bytes: Vec<u8> = Vec::with_capacity(bytecode.len());
+                        bytes.extend_from_slice(bytecode.bytes());
+                        codes.push((after.code_hash, bytes));
+                    }
+                    None => {}
+                }
+            }
+        }
+        let mut storage: Vec<(U256, U256)> = Vec::new();
+        let mut at: usize = 0;
+        while at < account.slots.len() {
+            if account.slots[at].present != account.slots[at].db_value {
+                storage.push((account.slots[at].key, account.slots[at].present));
+            }
+            at += 1;
+        }
+        let cleared = account.storage_cleared;
+        let changed = match balance {
+            Some(_) => true,
+            None => false,
+        } || match nonce {
+            Some(_) => true,
+            None => false,
+        } || match code {
+            Some(_) => true,
+            None => false,
+        };
+        if changed || cleared || storage.len() != 0 {
+            writes.push(AccountWrite { address: account.address, balance, nonce, code, cleared, storage });
+        }
+        index += 1;
+    }
+    writes
+}
+
+pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool {
+    let mut index: usize = 0;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        let account = journal.load_account(&read.address);
+        let current = journal.account(account);
+        let now = if current.exists { Some(current.info) } else { None };
+        if !account_read_holds(&read.info, &now, read.fields) {
+            return false;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < reads.storage.len() {
+        let read = &reads.storage[index];
+        let account = journal.load_account(&read.address);
+        let (value, _) = journal.sload(account, read.slot);
+        if value != read.value {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
+    let mut index: usize = 0;
+    while index < writes.len() {
+        let write = &writes[index];
+        let account = journal.load_account(&write.address);
+        journal.touch(account);
+        let created = write.cleared
+            && match write.nonce {
+                Some(nonce) => nonce != 0,
+                None => false,
+            };
+        if created {
+            journal.mark_created(account);
+        }
+        match write.balance {
+            Some(balance) => journal.set_balance(account, balance),
+            None => {}
+        }
+        match write.nonce {
+            Some(nonce) => journal.set_nonce(account, nonce),
+            None => {}
+        }
+        match write.code {
+            Some(code_hash) => {
+                if code_hash == KECCAK_EMPTY {
+                    journal.clear_code(account);
+                } else {
+                    let mut at: usize = 0;
+                    while at < codes.len() {
+                        if codes[at].0 == code_hash {
+                            journal.set_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
+                            break;
+                        }
+                        at += 1;
+                    }
+                }
+            }
+            None => {}
+        }
+        let mut at: usize = 0;
+        while at < write.storage.len() {
+            let _ = journal.sstore(account, write.storage[at].0, write.storage[at].1);
+            at += 1;
+        }
+        index += 1;
+    }
+}
+
+pub fn speculate<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    context: &BlockContext,
+    natives: &N,
+    db: D,
+    raw: &[u8],
+    known_sender: Option<&Address>,
+) -> (Speculation, D) {
+    let empty = ReadSet { accounts: Vec::new(), storage: Vec::new() };
+    let type_byte = if raw.len() != 0 && raw[0] < 0x80 { raw[0] } else { 0 };
+    let tx = match types::decode(raw) {
+        Ok(tx) => tx,
+        Err(_) => {
+            return (
+                Speculation {
+                    sender: None,
+                    result: Err(TxError::Malformed),
+                    fees: None,
+                    type_byte,
+                    gas_limit: 0,
+                    reads: empty,
+                    writes: Vec::new(),
+                    codes: Vec::new(),
+                },
+                db,
+            );
+        }
+    };
+    let recovered = match known_sender {
+        Some(sender) => Some(*sender),
+        None => recover_sender(&tx),
+    };
+    let sender = match recovered {
+        Some(sender) => sender,
+        None => {
+            return (
+                Speculation {
+                    sender: None,
+                    result: Err(TxError::InvalidSignature),
+                    fees: None,
+                    type_byte: tx.tx_type.type_byte(),
+                    gas_limit: tx.gas_limit,
+                    reads: empty,
+                    writes: Vec::new(),
+                    codes: Vec::new(),
+                },
+                db,
+            );
+        }
+    };
+    let mut journal = Journal::new(db);
+    let block_gas = context.block.gas_limit;
+    let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true);
+    let reads = journal.take_read_set();
+    let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
+    let mut fees: Option<FeeCredits> = None;
+    let mut writes: Vec<AccountWrite> = Vec::new();
+    let result = match executed {
+        Ok((outcome, deferred)) => {
+            fees = deferred;
+            writes = capture_writes(&journal, &mut codes);
+            Ok(outcome)
+        }
+        Err(error) => Err(error),
+    };
+    (
+        Speculation {
+            sender: Some(sender),
+            result,
+            fees,
+            type_byte: tx.tx_type.type_byte(),
+            gas_limit: tx.gas_limit,
+            reads,
+            writes,
+            codes,
+        },
+        journal.into_db(),
+    )
+}

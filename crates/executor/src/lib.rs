@@ -1,5 +1,6 @@
 mod block;
 mod receipt;
+mod speculative;
 mod transaction;
 
 #[cfg(test)]
@@ -12,7 +13,11 @@ pub use block::{
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
 pub use receipt::{receipts_root, ExecutedReceipt};
+pub use speculative::{
+    account_read_holds, apply_writes, capture_writes, reads_hold, speculate, AccountWrite, Speculation,
+};
 pub use transaction::{
-    evm_spec_for, execute_transaction, recover_sender, BlockContext, SignatureRecoverer, TxError, TxOutcome,
+    credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, BlockContext, FeeCredits,
+    SignatureRecoverer, TxError, TxOutcome,
     DEPOSIT_RECEIPT_VERSION, TX_GAS_LIMIT_CAP,
 };

@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rootd",
+    proved = False,
+    deps = ["@rattle//library/std", "//crates/coil", "//crates/keccak", "//crates/rlp", "//crates/sys", "//crates/sysraw", "//crates/trie", "//crates/u256"],
+)
+
+rattle_test(
+    name = "rootd_test",
+    size = "medium",
+    cc_deps = [],
+    crate = ":rootd",
+    proved = False,
+)

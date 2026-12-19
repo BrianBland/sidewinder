@@ -4,7 +4,11 @@ use crate::decompress_pubkey;
 use crate::ecdh;
 use crate::ecdh_compressed;
 use crate::ecrecover_precompile;
+use crate::fast::ecmult as fast_ecmult;
+use crate::fast::Ge;
 use crate::field::Fe;
+use crate::field5::Fe5;
+use crate::recover_many;
 use crate::group::ecmult;
 use crate::group::ecmult_const;
 use crate::group::Affine;
@@ -466,6 +470,216 @@ fn compressed_shared_points_match_oracle() {
         match ecdh(&secret, &pubkey) {
             Some(value) => assert!(same(&value, &expected[1..])),
             None => assert!(false),
+        }
+        index += 1;
+    }
+}
+
+fn field5(text: &str) -> Fe5 {
+    let bytes: [u8; 32] = fixed(text);
+    match Fe5::from_be_bytes(&bytes) {
+        Some(value) => value,
+        None => panic!(),
+    }
+}
+
+fn field5_is(value: &Fe5, text: &str) -> bool {
+    same(&value.to_be_bytes(), &decode(text))
+}
+
+#[test]
+fn lazy_field_arithmetic_matches_oracle() {
+    let mut index = 0;
+    while index < FIELD_CASES.len() {
+        let (a_text, b_text, sum, difference, product, inverse, root) = FIELD_CASES[index];
+        let a = field5(a_text);
+        let b = field5(b_text);
+        assert!(field5_is(&a.add(&b), sum));
+        assert!(field5_is(&a.add(&b.negate(1)), difference));
+        assert!(field5_is(&a.add(&b.negate(1)).normalize_weak(), difference));
+        assert!(field5_is(&a.mul(&b), product));
+        assert!(field5_is(&b.mul(&a), product));
+        assert!(field5_is(&a.inv_var(), inverse));
+        assert!(field5_is(&a.add(&b).half().mul_small(2), sum));
+        assert!(a.add(&b).negate(2).add(&field5(sum)).normalizes_to_zero());
+        if same(a_text.as_bytes(), b_text.as_bytes()) {
+            assert!(field5_is(&a.sqr(), product));
+        }
+        match a.sqrt() {
+            Some(value) => {
+                assert!(root.len() != 0);
+                assert!(field5_is(&value, root) || field5_is(&value.negate(1), root));
+            }
+            None => assert!(root.len() == 0),
+        }
+        index += 1;
+    }
+}
+
+fn step(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_bytes(state: &mut u64, offset: u64, modulus: u64) -> [u8; 32] {
+    let shape = offset + step(state) % modulus;
+    let mut bytes = [0u8; 32];
+    let mut i = 0;
+    while i < 4 {
+        let word = match shape {
+            0 => 0u64,
+            1 => 0xffffffffffffffffu64,
+            _ => step(state),
+        };
+        let chunk = word.to_be_bytes();
+        let mut j = 0;
+        while j < 8 {
+            bytes[i * 8 + j] = chunk[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    if shape < 2 {
+        bytes[31] = step(state) as u8;
+        bytes[24] = step(state) as u8;
+    }
+    bytes
+}
+
+#[test]
+fn lazy_field_matches_reduced_field_at_high_magnitude() {
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut round = 0;
+    while round < 4000 {
+        let a_bytes = random_bytes(&mut state, 0, 6);
+        let b_bytes = random_bytes(&mut state, 0, 6);
+        let a = match Fe::from_be_bytes(&a_bytes) {
+            Some(value) => value,
+            None => {
+                round += 1;
+                continue;
+            }
+        };
+        let b = match Fe::from_be_bytes(&b_bytes) {
+            Some(value) => value,
+            None => {
+                round += 1;
+                continue;
+            }
+        };
+        let a5 = Fe5::from_limbs4(&a.0);
+        let b5 = Fe5::from_limbs4(&b.0);
+        let lazy_a = a5.mul_small(3).add(&b5.negate(1)).add(&a5).add(&b5);
+        let lazy_b = b5.negate(1).mul_small(3).add(&a5).add(&a5);
+        let exact_a = a.double().double();
+        let exact_b = a.double().sub(&b.double().add(&b));
+        assert!(same(&lazy_a.to_be_bytes(), &exact_a.to_be_bytes()));
+        assert!(same(&lazy_a.mul(&lazy_b).to_be_bytes(), &exact_a.mul(&exact_b).to_be_bytes()));
+        assert!(same(&lazy_b.sqr().to_be_bytes(), &exact_b.sqr().to_be_bytes()));
+        assert!(same(&lazy_a.sqr().add(&lazy_b).half().to_be_bytes(), &exact_a.sqr().add(&exact_b).mul(&Fe::from_word(2).inv()).to_be_bytes()));
+        assert!(lazy_a.add(&lazy_b.negate(8)).normalizes_to_zero() == exact_a.equals(&exact_b));
+        round += 1;
+    }
+}
+
+#[test]
+fn fast_double_multiplication_matches_oracle() {
+    let mut index = 0;
+    while index < ECMULT_CASES.len() {
+        let (na_text, a_text, ng_text, expected) = ECMULT_CASES[index];
+        let na = scalar(na_text);
+        let ng = scalar(ng_text);
+        let a = point(a_text);
+        let a5 = Ge::from_limbs4(&a.x.0, &a.y.0);
+        let result = match fast_ecmult(&na, &a5, &ng).to_ge_var() {
+            Some(value) => Some(value.to_bytes()),
+            None => None,
+        };
+        assert!(matches_optional(&result, expected));
+        index += 1;
+    }
+}
+
+fn slow_recover_pubkey(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<[u8; 64]> {
+    if recid > 3 {
+        return None;
+    }
+    let r_scalar = match Scalar::from_be_bytes_nonzero(r) {
+        Some(value) => value,
+        None => return None,
+    };
+    let s_scalar = match Scalar::from_be_bytes_nonzero(s) {
+        Some(value) => value,
+        None => return None,
+    };
+    let mut x = r_scalar.0;
+    if (recid & 2) != 0 {
+        if !crate::limbs::less_than4(&x, &crate::consts::FIELD_P_MINUS_N) {
+            return None;
+        }
+        let (sum, _) = crate::limbs::add4(&x, &crate::consts::ORDER_N);
+        x = sum;
+    }
+    let lifted = match Affine::lift_x(&Fe(x), (recid & 1) == 1) {
+        Some(value) => value,
+        None => return None,
+    };
+    let z = Scalar::from_be_bytes_reduced(msg_hash);
+    let r_inverse = r_scalar.inv();
+    let u1 = z.mul(&r_inverse).neg();
+    let u2 = s_scalar.mul(&r_inverse);
+    match ecmult(&u2, &lifted, &u1).to_affine_var() {
+        Some(value) => Some(value.to_bytes()),
+        None => None,
+    }
+}
+
+#[test]
+fn fast_recovery_matches_reference_path_on_random_inputs() {
+    let mut state = 0x243f6a8885a308d3u64;
+    let mut items = Vec::new();
+    let mut expected = Vec::new();
+    let mut recovered = 0;
+    let mut round = 0;
+    while round < 3000 {
+        let msg = random_bytes(&mut state, 2, 8);
+        let r = random_bytes(&mut state, 0, 12);
+        let s = random_bytes(&mut state, 0, 12);
+        let recid = (step(&mut state) % 5) as u8;
+        let slow = slow_recover_pubkey(&msg, &r, &s, recid);
+        let fast = recover_pubkey(&msg, &r, &s, recid);
+        match slow {
+            Some(bytes) => {
+                recovered += 1;
+                match fast {
+                    Some(other) => assert!(same(&bytes, &other)),
+                    None => panic!(),
+                }
+                expected.push(Some(crate::address_of(&bytes)));
+            }
+            None => {
+                assert!(fast.is_none());
+                expected.push(None);
+            }
+        }
+        items.push(RecoverInput { msg_hash: msg, r, s, recid });
+        round += 1;
+    }
+    assert!(recovered > 500);
+    let many = recover_many(&items);
+    assert!(many.len() == expected.len());
+    let mut index = 0;
+    while index < many.len() {
+        match expected[index] {
+            Some(address) => match many[index] {
+                Some(other) => assert!(same(&address, &other)),
+                None => panic!(),
+            },
+            None => assert!(many[index].is_none()),
         }
         index += 1;
     }

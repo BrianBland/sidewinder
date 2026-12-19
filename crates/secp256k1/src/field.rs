@@ -20,6 +20,7 @@ use crate::modinv::invert_var;
 #[derive(Clone, Copy)]
 pub struct Fe(pub [u64; 4]);
 
+#[inline(always)]
 fn reduce_wide(wide: &[u64; 8]) -> Fe {
     let (l0, carry) = mac(wide[0], wide[4], FIELD_COMPLEMENT, 0);
     let (l1, carry) = mac(wide[1], wide[5], FIELD_COMPLEMENT, carry);

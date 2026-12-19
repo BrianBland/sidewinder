@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "node",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/ethwire",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/keccak",
+        "//crates/rlp",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "node_test",
+    size = "medium",
+    crate = ":node",
+)

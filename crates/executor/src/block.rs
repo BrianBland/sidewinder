@@ -19,10 +19,17 @@ use crate::receipt::bloom_of;
 use crate::receipt::receipts_root;
 use crate::receipt::ExecutedReceipt;
 use crate::transaction::evm_spec_for;
+use crate::speculative::apply_writes;
+use crate::speculative::capture_writes;
+use crate::speculative::reads_hold;
+use crate::speculative::AccountWrite;
+use crate::speculative::Speculation;
+use crate::transaction::credit_fees;
 use crate::transaction::execute_transaction;
 use crate::transaction::recover_sender;
 use crate::transaction::BlockContext;
 use crate::transaction::TxError;
+use crate::transaction::TxOutcome;
 
 pub const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -232,6 +239,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             Ok(outcome) => outcome,
             Err(error) => return Err(error),
         };
+        self.record(tx.tx_type.type_byte(), outcome);
+        Ok(())
+    }
+
+    fn record(&mut self, type_byte: u8, outcome: TxOutcome) {
         self.gas_used += outcome.gas_used;
         if self.context.fork.has(Feature::DaFootprint) {
             self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
@@ -239,7 +251,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         let bloom = bloom_of(outcome.logs.as_slice());
         types::bloom_union(&mut self.logs_bloom, &bloom);
         self.receipts.push(ExecutedReceipt {
-            type_byte: tx.tx_type.type_byte(),
+            type_byte,
             success: outcome.success,
             gas_used: outcome.gas_used,
             cumulative_gas_used: self.gas_used,
@@ -248,7 +260,47 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             deposit_nonce: outcome.deposit_nonce,
             deposit_receipt_version: outcome.deposit_receipt_version,
         });
-        Ok(())
+    }
+
+    pub fn context(&self) -> &BlockContext {
+        &self.context
+    }
+
+    pub fn base(&self) -> &D {
+        &self.journal.db
+    }
+
+    pub fn overlay(&self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
+        capture_writes(&self.journal, codes)
+    }
+
+    pub fn commit(&mut self, speculation: Speculation) -> bool {
+        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, codes } = speculation;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(_) => return false,
+        };
+        let block_gas = self.context.block.gas_limit;
+        if gas_limit > block_gas - self.gas_used {
+            return false;
+        }
+        if self.context.fork.has(Feature::DaFootprint)
+            && outcome.da_footprint > block_gas.saturating_sub(self.da_footprint_used)
+        {
+            return false;
+        }
+        if !reads_hold(&mut self.journal, &reads) {
+            self.journal.end_tx();
+            return false;
+        }
+        apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
+        match fees {
+            Some(fees) => credit_fees(&mut self.journal, &self.context.block.coinbase, &fees),
+            None => {}
+        }
+        self.journal.end_tx();
+        self.record(type_byte, outcome);
+        true
     }
 
     pub fn finish(mut self) -> (BlockOutput, D) {

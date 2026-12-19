@@ -44,3 +44,6 @@ Base has no public mempool. Simulated pool for block N:
 3. Streamed state root.
 4. Speculative lanes (`sched`).
 5. JIT for hot contracts (by code hash, after N executions).
+
+## Speculation (implemented)
+`build_with(.., speculator)`: plan dry-run, `sched::speculate_all`, then the serial selection loop with `commit` before `execute`. Output equals the serial builder's. Details and numbers: docs/SCHED.md.

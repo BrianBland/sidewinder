@@ -111,3 +111,23 @@ impl CommitGate for SimProbe {
         None
     }
 }
+
+impl sched::Lane for SimProbe {
+    fn begin(&self) {
+        self.native_touches.set(0);
+    }
+
+    fn tainted(&self) -> bool {
+        self.native_touches.get() != 0
+    }
+}
+
+pub struct ProbeLanes;
+
+impl sched::Lanes for ProbeLanes {
+    type Lane = SimProbe;
+
+    fn open(&self) -> SimProbe {
+        SimProbe::new(Rc::new(Cell::new(0)))
+    }
+}

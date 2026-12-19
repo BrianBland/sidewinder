@@ -263,6 +263,7 @@ impl<D: Database> Journal<D> {
 
     pub fn set_balance(&mut self, account: usize, balance: U256) {
         self.touch(account);
+        self.observe(account, FIELD_BALANCE);
         let previous = self.accounts[account].info.balance;
         if previous != balance {
             self.undo.push(Undo::Balance { account, previous });
@@ -305,6 +306,7 @@ impl<D: Database> Journal<D> {
 
     pub fn set_nonce(&mut self, account: usize, nonce: u64) {
         self.touch(account);
+        self.observe(account, FIELD_NONCE);
         let previous = self.accounts[account].info.nonce;
         if previous != nonce {
             self.undo.push(Undo::Nonce { account, previous });
@@ -314,6 +316,7 @@ impl<D: Database> Journal<D> {
 
     pub fn set_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>) {
         self.touch(account);
+        self.observe(account, FIELD_CODE);
         let previous_hash = self.accounts[account].info.code_hash;
         let previous_code = std::mem::replace(&mut self.accounts[account].code, Some(code));
         self.undo.push(Undo::Code { account, previous_hash, previous_code });

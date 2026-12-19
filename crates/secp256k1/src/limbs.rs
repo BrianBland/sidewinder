@@ -1,13 +1,16 @@
+#[inline(always)]
 pub fn adc(left: u64, right: u64, carry: u64) -> (u64, u64) {
     let total = (left as u128) + (right as u128) + (carry as u128);
     (total as u64, (total >> 64) as u64)
 }
 
+#[inline(always)]
 pub fn sbb(left: u64, right: u64, borrow: u64) -> (u64, u64) {
-    let total = (left as u128).wrapping_sub(right as u128).wrapping_sub(borrow as u128);
-    (total as u64, ((total >> 64) as u64) & 1)
+    let (difference, borrowed) = left.borrowing_sub(right, borrow != 0);
+    (difference, borrowed as u64)
 }
 
+#[inline(always)]
 pub fn add4(left: &[u64; 4], right: &[u64; 4]) -> ([u64; 4], u64) {
     let (l0, carry) = adc(left[0], right[0], 0);
     let (l1, carry) = adc(left[1], right[1], carry);
@@ -16,6 +19,7 @@ pub fn add4(left: &[u64; 4], right: &[u64; 4]) -> ([u64; 4], u64) {
     ([l0, l1, l2, l3], carry)
 }
 
+#[inline(always)]
 pub fn sub4(left: &[u64; 4], right: &[u64; 4]) -> ([u64; 4], u64) {
     let (l0, borrow) = sbb(left[0], right[0], 0);
     let (l1, borrow) = sbb(left[1], right[1], borrow);
@@ -24,6 +28,7 @@ pub fn sub4(left: &[u64; 4], right: &[u64; 4]) -> ([u64; 4], u64) {
     ([l0, l1, l2, l3], borrow)
 }
 
+#[inline(always)]
 pub fn select4(mask: u64, chosen: &[u64; 4], otherwise: &[u64; 4]) -> [u64; 4] {
     [
         (chosen[0] & mask) | (otherwise[0] & !mask),
@@ -33,28 +38,34 @@ pub fn select4(mask: u64, chosen: &[u64; 4], otherwise: &[u64; 4]) -> [u64; 4] {
     ]
 }
 
+#[inline(always)]
 pub fn mask_from_bit(bit: u64) -> u64 {
     0u64.wrapping_sub(bit & 1)
 }
 
+#[inline(always)]
 pub fn is_zero4(value: &[u64; 4]) -> bool {
     (value[0] | value[1] | value[2] | value[3]) == 0
 }
 
+#[inline(always)]
 pub fn equal4(left: &[u64; 4], right: &[u64; 4]) -> bool {
     ((left[0] ^ right[0]) | (left[1] ^ right[1]) | (left[2] ^ right[2]) | (left[3] ^ right[3])) == 0
 }
 
+#[inline(always)]
 pub fn less_than4(left: &[u64; 4], right: &[u64; 4]) -> bool {
     let (_, borrow) = sub4(left, right);
     borrow == 1
 }
 
+#[inline(always)]
 pub fn mac(accumulator: u64, left: u64, right: u64, carry: u64) -> (u64, u64) {
     let total = (left as u128) * (right as u128) + (accumulator as u128) + (carry as u128);
     (total as u64, (total >> 64) as u64)
 }
 
+#[inline(always)]
 pub fn mul_wide(left: &[u64; 4], right: &[u64; 4]) -> [u64; 8] {
     let (p0, carry) = mac(0, left[0], right[0], 0);
     let (p1, carry) = mac(0, left[0], right[1], carry);

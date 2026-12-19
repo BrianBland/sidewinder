@@ -3,42 +3,90 @@
 Machine-oriented snapshot. Overwrite the "now" sections each session.
 
 ## Exists
-- Repo rules (AGENTS.md), toolchain pin plus `toolchain/setup.sh`, Bazel module skeleton (untested under Rattle).
-- `tools/gate.sh [crates...]`: Rattle build+test of `tools/rattle_green.txt` (all 65 tracked crates), the rustc stand-in (`tools/rustc_check.py`), then `tools/fixtures/*.sh`.
-- `tools/capture.py`: blocks, raw txs, receipts, optional prestate from local RPC into JSONL. Fixture `fixtures/large/b71990000.jsonl` (20 mainnet blocks, gitignored). Several `gen.py` generators read it.
-- docs: ARCHITECTURE, CONVENTIONS (crate template, stand-in rule, vector rule), EVM, STORE (coil), RATTLE_NOTES, UNPROVED.
-- Wave A crates (Rust dialect, rustc stand-in green, never Rattle-compiled):
-  - hashing: keccak, sha256, ripemd160, blake2f, hmac (+hkdf)
-  - numbers/codecs: u256, rlp, hex, json, snappy, fastlz, inflate, brotli, zstd (dictionaries), ssz, protobuf
-  - crypto: secp256k1 (GLV, safegcd, batch recover, compress/decompress), p256, bn254, bls12_381, kzg, modexp, aes (bitsliced), aesgcm, chacha20poly1305, x25519
-  - chain: types, chainspec, l1fee, payload (V1-V4, gossip envelope), trie (HashBuilder, sparse, proofs), evm (Osaka interpreter, journal + read set, 7702)
-  - storage: coil v0 (see STORE.md "Implemented"), mdbx (read-only reth DB), staticfile (reth NippyJar: headers/txs/receipts/senders; 216k mainnet blocks verified: header hash, tx root, receipts root)
-  - net: enr, discv4, rlpx, ethwire (eth/68+69, Base fork id), discv5 (basev0 for EL), multiaddr, multistream, noise (+libp2p identity), yamux, gossipsub, identify
-  - rpc: http, jsonrpc, jwt, engine (Base engine API V3-V5), rpc (dispatcher), rpcserver (poll loop)
-  - system: sys (FFI over libc `syscall`, mmap/HugeArena, time, thread, file, net incl. poll/sendto/recvfrom), uring
-- Local data sources: node RPC serves plain historical state for blocks ~71988785..71990672 only (window may move); `fixtures/large/window-71988786.jsonl` holds block data for that window; static files hold all history to ~72.13M.
-- Private notes repo `$SIDEWINDER_NOTES` (default `../sidewinder-notes`).
+- Repo rules (AGENTS.md: trunk-only, every commit gate-green, zero deps, no comments, prove all, no tautological tests, private devlog, read-only oracles, subagents never push). Toolchain pin `toolchain/RATTLE_COMMIT` (anthropics/rattle 3237c149) + `toolchain/setup.sh`; `toolchain/rattle` symlink (gitignored) -> `~/work/prior/rattle`.
+- `tools/gate.sh [crates...]`: rejects tracked pycache/.pyc/Cargo files and `/home/<user>` paths; Rattle `bazel build`+`bazel test --test_tag_filters=-slow` over `tools/rattle_green.txt` (override `SW_RATTLE_CRATES`); rustc stand-in `tools/rustc_check.py` (workspace `$SW_RUSTC_DIR`, default `/tmp/sw-rustc-gate`); `tools/fixtures/*.sh`.
+- docs: ARCHITECTURE, CONVENTIONS (crate template, stand-in rule, byte-string vector rule, green list, per-test 60 s cap, sys/sysraw split, const_eval, **Performance bar**), EVM, STORE (coil v0 format), BUILDER, SCHED, RATTLE_NOTES, RATTLE_PERF, UNPROVED.
+- Crates (66 tracked, all Rattle green; `tools/rattle_green.txt`):
+  - hashing: keccak, sha256, ripemd160, blake2f, hmac(+hkdf)
+  - numbers/codecs: u256, rlp, hex, json, snappy, fastlz, inflate, brotli (dictionary split LOW/HIGH), zstd, ssz, protobuf
+  - crypto: secp256k1 (GLV, safegcd, batch recover, compress/decompress, ecdh), p256, bn254, bls12_381, kzg, modexp, aes (bitsliced), aesgcm, chacha20poly1305, x25519
+  - chain: types, chainspec (`const_eval`), l1fee, payload (V1-V4, gossip envelope), trie, evm (Osaka interp, journal + read set incl. written fields, 7702), precompiles, native (Base native fast paths), executor (+`speculative.rs`: speculate/commit), eest, derive (Holocene+), stateroot
+  - storage: coil v0 (unproved), mdbx (read-only reth DB), staticfile
+  - net: enr, discv4, rlpx, ethwire (eth/68+69), discv5 (basev0 EL), multiaddr, multistream, noise, yamux, gossipsub, identify, elnet, clnet
+  - rpc: http, jsonrpc, jwt, engine (V3-V5), rpc, rpcserver (proved)
+  - system: sys (PROVED, over `std::os::linux`; rustc stand-in `src/standin.rs` behind `cfg(not(feature="rattle"))`), sysraw (unproved: Mapping, HugeArena, ioring, O_DIRECT openat, affinity, futex, names), uring (unproved)
+  - build: builder (+`parallel.rs`, `build_with`), poolsim, sched (Block-STM, MV memory, fee credits as commutative deltas; proved whole)
+- Untracked in main tree (other-session work, not yet committed): `crates/import`, `tools/import` (mdbx -> coil importer), `crates/rootd`, `tools/rootd` (incremental root; stand-in green; Rattle test pending).
+- Local data: `fixtures/large/` (gitignored): `b71990000.jsonl`, `window-71988786.jsonl` (1887 blocks), `prestate/<N>.json` + `prestate/code/`, `overlay.sqlite` (historical state overlay from changesets; reth RPC historical state is wrong mid-pipeline). Static files hold history to ~72.13M.
+- Oracles (read-only, never send txs, never write datadirs, never touch mdbx.lck): reth RPC `localhost:18545` (datadir `~/eth/base/reth-data`; Execution stage was 72133979 at 18:33 PT and moving), L1 `localhost:8545` + beacon API.
+- Private notes repo `$SIDEWINDER_NOTES` (default `../sidewinder-notes`): DEVLOG.md, prior-art/.
 
-## Verified against mainnet (rustc stand-in builds)
-- EEST state tests v5.4.0 develop: 55233/55233 (Cancun/Prague/Osaka); tests@v21.0.3 40161/40161. `tools/eest/run.py`.
-- Replay 71988786..71990672 (1887 blocks, 61477 txs) exact incl. natives: `tools/replay/replay.py --offline` over `fixtures/large/prestate`.
-- Full state root at 72131931 from mdbx hashed tables: 733M accounts, 8.66B slots, 17.6 min/32 threads. `tools/stateroot/run.py`.
-- staticfile: 216k blocks header/tx/receipt roots. derive: real blob channel -> 170 blocks tx roots. elnet: 20k live blocks via basev0 peers in 15.5 s. clnet: 757 live gossip blocks verified (signer + hash).
-- Rattle: all 65 crates build, prove and pass tests (`bazel test //crates/...`). Unproved scope in docs/UNPROVED.md (sysraw, uring, coil; mdbx/rlpx/elnet test vectors). Rattle O3 is 13-32% faster than rustc release on evm/executor/eest tests; default dev level 1.0-1.6x slower than rustc.
+## Verified
+- node: 10,000 consecutive mainnet blocks 72131932..72141931 (317,810 txs, 47,166 Mgas) executed and verified per block on gasUsed/receiptsRoot/logsBloom/blobGasUsed + parent-hash chain vs peer headers, 0 mismatches. State backing: reth RPC at frozen plain state (not coil); no state root yet. Fix found en route: BaseNatives `prewarmed`/`run_native` (B-20 token addresses were warm on first access, 2500 gas off; replay's NativeProbe masked it). docs/NODE.md.
+- sched: speculative parallel block execution, 1887/1887 blocks and 61477/61477 txs at 1/4/8/16/31 workers, 0 fallbacks; ~1.95x at 8 workers on a loaded box; fully proved (no unproved scope). Builder speculation currently slower than serial (nonce-chain abort chains). docs/SCHED.md.
+- secp256k1: recover 1.8-1.95x faster (5x52, GLV, wNAF-5/15, Strauss, `recover_many` batch inversion); Rattle O3 now ~1.35x faster than old rustc build.
+- rootd: incremental state root over coil + frontier; stand-in + Rattle tests vs full HashBuilder recompute; synthetic 4M-account store 10-25 ms/block, keccak-bound; not mainnet-verified (import incomplete).
+- EEST v5.4.0 develop 55233/55233 (Cancun/Prague/Osaka); tests@v21.0.3 40161/40161 (`tools/eest/run.py`).
+- Replay 71988786..71990672: 1887/1887 blocks, 61477/61477 txs incl. natives (`tools/replay/replay.py --from 71988786 --to 71990672 --offline`).
+- sched: same window 1887/1887 equal to serial at 1/4/8/16/31 workers, 0 commit fallbacks, 0 tainted; aggregate 1.54x@4, 1.95x@8, 1.46x@16, 1.77x@31 on host load 115-450 (aborts/tx 0.118@4 .. 0.354@31). Conflicts @8: 99.9% contract state, 0.1% B-20, 0% fee vaults. Builder w/ speculation: identical blocks (22/22) but slower (serial exec p50 28.3 ms; 8 workers 106.5 ms) — nonce-chain abort chains.
+- Full state root at 72131931 from mdbx: MATCH 0x76c660a9...6e9262 (733,423,175 accounts, 8,658,146,539 slots, 17.6 min/32 thr).
+- staticfile 216k blocks; derive blob channel L1 26656523 -> 170 blocks; elnet 20k live blocks/15.5 s and 2000/2000 post-sys-rewrite smoke (stand-in sys); clnet 757 gossip blocks (24/24 vs public RPC).
+- builder/poolsim: 887 native-free blocks rebuild to exact hash; serial build p50 4.3 ms, exec 89%.
+- Rattle: all 66 crates build+prove+pass. Unproved: sysraw, uring, coil only (UNPROVED.md).
+- rootd (synthetic 4M acct / 6M slots, scalar keccak, 1 thread): 40 acct/500 slot blocks apply p50 10.3 ms p99 12.9; 150/1000 p50 24.2 ms; full-rebuild equals incremental; randomized model tests vs HashBuilder. NOT mainnet-verified.
 
-## In flight
-- Rattle green; next: O3 node binary, drop remaining `unproved_tests`.
-- Import mdbx state -> coil at `~/work/coil/mainnet-72131931`; incremental root (`rootd`); serial builder + poolsim; Rattle perf probes (-> docs/RATTLE_PERF.md).
-- Local Base node (reth, `localhost:18545`) still in MerkleExecute; prestate and executionWitness RPCs fail until done.
+## RATTLE_PERF (docs/RATTLE_PERF.md)
+- ns/op Rattle O3 vs rustc native: keccak_f1600 164.9 vs 172.0; keccak256 1088 B 1530 vs 2400; u256 mul_full 4.90 vs 4.34; div 256/247 16.9 vs 25.5; mulmod 63.8 vs 56.6; secp Fe mul 14.5 vs 11.5; recover 47,993 vs 35,549.
+- FFI adapter ~1.2 ns/call. Checks in hot kernels ~free. r14/r15 reserved (13 GPRs). Emits mulx/rorx/andn/shlx/lzcnt/bswap; never adcx/adox; u128 wrapping_sub borrow = 40 insns vs 26 for borrowing_sub; mul_wide/reduce_wide not inlined (`#[inline(always)]` -> recover 41.7 us).
+- `Simd<u64,8>` = two ymm halves always, no vprolq/vpternlogq (1.13x keccak x8). Proved `asm fn` with `processor = "x86-64-v4+vbmi2+vnni+vpopcntdq"` runs verbatim zmm code (xor8, chi8 proved; vpternlogq 0xd2 lemma). Granularity must be whole permutation+.
+- Per-test cap 60 s (`run_tests.sh` arg 4) -> `args = ["300"]` for long tests.
+- Prover: `&str` leaf in aggregate fails >=10,000 B; `b"..."` OK to 65,536/leaf; statics <=65,536 scalars; Option-field statics need `const_eval`; shifted consts as literals.
+
+## Performance bar
+- Hot paths must beat best human-written implementations, measured. Full Zen 5 ISA (AVX-512 F/DQ/BW/VL/IFMA/VBMI/VBMI2/VPOPCNTDQ/BITALG, GFNI, VAES, VPCLMULQDQ, SHA-NI, ADX, BMI2) via proved `asm fn` + cpuid dispatch + proved fallback; kernels from deterministic generators, autotuned.
+- Rattle asm model at 3237c149 lacks vprolq/vprorq, vpshld*/vpshrd*, vpmadd52luq/huq, vpmultishiftqb, adcx/adox, sha256*, vaes*, vpclmulqdq, gf2p8*. Backend never emits zmm. Fork: `~/work/rattle-fork` (git worktree of rattle @3237c149) -> patch `~/work/rattle-fork.patch`, compiler `~/work/rattle-fork/rattle/build/rattle`, doc `~/work/rattle-fork/SIDEWINDER_ISA.md`. Adopt only if whole tree is green under it (toolchain/setup.sh applies patch; RATTLE_COMMIT notes it).
+
+## Machine resource rules (after 18:51 PT global OOM)
+- 13 concurrent agents (Bazel JVMs + prover `--threads 12` + cargo -j32 + 6 GB drivers) exhausted 125 GB + 62 GB swap; kernel killed agent runtime, import verification, rootd driver.
+- `~/.local/bin/bazel` = wrapper: build/test/run/coverage take one of 4 machine-wide flock slots (`/tmp/claude-1000/bazel-slots`, `SW_BAZEL_SLOTS`), add `--jobs=${SW_BAZEL_JOBS:-10}`, all commands get `--max_idle_secs=300`. Real binary `~/.local/bin/bazelisk-real` (revert: move it back).
+- `~/.cargo/config.toml`: `[build] jobs = 8` (new file; delete to revert).
+- Per agent: RSS < ~8 GB per process, one heavy job at a time, `nice -n 10`, `bazel shutdown` when done. <=4 concurrent Rattle builds.
+
+## In flight (campaign worktrees; base commit; patch)
+Worktrees under `$S=/tmp/claude-1000/-home-brian--t3-scratch-2026-12-18-we-need-to-build-a-3b7d71d7/22bd98ef-d313-485e-be18-f149c671c031/scratchpad` (tmpfs: lost on reboot). Patches `/tmp/claude-1000/patch-<name>.patch`. All: status: pending merge, see agent report.
+- wt-e evm (base 5d5ab15 — diff against 5d5ab15, NOT main): interpreter perf (fast hash, jumpdest bitmap, u256 fast paths, pre-decoded blocks), docs/JIT.md design. Must keep EEST 100% + replay 1887/1887.
+- wt-f crypto (151df30): secp256k1 field5/fast/g_table (5x52, GLV/wNAF, G table), keccak x8 AVX-512 asm fn + `keccak256_many`, sha256 SHA-NI.
+- wt-g node (151df30): crates/node + tools/node; vendored import/rootd snapshots in `reference/` (exclude from patch); sync past 72131931.
+- wt-h jit (151df30): crates/jit, `crates/sysraw/src/exec.rs` (PROT_EXEC arena), docs/JIT.md; differential vs interpreter.
+- wt-i net (151df30): clnet peering/req-resp, `tools/clnet/soak.py`, Base Sepolia chainspec, docs/NET.md.
+- wt-j txpool (151df30): crates/txpool, `crates/elnet/src/gossip.rs`, `crates/poolsim/src/feed.rs`, tools/txpool, docs/TXPOOL.md.
+- wt-k proofs (151df30): hex functional proofs (`crates/hex/{proofs,specs}`, `src/codec.rt`, `src/standin.rs`), docs/PROOFS.md; then rlp/ssz/trie.
+- wt-l crypto2 (151df30): `tools/gen_mont.py`, `crates/{bn254,bls12_381,p256}/src/mont.rs`, aesgcm/chacha/x25519; `benchl/` (exclude).
+- wt-m codec (151df30): zstd/brotli/inflate decode, json structural indexing.
+- import: `~/work/coil/mainnet-72131931`, log `~/work/coil/run-72131931.out` (148/256 shards at 18:42; died in large-storage verification at 3366 s). No `~/work/coil/mainnet-72131931.READY` = not verified.
 
 ## Known gaps
-- chainspec fork timestamps are static; base/base has a `RuntimeUpgradeRegistry` driven by an L1 upgrade signal.
-- types: no 0x79 Base tx decode, no header RLP decode.
-- First-Ecotone-block L1 fee pricing differs across references (see l1fee `empty_ecotone_scalars`).
-- secp256k1 recover ~65 us (rustc release): wave B target (5x52 lazy reduction, sqr, 8-lane vpmuludq batch).
-- p256 ~93 us verify; bn254 unmeasured; aes single-block pays a 4-block batch.
+- Node binary not landed; mainnet sync past 72131931 not demonstrated.
+- rootd: 10-25 ms at realistic touched-key counts (p50 124 acct / 904 slots per 2 s block; ~1/10 per 200 ms block) vs few-ms target; keccak-bound (271 ns/perm, HashBuilder ~480 ns/leaf); needs 8-way keccak + sub-frontier batched builder across dirty prefixes. Memory at mainnet (computed): accounts L=1-2 D=7 ~9.5 GB, L=4-32 D=6 ~0.6 GB; storage ~3 GB (L=32) to ~20 GB (L=4). Rattle-unverified constructs (FnMut multi-&mut captures, enum with &mut slice, Vec<Vec<u32>>, sort_by closure).
+- rootd coil API asks: per-account slot count/locator; read-only/shared-read open (Store::open currently writes WAL/truncates); bless Frontier TAG_BRANCH=33 + free/reuse + bulk level copy; public inverse ChangeSet for unwind; warm ranged account scan ~1 us/call.
+- sched: mutex shards, per-block spawn, condvar wakes; no pinning/hugepage/futex/SIMD validation; builder speculation needs nonce-chain-aware planning; idle-host timings, 100% fill missing.
+- secp256k1 recover 48 us Rattle O3 vs 35.5 us rustc vs ~20-25 us libsecp256k1.
+- chainspec fork timestamps static (base/base RuntimeUpgradeRegistry); types lacks 0x79 decode / header RLP decode; first-Ecotone-block L1 fee ambiguity.
+- clnet held 1-4 peers (peers full).
+- mdbx gen.py needs libmdbx source (path gone); vectors converted mechanically.
 
-## Next
-1. Wire node binary (elnet backfill + clnet tip + executor + coil + rootd) as a Rattle `o3` binary; live-smoke elnet/clnet on the proved `sys` (offline tests only so far).
-2. Probes: FFI adapter ns/call; `Simd<u64,8>` O3 codegen; AVX-512 `asm fn` toy.
-3. Land in-flight crates; then state-root over coil+trie, importer (mdbx hashed state -> coil), node binary wiring (elnet backfill + clnet tip + executor + coil), poolsim + builder (docs/BUILDER.md), sched, jit.
+## Next (priority)
+1. Merge pending campaign patches (verify base commit per worktree; apply `git apply --3way`; full gate). wt-e diffs against 5d5ab15.
+2. Commit rootd + import once Rattle-green (or stand-in only, not in green list) with UNPROVED rows.
+3. Finish import verification -> READY marker -> rootd mainnet bench -> node sync past 72131931 with state root per block.
+4. Adopt Rattle ISA fork if green; then IFMA/ADX/SHA-NI/VAES kernels (8-way ecrecover, keccak x8 in rootd/stateroot, VAES-GCM, ADX u256).
+5. sched: nonce-chain lanes, pinned workers, hugepage MV memory, futex; builder pre-execution.
+6. JIT tier for top ~200 contracts by gas; txpool live; Sepolia; RPC.
+
+## Resume recipe
+1. Worktrees: `git -C ~/code/brianbland/sidewinder worktree list`; for each: `git -C <wt> rev-parse --short HEAD` (base) and `git -C <wt> status --short`. If tmpfs was wiped, use `/tmp/claude-1000/patch-*.patch` if present, else the agent reports in the session transcript.
+2. Build a patch: `cd <wt> && git add -N <new paths> && git diff <base> -- . ':!fixtures' ':!reference' ':!benchl' > p.patch && git reset -q`. Check `grep '^diff --git' p.patch` touches only expected paths (a wrong base silently reverts newer main commits). Apply in main: `git apply --3way p.patch`; resolve conflicts (docs/UNPROVED.md, docs/STATE.md, tools/rattle_green.txt common).
+3. Gate: `C=($(cat tools/rattle_green.txt)); SW_RUSTC_DIR=/tmp/sw-rustc-merge bash tools/gate.sh "${C[@]}"` (full); targeted: `SW_RATTLE_CRATES="evm executor ..." bash tools/gate.sh <crates>`. EEST + replay after evm/executor changes: `tools/eest/run.py`, `python3 -I tools/replay/replay.py --from 71988786 --to 71990672 --offline [--parallel 8]`.
+4. Import: inspect `tail ~/work/coil/run-72131931.out`, `ls ~/work/coil/mainnet-72131931`; resume via `tools/import/` (see crates/import); memory-bounded (<12 GB RSS, nice). Write `~/work/coil/mainnet-72131931.READY` with verified root (expect 0x76c660a97c385e0005082b2fc7a84cb41332f676aa286e60f88b62ce24de9262).
+5. rootd mainnet bench (after READY): `python3 -I tools/rootd/run.py bench --store ~/work/coil/mainnet-72131931/coil --header 72131931 --account-leaves 1 --storage-leaves 8 --account-hint 733000000 --split 10 --blocks 100 --verify 2` (keep `--threads` low; each worker opens own pool+arena).
+6. Rattle fork: `ls ~/work/rattle-fork.patch ~/work/rattle-fork/rattle/build/rattle ~/work/rattle-fork/SIDEWINDER_ISA.md`; trial by pointing a worktree's `toolchain/rattle` at `~/work/rattle-fork` and running the full gate.

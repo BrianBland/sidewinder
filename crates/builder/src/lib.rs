@@ -1,4 +1,5 @@
 mod build;
+mod parallel;
 mod pool;
 mod rejection;
 mod seal;
@@ -9,9 +10,11 @@ mod tests;
 mod vectors;
 
 pub use build::{
-    build, BuildError, BuildResult, BuildSettings, BuildStats, BuiltBlock, Clock, CommitGate, FeeTotals, NoClock,
-    OpenGate, Outcome, ParentHeader, PayloadAttributes, PlanOrder, StageNanos, MIN_TRANSACTION_GAS,
+    build, build_with, BuildError, BuildResult, BuildSettings, BuildStats, BuiltBlock, Clock, CommitGate, FeeTotals,
+    NoClock, NoSpeculation, OpenGate, Outcome, ParentHeader, PayloadAttributes, PlanOrder, SpeculationStats,
+    Speculator, StageNanos, MIN_TRANSACTION_GAS,
 };
+pub use parallel::Parallel;
 pub use pool::{effective_tip, Candidate, Chain, Pool, PoolError};
 pub use rejection::{RejectReason, RejectionCache, REJECT_REASON_COUNT};
 pub use seal::{BuiltHeader, NoRoots, RootHook, SealRoots, EMPTY_OMMERS_HASH, EMPTY_REQUESTS_HASH};

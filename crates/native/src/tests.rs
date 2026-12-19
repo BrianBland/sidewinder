@@ -258,3 +258,14 @@ fn generated_roots_follow_erc7201() {
     assert_eq!(namespace_root(sigs::STABLECOIN_ROOT_NAMESPACE), sigs::STABLECOIN_ROOT);
     assert_eq!(namespace_root(sigs::ASSET_ROOT_NAMESPACE), sigs::ASSET_ROOT);
 }
+
+#[test]
+fn mainnet_token_address_is_native_but_not_prewarmed() {
+    let config = chainspec::chain_config_by_id(8453).unwrap();
+    let natives = BaseNatives::for_chain(config, 1797616762);
+    let mut token: Address = [0u8; 20];
+    token.copy_from_slice(unhex("b2000000000000000000002d0ba3164cc74f58b7").as_slice());
+    assert!(evm::NativeSet::contains(&natives, &token));
+    assert!(!evm::NativeSet::prewarmed(&natives, &token));
+    assert!(evm::NativeSet::prewarmed(&natives, &crate::factory::ADDRESS));
+}

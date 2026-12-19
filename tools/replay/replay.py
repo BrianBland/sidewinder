@@ -21,6 +21,15 @@ CHAIN_ID = 8453
 EMPTY_CODE_HASH = "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 BATCH = 400
 OVERLAY = os.environ.get("SW_OVERLAY", os.path.join(LARGE, "overlay.sqlite"))
+SCHED_FIELDS = ("transactions", "workers", "executions", "validations", "aborts", "suspensions", "retries",
+                "tainted", "fallbacks")
+FEE_ACCOUNTS = {
+    "4200000000000000000000000000000000000011": "sequencer-fee-vault",
+    "4200000000000000000000000000000000000019": "base-fee-vault",
+    "420000000000000000000000000000000000001a": "l1-fee-vault",
+    "420000000000000000000000000000000000001b": "operator-fee-vault",
+    "4200000000000000000000000000000000000015": "l1-block",
+}
 MASK = (1 << 64) - 1
 ROUND_CONSTANTS = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B,
@@ -197,7 +206,7 @@ def closure(names):
 
 
 def build_driver():
-    members = closure(["executor", "native"])
+    members = closure(["executor", "native", "sched"])
     os.makedirs(WORK, exist_ok=True)
     for name in members:
         directory = os.path.join(WORK, name)
@@ -213,7 +222,7 @@ def build_driver():
              'name = "replay_driver"', 'path = "%s"' % os.path.join(HERE, "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee", "native"]]
+              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee", "native", "sched"]]
     open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",
@@ -303,7 +312,7 @@ def driver_input(record, prestate, codes):
 
 def parse_output(text):
     result = {"misses": [], "error": None, "receipts": [], "accounts": {}, "destroyed": [], "codes": {},
-              "storage": {}, "natives": [], "native_txs": set()}
+              "storage": {}, "natives": [], "native_txs": set(), "parallel": None, "conflicts": []}
     for line in text.splitlines():
         fields = line.split(" ")
         kind = fields[0]
@@ -315,6 +324,16 @@ def parse_output(text):
             result["natives"].append(fields[1])
         elif kind == "error":
             result["error"] = " ".join(fields[1:])
+        elif kind == "parallel_error":
+            result["parallel_error"] = " ".join(fields[1:])
+        elif kind == "parallel_match":
+            result["parallel"] = {"match": fields[1] == "1"}
+        elif kind == "time":
+            result["parallel"].update(serial_ns=int(fields[1]), parallel_ns=int(fields[2]), repeat=int(fields[3]))
+        elif kind == "sched":
+            result["parallel"].update(zip(SCHED_FIELDS, (int(field) for field in fields[1:])))
+        elif kind == "conflict":
+            result["conflicts"].append((fields[1], fields[2], int(fields[3])))
         elif kind in ("gas_used", "blob_gas_used", "receipts_root", "logs_bloom"):
             result[kind] = fields[1]
         elif kind == "receipt":
@@ -337,8 +356,9 @@ def parse_output(text):
     return result
 
 
-def run_driver(driver, text):
-    done = subprocess.run([driver], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def run_driver(driver, text, parallel=None):
+    command = [driver] if parallel is None else [driver, "--parallel", str(parallel[0]), str(parallel[1])]
+    done = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.environ.get('SW_NATIVE_TRACE'):
         open(os.environ['SW_NATIVE_TRACE'], 'ab').write(done.stderr)
     if done.returncode != 0:
@@ -577,7 +597,7 @@ def prestate_path(number):
 
 
 def replay_block(job):
-    driver, record_location, number, offline, check_state, refresh, use_overlay = job
+    driver, record_location, number, offline, check_state, refresh, use_overlay, parallel = job
     OVERLAY_HANDLE[1] = use_overlay
     record = load_block({number: record_location}, number)
     path = prestate_path(number)
@@ -593,11 +613,11 @@ def replay_block(job):
     fetched = False
     while True:
         rounds += 1
-        result = run_driver(driver, driver_input(record, prestate, codes))
+        result = run_driver(driver, driver_input(record, prestate, codes), parallel)
         if not result["misses"]:
             break
-        if offline:
-            return number, ["offline prestate incomplete: %d misses" % len(result["misses"])], rounds, 0, (0, 0, [])
+        if offline or parallel is not None:
+            return number, ["offline prestate incomplete: %d misses" % len(result["misses"])], rounds, 0, (0, 0, []), None
         fetch_misses(result["misses"], prestate, codes, number)
         fetched = True
     if fetched:
@@ -607,13 +627,83 @@ def replay_block(job):
         os.replace(temporary, path)
     problems = compare_block(record, result)
     problems += ["prestate unresolved " + item for item in prestate.get("unresolved", [])]
+    measured = None
+    if parallel is not None:
+        measured = result.get("parallel")
+        if measured is None or not measured.get("match"):
+            problems.append("parallel execution differs from serial: %s" % result.get("parallel_error", "output"))
+        else:
+            measured["conflicts"] = result["conflicts"]
+            measured["gas_used"] = int(result.get("gas_used", 0))
     keys = 0
     if check_state and not offline and not result.get("error"):
         state_problems, keys = compare_post_state(number, prestate, codes, result)
         problems += state_problems
     if problems and result.get("natives"):
         problems.insert(0, "touches native precompiles: " + " ".join(result["natives"]))
-    return number, problems, rounds, keys, transaction_tally(record, result)
+    return number, problems, rounds, keys, transaction_tally(record, result), measured
+
+
+def quantile(values, fraction):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))] if ordered else 0
+
+
+def conflict_class(address):
+    if address in FEE_ACCOUNTS:
+        return FEE_ACCOUNTS[address]
+    if address.startswith("b2" + "00" * 9):
+        return "b20-token"
+    return "contract"
+
+
+def parallel_summary(workers, measurements):
+    serial = [row["serial_ns"] for row in measurements]
+    parallel = [row["parallel_ns"] for row in measurements]
+    runs = sum(row["repeat"] for row in measurements)
+    sums = dict((name, sum(row[name] for row in measurements)) for name in SCHED_FIELDS)
+    lines = ["parallel summary: workers=%d blocks=%d best-of=%d" % (
+        workers, len(measurements), measurements[0]["repeat"])]
+    lines.append("  serial   per-block wall p50 %8.1f us  p99 %8.1f us  sum %10.1f ms" % (
+        quantile(serial, 0.5) / 1e3, quantile(serial, 0.99) / 1e3, sum(serial) / 1e6))
+    lines.append("  parallel per-block wall p50 %8.1f us  p99 %8.1f us  sum %10.1f ms" % (
+        quantile(parallel, 0.5) / 1e3, quantile(parallel, 0.99) / 1e3, sum(parallel) / 1e6))
+    ratios = [row["serial_ns"] / max(1, row["parallel_ns"]) for row in measurements]
+    lines.append("  speedup  p50-of-ratios %.2fx  p50/p50 %.2fx  p99/p99 %.2fx  aggregate %.2fx" % (
+        quantile(ratios, 0.5), quantile(serial, 0.5) / max(1, quantile(parallel, 0.5)),
+        quantile(serial, 0.99) / max(1, quantile(parallel, 0.99)), sum(serial) / max(1, sum(parallel))))
+    heavy = sorted(measurements, key=lambda row: -row["gas_used"])[:max(1, len(measurements) // 10)]
+    lines.append("  heaviest decile by gas: serial p50 %.1f us, parallel p50 %.1f us, aggregate speedup %.2fx" % (
+        quantile([row["serial_ns"] for row in heavy], 0.5) / 1e3,
+        quantile([row["parallel_ns"] for row in heavy], 0.5) / 1e3,
+        sum(row["serial_ns"] for row in heavy) / max(1, sum(row["parallel_ns"] for row in heavy))))
+    scheduled = max(1, sums["transactions"])
+    lines.append("  scheduled txs %d over %d runs: executions %.4f/tx, validations %.4f/tx, aborts %.4f/tx, "
+                 "suspensions %.4f/tx, estimate retries %.4f/tx, tainted %.4f/tx, serial fallbacks at commit %.4f/tx" % (
+                     sums["transactions"], runs, sums["executions"] / scheduled, sums["validations"] / scheduled,
+                     sums["aborts"] / scheduled, sums["suspensions"] / scheduled, sums["retries"] / scheduled,
+                     sums["tainted"] / scheduled, sums["fallbacks"] / scheduled))
+    places = {}
+    classes = {}
+    for row in measurements:
+        for address, slot, fields in row["conflicts"]:
+            key = (address, slot if slot != "-" else "account fields %d" % fields)
+            places[key] = places.get(key, 0) + 1
+            kind = conflict_class(address)
+            classes[kind] = classes.get(kind, 0) + 1
+    total = max(1, sum(places.values()))
+    lines.append("  abort causes by class: %s" % " ".join(
+        "%s=%.1f%%" % (kind, 100.0 * count / total) for kind, count in sorted(classes.items(), key=lambda item: -item[1])))
+    by_address = {}
+    for (address, _), count in places.items():
+        by_address[address] = by_address.get(address, 0) + count
+    lines.append("  top conflicting accounts (share of aborts):")
+    for address, count in sorted(by_address.items(), key=lambda item: -item[1])[:12]:
+        lines.append("    %s %5.1f%% %s" % (address, 100.0 * count / total, conflict_class(address)))
+    lines.append("  top conflicting locations (share of aborts):")
+    for (address, slot), count in sorted(places.items(), key=lambda item: -item[1])[:12]:
+        lines.append("    %s %s %5.1f%%" % (address, slot, 100.0 * count / total))
+    return lines
 
 
 def main():
@@ -625,6 +715,8 @@ def main():
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--verbose", type=int, default=12)
+    parser.add_argument("--parallel", type=int)
+    parser.add_argument("--repeat", type=int, default=3)
     arguments = parser.parse_args()
     driver = build_driver()
     index = index_blocks()
@@ -648,15 +740,19 @@ def main():
             print("%d missing block data" % number)
             continue
         jobs.append((driver, index[number], number, arguments.offline, not arguments.no_state_check,
-                     arguments.refresh, use_overlay))
+                     arguments.refresh, use_overlay,
+                     (arguments.parallel, arguments.repeat) if arguments.parallel else None))
     matched = 0
     failed = []
     native = []
     matched_transactions = 0
     total_transactions = 0
     unexplained = []
+    measurements = []
     with multiprocessing.Pool(arguments.jobs) as pool:
-        for number, problems, rounds, keys, tally in pool.imap(replay_block, jobs, chunksize=1):
+        for number, problems, rounds, keys, tally, measured in pool.imap(replay_block, jobs, chunksize=1):
+            if measured is not None and not problems:
+                measurements.append(measured)
             matched_transactions += tally[0]
             total_transactions += tally[1]
             if tally[2] and problems and problems[0].startswith("touches native"):
@@ -679,6 +775,8 @@ def main():
         matched, len(jobs), len(native), failed))
     print("transactions matched %d of %d; mismatched transactions without a native precompile touch: %s" % (
         matched_transactions, total_transactions, unexplained[:40]))
+    if measurements:
+        print("\n".join(parallel_summary(arguments.parallel, measurements)))
     if not arguments.offline and stage_blocks() != stages:
         print("node sync stages moved during the run; prestate fetched in this run is unreliable")
         sys.exit(2)

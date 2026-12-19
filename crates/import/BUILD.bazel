@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "import",
+    proved = False,
+    deps = ["@rattle//library/std", "//crates/sys", "//crates/sysraw", "//crates/coil", "//crates/u256"],
+)
+
+rattle_test(
+    name = "import_test",
+    size = "medium",
+    cc_deps = [],
+    crate = ":import",
+    proved = False,
+)

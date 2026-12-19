@@ -7,3 +7,7 @@ Every crate is proved unless listed here with a reason and an exit plan.
 | sysraw | whole crate | raw mmap/hugepage `Mapping`, `HugeArena`, io_uring setup/enter, O_DIRECT `openat`, affinity, futex, thread names; `std::os::linux` lacks wrappers | upstream wrappers or per-call contracts as axioms; hand-prove `Mapping` bounds |
 | uring | whole crate | raw-pointer + atomic access to kernel-shared ring memory | split SQE encoding into a proved module; hand-prove ring index arithmetic |
 | coil | whole crate | raw frame pointers into hugepage buffer pool, io_uring shared buffers | isolate page codec (safe slices) into a proved module; pool stays unproved |
+| import | whole crate | hugepage scratch slices (sysraw), O_DIRECT bulk page writes, concurrent page allocator | move page encoding to coil's proved codec module once split; allocator behind a proved interface |
+| rootd | whole crate | depends on unproved coil/sysraw (PageBacking, frontier arena) | prove pure `subtrie` module standalone; drop once coil's codec is split out |
+
+`sched` has no unproved scope: scheduler, MV memory and the thread glue (`std::thread::scope`, `Mutex`, `Condvar`, atomics) are Rust-dialect code proved safe. Pinning and futex waits would go through `sysraw` and add a row here.

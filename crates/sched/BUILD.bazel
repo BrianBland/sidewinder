@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "sched",
+    deps = [
+        "@rattle//library/std",
+        "//crates/executor",
+        "//crates/evm",
+        "//crates/types",
+        "//crates/chainspec",
+        "//crates/l1fee",
+        "//crates/u256",
+        "//crates/keccak",
+    ],
+)
+
+rattle_test(
+    name = "sched_test",
+    size = "medium",
+    args = ["300"],
+    crate = ":sched",
+)

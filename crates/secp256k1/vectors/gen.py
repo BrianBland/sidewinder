@@ -20,6 +20,7 @@ GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
 GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
 G = (GX, GY)
 G_WINDOW = 8
+G_FAST_WINDOW = 15
 
 rng = random.Random(0x5EC9256B1)
 
@@ -384,6 +385,35 @@ def emit_consts():
         w("    %s," % limbs((x * BETA % P) | (y << 256), 8))
     w("];")
     with open(os.path.join(CRATE, "src", "consts.rs"), "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def odd_multiples_of(base, size):
+    odd = []
+    twice = add(base, base)
+    cur = base
+    for _ in range(size):
+        odd.append(cur)
+        cur = add(cur, twice)
+    return odd
+
+
+def emit_g_table():
+    size = 1 << (G_FAST_WINDOW - 2)
+    assert size * 8 <= 65536
+    high = mul(2**128, G)
+    out = []
+    w = out.append
+    w("pub const G_FAST_WINDOW: u32 = %d;" % G_FAST_WINDOW)
+    w("pub const G_FAST_TABLE_SIZE: usize = %d;" % size)
+    for name, base in (("G_ODD", G), ("G128_ODD", high)):
+        odd = odd_multiples_of(base, size)
+        assert odd[5] == mul(11, base) and odd[size - 1] == mul(2 * size - 1, base)
+        w("pub static %s: [[u64; 8]; %d] = [" % (name, size))
+        for x, y in odd:
+            w("    %s," % limbs(x | (y << 256), 8))
+        w("];")
+    with open(os.path.join(CRATE, "src", "g_table.rs"), "w") as f:
         f.write("\n".join(out) + "\n")
 
 
@@ -833,6 +863,7 @@ def main():
     anchors()
     check_glv()
     emit_consts()
+    emit_g_table()
     sign_table, signed = sign_cases()
     parts = [
         field_cases(),

@@ -101,6 +101,20 @@ pub struct BlockContext {
     pub l1_info: Option<L1BlockInfo>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FeeCredits {
+    pub tip: U256,
+    pub l1: U256,
+    pub base: U256,
+    pub operator: U256,
+}
+
+impl FeeCredits {
+    pub fn none() -> FeeCredits {
+        FeeCredits { tip: U256::ZERO, l1: U256::ZERO, base: U256::ZERO, operator: U256::ZERO }
+    }
+}
+
 pub struct TxOutcome {
     pub success: bool,
     pub gas_used: u64,
@@ -312,11 +326,45 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
     block_gas_remaining: u64,
     block_da_footprint_remaining: u64,
 ) -> Result<TxOutcome, TxError> {
+    match execute_with_fees(
+        machine,
+        journal,
+        context,
+        natives,
+        tx,
+        sender,
+        block_gas_remaining,
+        block_da_footprint_remaining,
+        false,
+    ) {
+        Ok((outcome, _)) => Ok(outcome),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
+    credit(journal, coinbase, fees.tip);
+    credit(journal, &chainspec::L1_FEE_VAULT, fees.l1);
+    credit(journal, &chainspec::BASE_FEE_VAULT, fees.base);
+    credit(journal, &chainspec::OPERATOR_FEE_VAULT, fees.operator);
+}
+
+pub fn execute_with_fees<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    natives: &N,
+    tx: &Transaction,
+    sender: &Address,
+    block_gas_remaining: u64,
+    block_da_footprint_remaining: u64,
+    defer_fee_credits: bool,
+) -> Result<(TxOutcome, Option<FeeCredits>), TxError> {
     if tx.gas_limit > block_gas_remaining {
         return Err(TxError::GasLimitAboveBlockRemainder);
     }
     if tx.is_deposit() {
-        return Ok(execute_deposit(machine, journal, context, natives, tx));
+        return Ok((execute_deposit(machine, journal, context, natives, tx), None));
     }
     match tx.tx_type {
         TxType::Eip4844 => return Err(TxError::UnsupportedType),
@@ -466,25 +514,31 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
     } else {
         U256::ZERO
     };
-    credit(journal, &context.block.coinbase, tip_amount);
-    credit(journal, &chainspec::L1_FEE_VAULT, l1_cost);
-    credit(journal, &chainspec::BASE_FEE_VAULT, base_fee_amount);
-    credit(journal, &chainspec::OPERATOR_FEE_VAULT, operator_amount);
+    let fees = FeeCredits { tip: tip_amount, l1: l1_cost, base: base_fee_amount, operator: operator_amount };
+    let deferred = if defer_fee_credits {
+        Some(fees)
+    } else {
+        credit_fees(journal, &context.block.coinbase, &fees);
+        None
+    };
     let logs = if success { journal.take_logs() } else { Vec::new() };
     if !success {
         let _ = journal.take_logs();
     }
     journal.end_tx();
-    Ok(TxOutcome {
-        success,
-        gas_used,
-        da_footprint,
-        logs,
-        deposit_nonce: None,
-        deposit_receipt_version: None,
-        created_address: result.created_address,
-        output: result.output,
-    })
+    Ok((
+        TxOutcome {
+            success,
+            gas_used,
+            da_footprint,
+            logs,
+            deposit_nonce: None,
+            deposit_receipt_version: None,
+            created_address: result.created_address,
+            output: result.output,
+        },
+        deferred,
+    ))
 }
 
 fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {

@@ -1,0 +1,392 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+
+use evm::AccountInfo;
+use evm::Address;
+use evm::Bytecode;
+use evm::Database;
+use evm::ReadSet;
+use evm::B256;
+use executor::account_read_holds;
+use executor::AccountWrite;
+use executor::FeeCredits;
+use u256::U256;
+
+use crate::memory::compose;
+use crate::memory::location_address;
+use crate::memory::Location;
+use crate::memory::Shard;
+use crate::state::load_code;
+use crate::state::StateReader;
+
+pub const SHARD_COUNT: usize = 64;
+
+pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub fn shard_of(address: &Address) -> usize {
+    let mixed = (address[0] as usize)
+        ^ ((address[7] as usize) << 1)
+        ^ ((address[13] as usize) << 2)
+        ^ ((address[18] as usize) << 3)
+        ^ ((address[19] as usize) << 4);
+    (mixed ^ (mixed >> 6)) % SHARD_COUNT
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Conflict {
+    pub address: Address,
+    pub slot: Option<U256>,
+    pub fields: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Check {
+    Holds,
+    Fails(Conflict),
+    Blocked(u32, Conflict),
+}
+
+pub struct AccountResolution {
+    pub info: Option<AccountInfo>,
+    pub estimates: u8,
+    pub blocker: u32,
+    pub missing: bool,
+}
+
+pub struct SlotResolution {
+    pub value: U256,
+    pub blocker: Option<u32>,
+    pub missing: bool,
+}
+
+pub struct Memory {
+    shards: Vec<Mutex<Shard>>,
+    cleared: AtomicU32,
+    codes: Mutex<Vec<(B256, Vec<u8>)>>,
+}
+
+impl Memory {
+    pub fn new() -> Memory {
+        let mut shards: Vec<Mutex<Shard>> = Vec::with_capacity(SHARD_COUNT);
+        let mut index: usize = 0;
+        while index < SHARD_COUNT {
+            shards.push(Mutex::new(Shard::new()));
+            index += 1;
+        }
+        Memory { shards, cleared: AtomicU32::new(0), codes: Mutex::new(Vec::new()) }
+    }
+
+    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> AccountResolution {
+        let view = {
+            let shard = locked(&self.shards[shard_of(address)]);
+            shard.account(address, tx)
+        };
+        let (known, missing) = match base.account(address) {
+            Some(found) => (found, false),
+            None => (None, true),
+        };
+        match view {
+            Some(view) => {
+                let overridden = match (view.balance, view.nonce, view.code) {
+                    (Some(_), Some(_), Some(_)) => true,
+                    _ => false,
+                };
+                AccountResolution {
+                    info: compose(known, &view),
+                    estimates: view.estimates,
+                    blocker: view.blocker,
+                    missing: missing && !overridden,
+                }
+            }
+            None => AccountResolution { info: known, estimates: 0, blocker: 0, missing },
+        }
+    }
+
+    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> SlotResolution {
+        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
+        let view = {
+            let shard = locked(&self.shards[shard_of(address)]);
+            shard.slot(address, key, tx, check_cleared)
+        };
+        match view.value {
+            Some(value) => SlotResolution { value, blocker: view.blocker, missing: false },
+            None => match base.storage(address, key) {
+                Some(value) => SlotResolution { value, blocker: None, missing: false },
+                None => SlotResolution { value: U256::ZERO, blocker: None, missing: true },
+            },
+        }
+    }
+
+    pub fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        let codes = locked(&self.codes);
+        let mut index: usize = 0;
+        while index < codes.len() {
+            if codes[index].0 == *code_hash {
+                let mut bytes: Vec<u8> = Vec::with_capacity(codes[index].1.len());
+                bytes.extend_from_slice(codes[index].1.as_slice());
+                return Some(bytes);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn record(
+        &self,
+        tx: u32,
+        round: u32,
+        writes: &[AccountWrite],
+        codes: &[(B256, Vec<u8>)],
+        credits: &[(Address, U256)],
+        locations: &mut Vec<Location>,
+    ) -> bool {
+        let mut fresh = false;
+        if codes.len() != 0 {
+            let mut known = locked(&self.codes);
+            let mut index: usize = 0;
+            while index < codes.len() {
+                let mut bytes: Vec<u8> = Vec::with_capacity(codes[index].1.len());
+                bytes.extend_from_slice(codes[index].1.as_slice());
+                known.push((codes[index].0, bytes));
+                index += 1;
+            }
+        }
+        let mut index: usize = 0;
+        while index < writes.len() {
+            let write = &writes[index];
+            if write.cleared {
+                let _ = self.cleared.fetch_add(1, Ordering::AcqRel);
+            }
+            let mut shard = locked(&self.shards[shard_of(&write.address)]);
+            if shard.record(tx, round, write, locations) {
+                fresh = true;
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < credits.len() {
+            let (address, amount) = credits[index];
+            let mut shard = locked(&self.shards[shard_of(&address)]);
+            if shard.credit(tx, round, &address, amount, locations) {
+                fresh = true;
+            }
+            index += 1;
+        }
+        fresh
+    }
+
+    pub fn mark(&self, tx: u32, locations: &[Location]) {
+        let mut index: usize = 0;
+        while index < locations.len() {
+            let address = location_address(&locations[index]);
+            let mut shard = locked(&self.shards[shard_of(&address)]);
+            shard.mark(tx, &locations[index]);
+            index += 1;
+        }
+    }
+
+    pub fn sweep(&self, tx: u32, round: u32, locations: &[Location]) {
+        let mut index: usize = 0;
+        while index < locations.len() {
+            let address = location_address(&locations[index]);
+            let mut shard = locked(&self.shards[shard_of(&address)]);
+            shard.sweep(tx, round, &locations[index]);
+            index += 1;
+        }
+    }
+
+    pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, tx: u32, only_blockers: bool) -> Check {
+        let mut index: usize = 0;
+        while index < reads.accounts.len() {
+            let read = &reads.accounts[index];
+            let now = self.resolve_account(base, &read.address, tx);
+            let conflict = Conflict { address: read.address, slot: None, fields: read.fields };
+            if (now.estimates & read.fields) != 0 {
+                return Check::Blocked(now.blocker, conflict);
+            }
+            if !only_blockers && !account_read_holds(&read.info, &now.info, read.fields) {
+                return Check::Fails(conflict);
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < reads.storage.len() {
+            let read = &reads.storage[index];
+            let now = self.resolve_slot(base, &read.address, &read.slot, tx);
+            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0 };
+            match now.blocker {
+                Some(blocker) => return Check::Blocked(blocker, conflict),
+                None => {}
+            }
+            if !only_blockers && now.value != read.value {
+                return Check::Fails(conflict);
+            }
+            index += 1;
+        }
+        Check::Holds
+    }
+}
+
+pub fn merge_credits(coinbase: &Address, fees: &Option<FeeCredits>) -> Vec<(Address, U256)> {
+    let mut credits: Vec<(Address, U256)> = Vec::new();
+    let fees = match fees {
+        Some(fees) => fees,
+        None => return credits,
+    };
+    let targets: [(Address, U256); 4] = [
+        (*coinbase, fees.tip),
+        (chainspec::L1_FEE_VAULT, fees.l1),
+        (chainspec::BASE_FEE_VAULT, fees.base),
+        (chainspec::OPERATOR_FEE_VAULT, fees.operator),
+    ];
+    let mut index: usize = 0;
+    while index < 4 {
+        let (address, amount) = targets[index];
+        if !amount.is_zero() {
+            let mut merged = false;
+            let mut at: usize = 0;
+            while at < credits.len() {
+                if credits[at].0 == address {
+                    credits[at].1 = credits[at].1.add(amount);
+                    merged = true;
+                }
+                at += 1;
+            }
+            if !merged {
+                credits.push((address, amount));
+            }
+        }
+        index += 1;
+    }
+    credits
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hit {
+    pub address: Address,
+    pub estimates: u8,
+    pub storage: bool,
+    pub blocker: u32,
+}
+
+pub struct View<'a, S> {
+    memory: &'a Memory,
+    base: &'a S,
+    tx: u32,
+    codes: HashMap<B256, Rc<Bytecode>>,
+    empty: Rc<Bytecode>,
+    pub missing: u32,
+    pub hits: Vec<Hit>,
+}
+
+impl<'a, S: StateReader> View<'a, S> {
+    pub fn new(memory: &'a Memory, base: &'a S) -> View<'a, S> {
+        View {
+            memory,
+            base,
+            tx: 0,
+            codes: HashMap::new(),
+            empty: Rc::new(Bytecode::empty()),
+            missing: 0,
+            hits: Vec::new(),
+        }
+    }
+
+    pub fn begin(&mut self, tx: u32) {
+        self.tx = tx;
+        self.missing = 0;
+        self.hits.clear();
+    }
+
+    pub fn blocker(&self, reads: &ReadSet) -> Option<u32> {
+        let mut index: usize = 0;
+        while index < self.hits.len() {
+            let hit = &self.hits[index];
+            if hit.storage {
+                return Some(hit.blocker);
+            }
+            let mut at: usize = 0;
+            while at < reads.accounts.len() {
+                if reads.accounts[at].address == hit.address && (reads.accounts[at].fields & hit.estimates) != 0 {
+                    return Some(hit.blocker);
+                }
+                at += 1;
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
+impl<'a, S: StateReader> Database for View<'a, S> {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        let resolved = self.memory.resolve_account(self.base, address, self.tx);
+        if resolved.missing {
+            self.missing += 1;
+        }
+        if resolved.estimates != 0 {
+            self.hits.push(Hit {
+                address: *address,
+                estimates: resolved.estimates,
+                storage: false,
+                blocker: resolved.blocker,
+            });
+        }
+        resolved.info
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        match load_code(self.base, &mut self.codes, &self.empty, code_hash) {
+            Some(code) => return code,
+            None => {}
+        }
+        match self.memory.code(code_hash) {
+            Some(bytes) => {
+                let code = Rc::new(Bytecode::new(bytes.as_slice()));
+                self.codes.insert(*code_hash, Rc::clone(&code));
+                code
+            }
+            None => {
+                self.missing += 1;
+                Rc::clone(&self.empty)
+            }
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx);
+        if resolved.missing {
+            self.missing += 1;
+        }
+        match resolved.blocker {
+            Some(blocker) => {
+                self.hits.push(Hit { address: *address, estimates: 0, storage: true, blocker });
+            }
+            None => {}
+        }
+        resolved.value
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        match self.base.block_hash(number) {
+            Some(hash) => hash,
+            None => {
+                self.missing += 1;
+                [0u8; 32]
+            }
+        }
+    }
+
+    fn has_storage(&mut self, _address: &Address) -> bool {
+        false
+    }
+}

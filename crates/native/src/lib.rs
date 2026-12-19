@@ -15,7 +15,7 @@ mod tests;
 mod vectors;
 
 use chainspec::{ChainConfig, Feature, Fork};
-use evm::{Address, Database, Env, Journal, NativeCall, NativeSet, PrecompileResult, PrecompileStatus, Spec};
+use evm::{Address, Database, Env, Journal, NativeCall, NativeResult, NativeSet, PrecompileResult, PrecompileStatus, Spec};
 use u256::U256;
 
 pub use crate::ctx::{NativeOutcome, NativeStatus};
@@ -186,5 +186,36 @@ impl NativeSet for BaseNatives {
             NativeStatus::Fatal => PrecompileStatus::Failure,
         };
         PrecompileResult { status, gas_used: outcome.gas_used, output: outcome.output }
+    }
+
+    fn prewarmed(&self, address: &Address) -> bool {
+        let warm = self.warm_addresses();
+        let mut index: usize = 0;
+        while index < warm.len() {
+            if warm[index] == *address {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn run_native<D: Database>(&self, journal: &mut Journal<D>, env: &Env, _spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
+        let request = NativeRequest {
+            target: call.target,
+            storage_address: call.address,
+            caller: call.caller,
+            value: call.value,
+            is_static: call.is_static,
+            gas_limit: call.gas_limit,
+        };
+        let outcome = self.execute(journal, env, &request, input);
+        let status = match outcome.status {
+            NativeStatus::Success => PrecompileStatus::Success,
+            NativeStatus::Revert => PrecompileStatus::Revert,
+            NativeStatus::OutOfGas => PrecompileStatus::OutOfGas,
+            NativeStatus::Fatal => PrecompileStatus::Failure,
+        };
+        NativeResult { status, gas_used: outcome.gas_used, gas_refund: outcome.gas_refund, output: outcome.output }
     }
 }

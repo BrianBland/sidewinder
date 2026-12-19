@@ -48,7 +48,7 @@ def build_driver(unchecked):
              'name = "poolsim_driver"', 'path = "%s"' % os.path.join(ROOT, "tools", "poolsim", "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["poolsim", "builder", "executor", "evm", "chainspec", "u256", "types"]]
+              for dep in ["poolsim", "builder", "executor", "evm", "chainspec", "u256", "types", "sched"]]
     open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["poolsim_driver"]) + "]", "",
@@ -229,6 +229,16 @@ def summarize(rows, label):
         total(good, "veto_native"), total(good, "veto_state"), quantile([row["rounds"] for row in good], 0.5),
         quantile([row["rounds"] for row in good], 0.99), max(row["rounds"] for row in good)))
     lines.append("  re-execution identical: %d of %d" % (count, count))
+    if total(good, "s_spec_planned"):
+        planned = total(good, "s_spec_planned")
+        speculate = [row["s_ns_speculate"] for row in good]
+        lines.append("  speculation: planned %.1f/block, executions %.3f/planned, aborts %.3f/planned, tainted %.3f/planned, "
+                     "committed %.3f/included, stale at commit %.3f/planned; speculate stage p50 %.1f us p99 %.1f us" % (
+                         planned / count, total(good, "s_spec_executions") / planned,
+                         total(good, "s_spec_aborts") / planned, total(good, "s_spec_tainted") / planned,
+                         total(good, "s_spec_committed") / max(1, total(good, "s_included")),
+                         total(good, "s_spec_stale") / planned, quantile(speculate, 0.5) / 1e3,
+                         quantile(speculate, 0.99) / 1e3))
     lines.append("sim mode stage wall time:")
     lines += stage_table(good, "s_")
     return lines
@@ -248,13 +258,16 @@ def main():
     parser.add_argument("--gas-limit-cap", type=int)
     parser.add_argument("--unchecked", action="store_true")
     parser.add_argument("--label", default="run")
+    parser.add_argument("--parallel", type=int, default=0)
+    parser.add_argument("--budget-percent", type=int, default=200)
     arguments = parser.parse_args()
     driver = build_driver(arguments.unchecked)
     fill_cache(arguments.first - 1, arguments.last + arguments.lookahead)
     command = [driver, CACHE, os.path.join(PRESTATE, "code"), str(arguments.first), str(arguments.last),
                str(arguments.lookahead), str(arguments.jitter_ms), str(arguments.seal_offset_ms), str(arguments.seed),
                "all" if arguments.all_visible else "window", arguments.order, str(arguments.repeat),
-               str(arguments.gas_limit_cap) if arguments.gas_limit_cap else "-"]
+               str(arguments.gas_limit_cap) if arguments.gas_limit_cap else "-", str(arguments.parallel),
+               str(arguments.budget_percent)]
     done = subprocess.run(command, stdout=subprocess.PIPE, check=True)
     text = done.stdout.decode()
     open(os.path.join(WORK, "%s.log" % arguments.label), "w").write(text)

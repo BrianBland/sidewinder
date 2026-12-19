@@ -1,0 +1,134 @@
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
+crates_dir = os.path.join(root, "crates")
+default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewinder-node"))
+default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
+default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
+default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
+DIRECT = ["chainspec", "discv5", "elnet", "ethwire", "evm", "keccak", "native", "node", "sys", "u256"]
+
+
+def deps_of(name):
+    text = open(os.path.join(crates_dir, name, "BUILD.bazel")).read()
+    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
+
+
+def closure(names):
+    seen = set()
+    todo = list(names)
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        todo.extend(deps_of(name))
+    return sorted(seen)
+
+
+def build(work):
+    build_dir = os.path.join(work, "build")
+    members = closure(DIRECT)
+    for name in members:
+        d = os.path.join(build_dir, name)
+        os.makedirs(d, exist_ok=True)
+        lines = ["[package]", f'name = "{name}"', 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
+                 f'path = "{os.path.join(crates_dir, name, "src", "lib.rs")}"', "", "[dependencies]"]
+        lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in deps_of(name)]
+        lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
+        open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    d = os.path.join(build_dir, "node_driver")
+    os.makedirs(d, exist_ok=True)
+    lines = ["[package]", 'name = "node_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
+             'name = "node_driver"', f'path = "{os.path.join(here, "driver.rs")}"', "", "[dependencies]"]
+    lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in DIRECT]
+    open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members + ["node_driver"]) + "]", "",
+          "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'panic = "abort"', ""]
+    open(os.path.join(build_dir, "Cargo.toml"), "w").write("\n".join(ws))
+    env = dict(os.environ)
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
+    env["RUSTFLAGS"] = "-C target-cpu=native -A warnings"
+    r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
+    if r.returncode != 0:
+        sys.exit("node: driver build failed")
+    return os.path.join(build_dir, "target", "release", "node_driver")
+
+
+def call(rpc, method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    request = urllib.request.Request(rpc, body, {"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        out = json.load(response)
+    if "error" in out:
+        sys.exit(method + " failed: " + json.dumps(out["error"]))
+    return out["result"]
+
+
+def enodes(path, start, end):
+    if not os.path.exists(path):
+        return []
+    text = open(path).read()
+    if start:
+        text = text[text.find(start):text.find(end)]
+    return re.findall(r"enode://[0-9a-f]{128}@[0-9.]+:[0-9]+", text)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--work", default=default_work)
+    parser.add_argument("--rpc", default=default_rpc)
+    parser.add_argument("--anchor", type=int, default=0)
+    parser.add_argument("--count", type=int, default=2000)
+    parser.add_argument("--duration", type=int, default=600)
+    parser.add_argument("--log", default="")
+    parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+    driver = build(args.work)
+    if args.build_only:
+        print(driver)
+        return
+    stages = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
+    if stages["Execution"] != stages["AccountHashing"] or stages["Execution"] != stages["StorageHashing"]:
+        sys.exit("oracle plain state is moving: %r" % stages)
+    anchor = args.anchor or stages["Execution"]
+    if anchor != stages["Execution"]:
+        sys.exit("oracle plain state is at %d, not at anchor %d" % (stages["Execution"], anchor))
+    header = call(args.rpc, "eth_getBlockByNumber", [hex(anchor), False])
+    host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1")
+    command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
+               "--anchor-timestamp", str(int(header["timestamp"], 16)), "--count", str(args.count),
+               "--duration-ms", str(args.duration * 1000)]
+    if args.quiet:
+        command.append("--quiet")
+    for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
+        command += ["--bootnode", enode]
+    for enode in enodes(default_compose, "", ""):
+        command += ["--peer", enode]
+    print("anchor %d %s state %s" % (anchor, header["hash"], header["stateRoot"]))
+    sys.stdout.flush()
+    log = open(args.log, "w") if args.log else None
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    for line in process.stdout:
+        if log is not None:
+            log.write(line)
+        if not line.startswith("E\t") or "ok" not in line.rstrip("\n").split("\t")[-1:]:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    process.wait()
+    after = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
+    print("oracle execution stage after run: %d (%s)" % (after["Execution"], "stable" if after["Execution"] == anchor else "MOVED"))
+    sys.exit(process.returncode)
+
+
+if __name__ == "__main__":
+    main()

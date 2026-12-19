@@ -9,6 +9,7 @@ use evm::B256;
 use executor::BlockExecutor;
 use executor::BlockInput;
 use executor::ExecutedReceipt;
+use executor::Speculation;
 use executor::TxError;
 use executor::TX_GAS_LIMIT_CAP;
 use l1fee::L1BlockInfo;
@@ -34,6 +35,61 @@ pub struct NoClock;
 impl Clock for NoClock {
     fn nanos(&self) -> u64 {
         0
+    }
+}
+
+pub struct SpeculationStats {
+    pub planned: u32,
+    pub workers: u32,
+    pub executions: u32,
+    pub aborts: u32,
+    pub suspensions: u32,
+    pub tainted: u32,
+    pub committed: u32,
+    pub stale: u32,
+}
+
+impl SpeculationStats {
+    pub fn none() -> SpeculationStats {
+        SpeculationStats {
+            planned: 0,
+            workers: 0,
+            executions: 0,
+            aborts: 0,
+            suspensions: 0,
+            tainted: 0,
+            committed: 0,
+            stale: 0,
+        }
+    }
+}
+
+pub trait Speculator<D, N> {
+    fn budget(&self, gas_remaining: u64) -> u64;
+    fn speculate(
+        &self,
+        executor: &BlockExecutor<'_, D, N>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        stats: &mut SpeculationStats,
+    ) -> Vec<Option<Speculation>>;
+}
+
+pub struct NoSpeculation;
+
+impl<D, N> Speculator<D, N> for NoSpeculation {
+    fn budget(&self, _gas_remaining: u64) -> u64 {
+        0
+    }
+
+    fn speculate(
+        &self,
+        _executor: &BlockExecutor<'_, D, N>,
+        _transactions: &[&[u8]],
+        _senders: &[Address],
+        _stats: &mut SpeculationStats,
+    ) -> Vec<Option<Speculation>> {
+        Vec::new()
     }
 }
 
@@ -98,6 +154,7 @@ pub struct StageNanos {
     pub seal: u64,
     pub seal_finish: u64,
     pub seal_transactions_root: u64,
+    pub speculate: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +175,7 @@ pub struct BuildStats {
     pub pool_gas_used: u64,
     pub stages: StageNanos,
     pub fees: FeeTotals,
+    pub speculation: SpeculationStats,
 }
 
 impl BuildStats {
@@ -214,8 +272,17 @@ fn empty_stats() -> BuildStats {
         included: 0,
         unreached: 0,
         pool_gas_used: 0,
-        stages: StageNanos { pre: 0, plan: 0, exec: 0, seal: 0, seal_finish: 0, seal_transactions_root: 0 },
+        stages: StageNanos {
+            pre: 0,
+            plan: 0,
+            exec: 0,
+            seal: 0,
+            seal_finish: 0,
+            seal_transactions_root: 0,
+            speculate: 0,
+        },
         fees: FeeTotals { priority: U256::ZERO, base: U256::ZERO, l1: U256::ZERO, operator: U256::ZERO },
+        speculation: SpeculationStats::none(),
     }
 }
 
@@ -257,6 +324,21 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
 
 pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
     config: &ChainConfig,
+    db: D,
+    natives: &N,
+    gate: &G,
+    roots: &mut R,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+) -> BuildResult<D> {
+    build_with(config, db, natives, gate, roots, clock, parent, attributes, pool, settings, &NoSpeculation)
+}
+
+pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock, P: Speculator<D, N>>(
+    config: &ChainConfig,
     mut db: D,
     natives: &N,
     gate: &G,
@@ -266,6 +348,7 @@ pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
     attributes: &PayloadAttributes,
     pool: &mut Pool,
     settings: &BuildSettings,
+    speculator: &P,
 ) -> BuildResult<D> {
     let mut stats = empty_stats();
     let fork = config.fork_at(attributes.timestamp);
@@ -412,6 +495,28 @@ pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
     let da_footprint_active = fork.has(Feature::DaFootprint);
     let mut included: Vec<u32> = Vec::new();
     let mut vetoed: Option<(u32, RejectReason)> = None;
+    let mut speculations: Vec<Option<Speculation>> = Vec::new();
+    let mut speculation_of: Vec<u32> = Vec::new();
+    let budget = if use_pool { speculator.budget(gas_limit.saturating_sub(block_executor.gas_used())) } else { 0 };
+    if budget != 0 {
+        let plan = pool.plan(&context, budget);
+        if plan.len() != 0 {
+            let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
+            let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
+            speculation_of.resize(pool.len(), 0xffff_ffff);
+            let mut at: usize = 0;
+            while at < plan.len() {
+                raws.push(pool.raw(plan[at]));
+                senders.push(pool.candidate(plan[at]).sender);
+                speculation_of[plan[at] as usize] = at as u32;
+                at += 1;
+            }
+            stats.speculation.planned = plan.len() as u32;
+            speculations =
+                speculator.speculate(&block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
+        }
+        stats.stages.speculate = clock.nanos() - exec_started;
+    }
     loop {
         if gas_limit.saturating_sub(block_executor.gas_used()) < MIN_TRANSACTION_GAS {
             break;
@@ -453,12 +558,34 @@ pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
             None => {}
         }
         let sender = pool.candidate(id).sender;
+        let mut speculation: Option<Speculation> = None;
+        if (id as usize) < speculation_of.len() {
+            let position = speculation_of[id as usize] as usize;
+            if position < speculations.len() {
+                speculation = std::mem::replace(&mut speculations[position], None);
+            }
+        }
         gate.begin();
-        match block_executor.execute(pool.raw(id), Some(&sender)) {
-            Ok(()) => {}
-            Err(error) => {
-                pool.reject_head(chain, reason_for(error), &context, &mut counters);
-                continue;
+        let committed = match speculation {
+            Some(speculation) => {
+                let applied = block_executor.commit(speculation);
+                if applied {
+                    stats.speculation.committed += 1;
+                } else {
+                    stats.speculation.stale += 1;
+                }
+                applied
+            }
+            None => false,
+        };
+        if !committed {
+            gate.begin();
+            match block_executor.execute(pool.raw(id), Some(&sender)) {
+                Ok(()) => {}
+                Err(error) => {
+                    pool.reject_head(chain, reason_for(error), &context, &mut counters);
+                    continue;
+                }
             }
         }
         stats.executed += 1;

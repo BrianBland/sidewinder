@@ -1,0 +1,1206 @@
+use crate::subtrie::{
+    combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, prefix_end, prefix_of, prefix_start, root_of,
+    root_of_ref, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
+};
+use crate::table::{Table, TrieState};
+use coil::changes::{AccountChange, SlotChange};
+use coil::codec::{checksum, compare, get_u64, put_u64};
+use coil::io::{path, read_full, write_all};
+use coil::{AccountValue, ChangeSet, Frontier, Store, EMPTY_STORAGE_ROOT};
+use keccak::keccak256_batch;
+use std::cmp::Ordering;
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR};
+use sysraw::PageBacking;
+use trie::{encode_extension, NodeRef, EMPTY_ROOT};
+
+const SIDECAR_MAGIC: u64 = 0x3144_544f_4f52_5753;
+const SIDECAR_FIXED: usize = 120;
+const TABLE_ENTRY: usize = 48;
+const FREE_ENTRY: usize = 8;
+const HASH_LANES: usize = 64;
+const ACCOUNT_BATCH: usize = 1 << 16;
+const MODE_DELETE: u8 = 0;
+const MODE_SET: u8 = 1;
+const MODE_INHERIT: u8 = 2;
+const NO_CHANGE: usize = 0xffff_ffff_ffff_ffff;
+const UNLIMITED: u64 = 0xffff_ffff_ffff_ffff;
+const ZERO_KEY: [u8; 32] = [0u8; 32];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Store(coil::Error),
+    Trie(trie::Error),
+    InvalidChange,
+    OrphanStorage,
+    RootMismatch,
+    Corrupt,
+    Poisoned,
+}
+
+fn key_order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
+    let order = compare(left.as_slice(), right.as_slice());
+    if order < 0 {
+        Ordering::Less
+    } else if order > 0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn stored<T>(result: Result<T, coil::Error>) -> Result<T, Error> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(Error::Store(error)),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub account_leaves: u64,
+    pub storage_leaves: u64,
+    pub arena_bytes: usize,
+    pub backing: PageBacking,
+    pub account_hint: u64,
+    pub eager_storage: bool,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config {
+            account_leaves: 32,
+            storage_leaves: 32,
+            arena_bytes: 1 << 30,
+            backing: PageBacking::Transparent,
+            account_hint: 0,
+            eager_storage: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stats {
+    pub slots_refreshed: u64,
+    pub leaves_scanned: u64,
+    pub leaves_hashed: u64,
+    pub nodes_hashed: u64,
+    pub chain_recomputes: u64,
+    pub whole_recomputes: u64,
+    pub fills: u64,
+    pub collapses: u64,
+    pub storage_tries: u64,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        Stats {
+            slots_refreshed: 0,
+            leaves_scanned: 0,
+            leaves_hashed: 0,
+            nodes_hashed: 0,
+            chain_recomputes: 0,
+            whole_recomputes: 0,
+            fills: 0,
+            collapses: 0,
+            storage_tries: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StorageBuild {
+    pub tries: u64,
+    pub tracked: u64,
+    pub slots: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AccountOverlay {
+    key: [u8; 32],
+    mode: u8,
+    value: AccountValue,
+    root: [u8; 32],
+    has_root: bool,
+    result: Option<AccountValue>,
+    changed: bool,
+    orphan: bool,
+    change: usize,
+    slot_start: usize,
+    slot_end: usize,
+}
+
+enum Source<'a> {
+    Accounts(&'a mut [AccountOverlay]),
+    Storage(&'a [u8; 32], &'a [SlotChange]),
+}
+
+impl<'a> Source<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Accounts(overlay) => overlay.len(),
+            Source::Storage(_, slots) => slots.len(),
+        }
+    }
+
+    fn key(&self, index: usize) -> [u8; 32] {
+        match self {
+            Source::Accounts(overlay) => overlay[index].key,
+            Source::Storage(_, slots) => slots[index].slot_key,
+        }
+    }
+
+    fn lower_bound(&self, key: &[u8; 32]) -> usize {
+        let mut low = 0usize;
+        let mut high = self.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let probe = self.key(middle);
+            if compare(probe.as_slice(), key.as_slice()) < 0 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+}
+
+fn resolve(entry: &mut AccountOverlay, old: Option<&AccountValue>) -> Option<AccountValue> {
+    let out = if entry.mode == MODE_DELETE {
+        None
+    } else if entry.mode == MODE_SET {
+        let mut value = entry.value;
+        value.storage_root = if entry.has_root {
+            entry.root
+        } else {
+            match old {
+                Some(current) => current.storage_root,
+                None => EMPTY_STORAGE_ROOT,
+            }
+        };
+        Some(value)
+    } else {
+        match old {
+            Some(current) => {
+                let mut value = *current;
+                if entry.has_root {
+                    value.storage_root = entry.root;
+                }
+                Some(value)
+            }
+            None => {
+                if entry.has_root && entry.root != EMPTY_STORAGE_ROOT {
+                    entry.orphan = true;
+                }
+                None
+            }
+        }
+    };
+    entry.result = out;
+    entry.changed = match (old, &out) {
+        (Some(current), Some(fresh)) => *current != *fresh,
+        (None, None) => false,
+        _ => true,
+    };
+    out
+}
+
+fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
+    store: &mut Store,
+    source: &mut Source,
+    start: &[u8; 32],
+    end: Option<&[u8; 32]>,
+    leaf: &mut Vec<u8>,
+    mut sink: F,
+) -> Result<u64, Error> {
+    let mut at = source.lower_bound(start);
+    let stop = match end {
+        Some(end) => source.lower_bound(end),
+        None => source.len(),
+    };
+    let mut before = 0u64;
+    let mut live = true;
+    match source {
+        Source::Accounts(overlay) => {
+            stored(store.scan_accounts(start, end, |key, value| {
+                before += 1;
+                while at < stop && compare(overlay[at].key.as_slice(), key.as_slice()) < 0 {
+                    if let Some(fresh) = resolve(&mut overlay[at], None) {
+                        leaf.clear();
+                        encode_account_leaf(leaf, &fresh);
+                        if !sink(&overlay[at].key, leaf.as_slice()) {
+                            live = false;
+                            return false;
+                        }
+                    }
+                    at += 1;
+                }
+                leaf.clear();
+                if at < stop && overlay[at].key == *key {
+                    let merged = resolve(&mut overlay[at], Some(value));
+                    at += 1;
+                    match merged {
+                        Some(fresh) => encode_account_leaf(leaf, &fresh),
+                        None => return true,
+                    }
+                } else {
+                    encode_account_leaf(leaf, value);
+                }
+                live = sink(key, leaf.as_slice());
+                live
+            }))?;
+            while live && at < stop {
+                if let Some(fresh) = resolve(&mut overlay[at], None) {
+                    leaf.clear();
+                    encode_account_leaf(leaf, &fresh);
+                    live = sink(&overlay[at].key, leaf.as_slice());
+                }
+                at += 1;
+            }
+        }
+        Source::Storage(account_key, slots) => {
+            stored(store.scan_storage(account_key, start, end, |key, value| {
+                before += 1;
+                while at < stop && compare(slots[at].slot_key.as_slice(), key.as_slice()) < 0 {
+                    if !slots[at].value.is_zero() {
+                        leaf.clear();
+                        encode_slot_leaf(leaf, slots[at].value);
+                        if !sink(&slots[at].slot_key, leaf.as_slice()) {
+                            live = false;
+                            return false;
+                        }
+                    }
+                    at += 1;
+                }
+                leaf.clear();
+                if at < stop && slots[at].slot_key == *key {
+                    let fresh = slots[at].value;
+                    at += 1;
+                    if fresh.is_zero() {
+                        return true;
+                    }
+                    encode_slot_leaf(leaf, fresh);
+                } else {
+                    encode_slot_leaf(leaf, value);
+                }
+                live = sink(key, leaf.as_slice());
+                live
+            }))?;
+            while live && at < stop {
+                if !slots[at].value.is_zero() {
+                    leaf.clear();
+                    encode_slot_leaf(leaf, slots[at].value);
+                    live = sink(&slots[at].slot_key, leaf.as_slice());
+                }
+                at += 1;
+            }
+        }
+    }
+    Ok(before)
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    index: usize,
+    tag: u8,
+    start: usize,
+    len: usize,
+}
+
+fn store_ref(frontier: &mut Frontier, id: u32, depth: usize, index: usize, node: &NodeRef, branch: bool) {
+    let nothing: &[u8] = &[];
+    if node.is_empty() {
+        frontier.set(id, depth, index, TAG_EMPTY, nothing);
+        return;
+    }
+    match node.as_hash() {
+        Some(hash) => frontier.set(id, depth, index, if branch { TAG_BRANCH } else { TAG_HASH }, hash.as_slice()),
+        None => {
+            let inline = node.inline_node();
+            frontier.set(id, depth, index, inline.len() as u8, inline);
+        }
+    }
+}
+
+fn store_sub(frontier: &mut Frontier, id: u32, depth: usize, next: &mut usize, sub: &Sub) {
+    let nothing: &[u8] = &[];
+    while *next < sub.prefix {
+        frontier.set(id, depth, *next, TAG_EMPTY, nothing);
+        *next += 1;
+    }
+    store_ref(frontier, id, depth, sub.prefix, &sub.node, sub.branch);
+    *next = sub.prefix + 1;
+}
+
+struct Core {
+    frontier: Frontier,
+    fold: Fold,
+    leaf: Vec<u8>,
+    nodes: Vec<u8>,
+    jobs: Vec<Job>,
+    ready: Vec<(usize, NodeRef)>,
+    free: Vec<Vec<u32>>,
+    stats: Stats,
+}
+
+impl Core {
+    fn alloc(&mut self, depth: usize) -> Result<u32, Error> {
+        if let Some(id) = self.free[depth].pop() {
+            return Ok(id);
+        }
+        stored(self.frontier.create(depth))
+    }
+
+    fn release(&mut self, state: TrieState) {
+        if state.depth > 0 {
+            self.free[state.depth].push(state.id);
+        }
+    }
+
+    fn fold_error(&self) -> Result<(), Error> {
+        match self.fold.error() {
+            Some(error) => Err(Error::Trie(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn root_at(&self, id: u32) -> [u8; 32] {
+        let (tag, reference) = self.frontier.get(id, 0, 0);
+        root_of_ref(tag, reference)
+    }
+
+    fn refresh_slot(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, prefix: usize) -> Result<(u64, u64), Error> {
+        let start = prefix_start(prefix, depth);
+        let end = prefix_end(prefix, depth);
+        let fold = &mut self.fold;
+        fold.begin(depth);
+        let before = merged_scan(store, source, &start, end.as_ref(), &mut self.leaf, |key, value| {
+            fold.leaf(key, value);
+            true
+        })?;
+        let sub = self.fold.close();
+        self.fold_error()?;
+        let after = self.fold.total();
+        match sub {
+            Some(sub) => store_ref(&mut self.frontier, id, depth, prefix, &sub.node, sub.branch),
+            None => store_ref(&mut self.frontier, id, depth, prefix, &NodeRef::empty(), false),
+        }
+        self.stats.slots_refreshed += 1;
+        self.stats.leaves_scanned += before;
+        self.stats.leaves_hashed += after;
+        Ok((before, after))
+    }
+
+    fn recompute(&mut self, store: &mut Store, source: &mut Source, depth: usize, slot: usize, base: usize) -> Result<NodeRef, Error> {
+        let start = prefix_start(slot, depth);
+        let end = prefix_end(slot, depth);
+        let fold = &mut self.fold;
+        fold.begin(base);
+        let before = merged_scan(store, source, &start, end.as_ref(), &mut self.leaf, |key, value| {
+            fold.leaf(key, value);
+            true
+        })?;
+        let sub = self.fold.close();
+        self.fold_error()?;
+        self.stats.chain_recomputes += 1;
+        self.stats.leaves_scanned += before;
+        self.stats.leaves_hashed += self.fold.total();
+        match sub {
+            Some(sub) => Ok(sub.node),
+            None => Err(Error::Corrupt),
+        }
+    }
+
+    fn whole(&mut self, store: &mut Store, source: &mut Source, limit: u64) -> Result<([u8; 32], u64, bool), Error> {
+        let fold = &mut self.fold;
+        fold.begin(0);
+        let mut aborted = false;
+        let before = merged_scan(store, source, &ZERO_KEY, None, &mut self.leaf, |key, value| {
+            if fold.total() >= limit {
+                aborted = true;
+                return false;
+            }
+            fold.leaf(key, value);
+            true
+        })?;
+        let sub = self.fold.close();
+        self.fold_error()?;
+        self.stats.whole_recomputes += 1;
+        self.stats.leaves_scanned += before;
+        self.stats.leaves_hashed += self.fold.total();
+        let root = match sub {
+            Some(sub) => root_of(&sub.node),
+            None => EMPTY_ROOT,
+        };
+        Ok((root, self.fold.total(), aborted))
+    }
+
+    fn count_only(&mut self, store: &mut Store, source: &mut Source) -> Result<u64, Error> {
+        let mut count = 0u64;
+        merged_scan(store, source, &ZERO_KEY, None, &mut self.leaf, |_, _| {
+            count += 1;
+            true
+        })?;
+        Ok(count)
+    }
+
+    fn fill(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize) -> Result<u64, Error> {
+        let fold = &mut self.fold;
+        let frontier = &mut self.frontier;
+        fold.begin(depth);
+        let mut next = 0usize;
+        let before = merged_scan(store, source, &ZERO_KEY, None, &mut self.leaf, |key, value| {
+            if let Some(sub) = fold.leaf(key, value) {
+                store_sub(frontier, id, depth, &mut next, &sub);
+            }
+            true
+        })?;
+        if let Some(sub) = self.fold.close() {
+            store_sub(&mut self.frontier, id, depth, &mut next, &sub);
+        }
+        self.fold_error()?;
+        let nothing: &[u8] = &[];
+        let slots = 1usize << (4 * depth) as u32;
+        while next < slots {
+            self.frontier.set(id, depth, next, TAG_EMPTY, nothing);
+            next += 1;
+        }
+        self.stats.fills += 1;
+        self.stats.leaves_scanned += before;
+        self.stats.leaves_hashed += self.fold.total();
+        Ok(self.fold.total())
+    }
+
+    fn extension(&mut self, path: &[u8], child: &NodeRef) -> NodeRef {
+        self.leaf.clear();
+        encode_extension(&mut self.leaf, path, child);
+        self.stats.nodes_hashed += 1;
+        NodeRef::of_node(self.leaf.as_slice())
+    }
+
+    fn chain(
+        &mut self,
+        store: &mut Store,
+        source: &mut Source,
+        id: u32,
+        depth: usize,
+        level: usize,
+        index: usize,
+        nibble: usize,
+    ) -> Result<NodeRef, Error> {
+        let mut path = [0u8; MAX_DEPTH];
+        path[0] = nibble as u8;
+        let mut path_len = 1usize;
+        let mut at_depth = level + 1;
+        let mut at = index * 16 + nibble;
+        loop {
+            let mut reference = [0u8; 32];
+            let tag = {
+                let (tag, bytes) = self.frontier.get(id, at_depth, at);
+                reference.copy_from_slice(bytes);
+                tag
+            };
+            if tag == TAG_BRANCH {
+                return Ok(self.extension(&path[0..path_len], &NodeRef::hash(&reference)));
+            }
+            if at_depth == depth {
+                return self.recompute(store, source, depth, at, level);
+            }
+            let mut present = 0usize;
+            let mut last = 0usize;
+            {
+                let (tags, _) = self.frontier.children(id, at_depth, at);
+                let mut child = 0usize;
+                while child < 16 {
+                    if tags[child] != TAG_EMPTY {
+                        present += 1;
+                        last = child;
+                    }
+                    child += 1;
+                }
+            }
+            if present == 0 {
+                return Err(Error::Corrupt);
+            }
+            if present >= 2 {
+                if tag >= TAG_HASH {
+                    return Err(Error::Corrupt);
+                }
+                let inline = NodeRef::of_node(&reference[0..tag as usize]);
+                return Ok(self.extension(&path[0..path_len], &inline));
+            }
+            path[path_len] = last as u8;
+            path_len += 1;
+            at = at * 16 + last;
+            at_depth += 1;
+        }
+    }
+
+    fn hash_jobs(&mut self, id: u32, level: usize) {
+        let nodes = &self.nodes;
+        let jobs = &self.jobs;
+        let frontier = &mut self.frontier;
+        let nothing: &[u8] = &[];
+        let mut at = 0usize;
+        while at < jobs.len() {
+            let count = if jobs.len() - at < HASH_LANES { jobs.len() - at } else { HASH_LANES };
+            let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
+            let mut hashes = [[0u8; 32]; HASH_LANES];
+            let mut lane = 0usize;
+            while lane < count {
+                let job = jobs[at + lane];
+                inputs[lane] = &nodes[job.start..job.start + job.len];
+                lane += 1;
+            }
+            keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
+            lane = 0;
+            while lane < count {
+                let job = jobs[at + lane];
+                if job.len < 32 {
+                    frontier.set(id, level, job.index, job.len as u8, inputs[lane]);
+                } else {
+                    frontier.set(id, level, job.index, job.tag, hashes[lane].as_slice());
+                }
+                lane += 1;
+            }
+            at += count;
+        }
+        self.stats.nodes_hashed += jobs.len() as u64;
+    }
+
+    fn propagate(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize) -> Result<(), Error> {
+        let mut level = depth;
+        while level > 0 {
+            level -= 1;
+            self.nodes.clear();
+            self.jobs.clear();
+            self.ready.clear();
+            let mut from = 0usize;
+            loop {
+                let index = match self.frontier.next_dirty(id, level, from) {
+                    Some(index) => index,
+                    None => break,
+                };
+                from = index + 1;
+                let start = self.nodes.len();
+                let (kind, nibble) = {
+                    let (tags, refs) = self.frontier.children(id, level, index);
+                    combine(tags, refs, &mut self.nodes)
+                };
+                let len = self.nodes.len() - start;
+                if kind == NODE_EMPTY {
+                    self.ready.push((index, NodeRef::empty()));
+                } else if kind == NODE_CHAIN {
+                    let node = self.chain(store, source, id, depth, level, index, nibble)?;
+                    self.ready.push((index, node));
+                } else {
+                    self.jobs.push(Job { index, tag: if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }, start, len });
+                }
+            }
+            self.hash_jobs(id, level);
+            let mut at = 0usize;
+            while at < self.ready.len() {
+                let (index, node) = self.ready[at];
+                store_ref(&mut self.frontier, id, level, index, &node, false);
+                at += 1;
+            }
+            self.frontier.clear_dirty(id, level);
+        }
+        Ok(())
+    }
+
+    fn copy_levels(&mut self, from: u32, to: u32, depth: usize) {
+        let mut level = 0usize;
+        while level <= depth {
+            let nodes = 1usize << (4 * level) as u32;
+            let mut index = 0usize;
+            while index < nodes {
+                let mut reference = [0u8; 32];
+                let tag = {
+                    let (tag, bytes) = self.frontier.get(from, level, index);
+                    reference.copy_from_slice(bytes);
+                    tag
+                };
+                self.frontier.set(to, level, index, tag, reference.as_slice());
+                index += 1;
+            }
+            level += 1;
+        }
+        level = 0;
+        while level < depth {
+            self.frontier.clear_dirty(to, level);
+            level += 1;
+        }
+    }
+
+    fn resize(&mut self, store: &mut Store, source: &mut Source, state: TrieState, target: usize) -> Result<TrieState, Error> {
+        if target > state.depth {
+            let id = self.alloc(target)?;
+            let count = self.fill(store, source, id, target)?;
+            self.propagate(store, source, id, target)?;
+            self.release(state);
+            return Ok(TrieState { depth: target, id, count });
+        }
+        self.stats.collapses += 1;
+        if target == 0 {
+            self.release(state);
+            return Ok(TrieState { depth: 0, id: 0, count: state.count });
+        }
+        let id = self.alloc(target)?;
+        self.copy_levels(state.id, id, target);
+        self.release(state);
+        Ok(TrieState { depth: target, id, count: state.count })
+    }
+
+    fn build_trie(&mut self, store: &mut Store, source: &mut Source, leaves: u64, hint: u64) -> Result<([u8; 32], TrieState), Error> {
+        let floor = slot_floor(1, leaves);
+        let limit = if floor > UNLIMITED as u128 { UNLIMITED } else { floor as u64 };
+        let mut count = hint;
+        if hint == 0 {
+            let (root, seen, aborted) = self.whole(store, source, limit)?;
+            if !aborted && depth_for(seen, leaves) == 0 {
+                return Ok((root, TrieState { depth: 0, id: 0, count: seen }));
+            }
+            count = self.count_only(store, source)?;
+        }
+        let mut depth = depth_for(count, leaves);
+        if depth == 0 {
+            let (root, seen, _) = self.whole(store, source, UNLIMITED)?;
+            depth = depth_for(seen, leaves);
+            if depth == 0 {
+                return Ok((root, TrieState { depth: 0, id: 0, count: seen }));
+            }
+        }
+        let id = self.alloc(depth)?;
+        let actual = self.fill(store, source, id, depth)?;
+        self.propagate(store, source, id, depth)?;
+        let mut state = TrieState { depth, id, count: actual };
+        let root = self.root_at(id);
+        let target = next_depth(depth, actual, leaves);
+        if target != depth {
+            state = self.resize(store, source, state, target)?;
+        }
+        Ok((root, state))
+    }
+
+    fn update_trie(&mut self, store: &mut Store, source: &mut Source, state: TrieState, leaves: u64) -> Result<([u8; 32], TrieState), Error> {
+        if state.depth == 0 {
+            return self.build_trie(store, source, leaves, 0);
+        }
+        let mut count = state.count;
+        let total = source.len();
+        let mut at = 0usize;
+        while at < total {
+            let prefix = prefix_of(&source.key(at), state.depth);
+            at += 1;
+            while at < total && prefix_of(&source.key(at), state.depth) == prefix {
+                at += 1;
+            }
+            let (before, after) = self.refresh_slot(store, source, state.id, state.depth, prefix)?;
+            if count + after < before {
+                return Err(Error::Corrupt);
+            }
+            count = count + after - before;
+        }
+        self.propagate(store, source, state.id, state.depth)?;
+        let root = self.root_at(state.id);
+        let mut fresh = TrieState { depth: state.depth, id: state.id, count };
+        let target = next_depth(state.depth, count, leaves);
+        if target != state.depth {
+            fresh = self.resize(store, source, fresh, target)?;
+        }
+        Ok((root, fresh))
+    }
+}
+
+pub struct RootState {
+    config: Config,
+    core: Core,
+    accounts: TrieState,
+    storage: Table,
+    overlay: Vec<AccountOverlay>,
+    root: [u8; 32],
+    block: u64,
+    poisoned: bool,
+}
+
+fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut out = *key;
+    let mut index = 32usize;
+    while index > 0 {
+        index -= 1;
+        if out[index] != 0xff {
+            out[index] += 1;
+            return Some(out);
+        }
+        out[index] = 0;
+    }
+    None
+}
+
+impl RootState {
+    pub fn empty(config: Config) -> Result<RootState, Error> {
+        let frontier = stored(Frontier::new(config.arena_bytes, config.backing))?;
+        Ok(RootState::around(config, frontier))
+    }
+
+    fn around(config: Config, frontier: Frontier) -> RootState {
+        let mut free = Vec::new();
+        let mut depth = 0usize;
+        while depth <= MAX_DEPTH {
+            free.push(Vec::new());
+            depth += 1;
+        }
+        RootState {
+            config,
+            core: Core {
+                frontier,
+                fold: Fold::new(),
+                leaf: Vec::new(),
+                nodes: Vec::new(),
+                jobs: Vec::new(),
+                ready: Vec::new(),
+                free,
+                stats: Stats::new(),
+            },
+            accounts: TrieState::untracked(),
+            storage: Table::new(),
+            overlay: Vec::new(),
+            root: EMPTY_ROOT,
+            block: 0,
+            poisoned: false,
+        }
+    }
+
+    pub fn build(store: &mut Store, config: Config, block: u64) -> Result<RootState, Error> {
+        let mut state = RootState::empty(config)?;
+        if config.eager_storage {
+            state.build_storage_range(store, &ZERO_KEY, None)?;
+        }
+        state.build_accounts(store, block)?;
+        Ok(state)
+    }
+
+    pub fn build_accounts(&mut self, store: &mut Store, block: u64) -> Result<[u8; 32], Error> {
+        self.poisoned = true;
+        self.core.release(self.accounts);
+        self.accounts = TrieState::untracked();
+        let mut nothing: Vec<AccountOverlay> = Vec::new();
+        let mut source = Source::Accounts(nothing.as_mut_slice());
+        let (root, state) = self.core.build_trie(store, &mut source, self.config.account_leaves, self.config.account_hint)?;
+        self.accounts = state;
+        self.root = root;
+        self.block = block;
+        self.poisoned = false;
+        Ok(root)
+    }
+
+    pub fn build_storage_range(&mut self, store: &mut Store, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<StorageBuild, Error> {
+        self.poisoned = true;
+        let mut out = StorageBuild { tries: 0, tracked: 0, slots: 0 };
+        let mut batch: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut cursor = *start;
+        let nothing: Vec<SlotChange> = Vec::new();
+        loop {
+            batch.clear();
+            let mut seen = 0usize;
+            let mut last = cursor;
+            stored(store.scan_accounts(&cursor, end, |key, value| {
+                if value.storage_root != EMPTY_STORAGE_ROOT {
+                    batch.push((*key, value.storage_root));
+                }
+                last = *key;
+                seen += 1;
+                seen < ACCOUNT_BATCH
+            }))?;
+            let mut index = 0usize;
+            while index < batch.len() {
+                let (key, expected) = batch[index];
+                let mut source = Source::Storage(&key, nothing.as_slice());
+                let (root, state) = self.core.build_trie(store, &mut source, self.config.storage_leaves, 0)?;
+                if root != expected {
+                    return Err(Error::RootMismatch);
+                }
+                out.tries += 1;
+                out.slots += state.count;
+                if state.depth > 0 {
+                    out.tracked += 1;
+                    self.storage.put(&key, state);
+                }
+                index += 1;
+            }
+            if seen < ACCOUNT_BATCH {
+                break;
+            }
+            cursor = match successor(&last) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        self.poisoned = false;
+        Ok(out)
+    }
+
+    pub fn absorb_storage(&mut self, other: &RootState) -> Result<(), Error> {
+        let mut slot = 0usize;
+        while slot < other.storage.capacity() {
+            if let Some((key, state)) = other.storage.at(slot) {
+                let id = self.core.alloc(state.depth)?;
+                let mut level = 0usize;
+                while level <= state.depth {
+                    let nodes = 1usize << (4 * level) as u32;
+                    let mut index = 0usize;
+                    while index < nodes {
+                        let (tag, reference) = other.core.frontier.get(state.id, level, index);
+                        self.core.frontier.set(id, level, index, tag, reference);
+                        index += 1;
+                    }
+                    level += 1;
+                }
+                level = 0;
+                while level < state.depth {
+                    self.core.frontier.clear_dirty(id, level);
+                    level += 1;
+                }
+                if let Some(old) = self.storage.remove(&key) {
+                    self.core.release(old);
+                }
+                self.storage.put(&key, TrieState { depth: state.depth, id, count: state.count });
+            }
+            slot += 1;
+        }
+        Ok(())
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        self.root
+    }
+
+    pub fn block(&self) -> u64 {
+        self.block
+    }
+
+    pub fn account_trie(&self) -> TrieState {
+        self.accounts
+    }
+
+    pub fn storage_trie(&self, account_key: &[u8; 32]) -> Option<TrieState> {
+        self.storage.get(account_key)
+    }
+
+    pub fn tracked_storage_tries(&self) -> usize {
+        self.storage.len()
+    }
+
+    pub fn arena_used(&self) -> usize {
+        self.core.frontier.used()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.core.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.core.stats = Stats::new();
+    }
+
+    pub fn warm_storage(&mut self, store: &mut Store, account_key: &[u8; 32]) -> Result<[u8; 32], Error> {
+        let nothing: Vec<SlotChange> = Vec::new();
+        let mut source = Source::Storage(account_key, nothing.as_slice());
+        let state = match self.storage.get(account_key) {
+            Some(state) => state,
+            None => TrieState::untracked(),
+        };
+        if state.depth > 0 {
+            return Ok(self.core.root_at(state.id));
+        }
+        let (root, fresh) = self.core.build_trie(store, &mut source, self.config.storage_leaves, 0)?;
+        if fresh.depth > 0 {
+            self.storage.put(account_key, fresh);
+        }
+        Ok(root)
+    }
+
+    pub fn apply(&mut self, store: &mut Store, changes: &mut ChangeSet, block: u64) -> Result<[u8; 32], Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.poisoned = true;
+        changes.seal();
+        let mut overlay = std::mem::take(&mut self.overlay);
+        let result = self.apply_inner(store, changes, &mut overlay);
+        self.overlay = overlay;
+        let root = result?;
+        self.root = root;
+        self.block = block;
+        self.poisoned = false;
+        Ok(root)
+    }
+
+    fn apply_inner(&mut self, store: &mut Store, changes: &mut ChangeSet, overlay: &mut Vec<AccountOverlay>) -> Result<[u8; 32], Error> {
+        overlay.clear();
+        let account_count = changes.accounts.len();
+        let slot_count = changes.slots.len();
+        let mut a = 0usize;
+        let mut s = 0usize;
+        while a < account_count || s < slot_count {
+            let from_account = a < account_count
+                && (s >= slot_count || compare(changes.accounts[a].key.as_slice(), changes.slots[s].account_key.as_slice()) <= 0);
+            let key = if from_account { changes.accounts[a].key } else { changes.slots[s].account_key };
+            let mut entry = AccountOverlay {
+                key,
+                mode: MODE_INHERIT,
+                value: AccountValue::empty(),
+                root: EMPTY_STORAGE_ROOT,
+                has_root: false,
+                result: None,
+                changed: false,
+                orphan: false,
+                change: NO_CHANGE,
+                slot_start: s,
+                slot_end: s,
+            };
+            if a < account_count && changes.accounts[a].key == key {
+                entry.change = a;
+                match changes.accounts[a].value {
+                    Some(value) => {
+                        entry.mode = MODE_SET;
+                        entry.value = value;
+                    }
+                    None => entry.mode = MODE_DELETE,
+                }
+                a += 1;
+            }
+            while s < slot_count && changes.slots[s].account_key == key {
+                s += 1;
+            }
+            entry.slot_end = s;
+            overlay.push(entry);
+        }
+        let mut index = 0usize;
+        while index < overlay.len() {
+            let entry = overlay[index];
+            index += 1;
+            if entry.mode == MODE_DELETE {
+                let mut at = entry.slot_start;
+                while at < entry.slot_end {
+                    if !changes.slots[at].value.is_zero() {
+                        return Err(Error::InvalidChange);
+                    }
+                    at += 1;
+                }
+                if let Some(state) = self.storage.remove(&entry.key) {
+                    self.core.release(state);
+                }
+                continue;
+            }
+            if entry.slot_end == entry.slot_start {
+                continue;
+            }
+            let state = match self.storage.get(&entry.key) {
+                Some(state) => state,
+                None => TrieState::untracked(),
+            };
+            let mut source = Source::Storage(&entry.key, &changes.slots[entry.slot_start..entry.slot_end]);
+            let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
+            if fresh.depth > 0 {
+                self.storage.put(&entry.key, fresh);
+            } else if state.depth > 0 {
+                self.storage.remove(&entry.key);
+            }
+            self.core.stats.storage_tries += 1;
+            overlay[index - 1].root = root;
+            overlay[index - 1].has_root = true;
+        }
+        let (root, fresh) = {
+            let mut source = Source::Accounts(overlay.as_mut_slice());
+            self.core.update_trie(store, &mut source, self.accounts, self.config.account_leaves)?
+        };
+        self.accounts = fresh;
+        let mut added = false;
+        index = 0;
+        while index < overlay.len() {
+            let entry = overlay[index];
+            index += 1;
+            if entry.orphan {
+                return Err(Error::OrphanStorage);
+            }
+            if entry.mode == MODE_SET {
+                changes.accounts[entry.change].value = entry.result;
+            } else if entry.mode == MODE_INHERIT && entry.changed {
+                if let Some(value) = entry.result {
+                    let first = changes.slots[entry.slot_start];
+                    changes.accounts.push(AccountChange { key: entry.key, address: first.address, plain: first.plain, value: Some(value) });
+                    added = true;
+                }
+            }
+        }
+        if added {
+            changes.accounts.sort_by(|left, right| key_order(&left.key, &right.key));
+        }
+        Ok(root)
+    }
+
+    pub fn save(&self, prefix: &[u8]) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let name = path(prefix, b".frontier".as_slice());
+        stored(self.core.frontier.save(name.as_slice(), self.block))?;
+        let mut free_count = 0usize;
+        let mut depth = 0usize;
+        while depth <= MAX_DEPTH {
+            free_count += self.core.free[depth].len();
+            depth += 1;
+        }
+        let mut out = Vec::new();
+        out.resize(SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + 8, 0u8);
+        let bytes = out.as_mut_slice();
+        put_u64(bytes, 0, SIDECAR_MAGIC);
+        put_u64(bytes, 8, self.block);
+        bytes[16..48].copy_from_slice(self.root.as_slice());
+        put_u64(bytes, 48, self.config.account_leaves);
+        put_u64(bytes, 56, self.config.storage_leaves);
+        put_u64(bytes, 64, self.accounts.depth as u64);
+        put_u64(bytes, 72, self.accounts.id as u64);
+        put_u64(bytes, 80, self.accounts.count);
+        put_u64(bytes, 88, self.storage.len() as u64);
+        put_u64(bytes, 96, free_count as u64);
+        put_u64(bytes, 104, self.core.frontier.used() as u64);
+        put_u64(bytes, 112, self.core.frontier.tries() as u64);
+        let mut at = SIDECAR_FIXED;
+        let mut slot = 0usize;
+        while slot < self.storage.capacity() {
+            if let Some((key, state)) = self.storage.at(slot) {
+                bytes[at..at + 32].copy_from_slice(key.as_slice());
+                put_u64(bytes, at + 32, ((state.depth as u64) << 32) | state.id as u64);
+                put_u64(bytes, at + 40, state.count);
+                at += TABLE_ENTRY;
+            }
+            slot += 1;
+        }
+        depth = 0;
+        while depth <= MAX_DEPTH {
+            let mut index = 0usize;
+            while index < self.core.free[depth].len() {
+                put_u64(bytes, at, ((depth as u64) << 32) | self.core.free[depth][index] as u64);
+                at += FREE_ENTRY;
+                index += 1;
+            }
+            depth += 1;
+        }
+        let sum = checksum(&bytes[0..at]);
+        put_u64(bytes, at, sum);
+        let name = path(prefix, b".rootd".as_slice());
+        let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644) {
+            Ok(fd) => fd,
+            Err(errno) => return Err(Error::Store(coil::Error::Io(errno.0))),
+        };
+        let mut result = match sys::file::ftruncate(fd, 0) {
+            Ok(()) => Ok(()),
+            Err(errno) => Err(Error::Store(coil::Error::Io(errno.0))),
+        };
+        if result.is_ok() {
+            result = stored(write_all(fd, out.as_slice(), 0));
+        }
+        if result.is_ok() {
+            result = match sys::file::fsync(fd) {
+                Ok(()) => Ok(()),
+                Err(errno) => Err(Error::Store(coil::Error::Io(errno.0))),
+            };
+        }
+        let _ = sys::file::close(fd);
+        result
+    }
+
+    pub fn load(prefix: &[u8], config: Config) -> Result<RootState, Error> {
+        let name = path(prefix, b".rootd".as_slice());
+        let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0) {
+            Ok(fd) => fd,
+            Err(errno) => return Err(Error::Store(coil::Error::Io(errno.0))),
+        };
+        let sidecar = RootState::read_sidecar(fd);
+        let _ = sys::file::close(fd);
+        let bytes = sidecar?;
+        let name = path(prefix, b".frontier".as_slice());
+        let (frontier, stamp) = stored(Frontier::load(name.as_slice(), config.arena_bytes, config.backing))?;
+        let block = get_u64(bytes.as_slice(), 8);
+        if stamp != block
+            || frontier.used() as u64 != get_u64(bytes.as_slice(), 104)
+            || frontier.tries() as u64 != get_u64(bytes.as_slice(), 112)
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut loaded = config;
+        loaded.account_leaves = get_u64(bytes.as_slice(), 48);
+        loaded.storage_leaves = get_u64(bytes.as_slice(), 56);
+        let mut state = RootState::around(loaded, frontier);
+        state.block = block;
+        state.root.copy_from_slice(&bytes[16..48]);
+        let tries = state.core.frontier.tries() as u64;
+        state.accounts = TrieState {
+            depth: get_u64(bytes.as_slice(), 64) as usize,
+            id: get_u64(bytes.as_slice(), 72) as u32,
+            count: get_u64(bytes.as_slice(), 80),
+        };
+        if state.accounts.depth > 0 && !state.owns(state.accounts.depth, state.accounts.id as u64, tries) {
+            return Err(Error::Corrupt);
+        }
+        let table_count = get_u64(bytes.as_slice(), 88) as usize;
+        let free_count = get_u64(bytes.as_slice(), 96) as usize;
+        let mut at = SIDECAR_FIXED;
+        let mut index = 0usize;
+        while index < table_count {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes[at..at + 32]);
+            let packed = get_u64(bytes.as_slice(), at + 32);
+            let depth = (packed >> 32) as usize;
+            let id = packed & 0xffff_ffff;
+            if depth == 0 || !state.owns(depth, id, tries) {
+                return Err(Error::Corrupt);
+            }
+            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes.as_slice(), at + 40) });
+            at += TABLE_ENTRY;
+            index += 1;
+        }
+        index = 0;
+        while index < free_count {
+            let packed = get_u64(bytes.as_slice(), at);
+            let depth = (packed >> 32) as usize;
+            let id = packed & 0xffff_ffff;
+            if depth == 0 || !state.owns(depth, id, tries) {
+                return Err(Error::Corrupt);
+            }
+            state.core.free[depth].push(id as u32);
+            at += FREE_ENTRY;
+            index += 1;
+        }
+        Ok(state)
+    }
+
+    fn owns(&self, depth: usize, id: u64, tries: u64) -> bool {
+        depth <= MAX_DEPTH && id < tries && self.core.frontier.depth(id as u32) == depth
+    }
+
+    fn read_sidecar(fd: i32) -> Result<Vec<u8>, Error> {
+        let mut fixed = [0u8; SIDECAR_FIXED];
+        if stored(read_full(fd, fixed.as_mut_slice(), 0))? != SIDECAR_FIXED || get_u64(fixed.as_slice(), 0) != SIDECAR_MAGIC {
+            return Err(Error::Corrupt);
+        }
+        let table_count = get_u64(fixed.as_slice(), 88);
+        let free_count = get_u64(fixed.as_slice(), 96);
+        if table_count > 1 << 32 || free_count > 1 << 32 {
+            return Err(Error::Corrupt);
+        }
+        let len = SIDECAR_FIXED + table_count as usize * TABLE_ENTRY + free_count as usize * FREE_ENTRY + 8;
+        let mut bytes = Vec::new();
+        bytes.resize(len, 0u8);
+        if stored(read_full(fd, bytes.as_mut_slice(), 0))? != len {
+            return Err(Error::Corrupt);
+        }
+        if checksum(&bytes[0..len - 8]) != get_u64(bytes.as_slice(), len - 8) {
+            return Err(Error::Corrupt);
+        }
+        Ok(bytes)
+    }
+}

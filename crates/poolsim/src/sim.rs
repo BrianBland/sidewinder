@@ -326,6 +326,21 @@ pub fn simulate<R: RootHook, C: Clock>(
     pool: &mut Pool,
     settings: &BuildSettings,
 ) -> SimOutcome {
+    simulate_with(config, db, probe, roots, clock, parent, attributes, pool, settings, &builder::NoSpeculation)
+}
+
+pub fn simulate_with<R: RootHook, C: Clock, P: builder::Speculator<WindowDb, SimProbe>>(
+    config: &ChainConfig,
+    db: WindowDb,
+    probe: &SimProbe,
+    roots: &mut R,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+    speculator: &P,
+) -> SimOutcome {
     let mut rounds: u32 = 0;
     let mut vetoed_native: u32 = 0;
     let mut vetoed_state: u32 = 0;
@@ -333,7 +348,8 @@ pub fn simulate<R: RootHook, C: Clock>(
     loop {
         rounds += 1;
         probe.reset();
-        let result = builder::build(config, db, probe, probe, roots, clock, parent, attributes, pool, settings);
+        let result =
+            builder::build_with(config, db, probe, probe, roots, clock, parent, attributes, pool, settings, speculator);
         let state_misses = probe.misses();
         match result.outcome {
             Outcome::Vetoed { candidate, reason } => {

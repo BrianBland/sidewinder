@@ -1,0 +1,420 @@
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpStream;
+
+use elnet::node::parse_enode;
+use elnet::{Config, Event, Node};
+use ethwire::message::Status;
+use evm::AccountInfo;
+use evm::Address;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use node::Backing;
+use node::Failure;
+use node::Overlay;
+use u256::U256;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let trimmed = text.trim_start_matches("0x");
+    let padded = if trimmed.len() % 2 == 1 { format!("0{}", trimmed) } else { trimmed.to_string() };
+    let bytes = padded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        out.push(u8::from_str_radix(std::str::from_utf8(&bytes[index..index + 2]).unwrap(), 16).expect("hex"));
+        index += 2;
+    }
+    out
+}
+
+fn unhex32(text: &str) -> [u8; 32] {
+    let bytes = unhex(text);
+    let mut out = [0u8; 32];
+    out[32 - bytes.len()..].copy_from_slice(&bytes);
+    out
+}
+
+fn now_ns() -> u64 {
+    sys::time::monotonic_nanos()
+}
+
+struct Rpc {
+    address: String,
+    stream: Option<TcpStream>,
+    tag: String,
+    codes: HashMap<B256, Vec<u8>>,
+    calls: u64,
+    nanos: u64,
+}
+
+impl Rpc {
+    fn exchange(&mut self, body: &str) -> Option<String> {
+        if self.stream.is_none() {
+            let stream = TcpStream::connect(self.address.as_str()).ok()?;
+            stream.set_nodelay(true).ok()?;
+            self.stream = Some(stream);
+        }
+        let stream = self.stream.as_mut()?;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            self.address,
+            body.len(),
+            body
+        );
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut data: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let mut head_end: Option<usize> = None;
+        let mut length = 0usize;
+        loop {
+            if let Some(end) = head_end {
+                if data.len() >= end + length {
+                    return String::from_utf8(data[end..end + length].to_vec()).ok();
+                }
+            }
+            let got = stream.read(&mut chunk).ok()?;
+            if got == 0 {
+                return None;
+            }
+            data.extend_from_slice(&chunk[0..got]);
+            if head_end.is_none() {
+                if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[0..at]).to_ascii_lowercase();
+                    let line = head.split("\r\n").find(|line| line.starts_with("content-length:"))?;
+                    length = line["content-length:".len()..].trim().parse().ok()?;
+                    head_end = Some(at + 4);
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: &str) -> String {
+        let started = now_ns();
+        let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{}\",\"params\":[{}]}}", method, params);
+        let mut attempt = 0;
+        loop {
+            match self.exchange(&body) {
+                Some(text) => {
+                    self.calls += 1;
+                    self.nanos += now_ns() - started;
+                    if text.contains("\"error\"") {
+                        panic!("rpc {} {} failed: {}", method, params, text);
+                    }
+                    return text;
+                }
+                None => {
+                    self.stream = None;
+                    attempt += 1;
+                    if attempt > 5 {
+                        panic!("rpc {} unreachable", method);
+                    }
+                }
+            }
+        }
+    }
+
+    fn text_field(text: &str, name: &str) -> String {
+        let marker = format!("\"{}\":\"", name);
+        let at = text.find(&marker).expect("field") + marker.len();
+        let end = text[at..].find('"').expect("field end") + at;
+        text[at..end].to_string()
+    }
+
+    fn result(&mut self, method: &str, params: &str) -> String {
+        let text = self.call(method, params);
+        Rpc::text_field(&text, "result")
+    }
+}
+
+impl Backing for Rpc {
+    fn account(&mut self, address: &Address) -> Option<AccountInfo> {
+        let params = format!("\"0x{}\",\"{}\"", hex(address), self.tag);
+        let balance = U256::from_be_bytes(&unhex32(&self.result("eth_getBalance", &params)));
+        let nonce_word = unhex32(&self.result("eth_getTransactionCount", &params));
+        let mut nonce_bytes = [0u8; 8];
+        nonce_bytes.copy_from_slice(&nonce_word[24..32]);
+        let nonce = u64::from_be_bytes(nonce_bytes);
+        let code = unhex(&self.result("eth_getCode", &params));
+        if code.is_empty() && nonce == 0 && balance.is_zero() {
+            return None;
+        }
+        let code_hash = if code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(&code) };
+        if !code.is_empty() {
+            self.codes.insert(code_hash, code);
+        }
+        Some(AccountInfo { balance, nonce, code_hash })
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        let params = format!("\"0x{}\",\"0x{}\",\"{}\"", hex(address), hex(&slot.to_be_bytes()), self.tag);
+        U256::from_be_bytes(&unhex32(&self.result("eth_getStorageAt", &params)))
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Vec<u8> {
+        match self.codes.get(code_hash) {
+            Some(code) => code.clone(),
+            None => panic!("code {} was never loaded through an account", hex(code_hash)),
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        let text = self.call("eth_getBlockByNumber", &format!("\"0x{:x}\",false", number));
+        unhex32(&Rpc::text_field(&text, "hash"))
+    }
+}
+
+fn main() {
+    let mut secret = [0u8; 32];
+    let mut seed = [0u8; 32];
+    sys::file::fill_random(&mut secret).expect("random");
+    sys::file::fill_random(&mut seed).expect("random");
+    let mut config = Config::base_mainnet(&secret, &seed);
+    config.udp_port = Some(0);
+    let mut rpc_address = "127.0.0.1:18545".to_string();
+    let mut tag = "latest".to_string();
+    let mut count: u64 = 2000;
+    let mut bootnodes: Vec<String> = Vec::new();
+    let mut peers: Vec<String> = Vec::new();
+    let mut duration_ms: u64 = 600_000;
+    let mut quiet = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().expect("missing value");
+        match arg.as_str() {
+            "--rpc" => rpc_address = value(),
+            "--state-tag" => tag = value(),
+            "--anchor-number" => config.head_number = value().parse().expect("anchor number"),
+            "--anchor-hash" => config.head_hash = unhex32(&value()),
+            "--anchor-timestamp" => config.head_timestamp = value().parse().expect("anchor timestamp"),
+            "--count" => count = value().parse().expect("count"),
+            "--bootnode" => bootnodes.push(value()),
+            "--peer" => peers.push(value()),
+            "--duration-ms" => duration_ms = value().parse().expect("duration"),
+            "--quiet" => quiet = true,
+            other => panic!("unknown argument {}", other),
+        }
+    }
+    let anchor_number = config.head_number;
+    let anchor_hash = config.head_hash;
+    let chain = chainspec::chain_config_by_id(8453).expect("chain");
+    let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::new(), calls: 0, nanos: 0 };
+    let mut state = Some(Overlay::new(rpc));
+    state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
+    let mut net = Node::new(config).expect("node");
+    for text in &bootnodes {
+        if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
+            net.add_bootnode(contact);
+        }
+    }
+    for text in &peers {
+        if let Some((key, address, port)) = parse_enode(text.as_bytes()) {
+            net.add_peer(&key, address, port);
+        }
+    }
+    let out = std::io::stdout();
+    let started = now_ns();
+    let mut tip: u64 = 0;
+    let mut statuses = 0u64;
+    let mut ready = 0u64;
+    let mut first_ready_at: Option<u64> = None;
+    let mut last: u64 = 0;
+    let mut queue: VecDeque<elnet::Block> = VecDeque::new();
+    let mut fetched = 0u64;
+    let mut fetch_done_at: Option<u64> = None;
+    let mut backfill_started_at = 0u64;
+    let mut parent = anchor_hash;
+    let mut next_number = anchor_number + 1;
+    let mut executed = 0u64;
+    let mut verified = 0u64;
+    let mut transactions = 0u64;
+    let mut gas = 0u64;
+    let mut exec_nanos = 0u64;
+    let mut halted: Option<String> = None;
+    let mut last_report = started;
+    loop {
+        net.poll(if queue.is_empty() { 20 } else { 0 }).expect("poll");
+        let now = now_ns();
+        let mut lock = out.lock();
+        for event in net.take_events() {
+            match event {
+                Event::Status { status, verdict, .. } => {
+                    if let (Status::WithBlockRange(range), Ok(())) = (&status, &verdict) {
+                        statuses += 1;
+                        if range.latest_block > tip {
+                            tip = range.latest_block;
+                        }
+                    }
+                }
+                Event::Ready { .. } => {
+                    ready += 1;
+                    if first_ready_at.is_none() {
+                        first_ready_at = Some(now);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if last == 0 && tip > anchor_number {
+            let settled = match first_ready_at {
+                Some(at) => statuses >= 3 || now - at > 3_000_000_000,
+                None => false,
+            };
+            if settled {
+                last = if tip - anchor_number > count { anchor_number + count } else { tip };
+                net.start_backfill(anchor_number + 1, last, None);
+                backfill_started_at = now;
+                writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", anchor_number + 1, last, tip, ready, (now - started) / 1_000_000).unwrap();
+            }
+        }
+        for block in net.take_blocks() {
+            fetched += 1;
+            queue.push_back(block);
+        }
+        if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
+            fetch_done_at = Some(now);
+            writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000).unwrap();
+        }
+        let slice_started = now_ns();
+        while halted.is_none() && now_ns() - slice_started < 30_000_000 {
+            let block = match queue.pop_front() {
+                Some(block) => block,
+                None => break,
+            };
+            let header = match node::parse_header(block.header.as_slice()) {
+                Some(header) => header,
+                None => {
+                    halted = Some(format!("{} header undecodable", block.number));
+                    break;
+                }
+            };
+            if block.number != next_number || header.number != next_number || header.parent_hash != parent {
+                halted = Some(format!("{} does not extend {} 0x{}", block.number, next_number - 1, hex(&parent)));
+                break;
+            }
+            let natives = native::BaseNatives::for_chain(chain, header.timestamp);
+            let began = now_ns();
+            let outcome = node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice());
+            let spent = now_ns() - began;
+            match outcome {
+                Ok((report, next_state)) => {
+                    state = Some(next_state);
+                    executed += 1;
+                    exec_nanos += spent;
+                    transactions += report.transactions as u64;
+                    gas += report.gas_used;
+                    let status = if report.verified() {
+                        "ok".to_string()
+                    } else {
+                        format!(
+                            "MISMATCH gas={}/{} receipts={} bloom={} blob_gas={} computed_receipts_root=0x{}",
+                            report.gas_used,
+                            header.gas_used,
+                            report.receipts_ok,
+                            report.bloom_ok,
+                            report.blob_gas_ok,
+                            hex(&report.computed_receipts_root)
+                        )
+                    };
+                    if !quiet || !report.verified() {
+                        writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status).unwrap();
+                    }
+                    if !report.verified() {
+                        for (index, receipt) in report.receipts.iter().enumerate() {
+                            writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count).unwrap();
+                        }
+                        writeln!(lock, "W\treceipts\t{}", hex(block.receipts.as_slice())).unwrap();
+                        writeln!(lock, "W\tbody\t{}", hex(block.body.as_slice())).unwrap();
+                    }
+                    if report.verified() {
+                        verified += 1;
+                        parent = block.hash;
+                        next_number += 1;
+                    } else {
+                        halted = Some(format!("{} verification mismatch", report.number));
+                    }
+                }
+                Err(failure) => {
+                    let label = match failure {
+                        Failure::Body => "body undecodable".to_string(),
+                        Failure::Execution(error) => format!("execution error tx {} {:?}", error.transaction_index, error.error),
+                    };
+                    writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, label).unwrap();
+                    halted = Some(format!("{} {}", block.number, label));
+                }
+            }
+        }
+        let now = now_ns();
+        if now - last_report >= 5_000_000_000 {
+            last_report = now;
+            let stats = net.stats();
+            writeln!(
+                lock,
+                "P\tt_ms={}\tpeers={}\tfetched={}\tqueued={}\tverified={}\thead={}\texec_s={:.1}\tmgas={:.1}",
+                (now - started) / 1_000_000,
+                stats.ready,
+                fetched,
+                queue.len(),
+                verified,
+                next_number - 1,
+                exec_nanos as f64 / 1e9,
+                gas as f64 / 1e6
+            )
+            .unwrap();
+        }
+        drop(lock);
+        if halted.is_some() {
+            break;
+        }
+        if last != 0 && next_number > last {
+            break;
+        }
+        if (now - started) / 1_000_000 >= duration_ms {
+            break;
+        }
+    }
+    let finished = now_ns();
+    let mut overlay = state.take();
+    println!("F\tanchor\t{}\t0x{}", anchor_number, hex(&anchor_hash));
+    println!("F\ttarget\t{}", last);
+    println!("F\thead\t{}\t0x{}", next_number - 1, hex(&parent));
+    println!("F\tfetched\t{}", fetched);
+    println!("F\texecuted\t{}", executed);
+    println!("F\tverified_gas_receipts_bloom\t{}", verified);
+    println!("F\ttransactions\t{}", transactions);
+    println!("F\tgas\t{}", gas);
+    println!("F\twall_ms\t{}", (finished - started) / 1_000_000);
+    println!("F\texec_ms\t{}", exec_nanos / 1_000_000);
+    if exec_nanos > 0 {
+        println!("F\texec_blocks_per_s\t{:.1}", executed as f64 * 1e9 / exec_nanos as f64);
+        println!("F\texec_mgas_per_s\t{:.1}", gas as f64 * 1e3 / exec_nanos as f64);
+    }
+    if backfill_started_at > 0 {
+        let sync_nanos = (finished - backfill_started_at).max(1);
+        println!("F\tsync_blocks_per_s\t{:.1}", verified as f64 * 1e9 / sync_nanos as f64);
+        println!("F\tsync_mgas_per_s\t{:.1}", gas as f64 * 1e3 / sync_nanos as f64);
+    }
+    if let Some(overlay) = overlay.as_mut() {
+        println!("F\tbacking_reads\taccounts={} storage={} code={}", overlay.backing_account_reads, overlay.backing_storage_reads, overlay.backing_code_reads);
+        println!("F\ttracked_accounts\t{}", overlay.tracked_accounts());
+        let rpc = overlay.backing_mut();
+        println!("F\tbacking_rpc\tcalls={} ms={}", rpc.calls, rpc.nanos / 1_000_000);
+    }
+    match &halted {
+        Some(reason) => println!("F\thalted\t{}", reason),
+        None => println!("F\thalted\t-"),
+    }
+    net.shutdown();
+    if halted.is_some() {
+        std::process::exit(1);
+    }
+}
