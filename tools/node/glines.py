@@ -3,14 +3,23 @@ import sys
 def pick(values, q):
     return values[(len(values) - 1) * q // 100] if values else 0
 
+arguments = sys.argv[1:]
+skip = 0
+if arguments and arguments[0].startswith("--skip="):
+    skip = int(arguments[0].split("=", 1)[1])
+    arguments = arguments[1:]
 groups = {}
 phases = {}
-for path in sys.argv[1:]:
+for path in arguments:
+    seen = 0
     for line in open(path):
         fields = line.rstrip("\n").split("\t")
         if len(fields) < 6:
             continue
         if fields[0] == "G":
+            seen += 1
+            if seen <= skip:
+                continue
             key = " ".join("%s=%s" % (tag, fields[fields.index(tag) + 1]) for tag in ("ka", "sv") if tag in fields) or "-"
             groups.setdefault(key, []).append((int(fields[5]), float(fields[3]), int(fields[1])))
         elif fields[0] == "H":

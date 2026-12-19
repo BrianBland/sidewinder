@@ -15,4 +15,5 @@ pub use gossip::block_from_envelope;
 pub use gossip::GossipBlock;
 pub use parallel::execute_parallel;
 pub use parallel::CoilSource;
+pub use parallel::MISS_SLOT_ZERO;
 pub use probe::ProbeBacking;
