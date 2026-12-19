@@ -6,7 +6,7 @@ use crate::codec::{
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
-use crate::store::{BlockInfo, Config, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
+use crate::store::{BlockInfo, Config, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
 use sysraw::PageBacking;
@@ -392,12 +392,21 @@ fn add_stats(total: &mut [u64; 5], store: &Store) {
 }
 
 #[test]
+fn background_checkpoints_match_model_across_reopen() {
+    run_model_with(0xbac6, 933, false, true);
+}
+
+#[test]
 fn random_blocks_match_model_across_checkpoints_and_reopen() {
     run_model(101, 1, true);
     run_model(9001, 11, true);
 }
 
 fn run_model(seed: u64, tag: u32, strict: bool) {
+    run_model_with(seed, tag, strict, false);
+}
+
+fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
     let prefix = prefix(tag);
     remove_files(prefix.as_slice());
     let universe = universe(seed ^ 3, 700);
@@ -407,8 +416,10 @@ fn run_model(seed: u64, tag: u32, strict: bool) {
     let mut config = small_config();
     config.pool_pages = 128;
     config.checkpoint_dirty_pages = 32;
+    config.checkpoint_background = background;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let blocks = 900u64;
+    let mut overlapped = 0u64;
     let mut number = 1u64;
     let mut most_buckets = 0u64;
     let mut most_pages = 0u64;
@@ -417,6 +428,9 @@ fn run_model(seed: u64, tag: u32, strict: bool) {
         let zero_percent = if number <= 550 { 10 } else { 88 };
         build_block(&mut rng, &mut model, &universe, &mut changes, zero_percent);
         assert_eq!(store.commit(&block_info(number), &mut changes).unwrap(), number);
+        if store.checkpointing() {
+            overlapped += 1;
+        }
         if number % 150 == 0 || number == 550 {
             check(&mut store, &model, &universe, &mut rng);
         }
@@ -436,6 +450,10 @@ fn run_model(seed: u64, tag: u32, strict: bool) {
         number += 1;
     }
     add_stats(&mut totals, &store);
+    if background {
+        assert!(overlapped > 20);
+        assert!(totals[0] > 0);
+    }
     if strict {
         assert!(most_buckets >= 16);
         assert!(store.small_buckets() >= 2);
@@ -1442,4 +1460,66 @@ fn prefetched_ranges_scan_without_blocking_misses() {
     assert_eq!(store.stats().page_misses, 0);
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+#[test]
+fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
+    let seed = 0x5eed_bac6u64;
+    let mut tag = 940u32;
+    for fault in [FAULT_NONE, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+        tag += 1;
+        let prefix = prefix(tag);
+        remove_files(prefix.as_slice());
+        let universe = universe(seed ^ 9, 150);
+        let mut rng = Rng(seed + fault as u64);
+        let mut model = empty_model();
+        let mut changes = ChangeSet::new();
+        let mut config = small_config();
+        config.background_fault = fault;
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut number = 1u64;
+        while number <= 26 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            if number == 9 || number == 18 {
+                store.checkpoint().unwrap();
+            }
+            number += 1;
+        }
+        assert!(store.dirty_pages() > 4);
+        store.checkpoint_background().unwrap();
+        assert!(store.checkpointing());
+        while number <= 30 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        if fault == FAULT_NONE {
+            store.checkpoint_settle().unwrap();
+            assert_eq!(store.checkpoint_lsn(), 26);
+            assert!(store.dirty_pages() > 0);
+            check(&mut store, &model, &universe, &mut rng);
+        } else {
+            assert_eq!(store.checkpoint_settle(), Err(Error::Injected));
+            build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
+            assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
+        }
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        assert_eq!(store.lsn(), 30);
+        let expected_checkpoint = if fault == FAULT_IMAGES || fault == FAULT_JOURNAL { 18 } else { 26 };
+        assert_eq!(store.checkpoint_lsn(), expected_checkpoint);
+        check(&mut store, &model, &universe, &mut rng);
+        while number <= 38 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        store.checkpoint().unwrap();
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
 }

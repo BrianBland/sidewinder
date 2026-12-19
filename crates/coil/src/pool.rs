@@ -31,6 +31,8 @@ pub struct Pool {
     shift: u32,
     hand: usize,
     dirty: usize,
+    touched: Vec<u32>,
+    epoch: u32,
     ring: Ring,
     fd: i32,
     base: i32,
@@ -78,6 +80,8 @@ impl Pool {
             shift: 64 - log,
             hand: 0,
             dirty: 0,
+            touched: Vec::new(),
+            epoch: 0,
             ring,
             fd,
             base: -1,
@@ -91,6 +95,7 @@ impl Pool {
         };
         pool.page_of.resize(frames, NO_PAGE);
         pool.state.resize(frames, 0);
+        pool.touched.resize(frames, 0);
         pool.table.resize(slots, NO_FRAME);
         Ok(pool)
     }
@@ -169,10 +174,32 @@ impl Pool {
     }
 
     pub fn mark_dirty(&mut self, frame: usize) {
+        self.touched[frame] = self.epoch;
         if self.state[frame] & DIRTY == 0 {
             self.state[frame] |= DIRTY;
             self.dirty += 1;
         }
+    }
+
+    pub fn begin_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
+    pub fn clean_before(&mut self, frames: &[u32], epoch: u32) {
+        let mut index = 0usize;
+        while index < frames.len() {
+            let frame = frames[index] as usize;
+            if self.state[frame] & DIRTY != 0 && self.touched[frame] != epoch {
+                self.state[frame] &= !DIRTY;
+                self.dirty -= 1;
+            }
+            index += 1;
+        }
+    }
+
+    pub fn frame_bytes(&self, frame: usize) -> &[u8] {
+        self.page(frame)
     }
 
     pub fn page_id(&self, frame: usize) -> u64 {
@@ -425,6 +452,7 @@ impl Pool {
         if self.state[frame] & DIRTY == 0 {
             self.dirty += 1;
         }
+        self.touched[frame] = self.epoch;
         self.state[frame] = VALID | DIRTY | REFERENCED | sticky;
         self.raw_mut(frame).fill(0);
         Ok(frame)

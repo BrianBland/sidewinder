@@ -274,9 +274,10 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
+    config.checkpoint_background = background;
     config.backing = sysraw::PageBacking::Transparent;
     let started = now_ns();
     let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
@@ -678,6 +679,7 @@ fn main() {
     let mut warm_workers: usize = 4;
     let mut parallel: usize = 0;
     let mut miss_profile = false;
+    let mut sync_checkpoints = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -707,6 +709,7 @@ fn main() {
             "--lookahead" => lookahead = value().parse().expect("lookahead"),
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
+            "--sync-checkpoints" => sync_checkpoints = true,
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -720,7 +723,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints);
         run.persist_every = persist_every;
         run.parallel = parallel;
         run.lookahead = lookahead;
@@ -1131,7 +1134,8 @@ fn main() {
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
         let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000);
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages);
+        run.store.checkpoint_settle().expect("coil checkpoint settle");
         run.store.sync().expect("coil sync");
     }
     if let Some(overlay) = overlay.as_mut() {

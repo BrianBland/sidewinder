@@ -15,7 +15,9 @@ use crate::pool::Pool;
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
-use sys::numbers::{AT_FDCWD, EINVAL, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
+use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
+use uring::layout::IORING_FSYNC_DATASYNC;
+use uring::{Config as RingConfig, Ring, Sqe};
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
@@ -56,6 +58,8 @@ pub struct Config {
     pub sync_every_block: bool,
     pub checkpoint_dirty_pages: usize,
     pub checkpoint_blocks: u64,
+    pub checkpoint_background: bool,
+    pub background_fault: u8,
 }
 
 impl Config {
@@ -74,6 +78,8 @@ impl Config {
             sync_every_block: false,
             checkpoint_dirty_pages: 1 << 16,
             checkpoint_blocks: 0,
+            checkpoint_background: false,
+            background_fault: FAULT_NONE,
         }
     }
 }
@@ -197,6 +203,136 @@ pub struct Store {
     pending: Vec<Pending>,
     pages_unsynced: bool,
     poisoned: bool,
+    background: Option<Background>,
+    staging: Vec<u8>,
+}
+
+struct Written {
+    staging: Vec<u8>,
+    head: Vec<u8>,
+    result: Result<(), Error>,
+}
+
+struct Background {
+    handle: std::thread::JoinHandle<Written>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    frames: Vec<u32>,
+    ids: Vec<u64>,
+    epoch: u32,
+    seq: u64,
+    lsn: u64,
+    keep: u64,
+    released: usize,
+}
+
+struct Snapshot {
+    images: i32,
+    journal: i32,
+    pages: i32,
+    meta: i32,
+    staging: Vec<u8>,
+    base: usize,
+    ids: Vec<u64>,
+    head: Vec<u8>,
+    meta_at: usize,
+    fault: u8,
+}
+
+fn ring_write(ring: &mut Ring, fd: i32, staging: &[u8], base: usize, ids: &[u64], sequential: bool) -> Result<(), Error> {
+    let mut issued = 0usize;
+    let mut done = 0usize;
+    let mut failed = false;
+    let depth = ring.sq_entries() as usize;
+    while done < ids.len() {
+        while issued < ids.len() && issued - done < depth {
+            let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
+            let data = staging[base + issued * PAGE_SIZE..base + (issued + 1) * PAGE_SIZE].as_ptr();
+            let sqe = Sqe::write(fd, data, PAGE_SIZE as u32, offset, issued as u64);
+            if !unsafe { ring.push(&sqe) } {
+                break;
+            }
+            issued += 1;
+        }
+        io(ring.submit_and_wait(1))?;
+        while let Some(cqe) = ring.pop() {
+            if cqe.result != PAGE_SIZE as i32 {
+                failed = true;
+            }
+            done += 1;
+        }
+    }
+    if failed { Err(Error::Io(EIO)) } else { Ok(()) }
+}
+
+fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
+    let sqe = Sqe::fsync(fd, IORING_FSYNC_DATASYNC, 0);
+    if !unsafe { ring.push(&sqe) } {
+        return Err(Error::Io(EIO));
+    }
+    io(ring.submit_and_wait(1))?;
+    let mut failed = false;
+    while let Some(cqe) = ring.pop() {
+        if cqe.result != 0 {
+            failed = true;
+        }
+    }
+    if failed { Err(Error::Io(EIO)) } else { Ok(()) }
+}
+
+fn write_snapshot(mut snapshot: Snapshot) -> Written {
+    let result = write_snapshot_inner(&mut snapshot);
+    Written { staging: snapshot.staging, head: snapshot.head, result }
+}
+
+fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
+    let count = snapshot.ids.len();
+    let base = snapshot.base;
+    let mut index = 0usize;
+    while index < count {
+        let page = &mut snapshot.staging[base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE];
+        page::seal(page);
+        let sum = page::stored_checksum(page);
+        put_u64(snapshot.head.as_mut_slice(), JOURNAL_FIXED + index * 16 + 8, sum);
+        index += 1;
+    }
+    let body_sum = checksum(&snapshot.head[JOURNAL_FIXED..snapshot.head.len()]);
+    put_u64(snapshot.head.as_mut_slice(), 32, body_sum);
+    let head_sum = checksum(&snapshot.head[0..40]);
+    put_u64(snapshot.head.as_mut_slice(), 40, head_sum);
+    let mut ring = io(Ring::new(RingConfig::new(128)))?;
+    let fault = snapshot.fault;
+    let images = if fault == FAULT_IMAGES { count / 2 } else { count };
+    ring_write(&mut ring, snapshot.images, snapshot.staging.as_slice(), base, &snapshot.ids[0..images], true)?;
+    ring_sync(&mut ring, snapshot.images)?;
+    let head_len = if fault == FAULT_JOURNAL { snapshot.head.len() / 2 } else { snapshot.head.len() };
+    io(sys::file::ftruncate(snapshot.journal, 0))?;
+    write_all(snapshot.journal, &snapshot.head[0..head_len], 0)?;
+    io(sys::file::fsync(snapshot.journal))?;
+    if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
+        return Err(Error::Injected);
+    }
+    let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
+    ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..in_place], false)?;
+    if fault == FAULT_IN_PLACE {
+        if count > 0 {
+            snapshot.staging[base..base + PAGE_SIZE].fill(0xa5);
+            ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..1], false)?;
+        }
+        return Err(Error::Injected);
+    }
+    ring_sync(&mut ring, snapshot.pages)?;
+    if fault == FAULT_META {
+        return Err(Error::Injected);
+    }
+    write_meta(snapshot.meta, &snapshot.head[snapshot.meta_at..snapshot.head.len()])
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(job) = self.background.take() {
+            let _ = job.handle.join();
+        }
+    }
 }
 
 fn need<T>(value: Option<T>, code: u32) -> Result<T, Error> {
@@ -770,6 +906,8 @@ impl Store {
             pending: Vec::new(),
             pages_unsynced: false,
             poisoned: false,
+            background: None,
+            staging: Vec::new(),
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -1700,6 +1838,9 @@ impl Store {
 
     fn after_block(&mut self) -> Result<(), Error> {
         self.blocks_since_checkpoint += 1;
+        if self.config.checkpoint_background {
+            return self.background_step();
+        }
         let by_blocks = self.config.checkpoint_blocks > 0 && self.blocks_since_checkpoint >= self.config.checkpoint_blocks;
         let by_pages = self.config.checkpoint_dirty_pages > 0 && self.pool.dirty_pages() >= self.config.checkpoint_dirty_pages;
         if by_blocks || by_pages {
@@ -1870,6 +2011,10 @@ impl Store {
     }
 
     fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) {
+        self.encode_meta_with(out, seq, wal_first, false);
+    }
+
+    fn encode_meta_with(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64, released: bool) {
         push_u64(out, META_MAGIC);
         push_u64(out, seq);
         push_u64(out, self.lsn);
@@ -1884,7 +2029,11 @@ impl Store {
         push_u64(out, self.small_bytes);
         push_u64(out, self.code.len());
         push_u64(out, wal_first);
-        self.alloc.encode(out);
+        if released {
+            self.alloc.encode_released(out);
+        } else {
+            self.alloc.encode(out);
+        }
     }
 
     fn checkpoint_write(&mut self, list: &[u32], head: &[u8], meta_at: usize, fault: u8) -> Result<(), Error> {
@@ -1920,7 +2069,166 @@ impl Store {
         Ok(())
     }
 
+    fn background_step(&mut self) -> Result<(), Error> {
+        let finished = match &self.background {
+            Some(job) => job.done.load(std::sync::atomic::Ordering::Acquire) || job.handle.is_finished(),
+            None => false,
+        };
+        if finished {
+            self.background_finish()?;
+        }
+        let threshold = self.config.checkpoint_dirty_pages;
+        if self.background.is_some() {
+            let ceiling = if threshold == 0 { self.pool.frames() / 2 } else { (threshold * 2).min(self.pool.frames() / 2) };
+            if self.pool.dirty_pages() < ceiling {
+                return Ok(());
+            }
+            self.background_finish()?;
+        }
+        let by_blocks = self.config.checkpoint_blocks > 0 && self.blocks_since_checkpoint >= self.config.checkpoint_blocks;
+        let by_pages = threshold > 0 && self.pool.dirty_pages() >= threshold;
+        if by_blocks || by_pages {
+            self.background_start()?;
+        }
+        Ok(())
+    }
+
+    fn background_start(&mut self) -> Result<(), Error> {
+        self.sync()?;
+        io(sys::file::fsync(self.code.fd()))?;
+        self.code.persist_index()?;
+        if self.pages_unsynced {
+            self.pool.sync_file(self.files.pages)?;
+            self.pages_unsynced = false;
+        }
+        let seq = self.checkpoint_seq + 1;
+        let mut keep = self.wal.seq();
+        if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
+            keep = self.undo[self.undo_head].seq;
+        }
+        let mut frames: Vec<u32> = Vec::new();
+        self.pool.collect_dirty(&mut frames);
+        let epoch = self.pool.begin_epoch();
+        let count = frames.len();
+        let mut staging = std::mem::take(&mut self.staging);
+        let need = count * PAGE_SIZE + PAGE_SIZE;
+        if staging.len() < need {
+            staging = vec![0u8; need];
+        }
+        let base = (PAGE_SIZE - (staging.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
+        let mut ids: Vec<u64> = Vec::with_capacity(count);
+        let mut head = std::mem::take(&mut self.journal_head);
+        head.clear();
+        head.resize(JOURNAL_FIXED + count * 16, 0);
+        let mut index = 0usize;
+        while index < count {
+            let frame = frames[index] as usize;
+            staging[base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE].copy_from_slice(self.pool.frame_bytes(frame));
+            let id = self.pool.page_id(frame);
+            ids.push(id);
+            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, id);
+            index += 1;
+        }
+        let meta_at = head.len();
+        self.encode_meta_with(&mut head, seq, keep, true);
+        put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
+        put_u64(head.as_mut_slice(), 8, seq);
+        put_u64(head.as_mut_slice(), 16, count as u64);
+        let meta_len = (head.len() - meta_at) as u64;
+        put_u64(head.as_mut_slice(), 24, meta_len);
+        let snapshot = Snapshot {
+            images: self.files.images,
+            journal: self.files.journal,
+            pages: self.files.pages,
+            meta: self.files.meta,
+            staging,
+            base,
+            ids: ids.clone(),
+            head,
+            meta_at,
+            fault: self.config.background_fault,
+        };
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let written = write_snapshot(snapshot);
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            written
+        });
+        self.background = Some(Background {
+            handle,
+            done,
+            frames,
+            ids,
+            epoch,
+            seq,
+            lsn: self.lsn,
+            keep,
+            released: self.alloc.pending_len(),
+        });
+        self.blocks_since_checkpoint = 0;
+        Ok(())
+    }
+
+    fn background_finish(&mut self) -> Result<(), Error> {
+        let job = match self.background.take() {
+            Some(job) => job,
+            None => return Ok(()),
+        };
+        let written = match job.handle.join() {
+            Ok(written) => written,
+            Err(_) => {
+                self.poisoned = true;
+                return Err(Error::Io(EIO));
+            }
+        };
+        self.staging = written.staging;
+        self.journal_head = written.head;
+        if let Err(error) = written.result {
+            self.poisoned = true;
+            return Err(error);
+        }
+        let mut index = 0usize;
+        while index < job.ids.len() {
+            self.pool.cover(job.ids[index], 1);
+            index += 1;
+        }
+        self.pool.clean_before(job.frames.as_slice(), job.epoch);
+        self.alloc.release_first(job.released);
+        self.pool.stats.journal_pages += job.ids.len() as u64;
+        self.pool.stats.page_writes += 2 * job.ids.len() as u64;
+        self.checkpoint_seq = job.seq;
+        self.checkpoint_lsn = job.lsn;
+        let mut stale = self.wal_first;
+        while stale < job.keep {
+            wal::remove_segment(self.prefix.as_slice(), stale);
+            stale += 1;
+        }
+        self.wal_first = job.keep;
+        self.pool.stats.checkpoints += 1;
+        Ok(())
+    }
+
+    pub fn checkpoint_settle(&mut self) -> Result<(), Error> {
+        self.background_finish()
+    }
+
+    pub fn checkpoint_background(&mut self) -> Result<(), Error> {
+        self.live()?;
+        self.background_finish()?;
+        let result = self.background_start();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    pub fn checkpointing(&self) -> bool {
+        self.background.is_some()
+    }
+
     fn checkpoint_inner(&mut self, fault: u8) -> Result<(), Error> {
+        self.background_finish()?;
         self.sync()?;
         io(sys::file::fsync(self.code.fd()))?;
         self.code.persist_index()?;

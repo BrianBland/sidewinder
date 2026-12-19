@@ -105,6 +105,7 @@ def main():
     parser.add_argument("--probe-rounds", type=int, default=0)
     parser.add_argument("--parallel", type=int, default=0)
     parser.add_argument("--miss-profile", action="store_true")
+    parser.add_argument("--sync-checkpoints", action="store_true")
     parser.add_argument("--lookahead", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
@@ -159,6 +160,8 @@ def main():
         command.extend(["--parallel", str(args.parallel)])
     if args.miss_profile:
         command.append("--miss-profile")
+    if args.sync_checkpoints:
+        command.append("--sync-checkpoints")
     if args.lookahead:
         command.extend(["--lookahead", str(args.lookahead)])
     if args.warm_workers:

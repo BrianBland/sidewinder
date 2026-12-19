@@ -44,6 +44,50 @@ impl Allocator {
         self.pending.clear();
     }
 
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn release_first(&mut self, count: usize) {
+        let mut index = 0usize;
+        while index < count && index < self.pending.len() {
+            let (base, order) = self.pending[index];
+            self.free[order as usize].push(base);
+            index += 1;
+        }
+        self.pending.drain(0..index);
+    }
+
+    pub fn encode_released(&self, out: &mut Vec<u8>) {
+        push_u64(out, self.next_page);
+        let mut order = 0usize;
+        while order < ORDERS {
+            let list = &self.free[order];
+            let mut count = list.len();
+            let mut index = 0usize;
+            while index < self.pending.len() {
+                if self.pending[index].1 as usize == order {
+                    count += 1;
+                }
+                index += 1;
+            }
+            push_u32(out, count as u32);
+            index = 0;
+            while index < list.len() {
+                push_u64(out, list[index]);
+                index += 1;
+            }
+            index = 0;
+            while index < self.pending.len() {
+                if self.pending[index].1 as usize == order {
+                    push_u64(out, self.pending[index].0);
+                }
+                index += 1;
+            }
+            order += 1;
+        }
+    }
+
     pub fn free_pages(&self) -> u64 {
         let mut total = 0u64;
         let mut order = 0usize;
