@@ -46,6 +46,7 @@ pub struct Conflict {
     pub address: Address,
     pub slot: Option<U256>,
     pub fields: u8,
+    pub rewritten: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,7 +211,7 @@ impl Memory {
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
             let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: None, fields: read.fields };
+            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false };
             if (now.estimates & read.fields) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
@@ -223,7 +224,7 @@ impl Memory {
         while index < reads.storage.len() {
             let read = &reads.storage[index];
             let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0 };
+            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false };
             match now.blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}

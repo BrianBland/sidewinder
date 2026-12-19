@@ -337,7 +337,7 @@ struct CoilRun {
     par_executions: u64,
     par_fallbacks: u64,
     par_aborts: u64,
-    conflicts: std::collections::HashMap<(Address, Option<[u8; 32]>, u8), u64>,
+    conflicts: std::collections::HashMap<(Address, Option<[u8; 32]>, u8, bool), u64>,
     par_deferred: u64,
     par_nanos: u64,
     par_waits: u64,
@@ -759,7 +759,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.par_fallbacks += stats.fallbacks as u64;
             run.par_aborts += stats.aborts as u64;
             for conflict in stats.conflicts.iter() {
-                *run.conflicts.entry((conflict.address, conflict.slot.map(|slot| slot.to_be_bytes()), conflict.fields)).or_insert(0) += 1;
+                *run.conflicts.entry((conflict.address, conflict.slot.map(|slot| slot.to_be_bytes()), conflict.fields, conflict.rewritten)).or_insert(0) += 1;
             }
             run.probe_passes += stats.probes as u64;
             run.par_nanos += now_ns() - began;
@@ -1393,14 +1393,17 @@ fn main() {
         println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
         let ps = run.parked.stats();
         println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened());
-        let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8), &u64)> = run.conflicts.iter().collect();
+        let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, bool), &u64)> = run.conflicts.iter().collect();
         tally.sort_by(|left, right| right.1.cmp(left.1));
-        for ((address, slot, fields), count) in tally.iter().take(25) {
+        let rewritten: u64 = run.conflicts.iter().filter(|(key, _)| key.3).map(|(_, count)| *count).sum();
+        let total: u64 = run.conflicts.values().sum();
+        println!("F\tconflicts\ttotal={} rewritten={} keys={}", total, rewritten, run.conflicts.len());
+        for ((address, slot, fields, rewrote), count) in tally.iter().take(25) {
             let slot = match slot {
                 Some(slot) => hex(slot),
                 None => "-".to_string(),
             };
-            println!("F\tconflict\t{}\t{}\t{}\t{}", count, hex(address), slot, fields);
+            println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, if *rewrote { "rmw" } else { "read" });
         }
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);

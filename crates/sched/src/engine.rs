@@ -198,6 +198,19 @@ fn execute<'a, S: StateReader, L: Lanes>(
     }
 }
 
+fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
+    for write in speculation.writes.iter() {
+        if write.address != conflict.address {
+            continue;
+        }
+        match conflict.slot {
+            Some(slot) => return write.storage.iter().any(|(written, _)| *written == slot),
+            None => return write.balance.is_some() && (conflict.fields & !evm::FIELD_BALANCE & !evm::FIELD_CODE) == 0,
+        }
+    }
+    false
+}
+
 fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> Task {
     let version = tx + 1;
     let _ = shared.board.validations.fetch_add(1, Ordering::Relaxed);
@@ -210,6 +223,13 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
         Check::Holds => None,
         Check::Fails(conflict) => Some(conflict),
         Check::Blocked(_, conflict) => Some(conflict),
+    };
+    let conflict = match (conflict, &slot.speculation) {
+        (Some(mut conflict), Some(speculation)) => {
+            conflict.rewritten = rewrites(speculation, &conflict);
+            Some(conflict)
+        }
+        (conflict, _) => conflict,
     };
     let mut aborted = false;
     match conflict {
