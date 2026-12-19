@@ -259,7 +259,7 @@ struct CoilRun {
     miss_kinds: [u64; 6],
     exec_settle_mark: u64,
     phase: [u64; 6],
-    block_work: [u64; 4],
+    block_work: [u64; 6],
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
     sieve_toggle_s: u64,
@@ -377,7 +377,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
         phase: [0u64; 6],
-        block_work: [0u64; 4],
+        block_work: [0u64; 6],
         miss_mix: HashMap::new(),
         sieve_step: 16,
         sieve_toggle_s: 0,
@@ -565,7 +565,7 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
 fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
-    run.block_work = [0u64; 4];
+    run.block_work = [0u64; 6];
     if run.sieve_toggle_s > 0 {
         let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.sieve_toggle_s) % 2 == 0;
         if on != run.sieve_on {
@@ -626,6 +626,8 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
             run.code_reads += source.code_reads;
             run.par_deferred += source.deferred;
             run.block_work[0] = source.deferred;
+            run.block_work[4] = source.fetch_nanos;
+            run.block_work[5] = source.account_reads + source.storage_reads + source.code_reads;
             run.block_work[3] = source.missed.iter().filter(|(_, kind)| *kind == follow::MISS_SLOT_ZERO).count() as u64;
             for (address, kind) in source.missed.iter() {
                 run.miss_mix.entry(*address).or_insert([0u64; 4])[*kind as usize] += 1;
@@ -1141,7 +1143,7 @@ fn main() {
                             writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag).unwrap();
                             if let Some(run) = coil_run.as_ref() {
                                 let ms = |nanos: u64| nanos as f64 / 1e6;
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count).unwrap();
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5]).unwrap();
                             }
                         }
                     } else {

@@ -33,6 +33,7 @@ pub struct CoilSource<'a> {
     pub inflight_nanos: u64,
     pub polled_nanos: u64,
     pub missed: Vec<(Address, u8)>,
+    pub fetch_nanos: u64,
     waiting: std::collections::HashSet<(Address, [u64; 4], bool)>,
     last_poll: u64,
 }
@@ -44,7 +45,7 @@ pub const MISS_SLOT_ZERO: u8 = 3;
 
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), waiting: std::collections::HashSet::new(), last_poll: 0 }
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: std::collections::HashSet::new(), last_poll: 0 }
     }
 
     fn fail(&mut self, error: Error) {
@@ -57,7 +58,10 @@ impl<'a> CoilSource<'a> {
 impl<'a> Source for CoilSource<'a> {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
         self.account_reads += 1;
-        match self.store.poke_account(address) {
+        let began = sys::time::monotonic_nanos();
+        let poked = self.store.poke_account(address);
+        self.fetch_nanos += sys::time::monotonic_nanos() - began;
+        match poked {
             Ok(Some(Some(value))) => {
                 if self.waiting.remove(&(*address, [0u64; 4], false)) {
                     self.missed.push((*address, MISS_ACCOUNT));
@@ -84,7 +88,10 @@ impl<'a> Source for CoilSource<'a> {
 
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
         self.storage_reads += 1;
-        match self.store.poke_storage(address, &slot.to_be_bytes()) {
+        let began = sys::time::monotonic_nanos();
+        let poked = self.store.poke_storage(address, &slot.to_be_bytes());
+        self.fetch_nanos += sys::time::monotonic_nanos() - began;
+        match poked {
             Ok(Some(value)) => {
                 if self.waiting.remove(&(*address, slot.0, true)) {
                     self.missed.push((*address, if value == U256::ZERO { MISS_SLOT_ZERO } else { MISS_SLOT }));
@@ -106,7 +113,10 @@ impl<'a> Source for CoilSource<'a> {
     fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
         self.code_reads += 1;
         let mut out = Vec::new();
-        match self.store.code(code_hash, &mut out) {
+        let began = sys::time::monotonic_nanos();
+        let found = self.store.code(code_hash, &mut out);
+        self.fetch_nanos += sys::time::monotonic_nanos() - began;
+        match found {
             Ok(true) => Some(out),
             Ok(false) => None,
             Err(error) => {
