@@ -1,5 +1,6 @@
 pub mod alloc;
 pub mod changes;
+pub mod cidx;
 pub mod code;
 pub mod codec;
 pub mod frontier;

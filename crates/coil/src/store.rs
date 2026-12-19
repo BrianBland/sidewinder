@@ -7,7 +7,7 @@ use crate::codec::{
 };
 use crate::hot::HotCache;
 use crate::io::{
-    CORRUPT_BASE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
+    CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
     write_all,
 };
 use crate::page;
@@ -139,6 +139,7 @@ struct Files {
 }
 
 struct Layer {
+    prefix: Vec<u8>,
     pages: i32,
     code: i32,
     page_count: u64,
@@ -565,6 +566,19 @@ impl Store {
         Store::open_with(prefix, config, None)
     }
 
+    pub fn index_code(prefix: &[u8]) -> Result<u64, Error> {
+        let source = match read_whole(prefix, b".meta".as_slice())? {
+            Some(bytes) => bytes,
+            None => return Err(Error::Missing),
+        };
+        let blob = need(meta_blob(source.as_slice()), CORRUPT_META)?;
+        let code_len = get_u64(blob.as_slice(), 144);
+        let fd = need(open_read(prefix, b".code".as_slice(), false)?, CORRUPT_CODE)?;
+        let result = crate::code::index_file(fd, code_len, path(prefix, b".cidx".as_slice()).as_slice());
+        let _ = sys::file::close(fd);
+        result
+    }
+
     pub fn open_overlay(base: &[u8], prefix: &[u8], config: Config) -> Result<Store, Error> {
         let source = match read_whole(base, b".meta".as_slice())? {
             Some(bytes) => bytes,
@@ -619,7 +633,7 @@ impl Store {
                 return Err(error);
             }
         };
-        let layer = Layer { pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), 144) };
+        let layer = Layer { prefix: base.to_vec(), pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), 144) };
         Store::open_with(prefix, config, Some(layer))
     }
 
@@ -627,11 +641,13 @@ impl Store {
         let mut files = Files { pages: -1, images: -1, journal: -1, meta: -1, code: -1, base_pages: -1, base_code: -1 };
         let mut layer_pages = 0u64;
         let mut layer_code = 0u64;
+        let mut layer_index: Option<Vec<u8>> = None;
         if let Some(layer) = layer {
             files.base_pages = layer.pages;
             files.base_code = layer.code;
             layer_pages = layer.page_count;
             layer_code = layer.code_len;
+            layer_index = Some(path(layer.prefix.as_slice(), b".cidx".as_slice()));
         }
         files.pages = open_file(prefix, b".pages".as_slice(), config.direct_io)?;
         files.images = open_file(prefix, b".dwb".as_slice(), config.direct_io)?;
@@ -705,7 +721,12 @@ impl Store {
                 }
             }
         }
-        let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code)?;
+        let own_index = path(prefix, b".cidx".as_slice());
+        let base_index = match &layer_index {
+            Some(name) => Some(name.as_slice()),
+            None => None,
+        };
+        let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code, Some(own_index.as_slice()), base_index)?;
         let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
         if files.base_pages >= 0 {
             let mut bits = Vec::new();
@@ -1254,6 +1275,10 @@ impl Store {
         }
     }
 
+    pub fn code_layers(&self) -> (usize, u64, u64) {
+        self.code.layers()
+    }
+
     pub fn layered_pages(&self) -> u64 {
         self.pool.covered_pages()
     }
@@ -1767,6 +1792,7 @@ impl Store {
     fn checkpoint_inner(&mut self, fault: u8) -> Result<(), Error> {
         self.sync()?;
         io(sys::file::fsync(self.code.fd()))?;
+        self.code.persist_index()?;
         if self.pages_unsynced {
             self.pool.sync_file(self.files.pages)?;
             self.pages_unsynced = false;

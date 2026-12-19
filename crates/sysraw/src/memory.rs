@@ -61,6 +61,13 @@ impl Mapping {
         }
     }
 
+    pub fn read_file(fd: i32, offset: u64, len: usize) -> Result<Mapping, Errno> {
+        match unsafe { mmap(0, len, PROT_READ, MAP_SHARED, fd, offset) } {
+            Ok(address) => Ok(Mapping { address, len }),
+            Err(errno) => Err(errno),
+        }
+    }
+
     pub unsafe fn from_raw(address: usize, len: usize) -> Mapping {
         Mapping { address, len }
     }

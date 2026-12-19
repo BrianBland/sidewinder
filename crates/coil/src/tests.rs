@@ -56,7 +56,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -1201,4 +1201,99 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     assert_eq!(Store::open_overlay(base.as_slice(), top.as_slice(), config).err(), Some(Error::Corrupt(CORRUPT_BASE)));
     remove_files(base.as_slice());
     remove_files(top.as_slice());
+}
+
+fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
+    let mut changes = ChangeSet::new();
+    let mut made = 0usize;
+    while made < count {
+        let len = (rng.below(3000) + made as u64) as usize;
+        let code: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        changes.add_code(&keccak::keccak256(code.as_slice()), code.as_slice());
+        codes.push(code);
+        made += 1;
+    }
+    store.commit(&block_info(number), &mut changes).unwrap();
+}
+
+fn all_codes_readable(store: &mut Store, codes: &[Vec<u8>], rng: &mut Rng) {
+    let mut out = Vec::new();
+    for code in codes.iter() {
+        let hash = keccak::keccak256(code.as_slice());
+        assert_eq!(store.code_len(&hash), Some(code.len()));
+        assert!(store.code(&hash, &mut out).unwrap());
+        assert!(out == *code);
+    }
+    let mut misses = 0;
+    while misses < 50 {
+        assert!(!store.code(&rng.bytes32(), &mut out).unwrap());
+        misses += 1;
+    }
+}
+
+#[test]
+fn code_index_skips_scans_and_survives_crash_corruption_and_layers() {
+    let prefix = prefix(30);
+    let top = prefix_tag_suffix(30);
+    remove_files(prefix.as_slice());
+    remove_files(top.as_slice());
+    let mut rng = Rng(3030);
+    let mut codes: Vec<Vec<u8>> = Vec::new();
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    put_codes(&mut store, &mut rng, 1, 40, &mut codes);
+    put_codes(&mut store, &mut rng, 2, 40, &mut codes);
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    assert_eq!(store.code_layers(), (0, 80, 0));
+    all_codes_readable(&mut store, codes.as_slice(), &mut rng);
+    put_codes(&mut store, &mut rng, 3, 900, &mut codes);
+    store.sync().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    assert_eq!(store.code_layers().1, 80);
+    all_codes_readable(&mut store, codes.as_slice(), &mut rng);
+    store.checkpoint().unwrap();
+    assert_eq!(store.code_layers(), (0, 980, 0));
+    drop(store);
+    let index = crate::io::path(prefix.as_slice(), b".cidx");
+    let fd = sys::file::openat(AT_FDCWD, index.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    sys::file::pwrite(fd, [0x77u8; 8].as_slice(), 16).unwrap();
+    sys::file::close(fd).unwrap();
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    assert_eq!(store.code_layers(), (980, 0, 0));
+    all_codes_readable(&mut store, codes.as_slice(), &mut rng);
+    store.checkpoint().unwrap();
+    drop(store);
+    sys::file::unlinkat(AT_FDCWD, index.as_slice(), 0).unwrap();
+    assert_eq!(Store::index_code(prefix.as_slice()).unwrap(), 980);
+    set_mode(prefix.as_slice(), 0o444);
+    let mut layered = Store::open_overlay(prefix.as_slice(), top.as_slice(), small_config()).unwrap();
+    assert_eq!(layered.code_layers(), (0, 0, 980));
+    all_codes_readable(&mut layered, codes.as_slice(), &mut rng);
+    let base_count = codes.len();
+    put_codes(&mut layered, &mut rng, 4, 30, &mut codes);
+    put_codes(&mut layered, &mut rng, 5, 0, &mut Vec::new());
+    let mut changes = ChangeSet::new();
+    changes.add_code(&keccak::keccak256(codes[3].as_slice()), codes[3].as_slice());
+    layered.commit(&block_info(6), &mut changes).unwrap();
+    layered.checkpoint().unwrap();
+    assert_eq!(layered.code_layers(), (0, 30, 980));
+    drop(layered);
+    let mut layered = Store::open_overlay(prefix.as_slice(), top.as_slice(), small_config()).unwrap();
+    assert_eq!(layered.code_layers(), (0, 30, 980));
+    all_codes_readable(&mut layered, codes.as_slice(), &mut rng);
+    drop(layered);
+    set_mode(prefix.as_slice(), 0o644);
+    sys::file::unlinkat(AT_FDCWD, index.as_slice(), 0).unwrap();
+    let mut layered = Store::open_overlay(prefix.as_slice(), top.as_slice(), small_config()).unwrap();
+    assert_eq!(layered.code_layers(), (base_count, 30, 0));
+    all_codes_readable(&mut layered, codes.as_slice(), &mut rng);
+    drop(layered);
+    remove_files(prefix.as_slice());
+    remove_files(top.as_slice());
+}
+
+fn prefix_tag_suffix(tag: u32) -> Vec<u8> {
+    format!("/tmp/coil-test-{}-{}-top", sys::thread::getpid(), tag).into_bytes()
 }
