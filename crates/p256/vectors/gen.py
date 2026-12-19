@@ -8,7 +8,7 @@ SOURCES = {
     "~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/p256-0.13.2/src/{lib.rs:74,arithmetic.rs:45-57,arithmetic/field.rs:24}",
     "gas": "~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/revm-precompile-43.0.3/src/secp256r1.rs "
     "P256VERIFY_ADDRESS=256 P256VERIFY_BASE_GAS_FEE=3450 P256VERIFY_BASE_GAS_FEE_OSAKA=6900, selected by "
-    "/home/brian/eth/base/base/crates/common/precompiles/src/provider.rs:47-51",
+    "~/eth/base/base/crates/common/precompiles/src/provider.rs:47-51",
     "daimo": "~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/revm-precompile-43.0.3/src/secp256r1.rs "
     "test_sig_verify and test_verify_impl rstest cases (daimo-eth/p256-verifier test vectors)",
     "wycheproof": "vectors/wycheproof_p256.txt is the decoded content of "

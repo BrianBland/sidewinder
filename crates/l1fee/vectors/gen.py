@@ -3,7 +3,7 @@
 Writes crates/l1fee/src/vectors.rs. Nothing here is typed from memory.
 
 Semantics and constants are those of the official Base node checkout (BASE_REPO, default
-/home/brian/eth/base/base; first ported from v1.7.0 0558628, last generated at upstream/main
+~/eth/base/base; first ported from v1.7.0 0558628, last generated at upstream/main
 9b2ddd64ae9bf68507e2f52aad1eb98b38e0bb50):
 
   crates/common/l1-fees/src/params.rs        L1FeeParams: data_gas, calculate_tx_l1_cost_{bedrock,
@@ -48,7 +48,7 @@ import subprocess
 import sys
 import urllib.request
 
-BASE_REPO = os.environ.get("BASE_REPO", "/home/brian/eth/base/base")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
 RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
 L1_RPC = os.environ.get("L1_RPC", "http://localhost:8545")
 HERE = os.path.dirname(os.path.abspath(__file__))

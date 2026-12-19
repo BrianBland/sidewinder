@@ -4,7 +4,7 @@
 #
 # Sources of expected values:
 # 1. REFERENCE_CASES are transcribed verbatim from the unit tests of the reference crate
-#    /home/brian/eth/base/base/crates/common/flz/src/flz.rs (test_flz_compress_len, rstest cases).
+#    ~/eth/base/base/crates/common/flz/src/flz.rs (test_flz_compress_len, rstest cases).
 # 2. MAINNET_CASES come from fixtures/large/b71990000.jsonl (Base mainnet blocks captured by
 #    tools/capture.py): raw EIP-2718 transactions plus their receipts. Under Fjord and later
 #    (unchanged through Isthmus and Jovian) the receipt fields are

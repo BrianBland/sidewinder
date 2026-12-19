@@ -24,7 +24,7 @@ EIP-196 / EIP-197 with EIP-1108 (Istanbul) gas:
   pairings is 1.  An error consumes all gas.
 
 Base input caps for 0x08, from
-/home/brian/eth/base/base/crates/common/precompiles/src/bn254_pair.rs and
+~/eth/base/base/crates/common/precompiles/src/bn254_pair.rs and
 provider.rs in the same directory:
   GRANITE_MAX_INPUT_SIZE = 112687   (feature Bn254PairingInputLimit, Granite on)
   JOVIAN_MAX_INPUT_SIZE  = 81984    (feature TightBn254PairingInputLimit, Jovian on)
