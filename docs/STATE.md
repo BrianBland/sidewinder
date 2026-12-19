@@ -9,16 +9,20 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 - docs: ARCHITECTURE, CONVENTIONS (crate template, stand-in rule, vector rule), EVM, STORE (coil), RATTLE_NOTES, UNPROVED.
 - Wave A crates (Rust dialect, rustc stand-in green, never Rattle-compiled):
   - hashing: keccak, sha256, ripemd160, blake2f, hmac (+hkdf)
-  - numbers/codecs: u256, rlp, hex, json, snappy, fastlz
-  - crypto: secp256k1 (GLV, safegcd, batch recover), p256, bn254, modexp, aes (bitsliced, CTR), chacha20poly1305, x25519
-  - chain: types (tx/header/receipt decode+encode, roots: rung 1 and rung 2 pass on mainnet fixtures in tests), chainspec (forks, 80 features, base fee, Denim schedule, BaseTime), l1fee
-  - system: sys (FFI over libc `syscall`, mmap/HugeArena, time, thread, file, net), uring (raw io_uring ring)
+  - numbers/codecs: u256, rlp, hex, json, snappy, fastlz, inflate, brotli, zstd (dictionaries), ssz, protobuf
+  - crypto: secp256k1 (GLV, safegcd, batch recover, compress/decompress), p256, bn254, bls12_381, kzg, modexp, aes (bitsliced), aesgcm, chacha20poly1305, x25519
+  - chain: types, chainspec, l1fee, payload (V1-V4, gossip envelope), trie (HashBuilder, sparse, proofs), evm (Osaka interpreter, journal + read set, 7702)
+  - storage: coil v0 (see STORE.md "Implemented"), mdbx (read-only reth DB), staticfile (reth NippyJar: headers/txs/receipts/senders; 216k mainnet blocks verified: header hash, tx root, receipts root)
+  - net: enr, discv4, rlpx, ethwire (eth/68+69, Base fork id), discv5 (basev0 for EL), multiaddr, multistream, noise (+libp2p identity), yamux, gossipsub, identify
+  - rpc: http, jsonrpc, jwt, engine (Base engine API V3-V5), rpc (dispatcher), rpcserver (poll loop)
+  - system: sys (FFI over libc `syscall`, mmap/HugeArena, time, thread, file, net incl. poll/sendto/recvfrom), uring
+- Local data sources: node RPC serves plain historical state for blocks ~71988785..71990672 only (window may move); `fixtures/large/window-71988786.jsonl` holds block data for that window; static files hold all history to ~72.13M.
 - Private notes repo `$SIDEWINDER_NOTES` (default `../sidewinder-notes`).
 
 ## In flight
 - Rattle bootstrap: `~/work/prior/rattle/rattle/bootstrap.sh`, log `~/work/prior/rattle-bootstrap.log`, output `build/rattle`. Started 2026-12-18 ~15:05 PT.
 - Local Base node (reth, `localhost:18545`) still in MerkleExecute; prestate and executionWitness RPCs fail until done.
-- Agent-authored, not yet landed: evm, bls12_381+kzg, brotli+inflate, trie, mdbx, libp2p (protobuf, multistream, yamux, noise, gossipsub, multiaddr), devp2p (enr, discv4, rlpx, ethwire), discv5+aesgcm, ssz+payload.
+- Agent-authored, not yet landed: native (Base stateful precompiles), precompiles + executor + tools/replay (RPC-state iterative prestate capture), eest runner, derive (L1 derivation), clnet (live CL gossip), elnet (live EL backfill).
 
 ## Known gaps
 - chainspec fork timestamps are static; base/base has a `RuntimeUpgradeRegistry` driven by an L1 upgrade signal.
@@ -30,4 +34,4 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 ## Next
 1. When `build/rattle` exists: hello-world crate (prove plus run), then `bazel build //crates/...`; fix dialect issues crate by crate (each agent report lists its unverified constructs; common: inherent methods named like trait methods, const tuple slices, `u128` div, static nested arrays, `pub use`).
 2. Probes: FFI adapter ns/call; `Simd<u64,8>` O3 codegen; AVX-512 `asm fn` toy.
-3. Land in-flight crates; then precompiles, native (Base stateful precompiles), executor, EEST runner, coil store, poolsim, engine, builder.
+3. Land in-flight crates; then state-root over coil+trie, importer (mdbx hashed state -> coil), node binary wiring (elnet backfill + clnet tip + executor + coil), poolsim + builder (docs/BUILDER.md), sched, jit.
