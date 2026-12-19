@@ -19,6 +19,8 @@ use crate::shared::shard_of;
 use crate::state::StateReader;
 
 const PARK_SHARDS: usize = 64;
+const WORKER_SPIN: u32 = 1 << 12;
+const SERVE_SPIN: u32 = 1 << 12;
 
 pub enum Fetch<T> {
     Ready(T),
@@ -54,6 +56,7 @@ struct Cells {
     slots: HashMap<(Address, [u64; 4]), Option<Option<U256>>>,
     codes: HashMap<B256, Option<Option<Vec<u8>>>>,
     hashes: HashMap<u64, Option<Option<B256>>>,
+    waiters: u32,
 }
 
 enum Look {
@@ -64,7 +67,7 @@ enum Look {
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new() }
+        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new(), waiters: 0 }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -172,13 +175,17 @@ impl Images {
 struct Queue {
     keys: Vec<Key>,
     left: u32,
+    asleep: bool,
 }
 
 pub struct Parked {
     shards: Vec<Mutex<Cells>>,
     filled: Vec<Condvar>,
+    fills: Vec<AtomicU64>,
     queue: Mutex<Queue>,
     ring: Condvar,
+    posted: AtomicU64,
+    naps: AtomicU64,
     images: Mutex<Images>,
     reads: AtomicU64,
     parks: AtomicU64,
@@ -192,6 +199,7 @@ pub struct Parked {
 pub struct ParkStats {
     pub reads: u64,
     pub parks: u64,
+    pub naps: u64,
     pub probes: u64,
     pub thaws: u64,
 }
@@ -224,17 +232,22 @@ impl Parked {
     pub fn new() -> Parked {
         let mut shards: Vec<Mutex<Cells>> = Vec::with_capacity(PARK_SHARDS);
         let mut filled: Vec<Condvar> = Vec::with_capacity(PARK_SHARDS);
+        let mut fills: Vec<AtomicU64> = Vec::with_capacity(PARK_SHARDS);
         let mut index: usize = 0;
         while index < PARK_SHARDS {
             shards.push(Mutex::new(Cells::new()));
             filled.push(Condvar::new());
+            fills.push(AtomicU64::new(0));
             index += 1;
         }
         Parked {
             shards,
             filled,
-            queue: Mutex::new(Queue { keys: Vec::new(), left: 0 }),
+            fills,
+            queue: Mutex::new(Queue { keys: Vec::new(), left: 0, asleep: false }),
             ring: Condvar::new(),
+            posted: AtomicU64::new(0),
+            naps: AtomicU64::new(0),
             images: Mutex::new(Images { young: HashMap::new(), old: HashMap::new(), young_bytes: 0, budget: 512 << 20 }),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
@@ -249,6 +262,7 @@ impl Parked {
         ParkStats {
             reads: self.reads.load(Ordering::Relaxed),
             parks: self.parks.load(Ordering::Relaxed),
+            naps: self.naps.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
             thaws: self.thaws.load(Ordering::Relaxed),
         }
@@ -323,9 +337,7 @@ impl Parked {
             Look::Waiting => {}
             Look::Absent => {
                 cells.reserve(&key);
-                let mut queue = locked(&self.queue);
-                queue.keys.push(key);
-                self.ring.notify_one();
+                self.post(key);
             }
         }
         if self.probing.load(Ordering::Acquire) {
@@ -333,19 +345,51 @@ impl Parked {
             return None;
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
-        loop {
+        let mut seen = self.fills[shard].load(Ordering::Acquire);
+        drop(cells);
+        let mut spins: u32 = 0;
+        while spins < WORKER_SPIN {
             match stale {
                 Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
                 _ => {}
             }
-            cells = match self.filled[shard].wait(cells) {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let now = self.fills[shard].load(Ordering::Acquire);
+            if now != seen {
+                seen = now;
+                match locked(&self.shards[shard]).look(&key) {
+                    Look::Found(value) => return Some(value),
+                    _ => {}
+                }
+            }
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        self.naps.fetch_add(1, Ordering::Relaxed);
+        cells = locked(&self.shards[shard]);
+        loop {
             match cells.look(&key) {
                 Look::Found(value) => return Some(value),
                 _ => {}
             }
+            match stale {
+                Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
+                _ => {}
+            }
+            cells.waiters += 1;
+            cells = match self.filled[shard].wait(cells) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            cells.waiters -= 1;
+        }
+    }
+
+    fn post(&self, key: Key) {
+        let mut queue = locked(&self.queue);
+        queue.keys.push(key);
+        self.posted.fetch_add(1, Ordering::Release);
+        if queue.asleep {
+            self.ring.notify_one();
         }
     }
 
@@ -358,8 +402,15 @@ impl Parked {
 
     fn fill(&self, key: &Key, value: Value) {
         let shard = shard_of_key(key);
-        locked(&self.shards[shard]).fill(value, key);
-        self.filled[shard].notify_all();
+        let sleepers = {
+            let mut cells = locked(&self.shards[shard]);
+            cells.fill(value, key);
+            self.fills[shard].fetch_add(1, Ordering::Release);
+            cells.waiters
+        };
+        if sleepers > 0 {
+            self.filled[shard].notify_all();
+        }
     }
 
     pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32) {
@@ -368,13 +419,23 @@ impl Parked {
         let mut fresh: Vec<Key> = Vec::new();
         let mut landed = false;
         loop {
+            if waiting.len() == 0 {
+                let seen = self.posted.load(Ordering::Acquire);
+                let mut spins: u32 = 0;
+                while spins < SERVE_SPIN && self.posted.load(Ordering::Acquire) == seen {
+                    std::hint::spin_loop();
+                    spins += 1;
+                }
+            }
             let gone = {
                 let mut queue = locked(&self.queue);
                 while queue.keys.len() == 0 && queue.left < workers && waiting.len() == 0 {
+                    queue.asleep = true;
                     queue = match self.ring.wait(queue) {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
                     };
+                    queue.asleep = false;
                 }
                 fresh.append(&mut queue.keys);
                 queue.left >= workers
@@ -452,7 +513,10 @@ impl StateReader for Parked {
     fn leave(&self) {
         let mut queue = locked(&self.queue);
         queue.left += 1;
-        self.ring.notify_one();
+        self.posted.fetch_add(1, Ordering::Release);
+        if queue.asleep {
+            self.ring.notify_one();
+        }
     }
 
     fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {

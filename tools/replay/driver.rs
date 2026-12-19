@@ -274,12 +274,38 @@ impl sched::StateReader for SharedState {
         self.storage.get(&(*address, slot.0)).copied()
     }
 
-    fn code(&self, code_hash: &B256) -> Option<&[u8]> {
-        self.codes.get(code_hash).map(|code| code.as_slice())
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.codes.get(code_hash).cloned()
     }
 
     fn block_hash(&self, number: u64) -> Option<B256> {
         self.hashes.get(&number).copied()
+    }
+}
+
+struct ReadySource<'a> {
+    state: &'a SharedState,
+}
+
+impl<'a> sched::Source for ReadySource<'a> {
+    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
+        sched::Fetch::Ready(self.state.accounts.get(address).copied())
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
+        sched::Fetch::Ready(self.state.storage.get(&(*address, slot.0)).copied())
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.state.codes.get(code_hash).cloned()
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.state.hashes.get(&number).copied()
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        true
     }
 }
 
@@ -437,9 +463,16 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut matches = true;
     let mut totals = [0u64; 9];
     let mut conflicts: Vec<sched::Conflict> = Vec::new();
+    let served = std::env::var("SW_REPLAY_SERVED").map(|value| value == "1").unwrap_or(false);
     for _ in 0..repeat {
+        let parked = sched::Parked::new();
+        let source = RefCell::new(ReadySource { state: &state });
         let started = std::time::Instant::now();
-        let done = sched::execute_block(config, &state, &natives, &lanes, &input, workers);
+        let done = if served {
+            sched::execute_block_served(config, &parked, &source, &natives, &lanes, &input, workers, 0)
+        } else {
+            sched::execute_block(config, &state, &natives, &lanes, &input, workers)
+        };
         let elapsed = started.elapsed().as_nanos();
         match done {
             Ok((output, report)) => {
