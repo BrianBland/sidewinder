@@ -216,6 +216,9 @@ struct CoilRun {
     persist_nanos: u64,
     persists: u64,
     persisted_pages: u64,
+    persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64), String>>>,
+    persist_background_nanos: u64,
+    persist_join_nanos: u64,
     changes: coil::ChangeSet,
     account_reads: u64,
     storage_reads: u64,
@@ -297,6 +300,9 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         persist_nanos: 0,
         persists: 0,
         persisted_pages: 0,
+        persist_thread: None,
+        persist_background_nanos: 0,
+        persist_join_nanos: 0,
         changes: coil::ChangeSet::new(),
         account_reads: 0,
         storage_reads: 0,
@@ -314,10 +320,22 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     }
 }
 
-fn coil_persist(run: &mut CoilRun) {
+fn persist_join(run: &mut CoilRun) {
+    if let Some(handle) = run.persist_thread.take() {
+        let waited = now_ns();
+        let (pages, nanos) = handle.join().expect("persist thread").expect("rootd persist");
+        run.persisted_pages += pages as u64;
+        run.persist_background_nanos += nanos;
+        run.persist_join_nanos += now_ns() - waited;
+    }
+}
+
+fn coil_persist(run: &mut CoilRun, background: bool) {
     if run.persist.is_empty() || run.last_persist == run.roots.block() {
+        persist_join(run);
         return;
     }
+    persist_join(run);
     let began = now_ns();
     let mut numbers: Vec<u64> = run.hashes.keys().copied().collect();
     numbers.sort();
@@ -326,18 +344,29 @@ fn coil_persist(run: &mut CoilRun) {
         text.push_str(&format!("{} 0x{} {}\n", number, hex(&run.hashes[&number]), run.stamps.get(&number).copied().unwrap_or(0)));
     }
     let name = format!("{}.hashes", run.persist);
-    let temporary = format!("{}.tmp", name);
-    {
-        let mut file = std::fs::File::create(&temporary).expect("hashes file");
-        file.write_all(text.as_bytes()).expect("hashes write");
-        file.sync_all().expect("hashes sync");
-    }
-    std::fs::rename(&temporary, &name).expect("hashes rename");
     run.store.sync().expect("coil sync");
-    let pages = run.roots.persist(run.persist.as_bytes()).expect("rootd persist");
+    let job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
     run.last_persist = run.roots.block();
     run.persists += 1;
-    run.persisted_pages += pages as u64;
+    let work = move || -> Result<(usize, u64), String> {
+        let started = now_ns();
+        let temporary = format!("{}.tmp", name);
+        {
+            let mut file = std::fs::File::create(&temporary).map_err(|error| format!("{}", error))?;
+            file.write_all(text.as_bytes()).map_err(|error| format!("{}", error))?;
+            file.sync_all().map_err(|error| format!("{}", error))?;
+        }
+        std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
+        let pages = job.run().map_err(|error| format!("{:?}", error))?;
+        Ok((pages, now_ns() - started))
+    };
+    if background {
+        run.persist_thread = Some(std::thread::spawn(work));
+    } else {
+        let (pages, nanos) = work().expect("rootd persist");
+        run.persisted_pages += pages as u64;
+        run.persist_background_nanos += nanos;
+    }
     run.persist_nanos += now_ns() - began;
 }
 
@@ -426,7 +455,7 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
                 run.stamps.remove(&(header.number - 1100));
             }
             if header.number - run.last_persist >= run.persist_every {
-                coil_persist(run);
+                coil_persist(run, true);
             }
             Ok(report)
         }
@@ -831,7 +860,7 @@ fn main() {
         }
     }
     if let Some(run) = coil_run.as_mut() {
-        coil_persist(run);
+        coil_persist(run, false);
     }
     let finished = now_ns();
     let mut overlay = state.take();
@@ -871,7 +900,7 @@ fn main() {
         println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
-        println!("F\tcoil_persist\tcount={} pages={} ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.roots.block());
+        println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
         let stats = run.store.stats();
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000);

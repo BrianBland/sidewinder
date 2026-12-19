@@ -828,3 +828,37 @@ fn persisted_frontier_resumes_after_crashes() {
     remove_files(saved.as_slice());
     harness.finish();
 }
+
+#[test]
+fn background_persist_captures_the_block_it_began_at() {
+    let mut harness = Harness::new(72, 0x51de_0720, 1, 1);
+    let saved = prefix(73);
+    remove_files(saved.as_slice());
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    let mut round = 0u32;
+    while round < 4 {
+        harness.block(12, 30, 4, 50, 2, 1);
+        let root = harness.state.root();
+        let block = harness.state.block();
+        let trie = harness.state.account_trie();
+        let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        harness.block(10, 25, 3, 40, 2, 1);
+        harness.block(10, 25, 3, 40, 2, 1);
+        assert!(harness.state.root() != root);
+        assert!(job.run().unwrap() == job.pages() && job.pages() > 0);
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
+        round += 1;
+    }
+    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    job.run().unwrap();
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
+    assert!(resumed.account_trie() == harness.state.account_trie());
+    assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
+    harness.state = resumed;
+    harness.rebuild_matches();
+    remove_files(saved.as_slice());
+    harness.finish();
+}

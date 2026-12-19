@@ -767,6 +767,93 @@ impl Core {
     }
 }
 
+pub struct PersistJob {
+    prefix: Vec<u8>,
+    image: Vec<u8>,
+    pages: usize,
+}
+
+impl PersistJob {
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    pub fn run(&self) -> Result<usize, Error> {
+        self.run_with(0)
+    }
+
+    fn run_with(&self, fault: u8) -> Result<usize, Error> {
+        if self.image.is_empty() {
+            return Ok(self.pages);
+        }
+        let prefix = self.prefix.as_slice();
+        let journal = open_file(prefix, b".fjournal".as_slice(), O_RDWR | O_CREAT)?;
+        let mut result = os(sys::file::ftruncate(journal, 0));
+        if result.is_ok() {
+            result = stored(write_all(journal, self.image.as_slice(), 0));
+        }
+        if result.is_ok() {
+            result = os(sys::file::fsync(journal));
+        }
+        let _ = sys::file::close(journal);
+        result?;
+        if fault == 1 {
+            return Ok(self.pages);
+        }
+        if !apply_journal(prefix, self.image.as_slice(), fault)? {
+            return Err(Error::Corrupt);
+        }
+        Ok(self.pages)
+    }
+}
+
+fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8) -> Result<bool, Error> {
+    if bytes.len() < JOURNAL_HEADER || get_u64(bytes, 0) != JOURNAL_MAGIC {
+        return Ok(false);
+    }
+    let count = get_u64(bytes, 16) as usize;
+    let side_len = get_u64(bytes, 24) as usize;
+    let page = coil::frontier::PAGE;
+    if count > bytes.len() / page || side_len > bytes.len() {
+        return Ok(false);
+    }
+    let data_at = JOURNAL_HEADER + count * 8;
+    let side_at = data_at + count * page;
+    if side_at + side_len != bytes.len() {
+        return Ok(false);
+    }
+    let mut page_sums = 0u64;
+    let mut index = 0usize;
+    while index < count {
+        let at = get_u64(bytes, JOURNAL_HEADER + index * 8) as usize;
+        page_sums ^= coil::frontier::page_hash(at, &bytes[data_at + index * page..data_at + index * page + page]);
+        index += 1;
+    }
+    let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums);
+    if sum != get_u64(bytes, 32) {
+        return Ok(false);
+    }
+    let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
+    let mut result = Ok(());
+    index = 0;
+    while result.is_ok() && index < count {
+        let at = get_u64(bytes, JOURNAL_HEADER + index * 8) as usize;
+        result = stored(write_all(fd, &bytes[data_at + index * page..data_at + index * page + page], (at * page) as u64));
+        index += 1;
+    }
+    if result.is_ok() {
+        result = os(sys::file::fsync(fd));
+    }
+    let _ = sys::file::close(fd);
+    result?;
+    if fault == 2 {
+        return Ok(true);
+    }
+    replace_file(prefix, b".fstate".as_slice(), &bytes[side_at..side_at + side_len])?;
+    replace_file(prefix, b".fjournal".as_slice(), &[])?;
+    Ok(true)
+}
+
 pub struct RootState {
     config: Config,
     core: Core,
@@ -1177,17 +1264,26 @@ impl RootState {
     }
 
     fn persist_with(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
-        if self.poisoned {
-            return Err(Error::Poisoned);
-        }
-        let result = self.persist_inner(prefix, fault);
+        let job = self.persist_begin(prefix)?;
+        let result = job.run_with(fault);
         if result.is_err() {
             self.poisoned = true;
         }
         result
     }
 
-    fn persist_inner(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
+    pub fn persist_begin(&mut self, prefix: &[u8]) -> Result<PersistJob, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let result = self.persist_image(prefix);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn persist_image(&mut self, prefix: &[u8]) -> Result<PersistJob, Error> {
         RootState::redo_journal(prefix)?;
         let has_state = match open_file(prefix, b".fstate".as_slice(), O_RDONLY) {
             Ok(fd) => {
@@ -1210,82 +1306,33 @@ impl RootState {
             result?;
             let side = self.sidecar(Some(frontier_sum));
             replace_file(prefix, b".fstate".as_slice(), side.as_slice())?;
-            return Ok(self.core.frontier.pages_in_use());
+            return Ok(PersistJob { prefix: prefix.to_vec(), image: Vec::new(), pages: self.core.frontier.pages_in_use() });
         }
         let pages = self.core.frontier.take_touched();
         let frontier_sum = self.core.frontier.reseal(pages.as_slice());
         let side = self.sidecar(Some(frontier_sum));
-        let mut indices = Vec::new();
-        indices.resize(pages.len() * 8, 0u8);
+        let page = coil::frontier::PAGE;
+        let data_at = JOURNAL_HEADER + pages.len() * 8;
+        let side_at = data_at + pages.len() * page;
+        let mut image: Vec<u8> = Vec::with_capacity(side_at + side.len());
+        image.resize(side_at, 0u8);
         let mut page_sums = 0u64;
         let mut index = 0usize;
         while index < pages.len() {
-            put_u64(indices.as_mut_slice(), index * 8, pages[index] as u64);
-            page_sums ^= self.core.frontier.page_sum(pages[index] as usize);
+            let at = pages[index] as usize;
+            put_u64(image.as_mut_slice(), JOURNAL_HEADER + index * 8, at as u64);
+            image[data_at + index * page..data_at + index * page + page].copy_from_slice(self.core.frontier.page(at));
+            page_sums ^= self.core.frontier.page_sum(at);
             index += 1;
         }
-        let mut header = [0u8; JOURNAL_HEADER];
-        put_u64(header.as_mut_slice(), 0, JOURNAL_MAGIC);
-        put_u64(header.as_mut_slice(), 8, self.block);
-        put_u64(header.as_mut_slice(), 16, pages.len() as u64);
-        put_u64(header.as_mut_slice(), 24, side.len() as u64);
-        let sum = journal_sum(header.as_slice(), indices.as_slice(), side.as_slice(), page_sums);
-        put_u64(header.as_mut_slice(), 32, sum);
-        let journal = open_file(prefix, b".fjournal".as_slice(), O_RDWR | O_CREAT)?;
-        let mut result = os(sys::file::ftruncate(journal, 0));
-        let data_at = (JOURNAL_HEADER + indices.len()) as u64;
-        if result.is_ok() {
-            result = stored(write_all(journal, header.as_slice(), 0));
-        }
-        if result.is_ok() {
-            result = stored(write_all(journal, indices.as_slice(), JOURNAL_HEADER as u64));
-        }
-        index = 0;
-        while result.is_ok() && index < pages.len() {
-            let page = pages[index] as usize;
-            result = stored(write_all(journal, self.core.frontier.page(page), data_at + (index * coil::frontier::PAGE) as u64));
-            index += 1;
-        }
-        if result.is_ok() {
-            result = stored(write_all(journal, side.as_slice(), data_at + (pages.len() * coil::frontier::PAGE) as u64));
-        }
-        if result.is_ok() {
-            result = os(sys::file::fsync(journal));
-        }
-        if result.is_ok() && fault == 1 {
-            let _ = sys::file::close(journal);
-            return Ok(pages.len());
-        }
-        if result.is_ok() {
-            result = self.apply_pages(prefix, pages.as_slice(), side.as_slice(), fault);
-        }
-        if result.is_ok() && fault == 2 {
-            let _ = sys::file::close(journal);
-            return Ok(pages.len());
-        }
-        if result.is_ok() {
-            result = os(sys::file::ftruncate(journal, 0));
-        }
-        if result.is_ok() {
-            result = os(sys::file::fsync(journal));
-        }
-        let _ = sys::file::close(journal);
-        result?;
-        Ok(pages.len())
-    }
-
-    fn apply_pages(&self, prefix: &[u8], pages: &[u32], side: &[u8], fault: u8) -> Result<(), Error> {
-        let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
-        let mut result = stored(self.core.frontier.write_pages(fd, pages));
-        if result.is_ok() {
-            result = os(sys::file::fsync(fd));
-        }
-        let _ = sys::file::close(fd);
-        result?;
-        if fault == 2 {
-            return Ok(());
-        }
-        replace_file(prefix, b".fstate".as_slice(), side)
+        image.extend_from_slice(side.as_slice());
+        put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
+        put_u64(image.as_mut_slice(), 8, self.block);
+        put_u64(image.as_mut_slice(), 16, pages.len() as u64);
+        put_u64(image.as_mut_slice(), 24, side.len() as u64);
+        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], side.as_slice(), page_sums);
+        put_u64(image.as_mut_slice(), 32, sum);
+        Ok(PersistJob { prefix: prefix.to_vec(), image, pages: pages.len() })
     }
 
     fn redo_journal(prefix: &[u8]) -> Result<bool, Error> {
@@ -1293,47 +1340,7 @@ impl RootState {
             Some(bytes) => bytes,
             None => return Ok(false),
         };
-        if bytes.len() < JOURNAL_HEADER || get_u64(bytes.as_slice(), 0) != JOURNAL_MAGIC {
-            return Ok(false);
-        }
-        let count = get_u64(bytes.as_slice(), 16) as usize;
-        let side_len = get_u64(bytes.as_slice(), 24) as usize;
-        let page = coil::frontier::PAGE;
-        if count > bytes.len() / page || side_len > bytes.len() {
-            return Ok(false);
-        }
-        let data_at = JOURNAL_HEADER + count * 8;
-        let side_at = data_at + count * page;
-        if side_at + side_len != bytes.len() {
-            return Ok(false);
-        }
-        let mut page_sums = 0u64;
-        let mut index = 0usize;
-        while index < count {
-            let at = get_u64(bytes.as_slice(), JOURNAL_HEADER + index * 8) as usize;
-            page_sums ^= coil::frontier::page_hash(at, &bytes[data_at + index * page..data_at + index * page + page]);
-            index += 1;
-        }
-        let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums);
-        if sum != get_u64(bytes.as_slice(), 32) {
-            return Ok(false);
-        }
-        let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
-        let mut result = Ok(());
-        index = 0;
-        while result.is_ok() && index < count {
-            let at = get_u64(bytes.as_slice(), JOURNAL_HEADER + index * 8) as usize;
-            result = stored(write_all(fd, &bytes[data_at + index * page..data_at + index * page + page], (at * page) as u64));
-            index += 1;
-        }
-        if result.is_ok() {
-            result = os(sys::file::fsync(fd));
-        }
-        let _ = sys::file::close(fd);
-        result?;
-        replace_file(prefix, b".fstate".as_slice(), &bytes[side_at..side_at + side_len])?;
-        replace_file(prefix, b".fjournal".as_slice(), &[])?;
-        Ok(true)
+        apply_journal(prefix, bytes.as_slice(), 0)
     }
 
     pub fn frontier_pages(&self) -> usize {
