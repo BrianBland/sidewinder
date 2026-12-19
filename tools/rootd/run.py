@@ -98,7 +98,7 @@ def take(arguments, name, default):
 
 def main():
     arguments = sys.argv[1:]
-    if not arguments or arguments[0] not in ("synth", "bench", "build", "open"):
+    if not arguments or arguments[0] not in ("synth", "bench", "build", "open", "index"):
         sys.exit("usage: run.py build | synth --out PREFIX ... | bench --store PREFIX [--header BLOCK] [--key-blocks N] ...")
     mode = arguments.pop(0)
     binary = build()

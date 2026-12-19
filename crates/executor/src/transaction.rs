@@ -79,6 +79,47 @@ pub fn recover_sender(tx: &Transaction) -> Option<Address> {
     secp256k1::recover_address(&digest, &signature.r, &signature.s, signature.recovery_id)
 }
 
+pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>> {
+    let mut out: Vec<Option<Address>> = Vec::with_capacity(raws.len());
+    let mut inputs: Vec<secp256k1::RecoverInput> = Vec::with_capacity(raws.len());
+    let mut slots: Vec<usize> = Vec::with_capacity(raws.len());
+    let mut index = 0usize;
+    while index < raws.len() {
+        out.push(None);
+        match types::decode(raws[index]) {
+            Ok(tx) => {
+                if tx.is_deposit() {
+                    out[index] = Some(tx.from);
+                } else {
+                    match (tx.signing_hash(), tx.signature()) {
+                        (Some(digest), Some(signature)) => {
+                            if secp256k1::is_low_s(&signature.s) {
+                                inputs.push(secp256k1::RecoverInput {
+                                    msg_hash: digest,
+                                    r: signature.r,
+                                    s: signature.s,
+                                    recid: signature.recovery_id,
+                                });
+                                slots.push(index);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        index += 1;
+    }
+    let recovered = secp256k1::recover_many(inputs.as_slice());
+    let mut at = 0usize;
+    while at < slots.len() {
+        out[slots[at]] = recovered[at];
+        at += 1;
+    }
+    out
+}
+
 pub fn evm_spec_for(fork: Fork) -> Option<Spec> {
     let mut spec = match fork.evm_spec() {
         EvmSpec::Merge => return None,

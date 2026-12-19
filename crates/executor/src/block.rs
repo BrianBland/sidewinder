@@ -27,6 +27,7 @@ use crate::speculative::Speculation;
 use crate::transaction::credit_fees;
 use crate::transaction::execute_transaction;
 use crate::transaction::recover_sender;
+use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
 use crate::transaction::TxError;
 use crate::transaction::TxOutcome;
@@ -337,11 +338,18 @@ pub fn execute_block<D: Database, N: NativeSet>(
         Ok(executor) => executor,
         Err(error) => return Err(BlockError { transaction_index: 0, error }),
     };
+    let recovered = match block.senders {
+        Some(_) => Vec::new(),
+        None => recover_senders(block.transactions),
+    };
     let mut index: usize = 0;
     while index < block.transactions.len() {
         let known_sender = match block.senders {
             Some(senders) => Some(&senders[index]),
-            None => None,
+            None => match &recovered[index] {
+                Some(sender) => Some(sender),
+                None => None,
+            },
         };
         match executor.execute(block.transactions[index], known_sender) {
             Ok(()) => {}

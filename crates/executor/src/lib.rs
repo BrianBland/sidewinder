@@ -17,7 +17,7 @@ pub use speculative::{
     account_read_holds, apply_writes, capture_writes, reads_hold, speculate, AccountWrite, Speculation,
 };
 pub use transaction::{
-    credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, BlockContext, FeeCredits,
+    credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,
     SignatureRecoverer, TxError, TxOutcome,
     DEPOSIT_RECEIPT_VERSION, TX_GAS_LIMIT_CAP,
 };

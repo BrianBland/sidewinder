@@ -1007,6 +1007,10 @@ fn main() {
         micro(&args);
     } else if mode == "open" {
         open_probe(&args);
+    } else if mode == "index" {
+        let started = Instant::now();
+        let count = Store::index_code(args.text("store", "").as_bytes()).expect("index code");
+        println!("indexed {} codes in {:.1}s", count, started.elapsed().as_secs_f64());
     } else {
         eprintln!("usage: rootd_driver synth|bench --flag value ...");
         std::process::exit(2);
