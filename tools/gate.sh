@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 crates=("$@")
+if git ls-files | grep -E "(__pycache__|\.pyc$|Cargo\.(toml|lock)$)" >&2; then echo "gate: generated files tracked" >&2; exit 1; fi
 if git grep --cached -nI -e "/home/[a-z]" -- . ":!tools/gate.sh" >&2; then echo "gate: absolute home paths in tracked files" >&2; exit 1; fi
 if [ -x toolchain/rattle/rattle/build/rattle ]; then
   targets="$(bazel query 'kind("rattle_.*", //crates/...)' 2>/dev/null || true)"
