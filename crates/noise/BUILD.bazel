@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "noise",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chacha20poly1305",
+        "//crates/hmac",
+        "//crates/protobuf",
+        "//crates/sha256",
+        "//crates/x25519",
+    ],
+)
+
+rattle_test(
+    name = "noise_test",
+    size = "small",
+    crate = ":noise",
+)

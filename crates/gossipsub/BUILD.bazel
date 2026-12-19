@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "gossipsub",
+    deps = ["@rattle//library/std", "//crates/protobuf", "//crates/sha256", "//crates/snappy"],
+)
+
+rattle_test(
+    name = "gossipsub_test",
+    size = "small",
+    crate = ":gossipsub",
+)

@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "multistream",
+    deps = ["@rattle//library/std", "//crates/protobuf"],
+)
+
+rattle_test(
+    name = "multistream_test",
+    size = "small",
+    crate = ":multistream",
+)
