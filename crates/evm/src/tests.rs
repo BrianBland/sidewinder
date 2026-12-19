@@ -493,3 +493,70 @@ fn thawed_code_keeps_bytes_and_every_analysis_entry() {
         pc += 1;
     }
 }
+
+fn cache_inputs(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut state = seed;
+    let mut inputs = Vec::with_capacity(count);
+    let mut index = 0usize;
+    while index < count {
+        let len = if index % 3 == 0 { 32 } else { 64 };
+        let mut input = vec![0u8; len];
+        let mut at = 0usize;
+        while at < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            input[at] = state as u8;
+            at += 1;
+        }
+        if index % 7 == 0 && len == 64 {
+            input[32..64].fill(0);
+        }
+        inputs.push(input);
+        index += 1;
+    }
+    inputs
+}
+
+#[test]
+fn cached_keccak_matches_direct_hashing_under_eviction_and_threads() {
+    let inputs = cache_inputs(90_000, 0x6b65_6363_616b);
+    for input in inputs.iter() {
+        assert!(crate::kcache::keccak_cached(input.as_slice()) == keccak::keccak256(input.as_slice()));
+    }
+    let short = [0x5au8; 32];
+    let mut padded = [0u8; 64];
+    padded[0..32].copy_from_slice(&short);
+    assert!(crate::kcache::keccak_cached(&short) == keccak::keccak256(&short));
+    assert!(crate::kcache::keccak_cached(&padded) == keccak::keccak256(&padded));
+    assert!(crate::kcache::keccak_cached(&short) == keccak::keccak256(&short));
+    let odd = [7u8; 40];
+    assert!(crate::kcache::keccak_cached(&odd) == keccak::keccak256(&odd));
+    let shared = &inputs;
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut lane = 0u64;
+        while lane < 4 {
+            workers.push(scope.spawn(move || {
+                let mut state = 0x9e37_79b9 ^ (lane + 1) * 0x1000_0001;
+                let mut round = 0usize;
+                let mut wrong = 0usize;
+                while round < 25_000 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let input = &shared[(state % shared.len() as u64) as usize];
+                    if crate::kcache::keccak_cached(input.as_slice()) != keccak::keccak256(input.as_slice()) {
+                        wrong += 1;
+                    }
+                    round += 1;
+                }
+                wrong
+            }));
+            lane += 1;
+        }
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), 0);
+        }
+    });
+}

@@ -20,7 +20,7 @@ for path in arguments:
             seen += 1
             if seen <= skip:
                 continue
-            key = " ".join("%s=%s" % (tag, fields[fields.index(tag) + 1]) for tag in ("ka", "sv") if tag in fields) or "-"
+            key = " ".join("%s=%s" % (tag, fields[fields.index(tag) + 1]) for tag in ("ka", "sv", "pw", "pt") if tag in fields) or "-"
             groups.setdefault(key, []).append((int(fields[5]), float(fields[3]), int(fields[1])))
         elif fields[0] == "H":
             phases[int(fields[1])] = {fields[i]: float(fields[i + 1]) for i in range(2, len(fields) - 1, 2)}

@@ -5,6 +5,7 @@ mod gas;
 mod host;
 mod interpreter;
 mod journal;
+mod kcache;
 mod machine;
 mod opcode;
 mod precompile;

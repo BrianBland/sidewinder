@@ -319,7 +319,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
             0x20 => {
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 2));
                 charge!(gas, KECCAK_WORD * word_count(len as u64));
-                let digest = keccak::keccak256(&memory[start..start + len]);
+                let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
                 poke(stack, sp, 2, U256::from_be_bytes(&digest));
                 sp = sp.wrapping_sub(1);
             }
