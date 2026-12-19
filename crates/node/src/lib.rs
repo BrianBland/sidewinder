@@ -1,4 +1,5 @@
 pub mod header;
+pub mod probe;
 pub mod recover;
 pub mod state;
 pub mod sync;
@@ -10,6 +11,8 @@ mod vectors;
 
 pub use header::parse_header;
 pub use header::ExecHeader;
+pub use probe::probe_block;
+pub use probe::ProbeReport;
 pub use recover::senders_of;
 pub use recover::Recovery;
 pub use state::Backing;

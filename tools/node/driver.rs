@@ -221,7 +221,25 @@ struct CoilRun {
     storage_reads: u64,
     code_reads: u64,
     commit_nanos: u64,
+    root_nanos: u64,
+    exec_settle_mark: u64,
+    probe_rounds: u32,
+    probe_passes: u64,
+    probe_misses: u64,
+    probe_nanos: u64,
+    exec_settle_nanos: u64,
+    root_settle_nanos: u64,
     codes: node::CodeCache,
+}
+
+fn process_usage() -> (u64, u64, u64, u64) {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
+    if fields.len() <= 13 {
+        return (0, 0, 0, 0);
+    }
+    let number = |index: usize| fields[index].parse::<u64>().unwrap_or(0);
+    (number(11) * 10, number(12) * 10, number(7), number(9))
 }
 
 fn failure_label(failure: Failure) -> String {
@@ -231,7 +249,7 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.backing = sysraw::PageBacking::Transparent;
@@ -265,6 +283,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         (opened - started) / 1_000_000,
         (loaded - opened) / 1_000_000
     );
+    let (user, system, minor, major) = process_usage();
+    println!("I\topen_cpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     let block = roots.block();
     CoilRun {
         store,
@@ -282,6 +302,14 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         storage_reads: 0,
         code_reads: 0,
         commit_nanos: 0,
+        root_nanos: 0,
+        exec_settle_mark: 0,
+        probe_rounds,
+        probe_passes: 0,
+        probe_misses: 0,
+        probe_nanos: 0,
+        exec_settle_nanos: 0,
+        root_settle_nanos: 0,
         codes: node::CodeCache::new(512 << 20),
     }
 }
@@ -315,6 +343,41 @@ fn coil_persist(run: &mut CoilRun) {
 
 fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let (report, diff) = {
+        if run.probe_rounds > 0 && senders.is_some() {
+            let probe_began = now_ns();
+            let mut round = 0u32;
+            while round < run.probe_rounds {
+                let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
+                let backing = follow::ProbeBacking::new(&mut run.store, &run.hashes);
+                let (_, overlay) = node::probe_block(chain, Overlay::with_cache(backing, cache), natives, header, body, senders);
+                let mut misses = 0u64;
+                if let Some(mut overlay) = overlay {
+                    let failed = overlay.backing_mut().failed;
+                    misses = overlay.backing_mut().misses;
+                    if !failed {
+                        run.codes = overlay.take_cache();
+                    }
+                }
+                if run.codes.budget() == 0 {
+                    run.codes = node::CodeCache::new(512 << 20);
+                }
+                run.probe_misses += misses;
+                round += 1;
+                run.probe_passes += 1;
+                if misses == 0 {
+                    break;
+                }
+                loop {
+                    match run.store.prefetch_poll(true) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) => return Err(format!("prefetch {:?}", error)),
+                    }
+                }
+            }
+            run.probe_nanos += now_ns() - probe_began;
+        }
+        run.exec_settle_mark = run.store.stats().settle_nanos;
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
         let (report, diff, mut overlay) = match node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders) {
@@ -337,9 +400,22 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
     if let Err(error) = follow::changes_from_diff(&diff, &mut run.changes) {
         return Err(format!("diff {:?}", error));
     }
+    let settled = run.store.stats().settle_nanos;
+    run.exec_settle_nanos += settled - run.exec_settle_mark;
     let began = now_ns();
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
-    let result = follow::commit_block(&mut run.store, &mut run.roots, &mut run.changes, &info, &header.state_root);
+    let result = match run.roots.apply(&mut run.store, &mut run.changes, header.number) {
+        Err(error) => Err(follow::CommitError::Root(error)),
+        Ok(root) if root != header.state_root => Err(follow::CommitError::RootMismatch(root)),
+        Ok(root) => {
+            run.root_nanos += now_ns() - began;
+            run.root_settle_nanos += run.store.stats().settle_nanos - settled;
+            match run.store.commit(&info, &mut run.changes) {
+                Ok(_) => Ok(root),
+                Err(error) => Err(follow::CommitError::Store(error)),
+            }
+        }
+    };
     run.commit_nanos += now_ns() - began;
     match result {
         Ok(_) => {
@@ -384,6 +460,7 @@ fn main() {
     let mut persist_every: u64 = 512;
     let mut follow = false;
     let mut cl_peers: Vec<String> = Vec::new();
+    let mut probe_rounds: u32 = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -408,6 +485,7 @@ fn main() {
             "--persist" => persist = value(),
             "--follow" => follow = true,
             "--cl-peer" => cl_peers.push(value()),
+            "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -421,7 +499,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds);
         run.persist_every = persist_every;
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
@@ -772,13 +850,8 @@ fn main() {
     println!("F\ttransactions\t{}", transactions);
     println!("F\tgas\t{}", gas);
     println!("F\twall_ms\t{}", (finished - started) / 1_000_000);
-    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
-        let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
-        if fields.len() > 13 {
-            let ticks = |field: &str| field.parse::<u64>().unwrap_or(0) * 10;
-            println!("F\tcpu_ms\tuser={} sys={}", ticks(fields[11]), ticks(fields[12]));
-        }
-    }
+    let (user, system, minor, major) = process_usage();
+    println!("F\tcpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     println!("F\texec_ms\t{}", exec_nanos / 1_000_000);
     println!("F\trecovery\tthreads={} hits={} misses={} wait_ms={}", recover_threads, recovery.hits, recovery.misses, recover_wait_nanos / 1_000_000);
     if exec_nanos > 0 {
@@ -794,10 +867,14 @@ fn main() {
         println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
         println!("F\tcode_cache\tentries={} hits={} misses={}", run.codes.len(), run.codes.hits, run.codes.misses);
         println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
+        let rs = run.roots.stats();
+        println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
+        println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
+        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
         println!("F\tcoil_persist\tcount={} pages={} ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
         let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes);
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000);
         run.store.sync().expect("coil sync");
     }
     if let Some(overlay) = overlay.as_mut() {

@@ -1,5 +1,7 @@
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 mod avx512 {
+    #![allow(unsafe_op_in_unsafe_fn)]
+
     use core::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_rol_epi64, _mm512_set1_epi64, _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_xor_si512};
 
     use crate::{load_lane, DOMAIN_BYTE, FINAL_BIT, FINAL_LANE, RATE, RATE_LANES, ROUND_CONSTANTS};

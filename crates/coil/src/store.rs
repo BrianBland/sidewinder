@@ -1029,19 +1029,19 @@ impl Store {
         self.pool.set_sticky(id, pinned)
     }
 
-    fn advance(&mut self, item: &Pending) -> Result<bool, Error> {
+    fn needed_page(&mut self, item: &Pending) -> Result<Option<u64>, Error> {
         let accounts = self.accounts;
-        let wanted = match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
-            Probe::Need(id) => id,
-            Probe::Absent => return Ok(true),
+        match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
+            Probe::Need(id) => Ok(Some(id)),
+            Probe::Absent => Ok(None),
             Probe::Found(frame, index) => {
                 if !item.slot {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 let bytes = page::value_at(self.pool.page(frame), index);
                 let (_, locator) = need(decode_account(bytes), CORRUPT_SEGMENT)?;
                 if locator.kind == LOCATOR_NONE {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 let (target, key) = if locator.kind == LOCATOR_SMALL {
                     (self.small, item.account_key)
@@ -1049,10 +1049,73 @@ impl Store {
                     (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, item.slot_key)
                 };
                 match segment::probe(&mut self.pool, &target, &key)? {
-                    Probe::Need(id) => id,
-                    _ => return Ok(true),
+                    Probe::Need(id) => Ok(Some(id)),
+                    _ => Ok(None),
                 }
             }
+        }
+    }
+
+    fn defer(&mut self, item: Pending, page: u64) -> Result<(), Error> {
+        match self.pool.prefetch(page) {
+            Ok(()) => {}
+            Err(Error::PoolFull) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        self.pending.push(Pending { account_key: item.account_key, slot_key: item.slot_key, slot: item.slot, tries: 1 });
+        Ok(())
+    }
+
+    pub fn try_account(&mut self, address: &[u8; 20]) -> Result<Option<Option<AccountValue>>, Error> {
+        if let Some((_, value)) = self.hot.account(address) {
+            self.pool.stats.hot_account_hits += 1;
+            return Ok(Some(value));
+        }
+        let key = keccak::keccak256_20(address);
+        let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
+        match self.needed_page(&item)? {
+            Some(page) => {
+                self.defer(item, page)?;
+                Ok(None)
+            }
+            None => {
+                self.pool.stats.hot_account_misses += 1;
+                let value = self.account_hashed(&key)?;
+                self.hot.put_account(address, &key, value);
+                Ok(Some(value))
+            }
+        }
+    }
+
+    pub fn try_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
+        if let Some(value) = self.hot.slot(address, slot) {
+            self.pool.stats.hot_slot_hits += 1;
+            return Ok(Some(value));
+        }
+        let account_key = match self.hot.account(address) {
+            Some((key, _)) => key,
+            None => keccak::keccak256_20(address),
+        };
+        let slot_key = keccak::keccak256_32(slot);
+        let item = Pending { account_key, slot_key, slot: true, tries: 0 };
+        match self.needed_page(&item)? {
+            Some(page) => {
+                self.defer(item, page)?;
+                Ok(None)
+            }
+            None => {
+                self.pool.stats.hot_slot_misses += 1;
+                let value = self.storage_hashed(&account_key, &slot_key)?;
+                self.hot.put_slot(address, slot, &account_key, &slot_key, value);
+                Ok(Some(value))
+            }
+        }
+    }
+
+    fn advance(&mut self, item: &Pending) -> Result<bool, Error> {
+        let wanted = match self.needed_page(item)? {
+            Some(id) => id,
+            None => return Ok(true),
         };
         match self.pool.prefetch(wanted) {
             Ok(()) => Ok(item.tries >= 4),

@@ -51,6 +51,7 @@ pub struct Stats {
     pub hot_slot_misses: u64,
     pub code_reads: u64,
     pub code_writes: u64,
+    pub settle_nanos: u64,
 }
 
 impl Stats {
@@ -79,6 +80,7 @@ impl Stats {
             hot_slot_misses: 0,
             code_reads: 0,
             code_writes: 0,
+            settle_nanos: 0,
         }
     }
 }

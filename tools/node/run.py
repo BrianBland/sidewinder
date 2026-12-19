@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--persist-every", type=int, default=512)
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--cl-peer", action="append", default=[])
+    parser.add_argument("--probe-rounds", type=int, default=0)
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
     driver = build(args.work)
@@ -148,6 +149,8 @@ def main():
         command.append("--follow")
     for peer in args.cl_peer:
         command.extend(["--cl-peer", peer])
+    if args.probe_rounds:
+        command.extend(["--probe-rounds", str(args.probe_rounds)])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

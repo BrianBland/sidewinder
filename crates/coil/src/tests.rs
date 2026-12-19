@@ -1297,3 +1297,73 @@ fn code_index_skips_scans_and_survives_crash_corruption_and_layers() {
 fn prefix_tag_suffix(tag: u32) -> Vec<u8> {
     format!("/tmp/coil-test-{}-{}-top", sys::thread::getpid(), tag).into_bytes()
 }
+
+#[test]
+fn try_reads_never_block_and_agree_after_prefetch() {
+    let prefix = prefix(931);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(3131);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<[u8; 20]> = Vec::new();
+    let mut values: Vec<AccountValue> = Vec::new();
+    for _ in 0..400 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        let value = random_account(&mut rng, false);
+        changes.set_account(&address, &value);
+        addresses.push(address);
+        values.push(value);
+    }
+    let holder = addresses[0];
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    let mut words: Vec<U256> = Vec::new();
+    for _ in 0..300 {
+        let slot = rng.bytes32();
+        let word = rng.word();
+        changes.set_slot(&holder, &slot, word);
+        slots.push(slot);
+        words.push(word);
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    store.reset_stats();
+    let mut deferred = 0usize;
+    for at in 0..60 {
+        match store.try_account(&addresses[at]).unwrap() {
+            Some(found) => assert_eq!(found, Some(values[at])),
+            None => deferred += 1,
+        }
+    }
+    let mut absent = [0u8; 20];
+    absent[0] = 0xee;
+    absent[19] = 0x11;
+    let mut slot_deferred = 0usize;
+    for at in 0..80 {
+        match store.try_storage(&holder, &slots[at]).unwrap() {
+            Some(found) => assert_eq!(found, words[at]),
+            None => slot_deferred += 1,
+        }
+    }
+    assert!(deferred > 30 && slot_deferred > 0);
+    assert_eq!(store.stats().page_misses, 0);
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    for at in 0..60 {
+        assert_eq!(store.try_account(&addresses[at]).unwrap(), Some(Some(values[at])));
+    }
+    for at in 0..80 {
+        assert_eq!(store.try_storage(&holder, &slots[at]).unwrap(), Some(words[at]));
+    }
+    store.try_account(&absent).unwrap();
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    assert_eq!(store.try_account(&absent).unwrap(), Some(None));
+    assert_eq!(store.stats().page_misses, 0);
+    drop(store);
+    remove_files(prefix.as_slice());
+}

@@ -114,7 +114,7 @@ pub struct BlockExecutor<'a, D, N> {
     logs_bloom: [u8; 256],
 }
 
-fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
+pub fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
     if transactions.len() == 0 {
         return None;
     }

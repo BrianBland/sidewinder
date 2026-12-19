@@ -9,7 +9,7 @@ mod tests;
 mod vectors;
 
 pub use block::{
-    execute_block, BlockError, BlockExecutor, BlockInput, BlockOutput, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
+    execute_block, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
 pub use receipt::{receipts_root, ExecutedReceipt};

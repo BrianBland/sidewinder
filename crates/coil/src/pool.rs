@@ -347,9 +347,14 @@ impl Pool {
     }
 
     fn settle(&mut self, frame: usize) -> Result<(), Error> {
+        if self.state[frame] & LOADING == 0 {
+            return Ok(());
+        }
+        let began = sys::time::monotonic_nanos();
         while self.state[frame] & LOADING != 0 {
             self.drain(1)?;
         }
+        self.stats.settle_nanos += sys::time::monotonic_nanos() - began;
         Ok(())
     }
 

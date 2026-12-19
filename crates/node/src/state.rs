@@ -35,6 +35,10 @@ impl CodeCache {
         self.young.len() + self.old.len()
     }
 
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
