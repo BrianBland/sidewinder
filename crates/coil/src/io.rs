@@ -1,0 +1,129 @@
+use sys::Errno;
+use sys::numbers::EINTR;
+
+pub const CORRUPT_PAGE: u32 = 1;
+pub const CORRUPT_META: u32 = 2;
+pub const CORRUPT_WAL: u32 = 3;
+pub const CORRUPT_RECORD: u32 = 4;
+pub const CORRUPT_CODE: u32 = 5;
+pub const CORRUPT_FRONTIER: u32 = 6;
+pub const CORRUPT_SEGMENT: u32 = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Io(i32),
+    Corrupt(u32),
+    PoolFull,
+    Poisoned,
+    NothingToUnwind,
+    OrphanStorage,
+    InvalidChange,
+    Injected,
+    TooLarge,
+    ArenaFull,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stats {
+    pub page_hits: u64,
+    pub page_misses: u64,
+    pub page_waits: u64,
+    pub page_reads: u64,
+    pub page_writes: u64,
+    pub page_prefetches: u64,
+    pub page_evictions: u64,
+    pub ring_enters: u64,
+    pub direct_writes: u64,
+    pub overflow_pages: u64,
+    pub spills: u64,
+    pub rebuilds: u64,
+    pub wal_records: u64,
+    pub wal_bytes: u64,
+    pub wal_syncs: u64,
+    pub checkpoints: u64,
+    pub journal_pages: u64,
+    pub hot_account_hits: u64,
+    pub hot_account_misses: u64,
+    pub hot_slot_hits: u64,
+    pub hot_slot_misses: u64,
+    pub code_reads: u64,
+    pub code_writes: u64,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        Stats {
+            page_hits: 0,
+            page_misses: 0,
+            page_waits: 0,
+            page_reads: 0,
+            page_writes: 0,
+            page_prefetches: 0,
+            page_evictions: 0,
+            ring_enters: 0,
+            direct_writes: 0,
+            overflow_pages: 0,
+            spills: 0,
+            rebuilds: 0,
+            wal_records: 0,
+            wal_bytes: 0,
+            wal_syncs: 0,
+            checkpoints: 0,
+            journal_pages: 0,
+            hot_account_hits: 0,
+            hot_account_misses: 0,
+            hot_slot_hits: 0,
+            hot_slot_misses: 0,
+            code_reads: 0,
+            code_writes: 0,
+        }
+    }
+}
+
+pub fn io<T>(result: Result<T, Errno>) -> Result<T, Error> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(errno) => Err(Error::Io(errno.0)),
+    }
+}
+
+pub fn read_full(fd: i32, buffer: &mut [u8], offset: u64) -> Result<usize, Error> {
+    let len = buffer.len();
+    let mut done = 0usize;
+    while done < len {
+        match sys::file::pread(fd, &mut buffer[done..len], offset + done as u64) {
+            Ok(0) => return Ok(done),
+            Ok(count) => done += count,
+            Err(errno) => {
+                if errno.0 != EINTR {
+                    return Err(Error::Io(errno.0));
+                }
+            }
+        }
+    }
+    Ok(done)
+}
+
+pub fn write_all(fd: i32, data: &[u8], offset: u64) -> Result<(), Error> {
+    let len = data.len();
+    let mut done = 0usize;
+    while done < len {
+        match sys::file::pwrite(fd, &data[done..len], offset + done as u64) {
+            Ok(count) => done += count,
+            Err(errno) => {
+                if errno.0 != EINTR {
+                    return Err(Error::Io(errno.0));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn path(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(suffix);
+    out.push(0);
+    out
+}

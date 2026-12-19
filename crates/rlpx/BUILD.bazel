@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rlpx",
+    deps = [
+        "@rattle//library/std",
+        "//crates/aes",
+        "//crates/hmac",
+        "//crates/keccak",
+        "//crates/rlp",
+        "//crates/secp256k1",
+        "//crates/sha256",
+        "//crates/snappy",
+    ],
+)
+
+rattle_test(
+    name = "rlpx_test",
+    size = "small",
+    crate = ":rlpx",
+)

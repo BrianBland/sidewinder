@@ -1,0 +1,494 @@
+use crate::codec::PAGE_SIZE;
+use crate::io::{CORRUPT_PAGE, Error, Stats, io};
+use crate::page;
+use sys::{HugeArena, PageBacking};
+use uring::layout::IORING_FSYNC_DATASYNC;
+use uring::{Config, IoVec, Ring, Sqe, iovec};
+
+const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff;
+const NO_FRAME: u32 = 0xffff_ffff;
+const VALID: u8 = 1;
+const DIRTY: u8 = 2;
+const REFERENCED: u8 = 4;
+const LOADING: u8 = 8;
+const STICKY: u8 = 16;
+const FAILED: u8 = 32;
+const TAG_SHIFT: u32 = 56;
+const TAG_READ: u64 = 0;
+const TAG_WRITE: u64 = 1;
+const TAG_SYNC: u64 = 2;
+const INDEX_MASK: u64 = (1 << TAG_SHIFT) - 1;
+const FIXED_CHUNK: usize = 1 << 30;
+const EIO: i32 = 5;
+
+pub struct Pool {
+    arena: HugeArena,
+    frames: usize,
+    page_of: Vec<u64>,
+    state: Vec<u8>,
+    table: Vec<u32>,
+    mask: usize,
+    shift: u32,
+    hand: usize,
+    dirty: usize,
+    ring: Ring,
+    fd: i32,
+    fixed: bool,
+    reads_inflight: u32,
+    writes_inflight: u32,
+    write_failed: bool,
+    pub stats: Stats,
+}
+
+impl Pool {
+    pub fn new(fd: i32, frames: usize, ring_entries: u32, backing: PageBacking) -> Result<Pool, Error> {
+        if frames < 8 {
+            return Err(Error::PoolFull);
+        }
+        let arena = io(HugeArena::starting_at(frames * PAGE_SIZE, backing))?;
+        let ring = io(Ring::new(Config::new(ring_entries)))?;
+        let mut slots = 16usize;
+        let mut log = 4u32;
+        while slots < frames * 2 {
+            slots *= 2;
+            log += 1;
+        }
+        let mut iovecs: Vec<IoVec> = Vec::new();
+        let mut at = 0usize;
+        let total = frames * PAGE_SIZE;
+        while at < total {
+            let len = if total - at < FIXED_CHUNK { total - at } else { FIXED_CHUNK };
+            iovecs.push(iovec(unsafe { arena.as_ptr().add(at) }, len));
+            at += len;
+        }
+        let fixed = match unsafe { ring.register_buffers(iovecs.as_slice()) } {
+            Ok(()) => true,
+            Err(_) => false,
+        };
+        let mut pool = Pool {
+            arena,
+            frames,
+            page_of: Vec::new(),
+            state: Vec::new(),
+            table: Vec::new(),
+            mask: slots - 1,
+            shift: 64 - log,
+            hand: 0,
+            dirty: 0,
+            ring,
+            fd,
+            fixed,
+            reads_inflight: 0,
+            writes_inflight: 0,
+            write_failed: false,
+            stats: Stats::new(),
+        };
+        pool.page_of.resize(frames, NO_PAGE);
+        pool.state.resize(frames, 0);
+        pool.table.resize(slots, NO_FRAME);
+        Ok(pool)
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn dirty_pages(&self) -> usize {
+        self.dirty
+    }
+
+    pub fn fixed_buffers(&self) -> bool {
+        self.fixed
+    }
+
+    pub fn reads_inflight(&self) -> u32 {
+        self.reads_inflight
+    }
+
+    fn frame_ptr(&self, frame: usize) -> *mut u8 {
+        unsafe { self.arena.as_ptr().add(frame * PAGE_SIZE) }
+    }
+
+    pub fn page(&self, frame: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.frame_ptr(frame) as *const u8, PAGE_SIZE) }
+    }
+
+    pub fn raw_mut(&mut self, frame: usize) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.frame_ptr(frame), PAGE_SIZE) }
+    }
+
+    pub fn page_mut(&mut self, frame: usize) -> &mut [u8] {
+        self.mark_dirty(frame);
+        unsafe { std::slice::from_raw_parts_mut(self.frame_ptr(frame), PAGE_SIZE) }
+    }
+
+    pub fn mark_dirty(&mut self, frame: usize) {
+        if self.state[frame] & DIRTY == 0 {
+            self.state[frame] |= DIRTY;
+            self.dirty += 1;
+        }
+    }
+
+    pub fn page_id(&self, frame: usize) -> u64 {
+        self.page_of[frame]
+    }
+
+    fn home(&self, page: u64) -> usize {
+        (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize & self.mask
+    }
+
+    fn lookup(&self, page: u64) -> Option<usize> {
+        let mut at = self.home(page);
+        loop {
+            let frame = self.table[at];
+            if frame == NO_FRAME {
+                return None;
+            }
+            if self.page_of[frame as usize] == page {
+                return Some(frame as usize);
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    fn table_insert(&mut self, page: u64, frame: usize) {
+        let mut at = self.home(page);
+        while self.table[at] != NO_FRAME {
+            at = (at + 1) & self.mask;
+        }
+        self.table[at] = frame as u32;
+    }
+
+    fn table_remove(&mut self, page: u64) {
+        let mut hole = self.home(page);
+        loop {
+            let frame = self.table[hole];
+            if frame == NO_FRAME {
+                return;
+            }
+            if self.page_of[frame as usize] == page {
+                break;
+            }
+            hole = (hole + 1) & self.mask;
+        }
+        let mut probe = hole;
+        loop {
+            probe = (probe + 1) & self.mask;
+            let frame = self.table[probe];
+            if frame == NO_FRAME {
+                break;
+            }
+            let home = self.home(self.page_of[frame as usize]);
+            let stays = if hole <= probe { hole < home && home <= probe } else { hole < home || home <= probe };
+            if !stays {
+                self.table[hole] = frame;
+                hole = probe;
+            }
+        }
+        self.table[hole] = NO_FRAME;
+    }
+
+    fn drop_frame(&mut self, frame: usize) {
+        if self.state[frame] & DIRTY != 0 {
+            self.dirty -= 1;
+        }
+        let page = self.page_of[frame];
+        self.table_remove(page);
+        self.page_of[frame] = NO_PAGE;
+        self.state[frame] = 0;
+    }
+
+    fn complete(&mut self, user_data: u64, result: i32) {
+        let tag = user_data >> TAG_SHIFT;
+        if tag == TAG_READ {
+            let frame = (user_data & INDEX_MASK) as usize;
+            self.reads_inflight -= 1;
+            self.stats.page_reads += 1;
+            let id = self.page_of[frame];
+            let mut good = result >= 0;
+            if good {
+                let got = result as usize;
+                let bytes = self.raw_mut(frame);
+                if got < PAGE_SIZE {
+                    bytes[got..PAGE_SIZE].fill(0);
+                }
+                good = page::verify(bytes, id);
+            }
+            self.state[frame] = if good { VALID | REFERENCED } else { FAILED };
+        } else {
+            self.writes_inflight -= 1;
+            let expected = if tag == TAG_WRITE { PAGE_SIZE as i32 } else { 0 };
+            if result != expected {
+                self.write_failed = true;
+            }
+        }
+    }
+
+    pub fn drain(&mut self, wait_for: u32) -> Result<(), Error> {
+        self.stats.ring_enters += 1;
+        io(self.ring.submit_and_wait(wait_for))?;
+        loop {
+            match self.ring.pop() {
+                Some(cqe) => self.complete(cqe.user_data, cqe.result),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn push(&mut self, sqe: &Sqe) -> Result<(), Error> {
+        while self.reads_inflight + self.writes_inflight >= self.ring.cq_entries() {
+            self.drain(1)?;
+        }
+        loop {
+            if unsafe { self.ring.push(sqe) } {
+                return Ok(());
+            }
+            self.drain(0)?;
+        }
+    }
+
+    fn acquire(&mut self) -> Result<usize, Error> {
+        loop {
+            let mut steps = 0usize;
+            while steps < self.frames * 2 {
+                let frame = self.hand;
+                self.hand = if frame + 1 == self.frames { 0 } else { frame + 1 };
+                steps += 1;
+                if self.page_of[frame] == NO_PAGE {
+                    return Ok(frame);
+                }
+                let state = self.state[frame];
+                if state & (DIRTY | LOADING | STICKY) != 0 {
+                    continue;
+                }
+                if state & REFERENCED != 0 {
+                    self.state[frame] = state & !REFERENCED;
+                    continue;
+                }
+                self.stats.page_evictions += 1;
+                self.drop_frame(frame);
+                return Ok(frame);
+            }
+            if self.reads_inflight == 0 {
+                return Err(Error::PoolFull);
+            }
+            self.drain(1)?;
+        }
+    }
+
+    fn start(&mut self, page: u64) -> Result<usize, Error> {
+        let frame = self.acquire()?;
+        self.page_of[frame] = page;
+        self.state[frame] = LOADING;
+        self.table_insert(page, frame);
+        let offset = page * PAGE_SIZE as u64;
+        let sqe = if self.fixed {
+            let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;
+            Sqe::read_fixed(self.fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, buffer, frame as u64)
+        } else {
+            Sqe::read(self.fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, frame as u64)
+        };
+        self.reads_inflight += 1;
+        match self.push(&sqe) {
+            Ok(()) => Ok(frame),
+            Err(error) => {
+                self.reads_inflight -= 1;
+                self.drop_frame(frame);
+                Err(error)
+            }
+        }
+    }
+
+    fn settle(&mut self, frame: usize) -> Result<(), Error> {
+        while self.state[frame] & LOADING != 0 {
+            self.drain(1)?;
+        }
+        Ok(())
+    }
+
+    pub fn peek(&mut self, page: u64) -> Option<usize> {
+        match self.lookup(page) {
+            Some(frame) => {
+                if self.state[frame] & VALID == 0 {
+                    return None;
+                }
+                self.state[frame] |= REFERENCED;
+                Some(frame)
+            }
+            None => None,
+        }
+    }
+
+    pub fn fetch(&mut self, page: u64) -> Result<usize, Error> {
+        if let Some(frame) = self.lookup(page) {
+            if self.state[frame] & LOADING != 0 {
+                self.stats.page_waits += 1;
+                self.settle(frame)?;
+            } else if self.state[frame] & VALID != 0 {
+                self.stats.page_hits += 1;
+            }
+            if self.state[frame] & VALID != 0 {
+                self.state[frame] |= REFERENCED;
+                return Ok(frame);
+            }
+            self.drop_frame(frame);
+        }
+        self.stats.page_misses += 1;
+        let frame = self.start(page)?;
+        self.settle(frame)?;
+        if self.state[frame] & VALID == 0 {
+            self.drop_frame(frame);
+            return Err(Error::Corrupt(CORRUPT_PAGE));
+        }
+        Ok(frame)
+    }
+
+    pub fn prefetch(&mut self, page: u64) -> Result<(), Error> {
+        if let Some(frame) = self.lookup(page) {
+            if self.state[frame] & FAILED == 0 {
+                return Ok(());
+            }
+            self.drop_frame(frame);
+        }
+        self.stats.page_prefetches += 1;
+        self.start(page)?;
+        Ok(())
+    }
+
+    pub fn create(&mut self, page: u64) -> Result<usize, Error> {
+        let frame = match self.lookup(page) {
+            Some(frame) => {
+                self.settle(frame)?;
+                frame
+            }
+            None => {
+                let frame = self.acquire()?;
+                self.page_of[frame] = page;
+                self.state[frame] = 0;
+                self.table_insert(page, frame);
+                frame
+            }
+        };
+        let sticky = self.state[frame] & STICKY;
+        if self.state[frame] & DIRTY == 0 {
+            self.dirty += 1;
+        }
+        self.state[frame] = VALID | DIRTY | REFERENCED | sticky;
+        self.raw_mut(frame).fill(0);
+        Ok(frame)
+    }
+
+    pub fn discard(&mut self, page: u64) -> Result<(), Error> {
+        if let Some(frame) = self.lookup(page) {
+            self.settle(frame)?;
+            self.drop_frame(frame);
+        }
+        Ok(())
+    }
+
+    pub fn discard_range(&mut self, base: u64, count: u64) -> Result<(), Error> {
+        if count <= self.frames as u64 {
+            let mut page = base;
+            while page < base + count {
+                self.discard(page)?;
+                page += 1;
+            }
+        } else {
+            let mut frame = 0usize;
+            while frame < self.frames {
+                let page = self.page_of[frame];
+                if page != NO_PAGE && page >= base && page < base + count {
+                    self.settle(frame)?;
+                    self.drop_frame(frame);
+                }
+                frame += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_sticky(&mut self, page: u64, sticky: bool) -> Result<(), Error> {
+        let frame = self.fetch(page)?;
+        if sticky {
+            self.state[frame] |= STICKY;
+        } else {
+            self.state[frame] &= !STICKY;
+        }
+        Ok(())
+    }
+
+    pub fn collect_dirty(&self, out: &mut Vec<u32>) {
+        let mut frame = 0usize;
+        while frame < self.frames {
+            if self.state[frame] & DIRTY != 0 {
+                out.push(frame as u32);
+            }
+            frame += 1;
+        }
+        let page_of = &self.page_of;
+        out.sort_unstable_by(|left, right| page_of[*left as usize].cmp(&page_of[*right as usize]));
+    }
+
+    fn finish_writes(&mut self) -> Result<(), Error> {
+        while self.writes_inflight > 0 {
+            self.drain(1)?;
+        }
+        if self.write_failed {
+            self.write_failed = false;
+            return Err(Error::Io(EIO));
+        }
+        Ok(())
+    }
+
+    pub fn write_frames(&mut self, fd: i32, frames: &[u32], sequential_at: Option<u64>) -> Result<(), Error> {
+        let mut index = 0usize;
+        while index < frames.len() {
+            let frame = frames[index] as usize;
+            let offset = match sequential_at {
+                Some(base) => base + (index * PAGE_SIZE) as u64,
+                None => self.page_of[frame] * PAGE_SIZE as u64,
+            };
+            let user_data = TAG_WRITE << TAG_SHIFT | frame as u64;
+            let sqe = if self.fixed {
+                let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;
+                Sqe::write_fixed(fd, self.frame_ptr(frame) as *const u8, PAGE_SIZE as u32, offset, buffer, user_data)
+            } else {
+                Sqe::write(fd, self.frame_ptr(frame) as *const u8, PAGE_SIZE as u32, offset, user_data)
+            };
+            self.writes_inflight += 1;
+            if let Err(error) = self.push(&sqe) {
+                self.writes_inflight -= 1;
+                return Err(error);
+            }
+            self.stats.page_writes += 1;
+            index += 1;
+        }
+        self.finish_writes()
+    }
+
+    pub fn sync_file(&mut self, fd: i32) -> Result<(), Error> {
+        let sqe = Sqe::fsync(fd, IORING_FSYNC_DATASYNC, TAG_SYNC << TAG_SHIFT);
+        self.writes_inflight += 1;
+        if let Err(error) = self.push(&sqe) {
+            self.writes_inflight -= 1;
+            return Err(error);
+        }
+        self.finish_writes()
+    }
+
+    pub fn clean(&mut self, frames: &[u32]) {
+        let mut index = 0usize;
+        while index < frames.len() {
+            let frame = frames[index] as usize;
+            if self.state[frame] & DIRTY != 0 {
+                self.state[frame] &= !DIRTY;
+                self.dirty -= 1;
+            }
+            index += 1;
+        }
+    }
+}

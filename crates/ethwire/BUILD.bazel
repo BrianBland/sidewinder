@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ethwire",
+    deps = ["@rattle//library/std", "//crates/keccak", "//crates/rlp"],
+)
+
+rattle_test(
+    name = "ethwire_test",
+    size = "small",
+    crate = ":ethwire",
+)

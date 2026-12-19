@@ -1,0 +1,1020 @@
+use crate::changes::ChangeSet;
+use crate::codec::{
+    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator,
+    PAGE_SIZE, decode_account, decode_word, encode_account, encode_word,
+};
+use crate::frontier::{Frontier, TAG_HASH};
+use crate::io::Error;
+use crate::page;
+use crate::store::{BlockInfo, Config, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
+use crate::wal;
+use std::collections::{BTreeMap, BTreeSet};
+use sys::PageBacking;
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
+use u256::U256;
+
+const ZERO: [u8; 32] = [0u8; 32];
+const LAST: [u8; 32] = [0xffu8; 32];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn bytes32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 4 {
+            out[i * 8..i * 8 + 8].copy_from_slice(&self.next().to_le_bytes());
+            i += 1;
+        }
+        out
+    }
+
+    fn word(&mut self) -> U256 {
+        let len = 1 + self.below(32) as usize;
+        let mut bytes = self.bytes32();
+        if bytes[32 - len] == 0 {
+            bytes[32 - len] = 1;
+        }
+        U256::from_be_slice(&bytes[32 - len..32])
+    }
+}
+
+fn prefix(tag: u32) -> Vec<u8> {
+    format!("/tmp/coil-test-{}-{}", sys::thread::getpid(), tag).into_bytes()
+}
+
+fn remove_files(prefix: &[u8]) {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier"] {
+        let name = crate::io::path(prefix, suffix.as_bytes());
+        let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
+    }
+    let mut seq = 1u64;
+    while seq < 4096 {
+        wal::remove_segment(prefix, seq);
+        seq += 1;
+    }
+}
+
+fn small_config() -> Config {
+    let mut config = Config::new();
+    config.pool_pages = 160;
+    config.ring_entries = 32;
+    config.backing = PageBacking::Base;
+    config.account_bits = 1;
+    config.small_bits = 0;
+    config.hot_account_sets = 16;
+    config.hot_slot_sets = 16;
+    config.undo_blocks = 8;
+    config.wal_segment_bytes = 48 << 10;
+    config.checkpoint_dirty_pages = 0;
+    config.checkpoint_blocks = 0;
+    config
+}
+
+#[derive(Clone)]
+struct Model {
+    accounts: BTreeMap<[u8; 32], AccountValue>,
+    slots: BTreeMap<([u8; 32], [u8; 32]), U256>,
+}
+
+struct Universe {
+    accounts: Vec<[u8; 32]>,
+    slot_counts: Vec<u64>,
+    burst: Vec<u64>,
+}
+
+const CROWDED: usize = 44;
+const HEAVY: usize = 5;
+const MEDIUM: usize = 14;
+
+fn universe(seed: u64, total: usize) -> Universe {
+    let mut rng = Rng(seed);
+    let mut out = Universe { accounts: Vec::new(), slot_counts: Vec::new(), burst: Vec::new() };
+    let mut index = 0usize;
+    while index < total {
+        let mut key = rng.bytes32();
+        if index < CROWDED {
+            key[0] = 0xab;
+            key[1] = 0xcd;
+            key[2] = 0xef;
+        }
+        out.accounts.push(key);
+        if index >= CROWDED && index < CROWDED + HEAVY {
+            out.slot_counts.push(520);
+            out.burst.push(70);
+        } else if index >= CROWDED + HEAVY && index < CROWDED + HEAVY + MEDIUM {
+            out.slot_counts.push(90);
+            out.burst.push(24);
+        } else {
+            out.slot_counts.push(5);
+            out.burst.push(3);
+        }
+        index += 1;
+    }
+    out
+}
+
+fn slot_key(account: usize, slot: u64) -> [u8; 32] {
+    let mut rng = Rng(0x5107_0000_0000_0000 ^ ((account as u64) << 24) ^ slot);
+    let mut key = rng.bytes32();
+    if account == CROWDED && slot % 2 == 0 {
+        key[0] = 0x77;
+        key[1] = 0x11;
+    }
+    key
+}
+
+fn random_account(rng: &mut Rng, rich: bool) -> AccountValue {
+    let mut value = AccountValue::empty();
+    value.nonce = if rng.below(4) == 0 { 0 } else { rng.next() >> rng.below(64) as u32 };
+    value.balance = if rng.below(5) == 0 { U256::ZERO } else { rng.word() };
+    if rich || rng.below(3) == 0 {
+        value.code_hash = rng.bytes32();
+    }
+    if rich || rng.below(2) == 0 {
+        value.storage_root = rng.bytes32();
+    }
+    value
+}
+
+fn build_block(rng: &mut Rng, model: &mut Model, universe: &Universe, changes: &mut ChangeSet, zero_percent: u64) {
+    changes.clear();
+    let mut touched: BTreeSet<usize> = BTreeSet::new();
+    let operations = 3 + rng.below(14);
+    let mut operation = 0;
+    while operation < operations {
+        operation += 1;
+        let index = if rng.below(4) == 0 {
+            CROWDED + rng.below((HEAVY + MEDIUM) as u64) as usize
+        } else {
+            rng.below(universe.accounts.len() as u64) as usize
+        };
+        let key = universe.accounts[index];
+        let roll = rng.below(100);
+        if roll < 6 {
+            if !touched.contains(&index) {
+                touched.insert(index);
+                changes.delete_account_hashed(&key);
+                model.accounts.remove(&key);
+                let doomed: Vec<([u8; 32], [u8; 32])> = model.slots.range((key, ZERO)..=(key, LAST)).map(|entry| *entry.0).collect();
+                for slot in doomed {
+                    model.slots.remove(&slot);
+                }
+            }
+            continue;
+        }
+        if touched.contains(&index) && !model.accounts.contains_key(&key) {
+            continue;
+        }
+        touched.insert(index);
+        let value = random_account(rng, index < CROWDED);
+        changes.set_account_hashed(&key, &value);
+        model.accounts.insert(key, value);
+        let writes = rng.below(universe.burst[index] + 1);
+        let mut write = 0;
+        while write < writes {
+            write += 1;
+            let slot = slot_key(index, rng.below(universe.slot_counts[index]));
+            let value = if rng.below(100) < zero_percent { U256::ZERO } else { rng.word() };
+            changes.set_slot_hashed(&key, &slot, value);
+            if value.is_zero() {
+                model.slots.remove(&(key, slot));
+            } else {
+                model.slots.insert((key, slot), value);
+            }
+        }
+    }
+}
+
+fn block_info(number: u64) -> BlockInfo {
+    let mut rng = Rng(number ^ 0xb10c);
+    let mut parent = Rng((number.wrapping_sub(1)) ^ 0xb10c);
+    BlockInfo { number, hash: rng.bytes32(), parent_hash: parent.bytes32() }
+}
+
+fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
+    let mut seen: Vec<([u8; 32], AccountValue)> = Vec::new();
+    store
+        .scan_accounts(&ZERO, None, |key, value| {
+            seen.push((*key, *value));
+            true
+        })
+        .unwrap();
+    let expected: Vec<([u8; 32], AccountValue)> = model.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
+    assert_eq!(seen.len(), expected.len());
+    assert!(seen == expected);
+    for key in universe.accounts.iter() {
+        assert_eq!(store.account_hashed(key).unwrap(), model.accounts.get(key).copied());
+        let mut slots: Vec<([u8; 32], U256)> = Vec::new();
+        store
+            .scan_storage(key, &ZERO, None, |slot, value| {
+                slots.push((*slot, value));
+                true
+            })
+            .unwrap();
+        let wanted: Vec<([u8; 32], U256)> =
+            model.slots.range((*key, ZERO)..=(*key, LAST)).map(|entry| ((entry.0).1, *entry.1)).collect();
+        assert!(slots == wanted);
+    }
+    let mut probes = 0;
+    while probes < 300 {
+        probes += 1;
+        let index = rng.below(universe.accounts.len() as u64) as usize;
+        let key = universe.accounts[index];
+        let slot = slot_key(index, rng.below(universe.slot_counts[index]));
+        let wanted = model.slots.get(&(key, slot)).copied().unwrap_or(U256::ZERO);
+        assert_eq!(store.storage_hashed(&key, &slot).unwrap(), wanted);
+    }
+    let mut ranges = 0;
+    while ranges < 6 {
+        ranges += 1;
+        let mut low = rng.bytes32();
+        let mut high = rng.bytes32();
+        if ranges % 2 == 0 {
+            low = universe.accounts[rng.below(CROWDED as u64) as usize];
+            high = universe.accounts[rng.below(CROWDED as u64) as usize];
+        }
+        if low > high {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let mut got: Vec<[u8; 32]> = Vec::new();
+        store
+            .scan_accounts(&low, Some(&high), |key, _| {
+                got.push(*key);
+                true
+            })
+            .unwrap();
+        let wanted: Vec<[u8; 32]> = model.accounts.range(low..high).map(|entry| *entry.0).collect();
+        assert!(got == wanted);
+        let heavy = universe.accounts[CROWDED];
+        let mut slots: Vec<[u8; 32]> = Vec::new();
+        store
+            .scan_storage(&heavy, &low, Some(&high), |slot, _| {
+                slots.push(*slot);
+                true
+            })
+            .unwrap();
+        let wanted: Vec<[u8; 32]> = model.slots.range((heavy, low)..(heavy, high)).map(|entry| (entry.0).1).collect();
+        assert!(slots == wanted);
+    }
+}
+
+fn empty_model() -> Model {
+    Model { accounts: BTreeMap::new(), slots: BTreeMap::new() }
+}
+
+#[test]
+fn empty_hashes_match_keccak() {
+    assert_eq!(EMPTY_CODE_HASH, keccak::keccak256(&[]));
+    assert_eq!(EMPTY_STORAGE_ROOT, keccak::keccak256(&[0x80]));
+}
+
+#[test]
+fn account_encoding_round_trips_and_rejects_truncation() {
+    let mut rng = Rng(11);
+    let mut round = 0;
+    while round < 2000 {
+        round += 1;
+        let mut value = random_account(&mut rng, round % 7 == 0);
+        if round % 11 == 0 {
+            value.nonce = 0xffff_ffff_ffff_ffff;
+            value.balance = U256::MAX;
+        }
+        let locator = match round % 3 {
+            0 => Locator { kind: LOCATOR_NONE, bits: 0, base: 0, count: 0 },
+            1 => Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 },
+            _ => Locator {
+                kind: LOCATOR_EXTENT,
+                bits: rng.below(41) as u8,
+                base: rng.next() >> 24,
+                count: rng.next() >> 24,
+            },
+        };
+        let mut bytes = [0u8; ACCOUNT_MAX];
+        let len = encode_account(&value, &locator, &mut bytes);
+        assert_eq!(decode_account(&bytes[0..len]), Some((value, locator)));
+        let mut cut = 0;
+        while cut < len {
+            assert!(decode_account(&bytes[0..cut]).is_none());
+            cut += 1;
+        }
+        let word = rng.word();
+        let mut trimmed = [0u8; 32];
+        let word_len = encode_word(word, &mut trimmed);
+        assert_eq!(word_len, 32 - (word.to_be_bytes().iter().position(|byte| *byte != 0).unwrap()));
+        assert_eq!(decode_word(&trimmed[0..word_len]), Some(word));
+    }
+    assert!(decode_word(&[0u8, 1u8]).is_none());
+    assert_eq!(decode_word(&[]), Some(U256::ZERO));
+}
+
+#[test]
+fn leaf_page_matches_ordered_map() {
+    let mut rng = Rng(7);
+    for skip in [0usize, 1, 3] {
+        let mut bytes = vec![0u8; PAGE_SIZE];
+        page::init(bytes.as_mut_slice(), page::KIND_SMALL, skip, 9);
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut step = 0;
+        while step < 6000 {
+            step += 1;
+            let mut key = rng.bytes32();
+            key[skip] = rng.below(3) as u8;
+            key[skip + 1] = rng.below(24) as u8;
+            let mut i = skip + 2;
+            while i < 32 {
+                key[i] = 5;
+                i += 1;
+            }
+            let suffix = key[skip..32].to_vec();
+            let (found, index) = page::search(bytes.as_slice(), suffix.as_slice());
+            assert_eq!(found, model.contains_key(&suffix));
+            let roll = rng.below(10);
+            if roll < 4 {
+                if found {
+                    page::remove(bytes.as_mut_slice(), index);
+                    model.remove(&suffix);
+                }
+            } else {
+                let len = if roll == 9 { rng.below(900) as usize } else { rng.below(90) as usize };
+                let value: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                let stored = if found {
+                    page::replace(bytes.as_mut_slice(), index, value.as_slice())
+                } else {
+                    page::insert(bytes.as_mut_slice(), index, suffix.as_slice(), value.as_slice())
+                };
+                let used: usize = model.iter().map(|entry| entry.0.len() + entry.1.len() + 4).sum();
+                let freed = if found { model.get(&suffix).unwrap().len() + suffix.len() + 4 } else { 0 };
+                assert_eq!(stored, used - freed + suffix.len() + value.len() + 4 <= page::CAPACITY);
+                if stored {
+                    model.insert(suffix, value);
+                }
+            }
+            assert_eq!(page::count(bytes.as_slice()), model.len());
+            if step % 97 == 0 {
+                let mut position = 0;
+                for entry in model.iter() {
+                    assert!(page::key_at(bytes.as_slice(), position) == entry.0.as_slice());
+                    assert!(page::value_at(bytes.as_slice(), position) == entry.1.as_slice());
+                    position += 1;
+                }
+                page::seal(bytes.as_mut_slice());
+                assert!(page::verify(bytes.as_slice(), 9));
+                assert!(!page::verify(bytes.as_slice(), 10));
+                let flip = page::HEADER + rng.below((PAGE_SIZE - page::HEADER) as u64) as usize;
+                bytes[flip] ^= 0x40;
+                assert!(!page::verify(bytes.as_slice(), 9));
+                bytes[flip] ^= 0x40;
+            }
+        }
+    }
+}
+
+fn add_stats(total: &mut [u64; 5], store: &Store) {
+    let stats = store.stats();
+    total[0] += stats.spills;
+    total[1] += stats.overflow_pages;
+    total[2] += stats.rebuilds;
+    total[3] += stats.page_evictions;
+    total[4] += stats.direct_writes;
+}
+
+#[test]
+fn random_blocks_match_model_across_checkpoints_and_reopen() {
+    run_model(101, 1, true);
+    run_model(9001, 11, true);
+}
+
+fn run_model(seed: u64, tag: u32, strict: bool) {
+    let prefix = prefix(tag);
+    remove_files(prefix.as_slice());
+    let universe = universe(seed ^ 3, 700);
+    let mut rng = Rng(seed);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.pool_pages = 128;
+    config.checkpoint_dirty_pages = 32;
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let blocks = 900u64;
+    let mut number = 1u64;
+    let mut most_buckets = 0u64;
+    let mut most_pages = 0u64;
+    let mut totals = [0u64; 5];
+    while number <= blocks {
+        let zero_percent = if number <= 550 { 10 } else { 88 };
+        build_block(&mut rng, &mut model, &universe, &mut changes, zero_percent);
+        assert_eq!(store.commit(&block_info(number), &mut changes).unwrap(), number);
+        if number % 150 == 0 || number == 550 {
+            check(&mut store, &model, &universe, &mut rng);
+        }
+        if number % 190 == 0 {
+            add_stats(&mut totals, &store);
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            assert_eq!(store.lsn(), number);
+            assert_eq!(store.head(), block_info(number));
+        }
+        if store.account_buckets() > most_buckets {
+            most_buckets = store.account_buckets();
+        }
+        if store.allocated_pages() > most_pages {
+            most_pages = store.allocated_pages();
+        }
+        number += 1;
+    }
+    add_stats(&mut totals, &store);
+    if strict {
+        assert!(most_buckets >= 16);
+        assert!(store.small_buckets() >= 2);
+        assert!(most_pages > config.pool_pages as u64 * 5 / 4);
+        assert!(store.allocated_pages() * 4 < most_pages * 3);
+        assert!(totals[0] > 0 && totals[1] > 0 && totals[2] > 10 && totals[3] > 0 && totals[4] > 0);
+        let (last_segment, _) = store.wal_position();
+        assert!(last_segment > 2);
+    }
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+fn truncate_segment(prefix: &[u8], seq: u64, len: u64) {
+    let name = wal::segment_path(prefix, seq);
+    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    sys::file::ftruncate(fd, len).unwrap();
+    sys::file::close(fd).unwrap();
+}
+
+#[test]
+fn crash_recovers_exactly_the_surviving_log_prefix() {
+    run_crashes(202, 2);
+    run_crashes(7002, 12);
+}
+
+fn live_blocks(applies: &[bool], capacity: usize) -> Vec<usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut lsn = 1usize;
+    while lsn < applies.len() {
+        if applies[lsn] {
+            stack.push(lsn);
+            if stack.len() > capacity {
+                stack.remove(0);
+            }
+        } else {
+            stack.pop();
+        }
+        lsn += 1;
+    }
+    stack
+}
+
+fn run_crashes(seed: u64, tag: u32) {
+    let prefix = prefix(tag);
+    remove_files(prefix.as_slice());
+    let universe = universe(seed ^ 5, 260);
+    let mut rng = Rng(seed);
+    let mut snapshots: Vec<Model> = vec![empty_model()];
+    let mut ends: Vec<(u64, u64)> = vec![(0, 0)];
+    let mut applies: Vec<bool> = vec![true];
+    let mut bases: Vec<usize> = vec![0];
+    let mut heads: Vec<u64> = vec![0];
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.wal_segment_bytes = 24 << 10;
+    let mut round = 0;
+    let mut partial = 0;
+    let mut unwound = 0;
+    while round < 24 {
+        round += 1;
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        let recovered = store.lsn() as usize;
+        assert_eq!(recovered + 1, snapshots.len());
+        let mut stack = live_blocks(applies.as_slice(), config.undo_blocks);
+        assert_eq!(store.unwindable_blocks(), stack.len());
+        assert_eq!(store.head().number, heads[recovered]);
+        let mut model = snapshots[recovered].clone();
+        check(&mut store, &model, &universe, &mut rng);
+        let blocks = 3 + rng.below(12);
+        let mut block = 0;
+        while block < blocks {
+            block += 1;
+            if rng.below(6) == 0 && stack.len() > 0 {
+                let undone = stack.pop().unwrap();
+                assert_eq!(store.unwind().unwrap(), block_info(heads[undone]));
+                model = snapshots[bases[undone]].clone();
+                applies.push(false);
+                bases.push(0);
+                heads.push(heads[undone] - 1);
+                unwound += 1;
+            } else {
+                let number = heads[heads.len() - 1] + 1;
+                build_block(&mut rng, &mut model, &universe, &mut changes, 25);
+                let lsn = store.commit(&block_info(number), &mut changes).unwrap();
+                assert_eq!(lsn as usize, snapshots.len());
+                stack.push(snapshots.len());
+                if stack.len() > config.undo_blocks {
+                    stack.remove(0);
+                }
+                applies.push(true);
+                bases.push(snapshots.len() - 1);
+                heads.push(number);
+            }
+            snapshots.push(model.clone());
+            ends.push(store.wal_position());
+            match rng.below(6) {
+                0 => store.sync().unwrap(),
+                1 => store.checkpoint().unwrap(),
+                _ => {}
+            }
+        }
+        let (last_seq, end) = store.wal_position();
+        let (durable_seq, durable_offset) = store.durable_wal_position();
+        drop(store);
+        let floor = if durable_seq == last_seq { durable_offset } else { wal::SEGMENT_HEADER };
+        let cut = floor + rng.below(end - floor + 1);
+        truncate_segment(prefix.as_slice(), last_seq, cut);
+        let mut survivors = snapshots.len() - 1;
+        while survivors > 0 && ends[survivors].0 == last_seq && ends[survivors].1 > cut {
+            survivors -= 1;
+        }
+        if survivors + 1 < snapshots.len() {
+            partial += 1;
+        }
+        snapshots.truncate(survivors + 1);
+        ends.truncate(survivors + 1);
+        applies.truncate(survivors + 1);
+        bases.truncate(survivors + 1);
+        heads.truncate(survivors + 1);
+    }
+    assert!(partial >= 8 && unwound >= 8);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.lsn() as usize + 1, snapshots.len());
+    check(&mut store, &snapshots[snapshots.len() - 1], &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn interrupted_checkpoints_recover_to_the_latest_block() {
+    run_faults(300, 30);
+    run_faults(4300, 40);
+}
+
+fn run_faults(seed: u64, first_tag: u32) {
+    let mut tag = first_tag;
+    for fault in [FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+        tag += 1;
+        let prefix = prefix(tag);
+        remove_files(prefix.as_slice());
+        let universe = universe(seed ^ 9, 150);
+        let mut rng = Rng(seed + fault as u64);
+        let mut model = empty_model();
+        let mut changes = ChangeSet::new();
+        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        let mut number = 1u64;
+        while number <= 26 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            if number == 9 || number == 18 {
+                store.checkpoint().unwrap();
+            }
+            number += 1;
+        }
+        assert!(store.dirty_pages() > 4);
+        assert_eq!(store.checkpoint_interrupted(fault), Err(Error::Injected));
+        build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
+        assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        assert_eq!(store.lsn(), 26);
+        let expected_checkpoint = if fault == FAULT_IMAGES || fault == FAULT_JOURNAL { 18 } else { 26 };
+        assert_eq!(store.checkpoint_lsn(), expected_checkpoint);
+        check(&mut store, &model, &universe, &mut rng);
+        while number <= 34 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        store.checkpoint().unwrap();
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn unwind_restores_earlier_blocks_and_survives_restart() {
+    let prefix = prefix(4);
+    remove_files(prefix.as_slice());
+    let universe = universe(13, 150);
+    let mut rng = Rng(404);
+    let mut model = empty_model();
+    let mut snapshots: Vec<Model> = vec![model.clone()];
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.undo_blocks = 6;
+    config.wal_segment_bytes = 16 << 10;
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let heavy = universe.accounts[CROWDED];
+    let mut number = 1u64;
+    while number <= 30 {
+        if number == 28 {
+            assert!(model.slots.range((heavy, ZERO)..=(heavy, LAST)).count() > 100);
+            changes.clear();
+            changes.delete_account_hashed(&heavy);
+            model.accounts.remove(&heavy);
+            let doomed: Vec<([u8; 32], [u8; 32])> = model.slots.range((heavy, ZERO)..=(heavy, LAST)).map(|entry| *entry.0).collect();
+            for slot in doomed {
+                model.slots.remove(&slot);
+            }
+        } else {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 15);
+            let destroyed = changes.accounts.iter().any(|change| change.key == heavy && change.value.is_none());
+            if number < 28 && !destroyed {
+                let value = random_account(&mut rng, false);
+                changes.set_account_hashed(&heavy, &value);
+                model.accounts.insert(heavy, value);
+                let mut extra = 0;
+                while extra < 30 {
+                    let slot = slot_key(CROWDED, 1000 + number * 64 + extra);
+                    let word = rng.word();
+                    changes.set_slot_hashed(&heavy, &slot, word);
+                    model.slots.insert((heavy, slot), word);
+                    extra += 1;
+                }
+            }
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        snapshots.push(model.clone());
+        if number % 9 == 0 {
+            store.checkpoint().unwrap();
+        }
+        number += 1;
+    }
+    assert_eq!(store.unwindable_blocks(), 6);
+    let mut undone = 0;
+    while undone < 4 {
+        assert_eq!(store.unwind().unwrap(), block_info(30 - undone));
+        undone += 1;
+        if undone == 2 {
+            store.checkpoint().unwrap();
+        }
+    }
+    assert_eq!(store.head().number, 26);
+    assert_eq!(store.head().hash, block_info(26).hash);
+    assert_eq!(store.lsn(), 34);
+    check(&mut store, &snapshots[26], &universe, &mut rng);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.lsn(), 34);
+    assert_eq!(store.unwindable_blocks(), 2);
+    check(&mut store, &snapshots[26], &universe, &mut rng);
+    assert_eq!(store.unwind().unwrap(), block_info(26));
+    assert_eq!(store.unwind().unwrap(), block_info(25));
+    assert_eq!(store.unwind(), Err(Error::NothingToUnwind));
+    check(&mut store, &snapshots[24], &universe, &mut rng);
+    let mut model = snapshots[24].clone();
+    number = 25;
+    while number <= 29 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 15);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.head(), block_info(29));
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn plain_key_reads_follow_commits_unwinds_and_hashed_writes() {
+    let prefix = prefix(5);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(505);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<[u8; 20]> = Vec::new();
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    let mut i = 0;
+    while i < 40 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        addresses.push(address);
+        slots.push(rng.bytes32());
+        i += 1;
+    }
+    let mut first: Vec<(AccountValue, U256)> = Vec::new();
+    for at in 0..40 {
+        let value = random_account(&mut rng, false);
+        let word = rng.word();
+        changes.set_account(&addresses[at], &value);
+        changes.set_slot(&addresses[at], &slots[at], word);
+        first.push((value, word));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    for at in 0..40 {
+        assert_eq!(store.account(&addresses[at]).unwrap(), Some(first[at].0));
+        assert_eq!(store.storage(&addresses[at], &slots[at]).unwrap(), first[at].1);
+        assert_eq!(store.storage(&addresses[at], &slots[(at + 1) % 40]).unwrap(), U256::ZERO);
+        let key = keccak::keccak256_20(&addresses[at]);
+        assert_eq!(store.account_hashed(&key).unwrap(), Some(first[at].0));
+        assert_eq!(store.storage_hashed(&key, &keccak::keccak256_32(&slots[at])).unwrap(), first[at].1);
+    }
+    let before = store.stats();
+    for at in 0..40 {
+        assert_eq!(store.account(&addresses[at]).unwrap(), Some(first[at].0));
+    }
+    assert!(store.stats().hot_account_hits > before.hot_account_hits);
+    changes.clear();
+    let second = random_account(&mut rng, true);
+    let second_word = rng.word();
+    changes.set_account(&addresses[0], &second);
+    changes.set_slot(&addresses[0], &slots[0], second_word);
+    changes.set_slot(&addresses[0], &slots[1], second_word);
+    changes.delete_account(&addresses[2]);
+    changes.set_slot(&addresses[3], &slots[3], U256::ZERO);
+    store.commit(&block_info(2), &mut changes).unwrap();
+    assert_eq!(store.account(&addresses[0]).unwrap(), Some(second));
+    assert_eq!(store.storage(&addresses[0], &slots[0]).unwrap(), second_word);
+    assert_eq!(store.storage(&addresses[0], &slots[1]).unwrap(), second_word);
+    assert_eq!(store.account(&addresses[2]).unwrap(), None);
+    assert_eq!(store.storage(&addresses[2], &slots[2]).unwrap(), U256::ZERO);
+    assert_eq!(store.storage(&addresses[3], &slots[3]).unwrap(), U256::ZERO);
+    assert_eq!(store.account(&addresses[1]).unwrap(), Some(first[1].0));
+    changes.clear();
+    let third = random_account(&mut rng, false);
+    let third_word = rng.word();
+    let key = keccak::keccak256_20(&addresses[1]);
+    changes.set_account_hashed(&key, &third);
+    changes.set_slot_hashed(&key, &keccak::keccak256_32(&slots[1]), third_word);
+    store.commit(&block_info(3), &mut changes).unwrap();
+    assert_eq!(store.account(&addresses[1]).unwrap(), Some(third));
+    assert_eq!(store.storage(&addresses[1], &slots[1]).unwrap(), third_word);
+    changes.clear();
+    let fourth = random_account(&mut rng, false);
+    let fourth_word = rng.word();
+    changes.set_account(&addresses[5], &fourth);
+    changes.set_slot(&addresses[5], &slots[5], fourth_word);
+    store.commit(&block_info(4), &mut changes).unwrap();
+    let before = store.stats();
+    assert_eq!(store.account(&addresses[5]).unwrap(), Some(fourth));
+    assert_eq!(store.storage(&addresses[5], &slots[5]).unwrap(), fourth_word);
+    assert_eq!(store.stats().hot_account_misses, before.hot_account_misses);
+    assert_eq!(store.stats().hot_slot_misses, before.hot_slot_misses);
+    store.unwind().unwrap();
+    store.unwind().unwrap();
+    store.unwind().unwrap();
+    for at in 0..40 {
+        assert_eq!(store.account(&addresses[at]).unwrap(), Some(first[at].0));
+        assert_eq!(store.storage(&addresses[at], &slots[at]).unwrap(), first[at].1);
+    }
+    assert_eq!(store.storage(&addresses[0], &slots[1]).unwrap(), U256::ZERO);
+    changes.clear();
+    changes.set_slot(&addresses[2], &slots[5], second_word);
+    changes.delete_account(&addresses[2]);
+    assert_eq!(store.commit(&block_info(2), &mut changes), Err(Error::InvalidChange));
+    changes.clear();
+    let mut stranger = [9u8; 20];
+    stranger[0] = 1;
+    changes.set_slot(&stranger, &slots[5], second_word);
+    assert_eq!(store.commit(&block_info(2), &mut changes), Err(Error::OrphanStorage));
+    assert_eq!(store.lsn(), 7);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
+    let prefix = prefix(6);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(606);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    let mut values: Vec<AccountValue> = Vec::new();
+    for _ in 0..1500 {
+        let key = rng.bytes32();
+        let value = random_account(&mut rng, false);
+        changes.set_account_hashed(&key, &value);
+        keys.push(key);
+        values.push(value);
+    }
+    let holder = keys[0];
+    let mut slot_keys: Vec<[u8; 32]> = Vec::new();
+    let mut words: Vec<U256> = Vec::new();
+    for _ in 0..500 {
+        let slot = rng.bytes32();
+        let word = rng.word();
+        changes.set_slot_hashed(&holder, &slot, word);
+        slot_keys.push(slot);
+        words.push(word);
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.account_buckets(), 256);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    store.reset_stats();
+    let mut buckets: BTreeSet<u8> = BTreeSet::new();
+    for at in 0..200 {
+        let before = store.stats().page_reads;
+        assert_eq!(store.account_hashed(&keys[at]).unwrap(), Some(values[at]));
+        let cost = store.stats().page_reads - before;
+        assert_eq!(cost, if buckets.insert(keys[at][0]) { 1 } else { 0 });
+    }
+    let stats = store.stats();
+    assert_eq!(stats.page_misses, buckets.len() as u64);
+    assert_eq!(stats.page_hits, 200 - buckets.len() as u64);
+    let mut extent_buckets: BTreeSet<u8> = BTreeSet::new();
+    for at in 0..120 {
+        let before = store.stats().page_reads;
+        assert_eq!(store.storage_hashed(&holder, &slot_keys[at]).unwrap(), words[at]);
+        let cost = store.stats().page_reads - before;
+        assert_eq!(cost, if extent_buckets.insert(slot_keys[at][0] >> 4) { 1 } else { 0 });
+    }
+    assert_eq!(extent_buckets.len(), 16);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    store.reset_stats();
+    let mut wanted: Vec<[u8; 32]> = Vec::new();
+    let mut distinct: BTreeSet<u8> = BTreeSet::new();
+    for at in 300..420 {
+        wanted.push(keys[at]);
+        distinct.insert(keys[at][0]);
+    }
+    wanted.push(rng.bytes32());
+    distinct.insert(wanted[120][0]);
+    let mut out: Vec<Option<AccountValue>> = vec![None; wanted.len()];
+    store.get_accounts(wanted.as_slice(), out.as_mut_slice()).unwrap();
+    for at in 0..120 {
+        assert_eq!(out[at], Some(values[300 + at]));
+    }
+    assert_eq!(out[120], None);
+    let stats = store.stats();
+    assert_eq!(stats.page_prefetches, distinct.len() as u64);
+    assert_eq!(stats.page_reads, distinct.len() as u64);
+    assert_eq!(stats.page_misses, 0);
+    store.reset_stats();
+    let mut pairs: Vec<([u8; 32], [u8; 32])> = Vec::new();
+    for at in 200..330 {
+        pairs.push((holder, slot_keys[at]));
+    }
+    pairs.push((holder, rng.bytes32()));
+    pairs.push((keys[7], slot_keys[3]));
+    let mut got = vec![U256::ZERO; pairs.len()];
+    store.get_slots(pairs.as_slice(), got.as_mut_slice()).unwrap();
+    for at in 0..130 {
+        assert_eq!(got[at], words[200 + at]);
+    }
+    assert_eq!(got[130], U256::ZERO);
+    assert_eq!(got[131], U256::ZERO);
+    assert_eq!(store.stats().page_misses, 0);
+    assert!(store.stats().page_prefetches >= 17);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn code_is_content_addressed_and_replayed_after_a_crash() {
+    let prefix = prefix(7);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(707);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut codes: Vec<Vec<u8>> = Vec::new();
+    for len in [0usize, 1, 7, 8, 4095, 24576] {
+        codes.push((0..len).map(|_| rng.next() as u8).collect());
+    }
+    for at in 0..3 {
+        changes.add_code(&keccak::keccak256(codes[at].as_slice()), codes[at].as_slice());
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    changes.clear();
+    for at in 2..6 {
+        changes.add_code(&keccak::keccak256(codes[at].as_slice()), codes[at].as_slice());
+    }
+    store.commit(&block_info(2), &mut changes).unwrap();
+    assert_eq!(store.stats().code_writes, 6);
+    store.sync().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let mut out = Vec::new();
+    for code in codes.iter() {
+        let hash = keccak::keccak256(code.as_slice());
+        assert_eq!(store.code_len(&hash), Some(code.len()));
+        assert!(store.code(&hash, &mut out).unwrap());
+        assert!(out == *code);
+    }
+    assert!(!store.code(&rng.bytes32(), &mut out).unwrap());
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn frontier_levels_are_contiguous_and_track_dirty_ancestors() {
+    let mut rng = Rng(808);
+    let capacity = Frontier::bytes_for(3) + Frontier::bytes_for(2) + Frontier::bytes_for(0);
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let first = frontier.create(3).unwrap();
+    let second = frontier.create(2).unwrap();
+    let third = frontier.create(0).unwrap();
+    assert_eq!(frontier.create(5), Err(Error::ArenaFull));
+    let mut refs: BTreeMap<(u32, usize, usize), (u8, [u8; 32])> = BTreeMap::new();
+    let mut dirty: BTreeSet<(u32, usize, usize)> = BTreeSet::new();
+    let mut step = 0;
+    while step < 3000 {
+        step += 1;
+        let (trie, depth_limit) = match rng.below(8) {
+            0 => (third, 0usize),
+            1 | 2 => (second, 2),
+            _ => (first, 3),
+        };
+        let depth = rng.below(depth_limit as u64 + 1) as usize;
+        let index = rng.below(1u64 << (4 * depth)) as usize;
+        let tag = if rng.below(3) == 0 { 1 + rng.below(31) as u8 } else { TAG_HASH };
+        let mut bytes = rng.bytes32();
+        frontier.set(trie, depth, index, tag, bytes.as_slice());
+        bytes[tag as usize..32].fill(0);
+        refs.insert((trie, depth, index), (tag, bytes));
+        let mut level = depth;
+        let mut node = index;
+        while level > 0 {
+            level -= 1;
+            node >>= 4;
+            dirty.insert((trie, level, node));
+        }
+    }
+    let check = |frontier: &Frontier, dirty: &BTreeSet<(u32, usize, usize)>| {
+        for (trie, depth_limit) in [(first, 3usize), (second, 2), (third, 0)] {
+            for depth in 0..depth_limit + 1 {
+                let mut listed: Vec<usize> = Vec::new();
+                let mut from = 0usize;
+                while let Some(node) = frontier.next_dirty(trie, depth, from) {
+                    listed.push(node);
+                    from = node + 1;
+                }
+                let wanted: Vec<usize> =
+                    dirty.range((trie, depth, 0)..(trie, depth + 1, 0)).map(|entry| entry.2).collect();
+                assert!(listed == wanted);
+                for index in 0..1usize << (4 * depth) {
+                    let (tag, bytes) = frontier.get(trie, depth, index);
+                    match refs.get(&(trie, depth, index)) {
+                        Some(entry) => assert!(tag == entry.0 && bytes == entry.1.as_slice()),
+                        None => assert!(tag == 0 && bytes == ZERO.as_slice()),
+                    }
+                    if depth < depth_limit {
+                        let (tags, span) = frontier.children(trie, depth, index);
+                        assert_eq!(span.len(), 512);
+                        for child in 0..16 {
+                            let (tag, bytes) = frontier.get(trie, depth + 1, index * 16 + child);
+                            assert!(tags[child] == tag && &span[child * 32..child * 32 + 32] == bytes);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    check(&frontier, &dirty);
+    let path = crate::io::path(prefix(8).as_slice(), b".frontier");
+    frontier.save(path.as_slice(), 77).unwrap();
+    let (loaded, stamp) = Frontier::load(path.as_slice(), capacity, PageBacking::Base).unwrap();
+    assert_eq!(stamp, 77);
+    assert_eq!(loaded.tries(), 3);
+    check(&loaded, &dirty);
+    frontier.clear_dirty(first, 2);
+    let kept: BTreeSet<(u32, usize, usize)> =
+        dirty.iter().filter(|entry| !(entry.0 == first && entry.1 == 2)).copied().collect();
+    check(&frontier, &kept);
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    let mut byte = [0u8; 1];
+    let at = 4096 + rng.below(frontier.used() as u64 - 4096);
+    sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
+    byte[0] ^= 1;
+    sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+    sys::file::close(fd).unwrap();
+    assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
+    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}

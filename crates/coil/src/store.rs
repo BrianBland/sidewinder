@@ -1,0 +1,1558 @@
+use crate::alloc::Allocator;
+use crate::changes::ChangeSet;
+use crate::code::CodeStore;
+use crate::codec::{
+    ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
+    decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
+};
+use crate::hot::HotCache;
+use crate::io::{
+    CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
+    write_all,
+};
+use crate::page;
+use crate::pool::Pool;
+use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
+use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
+use crate::wal::{self, SEGMENT_HEADER, Wal};
+use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR};
+use sys::{HugeArena, PageBacking};
+use u256::U256;
+
+pub const SMALL_MAX_SLOTS: usize = 64;
+pub const SMALL_MAX_BYTES: usize = 2048;
+pub const DEMOTE_SLOTS: u64 = 16;
+pub const EXTENT_GROW_SLOTS: u64 = 64;
+pub const EXTENT_SHRINK_SLOTS: u64 = 12;
+pub const EXTENT_TARGET_SLOTS: u64 = 40;
+pub const GLOBAL_GROW_BYTES: u64 = 2600;
+pub const GLOBAL_TARGET_BYTES: u64 = 1500;
+pub const MAX_BITS: u8 = 40;
+pub const SCRATCH_PAGES: usize = 257;
+pub const FAULT_NONE: u8 = 0;
+pub const FAULT_IMAGES: u8 = 1;
+pub const FAULT_IN_PLACE: u8 = 2;
+pub const FAULT_META: u8 = 3;
+pub const FAULT_JOURNAL: u8 = 4;
+
+const META_MAGIC: u64 = 0x3141_5445_4d4c_4f43;
+const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
+const META_FIXED: usize = 160;
+const JOURNAL_FIXED: usize = 48;
+const ZERO_KEY: [u8; 32] = [0u8; 32];
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub pool_pages: usize,
+    pub ring_entries: u32,
+    pub backing: PageBacking,
+    pub direct_io: bool,
+    pub account_bits: u8,
+    pub small_bits: u8,
+    pub hot_account_sets: usize,
+    pub hot_slot_sets: usize,
+    pub undo_blocks: usize,
+    pub wal_segment_bytes: u64,
+    pub sync_every_block: bool,
+    pub checkpoint_dirty_pages: usize,
+    pub checkpoint_blocks: u64,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config {
+            pool_pages: 1 << 18,
+            ring_entries: 256,
+            backing: PageBacking::Huge1G,
+            direct_io: true,
+            account_bits: 16,
+            small_bits: 12,
+            hot_account_sets: 1 << 16,
+            hot_slot_sets: 1 << 18,
+            undo_blocks: 2048,
+            wal_segment_bytes: 256 << 20,
+            sync_every_block: false,
+            checkpoint_dirty_pages: 1 << 16,
+            checkpoint_blocks: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlockInfo {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub parent_hash: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct UndoEntry {
+    seq: u64,
+    offset: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    account_key: [u8; 32],
+    slot_key: [u8; 32],
+    slot: bool,
+    tries: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SlotIter<'a> {
+    reader: Reader<'a>,
+    left: u32,
+    failed: bool,
+}
+
+impl<'a> SlotIter<'a> {
+    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+        if self.left == 0 {
+            return None;
+        }
+        let key = self.reader.take(32);
+        let old = self.reader.short();
+        let new = self.reader.short();
+        match (key, old, new) {
+            (Some(key), Some(_), Some(new)) => {
+                self.left -= 1;
+                Some((key, new))
+            }
+            _ => {
+                self.failed = true;
+                self.left = 0;
+                None
+            }
+        }
+    }
+}
+
+struct Files {
+    pages: i32,
+    images: i32,
+    journal: i32,
+    meta: i32,
+    code: i32,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = sys::file::close(self.pages);
+        let _ = sys::file::close(self.images);
+        let _ = sys::file::close(self.journal);
+        let _ = sys::file::close(self.meta);
+        let _ = sys::file::close(self.code);
+    }
+}
+
+pub struct Store {
+    config: Config,
+    prefix: Vec<u8>,
+    pool: Pool,
+    scratch: HugeArena,
+    alloc: Allocator,
+    spill: Spill,
+    accounts: Segment,
+    small: Segment,
+    account_bytes: u64,
+    small_bytes: u64,
+    code: CodeStore,
+    wal: Wal,
+    wal_first: u64,
+    hot: HotCache,
+    files: Files,
+    lsn: u64,
+    durable: (u64, u64),
+    checkpoint_lsn: u64,
+    checkpoint_seq: u64,
+    blocks_since_checkpoint: u64,
+    head: BlockInfo,
+    undo: Vec<UndoEntry>,
+    undo_head: usize,
+    undo_len: usize,
+    record: Vec<u8>,
+    other: Vec<u8>,
+    blob: Vec<u8>,
+    merged: Vec<u8>,
+    overflow: Vec<u64>,
+    dirty_list: Vec<u32>,
+    journal_head: Vec<u8>,
+    pending: Vec<Pending>,
+    pages_unsynced: bool,
+    poisoned: bool,
+}
+
+fn need<T>(value: Option<T>, code: u32) -> Result<T, Error> {
+    match value {
+        Some(value) => Ok(value),
+        None => Err(Error::Corrupt(code)),
+    }
+}
+
+fn open_file(prefix: &[u8], suffix: &[u8], direct: bool) -> Result<i32, Error> {
+    let name = path(prefix, suffix);
+    let flags = O_RDWR | O_CREAT | O_CLOEXEC;
+    if direct {
+        match sys::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
+            Ok(fd) => return Ok(fd),
+            Err(errno) => {
+                if errno.0 != EINVAL {
+                    return Err(Error::Io(errno.0));
+                }
+            }
+        }
+    }
+    io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644))
+}
+
+fn read_meta(fd: i32) -> Result<(bool, Option<Vec<u8>>), Error> {
+    let mut head = [0u8; 24];
+    let got = read_full(fd, head.as_mut_slice(), 0)?;
+    if got == 0 {
+        return Ok((true, None));
+    }
+    let len = get_u64(head.as_slice(), 8) as usize;
+    if got != 24 || get_u64(head.as_slice(), 0) != META_MAGIC || len < META_FIXED || len > 1 << 34 {
+        return Ok((false, None));
+    }
+    let mut blob = Vec::new();
+    blob.resize(len, 0u8);
+    if read_full(fd, blob.as_mut_slice(), 24)? != len || checksum(blob.as_slice()) != get_u64(head.as_slice(), 16) {
+        return Ok((false, None));
+    }
+    Ok((false, Some(blob)))
+}
+
+fn write_meta(fd: i32, blob: &[u8]) -> Result<(), Error> {
+    let mut bytes = Vec::new();
+    push_u64(&mut bytes, META_MAGIC);
+    push_u64(&mut bytes, blob.len() as u64);
+    push_u64(&mut bytes, checksum(blob));
+    bytes.extend_from_slice(blob);
+    io(sys::file::ftruncate(fd, 0))?;
+    write_all(fd, bytes.as_slice(), 0)?;
+    io(sys::file::fsync(fd))
+}
+
+fn read_journal(fd: i32) -> Result<Option<(u64, Vec<u8>, Vec<u8>)>, Error> {
+    let mut head = [0u8; JOURNAL_FIXED];
+    if read_full(fd, head.as_mut_slice(), 0)? != JOURNAL_FIXED || get_u64(head.as_slice(), 0) != JOURNAL_MAGIC {
+        return Ok(None);
+    }
+    if get_u64(head.as_slice(), 40) != checksum(&head[0..40]) {
+        return Ok(None);
+    }
+    let seq = get_u64(head.as_slice(), 8);
+    let count = get_u64(head.as_slice(), 16) as usize;
+    let meta_len = get_u64(head.as_slice(), 24) as usize;
+    let mut body = Vec::new();
+    body.resize(count * 16 + meta_len, 0u8);
+    if read_full(fd, body.as_mut_slice(), JOURNAL_FIXED as u64)? != body.len() {
+        return Ok(None);
+    }
+    if checksum(body.as_slice()) != get_u64(head.as_slice(), 32) || meta_len < META_FIXED {
+        return Ok(None);
+    }
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&body[count * 16..count * 16 + meta_len]);
+    body.truncate(count * 16);
+    Ok(Some((seq, body, meta)))
+}
+
+fn redo_images(table: &[u8], images: i32, pages: i32, scratch: &mut [u8]) -> Result<bool, Error> {
+    let count = table.len() / 16;
+    let window = scratch.len() / PAGE_SIZE;
+    let mut pass = 0;
+    while pass < 2 {
+        let mut first = 0usize;
+        while first < count {
+            let batch = if count - first < window { count - first } else { window };
+            let got = read_full(images, &mut scratch[0..batch * PAGE_SIZE], (first * PAGE_SIZE) as u64)?;
+            if got != batch * PAGE_SIZE {
+                return Ok(false);
+            }
+            let mut index = 0usize;
+            while index < batch {
+                let id = get_u64(table, (first + index) * 16);
+                let sum = get_u64(table, (first + index) * 16 + 8);
+                let image = &scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
+                if pass == 0 {
+                    if page::stored_checksum(image) != sum || !page::verify(image, id) {
+                        return Ok(false);
+                    }
+                } else {
+                    write_all(pages, image, id * PAGE_SIZE as u64)?;
+                }
+                index += 1;
+            }
+            first += batch;
+        }
+        pass += 1;
+    }
+    io(sys::file::fsync(pages))?;
+    Ok(true)
+}
+
+fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    if blob.len() < at + 33 {
+        return None;
+    }
+    let len = blob[at + 32] as usize;
+    if len == 0 || len > 32 || blob.len() < at + 33 + len {
+        return None;
+    }
+    Some((&blob[at..at + 32], &blob[at + 33..at + 33 + len], at + 33 + len))
+}
+
+fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
+    let mut at = 0usize;
+    while at < blob.len() {
+        let (key, value, next) = need(blob_entry(blob, at), CORRUPT_SEGMENT)?;
+        let order = compare(key, slot_key.as_slice());
+        if order == 0 {
+            return Ok(Some(value));
+        }
+        if order > 0 {
+            return Ok(None);
+        }
+        at = next;
+    }
+    Ok(None)
+}
+
+fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    out.extend_from_slice(key);
+    out.push(value.len() as u8);
+    out.extend_from_slice(value);
+}
+
+fn merge_blob(old: &[u8], changes: &mut SlotIter, out: &mut Vec<u8>) -> Option<usize> {
+    out.clear();
+    let mut count = 0usize;
+    let mut at = 0usize;
+    let mut change = changes.next();
+    loop {
+        let existing = if at < old.len() { Some(blob_entry(old, at)?) } else { None };
+        match (existing, change) {
+            (None, None) => break,
+            (Some((key, value, next)), None) => {
+                blob_push(out, key, value);
+                count += 1;
+                at = next;
+            }
+            (None, Some((key, value))) => {
+                if value.len() > 0 {
+                    blob_push(out, key, value);
+                    count += 1;
+                }
+                change = changes.next();
+            }
+            (Some((old_key, old_value, next)), Some((key, value))) => {
+                let order = compare(old_key, key);
+                if order < 0 {
+                    blob_push(out, old_key, old_value);
+                    count += 1;
+                    at = next;
+                } else {
+                    if value.len() > 0 {
+                        blob_push(out, key, value);
+                        count += 1;
+                    }
+                    if order == 0 {
+                        at = next;
+                    }
+                    change = changes.next();
+                }
+            }
+        }
+    }
+    Some(count)
+}
+
+fn ideal_bits(count: u64) -> u8 {
+    let mut bits = 0u8;
+    while bits < MAX_BITS && count > EXTENT_TARGET_SLOTS << bits {
+        bits += 1;
+    }
+    bits
+}
+
+impl Store {
+    pub fn open(prefix: &[u8], config: Config) -> Result<Store, Error> {
+        let files = Files {
+            pages: open_file(prefix, b".pages".as_slice(), config.direct_io)?,
+            images: -1,
+            journal: -1,
+            meta: -1,
+            code: -1,
+        };
+        let mut files = files;
+        files.images = open_file(prefix, b".dwb".as_slice(), config.direct_io)?;
+        files.journal = open_file(prefix, b".journal".as_slice(), false)?;
+        files.meta = open_file(prefix, b".meta".as_slice(), false)?;
+        files.code = open_file(prefix, b".code".as_slice(), false)?;
+        let mut scratch = io(HugeArena::starting_at(SCRATCH_PAGES * PAGE_SIZE, config.backing))?;
+        let (empty, mut meta) = read_meta(files.meta)?;
+        if let Some((seq, table, blob)) = read_journal(files.journal)? {
+            let newer = match &meta {
+                Some(current) => seq > get_u64(current.as_slice(), 8),
+                None => true,
+            };
+            if newer && redo_images(table.as_slice(), files.images, files.pages, unsafe { scratch.as_mut_slice() })? {
+                write_meta(files.meta, blob.as_slice())?;
+                meta = Some(blob);
+            }
+        }
+        if meta.is_none() && !empty {
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
+        let mut alloc = Allocator::new();
+        let mut accounts = Segment { base: 0, bits: config.account_bits, kind: page::KIND_ACCOUNT };
+        let mut small = Segment { base: 0, bits: config.small_bits, kind: page::KIND_SMALL };
+        let mut head = BlockInfo { number: 0, hash: ZERO_KEY, parent_hash: ZERO_KEY };
+        let mut account_bytes = 0u64;
+        let mut small_bytes = 0u64;
+        let mut code_len = 0u64;
+        let mut wal_first = 1u64;
+        let mut lsn = 0u64;
+        let mut checkpoint_seq = 0u64;
+        let fresh = meta.is_none();
+        let wal;
+        match &meta {
+            Some(blob) => {
+                let bytes = blob.as_slice();
+                if get_u64(bytes, 0) != META_MAGIC {
+                    return Err(Error::Corrupt(CORRUPT_META));
+                }
+                checkpoint_seq = get_u64(bytes, 8);
+                lsn = get_u64(bytes, 16);
+                head.number = get_u64(bytes, 24);
+                head.hash = key32(&bytes[32..64]);
+                head.parent_hash = key32(&bytes[64..96]);
+                accounts.base = get_u64(bytes, 96);
+                accounts.bits = get_u64(bytes, 104) as u8;
+                account_bytes = get_u64(bytes, 112);
+                small.base = get_u64(bytes, 120);
+                small.bits = get_u64(bytes, 128) as u8;
+                small_bytes = get_u64(bytes, 136);
+                code_len = get_u64(bytes, 144);
+                wal_first = get_u64(bytes, 152);
+                alloc = need(Allocator::decode(&bytes[META_FIXED..bytes.len()]), CORRUPT_META)?;
+                if accounts.bits > MAX_BITS || small.bits > MAX_BITS || accounts.base == 0 || small.base == 0 {
+                    return Err(Error::Corrupt(CORRUPT_META));
+                }
+                wal = Wal::open(prefix, wal_first, config.wal_segment_bytes)?;
+            }
+            None => {
+                if accounts.bits > MAX_BITS || small.bits > MAX_BITS {
+                    return Err(Error::TooLarge);
+                }
+                io(sys::file::ftruncate(files.pages, 0))?;
+                wal = Wal::create(prefix, 1, config.wal_segment_bytes)?;
+                let mut stale = 2u64;
+                while wal::remove_segment(prefix, stale) {
+                    stale += 1;
+                }
+            }
+        }
+        let code = CodeStore::open(files.code, code_len)?;
+        let pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
+        let mut owned = Vec::new();
+        owned.extend_from_slice(prefix);
+        let mut store = Store {
+            config,
+            prefix: owned,
+            pool,
+            scratch,
+            alloc,
+            spill: Spill::new(),
+            accounts,
+            small,
+            account_bytes,
+            small_bytes,
+            code,
+            wal,
+            wal_first,
+            hot: HotCache::new(config.hot_account_sets, config.hot_slot_sets),
+            files,
+            lsn,
+            durable: (wal_first, SEGMENT_HEADER),
+            checkpoint_lsn: lsn,
+            checkpoint_seq,
+            blocks_since_checkpoint: 0,
+            head,
+            undo: Vec::new(),
+            undo_head: 0,
+            undo_len: 0,
+            record: Vec::new(),
+            other: Vec::new(),
+            blob: Vec::new(),
+            merged: Vec::new(),
+            overflow: Vec::new(),
+            dirty_list: Vec::new(),
+            journal_head: Vec::new(),
+            pending: Vec::new(),
+            pages_unsynced: false,
+            poisoned: false,
+        };
+        store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
+        if fresh {
+            store.accounts = store.format(page::KIND_ACCOUNT, config.account_bits)?;
+            store.small = store.format(page::KIND_SMALL, config.small_bits)?;
+            store.checkpoint_inner(FAULT_NONE)?;
+        } else {
+            store.replay()?;
+        }
+        Ok(store)
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.pool.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.pool.stats = Stats::new();
+    }
+
+    pub fn lsn(&self) -> u64 {
+        self.lsn
+    }
+
+    pub fn checkpoint_lsn(&self) -> u64 {
+        self.checkpoint_lsn
+    }
+
+    pub fn head(&self) -> BlockInfo {
+        self.head
+    }
+
+    pub fn wal_position(&self) -> (u64, u64) {
+        (self.wal.seq(), self.wal.offset())
+    }
+
+    pub fn durable_wal_position(&self) -> (u64, u64) {
+        self.durable
+    }
+
+    pub fn unwindable_blocks(&self) -> usize {
+        self.undo_len
+    }
+
+    pub fn account_buckets(&self) -> u64 {
+        self.accounts.buckets()
+    }
+
+    pub fn small_buckets(&self) -> u64 {
+        self.small.buckets()
+    }
+
+    pub fn allocated_pages(&self) -> u64 {
+        self.alloc.next_page - 1 - self.alloc.free_pages()
+    }
+
+    pub fn dirty_pages(&self) -> usize {
+        self.pool.dirty_pages()
+    }
+
+    fn live(&self) -> Result<(), Error> {
+        if self.poisoned { Err(Error::Poisoned) } else { Ok(()) }
+    }
+
+    fn undo_push(&mut self, entry: UndoEntry) {
+        if self.config.undo_blocks == 0 {
+            return;
+        }
+        let capacity = self.undo.len();
+        if self.undo_len == capacity {
+            self.undo_head = (self.undo_head + 1) % capacity;
+            self.undo_len -= 1;
+        }
+        let at = (self.undo_head + self.undo_len) % capacity;
+        self.undo[at] = entry;
+        self.undo_len += 1;
+    }
+
+    fn undo_top(&self) -> Option<UndoEntry> {
+        if self.undo_len == 0 {
+            return None;
+        }
+        Some(self.undo[(self.undo_head + self.undo_len - 1) % self.undo.len()])
+    }
+
+    fn undo_pop(&mut self) {
+        if self.undo_len > 0 {
+            self.undo_len -= 1;
+        }
+    }
+
+    fn read_account(&mut self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Error> {
+        let accounts = self.accounts;
+        match segment::find(&mut self.pool, &accounts, key)? {
+            Some((frame, index)) => {
+                let bytes = page::value_at(self.pool.page(frame), index);
+                Ok(Some(need(decode_account(bytes), CORRUPT_SEGMENT)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn read_slot(&mut self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
+        if locator.kind == LOCATOR_NONE {
+            return Ok(U256::ZERO);
+        }
+        if locator.kind == LOCATOR_SMALL {
+            let small = self.small;
+            return match segment::find(&mut self.pool, &small, account_key)? {
+                Some((frame, index)) => {
+                    let blob = page::value_at(self.pool.page(frame), index);
+                    match blob_find(blob, slot_key)? {
+                        Some(value) => need(decode_word(value), CORRUPT_SEGMENT),
+                        None => Ok(U256::ZERO),
+                    }
+                }
+                None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            };
+        }
+        let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        match segment::find(&mut self.pool, &extent, slot_key)? {
+            Some((frame, index)) => need(decode_word(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT),
+            None => Ok(U256::ZERO),
+        }
+    }
+
+    fn for_each_slot<F: FnMut(&[u8; 32], &[u8]) -> bool>(
+        &mut self,
+        locator: &Locator,
+        account_key: &[u8; 32],
+        start: &[u8; 32],
+        end: Option<&[u8; 32]>,
+        mut visit: F,
+    ) -> Result<(), Error> {
+        if locator.kind == LOCATOR_SMALL {
+            let small = self.small;
+            let (frame, index) = need(segment::find(&mut self.pool, &small, account_key)?, CORRUPT_SEGMENT)?;
+            let blob = page::value_at(self.pool.page(frame), index);
+            let mut at = 0usize;
+            while at < blob.len() {
+                let (key, value, next) = need(blob_entry(blob, at), CORRUPT_SEGMENT)?;
+                at = next;
+                if compare(key, start.as_slice()) < 0 {
+                    continue;
+                }
+                if let Some(end) = end {
+                    if compare(key, end.as_slice()) >= 0 {
+                        break;
+                    }
+                }
+                if !visit(&key32(key), value) {
+                    break;
+                }
+            }
+        } else if locator.kind == LOCATOR_EXTENT {
+            let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+            self.overflow.clear();
+            segment::scan(&mut self.pool, &extent, start, end, &mut self.overflow, visit)?;
+        }
+        Ok(())
+    }
+
+    pub fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, Error> {
+        match self.read_account(key)? {
+            Some((value, _)) => Ok(Some(value)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
+        match self.read_account(account_key)? {
+            Some((_, locator)) => self.read_slot(&locator, account_key, slot_key),
+            None => Ok(U256::ZERO),
+        }
+    }
+
+    pub fn account(&mut self, address: &[u8; 20]) -> Result<Option<AccountValue>, Error> {
+        if let Some((_, value)) = self.hot.account(address) {
+            self.pool.stats.hot_account_hits += 1;
+            return Ok(value);
+        }
+        self.pool.stats.hot_account_misses += 1;
+        let key = keccak::keccak256_20(address);
+        let value = self.account_hashed(&key)?;
+        self.hot.put_account(address, &key, value);
+        Ok(value)
+    }
+
+    pub fn storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<U256, Error> {
+        if let Some(value) = self.hot.slot(address, slot) {
+            self.pool.stats.hot_slot_hits += 1;
+            return Ok(value);
+        }
+        self.pool.stats.hot_slot_misses += 1;
+        let account_key = match self.hot.account(address) {
+            Some((key, _)) => key,
+            None => keccak::keccak256_20(address),
+        };
+        let slot_key = keccak::keccak256_32(slot);
+        let value = self.storage_hashed(&account_key, &slot_key)?;
+        self.hot.put_slot(address, slot, &account_key, &slot_key, value);
+        Ok(value)
+    }
+
+    pub fn code(&mut self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {
+        self.pool.stats.code_reads += 1;
+        self.code.get(hash, out)
+    }
+
+    pub fn code_len(&self, hash: &[u8; 32]) -> Option<usize> {
+        self.code.code_len(hash)
+    }
+
+    pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(
+        &mut self,
+        start: &[u8; 32],
+        end: Option<&[u8; 32]>,
+        mut visit: F,
+    ) -> Result<(), Error> {
+        let accounts = self.accounts;
+        let mut bad = false;
+        self.overflow.clear();
+        segment::scan(&mut self.pool, &accounts, start, end, &mut self.overflow, |key, bytes| match decode_account(bytes) {
+            Some((value, _)) => visit(key, &value),
+            None => {
+                bad = true;
+                false
+            }
+        })?;
+        if bad { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(()) }
+    }
+
+    pub fn scan_storage<F: FnMut(&[u8; 32], U256) -> bool>(
+        &mut self,
+        account_key: &[u8; 32],
+        start: &[u8; 32],
+        end: Option<&[u8; 32]>,
+        mut visit: F,
+    ) -> Result<(), Error> {
+        let locator = match self.read_account(account_key)? {
+            Some((_, locator)) => locator,
+            None => return Ok(()),
+        };
+        let mut bad = false;
+        self.for_each_slot(&locator, account_key, start, end, |key, bytes| match decode_word(bytes) {
+            Some(value) => visit(key, value),
+            None => {
+                bad = true;
+                false
+            }
+        })?;
+        if bad { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(()) }
+    }
+
+    pub fn pin_account_page(&mut self, key: &[u8; 32], pinned: bool) -> Result<(), Error> {
+        let id = self.accounts.page_of(key);
+        self.pool.set_sticky(id, pinned)
+    }
+
+    fn advance(&mut self, item: &Pending) -> Result<bool, Error> {
+        let accounts = self.accounts;
+        let wanted = match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
+            Probe::Need(id) => id,
+            Probe::Absent => return Ok(true),
+            Probe::Found(frame, index) => {
+                if !item.slot {
+                    return Ok(true);
+                }
+                let bytes = page::value_at(self.pool.page(frame), index);
+                let (_, locator) = need(decode_account(bytes), CORRUPT_SEGMENT)?;
+                if locator.kind == LOCATOR_NONE {
+                    return Ok(true);
+                }
+                let (target, key) = if locator.kind == LOCATOR_SMALL {
+                    (self.small, item.account_key)
+                } else {
+                    (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, item.slot_key)
+                };
+                match segment::probe(&mut self.pool, &target, &key)? {
+                    Probe::Need(id) => id,
+                    _ => return Ok(true),
+                }
+            }
+        };
+        match self.pool.prefetch(wanted) {
+            Ok(()) => Ok(item.tries >= 4),
+            Err(Error::PoolFull) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn enqueue(&mut self, mut item: Pending) -> Result<(), Error> {
+        if !self.advance(&item)? {
+            item.tries += 1;
+            self.pending.push(item);
+        }
+        Ok(())
+    }
+
+    pub fn prefetch_account(&mut self, key: &[u8; 32]) -> Result<(), Error> {
+        self.enqueue(Pending { account_key: *key, slot_key: ZERO_KEY, slot: false, tries: 0 })
+    }
+
+    pub fn prefetch_slot(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<(), Error> {
+        self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
+    }
+
+    pub fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error> {
+        let wait_for = if wait && self.pool.reads_inflight() > 0 { 1 } else { 0 };
+        self.pool.drain(wait_for)?;
+        let mut index = 0usize;
+        while index < self.pending.len() {
+            let mut item = self.pending[index];
+            if self.advance(&item)? {
+                let last = self.pending.len() - 1;
+                self.pending[index] = self.pending[last];
+                self.pending.truncate(last);
+            } else {
+                item.tries += 1;
+                self.pending[index] = item;
+                index += 1;
+            }
+        }
+        self.pool.drain(0)?;
+        Ok(self.pending.len() + self.pool.reads_inflight() as usize)
+    }
+
+    pub fn get_accounts(&mut self, keys: &[[u8; 32]], out: &mut [Option<AccountValue>]) -> Result<(), Error> {
+        let mut index = 0usize;
+        while index < keys.len() {
+            self.prefetch_account(&keys[index])?;
+            index += 1;
+        }
+        while self.prefetch_poll(true)? > 0 {}
+        index = 0;
+        while index < keys.len() {
+            out[index] = self.account_hashed(&keys[index])?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    pub fn get_slots(&mut self, keys: &[([u8; 32], [u8; 32])], out: &mut [U256]) -> Result<(), Error> {
+        let mut index = 0usize;
+        while index < keys.len() {
+            self.prefetch_slot(&keys[index].0, &keys[index].1)?;
+            index += 1;
+        }
+        while self.prefetch_poll(true)? > 0 {}
+        index = 0;
+        while index < keys.len() {
+            out[index] = self.storage_hashed(&keys[index].0, &keys[index].1)?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn build_record(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<bool, Error> {
+        record::begin(out, block.number, &block.hash, &block.parent_hash);
+        let mut codes = 0u32;
+        let mut index = 0usize;
+        while index < changes.codes.len() {
+            let change = &changes.codes[index];
+            if !self.code.contains(&change.hash) {
+                out.extend_from_slice(change.hash.as_slice());
+                push_u32(out, change.len as u32);
+                out.extend_from_slice(&changes.code_bytes[change.start..change.start + change.len]);
+                codes += 1;
+            }
+            index += 1;
+        }
+        let accounts = changes.accounts.as_slice();
+        let slots = changes.slots.as_slice();
+        let mut sections = 0u32;
+        let mut expanded = false;
+        let mut a = 0usize;
+        let mut s = 0usize;
+        let mut encoded = [0u8; ACCOUNT_MAX];
+        let mut word = [0u8; 32];
+        while a < accounts.len() || s < slots.len() {
+            let from_account = a < accounts.len()
+                && (s >= slots.len() || compare(accounts[a].key.as_slice(), slots[s].account_key.as_slice()) <= 0);
+            let key = if from_account { accounts[a].key } else { slots[s].account_key };
+            let mut touched = false;
+            let mut wanted: Option<AccountValue> = None;
+            if a < accounts.len() && accounts[a].key == key {
+                touched = true;
+                wanted = accounts[a].value;
+                a += 1;
+            }
+            let mut end = s;
+            while end < slots.len() && slots[end].account_key == key {
+                end += 1;
+            }
+            let current = self.read_account(&key)?;
+            let locator = match current {
+                Some((_, locator)) => locator,
+                None => Locator::none(),
+            };
+            let start = out.len();
+            out.extend_from_slice(key.as_slice());
+            let mut flags = 0u8;
+            let deleting = touched && wanted.is_none();
+            if touched {
+                let unchanged = match (current, wanted) {
+                    (Some((old, _)), Some(new)) => old == new,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    flags = FLAG_ACCOUNT;
+                    if current.is_some() {
+                        flags |= FLAG_OLD;
+                    }
+                    if wanted.is_some() {
+                        flags |= FLAG_NEW;
+                    }
+                }
+            }
+            out.push(flags);
+            if flags & FLAG_OLD != 0 {
+                if let Some((old, _)) = current {
+                    let len = encode_account(&old, &Locator::none(), &mut encoded);
+                    record::push_short(out, &encoded[0..len]);
+                }
+            }
+            if flags & FLAG_NEW != 0 {
+                if let Some(new) = wanted {
+                    let len = encode_account(&new, &Locator::none(), &mut encoded);
+                    record::push_short(out, &encoded[0..len]);
+                }
+            }
+            let count_at = out.len();
+            push_u32(out, 0);
+            let mut count = 0u32;
+            let exists_after = if touched { wanted.is_some() } else { current.is_some() };
+            if deleting {
+                let mut at = s;
+                while at < end {
+                    if !slots[at].value.is_zero() {
+                        return Err(Error::InvalidChange);
+                    }
+                    at += 1;
+                }
+                if locator.kind != LOCATOR_NONE {
+                    expanded = true;
+                    self.for_each_slot(&locator, &key, &ZERO_KEY, None, |slot_key, value| {
+                        out.extend_from_slice(slot_key.as_slice());
+                        record::push_short(out, value);
+                        out.push(0);
+                        count += 1;
+                        true
+                    })?;
+                }
+            } else {
+                let mut at = s;
+                while at < end {
+                    let old = self.read_slot(&locator, &key, &slots[at].slot_key)?;
+                    let new = slots[at].value;
+                    if old != new {
+                        if !exists_after {
+                            return Err(Error::OrphanStorage);
+                        }
+                        out.extend_from_slice(slots[at].slot_key.as_slice());
+                        let len = encode_word(old, &mut word);
+                        record::push_short(out, &word[0..len]);
+                        let len = encode_word(new, &mut word);
+                        record::push_short(out, &word[0..len]);
+                        count += 1;
+                    }
+                    at += 1;
+                }
+            }
+            s = end;
+            if flags == 0 && count == 0 {
+                out.truncate(start);
+            } else {
+                put_u32(out.as_mut_slice(), count_at, count);
+                sections += 1;
+            }
+        }
+        record::set_counts(out, codes, sections);
+        Ok(expanded)
+    }
+
+    fn format(&mut self, kind: u8, bits: u8) -> Result<Segment, Error> {
+        let scratch = unsafe { self.scratch.as_mut_slice() };
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, bits, 0, scratch.len());
+        let fresh = writer.finish(scratch)?;
+        self.pool.stats.direct_writes += writer.written_pages;
+        self.pages_unsynced = true;
+        Ok(fresh)
+    }
+
+    fn release(&mut self, old: Segment) -> Result<(), Error> {
+        let mut index = 0usize;
+        while index < self.overflow.len() {
+            let id = self.overflow[index];
+            self.pool.discard(id)?;
+            self.alloc.free(id, 0);
+            index += 1;
+        }
+        self.overflow.clear();
+        self.pool.discard_range(old.base, old.buckets())?;
+        self.alloc.free(old.base, old.bits);
+        Ok(())
+    }
+
+    fn rebuild(&mut self, old: Segment, bits: u8, lsn: u64) -> Result<(Segment, u64), Error> {
+        let scratch = unsafe { self.scratch.as_mut_slice() };
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), old.kind, bits, lsn, scratch.len());
+        self.overflow.clear();
+        let mut failure: Option<Error> = None;
+        {
+            let allocator = &mut self.alloc;
+            let writer = &mut writer;
+            let failure = &mut failure;
+            let scratch = &mut *scratch;
+            segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
+                match writer.push(allocator, scratch, key, value) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        *failure = Some(error);
+                        false
+                    }
+                }
+            })?;
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let fresh = writer.finish(scratch)?;
+        self.pool.stats.rebuilds += 1;
+        self.pool.stats.direct_writes += writer.written_pages;
+        self.pool.stats.overflow_pages += writer.overflow_pages;
+        self.pages_unsynced = true;
+        self.release(old)?;
+        Ok((fresh, writer.entry_bytes))
+    }
+
+    fn small_store(&mut self, account_key: &[u8; 32], lsn: u64) -> Result<(), Error> {
+        let small = self.small;
+        let result = segment::put(
+            &mut self.pool,
+            &mut self.alloc,
+            &mut self.spill,
+            &small,
+            account_key,
+            self.merged.as_slice(),
+            lsn,
+        )?;
+        self.small_bytes = self.small_bytes + result.added as u64 - result.removed as u64;
+        Ok(())
+    }
+
+    fn small_drop(&mut self, account_key: &[u8; 32], lsn: u64) -> Result<(), Error> {
+        let small = self.small;
+        if let Some(removed) = segment::delete(&mut self.pool, &mut self.alloc, &small, account_key, lsn)? {
+            self.small_bytes -= removed as u64;
+        }
+        Ok(())
+    }
+
+    fn apply_slots(&mut self, account_key: &[u8; 32], locator: Locator, slots: SlotIter, lsn: u64) -> Result<Locator, Error> {
+        if locator.kind == LOCATOR_EXTENT {
+            let mut extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+            let mut count = locator.count;
+            let mut iter = slots;
+            loop {
+                let (slot_key, new) = match iter.next() {
+                    Some(change) => change,
+                    None => break,
+                };
+                let slot_key = key32(slot_key);
+                if new.len() == 0 {
+                    if segment::delete(&mut self.pool, &mut self.alloc, &extent, &slot_key, lsn)?.is_some() {
+                        count -= 1;
+                    }
+                } else if !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &extent, &slot_key, new, lsn)?.existed {
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                self.overflow.clear();
+                self.release(extent)?;
+                return Ok(Locator::none());
+            }
+            if count <= DEMOTE_SLOTS {
+                self.merged.clear();
+                self.overflow.clear();
+                let merged = &mut self.merged;
+                segment::scan(&mut self.pool, &extent, &ZERO_KEY, None, &mut self.overflow, |key, value| {
+                    blob_push(merged, key.as_slice(), value);
+                    true
+                })?;
+                self.small_store(account_key, lsn)?;
+                self.release(extent)?;
+                return Ok(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 });
+            }
+            let buckets = extent.buckets();
+            if count > EXTENT_GROW_SLOTS * buckets || (extent.bits > 0 && count < EXTENT_SHRINK_SLOTS * buckets) {
+                let bits = ideal_bits(count);
+                if bits != extent.bits {
+                    extent = self.rebuild(extent, bits, lsn)?.0;
+                }
+            }
+            return Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count });
+        }
+        self.blob.clear();
+        if locator.kind == LOCATOR_SMALL {
+            let small = self.small;
+            let (frame, index) = need(segment::find(&mut self.pool, &small, account_key)?, CORRUPT_SEGMENT)?;
+            self.blob.extend_from_slice(page::value_at(self.pool.page(frame), index));
+        }
+        let mut iter = slots;
+        let count = need(merge_blob(self.blob.as_slice(), &mut iter, &mut self.merged), CORRUPT_SEGMENT)?;
+        if iter.failed {
+            return Err(Error::Corrupt(CORRUPT_RECORD));
+        }
+        if count == 0 {
+            if locator.kind == LOCATOR_SMALL {
+                self.small_drop(account_key, lsn)?;
+            }
+            return Ok(Locator::none());
+        }
+        if count <= SMALL_MAX_SLOTS && self.merged.len() <= SMALL_MAX_BYTES {
+            self.small_store(account_key, lsn)?;
+            return Ok(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 });
+        }
+        let scratch = unsafe { self.scratch.as_mut_slice() };
+        let bits = ideal_bits(count as u64);
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, bits, lsn, scratch.len());
+        let mut at = 0usize;
+        while at < self.merged.len() {
+            let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
+            writer.push(&mut self.alloc, scratch, &key32(key), value)?;
+            at = next;
+        }
+        let extent = writer.finish(scratch)?;
+        self.pool.stats.direct_writes += writer.written_pages;
+        self.pool.stats.overflow_pages += writer.overflow_pages;
+        self.pages_unsynced = true;
+        if locator.kind == LOCATOR_SMALL {
+            self.small_drop(account_key, lsn)?;
+        }
+        Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count: count as u64 })
+    }
+
+    fn apply_section(&mut self, reader: &mut Reader, lsn: u64) -> Result<(), Error> {
+        let key = key32(need(reader.take(32), CORRUPT_RECORD)?);
+        let flags = need(reader.u8(), CORRUPT_RECORD)?;
+        if flags & FLAG_OLD != 0 {
+            need(reader.short(), CORRUPT_RECORD)?;
+        }
+        let new = if flags & FLAG_NEW != 0 { Some(need(reader.short(), CORRUPT_RECORD)?) } else { None };
+        let count = need(reader.u32(), CORRUPT_RECORD)?;
+        let slots = SlotIter { reader: *reader, left: count, failed: false };
+        let mut rest = slots;
+        while rest.next().is_some() {}
+        if rest.failed {
+            return Err(Error::Corrupt(CORRUPT_RECORD));
+        }
+        *reader = rest.reader;
+        let current = self.read_account(&key)?;
+        let deleting = flags & FLAG_ACCOUNT != 0 && new.is_none();
+        let (mut value, old_locator) = match current {
+            Some(pair) => pair,
+            None => (AccountValue::empty(), Locator::none()),
+        };
+        match new {
+            Some(bytes) => value = need(decode_account(bytes), CORRUPT_RECORD)?.0,
+            None => {
+                if current.is_none() && !deleting {
+                    return Err(Error::Corrupt(CORRUPT_RECORD));
+                }
+            }
+        }
+        let locator = if count > 0 { self.apply_slots(&key, old_locator, slots, lsn)? } else { old_locator };
+        let accounts = self.accounts;
+        if deleting {
+            if locator.kind != LOCATOR_NONE {
+                return Err(Error::Corrupt(CORRUPT_RECORD));
+            }
+            if let Some(removed) = segment::delete(&mut self.pool, &mut self.alloc, &accounts, &key, lsn)? {
+                self.account_bytes -= removed as u64;
+            }
+            return Ok(());
+        }
+        if let Some((old_value, _)) = current {
+            if old_value == value && locator == old_locator {
+                return Ok(());
+            }
+        }
+        let mut encoded = [0u8; ACCOUNT_MAX];
+        let len = encode_account(&value, &locator, &mut encoded);
+        let result =
+            segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &accounts, &key, &encoded[0..len], lsn)?;
+        self.account_bytes = self.account_bytes + result.added as u64 - result.removed as u64;
+        Ok(())
+    }
+
+    fn maintain(&mut self, lsn: u64) -> Result<(), Error> {
+        if self.account_bytes > self.accounts.buckets() * GLOBAL_GROW_BYTES && self.accounts.bits < MAX_BITS {
+            let mut bits = self.accounts.bits;
+            while bits < MAX_BITS && self.account_bytes > GLOBAL_TARGET_BYTES << bits {
+                bits += 1;
+            }
+            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn)?;
+            self.accounts = fresh;
+            self.account_bytes = bytes;
+        }
+        if self.small_bytes > self.small.buckets() * GLOBAL_GROW_BYTES && self.small.bits < MAX_BITS {
+            let mut bits = self.small.bits;
+            while bits < MAX_BITS && self.small_bytes > GLOBAL_TARGET_BYTES << bits {
+                bits += 1;
+            }
+            let (fresh, bytes) = self.rebuild(self.small, bits, lsn)?;
+            self.small = fresh;
+            self.small_bytes = bytes;
+        }
+        Ok(())
+    }
+
+    fn apply_record(&mut self, bytes: &[u8], lsn: u64) -> Result<(), Error> {
+        let mut reader = record::body(bytes);
+        let mut code = 0u32;
+        while code < record::code_count(bytes) {
+            let hash = key32(need(reader.take(32), CORRUPT_RECORD)?);
+            let len = need(reader.u32(), CORRUPT_RECORD)? as usize;
+            let body = need(reader.take(len), CORRUPT_RECORD)?;
+            if self.code.put(&hash, body)? {
+                self.pool.stats.code_writes += 1;
+            }
+            code += 1;
+        }
+        let mut section = 0u32;
+        while section < record::section_count(bytes) {
+            self.apply_section(&mut reader, lsn)?;
+            section += 1;
+        }
+        if !reader.done() {
+            return Err(Error::Corrupt(CORRUPT_RECORD));
+        }
+        self.maintain(lsn)
+    }
+
+    fn adopt(&mut self, bytes: &[u8]) {
+        let number = record::block(bytes);
+        if record::kind(bytes) == KIND_APPLY {
+            self.head = BlockInfo { number, hash: key32(record::hash(bytes)), parent_hash: key32(record::parent(bytes)) };
+        } else {
+            self.head = BlockInfo {
+                number: if number == 0 { 0 } else { number - 1 },
+                hash: key32(record::parent(bytes)),
+                parent_hash: ZERO_KEY,
+            };
+        }
+        self.lsn = record::lsn(bytes);
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(u64, u64), Error> {
+        let position = self.wal.append(bytes)?;
+        self.pool.stats.wal_records += 1;
+        self.pool.stats.wal_bytes += bytes.len() as u64;
+        if self.config.sync_every_block {
+            self.sync()?;
+        }
+        Ok(position)
+    }
+
+    fn after_block(&mut self) -> Result<(), Error> {
+        self.blocks_since_checkpoint += 1;
+        let by_blocks = self.config.checkpoint_blocks > 0 && self.blocks_since_checkpoint >= self.config.checkpoint_blocks;
+        let by_pages = self.config.checkpoint_dirty_pages > 0 && self.pool.dirty_pages() >= self.config.checkpoint_dirty_pages;
+        if by_blocks || by_pages {
+            self.checkpoint_inner(FAULT_NONE)?;
+        }
+        Ok(())
+    }
+
+    fn commit_inner(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
+        let expanded = self.build_record(block, changes, out)?;
+        let lsn = self.lsn + 1;
+        record::finish(out, KIND_APPLY, lsn);
+        self.poisoned = true;
+        let (seq, offset) = self.append(out.as_slice())?;
+        self.apply_record(out.as_slice(), lsn)?;
+        self.adopt(out.as_slice());
+        self.undo_push(UndoEntry { seq, offset });
+        let mut plain = !expanded;
+        let mut index = 0usize;
+        while plain && index < changes.accounts.len() {
+            plain = changes.accounts[index].plain;
+            index += 1;
+        }
+        index = 0;
+        while plain && index < changes.slots.len() {
+            plain = changes.slots[index].plain;
+            index += 1;
+        }
+        if plain {
+            index = 0;
+            while index < changes.accounts.len() {
+                let change = &changes.accounts[index];
+                self.hot.put_account(&change.address, &change.key, change.value);
+                index += 1;
+            }
+            index = 0;
+            while index < changes.slots.len() {
+                let change = &changes.slots[index];
+                self.hot.put_slot(&change.address, &change.slot, &change.account_key, &change.slot_key, change.value);
+                index += 1;
+            }
+        } else {
+            self.hot.clear();
+        }
+        self.after_block()?;
+        self.poisoned = false;
+        Ok(lsn)
+    }
+
+    pub fn commit(&mut self, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
+        self.live()?;
+        changes.seal();
+        let mut out = std::mem::take(&mut self.record);
+        let result = self.commit_inner(block, changes, &mut out);
+        self.record = out;
+        result
+    }
+
+    fn unwind_inner(&mut self, original: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<BlockInfo, Error> {
+        let entry = match self.undo_top() {
+            Some(entry) => entry,
+            None => return Err(Error::NothingToUnwind),
+        };
+        if !self.wal.read(entry.seq, entry.offset, original)? || record::kind(original.as_slice()) != KIND_APPLY {
+            return Err(Error::Corrupt(CORRUPT_WAL));
+        }
+        need(record::invert(original.as_slice(), out), CORRUPT_WAL)?;
+        let lsn = self.lsn + 1;
+        record::finish(out, KIND_UNWIND, lsn);
+        self.poisoned = true;
+        self.append(out.as_slice())?;
+        self.apply_record(out.as_slice(), lsn)?;
+        self.adopt(out.as_slice());
+        self.undo_pop();
+        self.hot.clear();
+        self.after_block()?;
+        self.poisoned = false;
+        Ok(BlockInfo {
+            number: record::block(original.as_slice()),
+            hash: key32(record::hash(original.as_slice())),
+            parent_hash: key32(record::parent(original.as_slice())),
+        })
+    }
+
+    pub fn unwind(&mut self) -> Result<BlockInfo, Error> {
+        self.live()?;
+        let mut original = std::mem::take(&mut self.other);
+        let mut out = std::mem::take(&mut self.record);
+        let result = self.unwind_inner(&mut original, &mut out);
+        self.other = original;
+        self.record = out;
+        result
+    }
+
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.pool.sync_file(self.wal.fd())?;
+        self.pool.stats.wal_syncs += 1;
+        self.durable = (self.wal.seq(), self.wal.offset());
+        Ok(())
+    }
+
+    fn replay_segment(&mut self, fd: i32, seq: u64, state: &mut (u64, u64, u64, bool), bytes: &mut Vec<u8>) -> Result<(), Error> {
+        let mut offset = SEGMENT_HEADER;
+        loop {
+            if !wal::read_record(fd, offset, bytes)? {
+                return Ok(());
+            }
+            let lsn = record::lsn(bytes.as_slice());
+            if state.2 == 0 {
+                if lsn > self.checkpoint_lsn + 1 {
+                    return Err(Error::Corrupt(CORRUPT_WAL));
+                }
+            } else if lsn != state.2 {
+                state.3 = true;
+                return Ok(());
+            }
+            state.2 = lsn + 1;
+            if record::kind(bytes.as_slice()) == KIND_APPLY {
+                self.undo_push(UndoEntry { seq, offset });
+            } else {
+                self.undo_pop();
+            }
+            if lsn > self.lsn {
+                self.apply_record(bytes.as_slice(), lsn)?;
+                self.adopt(bytes.as_slice());
+                if self.config.checkpoint_dirty_pages > 0 && self.pool.dirty_pages() >= self.config.checkpoint_dirty_pages {
+                    self.checkpoint_inner(FAULT_NONE)?;
+                }
+            }
+            offset += bytes.len() as u64;
+            state.0 = seq;
+            state.1 = offset;
+        }
+    }
+
+    fn replay(&mut self) -> Result<(), Error> {
+        let mut state = (self.wal_first, SEGMENT_HEADER, 0u64, false);
+        let mut bytes = std::mem::take(&mut self.other);
+        let mut seq = self.wal_first;
+        loop {
+            let fd = match wal::open_segment(self.prefix.as_slice(), seq)? {
+                Some(fd) => fd,
+                None => break,
+            };
+            let result = self.replay_segment(fd, seq, &mut state, &mut bytes);
+            let _ = sys::file::close(fd);
+            result?;
+            if state.3 {
+                break;
+            }
+            seq += 1;
+        }
+        self.other = bytes;
+        if state.2 != 0 && state.2 - 1 < self.checkpoint_lsn {
+            return Err(Error::Corrupt(CORRUPT_WAL));
+        }
+        let mut stale = state.0 + 1;
+        while wal::remove_segment(self.prefix.as_slice(), stale) {
+            stale += 1;
+        }
+        stale = self.wal_first;
+        while stale > 1 && wal::remove_segment(self.prefix.as_slice(), stale - 1) {
+            stale -= 1;
+        }
+        self.wal.settle(state.0, state.1)?;
+        self.durable = (state.0, state.1);
+        Ok(())
+    }
+
+    fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) {
+        push_u64(out, META_MAGIC);
+        push_u64(out, seq);
+        push_u64(out, self.lsn);
+        push_u64(out, self.head.number);
+        out.extend_from_slice(self.head.hash.as_slice());
+        out.extend_from_slice(self.head.parent_hash.as_slice());
+        push_u64(out, self.accounts.base);
+        push_u64(out, self.accounts.bits as u64);
+        push_u64(out, self.account_bytes);
+        push_u64(out, self.small.base);
+        push_u64(out, self.small.bits as u64);
+        push_u64(out, self.small_bytes);
+        push_u64(out, self.code.len());
+        push_u64(out, wal_first);
+        self.alloc.encode(out);
+    }
+
+    fn checkpoint_write(&mut self, list: &[u32], head: &[u8], meta_at: usize, fault: u8) -> Result<(), Error> {
+        let images = if fault == FAULT_IMAGES { &list[0..list.len() / 2] } else { list };
+        self.pool.write_frames(self.files.images, images, Some(0))?;
+        self.pool.sync_file(self.files.images)?;
+        let head_len = if fault == FAULT_JOURNAL { head.len() / 2 } else { head.len() };
+        io(sys::file::ftruncate(self.files.journal, 0))?;
+        write_all(self.files.journal, &head[0..head_len], 0)?;
+        io(sys::file::fsync(self.files.journal))?;
+        if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
+            return Err(Error::Injected);
+        }
+        let in_place = if fault == FAULT_IN_PLACE { &list[0..list.len() / 2] } else { list };
+        self.pool.write_frames(self.files.pages, in_place, None)?;
+        if fault == FAULT_IN_PLACE {
+            if list.len() > 0 {
+                let scratch = unsafe { self.scratch.as_mut_slice() };
+                scratch[0..PAGE_SIZE].fill(0xa5);
+                write_all(self.files.pages, &scratch[0..PAGE_SIZE], self.pool.page_id(list[0] as usize) * PAGE_SIZE as u64)?;
+            }
+            return Err(Error::Injected);
+        }
+        self.pool.sync_file(self.files.pages)?;
+        if fault == FAULT_META {
+            return Err(Error::Injected);
+        }
+        write_meta(self.files.meta, &head[meta_at..head.len()])?;
+        self.pool.clean(list);
+        self.pool.stats.journal_pages += list.len() as u64;
+        Ok(())
+    }
+
+    fn checkpoint_inner(&mut self, fault: u8) -> Result<(), Error> {
+        self.sync()?;
+        io(sys::file::fsync(self.code.fd()))?;
+        if self.pages_unsynced {
+            self.pool.sync_file(self.files.pages)?;
+            self.pages_unsynced = false;
+        }
+        self.alloc.release_pending();
+        let seq = self.checkpoint_seq + 1;
+        let mut keep = self.wal.seq();
+        if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
+            keep = self.undo[self.undo_head].seq;
+        }
+        let mut list = std::mem::take(&mut self.dirty_list);
+        let mut head = std::mem::take(&mut self.journal_head);
+        list.clear();
+        self.pool.collect_dirty(&mut list);
+        head.clear();
+        head.resize(JOURNAL_FIXED + list.len() * 16, 0);
+        let mut index = 0usize;
+        while index < list.len() {
+            let frame = list[index] as usize;
+            page::seal(self.pool.raw_mut(frame));
+            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, self.pool.page_id(frame));
+            let sum = page::stored_checksum(self.pool.page(frame));
+            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16 + 8, sum);
+            index += 1;
+        }
+        let meta_at = head.len();
+        self.encode_meta(&mut head, seq, keep);
+        put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
+        put_u64(head.as_mut_slice(), 8, seq);
+        put_u64(head.as_mut_slice(), 16, list.len() as u64);
+        let meta_len = (head.len() - meta_at) as u64;
+        put_u64(head.as_mut_slice(), 24, meta_len);
+        let body_sum = checksum(&head[JOURNAL_FIXED..head.len()]);
+        put_u64(head.as_mut_slice(), 32, body_sum);
+        let head_sum = checksum(&head[0..40]);
+        put_u64(head.as_mut_slice(), 40, head_sum);
+        let result = self.checkpoint_write(list.as_slice(), head.as_slice(), meta_at, fault);
+        self.dirty_list = list;
+        self.journal_head = head;
+        result?;
+        self.checkpoint_seq = seq;
+        self.checkpoint_lsn = self.lsn;
+        self.blocks_since_checkpoint = 0;
+        let mut stale = self.wal_first;
+        while stale < keep {
+            wal::remove_segment(self.prefix.as_slice(), stale);
+            stale += 1;
+        }
+        self.wal_first = keep;
+        self.pool.stats.checkpoints += 1;
+        Ok(())
+    }
+
+    pub fn checkpoint(&mut self) -> Result<(), Error> {
+        self.live()?;
+        let result = self.checkpoint_inner(FAULT_NONE);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    pub fn checkpoint_interrupted(&mut self, fault: u8) -> Result<(), Error> {
+        self.live()?;
+        self.poisoned = true;
+        self.checkpoint_inner(fault)
+    }
+}

@@ -62,3 +62,34 @@ An append-only file holds code. The code-hash-to-offset map lives in RAM (about 
 - `trie`: node encoding, HashBuilder over sorted leaves, sparse general trie, the frontier arena algorithms and batched level hashing.
 - `coil`: pages, segments, buffer pool, WAL, checkpoints, the io_uring reactor, import sink.
 - `mdbx`: read-only reader of the reth DB format plus reth's Compact codecs for the hashed tables.
+
+## Implemented (coil v0, crates/coil)
+Deviations from the design above:
+- checkpoint is atomic + no-steal: dirty pages reach home only inside a checkpoint via the double-write journal; page file always equals a checkpoint; replay exactly-once by store LSN. All pages dirtied between checkpoints must fit the pool (else `PoolFull`, store poisoned until reopen).
+- small tries: per-account blobs in a second prefix-bucketed segment keyed by keccak(address), no slab locator.
+- segment doubling synchronous (shadow rewrite) inside commit.
+- account records hold full 32-byte code hash.
+- reverse diffs = WAL records with pre-images, segments retained for last N blocks; unwind appends an inverse record.
+- account delete expands to explicit slot deletes; destroy+recreate in one block not expressible (`InvalidChange`).
+- store opened by path prefix (sys has no mkdir/fstat/rename).
+- hot cache 4-way set-assoc with per-set ref bit.
+```
+LE ints. checksum = 64-bit multiply-rotate mix.
+.pages (O_DIRECT, id=off/4096, id0 reserved)
+ leaf: hdr 40B kind u8(1 acct,2 small,3 slot)|skip u8|count u16|heap_start u16|garbage u16|next_overflow u64|lsn u64|page_id u64|checksum u64
+   slot dir u16 at 40+2i sorted by key suffix; heap down: [suffix 32-skip][vlen u16][value]
+ segment=(base,bits,kind): bucket=top bits of key, primary=base+bucket, skip=bits/8. overflow chain ascending disjoint ranges; full page repacked into 2-3 pages.
+ account value: b0 bit0 has_code,bit1 has_root,bits2-3 locator(0 none,1 small,2 extent),bits4-7 nonce_len; b1 balance_len; nonce BE; balance BE; [code_hash 32]; [storage_root 32]; extent locator base u40,bits u8,slot_count u40
+ small value: sorted [slot_key 32][len u8][value BE trimmed], <=64 slots, <=2048B
+ extent (2^bits pages): key keccak(slot) -> U256 BE trimmed (zero never stored)
+ thresholds: small->extent >64 slots|>2048B; extent->small <=16; resize when count>64*2^b or <12*2^b to smallest b with count<=40*2^b; global grow when bytes>2600*2^b to smallest b with bytes<=1500*2^b
+ allocator: per-order(0..40) free lists + bump; persisted in meta
+.wal.<seq>: hdr magic u64|seq u64; record 8-aligned: hdr 32B "CWAL" u32|kind u8(1 apply,2 unwind)|pad|body_len u32|pad|lsn u64|checksum u64
+ body: block u64|hash 32|parent 32|code_count u32|section_count u32; codes [hash][len u32][bytes]; sections asc account key: key 32|flags u8(1 acct op,2 old,4 new)|[old len u8+rec]|[new]|slot_count u32|slots: key 32|old len+bytes|new len+bytes
+checkpoint: fsync wal/code/direct pages -> .dwb images -> fsync -> .journal (magic|seq|count|meta_len|chk|chk hdr|table (page_id,page_chk)*|meta) fsync [commit] -> in-place writes fsync -> .meta fsync
+ meta: magic|seq|lsn|head num|head hash|parent|accounts base,bits,bytes|small base,bits,bytes|code_len|wal_first_seq|allocator
+recovery: valid journal with seq>meta seq and matching images -> redo; else meta. truncate .code, rebuild index, scan WAL from wal_first_seq (stop at invalid/lsn gap), rebuild undo ring, apply lsn>checkpoint, truncate tail.
+.code append-only: [hash 32][len u32][pad 4][checksum u64][bytes][pad8]
+frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (depth,base)|arena; per level d: 64-aligned 16^d refs(32B), 16^d tags(0 empty,1..31 inline len,32 hash), dirty bitmap
+```
+Left: background doubling + steal path, multi-thread sharing, group commit, frontier snapshot in checkpoint, persistent code index, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.
