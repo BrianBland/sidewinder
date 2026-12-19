@@ -291,3 +291,106 @@ fn gossip_envelope_becomes_hash_checked_header_and_body() {
     let forged = envelope_of(transactions.as_slice(), &wrong);
     assert!(crate::block_from_envelope(payload::Version::V4, forged.as_slice()).is_none());
 }
+
+fn mixed(seed: u64) -> u64 {
+    let mut value = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+    value ^= value >> 29;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^ (value >> 32)
+}
+
+#[test]
+fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
+    let prefix = prefix(41);
+    remove_files(prefix.as_slice());
+    let mut config = store_config();
+    config.account_bits = 6;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<Address> = Vec::new();
+    let mut values: Vec<coil::AccountValue> = Vec::new();
+    let mut at = 0u64;
+    while at < 256 {
+        let mut address = [0u8; 20];
+        address[0..8].copy_from_slice(&mixed(at).to_le_bytes());
+        address[8..16].copy_from_slice(&mixed(at + 1000).to_le_bytes());
+        let mut value = coil::AccountValue::empty();
+        value.nonce = mixed(at + 2000) >> 40;
+        value.balance = U256::from_u64(mixed(at + 3000));
+        changes.set_account(&address, &value);
+        addresses.push(address);
+        values.push(value);
+        at += 1;
+    }
+    let holder = addresses[0];
+    let mut slots: Vec<U256> = Vec::new();
+    let mut words: Vec<U256> = Vec::new();
+    at = 0;
+    while at < 200 {
+        let slot = U256::from_u64(mixed(at + 4000));
+        let word = U256::from_u64(mixed(at + 5000) | 1);
+        changes.set_slot(&holder, &slot.to_be_bytes(), word);
+        slots.push(slot);
+        words.push(word);
+        at += 1;
+    }
+    store.commit(&block(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut hashes: HashMap<u64, B256> = HashMap::new();
+    hashes.insert(1, block(1).hash);
+    let parked = sched::Parked::new();
+    let source = std::cell::RefCell::new(crate::CoilSource::new(&mut store, &hashes));
+    let workers = 8usize;
+    let mut absent = [0u8; 20];
+    absent[0] = 0xee;
+    let results: Vec<std::sync::Mutex<Vec<(usize, Option<Option<AccountInfo>>, Option<U256>)>>> =
+        (0..workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    std::thread::scope(|scope| {
+        let mut worker = 0usize;
+        while worker < workers {
+            let parked = &parked;
+            let results = &results;
+            let addresses = &addresses;
+            let slots = &slots;
+            let _ = scope.spawn(move || {
+                let mut index = worker;
+                while index < addresses.len() {
+                    let account = sched::StateReader::account(parked, &addresses[index]);
+                    let slot = if index < slots.len() {
+                        sched::StateReader::storage(parked, &holder, &slots[index])
+                    } else {
+                        None
+                    };
+                    results[worker].lock().unwrap().push((index, account, slot));
+                    index += workers;
+                }
+                assert_eq!(sched::StateReader::account(parked, &absent), Some(None));
+                assert_eq!(sched::StateReader::block_hash(parked, 1), Some(block(1).hash));
+                sched::StateReader::leave(parked);
+            });
+            worker += 1;
+        }
+        parked.serve(&source, workers as u32);
+    });
+    let mut seen = 0usize;
+    for list in results.iter() {
+        for (index, account, slot) in list.lock().unwrap().iter() {
+            let value = values[*index];
+            assert_eq!(*account, Some(Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash })));
+            if *index < slots.len() {
+                assert_eq!(*slot, Some(words[*index]));
+            }
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, addresses.len());
+    let source = source.into_inner();
+    assert!(source.failure.is_none());
+    assert!(source.deferred > 0);
+    assert!(parked.stats().parks > 0);
+    drop(source);
+    drop(store);
+    remove_files(prefix.as_slice());
+}

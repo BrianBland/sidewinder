@@ -1,6 +1,7 @@
 pub mod backing;
 pub mod commit;
 pub mod gossip;
+pub mod parallel;
 pub mod probe;
 
 #[cfg(test)]
@@ -12,4 +13,6 @@ pub use commit::commit_block;
 pub use commit::CommitError;
 pub use gossip::block_from_envelope;
 pub use gossip::GossipBlock;
+pub use parallel::execute_parallel;
+pub use parallel::CoilSource;
 pub use probe::ProbeBacking;

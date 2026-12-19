@@ -116,6 +116,10 @@ impl<B: Backing> Overlay<B> {
         std::mem::replace(&mut self.cache, CodeCache::new(0))
     }
 
+    pub fn backing(&self) -> &B {
+        &self.backing
+    }
+
     pub fn backing_mut(&mut self) -> &mut B {
         &mut self.backing
     }

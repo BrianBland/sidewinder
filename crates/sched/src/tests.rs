@@ -361,20 +361,23 @@ impl<'a> Source for LaggingSource<'a> {
         self.state.block_hash(number)
     }
 
-    fn progress(&mut self, _wait: bool) {
+    fn progress(&mut self, _wait: bool) -> bool {
         self.progressed += 1;
+        let landed = self.issued.len() > 0;
         for key in self.issued.drain() {
             self.landed.insert(key);
         }
+        landed
     }
 }
 
 fn replays_to_node(workers: usize) {
-    replays(workers, false);
+    assert_eq!(replays(workers, false, 0), 0);
 }
 
-fn replays(workers: usize, served: bool) {
+fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
     assert!(BLOCKS.len() >= 2);
+    let mut converged: usize = 0;
     let mut index: usize = 0;
     while index < BLOCKS.len() {
         let vector = &BLOCKS[index];
@@ -393,7 +396,7 @@ fn replays(workers: usize, served: bool) {
         let source =
             RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
         let result = if served {
-            execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers)
+            execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, probe_rounds)
         } else {
             execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers)
         };
@@ -401,8 +404,21 @@ fn replays(workers: usize, served: bool) {
             Ok(done) => done,
             Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
         };
-        if served {
+        if served && probe_rounds == 0 {
             assert!(parked.stats().parks > 0, "no worker parked in block {}", vector.number);
+        }
+        if served && probe_rounds > 0 {
+            let stats = parked.stats();
+            assert!(report.probes >= 1 && report.probes <= probe_rounds);
+            if report.probes < probe_rounds {
+                assert_eq!(stats.probes, report.probes as u64 + 1);
+                assert_eq!(stats.parks, 0);
+                converged += 1;
+            } else {
+                assert_eq!(stats.probes, probe_rounds as u64);
+            }
+        }
+        if served {
             assert!(source.borrow().progressed > 0);
             assert_eq!(source.borrow().issued.len(), 0);
         }
@@ -416,6 +432,7 @@ fn replays(workers: usize, served: bool) {
         assert!(report.executions >= report.transactions);
         index += 1;
     }
+    converged
 }
 
 #[test]
@@ -435,8 +452,14 @@ fn sixteen_workers_replay_mainnet_blocks_to_node_receipts_and_state() {
 
 #[test]
 fn workers_parked_on_lagging_reads_replay_mainnet_blocks_to_node_receipts_and_state() {
-    replays(4, true);
-    replays(16, true);
+    assert_eq!(replays(4, true, 0), 0);
+    assert_eq!(replays(16, true, 0), 0);
+}
+
+#[test]
+fn probe_rounds_prefetch_without_parking_and_replay_mainnet_blocks_to_node_receipts_and_state() {
+    assert_eq!(replays(8, true, 1), 0);
+    assert!(replays(8, true, 64) > 0);
 }
 
 #[test]

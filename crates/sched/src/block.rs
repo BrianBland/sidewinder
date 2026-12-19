@@ -58,7 +58,7 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
 ) -> Result<(BlockOutput, Report), BlockError> {
-    run(config, base, base, None::<&mut Unserved>, natives, lanes, block, workers)
+    run(config, base, base, None::<&mut Unserved>, 0, natives, lanes, block, workers)
 }
 
 pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
@@ -69,10 +69,11 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     lanes: &L,
     block: &BlockInput,
     workers: usize,
+    probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
-    run(config, &settled, parked, Some(&mut server), natives, lanes, block, workers)
+    run(config, &settled, parked, Some(&mut server), probe_rounds, natives, lanes, block, workers)
 }
 
 fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes + Sync>(
@@ -80,6 +81,7 @@ fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes +
     serial: &C,
     base: &S,
     serve: Option<&mut V>,
+    probe_rounds: u32,
     natives: &N,
     lanes: &L,
     block: &BlockInput,
@@ -118,20 +120,45 @@ fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes +
     }
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
-    let (speculations, mut report) = speculate_served(
-        executor.context(),
-        base,
-        lanes,
-        overlay.as_slice(),
-        codes.as_slice(),
-        rest.as_slice(),
-        match block.senders {
-            Some(_) => Some(rest_senders.as_slice()),
+    let mut serve = serve;
+    let mut round: u32 = 0;
+    let (speculations, mut report) = loop {
+        let probing = round < probe_rounds && serve.is_some();
+        let hook: Option<&mut V> = match &mut serve {
+            Some(serve) => {
+                serve.probe(probing);
+                Some(&mut **serve)
+            }
             None => None,
-        },
-        workers,
-        serve,
-    );
+        };
+        let (speculations, mut report) = speculate_served(
+            executor.context(),
+            base,
+            lanes,
+            overlay.as_slice(),
+            codes.as_slice(),
+            rest.as_slice(),
+            match block.senders {
+                Some(_) => Some(rest_senders.as_slice()),
+                None => None,
+            },
+            workers,
+            hook,
+        );
+        let missed = match &mut serve {
+            Some(serve) => serve.missed(),
+            None => 0,
+        };
+        if !probing || missed == 0 {
+            report.probes = round;
+            match &mut serve {
+                Some(serve) => serve.probe(false),
+                None => {}
+            }
+            break (speculations, report);
+        }
+        round += 1;
+    };
     let mut position: usize = 0;
     let mut pending = speculations.into_iter();
     while position < rest.len() {

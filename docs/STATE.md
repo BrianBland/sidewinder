@@ -40,9 +40,11 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 ## Measured bottleneck (2000 cold mainnet blocks, 4 GB pool)
 exec 41 s: main thread blocked on synchronous page reads 27.8 s (EVM 21.9, rootd 5.8), ~110 us/read at QD1; user CPU ~15 s. Execution misses: slots 85% (35% of all are absent-slot reads), accounts 15%, code 0. Warm tip (16 GB pool): ~47 misses/block. Probe-then-execute with zero guesses: break-even (diverges).
 
+Parallel (`--parallel N`, sched::Parked + follow::CoilSource, 1000 cold blocks): exec phase 9.1 ms/block vs 13.6 sequential; 0 fallbacks, roots match. Mean reads in flight 1.93. Oracle (`--miss-profile`, per-tx misses on the sequential path): ideal cross-tx QD = sum(misses)/sum(worst tx) = 2.38; worst tx holds 37% of a block's misses. Cross-tx parallelism is near its IO ceiling; remaining stall is intra-tx dependent read chains. Probe rounds (zero-guess pre-execution) diverge and lose. Worker CPU: per-execution bytecode analysis ~38% (no shared analyzed-code cache yet).
+
 ## Next
-1. Node parallel execution with IO parking (plan, Fable-reviewed): during a block, main thread = coil IO server (try_account/try_storage, prefetch_poll at high QD); sched::speculate_all workers read a shared value cache (sharded, write-through from each commit's ChangeSet) and on miss post a request and park; then the serial commit loop (BlockExecutor::commit, authority) runs over the now-warm pool; then rootd + coil commit. Steps: (a) shared cache + request queue + StateReader impl (code by hash via Arc); (b) engine variant where the caller runs a service closure instead of being worker 0; (c) driver --parallel N, serial fallback unchanged; (d) measure cold bench and tip.
-2. rootd: batch prefetch of storage ranges as writes land; tune storage_leaves vs memory.
+1. Break intra-tx read chains: (a) catch-up lookahead: warm blocks N+1..N+k on the worker pool through Parked (same pre-N snapshot, discovery only) while N executes; (b) tip/builder: prewarm all txs on arrival; (c) learned access prediction per (to, selector)/code hash with mapping-slot templates from KECCAK preimage logging. Prereqs: Sync analyzed-code cache (per-worker clones), persistent worker pool, cache absent slots.
+2. rootd: batch prefetch of storage ranges as writes land (trie-path prefetch from speculative write sets); tune storage_leaves vs memory.
 3. Envelope prefetch at block arrival (senders, to, access lists); absent-slot filter for hot contracts.
 4. JIT block-boundary handoff (next-jit patch) on the same host ABI; IFMA ecrecover; Rattle asm keccak x8.
 5. Startup: parallel chunked verify of the rootd snapshot (format-compatible); 14 s sys at load.

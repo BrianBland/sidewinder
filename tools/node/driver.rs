@@ -234,6 +234,22 @@ struct CoilRun {
     exec_settle_nanos: u64,
     root_settle_nanos: u64,
     codes: node::CodeCache,
+    parallel: usize,
+    parked: sched::Parked,
+    par_blocks: u64,
+    par_executions: u64,
+    par_fallbacks: u64,
+    par_aborts: u64,
+    par_deferred: u64,
+    par_nanos: u64,
+    par_waits: u64,
+    par_wait_nanos: u64,
+    par_inflight: u64,
+    par_polls: u64,
+    par_inflight_nanos: u64,
+    par_polled_nanos: u64,
+    miss_profile: bool,
+    profile: MissProfile,
 }
 
 fn process_usage() -> (u64, u64, u64, u64) {
@@ -318,6 +334,22 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         probe_nanos: 0,
         exec_settle_nanos: 0,
         root_settle_nanos: 0,
+        parallel: 0,
+        parked: sched::Parked::new(),
+        par_blocks: 0,
+        par_executions: 0,
+        par_fallbacks: 0,
+        par_aborts: 0,
+        par_deferred: 0,
+        par_nanos: 0,
+        par_waits: 0,
+        par_wait_nanos: 0,
+        par_inflight: 0,
+        par_polls: 0,
+        par_inflight_nanos: 0,
+        par_polled_nanos: 0,
+        miss_profile: false,
+        profile: MissProfile { blocks: 0, total: 0, worst: 0, heavy_blocks: 0, single_tx_share: 0 },
         codes: node::CodeCache::new(512 << 20),
     }
 }
@@ -372,9 +404,61 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persist_nanos += now_ns() - began;
 }
 
-fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
+struct MissProfile {
+    blocks: u64,
+    total: u64,
+    worst: u64,
+    heavy_blocks: u64,
+    single_tx_share: u64,
+}
+
+fn miss_count(backing: &follow::CoilBacking) -> u64 {
+    backing.misses[0] + backing.misses[1] + backing.misses[2] + backing.misses[3] + backing.misses[4]
+}
+
+fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chainspec::ChainConfig, state: Overlay<follow::CoilBacking<'a>>, natives: &N, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff, Overlay<follow::CoilBacking<'a>>), Failure> {
+    let transactions = match node::transactions_of(body) {
+        Some(transactions) => transactions,
+        None => return Err(Failure::Body),
+    };
+    let input = node::block_input(header, transactions.as_slice(), senders);
+    let l1_info = executor::l1_info_from_first_transaction(transactions.as_slice());
+    let mut block = match executor::BlockExecutor::new(chain, state, natives, &input, l1_info) {
+        Ok(block) => block,
+        Err(error) => return Err(Failure::Execution(executor::BlockError { transaction_index: 0, error })),
+    };
+    let mut per_tx: Vec<u64> = Vec::with_capacity(transactions.len());
+    let mut index = 0usize;
+    while index < transactions.len() {
+        let before = miss_count(block.base().backing());
+        let known = match input.senders {
+            Some(senders) => Some(&senders[index]),
+            None => None,
+        };
+        if let Err(error) = block.execute(transactions[index], known) {
+            return Err(Failure::Execution(executor::BlockError { transaction_index: index, error }));
+        }
+        per_tx.push(miss_count(block.base().backing()) - before);
+        index += 1;
+    }
+    let (output, state) = block.finish();
+    let sum: u64 = per_tx.iter().sum();
+    let max: u64 = per_tx.iter().copied().max().unwrap_or(0);
+    profile.blocks += 1;
+    profile.total += sum;
+    profile.worst += max;
+    if sum >= 20 {
+        profile.heavy_blocks += 1;
+        profile.single_tx_share += max * 100 / sum;
+    }
+    println!("M\t{}\ttxs={}\tmisses={}\tworst_tx={}", header.number, transactions.len(), sum, max);
+    let report = node::report_of(header, transactions.len(), &output);
+    Ok((report, output.state, state))
+}
+
+fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let (report, diff) = {
-        if run.probe_rounds > 0 && senders.is_some() {
+        if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
             let probe_began = now_ns();
             let mut round = 0u32;
             while round < run.probe_rounds {
@@ -409,9 +493,45 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
             run.probe_nanos += now_ns() - probe_began;
         }
         run.exec_settle_mark = run.store.stats().settle_nanos;
+        if run.parallel > 0 {
+            let began = now_ns();
+            run.parked.clear();
+            let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
+            let result = follow::execute_parallel(chain, &run.parked, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
+            let source = source.into_inner();
+            if let Some(error) = source.failure {
+                return Err(format!("store read failed {:?}", error));
+            }
+            run.account_reads += source.account_reads;
+            run.storage_reads += source.storage_reads;
+            run.code_reads += source.code_reads;
+            run.par_deferred += source.deferred;
+            run.par_waits += source.waits;
+            run.par_wait_nanos += source.wait_nanos;
+            run.par_inflight += source.inflight_at_wait;
+            run.par_polls += source.polls;
+            run.par_inflight_nanos += source.inflight_nanos;
+            run.par_polled_nanos += source.polled_nanos;
+            let (report, diff, stats) = match result {
+                Ok(done) => done,
+                Err(failure) => return Err(failure_label(failure)),
+            };
+            run.par_blocks += 1;
+            run.par_executions += stats.executions as u64;
+            run.par_fallbacks += stats.fallbacks as u64;
+            run.par_aborts += stats.aborts as u64;
+            run.probe_passes += stats.probes as u64;
+            run.par_nanos += now_ns() - began;
+            (report, diff)
+        } else {
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
-        let (report, diff, mut overlay) = match node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders) {
+        let executed = if run.miss_profile {
+            miss_profiled(&mut run.profile, chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
+        } else {
+            node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
+        };
+        let (report, diff, mut overlay) = match executed {
             Ok(done) => done,
             Err(failure) => return Err(failure_label(failure)),
         };
@@ -429,6 +549,7 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
             kind += 1;
         }
         (report, diff)
+        }
     };
     if !report.verified() {
         return Ok(report);
@@ -497,6 +618,8 @@ fn main() {
     let mut follow = false;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut probe_rounds: u32 = 0;
+    let mut parallel: usize = 0;
+    let mut miss_profile = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -522,6 +645,8 @@ fn main() {
             "--follow" => follow = true,
             "--cl-peer" => cl_peers.push(value()),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
+            "--parallel" => parallel = value().parse().expect("parallel"),
+            "--miss-profile" => miss_profile = true,
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -537,6 +662,8 @@ fn main() {
     } else {
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds);
         run.persist_every = persist_every;
+        run.parallel = parallel;
+        run.miss_profile = miss_profile;
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
         assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");
@@ -906,6 +1033,10 @@ fn main() {
         let rs = run.roots.stats();
         println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
         println!("F\texec_misses\taccount_present={} account_absent={} slot_nonzero={} slot_zero={} code={}", run.miss_kinds[0], run.miss_kinds[1], run.miss_kinds[2], run.miss_kinds[3], run.miss_kinds[4]);
+        let mp = &run.profile;
+        println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
+        let ps = run.parked.stats();
+        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} probes={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2}", run.parallel, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.probes, run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64);
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());

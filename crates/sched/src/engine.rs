@@ -33,6 +33,7 @@ pub struct Report {
     pub retries: u32,
     pub tainted: u32,
     pub fallbacks: u32,
+    pub probes: u32,
     pub conflicts: Vec<Conflict>,
 }
 
@@ -48,6 +49,7 @@ impl Report {
             retries: 0,
             tainted: 0,
             fallbacks: 0,
+            probes: 0,
             conflicts: Vec::new(),
         }
     }
@@ -266,12 +268,20 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
 
 pub trait Serve {
     fn serve(&mut self, workers: u32);
+    fn probe(&mut self, on: bool);
+    fn missed(&mut self) -> u64;
 }
 
 pub struct Unserved;
 
 impl Serve for Unserved {
     fn serve(&mut self, _workers: u32) {}
+
+    fn probe(&mut self, _on: bool) {}
+
+    fn missed(&mut self) -> u64 {
+        0
+    }
 }
 
 pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(

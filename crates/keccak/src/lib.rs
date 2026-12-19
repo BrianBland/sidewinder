@@ -23,6 +23,7 @@ const FINAL_LANE: usize = 16;
 const FINAL_BIT: u64 = 0x8000000000000000;
 const DOMAIN_BYTE: u8 = 0x01;
 
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f"))]
 pub(crate) const ROUND_CONSTANTS: [u64; 24] = [
     0x0000000000000001,
     0x0000000000008082,

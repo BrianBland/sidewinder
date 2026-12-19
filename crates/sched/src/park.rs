@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Condvar;
@@ -27,7 +28,7 @@ pub trait Source {
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>>;
     fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&mut self, number: u64) -> Option<B256>;
-    fn progress(&mut self, wait: bool);
+    fn progress(&mut self, wait: bool) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,12 +162,16 @@ pub struct Parked {
     ring: Condvar,
     reads: AtomicU64,
     parks: AtomicU64,
+    probing: AtomicBool,
+    missed: AtomicU64,
+    probes: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ParkStats {
     pub reads: u64,
     pub parks: u64,
+    pub probes: u64,
 }
 
 fn shard_of_key(key: &Key) -> usize {
@@ -210,11 +215,18 @@ impl Parked {
             ring: Condvar::new(),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
+            probing: AtomicBool::new(false),
+            missed: AtomicU64::new(0),
+            probes: AtomicU64::new(0),
         }
     }
 
     pub fn stats(&self) -> ParkStats {
-        ParkStats { reads: self.reads.load(Ordering::Relaxed), parks: self.parks.load(Ordering::Relaxed) }
+        ParkStats {
+            reads: self.reads.load(Ordering::Relaxed),
+            parks: self.parks.load(Ordering::Relaxed),
+            probes: self.probes.load(Ordering::Relaxed),
+        }
     }
 
     pub fn clear(&self) {
@@ -235,12 +247,24 @@ impl Parked {
         locked(&self.shards[shard_of_key(&key)]).fill(Value::Slot(Some(value)), &key);
     }
 
-    fn get(&self, key: Key) -> Value {
+    pub fn probe(&self, on: bool) {
+        self.probing.store(on, Ordering::Release);
+        self.missed.store(0, Ordering::Release);
+        if on {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn missed(&self) -> u64 {
+        self.missed.load(Ordering::Acquire)
+    }
+
+    fn get(&self, key: Key) -> Option<Value> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
         match cells.look(&key) {
-            Look::Found(value) => return value,
+            Look::Found(value) => return Some(value),
             Look::Waiting => {}
             Look::Absent => {
                 cells.reserve(&key);
@@ -249,6 +273,10 @@ impl Parked {
                 self.ring.notify_one();
             }
         }
+        if self.probing.load(Ordering::Acquire) {
+            self.missed.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
         self.parks.fetch_add(1, Ordering::Relaxed);
         loop {
             cells = match self.filled[shard].wait(cells) {
@@ -256,7 +284,7 @@ impl Parked {
                 Err(poisoned) => poisoned.into_inner(),
             };
             match cells.look(&key) {
-                Look::Found(value) => return value,
+                Look::Found(value) => return Some(value),
                 _ => {}
             }
         }
@@ -276,9 +304,12 @@ impl Parked {
     }
 
     pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32) {
+        let drain = self.probing.load(Ordering::Acquire);
         let mut waiting: Vec<Key> = Vec::new();
+        let mut fresh: Vec<Key> = Vec::new();
+        let mut landed = false;
         loop {
-            let done = {
+            let gone = {
                 let mut queue = locked(&self.queue);
                 while queue.keys.len() == 0 && queue.left < workers && waiting.len() == 0 {
                     queue = match self.ring.wait(queue) {
@@ -286,26 +317,38 @@ impl Parked {
                         Err(poisoned) => poisoned.into_inner(),
                     };
                 }
-                waiting.append(&mut queue.keys);
+                fresh.append(&mut queue.keys);
                 queue.left >= workers
             };
-            if done {
+            if gone && (!drain || (waiting.len() == 0 && fresh.len() == 0)) {
+                waiting.append(&mut fresh);
                 break;
             }
             let mut source = source.borrow_mut();
             let mut index: usize = 0;
-            while index < waiting.len() {
-                match fetch(&mut *source, &waiting[index]) {
-                    Fetch::Ready(value) => {
-                        let key = waiting.swap_remove(index);
-                        self.fill(&key, value);
+            if landed {
+                while index < waiting.len() {
+                    match fetch(&mut *source, &waiting[index]) {
+                        Fetch::Ready(value) => {
+                            let key = waiting.swap_remove(index);
+                            self.fill(&key, value);
+                        }
+                        Fetch::Pending => index += 1,
                     }
-                    Fetch::Pending => index += 1,
                 }
             }
+            index = 0;
+            while index < fresh.len() {
+                match fetch(&mut *source, &fresh[index]) {
+                    Fetch::Ready(value) => self.fill(&fresh[index], value),
+                    Fetch::Pending => waiting.push(fresh[index]),
+                }
+                index += 1;
+            }
+            fresh.clear();
+            landed = false;
             if waiting.len() > 0 {
-                let fresh = locked(&self.queue).keys.len() > 0;
-                source.progress(!fresh);
+                landed = source.progress(false);
             }
         }
         let mut queue = locked(&self.queue);
@@ -327,28 +370,28 @@ impl Parked {
 impl StateReader for Parked {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         match self.get(Key::Account(*address)) {
-            Value::Account(value) => value,
+            Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
         match self.get(Key::Slot(*address, slot.0)) {
-            Value::Slot(value) => value,
+            Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
 
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
         match self.get(Key::Code(*code_hash)) {
-            Value::Code(value) => value,
+            Some(Value::Code(value)) => value,
             _ => None,
         }
     }
 
     fn block_hash(&self, number: u64) -> Option<B256> {
         match self.get(Key::Hash(number)) {
-            Value::Hash(value) => value,
+            Some(Value::Hash(value)) => value,
             _ => None,
         }
     }
@@ -368,6 +411,14 @@ pub struct Server<'a, S> {
 impl<'a, S: Source> Serve for Server<'a, S> {
     fn serve(&mut self, workers: u32) {
         self.parked.serve(self.source, workers);
+    }
+
+    fn probe(&mut self, on: bool) {
+        self.parked.probe(on);
+    }
+
+    fn missed(&mut self) -> u64 {
+        self.parked.missed()
     }
 }
 
@@ -389,7 +440,9 @@ impl<'a, S: Source> Settled<'a, S> {
                     self.parked.fill(&key, value.clone());
                     return value;
                 }
-                Fetch::Pending => source.progress(true),
+                Fetch::Pending => {
+                    let _ = source.progress(true);
+                }
             }
         }
     }

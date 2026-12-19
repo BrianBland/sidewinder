@@ -1,0 +1,154 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use chainspec::ChainConfig;
+use coil::Error;
+use coil::Store;
+use evm::AccountInfo;
+use evm::Address;
+use evm::NativeSet;
+use evm::StateDiff;
+use evm::B256;
+use node::BlockReport;
+use node::ExecHeader;
+use node::Failure;
+use sched::Fetch;
+use sched::Parked;
+use sched::SharedNatives;
+use sched::Source;
+use u256::U256;
+
+pub struct CoilSource<'a> {
+    store: &'a mut Store,
+    hashes: &'a HashMap<u64, B256>,
+    pub failure: Option<Error>,
+    pub account_reads: u64,
+    pub storage_reads: u64,
+    pub code_reads: u64,
+    pub deferred: u64,
+    pub waits: u64,
+    pub wait_nanos: u64,
+    pub inflight_at_wait: u64,
+    pub polls: u64,
+    pub inflight_nanos: u64,
+    pub polled_nanos: u64,
+    last_poll: u64,
+}
+
+impl<'a> CoilSource<'a> {
+    pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, last_poll: 0 }
+    }
+
+    fn fail(&mut self, error: Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        }
+    }
+}
+
+impl<'a> Source for CoilSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.account_reads += 1;
+        match self.store.poke_account(address) {
+            Ok(Some(Some(value))) => {
+                Fetch::Ready(Some(Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash })))
+            }
+            Ok(Some(None)) => Fetch::Ready(Some(None)),
+            Ok(None) => {
+                self.deferred += 1;
+                Fetch::Pending
+            }
+            Err(error) => {
+                self.fail(error);
+                Fetch::Ready(None)
+            }
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.storage_reads += 1;
+        match self.store.poke_storage(address, &slot.to_be_bytes()) {
+            Ok(Some(value)) => Fetch::Ready(Some(value)),
+            Ok(None) => {
+                self.deferred += 1;
+                Fetch::Pending
+            }
+            Err(error) => {
+                self.fail(error);
+                Fetch::Ready(None)
+            }
+        }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.code_reads += 1;
+        let mut out = Vec::new();
+        match self.store.code(code_hash, &mut out) {
+            Ok(true) => Some(out),
+            Ok(false) => None,
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        match self.hashes.get(&number) {
+            Some(hash) => Some(*hash),
+            None => None,
+        }
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.polls += 1;
+        let now = sys::time::monotonic_nanos();
+        if self.last_poll != 0 && now - self.last_poll < 1_000_000 {
+            self.inflight_nanos += self.store.reads_inflight() as u64 * (now - self.last_poll);
+            self.polled_nanos += now - self.last_poll;
+        }
+        self.last_poll = now;
+        let before = self.store.reads_completed();
+        let began = if wait {
+            self.waits += 1;
+            self.inflight_at_wait += self.store.reads_inflight() as u64;
+            sys::time::monotonic_nanos()
+        } else {
+            0
+        };
+        match self.store.prefetch_poll(wait) {
+            Ok(_) => {}
+            Err(error) => self.fail(error),
+        }
+        if wait {
+            self.wait_nanos += sys::time::monotonic_nanos() - began;
+        }
+        self.store.reads_completed() != before || self.store.reads_inflight() == 0
+    }
+}
+
+pub fn execute_parallel<S: Source, N: NativeSet + Sync>(
+    config: &ChainConfig,
+    parked: &Parked,
+    source: &RefCell<S>,
+    natives: &N,
+    header: &ExecHeader,
+    body: &[u8],
+    senders: Option<&[Address]>,
+    workers: usize,
+    probe_rounds: u32,
+) -> Result<(BlockReport, StateDiff, sched::Report), Failure> {
+    let transactions = match node::transactions_of(body) {
+        Some(transactions) => transactions,
+        None => return Err(Failure::Body),
+    };
+    let input = node::block_input(header, transactions.as_slice(), senders);
+    let lanes = SharedNatives { natives };
+    let (output, report) = match sched::execute_block_served(config, parked, source, natives, &lanes, &input, workers, probe_rounds) {
+        Ok(done) => done,
+        Err(error) => return Err(Failure::Execution(error)),
+    };
+    let summary = node::report_of(header, transactions.len(), &output);
+    Ok((summary, output.state, report))
+}

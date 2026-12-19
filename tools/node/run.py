@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "clnet", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256"]
+DIRECT = ["chainspec", "clnet", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor"]
 
 
 def deps_of(name):
@@ -103,6 +103,8 @@ def main():
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--cl-peer", action="append", default=[])
     parser.add_argument("--probe-rounds", type=int, default=0)
+    parser.add_argument("--parallel", type=int, default=0)
+    parser.add_argument("--miss-profile", action="store_true")
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
     driver = build(args.work)
@@ -151,6 +153,10 @@ def main():
         command.extend(["--cl-peer", peer])
     if args.probe_rounds:
         command.extend(["--probe-rounds", str(args.probe_rounds)])
+    if args.parallel:
+        command.extend(["--parallel", str(args.parallel)])
+    if args.miss_profile:
+        command.append("--miss-profile")
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

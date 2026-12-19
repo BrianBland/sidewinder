@@ -1056,17 +1056,40 @@ impl Store {
         }
     }
 
-    fn defer(&mut self, item: Pending, page: u64) -> Result<(), Error> {
+    fn defer(&mut self, item: Pending, page: u64, follow: bool) -> Result<(), Error> {
         match self.pool.prefetch(page) {
             Ok(()) => {}
             Err(Error::PoolFull) => return Ok(()),
             Err(error) => return Err(error),
+        }
+        if !follow {
+            return Ok(());
         }
         self.pending.push(Pending { account_key: item.account_key, slot_key: item.slot_key, slot: item.slot, tries: 1 });
         Ok(())
     }
 
     pub fn try_account(&mut self, address: &[u8; 20]) -> Result<Option<Option<AccountValue>>, Error> {
+        self.account_or_start(address, true)
+    }
+
+    pub fn poke_account(&mut self, address: &[u8; 20]) -> Result<Option<Option<AccountValue>>, Error> {
+        self.account_or_start(address, false)
+    }
+
+    pub fn try_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
+        self.storage_or_start(address, slot, true)
+    }
+
+    pub fn poke_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
+        self.storage_or_start(address, slot, false)
+    }
+
+    pub fn reads_completed(&self) -> u64 {
+        self.pool.stats.page_reads
+    }
+
+    fn account_or_start(&mut self, address: &[u8; 20], follow: bool) -> Result<Option<Option<AccountValue>>, Error> {
         if let Some((_, value)) = self.hot.account(address) {
             self.pool.stats.hot_account_hits += 1;
             return Ok(Some(value));
@@ -1075,7 +1098,7 @@ impl Store {
         let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
         match self.needed_page(&item)? {
             Some(page) => {
-                self.defer(item, page)?;
+                self.defer(item, page, follow)?;
                 Ok(None)
             }
             None => {
@@ -1087,7 +1110,7 @@ impl Store {
         }
     }
 
-    pub fn try_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
+    fn storage_or_start(&mut self, address: &[u8; 20], slot: &[u8; 32], follow: bool) -> Result<Option<U256>, Error> {
         if let Some(value) = self.hot.slot(address, slot) {
             self.pool.stats.hot_slot_hits += 1;
             return Ok(Some(value));
@@ -1100,7 +1123,7 @@ impl Store {
         let item = Pending { account_key, slot_key, slot: true, tries: 0 };
         match self.needed_page(&item)? {
             Some(page) => {
-                self.defer(item, page)?;
+                self.defer(item, page, follow)?;
                 Ok(None)
             }
             None => {
@@ -1138,6 +1161,10 @@ impl Store {
 
     pub fn prefetch_slot(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<(), Error> {
         self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
+    }
+
+    pub fn reads_inflight(&self) -> u32 {
+        self.pool.reads_inflight()
     }
 
     pub fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error> {

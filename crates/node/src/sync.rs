@@ -4,6 +4,7 @@ use evm::NativeSet;
 use evm::StateDiff;
 use executor::BlockError;
 use executor::BlockInput;
+use executor::BlockOutput;
 
 use crate::header::ExecHeader;
 use crate::state::Backing;
@@ -80,19 +81,8 @@ pub fn process_block<B: Backing, N: NativeSet>(
     Ok((report, state))
 }
 
-pub fn execute<B: Backing, N: NativeSet>(
-    config: &ChainConfig,
-    state: Overlay<B>,
-    natives: &N,
-    header: &ExecHeader,
-    body: &[u8],
-    senders: Option<&[Address]>,
-) -> Result<(BlockReport, StateDiff, Overlay<B>), Failure> {
-    let transactions = match transactions_of(body) {
-        Some(transactions) => transactions,
-        None => return Err(Failure::Body),
-    };
-    let input = BlockInput {
+pub fn block_input<'a>(header: &ExecHeader, transactions: &'a [&'a [u8]], senders: Option<&'a [Address]>) -> BlockInput<'a> {
+    BlockInput {
         number: header.number,
         timestamp: header.timestamp,
         gas_limit: header.gas_limit,
@@ -101,16 +91,15 @@ pub fn execute<B: Backing, N: NativeSet>(
         prevrandao: header.prevrandao,
         parent_hash: header.parent_hash,
         parent_beacon_block_root: header.parent_beacon_block_root,
-        transactions: transactions.as_slice(),
+        transactions,
         senders: match senders {
             Some(senders) if senders.len() == transactions.len() => Some(senders),
             _ => None,
         },
-    };
-    let (output, state) = match executor::execute_block(config, state, natives, &input) {
-        Ok(done) => done,
-        Err(error) => return Err(Failure::Execution(error)),
-    };
+    }
+}
+
+pub fn report_of(header: &ExecHeader, count: usize, output: &BlockOutput) -> BlockReport {
     let mut receipts: Vec<ReceiptSummary> = Vec::new();
     let mut index = 0usize;
     while index < output.receipts.len() {
@@ -123,9 +112,9 @@ pub fn execute<B: Backing, N: NativeSet>(
         });
         index += 1;
     }
-    let report = BlockReport {
+    BlockReport {
         number: header.number,
-        transactions: transactions.len(),
+        transactions: count,
         gas_used: output.gas_used,
         gas_ok: output.gas_used == header.gas_used,
         receipts_ok: output.receipts_root == header.receipts_root,
@@ -133,6 +122,26 @@ pub fn execute<B: Backing, N: NativeSet>(
         blob_gas_ok: output.blob_gas_used == header.blob_gas_used,
         computed_receipts_root: output.receipts_root,
         receipts,
+    }
+}
+
+pub fn execute<B: Backing, N: NativeSet>(
+    config: &ChainConfig,
+    state: Overlay<B>,
+    natives: &N,
+    header: &ExecHeader,
+    body: &[u8],
+    senders: Option<&[Address]>,
+) -> Result<(BlockReport, StateDiff, Overlay<B>), Failure> {
+    let transactions = match transactions_of(body) {
+        Some(transactions) => transactions,
+        None => return Err(Failure::Body),
     };
+    let input = block_input(header, transactions.as_slice(), senders);
+    let (output, state) = match executor::execute_block(config, state, natives, &input) {
+        Ok(done) => done,
+        Err(error) => return Err(Failure::Execution(error)),
+    };
+    let report = report_of(header, transactions.len(), &output);
     Ok((report, output.state, state))
 }
