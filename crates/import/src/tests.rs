@@ -237,7 +237,7 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
 
 fn reference(prefix: &[u8], model: &Model, head: &BlockInfo) -> Store {
     remove_files(prefix);
-    let mut store = Store::open(prefix, config()).unwrap();
+    let mut store = Store::create(prefix, config()).unwrap();
     let keys: Vec<[u8; 32]> = model.accounts.keys().copied().collect();
     let mut number = head.number - (keys.len() as u64 + 39) / 40;
     let mut at = 0usize;

@@ -14,6 +14,8 @@ struct Slot {
 
 pub struct CodeStore {
     fd: i32,
+    base: i32,
+    base_len: u64,
     len: u64,
     table: Vec<Slot>,
     count: usize,
@@ -30,12 +32,22 @@ fn padded(len: usize) -> u64 {
 
 impl CodeStore {
     pub fn open(fd: i32, durable_len: u64) -> Result<CodeStore, Error> {
-        let mut store = CodeStore { fd, len: 0, table: Vec::new(), count: 0, scratch: Vec::new() };
+        CodeStore::open_layered(fd, durable_len, -1, 0)
+    }
+
+    pub fn open_layered(fd: i32, durable_len: u64, base: i32, base_len: u64) -> Result<CodeStore, Error> {
+        let mut store = CodeStore { fd, base, base_len, len: 0, table: Vec::new(), count: 0, scratch: Vec::new() };
+        if base < 0 {
+            store.base_len = 0;
+        }
+        if durable_len < store.base_len {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
         store.table.resize(1024, blank());
         io(sys::file::ftruncate(fd, durable_len))?;
         let mut header = [0u8; ENTRY_HEADER];
         while store.len < durable_len {
-            if read_full(fd, header.as_mut_slice(), store.len)? != ENTRY_HEADER {
+            if read_full(store.source(store.len), header.as_mut_slice(), store.len)? != ENTRY_HEADER {
                 return Err(Error::Corrupt(CORRUPT_CODE));
             }
             let len = get_u32(header.as_slice(), 32) as usize;
@@ -55,6 +67,10 @@ impl CodeStore {
 
     pub fn fd(&self) -> i32 {
         self.fd
+    }
+
+    fn source(&self, offset: u64) -> i32 {
+        if offset < self.base_len { self.base } else { self.fd }
     }
 
     pub fn len(&self) -> u64 {
@@ -149,7 +165,7 @@ impl CodeStore {
         match self.lookup(hash) {
             Some((offset, len)) => {
                 out.resize(len as usize, 0);
-                if read_full(self.fd, out.as_mut_slice(), offset + ENTRY_HEADER as u64)? != len as usize {
+                if read_full(self.source(offset), out.as_mut_slice(), offset + ENTRY_HEADER as u64)? != len as usize {
                     return Err(Error::Corrupt(CORRUPT_CODE));
                 }
                 Ok(true)

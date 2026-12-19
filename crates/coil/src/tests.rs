@@ -4,13 +4,13 @@ use crate::codec::{
     PAGE_SIZE, decode_account, decode_word, encode_account, encode_word,
 };
 use crate::frontier::{Frontier, TAG_HASH};
-use crate::io::Error;
+use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
 use crate::store::{BlockInfo, Config, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
 use sysraw::PageBacking;
-use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use u256::U256;
 
 const ZERO: [u8; 32] = [0u8; 32];
@@ -56,7 +56,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -407,7 +407,7 @@ fn run_model(seed: u64, tag: u32, strict: bool) {
     let mut config = small_config();
     config.pool_pages = 128;
     config.checkpoint_dirty_pages = 32;
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let blocks = 900u64;
     let mut number = 1u64;
     let mut most_buckets = 0u64;
@@ -500,7 +500,7 @@ fn run_crashes(seed: u64, tag: u32) {
     let mut unwound = 0;
     while round < 24 {
         round += 1;
-        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        let mut store = if round == 1 { Store::create(prefix.as_slice(), config) } else { Store::open(prefix.as_slice(), config) }.unwrap();
         let recovered = store.lsn() as usize;
         assert_eq!(recovered + 1, snapshots.len());
         let mut stack = live_blocks(applies.as_slice(), config.undo_blocks);
@@ -584,7 +584,7 @@ fn run_faults(seed: u64, first_tag: u32) {
         let mut rng = Rng(seed + fault as u64);
         let mut model = empty_model();
         let mut changes = ChangeSet::new();
-        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
         let mut number = 1u64;
         while number <= 26 {
             build_block(&mut rng, &mut model, &universe, &mut changes, 20);
@@ -630,7 +630,7 @@ fn unwind_restores_earlier_blocks_and_survives_restart() {
     let mut config = small_config();
     config.undo_blocks = 6;
     config.wal_segment_bytes = 16 << 10;
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let heavy = universe.accounts[CROWDED];
     let mut number = 1u64;
     while number <= 30 {
@@ -709,7 +709,7 @@ fn plain_key_reads_follow_commits_unwinds_and_hashed_writes() {
     let prefix = prefix(5);
     remove_files(prefix.as_slice());
     let mut rng = Rng(505);
-    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
     let mut changes = ChangeSet::new();
     let mut addresses: Vec<[u8; 20]> = Vec::new();
     let mut slots: Vec<[u8; 32]> = Vec::new();
@@ -810,7 +810,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     let mut config = small_config();
     config.account_bits = 8;
     config.pool_pages = 600;
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
     let mut keys: Vec<[u8; 32]> = Vec::new();
     let mut values: Vec<AccountValue> = Vec::new();
@@ -901,7 +901,7 @@ fn code_is_content_addressed_and_replayed_after_a_crash() {
     let prefix = prefix(7);
     remove_files(prefix.as_slice());
     let mut rng = Rng(707);
-    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
     let mut changes = ChangeSet::new();
     let mut codes: Vec<Vec<u8>> = Vec::new();
     for len in [0usize, 1, 7, 8, 4095, 24576] {
@@ -1017,4 +1017,164 @@ fn frontier_levels_are_contiguous_and_track_dirty_ancestors() {
     sys::file::close(fd).unwrap();
     assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
     sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}
+
+#[test]
+fn open_without_meta_fails_and_leaves_files_untouched() {
+    let prefix = prefix(9);
+    remove_files(prefix.as_slice());
+    let pages = crate::io::path(prefix.as_slice(), b".pages");
+    let fd = sys::file::openat(AT_FDCWD, pages.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    let payload = [0xA5u8; 8192];
+    sys::file::pwrite(fd, payload.as_slice(), 0).unwrap();
+    sys::file::close(fd).unwrap();
+    assert!(Store::open(prefix.as_slice(), small_config()).is_err());
+    let fd = sys::file::openat(AT_FDCWD, pages.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    let mut back = [0u8; 8193];
+    let got = sys::file::pread(fd, back.as_mut_slice(), 0).unwrap();
+    sys::file::close(fd).unwrap();
+    assert_eq!(got, 8192);
+    assert!(back[..8192].iter().all(|byte| *byte == 0xA5));
+    for suffix in [".dwb", ".journal", ".meta", ".code"] {
+        let name = crate::io::path(prefix.as_slice(), suffix.as_bytes());
+        assert!(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).is_err());
+    }
+    drop(Store::create(prefix.as_slice(), small_config()).unwrap());
+    drop(Store::open(prefix.as_slice(), small_config()).unwrap());
+    remove_files(prefix.as_slice());
+}
+
+fn file_digest(name: &[u8]) -> [u8; 32] {
+    match sys::file::openat(AT_FDCWD, name, O_RDONLY | O_CLOEXEC, 0) {
+        Err(_) => [0u8; 32],
+        Ok(fd) => {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 65536];
+            loop {
+                let got = sys::file::pread(fd, chunk.as_mut_slice(), bytes.len() as u64).unwrap();
+                if got == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[0..got]);
+            }
+            sys::file::close(fd).unwrap();
+            keccak::keccak256(bytes.as_slice())
+        }
+    }
+}
+
+fn digest(prefix: &[u8]) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    for suffix in [".pages", ".code", ".meta", ".journal", ".dwb"] {
+        out.push(file_digest(crate::io::path(prefix, suffix.as_bytes()).as_slice()));
+    }
+    let mut seq = 1u64;
+    while seq < 64 {
+        out.push(file_digest(wal::segment_path(prefix, seq).as_slice()));
+        seq += 1;
+    }
+    out
+}
+
+#[test]
+fn overlay_writes_never_touch_the_base_and_survive_crashes() {
+    let base = prefix(20);
+    let top = prefix(21);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+    let universe = universe(0x0e1a, 500);
+    let mut rng = Rng(2020);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.pool_pages = 128;
+    config.checkpoint_dirty_pages = 32;
+    let mut quiet = config;
+    quiet.checkpoint_dirty_pages = 0;
+    let base_code: Vec<u8> = (0..5000).map(|_| rng.next() as u8).collect();
+    let base_hash = keccak::keccak256(base_code.as_slice());
+    let mut store = Store::create(base.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    while number <= 250 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        if number == 3 {
+            changes.add_code(&base_hash, base_code.as_slice());
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(base.as_slice(), quiet).unwrap();
+    while number <= 254 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.sync().unwrap();
+    assert!(store.checkpoint_lsn() < store.lsn());
+    drop(store);
+    let base_model = model.clone();
+    let before = digest(base.as_slice());
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert_eq!(store.lsn(), 254);
+    assert_eq!(store.head(), block_info(254));
+    check(&mut store, &model, &universe, &mut rng);
+    let mut out = Vec::new();
+    assert!(store.code(&base_hash, &mut out).unwrap());
+    assert!(out == base_code);
+    let top_code: Vec<u8> = (0..777).map(|_| rng.next() as u8).collect();
+    let top_hash = keccak::keccak256(top_code.as_slice());
+    while number <= 700 {
+        let zero_percent = if number <= 480 { 10 } else { 88 };
+        build_block(&mut rng, &mut model, &universe, &mut changes, zero_percent);
+        if number == 300 {
+            changes.add_code(&top_hash, top_code.as_slice());
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        if number % 100 == 0 {
+            check(&mut store, &model, &universe, &mut rng);
+        }
+        if number % 150 == 0 {
+            store.sync().unwrap();
+            drop(store);
+            store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+            assert_eq!(store.lsn(), number);
+        }
+        number += 1;
+    }
+    assert!(store.layered_pages() > 0);
+    drop(store);
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), quiet).unwrap();
+    while number <= 712 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    assert!(store.dirty_pages() > 4);
+    assert_eq!(store.checkpoint_interrupted(FAULT_IN_PLACE), Err(Error::Injected));
+    drop(store);
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert_eq!(store.lsn(), 712);
+    assert_eq!(store.checkpoint_lsn(), 712);
+    check(&mut store, &model, &universe, &mut rng);
+    assert!(store.code(&top_hash, &mut out).unwrap());
+    assert!(out == top_code);
+    assert!(store.code(&base_hash, &mut out).unwrap());
+    assert!(out == base_code);
+    drop(store);
+    assert!(digest(base.as_slice()) == before);
+    assert_eq!(Store::open(top.as_slice(), config).err(), Some(Error::Corrupt(CORRUPT_BASE)));
+    assert_eq!(Store::create(base.as_slice(), config).err(), Some(Error::Exists));
+    let mut original = Store::open(base.as_slice(), config).unwrap();
+    assert_eq!(original.lsn(), 254);
+    check(&mut original, &base_model, &universe, &mut rng);
+    drop(original);
+    let pin = crate::io::path(top.as_slice(), b".base");
+    let fd = sys::file::openat(AT_FDCWD, pin.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    sys::file::pwrite(fd, [0x5au8].as_slice(), 40).unwrap();
+    sys::file::close(fd).unwrap();
+    assert_eq!(Store::open_overlay(base.as_slice(), top.as_slice(), config).err(), Some(Error::Corrupt(CORRUPT_BASE)));
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
 }

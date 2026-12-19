@@ -26,6 +26,7 @@ hex
 hmac
 http
 identify
+import
 inflate
 json
 jsonrpc

@@ -361,6 +361,7 @@ pub struct ExtentWriter {
     pub written_pages: u64,
     pub overflow_pages: u64,
     pub entry_bytes: u64,
+    pub spans: Vec<(u64, u64)>,
 }
 
 impl ExtentWriter {
@@ -377,6 +378,7 @@ impl ExtentWriter {
             written_pages: 0,
             overflow_pages: 0,
             entry_bytes: 0,
+            spans: Vec::new(),
         }
     }
 
@@ -384,6 +386,7 @@ impl ExtentWriter {
         if self.overflow_id != 0 {
             let bytes = &mut scratch[0..PAGE_SIZE];
             page::seal(bytes);
+            self.spans.push((self.overflow_id, 1));
             write_all(self.fd, bytes, self.overflow_id * PAGE_SIZE as u64)?;
             self.written_pages += 1;
             self.overflow_id = 0;
@@ -401,6 +404,7 @@ impl ExtentWriter {
             page::seal(&mut scratch[(index + 1) * PAGE_SIZE..(index + 2) * PAGE_SIZE]);
             index += 1;
         }
+        self.spans.push((self.segment.base + self.window_first, count as u64));
         let offset = (self.segment.base + self.window_first) * PAGE_SIZE as u64;
         write_all(self.fd, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE], offset)?;
         self.written_pages += count as u64;

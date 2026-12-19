@@ -73,6 +73,8 @@ Deviations from the design above:
 - account delete expands to explicit slot deletes; destroy+recreate in one block not expressible (`InvalidChange`).
 - store opened by path prefix (sys has no mkdir/fstat/rename).
 - hot cache 4-way set-assoc with per-set ref bit.
+- open/create split: `open` needs non-empty .meta (else `Missing`), `create` refuses one (`Exists`); `open` refuses a prefix with .base.
+- copy-on-write overlay `open_overlay(base, top)`: base .pages/.code opened O_RDONLY (writes impossible by construction); all page writes land in sparse top.pages at the same offsets; per-page bitmap (bit = page lives in top) rebuilt at open by SEEK_DATA/SEEK_HOLE over top.pages, marked at runtime by write_frames/ExtentWriter spans/fault write; pages >= base page count always top. Code reads below base code_len go to base.code, appends to sparse top.code. top.base pins the exact base .meta bytes (mismatch -> Corrupt(8)); first open copies base WAL segments from wal_first and base .meta; refuses a base with a pending newer journal. Never fallocate top.pages (unwritten extents read as holes).
 ```
 LE ints. checksum = 64-bit multiply-rotate mix.
 .pages (O_DIRECT, id=off/4096, id0 reserved)
@@ -92,4 +94,4 @@ recovery: valid journal with seq>meta seq and matching images -> redo; else meta
 .code append-only: [hash 32][len u32][pad 4][checksum u64][bytes][pad8]
 frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (depth,base)|arena; per level d: 64-aligned 16^d refs(32B), 16^d tags(0 empty,1..31 inline len,32 hash), dirty bitmap
 ```
-Left: background doubling + steal path, multi-thread sharing, group commit, frontier snapshot in checkpoint, persistent code index, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.
+Left: overlay squash (fold top into a new full store), background doubling + steal path, multi-thread sharing, group commit, frontier snapshot in checkpoint, persistent code index, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.

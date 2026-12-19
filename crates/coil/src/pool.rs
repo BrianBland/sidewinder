@@ -33,6 +33,9 @@ pub struct Pool {
     dirty: usize,
     ring: Ring,
     fd: i32,
+    base: i32,
+    base_pages: u64,
+    covered: Vec<u64>,
     fixed: bool,
     reads_inflight: u32,
     writes_inflight: u32,
@@ -77,6 +80,9 @@ impl Pool {
             dirty: 0,
             ring,
             fd,
+            base: -1,
+            base_pages: 0,
+            covered: Vec::new(),
             fixed,
             reads_inflight: 0,
             writes_inflight: 0,
@@ -91,6 +97,42 @@ impl Pool {
 
     pub fn fd(&self) -> i32 {
         self.fd
+    }
+
+    pub fn layer(&mut self, base: i32, base_pages: u64, covered: Vec<u64>) {
+        self.base = base;
+        self.base_pages = base_pages;
+        self.covered = covered;
+    }
+
+    pub fn cover(&mut self, first: u64, count: u64) {
+        if self.base < 0 {
+            return;
+        }
+        let mut page = first;
+        let end = if first + count < self.base_pages { first + count } else { self.base_pages };
+        while page < end {
+            self.covered[(page >> 6) as usize] |= 1u64 << (page & 63);
+            page += 1;
+        }
+    }
+
+    pub fn covered_pages(&self) -> u64 {
+        let mut total = 0u64;
+        let mut index = 0usize;
+        while index < self.covered.len() {
+            total += self.covered[index].count_ones() as u64;
+            index += 1;
+        }
+        total
+    }
+
+    fn source(&self, page: u64) -> i32 {
+        if self.base < 0 || page >= self.base_pages || self.covered[(page >> 6) as usize] & (1u64 << (page & 63)) != 0 {
+            self.fd
+        } else {
+            self.base
+        }
     }
 
     pub fn frames(&self) -> usize {
@@ -286,11 +328,12 @@ impl Pool {
         self.state[frame] = LOADING;
         self.table_insert(page, frame);
         let offset = page * PAGE_SIZE as u64;
+        let fd = self.source(page);
         let sqe = if self.fixed {
             let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;
-            Sqe::read_fixed(self.fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, buffer, frame as u64)
+            Sqe::read_fixed(fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, buffer, frame as u64)
         } else {
-            Sqe::read(self.fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, frame as u64)
+            Sqe::read(fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, frame as u64)
         };
         self.reads_inflight += 1;
         match self.push(&sqe) {
@@ -452,6 +495,10 @@ impl Pool {
                 Some(base) => base + (index * PAGE_SIZE) as u64,
                 None => self.page_of[frame] * PAGE_SIZE as u64,
             };
+            if fd == self.fd && sequential_at.is_none() {
+                let page = self.page_of[frame];
+                self.cover(page, 1);
+            }
             let user_data = TAG_WRITE << TAG_SHIFT | frame as u64;
             let sqe = if self.fixed {
                 let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;

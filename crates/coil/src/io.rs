@@ -8,6 +8,7 @@ pub const CORRUPT_RECORD: u32 = 4;
 pub const CORRUPT_CODE: u32 = 5;
 pub const CORRUPT_FRONTIER: u32 = 6;
 pub const CORRUPT_SEGMENT: u32 = 7;
+pub const CORRUPT_BASE: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -21,6 +22,8 @@ pub enum Error {
     Injected,
     TooLarge,
     ArenaFull,
+    Missing,
+    Exists,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

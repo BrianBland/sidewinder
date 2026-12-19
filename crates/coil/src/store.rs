@@ -7,7 +7,7 @@ use crate::codec::{
 };
 use crate::hot::HotCache;
 use crate::io::{
-    CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
+    CORRUPT_BASE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
     write_all,
 };
 use crate::page;
@@ -15,7 +15,7 @@ use crate::pool::Pool;
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
-use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR};
+use sys::numbers::{AT_FDCWD, EINVAL, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
@@ -134,6 +134,15 @@ struct Files {
     journal: i32,
     meta: i32,
     code: i32,
+    base_pages: i32,
+    base_code: i32,
+}
+
+struct Layer {
+    pages: i32,
+    code: i32,
+    page_count: u64,
+    code_len: u64,
 }
 
 impl Drop for Files {
@@ -143,6 +152,12 @@ impl Drop for Files {
         let _ = sys::file::close(self.journal);
         let _ = sys::file::close(self.meta);
         let _ = sys::file::close(self.code);
+        if self.base_pages >= 0 {
+            let _ = sys::file::close(self.base_pages);
+        }
+        if self.base_code >= 0 {
+            let _ = sys::file::close(self.base_code);
+        }
     }
 }
 
@@ -204,6 +219,160 @@ fn open_file(prefix: &[u8], suffix: &[u8], direct: bool) -> Result<i32, Error> {
         }
     }
     io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644))
+}
+
+fn open_read(prefix: &[u8], suffix: &[u8], direct: bool) -> Result<Option<i32>, Error> {
+    let name = path(prefix, suffix);
+    if direct {
+        match sysraw::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC | O_DIRECT, 0) {
+            Ok(fd) => return Ok(Some(fd)),
+            Err(errno) => {
+                if errno.0 == ENOENT {
+                    return Ok(None);
+                }
+                if errno.0 != EINVAL {
+                    return Err(Error::Io(errno.0));
+                }
+            }
+        }
+    }
+    match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(errno) => {
+            if errno.0 == ENOENT {
+                Ok(None)
+            } else {
+                Err(Error::Io(errno.0))
+            }
+        }
+    }
+}
+
+fn read_whole(prefix: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let fd = match open_read(prefix, suffix, false)? {
+        Some(fd) => fd,
+        None => return Ok(None),
+    };
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        match read_full(fd, chunk.as_mut_slice(), out.len() as u64) {
+            Ok(0) => break,
+            Ok(got) => out.extend_from_slice(&chunk[0..got]),
+            Err(error) => {
+                let _ = sys::file::close(fd);
+                return Err(error);
+            }
+        }
+    }
+    let _ = sys::file::close(fd);
+    Ok(Some(out))
+}
+
+fn write_whole(prefix: &[u8], suffix: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    let fd = open_file(prefix, suffix, false)?;
+    let result = match io(sys::file::ftruncate(fd, 0)) {
+        Ok(()) => match write_all(fd, bytes, 0) {
+            Ok(()) => io(sys::file::fsync(fd)),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let _ = sys::file::close(fd);
+    result
+}
+
+fn has_meta(prefix: &[u8]) -> Result<bool, Error> {
+    match read_whole(prefix, b".meta".as_slice())? {
+        Some(bytes) => Ok(bytes.len() > 0),
+        None => Ok(false),
+    }
+}
+
+fn meta_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 24 || get_u64(bytes, 0) != META_MAGIC {
+        return None;
+    }
+    let len = get_u64(bytes, 8) as usize;
+    if len < META_FIXED || bytes.len() != 24 + len || checksum(&bytes[24..bytes.len()]) != get_u64(bytes, 16) {
+        return None;
+    }
+    if get_u64(bytes, 24) != META_MAGIC {
+        return None;
+    }
+    Some(bytes[24..bytes.len()].to_vec())
+}
+
+fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
+    bits.clear();
+    bits.resize(((count + 63) / 64) as usize, 0);
+    let end = count * PAGE_SIZE as u64;
+    let mut at = 0u64;
+    while at < end {
+        let data = match io(sysraw::file::seek_data(fd, at))? {
+            Some(data) => data,
+            None => break,
+        };
+        if data >= end {
+            break;
+        }
+        let hole = io(sysraw::file::seek_hole(fd, data))?;
+        let mut page = data / PAGE_SIZE as u64;
+        let mut stop = (hole + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+        if stop > count {
+            stop = count;
+        }
+        while page < stop {
+            if page & 63 == 0 && page + 64 <= stop {
+                bits[(page >> 6) as usize] = !0u64;
+                page += 64;
+            } else {
+                bits[(page >> 6) as usize] |= 1u64 << (page & 63);
+                page += 1;
+            }
+        }
+        at = hole;
+    }
+    Ok(())
+}
+
+fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
+    let from = match wal::open_segment(base, seq)? {
+        Some(fd) => fd,
+        None => return Ok(false),
+    };
+    let name = wal::segment_path(prefix, seq);
+    let to = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            let _ = sys::file::close(from);
+            return Err(Error::Io(errno.0));
+        }
+    };
+    let mut chunk = Vec::new();
+    chunk.resize(1 << 20, 0u8);
+    let mut at = 0u64;
+    let result = loop {
+        match read_full(from, chunk.as_mut_slice(), at) {
+            Ok(0) => break match io(sys::file::ftruncate(to, at)) {
+                Ok(()) => io(sys::file::fsync(to)),
+                Err(error) => Err(error),
+            },
+            Ok(got) => {
+                if let Err(error) = write_all(to, &chunk[0..got], at) {
+                    break Err(error);
+                }
+                at += got as u64;
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let _ = sys::file::close(from);
+    let _ = sys::file::close(to);
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn read_meta(fd: i32) -> Result<(bool, Option<Vec<u8>>), Error> {
@@ -380,14 +549,91 @@ fn ideal_bits(count: u64) -> u8 {
 
 impl Store {
     pub fn open(prefix: &[u8], config: Config) -> Result<Store, Error> {
-        let files = Files {
-            pages: open_file(prefix, b".pages".as_slice(), config.direct_io)?,
-            images: -1,
-            journal: -1,
-            meta: -1,
-            code: -1,
+        if read_whole(prefix, b".base".as_slice())?.is_some() {
+            return Err(Error::Corrupt(CORRUPT_BASE));
+        }
+        if !has_meta(prefix)? {
+            return Err(Error::Missing);
+        }
+        Store::open_with(prefix, config, None)
+    }
+
+    pub fn create(prefix: &[u8], config: Config) -> Result<Store, Error> {
+        if has_meta(prefix)? {
+            return Err(Error::Exists);
+        }
+        Store::open_with(prefix, config, None)
+    }
+
+    pub fn open_overlay(base: &[u8], prefix: &[u8], config: Config) -> Result<Store, Error> {
+        let source = match read_whole(base, b".meta".as_slice())? {
+            Some(bytes) => bytes,
+            None => return Err(Error::Missing),
         };
-        let mut files = files;
+        let blob = need(meta_blob(source.as_slice()), CORRUPT_BASE)?;
+        match read_whole(prefix, b".base".as_slice())? {
+            Some(pinned) => {
+                if pinned != source {
+                    return Err(Error::Corrupt(CORRUPT_BASE));
+                }
+            }
+            None => {
+                if has_meta(prefix)? {
+                    return Err(Error::Exists);
+                }
+                if let Some(fd) = open_read(base, b".journal".as_slice(), false)? {
+                    let pending = read_journal(fd);
+                    let _ = sys::file::close(fd);
+                    if let Some((seq, _, _)) = pending? {
+                        if seq > get_u64(blob.as_slice(), 8) {
+                            return Err(Error::Corrupt(CORRUPT_BASE));
+                        }
+                    }
+                }
+                write_whole(prefix, b".base".as_slice(), source.as_slice())?;
+            }
+        }
+        if !has_meta(prefix)? {
+            let mut seq = get_u64(blob.as_slice(), 152);
+            while copy_segment(base, prefix, seq)? {
+                seq += 1;
+            }
+            write_whole(prefix, b".meta".as_slice(), source.as_slice())?;
+        }
+        let pages = need(open_read(base, b".pages".as_slice(), config.direct_io)?, CORRUPT_BASE)?;
+        let size = match io(sysraw::file::size(pages)) {
+            Ok(size) => size,
+            Err(error) => {
+                let _ = sys::file::close(pages);
+                return Err(error);
+            }
+        };
+        let code = match open_read(base, b".code".as_slice(), false) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => {
+                let _ = sys::file::close(pages);
+                return Err(Error::Corrupt(CORRUPT_BASE));
+            }
+            Err(error) => {
+                let _ = sys::file::close(pages);
+                return Err(error);
+            }
+        };
+        let layer = Layer { pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), 144) };
+        Store::open_with(prefix, config, Some(layer))
+    }
+
+    fn open_with(prefix: &[u8], config: Config, layer: Option<Layer>) -> Result<Store, Error> {
+        let mut files = Files { pages: -1, images: -1, journal: -1, meta: -1, code: -1, base_pages: -1, base_code: -1 };
+        let mut layer_pages = 0u64;
+        let mut layer_code = 0u64;
+        if let Some(layer) = layer {
+            files.base_pages = layer.pages;
+            files.base_code = layer.code;
+            layer_pages = layer.page_count;
+            layer_code = layer.code_len;
+        }
+        files.pages = open_file(prefix, b".pages".as_slice(), config.direct_io)?;
         files.images = open_file(prefix, b".dwb".as_slice(), config.direct_io)?;
         files.journal = open_file(prefix, b".journal".as_slice(), false)?;
         files.meta = open_file(prefix, b".meta".as_slice(), false)?;
@@ -406,6 +652,9 @@ impl Store {
         }
         if meta.is_none() && !empty {
             return Err(Error::Corrupt(CORRUPT_META));
+        }
+        if meta.is_none() && files.base_pages >= 0 {
+            return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let mut alloc = Allocator::new();
         let mut accounts = Segment { base: 0, bits: config.account_bits, kind: page::KIND_ACCOUNT };
@@ -456,8 +705,13 @@ impl Store {
                 }
             }
         }
-        let code = CodeStore::open(files.code, code_len)?;
-        let pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
+        let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code)?;
+        let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
+        if files.base_pages >= 0 {
+            let mut bits = Vec::new();
+            data_pages(files.pages, layer_pages, &mut bits)?;
+            pool.layer(files.base_pages, layer_pages, bits);
+        }
         let mut owned = Vec::new();
         owned.extend_from_slice(prefix);
         let mut store = Store {
@@ -983,10 +1237,25 @@ impl Store {
     fn format(&mut self, kind: u8, bits: u8) -> Result<Segment, Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, bits, 0, scratch.len());
-        let fresh = writer.finish(scratch)?;
+        let finished = writer.finish(scratch);
+        self.absorb(&writer);
+        let fresh = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pages_unsynced = true;
         Ok(fresh)
+    }
+
+    fn absorb(&mut self, writer: &ExtentWriter) {
+        let mut index = 0usize;
+        while index < writer.spans.len() {
+            let (first, count) = writer.spans[index];
+            self.pool.cover(first, count);
+            index += 1;
+        }
+    }
+
+    pub fn layered_pages(&self) -> u64 {
+        self.pool.covered_pages()
     }
 
     fn release(&mut self, old: Segment) -> Result<(), Error> {
@@ -1024,9 +1293,12 @@ impl Store {
             })?;
         }
         if let Some(error) = failure {
+            self.absorb(&writer);
             return Err(error);
         }
-        let fresh = writer.finish(scratch)?;
+        let finished = writer.finish(scratch);
+        self.absorb(&writer);
+        let fresh = finished?;
         self.pool.stats.rebuilds += 1;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pool.stats.overflow_pages += writer.overflow_pages;
@@ -1130,10 +1402,15 @@ impl Store {
         let mut at = 0usize;
         while at < self.merged.len() {
             let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
-            writer.push(&mut self.alloc, scratch, &key32(key), value)?;
+            if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
+                self.absorb(&writer);
+                return Err(error);
+            }
             at = next;
         }
-        let extent = writer.finish(scratch)?;
+        let finished = writer.finish(scratch);
+        self.absorb(&writer);
+        let extent = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pool.stats.overflow_pages += writer.overflow_pages;
         self.pages_unsynced = true;
@@ -1471,7 +1748,9 @@ impl Store {
             if list.len() > 0 {
                 let scratch = unsafe { self.scratch.as_mut_slice() };
                 scratch[0..PAGE_SIZE].fill(0xa5);
-                write_all(self.files.pages, &scratch[0..PAGE_SIZE], self.pool.page_id(list[0] as usize) * PAGE_SIZE as u64)?;
+                let id = self.pool.page_id(list[0] as usize);
+                self.pool.cover(id, 1);
+                write_all(self.files.pages, &scratch[0..PAGE_SIZE], id * PAGE_SIZE as u64)?;
             }
             return Err(Error::Injected);
         }

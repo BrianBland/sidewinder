@@ -503,7 +503,7 @@ fn synth(args: &Args) {
     coil_config.account_bits = bits;
     coil_config.small_bits = 12;
     coil_config.checkpoint_dirty_pages = 0;
-    let mut store = Store::open(prefix.as_bytes(), coil_config).expect("open");
+    let mut store = Store::create(prefix.as_bytes(), coil_config).expect("open");
     let mut rng = Rng(args.number("seed", 7));
     let mut sizes: Vec<u64> = Vec::new();
     let mut weight = 0.0f64;

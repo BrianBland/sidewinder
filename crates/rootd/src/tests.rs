@@ -184,7 +184,7 @@ impl Harness {
     fn new(tag: u32, seed: u64, account_leaves: u64, storage_leaves: u64) -> Harness {
         let prefix = prefix(tag);
         remove_files(prefix.as_slice());
-        let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
+        let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
         let config = root_config(account_leaves, storage_leaves);
         let state = RootState::build(&mut store, config, 0).unwrap();
         assert!(state.root() == EMPTY_ROOT);
