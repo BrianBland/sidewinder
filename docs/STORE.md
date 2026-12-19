@@ -1,7 +1,7 @@
 # State store design ("coil")
 
 ## Requirements
-- Scale: order 10^9 accounts and 10^10 storage slots, growing. 125 GB RAM and about 1.9 TB of free NVMe on the dev box.
+- Scale: order 10^9 accounts and 10^10 storage slots, growing. One server; RAM is a small fraction of state size; NVMe.
 - Execution reads are point lookups by plain address and slot. A cold read must cost at most one NVMe I/O per table, with no index walk.
 - A state root every 200 ms, incremental over the block's write set, with hashing batched per level for SIMD keccak.
 - Writes are async. A block is durable through a WAL append, and pages are applied in the background.
