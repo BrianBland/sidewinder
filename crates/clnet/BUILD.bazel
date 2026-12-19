@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "clnet",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/discv5",
+        "//crates/gossipsub",
+        "//crates/identify",
+        "//crates/keccak",
+        "//crates/multiaddr",
+        "//crates/multistream",
+        "//crates/noise",
+        "//crates/payload",
+        "//crates/protobuf",
+        "//crates/rlp",
+        "//crates/secp256k1",
+        "//crates/sys",
+        "//crates/types",
+        "//crates/x25519",
+        "//crates/yamux",
+    ],
+)
+
+rattle_test(
+    name = "clnet_test",
+    size = "medium",
+    crate = ":clnet",
+)

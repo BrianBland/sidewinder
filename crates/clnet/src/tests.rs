@@ -1,0 +1,490 @@
+use crate::bootnodes;
+use crate::connection::drop_front;
+use crate::connection::ConnEvent;
+use crate::connection::Connection;
+use crate::connection::Failure;
+use crate::connection::Keys;
+use crate::node::CloseReason;
+use crate::node::Config;
+use crate::node::Event;
+use crate::node::Node;
+use crate::node::Now;
+use crate::reactor::Reactor;
+use crate::record;
+use multiaddr::PeerId;
+use payload::Version;
+
+const CHAIN_ID: u64 = 8453;
+const BLOCK_TIMESTAMP: u64 = 1_800_000_000;
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+fn secret(tag: u8) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[31] = tag;
+    bytes[0] = 1;
+    bytes
+}
+
+fn address_of(secret: &[u8; 32]) -> [u8; 20] {
+    let public = secp256k1::public_key(secret).unwrap();
+    let digest = keccak::keccak256_64(&public);
+    let mut address = [0u8; 20];
+    let mut index = 0;
+    while index < 20 {
+        address[index] = digest[12 + index];
+        index += 1;
+    }
+    address
+}
+
+fn peer_of(secret: &[u8; 32]) -> PeerId {
+    let public = secp256k1::public_key(secret).unwrap();
+    PeerId::from_secp256k1(&secp256k1::compress_pubkey(&public).unwrap())
+}
+
+fn signed_block(signer: &[u8; 32], number: u64) -> (Vec<u8>, [u8; 32]) {
+    let beacon_root = [0x42u8; 32];
+    let header = types::Header {
+        parent_hash: [0x11u8; 32],
+        ommers_hash: payload::EMPTY_OMMERS_HASH,
+        beneficiary: [0x22u8; 20],
+        state_root: [0x33u8; 32],
+        transactions_root: payload::EMPTY_TRIE_ROOT,
+        receipts_root: [0x44u8; 32],
+        logs_bloom: [0u8; 256],
+        difficulty: types::U256::ZERO,
+        number: number,
+        gas_limit: 400_000_000,
+        gas_used: 0,
+        timestamp: BLOCK_TIMESTAMP,
+        extra_data: &[],
+        mix_hash: [0x55u8; 32],
+        nonce: [0u8; 8],
+        base_fee: Some(types::U256::from_u64(1_000_000)),
+        withdrawals_root: Some(payload::EMPTY_TRIE_ROOT),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        parent_beacon_block_root: Some(beacon_root),
+        requests_hash: Some(payload::EMPTY_REQUESTS_HASH),
+    };
+    let mut draft: Vec<u8> = Vec::new();
+    payload::encode_payload(Version::V4, &header, &[0u8; 32], &[], &mut draft).unwrap();
+    let block_hash = payload::Payload::decode(Version::V4, draft.as_slice()).unwrap().compute_block_hash(Some(beacon_root)).unwrap();
+    let mut ssz: Vec<u8> = Vec::new();
+    payload::encode_payload(Version::V4, &header, &block_hash, &[], &mut ssz).unwrap();
+    let mut signed: Vec<u8> = Vec::new();
+    signed.extend_from_slice(&beacon_root);
+    signed.extend_from_slice(ssz.as_slice());
+    let digest = payload::signing_hash(CHAIN_ID, &keccak::keccak256(signed.as_slice()));
+    let (compact, recovery) = secp256k1::sign_recoverable(signer, &digest).unwrap();
+    let mut signature = [0u8; 65];
+    let mut index = 0;
+    while index < 64 {
+        signature[index] = compact[index];
+        index += 1;
+    }
+    signature[64] = recovery;
+    let mut envelope: Vec<u8> = Vec::new();
+    payload::encode_envelope(Version::V4, &signature, Some(beacon_root), ssz.as_slice(), &mut envelope).unwrap();
+    let mut compressed: Vec<u8> = Vec::new();
+    payload::compress_envelope(envelope.as_slice(), &mut compressed).unwrap();
+    (compressed, block_hash)
+}
+
+fn keys(tag: u8) -> Keys {
+    let mut noise_static = [tag; 32];
+    noise_static[0] = 0x40;
+    let mut noise_ephemeral = [tag; 32];
+    noise_ephemeral[0] = 0x50;
+    Keys { identity_secret: secret(tag), noise_static: noise_static, noise_ephemeral: noise_ephemeral }
+}
+
+fn shuttle(from: &mut Connection, to: &mut Connection, chunk: usize) -> usize {
+    let bytes = from.take_output();
+    let mut at = 0;
+    while at < bytes.len() {
+        let end = if bytes.len() - at < chunk { bytes.len() } else { at + chunk };
+        to.receive(&bytes[at..end]);
+        at = end;
+    }
+    bytes.len()
+}
+
+fn settle(left: &mut Connection, right: &mut Connection, chunk: usize, left_events: &mut Vec<ConnEvent>, right_events: &mut Vec<ConnEvent>) {
+    loop {
+        let moved = shuttle(left, right, chunk) + shuttle(right, left, chunk);
+        left_events.append(&mut left.take_events());
+        right_events.append(&mut right.take_events());
+        if moved == 0 {
+            break;
+        }
+    }
+}
+
+fn count_established(events: &Vec<ConnEvent>, expected: PeerId) -> usize {
+    let mut count = 0;
+    for event in events.iter() {
+        match event {
+            ConnEvent::Established { peer } => {
+                assert!(*peer == expected);
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn count_gossip_ready(events: &Vec<ConnEvent>) -> usize {
+    let mut count = 0;
+    for event in events.iter() {
+        match event {
+            ConnEvent::GossipReady { legacy } => {
+                assert!(!*legacy);
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn rpc_bodies(events: &Vec<ConnEvent>) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    for event in events.iter() {
+        match event {
+            ConnEvent::Rpc { body } => bodies.push(body.clone()),
+            _ => {}
+        }
+    }
+    bodies
+}
+
+fn identified_agents(events: &Vec<ConnEvent>) -> Vec<Vec<u8>> {
+    let mut agents = Vec::new();
+    for event in events.iter() {
+        match event {
+            ConnEvent::Identified { agent, protocols, gossip } => {
+                assert!(*protocols == 4);
+                assert!(*gossip);
+                agents.push(agent.clone());
+            }
+            _ => {}
+        }
+    }
+    agents
+}
+
+fn patterned(len: usize, salt: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(len);
+    let mut index = 0;
+    while index < len {
+        body.push((index as u8).wrapping_mul(31).wrapping_add(salt).wrapping_add((index >> 8) as u8));
+        index += 1;
+    }
+    body
+}
+
+fn connection_pair_carries_frames(chunk: usize, big: usize) {
+    let dialer_keys = keys(7);
+    let listener_keys = keys(9);
+    let mut dialer = Connection::new(true, dialer_keys, Some(peer_of(&listener_keys.identity_secret)), &[], b"dialer-agent");
+    let mut listener = Connection::new(false, listener_keys, None, &[], b"listener-agent");
+    let mut dialer_events = Vec::new();
+    let mut listener_events = Vec::new();
+    let early = patterned(700, 3);
+    let mut early_frame = Vec::new();
+    protobuf::put_frame(&mut early_frame, early.as_slice());
+    dialer.send_rpc(early_frame.as_slice());
+    settle(&mut dialer, &mut listener, chunk, &mut dialer_events, &mut listener_events);
+    assert!(dialer.is_established() && listener.is_established());
+    assert!(dialer.gossip_ready() && listener.gossip_ready());
+    assert!(count_established(&dialer_events, peer_of(&listener_keys.identity_secret)) == 1);
+    assert!(count_established(&listener_events, peer_of(&dialer_keys.identity_secret)) == 1);
+    assert!(count_gossip_ready(&dialer_events) == 1 && count_gossip_ready(&listener_events) == 1);
+    assert!(identified_agents(&dialer_events) == vec![b"listener-agent".to_vec()]);
+    assert!(identified_agents(&listener_events) == vec![b"dialer-agent".to_vec()]);
+    assert!(rpc_bodies(&listener_events) == vec![early.clone()]);
+    assert!(rpc_bodies(&dialer_events).is_empty());
+
+    let large = patterned(big, 11);
+    let small = patterned(33, 5);
+    let mut frames = Vec::new();
+    protobuf::put_frame(&mut frames, large.as_slice());
+    protobuf::put_frame(&mut frames, small.as_slice());
+    listener.send_rpc(frames.as_slice());
+    let mut reply = Vec::new();
+    protobuf::put_frame(&mut reply, small.as_slice());
+    dialer.send_rpc(reply.as_slice());
+    dialer_events.clear();
+    listener_events.clear();
+    settle(&mut dialer, &mut listener, chunk, &mut dialer_events, &mut listener_events);
+    assert!(rpc_bodies(&dialer_events) == vec![large, small.clone()]);
+    assert!(rpc_bodies(&listener_events) == vec![small]);
+    assert!(!dialer.is_dead() && !listener.is_dead());
+}
+
+#[test]
+fn connection_pair_negotiates_and_carries_frames_byte_by_byte() {
+    connection_pair_carries_frames(1, 3000);
+}
+
+#[test]
+fn connection_pair_carries_frames_beyond_the_yamux_window() {
+    connection_pair_carries_frames(4096, 700_000);
+}
+
+#[test]
+fn dialer_rejects_an_unexpected_peer_identity() {
+    let mut dialer = Connection::new(true, keys(7), Some(peer_of(&secret(8))), &[], b"a");
+    let mut listener = Connection::new(false, keys(9), None, &[], b"b");
+    let mut dialer_events = Vec::new();
+    let mut listener_events = Vec::new();
+    settle(&mut dialer, &mut listener, 64, &mut dialer_events, &mut listener_events);
+    assert!(dialer.is_dead());
+    assert!(dialer_events == vec![ConnEvent::Failed { reason: Failure::PeerMismatch }]);
+    assert!(count_gossip_ready(&listener_events) == 0);
+}
+
+#[test]
+fn garbage_after_the_handshake_kills_the_connection() {
+    let mut dialer = Connection::new(true, keys(7), None, &[], b"a");
+    let mut listener = Connection::new(false, keys(9), None, &[], b"b");
+    let mut dialer_events = Vec::new();
+    let mut listener_events = Vec::new();
+    settle(&mut dialer, &mut listener, 64, &mut dialer_events, &mut listener_events);
+    assert!(listener.is_established());
+    listener.receive(&[0, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+    assert!(listener.is_dead());
+    assert!(listener.take_events() == vec![ConnEvent::Failed { reason: Failure::Transport }]);
+}
+
+#[test]
+fn drop_front_keeps_the_tail() {
+    let mut buffer = vec![1u8, 2, 3, 4, 5];
+    drop_front(&mut buffer, 0);
+    assert!(buffer == vec![1u8, 2, 3, 4, 5]);
+    drop_front(&mut buffer, 2);
+    assert!(buffer == vec![3u8, 4, 5]);
+    drop_front(&mut buffer, 9);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn bootnode_records_are_filtered_by_opstack_chain() {
+    let mainnet = bootnodes::parse(&bootnodes::BASE_MAINNET);
+    let sepolia = bootnodes::parse(&bootnodes::BASE_SEPOLIA);
+    assert!(mainnet.len() == bootnodes::BASE_MAINNET.len());
+    assert!(sepolia.len() == bootnodes::BASE_SEPOLIA.len());
+    for enr in mainnet.iter() {
+        assert!(record::opstack(enr) == Some(record::OpStack { chain_id: 8453, version: 0 }));
+        let found = record::dialable(enr, 8453).unwrap();
+        assert!(Some(found.ip) == enr.ip4() && Some(found.port) == enr.tcp4());
+        assert!(found.peer.secp256k1_key() == secp256k1::compress_pubkey(enr.public_key()));
+        assert!(record::dialable(enr, 84532).is_none());
+        assert!(record::dialable(enr, 10).is_none());
+    }
+    for enr in sepolia.iter() {
+        assert!(record::opstack(enr) == Some(record::OpStack { chain_id: 84532, version: 0 }));
+        assert!(record::dialable(enr, 8453).is_none());
+        assert!(record::dialable(enr, 84532).is_some());
+    }
+    let local = record::sign_local(&secret(3), 5, 8453, Some(([10, 1, 2, 3], 9003, 9222))).unwrap();
+    let found = record::dialable(&local, 8453).unwrap();
+    assert!(found.ip == [10, 1, 2, 3] && found.port == 9222 && found.peer == peer_of(&secret(3)));
+    assert!(local.udp4() == Some(9003));
+    assert!(record::dialable(&record::sign_local(&secret(3), 5, 8453, None).unwrap(), 8453).is_none());
+    assert!(record::decode_opstack(&[0x85]).is_none());
+    assert!(record::decode_opstack(&[0x85, 0x42]).is_none());
+    assert!(record::decode_opstack(&[0x85, 0x42, 0x01]) == Some(record::OpStack { chain_id: 8453, version: 1 }));
+    let mut node = Node::new(Config::base_mainnet(), &[7u8; 32]).unwrap();
+    assert!(node.add_record(&mainnet[0]));
+    assert!(!node.add_record(&mainnet[0]));
+    assert!(!node.add_record(&sepolia[0]));
+    assert!(node.candidate_count() == 1);
+}
+
+struct Cluster {
+    reactors: Vec<Reactor>,
+    events: Vec<Vec<Event>>,
+    now: Now,
+}
+
+impl Cluster {
+    fn round(&mut self) {
+        self.now = Now { mono_ms: self.now.mono_ms + 10, wall_ms: self.now.wall_ms + 10 };
+        let mut index = 0;
+        while index < self.reactors.len() {
+            self.reactors[index].step(self.now, 0);
+            let mut fresh = self.reactors[index].take_events();
+            self.events[index].append(&mut fresh);
+            index += 1;
+        }
+    }
+
+    fn rounds(&mut self, count: usize) {
+        let mut done = 0;
+        while done < count {
+            self.round();
+            done += 1;
+        }
+    }
+
+    fn blocks(&self, index: usize) -> Vec<[u8; 32]> {
+        let mut hashes = Vec::new();
+        for event in self.events[index].iter() {
+            match event {
+                Event::Block(block) => {
+                    assert!(block.timestamp == BLOCK_TIMESTAMP && block.transaction_count == 0 && block.millis_part.is_none());
+                    assert!(block.version == Version::V4 && block.received_wall_ms == self.now.wall_ms || block.received_wall_ms < self.now.wall_ms);
+                    hashes.push(block.hash);
+                }
+                _ => {}
+            }
+        }
+        hashes
+    }
+
+    fn rejections(&self, index: usize) -> Vec<payload::Error> {
+        let mut errors = Vec::new();
+        for event in self.events[index].iter() {
+            match event {
+                Event::Rejected { conn: _, error } => errors.push(*error),
+                _ => {}
+            }
+        }
+        errors
+    }
+
+    fn closes(&self, index: usize) -> Vec<CloseReason> {
+        let mut reasons = Vec::new();
+        for event in self.events[index].iter() {
+            match event {
+                Event::PeerClosed { conn: _, reason, established: _, received_bytes: _ } => reasons.push(*reason),
+                _ => {}
+            }
+        }
+        reasons
+    }
+}
+
+fn reactor(seed: u8, config: Config) -> Reactor {
+    let node = Node::new(config, &[seed; 32]).unwrap();
+    let mut reactor = Reactor::new(node, (LOOPBACK, 0), Some((LOOPBACK, 0))).unwrap();
+    assert!(reactor.advertise(LOOPBACK));
+    reactor
+}
+
+fn test_config(signer: &[u8; 32]) -> Config {
+    let mut config = Config::base_mainnet();
+    config.unsafe_signer = address_of(signer);
+    config.bootnodes = Vec::new();
+    config.target_peers = 1;
+    config
+}
+
+#[test]
+fn relay_verifies_forwards_accepted_blocks_and_withholds_rejected_ones() {
+    let sequencer = secret(21);
+    let impostor = secret(22);
+    let mut relay_config = test_config(&sequencer);
+    relay_config.max_dials = 0;
+    let relay = reactor(1, relay_config);
+    let relay_record = relay.node().local_record().clone();
+    assert!(record::dialable(&relay_record, CHAIN_ID).unwrap().port == relay.tcp_port().unwrap());
+
+    let mut publisher_config = test_config(&sequencer);
+    publisher_config.bootnodes.push(relay_record.clone());
+    publisher_config.discovery = false;
+    let publisher = reactor(2, publisher_config);
+
+    let mut skeptic_config = test_config(&impostor);
+    skeptic_config.bootnodes.push(relay_record);
+    skeptic_config.gossip.penalty_threshold = 1000;
+    let skeptic = reactor(3, skeptic_config);
+
+    let relay_peer = relay.node().local_peer();
+    let mut cluster = Cluster {
+        reactors: vec![publisher, relay, skeptic],
+        events: vec![Vec::new(), Vec::new(), Vec::new()],
+        now: Now { mono_ms: 1_000_000, wall_ms: BLOCK_TIMESTAMP * 1000 + 250 },
+    };
+    let topic = cluster.reactors[1].node().topic(0).to_vec();
+    assert!(topic == b"/optimism/8453/3/blocks".to_vec());
+
+    let mut waited = 0;
+    loop {
+        cluster.round();
+        let meshed = cluster.reactors[0].node().mesh_size(topic.as_slice()) == 1
+            && cluster.reactors[1].node().mesh_size(topic.as_slice()) == 2
+            && cluster.reactors[2].node().mesh_size(topic.as_slice()) == 1;
+        if meshed {
+            break;
+        }
+        waited += 1;
+        assert!(waited < 2000);
+    }
+    for index in [0usize, 2] {
+        let mut connected = 0;
+        for event in cluster.events[index].iter() {
+            match event {
+                Event::PeerConnected { conn: _, peer, ip, port: _, outbound } => {
+                    assert!(*peer == relay_peer && *ip == LOOPBACK && *outbound);
+                    connected += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(connected == 1);
+    }
+    assert!(cluster.reactors[1].node().established_count() == 2);
+    assert!(cluster.reactors[1].node().stats().dials == 0);
+
+    let (good, good_hash) = signed_block(&sequencer, 500);
+    let (forged, forged_hash) = signed_block(&impostor, 501);
+    assert!(good_hash != forged_hash);
+
+    let publish_time = cluster.now;
+    assert!(cluster.reactors[0].node_mut().publish(topic.as_slice(), good.as_slice(), publish_time) == Ok(1));
+    cluster.rounds(100);
+    assert!(cluster.blocks(1) == vec![good_hash]);
+    assert!(cluster.rejections(1).is_empty());
+    assert!(cluster.blocks(2).is_empty());
+    assert!(cluster.rejections(2) == vec![payload::Error::WrongSigner]);
+    assert!(cluster.reactors[2].node().stats().messages == 1);
+    assert!(cluster.reactors[1].node().mesh_size(topic.as_slice()) == 2);
+    assert!(cluster.reactors[2].node().mesh_size(topic.as_slice()) == 1);
+
+    let publish_time = cluster.now;
+    assert!(cluster.reactors[0].node_mut().publish(topic.as_slice(), forged.as_slice(), publish_time) == Ok(1));
+    assert!(cluster.reactors[0].node_mut().publish(topic.as_slice(), forged.as_slice(), publish_time) == Err(gossipsub::PublishError::Duplicate));
+    cluster.rounds(100);
+    assert!(cluster.blocks(1) == vec![good_hash]);
+    assert!(cluster.rejections(1) == vec![payload::Error::WrongSigner]);
+    assert!(cluster.closes(1) == vec![CloseReason::Penalized]);
+    assert!(cluster.closes(0) == vec![CloseReason::RemoteClosed]);
+    assert!(cluster.reactors[1].node().stats().messages == 2);
+    assert!(cluster.reactors[1].node().mesh_size(topic.as_slice()) == 1);
+    assert!(cluster.reactors[2].node().mesh_size(topic.as_slice()) == 1);
+    assert!(cluster.reactors[2].node().established_count() == 1);
+    assert!(cluster.blocks(2).is_empty());
+    assert!(cluster.reactors[2].node().stats().messages == 1);
+    assert!(cluster.reactors[2].node().stats().accepted == 0);
+    assert!(cluster.reactors[1].node().discovery_table_len() == 1);
+    assert!(cluster.reactors[2].node().discovery_table_len() == 1);
+
+    let stale = Now { mono_ms: cluster.now.mono_ms, wall_ms: (BLOCK_TIMESTAMP + 3600) * 1000 };
+    cluster.now = stale;
+    let (late, _) = signed_block(&impostor, 502);
+    cluster.round();
+    let relay_messages = cluster.reactors[1].node().stats().messages;
+    let publish_time = cluster.now;
+    let _ = cluster.reactors[2].node_mut().publish(topic.as_slice(), late.as_slice(), publish_time);
+    cluster.rounds(50);
+    assert!(cluster.reactors[1].node().stats().messages == relay_messages + 1);
+    assert!(cluster.reactors[1].node().stats().ignored == 1);
+    assert!(cluster.rejections(1) == vec![payload::Error::WrongSigner]);
+    for index in 0..3 {
+        cluster.reactors[index].shutdown();
+    }
+}

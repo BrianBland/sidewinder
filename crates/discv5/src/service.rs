@@ -592,6 +592,25 @@ impl Discv5 {
         self.requests[request_index].handshake_done = true;
         self.requests[request_index].sent_at = now;
         self.outgoing.push(Datagram { to: from, bytes: bytes });
+        let mut other: usize = 0;
+        while other < self.requests.len() {
+            let stranded = other != request_index
+                && !self.requests[other].handshake_done
+                && self.requests[other].contact.node_id == remote_id
+                && self.requests[other].contact.endpoint == from;
+            if stranded {
+                let resent = request_plaintext(self.requests[other].id, &self.requests[other].body, local_seq);
+                match self.send_in_session_with_nonce(&remote_id, from, resent.as_slice(), now) {
+                    Some(fresh) => {
+                        self.requests[other].nonce = fresh;
+                        self.requests[other].handshake_done = true;
+                        self.requests[other].sent_at = now;
+                    }
+                    None => {}
+                }
+            }
+            other += 1;
+        }
         let needs_record = match &self.requests[request_index].contact.record {
             Some(_) => false,
             None => true,
