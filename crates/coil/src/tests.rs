@@ -56,7 +56,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -1968,4 +1968,86 @@ fn fiemap_coverage_matches_seek_coverage_on_a_sparse_file() {
         sys::file::close(fd).unwrap();
         sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
     }
+}
+
+#[test]
+fn saved_overlay_coverage_reopens_without_a_scan_only_when_it_matches_the_checkpoint() {
+    let base = prefix(990);
+    let top = prefix(991);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+    let universe = universe(0xc0e5, 300);
+    let mut rng = Rng(9901);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let config = small_config();
+    let mut store = Store::create(base.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    while number <= 150 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    set_mode(base.as_slice(), 0o444);
+    let cover = crate::io::path(top.as_slice(), b".cover");
+    let cover_name = std::str::from_utf8(&cover[0..cover.len() - 1]).unwrap().to_string();
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert!(!store.cover_loaded());
+    while number <= 260 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    assert!(store.dirty_pages() > 0);
+    assert!(!store.save_cover().unwrap());
+    store.checkpoint().unwrap();
+    assert!(store.save_cover().unwrap());
+    let covered = store.layered_pages();
+    assert!(covered > 0);
+    drop(store);
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert!(store.cover_loaded());
+    assert_eq!(store.layered_pages(), covered);
+    assert_eq!(std::fs::metadata(&cover_name).unwrap().len(), 0);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert!(!store.cover_loaded());
+    assert_eq!(store.layered_pages(), covered);
+    assert!(store.save_cover().unwrap());
+    drop(store);
+    let saved = std::fs::read(&cover_name).unwrap();
+    for at in [9usize, 33, saved.len() - 1] {
+        let mut damaged = saved.clone();
+        damaged[at] ^= 0x10;
+        std::fs::write(&cover_name, &damaged).unwrap();
+        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+        assert!(!store.cover_loaded());
+        assert_eq!(store.layered_pages(), covered);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+    }
+    std::fs::write(&cover_name, &saved).unwrap();
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert!(store.cover_loaded());
+    while number <= 420 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 80);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    let grown = store.layered_pages();
+    assert!(grown > covered);
+    drop(store);
+    std::fs::write(&cover_name, &saved).unwrap();
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    assert!(!store.cover_loaded());
+    assert_eq!(store.layered_pages(), grown);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    set_mode(base.as_slice(), 0o644);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
 }

@@ -122,6 +122,10 @@ impl Pool {
         }
     }
 
+    pub fn coverage(&self) -> (u64, &[u64]) {
+        (self.base_pages, self.covered.as_slice())
+    }
+
     pub fn covered_pages(&self) -> u64 {
         let mut total = 0u64;
         let mut index = 0usize;

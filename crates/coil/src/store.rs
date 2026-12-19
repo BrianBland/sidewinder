@@ -3,6 +3,7 @@ use crate::changes::ChangeSet;
 use crate::code::CodeStore;
 use crate::codec::{
     ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
+    wide_sum,
     decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
 };
 use crate::hot::HotCache;
@@ -39,6 +40,8 @@ pub const FAULT_META: u8 = 3;
 pub const FAULT_JOURNAL: u8 = 4;
 
 const META_MAGIC: u64 = 0x3141_5445_4d4c_4f43;
+const COVER_MAGIC: u64 = 0x5245_564f_434c_4f43;
+const COVER_FIXED: usize = 40;
 const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
 const META_FIXED: usize = 160;
 const JOURNAL_FIXED: usize = 48;
@@ -193,6 +196,7 @@ pub struct Store {
     durable: (u64, u64),
     checkpoint_lsn: u64,
     checkpoint_seq: u64,
+    cover_loaded: bool,
     blocks_since_checkpoint: u64,
     head: BlockInfo,
     undo: Vec<UndoEntry>,
@@ -502,6 +506,32 @@ fn meta_blob(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes[24..bytes.len()].to_vec())
+}
+
+fn load_cover(prefix: &[u8], seq: u64, pages: u64) -> Result<Option<Vec<u64>>, Error> {
+    let bytes = match read_whole(prefix, b".cover".as_slice())? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let _ = write_whole(prefix, b".cover".as_slice(), &[]);
+    let words = ((pages + 63) / 64) as usize;
+    if bytes.len() != COVER_FIXED + words * 8
+        || get_u64(&bytes, 0) != COVER_MAGIC
+        || get_u64(&bytes, 8) != seq
+        || get_u64(&bytes, 16) != pages
+        || get_u64(&bytes, 24) != words as u64
+        || wide_sum(&bytes[COVER_FIXED..bytes.len()]) != get_u64(&bytes, 32)
+    {
+        return Ok(None);
+    }
+    let mut bits = Vec::with_capacity(words);
+    for chunk in bytes[COVER_FIXED..bytes.len()].chunks_exact(8) {
+        bits.push(u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]));
+    }
+    Ok(Some(bits))
 }
 
 pub(crate) fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
@@ -988,9 +1018,20 @@ impl Store {
         let code_done = sys::time::monotonic_nanos();
         let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
         let pool_done = sys::time::monotonic_nanos();
+        let mut cover_loaded = false;
         if files.base_pages >= 0 {
-            let mut bits = Vec::new();
-            data_pages(files.pages, layer_pages, &mut bits)?;
+            let saved = if fresh { None } else { load_cover(prefix, checkpoint_seq, layer_pages)? };
+            let bits = match saved {
+                Some(bits) => {
+                    cover_loaded = true;
+                    bits
+                }
+                None => {
+                    let mut bits = Vec::new();
+                    data_pages(files.pages, layer_pages, &mut bits)?;
+                    bits
+                }
+            };
             pool.layer(files.base_pages, layer_pages, bits);
         }
         let layer_done = sys::time::monotonic_nanos();
@@ -1016,6 +1057,7 @@ impl Store {
             durable: (wal_first, SEGMENT_HEADER),
             checkpoint_lsn: lsn,
             checkpoint_seq,
+            cover_loaded,
             blocks_since_checkpoint: 0,
             head,
             undo: Vec::new(),
@@ -1688,6 +1730,30 @@ impl Store {
 
     pub fn code_layers(&self) -> (usize, u64, u64) {
         self.code.layers()
+    }
+
+    pub fn cover_loaded(&self) -> bool {
+        self.cover_loaded
+    }
+
+    pub fn save_cover(&mut self) -> Result<bool, Error> {
+        if self.files.base_pages < 0 || self.background.is_some() || self.pool.dirty_pages() > 0 {
+            return Ok(false);
+        }
+        let (pages, covered) = self.pool.coverage();
+        let mut bytes = Vec::with_capacity(COVER_FIXED + covered.len() * 8);
+        push_u64(&mut bytes, COVER_MAGIC);
+        push_u64(&mut bytes, self.checkpoint_seq);
+        push_u64(&mut bytes, pages);
+        push_u64(&mut bytes, covered.len() as u64);
+        push_u64(&mut bytes, 0);
+        for word in covered.iter() {
+            push_u64(&mut bytes, *word);
+        }
+        let sum = wide_sum(&bytes[COVER_FIXED..bytes.len()]);
+        put_u64(&mut bytes, 32, sum);
+        write_whole(self.prefix.as_slice(), b".cover".as_slice(), bytes.as_slice())?;
+        Ok(true)
     }
 
     pub fn layered_pages(&self) -> u64 {

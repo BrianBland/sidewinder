@@ -398,7 +398,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     });
     println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
     let split = store.open_nanos();
-    println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000);
+    println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tcover={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.cover_loaded() as u8);
     let loaded = now_ns();
     let head = store.head().number;
     assert!(head >= roots.block(), "coil head {} is behind rootd {}", head, roots.block());
@@ -1360,6 +1360,9 @@ fn main() {
         run.store.checkpoint_settle().expect("coil checkpoint settle");
         println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
         run.store.sync().expect("coil sync");
+        let cover_began = now_ns();
+        let cover = run.store.save_cover().expect("coil cover");
+        println!("F\tcover_saved\t{}\tms={}", cover as u8, (now_ns() - cover_began) / 1_000_000);
         if !run.persist.is_empty() {
             let mut pages = run.store.warm_pages();
             pages.truncate(WARM_PAGES);
