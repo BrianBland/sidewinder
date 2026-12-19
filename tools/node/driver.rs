@@ -39,6 +39,52 @@ fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
+type Book = std::collections::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
+
+fn book_load(path: &str) -> Book {
+    let mut book = Book::new();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return book,
+    };
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() != 4 || fields[2].len() % 2 != 0 {
+            continue;
+        }
+        let octets: Vec<u8> = fields[0].split('.').filter_map(|part| part.parse().ok()).collect();
+        let port: Option<u16> = fields[1].parse().ok();
+        let score: Option<u64> = fields[3].parse().ok();
+        let raw: Option<Vec<u8>> = (0..fields[2].len()).step_by(2).map(|at| u8::from_str_radix(&fields[2][at..at + 2], 16).ok()).collect();
+        if let (4, Some(port), Some(score), Some(raw)) = (octets.len(), port, score, raw) {
+            if let Ok(peer) = multiaddr::PeerId::from_multihash(&raw) {
+                book.insert(([octets[0], octets[1], octets[2], octets[3]], port), (peer, score / 2));
+            }
+        }
+    }
+    book
+}
+
+fn book_ranked(book: &Book) -> Vec<(([u8; 4], u16), multiaddr::PeerId, u64)> {
+    let mut ranked: Vec<(([u8; 4], u16), multiaddr::PeerId, u64)> = book.iter().map(|(key, value)| (*key, value.0, value.1)).collect();
+    ranked.sort_by(|left, right| right.2.cmp(&left.2).then(left.0.cmp(&right.0)));
+    ranked.truncate(32);
+    ranked
+}
+
+fn book_save(path: &str, book: &Book) {
+    let mut text = String::new();
+    for ((ip, port), peer, score) in book_ranked(book) {
+        if score > 0 {
+            text.push_str(&format!("{}.{}.{}.{} {} {} {}\n", ip[0], ip[1], ip[2], ip[3], port, hex(peer.as_bytes()), score));
+        }
+    }
+    let staging = format!("{}.tmp", path);
+    if std::fs::write(&staging, text).is_ok() {
+        let _ = std::fs::rename(&staging, path);
+    }
+}
+
 fn unhex32(text: &str) -> [u8; 32] {
     let bytes = unhex(text);
     let mut out = [0u8; 32];
@@ -755,6 +801,7 @@ fn main() {
     let mut persist_every: u64 = 512;
     let mut follow = false;
     let mut cl_peers: Vec<String> = Vec::new();
+    let mut cl_book_path = String::new();
     let mut probe_rounds: u32 = 0;
     let mut lookahead: u64 = 0;
     let mut warm_workers: usize = 4;
@@ -791,6 +838,7 @@ fn main() {
             "--persist" => persist = value(),
             "--follow" => follow = true,
             "--cl-peer" => cl_peers.push(value()),
+            "--cl-book" => cl_book_path = value(),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--parallel" => parallel = value().parse().expect("parallel"),
             "--lookahead" => lookahead = value().parse().expect("lookahead"),
@@ -863,6 +911,9 @@ fn main() {
     let mut first_ready_at: Option<u64> = None;
     let mut last: u64 = 0;
     let mut pending: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
+    let mut cl_book: Book = if cl_book_path.is_empty() { Book::new() } else { book_load(&cl_book_path) };
+    let mut cl_conn_peer: std::collections::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = std::collections::HashMap::new();
+    let mut cl_book_saved_at: u64 = 0;
     let mut reactor = if follow {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");
@@ -871,6 +922,13 @@ fn main() {
             let (host, port) = peer.rsplit_once(':').expect("cl peer ip:port");
             let octets: Vec<u8> = host.split('.').map(|part| part.parse().expect("cl peer ip")).collect();
             cl.add_static_peer(None, [octets[0], octets[1], octets[2], octets[3]], port.parse().expect("cl peer port"));
+        }
+        let ranked = book_ranked(&cl_book);
+        for ((ip, port), peer, _) in ranked.iter() {
+            cl.add_static_peer(Some(*peer), *ip, *port);
+        }
+        if !cl_book_path.is_empty() {
+            println!("I\tcl_book\tloaded={}", ranked.len());
         }
         Some(clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).expect("clnet sockets"))
     } else {
@@ -915,11 +973,22 @@ fn main() {
                     let agent = cl_agents.remove(conn).unwrap_or_default();
                     writeln!(out.lock(), "I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent).unwrap();
                 }
+                if let clnet::Event::PeerConnected { conn, peer, ip, port, outbound: true } = &event {
+                    cl_conn_peer.insert(*conn, ((*ip, *port), *peer));
+                }
+                if let clnet::Event::PeerClosed { conn, .. } = &event {
+                    cl_conn_peer.remove(conn);
+                }
                 if let clnet::Event::PeerIdentified { conn, agent, gossip } = &event {
                     cl_agents.insert(*conn, format!("{}{}", String::from_utf8_lossy(agent), if *gossip { "" } else { " nogossip" }));
                 }
                 if let clnet::Event::Block(gossip) = event {
                     gossip_received += 1;
+                    if let Some((key, peer)) = cl_conn_peer.get(&gossip.conn) {
+                        let entry = cl_book.entry(*key).or_insert((*peer, 0));
+                        entry.0 = *peer;
+                        entry.1 += 1;
+                    }
                     if gossip.number < next_number {
                         continue;
                     }
@@ -1182,6 +1251,10 @@ fn main() {
                 let node = reactor.node();
                 let cl = node.stats();
                 let mesh: Vec<String> = (0..node.topic_count()).map(|index| node.mesh_size(node.topic(index)).to_string()).collect();
+                if !cl_book_path.is_empty() && now.saturating_sub(cl_book_saved_at) >= 60_000_000_000 {
+                    cl_book_saved_at = now;
+                    book_save(&cl_book_path, &cl_book);
+                }
                 writeln!(lock, "C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures).unwrap();
             }
         }
@@ -1275,6 +1348,9 @@ fn main() {
     match &halted {
         Some(reason) => println!("F\thalted\t{}", reason),
         None => println!("F\thalted\t-"),
+    }
+    if !cl_book_path.is_empty() {
+        book_save(&cl_book_path, &cl_book);
     }
     net.shutdown();
     if halted.is_some() {

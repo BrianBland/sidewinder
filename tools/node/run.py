@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "clnet", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor"]
+DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor"]
 
 
 def deps_of(name):
@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--persist-every", type=int, default=512)
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--cl-peer", action="append", default=[])
+    parser.add_argument("--cl-book", default="")
     parser.add_argument("--probe-rounds", type=int, default=0)
     parser.add_argument("--parallel", type=int, default=0)
     parser.add_argument("--miss-profile", action="store_true")
@@ -160,6 +161,8 @@ def main():
         command.append("--follow")
     for peer in args.cl_peer:
         command.extend(["--cl-peer", peer])
+    if args.cl_book:
+        command.extend(["--cl-book", os.path.expanduser(args.cl_book)])
     if args.probe_rounds:
         command.extend(["--probe-rounds", str(args.probe_rounds)])
     if args.parallel:
