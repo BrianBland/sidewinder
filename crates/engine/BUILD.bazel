@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "engine",
+    deps = [
+        "@rattle//library/std",
+        "//crates/hex",
+        "//crates/json",
+        "//crates/keccak",
+        "//crates/payload",
+        "//crates/rlp",
+        "//crates/sha256",
+        "//crates/types",
+    ],
+)
+
+rattle_test(
+    name = "engine_test",
+    size = "small",
+    crate = ":engine",
+)

@@ -1,0 +1,98 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Namespace {
+    Web3,
+    Eth,
+    Engine,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Web3ClientVersion,
+    EthChainId,
+    EthBlockNumber,
+    EngineExchangeCapabilities,
+    EngineGetClientVersionV1,
+    EngineForkchoiceUpdatedV3,
+    EngineGetPayloadV3,
+    EngineGetPayloadV4,
+    EngineGetPayloadV5,
+    EngineNewPayloadV3,
+    EngineNewPayloadV4,
+}
+
+pub const METHODS: [Method; 11] = [
+    Method::Web3ClientVersion,
+    Method::EthChainId,
+    Method::EthBlockNumber,
+    Method::EngineExchangeCapabilities,
+    Method::EngineGetClientVersionV1,
+    Method::EngineForkchoiceUpdatedV3,
+    Method::EngineGetPayloadV3,
+    Method::EngineGetPayloadV4,
+    Method::EngineGetPayloadV5,
+    Method::EngineNewPayloadV3,
+    Method::EngineNewPayloadV4,
+];
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+impl Method {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Method::Web3ClientVersion => b"web3_clientVersion",
+            Method::EthChainId => b"eth_chainId",
+            Method::EthBlockNumber => b"eth_blockNumber",
+            Method::EngineExchangeCapabilities => b"engine_exchangeCapabilities",
+            Method::EngineGetClientVersionV1 => b"engine_getClientVersionV1",
+            Method::EngineForkchoiceUpdatedV3 => b"engine_forkchoiceUpdatedV3",
+            Method::EngineGetPayloadV3 => b"engine_getPayloadV3",
+            Method::EngineGetPayloadV4 => b"engine_getPayloadV4",
+            Method::EngineGetPayloadV5 => b"engine_getPayloadV5",
+            Method::EngineNewPayloadV3 => b"engine_newPayloadV3",
+            Method::EngineNewPayloadV4 => b"engine_newPayloadV4",
+        }
+    }
+
+    pub fn namespace(self) -> Namespace {
+        match self {
+            Method::Web3ClientVersion => Namespace::Web3,
+            Method::EthChainId => Namespace::Eth,
+            Method::EthBlockNumber => Namespace::Eth,
+            _ => Namespace::Engine,
+        }
+    }
+
+    pub fn from_name(name: &[u8]) -> Option<Method> {
+        let mut index: usize = 0;
+        while index < METHODS.len() {
+            if same(METHODS[index].name(), name) {
+                return Some(METHODS[index]);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn from_value(name: json::Value) -> Option<Method> {
+        let mut index: usize = 0;
+        while index < METHODS.len() {
+            if name.str_equals(METHODS[index].name()) {
+                return Some(METHODS[index]);
+            }
+            index += 1;
+        }
+        None
+    }
+}

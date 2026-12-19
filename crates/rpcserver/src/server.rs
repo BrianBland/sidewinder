@@ -1,0 +1,280 @@
+use crate::os;
+use rpc::Connection;
+use rpc::Handler;
+use rpc::Policy;
+use sys::numbers::AF_INET;
+use sys::numbers::EAGAIN;
+use sys::numbers::EINTR;
+use sys::numbers::IPPROTO_TCP;
+use sys::numbers::SOCKADDR_IN_SIZE;
+use sys::numbers::SOCK_CLOEXEC;
+use sys::numbers::SOCK_NONBLOCK;
+use sys::numbers::SOCK_STREAM;
+use sys::numbers::SOL_SOCKET;
+use sys::numbers::SO_REUSEADDR;
+use sys::numbers::TCP_NODELAY;
+use sys::Errno;
+
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+const READS_PER_WAKE: usize = 16;
+
+struct Endpoint {
+    fd: i32,
+    port: u16,
+    policy: Policy,
+}
+
+struct Slot {
+    fd: i32,
+    endpoint: usize,
+    connection: Connection,
+    peer_closed: bool,
+    failed: bool,
+}
+
+pub struct Server {
+    endpoints: Vec<Endpoint>,
+    slots: Vec<Slot>,
+    max_connections: usize,
+    scratch: Vec<u8>,
+}
+
+fn would_block(errno: Errno) -> bool {
+    errno.0 == EAGAIN || errno.0 == EINTR
+}
+
+fn now_seconds() -> u64 {
+    sys::time::realtime_nanos() / 1_000_000_000
+}
+
+impl Server {
+    pub fn new(max_connections: usize) -> Server {
+        let mut scratch: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
+        let mut index: usize = 0;
+        while index < READ_CHUNK_BYTES {
+            scratch.push(0);
+            index += 1;
+        }
+        Server { endpoints: Vec::new(), slots: Vec::new(), max_connections, scratch }
+    }
+
+    pub fn listen(&mut self, ip: [u8; 4], port: u16, policy: Policy) -> Result<usize, Errno> {
+        let fd = sys::net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)?;
+        let mut bound = [0u8; SOCKADDR_IN_SIZE];
+        let mut outcome = sys::net::setsockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+        if outcome.is_ok() {
+            outcome = sys::net::bind(fd, &sys::net::sockaddr_in(ip, port));
+        }
+        if outcome.is_ok() {
+            outcome = sys::net::listen(fd, 128);
+        }
+        if outcome.is_ok() {
+            outcome = match sys::net::getsockname(fd, &mut bound) {
+                Ok(_) => Ok(()),
+                Err(errno) => Err(errno),
+            };
+        }
+        match outcome {
+            Ok(()) => {}
+            Err(errno) => {
+                let _ = sys::file::close(fd);
+                return Err(errno);
+            }
+        }
+        let bound_port = match sys::net::sockaddr_port(&bound) {
+            Some(bound_port) => bound_port,
+            None => port,
+        };
+        self.endpoints.push(Endpoint { fd, port: bound_port, policy });
+        Ok(self.endpoints.len() - 1)
+    }
+
+    pub fn port(&self, endpoint: usize) -> Option<u16> {
+        if endpoint >= self.endpoints.len() {
+            return None;
+        }
+        Some(self.endpoints[endpoint].port)
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn accept_ready(&mut self, endpoint: usize) {
+        loop {
+            let mut peer = [0u8; SOCKADDR_IN_SIZE];
+            let fd = match sys::net::accept4(self.endpoints[endpoint].fd, &mut peer, SOCK_CLOEXEC | SOCK_NONBLOCK) {
+                Ok((fd, _)) => fd,
+                Err(_) => return,
+            };
+            if self.slots.len() >= self.max_connections {
+                let _ = sys::file::close(fd);
+                continue;
+            }
+            let _ = sys::net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+            self.slots.push(Slot { fd, endpoint, connection: Connection::new(), peer_closed: false, failed: false });
+        }
+    }
+
+    fn read_ready<H: Handler>(&mut self, handler: &mut H, index: usize, now: u64) {
+        let mut rounds: usize = 0;
+        while rounds < READS_PER_WAKE {
+            let count = match sys::file::read(self.slots[index].fd, self.scratch.as_mut_slice()) {
+                Ok(count) => count,
+                Err(errno) => {
+                    if !would_block(errno) {
+                        self.slots[index].failed = true;
+                    }
+                    return;
+                }
+            };
+            if count == 0 {
+                self.slots[index].peer_closed = true;
+                return;
+            }
+            let policy = self.endpoints[self.slots[index].endpoint].policy;
+            self.slots[index].connection.receive(handler, &policy, now, &self.scratch[0..count]);
+            if count < self.scratch.len() {
+                return;
+            }
+            rounds += 1;
+        }
+    }
+
+    fn write_ready(&mut self, index: usize) {
+        loop {
+            let pending = self.slots[index].connection.pending().len();
+            if pending == 0 {
+                return;
+            }
+            match os::send(self.slots[index].fd, self.slots[index].connection.pending()) {
+                Ok(count) => self.slots[index].connection.advance(count),
+                Err(errno) => {
+                    if !would_block(errno) {
+                        self.slots[index].failed = true;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        let mut kept: Vec<Slot> = Vec::with_capacity(self.slots.len());
+        loop {
+            match self.slots.pop() {
+                Some(slot) => {
+                    let idle = slot.connection.pending().len() == 0;
+                    if slot.failed || slot.connection.finished() || (slot.peer_closed && idle) {
+                        let _ = sys::file::close(slot.fd);
+                    } else {
+                        kept.push(slot);
+                    }
+                }
+                None => break,
+            }
+        }
+        loop {
+            match kept.pop() {
+                Some(slot) => self.slots.push(slot),
+                None => break,
+            }
+        }
+    }
+
+    pub fn poll_once<H: Handler>(&mut self, handler: &mut H, timeout_millis: i32) -> Result<usize, Errno> {
+        let endpoint_count = self.endpoints.len();
+        let slot_count = self.slots.len();
+        let mut entries: Vec<u64> = Vec::with_capacity(endpoint_count + slot_count);
+        let mut index: usize = 0;
+        while index < endpoint_count {
+            entries.push(os::poll_entry(self.endpoints[index].fd, os::POLLIN));
+            index += 1;
+        }
+        index = 0;
+        while index < slot_count {
+            let mut events = os::POLLIN;
+            if self.slots[index].connection.pending().len() > 0 {
+                events = events | os::POLLOUT;
+            }
+            entries.push(os::poll_entry(self.slots[index].fd, events));
+            index += 1;
+        }
+        let ready = match os::poll(entries.as_mut_slice(), timeout_millis) {
+            Ok(ready) => ready,
+            Err(errno) => {
+                if errno.0 == EINTR {
+                    return Ok(0);
+                }
+                return Err(errno);
+            }
+        };
+        if ready == 0 {
+            return Ok(0);
+        }
+        let now = now_seconds();
+        index = 0;
+        while index < slot_count {
+            let events = os::returned_events(entries[endpoint_count + index]);
+            if (events & os::POLLIN) != 0 {
+                self.read_ready(handler, index, now);
+            }
+            if (events & (os::POLLERR | os::POLLNVAL)) != 0 {
+                self.slots[index].failed = true;
+            }
+            if (events & os::POLLHUP) != 0 && (events & os::POLLIN) == 0 {
+                self.slots[index].peer_closed = true;
+            }
+            if !self.slots[index].failed {
+                self.write_ready(index);
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < endpoint_count {
+            if (os::returned_events(entries[index]) & os::POLLIN) != 0 {
+                self.accept_ready(index);
+            }
+            index += 1;
+        }
+        self.reap();
+        Ok(ready)
+    }
+
+    pub fn serve<H: Handler>(&mut self, handler: &mut H, rounds: Option<usize>) -> Result<(), Errno> {
+        let mut done: usize = 0;
+        loop {
+            match rounds {
+                Some(limit) => {
+                    if done >= limit {
+                        return Ok(());
+                    }
+                }
+                None => {}
+            }
+            self.poll_once(handler, 1000)?;
+            done += 1;
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        loop {
+            match self.slots.pop() {
+                Some(slot) => {
+                    let _ = sys::file::close(slot.fd);
+                }
+                None => break,
+            }
+        }
+        loop {
+            match self.endpoints.pop() {
+                Some(endpoint) => {
+                    let _ = sys::file::close(endpoint.fd);
+                }
+                None => break,
+            }
+        }
+    }
+}

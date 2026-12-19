@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "jwt",
+    deps = [
+        "@rattle//library/std",
+        "//crates/hex",
+        "//crates/hmac",
+        "//crates/json",
+    ],
+)
+
+rattle_test(
+    name = "jwt_test",
+    size = "small",
+    crate = ":jwt",
+)

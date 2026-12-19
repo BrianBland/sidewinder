@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "jsonrpc",
+    deps = [
+        "@rattle//library/std",
+        "//crates/json",
+    ],
+)
+
+rattle_test(
+    name = "jsonrpc_test",
+    size = "small",
+    crate = ":jsonrpc",
+)

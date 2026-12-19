@@ -1,0 +1,244 @@
+use crate::vectors::{BLOCK_NUMBER, CHAIN_ID, CLIENT_NAME, EXCHANGES, NOW, SECRET};
+use crate::{Connection, Handler, Policy, Reply, Request, Scope};
+use engine::{ClientVersion, Envelope, PayloadStatus, Status};
+use payload::{Payload, Version};
+
+struct Node {
+    stored: Vec<u8>,
+    stored_version: Version,
+    stored_root: [u8; 32],
+    stored_id: Option<[u8; 8]>,
+    calls: usize,
+}
+
+impl Node {
+    fn new() -> Node {
+        Node { stored: Vec::new(), stored_version: Version::V3, stored_root: [0u8; 32], stored_id: None, calls: 0 }
+    }
+}
+
+fn failure(code: i32) -> Reply<'static> {
+    Reply::Error { code, message: engine::message_for(code) }
+}
+
+impl Handler for Node {
+    fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+        self.calls += 1;
+        match request {
+            Request::ClientVersion => Reply::ClientVersion(CLIENT_NAME),
+            Request::ChainId => Reply::ChainId(CHAIN_ID),
+            Request::BlockNumber => Reply::BlockNumber(BLOCK_NUMBER),
+            Request::ExchangeCapabilities { offered: _ } => Reply::Capabilities,
+            Request::GetClientVersion(_) => Reply::ClientVersions(ClientVersion {
+                code: b"SW",
+                name: b"sidewinder",
+                version: b"0.0.0",
+                commit: [0xde, 0xad, 0xbe, 0xef],
+            }),
+            Request::ForkchoiceUpdated(update) => {
+                let head = update.state.head_block_hash;
+                let payload_id = match &update.attributes {
+                    Some(attributes) => Some(engine::payload_id(&head, attributes, 3)),
+                    None => None,
+                };
+                Reply::ForkchoiceUpdated {
+                    status: PayloadStatus { status: Status::Valid, latest_valid_hash: Some(head), validation_error: None },
+                    payload_id,
+                }
+            }
+            Request::NewPayload(new_payload) => {
+                if new_payload.check_block_hash().is_err() {
+                    return Reply::PayloadStatus(PayloadStatus {
+                        status: Status::Invalid,
+                        latest_valid_hash: None,
+                        validation_error: Some(b"block hash mismatch"),
+                    });
+                }
+                let block_hash = new_payload.payload().unwrap().block_hash();
+                let mut id = [0u8; 8];
+                let mut index: usize = 0;
+                while index < 8 {
+                    id[index] = block_hash[index];
+                    index += 1;
+                }
+                self.stored.clear();
+                self.stored.extend_from_slice(new_payload.ssz.as_slice());
+                self.stored_version = new_payload.version;
+                self.stored_root = new_payload.parent_beacon_block_root;
+                self.stored_id = Some(id);
+                Reply::PayloadStatus(PayloadStatus {
+                    status: Status::Valid,
+                    latest_valid_hash: Some(block_hash),
+                    validation_error: None,
+                })
+            }
+            Request::GetPayload { version, id } => {
+                if self.stored_id != Some(*id) {
+                    return failure(engine::UNKNOWN_PAYLOAD);
+                }
+                if version.payload_version() != self.stored_version {
+                    return failure(engine::UNSUPPORTED_FORK);
+                }
+                Reply::Payload(Envelope {
+                    version: *version,
+                    payload: Payload::decode(self.stored_version, self.stored.as_slice()).unwrap(),
+                    block_value: [0u8; 32],
+                    should_override_builder: false,
+                    parent_beacon_block_root: self.stored_root,
+                    execution_requests: &[],
+                })
+            }
+        }
+    }
+}
+
+fn policy(scope: u8) -> Policy {
+    if scope == 1 {
+        return Policy { scope: Scope::Engine, secret: Some(SECRET), limits: http::DEFAULT_LIMITS };
+    }
+    Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS }
+}
+
+fn drain(connection: &mut Connection, out: &mut Vec<u8>) {
+    let pending = connection.pending().len();
+    out.extend_from_slice(connection.pending());
+    connection.advance(pending);
+}
+
+#[test]
+fn exchanges_match_python_built_expectations() {
+    let mut node = Node::new();
+    let mut index: usize = 0;
+    while index < EXCHANGES.len() {
+        let (scope, wire, status, body, closes) = EXCHANGES[index];
+        let mut connection = Connection::new();
+        connection.receive(&mut node, &policy(scope), NOW, wire);
+        let mut out: Vec<u8> = Vec::new();
+        drain(&mut connection, &mut out);
+        let response = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+        assert!(response.total_len == out.len());
+        assert!(response.status == status);
+        assert!(response.body.of(out.as_slice()) == body);
+        assert!(response.keep_alive == !closes);
+        assert!(connection.finished() == closes);
+        assert!(connection.buffered() == 0 || closes);
+        if status == 200 {
+            assert!(response.headers.value(out.as_slice(), b"content-type") == Some(b"application/json".as_slice()));
+        }
+        index += 1;
+    }
+    assert!(node.calls > 0);
+}
+
+fn replay(scope: u8, chunk: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut separate_node = Node::new();
+    let mut expected: Vec<u8> = Vec::new();
+    let mut stream: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < EXCHANGES.len() {
+        let (row_scope, wire, _, _, closes) = EXCHANGES[index];
+        if row_scope == scope && !closes {
+            let mut connection = Connection::new();
+            connection.receive(&mut separate_node, &policy(scope), NOW, wire);
+            drain(&mut connection, &mut expected);
+            stream.extend_from_slice(wire);
+        }
+        index += 1;
+    }
+    let mut pipelined_node = Node::new();
+    let mut connection = Connection::new();
+    let mut seen: Vec<u8> = Vec::new();
+    let mut position: usize = 0;
+    while position < stream.len() {
+        let mut end = position + chunk;
+        if end > stream.len() {
+            end = stream.len();
+        }
+        connection.receive(&mut pipelined_node, &policy(scope), NOW, &stream[position..end]);
+        let pending = connection.pending().len();
+        if pending > 0 {
+            let part = if pending > 3 { pending / 3 } else { pending };
+            seen.extend_from_slice(&connection.pending()[0..part]);
+            connection.advance(part);
+        }
+        position = end;
+    }
+    drain(&mut connection, &mut seen);
+    assert!(connection.buffered() == 0);
+    assert!(!connection.finished());
+    (expected, seen)
+}
+
+#[test]
+fn pipelined_and_fragmented_delivery_gives_the_same_bytes() {
+    let chunks: [usize; 4] = [1, 7, 997, 1 << 20];
+    let mut choice: usize = 0;
+    while choice < chunks.len() {
+        let (expected, seen) = replay(1, chunks[choice]);
+        assert!(expected.len() > 0 && expected == seen);
+        choice += 1;
+    }
+    let (expected, seen) = replay(0, 13);
+    assert!(expected.len() > 0 && expected == seen);
+}
+
+#[test]
+fn nothing_is_processed_after_a_close() {
+    let mut node = Node::new();
+    let mut closing: Vec<u8> = Vec::new();
+    let mut following: Vec<u8> = Vec::new();
+    let mut index: usize = 0;
+    while index < EXCHANGES.len() {
+        let (scope, wire, status, _, closes) = EXCHANGES[index];
+        if scope == 1 && closes && status == 200 {
+            closing.extend_from_slice(wire);
+        }
+        if scope == 1 && !closes && status == 200 && following.len() == 0 {
+            following.extend_from_slice(wire);
+        }
+        index += 1;
+    }
+    assert!(closing.len() > 0 && following.len() > 0);
+    let mut connection = Connection::new();
+    let mut stream: Vec<u8> = Vec::new();
+    stream.extend_from_slice(closing.as_slice());
+    stream.extend_from_slice(following.as_slice());
+    connection.receive(&mut node, &policy(1), NOW, stream.as_slice());
+    assert!(node.calls == 1);
+    connection.receive(&mut node, &policy(1), NOW, following.as_slice());
+    assert!(node.calls == 1);
+    let mut out: Vec<u8> = Vec::new();
+    drain(&mut connection, &mut out);
+    let response = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(response.total_len == out.len());
+    assert!(connection.finished());
+}
+
+#[test]
+fn engine_scope_without_secret_needs_no_token_and_time_gates_tokens() {
+    let mut node = Node::new();
+    let (_, wire, _, body, _) = EXCHANGES[0];
+    let open = Policy { scope: Scope::Engine, secret: None, limits: http::DEFAULT_LIMITS };
+    let mut connection = Connection::new();
+    connection.receive(&mut node, &open, 0, wire);
+    let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(response.status == 200 && response.body.of(connection.pending()) == body);
+    let mut late = Connection::new();
+    late.receive(&mut node, &policy(1), NOW + 3600, wire);
+    let denied = http::parse_response(late.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(denied.status == 401);
+    assert!(node.calls == 1);
+}
+
+#[test]
+fn oversized_bodies_are_refused_before_buffering() {
+    let mut node = Node::new();
+    let limits = http::Limits { max_head_bytes: 1024, max_headers: 16, max_body_bytes: 64 };
+    let small = Policy { scope: Scope::Public, secret: None, limits };
+    let mut connection = Connection::new();
+    connection.receive(&mut node, &small, NOW, b"POST / HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
+    let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(response.status == 413);
+    assert!(!response.keep_alive);
+    assert!(node.calls == 0);
+}

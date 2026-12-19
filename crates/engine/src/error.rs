@@ -1,0 +1,20 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    ExpectedObject,
+    ExpectedArray,
+    ExpectedString,
+    ExpectedBool,
+    MissingField,
+    WrongParamCount,
+    BadData,
+    BadDataLength,
+    BadQuantity,
+    BadNumber,
+    UnknownStatus,
+    UnsupportedVersion,
+    WithdrawalsNotEmpty,
+    VersionedHashesNotEmpty,
+    ExecutionRequestsNotEmpty,
+    BlobsBundleNotEmpty,
+    Payload(payload::Error),
+}

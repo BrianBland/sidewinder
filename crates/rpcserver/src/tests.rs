@@ -1,0 +1,212 @@
+use crate::Server;
+use rpc::{Handler, Policy, Reply, Request, Scope};
+use sys::numbers::{AF_INET, SHUT_WR, SOCK_CLOEXEC, SOCK_STREAM};
+
+const CHAIN_ID: u64 = 8453;
+const BLOCK_NUMBER: u64 = 71_990_000;
+const NAME: &[u8] = b"sidewinder/loop-test";
+
+struct Fixed {
+    calls: usize,
+}
+
+impl Handler for Fixed {
+    fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+        self.calls += 1;
+        match request {
+            Request::ChainId => Reply::ChainId(CHAIN_ID),
+            Request::BlockNumber => Reply::BlockNumber(BLOCK_NUMBER),
+            Request::ClientVersion => Reply::ClientVersion(NAME),
+            _ => Reply::Error { code: jsonrpc::INTERNAL_ERROR, message: jsonrpc::message_for(jsonrpc::INTERNAL_ERROR) },
+        }
+    }
+}
+
+fn connect(port: u16) -> i32 {
+    let client = sys::net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
+    sys::net::connect(client, &sys::net::sockaddr_in([127, 0, 0, 1], port)).unwrap();
+    client
+}
+
+fn post(target: &mut Vec<u8>, method: &[u8], id: u64, authorization: Option<&[u8]>) {
+    let mut body = json::Writer::new();
+    jsonrpc::begin_request(&mut body, id, method);
+    body.begin_array();
+    body.end_array();
+    jsonrpc::end_request(&mut body);
+    let mut bearer: Vec<u8> = Vec::new();
+    let mut headers: Vec<(&[u8], &[u8])> = Vec::new();
+    headers.push((b"Content-Type".as_slice(), b"application/json".as_slice()));
+    match authorization {
+        Some(token) => {
+            bearer.extend_from_slice(b"Bearer ");
+            bearer.extend_from_slice(token);
+        }
+        None => {}
+    }
+    if bearer.len() > 0 {
+        headers.push((b"Authorization".as_slice(), bearer.as_slice()));
+    }
+    http::write_request(target, b"POST", b"/", b"127.0.0.1", headers.as_slice(), body.as_slice());
+}
+
+fn pump(server: &mut Server, handler: &mut Fixed, rounds: usize) {
+    let mut round: usize = 0;
+    while round < rounds {
+        server.poll_once(handler, 20).unwrap();
+        round += 1;
+    }
+}
+
+fn read_responses(server: &mut Server, handler: &mut Fixed, client: i32, wanted: usize) -> Vec<(u16, Vec<u8>)> {
+    let mut received: Vec<u8> = Vec::new();
+    let mut responses: Vec<(u16, Vec<u8>)> = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while responses.len() < wanted {
+        pump(server, handler, 2);
+        let count = sys::file::read(client, &mut buffer).unwrap();
+        assert!(count > 0);
+        received.extend_from_slice(&buffer[0..count]);
+        loop {
+            match http::parse_response(received.as_slice(), &http::DEFAULT_LIMITS).unwrap() {
+                Some(response) => {
+                    let mut body: Vec<u8> = Vec::new();
+                    body.extend_from_slice(response.body.of(received.as_slice()));
+                    responses.push((response.status, body));
+                    let mut rest: Vec<u8> = Vec::new();
+                    rest.extend_from_slice(&received[response.total_len..]);
+                    received = rest;
+                }
+                None => break,
+            }
+        }
+    }
+    assert!(received.len() == 0);
+    responses
+}
+
+fn quantity_result(body: &[u8], id: u64) -> u64 {
+    let document = json::Document::parse(body).unwrap();
+    let response = jsonrpc::parse_response(document.root()).unwrap();
+    let mut expected_id = json::Writer::new();
+    expected_id.number_u64(id);
+    assert!(response.id == expected_id.as_slice());
+    match response.outcome {
+        jsonrpc::Outcome::Result(value) => {
+            let text = value.as_str_raw().unwrap();
+            let mut number: u64 = 0;
+            let mut index: usize = 2;
+            while index < text.len() {
+                let digit = text[index];
+                let nibble = if digit <= b'9' { digit - b'0' } else { digit - b'a' + 10 };
+                number = number * 16 + nibble as u64;
+                index += 1;
+            }
+            number
+        }
+        jsonrpc::Outcome::Error { code: _, message: _ } => u64::MAX,
+    }
+}
+
+fn error_code(body: &[u8]) -> i64 {
+    let document = json::Document::parse(body).unwrap();
+    match jsonrpc::parse_response(document.root()).unwrap().outcome {
+        jsonrpc::Outcome::Result(_) => 0,
+        jsonrpc::Outcome::Error { code, message: _ } => code,
+    }
+}
+
+#[test]
+fn two_ports_serve_over_loopback_with_auth_only_on_the_engine_port() {
+    let mut secret = [0u8; 32];
+    sys::file::fill_random(&mut secret).unwrap();
+    let mut server = Server::new(8);
+    let mut handler = Fixed { calls: 0 };
+    let engine_policy = Policy { scope: Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS };
+    let public_policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let engine = server.listen([127, 0, 0, 1], 0, engine_policy).unwrap();
+    let public = server.listen([127, 0, 0, 1], 0, public_policy).unwrap();
+    let engine_port = server.port(engine).unwrap();
+    let public_port = server.port(public).unwrap();
+    assert!(engine_port != 0 && public_port != 0 && engine_port != public_port);
+
+    let public_client = connect(public_port);
+    let engine_client = connect(engine_port);
+    let mut pipelined: Vec<u8> = Vec::new();
+    post(&mut pipelined, b"eth_chainId", 1, None);
+    post(&mut pipelined, b"eth_blockNumber", 2, None);
+    post(&mut pipelined, b"engine_getPayloadV5", 3, None);
+    assert!(sys::file::write(public_client, pipelined.as_slice()).unwrap() == pipelined.len());
+    let replies = read_responses(&mut server, &mut handler, public_client, 3);
+    assert!(replies[0].0 == 200 && quantity_result(replies[0].1.as_slice(), 1) == CHAIN_ID);
+    assert!(replies[1].0 == 200 && quantity_result(replies[1].1.as_slice(), 2) == BLOCK_NUMBER);
+    assert!(replies[2].0 == 200 && error_code(replies[2].1.as_slice()) == jsonrpc::METHOD_NOT_FOUND as i64);
+    assert!(server.connection_count() == 2);
+
+    let mut unauthenticated: Vec<u8> = Vec::new();
+    post(&mut unauthenticated, b"eth_chainId", 4, None);
+    assert!(sys::file::write(engine_client, unauthenticated.as_slice()).unwrap() == unauthenticated.len());
+    let denied = read_responses(&mut server, &mut handler, engine_client, 1);
+    assert!(denied[0].0 == 401);
+    assert!(handler.calls == 2);
+
+    let mut token: Vec<u8> = Vec::new();
+    jwt::mint(&secret, sys::time::realtime_nanos() / 1_000_000_000, &mut token);
+    let mut authenticated: Vec<u8> = Vec::new();
+    post(&mut authenticated, b"eth_chainId", 5, Some(token.as_slice()));
+    let half = authenticated.len() / 2;
+    assert!(sys::file::write(engine_client, &authenticated[0..half]).unwrap() == half);
+    pump(&mut server, &mut handler, 2);
+    assert!(handler.calls == 2);
+    assert!(sys::file::write(engine_client, &authenticated[half..]).unwrap() == authenticated.len() - half);
+    let allowed = read_responses(&mut server, &mut handler, engine_client, 1);
+    assert!(allowed[0].0 == 200 && quantity_result(allowed[0].1.as_slice(), 5) == CHAIN_ID);
+
+    let mut stale: Vec<u8> = Vec::new();
+    jwt::mint(&secret, sys::time::realtime_nanos() / 1_000_000_000 - 600, &mut stale);
+    let mut expired: Vec<u8> = Vec::new();
+    post(&mut expired, b"eth_chainId", 6, Some(stale.as_slice()));
+    assert!(sys::file::write(engine_client, expired.as_slice()).unwrap() == expired.len());
+    let refused = read_responses(&mut server, &mut handler, engine_client, 1);
+    assert!(refused[0].0 == 401);
+
+    sys::net::shutdown(public_client, SHUT_WR).unwrap();
+    pump(&mut server, &mut handler, 3);
+    assert!(server.connection_count() == 1);
+    let mut buffer = [0u8; 16];
+    assert!(sys::file::read(public_client, &mut buffer).unwrap() == 0);
+    sys::file::close(public_client).unwrap();
+    sys::file::close(engine_client).unwrap();
+    pump(&mut server, &mut handler, 3);
+    assert!(server.connection_count() == 0);
+    server.shutdown();
+    assert!(handler.calls == 3);
+}
+
+#[test]
+fn connection_cap_closes_extra_clients() {
+    let mut server = Server::new(1);
+    let mut handler = Fixed { calls: 0 };
+    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let first = connect(port);
+    pump(&mut server, &mut handler, 2);
+    let second = connect(port);
+    pump(&mut server, &mut handler, 2);
+    assert!(server.connection_count() == 1);
+    let mut buffer = [0u8; 16];
+    assert!(sys::file::read(second, &mut buffer).unwrap() == 0);
+    let mut request: Vec<u8> = Vec::new();
+    post(&mut request, b"web3_clientVersion", 9, None);
+    assert!(sys::file::write(first, request.as_slice()).unwrap() == request.len());
+    let replies = read_responses(&mut server, &mut handler, first, 1);
+    let document = json::Document::parse(replies[0].1.as_slice()).unwrap();
+    match jsonrpc::parse_response(document.root()).unwrap().outcome {
+        jsonrpc::Outcome::Result(value) => assert!(value.str_equals(NAME)),
+        jsonrpc::Outcome::Error { code: _, message: _ } => assert!(false),
+    }
+    sys::file::close(first).unwrap();
+    sys::file::close(second).unwrap();
+    server.shutdown();
+}
