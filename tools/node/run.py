@@ -98,15 +98,32 @@ def main():
     parser.add_argument("--pool-gb", type=int, default=4)
     parser.add_argument("--recover-threads", type=int, default=2)
     parser.add_argument("--arena-gb", type=int, default=48)
+    parser.add_argument("--persist", default="")
+    parser.add_argument("--persist-every", type=int, default=512)
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
         print(driver)
         return
+    resume = None
     if args.coil:
-        if not args.anchor or not args.overlay or not args.roots:
-            sys.exit("--coil needs --anchor, --overlay and --roots")
-        anchor = args.anchor
+        if not args.overlay or not args.roots:
+            sys.exit("--coil needs --overlay and --roots")
+        persist = os.path.expanduser(args.persist)
+        if persist and os.path.exists(persist + ".fstate") and os.path.exists(persist + ".hashes"):
+            block = int.from_bytes(open(persist + ".fstate", "rb").read(16)[8:16], "little")
+            table = {}
+            for line in open(persist + ".hashes"):
+                number, digest, stamp = line.split()
+                table[int(number)] = (digest, int(stamp))
+            if block not in table:
+                sys.exit("persisted rootd block %d missing from %s.hashes" % (block, persist))
+            resume = (block, table[block][0], table[block][1])
+            anchor = block
+        elif not args.anchor:
+            sys.exit("--coil needs --anchor unless --persist holds a resumable state")
+        else:
+            anchor = args.anchor
     else:
         stages = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
         if stages["Execution"] != stages["AccountHashing"] or stages["Execution"] != stages["StorageHashing"]:
@@ -114,7 +131,10 @@ def main():
         anchor = args.anchor or stages["Execution"]
         if anchor != stages["Execution"]:
             sys.exit("oracle plain state is at %d, not at anchor %d" % (stages["Execution"], anchor))
-    header = call(args.rpc, "eth_getBlockByNumber", [hex(anchor), False])
+    if resume is None:
+        header = call(args.rpc, "eth_getBlockByNumber", [hex(anchor), False])
+    else:
+        header = {"hash": resume[1], "timestamp": hex(resume[2]), "stateRoot": "(persisted)"}
     host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1")
     command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
                "--anchor-timestamp", str(int(header["timestamp"], 16)), "--count", str(args.count),
@@ -123,7 +143,7 @@ def main():
         command.append("--quiet")
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
-        hashes = os.path.join(args.work, "hashes-%d.txt" % anchor)
+        hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)
         if not os.path.exists(hashes):
             with open(hashes + ".tmp", "w") as out:
                 for number in range(max(0, anchor - 256), anchor):
@@ -131,6 +151,8 @@ def main():
             os.rename(hashes + ".tmp", hashes)
         command += ["--coil", os.path.expanduser(args.coil), "--overlay", os.path.expanduser(args.overlay), "--roots",
                     os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb)]
+        if persist:
+            command += ["--persist", persist, "--persist-every", str(args.persist_every)]
     for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
         command += ["--bootnode", enode]
     for enode in enodes(default_compose, "", ""):

@@ -82,7 +82,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".rootd"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".rootd", ".fpages", ".fstate", ".fjournal"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -396,6 +396,10 @@ impl Harness {
         assert!(self.state.root() == EMPTY_ROOT);
         assert!(self.state.account_trie().depth == 0);
         assert!(self.state.tracked_storage_tries() == 0);
+    }
+
+    fn state_pages(&self) -> usize {
+        self.state.frontier_pages()
     }
 
     fn finish(self) {
@@ -770,4 +774,57 @@ fn snapshot_mode(prefix: &[u8], mode: u32) {
         sysraw::file::fchmod(fd, mode).unwrap();
         sys::file::close(fd).unwrap();
     }
+}
+
+fn truncate_tail(prefix: &[u8], suffix: &[u8]) {
+    let name = path(prefix, suffix);
+    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+    let len = sysraw::file::size(fd).unwrap();
+    sys::file::ftruncate(fd, len - 1).unwrap();
+    sys::file::close(fd).unwrap();
+}
+
+#[test]
+fn persisted_frontier_resumes_after_crashes() {
+    let mut harness = Harness::new(70, 0x51de_0700, 1, 1);
+    let saved = prefix(71);
+    remove_files(saved.as_slice());
+    harness.block(6000, 0, 0, 0, 80, 0);
+    assert!(harness.state.account_trie().depth >= 3);
+    let full = harness.state.persist(saved.as_slice()).unwrap();
+    assert!(full == harness.state_pages());
+    let mut persisted_root = harness.state.root();
+    let mut round = 0u32;
+    while round < 9 {
+        harness.block(12, 30, 4, 50, 2, 1);
+        let root = harness.state.root();
+        let block = harness.state.block();
+        let fault = (round % 3) as u8;
+        let written = if fault == 0 {
+            harness.state.persist(saved.as_slice()).unwrap()
+        } else {
+            harness.state.persist_interrupted(saved.as_slice(), fault).unwrap()
+        };
+        assert!(written > 0 && written <= harness.state_pages());
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(resumed.root() == root && resumed.block() == block);
+        assert!(resumed.account_trie() == harness.state.account_trie());
+        assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
+        harness.state = resumed;
+        persisted_root = root;
+        round += 1;
+    }
+    harness.rebuild_matches();
+    harness.block(0, 1, 0, 0, 0, 0);
+    let small = harness.state.persist(saved.as_slice()).unwrap();
+    assert!(small > 0 && small * 4 < harness.state_pages() && small <= 3 * (harness.state.account_trie().depth + 1));
+    persisted_root = harness.state.root();
+    harness.block(12, 30, 4, 50, 2, 1);
+    harness.state.persist_interrupted(saved.as_slice(), 1).unwrap();
+    truncate_tail(saved.as_slice(), b".fjournal".as_slice());
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == persisted_root);
+    assert!(resumed.root() != harness.state.root());
+    remove_files(saved.as_slice());
+    harness.finish();
 }

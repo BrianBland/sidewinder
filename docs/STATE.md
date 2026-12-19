@@ -30,7 +30,7 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 - builder/poolsim: 887 blocks rebuild to exact hash.
 
 ## Known gaps
-- No end-to-end node: node executes from RPC state; needs coil backing, per-block rootd root, persistence, tip follow.
+- End-to-end node works over a coil overlay + rootd snapshot (200 mainnet blocks from 72131932, every state root verified, 30 blk/s incl. root+commit). Resumable (rootd incremental persist + coil unwind; kill -9 tested). 10,000 blocks 72131932..72141931 verified at 45 blk/s, 213 Mgas/s; root+commit 40% of wall. Missing: destroy+recreate in one block (follow::WipedAndRecreated), tip follow via clnet.
 - coil: density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
 - rootd keccak-bound; needs 8-way keccak and batched sub-frontier hashing.
 - secp256k1 recover still behind libsecp256k1; zstd behind reference.
@@ -38,8 +38,8 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 - sched: builder speculation slower than serial (nonce-chain aborts).
 
 ## Next
-1. rootd over the mainnet overlay: build once (arena >= ~30 GB: account frontier ~11 GB at depth 7 plus storage frontiers), snapshot frontier, per-block apply.
-2. node on coil overlay + rootd: execute blocks 72131932.. with state root checks, then follow tip via clnet. Senders are recovered by node::Recovery workers ahead of execution.
+1. Root+commit cost (40% of sync wall): profile rootd apply vs coil commit; keccak x8 for level hashing.
+2. Catch up to tip from 72131931, then follow tip via clnet. Mainnet rootd frontier: arena need 18.7 GB (account depth 7, 652k tracked storage tries), build ~40 min on 8 threads.
 3. Land ready patches one at a time (txpool on sched, clause stripping, keccak256_many, JIT block-boundary handoff).
 4. ISA kernels on the patched toolchain: 8-lane IFMA ecrecover behind recover_many, keccak x8 (vprolq), then ADX/VAES/SHA-NI model work.
 5. Pre-execute pool txs against predicted next state every 200 ms tick, keep RW-sets; block build = mostly validation.

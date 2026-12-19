@@ -10,6 +10,8 @@ pub const TAG_HASH: u8 = 32;
 const SNAPSHOT_MAGIC: u64 = 0x3154_4e4f_5246_4f43;
 const SNAPSHOT_HEADER: usize = 48;
 const CHUNK: usize = 1 << 20;
+pub const PAGE: usize = 4096;
+const META_ENTRY: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -25,6 +27,13 @@ pub struct Frontier {
     arena: HugeArena,
     used: usize,
     tries: Vec<Layout>,
+    touched: Vec<u64>,
+    sums: Vec<u64>,
+    sum: u64,
+}
+
+pub fn page_hash(index: usize, bytes: &[u8]) -> u64 {
+    checksum(bytes) ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
 }
 
 fn align(value: usize, to: usize) -> usize {
@@ -59,7 +68,9 @@ fn layout(depth: usize, base: usize) -> Layout {
 impl Frontier {
     pub fn new(capacity: usize, backing: PageBacking) -> Result<Frontier, Error> {
         let arena = io(HugeArena::starting_at(capacity, backing))?;
-        Ok(Frontier { arena, used: 0, tries: Vec::new() })
+        let mut touched = Vec::new();
+        touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
+        Ok(Frontier { arena, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0 })
     }
 
     pub fn populate(&self) -> Result<(), Error> {
@@ -92,6 +103,7 @@ impl Frontier {
         }
         self.used = shape.end;
         self.tries.push(shape);
+        self.touch(shape.base, shape.end - shape.base);
         Ok((self.tries.len() - 1) as u32)
     }
 
@@ -135,6 +147,8 @@ impl Frontier {
         bytes[at..at + len].copy_from_slice(&reference[0..len]);
         bytes[at + len..at + REF_SIZE].fill(0);
         bytes[shape.tags[depth] + index] = tag;
+        self.touch(at, REF_SIZE);
+        self.touch(shape.tags[depth] + index, 1);
         if depth > 0 {
             self.mark_dirty(trie, depth - 1, index >> 4);
         }
@@ -142,17 +156,17 @@ impl Frontier {
 
     pub fn mark_dirty(&mut self, trie: u32, depth: usize, index: usize) {
         let shape = self.tries[trie as usize];
-        let bytes = self.bytes_mut();
         let mut level = depth;
         let mut node = index;
         loop {
             let at = shape.dirty[level] + (node / 64) * 8;
-            let word = get_u64(bytes, at);
+            let word = get_u64(self.bytes(), at);
             let bit = 1u64 << (node % 64) as u32;
             if word & bit != 0 {
                 return;
             }
-            put_u64(bytes, at, word | bit);
+            put_u64(self.bytes_mut(), at, word | bit);
+            self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
             if level == 0 {
                 return;
             }
@@ -190,11 +204,216 @@ impl Frontier {
         }
     }
 
+    pub fn dirty_nodes(&self, trie: u32, depth: usize, out: &mut Vec<usize>, scratch: &mut Vec<usize>) {
+        out.clear();
+        let shape = &self.tries[trie as usize];
+        let bytes = self.bytes();
+        if get_u64(bytes, shape.dirty[0]) & 1 == 0 {
+            return;
+        }
+        out.push(0);
+        let mut level = 1usize;
+        while level <= depth {
+            scratch.clear();
+            let mut index = 0usize;
+            while index < out.len() {
+                let first = out[index] * 16;
+                let word = get_u64(bytes, shape.dirty[level] + (first / 64) * 8);
+                let mut bits = (word >> (first % 64) as u32) & 0xffff;
+                while bits != 0 {
+                    scratch.push(first + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+                index += 1;
+            }
+            std::mem::swap(out, scratch);
+            level += 1;
+        }
+    }
+
+    pub fn clear_nodes(&mut self, trie: u32, depth: usize, nodes: &[usize]) {
+        let base = self.tries[trie as usize].dirty[depth];
+        let mut index = 0usize;
+        while index < nodes.len() {
+            let at = base + (nodes[index] / 64) * 8;
+            let word = get_u64(self.bytes(), at) & !(1u64 << (nodes[index] % 64) as u32);
+            put_u64(self.bytes_mut(), at, word);
+            self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
+            index += 1;
+        }
+    }
+
     pub fn clear_dirty(&mut self, trie: u32, depth: usize) {
         let shape = self.tries[trie as usize];
         let words = ((1usize << (4 * depth)) + 63) / 64;
         let at = shape.dirty[depth];
         self.bytes_mut()[at..at + words * 8].fill(0);
+        self.touch(at, words * 8);
+    }
+
+    fn touch(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let mut page = at / PAGE;
+        let last = (at + len - 1) / PAGE;
+        while page <= last {
+            self.touched[page / 64] |= 1u64 << (page % 64) as u32;
+            page += 1;
+        }
+    }
+
+    pub fn pages_in_use(&self) -> usize {
+        (self.used + PAGE - 1) / PAGE
+    }
+
+    pub fn take_touched(&mut self) -> Vec<u32> {
+        let pages = self.pages_in_use();
+        let mut out: Vec<u32> = Vec::new();
+        let mut word = 0usize;
+        while word < self.touched.len() {
+            let mut bits = self.touched[word];
+            self.touched[word] = 0;
+            while bits != 0 {
+                let page = word * 64 + bits.trailing_zeros() as usize;
+                if page < pages {
+                    out.push(page as u32);
+                }
+                bits &= bits - 1;
+            }
+            word += 1;
+        }
+        out
+    }
+
+    pub fn page_sum(&self, index: usize) -> u64 {
+        self.sums[index]
+    }
+
+    pub fn page(&self, index: usize) -> &[u8] {
+        &self.bytes()[index * PAGE..index * PAGE + PAGE]
+    }
+
+    pub fn reseal(&mut self, pages: &[u32]) -> u64 {
+        let wanted = self.pages_in_use();
+        if self.sums.len() < wanted {
+            self.sums.resize(wanted, 0u64);
+        }
+        let mut index = 0usize;
+        while index < pages.len() {
+            let page = pages[index] as usize;
+            let fresh = page_hash(page, self.page(page));
+            self.sum ^= self.sums[page] ^ fresh;
+            self.sums[page] = fresh;
+            index += 1;
+        }
+        self.sum
+    }
+
+    pub fn seal_all(&mut self) -> u64 {
+        let wanted = self.pages_in_use();
+        self.sums.clear();
+        self.sums.resize(wanted, 0u64);
+        self.sum = 0;
+        let mut page = 0usize;
+        while page < wanted {
+            let fresh = page_hash(page, self.page(page));
+            self.sums[page] = fresh;
+            self.sum ^= fresh;
+            page += 1;
+        }
+        let mut word = 0usize;
+        while word < self.touched.len() {
+            self.touched[word] = 0;
+            word += 1;
+        }
+        self.sum
+    }
+
+    pub fn meta_len(&self) -> usize {
+        16 + self.tries.len() * META_ENTRY
+    }
+
+    pub fn meta(&self, out: &mut [u8]) {
+        put_u64(out, 0, self.used as u64);
+        put_u64(out, 8, self.tries.len() as u64);
+        let mut index = 0usize;
+        while index < self.tries.len() {
+            put_u64(out, 16 + index * META_ENTRY, self.tries[index].depth as u64);
+            put_u64(out, 24 + index * META_ENTRY, self.tries[index].base as u64);
+            index += 1;
+        }
+    }
+
+    pub fn write_pages(&self, fd: i32, pages: &[u32]) -> Result<(), Error> {
+        let mut index = 0usize;
+        while index < pages.len() {
+            let first = pages[index] as usize;
+            let mut end = first + 1;
+            index += 1;
+            while index < pages.len() && pages[index] as usize == end && end - first < CHUNK / PAGE {
+                end += 1;
+                index += 1;
+            }
+            write_all(fd, &self.bytes()[first * PAGE..end * PAGE], (first * PAGE) as u64)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_all_pages(&self, fd: i32) -> Result<(), Error> {
+        let end = self.pages_in_use() * PAGE;
+        let mut at = 0usize;
+        while at < end {
+            let len = if end - at < CHUNK { end - at } else { CHUNK };
+            write_all(fd, &self.bytes()[at..at + len], at as u64)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    pub fn from_pages(meta: &[u8], fd: i32, capacity: usize, backing: PageBacking, expected: u64) -> Result<Frontier, Error> {
+        let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
+        if meta.len() < 16 {
+            return Err(corrupt);
+        }
+        let used = get_u64(meta, 0) as usize;
+        let count = get_u64(meta, 8) as usize;
+        if meta.len() != 16 + count * META_ENTRY || used > capacity {
+            return Err(corrupt);
+        }
+        let mut frontier = Frontier::new(if capacity == 0 { 64 } else { capacity }, backing)?;
+        let mut index = 0usize;
+        while index < count {
+            let depth = get_u64(meta, 16 + index * META_ENTRY) as usize;
+            let base = get_u64(meta, 24 + index * META_ENTRY) as usize;
+            if depth > MAX_DEPTH || base != frontier.used {
+                return Err(corrupt);
+            }
+            let shape = layout(depth, base);
+            if shape.end > used {
+                return Err(corrupt);
+            }
+            frontier.used = shape.end;
+            frontier.tries.push(shape);
+            index += 1;
+        }
+        if frontier.used != used || frontier.pages_in_use() * PAGE > frontier.arena.len() {
+            return Err(corrupt);
+        }
+        let end = frontier.pages_in_use() * PAGE;
+        let mut at = 0usize;
+        while at < end {
+            let len = if end - at < CHUNK { end - at } else { CHUNK };
+            let bytes = frontier.bytes_mut();
+            if read_full(fd, &mut bytes[at..at + len], at as u64)? != len {
+                return Err(corrupt);
+            }
+            at += len;
+        }
+        if frontier.seal_all() != expected {
+            return Err(corrupt);
+        }
+        Ok(frontier)
     }
 
     pub fn save(&self, path_with_nul: &[u8], stamp: u64) -> Result<(), Error> {

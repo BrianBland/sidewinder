@@ -15,6 +15,9 @@ use trie::{encode_extension, NodeRef, EMPTY_ROOT};
 
 const SIDECAR_MAGIC: u64 = 0x3144_544f_4f52_5753;
 const SIDECAR_FIXED: usize = 120;
+const SIDECAR2_MAGIC: u64 = 0x3244_544f_4f52_5753;
+const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4454_4f52;
+const JOURNAL_HEADER: usize = 40;
 const TABLE_ENTRY: usize = 48;
 const FREE_ENTRY: usize = 8;
 const HASH_LANES: usize = 64;
@@ -46,6 +49,57 @@ fn key_order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
     } else {
         Ordering::Equal
     }
+}
+
+fn os<T>(result: Result<T, sys::Errno>) -> Result<T, Error> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(errno) => Err(Error::Store(coil::Error::Io(errno.0))),
+    }
+}
+
+fn open_file(prefix: &[u8], suffix: &[u8], flags: i64) -> Result<i32, Error> {
+    let name = path(prefix, suffix);
+    os(sys::file::openat(AT_FDCWD, name.as_slice(), flags | O_CLOEXEC, 0o644))
+}
+
+fn replace_file(prefix: &[u8], suffix: &[u8], data: &[u8]) -> Result<(), Error> {
+    let fd = open_file(prefix, suffix, O_RDWR | O_CREAT)?;
+    let mut result = os(sys::file::ftruncate(fd, 0));
+    if result.is_ok() {
+        result = stored(write_all(fd, data, 0));
+    }
+    if result.is_ok() {
+        result = os(sys::file::fsync(fd));
+    }
+    let _ = sys::file::close(fd);
+    result
+}
+
+fn read_file(prefix: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let fd = match open_file(prefix, suffix, O_RDONLY) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(None),
+    };
+    let len = match sysraw::file::size(fd) {
+        Ok(len) => len as usize,
+        Err(errno) => {
+            let _ = sys::file::close(fd);
+            return Err(Error::Store(coil::Error::Io(errno.0)));
+        }
+    };
+    let mut bytes = Vec::new();
+    bytes.resize(len, 0u8);
+    let read = read_full(fd, bytes.as_mut_slice(), 0);
+    let _ = sys::file::close(fd);
+    if stored(read)? != len {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some(bytes))
+}
+
+fn journal_sum(header: &[u8], indices: &[u8], side: &[u8], pages: u64) -> u64 {
+    checksum(&header[0..32]) ^ checksum(indices).rotate_left(3) ^ checksum(side).rotate_left(1) ^ pages.rotate_left(2)
 }
 
 fn stored<T>(result: Result<T, coil::Error>) -> Result<T, Error> {
@@ -339,6 +393,8 @@ struct Core {
     nodes: Vec<u8>,
     jobs: Vec<Job>,
     ready: Vec<(usize, NodeRef)>,
+    dirty: Vec<usize>,
+    scratch: Vec<usize>,
     free: Vec<Vec<u32>>,
     stats: Stats,
 }
@@ -575,13 +631,11 @@ impl Core {
             self.nodes.clear();
             self.jobs.clear();
             self.ready.clear();
-            let mut from = 0usize;
-            loop {
-                let index = match self.frontier.next_dirty(id, level, from) {
-                    Some(index) => index,
-                    None => break,
-                };
-                from = index + 1;
+            self.frontier.dirty_nodes(id, level, &mut self.dirty, &mut self.scratch);
+            let mut visit = 0usize;
+            while visit < self.dirty.len() {
+                let index = self.dirty[visit];
+                visit += 1;
                 let start = self.nodes.len();
                 let (kind, nibble) = {
                     let (tags, refs) = self.frontier.children(id, level, index);
@@ -604,7 +658,7 @@ impl Core {
                 store_ref(&mut self.frontier, id, level, index, &node, false);
                 at += 1;
             }
-            self.frontier.clear_dirty(id, level);
+            self.frontier.clear_nodes(id, level, self.dirty.as_slice());
         }
         Ok(())
     }
@@ -760,6 +814,8 @@ impl RootState {
                 nodes: Vec::new(),
                 jobs: Vec::new(),
                 ready: Vec::new(),
+                dirty: Vec::new(),
+                scratch: Vec::new(),
                 free,
                 stats: Stats::new(),
             },
@@ -1047,16 +1103,25 @@ impl RootState {
         }
         let name = path(prefix, b".frontier".as_slice());
         stored(self.core.frontier.save(name.as_slice(), self.block))?;
+        let out = self.sidecar(None);
+        replace_file(prefix, b".rootd".as_slice(), out.as_slice())
+    }
+
+    fn sidecar(&self, frontier_sum: Option<u64>) -> Vec<u8> {
         let mut free_count = 0usize;
         let mut depth = 0usize;
         while depth <= MAX_DEPTH {
             free_count += self.core.free[depth].len();
             depth += 1;
         }
+        let extra = match frontier_sum {
+            Some(_) => self.core.frontier.meta_len() + 8,
+            None => 0,
+        };
         let mut out = Vec::new();
-        out.resize(SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + 8, 0u8);
+        out.resize(SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + extra + 8, 0u8);
         let bytes = out.as_mut_slice();
-        put_u64(bytes, 0, SIDECAR_MAGIC);
+        put_u64(bytes, 0, if frontier_sum.is_some() { SIDECAR2_MAGIC } else { SIDECAR_MAGIC });
         put_u64(bytes, 8, self.block);
         bytes[16..48].copy_from_slice(self.root.as_slice());
         put_u64(bytes, 48, self.config.account_leaves);
@@ -1089,28 +1154,227 @@ impl RootState {
             }
             depth += 1;
         }
+        if let Some(frontier_sum) = frontier_sum {
+            let meta_len = self.core.frontier.meta_len();
+            self.core.frontier.meta(&mut bytes[at..at + meta_len]);
+            at += meta_len;
+            put_u64(bytes, at, frontier_sum);
+            at += 8;
+        }
         let sum = checksum(&bytes[0..at]);
         put_u64(bytes, at, sum);
-        let name = path(prefix, b".rootd".as_slice());
-        let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644) {
-            Ok(fd) => fd,
-            Err(errno) => return Err(Error::Store(coil::Error::Io(errno.0))),
+        out
+    }
+
+    pub fn persist(&mut self, prefix: &[u8]) -> Result<usize, Error> {
+        self.persist_with(prefix, 0)
+    }
+
+    pub fn persist_interrupted(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
+        let result = self.persist_with(prefix, fault);
+        self.poisoned = true;
+        result
+    }
+
+    fn persist_with(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let result = self.persist_inner(prefix, fault);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn persist_inner(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
+        RootState::redo_journal(prefix)?;
+        let has_state = match open_file(prefix, b".fstate".as_slice(), O_RDONLY) {
+            Ok(fd) => {
+                let _ = sys::file::close(fd);
+                true
+            }
+            Err(_) => false,
         };
-        let mut result = match sys::file::ftruncate(fd, 0) {
-            Ok(()) => Ok(()),
-            Err(errno) => Err(Error::Store(coil::Error::Io(errno.0))),
-        };
+        if !has_state {
+            let frontier_sum = self.core.frontier.seal_all();
+            let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR | O_CREAT)?;
+            let mut result = os(sys::file::ftruncate(fd, 0));
+            if result.is_ok() {
+                result = stored(self.core.frontier.write_all_pages(fd));
+            }
+            if result.is_ok() {
+                result = os(sys::file::fsync(fd));
+            }
+            let _ = sys::file::close(fd);
+            result?;
+            let side = self.sidecar(Some(frontier_sum));
+            replace_file(prefix, b".fstate".as_slice(), side.as_slice())?;
+            return Ok(self.core.frontier.pages_in_use());
+        }
+        let pages = self.core.frontier.take_touched();
+        let frontier_sum = self.core.frontier.reseal(pages.as_slice());
+        let side = self.sidecar(Some(frontier_sum));
+        let mut indices = Vec::new();
+        indices.resize(pages.len() * 8, 0u8);
+        let mut page_sums = 0u64;
+        let mut index = 0usize;
+        while index < pages.len() {
+            put_u64(indices.as_mut_slice(), index * 8, pages[index] as u64);
+            page_sums ^= self.core.frontier.page_sum(pages[index] as usize);
+            index += 1;
+        }
+        let mut header = [0u8; JOURNAL_HEADER];
+        put_u64(header.as_mut_slice(), 0, JOURNAL_MAGIC);
+        put_u64(header.as_mut_slice(), 8, self.block);
+        put_u64(header.as_mut_slice(), 16, pages.len() as u64);
+        put_u64(header.as_mut_slice(), 24, side.len() as u64);
+        let sum = journal_sum(header.as_slice(), indices.as_slice(), side.as_slice(), page_sums);
+        put_u64(header.as_mut_slice(), 32, sum);
+        let journal = open_file(prefix, b".fjournal".as_slice(), O_RDWR | O_CREAT)?;
+        let mut result = os(sys::file::ftruncate(journal, 0));
+        let data_at = (JOURNAL_HEADER + indices.len()) as u64;
         if result.is_ok() {
-            result = stored(write_all(fd, out.as_slice(), 0));
+            result = stored(write_all(journal, header.as_slice(), 0));
         }
         if result.is_ok() {
-            result = match sys::file::fsync(fd) {
-                Ok(()) => Ok(()),
-                Err(errno) => Err(Error::Store(coil::Error::Io(errno.0))),
-            };
+            result = stored(write_all(journal, indices.as_slice(), JOURNAL_HEADER as u64));
+        }
+        index = 0;
+        while result.is_ok() && index < pages.len() {
+            let page = pages[index] as usize;
+            result = stored(write_all(journal, self.core.frontier.page(page), data_at + (index * coil::frontier::PAGE) as u64));
+            index += 1;
+        }
+        if result.is_ok() {
+            result = stored(write_all(journal, side.as_slice(), data_at + (pages.len() * coil::frontier::PAGE) as u64));
+        }
+        if result.is_ok() {
+            result = os(sys::file::fsync(journal));
+        }
+        if result.is_ok() && fault == 1 {
+            let _ = sys::file::close(journal);
+            return Ok(pages.len());
+        }
+        if result.is_ok() {
+            result = self.apply_pages(prefix, pages.as_slice(), side.as_slice(), fault);
+        }
+        if result.is_ok() && fault == 2 {
+            let _ = sys::file::close(journal);
+            return Ok(pages.len());
+        }
+        if result.is_ok() {
+            result = os(sys::file::ftruncate(journal, 0));
+        }
+        if result.is_ok() {
+            result = os(sys::file::fsync(journal));
+        }
+        let _ = sys::file::close(journal);
+        result?;
+        Ok(pages.len())
+    }
+
+    fn apply_pages(&self, prefix: &[u8], pages: &[u32], side: &[u8], fault: u8) -> Result<(), Error> {
+        let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
+        let mut result = stored(self.core.frontier.write_pages(fd, pages));
+        if result.is_ok() {
+            result = os(sys::file::fsync(fd));
         }
         let _ = sys::file::close(fd);
-        result
+        result?;
+        if fault == 2 {
+            return Ok(());
+        }
+        replace_file(prefix, b".fstate".as_slice(), side)
+    }
+
+    fn redo_journal(prefix: &[u8]) -> Result<bool, Error> {
+        let bytes = match read_file(prefix, b".fjournal".as_slice())? {
+            Some(bytes) => bytes,
+            None => return Ok(false),
+        };
+        if bytes.len() < JOURNAL_HEADER || get_u64(bytes.as_slice(), 0) != JOURNAL_MAGIC {
+            return Ok(false);
+        }
+        let count = get_u64(bytes.as_slice(), 16) as usize;
+        let side_len = get_u64(bytes.as_slice(), 24) as usize;
+        let page = coil::frontier::PAGE;
+        if count > bytes.len() / page || side_len > bytes.len() {
+            return Ok(false);
+        }
+        let data_at = JOURNAL_HEADER + count * 8;
+        let side_at = data_at + count * page;
+        if side_at + side_len != bytes.len() {
+            return Ok(false);
+        }
+        let mut page_sums = 0u64;
+        let mut index = 0usize;
+        while index < count {
+            let at = get_u64(bytes.as_slice(), JOURNAL_HEADER + index * 8) as usize;
+            page_sums ^= coil::frontier::page_hash(at, &bytes[data_at + index * page..data_at + index * page + page]);
+            index += 1;
+        }
+        let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums);
+        if sum != get_u64(bytes.as_slice(), 32) {
+            return Ok(false);
+        }
+        let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
+        let mut result = Ok(());
+        index = 0;
+        while result.is_ok() && index < count {
+            let at = get_u64(bytes.as_slice(), JOURNAL_HEADER + index * 8) as usize;
+            result = stored(write_all(fd, &bytes[data_at + index * page..data_at + index * page + page], (at * page) as u64));
+            index += 1;
+        }
+        if result.is_ok() {
+            result = os(sys::file::fsync(fd));
+        }
+        let _ = sys::file::close(fd);
+        result?;
+        replace_file(prefix, b".fstate".as_slice(), &bytes[side_at..side_at + side_len])?;
+        replace_file(prefix, b".fjournal".as_slice(), &[])?;
+        Ok(true)
+    }
+
+    pub fn frontier_pages(&self) -> usize {
+        self.core.frontier.pages_in_use()
+    }
+
+    pub fn has_persisted(prefix: &[u8]) -> bool {
+        match open_file(prefix, b".fstate".as_slice(), O_RDONLY) {
+            Ok(fd) => {
+                let _ = sys::file::close(fd);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn resume(prefix: &[u8], config: Config) -> Result<RootState, Error> {
+        RootState::redo_journal(prefix)?;
+        let bytes = match read_file(prefix, b".fstate".as_slice())? {
+            Some(bytes) => bytes,
+            None => return Err(Error::Corrupt),
+        };
+        if bytes.len() < SIDECAR_FIXED + 8 || get_u64(bytes.as_slice(), 0) != SIDECAR2_MAGIC {
+            return Err(Error::Corrupt);
+        }
+        if checksum(&bytes[0..bytes.len() - 8]) != get_u64(bytes.as_slice(), bytes.len() - 8) {
+            return Err(Error::Corrupt);
+        }
+        let table_count = get_u64(bytes.as_slice(), 88) as usize;
+        let free_count = get_u64(bytes.as_slice(), 96) as usize;
+        let meta_at = SIDECAR_FIXED + table_count * TABLE_ENTRY + free_count * FREE_ENTRY;
+        let tries = get_u64(bytes.as_slice(), 112) as usize;
+        let meta_len = 16 + tries * 16;
+        if meta_at + meta_len + 16 != bytes.len() {
+            return Err(Error::Corrupt);
+        }
+        let frontier_sum = get_u64(bytes.as_slice(), meta_at + meta_len);
+        let fd = open_file(prefix, b".fpages".as_slice(), O_RDONLY)?;
+        let frontier = Frontier::from_pages(&bytes[meta_at..meta_at + meta_len], fd, config.arena_bytes, config.backing, frontier_sum);
+        let _ = sys::file::close(fd);
+        RootState::from_sidecar(bytes.as_slice(), stored(frontier)?, config)
     }
 
     pub fn load(prefix: &[u8], config: Config) -> Result<RootState, Error> {
@@ -1124,48 +1388,52 @@ impl RootState {
         let bytes = sidecar?;
         let name = path(prefix, b".frontier".as_slice());
         let (frontier, stamp) = stored(Frontier::load(name.as_slice(), config.arena_bytes, config.backing))?;
-        let block = get_u64(bytes.as_slice(), 8);
-        if stamp != block
-            || frontier.used() as u64 != get_u64(bytes.as_slice(), 104)
-            || frontier.tries() as u64 != get_u64(bytes.as_slice(), 112)
-        {
+        if stamp != get_u64(bytes.as_slice(), 8) {
+            return Err(Error::Corrupt);
+        }
+        RootState::from_sidecar(bytes.as_slice(), frontier, config)
+    }
+
+    fn from_sidecar(bytes: &[u8], frontier: Frontier, config: Config) -> Result<RootState, Error> {
+        let block = get_u64(bytes, 8);
+        if frontier.used() as u64 != get_u64(bytes, 104) || frontier.tries() as u64 != get_u64(bytes, 112) {
             return Err(Error::Corrupt);
         }
         let mut loaded = config;
-        loaded.account_leaves = get_u64(bytes.as_slice(), 48);
-        loaded.storage_leaves = get_u64(bytes.as_slice(), 56);
+        loaded.account_leaves = get_u64(bytes, 48);
+        loaded.storage_leaves = get_u64(bytes, 56);
         let mut state = RootState::around(loaded, frontier);
         state.block = block;
         state.root.copy_from_slice(&bytes[16..48]);
         let tries = state.core.frontier.tries() as u64;
         state.accounts = TrieState {
-            depth: get_u64(bytes.as_slice(), 64) as usize,
-            id: get_u64(bytes.as_slice(), 72) as u32,
-            count: get_u64(bytes.as_slice(), 80),
+            depth: get_u64(bytes, 64) as usize,
+            id: get_u64(bytes, 72) as u32,
+            count: get_u64(bytes, 80),
         };
         if state.accounts.depth > 0 && !state.owns(state.accounts.depth, state.accounts.id as u64, tries) {
             return Err(Error::Corrupt);
         }
-        let table_count = get_u64(bytes.as_slice(), 88) as usize;
-        let free_count = get_u64(bytes.as_slice(), 96) as usize;
+        let table_count = get_u64(bytes, 88) as usize;
+        let free_count = get_u64(bytes, 96) as usize;
         let mut at = SIDECAR_FIXED;
         let mut index = 0usize;
         while index < table_count {
             let mut key = [0u8; 32];
             key.copy_from_slice(&bytes[at..at + 32]);
-            let packed = get_u64(bytes.as_slice(), at + 32);
+            let packed = get_u64(bytes, at + 32);
             let depth = (packed >> 32) as usize;
             let id = packed & 0xffff_ffff;
             if depth == 0 || !state.owns(depth, id, tries) {
                 return Err(Error::Corrupt);
             }
-            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes.as_slice(), at + 40) });
+            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes, at + 40) });
             at += TABLE_ENTRY;
             index += 1;
         }
         index = 0;
         while index < free_count {
-            let packed = get_u64(bytes.as_slice(), at);
+            let packed = get_u64(bytes, at);
             let depth = (packed >> 32) as usize;
             let id = packed & 0xffff_ffff;
             if depth == 0 || !state.owns(depth, id, tries) {

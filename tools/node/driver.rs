@@ -179,6 +179,13 @@ struct CoilRun {
     store: coil::Store,
     roots: rootd::RootState,
     hashes: HashMap<u64, B256>,
+    stamps: HashMap<u64, u64>,
+    persist: String,
+    persist_every: u64,
+    last_persist: u64,
+    persist_nanos: u64,
+    persists: u64,
+    persisted_pages: u64,
     changes: coil::ChangeSet,
     account_reads: u64,
     storage_reads: u64,
@@ -193,12 +200,12 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize, arena_gb: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.backing = sysraw::PageBacking::Transparent;
     let started = now_ns();
-    let store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
+    let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
     root_config.account_leaves = 1;
@@ -206,9 +213,72 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, pool_gb: usize, arena_g
     root_config.arena_bytes = arena_gb << 30;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
-    let roots = rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot");
-    println!("I	coil	head	{}	roots_block	{}	open_ms	{}	roots_ms	{}", store.head().number, roots.block(), (opened - started) / 1_000_000, (now_ns() - opened) / 1_000_000);
-    CoilRun { store, roots, hashes: HashMap::new(), changes: coil::ChangeSet::new(), account_reads: 0, storage_reads: 0, code_reads: 0, commit_nanos: 0 }
+    let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes());
+    let roots = if resumed {
+        rootd::RootState::resume(persist.as_bytes(), root_config).expect("rootd persisted state")
+    } else {
+        rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot")
+    };
+    let loaded = now_ns();
+    let head = store.head().number;
+    assert!(head >= roots.block(), "coil head {} is behind rootd {}", head, roots.block());
+    while store.head().number > roots.block() {
+        store.unwind().expect("coil unwind to rootd block");
+    }
+    println!(
+        "I	coil	head	{}	roots_block	{}	resumed	{}	unwound	{}	open_ms	{}	roots_ms	{}",
+        store.head().number,
+        roots.block(),
+        resumed,
+        head - roots.block(),
+        (opened - started) / 1_000_000,
+        (loaded - opened) / 1_000_000
+    );
+    let block = roots.block();
+    CoilRun {
+        store,
+        roots,
+        hashes: HashMap::new(),
+        stamps: HashMap::new(),
+        persist: persist.to_string(),
+        persist_every: 512,
+        last_persist: block,
+        persist_nanos: 0,
+        persists: 0,
+        persisted_pages: 0,
+        changes: coil::ChangeSet::new(),
+        account_reads: 0,
+        storage_reads: 0,
+        code_reads: 0,
+        commit_nanos: 0,
+    }
+}
+
+fn coil_persist(run: &mut CoilRun) {
+    if run.persist.is_empty() || run.last_persist == run.roots.block() {
+        return;
+    }
+    let began = now_ns();
+    let mut numbers: Vec<u64> = run.hashes.keys().copied().collect();
+    numbers.sort();
+    let mut text = String::new();
+    for number in numbers {
+        text.push_str(&format!("{} 0x{} {}\n", number, hex(&run.hashes[&number]), run.stamps.get(&number).copied().unwrap_or(0)));
+    }
+    let name = format!("{}.hashes", run.persist);
+    let temporary = format!("{}.tmp", name);
+    {
+        let mut file = std::fs::File::create(&temporary).expect("hashes file");
+        file.write_all(text.as_bytes()).expect("hashes write");
+        file.sync_all().expect("hashes sync");
+    }
+    std::fs::rename(&temporary, &name).expect("hashes rename");
+    run.store.sync().expect("coil sync");
+    let pages = run.roots.persist(run.persist.as_bytes()).expect("rootd persist");
+    run.last_persist = run.roots.block();
+    run.persists += 1;
+    run.persisted_pages += pages as u64;
+    run.persist_nanos += now_ns() - began;
 }
 
 fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
@@ -240,8 +310,13 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
     match result {
         Ok(_) => {
             run.hashes.insert(header.number, *hash);
-            if header.number > 300 {
-                run.hashes.remove(&(header.number - 300));
+            run.stamps.insert(header.number, header.timestamp);
+            if header.number > 1100 {
+                run.hashes.remove(&(header.number - 1100));
+                run.stamps.remove(&(header.number - 1100));
+            }
+            if header.number - run.last_persist >= run.persist_every {
+                coil_persist(run);
             }
             Ok(report)
         }
@@ -271,6 +346,8 @@ fn main() {
     let mut pool_gb: usize = 4;
     let mut recover_threads: usize = 2;
     let mut arena_gb: usize = 48;
+    let mut persist = String::new();
+    let mut persist_every: u64 = 512;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -292,6 +369,8 @@ fn main() {
             "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
+            "--persist" => persist = value(),
+            "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
     }
@@ -304,7 +383,8 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, pool_gb, arena_gb);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb);
+        run.persist_every = persist_every;
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
         assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");
@@ -312,7 +392,11 @@ fn main() {
             let mut parts = line.split_whitespace();
             let number: u64 = parts.next().expect("number").parse().expect("number");
             run.hashes.insert(number, unhex32(parts.next().expect("hash")));
+            if let Some(stamp) = parts.next() {
+                run.stamps.insert(number, stamp.parse().expect("timestamp"));
+            }
         }
+        run.stamps.insert(anchor_number, config.head_timestamp);
         run.hashes.insert(anchor_number, anchor_hash);
         Some(run)
     };
@@ -505,6 +589,9 @@ fn main() {
             break;
         }
     }
+    if let Some(run) = coil_run.as_mut() {
+        coil_persist(run);
+    }
     let finished = now_ns();
     let mut overlay = state.take();
     println!("F\tanchor\t{}\t0x{}", anchor_number, hex(&anchor_hash));
@@ -530,6 +617,7 @@ fn main() {
     if let Some(run) = coil_run.as_mut() {
         println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
         println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
+        println!("F\tcoil_persist\tcount={} pages={} ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
         let stats = run.store.stats();
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes);

@@ -95,4 +95,12 @@ recovery: valid journal with seq>meta seq and matching images -> redo; else meta
 .code append-only: [hash 32][len u32][pad 4][checksum u64][bytes][pad8]
 frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (depth,base)|arena; per level d: 64-aligned 16^d refs(32B), 16^d tags(0 empty,1..31 inline len,32 hash), dirty bitmap
 ```
-Left: overlay squash (fold top into a new full store), background doubling + steal path, multi-thread sharing, group commit, frontier snapshot in checkpoint, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.
+Left: overlay squash (fold top into a new full store), background doubling + steal path, multi-thread sharing, group commit, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.
+
+## Frontier persistence (rootd)
+- Frontier tracks touched 4 KiB pages (set, mark_dirty, clear_nodes, create) and keeps per-page hashes h(index, bytes); integrity sum = XOR of page hashes, updated per persisted page.
+- Files at a persist prefix: `.fpages` payload addressed by arena offset; `.fstate` sidecar v2 (fixed fields, storage table, free lists, frontier meta = used|count|(depth,base)*, frontier sum, checksum); `.fjournal`.
+- persist: first time full (`.fpages` then `.fstate`, no `.fstate` = no snapshot). Then journal = header(magic|block|pages|side_len|sum) + page indices + page images + sidecar, fsync; apply pages + rewrite `.fstate`, fsync; truncate journal. Journal sum covers header, indices, sidecar and the XOR of page hashes, so torn journals are ignored and valid ones are redone idempotently on resume/persist.
+- Hierarchical dirty enumeration: a dirty node always has a dirty parent, so propagate expands dirty sets from level 0 down (O(dirty x depth)) and clears only visited bits instead of scanning and zeroing whole level bitmaps.
+- Node resume: rootd persists every N blocks after `Store::sync`; `<prefix>.hashes` (last 1100 number|hash|timestamp) is written before each persist. On start the persisted frontier loads and coil unwinds to the rootd block (head - rootd block <= N < undo_blocks).
+
