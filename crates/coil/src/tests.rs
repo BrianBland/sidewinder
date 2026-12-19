@@ -1221,6 +1221,88 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     remove_files(top.as_slice());
 }
 
+#[test]
+fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faults() {
+    let base = prefix(950);
+    let top = prefix(951);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+    let universe = universe(0x0e1b, 400);
+    let mut rng = Rng(9509);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.pool_pages = 128;
+    config.checkpoint_dirty_pages = 32;
+    let mut store = Store::create(base.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    while number <= 200 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    let before = digest(base.as_slice());
+    set_mode(base.as_slice(), 0o444);
+    let mut background = config;
+    background.checkpoint_background = true;
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+    let mut checkpoints = 0u64;
+    while number <= 560 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, if number <= 400 { 10 } else { 80 });
+        store.commit(&block_info(number), &mut changes).unwrap();
+        if number % 90 == 0 {
+            check(&mut store, &model, &universe, &mut rng);
+        }
+        if number % 120 == 0 {
+            checkpoints += store.stats().checkpoints;
+            drop(store);
+            store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+            assert_eq!(store.lsn(), number);
+            check(&mut store, &model, &universe, &mut rng);
+        }
+        number += 1;
+    }
+    checkpoints += store.stats().checkpoints;
+    assert!(checkpoints >= 10);
+    assert!(store.layered_pages() > 0);
+    drop(store);
+    for fault in [FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+        let mut manual = background;
+        manual.checkpoint_dirty_pages = 0;
+        manual.pool_pages = 2048;
+        manual.background_fault = fault;
+        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), manual).unwrap();
+        let first = number;
+        while number < first + 8 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        assert!(store.dirty_pages() > 4);
+        store.hold_checkpoints(true);
+        store.checkpoint_background().unwrap();
+        while number < first + 12 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        assert!(store.checkpointing());
+        store.hold_checkpoints(false);
+        assert_eq!(store.checkpoint_settle(), Err(Error::Injected));
+        drop(store);
+        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+        assert_eq!(store.lsn(), number - 1);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+    }
+    assert!(digest(base.as_slice()) == before);
+    set_mode(base.as_slice(), 0o644);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+}
+
 fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
     let mut changes = ChangeSet::new();
     let mut made = 0usize;
@@ -1475,6 +1557,7 @@ fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
         let mut model = empty_model();
         let mut changes = ChangeSet::new();
         let mut config = small_config();
+        config.pool_pages = 2048;
         config.background_fault = fault;
         let mut store = Store::create(prefix.as_slice(), config).unwrap();
         let mut number = 1u64;
@@ -1487,13 +1570,15 @@ fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
             number += 1;
         }
         assert!(store.dirty_pages() > 4);
+        store.hold_checkpoints(true);
         store.checkpoint_background().unwrap();
-        assert!(store.checkpointing());
         while number <= 30 {
             build_block(&mut rng, &mut model, &universe, &mut changes, 20);
             store.commit(&block_info(number), &mut changes).unwrap();
             number += 1;
         }
+        assert!(store.checkpointing());
+        store.hold_checkpoints(false);
         if fault == FAULT_NONE {
             store.checkpoint_settle().unwrap();
             assert_eq!(store.checkpoint_lsn(), 26);

@@ -205,6 +205,7 @@ pub struct Store {
     poisoned: bool,
     background: Option<Background>,
     staging: Vec<u8>,
+    hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Written {
@@ -908,6 +909,7 @@ impl Store {
             poisoned: false,
             background: None,
             staging: Vec::new(),
+            hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -2150,7 +2152,11 @@ impl Store {
         };
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&done);
+        let gate = std::sync::Arc::clone(&self.hold);
         let handle = std::thread::spawn(move || {
+            while gate.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let written = write_snapshot(snapshot);
             flag.store(true, std::sync::atomic::Ordering::Release);
             written
@@ -2207,6 +2213,10 @@ impl Store {
         self.wal_first = job.keep;
         self.pool.stats.checkpoints += 1;
         Ok(())
+    }
+
+    pub fn hold_checkpoints(&self, hold: bool) {
+        self.hold.store(hold, std::sync::atomic::Ordering::Release);
     }
 
     pub fn checkpoint_settle(&mut self) -> Result<(), Error> {
