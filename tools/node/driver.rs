@@ -259,6 +259,7 @@ struct CoilRun {
     miss_kinds: [u64; 6],
     exec_settle_mark: u64,
     phase: [u64; 6],
+    miss_mix: HashMap<Address, [u64; 4]>,
     probe_rounds: u32,
     probe_passes: u64,
     probe_misses: u64,
@@ -367,6 +368,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
         phase: [0u64; 6],
+        miss_mix: HashMap::new(),
         probe_rounds,
         probe_passes: 0,
         probe_misses: 0,
@@ -599,6 +601,9 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
             run.storage_reads += source.storage_reads;
             run.code_reads += source.code_reads;
             run.par_deferred += source.deferred;
+            for (address, kind) in source.missed.iter() {
+                run.miss_mix.entry(*address).or_insert([0u64; 4])[*kind as usize] += 1;
+            }
             run.par_waits += source.waits;
             run.par_wait_nanos += source.wait_nanos;
             run.par_inflight += source.inflight_at_wait;
@@ -1187,6 +1192,20 @@ fn main() {
         println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
+        let mut mix = [0u64; 4];
+        let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
+        for (_, counts) in ranked.iter() {
+            let mut kind = 0usize;
+            while kind < 4 {
+                mix[kind] += counts[kind];
+                kind += 1;
+            }
+        }
+        println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
+        ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
+        for (address, counts) in ranked.iter().take(25) {
+            println!("F\tmiss_top\t0x{}\tslots={}\tzero_slots={}\taccount={}", hex(address), counts[2], counts[3], counts[0] + counts[1]);
+        }
         let stats = run.store.stats();
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages);
         run.store.checkpoint_settle().expect("coil checkpoint settle");

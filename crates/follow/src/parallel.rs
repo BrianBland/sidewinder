@@ -32,12 +32,19 @@ pub struct CoilSource<'a> {
     pub polls: u64,
     pub inflight_nanos: u64,
     pub polled_nanos: u64,
+    pub missed: Vec<(Address, u8)>,
+    waiting: std::collections::HashSet<(Address, [u64; 4], bool)>,
     last_poll: u64,
 }
 
+pub const MISS_ACCOUNT: u8 = 0;
+pub const MISS_ACCOUNT_ABSENT: u8 = 1;
+pub const MISS_SLOT: u8 = 2;
+pub const MISS_SLOT_ZERO: u8 = 3;
+
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, last_poll: 0 }
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), waiting: std::collections::HashSet::new(), last_poll: 0 }
     }
 
     fn fail(&mut self, error: Error) {
@@ -52,11 +59,20 @@ impl<'a> Source for CoilSource<'a> {
         self.account_reads += 1;
         match self.store.poke_account(address) {
             Ok(Some(Some(value))) => {
+                if self.waiting.remove(&(*address, [0u64; 4], false)) {
+                    self.missed.push((*address, MISS_ACCOUNT));
+                }
                 Fetch::Ready(Some(Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash })))
             }
-            Ok(Some(None)) => Fetch::Ready(Some(None)),
+            Ok(Some(None)) => {
+                if self.waiting.remove(&(*address, [0u64; 4], false)) {
+                    self.missed.push((*address, MISS_ACCOUNT_ABSENT));
+                }
+                Fetch::Ready(Some(None))
+            }
             Ok(None) => {
                 self.deferred += 1;
+                self.waiting.insert((*address, [0u64; 4], false));
                 Fetch::Pending
             }
             Err(error) => {
@@ -69,9 +85,15 @@ impl<'a> Source for CoilSource<'a> {
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
         self.storage_reads += 1;
         match self.store.poke_storage(address, &slot.to_be_bytes()) {
-            Ok(Some(value)) => Fetch::Ready(Some(value)),
+            Ok(Some(value)) => {
+                if self.waiting.remove(&(*address, slot.0, true)) {
+                    self.missed.push((*address, if value == U256::ZERO { MISS_SLOT_ZERO } else { MISS_SLOT }));
+                }
+                Fetch::Ready(Some(value))
+            }
             Ok(None) => {
                 self.deferred += 1;
+                self.waiting.insert((*address, slot.0, true));
                 Fetch::Pending
             }
             Err(error) => {
