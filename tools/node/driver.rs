@@ -225,6 +225,7 @@ struct CoilRun {
     code_reads: u64,
     commit_nanos: u64,
     root_nanos: u64,
+    miss_kinds: [u64; 6],
     exec_settle_mark: u64,
     probe_rounds: u32,
     probe_passes: u64,
@@ -309,6 +310,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         code_reads: 0,
         commit_nanos: 0,
         root_nanos: 0,
+        miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
         probe_rounds,
         probe_passes: 0,
@@ -421,6 +423,11 @@ fn coil_block<N: evm::NativeSet>(run: &mut CoilRun, chain: &chainspec::ChainConf
         run.account_reads += backing.account_reads;
         run.storage_reads += backing.storage_reads;
         run.code_reads += backing.code_reads;
+        let mut kind = 0usize;
+        while kind < 6 {
+            run.miss_kinds[kind] += backing.misses[kind];
+            kind += 1;
+        }
         (report, diff)
     };
     if !report.verified() {
@@ -898,6 +905,7 @@ fn main() {
         println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
         let rs = run.roots.stats();
         println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
+        println!("F\texec_misses\taccount_present={} account_absent={} slot_nonzero={} slot_zero={} code={}", run.miss_kinds[0], run.miss_kinds[1], run.miss_kinds[2], run.miss_kinds[3], run.miss_kinds[4]);
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
         println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
