@@ -1004,6 +1004,26 @@ def emit_vectors(path, add_cases, mul_cases, pairing_cases, cap_cases):
         f.write("\n".join(lines) + "\n")
 
 
+def build_fp_cases():
+    rng = random.Random(0xF254)
+    edges = [0, 1, 2, P - 1, P - 2, (P - 1) // 2, (P + 1) // 2, 2**64 - 1, 2**64, 2**128 - 1, 2**192, 2**253, P - 2**64, P - 2**192]
+    pairs = [(a, b) for a in edges for b in edges]
+    for _ in range(300):
+        pairs.append((rng.randrange(P), rng.randrange(P)))
+    for _ in range(60):
+        pairs.append((P - 1 - rng.randrange(2**rng.randrange(1, 200)), rng.randrange(2**rng.randrange(1, 254))))
+    return [(a, b, a * b % P, (a + b) % P, (a - b) % P) for a, b in pairs]
+
+
+def emit_fp_cases(path, cases):
+    lines = ["", "pub const FP_CASES: &[([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32])] = &["]
+    for case in cases:
+        lines.append("    (" + ", ".join("[" + ", ".join("0x%02x" % x for x in value.to_bytes(32, "big")) + "]" for value in case) + "),")
+    lines.append("];")
+    with open(path, "a") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def main():
     check_hard_part_chain()
     check_subgroup_derivation()
@@ -1015,7 +1035,9 @@ def main():
     mul_cases = build_mul_cases(rng)
     pairing_cases = build_pairing_cases(rng)
     emit_vectors(os.path.join(src, "vectors.rs"), add_cases, mul_cases, pairing_cases, build_cap_cases())
-    print("add %d mul %d pairing %d" % (len(add_cases), len(mul_cases), len(pairing_cases)))
+    fp_cases = build_fp_cases()
+    emit_fp_cases(os.path.join(src, "vectors.rs"), fp_cases)
+    print("add %d mul %d pairing %d fp %d" % (len(add_cases), len(mul_cases), len(pairing_cases), len(fp_cases)))
 
 
 main()

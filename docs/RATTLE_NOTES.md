@@ -32,3 +32,12 @@ Facts about Rattle (commit in `toolchain/RATTLE_COMMIT`) that shape sidewinder's
 - **Missing: `vprolq`/`vprorq`** (keccak rotates must be shift+shift+ternlog, 3 ops for 1) and **`vpmadd52luq`/`vpmadd52huq` (IFMA)**. So warpseal's 52-bit IFMA field arithmetic can't be expressed today.
 - Options: (a) 32-bit-limb Montgomery on vpmuludq: 8 lanes, roughly 2× the instructions of IFMA. (b) Extend the x86 model and the assembly logic with IFMA and rotates in a toolchain patch set. The semantics are small, but they grow the trusted model. Decide once (a) has numbers.
 - Portable `Simd<u64, N>` has `mul` (low 64 bits) and no mul-high. Inspect what O3 emits for masked-32-bit products before relying on it.
+
+## Functional contracts on wave A code
+
+- A `.rs` file cannot hold `requires`/`ensures`, and a caller never sees a callee's body, so a functional theorem about a wave A function needs that function in a `.rt` module. `#![dialect(Rust)]` at the top of the `.rt` keeps Rust semantics (panicking overflow and indexing), so the body text is unchanged and no overflow goals appear.
+- `tools/rustc_check.py` compiles `src/lib.rs` with rustc, which cannot read clauses. Pattern tried for `hex::encode_into` (trial only, not landed; see `docs/PROOFS.md`): `#[cfg(feature = "rattle")] mod codec;` (`codec.rt`, contracts) and `#[cfg(not(feature = "rattle"))] mod standin;` (`standin.rs`, same body, no clauses), with `crate_features = ["rattle"]` on both Bazel rules. Cost: the body is duplicated, and rustc then tests the stand-in copy, not the proved one. A clause-stripping step in `rustc_check.py` would remove the duplicate.
+- A private `static` table in a `.rs` root is usable from a contracted `.rt` child (`use crate::TABLE;`), and an index into it reached the default tactic well enough, in a `.dev` trial, to match a spec that looks the same literal list up with `get_or`.
+- `while i < xs.len()` loops that push: state the invariant on the suffix, `out ++ spec (drop i xs) ≡ out0 ++ spec xs`, with ruleset `(with_elements, drop_next, drop_of_length-le, append_assoc, append-nil)`. No hand-written goal answers were needed for `hex::encode_into` in the `.dev` trial.
+- `bazel run //crates/NAME:NAME.dev` prints `NAME passes its trial` on success; that is not a verdict.
+- The `bazel` slot wrapper passes its lock descriptor to the Bazel server it starts, so an idle server keeps a slot for its whole idle time (300 s) and a queued command can wait ten minutes with no build running. `bazel shutdown` after each command frees the slot.

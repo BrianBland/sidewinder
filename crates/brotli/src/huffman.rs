@@ -134,6 +134,7 @@ pub fn build_complete(pool: &mut Vec<u32>, lengths: &[u8]) -> Result<usize, Erro
     Ok(base)
 }
 
+#[inline(always)]
 pub fn decode(pool: &[u32], base: usize, reader: &mut BitReader<'_>) -> Result<u32, Error> {
     if reader.count < 15 {
         reader.refill();

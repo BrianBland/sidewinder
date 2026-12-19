@@ -82,3 +82,4 @@ Each agent owns exactly the directories its task names. It touches nothing else,
 - Generate kernels from deterministic generator scripts (schedule + proof), autotune variants by measurement; never hand-maintain long asm.
 - Missing instructions/codegen go into the Rattle fork (`toolchain/` patch), validated byte-exact vs GNU as and differentially vs the CPU.
 - Every perf change records before/after (Rattle O3 proved, rustc release, best-known external) in the owning doc.
+- Binary-only crates (e.g. `evmbench`: `src/main.rs`, `rattle_binary`) are Rattle-gated only; omit them from `tools/rustc_check.py` arguments.

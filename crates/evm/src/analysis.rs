@@ -1,0 +1,101 @@
+use crate::opcode::OpInfo;
+
+pub const JUMPDEST_FLAG: u64 = 0x8000_0000_0000_0000;
+pub const GAS_MASK: u64 = 0x0000_00ff_ffff_ffff;
+pub const REQUIRED_SHIFT: u32 = 40;
+pub const GROWTH_SHIFT: u32 = 51;
+pub const HEIGHT_MASK: u64 = 0x7ff;
+const HEIGHT_CAP: i64 = 1025;
+
+pub struct Analysis {
+    starts: Vec<u64>,
+    ranks: Vec<u32>,
+    blocks: Vec<u64>,
+}
+
+impl Analysis {
+    #[inline]
+    pub fn lookup(&self, pc: usize) -> u64 {
+        let word_index = pc >> 6;
+        if word_index >= self.starts.len() {
+            return 0;
+        }
+        let word = self.starts[word_index];
+        let bit = 1u64 << ((pc & 63) as u32);
+        if (word & bit) == 0 {
+            return 0;
+        }
+        let below = (word & (bit - 1)).count_ones();
+        self.blocks[(self.ranks[word_index] + below) as usize]
+    }
+}
+
+#[inline]
+pub fn ends_block(op: u8) -> bool {
+    match op {
+        0x00 | 0x55 | 0x56 | 0x57 | 0x5a | 0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xfa | 0xfd | 0xff => true,
+        _ => false,
+    }
+}
+
+pub fn analyze(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Analysis {
+    let mut blocks: Vec<u64> = Vec::new();
+    let mut starts: Vec<u64> = Vec::new();
+    starts.resize(len / 64 + 1, 0u64);
+    let mut pc: usize = 0;
+    while pc < len {
+        let start = pc;
+        let mut gas: u64 = 0;
+        let mut height: i64 = 0;
+        let mut required: i64 = 0;
+        let mut growth: i64 = 0;
+        loop {
+            let op = padded[pc];
+            let info = table[op as usize];
+            if !info.valid {
+                pc += 1;
+                break;
+            }
+            gas += info.gas as u64;
+            let pops = info.pops as i64;
+            if pops - height > required {
+                required = pops - height;
+            }
+            height = height - pops + (info.pushes as i64);
+            if height > growth {
+                growth = height;
+            }
+            pc += 1;
+            if op >= 0x60 && op <= 0x7f {
+                pc += (op - 0x5f) as usize;
+            }
+            if ends_block(op) || pc >= len || padded[pc] == 0x5b {
+                break;
+            }
+        }
+        if gas > GAS_MASK {
+            gas = GAS_MASK;
+        }
+        if required > HEIGHT_CAP {
+            required = HEIGHT_CAP;
+        }
+        if growth > HEIGHT_CAP {
+            growth = HEIGHT_CAP;
+        }
+        let mut packed = gas | ((required as u64) << REQUIRED_SHIFT) | ((growth as u64) << GROWTH_SHIFT);
+        if padded[start] == 0x5b {
+            packed |= JUMPDEST_FLAG;
+        }
+        starts[start >> 6] |= 1u64 << ((start & 63) as u32);
+        blocks.push(packed);
+    }
+    let mut ranks: Vec<u32> = Vec::with_capacity(starts.len());
+    let mut seen: u32 = 0;
+    let mut word_index: usize = 0;
+    while word_index < starts.len() {
+        ranks.push(seen);
+        seen += starts[word_index].count_ones();
+        word_index += 1;
+    }
+    Analysis { starts, ranks, blocks }
+}

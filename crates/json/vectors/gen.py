@@ -280,6 +280,22 @@ def mutate(rng, data):
     return data[:low] + data[high:]
 
 
+WORD_BOUNDARY_SPECIALS = [
+    b"\x00",
+    b"\x1f",
+    b"\x20",
+    b"\x7f",
+    b"\\n",
+    b"\\",
+    b"\\x",
+    b"\x80",
+    b"\xc3\xa9",
+    b"\xc3",
+    b"\xff",
+    b'"',
+]
+
+
 def main():
     rng = random.Random(0x4A50)
     valid = {}
@@ -320,6 +336,10 @@ def main():
     for data in list(HAND_WRITTEN):
         for _ in range(3):
             classify(mutate(rng, data))
+
+    for special in WORD_BOUNDARY_SPECIALS:
+        for lead in range(18):
+            classify(b'"' + b"a" * lead + special + b"b" * 9 + b'"')
 
     lines = []
     lines.append("pub const VALID: &[(&[u8], &[u8], u8, usize)] = &[")

@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "evmbench",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/keccak",
+        "//crates/l1fee",
+        "//crates/native",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)

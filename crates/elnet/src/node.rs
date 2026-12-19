@@ -153,7 +153,40 @@ impl Config {
             sched: SchedConfig::new(),
         }
     }
+
+    pub fn base_sepolia(secret: &[u8; 32], seed: &[u8; 32]) -> Config {
+        let mut config = Config::base_mainnet(secret, seed);
+        let mut time_forks: Vec<u64> = Vec::new();
+        time_forks.extend_from_slice(&BASE_SEPOLIA_TIME_FORKS);
+        config.network_id = BASE_SEPOLIA_CHAIN_ID;
+        config.genesis_hash = BASE_SEPOLIA_GENESIS_HASH;
+        config.genesis_timestamp = BASE_SEPOLIA_GENESIS_TIMESTAMP;
+        config.time_forks = time_forks;
+        config.head_hash = BASE_SEPOLIA_GENESIS_HASH;
+        config.head_timestamp = BASE_SEPOLIA_GENESIS_TIMESTAMP;
+        config
+    }
 }
+
+pub const BASE_SEPOLIA_CHAIN_ID: u64 = 84532;
+pub const BASE_SEPOLIA_GENESIS_HASH: [u8; 32] = [
+    0x0d, 0xcc, 0x9e, 0x08, 0x9e, 0x30, 0xb9, 0x0d, 0xdf, 0xc5, 0x5b, 0xe9, 0xa3, 0x7d, 0xd1, 0x5b, 0xc5, 0x51, 0xae, 0xee, 0x99, 0x9d,
+    0x2e, 0x2b, 0x51, 0x41, 0x4c, 0x54, 0xea, 0xf9, 0x34, 0xe4,
+];
+pub const BASE_SEPOLIA_GENESIS_TIMESTAMP: u64 = 1_695_768_288;
+pub const BASE_SEPOLIA_TIME_FORKS: [u64; 11] = [
+    1_699_981_200,
+    1_708_534_800,
+    1_716_998_400,
+    1_723_478_400,
+    1_732_633_200,
+    1_744_905_600,
+    1_763_568_001,
+    1_776_708_000,
+    1_781_805_600,
+    1_790_186_400,
+    1_792_605_600,
+];
 
 struct Peer {
     conn: Conn,

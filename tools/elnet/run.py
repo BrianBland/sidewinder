@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -12,6 +14,7 @@ crates_dir = os.path.join(root, "crates")
 default_work = os.environ.get("SW_ELNET_DIR", "/tmp/sw-elnet")
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
+sepolia_rpc = os.environ.get("SW_BASE_SEPOLIA_RPC", "https://sepolia.base.org")
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
 
 
@@ -93,7 +96,7 @@ def build(work):
 
 def call(rpc, method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-    request = urllib.request.Request(rpc, body, {"content-type": "application/json"})
+    request = urllib.request.Request(rpc, body, {"content-type": "application/json", "user-agent": "elnet-crosscheck"})
     with urllib.request.urlopen(request, timeout=60) as response:
         out = json.load(response)
     if "error" in out:
@@ -101,28 +104,38 @@ def call(rpc, method, params):
     return out["result"]
 
 
-def batch_hashes(rpc, numbers):
+def batch_hashes(rpc, numbers, size=200, pause=0.0):
     out = {}
-    for at in range(0, len(numbers), 200):
-        chunk = numbers[at : at + 200]
+    for at in range(0, len(numbers), size):
+        time.sleep(pause)
+        chunk = numbers[at : at + size]
         body = json.dumps(
             [{"jsonrpc": "2.0", "id": n, "method": "eth_getBlockByNumber", "params": [hex(n), False]} for n in chunk]
         ).encode()
-        request = urllib.request.Request(rpc, body, {"content-type": "application/json"})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            for item in json.load(response):
-                block = item.get("result")
-                if block is not None:
-                    out[item["id"]] = (block["hash"][2:], len(block["transactions"]))
+        request = urllib.request.Request(rpc, body, {"content-type": "application/json", "user-agent": "elnet-crosscheck"})
+        items = None
+        for attempt in range(10):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    items = json.load(response)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code != 429:
+                    raise
+                time.sleep(5 * (attempt + 1))
+        for item in items or []:
+            block = item.get("result") if isinstance(item, dict) else None
+            if block is not None:
+                out[item["id"]] = (block["hash"][2:], len(block["transactions"]))
     return out
 
 
-def mainnet_bootnodes(path):
+def chain_bootnodes(path, sepolia):
     if not os.path.exists(path):
         return []
     text = open(path).read()
-    start = text.find("const MAINNET: ChainConfig")
-    end = text.find("const SEPOLIA: ChainConfig")
+    start = text.find("const SEPOLIA: ChainConfig" if sepolia else "const MAINNET: ChainConfig")
+    end = text.find("const DEVNET: ChainConfig" if sepolia else "const SEPOLIA: ChainConfig")
     return re.findall(r'"(enode://[0-9a-f]{128}@[0-9.]+:[0-9]+)"', text[start:end])
 
 
@@ -147,8 +160,11 @@ def main():
     parser.add_argument("--discover-only", type=int, default=0)
     parser.add_argument("--log", default="")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--sepolia", action="store_true")
     parser.add_argument("extra", nargs="*")
     args = parser.parse_args()
+    if args.sepolia and args.rpc == default_rpc:
+        args.rpc = sepolia_rpc
     driver = build(args.work)
     head = call(args.rpc, "eth_getBlockByNumber", ["latest", False])
     head_number = int(head["number"], 16)
@@ -166,6 +182,8 @@ def main():
         "--duration-ms",
         str(args.duration * 1000),
     ]
+    if args.sepolia:
+        command += ["--sepolia"]
     if args.discover_only:
         command += ["--discover-only-ms", str(args.discover_only * 1000)]
     else:
@@ -173,14 +191,14 @@ def main():
         if not args.no_anchor:
             command += ["--anchor", anchor]
     if not args.no_bootnodes:
-        for enode in mainnet_bootnodes(args.chains):
+        for enode in chain_bootnodes(args.chains, args.sepolia):
             command += ["--bootnode", enode]
-    if not args.no_trusted:
+    if not args.no_trusted and not args.sepolia:
         for enode in trusted_peers(args.compose):
             command += ["--peer", enode]
     command += args.extra
     print(f"range {first}..{last} ({args.count} blocks) local head {head_number}")
-    log = open(args.log, "w") if args.log else None
+    log = open(args.log, "w", buffering=1) if args.log else None
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     fetched = {}
     for line in process.stdout:
@@ -194,7 +212,7 @@ def main():
     process.wait()
     if args.discover_only:
         return
-    expected = batch_hashes(args.rpc, list(range(first, last + 1)))
+    expected = batch_hashes(args.rpc, list(range(first, last + 1)), 20, 1.0) if args.sepolia else batch_hashes(args.rpc, list(range(first, last + 1)))
     verified = 0
     mismatched = []
     missing = []

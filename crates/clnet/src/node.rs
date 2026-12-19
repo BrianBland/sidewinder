@@ -23,6 +23,10 @@ const MAX_CANDIDATES: usize = 4096;
 const TICK_INTERVAL_MS: u64 = 50;
 const MAX_SESSIONS: usize = 1024;
 const MAX_ADDRESS_PROBES: u32 = 4;
+pub const BASE_SEPOLIA_CHAIN_ID: u64 = 84532;
+pub const BASE_SEPOLIA_UNSAFE_BLOCK_SIGNER: [u8; 20] = [
+    0xb8, 0x30, 0xb9, 0x9c, 0x95, 0xea, 0x32, 0x30, 0x00, 0x39, 0x62, 0x4c, 0xb5, 0x67, 0xd3, 0x24, 0xd4, 0xb1, 0xd8, 0x3c,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
@@ -43,6 +47,7 @@ pub struct Config {
     pub dial_timeout_ms: u64,
     pub handshake_timeout_ms: u64,
     pub redial_backoff_ms: u64,
+    pub full_redial_ms: u64,
     pub max_backoff_ms: u64,
     pub stable_connection_ms: u64,
     pub lookup_interval_ms: u64,
@@ -71,6 +76,7 @@ impl Config {
             dial_timeout_ms: 8_000,
             handshake_timeout_ms: 15_000,
             redial_backoff_ms: 120_000,
+            full_redial_ms: 45_000,
             max_backoff_ms: 3_600_000,
             stable_connection_ms: 30_000,
             lookup_interval_ms: 2_000,
@@ -82,6 +88,14 @@ impl Config {
             relay: true,
             advertise_tcp_port: None,
         }
+    }
+
+    pub fn base_sepolia() -> Config {
+        let mut config = Config::base_mainnet();
+        config.chain_id = BASE_SEPOLIA_CHAIN_ID;
+        config.unsafe_signer = BASE_SEPOLIA_UNSAFE_BLOCK_SIGNER;
+        config.bootnodes = crate::bootnodes::parse(&crate::bootnodes::BASE_SEPOLIA);
+        config
     }
 }
 
@@ -865,7 +879,12 @@ impl Node {
             Some(candidate) => {
                 let entry = &mut self.candidates[candidate];
                 entry.active = false;
-                if reason != CloseReason::Duplicate {
+                let peer_full = established
+                    && reason == CloseReason::Protocol(Failure::RemoteGoAway)
+                    && now.mono_ms.saturating_sub(peer.started_ms) < self.config.stable_connection_ms;
+                if peer_full {
+                    entry.next_dial_ms = now.mono_ms.saturating_add(self.config.full_redial_ms);
+                } else if reason != CloseReason::Duplicate {
                     if established && now.mono_ms.saturating_sub(peer.started_ms) >= self.config.stable_connection_ms {
                         entry.failures = 0;
                     }

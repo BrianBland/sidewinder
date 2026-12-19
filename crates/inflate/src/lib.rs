@@ -23,6 +23,7 @@ pub enum Error {
 
 const ADLER_MODULUS: u32 = 65521;
 const ADLER_CHUNK: usize = 5552;
+const ADLER_EVEN_BYTES: u64 = 0x00FF_00FF_00FF_00FF;
 const ZLIB_METHOD_DEFLATE: u8 = 8;
 const ZLIB_MAX_WINDOW_BITS: u8 = 7;
 const ZLIB_PRESET_DICTIONARY: u8 = 0x20;
@@ -36,6 +37,19 @@ pub fn adler32(data: &[u8]) -> u32 {
         let mut end = at + ADLER_CHUNK;
         if end > total {
             end = total;
+        }
+        while at + 8 <= end {
+            let chunk = &data[at..at + 8];
+            let word =
+                u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let even = word & ADLER_EVEN_BYTES;
+            let odd = (word >> 8) & ADLER_EVEN_BYTES;
+            let sum = ((even + odd).wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32;
+            let weighted = ((even.wrapping_mul(0x0008_0006_0004_0002) >> 48)
+                + (odd.wrapping_mul(0x0007_0005_0003_0001) >> 48)) as u32;
+            high += 8 * low + weighted;
+            low += sum;
+            at += 8;
         }
         while at < end {
             low += data[at] as u32;

@@ -18,6 +18,7 @@ engine
 enr
 ethwire
 evm
+evmbench
 executor
 fastlz
 gossipsub

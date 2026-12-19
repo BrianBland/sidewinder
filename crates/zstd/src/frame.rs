@@ -7,7 +7,7 @@ use crate::fse::{
     MATCH_LENGTH_LOG, MAX_SYMBOLS, OFFSET_CODES, OFFSET_DEFAULT, OFFSET_LOG, entry_base, entry_bits, entry_symbol,
     read_description,
 };
-use crate::huffman::{HuffmanTable, decode_stream, read_table};
+use crate::huffman::{HuffmanTable, decode_four_streams, decode_stream, read_table};
 use crate::xxhash::xxh64;
 use crate::{le16, le32, le64};
 
@@ -135,7 +135,20 @@ fn append_match(target: &mut Target, offset: usize, length: usize) -> Result<(),
         let taken = if reach < remaining { reach } else { remaining };
         target.out.extend_from_slice(&target.history[from..from + taken]);
         remaining -= taken;
-        let mut source = target.frame_start;
+        if remaining == 0 {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Err(Error::Corrupt);
+    }
+    let from = target.out.len() - offset;
+    if offset >= remaining {
+        target.out.extend_from_within(from..from + remaining);
+        return Ok(());
+    }
+    if remaining < 64 {
+        let mut source = from;
         while remaining > 0 {
             let byte = target.out[source];
             target.out.push(byte);
@@ -144,17 +157,11 @@ fn append_match(target: &mut Target, offset: usize, length: usize) -> Result<(),
         }
         return Ok(());
     }
-    let from = target.out.len() - offset;
-    if offset >= remaining {
-        target.out.extend_from_within(from..from + remaining);
-        return Ok(());
-    }
-    let mut source = from;
     while remaining > 0 {
-        let byte = target.out[source];
-        target.out.push(byte);
-        source += 1;
-        remaining -= 1;
+        let span = target.out.len() - from;
+        let taken = if span < remaining { span } else { remaining };
+        target.out.extend_from_within(from..from + taken);
+        remaining -= taken;
     }
     Ok(())
 }
@@ -463,10 +470,13 @@ impl Decoder {
         let second_at = first_size;
         let third_at = second_at + second_size;
         let fourth_at = third_at + third_size;
-        decode_stream(table, &body[..second_at], quarter, &mut self.literals)?;
-        decode_stream(table, &body[second_at..third_at], quarter, &mut self.literals)?;
-        decode_stream(table, &body[third_at..fourth_at], quarter, &mut self.literals)?;
-        decode_stream(table, &body[fourth_at..], regenerated - quarter * 3, &mut self.literals)?;
+        decode_four_streams(
+            table,
+            [&body[..second_at], &body[second_at..third_at], &body[third_at..fourth_at], &body[fourth_at..]],
+            quarter,
+            regenerated - quarter * 3,
+            &mut self.literals,
+        )?;
         Ok(header_size + compressed)
     }
 

@@ -126,6 +126,9 @@ def main():
     parser.add_argument("--static-port", type=int, default=0)
     parser.add_argument("--no-relay", action="store_true")
     parser.add_argument("--listen-port", type=int, default=0)
+    parser.add_argument("--chain", type=int, default=8453)
+    parser.add_argument("--public-rpc", default="")
+    parser.add_argument("--no-local", action="store_true")
     args = parser.parse_args()
     driver = build(args.work)
     command = [
@@ -144,9 +147,11 @@ def main():
         "0" if args.no_relay else "1",
         "--listen-port",
         str(args.listen_port),
+        "--chain",
+        str(args.chain),
     ]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-    log = open(args.log, "w") if args.log else None
+    log = open(args.log, "w", buffering=1) if args.log else None
     blocks = []
     rejected = 0
     ignored = 0
@@ -227,11 +232,11 @@ def main():
     unavailable = 0
     for b in sample:
         source = "local"
-        found = block_hash(local_rpc, b["number"])
+        found = None if args.no_local else block_hash(local_rpc, b["number"])
         if found is None:
             source = "public"
             time.sleep(1.0)
-            found = block_hash(public_rpc, b["number"])
+            found = block_hash(args.public_rpc or public_rpc, b["number"])
         if found is None:
             unavailable += 1
             print(f"check {b['number']} unavailable")

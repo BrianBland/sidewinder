@@ -4,11 +4,10 @@ mod tests;
 mod vectors;
 
 const LIMB_MASK: u64 = 0x7ffffffffffff;
-const LIMB_MASK_WIDE: u128 = 0x7ffffffffffff;
 const TWICE_PRIME_LOW: u64 = 0xfffffffffffda;
 const TWICE_PRIME_HIGH: u64 = 0xffffffffffffe;
 const BASE_POINT: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const CURVE_CONSTANT: [u64; 5] = [121665, 0, 0, 0, 0];
+const CURVE_CONSTANT: u64 = 121665;
 
 fn word_at(bytes: &[u8; 32], at: usize) -> u64 {
     u64::from_le_bytes([
@@ -97,43 +96,76 @@ fn subtract(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
     ]
 }
 
-fn multiply(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
-    let a0 = a[0] as u128;
-    let a1 = a[1] as u128;
-    let a2 = a[2] as u128;
-    let a3 = a[3] as u128;
-    let a4 = a[4] as u128;
-    let b0 = b[0] as u128;
-    let b1 = b[1] as u128;
-    let b2 = b[2] as u128;
-    let b3 = b[3] as u128;
-    let b4 = b[4] as u128;
-    let b1_19 = b1 * 19;
-    let b2_19 = b2 * 19;
-    let b3_19 = b3 * 19;
-    let b4_19 = b4 * 19;
-    let c0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-    let c1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-    let c2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-    let c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-    let c4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+#[inline(always)]
+fn settle(c0: u128, c1: u128, c2: u128, c3: u128, c4: u128) -> [u64; 5] {
     let d1 = c1 + (c0 >> 51);
     let d2 = c2 + (d1 >> 51);
     let d3 = c3 + (d2 >> 51);
     let d4 = c4 + (d3 >> 51);
-    let e0 = (c0 & LIMB_MASK_WIDE) + 19 * (d4 >> 51);
-    let e1 = (d1 & LIMB_MASK_WIDE) + (e0 >> 51);
-    [
-        (e0 & LIMB_MASK_WIDE) as u64,
-        e1 as u64,
-        (d2 & LIMB_MASK_WIDE) as u64,
-        (d3 & LIMB_MASK_WIDE) as u64,
-        (d4 & LIMB_MASK_WIDE) as u64,
-    ]
+    let e0 = ((c0 as u64) & LIMB_MASK) + 19 * ((d4 >> 51) as u64);
+    let e1 = ((d1 as u64) & LIMB_MASK) + (e0 >> 51);
+    [e0 & LIMB_MASK, e1, (d2 as u64) & LIMB_MASK, (d3 as u64) & LIMB_MASK, (d4 as u64) & LIMB_MASK]
 }
 
+#[inline(always)]
+fn wide(a: u64, b: u64) -> u128 {
+    (a as u128) * (b as u128)
+}
+
+#[inline(always)]
+fn multiply(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let a4 = a[4];
+    let b0 = b[0];
+    let b1 = b[1];
+    let b2 = b[2];
+    let b3 = b[3];
+    let b4 = b[4];
+    let b1_19 = b1 * 19;
+    let b2_19 = b2 * 19;
+    let b3_19 = b3 * 19;
+    let b4_19 = b4 * 19;
+    let c0 = wide(a0, b0) + wide(a1, b4_19) + wide(a2, b3_19) + wide(a3, b2_19) + wide(a4, b1_19);
+    let c1 = wide(a0, b1) + wide(a1, b0) + wide(a2, b4_19) + wide(a3, b3_19) + wide(a4, b2_19);
+    let c2 = wide(a0, b2) + wide(a1, b1) + wide(a2, b0) + wide(a3, b4_19) + wide(a4, b3_19);
+    let c3 = wide(a0, b3) + wide(a1, b2) + wide(a2, b1) + wide(a3, b0) + wide(a4, b4_19);
+    let c4 = wide(a0, b4) + wide(a1, b3) + wide(a2, b2) + wide(a3, b1) + wide(a4, b0);
+    settle(c0, c1, c2, c3, c4)
+}
+
+#[inline(always)]
 fn square(a: &[u64; 5]) -> [u64; 5] {
-    multiply(a, a)
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let a4 = a[4];
+    let a0_2 = a0 * 2;
+    let a1_2 = a1 * 2;
+    let a3_19 = a3 * 19;
+    let a4_19 = a4 * 19;
+    let a3_38 = a3_19 * 2;
+    let a4_38 = a4_19 * 2;
+    let c0 = wide(a0, a0) + wide(a1, a4_38) + wide(a2, a3_38);
+    let c1 = wide(a0_2, a1) + wide(a2, a4_38) + wide(a3, a3_19);
+    let c2 = wide(a0_2, a2) + wide(a1, a1) + wide(a3, a4_38);
+    let c3 = wide(a0_2, a3) + wide(a1_2, a2) + wide(a4, a4_19);
+    let c4 = wide(a0_2, a4) + wide(a1_2, a3) + wide(a2, a2);
+    settle(c0, c1, c2, c3, c4)
+}
+
+#[inline(always)]
+fn scale_by_curve_constant(a: &[u64; 5]) -> [u64; 5] {
+    settle(
+        wide(a[0], CURVE_CONSTANT),
+        wide(a[1], CURVE_CONSTANT),
+        wide(a[2], CURVE_CONSTANT),
+        wide(a[3], CURVE_CONSTANT),
+        wide(a[4], CURVE_CONSTANT),
+    )
 }
 
 fn square_times(a: &[u64; 5], count: usize) -> [u64; 5] {
@@ -201,7 +233,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
         x3 = square(&add(&da, &cb));
         z3 = multiply(&x1, &square(&subtract(&da, &cb)));
         x2 = multiply(&aa, &bb);
-        z2 = multiply(&e, &add(&aa, &multiply(&CURVE_CONSTANT, &e)));
+        z2 = multiply(&e, &add(&aa, &scale_by_curve_constant(&e)));
     }
     swap_if(swapped, &mut x2, &mut x3);
     swap_if(swapped, &mut z2, &mut z3);

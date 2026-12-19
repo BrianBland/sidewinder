@@ -142,14 +142,73 @@ pub fn read_table(table: &mut HuffmanTable, bytes: &[u8], scratch: &mut FseTable
 
 pub fn decode_stream(table: &HuffmanTable, bytes: &[u8], count: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let mut reader = ReverseBits::new(bytes)?;
+    let base = out.len();
+    out.resize(base + count, 0);
+    let entries = table.entries.as_slice();
+    let width = table.max_bits;
     let mut decoded = 0;
     while decoded < count {
-        let entry = table.entries[reader.peek(table.max_bits) as usize];
+        let entry = entries[reader.peek(width) as usize];
         reader.consume((entry >> 8) as u32);
-        out.push(entry as u8);
+        out[base + decoded] = entry as u8;
         decoded += 1;
     }
     if !reader.finished() {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+pub fn decode_four_streams(
+    table: &HuffmanTable,
+    streams: [&[u8]; 4],
+    quarter: usize,
+    last: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if last > quarter {
+        return Err(Error::Corrupt);
+    }
+    let mut first = ReverseBits::new(streams[0])?;
+    let mut second = ReverseBits::new(streams[1])?;
+    let mut third = ReverseBits::new(streams[2])?;
+    let mut fourth = ReverseBits::new(streams[3])?;
+    let base = out.len();
+    out.resize(base + quarter * 3 + last, 0);
+    let entries = table.entries.as_slice();
+    let width = table.max_bits;
+    let second_base = base + quarter;
+    let third_base = second_base + quarter;
+    let fourth_base = third_base + quarter;
+    let mut decoded = 0;
+    while decoded < last {
+        let first_entry = entries[first.peek(width) as usize];
+        let second_entry = entries[second.peek(width) as usize];
+        let third_entry = entries[third.peek(width) as usize];
+        let fourth_entry = entries[fourth.peek(width) as usize];
+        first.consume((first_entry >> 8) as u32);
+        second.consume((second_entry >> 8) as u32);
+        third.consume((third_entry >> 8) as u32);
+        fourth.consume((fourth_entry >> 8) as u32);
+        out[base + decoded] = first_entry as u8;
+        out[second_base + decoded] = second_entry as u8;
+        out[third_base + decoded] = third_entry as u8;
+        out[fourth_base + decoded] = fourth_entry as u8;
+        decoded += 1;
+    }
+    while decoded < quarter {
+        let first_entry = entries[first.peek(width) as usize];
+        let second_entry = entries[second.peek(width) as usize];
+        let third_entry = entries[third.peek(width) as usize];
+        first.consume((first_entry >> 8) as u32);
+        second.consume((second_entry >> 8) as u32);
+        third.consume((third_entry >> 8) as u32);
+        out[base + decoded] = first_entry as u8;
+        out[second_base + decoded] = second_entry as u8;
+        out[third_base + decoded] = third_entry as u8;
+        decoded += 1;
+    }
+    if !first.finished() || !second.finished() || !third.finished() || !fourth.finished() {
         return Err(Error::Corrupt);
     }
     Ok(())

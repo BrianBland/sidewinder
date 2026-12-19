@@ -30,11 +30,11 @@ pub trait Database {
 
 `Journal` owns `HashMap<Address, Account>` with `Account { info, original_info, status flags (loaded/created/selfdestructed/touched/cold), storage: HashMap<U256, Slot { original, present, is_cold }> }`, transient storage, logs, the access-list warmth sets and an undo log of `JournalEntry` values with checkpoints. A revert pops entries back to the checkpoint. The journal records every `Database` read in a read set: (address, field) and (address, slot) with the value seen. That read set is the substrate for speculative parallel validation: validation compares values, not versions.
 
-## Interpreter (wave A)
-- One loop per frame: `loop { let op = code[pc]; match op { ... } }`. Stack is `[U256; 1024]` with `len`. Memory is `Vec<u8>` with a word-size counter and memory gas cached. Gas is a `u64` with a separate refund `i64`.
-- Gas is charged per op in wave A. Wave B adds per-basic-block static gas and stack batching (sound because every exceptional halt consumes all gas), plus fused superinstructions.
+## Interpreter (tier 1, see `docs/JIT.md`)
+- One loop per frame over raw bytecode with `pc`, `sp`, `gas` in locals. Stack is `[U256; 1024]` per frame window with masked indexing. Memory is one `Vec<u8>` shared by all frames with a per-frame base; expansion cost is computed only when memory grows.
+- Static gas and both stack bounds are checked once per basic block from `Bytecode::analysis` (cached per code hash object). Gas-observing ops (GAS, SSTORE, CALL and CREATE families) end their block, so gas is exact wherever it is observable. The same table is the JUMPDEST map.
 - CALL/CREATE: an explicit frame stack in a `Vec<Frame>` with no native recursion. Depth limit is 1024. The 63/64 rule, value-transfer stipend, cold/warm costs (EIP-2929), EIP-7702 delegation resolution (code `0xef0100 || address`), EIP-3860 initcode limits, EIP-170 code size, EIP-3541 `0xEF` prefix rejection, EIP-6780 SELFDESTRUCT, EIP-1153 transient storage, EIP-5656 MCOPY, EIP-7939 CLZ (Osaka), EIP-2200/3529 SSTORE.
-- Output: `ExecResult { status: Success|Revert|Halt(reason), gas_used, gas_refund, output, logs }` at the tx level.
+- Output: `ExecResult { status: Success|Revert|Halt(reason), gas_used, gas_refund, output, logs }` at the tx level. The halt reason inside a block may be an earlier one than a per-op interpreter would report; all exceptional halts are equivalent.
 
 ## Executor (OP/Base specifics)
 - Deposit (0x7E): no signature, mint to `from` first (persists even on failure), no nonce check, gas purchased at price 0 and not refunded (Regolith+), the system tx flag is unused after Regolith, and a failed deposit consumes its full gas limit and still increments the nonce. Receipt carries the deposit nonce and version.

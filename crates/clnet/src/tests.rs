@@ -488,3 +488,16 @@ fn relay_verifies_forwards_accepted_blocks_and_withholds_rejected_ones() {
         cluster.reactors[index].shutdown();
     }
 }
+
+#[test]
+fn sepolia_node_subscribes_the_sepolia_topic_and_takes_only_sepolia_records() {
+    let mut node = Node::new(Config::base_sepolia(), &[9u8; 32]).unwrap();
+    assert!(node.topic_count() == 1);
+    assert!(node.topic(0) == b"/optimism/84532/3/blocks".as_slice());
+    let sepolia = bootnodes::parse(&bootnodes::BASE_SEPOLIA);
+    let mainnet = bootnodes::parse(&bootnodes::BASE_MAINNET);
+    assert!(node.add_record(&sepolia[0]));
+    assert!(node.add_record(&sepolia[1]));
+    assert!(!node.add_record(&mainnet[0]));
+    assert!(node.candidate_count() == 2);
+}

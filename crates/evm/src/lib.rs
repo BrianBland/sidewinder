@@ -1,3 +1,4 @@
+mod analysis;
 mod auth;
 mod db;
 mod gas;

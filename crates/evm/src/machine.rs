@@ -577,18 +577,21 @@ impl Machine {
             if self.stack.len() < base + STACK_LIMIT {
                 self.stack.resize(base + STACK_LIMIT, U256::ZERO);
             }
-            let step = run(
-                &mut current,
-                &mut self.stack[base..base + STACK_LIMIT],
-                &mut self.memory,
-                self.return_data.as_slice(),
-                journal,
-                env,
-                &self.spec,
-                &self.table,
-                precompiles,
-                natives,
-            );
+            let step = match self.stack[base..base + STACK_LIMIT].first_chunk_mut::<1024>() {
+                Some(stack) => run(
+                    &mut current,
+                    stack,
+                    &mut self.memory,
+                    self.return_data.as_slice(),
+                    journal,
+                    env,
+                    &self.spec,
+                    &self.table,
+                    precompiles,
+                    natives,
+                ),
+                None => Step::Halt(HaltReason::StackOverflow),
+            };
             match step {
                 Step::Call(request) => {
                     let parent = parent_of(&current);

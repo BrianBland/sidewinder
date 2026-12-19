@@ -382,3 +382,17 @@ fn range_completes_with_silent_and_incomplete_peers() {
     assert!(seen.faults.len() == 0);
     assert!(silent.tcp_port() != 0);
 }
+
+#[test]
+fn sepolia_fork_id_matches_live_peer_status() {
+    let mut settings = Config::base_sepolia(&[5u8; 32], &[6u8; 32]);
+    settings.head_number = 73_630_523;
+    settings.head_timestamp = 1_797_647_000;
+    let node = Node::new(settings).unwrap();
+    let found = node.local_fork_id();
+    assert!(found.hash == [0xc6, 0x75, 0x7f, 0x44] && found.next == 0);
+    let mut early = Config::base_sepolia(&[5u8; 32], &[6u8; 32]);
+    early.head_timestamp = 1_792_605_599;
+    let before_denim = Node::new(early).unwrap().local_fork_id();
+    assert!(before_denim.hash != found.hash && before_denim.next == 1_792_605_600);
+}

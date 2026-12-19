@@ -12,20 +12,14 @@ impl<'a> BitReader<'a> {
         BitReader { input: input, position: position, buffer: 0, count: 0 }
     }
 
+    #[inline(always)]
     pub fn refill(&mut self) {
         let length = self.input.len();
         let at = self.position;
         if length - at >= 8 {
-            let word = u64::from_le_bytes([
-                self.input[at],
-                self.input[at + 1],
-                self.input[at + 2],
-                self.input[at + 3],
-                self.input[at + 4],
-                self.input[at + 5],
-                self.input[at + 6],
-                self.input[at + 7],
-            ]);
+            let chunk = &self.input[at..at + 8];
+            let word =
+                u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
             self.buffer |= word << self.count;
             self.position = at + (((63 - self.count) >> 3) as usize);
             self.count |= 56;
@@ -38,11 +32,13 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     pub fn consume(&mut self, width: u32) {
         self.buffer >>= width;
         self.count -= width;
     }
 
+    #[inline(always)]
     pub fn take(&mut self, width: u32) -> Result<u32, Error> {
         if self.count < width {
             self.refill();

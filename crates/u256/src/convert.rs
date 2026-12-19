@@ -21,42 +21,58 @@ impl U256 {
         }
     }
 
+    #[inline]
     pub fn from_be_bytes(bytes: &[u8; 32]) -> U256 {
-        let mut limbs = [0u64; 4];
-        let mut limb = 0usize;
-        while limb < 4 {
-            let start = (3 - limb) * 8;
-            let mut word = 0u64;
-            let mut offset = 0usize;
-            while offset < 8 {
-                word = (word << 8) | (bytes[start + offset] as u64);
-                offset += 1;
-            }
-            limbs[limb] = word;
-            limb += 1;
-        }
-        U256(limbs)
+        U256([
+            u64::from_be_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+            ]),
+            u64::from_be_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+            ]),
+            u64::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]]),
+            u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
+        ])
     }
 
+    #[inline]
     pub fn to_be_bytes(self) -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        let mut limb = 0usize;
-        while limb < 4 {
-            let start = (3 - limb) * 8;
-            let mut word = self.0[limb];
-            let mut offset = 8usize;
-            while offset > 0 {
-                offset -= 1;
-                bytes[start + offset] = word as u8;
-                word >>= 8;
-            }
-            limb += 1;
+        let a = self.0[3].to_be_bytes();
+        let b = self.0[2].to_be_bytes();
+        let c = self.0[1].to_be_bytes();
+        let d = self.0[0].to_be_bytes();
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], c[0], c[1],
+            c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        ]
+    }
+
+    #[inline]
+    pub fn from_be_window(window: &[u8; 32], count: usize) -> U256 {
+        let full = U256::from_be_bytes(window);
+        if count >= 32 {
+            full
+        } else {
+            full.shr_bits(((32 - count) * 8) as u32)
         }
-        bytes
     }
 
     pub fn from_be_slice(bytes: &[u8]) -> U256 {
         let length = bytes.len();
+        if length == 32 {
+            return U256([
+                u64::from_be_bytes([
+                    bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+                ]),
+                u64::from_be_bytes([
+                    bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+                ]),
+                u64::from_be_bytes([
+                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                ]),
+                u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
+            ]);
+        }
         let used = if length > 32 { 32 } else { length };
         let mut limbs = [0u64; 4];
         let mut index = 0usize;

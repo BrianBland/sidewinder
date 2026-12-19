@@ -35,6 +35,18 @@ Machine-oriented snapshot. Overwrite the "now" sections each session.
 - Rattle: all 66 crates build+prove+pass. Unproved: sysraw, uring, coil only (UNPROVED.md).
 - rootd (synthetic 4M acct / 6M slots, scalar keccak, 1 thread): 40 acct/500 slot blocks apply p50 10.3 ms p99 12.9; 150/1000 p50 24.2 ms; full-rebuild equals incremental; randomized model tests vs HashBuilder. NOT mainnet-verified.
 
+- evm: block-analysed interpreter (per-block static gas + stack bounds, cached jumpdest/block table, fast PUSH/byte conversions): instr/gas 9.44->6.99 rustc, 8.26->5.55 Rattle O3; window Mgas/s rustc 1231->1613, Rattle O3 1265->1445 (loaded box). EEST 55233/55233 + 40161/40161, replay 1887/1887 on final tree. crates/evmbench + tools/bench. docs/JIT.md.
+- net: clnet full-peer 45 s redial -> median 8 peers (max 19); 31 min mainnet soak 9305/9305 blocks, 0 gaps, 0 bad sigs, all match public RPC; elnet backfill 100k blocks in 83 s; Base Sepolia (chain 84532, signer 0xb830b99c..., fork id c6757f44/0) elnet 6000/6000 + clnet 6355 consecutive. Open: dial rate ~3/s needs jitter/backoff above 8 peers. docs/NET.md.
+- codecs: scalar fast paths (bulk refill, interleaved Huffman, doubling match copy, word-at-a-time checksums): rustc zstd 1.1-1.5x, inflate 1.4-1.7x, brotli 1.5x, json 1.8x; zstd offset-0 OOB fixed. No AVX-512 kernels yet (reference zstd still 2.7x faster).
+- x25519 1.87x (5x51 dedicated squaring; ~= OpenSSL on this box), Poly1305 1.5x (3x44 limbs), ChaCha20 locals; bn254 field oracle vectors.
+
+## Parked patches (not merged; rebase before landing)
+- /tmp/claude-1000/patch-jit.patch: tier-1 x86-64 JIT (crates/jit, sysraw ExecArena, evm Tier hooks). Exact vs interpreter on EEST both suites, replay 1887/1887, 8000-program fuzzer, encoder vs GNU as (53 forms); 8.1x on inline-only loops, ~1x on memory-heavy code. Conflicts with the new block-analysed interpreter loop: rebase hooks onto it; never Rattle-built.
+- /tmp/claude-1000/patch-j.patch: crates/txpool (+ elnet tx gossip, poolsim feed). insert 557k tx/s, best-iter 263 ns/tx, prepare ~10k tx/s/core (ecrecover-bound). Live Base public gossip: 0 announcements from 16-41 peers (sequencer mempool private). Conflicts with sched in poolsim driver argv + elnet tests.
+- /tmp/claude-1000/patch-k-hex-unverified.patch: first functional-correctness contract (hex::encode_into vs spec), trial-checked only. Needs a clause-stripping step in rustc_check.py (design decision) before the pattern spreads. docs/PROOFS.md has statuses.
+- ~/work/rattle-fork.patch: 19 AVX-512 mnemonics in the asm model (vprol/vpror[v]{d,q}, vpshl/rd[v]{d,q}, vpmadd52{l,h}uq, vpmultishiftqb), encoding vs gas 1140 cases, semantics vs CPU 11,400 cases 0 mismatches; compiler bootstrap was in stage 2 (rerun: `nice ./bootstrap.sh ~/work/prior/rattle/rattle/build/rattle` in ~/work/rattle-fork/rattle with nightly-2026-08-15 first in PATH). Refinement proof cases, ADX/SHA-NI/VAES/CLMUL/GFNI and zmm codegen not done. Do not adopt until bootstrap + tests pass. ~/work/rattle-fork/SIDEWINDER_ISA.md.
+- Import: third attempt was running at 19:25 (79/256 shards); writes ~/work/coil/mainnet-72131931.READY only if coil root == header root. Do not open the store before READY (Store::open formats a prefix without .meta).
+
 ## RATTLE_PERF (docs/RATTLE_PERF.md)
 - ns/op Rattle O3 vs rustc native: keccak_f1600 164.9 vs 172.0; keccak256 1088 B 1530 vs 2400; u256 mul_full 4.90 vs 4.34; div 256/247 16.9 vs 25.5; mulmod 63.8 vs 56.6; secp Fe mul 14.5 vs 11.5; recover 47,993 vs 35,549.
 - FFI adapter ~1.2 ns/call. Checks in hot kernels ~free. r14/r15 reserved (13 GPRs). Emits mulx/rorx/andn/shlx/lzcnt/bswap; never adcx/adox; u128 wrapping_sub borrow = 40 insns vs 26 for borrowing_sub; mul_wide/reduce_wide not inlined (`#[inline(always)]` -> recover 41.7 us).
@@ -90,3 +102,10 @@ Worktrees under `$S=/tmp/claude-1000/-home-brian--t3-scratch-2026-12-18-we-need-
 4. Import: inspect `tail ~/work/coil/run-72131931.out`, `ls ~/work/coil/mainnet-72131931`; resume via `tools/import/` (see crates/import); memory-bounded (<12 GB RSS, nice). Write `~/work/coil/mainnet-72131931.READY` with verified root (expect 0x76c660a97c385e0005082b2fc7a84cb41332f676aa286e60f88b62ce24de9262).
 5. rootd mainnet bench (after READY): `python3 -I tools/rootd/run.py bench --store ~/work/coil/mainnet-72131931/coil --header 72131931 --account-leaves 1 --storage-leaves 8 --account-hint 733000000 --split 10 --blocks 100 --verify 2` (keep `--threads` low; each worker opens own pool+arena).
 6. Rattle fork: `ls ~/work/rattle-fork.patch ~/work/rattle-fork/rattle/build/rattle ~/work/rattle-fork/SIDEWINDER_ISA.md`; trial by pointing a worktree's `toolchain/rattle` at `~/work/rattle-fork` and running the full gate.
+
+## Ready patches (rustc stand-in green, Rattle not yet run; apply onto main then gate)
+- /tmp/claude-1000/next-txpool.patch: txpool rebased onto sched (poolsim driver argv: 12 gas_cap, 13 parallel, 14 budget_percent, 15 txpool|direct). Supersedes patch-j.
+- /tmp/claude-1000/next-recov.patch: executor `recover_senders` batches all block senders through secp256k1::recover_many; same error semantics/index; node sync inherits it. sched still per-tx.
+- /tmp/claude-1000/next-dial.patch: clnet per-peer exponential backoff (45 s -> 15 min, deterministic FNV jitter), global token-bucket dial budget (1/s, burst 8, all outbound dials), pause full-peer redial at >=12 peers until <8. Includes net patch (already on main) context.
+- /tmp/claude-1000/next-strip.patch: tools/rustc_check.py strips Rattle clause syntax from `.rt` Rust-dialect modules, so one source is proved and rustc-tested; hex `encode_into` contract with no duplicate standin.
+- Pending at write time: next-jit.patch (JIT rebased on block-analysed interpreter), next-kmany.patch (keccak256_many 4-lane), next-roopen.patch (coil open-fails-without-meta + open_read_only).

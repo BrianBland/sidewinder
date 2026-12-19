@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use u256::U256;
 
-use crate::gas::{memory_cost, COLD_ACCOUNT_ACCESS, MEMORY_LIMIT, WARM_ACCESS};
+use crate::gas::{COLD_ACCOUNT_ACCESS, WARM_ACCESS};
 use crate::journal::{Checkpoint, Journal};
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::types::{Address, Bytecode, Database, HaltReason};
@@ -66,32 +66,6 @@ pub enum Step {
     Halt(HaltReason),
     Call(CallRequest),
     Create(CreateRequest),
-}
-
-pub fn memory_region(frame: &mut Frame, memory: &mut Vec<u8>, offset: U256, len: U256) -> Option<(usize, usize)> {
-    if len.is_zero() {
-        return Some((frame.memory_base, 0));
-    }
-    if !len.fits_u64() || !offset.fits_u64() {
-        return None;
-    }
-    let offset_low = offset.low_u64();
-    let len_low = len.low_u64();
-    if offset_low > MEMORY_LIMIT || len_low > MEMORY_LIMIT {
-        return None;
-    }
-    let end = offset_low + len_low;
-    let current = (memory.len() - frame.memory_base) as u64;
-    if end > current {
-        let new_words = (end + 31) / 32;
-        let cost = memory_cost(new_words) - memory_cost(current / 32);
-        if frame.gas < cost {
-            return None;
-        }
-        frame.gas -= cost;
-        memory.resize(frame.memory_base + ((new_words * 32) as usize), 0u8);
-    }
-    Some((frame.memory_base + (offset_low as usize), len_low as usize))
 }
 
 pub fn copy_padded(memory: &mut Vec<u8>, dest: usize, len: usize, source: &[u8], source_offset: U256) {

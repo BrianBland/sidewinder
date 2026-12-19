@@ -241,12 +241,25 @@ fn copy_from_output(output: &mut Vec<u8>, limit: usize, distance: usize, length:
     let room = if limit > produced { limit - produced } else { 0 };
     let allowed = if length < room { length } else { room };
     make_room(output, allowed, limit);
-    let mut source = produced - distance;
-    let end = source + allowed;
-    while source < end {
-        let byte = output[source];
-        output.push(byte);
-        source += 1;
+    let from = produced - distance;
+    if distance >= allowed {
+        output.extend_from_within(from..from + allowed);
+    } else if allowed < 32 || distance == 0 {
+        let mut source = from;
+        let end = source + allowed;
+        while source < end {
+            let byte = output[source];
+            output.push(byte);
+            source += 1;
+        }
+    } else {
+        let mut remaining = allowed;
+        while remaining > 0 {
+            let span = output.len() - from;
+            let taken = if span < remaining { span } else { remaining };
+            output.extend_from_within(from..from + taken);
+            remaining -= taken;
+        }
     }
     if allowed < length {
         return Err(Error::OutputLimit);

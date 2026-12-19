@@ -24,10 +24,11 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
         let mut third = seed;
         let mut fourth = seed.wrapping_sub(PRIME_1);
         while at + 32 <= length {
-            first = round(first, le64(data, at));
-            second = round(second, le64(data, at + 8));
-            third = round(third, le64(data, at + 16));
-            fourth = round(fourth, le64(data, at + 24));
+            let block = &data[at..at + 32];
+            first = round(first, le64(block, 0));
+            second = round(second, le64(block, 8));
+            third = round(third, le64(block, 16));
+            fourth = round(fourth, le64(block, 24));
             at += 32;
         }
         hash = first

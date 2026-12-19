@@ -138,6 +138,7 @@ pub fn build(lengths: &[u8], root: u32, table: &mut [u32]) -> Result<(), Error> 
     Ok(())
 }
 
+#[inline(always)]
 pub fn decode(table: &[u32], root: u32, reader: &mut BitReader<'_>) -> Result<u32, Error> {
     let root_mask = (1u64 << root) - 1;
     let mut entry = table[(reader.buffer & root_mask) as usize];

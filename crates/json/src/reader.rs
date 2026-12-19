@@ -11,6 +11,12 @@ const COUNT_SHIFT: u32 = 4;
 const COUNT_UNIT: u32 = 0x10;
 const COUNT_LIMIT: u32 = 0xffff_fff0;
 
+const WORD_OF_ONES: u64 = 0x0101_0101_0101_0101;
+const WORD_OF_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+const WORD_OF_SPACES: u64 = 0x2020_2020_2020_2020;
+const WORD_OF_QUOTES: u64 = 0x2222_2222_2222_2222;
+const WORD_OF_BACKSLASHES: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
 const TAG_NULL: u32 = 0;
 const TAG_FALSE: u32 = 1;
 const TAG_TRUE: u32 = 2;
@@ -124,6 +130,25 @@ fn scan_string(input: &[u8], start: usize) -> Result<Text, Error> {
     let mut position = start;
     let mut escaped = false;
     while position < input.len() {
+        while position + 8 <= input.len() {
+            let chunk = &input[position..position + 8];
+            let word =
+                u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let quote = word ^ WORD_OF_QUOTES;
+            let backslash = word ^ WORD_OF_BACKSLASHES;
+            let stop = (word
+                | (word.wrapping_sub(WORD_OF_SPACES) & !word)
+                | (quote.wrapping_sub(WORD_OF_ONES) & !quote)
+                | (backslash.wrapping_sub(WORD_OF_ONES) & !backslash))
+                & WORD_OF_HIGH_BITS;
+            if stop != 0 {
+                break;
+            }
+            position += 8;
+        }
+        if position >= input.len() {
+            break;
+        }
         let byte = input[position];
         if byte == b'"' {
             return Ok(Text { close: position, escaped });

@@ -2,6 +2,9 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 use u256::U256;
 
+use crate::analysis::{analyze, Analysis};
+use crate::opcode::OpInfo;
+
 pub type Address = [u8; 20];
 pub type B256 = [u8; 32];
 
@@ -45,29 +48,8 @@ pub trait Database {
 pub struct Bytecode {
     padded: Vec<u8>,
     len: usize,
-    jumpdests: OnceCell<Vec<u64>>,
-}
-
-fn analyze_jumpdests(padded: &[u8], len: usize) -> Vec<u64> {
-    let mut table: Vec<u64> = Vec::new();
-    table.resize(len / 64 + 1, 0u64);
-    let mut pc: usize = 0;
-    while pc < len {
-        let op = padded[pc];
-        if op == 0x5b {
-            table[pc / 64] |= 1u64 << ((pc % 64) as u32);
-            pc += 1;
-        } else if op >= 0x60 && op <= 0x7f {
-            pc += ((op - 0x5f) as usize) + 1;
-        } else {
-            pc += 1;
-        }
-    }
-    table
-}
-
-fn table_bit(table: &Vec<u64>, target: usize) -> bool {
-    ((table[target / 64] >> ((target % 64) as u32)) & 1) == 1
+    analysis: OnceCell<Analysis>,
+    analysis_clz: OnceCell<Analysis>,
 }
 
 impl Bytecode {
@@ -76,7 +58,7 @@ impl Bytecode {
         let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
         padded.extend_from_slice(code);
         padded.resize(len + CODE_PADDING, 0u8);
-        Bytecode { padded, len, jumpdests: OnceCell::new() }
+        Bytecode { padded, len, analysis: OnceCell::new(), analysis_clz: OnceCell::new() }
     }
 
     pub fn empty() -> Bytecode {
@@ -99,19 +81,9 @@ impl Bytecode {
         &self.padded[0..self.len]
     }
 
-    pub fn is_jumpdest(&self, target: usize) -> bool {
-        if target >= self.len {
-            return false;
-        }
-        match self.jumpdests.get() {
-            Some(table) => table_bit(table, target),
-            None => {
-                let table = analyze_jumpdests(self.padded.as_slice(), self.len);
-                let hit = table_bit(&table, target);
-                let _ = self.jumpdests.set(table);
-                hit
-            }
-        }
+    pub(crate) fn analysis(&self, table: &[OpInfo; 256], clz: bool) -> &Analysis {
+        let cell = if clz { &self.analysis_clz } else { &self.analysis };
+        cell.get_or_init(|| analyze(self.padded.as_slice(), self.len, table))
     }
 
     pub fn delegation_target(&self) -> Option<Address> {

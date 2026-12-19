@@ -60,6 +60,16 @@ fn main() {
             "--head-timestamp" => config.head_timestamp = value().parse().expect("head timestamp"),
             "--bootnode" => bootnodes.push(value()),
             "--peer" => peers.push(value()),
+            "--sepolia" => {
+                let head = (config.head_number, config.head_hash, config.head_timestamp);
+                config = Config::base_sepolia(&secret, &seed);
+                config.udp_port = Some(0);
+                if head.0 != 0 {
+                    config.head_number = head.0;
+                    config.head_hash = head.1;
+                    config.head_timestamp = head.2;
+                }
+            }
             "--no-discovery" => config.udp_port = None,
             "--no-adopt" => config.adopt_peer_fork_id = false,
             "--eth68" => config.versions = vec![68],

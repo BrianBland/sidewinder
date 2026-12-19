@@ -36,7 +36,7 @@ fn main() {
     let target = argument("--target-peers", 30) as usize;
     let mut seed = [0u8; 32];
     sys::file::fill_random(&mut seed).expect("getrandom");
-    let mut config = Config::base_mainnet();
+    let mut config = if argument("--chain", 8453) == 84532 { Config::base_sepolia() } else { Config::base_mainnet() };
     config.target_peers = target;
     config.trace_rpc = argument("--trace", 0) != 0;
     config.relay = argument("--relay", 1) != 0;

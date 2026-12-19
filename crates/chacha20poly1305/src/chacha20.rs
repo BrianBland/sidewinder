@@ -2,15 +2,17 @@ fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(12);
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(7);
+#[inline(always)]
+fn quarter_round(a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32) {
+    let a = a.wrapping_add(b);
+    let d = (d ^ a).rotate_left(16);
+    let c = c.wrapping_add(d);
+    let b = (b ^ c).rotate_left(12);
+    let a = a.wrapping_add(b);
+    let d = (d ^ a).rotate_left(8);
+    let c = c.wrapping_add(d);
+    let b = (b ^ c).rotate_left(7);
+    (a, b, c, d)
 }
 
 fn initial_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
@@ -40,21 +42,82 @@ fn initial_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
 }
 
 fn permuted_sum(initial: &[u32; 16]) -> [u32; 16] {
-    let mut state = *initial;
+    let mut x0 = initial[0];
+    let mut x1 = initial[1];
+    let mut x2 = initial[2];
+    let mut x3 = initial[3];
+    let mut x4 = initial[4];
+    let mut x5 = initial[5];
+    let mut x6 = initial[6];
+    let mut x7 = initial[7];
+    let mut x8 = initial[8];
+    let mut x9 = initial[9];
+    let mut x10 = initial[10];
+    let mut x11 = initial[11];
+    let mut x12 = initial[12];
+    let mut x13 = initial[13];
+    let mut x14 = initial[14];
+    let mut x15 = initial[15];
     for _ in 0..10 {
-        quarter_round(&mut state, 0, 4, 8, 12);
-        quarter_round(&mut state, 1, 5, 9, 13);
-        quarter_round(&mut state, 2, 6, 10, 14);
-        quarter_round(&mut state, 3, 7, 11, 15);
-        quarter_round(&mut state, 0, 5, 10, 15);
-        quarter_round(&mut state, 1, 6, 11, 12);
-        quarter_round(&mut state, 2, 7, 8, 13);
-        quarter_round(&mut state, 3, 4, 9, 14);
+        let q = quarter_round(x0, x4, x8, x12);
+        x0 = q.0;
+        x4 = q.1;
+        x8 = q.2;
+        x12 = q.3;
+        let q = quarter_round(x1, x5, x9, x13);
+        x1 = q.0;
+        x5 = q.1;
+        x9 = q.2;
+        x13 = q.3;
+        let q = quarter_round(x2, x6, x10, x14);
+        x2 = q.0;
+        x6 = q.1;
+        x10 = q.2;
+        x14 = q.3;
+        let q = quarter_round(x3, x7, x11, x15);
+        x3 = q.0;
+        x7 = q.1;
+        x11 = q.2;
+        x15 = q.3;
+        let q = quarter_round(x0, x5, x10, x15);
+        x0 = q.0;
+        x5 = q.1;
+        x10 = q.2;
+        x15 = q.3;
+        let q = quarter_round(x1, x6, x11, x12);
+        x1 = q.0;
+        x6 = q.1;
+        x11 = q.2;
+        x12 = q.3;
+        let q = quarter_round(x2, x7, x8, x13);
+        x2 = q.0;
+        x7 = q.1;
+        x8 = q.2;
+        x13 = q.3;
+        let q = quarter_round(x3, x4, x9, x14);
+        x3 = q.0;
+        x4 = q.1;
+        x9 = q.2;
+        x14 = q.3;
     }
-    for index in 0..16 {
-        state[index] = state[index].wrapping_add(initial[index]);
-    }
-    state
+    [
+        x0.wrapping_add(initial[0]),
+        x1.wrapping_add(initial[1]),
+        x2.wrapping_add(initial[2]),
+        x3.wrapping_add(initial[3]),
+        x4.wrapping_add(initial[4]),
+        x5.wrapping_add(initial[5]),
+        x6.wrapping_add(initial[6]),
+        x7.wrapping_add(initial[7]),
+        x8.wrapping_add(initial[8]),
+        x9.wrapping_add(initial[9]),
+        x10.wrapping_add(initial[10]),
+        x11.wrapping_add(initial[11]),
+        x12.wrapping_add(initial[12]),
+        x13.wrapping_add(initial[13]),
+        x14.wrapping_add(initial[14]),
+        x15.wrapping_add(initial[15]),
+    ]
 }
 
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {

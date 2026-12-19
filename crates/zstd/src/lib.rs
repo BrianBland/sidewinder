@@ -25,16 +25,21 @@ pub enum Error {
     Checksum,
 }
 
+#[inline(always)]
 pub fn le16(bytes: &[u8], at: usize) -> usize {
     bytes[at] as usize | (bytes[at + 1] as usize) << 8
 }
 
+#[inline(always)]
 pub fn le32(bytes: &[u8], at: usize) -> u32 {
-    bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+    let chunk = &bytes[at..at + 4];
+    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
 }
 
+#[inline(always)]
 pub fn le64(bytes: &[u8], at: usize) -> u64 {
-    le32(bytes, at) as u64 | (le32(bytes, at + 4) as u64) << 32
+    let chunk = &bytes[at..at + 8];
+    u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]])
 }
 
 pub fn highest_bit(value: u32) -> u32 {

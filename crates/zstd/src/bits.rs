@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::le64;
 
 pub struct ForwardBits<'a> {
     bytes: &'a [u8],
@@ -65,6 +66,22 @@ impl<'a> ReverseBits<'a> {
     }
 
     fn refill(&mut self) {
+        if self.cursor >= 8 {
+            let take = ((64 - self.available) >> 3) as usize;
+            if take == 0 {
+                return;
+            }
+            let word = le64(self.bytes, self.cursor - 8);
+            if take == 8 {
+                self.window = word;
+            } else {
+                let width = 8 * take as u32;
+                self.window = (self.window << width) | (word >> (64 - width));
+            }
+            self.cursor -= take;
+            self.available += 8 * take as u32;
+            return;
+        }
         while self.available <= 56 && self.cursor > 0 {
             self.cursor -= 1;
             self.window = (self.window << 8) | self.bytes[self.cursor] as u64;
@@ -72,26 +89,34 @@ impl<'a> ReverseBits<'a> {
         }
     }
 
+    #[inline(never)]
+    fn fill(&mut self, count: u32) {
+        self.refill();
+        if self.available < count {
+            let pad = count - self.available;
+            self.window <<= pad;
+            self.available += pad;
+            self.padded += pad;
+        }
+    }
+
+    #[inline(always)]
     pub fn peek(&mut self, count: u32) -> u64 {
         if count == 0 {
             return 0;
         }
         if self.available < count {
-            self.refill();
-            if self.available < count {
-                let pad = count - self.available;
-                self.window <<= pad;
-                self.available += pad;
-                self.padded += pad;
-            }
+            self.fill(count);
         }
         (self.window >> (self.available - count)) & ((1u64 << count) - 1)
     }
 
+    #[inline(always)]
     pub fn consume(&mut self, count: u32) {
         self.available -= count;
     }
 
+    #[inline(always)]
     pub fn read(&mut self, count: u32) -> u64 {
         let value = self.peek(count);
         self.available -= count;
