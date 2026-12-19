@@ -439,7 +439,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     }
     let name = format!("{}.hashes", run.persist);
     let text_done = now_ns();
-    run.store.sync().expect("coil sync");
+    let wal = run.store.wal_handle();
     let synced = now_ns();
     let job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
     run.persist_split[0] += text_done - began;
@@ -450,6 +450,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persists += 1;
     let work = move || -> Result<(usize, u64, Vec<u8>), String> {
         let started = now_ns();
+        wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
         let temporary = format!("{}.tmp", name);
         {
             let mut file = std::fs::File::create(&temporary).map_err(|error| format!("{}", error))?;

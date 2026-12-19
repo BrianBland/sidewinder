@@ -289,6 +289,28 @@ fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
     if failed { Err(Error::Io(EIO)) } else { Ok(()) }
 }
 
+pub struct WalHandle {
+    prefix: Vec<u8>,
+    seq: u64,
+}
+
+impl WalHandle {
+    pub fn sync(&self) -> Result<(), Error> {
+        let mut seq = self.seq;
+        loop {
+            match wal::open_segment(self.prefix.as_slice(), seq)? {
+                Some(fd) => {
+                    let synced = io(sys::file::fsync(fd));
+                    let _ = sys::file::close(fd);
+                    synced?;
+                }
+                None => return Ok(()),
+            }
+            seq += 1;
+        }
+    }
+}
+
 const COPY_LANES: usize = 8;
 
 fn copy_frames(sources: &[&[u8]], target: &mut [u8]) {
@@ -2284,6 +2306,10 @@ impl Store {
         self.wal_first = job.keep;
         self.pool.stats.checkpoints += 1;
         Ok(())
+    }
+
+    pub fn wal_handle(&self) -> WalHandle {
+        WalHandle { prefix: self.prefix.clone(), seq: self.wal.seq() }
     }
 
     pub fn sieve_answering(&mut self, on: bool) {

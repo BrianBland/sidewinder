@@ -21,4 +21,4 @@ pub use crate::changes::ChangeSet;
 pub use crate::codec::{AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, PAGE_SIZE};
 pub use crate::frontier::Frontier;
 pub use crate::io::{Error, Stats};
-pub use crate::store::{BlockInfo, Config, Store};
+pub use crate::store::{BlockInfo, Config, Store, WalHandle};
