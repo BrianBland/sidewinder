@@ -5,9 +5,10 @@ crates=("$@")
 if git ls-files | grep -E "(__pycache__|\.pyc$|Cargo\.(toml|lock)$)" >&2; then echo "gate: generated files tracked" >&2; exit 1; fi
 if git grep --cached -nI -e "/home/[a-z]" -- . ":!tools/gate.sh" >&2; then echo "gate: absolute home paths in tracked files" >&2; exit 1; fi
 if [ -x toolchain/rattle/rattle/build/rattle ]; then
-  if [ -n "${SW_RATTLE_CRATES:-}" ]; then
+  green="${SW_RATTLE_CRATES:-$(cat tools/rattle_green.txt)}"
+  if [ -n "$green" ]; then
     rt=()
-    for c in $SW_RATTLE_CRATES; do rt+=("//crates/$c/..."); done
+    for c in $green; do rt+=("//crates/$c/..."); done
     bazel build "${rt[@]}"
     bazel test "${rt[@]}" --test_tag_filters=-slow
   fi

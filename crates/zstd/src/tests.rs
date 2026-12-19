@@ -10,13 +10,24 @@ fn nibble(digit: u8) -> u8 {
     if digit >= b'a' { digit - b'a' + 10 } else { digit - b'0' }
 }
 
-fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
-    let mut out = Vec::with_capacity(digits.len() / 2);
+fn unhex_into(digits: &[u8], out: &mut Vec<u8>) {
     let mut at = 0;
     while at + 1 < digits.len() {
         out.push(nibble(digits[at]) << 4 | nibble(digits[at + 1]));
         at += 2;
+    }
+}
+
+fn unhex(digits: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    unhex_into(digits, &mut out);
+    out
+}
+
+fn unhex_chunks(chunks: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for digits in chunks {
+        unhex_into(digits, &mut out);
     }
     out
 }
@@ -54,7 +65,7 @@ fn large_frames_match_reference_length_edges_and_checksum() {
     let mut decoder = Decoder::new();
     for (name, compressed, length, head, tail) in vectors::LARGE {
         let mut out = Vec::new();
-        let result = decoder.decompress(&unhex(compressed), None, NO_LIMIT, &mut out);
+        let result = decoder.decompress(&unhex_chunks(compressed), None, NO_LIMIT, &mut out);
         assert_eq!(result, Ok(()), "{}", name);
         assert_eq!(out.len(), *length, "{}", name);
         assert!(out[..32] == unhex(head)[..], "{}", name);

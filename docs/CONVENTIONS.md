@@ -59,6 +59,8 @@ Wave A code must also be valid Rust. Before reporting, copy the crate (and the c
 - Never write an expected value from memory. Every expected value comes from a deterministic oracle script committed as `crates/NAME/vectors/gen.py` (stdlib only, run with `python3 -I`) or from a tool invocation recorded in that script, using `cast` (foundry) or the local node's RPC (`web3_sha3`, block data). The script emits Rust source: `src/vectors.rs` with `pub const CASES: &[(...)]` (`#[cfg(test)]` gated). Commit both the script and its output.
 - Tests must be able to fail for a real bug: official vectors, edge cases at limb and word boundaries, round trips through independent code, and cross-checks against mainnet data. No tautologies.
 - Cover adversarial inputs for decoders: truncation, non-canonical encodings, oversized lengths.
+- Vector tables: emit bytes as `b"..."` hex in `&[u8]` fields (never `&str`), each literal or static at most 65,536 bytes (chunk larger ones as `&[&[u8]]`); large `&str` tables fail to prove.
+- `tools/rattle_green.txt` lists crates that build, prove and pass tests under Rattle; the gate builds and tests them. A green crate must stay green.
 - No absolute home paths in tracked files (the gate rejects `/home/<user>`). Local sources go behind env vars with `os.path.expanduser("~/...")` defaults; cite sources as `~/...` or by crate name and version.
 
 ## Performance-shaped APIs (even in wave A)

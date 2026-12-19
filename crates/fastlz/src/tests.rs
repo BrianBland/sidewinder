@@ -13,8 +13,7 @@ fn hex_digit(digit: u8) -> u8 {
     }
 }
 
-fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
+fn unhex(digits: &[u8]) -> Vec<u8> {
     assert!(digits.len() % 2 == 0);
     let mut bytes = Vec::with_capacity(digits.len() / 2);
     let mut index = 0;

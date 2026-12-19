@@ -21,6 +21,7 @@ SOURCE_HASHES = {
 }
 DICTIONARY_CRC32_FROM_RFC_7932 = 0x5136CB04
 DICTIONARY_LENGTH = 122784
+DICTIONARY_LONG_WORD_LENGTH = 11
 ORACLE_LIBRARY_VERSION = 0x1002001
 ORACLE_OUTPUT_CAPACITY = 1 << 23
 
@@ -695,7 +696,10 @@ def emit_tables(oracle):
     context_lookup = parse_context_lookup()
     block_length_base, block_length_extra = parse_block_length_ranges()
 
-    lines = rust_array("DICTIONARY", "u8", list(dictionary), 32)
+    split = offsets[DICTIONARY_LONG_WORD_LENGTH]
+    lines = rust_array("DICTIONARY_SHORT_WORDS", "u8", list(dictionary[:split]), 32)
+    lines.append("")
+    lines += rust_array("DICTIONARY_LONG_WORDS", "u8", list(dictionary[split:]), 32)
     with open(os.path.join(SOURCE_DIRECTORY, "dictionary.rs"), "w") as handle:
         handle.write("\n".join(lines) + "\n")
 
@@ -716,6 +720,8 @@ def emit_tables(oracle):
     lines.append("")
     lines += rust_array("DICTIONARY_OFFSETS", "u32", offsets, 8)
     lines.append("")
+    lines.append("pub const DICTIONARY_LONG_WORD_LENGTH: usize = %d;" % DICTIONARY_LONG_WORD_LENGTH)
+    lines.append("pub const DICTIONARY_LONG_WORDS_START: usize = %d;" % offsets[DICTIONARY_LONG_WORD_LENGTH])
     lines.append("pub const TRANSFORM_COUNT: usize = %d;" % (len(transforms) // 3))
     for name in ("OMIT_LAST_9", "UPPERCASE_FIRST", "UPPERCASE_ALL", "OMIT_FIRST_1", "OMIT_FIRST_9"):
         lines.append("pub const TRANSFORM_%s: u8 = %d;" % (name, kinds["BROTLI_TRANSFORM_" + name]))

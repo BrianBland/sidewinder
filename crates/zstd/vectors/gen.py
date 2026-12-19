@@ -6,6 +6,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
+HEX_CHUNK_DIGITS = 32768
 ZSTD = os.environ.get("ZSTD_BIN", "zstd")
 
 WORDS = (
@@ -114,6 +115,12 @@ def skippable(payload, nibble):
     return (0x184D2A50 + nibble).to_bytes(4, "little") + len(payload).to_bytes(4, "little") + payload
 
 
+def hex_chunks(data):
+    digits = data.hex()
+    parts = [digits[at:at + HEX_CHUNK_DIGITS] for at in range(0, len(digits), HEX_CHUNK_DIGITS)]
+    return "&[" + ", ".join('b"%s"' % part for part in parts) + "]"
+
+
 def main():
     version = subprocess.run([ZSTD, "--version"], stdout=subprocess.PIPE, check=True).stdout.decode().strip()
     samples = records(7, 3000)
@@ -173,19 +180,19 @@ def main():
     add_large("far_matches", noise(25, 9000) + bytes(2000000) + noise(25, 9000), ["-19", "--long=22"])
 
     lines = []
-    lines.append("pub const DICTIONARIES: &[&str] = &[")
+    lines.append("pub const DICTIONARIES: &[&[u8]] = &[")
     for dictionary in dictionaries:
-        lines.append('    "%s",' % dictionary.hex())
+        lines.append('    b"%s",' % dictionary.hex())
     lines.append("];")
     lines.append("")
-    lines.append("pub const CASES: &[(&str, usize, &str, &str)] = &[")
+    lines.append("pub const CASES: &[(&str, usize, &[u8], &[u8])] = &[")
     for name, dictionary, packed, data in small:
-        lines.append('    ("%s", %d, "%s", "%s"),' % (name, dictionary, packed.hex(), data.hex()))
+        lines.append('    ("%s", %d, b"%s", b"%s"),' % (name, dictionary, packed.hex(), data.hex()))
     lines.append("];")
     lines.append("")
-    lines.append("pub const LARGE: &[(&str, &str, usize, &str, &str)] = &[")
+    lines.append("pub const LARGE: &[(&str, &[&[u8]], usize, &[u8], &[u8])] = &[")
     for name, packed, length, head, tail in large:
-        lines.append('    ("%s", "%s", %d, "%s", "%s"),' % (name, packed.hex(), length, head.hex(), tail.hex()))
+        lines.append('    ("%s", %s, %d, b"%s", b"%s"),' % (name, hex_chunks(packed), length, head.hex(), tail.hex()))
     lines.append("];")
     open(OUT, "w").write("\n".join(lines) + "\n")
     sys.stderr.write("%s: %d small, %d large, %d bytes\n" % (version, len(small), len(large), os.path.getsize(OUT)))

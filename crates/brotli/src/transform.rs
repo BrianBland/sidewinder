@@ -1,4 +1,7 @@
-use crate::dictionary::DICTIONARY;
+use crate::dictionary::DICTIONARY_LONG_WORDS;
+use crate::dictionary::DICTIONARY_SHORT_WORDS;
+use crate::tables::DICTIONARY_LONG_WORDS_START;
+use crate::tables::DICTIONARY_LONG_WORD_LENGTH;
 use crate::tables::DICTIONARY_OFFSETS;
 use crate::tables::PREFIX_SUFFIX;
 use crate::tables::PREFIX_SUFFIX_OFFSETS;
@@ -68,9 +71,17 @@ pub fn transformed_word(
     let word_start = append_affix(prefix, out, 0);
     let word_end = word_start + kept;
     let mut at = word_start;
-    while at < word_end {
-        out[at] = DICTIONARY[source + (at - word_start)];
-        at += 1;
+    if length < DICTIONARY_LONG_WORD_LENGTH {
+        while at < word_end {
+            out[at] = DICTIONARY_SHORT_WORDS[source + (at - word_start)];
+            at += 1;
+        }
+    } else {
+        source -= DICTIONARY_LONG_WORDS_START;
+        while at < word_end {
+            out[at] = DICTIONARY_LONG_WORDS[source + (at - word_start)];
+            at += 1;
+        }
     }
     if kind == TRANSFORM_UPPERCASE_FIRST {
         if kept > 0 {

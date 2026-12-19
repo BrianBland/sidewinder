@@ -546,7 +546,7 @@ def tag_census(stream):
 
 
 def rust_str(data):
-    return '"' + data.hex() + '"'
+    return 'b"' + data.hex() + '"'
 
 
 def expect_error(stream, max_len, error):
@@ -566,7 +566,7 @@ def main():
         for key, value in tag_census(stream).items():
             totals[key] = totals.get(key, 0) + value
 
-    lines.append("pub const ENCODED_CASES: &[(&str, &str, &str, &str)] = &[")
+    lines.append("pub const ENCODED_CASES: &[(&str, &[u8], &[u8], &[u8])] = &[")
     for name, data in encoded_inputs():
         simple = encode_simple(data)
         blocks = encode_blocks(data)
@@ -576,7 +576,7 @@ def main():
     lines.append("];")
     lines.append("")
 
-    lines.append("pub const GENERATED_CASES: &[(u8, u64, usize, u64, &str, &str)] = &[")
+    lines.append("pub const GENERATED_CASES: &[(u8, u64, usize, u64, &[u8], &[u8])] = &[")
     for kind, seed, length in GENERATED:
         data = generate(kind, seed, length)
         assert len(data) == length
@@ -599,18 +599,18 @@ def main():
             small.append((name, stream, expected))
         else:
             large.append((name, stream, expected))
-    lines.append("pub const HAND_CASES: &[(&str, &str, &str)] = &[")
+    lines.append("pub const HAND_CASES: &[(&str, &[u8], &[u8])] = &[")
     for name, stream, expected in small:
         lines.append('    ("%s", %s, %s),' % (name, rust_str(stream), rust_str(expected)))
     lines.append("];")
     lines.append("")
-    lines.append("pub const HAND_LARGE_CASES: &[(&str, &str, usize, u64)] = &[")
+    lines.append("pub const HAND_LARGE_CASES: &[(&str, &[u8], usize, u64)] = &[")
     for name, stream, expected in large:
         lines.append('    ("%s", %s, %d, 0x%016x),' % (name, rust_str(stream), len(expected), fnv1a64(expected)))
     lines.append("];")
     lines.append("")
 
-    lines.append("pub const MALFORMED_CASES: &[(&str, &str, usize, &str)] = &[")
+    lines.append("pub const MALFORMED_CASES: &[(&str, &[u8], usize, &str)] = &[")
     for name, stream, max_len, error in malformed_cases():
         expect_error(stream, max_len, error)
         lines.append('    ("%s", %s, %d, "%s"),' % (name, rust_str(stream), max_len, error))

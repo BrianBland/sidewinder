@@ -236,7 +236,7 @@ ZERO_RUN_LENGTHS = (12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 25
 
 
 def rust_str(data):
-    return '"' + data.hex() + '"'
+    return 'b"' + data.hex() + '"'
 
 
 def main():
@@ -252,12 +252,12 @@ def main():
     selected = select_mainnet(records)
 
     lines = []
-    lines.append("pub const REFERENCE_CASES: &[(&str, &str, u32)] = &[")
+    lines.append("pub const REFERENCE_CASES: &[(&str, &[u8], u32)] = &[")
     for name, data, expected in REFERENCE_CASES:
         lines.append('    ("%s", %s, %d),' % (name, rust_str(data), expected))
     lines.append("];")
     lines.append("")
-    lines.append("pub const MAINNET_CASES: &[(u64, u32, &str, u32, u32, u32)] = &[")
+    lines.append("pub const MAINNET_CASES: &[(u64, u32, &[u8], u32, u32, u32)] = &[")
     selected_exact = 0
     for number, index, raw, receipt in selected:
         low, high = receipt_range(receipt)
@@ -271,7 +271,7 @@ def main():
         lines.append("    (%d, %d)," % (n, flz_compress_len(bytes(n))))
     lines.append("];")
     lines.append("")
-    lines.append("pub const PROPERTY_CASES: &[(&str, &str, u32)] = &[")
+    lines.append("pub const PROPERTY_CASES: &[(&str, &[u8], u32)] = &[")
     for name, data in property_inputs():
         lines.append('    ("%s", %s, %d),' % (name, rust_str(data), flz_compress_len(data)))
     lines.append("];")

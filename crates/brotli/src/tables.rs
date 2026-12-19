@@ -118,6 +118,8 @@ pub static DICTIONARY_OFFSETS: [u32; 25] = [
     122016,
 ];
 
+pub const DICTIONARY_LONG_WORD_LENGTH: usize = 11;
+pub const DICTIONARY_LONG_WORDS_START: usize = 63488;
 pub const TRANSFORM_COUNT: usize = 121;
 pub const TRANSFORM_OMIT_LAST_9: u8 = 9;
 pub const TRANSFORM_UPPERCASE_FIRST: u8 = 10;
