@@ -96,7 +96,7 @@ def main():
     parser.add_argument("--overlay", default="")
     parser.add_argument("--roots", default="")
     parser.add_argument("--pool-gb", type=int, default=4)
-    parser.add_argument("--recover-threads", type=int, default=2)
+    parser.add_argument("--recover-threads", type=int, default=4)
     parser.add_argument("--arena-gb", type=int, default=48)
     parser.add_argument("--persist", default="")
     parser.add_argument("--persist-every", type=int, default=512)

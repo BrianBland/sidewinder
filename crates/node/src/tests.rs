@@ -288,3 +288,27 @@ fn pipelined_recovery_returns_each_blocks_signers_in_order() {
     idle.submit(1, body_of(&[legacy_transaction(&secret, 0, false)]).as_slice());
     assert_eq!(idle.take(1), None);
 }
+
+#[test]
+fn chunked_recovery_keeps_order_across_threads_and_fails_whole_blocks() {
+    let mut recovery = Recovery::new(4);
+    let mut transactions: Vec<Vec<u8>> = Vec::new();
+    let mut senders: Vec<Address> = Vec::new();
+    let mut index = 0u64;
+    while index < 29 {
+        let (secret, address) = signer(500 + index);
+        transactions.push(legacy_transaction(&secret, index, false));
+        senders.push(address);
+        index += 1;
+    }
+    let mut broken = transactions.clone();
+    let (secret, _) = signer(700);
+    broken[20] = legacy_transaction(&secret, 0, true);
+    recovery.submit(1, body_of(transactions.as_slice()).as_slice());
+    recovery.submit(2, body_of(broken.as_slice()).as_slice());
+    recovery.submit(3, body_of(&transactions[0..9]).as_slice());
+    assert_eq!(recovery.take(2), None);
+    assert_eq!(recovery.take(1), Some(senders.clone()));
+    assert_eq!(recovery.take(3), Some(senders[0..9].to_vec()));
+    assert_eq!(senders_of(body_of(transactions.as_slice()).as_slice()), Some(senders));
+}

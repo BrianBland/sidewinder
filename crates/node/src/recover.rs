@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
@@ -11,15 +10,26 @@ use evm::Address;
 
 use crate::sync::transactions_of;
 
-type Job = (u64, Vec<u8>);
-type Done = (u64, Option<Vec<Address>>);
+type Job = (u64, usize, usize, Arc<Vec<u8>>);
+type Done = (u64, usize, Option<Vec<Address>>);
 
-pub fn senders_of(body: &[u8]) -> Option<Vec<Address>> {
+const CHUNK: usize = 8;
+
+struct Assembly {
+    left: usize,
+    senders: Vec<Address>,
+    failed: bool,
+}
+
+fn chunk_senders(body: &[u8], start: usize, end: usize) -> Option<Vec<Address>> {
     let transactions = match transactions_of(body) {
         Some(transactions) => transactions,
         None => return None,
     };
-    let recovered = executor::recover_senders(transactions.as_slice());
+    if start > end || end > transactions.len() {
+        return None;
+    }
+    let recovered = executor::recover_senders(&transactions[start..end]);
     let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
     let mut index = 0usize;
     while index < recovered.len() {
@@ -32,6 +42,13 @@ pub fn senders_of(body: &[u8]) -> Option<Vec<Address>> {
     Some(senders)
 }
 
+pub fn senders_of(body: &[u8]) -> Option<Vec<Address>> {
+    match transactions_of(body) {
+        Some(transactions) => chunk_senders(body, 0, transactions.len()),
+        None => None,
+    }
+}
+
 fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>) {
     loop {
         let job = match inbox.lock() {
@@ -39,8 +56,8 @@ fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>) {
             Err(_) => return,
         };
         match job {
-            Ok((number, body)) => {
-                if outbox.send((number, senders_of(body.as_slice()))).is_err() {
+            Ok((number, start, end, body)) => {
+                if outbox.send((number, start, chunk_senders(body.as_slice(), start, end))).is_err() {
                     return;
                 }
             }
@@ -52,7 +69,7 @@ fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>) {
 pub struct Recovery {
     jobs: Option<Sender<Job>>,
     results: Receiver<Done>,
-    pending: HashSet<u64>,
+    pending: HashMap<u64, Assembly>,
     ready: HashMap<u64, Option<Vec<Address>>>,
     workers: Vec<JoinHandle<()>>,
     pub hits: u64,
@@ -75,7 +92,7 @@ impl Recovery {
         Recovery {
             jobs: if threads == 0 { None } else { Some(jobs) },
             results,
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             ready: HashMap::new(),
             workers,
             hits: 0,
@@ -84,19 +101,72 @@ impl Recovery {
     }
 
     pub fn submit(&mut self, number: u64, body: &[u8]) {
-        let sent = match &self.jobs {
-            Some(jobs) => jobs.send((number, body.to_vec())).is_ok(),
+        let jobs = match &self.jobs {
+            Some(jobs) => jobs,
+            None => return,
+        };
+        let count = match transactions_of(body) {
+            Some(transactions) => transactions.len(),
+            None => {
+                self.ready.insert(number, None);
+                return;
+            }
+        };
+        if count == 0 {
+            self.ready.insert(number, Some(Vec::new()));
+            return;
+        }
+        let threads = if self.workers.len() == 0 { 1 } else { self.workers.len() };
+        let even = (count + threads - 1) / threads;
+        let size = if even > CHUNK { even } else { CHUNK };
+        let shared = Arc::new(body.to_vec());
+        let mut senders: Vec<Address> = Vec::with_capacity(count);
+        senders.resize(count, [0u8; 20]);
+        let mut left = 0usize;
+        let mut start = 0usize;
+        while start < count {
+            let end = if start + size < count { start + size } else { count };
+            if jobs.send((number, start, end, Arc::clone(&shared))).is_err() {
+                return;
+            }
+            left += 1;
+            start = end;
+        }
+        self.pending.insert(number, Assembly { left, senders, failed: false });
+    }
+
+    fn merge(&mut self, done: Done) {
+        let (number, start, found) = done;
+        let finished = match self.pending.get_mut(&number) {
+            Some(assembly) => {
+                assembly.left -= 1;
+                match found {
+                    Some(list) => {
+                        let mut index = 0usize;
+                        while index < list.len() && start + index < assembly.senders.len() {
+                            assembly.senders[start + index] = list[index];
+                            index += 1;
+                        }
+                    }
+                    None => assembly.failed = true,
+                }
+                assembly.left == 0
+            }
             None => false,
         };
-        if sent {
-            self.pending.insert(number);
+        if finished {
+            match self.pending.remove(&number) {
+                Some(assembly) => {
+                    self.ready.insert(number, if assembly.failed { None } else { Some(assembly.senders) });
+                }
+                None => {}
+            }
         }
     }
 
     pub fn peek(&mut self, number: u64) -> Option<Vec<Address>> {
         while let Ok(done) = self.results.try_recv() {
-            self.pending.remove(&done.0);
-            self.ready.insert(done.0, done.1);
+            self.merge(done);
         }
         match self.ready.get(&number) {
             Some(Some(senders)) => Some(senders.clone()),
@@ -105,13 +175,12 @@ impl Recovery {
     }
 
     pub fn take(&mut self, number: u64) -> Option<Vec<Address>> {
-        while self.pending.contains(&number) {
+        while self.pending.contains_key(&number) {
             let done = match self.results.recv() {
                 Ok(done) => done,
                 Err(_) => break,
             };
-            self.pending.remove(&done.0);
-            self.ready.insert(done.0, done.1);
+            self.merge(done);
         }
         let taken = match self.ready.remove(&number) {
             Some(senders) => senders,
