@@ -1,4 +1,5 @@
 mod block;
+mod crew;
 mod engine;
 mod memory;
 mod park;
@@ -12,11 +13,12 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-pub use block::{execute_block, execute_block_served, serial_prefix};
+pub use block::{execute_block, execute_block_crewed, execute_block_served, serial_prefix};
+pub use crew::Crew;
 pub use engine::{speculate_all, speculate_served, Report, Serve, Unserved};
 pub use park::{Fetch, ParkStats, Parked, Server, Settled, Source, Warm};
 pub use memory::{compose, AccountView, Location, Shard, SlotView};
 pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
-pub use state::{Lane, Lanes, ReaderDb, SharedLane, SharedNatives, StateReader};
+pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
 pub use versions::{Entry, Versions};

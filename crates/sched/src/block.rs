@@ -2,14 +2,19 @@ use chainspec::ChainConfig;
 use evm::Address;
 use evm::NativeSet;
 use evm::B256;
+use executor::AccountWrite;
+use executor::BlockContext;
 use executor::BlockError;
 use executor::BlockExecutor;
 use executor::BlockInput;
 use executor::BlockOutput;
+use executor::Speculation;
 use l1fee::L1BlockInfo;
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
+use crate::crew::Crew;
 use crate::engine::speculate_served;
 use crate::engine::Report;
 use crate::engine::Serve;
@@ -58,7 +63,11 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
 ) -> Result<(BlockOutput, Report), BlockError> {
-    run(config, base, base, None::<&mut Unserved>, 0, natives, lanes, block, workers)
+    run(config, base, natives, block, 0, |context, overlay, codes, rest, senders, _| {
+        let (speculations, report) =
+            speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, workers, None);
+        (speculations, report, 0)
+    })
 }
 
 pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
@@ -73,20 +82,62 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
 ) -> Result<(BlockOutput, Report), BlockError> {
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
-    run(config, &settled, parked, Some(&mut server), probe_rounds, natives, lanes, block, workers)
+    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing| {
+        server.probe(probing);
+        let (speculations, report) =
+            speculate_served(context, parked, lanes, overlay, codes, rest, senders, workers, Some(&mut server));
+        let missed = server.missed();
+        if !probing || missed == 0 {
+            server.probe(false);
+        }
+        (speculations, report, missed)
+    })
 }
 
-fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes + Sync>(
+pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
     config: &ChainConfig,
-    serial: &C,
-    base: &S,
-    serve: Option<&mut V>,
-    probe_rounds: u32,
+    crew: &Crew<Parked, L>,
+    source: &RefCell<S>,
     natives: &N,
     lanes: &L,
     block: &BlockInput,
     workers: usize,
+    probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
+    let parked = crew.base();
+    let settled = parked.settled(source);
+    let mut server = Server { parked, source };
+    let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;
+    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing| {
+        if bodies.is_none() {
+            bodies = Some(Arc::new(rest.iter().map(|body| body.to_vec()).collect()));
+        }
+        let shared_bodies = match &bodies {
+            Some(shared_bodies) => shared_bodies.clone(),
+            None => Arc::new(Vec::new()),
+        };
+        server.probe(probing);
+        let (speculations, report) =
+            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, workers, &mut server);
+        let missed = server.missed();
+        if !probing || missed == 0 {
+            server.probe(false);
+        }
+        (speculations, report, missed)
+    })
+}
+
+fn run<C: StateReader, N: NativeSet, F>(
+    config: &ChainConfig,
+    serial: &C,
+    natives: &N,
+    block: &BlockInput,
+    probe_rounds: u32,
+    mut step: F,
+) -> Result<(BlockOutput, Report), BlockError>
+where
+    F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool) -> (Vec<Option<Speculation>>, Report, u64),
+{
     let l1_info = l1_info_of(block.transactions);
     let db = ReaderDb::new(serial);
     let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
@@ -120,21 +171,11 @@ fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes +
     }
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
-    let mut serve = serve;
     let mut round: u32 = 0;
     let (speculations, mut report) = loop {
-        let probing = round < probe_rounds && serve.is_some();
-        let hook: Option<&mut V> = match &mut serve {
-            Some(serve) => {
-                serve.probe(probing);
-                Some(&mut **serve)
-            }
-            None => None,
-        };
-        let (speculations, mut report) = speculate_served(
+        let probing = round < probe_rounds;
+        let (speculations, mut report, missed) = step(
             executor.context(),
-            base,
-            lanes,
             overlay.as_slice(),
             codes.as_slice(),
             rest.as_slice(),
@@ -142,19 +183,10 @@ fn run<C: StateReader, S: StateReader + Sync, V: Serve, N: NativeSet, L: Lanes +
                 Some(_) => Some(rest_senders.as_slice()),
                 None => None,
             },
-            workers,
-            hook,
+            probing,
         );
-        let missed = match &mut serve {
-            Some(serve) => serve.missed(),
-            None => 0,
-        };
         if !probing || missed == 0 {
             report.probes = round;
-            match &mut serve {
-                Some(serve) => serve.probe(false),
-                None => {}
-            }
             break (speculations, report);
         }
         round += 1;

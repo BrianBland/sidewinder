@@ -133,6 +133,7 @@ pub fn evm_spec_for(fork: Fork) -> Option<Spec> {
     Some(spec)
 }
 
+#[derive(Clone)]
 pub struct BlockContext {
     pub chain_id: u64,
     pub fork: Fork,

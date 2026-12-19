@@ -14,7 +14,8 @@ use node::ExecHeader;
 use node::Failure;
 use sched::Fetch;
 use sched::Parked;
-use sched::SharedNatives;
+use sched::Crew;
+use sched::OwnedNatives;
 use sched::Source;
 use u256::U256;
 
@@ -160,9 +161,9 @@ impl<'a> Source for CoilSource<'a> {
     }
 }
 
-pub fn execute_parallel<S: Source, N: NativeSet + Sync>(
+pub fn execute_parallel<S: Source, N: NativeSet + Copy + Send + Sync + 'static>(
     config: &ChainConfig,
-    parked: &Parked,
+    crew: &Crew<Parked, OwnedNatives<N>>,
     source: &RefCell<S>,
     natives: &N,
     header: &ExecHeader,
@@ -176,8 +177,8 @@ pub fn execute_parallel<S: Source, N: NativeSet + Sync>(
         None => return Err(Failure::Body),
     };
     let input = node::block_input(header, transactions.as_slice(), senders);
-    let lanes = SharedNatives { natives };
-    let (output, report) = match sched::execute_block_served(config, parked, source, natives, &lanes, &input, workers, probe_rounds) {
+    let lanes = OwnedNatives { natives: *natives };
+    let (output, report) = match sched::execute_block_crewed(config, crew, source, natives, &lanes, &input, workers, probe_rounds) {
         Ok(done) => done,
         Err(error) => return Err(Failure::Execution(error)),
     };

@@ -113,6 +113,59 @@ impl<'a, N: NativeSet> Lanes for SharedNatives<'a, N> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct OwnedNatives<N> {
+    pub natives: N,
+}
+
+impl<N: NativeSet> NativeSet for OwnedNatives<N> {
+    fn contains(&self, address: &Address) -> bool {
+        self.natives.contains(address)
+    }
+
+    fn run<D: Database>(
+        &self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        spec: &Spec,
+        call: &NativeCall,
+        input: &[u8],
+    ) -> PrecompileResult {
+        self.natives.run(journal, env, spec, call, input)
+    }
+
+    fn prewarmed(&self, address: &Address) -> bool {
+        self.natives.prewarmed(address)
+    }
+
+    fn run_native<D: Database>(
+        &self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        spec: &Spec,
+        call: &NativeCall,
+        input: &[u8],
+    ) -> NativeResult {
+        self.natives.run_native(journal, env, spec, call, input)
+    }
+}
+
+impl<N: NativeSet> Lane for OwnedNatives<N> {
+    fn begin(&self) {}
+
+    fn tainted(&self) -> bool {
+        false
+    }
+}
+
+impl<N: NativeSet + Copy> Lanes for OwnedNatives<N> {
+    type Lane = OwnedNatives<N>;
+
+    fn open(&self) -> OwnedNatives<N> {
+        OwnedNatives { natives: self.natives }
+    }
+}
+
 pub struct ReaderDb<'a, S> {
     base: &'a S,
     codes: HashMap<B256, Rc<Bytecode>>,

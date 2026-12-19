@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "sched",
+    crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",
         "//crates/executor",
@@ -19,4 +20,5 @@ rattle_test(
     size = "medium",
     args = ["300"],
     crate = ":sched",
+    crate_features = ["rattle"],
 )

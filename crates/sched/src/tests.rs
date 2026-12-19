@@ -697,3 +697,82 @@ fn impatient_workers_run_ahead_past_slow_reads_and_still_replay_to_node_results(
     assert!(hastened > 0);
     assert!(fallbacks > 0);
 }
+
+#[derive(Clone)]
+struct ThreadLanes {
+    seen: std::sync::Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
+    poison: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::Lanes for ThreadLanes {
+    type Lane = crate::OwnedNatives<NoNatives>;
+
+    fn open(&self) -> crate::OwnedNatives<NoNatives> {
+        if self.poison.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            panic!("poisoned lane");
+        }
+        self.seen.lock().unwrap().insert(std::thread::current().id());
+        crate::OwnedNatives { natives: NoNatives }
+    }
+}
+
+fn crewed_replays(crew: &crate::Crew<Parked, ThreadLanes>, lanes: &ThreadLanes, repeats: usize) {
+    let mut repeat: usize = 0;
+    while repeat < repeats {
+        for vector in BLOCKS.iter() {
+            let raws = raw_transactions(vector);
+            let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+            let input = block_input(vector, transactions.as_slice());
+            let state = shared_state(vector);
+            crew.base().clear();
+            let source =
+                RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+            let (output, _) =
+                match crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, 4, 1) {
+                    Ok(done) => done,
+                    Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+                };
+            assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
+            assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+            let mut db = prestate(vector);
+            db.apply(&output.state);
+            assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+        }
+        repeat += 1;
+    }
+}
+
+fn thread_lanes() -> ThreadLanes {
+    ThreadLanes {
+        seen: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
+        poison: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
+#[test]
+fn crew_threads_persist_across_blocks_and_replay_to_node_results() {
+    let lanes = thread_lanes();
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    crewed_replays(&crew, &lanes, 2);
+    assert_eq!(crew.spawned(), 4);
+    let seen = lanes.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(!seen.contains(&std::thread::current().id()));
+}
+
+#[cfg(not(feature = "rattle"))]
+#[test]
+fn crew_reports_a_panicked_worker_and_replaces_it_for_the_next_block() {
+    let lanes = thread_lanes();
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    crewed_replays(&crew, &lanes, 1);
+    assert_eq!(crew.spawned(), 4);
+    lanes.poison.store(true, std::sync::atomic::Ordering::Release);
+    let crew_ref = &crew;
+    let lanes_ref = &lanes;
+    let failed = std::thread::scope(|scope| scope.spawn(move || crewed_replays(crew_ref, lanes_ref, 1)).join());
+    assert!(failed.is_err());
+    crewed_replays(&crew, &lanes, 1);
+    assert_eq!(crew.spawned(), 5);
+    assert_eq!(lanes.seen.lock().unwrap().len(), 5);
+}

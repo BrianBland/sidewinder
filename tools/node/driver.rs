@@ -328,6 +328,7 @@ struct CoilRun {
     codes: node::CodeCache,
     parallel: usize,
     parked: std::sync::Arc<sched::Parked>,
+    crew: sched::Crew<sched::Parked, sched::OwnedNatives<native::BaseNatives>>,
     warm_head: std::sync::Arc<std::sync::atomic::AtomicU64>,
     warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
     warm_sent: u64,
@@ -435,6 +436,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     let (user, system, minor, major) = process_usage();
     println!("I\topen_cpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     let block = roots.block();
+    let parked = std::sync::Arc::new(sched::Parked::new());
     CoilRun {
         store,
         roots,
@@ -478,7 +480,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         exec_settle_nanos: 0,
         root_settle_nanos: 0,
         parallel: 0,
-        parked: std::sync::Arc::new(sched::Parked::new()),
+        parked: parked.clone(),
+        crew: sched::Crew::new(parked),
         warm_head: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         warm_jobs: None,
         warm_sent: 0,
@@ -650,7 +653,7 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
     Ok((report, output.state, state))
 }
 
-fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &N, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
+fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
     run.block_work = [0u64; 6];
@@ -721,7 +724,7 @@ fn coil_block<N: evm::NativeSet + Sync>(run: &mut CoilRun, chain: &chainspec::Ch
             run.parked.wake();
             run.parked.clear();
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
-            let result = follow::execute_parallel(chain, &run.parked, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
+            let result = follow::execute_parallel(chain, &run.crew, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
             let source = source.into_inner();
             if let Some(error) = source.failure {
                 return Err(format!("store read failed {:?}", error));
