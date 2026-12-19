@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "stateroot",
+    deps = ["@rattle//library/std", "//crates/keccak", "//crates/mdbx", "//crates/rlp", "//crates/trie"],
+)
+
+rattle_test(
+    name = "stateroot_test",
+    size = "small",
+    crate = ":stateroot",
+)
