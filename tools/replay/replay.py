@@ -10,6 +10,7 @@ import sys
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HERE = os.path.dirname(os.path.abspath(__file__))
 RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
 WORK = os.environ.get("SW_REPLAY_DIR", "/tmp/sw-replay")
 LARGE = os.path.join(ROOT, "fixtures", "large")
@@ -196,23 +197,23 @@ def closure(names):
 
 
 def build_driver():
-    members = closure(["executor"])
+    members = closure(["executor", "native"])
     os.makedirs(WORK, exist_ok=True)
     for name in members:
         directory = os.path.join(WORK, name)
         os.makedirs(directory, exist_ok=True)
         lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % os.path.join(CRATES, name, "src", "lib.rs"), "", "[dependencies]"]
+                 'path = "%s"' % (os.environ["SW_EVM_SRC"] if name == "evm" and "SW_EVM_SRC" in os.environ else os.path.join(CRATES, name, "src", "lib.rs")), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     directory = os.path.join(WORK, "replay_driver")
     os.makedirs(directory, exist_ok=True)
     lines = ["[package]", 'name = "replay_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
-             'name = "replay_driver"', 'path = "%s"' % os.path.join(ROOT, "tools", "replay", "driver.rs"), "",
+             'name = "replay_driver"', 'path = "%s"' % os.path.join(HERE, "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee"]]
+              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee", "native"]]
     open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",
@@ -338,6 +339,8 @@ def parse_output(text):
 
 def run_driver(driver, text):
     done = subprocess.run([driver], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.environ.get('SW_NATIVE_TRACE'):
+        open(os.environ['SW_NATIVE_TRACE'], 'ab').write(done.stderr)
     if done.returncode != 0:
         return {"misses": [], "error": "driver crashed: %s" % done.stderr.decode()[-400:], "receipts": []}
     return parse_output(done.stdout.decode())
@@ -391,6 +394,10 @@ def fetch_misses(misses, prestate, codes, number):
                 if not matching:
                     matching = ["ef0100" + target for target in delegation_candidates()
                                 if keccak256(bytes.fromhex("ef0100" + target)).hex() == code_hash]
+                if not matching:
+                    stored = [open(os.path.join(CODE_DIR, name)).read() for name in sorted(os.listdir(CODE_DIR))]
+                    matching = [text for text in stored
+                                if text.startswith("ef0100") and len(text) == 46 and code_keccak(text) == code_hash]
                 if matching:
                     code = matching[0]
                 else:

@@ -22,7 +22,15 @@ pub trait PrecompileSet {
     fn run(&self, address: &Address, input: &[u8], gas_limit: u64, spec: &Spec) -> PrecompileResult;
 }
 
+pub struct NativeResult {
+    pub status: PrecompileStatus,
+    pub gas_used: u64,
+    pub gas_refund: i64,
+    pub output: Vec<u8>,
+}
+
 pub struct NativeCall {
+    pub target: Address,
     pub address: Address,
     pub caller: Address,
     pub value: U256,
@@ -40,6 +48,20 @@ pub trait NativeSet {
         call: &NativeCall,
         input: &[u8],
     ) -> PrecompileResult;
+    fn prewarmed(&self, address: &Address) -> bool {
+        self.contains(address)
+    }
+    fn run_native<D: Database>(
+        &self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        spec: &Spec,
+        call: &NativeCall,
+        input: &[u8],
+    ) -> NativeResult {
+        let result = self.run(journal, env, spec, call, input);
+        NativeResult { status: result.status, gas_used: result.gas_used, gas_refund: 0, output: result.output }
+    }
 }
 
 pub struct NoPrecompiles;

@@ -23,7 +23,7 @@ pub use journal::{
 };
 pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message};
 pub use precompile::{
-    IdentityOnly, NativeCall, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
+    IdentityOnly, NativeCall, NativeResult, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
 };
 pub use types::{
     address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork,

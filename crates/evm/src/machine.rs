@@ -261,10 +261,16 @@ impl Machine {
             return Begin::Finished(self.finish_precompile(journal, checkpoint, result, request.gas_limit));
         }
         if natives.contains(&request.target) {
-            let call = NativeCall { address, caller, value, is_static, gas_limit: request.gas_limit };
-            let result =
-                natives.run(journal, env, &self.spec, &call, &self.memory[request.input_offset..input_end]);
-            return Begin::Finished(self.finish_precompile(journal, checkpoint, result, request.gas_limit));
+            let call = NativeCall { target: request.target, address, caller, value, is_static, gas_limit: request.gas_limit };
+            let native =
+                natives.run_native(journal, env, &self.spec, &call, &self.memory[request.input_offset..input_end]);
+            let refund = native.gas_refund;
+            let result = PrecompileResult { status: native.status, gas_used: native.gas_used, output: native.output };
+            let mut outcome = self.finish_precompile(journal, checkpoint, result, request.gas_limit);
+            if outcome.status == ExitStatus::Success {
+                outcome.refund = refund;
+            }
+            return Begin::Finished(outcome);
         }
         let code_account = journal.load_account(&request.code_address);
         let code = journal.code(code_account);

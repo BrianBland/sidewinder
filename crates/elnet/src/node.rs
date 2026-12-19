@@ -1,0 +1,1288 @@
+use crate::chain::Fault;
+use crate::conn;
+use crate::conn::Conn;
+use crate::conn::ConnEvent;
+use crate::conn::ConnFault;
+use crate::conn::Local;
+use crate::sched::Block;
+use crate::sched::Command;
+use crate::sched::SchedConfig;
+use crate::sched::SchedStats;
+use crate::sched::Scheduler;
+use crate::store;
+use crate::store::Store;
+use discv5::entropy::Entropy;
+use discv5::Contact;
+use discv5::Discv5;
+use discv5::Endpoint;
+use discv5::Enr;
+use discv5::Ip;
+use ethwire::forkid;
+use ethwire::message;
+use ethwire::message::Status;
+use ethwire::ForkId;
+use rlpx::p2p;
+use sys::numbers::*;
+
+const READ_CHUNK_BYTES: usize = 65536;
+const MAX_READ_PER_POLL: usize = 4 * 1024 * 1024;
+const MAX_CANDIDATE_ATTEMPTS: u32 = 3;
+const CRAWL_INTERVAL_MS: u64 = 100;
+const CRAWL_QUERIES_PER_ROUND: usize = 8;
+const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropReason {
+    Remote(u8),
+    Conn(ConnFault),
+    ConnectFailed(i32),
+    Closed,
+    Timeout,
+    Fault(Fault),
+    Useless,
+    WrongNetwork,
+    WrongGenesis,
+    BadStatus,
+    Shutdown,
+}
+
+pub enum Event {
+    Discovered { public_key: [u8; 64], ip: [u8; 4], port: u16, fork_id: Option<ForkId> },
+    Hello { peer: u64, ip: [u8; 4], port: u16, client_id: Vec<u8>, version: u64 },
+    Status { peer: u64, status: Status, ours: ForkId, sent: Option<ForkId>, verdict: Result<(), forkid::Reject> },
+    Ready { peer: u64 },
+    Dropped { peer: u64, ip: [u8; 4], port: u16, reason: DropReason, ready: bool },
+}
+
+#[derive(Clone, Copy)]
+pub struct PeerInfo {
+    pub id: u64,
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub outbound: bool,
+    pub ready: bool,
+    pub version: u64,
+    pub earliest: u64,
+    pub latest: u64,
+    pub fork_id: Option<ForkId>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Stats {
+    pub peers: usize,
+    pub ready: usize,
+    pub candidates: usize,
+    pub dials: u64,
+    pub dial_failures: u64,
+    pub handshakes: u64,
+    pub discovered: u64,
+    pub table: usize,
+    pub sessions: usize,
+    pub datagrams_in: u64,
+    pub datagrams_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+pub struct Config {
+    pub secret: [u8; 32],
+    pub seed: [u8; 32],
+    pub bind_ip: [u8; 4],
+    pub udp_port: Option<u16>,
+    pub tcp_port: Option<u16>,
+    pub identity: discv5::ProtocolIdentity,
+    pub network_id: u64,
+    pub genesis_hash: [u8; 32],
+    pub genesis_timestamp: u64,
+    pub time_forks: Vec<u64>,
+    pub head_number: u64,
+    pub head_hash: [u8; 32],
+    pub head_timestamp: u64,
+    pub adopt_peer_fork_id: bool,
+    pub versions: Vec<u64>,
+    pub client_id: Vec<u8>,
+    pub target_peers: usize,
+    pub max_peers: usize,
+    pub max_dials: usize,
+    pub dial_timeout_ms: u64,
+    pub handshake_timeout_ms: u64,
+    pub status_wait_ms: u64,
+    pub ping_interval_ms: u64,
+    pub lookup_interval_ms: u64,
+    pub retry_ms: u64,
+    pub sched: SchedConfig,
+}
+
+impl Config {
+    pub fn base_mainnet(secret: &[u8; 32], seed: &[u8; 32]) -> Config {
+        let mut time_forks: Vec<u64> = Vec::new();
+        time_forks.extend_from_slice(&forkid::BASE_MAINNET_TIME_FORKS);
+        let mut versions: Vec<u64> = Vec::new();
+        versions.push(message::ETH68);
+        versions.push(message::ETH69);
+        let mut client_id: Vec<u8> = Vec::new();
+        client_id.extend_from_slice(b"sidewinder/elnet");
+        Config {
+            secret: *secret,
+            seed: *seed,
+            bind_ip: [0, 0, 0, 0],
+            udp_port: None,
+            tcp_port: None,
+            identity: discv5::BASE_V0,
+            network_id: forkid::BASE_MAINNET_CHAIN_ID,
+            genesis_hash: forkid::BASE_MAINNET_GENESIS_HASH,
+            genesis_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
+            time_forks: time_forks,
+            head_number: 0,
+            head_hash: forkid::BASE_MAINNET_GENESIS_HASH,
+            head_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
+            adopt_peer_fork_id: true,
+            versions: versions,
+            client_id: client_id,
+            target_peers: 16,
+            max_peers: 25,
+            max_dials: 16,
+            dial_timeout_ms: 4000,
+            handshake_timeout_ms: 10000,
+            status_wait_ms: 1500,
+            ping_interval_ms: 15000,
+            lookup_interval_ms: 1000,
+            retry_ms: 20000,
+            sched: SchedConfig::new(),
+        }
+    }
+}
+
+struct Peer {
+    conn: Conn,
+    status_sent: Option<ForkId>,
+    remote: Option<Status>,
+    ready: bool,
+    hello_at: Option<u64>,
+    last_ping: u64,
+    dead: Option<DropReason>,
+    candidate: Option<usize>,
+}
+
+struct Candidate {
+    public_key: [u8; 64],
+    ip: [u8; 4],
+    port: u16,
+    next_try: u64,
+    attempts: u32,
+    active: bool,
+}
+
+pub struct Node {
+    config: Config,
+    public_key: [u8; 64],
+    entropy: Entropy,
+    udp_fd: Option<i32>,
+    tcp_fd: Option<i32>,
+    udp_port: u16,
+    tcp_port: u16,
+    discovery: Option<Discv5>,
+    bootnodes: Vec<Contact>,
+    last_bootstrap: u64,
+    last_lookup: u64,
+    lookup_active: bool,
+    crawl_seen: Vec<[u8; 32]>,
+    crawl_queue: Vec<Enr>,
+    last_crawl: u64,
+    peers: Vec<Peer>,
+    candidates: Vec<Candidate>,
+    next_peer_id: u64,
+    scheduler: Option<Scheduler>,
+    store: Store,
+    events: Vec<Event>,
+    stats: Stats,
+    closed_bytes_in: u64,
+    closed_bytes_out: u64,
+    read_buffer: Vec<u8>,
+}
+
+fn now_ms() -> u64 {
+    sys::time::monotonic_nanos() / 1_000_000
+}
+
+fn close_fd(fd: i32) {
+    match sys::file::close(fd) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+fn address_ip(address: &[u8]) -> [u8; 4] {
+    [address[SOCKADDR_IN_ADDRESS], address[SOCKADDR_IN_ADDRESS + 1], address[SOCKADDR_IN_ADDRESS + 2], address[SOCKADDR_IN_ADDRESS + 3]]
+}
+
+fn bound_port(fd: i32) -> u16 {
+    let mut address = [0u8; SOCKADDR_IN_SIZE];
+    match sys::net::getsockname(fd, address.as_mut_slice()) {
+        Ok(_) => match sys::net::sockaddr_port(address.as_slice()) {
+            Some(port) => port,
+            None => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+fn open_socket(kind: i64, ip: [u8; 4], port: u16) -> Result<i32, sys::Errno> {
+    let fd = sys::net::socket(AF_INET, kind | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?;
+    let address = sys::net::sockaddr_in(ip, port);
+    let prepared = match sys::net::setsockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1) {
+        Ok(()) => sys::net::bind(fd, address.as_slice()),
+        Err(errno) => Err(errno),
+    };
+    match prepared {
+        Ok(()) => Ok(fd),
+        Err(errno) => {
+            close_fd(fd);
+            Err(errno)
+        }
+    }
+}
+
+pub fn enr_fork_id(record: &Enr) -> Option<ForkId> {
+    let value = match record.get(b"opel") {
+        Some(value) => value,
+        None => match record.get(b"eth") {
+            Some(value) => value,
+            None => return None,
+        },
+    };
+    let outer = match rlp::decode_exact(value) {
+        Ok(item) => item,
+        Err(_) => return None,
+    };
+    let mut entries = match outer.items() {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    let entry = match entries.next() {
+        Some(Ok(entry)) => entry,
+        _ => return None,
+    };
+    let mut fields = match entry.items() {
+        Ok(fields) => fields,
+        Err(_) => return None,
+    };
+    let hash_bytes = match fields.next() {
+        Some(Ok(item)) => match item.as_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        },
+        _ => return None,
+    };
+    if hash_bytes.len() != 4 {
+        return None;
+    }
+    let next = match fields.next() {
+        Some(Ok(item)) => match item.as_u64() {
+            Ok(next) => next,
+            Err(_) => return None,
+        },
+        _ => return None,
+    };
+    Some(ForkId { hash: [hash_bytes[0], hash_bytes[1], hash_bytes[2], hash_bytes[3]], next: next })
+}
+
+pub fn parse_enode(text: &[u8]) -> Option<([u8; 64], [u8; 4], u16)> {
+    let mut end: usize = 0;
+    while end < text.len() && text[end] != b'?' {
+        end += 1;
+    }
+    let contact = match Contact::from_enode(&text[0..end]) {
+        Some(contact) => contact,
+        None => return None,
+    };
+    match contact.endpoint.ip {
+        Ip::V4(ip) => Some((contact.public_key, ip, contact.endpoint.port)),
+        Ip::V6(_) => None,
+    }
+}
+
+impl Node {
+    pub fn new(config: Config) -> Result<Node, sys::Errno> {
+        let public_key = match secp256k1::public_key(&config.secret) {
+            Some(key) => key,
+            None => return Err(sys::Errno(EINVAL)),
+        };
+        let mut entropy = Entropy::new(&config.seed);
+        let mut udp_fd: Option<i32> = None;
+        let mut udp_port: u16 = 0;
+        let mut discovery: Option<Discv5> = None;
+        match config.udp_port {
+            Some(port) => {
+                let fd = open_socket(SOCK_DGRAM, config.bind_ip, port)?;
+                udp_port = bound_port(fd);
+                udp_fd = Some(fd);
+                let record = match Enr::sign(&config.secret, 1, &[]) {
+                    Ok(record) => record,
+                    Err(_) => return Err(sys::Errno(EINVAL)),
+                };
+                let mut seed = [0u8; 32];
+                entropy.fill(seed.as_mut_slice());
+                discovery = Discv5::new(&config.secret, record, discv5::Config::new(config.identity), &seed);
+            }
+            None => {}
+        }
+        let mut tcp_fd: Option<i32> = None;
+        let mut tcp_port: u16 = 0;
+        match config.tcp_port {
+            Some(port) => {
+                let fd = open_socket(SOCK_STREAM, config.bind_ip, port)?;
+                match sys::net::listen(fd, 64) {
+                    Ok(()) => {}
+                    Err(errno) => {
+                        close_fd(fd);
+                        return Err(errno);
+                    }
+                }
+                tcp_port = bound_port(fd);
+                tcp_fd = Some(fd);
+            }
+            None => {}
+        }
+        let mut read_buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
+        let mut filled: usize = 0;
+        while filled < READ_CHUNK_BYTES {
+            read_buffer.push(0);
+            filled += 1;
+        }
+        Ok(Node {
+            config: config,
+            public_key: public_key,
+            entropy: entropy,
+            udp_fd: udp_fd,
+            tcp_fd: tcp_fd,
+            udp_port: udp_port,
+            tcp_port: tcp_port,
+            discovery: discovery,
+            bootnodes: Vec::new(),
+            last_bootstrap: 0,
+            last_lookup: 0,
+            lookup_active: false,
+            crawl_seen: Vec::new(),
+            crawl_queue: Vec::new(),
+            last_crawl: 0,
+            peers: Vec::new(),
+            candidates: Vec::new(),
+            next_peer_id: 1,
+            scheduler: None,
+            store: Store::new(),
+            events: Vec::new(),
+            stats: Stats {
+                peers: 0,
+                ready: 0,
+                candidates: 0,
+                dials: 0,
+                dial_failures: 0,
+                handshakes: 0,
+                discovered: 0,
+                table: 0,
+                sessions: 0,
+                datagrams_in: 0,
+                datagrams_out: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
+            closed_bytes_in: 0,
+            closed_bytes_out: 0,
+            read_buffer: read_buffer,
+        })
+    }
+
+    pub fn public_key(&self) -> &[u8; 64] {
+        &self.public_key
+    }
+
+    pub fn tcp_port(&self) -> u16 {
+        self.tcp_port
+    }
+
+    pub fn udp_port(&self) -> u16 {
+        self.udp_port
+    }
+
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
+    pub fn local_fork_id(&self) -> ForkId {
+        let schedule = forkid::Schedule {
+            genesis_hash: self.config.genesis_hash,
+            genesis_timestamp: self.config.genesis_timestamp,
+            block_forks: &[],
+            time_forks: self.config.time_forks.as_slice(),
+        };
+        forkid::fork_id(&schedule, self.config.head_number, self.config.head_timestamp)
+    }
+
+    pub fn add_bootnode(&mut self, contact: Contact) {
+        self.bootnodes.push(contact);
+    }
+
+    pub fn add_peer(&mut self, public_key: &[u8; 64], ip: [u8; 4], port: u16) -> bool {
+        if *public_key == self.public_key || port == 0 {
+            return false;
+        }
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            if self.candidates[index].public_key == *public_key {
+                return false;
+            }
+            index += 1;
+        }
+        self.candidates.push(Candidate { public_key: *public_key, ip: ip, port: port, next_try: 0, attempts: 0, active: false });
+        true
+    }
+
+    pub fn start_backfill(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>) {
+        let mut scheduler = Scheduler::new(first, last, anchor, self.config.sched);
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].ready && self.peers[index].dead.is_none() {
+                let (earliest, latest) = remote_range(&self.peers[index].remote);
+                scheduler.add_peer(self.peers[index].conn.id, self.peers[index].conn.eth_version, earliest, latest);
+            }
+            index += 1;
+        }
+        self.scheduler = Some(scheduler);
+    }
+
+    pub fn is_done(&self) -> bool {
+        match &self.scheduler {
+            Some(scheduler) => scheduler.is_done(),
+            None => true,
+        }
+    }
+
+    pub fn take_blocks(&mut self) -> Vec<Block> {
+        match &mut self.scheduler {
+            Some(scheduler) => scheduler.take_blocks(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        core::mem::replace(&mut self.events, Vec::new())
+    }
+
+    pub fn sched_stats(&self) -> Option<SchedStats> {
+        match &self.scheduler {
+            Some(scheduler) => Some(scheduler.stats()),
+            None => None,
+        }
+    }
+
+    pub fn verified_headers(&self) -> usize {
+        match &self.scheduler {
+            Some(scheduler) => scheduler.verified_headers(),
+            None => 0,
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut stats = self.stats;
+        stats.peers = self.peers.len();
+        stats.candidates = self.candidates.len();
+        stats.bytes_in = self.closed_bytes_in;
+        stats.bytes_out = self.closed_bytes_out;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].ready {
+                stats.ready += 1;
+            }
+            stats.bytes_in += self.peers[index].conn.bytes_in;
+            stats.bytes_out += self.peers[index].conn.bytes_out;
+            index += 1;
+        }
+        match &self.discovery {
+            Some(discovery) => {
+                stats.table = discovery.table().len();
+                stats.sessions = discovery.session_count();
+            }
+            None => {}
+        }
+        stats
+    }
+
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        let mut out: Vec<PeerInfo> = Vec::with_capacity(self.peers.len());
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            let peer = &self.peers[index];
+            let (earliest, latest) = remote_range(&peer.remote);
+            let fork_id = match &peer.remote {
+                Some(Status::WithBlockRange(status)) => Some(status.fork_id),
+                Some(Status::WithTotalDifficulty(status)) => Some(status.fork_id),
+                None => None,
+            };
+            out.push(PeerInfo {
+                id: peer.conn.id,
+                ip: peer.conn.ip,
+                port: peer.conn.port,
+                outbound: peer.conn.outbound,
+                ready: peer.ready,
+                version: peer.conn.eth_version,
+                earliest: earliest,
+                latest: latest,
+                fork_id: fork_id,
+                bytes_in: peer.conn.bytes_in,
+                bytes_out: peer.conn.bytes_out,
+            });
+            index += 1;
+        }
+        out
+    }
+
+    pub fn shutdown(&mut self) {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].dead.is_none() {
+                self.peers[index].conn.send_disconnect(p2p::DISCONNECT_CLIENT_QUITTING);
+                self.peers[index].dead = Some(DropReason::Shutdown);
+            }
+            index += 1;
+        }
+        self.flush();
+        self.sweep(now_ms());
+        match self.udp_fd {
+            Some(fd) => close_fd(fd),
+            None => {}
+        }
+        match self.tcp_fd {
+            Some(fd) => close_fd(fd),
+            None => {}
+        }
+        self.udp_fd = None;
+        self.tcp_fd = None;
+        self.discovery = None;
+    }
+
+    fn consider(&mut self, record: &Enr) {
+        let ip = match record.ip4() {
+            Some(ip) => ip,
+            None => return,
+        };
+        let port = match record.tcp4() {
+            Some(port) => port,
+            None => return,
+        };
+        let key = *record.public_key();
+        if self.add_peer(&key, ip, port) {
+            self.stats.discovered += 1;
+            self.events.push(Event::Discovered { public_key: key, ip: ip, port: port, fork_id: enr_fork_id(record) });
+        }
+    }
+
+    fn drive_discovery(&mut self, now: u64) {
+        let fd = match self.udp_fd {
+            Some(fd) => fd,
+            None => return,
+        };
+        let mut found: Vec<Enr> = Vec::new();
+        let wanted = self.ready_count() < self.config.target_peers;
+        match &mut self.discovery {
+            Some(discovery) => {
+                let mut address = [0u8; SOCKADDR_IN_SIZE];
+                loop {
+                    let received = sys::net::recvfrom(fd, self.read_buffer.as_mut_slice(), MSG_DONTWAIT, address.as_mut_slice());
+                    let count = match received {
+                        Ok((count, _)) => count,
+                        Err(_) => break,
+                    };
+                    self.stats.datagrams_in += 1;
+                    let port = match sys::net::sockaddr_port(address.as_slice()) {
+                        Some(port) => port,
+                        None => 0,
+                    };
+                    let from = Endpoint::v4(address_ip(address.as_slice()), port);
+                    discovery.handle_datagram(from, &self.read_buffer.as_slice()[0..count], now);
+                }
+                discovery.tick(now);
+                if wanted && discovery.table().len() == 0 && now.saturating_sub(self.last_bootstrap) >= 2000 {
+                    self.last_bootstrap = now;
+                    let mut index: usize = 0;
+                    while index < self.bootnodes.len() {
+                        discovery.find_node(&self.bootnodes[index], &[0], now);
+                        index += 1;
+                    }
+                }
+                if wanted
+                    && !self.lookup_active
+                    && discovery.table().len() > 0
+                    && now.saturating_sub(self.last_lookup) >= self.config.lookup_interval_ms
+                {
+                    let target = discovery.random_node_id();
+                    discovery.start_lookup(&target, now);
+                    self.lookup_active = true;
+                    self.last_lookup = now;
+                }
+                if wanted && now.saturating_sub(self.last_crawl) >= CRAWL_INTERVAL_MS {
+                    self.last_crawl = now;
+                    let mut issued: usize = 0;
+                    while issued < CRAWL_QUERIES_PER_ROUND && self.crawl_queue.len() > 0 {
+                        let record = self.crawl_queue.remove(0);
+                        match Contact::from_enr(&record) {
+                            Some(contact) => {
+                                discovery.find_node(&contact, &CRAWL_DISTANCES, now);
+                            }
+                            None => {}
+                        }
+                        issued += 1;
+                    }
+                }
+                let events = discovery.take_events();
+                let mut index: usize = 0;
+                while index < events.len() {
+                    match &events[index] {
+                        discv5::Event::Nodes { records, .. } => {
+                            let mut item: usize = 0;
+                            while item < records.len() {
+                                found.push(records[item].clone());
+                                item += 1;
+                            }
+                        }
+                        discv5::Event::LookupFinished { closest, .. } => {
+                            self.lookup_active = false;
+                            let mut item: usize = 0;
+                            while item < closest.len() {
+                                found.push(closest[item].clone());
+                                item += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                index = 0;
+                while index < found.len() {
+                    discovery.add_node(found[index].clone(), now);
+                    let id = *found[index].node_id();
+                    let mut known = id == *discovery.local_id();
+                    let mut position: usize = 0;
+                    while !known && position < self.crawl_seen.len() {
+                        known = self.crawl_seen[position] == id;
+                        position += 1;
+                    }
+                    if !known {
+                        self.crawl_seen.push(id);
+                        self.crawl_queue.push(found[index].clone());
+                    }
+                    index += 1;
+                }
+                let datagrams = discovery.take_datagrams();
+                index = 0;
+                while index < datagrams.len() {
+                    match datagrams[index].to.ip {
+                        Ip::V4(ip) => {
+                            let to = sys::net::sockaddr_in(ip, datagrams[index].to.port);
+                            match sys::net::sendto(fd, datagrams[index].bytes.as_slice(), MSG_DONTWAIT | MSG_NOSIGNAL, to.as_slice()) {
+                                Ok(_) => self.stats.datagrams_out += 1,
+                                Err(_) => {}
+                            }
+                        }
+                        Ip::V6(_) => {}
+                    }
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        let mut index: usize = 0;
+        while index < found.len() {
+            self.consider(&found[index]);
+            index += 1;
+        }
+    }
+
+    fn ready_count(&self) -> usize {
+        let mut total: usize = 0;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].ready && self.peers[index].dead.is_none() {
+                total += 1;
+            }
+            index += 1;
+        }
+        total
+    }
+
+    fn pending_count(&self) -> usize {
+        self.peers.len() - self.ready_count()
+    }
+
+    fn push_peer(&mut self, fd: i32, outbound: bool, key: [u8; 64], ip: [u8; 4], port: u16, candidate: Option<usize>, now: u64) {
+        let id = self.next_peer_id;
+        self.next_peer_id += 1;
+        let conn = Conn::new(id, fd, outbound, key, ip, port, now, &mut self.entropy);
+        self.peers.push(Peer {
+            conn: conn,
+            status_sent: None,
+            remote: None,
+            ready: false,
+            hello_at: None,
+            last_ping: now,
+            dead: None,
+            candidate: candidate,
+        });
+    }
+
+    fn dial(&mut self, now: u64) {
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            if self.ready_count() >= self.config.target_peers
+                || self.peers.len() >= self.config.max_peers
+                || self.pending_count() >= self.config.max_dials
+            {
+                return;
+            }
+            let ready = !self.candidates[index].active
+                && self.candidates[index].attempts < MAX_CANDIDATE_ATTEMPTS
+                && now >= self.candidates[index].next_try;
+            if ready {
+                self.candidates[index].attempts += 1;
+                self.candidates[index].next_try = now + self.config.retry_ms * self.candidates[index].attempts as u64;
+                self.stats.dials += 1;
+                match sys::net::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) {
+                    Ok(fd) => {
+                        match sys::net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1) {
+                            Ok(()) => {}
+                            Err(_) => {}
+                        }
+                        let address = sys::net::sockaddr_in(self.candidates[index].ip, self.candidates[index].port);
+                        let started = match sys::net::connect(fd, address.as_slice()) {
+                            Ok(()) => true,
+                            Err(errno) => errno.0 == EINPROGRESS,
+                        };
+                        if started {
+                            self.candidates[index].active = true;
+                            let key = self.candidates[index].public_key;
+                            let ip = self.candidates[index].ip;
+                            let port = self.candidates[index].port;
+                            self.push_peer(fd, true, key, ip, port, Some(index), now);
+                        } else {
+                            self.stats.dial_failures += 1;
+                            close_fd(fd);
+                        }
+                    }
+                    Err(_) => {
+                        self.stats.dial_failures += 1;
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+
+    fn accept(&mut self, now: u64) {
+        let fd = match self.tcp_fd {
+            Some(fd) => fd,
+            None => return,
+        };
+        loop {
+            let mut address = [0u8; SOCKADDR_IN_SIZE];
+            let accepted = match sys::net::accept4(fd, address.as_mut_slice(), SOCK_NONBLOCK | SOCK_CLOEXEC) {
+                Ok((accepted, _)) => accepted,
+                Err(_) => return,
+            };
+            if self.peers.len() >= self.config.max_peers {
+                close_fd(accepted);
+                continue;
+            }
+            match sys::net::setsockopt_i32(accepted, IPPROTO_TCP, TCP_NODELAY, 1) {
+                Ok(()) => {}
+                Err(_) => {}
+            }
+            let port = match sys::net::sockaddr_port(address.as_slice()) {
+                Some(port) => port,
+                None => 0,
+            };
+            self.push_peer(accepted, false, [0u8; 64], address_ip(address.as_slice()), port, None, now);
+        }
+    }
+
+    fn send_status(&mut self, index: usize, fork_id: ForkId) {
+        let mut payload: Vec<u8> = Vec::new();
+        let version = self.peers[index].conn.eth_version;
+        if version >= message::ETH69 {
+            let status = message::Status69 {
+                version: version,
+                network_id: self.config.network_id,
+                genesis_hash: self.config.genesis_hash,
+                fork_id: fork_id,
+                earliest_block: match self.store.range() {
+                    Some((earliest, _)) => earliest,
+                    None => self.config.head_number,
+                },
+                latest_block: self.config.head_number,
+                latest_hash: self.config.head_hash,
+            };
+            message::encode_status69(&status, &mut payload);
+        } else {
+            let status = message::Status68 {
+                version: version,
+                network_id: self.config.network_id,
+                total_difficulty: [0u8; 32],
+                head_hash: self.config.head_hash,
+                genesis_hash: self.config.genesis_hash,
+                fork_id: fork_id,
+            };
+            message::encode_status68(&status, &mut payload);
+        }
+        self.peers[index].conn.send_eth(message::STATUS, payload.as_slice());
+        self.peers[index].status_sent = Some(fork_id);
+    }
+
+    fn become_ready(&mut self, index: usize) {
+        if self.peers[index].ready || self.peers[index].status_sent.is_none() || self.peers[index].remote.is_none() {
+            return;
+        }
+        self.peers[index].ready = true;
+        self.stats.handshakes += 1;
+        match self.peers[index].candidate {
+            Some(candidate) => self.candidates[candidate].attempts = 0,
+            None => {}
+        }
+        let id = self.peers[index].conn.id;
+        let version = self.peers[index].conn.eth_version;
+        let (earliest, latest) = remote_range(&self.peers[index].remote);
+        match &mut self.scheduler {
+            Some(scheduler) => scheduler.add_peer(id, version, earliest, latest),
+            None => {}
+        }
+        self.events.push(Event::Ready { peer: id });
+    }
+
+    fn on_status(&mut self, index: usize, data: &[u8]) {
+        let status = match message::decode_status(data) {
+            Ok(status) => status,
+            Err(_) => {
+                self.peers[index].dead = Some(DropReason::BadStatus);
+                return;
+            }
+        };
+        let (network_id, genesis_hash, remote_fork) = match &status {
+            Status::WithBlockRange(status) => (status.network_id, status.genesis_hash, status.fork_id),
+            Status::WithTotalDifficulty(status) => (status.network_id, status.genesis_hash, status.fork_id),
+        };
+        if network_id != self.config.network_id {
+            self.peers[index].dead = Some(DropReason::WrongNetwork);
+            return;
+        }
+        if genesis_hash != self.config.genesis_hash {
+            self.peers[index].dead = Some(DropReason::WrongGenesis);
+            return;
+        }
+        let ours = self.local_fork_id();
+        let verdict = {
+            let schedule = forkid::Schedule {
+                genesis_hash: self.config.genesis_hash,
+                genesis_timestamp: self.config.genesis_timestamp,
+                block_forks: &[],
+                time_forks: self.config.time_forks.as_slice(),
+            };
+            forkid::validate(&schedule, self.config.head_number, self.config.head_timestamp, &remote_fork)
+        };
+        let rejected = verdict.is_err() && !self.config.adopt_peer_fork_id;
+        if !rejected && self.peers[index].status_sent.is_none() {
+            let chosen = if self.config.adopt_peer_fork_id { remote_fork } else { ours };
+            self.send_status(index, chosen);
+        }
+        self.peers[index].remote = Some(status);
+        self.events.push(Event::Status {
+            peer: self.peers[index].conn.id,
+            status: status,
+            ours: ours,
+            sent: self.peers[index].status_sent,
+            verdict: verdict,
+        });
+        if rejected {
+            self.peers[index].conn.send_disconnect(p2p::DISCONNECT_SUBPROTOCOL);
+            self.peers[index].dead = Some(DropReason::BadStatus);
+            return;
+        }
+        self.become_ready(index);
+    }
+
+    fn on_eth(&mut self, index: usize, code: u64, data: &[u8], now: u64) {
+        if code == message::STATUS {
+            if self.peers[index].remote.is_none() {
+                self.on_status(index, data);
+            }
+            return;
+        }
+        if self.peers[index].remote.is_none() {
+            self.peers[index].dead = Some(DropReason::BadStatus);
+            return;
+        }
+        let version = self.peers[index].conn.eth_version;
+        let mut reply: Vec<u8> = Vec::new();
+        if code == message::GET_BLOCK_HEADERS {
+            match message::decode_get_block_headers(data) {
+                Ok(request) => {
+                    self.store.headers(&request, &mut reply);
+                    self.peers[index].conn.send_eth(message::BLOCK_HEADERS, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::GET_BLOCK_BODIES {
+            match message::decode_hash_request(data) {
+                Ok(request) => {
+                    self.store.bodies(&request, &mut reply);
+                    self.peers[index].conn.send_eth(message::BLOCK_BODIES, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::GET_RECEIPTS {
+            match message::decode_hash_request(data) {
+                Ok(request) => {
+                    self.store.receipts(&request, version, &mut reply);
+                    self.peers[index].conn.send_eth(message::RECEIPTS, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::GET_POOLED_TRANSACTIONS {
+            match message::decode_hash_request(data) {
+                Ok(request) => {
+                    store::empty_response(request.request_id, &mut reply);
+                    self.peers[index].conn.send_eth(message::POOLED_TRANSACTIONS, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::BLOCK_RANGE_UPDATE && version >= message::ETH69 {
+            match message::decode_block_range_update(data) {
+                Ok(update) => {
+                    let id = self.peers[index].conn.id;
+                    match &mut self.peers[index].remote {
+                        Some(Status::WithBlockRange(status)) => {
+                            status.earliest_block = update.earliest_block;
+                            status.latest_block = update.latest_block;
+                            status.latest_hash = update.latest_hash;
+                        }
+                        _ => {}
+                    }
+                    match &mut self.scheduler {
+                        Some(scheduler) => scheduler.update_range(id, update.earliest_block, update.latest_block),
+                        None => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        } else if code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES || code == message::RECEIPTS {
+            let id = self.peers[index].conn.id;
+            let mut commands: Vec<Command> = Vec::new();
+            match &mut self.scheduler {
+                Some(scheduler) => scheduler.on_response(id, code, data, now, &mut commands),
+                None => {}
+            }
+            self.apply(commands);
+        }
+    }
+
+    fn peer_index(&self, id: u64) -> Option<usize> {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].conn.id == id {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn apply(&mut self, commands: Vec<Command>) {
+        let mut index: usize = 0;
+        while index < commands.len() {
+            match &commands[index] {
+                Command::Send { peer, message, payload } => match self.peer_index(*peer) {
+                    Some(position) => {
+                        self.peers[position].conn.send_eth(*message, payload.as_slice());
+                    }
+                    None => {}
+                },
+                Command::Drop { peer, fault } => match self.peer_index(*peer) {
+                    Some(position) => {
+                        if self.peers[position].dead.is_none() {
+                            let (reason, code) = match fault {
+                                Some(fault) => (DropReason::Fault(*fault), p2p::DISCONNECT_PROTOCOL_BREACH),
+                                None => (DropReason::Useless, p2p::DISCONNECT_USELESS_PEER),
+                            };
+                            self.peers[position].conn.send_disconnect(code);
+                            self.peers[position].dead = Some(reason);
+                        }
+                    }
+                    None => {}
+                },
+            }
+            index += 1;
+        }
+    }
+
+    fn service(&mut self, index: usize, readable: bool, writable: bool, failed: bool, now: u64) {
+        if self.peers[index].dead.is_some() {
+            return;
+        }
+        let fd = self.peers[index].conn.fd;
+        if self.peers[index].conn.state == conn::STATE_CONNECTING {
+            if !(writable || failed) {
+                return;
+            }
+            let error = match sys::net::getsockopt_i32(fd, SOL_SOCKET, SO_ERROR) {
+                Ok(error) => error,
+                Err(errno) => errno.0,
+            };
+            if error != 0 {
+                self.stats.dial_failures += 1;
+                self.peers[index].dead = Some(DropReason::ConnectFailed(error));
+                return;
+            }
+            let local = Local {
+                secret: &self.config.secret,
+                public_key: &self.public_key,
+                client_id: self.config.client_id.as_slice(),
+                listen_port: self.tcp_port,
+                versions: self.config.versions.as_slice(),
+            };
+            match self.peers[index].conn.start(&local) {
+                Ok(()) => {}
+                Err(fault) => self.peers[index].dead = Some(DropReason::Conn(fault)),
+            }
+            return;
+        }
+        if !(readable || failed) {
+            return;
+        }
+        let mut closed = false;
+        let mut total: usize = 0;
+        while total < MAX_READ_PER_POLL {
+            match sys::net::recv(fd, self.read_buffer.as_mut_slice(), MSG_DONTWAIT) {
+                Ok(count) => {
+                    if count == 0 {
+                        closed = true;
+                        break;
+                    }
+                    self.peers[index].conn.feed(&self.read_buffer.as_slice()[0..count]);
+                    total += count;
+                }
+                Err(errno) => {
+                    if errno.0 != EAGAIN && errno.0 != EINTR {
+                        closed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        let mut events: Vec<ConnEvent> = Vec::new();
+        {
+            let local = Local {
+                secret: &self.config.secret,
+                public_key: &self.public_key,
+                client_id: self.config.client_id.as_slice(),
+                listen_port: self.tcp_port,
+                versions: self.config.versions.as_slice(),
+            };
+            self.peers[index].conn.advance(&local, &mut events);
+        }
+        let mut position: usize = 0;
+        while position < events.len() {
+            if self.peers[index].dead.is_some() {
+                break;
+            }
+            match &events[position] {
+                ConnEvent::Hello { version } => {
+                    self.peers[index].hello_at = Some(now);
+                    let mut client_id: Vec<u8> = Vec::new();
+                    client_id.extend_from_slice(self.peers[index].conn.client_id.as_slice());
+                    self.events.push(Event::Hello {
+                        peer: self.peers[index].conn.id,
+                        ip: self.peers[index].conn.ip,
+                        port: self.peers[index].conn.port,
+                        client_id: client_id,
+                        version: *version,
+                    });
+                    if !self.peers[index].conn.outbound || !self.config.adopt_peer_fork_id {
+                        let ours = self.local_fork_id();
+                        self.send_status(index, ours);
+                    }
+                }
+                ConnEvent::Eth { code, data } => self.on_eth(index, *code, data.as_slice(), now),
+                ConnEvent::Disconnected { reason } => self.peers[index].dead = Some(DropReason::Remote(*reason)),
+                ConnEvent::Failed { fault } => self.peers[index].dead = Some(DropReason::Conn(*fault)),
+            }
+            position += 1;
+        }
+        if closed && self.peers[index].dead.is_none() {
+            self.peers[index].dead = Some(DropReason::Closed);
+        }
+    }
+
+    fn timers(&mut self, now: u64) {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].dead.is_none() {
+                let age = now.saturating_sub(self.peers[index].conn.opened_at);
+                let state = self.peers[index].conn.state;
+                if state == conn::STATE_CONNECTING && age >= self.config.dial_timeout_ms {
+                    self.stats.dial_failures += 1;
+                    self.peers[index].dead = Some(DropReason::Timeout);
+                } else if !self.peers[index].ready && age >= self.config.handshake_timeout_ms {
+                    self.peers[index].dead = Some(DropReason::Timeout);
+                } else if state == conn::STATE_ACTIVE {
+                    match self.peers[index].hello_at {
+                        Some(at) => {
+                            if self.peers[index].status_sent.is_none() && now.saturating_sub(at) >= self.config.status_wait_ms {
+                                let ours = self.local_fork_id();
+                                self.send_status(index, ours);
+                                self.become_ready(index);
+                            }
+                        }
+                        None => {}
+                    }
+                    if now.saturating_sub(self.peers[index].last_ping) >= self.config.ping_interval_ms {
+                        self.peers[index].last_ping = now;
+                        self.peers[index].conn.send_ping();
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+
+    fn flush(&mut self) {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            let fd = self.peers[index].conn.fd;
+            while self.peers[index].conn.has_output() && self.peers[index].conn.state != conn::STATE_CONNECTING {
+                match sys::net::send(fd, self.peers[index].conn.pending_output(), MSG_DONTWAIT | MSG_NOSIGNAL) {
+                    Ok(count) => {
+                        if count == 0 {
+                            break;
+                        }
+                        self.peers[index].conn.wrote(count);
+                    }
+                    Err(errno) => {
+                        if errno.0 != EAGAIN && errno.0 != EINTR && self.peers[index].dead.is_none() {
+                            self.peers[index].dead = Some(DropReason::Closed);
+                        }
+                        break;
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+
+    fn sweep(&mut self, now: u64) {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            let reason = match self.peers[index].dead {
+                Some(reason) => reason,
+                None => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let peer = self.peers.remove(index);
+            close_fd(peer.conn.fd);
+            self.closed_bytes_in += peer.conn.bytes_in;
+            self.closed_bytes_out += peer.conn.bytes_out;
+            match &mut self.scheduler {
+                Some(scheduler) => scheduler.remove_peer(peer.conn.id),
+                None => {}
+            }
+            match peer.candidate {
+                Some(candidate) => {
+                    self.candidates[candidate].active = false;
+                    match reason {
+                        DropReason::Fault(_) | DropReason::Useless | DropReason::WrongGenesis | DropReason::WrongNetwork => {
+                            self.candidates[candidate].attempts = MAX_CANDIDATE_ATTEMPTS;
+                        }
+                        _ => {
+                            if peer.ready {
+                                self.candidates[candidate].next_try = now + self.config.retry_ms;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            self.events.push(Event::Dropped { peer: peer.conn.id, ip: peer.conn.ip, port: peer.conn.port, reason: reason, ready: peer.ready });
+        }
+    }
+
+    pub fn poll(&mut self, timeout_ms: i32) -> Result<(), sys::Errno> {
+        let mut entries: Vec<[u8; sys::net::POLLFD_SIZE]> = Vec::with_capacity(self.peers.len() + 2);
+        let mut fixed: usize = 0;
+        match self.udp_fd {
+            Some(fd) => {
+                entries.push(sys::net::pollfd(fd, POLLIN));
+                fixed += 1;
+            }
+            None => {}
+        }
+        match self.tcp_fd {
+            Some(fd) => {
+                entries.push(sys::net::pollfd(fd, POLLIN));
+                fixed += 1;
+            }
+            None => {}
+        }
+        let polled = self.peers.len();
+        let mut index: usize = 0;
+        while index < polled {
+            let conn = &self.peers[index].conn;
+            let events = if conn.state == conn::STATE_CONNECTING {
+                POLLOUT
+            } else if conn.has_output() {
+                POLLIN | POLLOUT
+            } else {
+                POLLIN
+            };
+            entries.push(sys::net::pollfd(conn.fd, events));
+            index += 1;
+        }
+        match sys::net::poll(entries.as_mut_slice(), timeout_ms) {
+            Ok(_) => {}
+            Err(errno) => {
+                if errno.0 != EINTR {
+                    return Err(errno);
+                }
+            }
+        }
+        let now = now_ms();
+        self.drive_discovery(now);
+        index = 0;
+        while index < polled {
+            let revents = sys::net::pollfd_revents(&entries[fixed + index]);
+            let readable = revents & POLLIN != 0;
+            let writable = revents & POLLOUT != 0;
+            let failed = revents & (POLLERR | POLLHUP | POLLNVAL) != 0;
+            self.service(index, readable, writable, failed, now);
+            index += 1;
+        }
+        self.accept(now);
+        self.timers(now);
+        let mut commands: Vec<Command> = Vec::new();
+        match &mut self.scheduler {
+            Some(scheduler) => scheduler.poll(now, &mut commands),
+            None => {}
+        }
+        self.apply(commands);
+        self.flush();
+        self.sweep(now);
+        self.dial(now);
+        Ok(())
+    }
+}
+
+fn remote_range(remote: &Option<Status>) -> (u64, u64) {
+    match remote {
+        Some(Status::WithBlockRange(status)) => (status.earliest_block, status.latest_block),
+        _ => (0, 0xffff_ffff_ffff_ffff),
+    }
+}

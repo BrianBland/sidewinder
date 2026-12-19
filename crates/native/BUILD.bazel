@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "native",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/evm",
+        "//crates/keccak",
+        "//crates/secp256k1",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "native_test",
+    size = "small",
+    crate = ":native",
+)

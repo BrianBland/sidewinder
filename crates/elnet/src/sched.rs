@@ -1,0 +1,703 @@
+use crate::chain;
+use crate::chain::Fault;
+use crate::chain::HeaderInfo;
+use ethwire::message;
+
+pub const KIND_HEADERS: usize = 0;
+pub const KIND_BODIES: usize = 1;
+pub const KIND_RECEIPTS: usize = 2;
+
+const BATCH_IDLE: u8 = 0;
+const BATCH_BUSY: u8 = 1;
+const BATCH_HELD: u8 = 2;
+const BATCH_VERIFIED: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub struct SchedConfig {
+    pub header_batch: u64,
+    pub body_batch: usize,
+    pub receipt_batch: usize,
+    pub request_timeout_ms: u64,
+    pub inflight_per_peer: usize,
+    pub window: u64,
+    pub max_failures: u32,
+    pub backoff_ms: u64,
+}
+
+impl SchedConfig {
+    pub fn new() -> SchedConfig {
+        SchedConfig {
+            header_batch: message::MAX_HEADERS_PER_REQUEST,
+            body_batch: 64,
+            receipt_batch: 64,
+            request_timeout_ms: 8000,
+            inflight_per_peer: 4,
+            window: 8192,
+            max_failures: 3,
+            backoff_ms: 500,
+        }
+    }
+}
+
+pub struct Block {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub header: Vec<u8>,
+    pub body: Vec<u8>,
+    pub receipts: Vec<u8>,
+    pub transaction_count: usize,
+}
+
+pub enum Command {
+    Send { peer: u64, message: u64, payload: Vec<u8> },
+    Drop { peer: u64, fault: Option<Fault> },
+}
+
+#[derive(Clone, Copy)]
+pub struct SchedStats {
+    pub requests: [u64; 3],
+    pub delivered: [u64; 3],
+    pub timeouts: [u64; 3],
+    pub empty: [u64; 3],
+    pub invalid: [u64; 3],
+    pub late: u64,
+    pub emitted: u64,
+    pub emitted_bytes: u64,
+}
+
+struct Slot {
+    info: HeaderInfo,
+    header: Vec<u8>,
+    body: Vec<u8>,
+    receipts: Vec<u8>,
+    transaction_count: usize,
+    have_header: bool,
+    verified: bool,
+    have: [bool; 3],
+    busy: [bool; 3],
+}
+
+struct Batch {
+    first: usize,
+    count: usize,
+    state: u8,
+    supplier: u64,
+}
+
+struct Request {
+    id: u64,
+    peer: u64,
+    kind: usize,
+    first: usize,
+    count: usize,
+    sent_at: u64,
+}
+
+struct PeerState {
+    id: u64,
+    version: u64,
+    earliest: u64,
+    latest: u64,
+    inflight: usize,
+    failures: [u32; 3],
+    disabled: [bool; 3],
+    backoff_until: u64,
+}
+
+pub struct Scheduler {
+    config: SchedConfig,
+    first_number: u64,
+    anchor: Option<[u8; 32]>,
+    slots: Vec<Slot>,
+    batches: Vec<Batch>,
+    requests: Vec<Request>,
+    peers: Vec<PeerState>,
+    emit_index: usize,
+    next_id: u64,
+    rotor: usize,
+    blocks: Vec<Block>,
+    stats: SchedStats,
+}
+
+fn empty_info() -> HeaderInfo {
+    HeaderInfo {
+        hash: [0u8; 32],
+        parent_hash: [0u8; 32],
+        ommers_hash: [0u8; 32],
+        transactions_root: [0u8; 32],
+        receipts_root: [0u8; 32],
+        number: 0,
+        timestamp: 0,
+    }
+}
+
+fn copy_of(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(bytes);
+    out
+}
+
+impl Scheduler {
+    pub fn new(first: u64, last: u64, anchor: Option<[u8; 32]>, config: SchedConfig) -> Scheduler {
+        let total: usize = if last >= first { (last - first + 1) as usize } else { 0 };
+        let mut slots: Vec<Slot> = Vec::with_capacity(total);
+        let mut index: usize = 0;
+        while index < total {
+            slots.push(Slot {
+                info: empty_info(),
+                header: Vec::new(),
+                body: Vec::new(),
+                receipts: Vec::new(),
+                transaction_count: 0,
+                have_header: false,
+                verified: false,
+                have: [false; 3],
+                busy: [false; 3],
+            });
+            index += 1;
+        }
+        let mut step = config.header_batch as usize;
+        if step == 0 || step > message::MAX_HEADERS_PER_REQUEST as usize {
+            step = message::MAX_HEADERS_PER_REQUEST as usize;
+        }
+        let mut batches: Vec<Batch> = Vec::new();
+        let mut at: usize = 0;
+        while at < total {
+            let count = if total - at < step { total - at } else { step };
+            batches.push(Batch { first: at, count: count, state: BATCH_IDLE, supplier: 0 });
+            at += count;
+        }
+        Scheduler {
+            config: config,
+            first_number: first,
+            anchor: anchor,
+            slots: slots,
+            batches: batches,
+            requests: Vec::new(),
+            peers: Vec::new(),
+            emit_index: 0,
+            next_id: 1,
+            rotor: 0,
+            blocks: Vec::new(),
+            stats: SchedStats {
+                requests: [0; 3],
+                delivered: [0; 3],
+                timeouts: [0; 3],
+                empty: [0; 3],
+                invalid: [0; 3],
+                late: 0,
+                emitted: 0,
+                emitted_bytes: 0,
+            },
+        }
+    }
+
+    pub fn stats(&self) -> SchedStats {
+        self.stats
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.emit_index >= self.slots.len()
+    }
+
+    pub fn total(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn emitted(&self) -> usize {
+        self.emit_index
+    }
+
+    pub fn verified_headers(&self) -> usize {
+        let mut total: usize = 0;
+        let mut index: usize = 0;
+        while index < self.batches.len() {
+            if self.batches[index].state == BATCH_VERIFIED {
+                total += self.batches[index].count;
+            }
+            index += 1;
+        }
+        total
+    }
+
+    pub fn inflight(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn take_blocks(&mut self) -> Vec<Block> {
+        core::mem::replace(&mut self.blocks, Vec::new())
+    }
+
+    fn peer_index(&self, id: u64) -> Option<usize> {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].id == id {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn add_peer(&mut self, id: u64, version: u64, earliest: u64, latest: u64) {
+        if self.peer_index(id).is_some() {
+            return;
+        }
+        self.peers.push(PeerState {
+            id: id,
+            version: version,
+            earliest: earliest,
+            latest: latest,
+            inflight: 0,
+            failures: [0; 3],
+            disabled: [false; 3],
+            backoff_until: 0,
+        });
+    }
+
+    pub fn update_range(&mut self, id: u64, earliest: u64, latest: u64) {
+        match self.peer_index(id) {
+            Some(index) => {
+                self.peers[index].earliest = earliest;
+                self.peers[index].latest = latest;
+            }
+            None => {}
+        }
+    }
+
+    pub fn remove_peer(&mut self, id: u64) {
+        let mut index: usize = 0;
+        while index < self.requests.len() {
+            if self.requests[index].peer == id {
+                let request = self.requests.remove(index);
+                self.release(&request);
+            } else {
+                index += 1;
+            }
+        }
+        match self.peer_index(id) {
+            Some(position) => {
+                self.peers.remove(position);
+            }
+            None => {}
+        }
+    }
+
+    fn batch_of(&self, first: usize) -> usize {
+        let mut index: usize = 0;
+        while index < self.batches.len() {
+            if self.batches[index].first == first {
+                return index;
+            }
+            index += 1;
+        }
+        0
+    }
+
+    fn release(&mut self, request: &Request) {
+        if request.kind == KIND_HEADERS {
+            let batch = self.batch_of(request.first);
+            if self.batches[batch].state == BATCH_BUSY {
+                self.batches[batch].state = BATCH_IDLE;
+            }
+            return;
+        }
+        let mut index = request.first;
+        while index < request.first + request.count {
+            self.slots[index].busy[request.kind] = false;
+            index += 1;
+        }
+    }
+
+    fn soft_failure(&mut self, peer: usize, kind: usize, now: u64, out: &mut Vec<Command>) {
+        let state = &mut self.peers[peer];
+        state.failures[kind] += 1;
+        state.backoff_until = now + self.config.backoff_ms;
+        if state.failures[kind] >= self.config.max_failures {
+            state.disabled[kind] = true;
+        }
+        if state.disabled[0] && state.disabled[1] && state.disabled[2] {
+            out.push(Command::Drop { peer: state.id, fault: None });
+        }
+    }
+
+    fn has_block(&self, peer: usize, index: usize) -> bool {
+        let number = self.first_number + index as u64;
+        number >= self.peers[peer].earliest && number <= self.peers[peer].latest
+    }
+
+    fn find_run(&self, peer: usize, kind: usize, limit: usize) -> Option<(usize, usize)> {
+        let mut end = self.emit_index + self.config.window as usize;
+        if end > self.slots.len() {
+            end = self.slots.len();
+        }
+        let mut index = self.emit_index;
+        while index < end {
+            let slot = &self.slots[index];
+            if slot.verified && !slot.have[kind] && !slot.busy[kind] && self.has_block(peer, index) {
+                break;
+            }
+            index += 1;
+        }
+        if index >= end {
+            return None;
+        }
+        let start = index;
+        while index < end && index - start < limit {
+            let slot = &self.slots[index];
+            if !(slot.verified && !slot.have[kind] && !slot.busy[kind] && self.has_block(peer, index)) {
+                break;
+            }
+            index += 1;
+        }
+        Some((start, index - start))
+    }
+
+    fn issue(&mut self, peer: usize, kind: usize, first: usize, count: usize, now: u64, out: &mut Vec<Command>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut payload: Vec<u8> = Vec::new();
+        let code = if kind == KIND_HEADERS {
+            let request = message::GetBlockHeaders {
+                request_id: id,
+                start: message::BlockId::Number(self.first_number + first as u64),
+                limit: count as u64,
+                skip: 0,
+                reverse: false,
+            };
+            message::encode_get_block_headers(&request, &mut payload);
+            let batch = self.batch_of(first);
+            self.batches[batch].state = BATCH_BUSY;
+            message::GET_BLOCK_HEADERS
+        } else {
+            let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(count);
+            let mut index = first;
+            while index < first + count {
+                hashes.push(self.slots[index].info.hash);
+                self.slots[index].busy[kind] = true;
+                index += 1;
+            }
+            message::encode_hash_request(id, hashes.as_slice(), &mut payload);
+            if kind == KIND_BODIES { message::GET_BLOCK_BODIES } else { message::GET_RECEIPTS }
+        };
+        self.requests.push(Request { id: id, peer: self.peers[peer].id, kind: kind, first: first, count: count, sent_at: now });
+        self.peers[peer].inflight += 1;
+        self.stats.requests[kind] += 1;
+        out.push(Command::Send { peer: self.peers[peer].id, message: code, payload: payload });
+    }
+
+    fn pick(&mut self, peer: usize, now: u64, out: &mut Vec<Command>) -> bool {
+        if !self.peers[peer].disabled[KIND_HEADERS] {
+            let mut index = self.batches.len();
+            while index > 0 {
+                index -= 1;
+                let first = self.batches[index].first;
+                let count = self.batches[index].count;
+                if self.batches[index].state == BATCH_IDLE && self.has_block(peer, first) && self.has_block(peer, first + count - 1) {
+                    self.issue(peer, KIND_HEADERS, first, count, now, out);
+                    return true;
+                }
+            }
+        }
+        let bodies = if self.peers[peer].disabled[KIND_BODIES] { None } else { self.find_run(peer, KIND_BODIES, self.config.body_batch) };
+        let receipts =
+            if self.peers[peer].disabled[KIND_RECEIPTS] { None } else { self.find_run(peer, KIND_RECEIPTS, self.config.receipt_batch) };
+        match (bodies, receipts) {
+            (Some((body_first, body_count)), Some((receipt_first, receipt_count))) => {
+                if receipt_first < body_first {
+                    self.issue(peer, KIND_RECEIPTS, receipt_first, receipt_count, now, out);
+                } else {
+                    self.issue(peer, KIND_BODIES, body_first, body_count, now, out);
+                }
+                true
+            }
+            (Some((first, count)), None) => {
+                self.issue(peer, KIND_BODIES, first, count, now, out);
+                true
+            }
+            (None, Some((first, count))) => {
+                self.issue(peer, KIND_RECEIPTS, first, count, now, out);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    pub fn poll(&mut self, now: u64, out: &mut Vec<Command>) {
+        let mut index: usize = 0;
+        while index < self.requests.len() {
+            if now.saturating_sub(self.requests[index].sent_at) >= self.config.request_timeout_ms {
+                let request = self.requests.remove(index);
+                self.release(&request);
+                self.stats.timeouts[request.kind] += 1;
+                match self.peer_index(request.peer) {
+                    Some(peer) => {
+                        self.peers[peer].inflight -= 1;
+                        self.soft_failure(peer, request.kind, now, out);
+                    }
+                    None => {}
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if self.is_done() || self.peers.len() == 0 {
+            return;
+        }
+        self.rotor = (self.rotor + 1) % self.peers.len();
+        let mut visited: usize = 0;
+        while visited < self.peers.len() {
+            let peer = (self.rotor + visited) % self.peers.len();
+            while self.peers[peer].inflight < self.config.inflight_per_peer && now >= self.peers[peer].backoff_until {
+                if !self.pick(peer, now, out) {
+                    break;
+                }
+            }
+            visited += 1;
+        }
+    }
+
+    fn reject_batch(&mut self, batch: usize, fault: Fault, out: &mut Vec<Command>) {
+        let first = self.batches[batch].first;
+        let count = self.batches[batch].count;
+        let mut index = first;
+        while index < first + count {
+            self.slots[index].have_header = false;
+            self.slots[index].header = Vec::new();
+            index += 1;
+        }
+        self.batches[batch].state = BATCH_IDLE;
+        self.stats.invalid[KIND_HEADERS] += 1;
+        out.push(Command::Drop { peer: self.batches[batch].supplier, fault: Some(fault) });
+    }
+
+    fn accept_batch(&mut self, batch: usize) {
+        let first = self.batches[batch].first;
+        let count = self.batches[batch].count;
+        let mut index = first;
+        while index < first + count {
+            self.slots[index].verified = true;
+            index += 1;
+        }
+        self.batches[batch].state = BATCH_VERIFIED;
+    }
+
+    fn link(&mut self, out: &mut Vec<Command>) {
+        let mut batch = self.batches.len();
+        while batch > 0 {
+            batch -= 1;
+            if self.batches[batch].state != BATCH_HELD {
+                continue;
+            }
+            let last = self.batches[batch].first + self.batches[batch].count - 1;
+            if batch + 1 == self.batches.len() {
+                let matches = match self.anchor {
+                    Some(anchor) => self.slots[last].info.hash == anchor,
+                    None => true,
+                };
+                if matches {
+                    self.accept_batch(batch);
+                } else {
+                    self.reject_batch(batch, Fault::AnchorMismatch, out);
+                }
+            } else if self.batches[batch + 1].state == BATCH_VERIFIED {
+                if self.slots[last + 1].info.parent_hash == self.slots[last].info.hash {
+                    self.accept_batch(batch);
+                } else {
+                    self.reject_batch(batch, Fault::HeaderLink, out);
+                }
+            }
+        }
+    }
+
+    fn on_headers<'a>(&mut self, request: &Request, mut items: message::ItemCursor<'a>) -> Result<usize, Fault> {
+        let mut infos: Vec<HeaderInfo> = Vec::with_capacity(request.count);
+        let mut raws: Vec<&[u8]> = Vec::with_capacity(request.count);
+        loop {
+            let item = match items.next() {
+                None => break,
+                Some(Err(_)) => return Err(Fault::Malformed),
+                Some(Ok(item)) => item,
+            };
+            if infos.len() >= request.count {
+                return Err(Fault::TooManyItems);
+            }
+            let info = chain::parse_header(item.raw())?;
+            if info.number != self.first_number + (request.first + infos.len()) as u64 {
+                return Err(Fault::HeaderNumber);
+            }
+            if infos.len() > 0 && info.parent_hash != infos[infos.len() - 1].hash {
+                return Err(Fault::HeaderLink);
+            }
+            infos.push(info);
+            raws.push(item.raw());
+        }
+        if infos.len() < request.count {
+            return Ok(0);
+        }
+        let mut index: usize = 0;
+        while index < infos.len() {
+            let slot = &mut self.slots[request.first + index];
+            slot.info = infos[index];
+            slot.header = copy_of(raws[index]);
+            slot.have_header = true;
+            index += 1;
+        }
+        Ok(infos.len())
+    }
+
+    fn try_payload<'a>(&mut self, index: usize, kind: usize, version: u64, item: &rlp::Rlp<'a>) -> Result<(), Fault> {
+        let slot = &mut self.slots[index];
+        if kind == KIND_BODIES {
+            let count = chain::validate_body(&slot.info, item)?;
+            slot.body = copy_of(item.raw());
+            slot.transaction_count = count;
+        } else {
+            let encodings = chain::validate_receipts(&slot.info, item, version)?;
+            slot.receipts = encodings.compact;
+        }
+        slot.have[kind] = true;
+        Ok(())
+    }
+
+    fn on_payloads<'a>(&mut self, request: &Request, version: u64, mut items: message::ItemCursor<'a>) -> (usize, Option<Fault>) {
+        let end = request.first + request.count;
+        let mut accepted: usize = 0;
+        let mut next = request.first;
+        loop {
+            let item = match items.next() {
+                None => return (accepted, None),
+                Some(Err(_)) => return (accepted, Some(Fault::Malformed)),
+                Some(Ok(item)) => item,
+            };
+            if next >= end {
+                return (accepted, Some(Fault::TooManyItems));
+            }
+            let mut candidate = next;
+            let mut first_fault: Option<Fault> = None;
+            let mut placed = false;
+            while candidate < end {
+                match self.try_payload(candidate, request.kind, version, &item) {
+                    Ok(()) => {
+                        placed = true;
+                        break;
+                    }
+                    Err(fault) => {
+                        if first_fault.is_none() {
+                            first_fault = Some(fault);
+                        }
+                    }
+                }
+                candidate += 1;
+            }
+            if !placed {
+                return (accepted, first_fault);
+            }
+            accepted += 1;
+            next = candidate + 1;
+        }
+    }
+
+    fn emit(&mut self) {
+        while self.emit_index < self.slots.len() {
+            let slot = &mut self.slots[self.emit_index];
+            if !(slot.verified && slot.have[KIND_BODIES] && slot.have[KIND_RECEIPTS]) {
+                break;
+            }
+            let block = Block {
+                number: slot.info.number,
+                hash: slot.info.hash,
+                header: core::mem::replace(&mut slot.header, Vec::new()),
+                body: core::mem::replace(&mut slot.body, Vec::new()),
+                receipts: core::mem::replace(&mut slot.receipts, Vec::new()),
+                transaction_count: slot.transaction_count,
+            };
+            self.stats.emitted += 1;
+            self.stats.emitted_bytes += (block.header.len() + block.body.len() + block.receipts.len()) as u64;
+            self.blocks.push(block);
+            self.emit_index += 1;
+        }
+    }
+
+    pub fn on_response(&mut self, peer_id: u64, code: u64, data: &[u8], now: u64, out: &mut Vec<Command>) {
+        let kind = if code == message::BLOCK_HEADERS {
+            KIND_HEADERS
+        } else if code == message::BLOCK_BODIES {
+            KIND_BODIES
+        } else if code == message::RECEIPTS {
+            KIND_RECEIPTS
+        } else {
+            return;
+        };
+        let response = match message::decode_response(data) {
+            Ok(response) => response,
+            Err(_) => {
+                out.push(Command::Drop { peer: peer_id, fault: Some(Fault::Malformed) });
+                return;
+            }
+        };
+        let mut position: usize = 0;
+        let mut found = false;
+        while position < self.requests.len() {
+            if self.requests[position].id == response.request_id && self.requests[position].peer == peer_id {
+                found = true;
+                break;
+            }
+            position += 1;
+        }
+        if !found {
+            self.stats.late += 1;
+            return;
+        }
+        if self.requests[position].kind != kind {
+            out.push(Command::Drop { peer: peer_id, fault: Some(Fault::UnknownRequest) });
+            return;
+        }
+        let request = self.requests.remove(position);
+        let peer = match self.peer_index(peer_id) {
+            Some(peer) => peer,
+            None => {
+                self.release(&request);
+                return;
+            }
+        };
+        self.peers[peer].inflight -= 1;
+        let version = self.peers[peer].version;
+        let (accepted, fault) = if kind == KIND_HEADERS {
+            match self.on_headers(&request, response.items) {
+                Ok(count) => (count, None),
+                Err(fault) => (0, Some(fault)),
+            }
+        } else {
+            self.on_payloads(&request, version, response.items)
+        };
+        if kind == KIND_HEADERS && accepted > 0 {
+            let batch = self.batch_of(request.first);
+            self.batches[batch].state = BATCH_HELD;
+            self.batches[batch].supplier = peer_id;
+            self.link(out);
+        } else {
+            self.release(&request);
+        }
+        self.stats.delivered[kind] += accepted as u64;
+        match fault {
+            Some(fault) => {
+                self.stats.invalid[kind] += 1;
+                out.push(Command::Drop { peer: peer_id, fault: Some(fault) });
+            }
+            None => {
+                if accepted == 0 {
+                    self.stats.empty[kind] += 1;
+                    self.soft_failure(peer, kind, now, out);
+                } else {
+                    self.peers[peer].failures[kind] = 0;
+                }
+            }
+        }
+        self.emit();
+    }
+}

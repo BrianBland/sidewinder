@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "elnet",
+    deps = [
+        "@rattle//library/std",
+        "//crates/discv5",
+        "//crates/ethwire",
+        "//crates/hex",
+        "//crates/keccak",
+        "//crates/rlp",
+        "//crates/rlpx",
+        "//crates/secp256k1",
+        "//crates/sys",
+        "//crates/types",
+    ],
+)
+
+rattle_test(
+    name = "elnet_test",
+    size = "medium",
+    crate = ":elnet",
+)

@@ -142,7 +142,7 @@ pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(
     address: &Address,
 ) -> (usize, u64) {
     let (account, cold) = journal.warm_address(address);
-    if cold && !precompiles.contains(address) && !natives.contains(address) {
+    if cold && !precompiles.contains(address) && !natives.prewarmed(address) {
         (account, COLD_ACCOUNT_ACCESS)
     } else {
         (account, WARM_ACCESS)

@@ -85,27 +85,23 @@ impl Database for ReplayDb {
 struct NativeProbe {
     touched: RefCell<Vec<Address>>,
     all: RefCell<Vec<Address>>,
-}
-
-fn is_native_address(address: &Address) -> bool {
-    if address[0] == 0xb2 && address[1..10] == [0u8; 9] {
-        return true;
-    }
-    let reserved = (address[0] == 0xb2 && address[1] == 0x0f)
-        || (address[0] == 0x84 && address[1] == 0x53)
-        || (address[0] == 0x81 && address[1] == 0x30);
-    reserved && address[2..18] == [0u8; 16]
+    inner: native::BaseNatives,
 }
 
 impl NativeSet for NativeProbe {
     fn contains(&self, address: &Address) -> bool {
-        if is_native_address(address) {
+        let found = native::NativeHost::has_native(&self.inner, address);
+        if found {
             let mut touched = self.touched.borrow_mut();
             if !touched.contains(address) {
                 touched.push(*address);
             }
         }
-        false
+        found
+    }
+
+    fn prewarmed(&self, address: &Address) -> bool {
+        native::NativeHost::warm_addresses(&self.inner).contains(address)
     }
 
     fn run<D: Database>(
@@ -117,6 +113,35 @@ impl NativeSet for NativeProbe {
         _input: &[u8],
     ) -> PrecompileResult {
         PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
+    }
+
+    fn run_native<D: Database>(
+        &self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        _spec: &Spec,
+        call: &NativeCall,
+        input: &[u8],
+    ) -> evm::NativeResult {
+        let request = native::NativeRequest {
+            target: call.target,
+            storage_address: call.address,
+            caller: call.caller,
+            value: call.value,
+            is_static: call.is_static,
+            gas_limit: call.gas_limit,
+        };
+        let outcome = native::NativeHost::execute(&self.inner, journal, env, &request, input);
+        let status = match outcome.status {
+            native::NativeStatus::Success => PrecompileStatus::Success,
+            native::NativeStatus::Revert => PrecompileStatus::Revert,
+            native::NativeStatus::OutOfGas => PrecompileStatus::OutOfGas,
+            native::NativeStatus::Fatal => PrecompileStatus::Failure,
+        };
+        if std::env::var("SW_NATIVE_TRACE").is_ok() {
+            eprintln!("native to={} from={} in={} -> {} gas={} refund={} out={}", hex(&call.target), hex(&call.caller), hex(input), outcome.status as u8, outcome.gas_used, outcome.gas_refund, hex(outcome.output.as_slice()));
+        }
+        evm::NativeResult { status, gas_used: outcome.gas_used, gas_refund: outcome.gas_refund, output: outcome.output }
     }
 }
 
@@ -232,7 +257,7 @@ fn main() {
     };
     let chain_id: u64 = header[8].parse().unwrap();
     let config = chainspec::chain_config_by_id(chain_id).unwrap();
-    let natives = NativeProbe { touched: RefCell::new(Vec::new()), all: RefCell::new(Vec::new()) };
+    let natives = NativeProbe { touched: RefCell::new(Vec::new()), all: RefCell::new(Vec::new()), inner: native::BaseNatives::for_chain(config, input.timestamp) };
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut failure: Option<String> = None;
