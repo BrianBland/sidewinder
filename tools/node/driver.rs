@@ -379,6 +379,7 @@ fn main() {
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
     let mut follow = false;
+    let mut cl_peers: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -402,6 +403,7 @@ fn main() {
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
             "--persist" => persist = value(),
             "--follow" => follow = true,
+            "--cl-peer" => cl_peers.push(value()),
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -454,13 +456,21 @@ fn main() {
     let mut reactor = if follow {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");
-        let cl = clnet::Node::new(clnet::Config::base_mainnet(), &seed).expect("clnet node");
+        let mut cl = clnet::Node::new(clnet::Config::base_mainnet(), &seed).expect("clnet node");
+        for peer in cl_peers.iter() {
+            let (host, port) = peer.rsplit_once(':').expect("cl peer ip:port");
+            let octets: Vec<u8> = host.split('.').map(|part| part.parse().expect("cl peer ip")).collect();
+            cl.add_static_peer(None, [octets[0], octets[1], octets[2], octets[3]], port.parse().expect("cl peer port"));
+        }
         Some(clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).expect("clnet sockets"))
     } else {
         None
     };
     let mut backfill_end: u64 = 0;
     let mut gap_requested_at: u64 = 0;
+    let mut first_stamp: Option<(u64, u64)> = None;
+    let mut cl_agents: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut head_stamp: (u64, u64) = (0, 0);
     let mut gossip_received = 0u64;
     let mut gossip_unusable = 0u64;
     let mut gossip_executed = 0u64;
@@ -485,6 +495,13 @@ fn main() {
         if let Some(reactor) = reactor.as_mut() {
             reactor.run_once(0);
             for event in reactor.take_events() {
+                if let clnet::Event::PeerClosed { conn, reason, established: true, received_bytes } = &event {
+                    let agent = cl_agents.remove(conn).unwrap_or_default();
+                    writeln!(out.lock(), "I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent).unwrap();
+                }
+                if let clnet::Event::PeerIdentified { conn, agent, gossip } = &event {
+                    cl_agents.insert(*conn, format!("{}{}", String::from_utf8_lossy(agent), if *gossip { "" } else { " nogossip" }));
+                }
                 if let clnet::Event::Block(gossip) = event {
                     gossip_received += 1;
                     if gossip.number < next_number {
@@ -567,12 +584,20 @@ fn main() {
         if follow && last != 0 && now - gap_requested_at > 2_000_000_000 && (next_number > backfill_end || net.is_done()) {
             let first = pending.keys().next().copied();
             let peer_latest = net.peer_latest();
+            let elapsed_estimate = match first_stamp {
+                Some((number, timestamp)) if head_stamp.1 >= timestamp + 60 => {
+                    let wall = clnet::reactor::clock().wall_ms / 1000;
+                    let settled = wall.saturating_sub(head_stamp.1 + 2);
+                    head_stamp.0 + settled * (head_stamp.0 - number) / (head_stamp.1 - timestamp)
+                }
+                _ => 0,
+            };
             let wanted = match first {
                 Some(first) if first > next_number => first - 1,
                 Some(_) => 0,
-                None => peer_latest,
+                None => if elapsed_estimate > peer_latest { elapsed_estimate } else { peer_latest },
             };
-            let proven = first.is_some() && wanted != 0;
+            let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted == elapsed_estimate && wanted > peer_latest);
             let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
             if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
                 net.start_backfill_known(next_number, gap_end, None, if proven { gap_end } else { 0 });
@@ -662,6 +687,10 @@ fn main() {
                         verified += 1;
                         parent = block.hash;
                         next_number += 1;
+                        head_stamp = (block.number, header.timestamp);
+                        if first_stamp.is_none() {
+                            first_stamp = Some(head_stamp);
+                        }
                         if block.received_ms != 0 {
                             let wall = clnet::reactor::clock().wall_ms;
                             gossip_executed += 1;
@@ -701,6 +730,12 @@ fn main() {
                 gas as f64 / 1e6
             )
             .unwrap();
+            if let Some(reactor) = reactor.as_ref() {
+                let node = reactor.node();
+                let cl = node.stats();
+                let mesh: Vec<String> = (0..node.topic_count()).map(|index| node.mesh_size(node.topic(index)).to_string()).collect();
+                writeln!(lock, "C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures).unwrap();
+            }
         }
         drop(lock);
         if halted.is_some() {

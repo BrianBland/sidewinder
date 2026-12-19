@@ -101,6 +101,8 @@ def main():
     parser.add_argument("--persist", default="")
     parser.add_argument("--persist-every", type=int, default=512)
     parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--cl-peer", action="append", default=[])
+    parser.add_argument("--wrap", default="")
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -144,6 +146,8 @@ def main():
         command.append("--quiet")
     if args.follow:
         command.append("--follow")
+    for peer in args.cl_peer:
+        command.extend(["--cl-peer", peer])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)
@@ -163,6 +167,8 @@ def main():
     print("anchor %d %s state %s" % (anchor, header["hash"], header["stateRoot"]))
     sys.stdout.flush()
     log = open(args.log, "w") if args.log else None
+    if args.wrap:
+        command = args.wrap.split() + command
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     for line in process.stdout:
         if log is not None:
