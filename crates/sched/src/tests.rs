@@ -1246,3 +1246,52 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     };
     assert_eq!(blocked_by_clear, 1);
 }
+
+#[test]
+fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let chained: Address = [0x61; 20];
+    let other: Address = [0x62; 20];
+    for sender in [chained, other] {
+        state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    }
+    let mut raws: Vec<Vec<u8>> = vec![deposit];
+    let mut senders: Vec<Address> = vec![first];
+    for nonce in 0..8u64 {
+        let to: Address = [0x90 + nonce as u8; 20];
+        state.accounts.insert(to, None);
+        raws.push(transfer_tx(nonce, max_fee, &to, U256::from_u64(1000 + nonce), 21000));
+        senders.push(chained);
+        if nonce == 3 {
+            raws.push(transfer_tx(0, max_fee, &[0x9f; 20], U256::from_u64(7), 21000));
+            senders.push(other);
+        }
+    }
+    state.accounts.insert([0x9f; 20], None);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Some(senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let (serial, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, 1) {
+        Ok(done) => done,
+        Err(error) => panic!("serial block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    let (parallel, report) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, 4) {
+        Ok(done) => done,
+        Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    assert_eq!(parallel.receipts_root, serial.receipts_root);
+    assert_eq!(parallel.gas_used, serial.gas_used);
+    assert_eq!(parallel.receipts.len(), 10);
+    assert_eq!(report.fallbacks, 0);
+    assert_eq!(report.aborts, 0);
+}

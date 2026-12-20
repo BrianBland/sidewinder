@@ -420,6 +420,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         }
     }
     let transactions: Vec<&[u8]> = raw_transactions.iter().map(|raw| raw.as_slice()).collect();
+    let senders: Option<Vec<Address>> = executor::recover_senders(transactions.as_slice()).into_iter().collect();
     let input = BlockInput {
         number: header[0].parse().unwrap(),
         timestamp: header[1].parse().unwrap(),
@@ -430,7 +431,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         parent_hash: hash(&header[6]),
         parent_beacon_block_root: if header[7] == "-" { None } else { Some(hash(&header[7])) },
         transactions: &transactions,
-        senders: None,
+        senders: senders.as_deref(),
     };
     let chain_id: u64 = header[8].parse().unwrap();
     let config = chainspec::chain_config_by_id(chain_id).unwrap();

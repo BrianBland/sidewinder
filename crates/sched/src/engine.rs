@@ -75,6 +75,7 @@ pub(crate) struct Board {
     scheduler: Mutex<Scheduler>,
     wake: Condvar,
     slots: Vec<Mutex<TxSlot>>,
+    previous: Vec<Option<u32>>,
     executions: AtomicU32,
     validations: AtomicU32,
     aborts: AtomicU32,
@@ -127,6 +128,14 @@ fn execute<'a, S: StateReader, L: Lanes>(
 ) -> (Task, View<'a, S>) {
     let version = tx + 1;
     let mut view = view;
+    match shared.board.previous[tx as usize] {
+        Some(previous) => {
+            if suspend(shared, tx, previous + 1) {
+                return (Task::Wait, view);
+            }
+        }
+        None => {}
+    }
     let known_sender = {
         let slot = locked(&shared.board.slots[tx as usize]);
         let blocked = match &slot.speculation {
@@ -391,12 +400,18 @@ impl Board {
         let mut ignored: Vec<Location> = Vec::new();
         let _ = memory.record(0, 0, overlay, overlay_codes, &[], &[], &mut ignored);
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
+        let mut previous: Vec<Option<u32>> = Vec::with_capacity(count);
+        let mut last: std::collections::HashMap<Address, u32> = std::collections::HashMap::new();
         let mut index: usize = 0;
         while index < count {
             let sender = match senders {
                 Some(senders) => Some(senders[index]),
                 None => None,
             };
+            previous.push(match sender {
+                Some(sender) => last.insert(sender, index as u32),
+                None => None,
+            });
             slots.push(Mutex::new(TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false }));
             index += 1;
         }
@@ -405,6 +420,7 @@ impl Board {
             scheduler: Mutex::new(Scheduler::new(count as u32)),
             wake: Condvar::new(),
             slots,
+            previous,
             executions: AtomicU32::new(0),
             validations: AtomicU32::new(0),
             aborts: AtomicU32::new(0),
