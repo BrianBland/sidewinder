@@ -73,6 +73,27 @@ pub trait Speculator<D, N> {
         senders: &[Address],
         stats: &mut SpeculationStats,
     ) -> Vec<Option<Speculation>>;
+
+    fn speculate_known(
+        &self,
+        executor: &BlockExecutor<'_, D, N>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        known: Vec<Option<Speculation>>,
+        stats: &mut SpeculationStats,
+    ) -> Vec<Option<Speculation>> {
+        let mut merged = known;
+        merged.resize_with(transactions.len(), || None);
+        let missed: Vec<usize> = (0..transactions.len()).filter(|at| merged[*at].is_none()).collect();
+        if missed.len() != 0 {
+            let raws: Vec<&[u8]> = missed.iter().map(|at| transactions[*at]).collect();
+            let wanted: Vec<Address> = missed.iter().map(|at| senders[*at]).collect();
+            for (at, speculation) in missed.iter().zip(self.speculate(executor, raws.as_slice(), wanted.as_slice(), stats)) {
+                merged[*at] = speculation;
+            }
+        }
+        merged
+    }
 }
 
 pub struct NoSpeculation;

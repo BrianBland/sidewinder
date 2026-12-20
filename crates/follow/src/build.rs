@@ -35,6 +35,20 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
         senders: &[Address],
         stats: &mut SpeculationStats,
     ) -> Vec<Option<Speculation>> {
+        self.speculate_known(executor, transactions, senders, Vec::new(), stats)
+    }
+
+    fn speculate_known(
+        &self,
+        executor: &BlockExecutor<'_, D, M>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        known: Vec<Option<Speculation>>,
+        stats: &mut SpeculationStats,
+    ) -> Vec<Option<Speculation>> {
+        if known.len() == transactions.len() && known.iter().all(|speculation| speculation.is_some()) {
+            return known;
+        }
         let mut codes: Vec<(evm::B256, Vec<u8>)> = Vec::new();
         let overlay = executor.overlay(&mut codes);
         let bodies: Arc<Vec<Vec<u8>>> = Arc::new(transactions.iter().map(|body| body.to_vec()).collect());
@@ -46,6 +60,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
             codes.as_slice(),
             &bodies,
             Some(senders),
+            known,
             self.workers,
             &mut server,
         );

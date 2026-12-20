@@ -167,6 +167,7 @@ def main():
     parser.add_argument("--startup", type=int, default=900)
     parser.add_argument("--pool", action="store_true")
     parser.add_argument("--gap-ms", type=int, default=100)
+    parser.add_argument("--trickle", type=int, default=1)
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.makedirs(args.work, exist_ok=True)
@@ -190,18 +191,27 @@ def main():
         engine = Engine(args.port, secret)
         same = 0
 
+        later = []
+
         def send(block):
             user = [[raw] for raw in block["raw"] if not is_deposit(raw)]
+            parts = max(1, min(args.trickle, len(user)))
+            chunks = [user[len(user) * k // parts:len(user) * (k + 1) // parts] for k in range(parts)]
+            later[:] = chunks[1:]
             if not user:
                 return 0.0
-            return engine.batch("eth_sendRawTransaction", user)[1]
+            return engine.batch("eth_sendRawTransaction", chunks[0])[1]
 
         send_ms = send(blocks[0]) if args.pool else 0.0
         for position, block in enumerate(blocks):
             parent = block["parentHash"]
             state = {"headBlockHash": parent, "safeBlockHash": parent, "finalizedBlockHash": parent}
             if args.pool:
-                time.sleep(args.gap_ms / 1000.0)
+                step = args.gap_ms / 1000.0 / (len(later) + 1)
+                for chunk in later:
+                    time.sleep(step)
+                    engine.batch("eth_sendRawTransaction", chunk)
+                time.sleep(step)
             result, fcu_ms = engine.call("engine_forkchoiceUpdatedV3", [state, attributes(block, args.pool)])
             if result["payloadStatus"]["status"] != "VALID" or not result.get("payloadId"):
                 sys.exit("block %d: forkchoiceUpdated %r" % (int(block["number"], 16), result))

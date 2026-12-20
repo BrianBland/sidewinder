@@ -906,6 +906,32 @@ impl ShadowStash {
     fn new() -> ShadowStash {
         ShadowStash { entries: std::cell::RefCell::new(HashMap::new()), hits: std::cell::Cell::new(0), unstamped: std::cell::Cell::new(0) }
     }
+
+    fn known(&self, context: &executor::BlockContext, hashes: &[B256], take: bool) -> Vec<Option<executor::Speculation>> {
+        let mut entries = self.entries.borrow_mut();
+        let mut hits: u32 = 0;
+        let mut unstamped: u32 = 0;
+        let known: Vec<Option<executor::Speculation>> = hashes
+            .iter()
+            .map(|hash| {
+                let found = if take { entries.remove(hash) } else { entries.get(hash).cloned() };
+                match found {
+                    Some(speculation) if speculation.stamp.admits(context) => {
+                        hits += 1;
+                        Some(speculation)
+                    }
+                    Some(_) => {
+                        unstamped += 1;
+                        None
+                    }
+                    None => None,
+                }
+            })
+            .collect();
+        self.hits.set(hits);
+        self.unstamped.set(unstamped);
+        known
+    }
 }
 
 struct Keeping<'a, P> {
@@ -919,12 +945,14 @@ impl<'a, D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> buil
     }
 
     fn speculate(&self, executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
-        let speculations = self.inner.speculate(executor, transactions, senders, stats);
+        let hashes: Vec<B256> = transactions.iter().map(|raw| keccak::keccak256(raw)).collect();
+        let known = self.stash.known(executor.context(), hashes.as_slice(), false);
+        let speculations = self.inner.speculate_known(executor, transactions, senders, known, stats);
         let mut entries = self.stash.entries.borrow_mut();
         entries.clear();
-        for (raw, speculation) in transactions.iter().zip(speculations.iter()) {
+        for (hash, speculation) in hashes.iter().zip(speculations.iter()) {
             if let Some(speculation) = speculation {
-                entries.insert(keccak::keccak256(raw), speculation.clone());
+                entries.insert(*hash, speculation.clone());
             }
         }
         speculations
@@ -942,32 +970,10 @@ impl<'a, D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> buil
     }
 
     fn speculate(&self, executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
-        let mut entries = self.stash.entries.borrow_mut();
-        let mut merged: Vec<Option<executor::Speculation>> = Vec::with_capacity(transactions.len());
-        let mut missed: Vec<usize> = Vec::new();
-        for (at, raw) in transactions.iter().enumerate() {
-            let found = entries.remove(&keccak::keccak256(raw));
-            match &found {
-                Some(speculation) => {
-                    if !speculation.stamp.admits(executor.context()) {
-                        self.stash.unstamped.set(self.stash.unstamped.get() + 1);
-                    }
-                }
-                None => missed.push(at),
-            }
-            merged.push(found);
-        }
-        entries.clear();
-        drop(entries);
-        self.stash.hits.set((transactions.len() - missed.len()) as u32);
-        if missed.len() != 0 {
-            let raws: Vec<&[u8]> = missed.iter().map(|at| transactions[*at]).collect();
-            let wanted: Vec<Address> = missed.iter().map(|at| senders[*at]).collect();
-            for (at, speculation) in missed.iter().zip(self.inner.speculate(executor, raws.as_slice(), wanted.as_slice(), stats)) {
-                merged[*at] = speculation;
-            }
-        }
-        merged
+        let hashes: Vec<B256> = transactions.iter().map(|raw| keccak::keccak256(raw)).collect();
+        let known = self.stash.known(executor.context(), hashes.as_slice(), true);
+        self.stash.entries.borrow_mut().clear();
+        self.inner.speculate_known(executor, transactions, senders, known, stats)
     }
 }
 

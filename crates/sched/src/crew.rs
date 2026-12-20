@@ -163,6 +163,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         overlay_codes: &[(B256, Vec<u8>)],
         bodies: &Arc<Vec<Vec<u8>>>,
         senders: Option<&[Address]>,
+        known: Vec<Option<Speculation>>,
         workers: usize,
         serve: &mut V,
     ) -> (Vec<Option<Speculation>>, Report) {
@@ -183,7 +184,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             base: self.base.clone(),
             lanes,
             bodies: bodies.clone(),
-            board: Board::new(overlay, overlay_codes, senders, count),
+            board: Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known),
             panicked: AtomicBool::new(false),
         });
         {

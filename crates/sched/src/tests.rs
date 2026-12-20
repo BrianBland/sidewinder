@@ -1453,3 +1453,45 @@ fn speculations_commit_only_when_the_block_context_they_depended_on_holds() {
         vec![false, false]
     );
 }
+
+fn commit_credit_block(block: &CreditBlock, input: &BlockInput<'_>, speculations: Vec<Option<executor::Speculation>>) -> Vec<bool> {
+    let natives = NoNatives;
+    let mut executor = credit_executor(block, input, &natives);
+    assert_eq!(executor.execute(block.raws[0].as_slice(), Some(&block.senders[0])), Ok(()));
+    speculations
+        .into_iter()
+        .map(|speculation| match speculation {
+            Some(speculation) => executor.commit(speculation),
+            None => false,
+        })
+        .collect()
+}
+
+#[test]
+fn known_speculations_stand_in_for_execution_and_later_transactions_read_through_their_credits() {
+    let block = credit_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let context = credit_executor(&block, &input, &natives).context().clone();
+    let batch = |known: Vec<Option<executor::Speculation>>| {
+        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 4, None)
+    };
+    let (full, _) = batch(Vec::new());
+    assert_eq!(commit_credit_block(&block, &input, full.clone()), vec![true; 10]);
+
+    let (topped, report) = batch(full[..9].to_vec());
+    assert_eq!(report.executions, 1);
+    assert_eq!(commit_credit_block(&block, &input, topped), vec![true; 10]);
+
+    let (mut alone, _) = crate::speculate_all(&context, &block.state, &lanes, &[], &[], &transactions[10..], Some(&block.senders[10..]), 1);
+    assert_eq!(commit_credit_block(&block, &input, (0..9).map(|_| None).chain(alone.clone()).collect())[9], false);
+    let mut known: Vec<Option<executor::Speculation>> = full[..9].to_vec();
+    known.push(alone.remove(0));
+    let (refreshed, report) = batch(known);
+    assert_eq!(report.executions, 1);
+    assert_eq!(report.aborts, 1);
+    assert_eq!(commit_credit_block(&block, &input, refreshed), vec![true; 10]);
+}

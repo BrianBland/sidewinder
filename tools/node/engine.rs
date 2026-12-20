@@ -325,7 +325,8 @@ impl<'r> Engine<'r> {
         }
         let natives = native::BaseNatives::for_chain(self.chain, self.next_timestamp());
         let arrivals = self.arrivals;
-        let (outcome, _) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0)?;
+        let (outcome, warm_stats) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0)?;
+        let kept = self.stash.hits.get();
         let speculated = crate::now_ns();
         let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
         if let builder::Outcome::Sealed(built) = outcome {
@@ -349,9 +350,11 @@ impl<'r> Engine<'r> {
         self.warmed = arrivals;
         let drained = crate::now_ns();
         println!(
-            "E\twarm\t{}\tpool\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}",
+            "E\twarm\t{}\tpool\t{}\tkept\t{}\texecuted\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}",
             self.head.number + 1,
             pool.len(),
+            kept,
+            warm_stats.speculation.executions,
             touches.len(),
             (speculated - started) as f64 / 1e6,
             (hinted - speculated) as f64 / 1e6,

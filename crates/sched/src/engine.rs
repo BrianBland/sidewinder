@@ -235,13 +235,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             continue;
         }
         let tainted = lane.tainted() || view.missing != 0;
-        let mut credits = merge_credits(&shared.context.block.coinbase, &speculation.fees);
-        for (address, amount) in speculation.credits.iter() {
-            match credits.iter_mut().find(|credit| credit.0 == *address) {
-                Some(credit) => credit.1 = credit.1.add(*amount),
-                None => credits.push((*address, *amount)),
-            }
-        }
+        let credits = credits_of(&shared.context.block.coinbase, &speculation);
         let mut locations: Vec<Location> = Vec::new();
         let mut slot = locked(&shared.board.slots[tx as usize]);
         let wrote_new_location = shared.board.memory.record(
@@ -265,6 +259,17 @@ fn execute<'a, S: StateReader, L: Lanes>(
         shared.board.wake.notify_all();
         return (next, view);
     }
+}
+
+fn credits_of(coinbase: &Address, speculation: &Speculation) -> Vec<(Address, u256::U256)> {
+    let mut credits = merge_credits(coinbase, &speculation.fees);
+    for (address, amount) in speculation.credits.iter() {
+        match credits.iter_mut().find(|credit| credit.0 == *address) {
+            Some(credit) => credit.1 = credit.1.add(*amount),
+            None => credits.push((*address, *amount)),
+        }
+    }
+    credits
 }
 
 fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
@@ -366,7 +371,7 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
     senders: Option<&[Address]>,
     workers: usize,
 ) -> (Vec<Option<Speculation>>, Report) {
-    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, workers, None)
+    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), workers, None)
 }
 
 pub trait Serve {
@@ -395,6 +400,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     overlay_codes: &[(B256, Vec<u8>)],
     transactions: &[&[u8]],
     senders: Option<&[Address]>,
+    known: Vec<Option<Speculation>>,
     workers: usize,
     serve: Option<&mut V>,
 ) -> (Vec<Option<Speculation>>, Report) {
@@ -405,7 +411,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     if count == 0 {
         return (speculations, report);
     }
-    let board = Board::new(overlay, overlay_codes, senders, count);
+    let board = Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known);
     let shared = Shared { context, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
@@ -448,10 +454,14 @@ impl Board {
         overlay_codes: &[(B256, Vec<u8>)],
         senders: Option<&[Address]>,
         count: usize,
+        coinbase: &Address,
+        known: Vec<Option<Speculation>>,
     ) -> Board {
         let memory = Memory::new();
         let mut ignored: Vec<Location> = Vec::new();
         let _ = memory.record(0, 0, overlay, overlay_codes, &[], &[], &mut ignored);
+        let mut scheduler = Scheduler::new(count as u32);
+        let mut known = known.into_iter();
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
         let mut previous: Vec<Option<u32>> = Vec::with_capacity(count);
         let mut last: std::collections::HashMap<Address, u32> = std::collections::HashMap::new();
@@ -465,12 +475,28 @@ impl Board {
                 Some(sender) => last.insert(sender, index as u32),
                 None => None,
             });
-            slots.push(Mutex::new(TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false }));
+            let mut slot = TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false };
+            if let Some(Some(speculation)) = known.next() {
+                let credits = credits_of(coinbase, &speculation);
+                let _ = memory.record(
+                    index as u32 + 1,
+                    0,
+                    speculation.writes.as_slice(),
+                    speculation.codes.as_slice(),
+                    credits.as_slice(),
+                    speculation.deltas.as_slice(),
+                    &mut slot.locations,
+                );
+                slot.sender = speculation.sender;
+                slot.speculation = Some(speculation);
+                scheduler.preset_executed(index as u32);
+            }
+            slots.push(Mutex::new(slot));
             index += 1;
         }
         Board {
             memory,
-            scheduler: Mutex::new(Scheduler::new(count as u32)),
+            scheduler: Mutex::new(scheduler),
             wake: Condvar::new(),
             slots,
             previous,

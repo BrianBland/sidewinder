@@ -40,6 +40,10 @@ impl Scheduler {
         Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents }
     }
 
+    pub fn preset_executed(&mut self, tx: u32) {
+        self.status[tx as usize] = Status::Executed;
+    }
+
     pub fn status(&self, tx: u32) -> Status {
         self.status[tx as usize]
     }
