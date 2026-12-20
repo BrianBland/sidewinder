@@ -306,8 +306,8 @@ impl Parked {
         }
     }
 
-    pub fn set_patience(&self, naps: u32) {
-        self.patience.store(if naps == 0 { u32::MAX } else { naps }, Ordering::Release);
+    pub fn set_patience(&self, rounds: u32) {
+        self.patience.store(if rounds == 0 { u32::MAX } else { rounds }, Ordering::Release);
     }
 
     pub fn hastened(&self) -> u64 {

@@ -1350,7 +1350,7 @@ fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_
     }
     let (expected, _) = serial.finish();
     let parked = Parked::new();
-    parked.set_patience(1);
+    parked.set_patience(4);
     let source = RefCell::new(SlowSource {
         inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
     });

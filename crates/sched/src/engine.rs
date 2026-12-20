@@ -24,7 +24,7 @@ use crate::state::Lane;
 use crate::state::Lanes;
 use crate::state::StateReader;
 
-const MISS_ROUNDS: u32 = 4;
+const MAX_MISS_ROUNDS: u32 = 255;
 const SPECULATIVE_ROUND: u32 = 1 << 31;
 
 pub struct Report {
@@ -168,12 +168,14 @@ fn execute<'a, S: StateReader, L: Lanes>(
         }
         slot.sender
     };
+    let patience = shared.base.patience();
+    let cap = if patience == u32::MAX { 0 } else { patience.min(MAX_MISS_ROUNDS) };
     let mut rounds: u32 = 0;
     let mut early_fresh = false;
     loop {
         lane.begin();
         view.begin(version);
-        if rounds >= MISS_ROUNDS {
+        if rounds >= cap {
             view.patience = u32::MAX;
         }
         let began = sys::time::monotonic_nanos();
@@ -203,8 +205,8 @@ fn execute<'a, S: StateReader, L: Lanes>(
             }
             None => {}
         }
-        if view.wanted() > 0 && rounds < MISS_ROUNDS && !shared.base.probing() {
-            let round = SPECULATIVE_ROUND | (incarnation.wrapping_mul(MISS_ROUNDS) + rounds);
+        if view.wanted() > 0 && rounds < cap && !shared.base.probing() {
+            let round = SPECULATIVE_ROUND | (incarnation.wrapping_mul(MAX_MISS_ROUNDS + 1) + rounds);
             let mut locations: Vec<Location> = Vec::new();
             let fresh = shared.board.memory.record(
                 version,
