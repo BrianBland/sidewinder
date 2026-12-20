@@ -317,6 +317,7 @@ struct CoilRun {
     parallel_toggle_s: u64,
     patience: u32,
     patience_toggle_s: u64,
+    patience_alternate: bool,
     patience_on: bool,
     parallel_set: usize,
     sieve_on: bool,
@@ -339,6 +340,8 @@ struct CoilRun {
     par_blocks: u64,
     par_executions: u64,
     par_fallbacks: u64,
+    par_rounds: u64,
+    block_rounds: u64,
     par_aborts: u64,
     conflicts: std::collections::HashMap<(Address, Option<[u8; 32]>, u8, u8), u64>,
     par_deferred: u64,
@@ -477,6 +480,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         parallel_toggle_s: 0,
         patience: 0,
         patience_toggle_s: 0,
+        patience_alternate: false,
         patience_on: false,
         parallel_set: 0,
         sieve_on: true,
@@ -498,6 +502,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         par_blocks: 0,
         par_executions: 0,
         par_fallbacks: 0,
+        par_rounds: 0,
+        block_rounds: 0,
         par_aborts: 0,
         conflicts: std::collections::HashMap::new(),
         par_deferred: 0,
@@ -676,7 +682,13 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
         run.sieve_on = on;
         run.store.sieve_answering(on);
     }
-    if run.patience_toggle_s > 0 {
+    if run.patience_alternate {
+        let on = header.number % 2 == 0;
+        if on != run.patience_on {
+            run.parked.set_patience(if on { run.patience } else { 0 });
+        }
+        run.patience_on = on;
+    } else if run.patience_toggle_s > 0 {
         let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.patience_toggle_s) % 2 == 0;
         if on != run.patience_on {
             eprintln!("I\tpatience\ton={}", on);
@@ -772,6 +784,8 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.block_work[2] = stats.aborts as u64;
             run.par_executions += stats.executions as u64;
             run.par_fallbacks += stats.fallbacks as u64;
+            run.par_rounds += stats.rounds as u64;
+            run.block_rounds = stats.rounds as u64;
             run.par_aborts += stats.aborts as u64;
             for conflict in stats.conflicts.iter() {
                 let class: u8 = if conflict.tainted { 3 } else if conflict.guard { 2 } else if conflict.rewritten { 1 } else { 0 };
@@ -915,6 +929,7 @@ fn main() {
     let mut parallel_toggle_s: u64 = 0;
     let mut patience: u32 = 0;
     let mut patience_toggle_s: u64 = 0;
+    let mut patience_alternate = false;
     let mut checkpoint_pages: usize = 0;
     let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
@@ -951,6 +966,7 @@ fn main() {
             "--lookahead" => lookahead = value().parse().expect("lookahead"),
             "--patience" => patience = value().parse().expect("patience"),
             "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
+            "--patience-alternate" => patience_alternate = value() == "1",
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
             "--sync-checkpoints" => sync_checkpoints = true,
@@ -988,6 +1004,7 @@ fn main() {
         run.parked.set_patience(patience);
         run.patience = patience;
         run.patience_toggle_s = patience_toggle_s;
+        run.patience_alternate = patience_alternate;
         run.patience_on = patience > 0 && patience_toggle_s == 0;
         run.lookahead = lookahead;
         if !capture.is_empty() {
@@ -1336,7 +1353,7 @@ fn main() {
                             writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag).unwrap();
                             if let Some(run) = coil_run.as_ref() {
                                 let ms = |nanos: u64| nanos as f64 / 1e6;
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2])).unwrap();
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds).unwrap();
                             }
                         }
                     } else {
@@ -1436,7 +1453,7 @@ fn main() {
         let mp = &run.profile;
         println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
         let ps = run.parked.stats();
-        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened());
+        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds);
         let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, u8), &u64)> = run.conflicts.iter().collect();
         tally.sort_by(|left, right| right.1.cmp(left.1));
         let names = ["read", "rmw", "guard", "tainted"];

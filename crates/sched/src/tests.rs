@@ -665,9 +665,10 @@ impl<'a> Source for SlowSource<'a> {
 }
 
 #[test]
-fn impatient_workers_run_ahead_past_slow_reads_and_still_replay_to_node_results() {
+fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_fall_back() {
     let mut hastened: u64 = 0;
     let mut fallbacks: u32 = 0;
+    let mut rounds: u32 = 0;
     for vector in BLOCKS.iter() {
         let raws = raw_transactions(vector);
         let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
@@ -690,12 +691,13 @@ fn impatient_workers_run_ahead_past_slow_reads_and_still_replay_to_node_results(
         let mut db = prestate(vector);
         db.apply(&output.state);
         assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-        assert!(report.fallbacks >= report.tainted);
         hastened += parked.hastened();
         fallbacks += report.fallbacks;
+        rounds += report.rounds;
     }
     assert!(hastened > 0);
-    assert!(fallbacks > 0);
+    assert!(rounds > 0);
+    assert_eq!(fallbacks, 0);
 }
 
 #[derive(Clone)]
@@ -1294,4 +1296,74 @@ fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
     assert_eq!(parallel.receipts.len(), 10);
     assert_eq!(report.fallbacks, 0);
     assert_eq!(report.aborts, 0);
+}
+
+#[test]
+fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_finishes_there() {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let mut db = prestate(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let chaser: Address = [0xe1; 20];
+    let sender: Address = [0x61; 20];
+    let code: Vec<u8> = vec![0x60, 0, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x60, 100, 0x55, 0x00];
+    let code_hash = keccak::keccak256(code.as_slice());
+    state.codes.insert(code_hash, code.clone());
+    state.accounts.insert(chaser, Some(AccountInfo { balance: U256::from_u64(0), nonce: 1, code_hash }));
+    db.set_account(&chaser, U256::from_u64(0), 1);
+    let _ = db.set_code(&chaser, code.as_slice());
+    let mut level: u64 = 0;
+    while level < 6 {
+        state.storage.insert((chaser, U256::from_u64(level).0), U256::from_u64(level + 1));
+        db.set_storage(&chaser, U256::from_u64(level), U256::from_u64(level + 1));
+        level += 1;
+    }
+    state.storage.insert((chaser, U256::from_u64(100).0), U256::from_u64(0));
+    state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    db.set_account(&sender, ether, 0);
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let l1_info = match types::decode(deposit.as_slice()) {
+        Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+        Err(_) => None,
+    };
+    let raws: Vec<Vec<u8>> = vec![deposit, call_tx(0, max_fee, &chaser, U256::from_u64(0), 200000, &[])];
+    let senders: Vec<Address> = vec![first, sender];
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Some(senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let mut serial =
+        match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&state), &natives, &input, l1_info) {
+            Ok(executor) => executor,
+            Err(_) => panic!("unsupported fork"),
+        };
+    let mut position: usize = 0;
+    while position < transactions.len() {
+        assert_eq!(serial.execute(transactions[position], Some(&senders[position])), Ok(()));
+        position += 1;
+    }
+    let (expected, _) = serial.finish();
+    let parked = Parked::new();
+    parked.set_patience(1);
+    let source = RefCell::new(SlowSource {
+        inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
+    });
+    let (parallel, report) =
+        match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
+            Ok(done) => done,
+            Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
+        };
+    assert_eq!(parallel.receipts_root, expected.receipts_root);
+    assert_eq!(parallel.gas_used, expected.gas_used);
+    db.apply(&parallel.state);
+    assert_eq!(db.storage_value(&chaser, U256::from_u64(100)), U256::from_u64(6));
+    assert_eq!(report.rounds, 4);
+    assert_eq!(report.executions, 5);
+    assert_eq!(report.fallbacks, 0);
 }

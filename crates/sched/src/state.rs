@@ -27,6 +27,9 @@ pub trait StateReader {
     fn patience(&self) -> u32 {
         u32::MAX
     }
+    fn probing(&self) -> bool {
+        false
+    }
     fn account_within(&self, address: &Address, _patience: &mut u32) -> Option<Option<AccountInfo>> {
         self.account(address)
     }

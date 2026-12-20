@@ -24,6 +24,9 @@ use crate::state::Lane;
 use crate::state::Lanes;
 use crate::state::StateReader;
 
+const MISS_ROUNDS: u32 = 4;
+const SPECULATIVE_ROUND: u32 = 1 << 31;
+
 pub struct Report {
     pub transactions: u32,
     pub workers: u32,
@@ -35,6 +38,7 @@ pub struct Report {
     pub tainted: u32,
     pub fallbacks: u32,
     pub probes: u32,
+    pub rounds: u32,
     pub exec_nanos: u64,
     pub longest_nanos: u64,
     pub conflicts: Vec<Conflict>,
@@ -53,6 +57,7 @@ impl Report {
             tainted: 0,
             fallbacks: 0,
             probes: 0,
+            rounds: 0,
             exec_nanos: 0,
             longest_nanos: 0,
             conflicts: Vec::new(),
@@ -86,6 +91,7 @@ pub(crate) struct Board {
     aborts: AtomicU32,
     suspensions: AtomicU32,
     retries: AtomicU32,
+    rounds: AtomicU32,
     exec_nanos: AtomicU64,
     longest_nanos: AtomicU64,
     conflicts: Mutex<Vec<Conflict>>,
@@ -162,9 +168,14 @@ fn execute<'a, S: StateReader, L: Lanes>(
         }
         slot.sender
     };
+    let mut rounds: u32 = 0;
+    let mut early_fresh = false;
     loop {
         lane.begin();
         view.begin(version);
+        if rounds >= MISS_ROUNDS {
+            view.patience = u32::MAX;
+        }
         let began = sys::time::monotonic_nanos();
         let (speculation, returned) = executor::speculate(
             machine,
@@ -192,6 +203,30 @@ fn execute<'a, S: StateReader, L: Lanes>(
             }
             None => {}
         }
+        if view.wanted() > 0 && rounds < MISS_ROUNDS && !shared.base.probing() {
+            let round = SPECULATIVE_ROUND | (incarnation.wrapping_mul(MISS_ROUNDS) + rounds);
+            let mut locations: Vec<Location> = Vec::new();
+            let fresh = shared.board.memory.record(
+                version,
+                round,
+                speculation.writes.as_slice(),
+                speculation.codes.as_slice(),
+                &[],
+                speculation.deltas.as_slice(),
+                &mut locations,
+            );
+            shared.board.memory.mark(version, locations.as_slice());
+            {
+                let mut slot = locked(&shared.board.slots[tx as usize]);
+                shared.board.memory.sweep(version, round, slot.locations.as_slice());
+                slot.locations = locations;
+            }
+            early_fresh |= fresh;
+            view.settle_wanted();
+            rounds += 1;
+            let _ = shared.board.rounds.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let tainted = lane.tainted() || view.missing != 0;
         let mut credits = merge_credits(&shared.context.block.coinbase, &speculation.fees);
         for (address, amount) in speculation.credits.iter() {
@@ -218,7 +253,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         slot.speculation = Some(speculation);
         let next = {
             let mut scheduler = locked(&shared.board.scheduler);
-            scheduler.finish_execution(tx, wrote_new_location)
+            scheduler.finish_execution(tx, wrote_new_location || early_fresh)
         };
         shared.board.wake.notify_all();
         return (next, view);
@@ -437,6 +472,7 @@ impl Board {
             aborts: AtomicU32::new(0),
             suspensions: AtomicU32::new(0),
             retries: AtomicU32::new(0),
+            rounds: AtomicU32::new(0),
             exec_nanos: AtomicU64::new(0),
             longest_nanos: AtomicU64::new(0),
             conflicts: Mutex::new(Vec::new()),
@@ -449,6 +485,7 @@ impl Board {
         report.aborts = self.aborts.load(Ordering::Relaxed);
         report.suspensions = self.suspensions.load(Ordering::Relaxed);
         report.retries = self.retries.load(Ordering::Relaxed);
+        report.rounds = self.rounds.load(Ordering::Relaxed);
         report.exec_nanos = self.exec_nanos.load(Ordering::Relaxed);
         report.longest_nanos = self.longest_nanos.load(Ordering::Relaxed);
         {

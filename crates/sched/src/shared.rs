@@ -327,6 +327,7 @@ pub struct View<'a, S> {
     pub missing: u32,
     pub patience: u32,
     pub hits: Vec<Hit>,
+    wanted: Vec<(Address, Option<U256>)>,
 }
 
 impl<'a, S: StateReader> View<'a, S> {
@@ -340,6 +341,7 @@ impl<'a, S: StateReader> View<'a, S> {
             missing: 0,
             patience: u32::MAX,
             hits: Vec::new(),
+            wanted: Vec::new(),
         }
     }
 
@@ -352,6 +354,27 @@ impl<'a, S: StateReader> View<'a, S> {
         self.missing = 0;
         self.patience = self.base.patience();
         self.hits.clear();
+        self.wanted.clear();
+    }
+
+    pub fn wanted(&self) -> usize {
+        self.wanted.len()
+    }
+
+    pub fn settle_wanted(&mut self) {
+        let mut index: usize = 0;
+        while index < self.wanted.len() {
+            let (address, slot) = self.wanted[index];
+            match slot {
+                Some(slot) => {
+                    let _ = self.base.storage(&address, &slot);
+                }
+                None => {
+                    let _ = self.base.account(&address);
+                }
+            }
+            index += 1;
+        }
     }
 
     pub fn blocker(&self, reads: &ReadSet) -> Option<u32> {
@@ -386,6 +409,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.patience);
         if resolved.missing {
             self.missing += 1;
+            self.wanted.push((*address, None));
         }
         if resolved.estimates != 0 {
             self.hits.push(Hit {
@@ -420,6 +444,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.patience);
         if resolved.missing {
             self.missing += 1;
+            self.wanted.push((*address, Some(*slot)));
         }
         match resolved.blocker {
             Some(blocker) => {

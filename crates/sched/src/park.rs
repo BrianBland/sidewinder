@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -36,7 +37,7 @@ pub trait Source {
     fn progress(&mut self, wait: bool) -> bool;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Key {
     Account(Address),
     Slot(Address, [u64; 4]),
@@ -57,6 +58,7 @@ struct Cells {
     slots: HashMap<(Address, [u64; 4]), Option<Option<U256>>>,
     codes: HashMap<B256, Option<Option<Vec<u8>>>>,
     hashes: HashMap<u64, Option<Option<B256>>>,
+    deferred: HashSet<Key>,
     waiters: u32,
 }
 
@@ -68,7 +70,7 @@ enum Look {
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new(), waiters: 0 }
+        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new(), deferred: HashSet::new(), waiters: 0 }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -114,6 +116,7 @@ impl Cells {
     }
 
     fn fill(&mut self, value: Value, key: &Key) {
+        self.deferred.remove(key);
         match (key, value) {
             (Key::Account(address), Value::Account(value)) => {
                 self.accounts.insert(*address, Some(value));
@@ -366,7 +369,8 @@ impl Parked {
             self.missed.fetch_add(1, Ordering::AcqRel);
             return None;
         }
-        if *patience == 0 {
+        let runahead = *patience != u32::MAX;
+        if runahead && cells.deferred.contains(&key) {
             self.hastened.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -374,12 +378,12 @@ impl Parked {
         let seen = self.fills[shard].load(Ordering::Acquire);
         drop(cells);
         let began = sys::time::monotonic_nanos();
-        let out = self.wait_parked(key, shard, stale, patience, seen);
+        let out = self.wait_parked(key, shard, stale, runahead, seen);
         self.park_nanos.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
         out
     }
 
-    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, patience: &mut u32, mut seen: u64) -> Option<Value> {
+    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, runahead: bool, mut seen: u64) -> Option<Value> {
         let mut spins: u32 = 0;
         while spins < WORKER_SPIN {
             match stale {
@@ -389,20 +393,18 @@ impl Parked {
             let now = self.fills[shard].load(Ordering::Acquire);
             if now != seen {
                 seen = now;
-                match locked(&self.shards[shard]).look(&key) {
+                let cells = locked(&self.shards[shard]);
+                match cells.look(&key) {
                     Look::Found(value) => return Some(value),
                     _ => {}
+                }
+                if runahead && cells.deferred.contains(&key) {
+                    self.hastened.fetch_add(1, Ordering::Relaxed);
+                    return None;
                 }
             }
             std::hint::spin_loop();
             spins += 1;
-        }
-        if *patience != u32::MAX {
-            *patience -= 1;
-            if *patience == 0 {
-                self.hastened.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
         }
         self.naps.fetch_add(1, Ordering::Relaxed);
         let mut cells = locked(&self.shards[shard]);
@@ -410,6 +412,10 @@ impl Parked {
             match cells.look(&key) {
                 Look::Found(value) => return Some(value),
                 _ => {}
+            }
+            if runahead && cells.deferred.contains(&key) {
+                self.hastened.fetch_add(1, Ordering::Relaxed);
+                return None;
             }
             match stale {
                 Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
@@ -421,6 +427,19 @@ impl Parked {
                 Err(poisoned) => poisoned.into_inner(),
             };
             cells.waiters -= 1;
+        }
+    }
+
+    fn defer(&self, key: &Key) {
+        let shard = shard_of_key(key);
+        let sleepers = {
+            let mut cells = locked(&self.shards[shard]);
+            cells.deferred.insert(*key);
+            self.fills[shard].fetch_add(1, Ordering::Release);
+            cells.waiters
+        };
+        if sleepers > 0 {
+            self.filled[shard].notify_all();
         }
     }
 
@@ -501,7 +520,10 @@ impl Parked {
             while index < fresh.len() {
                 match fetch(&mut *source, &fresh[index]) {
                     Fetch::Ready(value) => self.fill(&fresh[index], value),
-                    Fetch::Pending => waiting.push(fresh[index]),
+                    Fetch::Pending => {
+                        self.defer(&fresh[index]);
+                        waiting.push(fresh[index]);
+                    }
                 }
                 index += 1;
             }
@@ -552,6 +574,10 @@ impl StateReader for Parked {
 
     fn patience(&self) -> u32 {
         self.patience.load(Ordering::Acquire)
+    }
+
+    fn probing(&self) -> bool {
+        self.probing.load(Ordering::Acquire)
     }
 
     fn account_within(&self, address: &Address, patience: &mut u32) -> Option<Option<AccountInfo>> {
