@@ -563,7 +563,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         par_inflight_nanos: 0,
         par_polled_nanos: 0,
         miss_profile: false,
-        profile: MissProfile { blocks: 0, total: 0, worst: 0, heavy_blocks: 0, single_tx_share: 0 },
+        profile: MissProfile { blocks: 0, total: 0, worst: 0, heavy_blocks: 0, single_tx_share: 0, trace: None },
         codes: node::CodeCache::new(512 << 20),
     }
 }
@@ -671,6 +671,7 @@ struct MissProfile {
     worst: u64,
     heavy_blocks: u64,
     single_tx_share: u64,
+    trace: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 fn miss_count(backing: &follow::CoilBacking) -> u64 {
@@ -689,6 +690,10 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
         Err(error) => return Err(Failure::Execution(executor::BlockError { transaction_index: 0, error })),
     };
     let mut per_tx: Vec<u64> = Vec::with_capacity(transactions.len());
+    let tracing = profile.trace.is_some();
+    if tracing {
+        block.base_mut().backing_mut().trace = Some(Vec::new());
+    }
     let mut index = 0usize;
     while index < transactions.len() {
         let before = miss_count(block.base().backing());
@@ -700,6 +705,25 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
             return Err(Failure::Execution(executor::BlockError { transaction_index: index, error }));
         }
         per_tx.push(miss_count(block.base().backing()) - before);
+        if let Some(out) = profile.trace.as_mut() {
+            let reads = block.base_mut().backing_mut().trace.replace(Vec::new()).unwrap_or_default();
+            let (from, to, data) = match types::decode(transactions[index]) {
+                Ok(tx) => (known.copied().unwrap_or(tx.from), tx.to, tx.input().to_vec()),
+                Err(_) => ([0u8; 20], None, Vec::new()),
+            };
+            let mut line = format!("X\t{}\t{}\t{}\t{}\t{}\t", header.number, index, hex(&from), to.map(|to| hex(&to)).unwrap_or_default(), hex(data.as_slice()));
+            for (missed, address, slot) in reads.iter() {
+                line.push_str(if *missed { "m" } else { "h" });
+                line.push_str(&hex(address));
+                if let Some(slot) = slot {
+                    line.push(':');
+                    line.push_str(&hex(&slot.to_be_bytes()));
+                }
+                line.push(',');
+            }
+            line.push('\n');
+            let _ = out.write_all(line.as_bytes());
+        }
         index += 1;
     }
     let (output, state) = block.finish();
@@ -976,6 +1000,7 @@ fn main() {
     let mut warm_workers: usize = 4;
     let mut parallel: usize = 0;
     let mut miss_profile = false;
+    let mut miss_trace = String::new();
     let mut sync_checkpoints = false;
     let mut keepalive_ms: u64 = 0;
     let mut sieve_mb: usize = 0;
@@ -1030,6 +1055,7 @@ fn main() {
             "--slice-alternate" => slice_alternate = value() == "1",
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
+            "--miss-trace" => miss_trace = value(),
             "--sync-checkpoints" => sync_checkpoints = true,
             "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
@@ -1077,7 +1103,10 @@ fn main() {
         if parallel > 0 && lookahead > 0 {
             start_warmers(&mut run, chain, lookahead as usize, warm_workers);
         }
-        run.miss_profile = miss_profile;
+        run.miss_profile = miss_profile || !miss_trace.is_empty();
+        if !miss_trace.is_empty() {
+            run.profile.trace = Some(std::io::BufWriter::new(std::fs::File::create(&miss_trace).expect("miss trace file")));
+        }
         assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
         assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
         assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");

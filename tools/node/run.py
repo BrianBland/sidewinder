@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor"]
+DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types"]
 
 
 def deps_of(name):
@@ -120,6 +120,7 @@ def main():
     parser.add_argument("--patience-toggle-s", type=int, default=0)
     parser.add_argument("--patience-alternate", type=int, default=0)
     parser.add_argument("--patience-waits", type=int, default=0)
+    parser.add_argument("--miss-trace", default="")
     parser.add_argument("--slice-us", type=int, default=0)
     parser.add_argument("--slice-alternate", type=int, default=0)
     parser.add_argument("--checkpoint-pages", type=int, default=0)
@@ -184,6 +185,8 @@ def main():
         command.extend(["--slice-us", str(args.slice_us), "--slice-alternate", str(args.slice_alternate)])
     if args.parallel_toggle_s:
         command.extend(["--parallel-toggle-s", str(args.parallel_toggle_s)])
+    if args.miss_trace:
+        command.extend(["--miss-trace", args.miss_trace])
     if args.miss_profile:
         command.append("--miss-profile")
     if args.sync_checkpoints:

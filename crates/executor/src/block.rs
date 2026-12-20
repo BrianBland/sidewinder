@@ -273,6 +273,10 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         &self.journal.db
     }
 
+    pub fn base_mut(&mut self) -> &mut D {
+        &mut self.journal.db
+    }
+
     pub fn overlay(&self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
         capture_writes(&self.journal, codes, None)
     }
