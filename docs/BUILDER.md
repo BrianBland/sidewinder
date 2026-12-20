@@ -100,11 +100,13 @@ At 400M, seal_finish (receipts root) was the largest seal term; receipts and tra
 The driver serves the OP engine API on 127.0.0.1:P with JWT auth (`--engine-jwt FILE`), over coil + rootd at the anchor, instead of following peers. `--engine-parent HEX` carries the anchor header RLP (run.py encodes it; the driver checks it hashes to the anchor).
 - `engine_forkchoiceUpdatedV3` with attributes builds at once (sequencer txs from attributes, `noTxPool`, gas limit, EIP-1559 params, min base fee), seals with rootd (applied, then reverted) and stores the payload under the spec payload id. Head mismatch: SYNCING.
 - `engine_getPayloadV4` returns the stored envelope (block value = priority fees).
-- `engine_newPayloadV4` checks the block hash, executes the child of the head through the follower path (`coil_block`: verify, commit coil and rootd) and moves the head. Unknown parent: SYNCING. Failure: INVALID with the parent as latest valid hash.
-- Not yet: reorgs (only children of the head are accepted), a tx pool (`eth_sendRawTransaction` ingest with arrival-time pre-execution), reusing the built state on import, safe/finalized tracking.
+- `engine_newPayloadV4` checks the block hash and moves the head to the child. A payload this engine built commits the build's state diff (`coil_commit`: rootd apply checked against the header root, coil commit); any other payload executes through the follower path (`coil_block`). Unknown parent: SYNCING. Failure: INVALID with the parent as latest valid hash.
+- Not yet: reorgs (only children of the head are accepted), a tx pool (`eth_sendRawTransaction` ingest with arrival-time pre-execution), safe/finalized tracking.
 
 Harness `tools/engine/drive.py` plays op-node over real mainnet blocks: per block N, forkchoiceUpdated with all of N's txs as attributes and `noTxPool`, getPayload, require the built hash to equal mainnet N, newPayload (VALID), forkchoiceUpdated to N. Blocks and raw txs come from a public RPC (batched `eth_getRawTransactionByHash`) before the node starts.
 
 Run: `tools/engine/drive.py --anchor A --count N --work <dir> --log <file> -- --coil <snapshot> --overlay <scratch> --roots <rootd>`.
 
 First run (20 blocks after 72131931, serial, cold): 20/20 exact block hashes. Build 8-133 ms (cold storage misses; the build is the first touch), newPayload 1.1-5.1 ms (warm, re-executes), getPayload 0.2-0.4 ms, head update 0.1-0.2 ms, all including HTTP and JWT.
+
+300 blocks, 8 speculation workers, built-state import: 300/300 exact hashes, every import committed the built diff. After the first 50 blocks: build p50 19.7 / p90 72 / p99 196 ms, newPayload p50 0.90 / p99 4.2 ms. The build is the first touch of each block's state (the harness hands all txs over at forkchoiceUpdated), so its latency is cold storage reads; a sequencer sees pool txs earlier and can pre-execute them at arrival (the shadow builder's prespeculated mode: 7.8 ms p50 at 40M gas).

@@ -1340,7 +1340,12 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     if !report.verified() {
         return Ok(report);
     }
-    if let Err(error) = follow::changes_from_diff(&diff, &mut run.changes) {
+    coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered)?;
+    Ok(report)
+}
+
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64) -> Result<(), String> {
+    if let Err(error) = follow::changes_from_diff(diff, &mut run.changes) {
         return Err(format!("diff {:?}", error));
     }
     if let Some(file) = run.capture.as_mut() {
@@ -1432,7 +1437,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
                 coil_persist(run, true);
                 run.phase[3] = now_ns() - persist_began;
             }
-            Ok(report)
+            Ok(())
         }
         Err(follow::CommitError::RootMismatch(root)) => Err(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root))),
         Err(error) => Err(format!("commit {:?}", error)),

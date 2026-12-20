@@ -20,13 +20,26 @@ AGENT = "rpc-client"
 
 def rpc(url, calls):
     request = urllib.request.Request(url, data=json.dumps(calls).encode(), headers={"Content-Type": "application/json", "User-Agent": AGENT})
-    for attempt in range(6):
+    for attempt in range(12):
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return json.load(response)
-        except OSError:
-            time.sleep(1 + attempt)
-    sys.exit("rpc unreachable: %s" % url)
+        except OSError as error:
+            failure = error
+            time.sleep(min(2 ** attempt, 30))
+    sys.exit("rpc unreachable: %s (%s)" % (url, failure))
+
+
+def cached_block(url, directory, number):
+    path = os.path.join(directory, "%d.json" % number)
+    if os.path.exists(path):
+        return json.load(open(path))
+    block = fetch_block(url, number)
+    temporary = path + ".tmp"
+    with open(temporary, "w") as out:
+        json.dump(block, out)
+    os.replace(temporary, path)
+    return block
 
 
 def fetch_block(url, number):
@@ -118,8 +131,10 @@ def main():
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.makedirs(args.work, exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        blocks = list(pool.map(lambda number: fetch_block(args.rpc, number), range(args.anchor + 1, args.anchor + 1 + args.count)))
+    directory = os.path.join(args.work, "engine-blocks")
+    os.makedirs(directory, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        blocks = list(pool.map(lambda number: cached_block(args.rpc, directory, number), range(args.anchor + 1, args.anchor + 1 + args.count)))
     secret = secrets.token_bytes(32)
     jwt_path = os.path.join(args.work, "engine.jwt")
     descriptor = os.open(jwt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

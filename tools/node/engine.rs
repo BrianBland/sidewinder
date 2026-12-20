@@ -21,6 +21,8 @@ struct Built {
     ssz: Vec<u8>,
     block_value: [u8; 32],
     parent_beacon_block_root: [u8; 32],
+    hash: B256,
+    state: Option<evm::StateDiff>,
 }
 
 pub struct Settings {
@@ -121,6 +123,7 @@ impl<'r> Engine<'r> {
         let (state_root, withdrawals_root, rooted) = crate::seal_roots(self.run, &built.state, self.head.number + 1)?;
         let reverted = crate::now_ns();
         let mut sealed = built.header;
+        let state = built.state;
         sealed.state_root = state_root;
         sealed.withdrawals_root = withdrawals_root;
         let hash = sealed.hash();
@@ -134,7 +137,7 @@ impl<'r> Engine<'r> {
         }
         let id = engine::payload_id(&self.head_hash, attributes, 3);
         let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
-        self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root });
+        self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
         let encoded = crate::now_ns() - reverted;
         println!(
             "E\tbuild\t{}\t0x{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}",
@@ -174,13 +177,29 @@ impl<'r> Engine<'r> {
         let body = block_body(transactions.as_slice());
         let started = crate::now_ns();
         let natives = native::BaseNatives::for_chain(self.chain, exec.timestamp);
-        let report = crate::coil_block(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None)?;
-        if !report.verified() {
-            return Err("block did not verify".to_string());
+        let mut reused: Option<evm::StateDiff> = None;
+        for built in self.payloads.values_mut() {
+            if built.hash == hash {
+                reused = built.state.take();
+            }
         }
-        println!("E\timport\t{}\t0x{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", exec.number, crate::hex(&hash), transactions.len(), exec.gas_used, (crate::now_ns() - started) as f64 / 1e6);
+        let mode = match reused {
+            Some(state) => {
+                crate::coil_commit(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None, &state, false, started)?;
+                "built"
+            }
+            None => {
+                let report = crate::coil_block(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None)?;
+                if !report.verified() {
+                    return Err("block did not verify".to_string());
+                }
+                "executed"
+            }
+        };
+        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", exec.number, crate::hex(&hash), mode, transactions.len(), exec.gas_used, (crate::now_ns() - started) as f64 / 1e6);
         self.head = exec;
         self.head_hash = hash;
+        self.payloads.clear();
         Ok(())
     }
 }
