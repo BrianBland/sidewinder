@@ -49,6 +49,7 @@ struct Options {
     trickle: bool,
     unwind: bool,
     reopen: bool,
+    scrub: bool,
 }
 
 struct Step {
@@ -130,6 +131,53 @@ fn check(store: &mut Store, accounts: &Accounts, slots: &Slots, which: &[[u8; 32
     ok
 }
 
+struct ScrubCheck {
+    held: Option<([u8; 32], [u8; 32], Vec<([u8; 32], U256)>)>,
+    visits: u64,
+    aborts: u64,
+    bad: u64,
+}
+
+impl ScrubCheck {
+    fn step(&mut self, store: &mut Store, accounts: &Accounts, slots: &Slots) -> u64 {
+        let mut finished: Vec<([u8; 32], [u8; 32], Vec<([u8; 32], U256)>)> = Vec::new();
+        let held = &mut self.held;
+        let aborts = &mut self.aborts;
+        let step = store
+            .scrub_step(6, 16, |key, root, part_slots, part| {
+                if part == coil::scrub::PART_ABORT {
+                    *held = None;
+                    *aborts += 1;
+                    return;
+                }
+                let mut current = match held.take() {
+                    Some(current) if current.0 == *key && part != coil::scrub::PART_WHOLE => current,
+                    _ => (*key, *root, Vec::new()),
+                };
+                current.2.extend_from_slice(part_slots);
+                if part == coil::scrub::PART_MORE {
+                    *held = Some(current);
+                } else {
+                    finished.push(current);
+                }
+            })
+            .unwrap();
+        for (key, root, seen) in finished.into_iter() {
+            self.visits += 1;
+            let want_root = accounts.get(&key).map(|value| value.storage_root).unwrap_or(coil::EMPTY_STORAGE_ROOT);
+            if root != want_root || seen != slots_of(slots, &key) {
+                println!("scrub account {:02x?} root ok {} want {} got {}", &key[..4], root == want_root, slots_of(slots, &key).len(), seen.len());
+                self.bad += 1;
+            }
+        }
+        if step.orphans > 0 {
+            println!("scrub orphans {}", step.orphans);
+            self.bad += 1;
+        }
+        self.bad
+    }
+}
+
 fn undo(slots: &mut Slots, accounts: &mut Accounts, steps: &[Step]) {
     for step in steps.iter().rev() {
         for (key, value) in step.slots.iter() {
@@ -190,6 +238,7 @@ fn run(options: &Options) -> u64 {
     let mut lists: Vec<Vec<u64>> = Vec::new();
     let mut feed: Vec<u64> = Vec::new();
     let mut unwinds = 0u64;
+    let mut scrub = ScrubCheck { held: None, visits: 0, aborts: 0, bad: 0 };
     let mut block = 0u64;
     while block < options.blocks && failures < 4 {
         if options.trickle {
@@ -278,6 +327,10 @@ fn run(options: &Options) -> u64 {
         if history.len() > 60 {
             history.remove(0);
         }
+        if options.scrub && scrub.step(&mut store, &accounts, &slots) > 0 {
+            failures += 1;
+            scrub.bad = 0;
+        }
         if block % 97 == 0 && !check(&mut store, &accounts, &slots, &touched, &format!("block {}", block)) {
             failures += 1;
         }
@@ -288,6 +341,7 @@ fn run(options: &Options) -> u64 {
             }
             drop(store);
             store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+            scrub.held = None;
             let target = number - 1 - depth as u64;
             while store.head().number > target {
                 store.unwind().unwrap();
@@ -314,6 +368,7 @@ fn run(options: &Options) -> u64 {
             store.sync().unwrap();
             drop(store);
             store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+            scrub.held = None;
         }
         block += 1;
     }
@@ -321,7 +376,7 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
-    println!("seed {} blocks {} unwinds {} growers {:?} failures {}", options.seed, block, unwinds, sizes, failures);
+    println!("seed {} blocks {} unwinds {} growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, unwinds, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
     drop(store);
     remove(&base);
     remove(&top);
@@ -349,6 +404,7 @@ fn main() {
         trickle: number("trickle", 1) == 1,
         unwind: number("unwind", 1) == 1,
         reopen: number("reopen", 1) == 1,
+        scrub: number("scrub", 1) == 1,
     };
     std::fs::create_dir_all(&options.dir).unwrap();
     if run(&options) > 0 {
