@@ -1,4 +1,5 @@
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -34,6 +35,8 @@ pub struct Report {
     pub tainted: u32,
     pub fallbacks: u32,
     pub probes: u32,
+    pub exec_nanos: u64,
+    pub longest_nanos: u64,
     pub conflicts: Vec<Conflict>,
 }
 
@@ -50,6 +53,8 @@ impl Report {
             tainted: 0,
             fallbacks: 0,
             probes: 0,
+            exec_nanos: 0,
+            longest_nanos: 0,
             conflicts: Vec::new(),
         }
     }
@@ -81,6 +86,8 @@ pub(crate) struct Board {
     aborts: AtomicU32,
     suspensions: AtomicU32,
     retries: AtomicU32,
+    exec_nanos: AtomicU64,
+    longest_nanos: AtomicU64,
     conflicts: Mutex<Vec<Conflict>>,
 }
 
@@ -158,6 +165,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
     loop {
         lane.begin();
         view.begin(version);
+        let began = sys::time::monotonic_nanos();
         let (speculation, returned) = executor::speculate(
             machine,
             shared.context,
@@ -170,6 +178,9 @@ fn execute<'a, S: StateReader, L: Lanes>(
             },
         );
         view = returned;
+        let spent = sys::time::monotonic_nanos() - began;
+        let _ = shared.board.exec_nanos.fetch_add(spent, Ordering::Relaxed);
+        let _ = shared.board.longest_nanos.fetch_max(spent, Ordering::Relaxed);
         let _ = shared.board.executions.fetch_add(1, Ordering::Relaxed);
         match view.blocker(&speculation.reads) {
             Some(blocker) => {
@@ -426,6 +437,8 @@ impl Board {
             aborts: AtomicU32::new(0),
             suspensions: AtomicU32::new(0),
             retries: AtomicU32::new(0),
+            exec_nanos: AtomicU64::new(0),
+            longest_nanos: AtomicU64::new(0),
             conflicts: Mutex::new(Vec::new()),
         }
     }
@@ -436,6 +449,8 @@ impl Board {
         report.aborts = self.aborts.load(Ordering::Relaxed);
         report.suspensions = self.suspensions.load(Ordering::Relaxed);
         report.retries = self.retries.load(Ordering::Relaxed);
+        report.exec_nanos = self.exec_nanos.load(Ordering::Relaxed);
+        report.longest_nanos = self.longest_nanos.load(Ordering::Relaxed);
         {
             let mut conflicts = locked(&self.conflicts);
             report.conflicts = std::mem::replace(&mut *conflicts, Vec::new());

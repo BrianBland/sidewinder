@@ -196,6 +196,7 @@ pub struct Parked {
     missed: AtomicU64,
     probes: AtomicU64,
     thaws: AtomicU64,
+    park_nanos: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,6 +206,7 @@ pub struct ParkStats {
     pub naps: u64,
     pub probes: u64,
     pub thaws: u64,
+    pub park_nanos: u64,
 }
 
 fn shard_of_key(key: &Key) -> usize {
@@ -260,6 +262,7 @@ impl Parked {
             missed: AtomicU64::new(0),
             probes: AtomicU64::new(0),
             thaws: AtomicU64::new(0),
+            park_nanos: AtomicU64::new(0),
         }
     }
 
@@ -270,6 +273,7 @@ impl Parked {
             naps: self.naps.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
             thaws: self.thaws.load(Ordering::Relaxed),
+            park_nanos: self.park_nanos.load(Ordering::Relaxed),
         }
     }
 
@@ -367,8 +371,15 @@ impl Parked {
             return None;
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
-        let mut seen = self.fills[shard].load(Ordering::Acquire);
+        let seen = self.fills[shard].load(Ordering::Acquire);
         drop(cells);
+        let began = sys::time::monotonic_nanos();
+        let out = self.wait_parked(key, shard, stale, patience, seen);
+        self.park_nanos.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
+        out
+    }
+
+    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, patience: &mut u32, mut seen: u64) -> Option<Value> {
         let mut spins: u32 = 0;
         while spins < WORKER_SPIN {
             match stale {
@@ -394,7 +405,7 @@ impl Parked {
             }
         }
         self.naps.fetch_add(1, Ordering::Relaxed);
-        cells = locked(&self.shards[shard]);
+        let mut cells = locked(&self.shards[shard]);
         loop {
             match cells.look(&key) {
                 Look::Found(value) => return Some(value),
