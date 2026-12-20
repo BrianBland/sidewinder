@@ -124,6 +124,27 @@ fn start_keepalive(path: String, period_ms: u64, toggle_s: u64) {
     });
 }
 
+fn run_delay(path: &std::path::Path) -> u64 {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match text.split_whitespace().nth(1) {
+            Some(field) => field.parse().unwrap_or(0),
+            None => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+fn run_delays() -> (u64, u64) {
+    let main = run_delay(std::path::Path::new("/proc/thread-self/schedstat"));
+    let mut all: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            all += run_delay(&entry.path().join("schedstat"));
+        }
+    }
+    (main, all)
+}
+
 fn now_ns() -> u64 {
     sys::time::monotonic_nanos()
 }
@@ -310,6 +331,8 @@ struct CoilRun {
     block_work: [u64; 6],
     block_time: [u64; 3],
     block_ck: u8,
+    tick_origin: (u64, u64),
+    run_delays: (u64, u64),
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
     sieve_toggle_s: u64,
@@ -473,6 +496,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         block_work: [0u64; 6],
         block_time: [0u64; 3],
         block_ck: 0,
+        tick_origin: (coil::pool::ticks(), sys::time::monotonic_nanos()),
+        run_delays: run_delays(),
         miss_mix: HashMap::new(),
         sieve_step: 16,
         sieve_toggle_s: 0,
@@ -1351,9 +1376,14 @@ fn main() {
                                 None => (0, 0, 0),
                             };
                             writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag).unwrap();
-                            if let Some(run) = coil_run.as_ref() {
+                            if let Some(run) = coil_run.as_mut() {
                                 let ms = |nanos: u64| nanos as f64 / 1e6;
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds).unwrap();
+                                let ticks = coil::pool::ticks().wrapping_sub(run.tick_origin.0) as f64;
+                                let nanos = (sys::time::monotonic_nanos() - run.tick_origin.1).max(1) as f64;
+                                let io_max = run.store.take_read_max_ticks() as f64 * nanos / ticks / 1e6;
+                                let delays = run_delays();
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1))).unwrap();
+                                run.run_delays = delays;
                             }
                         }
                     } else {

@@ -76,6 +76,7 @@ pub struct Pool {
     writes_inflight: u32,
     write_failed: bool,
     retries: Vec<u8>,
+    issued: Vec<u64>,
     resubmit: Vec<usize>,
     fault_reads: u32,
     pub stats: Stats,
@@ -128,6 +129,7 @@ impl Pool {
             writes_inflight: 0,
             write_failed: false,
             retries: Vec::new(),
+            issued: Vec::new(),
             resubmit: Vec::new(),
             fault_reads: 0,
             stats: Stats::new(),
@@ -136,6 +138,7 @@ impl Pool {
         pool.state.resize(frames, 0);
         pool.touched.resize(frames, 0);
         pool.retries.resize(frames, 0);
+        pool.issued.resize(frames, 0);
         pool.table.resize(slots, NO_FRAME);
         Ok(pool)
     }
@@ -358,6 +361,11 @@ impl Pool {
                 return;
             }
             self.stats.page_reads += 1;
+            let waited = ticks().wrapping_sub(self.issued[frame]);
+            self.stats.read_ticks += waited;
+            if waited > self.stats.read_max_ticks {
+                self.stats.read_max_ticks = waited;
+            }
             let id = self.page_of[frame];
             let mut good = result >= 0;
             if good {
@@ -446,6 +454,7 @@ impl Pool {
         self.state[frame] = LOADING;
         self.table_insert(page, frame);
         self.retries[frame] = 0;
+        self.issued[frame] = ticks();
         match self.submit_read(frame) {
             Ok(()) => Ok(frame),
             Err(error) => {
@@ -720,4 +729,14 @@ impl Pool {
             index += 1;
         }
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+pub fn ticks() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+pub fn ticks() -> u64 {
+    sys::time::monotonic_nanos()
 }
