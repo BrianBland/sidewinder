@@ -1754,20 +1754,22 @@ impl Store {
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, bits, 0, scratch.len());
         let finished = writer.finish(scratch);
-        self.absorb(&writer);
+        self.absorb(&writer)?;
         let fresh = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pages_unsynced = true;
         Ok(fresh)
     }
 
-    fn absorb(&mut self, writer: &ExtentWriter) {
+    fn absorb(&mut self, writer: &ExtentWriter) -> Result<(), Error> {
         let mut index = 0usize;
         while index < writer.spans.len() {
             let (first, count) = writer.spans[index];
             self.pool.cover(first, count);
+            self.pool.discard_range(first, count)?;
             index += 1;
         }
+        Ok(())
     }
 
     pub fn code_layers(&self) -> (usize, u64, u64) {
@@ -1837,11 +1839,11 @@ impl Store {
             })?;
         }
         if let Some(error) = failure {
-            self.absorb(&writer);
+            self.absorb(&writer)?;
             return Err(error);
         }
         let finished = writer.finish(scratch);
-        self.absorb(&writer);
+        self.absorb(&writer)?;
         let fresh = finished?;
         self.pool.stats.rebuilds += 1;
         self.pool.stats.direct_writes += writer.written_pages;
@@ -1950,13 +1952,13 @@ impl Store {
         while at < self.merged.len() {
             let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
             if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
-                self.absorb(&writer);
+                self.absorb(&writer)?;
                 return Err(error);
             }
             at = next;
         }
         let finished = writer.finish(scratch);
-        self.absorb(&writer);
+        self.absorb(&writer)?;
         let extent = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pool.stats.overflow_pages += writer.overflow_pages;

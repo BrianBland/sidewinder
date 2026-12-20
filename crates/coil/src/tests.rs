@@ -1851,6 +1851,46 @@ fn a_trickled_manifest_warms_every_page_a_cold_reopen_reads() {
 }
 
 #[test]
+fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
+    let path = prefix(993);
+    remove_files(path.as_slice());
+    let universe = universe(0x57a1e, 300);
+    let mut rng = Rng(941);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.checkpoint_dirty_pages = 24;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    let mut lists: Vec<Vec<u64>> = Vec::new();
+    let mut number = 1u64;
+    while number <= 1200 {
+        if number % 20 == 0 {
+            lists.push(store.warm_pages());
+        }
+        if lists.len() > 3 {
+            let stale = lists.remove(0);
+            let mut at = 0usize;
+            while at < stale.len() {
+                at += store.prewarm_trickle(&stale[at..], 8).unwrap().max(1);
+            }
+        }
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        if number % 100 == 0 {
+            check(&mut store, &model, &universe, &mut rng);
+        }
+        number += 1;
+    }
+    assert!(store.stats().checkpoints > 10);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    let mut reopened = Store::open(path.as_slice(), config).unwrap();
+    check(&mut reopened, &model, &universe, &mut rng);
+    drop(reopened);
+    remove_files(path.as_slice());
+}
+
+#[test]
 fn prefetched_ranges_scan_without_blocking_misses() {
     let prefix = prefix(932);
     remove_files(prefix.as_slice());
