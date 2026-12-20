@@ -395,6 +395,8 @@ struct CoilRun {
     par_polled_nanos: u64,
     miss_profile: bool,
     profile: MissProfile,
+    divergences: u64,
+    roots_dirty: bool,
 }
 
 fn process_usage() -> (u64, u64, u64, u64) {
@@ -567,6 +569,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         miss_profile: false,
         profile: MissProfile { blocks: 0, total: 0, worst: 0, heavy_blocks: 0, single_tx_share: 0, trace: None },
         codes: node::CodeCache::new(512 << 20),
+        divergences: 0,
+        roots_dirty: false,
     }
 }
 
@@ -582,6 +586,11 @@ fn persist_join(run: &mut CoilRun) {
 }
 
 fn coil_persist(run: &mut CoilRun, background: bool) {
+    if run.roots_dirty || run.roots.block() != run.store.head().number {
+        persist_join(run);
+        eprintln!("I\tpersist_skipped\troots_block={}\tcoil_head={}\tdirty={}", run.roots.block(), run.store.head().number, run.roots_dirty as u8);
+        return;
+    }
     if run.persist.is_empty() || run.last_persist == run.roots.block() {
         persist_join(run);
         return;
@@ -743,6 +752,82 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
     Ok((report, output.state, state))
 }
 
+fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), String> {
+        let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
+        let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
+        let executed = if run.miss_profile {
+            miss_profiled(&mut run.profile, chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
+        } else {
+            node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
+        };
+        let (report, diff, mut overlay) = match executed {
+            Ok(done) => done,
+            Err(failure) => return Err(failure_label(failure)),
+        };
+        run.codes = overlay.take_cache();
+        let backing = overlay.backing_mut();
+        if let Some(error) = backing.failure {
+            return Err(format!("store read failed {:?}", error));
+        }
+        run.account_reads += backing.account_reads;
+        run.storage_reads += backing.storage_reads;
+        run.code_reads += backing.code_reads;
+        let mut kind = 0usize;
+        while kind < 6 {
+            run.miss_kinds[kind] += backing.misses[kind];
+            kind += 1;
+        }
+        Ok((report, diff))
+}
+
+fn diff_lines(diff: &evm::StateDiff) -> Vec<String> {
+    let mut out = Vec::new();
+    for account in diff.accounts.iter() {
+        out.push(format!("account\t0x{}\tnonce={}\tbalance=0x{}\tcode=0x{}\twiped={}", hex(&account.address), account.info.nonce, hex(&account.info.balance.to_be_bytes()), hex(&account.info.code_hash), account.storage_wiped as u8));
+        for (slot, word) in account.storage.iter() {
+            out.push(format!("slot\t0x{}\t0x{}\t0x{}", hex(&account.address), hex(&slot.to_be_bytes()), hex(&word.to_be_bytes())));
+        }
+    }
+    for address in diff.destroyed.iter() {
+        out.push(format!("destroyed\t0x{}", hex(address)));
+    }
+    out.sort();
+    out
+}
+
+fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u8; 32]) -> Result<(), String> {
+    let mut changes = coil::ChangeSet::new();
+    let mut addresses: Vec<Address> = diff.accounts.iter().map(|account| account.address).collect();
+    addresses.extend(diff.destroyed.iter().copied());
+    for address in addresses.iter() {
+        match run.store.account(address) {
+            Ok(Some(value)) => changes.set_account(address, &coil::AccountValue { nonce: value.nonce, balance: value.balance, code_hash: value.code_hash, storage_root: coil::EMPTY_STORAGE_ROOT }),
+            Ok(None) => changes.delete_account(address),
+            Err(error) => return Err(format!("revert read {:?}", error)),
+        }
+    }
+    for account in diff.accounts.iter() {
+        for (slot, _) in account.storage.iter() {
+            let key = slot.to_be_bytes();
+            match run.store.storage(&account.address, &key) {
+                Ok(value) => changes.set_slot(&account.address, &key, value),
+                Err(error) => return Err(format!("revert read {:?}", error)),
+            }
+        }
+    }
+    match run.roots.apply(&mut run.store, &mut changes, number) {
+        Ok(root) if root == *want => Ok(()),
+        Ok(root) => {
+            run.roots_dirty = true;
+            Err(format!("rootd revert to {} gave 0x{} want 0x{}", number, hex(&root), hex(want)))
+        }
+        Err(error) => {
+            run.roots_dirty = true;
+            Err(format!("rootd revert {:?}", error))
+        }
+    }
+}
+
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
@@ -788,6 +873,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
         }
         run.parallel = workers;
     }
+    let parallel_used = run.parallel > 0;
     let (report, diff) = {
         if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
             let probe_began = now_ns();
@@ -879,31 +965,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.par_nanos += now_ns() - began;
             (report, diff)
         } else {
-        let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
-        let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
-        let executed = if run.miss_profile {
-            miss_profiled(&mut run.profile, chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
-        } else {
-            node::execute(chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
-        };
-        let (report, diff, mut overlay) = match executed {
-            Ok(done) => done,
-            Err(failure) => return Err(failure_label(failure)),
-        };
-        run.codes = overlay.take_cache();
-        let backing = overlay.backing_mut();
-        if let Some(error) = backing.failure {
-            return Err(format!("store read failed {:?}", error));
-        }
-        run.account_reads += backing.account_reads;
-        run.storage_reads += backing.storage_reads;
-        run.code_reads += backing.code_reads;
-        let mut kind = 0usize;
-        while kind < 6 {
-            run.miss_kinds[kind] += backing.misses[kind];
-            kind += 1;
-        }
-        (report, diff)
+        coil_serial(run, chain, natives, header, body, senders)?
         }
     };
     if !report.verified() {
@@ -930,8 +992,42 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     run.phase[0] = began - entered;
     run.phase[4] = settled - run.exec_settle_mark;
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
-    let result = match run.roots.apply(&mut run.store, &mut run.changes, header.number) {
-        Err(error) => Err(follow::CommitError::Root(error)),
+    let prior = run.roots.root();
+    let mut applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
+    if let Ok(root) = applied {
+        if root != header.state_root {
+            roots_revert(run, &diff, header.number - 1, &prior)?;
+            if parallel_used {
+                let (serial_report, serial_diff) = coil_serial(run, chain, natives, header, body, senders)?;
+                let parallel_lines = diff_lines(&diff);
+                let serial_lines = diff_lines(&serial_diff);
+                for line in serial_lines.iter().filter(|line| !parallel_lines.contains(line)) {
+                    println!("D\t{}\tserial\t{}", header.number, line);
+                }
+                for line in parallel_lines.iter().filter(|line| !serial_lines.contains(line)) {
+                    println!("D\t{}\tparallel\t{}", header.number, line);
+                }
+                run.divergences += 1;
+                if !serial_report.verified() {
+                    return Err(format!("serial retry after parallel root 0x{} failed verification", hex(&root)));
+                }
+                if let Err(error) = follow::changes_from_diff(&serial_diff, &mut run.changes) {
+                    return Err(format!("diff {:?}", error));
+                }
+                applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
+                if let Ok(again) = applied {
+                    if again != header.state_root {
+                        roots_revert(run, &serial_diff, header.number - 1, &prior)?;
+                    }
+                }
+            }
+        }
+    }
+    let result = match applied {
+        Err(error) => {
+            run.roots_dirty = true;
+            Err(follow::CommitError::Root(error))
+        }
         Ok(root) if root != header.state_root => Err(follow::CommitError::RootMismatch(root)),
         Ok(root) => {
             run.root_nanos += now_ns() - began;
