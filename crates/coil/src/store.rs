@@ -751,7 +751,7 @@ fn redo_images(table: &[u8], images: i32, pages: i32, scratch: &mut [u8]) -> Res
     Ok(true)
 }
 
-fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+pub(crate) fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
     if blob.len() < at + 33 {
         return None;
     }
@@ -1317,6 +1317,14 @@ impl Store {
             }
         })?;
         if bad { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(()) }
+    }
+
+    pub fn load_page(&mut self, page: u64) -> Result<(), Error> {
+        self.pool.fetch(page).map(|_| ())
+    }
+
+    pub fn reader(&self) -> crate::view::StoreRead<'_> {
+        crate::view::StoreRead::new(self.pool.view(), self.accounts, self.small)
     }
 
     pub fn scan_storage<F: FnMut(&[u8; 32], U256) -> bool>(

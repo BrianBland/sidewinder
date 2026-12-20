@@ -1,7 +1,8 @@
 use crate::memo::{settle, Leaf, LeafValue, MemoKey};
-use crate::subtrie::{combine, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
+use crate::subtrie::{combine, prefix_end, prefix_start, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::changes::SlotChange;
 use coil::frontier::TrieRead;
+use coil::view::{Miss, StoreRead};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as Memory};
@@ -18,6 +19,7 @@ pub struct Lane {
     jobs: Vec<(usize, u8, usize, usize)>,
     dirty: Vec<usize>,
     above: Vec<usize>,
+    scanned: Vec<Leaf<U256>>,
 }
 
 impl Lane {
@@ -30,6 +32,7 @@ impl Lane {
             jobs: Vec::new(),
             dirty: Vec::new(),
             above: Vec::new(),
+            scanned: Vec::new(),
         }
     }
 
@@ -110,12 +113,14 @@ pub struct SlotWork {
     pub prefix: usize,
     pub key: MemoKey,
     pub old: Vec<Leaf<U256>>,
+    pub scan: bool,
     pub low: usize,
     pub high: usize,
 }
 
 pub struct TrieWork {
     pub entry: usize,
+    pub account: [u8; 32],
     pub id: u32,
     pub depth: usize,
     pub count: u64,
@@ -139,6 +144,8 @@ pub struct TrieDone {
     pub nodes: u64,
     pub error: Option<trie::Error>,
     pub chained: bool,
+    pub scanned: u64,
+    pub miss: Option<Miss>,
 }
 
 struct View<'a> {
@@ -268,16 +275,34 @@ fn hash_jobs(lane: &mut Lane, writes: &mut [Write]) {
     }
 }
 
-pub fn run_trie(lane: &mut Lane, reader: TrieRead, slots: &[SlotChange], work: &TrieWork) -> TrieDone {
+pub fn run_trie(lane: &mut Lane, reader: TrieRead, store: &StoreRead, slots: &[SlotChange], work: &TrieWork) -> TrieDone {
     let depth = work.depth;
-    let mut done = TrieDone { writes: Vec::new(), fresh: Vec::new(), before: 0, after: 0, hashed: 0, nodes: 0, error: None, chained: false };
+    let mut done = TrieDone { writes: Vec::new(), fresh: Vec::new(), before: 0, after: 0, hashed: 0, nodes: 0, error: None, chained: false, scanned: 0, miss: None };
     let mut writes: Vec<Write> = Vec::new();
     let mut view = View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] };
     let mut item = 0usize;
     while item < work.items.len() {
         let slot = &work.items[item];
         item += 1;
-        let mut fresh = merge_storage(slot.old.as_slice(), slots, slot.low, slot.high);
+        let mut scanned = std::mem::take(&mut lane.scanned);
+        scanned.clear();
+        if slot.scan {
+            let end = prefix_end(slot.prefix, depth);
+            let outcome = store.scan_storage(&work.account, &prefix_start(slot.prefix, depth), end.as_ref(), |key, value| {
+                scanned.push(Leaf::fresh(*key, value));
+                true
+            });
+            if let Err(miss) = outcome {
+                lane.scanned = scanned;
+                done.miss = Some(miss);
+                return done;
+            }
+            done.scanned += scanned.len() as u64;
+        }
+        let old = if slot.scan { scanned.as_slice() } else { slot.old.as_slice() };
+        let mut fresh = merge_storage(old, slots, slot.low, slot.high);
+        done.before += old.len() as u64;
+        lane.scanned = scanned;
         let (hashed, sub, error) = lane.fold_settled(fresh.as_mut_slice(), depth);
         if error.is_some() {
             done.error = error;
@@ -288,7 +313,6 @@ pub fn run_trie(lane: &mut Lane, reader: TrieRead, slots: &[SlotChange], work: &
             None => (TAG_EMPTY, [0u8; 32]),
         };
         writes.push(Write { level: depth, index: slot.prefix, tag, bytes });
-        done.before += slot.old.len() as u64;
         done.after += fresh.len() as u64;
         done.hashed += hashed;
         done.fresh.push(fresh);
@@ -355,13 +379,13 @@ pub fn run_trie(lane: &mut Lane, reader: TrieRead, slots: &[SlotChange], work: &
     done
 }
 
-pub fn drain(lane: &mut Lane, readers: &[TrieRead], slots: &[SlotChange], work: &[TrieWork], next: &AtomicUsize) -> Vec<(usize, TrieDone)> {
+pub fn drain(lane: &mut Lane, readers: &[TrieRead], store: &StoreRead, slots: &[SlotChange], work: &[TrieWork], next: &AtomicUsize) -> Vec<(usize, TrieDone)> {
     let mut out: Vec<(usize, TrieDone)> = Vec::new();
     loop {
         let at = next.fetch_add(1, Memory::Relaxed);
         if at >= work.len() {
             return out;
         }
-        out.push((at, run_trie(lane, readers[at], slots, &work[at])));
+        out.push((at, run_trie(lane, readers[at], store, slots, &work[at])));
     }
 }

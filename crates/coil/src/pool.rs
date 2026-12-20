@@ -21,6 +21,36 @@ const INDEX_MASK: u64 = (1 << TAG_SHIFT) - 1;
 const FIXED_CHUNK: usize = 1 << 30;
 const EIO: i32 = 5;
 
+#[derive(Clone, Copy)]
+pub struct PoolView<'a> {
+    arena: &'a [u8],
+    page_of: &'a [u64],
+    state: &'a [u8],
+    table: &'a [u32],
+    mask: usize,
+    shift: u32,
+}
+
+impl<'a> PoolView<'a> {
+    pub fn page(&self, page: u64) -> Option<&'a [u8]> {
+        let mut at = (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize & self.mask;
+        loop {
+            let frame = self.table[at];
+            if frame == NO_FRAME {
+                return None;
+            }
+            let frame = frame as usize;
+            if self.page_of[frame] == page {
+                if self.state[frame] & VALID == 0 {
+                    return None;
+                }
+                return Some(&self.arena[frame * PAGE_SIZE..(frame + 1) * PAGE_SIZE]);
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+}
+
 pub struct Pool {
     arena: HugeArena,
     frames: usize,
@@ -216,6 +246,17 @@ impl Pool {
                 }
                 frame += 1;
             }
+        }
+    }
+
+    pub fn view(&self) -> PoolView<'_> {
+        PoolView {
+            arena: unsafe { std::slice::from_raw_parts(self.arena.as_ptr() as *const u8, self.frames * PAGE_SIZE) },
+            page_of: self.page_of.as_slice(),
+            state: self.state.as_slice(),
+            table: self.table.as_slice(),
+            mask: self.mask,
+            shift: self.shift,
         }
     }
 

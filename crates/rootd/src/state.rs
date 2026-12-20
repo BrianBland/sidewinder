@@ -5,6 +5,7 @@ use crate::subtrie::{
 use crate::lanes::{fold_settled, merge_storage, ref_entry, Lane, SlotWork, TrieWork};
 use crate::memo::{Leaf, Memo, MemoKey};
 use crate::pool::Pool;
+use coil::view::Miss;
 use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
@@ -25,6 +26,7 @@ const JOURNAL_HEADER: usize = 40;
 const TABLE_ENTRY: usize = 48;
 const FREE_ENTRY: usize = 8;
 const HASH_LANES: usize = 64;
+const SCAN_WEIGHT: usize = 48;
 const ACCOUNT_BATCH: usize = 1 << 16;
 const MODE_DELETE: u8 = 0;
 const MODE_SET: u8 = 1;
@@ -852,7 +854,7 @@ impl Core {
         Ok((root, state))
     }
 
-    fn gather(&mut self, store: &mut Store, account_key: &[u8; 32], slots: &[SlotChange], base: usize, entry: usize, state: TrieState) -> Result<TrieWork, Error> {
+    fn gather(&mut self, account_key: &[u8; 32], slots: &[SlotChange], base: usize, entry: usize, state: TrieState) -> Result<TrieWork, Error> {
         let depth = state.depth;
         let mut items: Vec<SlotWork> = Vec::new();
         let mut weight = 0usize;
@@ -865,32 +867,24 @@ impl Core {
                 at += 1;
             }
             let key = self.memo_key(state.id, depth, prefix);
-            let old = match self.storage_memo.take(&key) {
+            let (old, scan) = match self.storage_memo.take(&key) {
                 Some(old) => {
                     if old.len() > 0 {
                         self.stats.memo_hits += 1;
                     } else {
                         self.stats.memo_misses += 1;
                     }
-                    old
+                    (old, false)
                 }
                 None => {
-                    let start = prefix_start(prefix, depth);
-                    let end = prefix_end(prefix, depth);
-                    let mut old: Vec<Leaf<U256>> = Vec::new();
-                    stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
-                        old.push(Leaf::fresh(*key, value));
-                        true
-                    }))?;
-                    self.stats.leaves_scanned += old.len() as u64;
                     self.stats.memo_misses += 1;
-                    old
+                    (Vec::new(), true)
                 }
             };
-            weight += old.len() + at - low;
-            items.push(SlotWork { prefix, key, old, low: base + low, high: base + at });
+            weight += if scan { SCAN_WEIGHT } else { old.len() } + at - low;
+            items.push(SlotWork { prefix, key, old, scan, low: base + low, high: base + at });
         }
-        Ok(TrieWork { entry, id: state.id, depth, count: state.count, weight, items })
+        Ok(TrieWork { entry, account: *account_key, id: state.id, depth, count: state.count, weight, items })
     }
 
     fn update_trie(&mut self, store: &mut Store, source: &mut Source, state: TrieState, leaves: u64) -> Result<([u8; 32], TrieState), Error> {
@@ -1353,7 +1347,7 @@ impl RootState {
                 None => TrieState::untracked(),
             };
             if self.config.root_lanes > 0 && state.depth > 0 {
-                let task = self.core.gather(store, &entry.key, &changes.slots[entry.slot_start..entry.slot_end], entry.slot_start, index - 1, state)?;
+                let task = self.core.gather(&entry.key, &changes.slots[entry.slot_start..entry.slot_end], entry.slot_start, index - 1, state)?;
                 work.push(task);
                 continue;
             }
@@ -1420,14 +1414,16 @@ impl RootState {
             }
         }
         let slots = changes.slots.as_slice();
+        while stored(store.prefetch_poll(true))? > 0 {}
         let outcome = {
             let frontier = &self.core.frontier;
             let readers: Vec<coil::frontier::TrieRead> = work.iter().map(|task| frontier.reader(task.id)).collect();
+            let reader = store.reader();
             match &mut self.core.pool {
-                Some(pool) if work.len() > 1 => pool.run(&mut self.core.lane, readers.as_slice(), slots, work.as_slice()),
+                Some(pool) if work.len() > 1 => pool.run(&mut self.core.lane, readers.as_slice(), &reader, slots, work.as_slice()),
                 _ => {
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    Some(crate::lanes::drain(&mut self.core.lane, readers.as_slice(), slots, work.as_slice(), &next))
+                    Some(crate::lanes::drain(&mut self.core.lane, readers.as_slice(), &reader, slots, work.as_slice(), &next))
                 }
             }
         };
@@ -1444,16 +1440,42 @@ impl RootState {
             let (at, done) = &mut results[position];
             position += 1;
             let task = &mut work[*at];
+            if let Some(miss) = done.miss {
+                if miss == Miss::Corrupt {
+                    return Err(Error::Corrupt);
+                }
+                let mut item = 0usize;
+                while item < task.items.len() {
+                    if task.items[item].scan {
+                        let prefix = task.items[item].prefix;
+                        let end = prefix_end(prefix, task.depth);
+                        let mut old: Vec<Leaf<U256>> = Vec::new();
+                        stored(store.scan_storage(&task.account, &prefix_start(prefix, task.depth), end.as_ref(), |key, value| {
+                            old.push(Leaf::fresh(*key, value));
+                            true
+                        }))?;
+                        task.items[item].old = old;
+                        task.items[item].scan = false;
+                        self.core.stats.leaves_scanned += task.items[item].old.len() as u64;
+                    }
+                    item += 1;
+                }
+                let reader = store.reader();
+                *done = crate::lanes::run_trie(&mut self.core.lane, self.core.frontier.reader(task.id), &reader, slots, task);
+            }
             if let Some(error) = done.error {
                 return Err(Error::Trie(error));
             }
+            self.core.stats.leaves_scanned += done.scanned;
             let entry = overlay[task.entry];
             let state = TrieState { depth: task.depth, id: task.id, count: task.count };
             let entry_slots = &changes.slots[entry.slot_start..entry.slot_end];
             if done.chained {
                 let items = std::mem::take(&mut task.items);
                 for item in items {
-                    self.core.storage_memo.put(item.key, item.old);
+                    if !item.scan {
+                        self.core.storage_memo.put(item.key, item.old);
+                    }
                 }
                 let mut source = Source::Storage(&entry.key, entry_slots);
                 let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;

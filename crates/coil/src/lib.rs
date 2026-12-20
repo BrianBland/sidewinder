@@ -12,6 +12,7 @@ pub mod record;
 pub mod segment;
 pub mod sieve;
 pub mod store;
+pub mod view;
 pub mod wal;
 
 #[cfg(test)]
