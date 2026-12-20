@@ -488,3 +488,66 @@ fn roots_of(model: &Model, address: &Address) -> [u8; 32] {
     }
     builder.root()
 }
+
+#[test]
+fn scrubber_passes_clean_state_and_reports_a_slot_lost_behind_rootd() {
+    let prefix = prefix(8);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let mut seed = 0x5c4bu64;
+    let mut number = 1u64;
+    while number <= 60 {
+        let mut accounts = Vec::new();
+        let mut owner = 0u8;
+        while owner < 8 {
+            seed = mixed(seed);
+            if seed % 2 == 0 {
+                let mut slots = Vec::new();
+                let mut at = 0u64;
+                while at < 1 + seed % if owner < 2 { 40 } else { 4 } {
+                    seed = mixed(seed);
+                    slots.push((seed % 2000, 1 + (seed >> 48)));
+                    at += 1;
+                }
+                slots.sort();
+                slots.dedup_by(|left, right| left.0 == right.0);
+                accounts.push(account([0x60 + owner; 20], number, number, KECCAK_EMPTY, slots.as_slice()));
+            }
+            owner += 1;
+        }
+        let diff = StateDiff { accounts, destroyed: vec![], code: vec![] };
+        model.apply(&diff);
+        let expected = model.root();
+        assert_eq!(step(&mut store, &mut roots, &diff, number, &expected), Ok(expected));
+        number += 1;
+    }
+    let mut scrubber = crate::Scrubber::new();
+    let passes = store.scrub_passes();
+    while store.scrub_passes() == passes {
+        scrubber.step(&mut store, 4, 1 << 16).unwrap();
+    }
+    let slots: u64 = model.accounts.values().map(|(_, storage)| storage.len() as u64).sum();
+    assert_eq!(scrubber.totals.slots, slots);
+    assert_eq!(scrubber.totals.storage_accounts, model.accounts.values().filter(|(_, storage)| !storage.is_empty()).count() as u64);
+    assert!(scrubber.findings().is_empty());
+    let (victim, (_, storage)) = model.accounts.iter().max_by_key(|(_, (_, storage))| storage.len()).unwrap();
+    let victim = *victim;
+    let lost = *storage.keys().next().unwrap();
+    let mut changes = ChangeSet::new();
+    changes.set_slot(&victim, &lost, U256::ZERO);
+    store.commit(&block(number), &mut changes).unwrap();
+    let passes = store.scrub_passes();
+    while store.scrub_passes() == passes {
+        scrubber.step(&mut store, 1, 1).unwrap();
+    }
+    assert!(scrubber.totals.big_done > 0);
+    let findings = scrubber.drain();
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].account_key == keccak::keccak256(victim.as_slice()));
+    assert!(findings[0].stored == roots_of(&model, &victim));
+    assert_eq!(findings[0].slots, storage.len() as u64 - 1);
+    drop(store);
+    remove_files(prefix.as_slice());
+}

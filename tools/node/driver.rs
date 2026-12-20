@@ -401,6 +401,11 @@ struct CoilRun {
     relaid_slots: u64,
     relaid_nanos: u64,
     relaid_segments: u64,
+    scrubber: Option<follow::Scrubber>,
+    scrub_pages: u64,
+    scrub_cap: u64,
+    scrub_window_ns: u64,
+    committed_at: u64,
 }
 
 fn process_usage() -> (u64, u64, u64, u64) {
@@ -580,6 +585,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         relaid_slots: 0,
         relaid_nanos: 0,
         relaid_segments: 0,
+        scrubber: None,
+        scrub_pages: 0,
+        scrub_cap: 0,
+        scrub_window_ns: 0,
+        committed_at: 0,
     }
 }
 
@@ -837,6 +847,22 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
     }
 }
 
+fn scrub_confirm(run: &mut CoilRun, findings: Vec<follow::ScrubFinding>) -> Option<String> {
+    let mut halt = None;
+    for finding in findings {
+        match follow::verify_storage_roots(&mut run.store, &[finding.account_key]) {
+            Ok(Ok(_)) => println!("W\tscrub_transient\taccount=0x{}\tstored=0x{}\tcomputed=0x{}\tslots={}", hex(&finding.account_key), hex(&finding.stored), hex(&finding.computed), finding.slots),
+            Ok(Err(mismatch)) => {
+                run.roots_dirty = true;
+                halt = Some(format!("COIL STORAGE CORRUPT (scrub) account 0x{} stored 0x{} computed 0x{} slots {}", hex(&mismatch.account_key), hex(&mismatch.stored), hex(&mismatch.computed), mismatch.slots));
+                println!("E\t{}", halt.as_ref().unwrap());
+            }
+            Err(error) => halt = Some(format!("scrub confirm {:?}", error)),
+        }
+    }
+    halt
+}
+
 fn relaid_verify(run: &mut CoilRun, number: u64) -> Result<(), String> {
     let (keys, segments) = run.store.take_relaid();
     run.relaid_segments += segments;
@@ -1075,6 +1101,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.phase[5] = run.store.stats().settle_nanos - settled;
             match run.store.commit(&info, &mut run.changes) {
                 Ok(_) => {
+                    run.committed_at = now_ns();
                     relaid_verify(run, header.number)?;
                     Ok(root)
                 }
@@ -1148,6 +1175,9 @@ fn main() {
     let mut keepalive_ms: u64 = 0;
     let mut sieve_mb: usize = 0;
     let mut sieve_step: usize = 16;
+    let mut scrub_pages: u64 = 0;
+    let mut scrub_cap: u64 = 64;
+    let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
     let mut parallel_toggle_s: u64 = 0;
     let mut patience: u32 = 0;
@@ -1205,6 +1235,9 @@ fn main() {
             "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
+            "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
+            "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
+            "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
             "--parallel-toggle-s" => parallel_toggle_s = value().parse().expect("parallel toggle"),
             "--checkpoint-pages" => checkpoint_pages = value().parse().expect("checkpoint pages"),
@@ -1228,6 +1261,21 @@ fn main() {
         }
         run.persist_every = persist_every;
         run.sieve_step = sieve_step;
+        if scrub_pages > 0 {
+            run.scrubber = Some(follow::Scrubber::new());
+            run.scrub_pages = scrub_pages;
+            run.scrub_cap = scrub_cap;
+            run.scrub_window_ns = scrub_window_ms * 1_000_000;
+            if !run.persist.is_empty() {
+                let saved = std::fs::read(format!("{}.scrub", run.persist)).unwrap_or_default();
+                if saved.len() == 40 {
+                    let mut next = [0u8; 32];
+                    next.copy_from_slice(&saved[0..32]);
+                    run.store.set_scrub_cursor(next, u64::from_le_bytes(saved[32..40].try_into().unwrap()));
+                    println!("I	scrub_resumed	next=0x{}	passes={}", hex(&next[0..8]), run.store.scrub_cursor().1);
+                }
+            }
+        }
         run.root_hints = root_hints;
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
@@ -1340,6 +1388,22 @@ fn main() {
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
                 sieved = run.store.sieve_step(64).expect("sieve step");
+                if sieved == 0 && run.warm_at >= run.warm_rest.len() {
+                    let (pages, cap) = (run.scrub_pages, run.scrub_cap);
+                    let window = now_ns().saturating_sub(run.committed_at) < run.scrub_window_ns;
+                    if let Some(scrubber) = run.scrubber.as_mut() {
+                        if window && !scrubber.busy(4) {
+                            scrubber.step(&mut run.store, pages, cap).expect("scrub step");
+                            sieved = 1;
+                        }
+                        let findings = scrubber.findings();
+                        if !findings.is_empty() {
+                            if let Some(reason) = scrub_confirm(run, findings) {
+                                halted = Some(reason);
+                            }
+                        }
+                    }
+                }
                 if run.warm_at < run.warm_rest.len() {
                     let used = run.store.prewarm_trickle(&run.warm_rest[run.warm_at..], 32).expect("coil prewarm trickle");
                     run.warm_at += used;
@@ -1646,7 +1710,11 @@ fn main() {
             )
             .unwrap();
             if let Some(run) = coil_run.as_ref() {
-                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}", run.relaid_accounts, run.relaid_slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments).unwrap();
+                let (scrub_steps, scrub) = match run.scrubber.as_ref() {
+                    Some(scrubber) => (scrubber.steps, scrubber.totals),
+                    None => (0, coil::scrub::ScrubStep::default()),
+                };
+                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}", run.relaid_accounts, run.relaid_slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes()).unwrap();
             }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();
@@ -1780,6 +1848,23 @@ fn main() {
         let sieve_began = now_ns();
         let sieve_saved = run.store.save_sieve().expect("coil sieve save");
         println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
+        if let Some(scrubber) = run.scrubber.as_mut() {
+            let findings = scrubber.drain();
+            scrub_confirm(run, findings);
+            if let Some(scrubber) = run.scrubber.as_ref() {
+                let t = scrubber.totals;
+                println!("F\tscrub\tsteps={} pages={} accounts={} storage_accounts={} slots={} big={} big_done={} unstable={} orphans={} passes={}", scrubber.steps, t.pages, t.accounts, t.storage_accounts, t.slots, t.big_started, t.big_done, t.unstable, t.orphans, run.store.scrub_passes());
+            }
+            if !run.persist.is_empty() {
+                let (next, passes) = run.store.scrub_cursor();
+                let mut bytes = next.to_vec();
+                bytes.extend_from_slice(&passes.to_le_bytes());
+                let staging = format!("{}.scrub.tmp", run.persist);
+                if std::fs::write(&staging, bytes).is_ok() {
+                    let _ = std::fs::rename(&staging, format!("{}.scrub", run.persist));
+                }
+            }
+        }
         if !run.persist.is_empty() {
             let mut pages = run.store.warm_pages();
             pages.truncate(WARM_PAGES);

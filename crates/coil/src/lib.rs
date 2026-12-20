@@ -9,6 +9,7 @@ pub mod io;
 pub mod page;
 pub mod pool;
 pub mod record;
+pub mod scrub;
 pub mod segment;
 pub mod sieve;
 pub mod store;

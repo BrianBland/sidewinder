@@ -219,6 +219,7 @@ pub struct Store {
     touches: Option<Vec<([u8; 32], Option<[u8; 32]>)>>,
     relaid: Option<Vec<[u8; 32]>>,
     relaid_segments: u64,
+    scrub: crate::scrub::ScrubCursor,
     open_nanos: [u64; 4],
 }
 
@@ -1085,6 +1086,7 @@ impl Store {
             touches: None,
             relaid: None,
             relaid_segments: 0,
+            scrub: crate::scrub::ScrubCursor::new(),
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
@@ -1105,6 +1107,30 @@ impl Store {
 
     pub fn open_nanos(&self) -> [u64; 4] {
         self.open_nanos
+    }
+
+    pub fn scrub_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
+        &mut self,
+        max_pages: u64,
+        extent_cap: u64,
+        visit: V,
+    ) -> Result<crate::scrub::ScrubStep, Error> {
+        let scratch = unsafe { self.scratch.as_mut_slice() };
+        crate::scrub::step(&mut self.pool, &mut scratch[0..SCRATCH_PAGES * PAGE_SIZE], self.accounts, self.small, &mut self.scrub, max_pages, extent_cap, visit)
+    }
+
+    pub fn scrub_passes(&self) -> u64 {
+        self.scrub.passes
+    }
+
+    pub fn scrub_cursor(&self) -> ([u8; 32], u64) {
+        (self.scrub.next, self.scrub.passes)
+    }
+
+    pub fn set_scrub_cursor(&mut self, next: [u8; 32], passes: u64) {
+        self.scrub.next = next;
+        self.scrub.passes = passes;
+        self.scrub.big = None;
     }
 
     pub fn record_relaid(&mut self, on: bool) {
@@ -1989,6 +2015,7 @@ impl Store {
 
     fn apply_section(&mut self, reader: &mut Reader, lsn: u64) -> Result<(), Error> {
         let key = key32(need(reader.take(32), CORRUPT_RECORD)?);
+        self.scrub.touched(&key);
         let flags = need(reader.u8(), CORRUPT_RECORD)?;
         if flags & FLAG_OLD != 0 {
             need(reader.short(), CORRUPT_RECORD)?;

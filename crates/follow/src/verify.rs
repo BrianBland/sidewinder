@@ -1,11 +1,22 @@
 use coil::{Error, Store, EMPTY_STORAGE_ROOT};
 use trie::HashBuilder;
+use u256::U256;
 
 pub struct StorageMismatch {
     pub account_key: [u8; 32],
     pub stored: [u8; 32],
     pub computed: [u8; 32],
     pub slots: u64,
+}
+
+pub fn slot_leaf(leaf: &mut Vec<u8>, value: &U256) {
+    let bytes = value.to_be_bytes();
+    let mut start = 0usize;
+    while bytes[start] == 0 {
+        start += 1;
+    }
+    leaf.clear();
+    rlp::encode_bytes(leaf, &bytes[start..]);
 }
 
 pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key: &[u8; 32]) -> Result<([u8; 32], u64), Error> {
@@ -17,13 +28,7 @@ pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key
         if value.is_zero() {
             return true;
         }
-        let bytes = value.to_be_bytes();
-        let mut start = 0usize;
-        while bytes[start] == 0 {
-            start += 1;
-        }
-        leaf.clear();
-        rlp::encode_bytes(&mut leaf, &bytes[start..]);
+        slot_leaf(&mut leaf, &value);
         if builder.add_leaf(slot.as_slice(), leaf.as_slice()).is_err() {
             failed = true;
             return false;

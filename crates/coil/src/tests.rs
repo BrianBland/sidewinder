@@ -1850,6 +1850,160 @@ fn a_trickled_manifest_warms_every_page_a_cold_reopen_reads() {
     remove_files(prefix.as_slice());
 }
 
+fn model_storage(model: &Model, key: &[u8; 32]) -> ([u8; 32], Vec<([u8; 32], U256)>) {
+    let root = match model.accounts.get(key) {
+        Some(value) => value.storage_root,
+        None => EMPTY_STORAGE_ROOT,
+    };
+    let slots = model.slots.range((*key, [0u8; 32])..=(*key, [0xffu8; 32])).map(|((_, slot), value)| (*slot, *value)).collect();
+    (root, slots)
+}
+
+struct ScrubCheck {
+    seen: BTreeSet<[u8; 32]>,
+    partial: Option<([u8; 32], [u8; 32], Vec<([u8; 32], U256)>)>,
+    aborts: u64,
+    wholes: u64,
+}
+
+impl ScrubCheck {
+    fn new() -> ScrubCheck {
+        ScrubCheck { seen: BTreeSet::new(), partial: None, aborts: 0, wholes: 0 }
+    }
+
+    fn visit(&mut self, model: &Model, key: &[u8; 32], root: &[u8; 32], slots: &[([u8; 32], U256)], part: u8, unique: bool) {
+        let finished = match part {
+            crate::scrub::PART_WHOLE => {
+                assert!(self.partial.is_none());
+                Some((*key, *root, slots.to_vec()))
+            }
+            crate::scrub::PART_ABORT => {
+                assert!(self.partial.take().map(|(held, _, _)| held) == Some(*key) || slots.is_empty());
+                self.aborts += 1;
+                None
+            }
+            _ => {
+                let mut held = match self.partial.take() {
+                    Some(held) => held,
+                    None => (*key, *root, Vec::new()),
+                };
+                assert!(held.0 == *key && held.1 == *root);
+                held.2.extend_from_slice(slots);
+                if part == crate::scrub::PART_LAST {
+                    Some(held)
+                } else {
+                    self.partial = Some(held);
+                    None
+                }
+            }
+        };
+        if let Some((key, root, slots)) = finished {
+            self.wholes += 1;
+            if unique {
+                assert!(self.seen.insert(key));
+            }
+            let (want_root, want_slots) = model_storage(model, &key);
+            assert!(root == want_root);
+            assert!(slots == want_slots);
+        }
+    }
+}
+
+fn scrub_pass(store: &mut Store, model: &Model, max_pages: u64, extent_cap: u64) -> (BTreeSet<[u8; 32]>, crate::scrub::ScrubStep) {
+    let mut check = ScrubCheck::new();
+    let mut total = crate::scrub::ScrubStep::default();
+    let passes = store.scrub_passes();
+    let mut steps = 0u64;
+    while store.scrub_passes() == passes {
+        let step = store.scrub_step(max_pages, extent_cap, |key, root, slots, part| check.visit(model, key, root, slots, part, true)).unwrap();
+        total.pages += step.pages;
+        total.accounts += step.accounts;
+        total.storage_accounts += step.storage_accounts;
+        total.slots += step.slots;
+        total.big_started += step.big_started;
+        total.big_done += step.big_done;
+        total.unstable += step.unstable;
+        total.orphans += step.orphans;
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    assert!(check.partial.is_none());
+    assert_eq!(check.aborts, 0);
+    (check.seen, total)
+}
+
+#[test]
+fn scrub_sees_every_storage_account_once_per_pass_and_consistently_between_commits() {
+    let path = prefix(995);
+    remove_files(path.as_slice());
+    let universe = universe(0x5c4b, 300);
+    let mut rng = Rng(995);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.checkpoint_dirty_pages = 24;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    let mut edge = [0xffu8; 32];
+    edge[0] = 0x7f;
+    changes.clear();
+    for key in [edge, [0xffu8; 32], [0u8; 32]] {
+        let value = random_account(&mut rng, true);
+        changes.set_account_hashed(&key, &value);
+        model.accounts.insert(key, value);
+        let slot = rng.bytes32();
+        changes.set_slot_hashed(&key, &slot, U256::ONE);
+        model.slots.insert((key, slot), U256::ONE);
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    let mut number = 2u64;
+    while number <= 400 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    let wanted: BTreeSet<[u8; 32]> = model
+        .accounts
+        .iter()
+        .filter(|(key, value)| value.storage_root != EMPTY_STORAGE_ROOT || !model_storage(&model, key).1.is_empty())
+        .map(|(key, _)| *key)
+        .collect();
+    let (seen, total) = scrub_pass(&mut store, &model, 6, 1 << 20);
+    assert!(wanted.is_subset(&seen));
+    for key in seen.difference(&wanted) {
+        assert!(model_storage(&model, key).1.is_empty());
+    }
+    assert_eq!(total.big_started, 0);
+    assert_eq!(total.orphans, 0);
+    assert_eq!(total.accounts, model.accounts.len() as u64);
+    assert_eq!(total.slots, model.slots.len() as u64);
+    let (incremental, chunked) = scrub_pass(&mut store, &model, 2, 1);
+    assert!(incremental == seen);
+    assert!(chunked.big_started > 3);
+    assert_eq!(chunked.big_done, chunked.big_started);
+    assert_eq!(chunked.slots, model.slots.len() as u64);
+    let mut check = ScrubCheck::new();
+    let mut visits = 0u64;
+    let mut unstable = 0u64;
+    let mut big_done = 0u64;
+    let passes = store.scrub_passes();
+    while store.scrub_passes() < passes + 3 {
+        let step = store.scrub_step(2, 2, |key, root, slots, part| check.visit(&model, key, root, slots, part, false)).unwrap();
+        visits += step.storage_accounts;
+        unstable += step.unstable;
+        big_done += step.big_done;
+        build_block(&mut rng, &mut model, &universe, &mut changes, 30);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    assert!(unstable > 0);
+    assert!(big_done > 0);
+    assert_eq!(check.aborts, unstable);
+    assert!(visits > 3 * wanted.len() as u64 / 2);
+    assert!(store.stats().checkpoints > 4);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
 #[test]
 fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
     let path = prefix(993);
