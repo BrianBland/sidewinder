@@ -32,6 +32,33 @@ pub fn sched_getaffinity(tid: i32, cpu_mask: &mut [u64]) -> Result<usize, Errno>
     }
 }
 
+const SCHED_ATTR_SIZE: usize = 56;
+
+fn sched_attr(tid: i32) -> Result<[u64; SCHED_ATTR_SIZE / 8], Errno> {
+    let mut attr = [0u64; SCHED_ATTR_SIZE / 8];
+    check_unit(unsafe {
+        raw::syscall4(SYS_SCHED_GETATTR, tid as i64, attr.as_mut_ptr() as usize as i64, SCHED_ATTR_SIZE as i64, 0)
+    })?;
+    Ok(attr)
+}
+
+pub fn sched_policy(tid: i32) -> Result<u32, Errno> {
+    Ok((sched_attr(tid)?[0] >> 32) as u32)
+}
+
+pub fn sched_slice(tid: i32) -> Result<u64, Errno> {
+    Ok(sched_attr(tid)?[3])
+}
+
+pub fn set_sched_slice(tid: i32, nanos: u64) -> Result<(), Errno> {
+    let mut attr = sched_attr(tid)?;
+    attr[0] = (attr[0] & !0xffff_ffff) | SCHED_ATTR_SIZE as u64;
+    attr[1] = 0;
+    attr[2] &= 0xffff_ffff;
+    attr[3] = nanos;
+    check_unit(unsafe { raw::syscall3(SYS_SCHED_SETATTR, tid as i64, attr.as_ptr() as usize as i64, 0) })
+}
+
 pub fn pin_to_cpu(cpu: usize) -> Result<(), Errno> {
     let mut mask = [0u64; 16];
     if cpu >= 1024 {

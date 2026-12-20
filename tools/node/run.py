@@ -119,6 +119,8 @@ def main():
     parser.add_argument("--patience", type=int, default=0)
     parser.add_argument("--patience-toggle-s", type=int, default=0)
     parser.add_argument("--patience-alternate", type=int, default=0)
+    parser.add_argument("--slice-us", type=int, default=0)
+    parser.add_argument("--slice-alternate", type=int, default=0)
     parser.add_argument("--checkpoint-pages", type=int, default=0)
     parser.add_argument("--keepalive-toggle-s", type=int, default=0)
     parser.add_argument("--lookahead", type=int, default=0)
@@ -177,6 +179,8 @@ def main():
         command.extend(["--parallel", str(args.parallel)])
     if args.patience:
         command.extend(["--patience", str(args.patience), "--patience-toggle-s", str(args.patience_toggle_s), "--patience-alternate", str(args.patience_alternate)])
+    if args.slice_us:
+        command.extend(["--slice-us", str(args.slice_us), "--slice-alternate", str(args.slice_alternate)])
     if args.parallel_toggle_s:
         command.extend(["--parallel-toggle-s", str(args.parallel_toggle_s)])
     if args.miss_profile:

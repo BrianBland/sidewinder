@@ -135,6 +135,16 @@ fn run_delay(path: &std::path::Path) -> u64 {
     }
 }
 
+fn set_slices(nanos: u64) {
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            if let Some(tid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) {
+                let _ = sysraw::thread::set_sched_slice(tid, nanos);
+            }
+        }
+    }
+}
+
 fn run_delays() -> (u64, u64) {
     let main = run_delay(std::path::Path::new("/proc/thread-self/schedstat"));
     let mut all: u64 = 0;
@@ -346,6 +356,9 @@ struct CoilRun {
     patience_toggle_s: u64,
     patience_alternate: bool,
     patience_on: bool,
+    slice_nanos: u64,
+    slice_alternate: bool,
+    slice_on: bool,
     parallel_set: usize,
     sieve_on: bool,
     sieve_epoch: u64,
@@ -514,6 +527,9 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         patience_toggle_s: 0,
         patience_alternate: false,
         patience_on: false,
+        slice_nanos: 0,
+        slice_alternate: false,
+        slice_on: false,
         parallel_set: 0,
         sieve_on: true,
         sieve_epoch: now_ns(),
@@ -727,6 +743,13 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.parked.set_patience(if on { run.patience } else { 0 });
         }
         run.patience_on = on;
+    }
+    if run.slice_nanos > 0 {
+        let on = !run.slice_alternate || (header.number / 2) % 2 == 0;
+        if on != run.slice_on {
+            set_slices(if on { run.slice_nanos } else { 0 });
+        }
+        run.slice_on = on;
     }
     if run.parallel_toggle_s > 0 {
         let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.parallel_toggle_s) % 2 == 0;
@@ -960,6 +983,8 @@ fn main() {
     let mut sieve_toggle_s: u64 = 0;
     let mut parallel_toggle_s: u64 = 0;
     let mut patience: u32 = 0;
+    let mut slice_us: u64 = 0;
+    let mut slice_alternate = false;
     let mut patience_toggle_s: u64 = 0;
     let mut patience_alternate = false;
     let mut checkpoint_pages: usize = 0;
@@ -999,6 +1024,8 @@ fn main() {
             "--patience" => patience = value().parse().expect("patience"),
             "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
             "--patience-alternate" => patience_alternate = value() == "1",
+            "--slice-us" => slice_us = value().parse().expect("slice us"),
+            "--slice-alternate" => slice_alternate = value() == "1",
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
             "--miss-profile" => miss_profile = true,
             "--sync-checkpoints" => sync_checkpoints = true,
@@ -1037,6 +1064,8 @@ fn main() {
         run.patience = patience;
         run.patience_toggle_s = patience_toggle_s;
         run.patience_alternate = patience_alternate;
+        run.slice_nanos = slice_us * 1000;
+        run.slice_alternate = slice_alternate;
         run.patience_on = patience > 0 && patience_toggle_s == 0;
         run.lookahead = lookahead;
         if !capture.is_empty() {
@@ -1402,7 +1431,7 @@ fn main() {
                                 let io_max = device as f64 * nanos / ticks / 1e6;
                                 let io_lag = lag as f64 * nanos / ticks / 1e6;
                                 let delays = run_delays();
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1))).unwrap();
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8).unwrap();
                                 run.run_delays = delays;
                             }
                         }

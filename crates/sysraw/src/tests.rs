@@ -226,3 +226,16 @@ fn futex_wait_checks_value_and_times_out() {
     assert!(time::monotonic_nanos() - before >= 2_000_000);
 }
 
+
+#[test]
+fn a_thread_can_shorten_its_own_scheduler_slice_and_restore_the_default() {
+    let tid = thread::gettid();
+    if thread::sched_policy(tid).unwrap() != 0 {
+        return;
+    }
+    let default = thread::sched_slice(tid).unwrap();
+    thread::set_sched_slice(tid, 200_000).unwrap();
+    assert_eq!(thread::sched_slice(tid).unwrap(), 200_000);
+    thread::set_sched_slice(tid, 0).unwrap();
+    assert_eq!(thread::sched_slice(tid).unwrap(), default);
+}
