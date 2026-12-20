@@ -397,6 +397,10 @@ struct CoilRun {
     profile: MissProfile,
     divergences: u64,
     roots_dirty: bool,
+    relaid_accounts: u64,
+    relaid_slots: u64,
+    relaid_nanos: u64,
+    relaid_segments: u64,
 }
 
 fn process_usage() -> (u64, u64, u64, u64) {
@@ -427,6 +431,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     config.backing = sysraw::PageBacking::Transparent;
     let started = now_ns();
     let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
+    store.record_relaid(true);
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
     root_config.account_leaves = 1;
@@ -571,6 +576,10 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         codes: node::CodeCache::new(512 << 20),
         divergences: 0,
         roots_dirty: false,
+        relaid_accounts: 0,
+        relaid_slots: 0,
+        relaid_nanos: 0,
+        relaid_segments: 0,
     }
 }
 
@@ -828,6 +837,36 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
     }
 }
 
+fn relaid_verify(run: &mut CoilRun, number: u64) -> Result<(), String> {
+    let (keys, segments) = run.store.take_relaid();
+    run.relaid_segments += segments;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let began = now_ns();
+    let outcome = follow::verify_storage_roots(&mut run.store, keys.as_slice());
+    run.relaid_nanos += now_ns() - began;
+    run.relaid_accounts += keys.len() as u64;
+    match outcome {
+        Ok(Ok(slots)) => {
+            run.relaid_slots += slots;
+            Ok(())
+        }
+        Ok(Err(mismatch)) => {
+            run.roots_dirty = true;
+            Err(format!(
+                "COIL STORAGE CORRUPT block {} account 0x{} stored 0x{} computed 0x{} slots {}",
+                number,
+                hex(&mismatch.account_key),
+                hex(&mismatch.stored),
+                hex(&mismatch.computed),
+                mismatch.slots
+            ))
+        }
+        Err(error) => Err(format!("relaid verify {:?}", error)),
+    }
+}
+
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
@@ -1035,7 +1074,10 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.phase[1] = now_ns() - began;
             run.phase[5] = run.store.stats().settle_nanos - settled;
             match run.store.commit(&info, &mut run.changes) {
-                Ok(_) => Ok(root),
+                Ok(_) => {
+                    relaid_verify(run, header.number)?;
+                    Ok(root)
+                }
                 Err(error) => Err(follow::CommitError::Store(error)),
             }
         }
@@ -1603,6 +1645,9 @@ fn main() {
                 gas as f64 / 1e6
             )
             .unwrap();
+            if let Some(run) = coil_run.as_ref() {
+                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}", run.relaid_accounts, run.relaid_slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments).unwrap();
+            }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();
                 let cl = node.stats();

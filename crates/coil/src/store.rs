@@ -217,6 +217,8 @@ pub struct Store {
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sieve: Sieve,
     touches: Option<Vec<([u8; 32], Option<[u8; 32]>)>>,
+    relaid: Option<Vec<[u8; 32]>>,
+    relaid_segments: u64,
     open_nanos: [u64; 4],
 }
 
@@ -560,6 +562,9 @@ fn mark_pages(bits: &mut [u64], first: u64, stop: u64) {
 }
 
 pub(crate) fn mapped_pages(fd: i32, count: u64, bits: &mut [u64]) -> bool {
+    if sys::file::fsync(fd).is_err() {
+        return false;
+    }
     let end = count * PAGE_SIZE as u64;
     let lanes = 8u64;
     let span = ((end / lanes + (1 << 21) - 1) >> 21) << 21;
@@ -571,10 +576,9 @@ pub(crate) fn mapped_pages(fd: i32, count: u64, bits: &mut [u64]) -> bool {
         while start < end || first {
             first = false;
             let length = if end - start < span { end - start } else { span };
-            let flags = if start == 0 { sysraw::numbers::FIEMAP_FLAG_SYNC } else { 0 };
             handles.push(scope.spawn(move || {
                 let mut extents = Vec::new();
-                sysraw::file::fiemap(fd, start, length, flags, &mut extents).map(|_| extents)
+                sysraw::file::fiemap(fd, start, length, 0, &mut extents).map(|_| extents)
             }));
             start += length;
             if length == 0 {
@@ -1079,6 +1083,8 @@ impl Store {
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
             touches: None,
+            relaid: None,
+            relaid_segments: 0,
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
@@ -1099,6 +1105,18 @@ impl Store {
 
     pub fn open_nanos(&self) -> [u64; 4] {
         self.open_nanos
+    }
+
+    pub fn record_relaid(&mut self, on: bool) {
+        self.relaid = if on { Some(Vec::new()) } else { None };
+    }
+
+    pub fn take_relaid(&mut self) -> (Vec<[u8; 32]>, u64) {
+        let keys = match self.relaid.as_mut() {
+            Some(keys) => std::mem::take(keys),
+            None => Vec::new(),
+        };
+        (keys, std::mem::replace(&mut self.relaid_segments, 0))
     }
 
     pub fn take_read_max_ticks(&mut self) -> (u64, u64) {
@@ -1999,6 +2017,11 @@ impl Store {
             }
         }
         let locator = if count > 0 { self.apply_slots(&key, old_locator, slots, lsn)? } else { old_locator };
+        if let Some(relaid) = self.relaid.as_mut() {
+            if locator.kind != old_locator.kind || (locator.kind == LOCATOR_EXTENT && (locator.base != old_locator.base || locator.bits != old_locator.bits)) {
+                relaid.push(key);
+            }
+        }
         if locator.kind != LOCATOR_EXTENT {
             self.sieve.drop_account(&key);
         }
@@ -2032,6 +2055,7 @@ impl Store {
                 bits += 1;
             }
             let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn)?;
+            self.relaid_segments += 1;
             self.accounts = fresh;
             self.account_bytes = bytes;
         }
@@ -2041,6 +2065,7 @@ impl Store {
                 bits += 1;
             }
             let (fresh, bytes) = self.rebuild(self.small, bits, lsn)?;
+            self.relaid_segments += 1;
             self.small = fresh;
             self.small_bytes = bytes;
         }

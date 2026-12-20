@@ -1891,6 +1891,80 @@ fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
 }
 
 #[test]
+fn relaid_lists_exactly_the_accounts_whose_storage_layout_changed() {
+    let path = prefix(994);
+    remove_files(path.as_slice());
+    let mut rng = Rng(994);
+    let mut store = Store::create(path.as_slice(), small_config()).unwrap();
+    let mut changes = ChangeSet::new();
+    let zeroed = rng.bytes32();
+    let zeroed_slot = rng.bytes32();
+    let value = random_account(&mut rng, true);
+    changes.set_account_hashed(&zeroed, &value);
+    changes.set_slot_hashed(&zeroed, &zeroed_slot, U256::ONE);
+    store.commit(&block_info(1), &mut changes).unwrap();
+    assert_eq!(store.take_relaid(), (Vec::new(), 0));
+    store.record_relaid(true);
+    let first = rng.bytes32();
+    let second = rng.bytes32();
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    changes.clear();
+    changes.set_account_hashed(&zeroed, &value);
+    changes.set_slot_hashed(&zeroed, &zeroed_slot, U256::ZERO);
+    for account in [first, second] {
+        changes.set_account_hashed(&account, &value);
+        for _ in 0..2 {
+            let slot = rng.bytes32();
+            if account == first {
+                slots.push(slot);
+            }
+            changes.set_slot_hashed(&account, &slot, U256::ONE);
+        }
+    }
+    store.commit(&block_info(2), &mut changes).unwrap();
+    let (mut relaid, _) = store.take_relaid();
+    relaid.sort();
+    let mut expected = vec![zeroed, first, second];
+    expected.sort();
+    assert_eq!(relaid, expected);
+    changes.clear();
+    changes.set_account_hashed(&second, &value);
+    changes.set_slot_hashed(&second, &rng.bytes32(), U256::ONE);
+    store.commit(&block_info(3), &mut changes).unwrap();
+    assert_eq!(store.take_relaid(), (Vec::new(), 0));
+    changes.clear();
+    changes.set_account_hashed(&first, &value);
+    for _ in 0..100 {
+        let slot = rng.bytes32();
+        slots.push(slot);
+        changes.set_slot_hashed(&first, &slot, U256::ONE);
+    }
+    store.commit(&block_info(4), &mut changes).unwrap();
+    assert_eq!(store.take_relaid(), (vec![first], 0));
+    changes.clear();
+    changes.set_account_hashed(&first, &value);
+    changes.set_slot_hashed(&first, &slots[0], U256([7, 0, 0, 0]));
+    store.commit(&block_info(5), &mut changes).unwrap();
+    assert_eq!(store.take_relaid(), (Vec::new(), 0));
+    changes.clear();
+    changes.set_account_hashed(&first, &value);
+    for slot in slots[3..].iter() {
+        changes.set_slot_hashed(&first, slot, U256::ZERO);
+    }
+    store.commit(&block_info(6), &mut changes).unwrap();
+    assert_eq!(store.take_relaid(), (vec![first], 0));
+    let mut kept = 0usize;
+    store.scan_storage(&first, &[0u8; 32], None, |_, _| {
+        kept += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(kept, 3);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
 fn prefetched_ranges_scan_without_blocking_misses() {
     let prefix = prefix(932);
     remove_files(prefix.as_slice());

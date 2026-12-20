@@ -394,3 +394,97 @@ fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
+    let prefix = prefix(7);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    store.record_relaid(true);
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let mut seed = 0x7e1a1du64;
+    let mut relaid_total = 0usize;
+    let mut number = 1u64;
+    while number <= 160 {
+        let mut accounts = Vec::new();
+        let mut destroyed = Vec::new();
+        let mut owner = 0u8;
+        while owner < 6 {
+            seed = mixed(seed);
+            let address = [0x40 + owner; 20];
+            let present = model.accounts.contains_key(&address);
+            if present && seed % 23 == 0 {
+                destroyed.push(address);
+            } else if seed % 3 != 0 {
+                let width = [4u64, 40, 400, 4000][(owner % 4) as usize];
+                let mut slots = Vec::new();
+                let shrink = (number / 40) % 2 == 1;
+                let count = 1 + mixed(seed) % if owner < 2 { 60 } else { 6 };
+                let mut at = 0u64;
+                while at < count {
+                    seed = mixed(seed);
+                    let slot = seed % width;
+                    let value = if shrink && seed % 4 != 0 { 0 } else { 1 + (seed >> 40) };
+                    slots.push((slot, value));
+                    at += 1;
+                }
+                slots.sort();
+                slots.dedup_by(|left, right| left.0 == right.0);
+                accounts.push(account(address, number, number, KECCAK_EMPTY, slots.as_slice()));
+            }
+            owner += 1;
+        }
+        let diff = StateDiff { accounts, destroyed, code: vec![] };
+        model.apply(&diff);
+        let expected = model.root();
+        assert_eq!(step(&mut store, &mut roots, &diff, number, &expected), Ok(expected));
+        let (relaid, _) = store.take_relaid();
+        relaid_total += relaid.len();
+        assert!(matches!(crate::verify_storage_roots(&mut store, relaid.as_slice()), Ok(Ok(_))));
+        number += 1;
+    }
+    assert!(relaid_total > 12);
+    let all: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
+    let mut slots = 0u64;
+    for (_, (_, storage)) in model.accounts.iter() {
+        slots += storage.len() as u64;
+    }
+    assert!(matches!(crate::verify_storage_roots(&mut store, all.as_slice()), Ok(Ok(found)) if found == slots));
+    let (victim, _) = model.accounts.iter().find(|(_, (_, storage))| storage.len() > 1).unwrap();
+    let victim = *victim;
+    let key = keccak::keccak256(victim.as_slice());
+    let (lost, _) = model.accounts.get(&victim).unwrap().1.iter().next().unwrap();
+    let mut changes = ChangeSet::new();
+    changes.set_slot(&victim, lost, U256::ZERO);
+    store.commit(&block(number), &mut changes).unwrap();
+    match crate::verify_storage_roots(&mut store, &[key]) {
+        Ok(Err(mismatch)) => {
+            assert!(mismatch.account_key == key);
+            assert!(mismatch.stored == roots_of(&model, &victim));
+            assert!(mismatch.computed != mismatch.stored);
+        }
+        _ => panic!("corrupted storage verified"),
+    }
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+fn roots_of(model: &Model, address: &Address) -> [u8; 32] {
+    let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    for (slot, value) in model.accounts.get(address).unwrap().1.iter() {
+        let bytes = value.to_be_bytes();
+        let mut skip = 0usize;
+        while skip < 31 && bytes[skip] == 0 {
+            skip += 1;
+        }
+        let mut leaf = Vec::new();
+        rlp::encode_bytes(&mut leaf, &bytes[skip..32]);
+        sorted.insert(keccak::keccak256(slot.as_slice()), leaf);
+    }
+    let mut builder = HashBuilder::new();
+    for (key, leaf) in sorted.iter() {
+        builder.add_leaf(key.as_slice(), leaf.as_slice()).unwrap();
+    }
+    builder.root()
+}

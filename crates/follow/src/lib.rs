@@ -3,6 +3,7 @@ pub mod commit;
 pub mod gossip;
 pub mod parallel;
 pub mod probe;
+pub mod verify;
 
 #[cfg(test)]
 mod tests;
@@ -17,3 +18,4 @@ pub use parallel::execute_parallel;
 pub use parallel::CoilSource;
 pub use parallel::MISS_SLOT_ZERO;
 pub use probe::ProbeBacking;
+pub use verify::{storage_root_of, verify_storage_roots, StorageMismatch};
