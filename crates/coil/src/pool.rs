@@ -77,6 +77,7 @@ pub struct Pool {
     write_failed: bool,
     retries: Vec<u8>,
     issued: Vec<u64>,
+    checked: u64,
     resubmit: Vec<usize>,
     fault_reads: u32,
     pub stats: Stats,
@@ -130,6 +131,7 @@ impl Pool {
             write_failed: false,
             retries: Vec::new(),
             issued: Vec::new(),
+            checked: 0,
             resubmit: Vec::new(),
             fault_reads: 0,
             stats: Stats::new(),
@@ -342,7 +344,7 @@ impl Pool {
         self.state[frame] = 0;
     }
 
-    fn complete(&mut self, user_data: u64, result: i32) {
+    fn complete(&mut self, user_data: u64, result: i32, checked: u64) {
         let tag = user_data >> TAG_SHIFT;
         if tag == TAG_READ {
             let frame = (user_data & INDEX_MASK) as usize;
@@ -361,10 +363,15 @@ impl Pool {
                 return;
             }
             self.stats.page_reads += 1;
-            let waited = ticks().wrapping_sub(self.issued[frame]);
+            let issued = self.issued[frame];
+            let lag = ticks().wrapping_sub(issued);
+            let waited = checked.saturating_sub(issued);
             self.stats.read_ticks += waited;
             if waited > self.stats.read_max_ticks {
                 self.stats.read_max_ticks = waited;
+            }
+            if lag > self.stats.read_lag_max_ticks {
+                self.stats.read_lag_max_ticks = lag;
             }
             let id = self.page_of[frame];
             let mut good = result >= 0;
@@ -388,13 +395,15 @@ impl Pool {
 
     pub fn drain(&mut self, wait_for: u32) -> Result<(), Error> {
         self.stats.ring_enters += 1;
+        let checked = self.checked;
         io(self.ring.submit_and_wait(wait_for))?;
         loop {
             match self.ring.pop() {
-                Some(cqe) => self.complete(cqe.user_data, cqe.result),
+                Some(cqe) => self.complete(cqe.user_data, cqe.result, checked),
                 None => break,
             }
         }
+        self.checked = ticks();
         if self.resubmit.len() > 0 {
             let frames = std::mem::take(&mut self.resubmit);
             for frame in frames.iter() {

@@ -1101,8 +1101,10 @@ impl Store {
         self.open_nanos
     }
 
-    pub fn take_read_max_ticks(&mut self) -> u64 {
-        std::mem::replace(&mut self.pool.stats.read_max_ticks, 0)
+    pub fn take_read_max_ticks(&mut self) -> (u64, u64) {
+        let device = std::mem::replace(&mut self.pool.stats.read_max_ticks, 0);
+        let lag = std::mem::replace(&mut self.pool.stats.read_lag_max_ticks, 0);
+        (device, lag)
     }
 
     pub fn reset_stats(&mut self) {

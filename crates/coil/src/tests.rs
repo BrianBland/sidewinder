@@ -1777,9 +1777,9 @@ fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
     }
     assert_eq!(cold.stats().read_retries, 7);
     let stats = cold.stats();
-    assert!(stats.read_max_ticks > 0 && stats.read_max_ticks <= stats.read_ticks);
-    assert_eq!(cold.take_read_max_ticks(), stats.read_max_ticks);
-    assert_eq!(cold.stats().read_max_ticks, 0);
+    assert!(stats.read_max_ticks <= stats.read_ticks && stats.read_max_ticks <= stats.read_lag_max_ticks && stats.read_lag_max_ticks > 0);
+    assert_eq!(cold.take_read_max_ticks(), (stats.read_max_ticks, stats.read_lag_max_ticks));
+    assert_eq!((cold.stats().read_max_ticks, cold.stats().read_lag_max_ticks), (0, 0));
     cold.fault_reads(1000);
     let mut failed = 0usize;
     for at in 100..200 {

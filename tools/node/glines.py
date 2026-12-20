@@ -37,3 +37,23 @@ for key in sorted(groups):
         names = list(chosen[0].keys())
         means = " ".join(f"{name}={sum(row.get(name, 0.0) for row in chosen) / len(chosen):.1f}" for name in names)
         print(f"  {label} n={len(chosen)} mean_ms {means}")
+skipped = sorted(phases)[skip:]
+for label, numbers in (("even", [n for n in skipped if n % 2 == 0]), ("odd", [n for n in skipped if n % 2 == 1])):
+    if not numbers:
+        continue
+    execs = sorted(phases[n].get("exec", 0.0) for n in numbers)
+    totals = sorted(sum(phases[n].get(name, 0.0) for name in ("exec", "root", "commit")) for n in numbers)
+    rounds = sum(phases[n].get("rounds", 0.0) for n in numbers) / len(numbers)
+    print(f"H {label} blocks={len(numbers)} exec p50={pick(execs, 50):.2f} p90={pick(execs, 90):.2f} p99={pick(execs, 99):.2f} total p50={pick(totals, 50):.2f} p99={pick(totals, 99):.2f} rounds={rounds:.1f}")
+tail = [phases[n] for n in skipped if phases[n].get("exec", 0.0) >= 30]
+if tail and "io_max" in tail[0]:
+    causes = {"slow_read": 0, "run_queue": 0, "chain": 0}
+    for row in tail:
+        if row["io_max"] >= 0.6 * row["exec"]:
+            causes["slow_read"] += 1
+        elif row["rq_main"] >= 0.3 * row["exec"]:
+            causes["run_queue"] += 1
+        else:
+            causes["chain"] += 1
+    per = 1000.0 / max(1, len(skipped))
+    print("H tail exec>=30 per_1k " + " ".join(f"{name}={count * per:.1f}" for name, count in causes.items()))
