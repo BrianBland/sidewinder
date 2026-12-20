@@ -2005,6 +2005,53 @@ fn scrub_sees_every_storage_account_once_per_pass_and_consistently_between_commi
 }
 
 #[test]
+fn rereads_count_only_pages_this_process_loaded_before() {
+    let path = prefix(996);
+    remove_files(path.as_slice());
+    let mut rng = Rng(996);
+    let mut config = small_config();
+    config.account_bits = 7;
+    config.pool_pages = 300;
+    let mut roomy = config;
+    roomy.pool_pages = 8192;
+    let mut store = Store::create(path.as_slice(), roomy).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut number = 1u64;
+    while number <= 40 {
+        changes.clear();
+        for _ in 0..800 {
+            changes.set_account_hashed(&rng.bytes32(), &random_account(&mut rng, false));
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    store.sync().unwrap();
+    drop(store);
+    let mut store = Store::open(path.as_slice(), config).unwrap();
+    let mut count = |store: &mut Store| {
+        let mut seen = 0u64;
+        store.scan_accounts(&[0u8; 32], None, |_, _| {
+            seen += 1;
+            true
+        })
+        .unwrap();
+        seen
+    };
+    let opened = store.stats();
+    assert_eq!(count(&mut store), 32_000);
+    let first = store.stats();
+    assert!(first.page_reads - opened.page_reads > 2 * config.pool_pages as u64);
+    assert_eq!(first.page_rereads, opened.page_rereads);
+    assert_eq!(count(&mut store), 32_000);
+    let second = store.stats();
+    assert!(second.page_reads > first.page_reads);
+    assert_eq!(second.page_rereads - first.page_rereads, second.page_reads - first.page_reads);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
 fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
     let path = prefix(993);
     remove_files(path.as_slice());

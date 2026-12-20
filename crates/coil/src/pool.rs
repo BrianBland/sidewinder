@@ -24,6 +24,8 @@ const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 const READ_RETRIES: u8 = 8;
 
+const TRACKED_PAGES: u64 = 1 << 30;
+
 #[derive(Clone, Copy)]
 pub struct PoolView<'a> {
     arena: &'a [u8],
@@ -80,6 +82,7 @@ pub struct Pool {
     checked: u64,
     resubmit: Vec<usize>,
     fault_reads: u32,
+    loaded: Vec<u64>,
     pub stats: Stats,
 }
 
@@ -134,6 +137,7 @@ impl Pool {
             checked: 0,
             resubmit: Vec::new(),
             fault_reads: 0,
+            loaded: Vec::new(),
             stats: Stats::new(),
         };
         pool.page_of.resize(frames, NO_PAGE);
@@ -479,6 +483,17 @@ impl Pool {
 
     fn submit_read(&mut self, frame: usize) -> Result<(), Error> {
         let page = self.page_of[frame];
+        if page < TRACKED_PAGES {
+            let word = (page >> 6) as usize;
+            if word >= self.loaded.len() {
+                let grown = word + 1 + (word >> 3);
+                self.loaded.resize(if grown > (TRACKED_PAGES >> 6) as usize { (TRACKED_PAGES >> 6) as usize } else { grown }, 0);
+            }
+            if self.loaded[word] & (1u64 << (page & 63)) != 0 {
+                self.stats.page_rereads += 1;
+            }
+            self.loaded[word] |= 1u64 << (page & 63);
+        }
         let offset = page * PAGE_SIZE as u64;
         let fd = self.source(page);
         let sqe = if self.fixed {

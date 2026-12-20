@@ -228,6 +228,7 @@ pub struct Node {
     candidates: Vec<Candidate>,
     next_peer_id: u64,
     scheduler: Option<Scheduler>,
+    ceiling: u64,
     store: Store,
     events: Vec<Event>,
     stats: Stats,
@@ -405,6 +406,7 @@ impl Node {
             candidates: Vec::new(),
             next_peer_id: 1,
             scheduler: None,
+            ceiling: u64::MAX,
             store: Store::new(),
             events: Vec::new(),
             stats: Stats {
@@ -488,7 +490,15 @@ impl Node {
             }
             index += 1;
         }
+        scheduler.set_ceiling(self.ceiling);
         self.scheduler = Some(scheduler);
+    }
+
+    pub fn set_emit_ceiling(&mut self, number: u64) {
+        self.ceiling = number;
+        if let Some(scheduler) = self.scheduler.as_mut() {
+            scheduler.set_ceiling(number);
+        }
     }
 
     pub fn peer_latest(&self) -> u64 {

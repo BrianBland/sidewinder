@@ -396,3 +396,28 @@ fn sepolia_fork_id_matches_live_peer_status() {
     let before_denim = Node::new(early).unwrap().local_fork_id();
     assert!(before_denim.hash != found.hash && before_denim.next == 1_792_605_600);
 }
+
+#[test]
+fn emission_stops_at_the_consumer_ceiling_and_resumes_when_raised() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server(9));
+    let mut settings = config(10);
+    settings.sched.body_batch = 1;
+    settings.sched.receipt_batch = 1;
+    let mut client = Node::new(settings).unwrap();
+    client.set_emit_ceiling(first_number() + 1);
+    connect(&mut client, &servers[0]);
+    client.start_backfill(first_number(), last_number(), Some(last_hash()));
+    let mut seen = seen();
+    let start = now();
+    while now() - start < 400 {
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(seen.blocks.len() == 2);
+    assert!(seen.blocks[1].number == first_number() + 1);
+    assert!(!client.is_done());
+    client.set_emit_ceiling(u64::MAX);
+    run_until_done(&mut client, &mut servers, &mut seen);
+    seen.blocks.extend(client.take_blocks());
+    assert_blocks_match(&seen.blocks);
+}

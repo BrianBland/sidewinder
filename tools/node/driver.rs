@@ -1176,6 +1176,7 @@ fn main() {
     let mut sieve_mb: usize = 0;
     let mut sieve_step: usize = 16;
     let mut scrub_pages: u64 = 0;
+    let mut fetch_ahead: u64 = 16384;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1236,6 +1237,7 @@ fn main() {
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
+            "--fetch-ahead" => fetch_ahead = value().parse().expect("fetch ahead"),
             "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
             "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
@@ -1498,6 +1500,7 @@ fn main() {
                 writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", anchor_number + 1, last, tip, ready, (now - started) / 1_000_000).unwrap();
             }
         }
+        net.set_emit_ceiling(next_number + fetch_ahead);
         for block in net.take_blocks() {
             fetched += 1;
             recovery.submit(block.number, block.body.as_slice());
@@ -1714,7 +1717,7 @@ fn main() {
                     Some(scrubber) => (scrubber.steps, scrubber.totals),
                     None => (0, coil::scrub::ScrubStep::default()),
                 };
-                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}", run.relaid_accounts, run.relaid_slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes()).unwrap();
+                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}", run.relaid_accounts, run.relaid_slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads).unwrap();
             }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();

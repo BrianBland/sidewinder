@@ -127,6 +127,10 @@ def main():
     parser.add_argument("--checkpoint-pages", type=int, default=0)
     parser.add_argument("--keepalive-toggle-s", type=int, default=0)
     parser.add_argument("--lookahead", type=int, default=0)
+    parser.add_argument("--scrub-pages", type=int, default=0)
+    parser.add_argument("--scrub-window-ms", type=int, default=60)
+    parser.add_argument("--scrub-extent-cap", type=int, default=64)
+    parser.add_argument("--fetch-ahead", type=int, default=16384)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
@@ -210,6 +214,9 @@ def main():
         command += ["--keepalive-ms", str(args.keepalive_ms), "--keepalive-toggle-s", str(args.keepalive_toggle_s)]
     if args.lookahead:
         command.extend(["--lookahead", str(args.lookahead)])
+    if args.scrub_pages:
+        command.extend(["--scrub-pages", str(args.scrub_pages), "--scrub-window-ms", str(args.scrub_window_ms), "--scrub-extent-cap", str(args.scrub_extent_cap)])
+    command.extend(["--fetch-ahead", str(args.fetch_ahead)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
     if args.coil:

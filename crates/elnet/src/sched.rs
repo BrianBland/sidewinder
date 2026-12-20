@@ -113,6 +113,7 @@ pub struct Scheduler {
     requests: Vec<Request>,
     peers: Vec<PeerState>,
     emit_index: usize,
+    ceiling: u64,
     next_id: u64,
     rotor: usize,
     blocks: Vec<Block>,
@@ -176,6 +177,7 @@ impl Scheduler {
             requests: Vec::new(),
             peers: Vec::new(),
             emit_index: 0,
+            ceiling: u64::MAX,
             next_id: 1,
             rotor: 0,
             blocks: Vec::new(),
@@ -602,8 +604,16 @@ impl Scheduler {
         }
     }
 
+    pub fn set_ceiling(&mut self, number: u64) {
+        self.ceiling = number;
+        self.emit();
+    }
+
     fn emit(&mut self) {
         while self.emit_index < self.slots.len() {
+            if self.first_number + self.emit_index as u64 > self.ceiling {
+                break;
+            }
             let slot = &mut self.slots[self.emit_index];
             if !(slot.verified && slot.have[KIND_BODIES] && slot.have[KIND_RECEIPTS]) {
                 break;
