@@ -110,6 +110,8 @@ def main():
     parser.add_argument("--keepalive-ms", type=int, default=0)
     parser.add_argument("--sieve-mb", type=int, default=0)
     parser.add_argument("--root-memo-leaves", type=int)
+    parser.add_argument("--root-lanes", type=int)
+    parser.add_argument("--capture-changes", default="")
     parser.add_argument("--sieve-step", type=int, default=16)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
     parser.add_argument("--parallel-toggle-s", type=int, default=0)
@@ -183,6 +185,10 @@ def main():
         command += ["--checkpoint-pages", str(args.checkpoint_pages)]
     if args.root_memo_leaves is not None:
         command += ["--root-memo-leaves", str(args.root_memo_leaves)]
+    if args.capture_changes:
+        command += ["--capture-changes", args.capture_changes]
+    if args.root_lanes is not None:
+        command += ["--root-lanes", str(args.root_lanes)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]
     if args.keepalive_ms:

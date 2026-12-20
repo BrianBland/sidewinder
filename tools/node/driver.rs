@@ -333,6 +333,7 @@ struct CoilRun {
     warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
     warm_sent: u64,
     lookahead: u64,
+    capture: Option<std::fs::File>,
     par_blocks: u64,
     par_executions: u64,
     par_fallbacks: u64,
@@ -367,7 +368,7 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
@@ -384,6 +385,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     root_config.storage_leaves = 8;
     root_config.arena_bytes = arena_gb << 30;
     root_config.memo_leaves = memo_leaves;
+    root_config.root_lanes = root_lanes;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
     let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes());
@@ -488,6 +490,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         warm_jobs: None,
         warm_sent: 0,
         lookahead: 0,
+        capture: None,
         par_blocks: 0,
         par_executions: 0,
         par_fallbacks: 0,
@@ -800,6 +803,18 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     if let Err(error) = follow::changes_from_diff(&diff, &mut run.changes) {
         return Err(format!("diff {:?}", error));
     }
+    if let Some(file) = run.capture.as_mut() {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&header.number.to_le_bytes());
+        out.extend_from_slice(hash.as_slice());
+        out.extend_from_slice(header.parent_hash.as_slice());
+        out.extend_from_slice(header.state_root.as_slice());
+        run.changes.encode(&mut out);
+        let framed = (out.len() as u64).to_le_bytes();
+        if file.write_all(&framed).and_then(|_| file.write_all(&out)).is_err() {
+            return Err("capture write".to_string());
+        }
+    }
     let settled = run.store.stats().settle_nanos;
     run.exec_settle_nanos += settled - run.exec_settle_mark;
     let began = now_ns();
@@ -868,6 +883,8 @@ fn main() {
     let mut recover_threads: usize = 2;
     let mut arena_gb: usize = 48;
     let mut memo_leaves: usize = 1 << 21;
+    let mut root_lanes: usize = 8;
+    let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
     let mut follow = false;
@@ -910,6 +927,8 @@ fn main() {
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
             "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
+            "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
+            "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
             "--cl-peer" => cl_peers.push(value()),
@@ -942,7 +961,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves, root_lanes);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -957,6 +976,9 @@ fn main() {
         run.patience_toggle_s = patience_toggle_s;
         run.patience_on = patience > 0 && patience_toggle_s == 0;
         run.lookahead = lookahead;
+        if !capture.is_empty() {
+            run.capture = Some(std::fs::File::create(&capture).expect("capture file"));
+        }
         if parallel > 0 && lookahead > 0 {
             start_warmers(&mut run, chain, lookahead as usize, warm_workers);
         }
@@ -1433,7 +1455,7 @@ fn main() {
             println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
         }
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses);
+        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000);
         println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());

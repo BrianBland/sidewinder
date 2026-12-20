@@ -521,6 +521,42 @@ fn memoised_slots_reuse_leaf_nodes_and_reach_the_same_roots_as_rescanning() {
 }
 
 #[test]
+fn parallel_lanes_reach_the_serial_roots_with_identical_work() {
+    let mut roots: Vec<Vec<[u8; 32]>> = Vec::new();
+    let mut runs: Vec<Stats> = Vec::new();
+    for lanes in [0usize, 4] {
+        let mut config = root_config(1, 1);
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(82 + runs.len() as u32, 0x3e30_0002, config);
+        let mut seen: Vec<[u8; 32]> = Vec::new();
+        let mut round = 0u64;
+        while round < 6 {
+            harness.block(120, 4, 0, 40, 300, 0);
+            seen.push(harness.state.root());
+            round += 1;
+        }
+        harness.state.reset_stats();
+        round = 0;
+        while round < 30 {
+            harness.block(2, 30, 1, 60, 40, 10);
+            seen.push(harness.state.root());
+            round += 1;
+        }
+        runs.push(harness.state.stats());
+        roots.push(seen);
+        harness.rebuild_matches();
+        harness.finish();
+    }
+    assert!(roots[0] == roots[1]);
+    let (serial, lanes) = (runs[0], runs[1]);
+    assert!(serial.storage_tries > 60);
+    assert_eq!(serial.slots_refreshed, lanes.slots_refreshed);
+    assert_eq!(serial.leaves_hashed, lanes.leaves_hashed);
+    assert_eq!(serial.nodes_hashed, lanes.nodes_hashed);
+    assert_eq!(serial.memo_hits, lanes.memo_hits);
+}
+
+#[test]
 fn lifecycle_three_levels() {
     let mut harness = Harness::new(3, 0x51de_0003, 1, 1);
     let mut round = 0u64;

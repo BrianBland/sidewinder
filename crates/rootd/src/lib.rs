@@ -1,4 +1,6 @@
+pub mod lanes;
 pub mod memo;
+pub mod pool;
 pub mod state;
 pub mod subtrie;
 pub mod table;

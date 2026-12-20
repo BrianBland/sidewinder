@@ -40,6 +40,29 @@ struct Layout {
     end: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct TrieRead<'a> {
+    bytes: &'a [u8],
+    shape: Layout,
+}
+
+impl<'a> TrieRead<'a> {
+    pub fn depth(&self) -> usize {
+        self.shape.depth
+    }
+
+    pub fn get(&self, depth: usize, index: usize) -> (u8, &'a [u8]) {
+        let at = self.shape.refs[depth] + index * REF_SIZE;
+        (self.bytes[self.shape.tags[depth] + index], &self.bytes[at..at + REF_SIZE])
+    }
+
+    pub fn children(&self, depth: usize, index: usize) -> (&'a [u8], &'a [u8]) {
+        let refs = self.shape.refs[depth + 1] + index * 16 * REF_SIZE;
+        let tags = self.shape.tags[depth + 1] + index * 16;
+        (&self.bytes[tags..tags + 16], &self.bytes[refs..refs + 16 * REF_SIZE])
+    }
+}
+
 pub struct Frontier {
     arena: HugeArena,
     used: usize,
@@ -157,6 +180,17 @@ impl Frontier {
     }
 
     pub fn set(&mut self, trie: u32, depth: usize, index: usize, tag: u8, reference: &[u8]) {
+        self.put(trie, depth, index, tag, reference);
+        if depth > 0 {
+            self.mark_dirty(trie, depth - 1, index >> 4);
+        }
+    }
+
+    pub fn reader(&self, trie: u32) -> TrieRead<'_> {
+        TrieRead { bytes: self.bytes(), shape: self.tries[trie as usize] }
+    }
+
+    pub fn put(&mut self, trie: u32, depth: usize, index: usize, tag: u8, reference: &[u8]) {
         let shape = self.tries[trie as usize];
         let len = if tag as usize > REF_SIZE { REF_SIZE } else { tag as usize };
         let at = shape.refs[depth] + index * REF_SIZE;
@@ -166,9 +200,6 @@ impl Frontier {
         bytes[shape.tags[depth] + index] = tag;
         self.touch(at, REF_SIZE);
         self.touch(shape.tags[depth] + index, 1);
-        if depth > 0 {
-            self.mark_dirty(trie, depth - 1, index >> 4);
-        }
     }
 
     pub fn mark_dirty(&mut self, trie: u32, depth: usize, index: usize) {

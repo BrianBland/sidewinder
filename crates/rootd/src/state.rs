@@ -2,7 +2,9 @@ use crate::subtrie::{
     combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, prefix_end, prefix_of, prefix_start, root_of,
     root_of_ref, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
 };
-use crate::memo::{settle, Leaf, Memo, MemoKey};
+use crate::lanes::{fold_settled, merge_storage, ref_entry, Lane, SlotWork, TrieWork};
+use crate::memo::{Leaf, Memo, MemoKey};
+use crate::pool::Pool;
 use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
@@ -120,6 +122,7 @@ pub struct Config {
     pub account_hint: u64,
     pub eager_storage: bool,
     pub memo_leaves: usize,
+    pub root_lanes: usize,
 }
 
 impl Config {
@@ -132,6 +135,7 @@ impl Config {
             account_hint: 0,
             eager_storage: true,
             memo_leaves: 1 << 21,
+            root_lanes: 4,
         }
     }
 }
@@ -149,6 +153,9 @@ pub struct Stats {
     pub storage_tries: u64,
     pub memo_hits: u64,
     pub memo_misses: u64,
+    pub prefetch_nanos: u64,
+    pub storage_nanos: u64,
+    pub account_nanos: u64,
 }
 
 impl Stats {
@@ -165,6 +172,9 @@ impl Stats {
             storage_tries: 0,
             memo_hits: 0,
             memo_misses: 0,
+            prefetch_nanos: 0,
+            storage_nanos: 0,
+            account_nanos: 0,
         }
     }
 }
@@ -251,41 +261,6 @@ fn merge_accounts(old: &[Leaf<AccountValue>], overlay: &mut [AccountOverlay], lo
             Ordering::Equal => {
                 if let Some(fresh) = resolve(&mut overlay[j], Some(&old[i].value)) {
                     out.push(if fresh == old[i].value { old[i] } else { Leaf::fresh(old[i].key, fresh) });
-                }
-                i += 1;
-                j += 1;
-            }
-            Ordering::Greater => {
-                out.push(old[i]);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn merge_storage(old: &[Leaf<U256>], slots: &[SlotChange], low: usize, high: usize) -> Vec<Leaf<U256>> {
-    let mut out = Vec::with_capacity(old.len() + high - low);
-    let mut i = 0usize;
-    let mut j = low;
-    while i < old.len() || j < high {
-        let order = if j >= high {
-            Ordering::Greater
-        } else if i >= old.len() {
-            Ordering::Less
-        } else {
-            slots[j].slot_key.cmp(&old[i].key)
-        };
-        match order {
-            Ordering::Less => {
-                if !slots[j].value.is_zero() {
-                    out.push(Leaf::fresh(slots[j].slot_key, slots[j].value));
-                }
-                j += 1;
-            }
-            Ordering::Equal => {
-                if !slots[j].value.is_zero() {
-                    out.push(if slots[j].value == old[i].value { old[i] } else { Leaf::fresh(old[i].key, slots[j].value) });
                 }
                 i += 1;
                 j += 1;
@@ -442,18 +417,8 @@ struct Job {
 }
 
 fn store_ref(frontier: &mut Frontier, id: u32, depth: usize, index: usize, node: &NodeRef, branch: bool) {
-    let nothing: &[u8] = &[];
-    if node.is_empty() {
-        frontier.set(id, depth, index, TAG_EMPTY, nothing);
-        return;
-    }
-    match node.as_hash() {
-        Some(hash) => frontier.set(id, depth, index, if branch { TAG_BRANCH } else { TAG_HASH }, hash.as_slice()),
-        None => {
-            let inline = node.inline_node();
-            frontier.set(id, depth, index, inline.len() as u8, inline);
-        }
-    }
+    let (tag, bytes) = ref_entry(node, branch);
+    frontier.set(id, depth, index, tag, bytes.as_slice());
 }
 
 fn store_sub(frontier: &mut Frontier, id: u32, depth: usize, next: &mut usize, sub: &Sub) {
@@ -481,6 +446,8 @@ struct Core {
     storage_memo: Memo<U256>,
     generations: Vec<u32>,
     encoded: Vec<u8>,
+    lane: Lane,
+    pool: Option<Pool>,
 }
 
 impl Core {
@@ -537,7 +504,7 @@ impl Core {
             None => source.len(),
         };
         let key = self.memo_key(id, depth, prefix);
-        let (before, after, scanned, hashed) = match source {
+        let (before, after, scanned, hashed, sub, error) = match source {
             Source::Accounts(overlay) => {
                 let (old, scanned) = match self.account_memo.take(&key) {
                     Some(old) => (old, 0u64),
@@ -552,9 +519,8 @@ impl Core {
                     }
                 };
                 let mut fresh = merge_accounts(old.as_slice(), overlay, low, high);
-                let hashed = settle(fresh.as_mut_slice(), depth, &mut self.leaf);
-                self.fold_leaves(fresh.as_slice(), depth);
-                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed);
+                let (hashed, sub, error) = fold_settled(&mut self.fold, &mut self.leaf, &mut self.encoded, fresh.as_mut_slice(), depth);
+                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed, sub, error);
                 self.account_memo.put(key, fresh);
                 counts
             }
@@ -572,15 +538,15 @@ impl Core {
                     }
                 };
                 let mut fresh = merge_storage(old.as_slice(), slots, low, high);
-                let hashed = settle(fresh.as_mut_slice(), depth, &mut self.leaf);
-                self.fold_leaves(fresh.as_slice(), depth);
-                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed);
+                let (hashed, sub, error) = fold_settled(&mut self.fold, &mut self.leaf, &mut self.encoded, fresh.as_mut_slice(), depth);
+                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed, sub, error);
                 self.storage_memo.put(key, fresh);
                 counts
             }
         };
-        let sub = self.fold.close();
-        self.fold_error()?;
+        if let Some(error) = error {
+            return Err(Error::Trie(error));
+        }
         match sub {
             Some(sub) => store_ref(&mut self.frontier, id, depth, prefix, &sub.node, sub.branch),
             None => store_ref(&mut self.frontier, id, depth, prefix, &NodeRef::empty(), false),
@@ -594,18 +560,6 @@ impl Core {
             self.stats.memo_misses += 1;
         }
         Ok((before, after))
-    }
-
-    fn fold_leaves<V: crate::memo::LeafValue>(&mut self, leaves: &[Leaf<V>], depth: usize) {
-        self.fold.begin(depth);
-        let mut index = 0usize;
-        while index < leaves.len() {
-            let leaf = &leaves[index];
-            self.encoded.clear();
-            leaf.value.encode(&mut self.encoded);
-            self.fold.leaf_hinted(&leaf.key, self.encoded.as_slice(), &leaf.node);
-            index += 1;
-        }
     }
 
     fn recompute(&mut self, store: &mut Store, source: &mut Source, depth: usize, slot: usize, base: usize) -> Result<NodeRef, Error> {
@@ -898,6 +852,47 @@ impl Core {
         Ok((root, state))
     }
 
+    fn gather(&mut self, store: &mut Store, account_key: &[u8; 32], slots: &[SlotChange], base: usize, entry: usize, state: TrieState) -> Result<TrieWork, Error> {
+        let depth = state.depth;
+        let mut items: Vec<SlotWork> = Vec::new();
+        let mut weight = 0usize;
+        let mut at = 0usize;
+        while at < slots.len() {
+            let prefix = prefix_of(&slots[at].slot_key, depth);
+            let low = at;
+            at += 1;
+            while at < slots.len() && prefix_of(&slots[at].slot_key, depth) == prefix {
+                at += 1;
+            }
+            let key = self.memo_key(state.id, depth, prefix);
+            let old = match self.storage_memo.take(&key) {
+                Some(old) => {
+                    if old.len() > 0 {
+                        self.stats.memo_hits += 1;
+                    } else {
+                        self.stats.memo_misses += 1;
+                    }
+                    old
+                }
+                None => {
+                    let start = prefix_start(prefix, depth);
+                    let end = prefix_end(prefix, depth);
+                    let mut old: Vec<Leaf<U256>> = Vec::new();
+                    stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
+                        old.push(Leaf::fresh(*key, value));
+                        true
+                    }))?;
+                    self.stats.leaves_scanned += old.len() as u64;
+                    self.stats.memo_misses += 1;
+                    old
+                }
+            };
+            weight += old.len() + at - low;
+            items.push(SlotWork { prefix, key, old, low: base + low, high: base + at });
+        }
+        Ok(TrieWork { entry, id: state.id, depth, count: state.count, weight, items })
+    }
+
     fn update_trie(&mut self, store: &mut Store, source: &mut Source, state: TrieState, leaves: u64) -> Result<([u8; 32], TrieState), Error> {
         if state.depth == 0 {
             return self.build_trie(store, source, leaves, 0);
@@ -1107,6 +1102,8 @@ impl RootState {
                 storage_memo: Memo::new(config.memo_leaves),
                 generations: Vec::new(),
                 encoded: Vec::new(),
+                lane: Lane::new(),
+                pool: None,
             },
             accounts: TrieState::untracked(),
             storage: Table::new(),
@@ -1323,7 +1320,14 @@ impl RootState {
             entry.slot_end = s;
             overlay.push(entry);
         }
+        let began = sys::time::monotonic_nanos();
+        if let Some(pool) = &self.core.pool {
+            pool.prime();
+        }
         self.prefetch_refreshes(store, changes, overlay);
+        let prefetched = sys::time::monotonic_nanos();
+        self.core.stats.prefetch_nanos += prefetched - began;
+        let mut work: Vec<TrieWork> = Vec::new();
         let mut index = 0usize;
         while index < overlay.len() {
             let entry = overlay[index];
@@ -1348,21 +1352,25 @@ impl RootState {
                 Some(state) => state,
                 None => TrieState::untracked(),
             };
+            if self.config.root_lanes > 0 && state.depth > 0 {
+                let task = self.core.gather(store, &entry.key, &changes.slots[entry.slot_start..entry.slot_end], entry.slot_start, index - 1, state)?;
+                work.push(task);
+                continue;
+            }
             let mut source = Source::Storage(&entry.key, &changes.slots[entry.slot_start..entry.slot_end]);
             let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
-            if fresh.depth > 0 {
-                self.storage.put(&entry.key, fresh);
-            } else if state.depth > 0 {
-                self.storage.remove(&entry.key);
-            }
-            self.core.stats.storage_tries += 1;
-            overlay[index - 1].root = root;
-            overlay[index - 1].has_root = true;
+            self.settle_storage(overlay, index - 1, state, root, fresh);
         }
+        if work.len() > 0 {
+            self.run_lanes(store, changes, overlay, work)?;
+        }
+        let stored_at = sys::time::monotonic_nanos();
+        self.core.stats.storage_nanos += stored_at - prefetched;
         let (root, fresh) = {
             let mut source = Source::Accounts(overlay.as_mut_slice());
             self.core.update_trie(store, &mut source, self.accounts, self.config.account_leaves)?
         };
+        self.core.stats.account_nanos += sys::time::monotonic_nanos() - stored_at;
         self.accounts = fresh;
         let mut added = false;
         index = 0;
@@ -1386,6 +1394,97 @@ impl RootState {
             changes.accounts.sort_by(|left, right| key_order(&left.key, &right.key));
         }
         Ok(root)
+    }
+
+    fn settle_storage(&mut self, overlay: &mut [AccountOverlay], at: usize, state: TrieState, root: [u8; 32], fresh: TrieState) {
+        let key = overlay[at].key;
+        if fresh.depth > 0 {
+            self.storage.put(&key, fresh);
+        } else if state.depth > 0 {
+            self.storage.remove(&key);
+        }
+        self.core.stats.storage_tries += 1;
+        overlay[at].root = root;
+        overlay[at].has_root = true;
+    }
+
+    fn run_lanes(&mut self, store: &mut Store, changes: &ChangeSet, overlay: &mut [AccountOverlay], mut work: Vec<TrieWork>) -> Result<(), Error> {
+        work.sort_by(|left, right| right.weight.cmp(&left.weight));
+        if self.config.root_lanes > 1 && work.len() > 1 {
+            let stale = match &self.core.pool {
+                Some(pool) => pool.helpers() + 1 != self.config.root_lanes,
+                None => true,
+            };
+            if stale {
+                self.core.pool = Some(Pool::new(self.config.root_lanes - 1));
+            }
+        }
+        let slots = changes.slots.as_slice();
+        let outcome = {
+            let frontier = &self.core.frontier;
+            let readers: Vec<coil::frontier::TrieRead> = work.iter().map(|task| frontier.reader(task.id)).collect();
+            match &mut self.core.pool {
+                Some(pool) if work.len() > 1 => pool.run(&mut self.core.lane, readers.as_slice(), slots, work.as_slice()),
+                _ => {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    Some(crate::lanes::drain(&mut self.core.lane, readers.as_slice(), slots, work.as_slice(), &next))
+                }
+            }
+        };
+        let mut results = match outcome {
+            Some(results) => results,
+            None => return Err(Error::Corrupt),
+        };
+        if results.len() != work.len() {
+            return Err(Error::Corrupt);
+        }
+        results.sort_by_key(|result| result.0);
+        let mut position = 0usize;
+        while position < results.len() {
+            let (at, done) = &mut results[position];
+            position += 1;
+            let task = &mut work[*at];
+            if let Some(error) = done.error {
+                return Err(Error::Trie(error));
+            }
+            let entry = overlay[task.entry];
+            let state = TrieState { depth: task.depth, id: task.id, count: task.count };
+            let entry_slots = &changes.slots[entry.slot_start..entry.slot_end];
+            if done.chained {
+                let items = std::mem::take(&mut task.items);
+                for item in items {
+                    self.core.storage_memo.put(item.key, item.old);
+                }
+                let mut source = Source::Storage(&entry.key, entry_slots);
+                let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
+                self.settle_storage(overlay, task.entry, state, root, fresh);
+                continue;
+            }
+            for write in done.writes.iter() {
+                self.core.frontier.put(task.id, write.level, write.index, write.tag, write.bytes.as_slice());
+            }
+            let fresh_leaves = std::mem::take(&mut done.fresh);
+            let items = std::mem::take(&mut task.items);
+            self.core.stats.slots_refreshed += items.len() as u64;
+            for (item, fresh) in items.into_iter().zip(fresh_leaves.into_iter()) {
+                self.core.storage_memo.put(item.key, fresh);
+            }
+            self.core.stats.leaves_hashed += done.hashed;
+            self.core.stats.nodes_hashed += done.nodes;
+            if task.count + done.after < done.before {
+                return Err(Error::Corrupt);
+            }
+            let count = task.count + done.after - done.before;
+            let root = self.core.root_at(task.id);
+            let mut fresh = TrieState { depth: task.depth, id: task.id, count };
+            let target = next_depth(task.depth, count, self.config.storage_leaves);
+            if target != task.depth {
+                let mut source = Source::Storage(&entry.key, entry_slots);
+                fresh = self.core.resize(store, &mut source, fresh, target)?;
+            }
+            self.settle_storage(overlay, task.entry, state, root, fresh);
+        }
+        Ok(())
     }
 
     fn prefetch_refreshes(&mut self, store: &mut Store, changes: &ChangeSet, overlay: &[AccountOverlay]) {

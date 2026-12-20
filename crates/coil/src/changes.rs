@@ -185,6 +185,88 @@ impl ChangeSet {
         self.code_bytes.extend_from_slice(code);
     }
 
+    pub fn encode(&mut self, out: &mut Vec<u8>) {
+        self.seal();
+        put(out, self.accounts.len() as u64);
+        put(out, self.slots.len() as u64);
+        put(out, self.codes.len() as u64);
+        for change in self.accounts.iter() {
+            out.extend_from_slice(&change.key);
+            out.extend_from_slice(&change.address);
+            out.push(change.plain as u8);
+            match change.value {
+                Some(value) => {
+                    out.push(1);
+                    put(out, value.nonce);
+                    out.extend_from_slice(&value.balance.to_be_bytes());
+                    out.extend_from_slice(&value.code_hash);
+                    out.extend_from_slice(&value.storage_root);
+                }
+                None => out.push(0),
+            }
+        }
+        for change in self.slots.iter() {
+            out.extend_from_slice(&change.account_key);
+            out.extend_from_slice(&change.slot_key);
+            out.extend_from_slice(&change.address);
+            out.extend_from_slice(&change.slot);
+            out.push(change.plain as u8);
+            out.extend_from_slice(&change.value.to_be_bytes());
+        }
+        for code in self.codes.iter() {
+            out.extend_from_slice(&code.hash);
+            put(out, code.len as u64);
+            out.extend_from_slice(&self.code_bytes[code.start..code.start + code.len]);
+        }
+    }
+
+    pub fn decode(&mut self, bytes: &[u8]) -> Option<usize> {
+        self.clear();
+        let mut reader = Cursor { bytes, at: 0 };
+        let accounts = reader.word()? as usize;
+        let slots = reader.word()? as usize;
+        let codes = reader.word()? as usize;
+        let mut index = 0usize;
+        while index < accounts {
+            let key = reader.array32()?;
+            let address = reader.array20()?;
+            let plain = reader.byte()? != 0;
+            let value = if reader.byte()? != 0 {
+                let nonce = reader.word()?;
+                let balance = U256::from_be_slice(reader.take(32)?);
+                let code_hash = reader.array32()?;
+                let storage_root = reader.array32()?;
+                Some(AccountValue { nonce, balance, code_hash, storage_root })
+            } else {
+                None
+            };
+            self.accounts.push(AccountChange { key, address, plain, value });
+            index += 1;
+        }
+        index = 0;
+        while index < slots {
+            let account_key = reader.array32()?;
+            let slot_key = reader.array32()?;
+            let address = reader.array20()?;
+            let slot = reader.array32()?;
+            let plain = reader.byte()? != 0;
+            let value = U256::from_be_slice(reader.take(32)?);
+            self.slots.push(SlotChange { account_key, slot_key, address, slot, plain, value });
+            index += 1;
+        }
+        index = 0;
+        while index < codes {
+            let hash = reader.array32()?;
+            let len = reader.word()? as usize;
+            let start = self.code_bytes.len();
+            self.code_bytes.extend_from_slice(reader.take(len)?);
+            self.codes.push(CodeChange { hash, start, len });
+            index += 1;
+        }
+        self.sealed = true;
+        Some(reader.at)
+    }
+
     pub fn seal(&mut self) {
         if self.sealed {
             return;
@@ -217,5 +299,47 @@ impl ChangeSet {
         }
         self.slots.truncate(kept);
         self.sealed = true;
+    }
+}
+
+fn put(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        if self.bytes.len() - self.at < len {
+            return None;
+        }
+        let out = &self.bytes[self.at..self.at + len];
+        self.at += len;
+        Some(out)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn word(&mut self) -> Option<u64> {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(self.take(8)?);
+        Some(u64::from_le_bytes(out))
+    }
+
+    fn array20(&mut self) -> Option<[u8; 20]> {
+        let mut out = [0u8; 20];
+        out.copy_from_slice(self.take(20)?);
+        Some(out)
+    }
+
+    fn array32(&mut self) -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.take(32)?);
+        Some(out)
     }
 }

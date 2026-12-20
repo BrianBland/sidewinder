@@ -98,7 +98,7 @@ def take(arguments, name, default):
 
 def main():
     arguments = sys.argv[1:]
-    if not arguments or arguments[0] not in ("synth", "bench", "build", "open", "index"):
+    if not arguments or arguments[0] not in ("synth", "bench", "build", "open", "index", "replay"):
         sys.exit("usage: run.py build | synth --out PREFIX ... | bench --store PREFIX [--header BLOCK] [--key-blocks N] ...")
     mode = arguments.pop(0)
     binary = build()
@@ -106,7 +106,7 @@ def main():
         print(binary)
         return
     command = [binary, mode]
-    if mode in ("bench", "open"):
+    if mode in ("bench", "open", "replay"):
         at = arguments.index("--store")
         arguments[at + 1] = os.path.expanduser(arguments[at + 1])
         if take(arguments, "--overlay", "1") == "1":

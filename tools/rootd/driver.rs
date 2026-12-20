@@ -137,7 +137,104 @@ fn root_config(args: &Args) -> Config {
     config.backing = PageBacking::Transparent;
     config.account_hint = args.number("account-hint", 0);
     config.eager_storage = args.number("lazy-storage", 0) == 0;
+    config.memo_leaves = args.number("memo-leaves", 1 << 21) as usize;
+    config.root_lanes = args.number("root-lanes", 4) as usize;
     config
+}
+
+fn percentile(sorted: &[u64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let at = ((sorted.len() as f64) * fraction) as usize;
+    sorted[at.min(sorted.len() - 1)] as f64 / 1e6
+}
+
+fn replay(args: &Args) {
+    let config = root_config(args);
+    let mut store = open_store(&args.text("store", ""), &args.text("overlay", ""), (args.number("pool-gb", 8) as usize) << 18);
+    let mut state = RootState::load(args.text("roots", "").as_bytes(), config).expect("load rootd snapshot");
+    while store.head().number > state.block() {
+        store.unwind().expect("unwind to rootd block");
+    }
+    let bytes = std::fs::read(args.text("changes", "")).expect("read changes");
+    let warm = args.number("warm", 100) as usize;
+    let limit = args.number("blocks", u64::MAX) as usize;
+    let prewarm = args.number("prewarm", 1) == 1;
+    let mut changes = ChangeSet::new();
+    let mut timings: Vec<u64> = Vec::new();
+    let mut at = 0usize;
+    let mut applied = 0usize;
+    while at + 8 <= bytes.len() && applied < limit {
+        let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        let frame = &bytes[at + 8..at + 8 + len];
+        at += 8 + len;
+        let number = u64::from_le_bytes(frame[0..8].try_into().unwrap());
+        let mut hash = [0u8; 32];
+        let mut parent_hash = [0u8; 32];
+        let mut expected = [0u8; 32];
+        hash.copy_from_slice(&frame[8..40]);
+        parent_hash.copy_from_slice(&frame[40..72]);
+        expected.copy_from_slice(&frame[72..104]);
+        if number <= state.block() {
+            continue;
+        }
+        changes.decode(&frame[104..]).expect("decode changes");
+        if prewarm {
+            for change in changes.accounts.iter() {
+                if change.plain {
+                    let _ = store.account(&change.address);
+                }
+            }
+            for change in changes.slots.iter() {
+                if change.plain {
+                    let _ = store.storage(&change.address, &change.slot);
+                }
+            }
+        }
+        if applied == warm {
+            state.reset_stats();
+        }
+        let started = Instant::now();
+        let root = state.apply(&mut store, &mut changes, number).expect("apply");
+        let spent = started.elapsed().as_nanos() as u64;
+        if root != expected {
+            println!("MISMATCH block {} computed 0x{} header 0x{}", number, hex(&root), hex(&expected));
+            std::process::exit(1);
+        }
+        store.commit(&BlockInfo { number, hash, parent_hash }, &mut changes).expect("commit");
+        if applied >= warm {
+            timings.push(spent);
+        }
+        applied += 1;
+    }
+    let total: u64 = timings.iter().sum();
+    let mean = if timings.is_empty() { 0.0 } else { total as f64 / timings.len() as f64 / 1e6 };
+    timings.sort_unstable();
+    let stats = state.stats();
+    println!(
+        "replay blocks {} timed {} apply_ms p50 {:.3} p90 {:.3} p99 {:.3} max {:.3} mean {:.3} total_ms {:.1}",
+        applied,
+        timings.len(),
+        percentile(&timings, 0.5),
+        percentile(&timings, 0.9),
+        percentile(&timings, 0.99),
+        percentile(&timings, 1.0),
+        mean,
+        total as f64 / 1e6
+    );
+    println!(
+        "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {}",
+        stats.slots_refreshed,
+        stats.leaves_scanned,
+        stats.leaves_hashed,
+        stats.nodes_hashed,
+        stats.memo_hits,
+        stats.memo_misses,
+        stats.prefetch_nanos / 1_000_000,
+        stats.storage_nanos / 1_000_000,
+        stats.account_nanos / 1_000_000
+    );
 }
 
 fn resident_megabytes() -> u64 {
@@ -1009,6 +1106,8 @@ fn main() {
         synth(&args);
     } else if mode == "bench" {
         bench(&args);
+    } else if mode == "replay" {
+        replay(&args);
     } else if mode == "micro" {
         micro(&args);
     } else if mode == "open" {
