@@ -1061,6 +1061,12 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
 }
 
 fn seal_roots(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<(B256, B256, u64), String> {
+    let (state_root, withdrawals_root, rooted, prior, _) = seal_roots_applied(run, state, number)?;
+    roots_revert(run, state, number - 1, &prior)?;
+    Ok((state_root, withdrawals_root, rooted))
+}
+
+fn seal_roots_applied(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<(B256, B256, u64, B256, coil::ChangeSet), String> {
     let mut changes = coil::ChangeSet::new();
     if let Err(error) = follow::changes_from_diff(state, &mut changes) {
         return Err(format!("seal diff {:?}", error));
@@ -1072,15 +1078,15 @@ fn seal_roots(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<
         Err(_) => Ok([0u8; 32]),
     };
     let rooted = now_ns();
-    roots_revert(run, state, number - 1, &prior)?;
-    let state_root = match applied {
-        Ok(root) => root,
-        Err(error) => return Err(format!("seal rootd {:?}", error)),
+    let sealed = match (applied, withdrawals) {
+        (Ok(state_root), Ok(withdrawals_root)) => Ok((state_root, withdrawals_root, rooted, prior, changes)),
+        (Err(error), _) => Err(format!("seal rootd {:?}", error)),
+        (_, Err(error)) => Err(format!("seal withdrawals root {:?}", error)),
     };
-    match withdrawals {
-        Ok(root) => Ok((state_root, root, rooted)),
-        Err(error) => Err(format!("seal withdrawals root {:?}", error)),
+    if sealed.is_err() {
+        roots_revert(run, state, number - 1, &prior)?;
     }
+    sealed
 }
 
 fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: u8, gas_limit: u64, late_percent: u8) -> Result<String, String> {
@@ -1415,11 +1421,11 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     if !report.verified() {
         return Ok(report);
     }
-    coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered)?;
+    coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered, None)?;
     Ok(report)
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64) -> Result<(), String> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, coil::ChangeSet)>) -> Result<(), String> {
     if let Err(error) = follow::changes_from_diff(diff, &mut run.changes) {
         return Err(format!("diff {:?}", error));
     }
@@ -1441,8 +1447,13 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
     run.phase[0] = began - entered;
     run.phase[4] = settled - run.exec_settle_mark;
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
-    let prior = run.roots.root();
-    let mut applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
+    let (prior, mut applied) = match sealed {
+        Some((prior, root, changes)) => {
+            run.changes = changes;
+            (prior, Ok(root))
+        }
+        None => (run.roots.root(), run.roots.apply(&mut run.store, &mut run.changes, header.number)),
+    };
     if let Ok(root) = applied {
         if root != header.state_root {
             roots_revert(run, &diff, header.number - 1, &prior)?;
@@ -1754,6 +1765,9 @@ fn main() {
             if let Err(error) = serving.idle() {
                 println!("E\twarm_error\t{}", error);
             }
+        }
+        if let Err(error) = serving.unseal() {
+            println!("E\tunseal_error\t{}", error);
         }
         server.shutdown();
         println!("F\tengine\tdone");

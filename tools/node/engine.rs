@@ -28,6 +28,15 @@ struct Built {
     state: Option<evm::StateDiff>,
 }
 
+struct Sealed {
+    id: [u8; 8],
+    hash: B256,
+    number: u64,
+    prior: B256,
+    root: B256,
+    changes: coil::ChangeSet,
+}
+
 struct Pending {
     raw: Vec<u8>,
     hash: B256,
@@ -55,6 +64,7 @@ pub struct Engine<'r> {
     system: Vec<u8>,
     error: Vec<u8>,
     stash: crate::ShadowStash,
+    sealed: Option<Sealed>,
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -83,11 +93,23 @@ fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_er
 
 impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256) -> Engine<'r> {
-        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new(), stash: crate::ShadowStash::new() }
+        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new(), stash: crate::ShadowStash::new(), sealed: None }
+    }
+
+    pub fn unseal(&mut self) -> Result<(), String> {
+        let sealed = match self.sealed.take() {
+            Some(sealed) => sealed,
+            None => return Ok(()),
+        };
+        match self.payloads.get(&sealed.id).and_then(|built| built.state.as_ref()) {
+            Some(state) => crate::roots_revert(self.run, state, sealed.number - 1, &sealed.prior),
+            None => Err("sealed payload lost its state".to_string()),
+        }
     }
 
     fn build(&mut self, attributes: &engine::PayloadAttributes) -> Result<[u8; 8], String> {
         let started = crate::now_ns();
+        self.unseal()?;
         let mut sequencer: Vec<&[u8]> = Vec::new();
         if let Some(list) = &attributes.transactions {
             let mut index: usize = 0;
@@ -143,7 +165,7 @@ impl<'r> Engine<'r> {
             builder::Outcome::Failed(error) => return Err(format!("build failed {:?}", error)),
         };
         let executed = crate::now_ns();
-        let (state_root, withdrawals_root, rooted) = crate::seal_roots(self.run, &built.state, self.head.number + 1)?;
+        let (state_root, withdrawals_root, rooted, prior, changes) = crate::seal_roots_applied(self.run, &built.state, self.head.number + 1)?;
         let reverted = crate::now_ns();
         let mut sealed = built.header;
         let state = built.state;
@@ -161,6 +183,7 @@ impl<'r> Engine<'r> {
         let id = engine::payload_id(&self.head_hash, attributes, 3);
         let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
         self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
+        self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, changes });
         let encoded = crate::now_ns() - reverted;
         println!(
             "E\tbuild\t{}\t0x{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}\treused\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\tunstamped\t{}",
@@ -206,6 +229,13 @@ impl<'r> Engine<'r> {
         let body = block_body(transactions.as_slice());
         let started = crate::now_ns();
         let natives = native::BaseNatives::for_chain(self.chain, exec.timestamp);
+        let matched = match &self.sealed {
+            Some(sealed) => sealed.hash == hash,
+            None => false,
+        };
+        if !matched {
+            self.unseal()?;
+        }
         let mut reused: Option<evm::StateDiff> = None;
         for built in self.payloads.values_mut() {
             if built.hash == hash {
@@ -214,10 +244,16 @@ impl<'r> Engine<'r> {
         }
         let mode = match reused {
             Some(state) => {
-                crate::coil_commit(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None, &state, false, started)?;
-                "built"
+                let sealed = match self.sealed.take() {
+                    Some(sealed) if sealed.hash == hash => Some((sealed.prior, sealed.root, sealed.changes)),
+                    _ => None,
+                };
+                let mode = if sealed.is_some() { "sealed" } else { "built" };
+                crate::coil_commit(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None, &state, false, started, sealed)?;
+                mode
             }
             None => {
+                self.unseal()?;
                 let report = crate::coil_block(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None)?;
                 if !report.verified() {
                     return Err("block did not verify".to_string());
