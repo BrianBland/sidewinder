@@ -563,6 +563,8 @@ fn parallel_lanes_reach_the_serial_roots_with_identical_work() {
     assert_eq!(serial.leaves_hashed, lanes.leaves_hashed);
     assert_eq!(serial.nodes_hashed, lanes.nodes_hashed);
     assert_eq!(serial.memo_hits, lanes.memo_hits);
+    assert_eq!(serial.account_lanes, 0);
+    assert!(lanes.account_lanes > 0);
 }
 
 #[test]

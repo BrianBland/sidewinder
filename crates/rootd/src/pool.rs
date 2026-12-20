@@ -1,6 +1,4 @@
-use crate::lanes::{drain, Lane, TrieDone, TrieWork};
-use coil::changes::SlotChange;
-use coil::frontier::TrieRead;
+use crate::lanes::{drain, Batch, Done, Lane};
 use coil::view::StoreRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,10 +11,8 @@ const SPIN: u32 = 1 << 12;
 const PRIMED_SPIN: u32 = 1 << 16;
 
 struct Job<'a> {
-    readers: &'a [TrieRead<'a>],
     store: &'a StoreRead<'a>,
-    slots: &'a [SlotChange],
-    work: &'a [TrieWork],
+    batch: &'a Batch<'a>,
     next: &'a AtomicUsize,
 }
 
@@ -29,7 +25,7 @@ struct Shared {
     sleepers: AtomicUsize,
     sleep: Mutex<()>,
     wake: Condvar,
-    results: Vec<Mutex<Vec<(usize, TrieDone)>>>,
+    results: Vec<Mutex<Vec<(usize, Done)>>>,
 }
 
 pub struct Pool {
@@ -114,7 +110,7 @@ fn worker(shared: Arc<Shared>, index: usize) {
         }
         let mut leave = Leave { shared: &shared, clean: false };
         let job = unsafe { &*(shared.job.load(Ordering::Acquire) as *const Job) };
-        let out = drain(&mut lane, job.readers, job.store, job.slots, job.work, job.next);
+        let out = drain(&mut lane, job.store, job.batch, job.next);
         match shared.results[index].lock() {
             Ok(mut slot) => *slot = out,
             Err(poisoned) => *poisoned.into_inner() = out,
@@ -176,14 +172,14 @@ impl Pool {
         self.notify();
     }
 
-    pub fn run(&mut self, lane: &mut Lane, readers: &[TrieRead], store: &StoreRead, slots: &[SlotChange], work: &[TrieWork]) -> Option<Vec<(usize, TrieDone)>> {
+    pub fn run(&mut self, lane: &mut Lane, store: &StoreRead, batch: &Batch) -> Option<Vec<(usize, Done)>> {
         let next = AtomicUsize::new(0);
-        let job = Job { readers, store, slots, work, next: &next };
+        let job = Job { store, batch, next: &next };
         self.epoch += 1;
         self.shared.job.store(&job as *const Job as usize, Ordering::Release);
         self.shared.state.store(self.epoch << 32, Ordering::Release);
         self.notify();
-        let mut all = drain(lane, readers, store, slots, work, &next);
+        let mut all = drain(lane, store, batch, &next);
         self.shared.state.fetch_or(CLOSED, Ordering::AcqRel);
         while self.shared.state.load(Ordering::Acquire) & COUNT != 0 {
             std::hint::spin_loop();

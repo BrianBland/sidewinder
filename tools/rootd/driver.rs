@@ -233,7 +233,7 @@ fn replay(args: &Args) {
         total as f64 / 1e6
     );
     println!(
-        "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {} hinted {} hint_ms {}",
+        "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {} hinted {} hint_ms {} lane_settle_ms {} account_lanes {}",
         stats.slots_refreshed,
         stats.leaves_scanned,
         stats.leaves_hashed,
@@ -244,7 +244,9 @@ fn replay(args: &Args) {
         stats.storage_nanos / 1_000_000,
         stats.account_nanos / 1_000_000,
         stats.hinted_ranges,
-        stats.hint_nanos / 1_000_000
+        stats.hint_nanos / 1_000_000,
+        stats.settle_nanos / 1_000_000,
+        stats.account_lanes
     );
 }
 
