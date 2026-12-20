@@ -2,7 +2,7 @@
 mod avx512 {
     #![allow(unsafe_op_in_unsafe_fn)]
 
-    use core::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_rol_epi64, _mm512_set1_epi64, _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_xor_si512};
+    use core::arch::x86_64::{__m512i, _mm512_add_epi64, _mm512_i64gather_epi64, _mm512_loadu_si512, _mm512_rol_epi64, _mm512_set1_epi64, _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_xor_si512};
 
     use crate::{load_lane, DOMAIN_BYTE, FINAL_BIT, FINAL_LANE, RATE, RATE_LANES, ROUND_CONSTANTS};
 
@@ -118,11 +118,34 @@ mod avx512 {
             }
             way += 1;
         }
+        let mut fewest = most;
+        let mut offsets = [0i64; WAYS];
+        let base = inputs[0].as_ptr();
+        way = 0;
+        while way < WAYS {
+            if blocks[way] < fewest {
+                fewest = blocks[way];
+            }
+            offsets[way] = (inputs[way].as_ptr() as usize).wrapping_sub(base as usize) as i64;
+            way += 1;
+        }
         let mut block = [0u64; RATE_LANES * WAYS];
         let mut digest = [0u64; 4 * WAYS];
         unsafe {
             let mut state: [__m512i; 25] = core::mem::zeroed();
+            let mut cursor = _mm512_loadu_si512(offsets.as_ptr() as *const __m512i);
+            let lane_step = _mm512_set1_epi64(8);
             let mut step = 0;
+            while step + 1 < fewest {
+                let mut lane = 0;
+                while lane < RATE_LANES {
+                    state[lane] = _mm512_xor_si512(state[lane], _mm512_i64gather_epi64::<1>(cursor, base as *const i64));
+                    cursor = _mm512_add_epi64(cursor, lane_step);
+                    lane += 1;
+                }
+                permute(&mut state);
+                step += 1;
+            }
             while step < most {
                 let at = step * RATE;
                 way = 0;

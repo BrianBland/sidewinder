@@ -95,13 +95,159 @@ fn encode_node(keys: &[&[u8]], values: &[&[u8]], low: usize, high: usize, depth:
     node
 }
 
+const NO_LEAF: usize = usize::MAX;
+
+const BATCHED_LEAVES: usize = 4;
+
+struct Leaves {
+    depths: Vec<usize>,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    hashed: Vec<usize>,
+    nodes: Vec<u8>,
+    hashes: Vec<[u8; 32]>,
+}
+
+fn place_leaves(keys: &[&[u8]], low: usize, high: usize, depth: usize, depths: &mut Vec<usize>) {
+    if high - low == 1 {
+        depths[low] = depth;
+        return;
+    }
+    let shared = shared_nibbles(keys[low], keys[high - 1], depth);
+    if shared > 0 {
+        place_leaves(keys, low, high, depth + shared, depths);
+        return;
+    }
+    let mut at = low;
+    while at < high && nibble_count(keys[at]) == depth {
+        at += 1;
+    }
+    let mut nibble: u8 = 0;
+    while nibble < 16 {
+        let start = at;
+        while at < high && nibble_at(keys[at], depth) == nibble {
+            at += 1;
+        }
+        if at > start {
+            place_leaves(keys, start, at, depth + 1, depths);
+        }
+        nibble += 1;
+    }
+}
+
+fn hash_leaves(keys: &[&[u8]], values: &[&[u8]]) -> Leaves {
+    let count = keys.len();
+    let mut depths: Vec<usize> = Vec::with_capacity(count);
+    let mut total: usize = 0;
+    let mut index: usize = 0;
+    while index < count {
+        depths.push(NO_LEAF);
+        total += values[index].len() + keys[index].len() + 12;
+        index += 1;
+    }
+    place_leaves(keys, 0, count, 0, &mut depths);
+    let mut nodes: Vec<u8> = Vec::with_capacity(total);
+    let mut starts: Vec<usize> = Vec::with_capacity(count);
+    let mut ends: Vec<usize> = Vec::with_capacity(count);
+    let mut hashed: Vec<usize> = Vec::with_capacity(count);
+    let mut payload: Vec<u8> = Vec::new();
+    let mut wide: usize = 0;
+    index = 0;
+    while index < count {
+        starts.push(nodes.len());
+        hashed.push(NO_LEAF);
+        let depth = depths[index];
+        if depth != NO_LEAF {
+            payload.clear();
+            push_path(&mut payload, keys[index], depth, nibble_count(keys[index]), true);
+            deps::put_bytes(&mut payload, values[index]);
+            deps::put_list(&mut nodes, payload.as_slice());
+            if nodes.len() - starts[index] >= 32 {
+                hashed[index] = wide;
+                wide += 1;
+            }
+        }
+        ends.push(nodes.len());
+        index += 1;
+    }
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(wide);
+    hashes.resize(wide, [0u8; 32]);
+    {
+        let all = nodes.as_slice();
+        let mut inputs: Vec<&[u8]> = Vec::with_capacity(wide);
+        index = 0;
+        while index < count {
+            if hashed[index] != NO_LEAF {
+                inputs.push(&all[starts[index]..ends[index]]);
+            }
+            index += 1;
+        }
+        deps::keccak256_many(inputs.as_slice(), hashes.as_mut_slice());
+    }
+    Leaves { depths: depths, starts: starts, ends: ends, hashed: hashed, nodes: nodes, hashes: hashes }
+}
+
+fn push_child(out: &mut Vec<u8>, keys: &[&[u8]], values: &[&[u8]], low: usize, high: usize, depth: usize, leaves: &Leaves) {
+    if high - low == 1 && leaves.depths[low] != NO_LEAF {
+        if leaves.hashed[low] != NO_LEAF {
+            deps::put_bytes(out, leaves.hashes[leaves.hashed[low]].as_slice());
+        } else {
+            out.extend_from_slice(&leaves.nodes[leaves.starts[low]..leaves.ends[low]]);
+        }
+        return;
+    }
+    let child = encode_branches(keys, values, low, high, depth, leaves);
+    push_reference(out, child.as_slice());
+}
+
+fn encode_branches(keys: &[&[u8]], values: &[&[u8]], low: usize, high: usize, depth: usize, leaves: &Leaves) -> Vec<u8> {
+    let mut payload: Vec<u8> = Vec::new();
+    let first = keys[low];
+    let shared = shared_nibbles(first, keys[high - 1], depth);
+    if shared > 0 {
+        push_path(&mut payload, first, depth, depth + shared, false);
+        push_child(&mut payload, keys, values, low, high, depth + shared, leaves);
+    } else {
+        let mut at = low;
+        while at < high && nibble_count(keys[at]) == depth {
+            at += 1;
+        }
+        let mut nibble: u8 = 0;
+        while nibble < 16 {
+            let start = at;
+            while at < high && nibble_at(keys[at], depth) == nibble {
+                at += 1;
+            }
+            if at > start {
+                push_child(&mut payload, keys, values, start, at, depth + 1, leaves);
+            } else {
+                payload.push(0x80);
+            }
+            nibble += 1;
+        }
+        if nibble_count(first) == depth {
+            deps::put_bytes(&mut payload, values[low]);
+        } else {
+            payload.push(0x80);
+        }
+    }
+    let mut node: Vec<u8> = Vec::new();
+    deps::put_list(&mut node, payload.as_slice());
+    node
+}
+
 pub fn sorted_trie_root(keys: &[&[u8]], values: &[&[u8]]) -> [u8; 32] {
     let count = keys.len();
     if count == 0 || values.len() != count {
         let empty = [0x80u8];
         return deps::keccak256(empty.as_slice());
     }
-    let node = encode_node(keys, values, 0, count, 0);
+    if count < BATCHED_LEAVES {
+        let node = encode_node(keys, values, 0, count, 0);
+        return deps::keccak256(node.as_slice());
+    }
+    let leaves = hash_leaves(keys, values);
+    let node = encode_branches(keys, values, 0, count, 0, &leaves);
     deps::keccak256(node.as_slice())
 }
 
