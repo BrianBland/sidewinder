@@ -50,8 +50,8 @@ pub struct BuiltHeader {
 }
 
 impl BuiltHeader {
-    pub fn hash(&self) -> B256 {
-        let header = types::Header {
+    pub fn header(&self) -> types::Header<'_> {
+        types::Header {
             parent_hash: self.parent_hash,
             ommers_hash: EMPTY_OMMERS_HASH,
             beneficiary: self.beneficiary,
@@ -73,7 +73,10 @@ impl BuiltHeader {
             excess_blob_gas: Some(0),
             parent_beacon_block_root: self.parent_beacon_block_root,
             requests_hash: Some(EMPTY_REQUESTS_HASH),
-        };
-        header.hash()
+        }
+    }
+
+    pub fn hash(&self) -> B256 {
+        self.header().hash()
     }
 }

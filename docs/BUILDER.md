@@ -54,7 +54,7 @@ Before the follower executes block N, the driver builds a block on the same pare
 - Pool: non-deposit txs of blocks N..N+K (senders from the recovery threads when ready). `--shadow-order insertion|tip`.
 - `--shadow-warm 1`: an untimed build of the same pool first, standing in for pre-execution of pool txs at arrival (pages and code resident before attributes arrive).
 - Oracle: K=0 with insertion order must reproduce block N's hash (status `same`); any other status with K=0 is a builder bug. Other statuses: `withdrawals` (all txs included, withdrawals root differs), `state`, `differ` (expected for K>0 or tip order).
-- B line fields: warm, candidates, txs, gas, considered, rejected, page misses, ingest, pre, plan, exec, seal, root, total (build + root), revert, priority fees.
+- B line fields: warm, candidates, txs, gas, considered, rejected, page misses, ingest, pre, plan, exec, seal, seal_finish, seal_txroot, root, total (build + root), priority fees.
 
 Run: `tools/node/run.py --coil <snapshot> --overlay <scratch> --roots <rootd> --anchor A --count N --shadow-pool K [--shadow-order tip] [--shadow-warm 1]`.
 
@@ -94,3 +94,17 @@ Next: root work during the commit loop (speculated write sets are known before t
 
 At ten times today's gas limit the build fits the 150 ms seal offset with margin. Per tx at 400M: commit about 9.5 us, late tx about 53 us, seal about 4 us (transactions and receipts roots, serial), root about 6 us.
 
+At 400M, seal_finish (receipts root) was the largest seal term; receipts and transactions roots now overlap finish and finalize, and trie roots hash leaves and each branch level in keccak lanes.
+
+## Engine API mode (`tools/node`, `--engine-port P`)
+The driver serves the OP engine API on 127.0.0.1:P with JWT auth (`--engine-jwt FILE`), over coil + rootd at the anchor, instead of following peers. `--engine-parent HEX` carries the anchor header RLP (run.py encodes it; the driver checks it hashes to the anchor).
+- `engine_forkchoiceUpdatedV3` with attributes builds at once (sequencer txs from attributes, `noTxPool`, gas limit, EIP-1559 params, min base fee), seals with rootd (applied, then reverted) and stores the payload under the spec payload id. Head mismatch: SYNCING.
+- `engine_getPayloadV4` returns the stored envelope (block value = priority fees).
+- `engine_newPayloadV4` checks the block hash, executes the child of the head through the follower path (`coil_block`: verify, commit coil and rootd) and moves the head. Unknown parent: SYNCING. Failure: INVALID with the parent as latest valid hash.
+- Not yet: reorgs (only children of the head are accepted), a tx pool (`eth_sendRawTransaction` ingest with arrival-time pre-execution), reusing the built state on import, safe/finalized tracking.
+
+Harness `tools/engine/drive.py` plays op-node over real mainnet blocks: per block N, forkchoiceUpdated with all of N's txs as attributes and `noTxPool`, getPayload, require the built hash to equal mainnet N, newPayload (VALID), forkchoiceUpdated to N. Blocks and raw txs come from a public RPC (batched `eth_getRawTransactionByHash`) before the node starts.
+
+Run: `tools/engine/drive.py --anchor A --count N --work <dir> --log <file> -- --coil <snapshot> --overlay <scratch> --roots <rootd>`.
+
+First run (20 blocks after 72131931, serial, cold): 20/20 exact block hashes. Build 8-133 ms (cold storage misses; the build is the first touch), newPayload 1.1-5.1 ms (warm, re-executes), getPayload 0.2-0.4 ms, head update 0.1-0.2 ms, all including HTTP and JWT.

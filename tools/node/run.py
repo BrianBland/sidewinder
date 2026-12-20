@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder"]
+DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "payload", "jwt", "json", "jsonrpc", "http", "rlp"]
 
 
 def deps_of(name):
@@ -31,6 +31,40 @@ def closure(names):
         seen.add(name)
         todo.extend(deps_of(name))
     return sorted(seen)
+
+
+def rlp_bytes(data):
+    if len(data) == 1 and data[0] < 0x80:
+        return data
+    return rlp_length(len(data), 0x80) + data
+
+
+def rlp_length(length, offset):
+    if length < 56:
+        return bytes([offset + length])
+    width = (length.bit_length() + 7) // 8
+    return bytes([offset + 55 + width]) + length.to_bytes(width, "big")
+
+
+def header_rlp(header):
+    def word(name):
+        return bytes.fromhex(header[name][2:])
+
+    def number(name):
+        value = int(header[name], 16)
+        return value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+    fields = [word("parentHash"), word("sha3Uncles"), word("miner"), word("stateRoot"), word("transactionsRoot"),
+              word("receiptsRoot"), word("logsBloom"), number("difficulty"), number("number"), number("gasLimit"),
+              number("gasUsed"), number("timestamp"), word("extraData"), word("mixHash"), word("nonce")]
+    optional = [("baseFeePerGas", number), ("withdrawalsRoot", word), ("blobGasUsed", number), ("excessBlobGas", number),
+                ("parentBeaconBlockRoot", word), ("requestsHash", word)]
+    for name, encode in optional:
+        if name not in header:
+            break
+        fields.append(encode(name))
+    payload = b"".join(rlp_bytes(field) for field in fields)
+    return rlp_length(len(payload), 0xc0) + payload
 
 
 def build(work):
@@ -142,6 +176,8 @@ def main():
     parser.add_argument("--shadow-late", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
+    parser.add_argument("--engine-port", type=int, default=0)
+    parser.add_argument("--engine-jwt", default="")
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -230,6 +266,10 @@ def main():
         command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm), "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget), "--shadow-prespeculate", str(args.shadow_prespeculate), "--shadow-warm-root", str(args.shadow_warm_root), "--shadow-gas-limit", str(args.shadow_gas_limit), "--shadow-late", str(args.shadow_late)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
+    if args.engine_port:
+        command.extend(["--engine-port", str(args.engine_port), "--engine-jwt", os.path.expanduser(args.engine_jwt),
+                        "--engine-parent", header_rlp(header).hex(), "--shadow-parallel", str(args.shadow_parallel),
+                        "--shadow-budget", str(args.shadow_budget)])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

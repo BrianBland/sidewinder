@@ -1,0 +1,166 @@
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+AGENT = "rpc-client"
+
+
+def rpc(url, calls):
+    request = urllib.request.Request(url, data=json.dumps(calls).encode(), headers={"Content-Type": "application/json", "User-Agent": AGENT})
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except OSError:
+            time.sleep(1 + attempt)
+    sys.exit("rpc unreachable: %s" % url)
+
+
+def fetch_block(url, number):
+    block = rpc(url, {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [hex(number), False]})["result"]
+    raw = []
+    hashes = block["transactions"]
+    for start in range(0, len(hashes), 100):
+        calls = [{"jsonrpc": "2.0", "id": i, "method": "eth_getRawTransactionByHash", "params": [h]} for i, h in enumerate(hashes[start:start + 100])]
+        replies = sorted(rpc(url, calls), key=lambda reply: reply["id"])
+        for reply in replies:
+            if "result" not in reply or reply["result"] is None:
+                sys.exit("raw transaction missing in block %d" % number)
+            raw.append(reply["result"])
+    block["raw"] = raw
+    return block
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def token(secret):
+    head = b64(b'{"typ":"JWT","alg":"HS256"}')
+    body = b64(json.dumps({"iat": int(time.time())}).encode())
+    signing = head + b"." + body
+    return (signing + b"." + b64(hmac.new(secret, signing, hashlib.sha256).digest())).decode()
+
+
+class Engine:
+    def __init__(self, port, secret):
+        self.port = port
+        self.secret = secret
+        self.next_id = 0
+
+    def call(self, method, params):
+        self.next_id += 1
+        body = json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}).encode()
+        request = urllib.request.Request("http://127.0.0.1:%d/" % self.port, data=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + token(self.secret)})
+        began = time.perf_counter()
+        with urllib.request.urlopen(request, timeout=600) as response:
+            reply = json.load(response)
+        spent = (time.perf_counter() - began) * 1000
+        if "error" in reply:
+            raise RuntimeError("%s: %s" % (method, reply["error"]))
+        return reply["result"], spent
+
+
+def attributes(block):
+    extra = bytes.fromhex(block["extraData"][2:])
+    out = {
+        "timestamp": block["timestamp"],
+        "prevRandao": block["mixHash"],
+        "suggestedFeeRecipient": block["miner"],
+        "withdrawals": [],
+        "parentBeaconBlockRoot": block["parentBeaconBlockRoot"],
+        "transactions": block["raw"],
+        "noTxPool": True,
+        "gasLimit": block["gasLimit"],
+        "eip1559Params": "0x" + extra[1:9].hex(),
+    }
+    if len(extra) >= 17:
+        out["minBaseFee"] = hex(int.from_bytes(extra[9:17], "big"))
+    return out
+
+
+def wait_port(port, process, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if process.poll() is not None:
+            return False
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return True
+        except OSError:
+            time.sleep(0.5)
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rpc", default="https://base-rpc.publicnode.com")
+    parser.add_argument("--anchor", type=int, required=True)
+    parser.add_argument("--count", type=int, default=20)
+    parser.add_argument("--port", type=int, default=18551)
+    parser.add_argument("--work", required=True)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--startup", type=int, default=900)
+    parser.add_argument("node", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    os.makedirs(args.work, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        blocks = list(pool.map(lambda number: fetch_block(args.rpc, number), range(args.anchor + 1, args.anchor + 1 + args.count)))
+    secret = secrets.token_bytes(32)
+    jwt_path = os.path.join(args.work, "engine.jwt")
+    descriptor = os.open(jwt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(descriptor, secret.hex().encode())
+    os.close(descriptor)
+    passthrough = [item for item in args.node if item != "--"]
+    command = [sys.executable, "-I", os.path.join(ROOT, "tools", "node", "run.py"), "--work", args.work, "--rpc", args.rpc,
+               "--anchor", str(args.anchor), "--count", "1", "--engine-port", str(args.port), "--engine-jwt", jwt_path] + passthrough
+    log = open(args.log, "w")
+    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        if not wait_port(args.port, process, args.startup):
+            sys.exit("engine did not come up; see %s" % args.log)
+        engine = Engine(args.port, secret)
+        same = 0
+        for block in blocks:
+            parent = block["parentHash"]
+            state = {"headBlockHash": parent, "safeBlockHash": parent, "finalizedBlockHash": parent}
+            result, fcu_ms = engine.call("engine_forkchoiceUpdatedV3", [state, attributes(block)])
+            if result["payloadStatus"]["status"] != "VALID" or not result.get("payloadId"):
+                sys.exit("block %d: forkchoiceUpdated %r" % (int(block["number"], 16), result))
+            envelope, get_ms = engine.call("engine_getPayloadV4", [result["payloadId"]])
+            payload = envelope["executionPayload"]
+            match = payload["blockHash"] == block["hash"]
+            same += match
+            status, new_ms = engine.call("engine_newPayloadV4", [payload, [], block["parentBeaconBlockRoot"], []])
+            head = {"headBlockHash": payload["blockHash"], "safeBlockHash": payload["blockHash"], "finalizedBlockHash": parent}
+            settled, head_ms = engine.call("engine_forkchoiceUpdatedV3", [head, None])
+            print("%d\t%s\ttxs\t%d\tbuild_ms\t%.3f\tget_ms\t%.3f\tnew_ms\t%.3f\thead_ms\t%.3f\tnew\t%s\thead\t%s" % (
+                int(block["number"], 16), "same" if match else "differ", len(block["raw"]), fcu_ms, get_ms, new_ms, head_ms,
+                status["status"], settled["payloadStatus"]["status"]), flush=True)
+            if not match or status["status"] != "VALID":
+                sys.exit("block %d: built %s, mainnet %s, newPayload %s" % (int(block["number"], 16), payload["blockHash"], block["hash"], status))
+        print("engine\tsame\t%d/%d" % (same, len(blocks)))
+    finally:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+if __name__ == "__main__":
+    main()

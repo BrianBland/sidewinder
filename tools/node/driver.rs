@@ -1,3 +1,5 @@
+mod engine;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::Read;
@@ -983,6 +985,29 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
     Ok((result.outcome, result.stats))
 }
 
+fn seal_roots(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<(B256, B256, u64), String> {
+    let mut changes = coil::ChangeSet::new();
+    if let Err(error) = follow::changes_from_diff(state, &mut changes) {
+        return Err(format!("seal diff {:?}", error));
+    }
+    let prior = run.roots.root();
+    let applied = run.roots.apply(&mut run.store, &mut changes, number);
+    let withdrawals = match applied {
+        Ok(_) => run.roots.warm_storage(&mut run.store, &keccak::keccak256(&MESSAGE_PASSER)),
+        Err(_) => Ok([0u8; 32]),
+    };
+    let rooted = now_ns();
+    roots_revert(run, state, number - 1, &prior)?;
+    let state_root = match applied {
+        Ok(root) => root,
+        Err(error) => return Err(format!("seal rootd {:?}", error)),
+    };
+    match withdrawals {
+        Ok(root) => Ok((state_root, root, rooted)),
+        Err(error) => Err(format!("seal withdrawals root {:?}", error)),
+    }
+}
+
 fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: u8, gas_limit: u64, late_percent: u8) -> Result<String, String> {
     let own = match node::transactions_of(bodies[0].0) {
         Some(list) => list,
@@ -1076,28 +1101,8 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         builder::Outcome::Failed(error) => return Ok(format!("B\t{}\tfailed:{:?}", header.number, error).replace(' ', "")),
     };
     let misses = run.store.stats().page_misses - misses_before;
-    let mut changes = coil::ChangeSet::new();
-    if let Err(error) = follow::changes_from_diff(&built.state, &mut changes) {
-        return Err(format!("shadow diff {:?}", error));
-    }
-    let prior = run.roots.root();
     let root_started = now_ns();
-    let applied = run.roots.apply(&mut run.store, &mut changes, header.number);
-    let withdrawals = match applied {
-        Ok(_) => run.roots.warm_storage(&mut run.store, &keccak::keccak256(&MESSAGE_PASSER)),
-        Err(_) => Ok([0u8; 32]),
-    };
-    let rooted = now_ns();
-    roots_revert(run, &built.state, header.number - 1, &prior)?;
-    let reverted = now_ns();
-    let state_root = match applied {
-        Ok(root) => root,
-        Err(error) => return Err(format!("shadow rootd {:?}", error)),
-    };
-    let withdrawals_root = match withdrawals {
-        Ok(root) => root,
-        Err(error) => return Err(format!("shadow withdrawals root {:?}", error)),
-    };
+    let (state_root, withdrawals_root, rooted) = seal_roots(run, &built.state, header.number)?;
     let built_count = built.transaction_count();
     let complete = built.included.len() + sequencer == own.len() && order == builder::PlanOrder::Insertion;
     let mut sealed = built.header;
@@ -1115,7 +1120,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     let build_nanos = built_at - started;
     let root_nanos = rooted - root_started;
     Ok(format!(
-        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\tseal_finish\t{:.3}\tseal_txroot\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}\tspeculate\t{:.3}\tplanned\t{}\texecutions\t{}\taborts\t{}\tcommitted\t{}\tstale\t{}",
+        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\tseal_finish\t{:.3}\tseal_txroot\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\tpriority\t{}\tspeculate\t{:.3}\tplanned\t{}\texecutions\t{}\taborts\t{}\tcommitted\t{}\tstale\t{}",
         header.number,
         status,
         warm_nanos as f64 / 1e6,
@@ -1136,7 +1141,6 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         stats.stages.seal_transactions_root as f64 / 1e6,
         root_nanos as f64 / 1e6,
         (build_nanos + root_nanos) as f64 / 1e6,
-        (reverted - rooted) as f64 / 1e6,
         stats.fees.priority.low_u128(),
         stats.stages.speculate as f64 / 1e6,
         stats.speculation.planned,
@@ -1486,6 +1490,9 @@ fn main() {
     let mut shadow_warm_root: u8 = 0;
     let mut shadow_gas_limit: u64 = 0;
     let mut shadow_late: u8 = 0;
+    let mut engine_port: u16 = 0;
+    let mut engine_jwt = String::new();
+    let mut engine_parent = String::new();
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1555,6 +1562,9 @@ fn main() {
             "--shadow-warm-root" => shadow_warm_root = value().parse().expect("shadow warm root"),
             "--shadow-gas-limit" => shadow_gas_limit = value().parse().expect("shadow gas limit"),
             "--shadow-late" => shadow_late = value().parse().expect("shadow late"),
+            "--engine-port" => engine_port = value().parse().expect("engine port"),
+            "--engine-jwt" => engine_jwt = value(),
+            "--engine-parent" => engine_parent = value(),
             "--shadow-order" => {
                 shadow_order = match value().as_str() {
                     "insertion" => builder::PlanOrder::Insertion,
@@ -1642,6 +1652,25 @@ fn main() {
         run.hashes.insert(anchor_number, anchor_hash);
         Some(run)
     };
+    if engine_port > 0 {
+        let run = coil_run.as_mut().expect("engine mode needs --coil");
+        let raw = unhex(&engine_parent);
+        assert_eq!(keccak::keccak256(&raw), anchor_hash, "engine parent header does not hash to the anchor");
+        let head = node::parse_header(&raw).expect("engine parent header");
+        let secret = jwt::parse_secret(std::fs::read(&engine_jwt).expect("engine jwt file").as_slice()).expect("engine jwt secret");
+        let mut server = rpcserver::Server::new(16);
+        server.listen([127, 0, 0, 1], engine_port, rpc::Policy { scope: rpc::Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS }).expect("engine listen");
+        println!("I\tengine\tlistening={}", engine_port);
+        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget };
+        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash);
+        let began = now_ns();
+        while now_ns() - began < duration_ms * 1_000_000 {
+            server.poll_once(&mut serving, 50).expect("engine poll");
+        }
+        server.shutdown();
+        println!("F\tengine\tdone");
+        return;
+    }
     let mut net = Node::new(config).expect("node");
     for text in &bootnodes {
         if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
