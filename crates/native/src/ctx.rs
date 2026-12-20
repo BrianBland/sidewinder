@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use evm::{Address, Bytecode, Database, Env, Journal, Log, B256};
+use evm::{Address, Bytecode, Database, Env, Journal, Log, B256, ENV_TIMESTAMP};
 use u256::U256;
 
 use crate::sigs;
@@ -104,6 +104,11 @@ pub struct Ctx<'a, D> {
 }
 
 impl<'a, D: Database> Ctx<'a, D> {
+    pub fn timestamp(&mut self) -> u64 {
+        self.journal.note_env(ENV_TIMESTAMP);
+        self.env.block.timestamp
+    }
+
     pub fn deduct_gas(&mut self, gas: u64) -> Res<()> {
         if self.gas_limit - self.gas_used < gas {
             return Err(Fail::OutOfGas);

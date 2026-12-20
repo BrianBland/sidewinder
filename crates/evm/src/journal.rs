@@ -174,7 +174,15 @@ pub struct Journal<D> {
     tracing: bool,
     symbols: Vec<Symbol>,
     predicates: Vec<Predicate>,
+    env_reads: u8,
 }
+
+pub const ENV_NUMBER: u8 = 1;
+pub const ENV_COINBASE: u8 = 2;
+pub const ENV_TIMESTAMP: u8 = 4;
+pub const ENV_PREVRANDAO: u8 = 8;
+pub const ENV_GAS_LIMIT: u8 = 16;
+pub const ENV_BLOB_BASEFEE: u8 = 32;
 
 impl<D: Database> Journal<D> {
     pub fn new(db: D) -> Journal<D> {
@@ -191,7 +199,17 @@ impl<D: Database> Journal<D> {
             tracing: false,
             symbols: Vec::new(),
             predicates: Vec::new(),
+            env_reads: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn note_env(&mut self, field: u8) {
+        self.env_reads |= field;
+    }
+
+    pub fn env_reads(&self) -> u8 {
+        self.env_reads
     }
 
     pub fn into_db(self) -> D {

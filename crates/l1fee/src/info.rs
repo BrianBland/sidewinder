@@ -42,6 +42,22 @@ pub struct L1BlockInfo {
     pub empty_ecotone_scalars: bool,
 }
 
+impl L1BlockInfo {
+    pub fn same_fees(&self, other: &L1BlockInfo) -> bool {
+        self.version == other.version
+            && self.base_fee == other.base_fee
+            && self.l1_fee_overhead == other.l1_fee_overhead
+            && self.l1_fee_scalar == other.l1_fee_scalar
+            && self.blob_base_fee == other.blob_base_fee
+            && self.base_fee_scalar == other.base_fee_scalar
+            && self.blob_base_fee_scalar == other.blob_base_fee_scalar
+            && self.operator_fee_scalar == other.operator_fee_scalar
+            && self.operator_fee_constant == other.operator_fee_constant
+            && self.da_footprint_gas_scalar == other.da_footprint_gas_scalar
+            && self.empty_ecotone_scalars == other.empty_ecotone_scalars
+    }
+}
+
 impl L1InfoVersion {
     pub fn rank(self) -> u8 {
         match self {

@@ -1382,3 +1382,74 @@ fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
     let late = chase(4, 3);
     assert!(late.rounds > 0 && late.rounds <= 4);
 }
+
+fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let clock: Address = [0xe7; 20];
+    let sink: Address = [0xe8; 20];
+    let code: Vec<u8> = vec![0x42, 0x5f, 0x55, 0x00];
+    let code_hash = keccak::keccak256(code.as_slice());
+    state.codes.insert(code_hash, code);
+    state.accounts.insert(clock, Some(AccountInfo { balance: U256::ZERO, nonce: 1, code_hash }));
+    state.storage.insert((clock, U256::ZERO.0), U256::ZERO);
+    state.accounts.insert(sink, None);
+    let senders: [Address; 3] = [
+        match types::decode(deposit.as_slice()) {
+            Ok(first) => first.from,
+            Err(_) => panic!("deposit does not decode"),
+        },
+        [0x70; 20],
+        [0x71; 20],
+    ];
+    state.accounts.insert(senders[1], Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    state.accounts.insert(senders[2], Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let raws: Vec<Vec<u8>> =
+        vec![deposit, call_tx(0, max_fee, &clock, U256::ZERO, 100000, &[]), transfer_tx(0, max_fee, &sink, U256::from_u64(1), 21000)];
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Some(&senders);
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let l1_info = match types::decode(transactions[0]) {
+        Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+        Err(_) => None,
+    };
+    let mut executor = match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&state), &natives, &input, l1_info) {
+        Ok(executor) => executor,
+        Err(_) => panic!("unsupported fork"),
+    };
+    assert_eq!(executor.execute(transactions[0], Some(&senders[0])), Ok(()));
+    let mut guessed = executor.context().clone();
+    alter(&mut guessed);
+    let mut committed: Vec<bool> = Vec::new();
+    for position in 1..3 {
+        let (mut speculations, _) =
+            crate::speculate_all(&guessed, &state, &lanes, &[], &[], &transactions[position..position + 1], Some(&senders[position..position + 1]), 1);
+        committed.push(match speculations.remove(0) {
+            Some(speculation) => executor.commit(speculation),
+            None => false,
+        });
+    }
+    committed
+}
+
+#[test]
+fn speculations_commit_only_when_the_block_context_they_depended_on_holds() {
+    assert_eq!(stamped_commits(|_| {}), vec![true, true]);
+    assert_eq!(stamped_commits(|context| context.block.timestamp += 2), vec![false, true]);
+    assert_eq!(stamped_commits(|context| context.block.number += 1), vec![true, true]);
+    assert_eq!(stamped_commits(|context| context.block.prevrandao[0] ^= 1), vec![true, true]);
+    assert_eq!(stamped_commits(|context| context.block.basefee = context.block.basefee.add(U256::from_u64(1))), vec![false, false]);
+    assert_eq!(stamped_commits(|context| context.block.coinbase[0] ^= 1), vec![false, false]);
+    assert_eq!(
+        stamped_commits(|context| match &mut context.l1_info {
+            Some(info) => info.base_fee_scalar += 1,
+            None => panic!("no l1 info"),
+        }),
+        vec![false, false]
+    );
+}

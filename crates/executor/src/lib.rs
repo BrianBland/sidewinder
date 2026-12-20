@@ -14,7 +14,7 @@ pub use block::{
 };
 pub use receipt::{receipts_root, ExecutedReceipt};
 pub use speculative::{
-    account_read_holds, apply_deltas, apply_writes, capture_writes, fold_symbols, guards_hold, reads_hold, speculate, AccountWrite, SlotDelta, SlotGuard, Speculation,
+    account_read_holds, apply_deltas, apply_writes, capture_writes, fold_symbols, guards_hold, reads_hold, speculate, AccountWrite, ContextStamp, SlotDelta, SlotGuard, Speculation,
 };
 pub use transaction::{
     credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,

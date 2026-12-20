@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use evm::AccountInfo;
+use chainspec::Fork;
 use evm::Address;
+use evm::BlockEnv;
 use evm::Bytecode;
 use evm::Database;
 use evm::Journal;
@@ -9,12 +11,18 @@ use evm::Machine;
 use evm::NativeSet;
 use evm::Predicate;
 use evm::ReadSet;
+use evm::Spec;
 use evm::B256;
+use evm::ENV_BLOB_BASEFEE;
+use evm::ENV_NUMBER;
+use evm::ENV_PREVRANDAO;
+use evm::ENV_TIMESTAMP;
 use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
 use evm::FIELD_LIVE;
 use evm::FIELD_NONCE;
 use evm::KECCAK_EMPTY;
+use l1fee::L1BlockInfo;
 use u256::U256;
 
 use crate::transaction::execute_with_fees;
@@ -59,6 +67,45 @@ pub struct Speculation {
     pub guards: Vec<SlotGuard>,
     pub deltas: Vec<SlotDelta>,
     pub codes: Vec<(B256, Vec<u8>)>,
+    pub stamp: ContextStamp,
+}
+
+#[derive(Clone)]
+pub struct ContextStamp {
+    pub reads: u8,
+    pub fork: Fork,
+    pub spec: Spec,
+    pub block: BlockEnv,
+    pub l1_info: Option<L1BlockInfo>,
+}
+
+impl ContextStamp {
+    pub fn of(context: &BlockContext, reads: u8) -> ContextStamp {
+        ContextStamp { reads, fork: context.fork, spec: context.spec, block: context.block.clone(), l1_info: context.l1_info }
+    }
+
+    pub fn admits(&self, context: &BlockContext) -> bool {
+        let then = &self.block;
+        let now = &context.block;
+        let fees = match (&self.l1_info, &context.l1_info) {
+            (Some(a), Some(b)) => a.same_fees(b),
+            (None, None) => true,
+            _ => false,
+        };
+        fees && self.fork == context.fork
+            && self.spec == context.spec
+            && then.basefee == now.basefee
+            && then.coinbase == now.coinbase
+            && then.gas_limit == now.gas_limit
+            && self.field_holds(ENV_NUMBER, then.number == now.number)
+            && self.field_holds(ENV_TIMESTAMP, then.timestamp == now.timestamp)
+            && self.field_holds(ENV_PREVRANDAO, then.prevrandao == now.prevrandao)
+            && self.field_holds(ENV_BLOB_BASEFEE, then.blob_basefee == now.blob_basefee)
+    }
+
+    fn field_holds(&self, field: u8, same: bool) -> bool {
+        (self.reads & field) == 0 || same
+    }
 }
 
 pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> bool {
@@ -327,6 +374,7 @@ pub fn speculate<D: Database, N: NativeSet>(
                     guards: Vec::new(),
                     deltas: Vec::new(),
                     codes: Vec::new(),
+                    stamp: ContextStamp::of(context, 0),
                 },
                 db,
             );
@@ -352,6 +400,7 @@ pub fn speculate<D: Database, N: NativeSet>(
                     guards: Vec::new(),
                     deltas: Vec::new(),
                     codes: Vec::new(),
+                    stamp: ContextStamp::of(context, 0),
                 },
                 db,
             );
@@ -391,6 +440,7 @@ pub fn speculate<D: Database, N: NativeSet>(
             guards,
             deltas,
             codes,
+            stamp: ContextStamp::of(context, journal.env_reads()),
         },
         journal.into_db(),
     )

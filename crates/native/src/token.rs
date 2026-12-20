@@ -679,7 +679,7 @@ impl Token {
     }
 
     fn permit<D: Database>(&self, ctx: &mut Ctx<D>, owner: &Address, spender: &Address, value: U256, deadline: U256, v: u8, r: &Word, s: &Word) -> Res<()> {
-        let now = U256::from_u64(ctx.env.block.timestamp);
+        let now = U256::from_u64(ctx.timestamp());
         if now.gt(deadline) {
             return Err(revert_with(sig::E_EXPIRED_SIGNATURE, &[u256_word(deadline)]));
         }
@@ -801,7 +801,7 @@ impl Token {
         if self.version == 1 {
             return self.stored_multiplier(ctx);
         }
-        let now = ctx.env.block.timestamp;
+        let now = ctx.timestamp();
         let effective_at = self.pending_effective_at(ctx)?;
         if effective_at != 0 && now >= effective_at {
             return self.pending_multiplier(ctx);
@@ -828,7 +828,7 @@ impl Token {
     }
 
     fn new_ui_multiplier<D: Database>(&self, ctx: &mut Ctx<D>) -> Res<U256> {
-        let now = ctx.env.block.timestamp;
+        let now = ctx.timestamp();
         let effective_at = self.pending_effective_at(ctx)?;
         if effective_at > now {
             return self.pending_multiplier(ctx);
@@ -860,7 +860,7 @@ impl Token {
             self.store(ctx, asset_slot(1), new_multiplier)?;
             return self.emit(ctx, &[asig::T_MULTIPLIER_UPDATED], word_vec(&u256_word(new_multiplier)));
         }
-        let now = ctx.env.block.timestamp;
+        let now = ctx.timestamp();
         if new_multiplier.is_zero() || new_multiplier.gt(max_supply_cap()) {
             return Err(revert_selector(asig::E_INVALID_MULTIPLIER));
         }
@@ -880,7 +880,7 @@ impl Token {
     }
 
     fn update_ui_multiplier<D: Database>(&self, ctx: &mut Ctx<D>, caller: &Address, new_multiplier: U256, effective_at: U256, privileged: bool) -> Res<()> {
-        let now = ctx.env.block.timestamp;
+        let now = ctx.timestamp();
         self.ensure_role_unless(ctx, privileged, caller, &sigs::OPERATOR_ROLE)?;
         if new_multiplier.is_zero() || new_multiplier.gt(max_supply_cap()) {
             return Err(revert_selector(asig::E_INVALID_MULTIPLIER));
@@ -905,7 +905,7 @@ impl Token {
     }
 
     fn cancel_ui_multiplier_update<D: Database>(&self, ctx: &mut Ctx<D>, caller: &Address, privileged: bool) -> Res<()> {
-        let now = ctx.env.block.timestamp;
+        let now = ctx.timestamp();
         self.ensure_role_unless(ctx, privileged, caller, &sigs::OPERATOR_ROLE)?;
         let pending_multiplier = self.pending_multiplier(ctx)?;
         let pending_effective_at = self.pending_effective_at(ctx)?;

@@ -282,7 +282,10 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn commit(&mut self, speculation: Speculation) -> bool {
-        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, guards, deltas, codes } = speculation;
+        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, guards, deltas, codes, stamp } = speculation;
+        if !stamp.admits(&self.context) {
+            return false;
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(_) => return false,

@@ -10,7 +10,7 @@ use crate::gas::{
 use crate::host::{
     access_account, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT,
 };
-use crate::journal::Journal;
+use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::types::{address_to_word, word_to_address, Database, Env, HaltReason, Log, Spec};
@@ -400,6 +400,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
             }
             0x40 => {
+                journal.note_env(ENV_NUMBER);
                 let requested = peek(stack, sp, 1);
                 let current = env.block.number;
                 let mut result = U256::ZERO;
@@ -412,11 +413,26 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 poke(stack, sp, 1, result);
             }
-            0x41 => push!(stack, sp, address_to_word(&env.block.coinbase)),
-            0x42 => push!(stack, sp, U256::from_u64(env.block.timestamp)),
-            0x43 => push!(stack, sp, U256::from_u64(env.block.number)),
-            0x44 => push!(stack, sp, U256::from_be_bytes(&env.block.prevrandao)),
-            0x45 => push!(stack, sp, U256::from_u64(env.block.gas_limit)),
+            0x41 => {
+                journal.note_env(ENV_COINBASE);
+                push!(stack, sp, address_to_word(&env.block.coinbase));
+            }
+            0x42 => {
+                journal.note_env(ENV_TIMESTAMP);
+                push!(stack, sp, U256::from_u64(env.block.timestamp));
+            }
+            0x43 => {
+                journal.note_env(ENV_NUMBER);
+                push!(stack, sp, U256::from_u64(env.block.number));
+            }
+            0x44 => {
+                journal.note_env(ENV_PREVRANDAO);
+                push!(stack, sp, U256::from_be_bytes(&env.block.prevrandao));
+            }
+            0x45 => {
+                journal.note_env(ENV_GAS_LIMIT);
+                push!(stack, sp, U256::from_u64(env.block.gas_limit));
+            }
             0x46 => push!(stack, sp, U256::from_u64(env.chain_id)),
             0x47 => push!(stack, sp, journal.balance(frame.account)),
             0x48 => push!(stack, sp, env.block.basefee),
@@ -428,7 +444,10 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 poke(stack, sp, 1, result);
             }
-            0x4a => push!(stack, sp, env.block.blob_basefee),
+            0x4a => {
+                journal.note_env(ENV_BLOB_BASEFEE);
+                push!(stack, sp, env.block.blob_basefee);
+            }
             0x50 => {
                 sp = sp.wrapping_sub(1);
             }

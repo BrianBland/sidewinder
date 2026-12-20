@@ -21,7 +21,7 @@ pub use db::{DbAccount, InMemoryDb};
 pub use gas::{intrinsic_gas, IntrinsicGas};
 pub use journal::{
     Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead,
-    FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE, Predicate, Side, Symbol, Test, TAG_CONCRETE, TAG_NONE,
+    ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP, FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE, Predicate, Side, Symbol, Test, TAG_CONCRETE, TAG_NONE,
 };
 pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message};
 pub use precompile::{
