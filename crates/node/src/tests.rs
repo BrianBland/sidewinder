@@ -312,3 +312,33 @@ fn chunked_recovery_keeps_order_across_threads_and_fails_whole_blocks() {
     assert_eq!(recovery.take(3), Some(senders[0..9].to_vec()));
     assert_eq!(senders_of(body_of(transactions.as_slice()).as_slice()), Some(senders));
 }
+
+#[test]
+fn ready_take_abandons_a_block_still_in_flight_without_disturbing_later_blocks() {
+    let mut recovery = Recovery::new(1);
+    let mut heavy: Vec<Vec<u8>> = Vec::new();
+    let mut heavy_senders: Vec<Address> = Vec::new();
+    let mut index = 0u64;
+    while index < 400 {
+        let (secret, address) = signer(900 + index);
+        heavy.push(legacy_transaction(&secret, index, false));
+        heavy_senders.push(address);
+        index += 1;
+    }
+    let (secret, address) = signer(1400);
+    let light = body_of(&[legacy_transaction(&secret, 0, false)]);
+    recovery.submit(1, body_of(heavy.as_slice()).as_slice());
+    recovery.submit(2, light.as_slice());
+    assert_eq!(recovery.take_ready(2), None);
+    assert_eq!(recovery.late, 1);
+    assert_eq!(recovery.take(1), Some(heavy_senders));
+    recovery.submit(3, light.as_slice());
+    assert_eq!(recovery.take(3), Some(vec![address]));
+    assert_eq!(recovery.take(2), None);
+    recovery.submit(4, light.as_slice());
+    let _ = recovery.take(4);
+    recovery.submit(5, light.as_slice());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(recovery.take_ready(5), Some(vec![address]));
+    assert_eq!(recovery.late, 1);
+}

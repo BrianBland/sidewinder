@@ -1227,7 +1227,11 @@ fn main() {
                     }
                 }
             }
-            let senders = recovery.take(block.number);
+            let parallel_now = match coil_run.as_ref() {
+                Some(run) => run.parallel > 0,
+                None => false,
+            };
+            let senders = if parallel_now { recovery.take_ready(block.number) } else { recovery.take(block.number) };
             let began = now_ns();
             recover_wait_nanos += began - waited;
             let outcome = match coil_run.as_mut() {
@@ -1373,7 +1377,7 @@ fn main() {
     let (user, system, minor, major) = process_usage();
     println!("F\tcpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     println!("F\texec_ms\t{}", exec_nanos / 1_000_000);
-    println!("F\trecovery\tthreads={} hits={} misses={} wait_ms={}", recover_threads, recovery.hits, recovery.misses, recover_wait_nanos / 1_000_000);
+    println!("F\trecovery\tthreads={} hits={} misses={} late={} wait_ms={}", recover_threads, recovery.hits, recovery.misses, recovery.late, recover_wait_nanos / 1_000_000);
     if exec_nanos > 0 {
         println!("F\texec_blocks_per_s\t{:.1}", executed as f64 * 1e9 / exec_nanos as f64);
         println!("F\texec_mgas_per_s\t{:.1}", gas as f64 * 1e3 / exec_nanos as f64);

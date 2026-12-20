@@ -74,6 +74,7 @@ pub struct Recovery {
     workers: Vec<JoinHandle<()>>,
     pub hits: u64,
     pub misses: u64,
+    pub late: u64,
 }
 
 impl Recovery {
@@ -97,6 +98,7 @@ impl Recovery {
             workers,
             hits: 0,
             misses: 0,
+            late: 0,
         }
     }
 
@@ -164,13 +166,28 @@ impl Recovery {
         }
     }
 
-    pub fn peek(&mut self, number: u64) -> Option<Vec<Address>> {
+    fn drain(&mut self) {
         while let Ok(done) = self.results.try_recv() {
             self.merge(done);
         }
+    }
+
+    pub fn peek(&mut self, number: u64) -> Option<Vec<Address>> {
+        self.drain();
         match self.ready.get(&number) {
             Some(Some(senders)) => Some(senders.clone()),
             _ => None,
+        }
+    }
+
+    pub fn take_ready(&mut self, number: u64) -> Option<Vec<Address>> {
+        self.drain();
+        match self.pending.remove(&number) {
+            Some(_) => {
+                self.late += 1;
+                None
+            }
+            None => self.take(number),
         }
     }
 
