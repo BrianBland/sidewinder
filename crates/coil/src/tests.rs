@@ -1801,6 +1801,56 @@ fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
 }
 
 #[test]
+fn a_trickled_manifest_warms_every_page_a_cold_reopen_reads() {
+    let prefix = prefix(937);
+    let mut rng = Rng(0x7a1c);
+    let mut config = Config::new();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut accounts: Vec<([u8; 20], AccountValue)> = Vec::new();
+    for _ in 0..300 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        let value = random_account(&mut rng, false);
+        changes.set_account(&address, &value);
+        accounts.push((address, value));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    for (address, value) in accounts.iter() {
+        assert_eq!(cold.account(address).unwrap(), Some(*value));
+    }
+    let manifest = cold.warm_pages();
+    assert!(manifest.len() > 4);
+    drop(cold);
+    let mut warm = Store::open(prefix.as_slice(), config).unwrap();
+    let mut at = 0usize;
+    let mut calls = 0usize;
+    while at < manifest.len() {
+        let used = warm.prewarm_trickle(&manifest[at..], 3).unwrap();
+        at += used;
+        calls += 1;
+        if used == 0 {
+            warm.prefetch_poll(true).unwrap();
+        }
+    }
+    assert!(calls > 1);
+    assert_eq!(warm.prewarm(&[]).unwrap(), 0);
+    let before = warm.stats().page_reads;
+    for (address, value) in accounts.iter() {
+        assert_eq!(warm.account(address).unwrap(), Some(*value));
+    }
+    assert_eq!(warm.stats().page_reads, before);
+    drop(warm);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn prefetched_ranges_scan_without_blocking_misses() {
     let prefix = prefix(932);
     remove_files(prefix.as_slice());

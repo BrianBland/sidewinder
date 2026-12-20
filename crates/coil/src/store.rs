@@ -2654,6 +2654,16 @@ impl Store {
         Ok(started)
     }
 
+    pub fn prewarm_trickle(&mut self, pages: &[u64], inflight: u32) -> Result<usize, Error> {
+        let mut used = 0usize;
+        while used < pages.len() && self.pool.reads_inflight() < inflight {
+            self.pool.prefetch(pages[used])?;
+            used += 1;
+        }
+        self.pool.drain(0)?;
+        Ok(used)
+    }
+
     pub fn hold_checkpoints(&self, hold: bool) {
         self.hold.store(hold, std::sync::atomic::Ordering::Release);
     }

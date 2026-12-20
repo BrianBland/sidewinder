@@ -39,7 +39,8 @@ fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
-const WARM_PAGES: usize = 1 << 18;
+const WARM_PAGES: usize = 1 << 23;
+const WARM_FIRST: usize = 1 << 18;
 
 type Book = std::collections::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
 
@@ -333,6 +334,9 @@ struct CoilRun {
     block_ck: u8,
     tick_origin: (u64, u64),
     run_delays: (u64, u64),
+    warm_rest: Vec<u64>,
+    warm_at: usize,
+    warm_began: u64,
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
     sieve_toggle_s: u64,
@@ -436,7 +440,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
             }
         });
         let began = now_ns();
-        let warmed = store.prewarm(manifest.as_slice()).expect("coil prewarm");
+        let warmed = store.prewarm(&manifest[..manifest.len().min(WARM_FIRST)]).expect("coil prewarm");
         let warm_report = (manifest.len(), warmed, (now_ns() - began) / 1_000_000);
         (loader.join().expect("rootd loader"), warm_report, sieve_reader.join().expect("sieve reader"))
     });
@@ -498,6 +502,9 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         block_ck: 0,
         tick_origin: (coil::pool::ticks(), sys::time::monotonic_nanos()),
         run_delays: run_delays(),
+        warm_rest: manifest.get(WARM_FIRST..).map(|rest| rest.to_vec()).unwrap_or_default(),
+        warm_at: 0,
+        warm_began: now_ns(),
         miss_mix: HashMap::new(),
         sieve_step: 16,
         sieve_toggle_s: 0,
@@ -1122,12 +1129,23 @@ fn main() {
     let mut last_report = started;
     loop {
         let mut sieved = 0usize;
+        let mut trickling = false;
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
                 sieved = run.store.sieve_step(64).expect("sieve step");
+                if run.warm_at < run.warm_rest.len() {
+                    let used = run.store.prewarm_trickle(&run.warm_rest[run.warm_at..], 32).expect("coil prewarm trickle");
+                    run.warm_at += used;
+                    trickling = true;
+                    if run.warm_at == run.warm_rest.len() {
+                        eprintln!("I\twarm_trickle\tpages={}\tms={}", run.warm_rest.len(), (now_ns() - run.warm_began) / 1_000_000);
+                        run.warm_rest = Vec::new();
+                        run.warm_at = 0;
+                    }
+                }
             }
         }
-        net.poll(if pending.is_empty() && sieved == 0 { if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
+        net.poll(if pending.is_empty() && sieved == 0 { if trickling { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
         if let Some(reactor) = reactor.as_mut() {
             reactor.run_once(0);
             for event in reactor.take_events() {
