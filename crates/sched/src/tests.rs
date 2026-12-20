@@ -1298,8 +1298,7 @@ fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
     assert_eq!(report.aborts, 0);
 }
 
-#[test]
-fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_finishes_there() {
+fn chase(patience: u32, waits: u32) -> crate::Report {
     let vector = &BLOCKS[0];
     let deposit = raw_transactions(vector).remove(0);
     let mut state = shared_state(vector);
@@ -1350,7 +1349,8 @@ fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_
     }
     let (expected, _) = serial.finish();
     let parked = Parked::new();
-    parked.set_patience(4);
+    parked.set_patience(patience);
+    parked.set_waits(waits);
     let source = RefCell::new(SlowSource {
         inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
     });
@@ -1363,7 +1363,22 @@ fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_
     assert_eq!(parallel.gas_used, expected.gas_used);
     db.apply(&parallel.state);
     assert_eq!(db.storage_value(&chaser, U256::from_u64(100)), U256::from_u64(6));
+    assert_eq!(report.fallbacks, 0);
+    report
+}
+
+#[test]
+fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_finishes_there() {
+    let report = chase(4, 0);
     assert_eq!(report.rounds, 4);
     assert_eq!(report.executions, 5);
-    assert_eq!(report.fallbacks, 0);
+}
+
+#[test]
+fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
+    let report = chase(4, 100);
+    assert_eq!(report.rounds, 0);
+    assert_eq!(report.executions, 1);
+    let late = chase(4, 3);
+    assert!(late.rounds > 0 && late.rounds <= 4);
 }

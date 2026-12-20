@@ -195,6 +195,7 @@ pub struct Parked {
     parks: AtomicU64,
     probing: AtomicBool,
     patience: AtomicU32,
+    waits: AtomicU32,
     hastened: AtomicU64,
     missed: AtomicU64,
     probes: AtomicU64,
@@ -261,6 +262,7 @@ impl Parked {
             parks: AtomicU64::new(0),
             probing: AtomicBool::new(false),
             patience: AtomicU32::new(u32::MAX),
+            waits: AtomicU32::new(0),
             hastened: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             probes: AtomicU64::new(0),
@@ -308,6 +310,25 @@ impl Parked {
 
     pub fn set_patience(&self, rounds: u32) {
         self.patience.store(if rounds == 0 { u32::MAX } else { rounds }, Ordering::Release);
+    }
+
+    pub fn set_waits(&self, waits: u32) {
+        self.waits.store(waits, Ordering::Release);
+    }
+
+    fn hasten(&self, patience: &mut u32, counted: &mut bool) -> bool {
+        if *patience == u32::MAX {
+            return false;
+        }
+        if !*counted && *patience > 0 {
+            *counted = true;
+            *patience -= 1;
+        }
+        if *patience == 0 {
+            self.hastened.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     pub fn hastened(&self) -> u64 {
@@ -369,21 +390,20 @@ impl Parked {
             self.missed.fetch_add(1, Ordering::AcqRel);
             return None;
         }
-        let runahead = *patience != u32::MAX;
-        if runahead && cells.deferred.contains(&key) {
-            self.hastened.fetch_add(1, Ordering::Relaxed);
+        let mut counted = false;
+        if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
             return None;
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
         let seen = self.fills[shard].load(Ordering::Acquire);
         drop(cells);
         let began = sys::time::monotonic_nanos();
-        let out = self.wait_parked(key, shard, stale, runahead, seen);
+        let out = self.wait_parked(key, shard, stale, patience, counted, seen);
         self.park_nanos.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
         out
     }
 
-    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, runahead: bool, mut seen: u64) -> Option<Value> {
+    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, patience: &mut u32, mut counted: bool, mut seen: u64) -> Option<Value> {
         let mut spins: u32 = 0;
         while spins < WORKER_SPIN {
             match stale {
@@ -398,8 +418,7 @@ impl Parked {
                     Look::Found(value) => return Some(value),
                     _ => {}
                 }
-                if runahead && cells.deferred.contains(&key) {
-                    self.hastened.fetch_add(1, Ordering::Relaxed);
+                if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
                     return None;
                 }
             }
@@ -413,8 +432,7 @@ impl Parked {
                 Look::Found(value) => return Some(value),
                 _ => {}
             }
-            if runahead && cells.deferred.contains(&key) {
-                self.hastened.fetch_add(1, Ordering::Relaxed);
+            if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
                 return None;
             }
             match stale {
@@ -574,6 +592,10 @@ impl StateReader for Parked {
 
     fn patience(&self) -> u32 {
         self.patience.load(Ordering::Acquire)
+    }
+
+    fn waits(&self) -> u32 {
+        self.waits.load(Ordering::Acquire)
     }
 
     fn probing(&self) -> bool {

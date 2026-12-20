@@ -170,14 +170,19 @@ fn execute<'a, S: StateReader, L: Lanes>(
     };
     let patience = shared.base.patience();
     let cap = if patience == u32::MAX { 0 } else { patience.min(MAX_MISS_ROUNDS) };
+    let waits = shared.base.waits();
     let mut rounds: u32 = 0;
     let mut early_fresh = false;
     loop {
         lane.begin();
         view.begin(version);
-        if rounds >= cap {
-            view.patience = u32::MAX;
-        }
+        view.patience = if rounds >= cap {
+            u32::MAX
+        } else if rounds == 0 {
+            waits.saturating_add(1)
+        } else {
+            0
+        };
         let began = sys::time::monotonic_nanos();
         let (speculation, returned) = executor::speculate(
             machine,

@@ -984,6 +984,7 @@ fn main() {
     let mut parallel_toggle_s: u64 = 0;
     let mut patience: u32 = 0;
     let mut slice_us: u64 = 0;
+    let mut patience_waits: u32 = 0;
     let mut slice_alternate = false;
     let mut patience_toggle_s: u64 = 0;
     let mut patience_alternate = false;
@@ -1024,6 +1025,7 @@ fn main() {
             "--patience" => patience = value().parse().expect("patience"),
             "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
             "--patience-alternate" => patience_alternate = value() == "1",
+            "--patience-waits" => patience_waits = value().parse().expect("patience waits"),
             "--slice-us" => slice_us = value().parse().expect("slice us"),
             "--slice-alternate" => slice_alternate = value() == "1",
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
@@ -1061,6 +1063,7 @@ fn main() {
         run.parallel_set = parallel;
         run.parallel_toggle_s = parallel_toggle_s;
         run.parked.set_patience(patience);
+        run.parked.set_waits(patience_waits);
         run.patience = patience;
         run.patience_toggle_s = patience_toggle_s;
         run.patience_alternate = patience_alternate;

@@ -27,6 +27,9 @@ pub trait StateReader {
     fn patience(&self) -> u32 {
         u32::MAX
     }
+    fn waits(&self) -> u32 {
+        0
+    }
     fn probing(&self) -> bool {
         false
     }
