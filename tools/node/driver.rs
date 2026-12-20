@@ -360,6 +360,7 @@ struct CoilRun {
     slice_alternate: bool,
     slice_on: bool,
     parallel_set: usize,
+    parallel_alternate: usize,
     sieve_on: bool,
     sieve_epoch: u64,
     probe_rounds: u32,
@@ -531,6 +532,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         slice_alternate: false,
         slice_on: false,
         parallel_set: 0,
+        parallel_alternate: 0,
         sieve_on: true,
         sieve_epoch: now_ns(),
         probe_rounds,
@@ -775,6 +777,9 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
         }
         run.slice_on = on;
     }
+    if run.parallel_alternate > 0 && run.parallel_set > 0 {
+        run.parallel = if (header.number / 2) % 2 == 0 { run.parallel_alternate } else { run.parallel_set };
+    }
     if run.parallel_toggle_s > 0 {
         let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.parallel_toggle_s) % 2 == 0;
         let workers = if on { run.parallel_set } else { 0 };
@@ -1009,6 +1014,7 @@ fn main() {
     let mut parallel_toggle_s: u64 = 0;
     let mut patience: u32 = 0;
     let mut slice_us: u64 = 0;
+    let mut parallel_alternate: usize = 0;
     let mut patience_waits: u32 = 0;
     let mut slice_alternate = false;
     let mut patience_toggle_s: u64 = 0;
@@ -1051,6 +1057,7 @@ fn main() {
             "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
             "--patience-alternate" => patience_alternate = value() == "1",
             "--patience-waits" => patience_waits = value().parse().expect("patience waits"),
+            "--parallel-alternate" => parallel_alternate = value().parse().expect("parallel alternate"),
             "--slice-us" => slice_us = value().parse().expect("slice us"),
             "--slice-alternate" => slice_alternate = value() == "1",
             "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
@@ -1087,6 +1094,7 @@ fn main() {
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
         run.parallel_set = parallel;
+        run.parallel_alternate = parallel_alternate;
         run.parallel_toggle_s = parallel_toggle_s;
         run.parked.set_patience(patience);
         run.parked.set_waits(patience_waits);
@@ -1463,7 +1471,7 @@ fn main() {
                                 let io_max = device as f64 * nanos / ticks / 1e6;
                                 let io_lag = lag as f64 * nanos / ticks / 1e6;
                                 let delays = run_delays();
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8).unwrap();
+                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel).unwrap();
                                 run.run_delays = delays;
                             }
                         }
