@@ -51,6 +51,7 @@ pub struct Conflict {
     pub slot: Option<U256>,
     pub fields: u8,
     pub rewritten: bool,
+    pub guard: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +71,7 @@ pub struct AccountResolution {
 pub struct SlotResolution {
     pub value: U256,
     pub blocker: Option<u32>,
+    pub absolute_blocker: Option<u32>,
     pub missing: bool,
 }
 
@@ -123,10 +125,15 @@ impl Memory {
             shard.slot(address, key, tx, check_cleared)
         };
         match view.value {
-            Some(value) => SlotResolution { value, blocker: view.blocker, missing: false },
+            Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false },
             None => match base.storage_within(address, key, patience) {
-                Some(value) => SlotResolution { value: value.add(view.delta), blocker: view.blocker, missing: false },
-                None => SlotResolution { value: view.delta, blocker: view.blocker, missing: true },
+                Some(value) => SlotResolution {
+                    value: value.add(view.delta),
+                    blocker: view.blocker,
+                    absolute_blocker: view.absolute_blocker,
+                    missing: false,
+                },
+                None => SlotResolution { value: view.delta, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: true },
             },
         }
     }
@@ -222,7 +229,7 @@ impl Memory {
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
             let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false };
+            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false };
             if (now.estimates & estimated(read.fields)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
@@ -235,7 +242,7 @@ impl Memory {
         while index < reads.storage.len() {
             let read = &reads.storage[index];
             let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false };
+            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false };
             match now.blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
@@ -247,8 +254,8 @@ impl Memory {
         }
         for guard in guards.iter() {
             let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut unbounded);
-            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false };
-            match now.blocker {
+            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true };
+            match now.absolute_blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
             }
@@ -306,7 +313,7 @@ pub fn merge_credits(coinbase: &Address, fees: &Option<FeeCredits>) -> Vec<(Addr
 pub struct Hit {
     pub address: Address,
     pub estimates: u8,
-    pub storage: bool,
+    pub storage: Option<(U256, bool)>,
     pub blocker: u32,
 }
 
@@ -350,8 +357,15 @@ impl<'a, S: StateReader> View<'a, S> {
         let mut index: usize = 0;
         while index < self.hits.len() {
             let hit = &self.hits[index];
-            if hit.storage {
-                return Some(hit.blocker);
+            match hit.storage {
+                Some((key, absolute)) => {
+                    if absolute || reads.storage.iter().any(|read| read.address == hit.address && read.slot == key) {
+                        return Some(hit.blocker);
+                    }
+                    index += 1;
+                    continue;
+                }
+                None => {}
             }
             let mut at: usize = 0;
             while at < reads.accounts.len() {
@@ -376,7 +390,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
             self.hits.push(Hit {
                 address: *address,
                 estimates: resolved.estimates,
-                storage: false,
+                storage: None,
                 blocker: resolved.blocker,
             });
         }
@@ -408,7 +422,11 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         }
         match resolved.blocker {
             Some(blocker) => {
-                self.hits.push(Hit { address: *address, estimates: 0, storage: true, blocker });
+                let absolute = match resolved.absolute_blocker {
+                    Some(_) => true,
+                    None => false,
+                };
+                self.hits.push(Hit { address: *address, estimates: 0, storage: Some((*slot, absolute)), blocker });
             }
             None => {}
         }

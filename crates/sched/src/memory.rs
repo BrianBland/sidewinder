@@ -57,6 +57,7 @@ pub struct SlotView {
     pub value: Option<U256>,
     pub delta: U256,
     pub blocker: Option<u32>,
+    pub absolute_blocker: Option<u32>,
 }
 
 pub struct Shard {
@@ -192,6 +193,7 @@ impl Shard {
         };
         let mut sum = U256::ZERO;
         let mut blocker: Option<u32> = None;
+        let mut absolute_blocker: Option<u32> = None;
         match self.slots.get(&(*address, key.0)) {
             Some(versions) => {
                 let mut position = versions.lower_bound(tx);
@@ -205,7 +207,10 @@ impl Shard {
                         blocker = Some(entry.tx);
                     }
                     if !entry.delta {
-                        return SlotView { value: Some(entry.value.add(sum)), delta: U256::ZERO, blocker };
+                        if entry.estimate {
+                            absolute_blocker = Some(entry.tx);
+                        }
+                        return SlotView { value: Some(entry.value.add(sum)), delta: U256::ZERO, blocker, absolute_blocker };
                     }
                     sum = sum.add(entry.value);
                 }
@@ -214,12 +219,15 @@ impl Shard {
         }
         match cleared {
             Some(clear) => {
-                if clear.estimate && blocker.is_none() {
-                    blocker = Some(clear.tx);
+                if clear.estimate {
+                    absolute_blocker = Some(clear.tx);
+                    if blocker.is_none() {
+                        blocker = Some(clear.tx);
+                    }
                 }
-                SlotView { value: Some(sum), delta: U256::ZERO, blocker }
+                SlotView { value: Some(sum), delta: U256::ZERO, blocker, absolute_blocker }
             }
-            None => SlotView { value: None, delta: sum, blocker },
+            None => SlotView { value: None, delta: sum, blocker, absolute_blocker },
         }
     }
 

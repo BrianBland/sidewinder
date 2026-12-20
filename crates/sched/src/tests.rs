@@ -1072,7 +1072,7 @@ fn ledger_block() -> LedgerBlock {
     state.accounts.insert(pool, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
     db.set_account(&pool, ether, 0);
     let mut data = ledger_key(&holders[2]).to_be_bytes().to_vec();
-    data.extend_from_slice(&U256::from_u64(1010).to_be_bytes());
+    data.extend_from_slice(&U256::from_u64(2000).to_be_bytes());
     raws.push(call_tx(0, max_fee, &LEDGER, U256::ZERO, 100000, data.as_slice()));
     senders.push(pool);
     LedgerBlock { state, db, raws, senders, holders }
@@ -1116,7 +1116,7 @@ fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_exe
     assert_eq!(parallel.gas_used, expected.gas_used);
     assert_eq!(report.fallbacks, 0);
     let pool_key = ledger_key(&block.holders[0]);
-    assert!(report.conflicts.iter().all(|conflict| conflict.slot != Some(pool_key)));
+    assert!(report.conflicts.iter().all(|conflict| !(conflict.guard && conflict.slot == Some(pool_key))));
     let mut expected_db = ledger_block().db;
     let mut parallel_db = ledger_block().db;
     expected_db.apply(&expected.state);
@@ -1125,8 +1125,8 @@ fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_exe
         let key = ledger_key(holder);
         assert_eq!(parallel_db.storage_value(&LEDGER, key), expected_db.storage_value(&LEDGER, key));
     }
-    assert_eq!(parallel_db.storage_value(&LEDGER, pool_key), U256::from_u64(11));
-    assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[2])), U256::from_u64(1109));
+    assert_eq!(parallel_db.storage_value(&LEDGER, pool_key), U256::from_u64(1021));
+    assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[2])), U256::from_u64(99));
     assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[1])), U256::from_u64(33));
     assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[10])), U256::from_u64(1));
 }
@@ -1170,4 +1170,79 @@ fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_bala
         committed.push(executor.commit(speculation));
     }
     assert_eq!(committed, vec![true, true, true, true, true, true, true, false, true, false]);
+}
+
+#[test]
+fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_absolute_estimates_block() {
+    let pool: Address = [0xe1; 20];
+    let key = U256::from_u64(9);
+    let mut state =
+        VectorState { accounts: HashMap::new(), storage: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new() };
+    state.storage.insert((pool, key.0), U256::from_u64(100));
+    let memory = crate::shared::Memory::new();
+    let mut locations: Vec<crate::Location> = Vec::new();
+    let delta = executor::SlotDelta { address: pool, key, delta: U256::from_u64(5) };
+    let _ = memory.record(2, 0, &[], &[], &[], &[delta], &mut locations);
+    memory.mark(2, locations.as_slice());
+    let guard = executor::SlotGuard {
+        address: pool,
+        key,
+        predicate: evm::Predicate {
+            symbol: 1,
+            test: evm::Test::Lt,
+            offset: U256::ZERO,
+            operand: U256::from_u64(50),
+            same: false,
+            holds: false,
+        },
+    };
+    let empty = evm::ReadSet { accounts: Vec::new(), storage: Vec::new() };
+    let exact = evm::ReadSet {
+        accounts: Vec::new(),
+        storage: vec![evm::StorageRead { address: pool, slot: key, value: U256::from_u64(105) }],
+    };
+    let guards = [guard];
+    assert_eq!(memory.check(&state, &empty, &guards, 4, false), crate::shared::Check::Holds);
+    let mut view = crate::shared::View::new(&memory, &state);
+    view.begin(4);
+    assert_eq!(evm::Database::storage(&mut view, &pool, &key), U256::from_u64(105));
+    assert_eq!(view.blocker(&empty), None);
+    assert_eq!(view.blocker(&exact), Some(2));
+    let blocked_exact = match memory.check(&state, &exact, &[], 4, false) {
+        crate::shared::Check::Blocked(blocker, _) => blocker,
+        _ => 0,
+    };
+    assert_eq!(blocked_exact, 2);
+    let breaking = executor::SlotGuard { predicate: evm::Predicate { operand: U256::from_u64(200), ..guard.predicate }, ..guard };
+    let failed = match memory.check(&state, &empty, &[breaking], 4, false) {
+        crate::shared::Check::Fails(_) => true,
+        _ => false,
+    };
+    assert!(failed);
+    let mut absolute: Vec<crate::Location> = Vec::new();
+    let write = executor::AccountWrite {
+        address: pool,
+        balance: None,
+        nonce: None,
+        code: None,
+        cleared: false,
+        storage: vec![(key, U256::from_u64(70))],
+    };
+    let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
+    memory.mark(1, absolute.as_slice());
+    let blocked_guard = match memory.check(&state, &empty, &guards, 4, false) {
+        crate::shared::Check::Blocked(blocker, _) => blocker,
+        _ => 0,
+    };
+    assert_eq!(blocked_guard, 1);
+    let wiped = crate::shared::Memory::new();
+    let mut cleared: Vec<crate::Location> = Vec::new();
+    let clear = executor::AccountWrite { address: pool, balance: None, nonce: Some(1), code: None, cleared: true, storage: Vec::new() };
+    let _ = wiped.record(1, 0, &[clear], &[], &[], &[delta], &mut cleared);
+    wiped.mark(1, cleared.as_slice());
+    let blocked_by_clear = match wiped.check(&state, &empty, &guards, 4, false) {
+        crate::shared::Check::Blocked(blocker, _) => blocker,
+        _ => 0,
+    };
+    assert_eq!(blocked_by_clear, 1);
 }
