@@ -216,6 +216,7 @@ pub struct Store {
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sieve: Sieve,
+    touches: Option<Vec<([u8; 32], Option<[u8; 32]>)>>,
     open_nanos: [u64; 4],
 }
 
@@ -1077,6 +1078,7 @@ impl Store {
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
+            touches: None,
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
@@ -1266,6 +1268,9 @@ impl Store {
         }
         self.pool.stats.hot_account_misses += 1;
         let key = keccak::keccak256_20(address);
+        if let Some(touches) = self.touches.as_mut() {
+            touches.push((key, None));
+        }
         let value = self.account_hashed(&key)?;
         self.hot.put_account(address, &key, value);
         Ok(value)
@@ -1282,6 +1287,9 @@ impl Store {
             None => keccak::keccak256_20(address),
         };
         let slot_key = keccak::keccak256_32(slot);
+        if let Some(touches) = self.touches.as_mut() {
+            touches.push((account_key, Some(slot_key)));
+        }
         if self.sieve.absent(&account_key, &slot_key) {
             self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
             return Ok(U256::ZERO);
@@ -1406,6 +1414,20 @@ impl Store {
         self.storage_or_start(address, slot, true)
     }
 
+    pub fn fault_reads(&mut self, count: u32) {
+        self.pool.fault_reads(count);
+    }
+
+    pub fn record_touches(&mut self, on: bool) {
+        self.touches = if on { Some(Vec::new()) } else { None };
+    }
+
+    pub fn take_touches(&mut self, out: &mut Vec<([u8; 32], Option<[u8; 32]>)>) {
+        if let Some(touches) = self.touches.as_mut() {
+            out.append(touches);
+        }
+    }
+
     pub fn poke_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
         self.storage_or_start(address, slot, false)
     }
@@ -1420,6 +1442,9 @@ impl Store {
             return Ok(Some(value));
         }
         let key = keccak::keccak256_20(address);
+        if let Some(touches) = self.touches.as_mut() {
+            touches.push((key, None));
+        }
         let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
         match self.needed_page(&item)? {
             Some(page) => {
@@ -1445,6 +1470,9 @@ impl Store {
             None => keccak::keccak256_20(address),
         };
         let slot_key = keccak::keccak256_32(slot);
+        if let Some(touches) = self.touches.as_mut() {
+            touches.push((account_key, Some(slot_key)));
+        }
         if self.sieve.absent(&account_key, &slot_key) {
             self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
             return Ok(Some(U256::ZERO));

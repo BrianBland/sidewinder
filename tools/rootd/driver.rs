@@ -161,6 +161,9 @@ fn replay(args: &Args) {
     let warm = args.number("warm", 100) as usize;
     let limit = args.number("blocks", u64::MAX) as usize;
     let prewarm = args.number("prewarm", 1) == 1;
+    let hint = args.number("hint", 0) == 1;
+    let mut touched: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+    store.record_touches(hint);
     let mut changes = ChangeSet::new();
     let mut timings: Vec<u64> = Vec::new();
     let mut at = 0usize;
@@ -191,6 +194,12 @@ fn replay(args: &Args) {
                     let _ = store.storage(&change.address, &change.slot);
                 }
             }
+        }
+        if hint {
+            store.take_touches(&mut touched);
+            state.hint(&mut store, touched.as_slice());
+            touched.clear();
+            while store.prefetch_poll(true).expect("hint poll") > 0 {}
         }
         if applied == warm {
             state.reset_stats();
@@ -224,7 +233,7 @@ fn replay(args: &Args) {
         total as f64 / 1e6
     );
     println!(
-        "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {}",
+        "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {} hinted {} hint_ms {}",
         stats.slots_refreshed,
         stats.leaves_scanned,
         stats.leaves_hashed,
@@ -233,7 +242,9 @@ fn replay(args: &Args) {
         stats.memo_misses,
         stats.prefetch_nanos / 1_000_000,
         stats.storage_nanos / 1_000_000,
-        stats.account_nanos / 1_000_000
+        stats.account_nanos / 1_000_000,
+        stats.hinted_ranges,
+        stats.hint_nanos / 1_000_000
     );
 }
 

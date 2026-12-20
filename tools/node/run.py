@@ -111,6 +111,7 @@ def main():
     parser.add_argument("--sieve-mb", type=int, default=0)
     parser.add_argument("--root-memo-leaves", type=int)
     parser.add_argument("--root-lanes", type=int)
+    parser.add_argument("--root-hints", type=int)
     parser.add_argument("--capture-changes", default="")
     parser.add_argument("--sieve-step", type=int, default=16)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
@@ -189,6 +190,8 @@ def main():
         command += ["--capture-changes", args.capture_changes]
     if args.root_lanes is not None:
         command += ["--root-lanes", str(args.root_lanes)]
+    if args.root_hints is not None:
+        command += ["--root-hints", str(args.root_hints)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]
     if args.keepalive_ms:

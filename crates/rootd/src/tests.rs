@@ -178,6 +178,7 @@ struct Harness {
     saw_storage_untrack: bool,
     fills: u64,
     collapses: u64,
+    apply_reads: u64,
 }
 
 impl Harness {
@@ -205,6 +206,7 @@ impl Harness {
             saw_storage_untrack: false,
             fills: 0,
             collapses: 0,
+            apply_reads: 0,
         }
     }
 
@@ -216,6 +218,11 @@ impl Harness {
     }
 
     fn block(&mut self, creates: u64, updates: u64, deletes: u64, slot_ops: u64, heavy_grow: u64, heavy_shrink: u64) {
+        let mut changes = self.changes(creates, updates, deletes, slot_ops, heavy_grow, heavy_shrink);
+        self.commit(&mut changes);
+    }
+
+    fn changes(&mut self, creates: u64, updates: u64, deletes: u64, slot_ops: u64, heavy_grow: u64, heavy_shrink: u64) -> ChangeSet {
         let keys: Vec<[u8; 32]> = self.model.accounts.keys().cloned().collect();
         let mut changes = ChangeSet::new();
         let mut deleted: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -307,12 +314,14 @@ impl Harness {
                 self.model.slots.insert((account, slot), value);
             }
         }
-        self.commit(&mut changes);
+        changes
     }
 
     fn commit(&mut self, changes: &mut ChangeSet) {
         self.block += 1;
+        let reads = self.store.reads_completed();
         let root = self.state.apply(&mut self.store, changes, self.block).unwrap();
+        self.apply_reads = self.store.reads_completed() - reads;
         let mut hash = [0u8; 32];
         hash[0..8].copy_from_slice(&self.block.to_le_bytes());
         let info = BlockInfo { number: self.block, hash, parent_hash: [0u8; 32] };
@@ -554,6 +563,41 @@ fn parallel_lanes_reach_the_serial_roots_with_identical_work() {
     assert_eq!(serial.leaves_hashed, lanes.leaves_hashed);
     assert_eq!(serial.nodes_hashed, lanes.nodes_hashed);
     assert_eq!(serial.memo_hits, lanes.memo_hits);
+}
+
+#[test]
+fn hinted_touches_load_every_page_the_root_reads() {
+    let mut reads: Vec<u64> = Vec::new();
+    for hinted in [false, true] {
+        let mut harness = Harness::with_config(84 + reads.len() as u32, 0x3e30_0004, root_config(1, 8));
+        let mut round = 0u64;
+        while round < 6 {
+            harness.block(200, 4, 0, 40, 400, 0);
+            round += 1;
+        }
+        assert!(harness.state.account_trie().depth > 0);
+        harness.store.checkpoint().unwrap();
+        let prefix = harness.prefix.clone();
+        harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
+        let mut changes = harness.changes(2, 30, 0, 60, 40, 10);
+        if hinted {
+            let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+            for change in changes.accounts.iter() {
+                touches.push((change.key, None));
+            }
+            for change in changes.slots.iter() {
+                touches.push((change.account_key, Some(change.slot_key)));
+            }
+            harness.state.hint(&mut harness.store, touches.as_slice());
+            while harness.store.prefetch_poll(true).unwrap() > 0 {}
+            assert!(harness.state.stats().hinted_ranges > 0);
+        }
+        harness.commit(&mut changes);
+        reads.push(harness.apply_reads);
+        harness.finish();
+    }
+    assert!(reads[0] > 0);
+    assert_eq!(reads[1], 0);
 }
 
 #[test]

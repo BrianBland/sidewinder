@@ -158,6 +158,8 @@ pub struct Stats {
     pub prefetch_nanos: u64,
     pub storage_nanos: u64,
     pub account_nanos: u64,
+    pub hinted_ranges: u64,
+    pub hint_nanos: u64,
 }
 
 impl Stats {
@@ -177,6 +179,8 @@ impl Stats {
             prefetch_nanos: 0,
             storage_nanos: 0,
             account_nanos: 0,
+            hinted_ranges: 0,
+            hint_nanos: 0,
         }
     }
 }
@@ -1018,6 +1022,8 @@ pub struct RootState {
     block: u64,
     poisoned: bool,
     spare: Vec<u8>,
+    hinted_slots: std::collections::HashSet<([u8; 32], usize)>,
+    hinted_accounts: std::collections::HashSet<usize>,
 }
 
 const COPY_LANES: usize = 8;
@@ -1106,6 +1112,8 @@ impl RootState {
             block: 0,
             spare: Vec::new(),
             poisoned: false,
+            hinted_slots: std::collections::HashSet::new(),
+            hinted_accounts: std::collections::HashSet::new(),
         }
     }
 
@@ -1263,6 +1271,8 @@ impl RootState {
             return Err(Error::Poisoned);
         }
         self.poisoned = true;
+        self.hinted_slots.clear();
+        self.hinted_accounts.clear();
         changes.seal();
         let mut overlay = std::mem::take(&mut self.overlay);
         let result = self.apply_inner(store, changes, &mut overlay);
@@ -1507,6 +1517,34 @@ impl RootState {
             self.settle_storage(overlay, task.entry, state, root, fresh);
         }
         Ok(())
+    }
+
+    pub fn hint(&mut self, store: &mut Store, touches: &[([u8; 32], Option<[u8; 32]>)]) {
+        let began = sys::time::monotonic_nanos();
+        let account_depth = self.accounts.depth;
+        for (account_key, slot) in touches.iter() {
+            if let Some(slot_key) = slot {
+                let depth = match self.storage.get(account_key) {
+                    Some(state) => state.depth,
+                    None => 0,
+                };
+                let prefix = prefix_of(slot_key, depth);
+                if self.hinted_slots.insert((*account_key, prefix)) {
+                    let end = prefix_end(prefix, depth);
+                    let _ = store.prefetch_range(Some(account_key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+                    self.core.stats.hinted_ranges += 1;
+                }
+            }
+            if account_depth > 0 {
+                let prefix = prefix_of(account_key, account_depth);
+                if self.hinted_accounts.insert(prefix) {
+                    let end = prefix_end(prefix, account_depth);
+                    let _ = store.prefetch_range(None, &prefix_start(prefix, account_depth), end.as_ref(), PREFETCH_PAGES);
+                    self.core.stats.hinted_ranges += 1;
+                }
+            }
+        }
+        self.core.stats.hint_nanos += sys::time::monotonic_nanos() - began;
     }
 
     fn prefetch_refreshes(&mut self, store: &mut Store, changes: &ChangeSet, overlay: &[AccountOverlay]) {

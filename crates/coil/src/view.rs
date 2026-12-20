@@ -110,6 +110,21 @@ impl<'a> StoreRead<'a> {
             return Ok(());
         }
         let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        self.scan_segment(&segment, start, end, |key, bytes| match decode_word(bytes) {
+            Some(word) => Ok(visit(key, word)),
+            None => Err(Miss::Corrupt),
+        })
+    }
+
+    pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(&self, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+        let accounts = self.accounts;
+        self.scan_segment(&accounts, start, end, |key, bytes| match decode_account(bytes) {
+            Some((value, _)) => Ok(visit(key, &value)),
+            None => Err(Miss::Corrupt),
+        })
+    }
+
+    fn scan_segment<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Miss>>(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
         let first = segment.bucket(start);
         let last = match end {
             Some(end) => segment.bucket(end),
@@ -119,24 +134,20 @@ impl<'a> StoreRead<'a> {
         while bucket <= last {
             let mut id = segment.base + bucket;
             loop {
-                let bytes = self.page(&segment, id)?;
+                let bytes = self.page(segment, id)?;
                 let count = page::count(bytes);
                 let mut index = 0usize;
                 if bucket == first {
                     index = page::search(bytes, &start[segment.skip()..32]).1;
                 }
                 while index < count {
-                    let key = full_key(&segment, bucket, page::key_at(bytes, index));
+                    let key = full_key(segment, bucket, page::key_at(bytes, index));
                     if let Some(end) = end {
                         if compare(key.as_slice(), end.as_slice()) >= 0 {
                             return Ok(());
                         }
                     }
-                    let word = match decode_word(page::value_at(bytes, index)) {
-                        Some(word) => word,
-                        None => return Err(Miss::Corrupt),
-                    };
-                    if !visit(&key, word) {
+                    if !visit(&key, page::value_at(bytes, index))? {
                         return Ok(());
                     }
                     index += 1;

@@ -20,6 +20,9 @@ const TAG_SYNC: u64 = 2;
 const INDEX_MASK: u64 = (1 << TAG_SHIFT) - 1;
 const FIXED_CHUNK: usize = 1 << 30;
 const EIO: i32 = 5;
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
+const READ_RETRIES: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub struct PoolView<'a> {
@@ -72,6 +75,9 @@ pub struct Pool {
     reads_inflight: u32,
     writes_inflight: u32,
     write_failed: bool,
+    retries: Vec<u8>,
+    resubmit: Vec<usize>,
+    fault_reads: u32,
     pub stats: Stats,
 }
 
@@ -121,11 +127,15 @@ impl Pool {
             reads_inflight: 0,
             writes_inflight: 0,
             write_failed: false,
+            retries: Vec::new(),
+            resubmit: Vec::new(),
+            fault_reads: 0,
             stats: Stats::new(),
         };
         pool.page_of.resize(frames, NO_PAGE);
         pool.state.resize(frames, 0);
         pool.touched.resize(frames, 0);
+        pool.retries.resize(frames, 0);
         pool.table.resize(slots, NO_FRAME);
         Ok(pool)
     }
@@ -334,6 +344,19 @@ impl Pool {
         if tag == TAG_READ {
             let frame = (user_data & INDEX_MASK) as usize;
             self.reads_inflight -= 1;
+            let result = if self.fault_reads == 0 {
+                result
+            } else {
+                self.fault_reads -= 1;
+                if self.fault_reads % 2 == 0 { -EAGAIN } else if result > 1 { result / 2 } else { result }
+            };
+            let transient = result == -EAGAIN || result == -EINTR || (result > 0 && (result as usize) < PAGE_SIZE);
+            if transient && self.retries[frame] < READ_RETRIES {
+                self.retries[frame] += 1;
+                self.stats.read_retries += 1;
+                self.resubmit.push(frame);
+                return;
+            }
             self.stats.page_reads += 1;
             let id = self.page_of[frame];
             let mut good = result >= 0;
@@ -361,9 +384,19 @@ impl Pool {
         loop {
             match self.ring.pop() {
                 Some(cqe) => self.complete(cqe.user_data, cqe.result),
-                None => return Ok(()),
+                None => break,
             }
         }
+        if self.resubmit.len() > 0 {
+            let frames = std::mem::take(&mut self.resubmit);
+            for frame in frames.iter() {
+                if let Err(error) = self.submit_read(*frame) {
+                    self.state[*frame] = FAILED;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push(&mut self, sqe: &Sqe) -> Result<(), Error> {
@@ -412,6 +445,22 @@ impl Pool {
         self.page_of[frame] = page;
         self.state[frame] = LOADING;
         self.table_insert(page, frame);
+        self.retries[frame] = 0;
+        match self.submit_read(frame) {
+            Ok(()) => Ok(frame),
+            Err(error) => {
+                self.drop_frame(frame);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn fault_reads(&mut self, count: u32) {
+        self.fault_reads = count;
+    }
+
+    fn submit_read(&mut self, frame: usize) -> Result<(), Error> {
+        let page = self.page_of[frame];
         let offset = page * PAGE_SIZE as u64;
         let fd = self.source(page);
         let sqe = if self.fixed {
@@ -422,10 +471,9 @@ impl Pool {
         };
         self.reads_inflight += 1;
         match self.push(&sqe) {
-            Ok(()) => Ok(frame),
+            Ok(()) => Ok(()),
             Err(error) => {
                 self.reads_inflight -= 1;
-                self.drop_frame(frame);
                 Err(error)
             }
         }

@@ -313,6 +313,7 @@ struct CoilRun {
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
     sieve_toggle_s: u64,
+    root_hints: bool,
     parallel_toggle_s: u64,
     patience: u32,
     patience_toggle_s: u64,
@@ -472,6 +473,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         miss_mix: HashMap::new(),
         sieve_step: 16,
         sieve_toggle_s: 0,
+        root_hints: true,
         parallel_toggle_s: 0,
         patience: 0,
         patience_toggle_s: 0,
@@ -732,9 +734,14 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.parked.wake();
             run.parked.clear();
             let parked_before = run.parked.stats().park_nanos;
-            let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
+            let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
+            if run.root_hints {
+                source = source.with_hints(&mut run.roots);
+            }
+            let source = std::cell::RefCell::new(source);
             let result = follow::execute_parallel(chain, &run.crew, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
-            let source = source.into_inner();
+            let mut source = source.into_inner();
+            source.finish();
             if let Some(error) = source.failure {
                 return Err(format!("store read failed {:?}", error));
             }
@@ -888,6 +895,7 @@ fn main() {
     let mut arena_gb: usize = 48;
     let mut memo_leaves: usize = 1 << 21;
     let mut root_lanes: usize = 8;
+    let mut root_hints = true;
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
@@ -932,6 +940,7 @@ fn main() {
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
             "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
+            "--root-hints" => root_hints = value() == "1",
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
@@ -971,6 +980,7 @@ fn main() {
         }
         run.persist_every = persist_every;
         run.sieve_step = sieve_step;
+        run.root_hints = root_hints;
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
         run.parallel_set = parallel;
@@ -1459,7 +1469,7 @@ fn main() {
             println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
         }
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000);
+        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000);
         println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());

@@ -224,6 +224,21 @@ fn read_slots(store: &mut Store, key: &[u8; 32], low: &[u8; 32], high: Option<&[
     }
 }
 
+fn view_accounts(store: &mut Store, low: &[u8; 32], high: Option<&[u8; 32]>) -> Vec<([u8; 32], AccountValue)> {
+    loop {
+        let mut accounts: Vec<([u8; 32], AccountValue)> = Vec::new();
+        let outcome = store.reader().scan_accounts(low, high, |key, value| {
+            accounts.push((*key, *value));
+            true
+        });
+        match outcome {
+            Ok(()) => return accounts,
+            Err(Miss::Need(page)) => store.load_page(page).unwrap(),
+            Err(Miss::Corrupt) => panic!("corrupt view read"),
+        }
+    }
+}
+
 fn read_account(store: &mut Store, key: &[u8; 32]) -> Option<AccountValue> {
     loop {
         match store.reader().account(key) {
@@ -245,6 +260,12 @@ fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
     let expected: Vec<([u8; 32], AccountValue)> = model.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
     assert_eq!(seen.len(), expected.len());
     assert!(seen == expected);
+    assert!(view_accounts(store, &ZERO, None) == expected);
+    let low = rng.bytes32();
+    let high = rng.bytes32();
+    let (low, high) = if low <= high { (low, high) } else { (high, low) };
+    let ranged: Vec<([u8; 32], AccountValue)> = model.accounts.range(low..high).map(|entry| (*entry.0, *entry.1)).collect();
+    assert!(view_accounts(store, &low, Some(&high)) == ranged);
     for key in universe.accounts.iter() {
         assert_eq!(store.account_hashed(key).unwrap(), model.accounts.get(key).copied());
         let mut slots: Vec<([u8; 32], U256)> = Vec::new();
@@ -1674,6 +1695,103 @@ fn view_reads_report_missing_pages_and_match_the_store_once_loaded() {
     assert!(read_slots(&mut cold, &heavy, &end, None).0.len() > 0);
     let absent = keccak::keccak256(b"absent");
     assert_eq!(read_account(&mut cold, &absent), None);
+    drop(cold);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn plain_reads_record_the_hashed_keys_they_touch_while_recording() {
+    let prefix = prefix(935);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(3535);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<[u8; 20]> = Vec::new();
+    for _ in 0..8 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        changes.set_account(&address, &random_account(&mut rng, false));
+        changes.set_slot(&address, &rng.bytes32(), rng.word());
+        addresses.push(address);
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    let slot = rng.bytes32();
+    let _ = cold.poke_account(&addresses[0]).unwrap();
+    let mut touched: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+    cold.take_touches(&mut touched);
+    assert!(touched.is_empty());
+    cold.record_touches(true);
+    let _ = cold.poke_account(&addresses[1]).unwrap();
+    let _ = cold.poke_storage(&addresses[2], &slot).unwrap();
+    let _ = cold.storage(&addresses[3], &slot).unwrap();
+    let _ = cold.account(&addresses[4]).unwrap();
+    cold.take_touches(&mut touched);
+    let key = |at: usize| keccak::keccak256_20(&addresses[at]);
+    let slot_key = keccak::keccak256_32(&slot);
+    assert!(touched == vec![(key(1), None), (key(2), Some(slot_key)), (key(3), Some(slot_key)), (key(4), None)]);
+    cold.take_touches(&mut touched);
+    assert_eq!(touched.len(), 4);
+    cold.record_touches(false);
+    let _ = cold.poke_account(&addresses[5]).unwrap();
+    cold.take_touches(&mut touched);
+    assert_eq!(touched.len(), 4);
+    drop(cold);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
+    let prefix = prefix(936);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(3636);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut accounts: Vec<([u8; 20], AccountValue)> = Vec::new();
+    for _ in 0..200 {
+        let bytes = rng.bytes32();
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&bytes[0..20]);
+        let value = random_account(&mut rng, false);
+        changes.set_account(&address, &value);
+        accounts.push((address, value));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    config.pool_pages = 64;
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    cold.reset_stats();
+    cold.fault_reads(7);
+    for at in 0..100 {
+        assert_eq!(cold.account(&accounts[at].0).unwrap(), Some(accounts[at].1));
+    }
+    assert_eq!(cold.stats().read_retries, 7);
+    cold.fault_reads(1000);
+    let mut failed = 0usize;
+    for at in 100..200 {
+        if cold.account(&accounts[at].0).is_err() {
+            failed += 1;
+        }
+    }
+    assert!(failed > 0);
+    cold.fault_reads(0);
+    for at in 100..200 {
+        assert_eq!(cold.account(&accounts[at].0).unwrap(), Some(accounts[at].1));
+    }
+    for at in 0..200 {
+        cold.fault_reads(3);
+        assert_eq!(cold.account(&accounts[at].0).unwrap(), Some(accounts[at].1));
+    }
     drop(cold);
     remove_files(prefix.as_slice());
 }
