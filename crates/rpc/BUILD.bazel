@@ -5,6 +5,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//crates/engine",
+        "//crates/hex",
         "//crates/http",
         "//crates/json",
         "//crates/jsonrpc",

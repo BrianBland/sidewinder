@@ -72,6 +72,15 @@ impl Handler for Node {
                     validation_error: None,
                 })
             }
+            Request::SendRawTransaction(raw) => {
+                let mut hash = [0u8; 32];
+                let mut index: usize = 0;
+                while index < 32 {
+                    hash[index] = raw[index % raw.len()] ^ (raw.len() as u8);
+                    index += 1;
+                }
+                Reply::TransactionHash(hash)
+            }
             Request::GetPayload { version, id } => {
                 if self.stored_id != Some(*id) {
                     return failure(engine::UNKNOWN_PAYLOAD);
@@ -241,4 +250,49 @@ fn oversized_bodies_are_refused_before_buffering() {
     assert!(response.status == 413);
     assert!(!response.keep_alive);
     assert!(node.calls == 0);
+}
+
+fn public_call(node: &mut Node, body: &[u8]) -> Vec<u8> {
+    let mut wire: Vec<u8> = Vec::new();
+    let headers: [(&[u8], &[u8]); 1] = [(b"Content-Type", b"application/json")];
+    http::write_request(&mut wire, b"POST", b"/", b"127.0.0.1", &headers, body);
+    let mut connection = Connection::new();
+    connection.receive(node, &policy(0), NOW, wire.as_slice());
+    let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(response.status == 200);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(response.body.of(connection.pending()));
+    out
+}
+
+#[test]
+fn send_raw_transaction_decodes_hex_and_returns_the_hash() {
+    let mut node = Node::new();
+    let accepted = public_call(&mut node, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x02f8a1\"]}");
+    let mut expected: Vec<u8> = Vec::new();
+    expected.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"0x");
+    let digits: [&[u8]; 3] = [b"01", b"fb", b"a2"];
+    let mut index: usize = 0;
+    while index < 32 {
+        expected.extend_from_slice(digits[index % 3]);
+        index += 1;
+    }
+    expected.extend_from_slice(b"\"}");
+    assert!(accepted == expected);
+    assert!(node.calls == 1);
+    let refused: [&[u8]; 5] = [
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x02g8\"]}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"02f8\"]}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x\"]}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[]}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x02\",\"0x03\"]}",
+    ];
+    let mut case: usize = 0;
+    while case < refused.len() {
+        let body = public_call(&mut node, refused[case]);
+        let text = core::str::from_utf8(body.as_slice()).unwrap();
+        assert!(text.contains("-32602"));
+        case += 1;
+    }
+    assert!(node.calls == 1);
 }

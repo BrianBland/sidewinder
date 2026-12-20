@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use engine::EnvelopeVersion;
 use engine::PayloadStatus;
 use engine::Status;
+use evm::Address;
 use evm::B256;
 use node::ExecHeader;
 use payload::Payload;
@@ -16,6 +17,8 @@ use crate::CoilRun;
 const CLIENT: &[u8] = b"sidewinder";
 const CANYON_DENOMINATOR: u32 = 250;
 const CANYON_ELASTICITY: u32 = 6;
+const PENDING_BLOCKS: u64 = 64;
+const SERVER_ERROR: i32 = -32000;
 
 struct Built {
     ssz: Vec<u8>,
@@ -25,9 +28,18 @@ struct Built {
     state: Option<evm::StateDiff>,
 }
 
+struct Pending {
+    raw: Vec<u8>,
+    hash: B256,
+    sender: Address,
+    arrival: u64,
+    height: u64,
+}
+
 pub struct Settings {
     pub workers: usize,
     pub budget_percent: u64,
+    pub order: builder::PlanOrder,
 }
 
 pub struct Engine<'r> {
@@ -37,6 +49,10 @@ pub struct Engine<'r> {
     head: ExecHeader,
     head_hash: B256,
     payloads: HashMap<[u8; 8], Built>,
+    pending: Vec<Pending>,
+    arrivals: u64,
+    warmed: u64,
+    system: Vec<u8>,
     error: Vec<u8>,
 }
 
@@ -66,7 +82,7 @@ fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_er
 
 impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256) -> Engine<'r> {
-        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), error: Vec::new() }
+        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new() }
     }
 
     fn build(&mut self, attributes: &engine::PayloadAttributes) -> Result<[u8; 8], String> {
@@ -108,8 +124,13 @@ impl<'r> Engine<'r> {
             sequencer_transactions: sequencer.as_slice(),
             no_tx_pool: attributes.no_tx_pool.unwrap_or(false),
         };
-        let build_settings = builder::BuildSettings { order: builder::PlanOrder::TipDescending, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let build_settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
         let mut pool = builder::Pool::new();
+        if !build_attributes.no_tx_pool {
+            for entry in self.pending.iter() {
+                let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
+            }
+        }
         let stash = crate::ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
@@ -140,9 +161,10 @@ impl<'r> Engine<'r> {
         self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
         let encoded = crate::now_ns() - reverted;
         println!(
-            "E\tbuild\t{}\t0x{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}",
+            "E\tbuild\t{}\t0x{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}",
             sealed.number,
             crate::hex(&hash),
+            pool.len(),
             transactions.len(),
             sealed.gas_used,
             (executed - started) as f64 / 1e6,
@@ -197,10 +219,100 @@ impl<'r> Engine<'r> {
             }
         };
         println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", exec.number, crate::hex(&hash), mode, transactions.len(), exec.gas_used, (crate::now_ns() - started) as f64 / 1e6);
+        let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(transactions.len());
+        for raw in transactions.iter() {
+            included.insert(keccak::keccak256(raw));
+        }
+        self.system.clear();
+        if let Some(first) = transactions.first() {
+            self.system.extend_from_slice(first);
+        }
+        let number = exec.number;
+        self.pending.retain(|entry| !included.contains(&entry.hash) && entry.height + PENDING_BLOCKS > number);
         self.head = exec;
         self.head_hash = hash;
         self.payloads.clear();
         Ok(())
+    }
+
+    pub fn idle(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() || self.warmed == self.arrivals || self.system.is_empty() {
+            return Ok(());
+        }
+        let started = crate::now_ns();
+        let params = match chainspec::decode_jovian_extra_data(self.head.extra_data.as_slice()) {
+            Ok(params) => params,
+            Err(_) => return Ok(()),
+        };
+        let parent = builder::ParentHeader {
+            hash: self.head_hash,
+            number: self.head.number,
+            timestamp: self.head.timestamp,
+            gas_limit: self.head.gas_limit,
+            gas_used: self.head.gas_used,
+            base_fee: Some(self.head.base_fee.low_u64()),
+            blob_gas_used: self.head.blob_gas_used,
+            extra_data: self.head.extra_data.as_slice(),
+        };
+        let system: [&[u8]; 1] = [self.system.as_slice()];
+        let attributes = builder::PayloadAttributes {
+            timestamp: self.head.timestamp,
+            prev_randao: self.head.prevrandao,
+            fee_recipient: self.head.coinbase,
+            gas_limit: self.head.gas_limit,
+            eip1559_denominator: params.denominator,
+            eip1559_elasticity: params.elasticity,
+            min_base_fee: params.min_base_fee.unwrap_or(0),
+            parent_beacon_block_root: self.head.parent_beacon_block_root,
+            sequencer_transactions: &system,
+            no_tx_pool: false,
+        };
+        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let mut pool = builder::Pool::new();
+        for entry in self.pending.iter() {
+            let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
+        }
+        let stash = crate::ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
+        let natives = native::BaseNatives::for_chain(self.chain, self.head.timestamp);
+        let arrivals = self.arrivals;
+        let (outcome, _) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Speculate, &stash, 0)?;
+        let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+        if let builder::Outcome::Sealed(built) = outcome {
+            for account in built.state.accounts.iter() {
+                let key = keccak::keccak256(&account.address);
+                touches.push((key, None));
+                for (slot, _) in account.storage.iter() {
+                    touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
+                }
+            }
+        }
+        self.run.roots.hint(&mut self.run.store, touches.as_slice());
+        loop {
+            match self.run.store.prefetch_poll(true) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => return Err(format!("warm prefetch {:?}", error)),
+            }
+        }
+        self.warmed = arrivals;
+        println!("E\twarm\t{}\tpool\t{}\ttouches\t{}\ttotal\t{:.3}", self.head.number + 1, pool.len(), touches.len(), (crate::now_ns() - started) as f64 / 1e6);
+        Ok(())
+    }
+
+    fn ingest(&mut self, raw: &[u8]) -> Result<B256, String> {
+        let mut probe = builder::Pool::new();
+        let id = match probe.insert(raw, 0) {
+            Ok(id) => id,
+            Err(error) => return Err(format!("rejected {:?}", error)),
+        };
+        let candidate = probe.candidate(id);
+        let hash = candidate.hash;
+        if self.pending.iter().any(|entry| entry.hash == hash) {
+            return Ok(hash);
+        }
+        self.arrivals += 1;
+        self.pending.push(Pending { raw: raw.to_vec(), hash, sender: candidate.sender, arrival: self.arrivals, height: self.head.number });
+        Ok(hash)
     }
 }
 
@@ -245,6 +357,13 @@ impl<'r> Handler for Engine<'r> {
                         }),
                         Err(_) => Reply::Error { code: jsonrpc::INTERNAL_ERROR, message: jsonrpc::message_for(jsonrpc::INTERNAL_ERROR) },
                     }
+                }
+            },
+            Request::SendRawTransaction(raw) => match self.ingest(raw.as_slice()) {
+                Ok(hash) => Reply::TransactionHash(hash),
+                Err(error) => {
+                    self.error = error.into_bytes();
+                    Reply::Error { code: SERVER_ERROR, message: self.error.as_slice() }
                 }
             },
             Request::NewPayload(submitted) => {

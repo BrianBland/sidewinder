@@ -10,6 +10,7 @@ pub enum Method {
     Web3ClientVersion,
     EthChainId,
     EthBlockNumber,
+    EthSendRawTransaction,
     EngineExchangeCapabilities,
     EngineGetClientVersionV1,
     EngineForkchoiceUpdatedV3,
@@ -20,10 +21,11 @@ pub enum Method {
     EngineNewPayloadV4,
 }
 
-pub const METHODS: [Method; 11] = [
+pub const METHODS: [Method; 12] = [
     Method::Web3ClientVersion,
     Method::EthChainId,
     Method::EthBlockNumber,
+    Method::EthSendRawTransaction,
     Method::EngineExchangeCapabilities,
     Method::EngineGetClientVersionV1,
     Method::EngineForkchoiceUpdatedV3,
@@ -54,6 +56,7 @@ impl Method {
             Method::Web3ClientVersion => b"web3_clientVersion",
             Method::EthChainId => b"eth_chainId",
             Method::EthBlockNumber => b"eth_blockNumber",
+            Method::EthSendRawTransaction => b"eth_sendRawTransaction",
             Method::EngineExchangeCapabilities => b"engine_exchangeCapabilities",
             Method::EngineGetClientVersionV1 => b"engine_getClientVersionV1",
             Method::EngineForkchoiceUpdatedV3 => b"engine_forkchoiceUpdatedV3",
@@ -70,6 +73,7 @@ impl Method {
             Method::Web3ClientVersion => Namespace::Web3,
             Method::EthChainId => Namespace::Eth,
             Method::EthBlockNumber => Namespace::Eth,
+            Method::EthSendRawTransaction => Namespace::Eth,
             _ => Namespace::Engine,
         }
     }

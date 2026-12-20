@@ -30,6 +30,7 @@ pub enum Request<'a> {
     ForkchoiceUpdated(ForkchoiceUpdatedRequest),
     GetPayload { version: EnvelopeVersion, id: [u8; 8] },
     NewPayload(NewPayloadRequest),
+    SendRawTransaction(Vec<u8>),
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,7 @@ pub enum Reply<'a> {
     ForkchoiceUpdated { status: PayloadStatus<'a>, payload_id: Option<[u8; 8]> },
     PayloadStatus(PayloadStatus<'a>),
     Payload(Envelope<'a>),
+    TransactionHash([u8; 32]),
     Error { code: i32, message: &'a [u8] },
 }
 
@@ -82,6 +84,28 @@ fn new_payload<'a>(call: &Call<'a>, version: Version) -> Result<Request<'a>, i32
     }
 }
 
+fn send_raw_transaction<'a>(call: &Call<'a>) -> Result<Request<'a>, i32> {
+    let params = positional(call)?;
+    if params.kind() != Kind::Array || params.len() != 1 {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    let text = match params.index(0) {
+        Some(value) => match value.as_str_raw() {
+            Some(text) => text,
+            None => return Err(jsonrpc::INVALID_PARAMS),
+        },
+        None => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    if !hex::has_prefix(text) || text.len() <= 2 {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    match hex::decode_into(text, &mut raw) {
+        Ok(()) => Ok(Request::SendRawTransaction(raw)),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
 pub fn decode_request<'a>(scope: Scope, call: &Call<'a>) -> Result<Request<'a>, i32> {
     let method = match Method::from_value(call.method) {
         Some(method) => method,
@@ -94,6 +118,7 @@ pub fn decode_request<'a>(scope: Scope, call: &Call<'a>) -> Result<Request<'a>, 
         Method::Web3ClientVersion => without_params(call, Request::ClientVersion),
         Method::EthChainId => without_params(call, Request::ChainId),
         Method::EthBlockNumber => without_params(call, Request::BlockNumber),
+        Method::EthSendRawTransaction => send_raw_transaction(call),
         Method::EngineExchangeCapabilities => match engine::decode_exchange_capabilities(positional(call)?) {
             Ok(offered) => Ok(Request::ExchangeCapabilities { offered }),
             Err(_) => Err(jsonrpc::INVALID_PARAMS),
@@ -134,6 +159,7 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
         }
         Reply::PayloadStatus(status) => engine::write_payload_status(writer, &status),
         Reply::Payload(envelope) => engine::write_envelope(writer, &envelope),
+        Reply::TransactionHash(hash) => writer.hex_bytes(hash.as_slice()),
         Reply::Error { code: _, message: _ } => writer.null(),
     }
     jsonrpc::end_result(writer);

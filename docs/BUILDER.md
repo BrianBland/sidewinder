@@ -101,7 +101,9 @@ The driver serves the OP engine API on 127.0.0.1:P with JWT auth (`--engine-jwt 
 - `engine_forkchoiceUpdatedV3` with attributes builds at once (sequencer txs from attributes, `noTxPool`, gas limit, EIP-1559 params, min base fee), seals with rootd (applied, then reverted) and stores the payload under the spec payload id. Head mismatch: SYNCING.
 - `engine_getPayloadV4` returns the stored envelope (block value = priority fees).
 - `engine_newPayloadV4` checks the block hash and moves the head to the child. A payload this engine built commits the build's state diff (`coil_commit`: rootd apply checked against the header root, coil commit); any other payload executes through the follower path (`coil_block`). Unknown parent: SYNCING. Failure: INVALID with the parent as latest valid hash.
-- Not yet: reorgs (only children of the head are accepted), a tx pool (`eth_sendRawTransaction` ingest with arrival-time pre-execution), safe/finalized tracking.
+- `eth_sendRawTransaction` (also on the engine port) adds to the pending set: sender recovered once at ingest, duplicates by hash ignored. Each build rebuilds a `builder::Pool` from the pending set unless `noTxPool`; import drops included txs; entries expire after 64 blocks. `--shadow-order` sets the plan order (default insertion).
+- Prewarm (`--engine-warm 1`, default): when the server is idle and txs arrived since the last pass, build the pending set on the head with guessed attributes (head's timestamp, randao, fee recipient, gas limit and EIP-1559 params; head's L1 info deposit), discard the block, hint rootd with its written keys and drain the prefetches. Only pages, code and rootd paths carry over; no execution result is reused, because `BlockExecutor::commit` validates read sets but not the block context (base fee, L1 fee parameters, environment reads), which guessed attributes can get wrong.
+- Not yet: reorgs (only children of the head are accepted), safe/finalized tracking, reuse of arrival-time execution (needs a context fingerprint in `Speculation`).
 
 Harness `tools/engine/drive.py` plays op-node over real mainnet blocks: per block N, forkchoiceUpdated with all of N's txs as attributes and `noTxPool`, getPayload, require the built hash to equal mainnet N, newPayload (VALID), forkchoiceUpdated to N. Blocks and raw txs come from a public RPC (batched `eth_getRawTransactionByHash`) before the node starts.
 
@@ -110,3 +112,12 @@ Run: `tools/engine/drive.py --anchor A --count N --work <dir> --log <file> -- --
 First run (20 blocks after 72131931, serial, cold): 20/20 exact block hashes. Build 8-133 ms (cold storage misses; the build is the first touch), newPayload 1.1-5.1 ms (warm, re-executes), getPayload 0.2-0.4 ms, head update 0.1-0.2 ms, all including HTTP and JWT.
 
 300 blocks, 8 speculation workers, built-state import: 300/300 exact hashes, every import committed the built diff. After the first 50 blocks: build p50 19.7 / p90 72 / p99 196 ms, newPayload p50 0.90 / p99 4.2 ms. The build is the first touch of each block's state (the harness hands all txs over at forkchoiceUpdated), so its latency is cold storage reads; a sequencer sees pool txs earlier and can pre-execute them at arrival (the shadow builder's prespeculated mode: 7.8 ms p50 at 40M gas).
+
+Sequencer mode (`drive.py --pool --gap-ms G`): deposits in the attributes, user txs through `eth_sendRawTransaction`, sent right after the previous block becomes head, forkchoiceUpdated G ms later; insertion order keeps the oracle exact. 200 blocks, G = 100, 8 workers, after the first 50 blocks:
+
+| prewarm | exact | build p50 / p90 / p99 (ms) | newPayload p50 / p99 (ms) |
+|---|---|---|---|
+| off | 200/200 | 10.8 / 40.3 / 156 | 0.89 / 5.8 |
+| on | 200/200 | 3.4 / 6.2 / 12.9 | 0.98 / 3.2 |
+
+Prewarm passes took 20-50 ms for 90-190 pending txs (off the critical path). Sending a block's txs (one batched request) took 0.85 ms p50.

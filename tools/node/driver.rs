@@ -1498,6 +1498,7 @@ fn main() {
     let mut engine_port: u16 = 0;
     let mut engine_jwt = String::new();
     let mut engine_parent = String::new();
+    let mut engine_warm = true;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1570,6 +1571,7 @@ fn main() {
             "--engine-port" => engine_port = value().parse().expect("engine port"),
             "--engine-jwt" => engine_jwt = value(),
             "--engine-parent" => engine_parent = value(),
+            "--engine-warm" => engine_warm = value() == "1",
             "--shadow-order" => {
                 shadow_order = match value().as_str() {
                     "insertion" => builder::PlanOrder::Insertion,
@@ -1666,11 +1668,17 @@ fn main() {
         let mut server = rpcserver::Server::new(16);
         server.listen([127, 0, 0, 1], engine_port, rpc::Policy { scope: rpc::Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS }).expect("engine listen");
         println!("I\tengine\tlistening={}", engine_port);
-        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget };
+        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order };
         let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash);
         let began = now_ns();
         while now_ns() - began < duration_ms * 1_000_000 {
-            server.poll_once(&mut serving, 50).expect("engine poll");
+            server.poll_once(&mut serving, 2).expect("engine poll");
+            if !engine_warm {
+                continue;
+            }
+            if let Err(error) = serving.idle() {
+                println!("E\twarm_error\t{}", error);
+            }
         }
         server.shutdown();
         println!("F\tengine\tdone");
