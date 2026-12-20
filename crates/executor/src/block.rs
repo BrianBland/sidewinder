@@ -324,8 +324,21 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         } else {
             None
         };
-        let root = receipts_root(self.receipts.as_slice());
-        let state = self.journal.finalize();
+        let receipts = &self.receipts;
+        let journal = &mut self.journal;
+        let (root, state) = if receipts.len() >= PARALLEL_RECEIPTS_ROOT {
+            std::thread::scope(|scope| {
+                let hashing = scope.spawn(move || receipts_root(receipts.as_slice()));
+                let state = journal.finalize();
+                let root = match hashing.join() {
+                    Ok(root) => root,
+                    Err(_) => receipts_root(receipts.as_slice()),
+                };
+                (root, state)
+            })
+        } else {
+            (receipts_root(receipts.as_slice()), journal.finalize())
+        };
         let output = BlockOutput {
             receipts: self.receipts,
             gas_used: self.gas_used,
@@ -337,6 +350,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         (output, self.journal.into_db())
     }
 }
+
+const PARALLEL_RECEIPTS_ROOT: usize = 256;
 
 pub fn execute_block<D: Database, N: NativeSet>(
     config: &ChainConfig,

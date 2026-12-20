@@ -1115,7 +1115,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     let build_nanos = built_at - started;
     let root_nanos = rooted - root_started;
     Ok(format!(
-        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}\tspeculate\t{:.3}\tplanned\t{}\texecutions\t{}\taborts\t{}\tcommitted\t{}\tstale\t{}",
+        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\tseal_finish\t{:.3}\tseal_txroot\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}\tspeculate\t{:.3}\tplanned\t{}\texecutions\t{}\taborts\t{}\tcommitted\t{}\tstale\t{}",
         header.number,
         status,
         warm_nanos as f64 / 1e6,
@@ -1132,6 +1132,8 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         stats.stages.plan as f64 / 1e6,
         stats.stages.exec as f64 / 1e6,
         stats.stages.seal as f64 / 1e6,
+        stats.stages.seal_finish as f64 / 1e6,
+        stats.stages.seal_transactions_root as f64 / 1e6,
         root_nanos as f64 / 1e6,
         (build_nanos + root_nanos) as f64 / 1e6,
         (reverted - rooted) as f64 / 1e6,

@@ -322,6 +322,8 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
     stats.considered = counters.considered;
 }
 
+const PARALLEL_TRANSACTIONS_ROOT: usize = 256;
+
 pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
     config: &ChainConfig,
     db: D,
@@ -634,15 +636,6 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
     let seal_started = clock.nanos();
     stats.stages.exec = seal_started - exec_started;
 
-    let (output, db) = block_executor.finish();
-    let finished = clock.nanos();
-    stats.stages.seal_finish = finished - seal_started;
-    match vetoed {
-        Some((candidate, reason)) => {
-            return BuildResult { db: Some(db), outcome: Outcome::Vetoed { candidate, reason }, stats };
-        }
-        None => {}
-    }
     let sequencer_count = attributes.sequencer_transactions.len();
     let total = sequencer_count + included.len();
     let mut items: Vec<&[u8]> = Vec::with_capacity(total);
@@ -660,8 +653,33 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
         total_bytes += raw.len();
         index += 1;
     }
+    let listed = items.as_slice();
+    let ((output, db), early_root) = if vetoed.is_none() && listed.len() >= PARALLEL_TRANSACTIONS_ROOT {
+        std::thread::scope(|scope| {
+            let hashing = scope.spawn(move || types::ordered_trie_root(listed));
+            let finished = block_executor.finish();
+            let root = match hashing.join() {
+                Ok(root) => root,
+                Err(_) => types::ordered_trie_root(listed),
+            };
+            (finished, Some(root))
+        })
+    } else {
+        (block_executor.finish(), None)
+    };
+    let finished = clock.nanos();
+    stats.stages.seal_finish = finished - seal_started;
+    match vetoed {
+        Some((candidate, reason)) => {
+            return BuildResult { db: Some(db), outcome: Outcome::Vetoed { candidate, reason }, stats };
+        }
+        None => {}
+    }
     let root_started = clock.nanos();
-    let transactions_root = types::ordered_trie_root(items.as_slice());
+    let transactions_root = match early_root {
+        Some(root) => root,
+        None => types::ordered_trie_root(items.as_slice()),
+    };
     stats.stages.seal_transactions_root = clock.nanos() - root_started;
     let mut transaction_bytes: Vec<u8> = Vec::with_capacity(total_bytes);
     let mut transaction_spans: Vec<(usize, usize)> = Vec::with_capacity(total);
@@ -669,11 +687,7 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
     while index < items.len() {
         let item = items[index];
         transaction_spans.push((transaction_bytes.len(), item.len()));
-        let mut at: usize = 0;
-        while at < item.len() {
-            transaction_bytes.push(item[at]);
-            at += 1;
-        }
+        transaction_bytes.extend_from_slice(item);
         index += 1;
     }
     let sealed_roots = roots.roots(&output.state);
