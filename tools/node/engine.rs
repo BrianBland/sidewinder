@@ -54,6 +54,7 @@ pub struct Engine<'r> {
     warmed: u64,
     system: Vec<u8>,
     error: Vec<u8>,
+    stash: crate::ShadowStash,
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -82,7 +83,7 @@ fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_er
 
 impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256) -> Engine<'r> {
-        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new() }
+        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new(), stash: crate::ShadowStash::new() }
     }
 
     fn build(&mut self, attributes: &engine::PayloadAttributes) -> Result<[u8; 8], String> {
@@ -131,10 +132,11 @@ impl<'r> Engine<'r> {
                 let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
             }
         }
-        let stash = crate::ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
+        self.stash.hits.set(0);
+        self.stash.unstamped.set(0);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
-        let (outcome, stats) = crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Speculate, &stash, 0)?;
+        let (outcome, stats) = crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Reuse, &self.stash, 0)?;
         let built = match outcome {
             builder::Outcome::Sealed(built) => built,
             builder::Outcome::Vetoed { candidate: _, reason } => return Err(format!("vetoed {}", reason.name())),
@@ -161,7 +163,7 @@ impl<'r> Engine<'r> {
         self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
         let encoded = crate::now_ns() - reverted;
         println!(
-            "E\tbuild\t{}\t0x{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}",
+            "E\tbuild\t{}\t0x{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}\treused\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\tunstamped\t{}",
             sealed.number,
             crate::hex(&hash),
             pool.len(),
@@ -170,7 +172,12 @@ impl<'r> Engine<'r> {
             (executed - started) as f64 / 1e6,
             (rooted - executed) as f64 / 1e6,
             encoded as f64 / 1e6,
-            (rooted - started + encoded) as f64 / 1e6
+            (rooted - started + encoded) as f64 / 1e6,
+            self.stash.hits.get(),
+            stats.speculation.planned,
+            stats.speculation.committed,
+            stats.speculation.stale,
+            self.stash.unstamped.get()
         );
         Ok(id)
     }
@@ -232,7 +239,15 @@ impl<'r> Engine<'r> {
         self.head = exec;
         self.head_hash = hash;
         self.payloads.clear();
+        self.stash.entries.borrow_mut().clear();
         Ok(())
+    }
+
+    fn next_timestamp(&self) -> u64 {
+        match self.chain.denim_schedule() {
+            Some(schedule) => schedule.timestamp_parts_for_block(self.head.number + 1).0,
+            None => self.head.timestamp + self.chain.block_time,
+        }
     }
 
     pub fn idle(&mut self) -> Result<(), String> {
@@ -256,7 +271,7 @@ impl<'r> Engine<'r> {
         };
         let system: [&[u8]; 1] = [self.system.as_slice()];
         let attributes = builder::PayloadAttributes {
-            timestamp: self.head.timestamp,
+            timestamp: self.next_timestamp(),
             prev_randao: self.head.prevrandao,
             fee_recipient: self.head.coinbase,
             gas_limit: self.head.gas_limit,
@@ -272,10 +287,10 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
         }
-        let stash = crate::ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
-        let natives = native::BaseNatives::for_chain(self.chain, self.head.timestamp);
+        let natives = native::BaseNatives::for_chain(self.chain, self.next_timestamp());
         let arrivals = self.arrivals;
-        let (outcome, _) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Speculate, &stash, 0)?;
+        let (outcome, _) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0)?;
+        let speculated = crate::now_ns();
         let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
         if let builder::Outcome::Sealed(built) = outcome {
             for account in built.state.accounts.iter() {
@@ -287,6 +302,7 @@ impl<'r> Engine<'r> {
             }
         }
         self.run.roots.hint(&mut self.run.store, touches.as_slice());
+        let hinted = crate::now_ns();
         loop {
             match self.run.store.prefetch_poll(true) {
                 Ok(0) => break,
@@ -295,7 +311,17 @@ impl<'r> Engine<'r> {
             }
         }
         self.warmed = arrivals;
-        println!("E\twarm\t{}\tpool\t{}\ttouches\t{}\ttotal\t{:.3}", self.head.number + 1, pool.len(), touches.len(), (crate::now_ns() - started) as f64 / 1e6);
+        let drained = crate::now_ns();
+        println!(
+            "E\twarm\t{}\tpool\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}",
+            self.head.number + 1,
+            pool.len(),
+            touches.len(),
+            (speculated - started) as f64 / 1e6,
+            (hinted - speculated) as f64 / 1e6,
+            (drained - hinted) as f64 / 1e6,
+            (drained - started) as f64 / 1e6
+        );
         Ok(())
     }
 

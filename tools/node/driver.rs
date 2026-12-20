@@ -892,10 +892,83 @@ enum ShadowMode {
     Speculate,
     Record,
     Replay,
+    Keep,
+    Reuse,
 }
 
 struct ShadowStash {
     entries: std::cell::RefCell<HashMap<B256, executor::Speculation>>,
+    hits: std::cell::Cell<u32>,
+    unstamped: std::cell::Cell<u32>,
+}
+
+impl ShadowStash {
+    fn new() -> ShadowStash {
+        ShadowStash { entries: std::cell::RefCell::new(HashMap::new()), hits: std::cell::Cell::new(0), unstamped: std::cell::Cell::new(0) }
+    }
+}
+
+struct Keeping<'a, P> {
+    inner: P,
+    stash: &'a ShadowStash,
+}
+
+impl<'a, D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder::Speculator<D, N> for Keeping<'a, P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        let speculations = self.inner.speculate(executor, transactions, senders, stats);
+        let mut entries = self.stash.entries.borrow_mut();
+        entries.clear();
+        for (raw, speculation) in transactions.iter().zip(speculations.iter()) {
+            if let Some(speculation) = speculation {
+                entries.insert(keccak::keccak256(raw), speculation.clone());
+            }
+        }
+        speculations
+    }
+}
+
+struct Reusing<'a, P> {
+    inner: P,
+    stash: &'a ShadowStash,
+}
+
+impl<'a, D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder::Speculator<D, N> for Reusing<'a, P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        let mut entries = self.stash.entries.borrow_mut();
+        let mut merged: Vec<Option<executor::Speculation>> = Vec::with_capacity(transactions.len());
+        let mut missed: Vec<usize> = Vec::new();
+        for (at, raw) in transactions.iter().enumerate() {
+            let found = entries.remove(&keccak::keccak256(raw));
+            match &found {
+                Some(speculation) => {
+                    if !speculation.stamp.admits(executor.context()) {
+                        self.stash.unstamped.set(self.stash.unstamped.get() + 1);
+                    }
+                }
+                None => missed.push(at),
+            }
+            merged.push(found);
+        }
+        entries.clear();
+        drop(entries);
+        self.stash.hits.set((transactions.len() - missed.len()) as u32);
+        if missed.len() != 0 {
+            let raws: Vec<&[u8]> = missed.iter().map(|at| transactions[*at]).collect();
+            let wanted: Vec<Address> = missed.iter().map(|at| senders[*at]).collect();
+            for (at, speculation) in missed.iter().zip(self.inner.speculate(executor, raws.as_slice(), wanted.as_slice(), stats)) {
+                merged[*at] = speculation;
+            }
+        }
+        merged
+    }
 }
 
 struct Recording<'a, P> {
@@ -958,6 +1031,8 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
                 ShadowMode::Speculate => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator),
                 ShadowMode::Record => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Recording { inner: speculator, stash }),
                 ShadowMode::Replay => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Replay { stash, budget_percent, late_percent }),
+                ShadowMode::Keep => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Keeping { inner: speculator, stash }),
+                ShadowMode::Reuse => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Reusing { inner: speculator, stash }),
             };
             (result.outcome, result.stats)
         };
@@ -1048,7 +1123,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     };
     let settings = builder::BuildSettings { order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
     let mut warm_nanos: u64 = 0;
-    let stash = ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
+    let stash = ShadowStash::new();
     if warm {
         let warm_started = now_ns();
         let (mut pool, _) = shadow_pool(bodies)?;

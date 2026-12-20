@@ -157,6 +157,7 @@ impl FeeCredits {
     }
 }
 
+#[derive(Clone)]
 pub struct TxOutcome {
     pub success: bool,
     pub gas_used: u64,

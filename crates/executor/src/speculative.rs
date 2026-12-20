@@ -32,6 +32,7 @@ use crate::transaction::FeeCredits;
 use crate::transaction::TxError;
 use crate::transaction::TxOutcome;
 
+#[derive(Clone)]
 pub struct AccountWrite {
     pub address: Address,
     pub balance: Option<U256>,
@@ -55,6 +56,7 @@ pub struct SlotDelta {
     pub delta: U256,
 }
 
+#[derive(Clone)]
 pub struct Speculation {
     pub sender: Option<Address>,
     pub result: Result<TxOutcome, TxError>,

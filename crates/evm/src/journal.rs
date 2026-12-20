@@ -117,6 +117,7 @@ pub struct StorageRead {
     pub value: U256,
 }
 
+#[derive(Clone)]
 pub struct ReadSet {
     pub accounts: Vec<AccountRead>,
     pub storage: Vec<StorageRead>,
