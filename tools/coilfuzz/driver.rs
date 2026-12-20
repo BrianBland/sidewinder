@@ -1,0 +1,357 @@
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use coil::AccountValue;
+use coil::BlockInfo;
+use coil::ChangeSet;
+use coil::Store;
+use u256::U256;
+
+type Slots = BTreeMap<([u8; 32], [u8; 32]), U256>;
+type Accounts = BTreeMap<[u8; 32], AccountValue>;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+
+    fn key(&mut self) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        for chunk in key.chunks_mut(8) {
+            chunk.copy_from_slice(&self.next().to_le_bytes());
+        }
+        key
+    }
+
+    fn word(&mut self) -> U256 {
+        U256([self.next() | 1, if self.below(2) == 0 { 0 } else { self.next() }, 0, 0])
+    }
+}
+
+struct Options {
+    dir: String,
+    seed: u64,
+    blocks: u64,
+    accounts: usize,
+    account_bits: u8,
+    small_bits: u8,
+    pool_pages: usize,
+    sieve: bool,
+    trickle: bool,
+    unwind: bool,
+    reopen: bool,
+}
+
+struct Step {
+    encoded: Vec<u8>,
+    slots: Vec<(([u8; 32], [u8; 32]), Option<U256>)>,
+    accounts: Vec<([u8; 32], Option<AccountValue>)>,
+}
+
+fn info(number: u64) -> BlockInfo {
+    let mut hash = [0u8; 32];
+    hash[..8].copy_from_slice(&number.to_le_bytes());
+    let mut parent = [0u8; 32];
+    parent[..8].copy_from_slice(&number.wrapping_sub(1).to_le_bytes());
+    BlockInfo { number, hash, parent_hash: parent }
+}
+
+fn config(options: &Options, overlay: bool) -> coil::Config {
+    let mut config = coil::Config::new();
+    config.pool_pages = options.pool_pages;
+    config.backing = sysraw::PageBacking::Transparent;
+    config.account_bits = options.account_bits;
+    config.small_bits = options.small_bits;
+    config.hot_account_sets = 1 << 10;
+    config.hot_slot_sets = 1 << 12;
+    config.undo_blocks = 64;
+    config.wal_segment_bytes = 4 << 20;
+    config.checkpoint_dirty_pages = 512;
+    config.checkpoint_background = true;
+    if overlay && options.sieve {
+        config.sieve_bytes = 1 << 20;
+    }
+    config
+}
+
+fn remove(prefix: &str) {
+    let path = std::path::Path::new(prefix);
+    let stem = format!("{}.", path.file_name().unwrap().to_str().unwrap());
+    if let Ok(entries) = std::fs::read_dir(path.parent().unwrap()) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().unwrap_or("").starts_with(&stem) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn slots_of(slots: &Slots, account: &[u8; 32]) -> Vec<([u8; 32], U256)> {
+    slots.range((*account, [0u8; 32])..=(*account, [0xffu8; 32])).map(|(key, value)| (key.1, *value)).collect()
+}
+
+fn check(store: &mut Store, accounts: &Accounts, slots: &Slots, which: &[[u8; 32]], tag: &str) -> bool {
+    let mut ok = true;
+    for account in which.iter() {
+        if store.account_hashed(account).unwrap() != accounts.get(account).copied() {
+            println!("{} account {:02x?} differs", tag, &account[..4]);
+            ok = false;
+        }
+        let mut seen: Vec<([u8; 32], U256)> = Vec::new();
+        store.scan_storage(account, &[0u8; 32], None, |key, value| {
+            seen.push((*key, value));
+            true
+        })
+        .unwrap();
+        let want = slots_of(slots, account);
+        if seen != want {
+            let missing = want.iter().filter(|entry| !seen.contains(entry)).count();
+            let extra = seen.iter().filter(|entry| !want.contains(entry)).count();
+            println!("{} account {:02x?} scan want {} got {} missing {} extra {}", tag, &account[..4], want.len(), seen.len(), missing, extra);
+            ok = false;
+        }
+        for (key, value) in want.iter() {
+            if store.storage_hashed(account, key).unwrap() != *value {
+                println!("{} account {:02x?} slot {:02x?} point read differs", tag, &account[..4], &key[..4]);
+                ok = false;
+                break;
+            }
+        }
+    }
+    ok
+}
+
+fn undo(slots: &mut Slots, accounts: &mut Accounts, steps: &[Step]) {
+    for step in steps.iter().rev() {
+        for (key, value) in step.slots.iter() {
+            match value {
+                Some(value) => slots.insert(*key, *value),
+                None => slots.remove(key),
+            };
+        }
+        for (key, value) in step.accounts.iter() {
+            match value {
+                Some(value) => accounts.insert(*key, *value),
+                None => accounts.remove(key),
+            };
+        }
+    }
+}
+
+fn run(options: &Options) -> u64 {
+    let base = format!("{}/base{}", options.dir, options.seed);
+    let top = format!("{}/top{}", options.dir, options.seed);
+    remove(&base);
+    remove(&top);
+    let mut rng = Rng(options.seed.wrapping_mul(2654435761) | 1);
+    let mut accounts: Accounts = BTreeMap::new();
+    let mut slots: Slots = BTreeMap::new();
+    let mut keys: Vec<[u8; 32]> = (0..options.accounts).map(|_| rng.key()).collect();
+    let growers: Vec<[u8; 32]> = keys[..6].to_vec();
+    let targets = [300u64, 900, 2500, 7500, 12000, 20000];
+    let mut changes = ChangeSet::new();
+    let mut store = Store::create(base.as_bytes(), config(options, false)).unwrap();
+    let mut number = 1u64;
+    for chunk in keys.chunks(400) {
+        changes.clear();
+        for account in chunk.iter() {
+            let value = AccountValue { nonce: 1, balance: U256([rng.next(), 0, 0, 0]), code_hash: rng.key(), storage_root: rng.key() };
+            changes.set_account_hashed(account, &value);
+            accounts.insert(*account, value);
+            let count = if growers.contains(account) { 1 + rng.below(5) } else { rng.below(4) + if rng.below(10) == 0 { rng.below(200) } else { 0 } };
+            for _ in 0..count {
+                let slot = rng.key();
+                let word = rng.word();
+                changes.set_slot_hashed(account, &slot, word);
+                slots.insert((*account, slot), word);
+            }
+        }
+        store.commit(&info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    store.checkpoint().unwrap();
+    store.sync().unwrap();
+    drop(store);
+    let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+    let mut failures = 0u64;
+    if !check(&mut store, &accounts, &slots, &keys, "open") {
+        failures += 1;
+    }
+    let mut history: Vec<Step> = Vec::new();
+    let mut lists: Vec<Vec<u64>> = Vec::new();
+    let mut feed: Vec<u64> = Vec::new();
+    let mut unwinds = 0u64;
+    let mut block = 0u64;
+    while block < options.blocks && failures < 4 {
+        if options.trickle {
+            if block % 50 == 0 {
+                lists.push(store.warm_pages());
+            }
+            if feed.is_empty() && lists.len() > 3 {
+                feed = lists.remove(0);
+            }
+            if !feed.is_empty() {
+                let take = feed.len().min(64);
+                let used = store.prewarm_trickle(&feed[..take], 16).unwrap().max(1).min(feed.len());
+                feed.drain(..used);
+            }
+        }
+        let mut before_slots: HashMap<([u8; 32], [u8; 32]), Option<U256>> = HashMap::new();
+        let mut before_accounts: HashMap<[u8; 32], Option<AccountValue>> = HashMap::new();
+        changes.clear();
+        let mut touched: Vec<[u8; 32]> = Vec::new();
+        for (index, grower) in growers.iter().enumerate() {
+            if rng.below(3) != 0 {
+                continue;
+            }
+            let have = slots_of(&slots, grower);
+            let adds = if (have.len() as u64) < targets[index] { 1 + rng.below(1 + targets[index] / 60) } else { rng.below(10) };
+            let edits = if (have.len() as u64) >= targets[index] { rng.below(12) } else { rng.below(3) };
+            changes.set_account_hashed(grower, &accounts[grower]);
+            for _ in 0..adds {
+                let slot = rng.key();
+                let word = rng.word();
+                before_slots.entry((*grower, slot)).or_insert(slots.get(&(*grower, slot)).copied());
+                changes.set_slot_hashed(grower, &slot, word);
+                slots.insert((*grower, slot), word);
+            }
+            for _ in 0..edits.min(have.len() as u64) {
+                let slot = have[rng.below(have.len() as u64) as usize].0;
+                before_slots.entry((*grower, slot)).or_insert(slots.get(&(*grower, slot)).copied());
+                if block % 2 == 0 {
+                    changes.set_slot_hashed(grower, &slot, U256::ZERO);
+                    slots.remove(&(*grower, slot));
+                } else {
+                    let word = rng.word();
+                    changes.set_slot_hashed(grower, &slot, word);
+                    slots.insert((*grower, slot), word);
+                }
+            }
+            touched.push(*grower);
+        }
+        for _ in 0..rng.below(20) {
+            let account = keys[6 + rng.below(keys.len() as u64 - 6) as usize];
+            before_accounts.entry(account).or_insert(accounts.get(&account).copied());
+            let mut value = accounts[&account];
+            value.nonce += 1;
+            changes.set_account_hashed(&account, &value);
+            accounts.insert(account, value);
+            for _ in 0..rng.below(4) {
+                let existing = slots_of(&slots, &account);
+                let (slot, word) = if !existing.is_empty() && rng.below(2) == 0 {
+                    (existing[rng.below(existing.len() as u64) as usize].0, U256::ZERO)
+                } else {
+                    (rng.key(), rng.word())
+                };
+                before_slots.entry((account, slot)).or_insert(slots.get(&(account, slot)).copied());
+                changes.set_slot_hashed(&account, &slot, word);
+                if word.is_zero() {
+                    slots.remove(&(account, slot));
+                } else {
+                    slots.insert((account, slot), word);
+                }
+            }
+            touched.push(account);
+        }
+        if rng.below(200) == 0 {
+            let account = rng.key();
+            let value = AccountValue { nonce: 0, balance: U256([1, 0, 0, 0]), code_hash: rng.key(), storage_root: rng.key() };
+            before_accounts.insert(account, None);
+            changes.set_account_hashed(&account, &value);
+            accounts.insert(account, value);
+            keys.push(account);
+        }
+        let mut encoded = Vec::new();
+        changes.encode(&mut encoded);
+        store.commit(&info(number), &mut changes).unwrap();
+        number += 1;
+        history.push(Step { encoded, slots: before_slots.into_iter().collect(), accounts: before_accounts.into_iter().collect() });
+        if history.len() > 60 {
+            history.remove(0);
+        }
+        if block % 97 == 0 && !check(&mut store, &accounts, &slots, &touched, &format!("block {}", block)) {
+            failures += 1;
+        }
+        if options.unwind && history.len() > 5 && rng.below(300) == 0 {
+            let depth = 1 + rng.below(history.len() as u64 - 1) as usize;
+            if rng.below(2) == 0 {
+                store.sync().unwrap();
+            }
+            drop(store);
+            store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+            let target = number - 1 - depth as u64;
+            while store.head().number > target {
+                store.unwind().unwrap();
+            }
+            let from = history.len() - depth;
+            let mut old_slots = slots.clone();
+            let mut old_accounts = accounts.clone();
+            undo(&mut old_slots, &mut old_accounts, &history[from..]);
+            let all: Vec<[u8; 32]> = old_accounts.keys().copied().collect();
+            if !check(&mut store, &old_accounts, &old_slots, &all, &format!("unwind {} at block {}", depth, block)) {
+                failures += 1;
+            }
+            for (index, step) in history[from..].iter().enumerate() {
+                changes.clear();
+                changes.decode(&step.encoded).unwrap();
+                store.commit(&info(target + 1 + index as u64), &mut changes).unwrap();
+            }
+            if !check(&mut store, &accounts, &slots, &all, &format!("replay {} at block {}", depth, block)) {
+                failures += 1;
+            }
+            unwinds += 1;
+        }
+        if options.reopen && block % 1000 == 999 {
+            store.sync().unwrap();
+            drop(store);
+            store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+        }
+        block += 1;
+    }
+    if !check(&mut store, &accounts, &slots, &keys, "final") {
+        failures += 1;
+    }
+    let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
+    println!("seed {} blocks {} unwinds {} growers {:?} failures {}", options.seed, block, unwinds, sizes, failures);
+    drop(store);
+    remove(&base);
+    remove(&top);
+    failures
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().collect();
+    let mut values: HashMap<String, String> = HashMap::new();
+    let mut index = 1;
+    while index + 1 < raw.len() {
+        values.insert(raw[index].trim_start_matches("--").to_string(), raw[index + 1].clone());
+        index += 2;
+    }
+    let number = |name: &str, default: u64| values.get(name).map(|value| value.parse().unwrap()).unwrap_or(default);
+    let options = Options {
+        dir: values.get("dir").cloned().unwrap_or("/var/tmp/sw-coilfuzz".to_string()),
+        seed: number("seed", 1),
+        blocks: number("blocks", 6000),
+        accounts: number("accounts", 400) as usize,
+        account_bits: number("account-bits", 8) as u8,
+        small_bits: number("small-bits", 6) as u8,
+        pool_pages: number("pool-pages", 2048) as usize,
+        sieve: number("sieve", 1) == 1,
+        trickle: number("trickle", 1) == 1,
+        unwind: number("unwind", 1) == 1,
+        reopen: number("reopen", 1) == 1,
+    };
+    std::fs::create_dir_all(&options.dir).unwrap();
+    if run(&options) > 0 {
+        std::process::exit(1);
+    }
+}
