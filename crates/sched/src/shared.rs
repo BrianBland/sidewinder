@@ -16,6 +16,8 @@ use evm::FIELD_LIVE;
 use executor::account_read_holds;
 use executor::AccountWrite;
 use executor::FeeCredits;
+use executor::SlotDelta;
+use executor::SlotGuard;
 use u256::U256;
 
 use crate::memory::compose;
@@ -123,8 +125,8 @@ impl Memory {
         match view.value {
             Some(value) => SlotResolution { value, blocker: view.blocker, missing: false },
             None => match base.storage_within(address, key, patience) {
-                Some(value) => SlotResolution { value, blocker: None, missing: false },
-                None => SlotResolution { value: U256::ZERO, blocker: None, missing: true },
+                Some(value) => SlotResolution { value: value.add(view.delta), blocker: view.blocker, missing: false },
+                None => SlotResolution { value: view.delta, blocker: view.blocker, missing: true },
             },
         }
     }
@@ -150,6 +152,7 @@ impl Memory {
         writes: &[AccountWrite],
         codes: &[(B256, Vec<u8>)],
         credits: &[(Address, U256)],
+        deltas: &[SlotDelta],
         locations: &mut Vec<Location>,
     ) -> bool {
         let mut fresh = false;
@@ -184,6 +187,12 @@ impl Memory {
             }
             index += 1;
         }
+        for delta in deltas.iter() {
+            let mut shard = locked(&self.shards[shard_of(&delta.address)]);
+            if shard.delta(tx, round, delta, locations) {
+                fresh = true;
+            }
+        }
         fresh
     }
 
@@ -207,7 +216,7 @@ impl Memory {
         }
     }
 
-    pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, tx: u32, only_blockers: bool) -> Check {
+    pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check {
         let mut unbounded = u32::MAX;
         let mut index: usize = 0;
         while index < reads.accounts.len() {
@@ -235,6 +244,17 @@ impl Memory {
                 return Check::Fails(conflict);
             }
             index += 1;
+        }
+        for guard in guards.iter() {
+            let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut unbounded);
+            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false };
+            match now.blocker {
+                Some(blocker) => return Check::Blocked(blocker, conflict),
+                None => {}
+            }
+            if !only_blockers && !guard.predicate.holds_for(now.value) {
+                return Check::Fails(conflict);
+            }
         }
         Check::Holds
     }

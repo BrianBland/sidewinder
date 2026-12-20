@@ -778,6 +778,10 @@ fn crew_reports_a_panicked_worker_and_replaces_it_for_the_next_block() {
 }
 
 fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -> Vec<u8> {
+    call_tx(nonce, max_fee, to, value, gas, &[])
+}
+
+fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8]) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     rlp::encode_u64(&mut body, chainspec::BASE_MAINNET.chain_id);
     rlp::encode_u64(&mut body, nonce);
@@ -786,7 +790,7 @@ fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -
     rlp::encode_u64(&mut body, gas);
     rlp::encode_bytes(&mut body, to);
     rlp::encode_be_trimmed(&mut body, &value.to_be_bytes());
-    rlp::encode_bytes(&mut body, &[]);
+    rlp::encode_bytes(&mut body, data);
     rlp::encode_list_header(&mut body, 0);
     rlp::encode_u64(&mut body, 0);
     rlp::encode_u64(&mut body, 1);
@@ -942,4 +946,228 @@ fn credits_speculated_against_the_same_base_commit_in_order_unless_the_recipient
         });
     }
     assert_eq!(committed, vec![true, true, true, true, true, true, true, true, false]);
+}
+
+const LEDGER: Address = [0xe0; 20];
+
+#[derive(Clone, Copy)]
+struct Ledger;
+
+fn ledger_key(address: &Address) -> U256 {
+    let mut bytes = [0u8; 32];
+    bytes[12..].copy_from_slice(address);
+    U256::from_be_bytes(&bytes)
+}
+
+fn ledger_store_gas(state: evm::SstoreState, value: U256) -> u64 {
+    if state.present == value {
+        100
+    } else if state.original == state.present {
+        if state.original.is_zero() {
+            20000
+        } else {
+            2900
+        }
+    } else {
+        100
+    }
+}
+
+fn ledger_fail(status: evm::PrecompileStatus, balance: U256) -> evm::PrecompileResult {
+    evm::PrecompileResult { status, gas_used: 1000, output: balance.to_be_bytes().to_vec() }
+}
+
+impl evm::NativeSet for Ledger {
+    fn contains(&self, address: &Address) -> bool {
+        *address == LEDGER
+    }
+
+    fn run<D: evm::Database>(
+        &self,
+        journal: &mut evm::Journal<D>,
+        _env: &evm::Env,
+        _spec: &evm::Spec,
+        call: &evm::NativeCall,
+        input: &[u8],
+    ) -> evm::PrecompileResult {
+        let mut to: Address = [0u8; 20];
+        to.copy_from_slice(&input[12..32]);
+        let amount = U256::from_be_slice(&input[32..64]);
+        let account = journal.load_account(&LEDGER);
+        let from_key = ledger_key(&call.caller);
+        let to_key = ledger_key(&to);
+        let (from_balance, _, from_tag) = journal.sload_traced(account, from_key);
+        let short = from_balance.lt(amount);
+        journal.trace_test(from_tag, evm::Test::Lt, from_balance, evm::Side::Concrete(amount), short);
+        if short {
+            journal.trace_pin(from_tag);
+            return ledger_fail(evm::PrecompileStatus::Revert, from_balance);
+        }
+        let left = from_balance.sub(amount);
+        let mut gas = 1000 + ledger_store_gas(journal.trace_store(account, from_key, left, from_tag), left);
+        let (to_balance, _, to_tag) = journal.sload_traced(account, to_key);
+        let (sum, overflow) = to_balance.overflowing_add(amount);
+        journal.trace_test(to_tag, evm::Test::Gt, to_balance, evm::Side::Concrete(U256::MAX.sub(amount)), overflow);
+        if overflow {
+            return ledger_fail(evm::PrecompileStatus::Failure, U256::ZERO);
+        }
+        gas += ledger_store_gas(journal.trace_store(account, to_key, sum, to_tag), sum);
+        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: gas, output: Vec::new() }
+    }
+}
+
+struct LedgerBlock {
+    state: VectorState,
+    db: InMemoryDb,
+    raws: Vec<Vec<u8>>,
+    senders: Vec<Address>,
+    holders: Vec<Address>,
+}
+
+fn ledger_block() -> LedgerBlock {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let mut db = prestate(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let pool: Address = [0xe1; 20];
+    let fresh: Address = [0xe2; 20];
+    state.accounts.insert(LEDGER, Some(AccountInfo { balance: U256::ZERO, nonce: 1, code_hash: KECCAK_EMPTY }));
+    db.set_account(&LEDGER, U256::ZERO, 1);
+    let fund = |state: &mut VectorState, db: &mut InMemoryDb, holder: &Address, units: u64| {
+        let key = ledger_key(holder);
+        state.storage.insert((LEDGER, key.0), U256::from_u64(units));
+        db.set_storage(&LEDGER, key, U256::from_u64(units));
+    };
+    fund(&mut state, &mut db, &pool, 1000);
+    state.storage.insert((LEDGER, ledger_key(&fresh).0), U256::ZERO);
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let mut raws: Vec<Vec<u8>> = vec![deposit];
+    let mut senders: Vec<Address> = vec![first];
+    let mut holders: Vec<Address> = vec![pool, fresh];
+    let mut index: u8 = 0;
+    while index < 9 {
+        let sender: Address = [0x70 + index; 20];
+        state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+        db.set_account(&sender, ether, 0);
+        fund(&mut state, &mut db, &sender, if index == 8 { 1 } else { 100 });
+        let (to, units) = if index < 6 {
+            (pool, index as u64 + 1)
+        } else if index < 8 {
+            (fresh, 10 + index as u64)
+        } else {
+            (pool, 50)
+        };
+        let mut data = ledger_key(&to).to_be_bytes().to_vec();
+        data.extend_from_slice(&U256::from_u64(units).to_be_bytes());
+        raws.push(call_tx(0, max_fee, &LEDGER, U256::ZERO, 100000, data.as_slice()));
+        senders.push(sender);
+        holders.push(sender);
+        index += 1;
+    }
+    state.accounts.insert(pool, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    db.set_account(&pool, ether, 0);
+    let mut data = ledger_key(&holders[2]).to_be_bytes().to_vec();
+    data.extend_from_slice(&U256::from_u64(1010).to_be_bytes());
+    raws.push(call_tx(0, max_fee, &LEDGER, U256::ZERO, 100000, data.as_slice()));
+    senders.push(pool);
+    LedgerBlock { state, db, raws, senders, holders }
+}
+
+fn ledger_executor<'a>(
+    block: &'a LedgerBlock,
+    input: &'a BlockInput<'a>,
+    natives: &'a Ledger,
+) -> executor::BlockExecutor<'a, crate::ReaderDb<'a, VectorState>, Ledger> {
+    let l1_info = match types::decode(block.raws[0].as_slice()) {
+        Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+        Err(_) => None,
+    };
+    match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&block.state), natives, input, l1_info) {
+        Ok(executor) => executor,
+        Err(_) => panic!("unsupported fork"),
+    }
+}
+
+#[test]
+fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_execution() {
+    let block = ledger_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = Ledger;
+    let lanes = SharedNatives { natives: &natives };
+    let mut serial = ledger_executor(&block, &input, &natives);
+    let mut position: usize = 0;
+    while position < transactions.len() {
+        assert_eq!(serial.execute(transactions[position], Some(&block.senders[position])), Ok(()));
+        position += 1;
+    }
+    let (expected, _) = serial.finish();
+    let (parallel, report) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &lanes, &input, 4) {
+        Ok(done) => done,
+        Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    assert_eq!(parallel.receipts_root, expected.receipts_root);
+    assert_eq!(parallel.gas_used, expected.gas_used);
+    assert_eq!(report.fallbacks, 0);
+    let pool_key = ledger_key(&block.holders[0]);
+    assert!(report.conflicts.iter().all(|conflict| conflict.slot != Some(pool_key)));
+    let mut expected_db = ledger_block().db;
+    let mut parallel_db = ledger_block().db;
+    expected_db.apply(&expected.state);
+    parallel_db.apply(&parallel.state);
+    for holder in block.holders.iter() {
+        let key = ledger_key(holder);
+        assert_eq!(parallel_db.storage_value(&LEDGER, key), expected_db.storage_value(&LEDGER, key));
+    }
+    assert_eq!(parallel_db.storage_value(&LEDGER, pool_key), U256::from_u64(11));
+    assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[2])), U256::from_u64(1109));
+    assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[1])), U256::from_u64(33));
+    assert_eq!(parallel_db.storage_value(&LEDGER, ledger_key(&block.holders[10])), U256::from_u64(1));
+}
+
+#[test]
+fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_balance_breaks() {
+    let block = ledger_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = Ledger;
+    let lanes = SharedNatives { natives: &natives };
+    let mut executor = ledger_executor(&block, &input, &natives);
+    assert_eq!(executor.execute(transactions[0], Some(&block.senders[0])), Ok(()));
+    let mut alone: Vec<executor::Speculation> = Vec::new();
+    for position in 1..11 {
+        let (mut speculations, _) = crate::speculate_all(
+            executor.context(),
+            &block.state,
+            &lanes,
+            &[],
+            &[],
+            &transactions[position..position + 1],
+            Some(&block.senders[position..position + 1]),
+            1,
+        );
+        match speculations.remove(0) {
+            Some(speculation) => alone.push(speculation),
+            None => panic!("speculation tainted"),
+        }
+    }
+    let pool_key = ledger_key(&block.holders[0]);
+    let first = &alone[0];
+    assert!(first.reads.storage.iter().all(|read| read.slot != pool_key));
+    assert!(first.guards.iter().any(|guard| guard.key == pool_key));
+    assert_eq!(first.deltas.iter().filter(|delta| delta.key == pool_key).count(), 1);
+    assert!(first.writes.iter().all(|write| write.storage.iter().all(|(key, _)| *key != pool_key)));
+    assert!(alone[8].deltas.len() == 0 && alone[8].reads.storage.iter().any(|read| read.slot == ledger_key(&block.senders[9])));
+    let mut committed: Vec<bool> = Vec::new();
+    for speculation in alone {
+        committed.push(executor.commit(speculation));
+    }
+    assert_eq!(committed, vec![true, true, true, true, true, true, true, false, true, false]);
 }

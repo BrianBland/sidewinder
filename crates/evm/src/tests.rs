@@ -560,3 +560,140 @@ fn cached_keccak_matches_direct_hashing_under_eviction_and_threads() {
         }
     });
 }
+
+type StoreSeen = [bool; 6];
+
+fn store_seen(state: crate::SstoreState, value: U256) -> StoreSeen {
+    [
+        state.original == state.present,
+        state.present == value,
+        state.original == value,
+        state.original.is_zero(),
+        state.present.is_zero(),
+        value.is_zero(),
+    ]
+}
+
+const SCRIPT_OWNER: crate::Address = [0x5c; 20];
+
+fn script_keys() -> [U256; 5] {
+    [U256::from_u64(1), U256::from_u64(2), U256::from_u64(3), U256::from_u64(4), U256::from_u64(5)]
+}
+
+fn script_db(bases: &[U256; 5]) -> crate::InMemoryDb {
+    let mut db = crate::InMemoryDb::new();
+    db.set_account(&SCRIPT_OWNER, U256::ZERO, 1);
+    let keys = script_keys();
+    for at in 0..5 {
+        db.set_storage(&SCRIPT_OWNER, keys[at], bases[at]);
+    }
+    db
+}
+
+fn run_script(journal: &mut crate::Journal<crate::InMemoryDb>) -> (Vec<StoreSeen>, U256, [U256; 5]) {
+    let keys = script_keys();
+    let account = journal.load_account(&SCRIPT_OWNER);
+    let mut seen: Vec<StoreSeen> = Vec::new();
+    let (a, _, ta) = journal.sload_traced(account, keys[0]);
+    seen.push(store_seen(journal.trace_store(account, keys[0], a.sub(U256::from_u64(3)), ta), a.sub(U256::from_u64(3))));
+    let (a, _, ta) = journal.sload_traced(account, keys[0]);
+    seen.push(store_seen(journal.trace_store(account, keys[0], a.add(U256::from_u64(5)), ta), a.add(U256::from_u64(5))));
+    let (b, _, tb) = journal.sload_traced(account, keys[1]);
+    let seven = U256::from_u64(7);
+    let nine = U256::from_u64(9);
+    seen.push(store_seen(journal.trace_store(account, keys[1], seven, crate::TAG_CONCRETE), seven));
+    seen.push(store_seen(journal.trace_store(account, keys[1], nine, crate::TAG_CONCRETE), nine));
+    seen.push(store_seen(journal.trace_store(account, keys[1], b.add(U256::ONE), tb), b.add(U256::ONE)));
+    let (c, _, tc) = journal.sload_traced(account, keys[2]);
+    let checkpoint = journal.checkpoint();
+    let six = U256::from_u64(6);
+    seen.push(store_seen(journal.trace_store(account, keys[2], six, crate::TAG_CONCRETE), six));
+    journal.revert(checkpoint);
+    let (c, _, tc) = journal.sload_traced(account, keys[2]);
+    seen.push(store_seen(journal.trace_store(account, keys[2], c.sub(U256::ONE), tc), c.sub(U256::ONE)));
+    let (_, _, _) = journal.sload_traced(account, keys[3]);
+    let four = U256::from_u64(4);
+    seen.push(store_seen(journal.trace_store(account, keys[3], six, crate::TAG_CONCRETE), six));
+    seen.push(store_seen(journal.sstore(account, keys[3], four), four));
+    let (e, _) = journal.sload(account, keys[4]);
+    let (e, _, te) = journal.sload_traced(account, keys[4]);
+    seen.push(store_seen(journal.trace_store(account, keys[4], e.add(U256::ONE), te), e.add(U256::ONE)));
+    let mut finals = [U256::ZERO; 5];
+    for at in 0..5 {
+        let position = journal.account(account).slot_index[&keys[at].0] as usize;
+        finals[at] = journal.account(account).slots[position].present;
+    }
+    (seen, e, finals)
+}
+
+fn admitted(base: U256, predicates: &[crate::Predicate]) -> Vec<U256> {
+    let mut candidates: Vec<U256> = vec![
+        U256::ZERO,
+        U256::ONE,
+        U256::MAX,
+        base.add(U256::ONE),
+        base.sub(U256::ONE),
+        base.add(base),
+        base.add(U256([0, 1, 0, 0])),
+    ];
+    for at in 0..12u64 {
+        candidates.push(U256::from_u64(at));
+    }
+    for predicate in predicates.iter() {
+        let edge = predicate.operand.sub(predicate.offset);
+        candidates.push(edge.sub(U256::ONE));
+        candidates.push(edge);
+        candidates.push(edge.add(U256::ONE));
+        candidates.push(U256::ZERO.sub(predicate.offset));
+    }
+    candidates.retain(|candidate| *candidate != base && predicates.iter().all(|predicate| predicate.holds_for(*candidate)));
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.dedup();
+    candidates
+}
+
+#[test]
+fn traced_storage_symbols_keep_every_sstore_comparison_and_final_value_for_admitted_bases() {
+    let bases: [[U256; 5]; 5] = [
+        [U256::from_u64(10), U256::from_u64(5), U256::from_u64(4), U256::from_u64(8), U256::from_u64(3)],
+        [U256::from_u64(3), U256::from_u64(7), U256::from_u64(1), U256::from_u64(4), U256::ZERO],
+        [U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO],
+        [U256::MAX, U256::from_u64(9), U256::MAX, U256::ONE, U256::MAX],
+        [U256::from_u64(2), U256::from_u64(8), U256::from_u64(2), U256::ZERO, U256::from_u64(6)],
+    ];
+    let mut checked: usize = 0;
+    let mut failures: Vec<(usize, usize, U256)> = Vec::new();
+    for (row, base) in bases.iter().enumerate() {
+        let mut traced = crate::Journal::new(script_db(base));
+        traced.set_tracing(true);
+        let (seen, read, finals) = run_script(&mut traced);
+        assert!(traced.symbols()[3].pinned);
+        assert_eq!(traced.symbols().len(), 4);
+        for (at, symbol) in traced.symbols().iter().enumerate() {
+            if symbol.pinned {
+                continue;
+            }
+            let id = (at + 1) as u32;
+            let slot = &traced.account(symbol.account).slots[symbol.slot];
+            let symbolic = slot.tag == id;
+            let predicates: Vec<crate::Predicate> = traced.predicates().iter().filter(|p| p.symbol == id).copied().collect();
+            let which = script_keys().iter().position(|key| *key == symbol.key).unwrap();
+            for candidate in admitted(symbol.value, predicates.as_slice()) {
+                let mut moved = *base;
+                moved[which] = candidate;
+                let mut plain = crate::Journal::new(script_db(&moved));
+                let (again, read_again, after) = run_script(&mut plain);
+                let mut expected = finals;
+                if symbolic {
+                    expected[which] = candidate.add(finals[which].sub(symbol.value));
+                }
+                if again != seen || read_again != read || after != expected {
+                    failures.push((row, which, candidate));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(failures, Vec::new());
+    assert!(checked > 60, "checked {}", checked);
+}

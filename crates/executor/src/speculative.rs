@@ -7,6 +7,7 @@ use evm::Database;
 use evm::Journal;
 use evm::Machine;
 use evm::NativeSet;
+use evm::Predicate;
 use evm::ReadSet;
 use evm::B256;
 use evm::FIELD_BALANCE;
@@ -32,6 +33,20 @@ pub struct AccountWrite {
     pub storage: Vec<(U256, U256)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotGuard {
+    pub address: Address,
+    pub key: U256,
+    pub predicate: Predicate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotDelta {
+    pub address: Address,
+    pub key: U256,
+    pub delta: U256,
+}
+
 pub struct Speculation {
     pub sender: Option<Address>,
     pub result: Result<TxOutcome, TxError>,
@@ -41,6 +56,8 @@ pub struct Speculation {
     pub reads: ReadSet,
     pub writes: Vec<AccountWrite>,
     pub credits: Vec<(Address, U256)>,
+    pub guards: Vec<SlotGuard>,
+    pub deltas: Vec<SlotDelta>,
     pub codes: Vec<(B256, Vec<u8>)>,
 }
 
@@ -146,6 +163,71 @@ pub fn capture_writes<D: Database>(
     writes
 }
 
+pub fn fold_symbols<D: Database>(
+    journal: &Journal<D>,
+    writes: &mut Vec<AccountWrite>,
+    reads: &mut ReadSet,
+) -> (Vec<SlotGuard>, Vec<SlotDelta>) {
+    let mut guards: Vec<SlotGuard> = Vec::new();
+    let mut deltas: Vec<SlotDelta> = Vec::new();
+    let symbols = journal.symbols();
+    let predicates = journal.predicates();
+    let mut index: usize = 0;
+    while index < symbols.len() {
+        let symbol = symbols[index];
+        let id = (index + 1) as u32;
+        let account = journal.account(symbol.account);
+        index += 1;
+        if symbol.pinned || account.storage_cleared {
+            continue;
+        }
+        reads.storage.retain(|read| !(read.address == symbol.address && read.slot == symbol.key));
+        for predicate in predicates.iter() {
+            if predicate.symbol == id {
+                guards.push(SlotGuard { address: symbol.address, key: symbol.key, predicate: *predicate });
+            }
+        }
+        let slot = &account.slots[symbol.slot];
+        if slot.tag != id {
+            continue;
+        }
+        for write in writes.iter_mut() {
+            if write.address == symbol.address {
+                write.storage.retain(|(key, _)| *key != symbol.key);
+            }
+        }
+        let delta = slot.present.sub(symbol.value);
+        if !delta.is_zero() {
+            deltas.push(SlotDelta { address: symbol.address, key: symbol.key, delta });
+        }
+    }
+    if deltas.len() != 0 {
+        writes.retain(|write| {
+            write.cleared || write.storage.len() != 0 || write.balance.is_some() || write.nonce.is_some() || write.code.is_some()
+        });
+    }
+    (guards, deltas)
+}
+
+pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) -> bool {
+    for guard in guards.iter() {
+        let account = journal.load_account(&guard.address);
+        let (value, _) = journal.sload(account, guard.key);
+        if !guard.predicate.holds_for(value) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn apply_deltas<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) {
+    for delta in deltas.iter() {
+        let account = journal.load_account(&delta.address);
+        let (value, _) = journal.sload(account, delta.key);
+        let _ = journal.sstore(account, delta.key, value.add(delta.delta));
+    }
+}
+
 pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool {
     let mut index: usize = 0;
     while index < reads.accounts.len() {
@@ -242,6 +324,8 @@ pub fn speculate<D: Database, N: NativeSet>(
                     reads: empty,
                     writes: Vec::new(),
                     credits: Vec::new(),
+                    guards: Vec::new(),
+                    deltas: Vec::new(),
                     codes: Vec::new(),
                 },
                 db,
@@ -265,6 +349,8 @@ pub fn speculate<D: Database, N: NativeSet>(
                     reads: empty,
                     writes: Vec::new(),
                     credits: Vec::new(),
+                    guards: Vec::new(),
+                    deltas: Vec::new(),
                     codes: Vec::new(),
                 },
                 db,
@@ -272,6 +358,7 @@ pub fn speculate<D: Database, N: NativeSet>(
         }
     };
     let mut journal = Journal::new(db);
+    journal.set_tracing(true);
     let block_gas = context.block.gas_limit;
     let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true);
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
@@ -286,7 +373,11 @@ pub fn speculate<D: Database, N: NativeSet>(
         }
         Err(error) => Err(error),
     };
-    let reads = journal.take_read_set();
+    let mut reads = journal.take_read_set();
+    let (guards, deltas) = match &result {
+        Ok(_) => fold_symbols(&journal, &mut writes, &mut reads),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
     (
         Speculation {
             sender: Some(sender),
@@ -297,6 +388,8 @@ pub fn speculate<D: Database, N: NativeSet>(
             reads,
             writes,
             credits,
+            guards,
+            deltas,
             codes,
         },
         journal.into_db(),

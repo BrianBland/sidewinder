@@ -1,3 +1,5 @@
+use evm::Side;
+use evm::Test;
 use evm::{Address, Database};
 use u256::U256;
 
@@ -264,18 +266,22 @@ impl Token {
     }
 
     fn move_balance<D: Database>(&self, ctx: &mut Ctx<D>, from: &Address, to: &Address, amount: U256) -> Res<()> {
-        let from_balance = self.load(ctx, balance_slot(from))?;
-        if from_balance.lt(amount) {
+        let (from_balance, from_tag) = ctx.sload_traced(&self.address, balance_slot(from))?;
+        let short = from_balance.lt(amount);
+        ctx.journal.trace_test(from_tag, Test::Lt, from_balance, Side::Concrete(amount), short);
+        if short {
+            ctx.journal.trace_pin(from_tag);
             let words = [address_word(from), u256_word(from_balance), u256_word(amount)];
             return Err(revert_with(sig::E_INSUFFICIENT_BALANCE, &words));
         }
-        self.store(ctx, balance_slot(from), from_balance.sub(amount))?;
-        let to_balance = self.load(ctx, balance_slot(to))?;
+        ctx.sstore_traced(&self.address, balance_slot(from), from_balance.sub(amount), from_tag)?;
+        let (to_balance, to_tag) = ctx.sload_traced(&self.address, balance_slot(to))?;
         let (new_to_balance, overflow) = to_balance.overflowing_add(amount);
+        ctx.journal.trace_test(to_tag, Test::Gt, to_balance, Side::Concrete(U256::MAX.sub(amount)), overflow);
         if overflow {
             return Err(Fail::Panic(PANIC_UNDER_OVERFLOW));
         }
-        self.store(ctx, balance_slot(to), new_to_balance)?;
+        ctx.sstore_traced(&self.address, balance_slot(to), new_to_balance, to_tag)?;
         self.emit_transfer(ctx, from, to, amount)
     }
 

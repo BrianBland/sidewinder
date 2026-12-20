@@ -5,6 +5,7 @@ pub struct Entry {
     pub tx: u32,
     pub round: u32,
     pub estimate: bool,
+    pub delta: bool,
     pub value: U256,
 }
 
@@ -49,8 +50,16 @@ impl Versions {
     }
 
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool {
+        self.insert(Entry { tx, round, estimate: false, delta: false, value })
+    }
+
+    pub fn put_delta(&mut self, tx: u32, round: u32, delta: U256) -> bool {
+        self.insert(Entry { tx, round, estimate: false, delta: true, value: delta })
+    }
+
+    fn insert(&mut self, entry: Entry) -> bool {
+        let tx = entry.tx;
         let position = self.lower_bound(tx);
-        let entry = Entry { tx, round, estimate: false, value };
         if position < self.entries.len() && self.entries[position].tx == tx {
             self.entries[position] = entry;
             return false;

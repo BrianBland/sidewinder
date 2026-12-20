@@ -130,7 +130,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
     let known_sender = {
         let slot = locked(&shared.board.slots[tx as usize]);
         let blocked = match &slot.speculation {
-            Some(previous) => match shared.board.memory.check(shared.base, &previous.reads, version, true) {
+            Some(previous) => match shared.board.memory.check(shared.base, &previous.reads, previous.guards.as_slice(), version, true) {
                 Check::Blocked(blocker, _) => Some(blocker),
                 _ => None,
             },
@@ -188,6 +188,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             speculation.writes.as_slice(),
             speculation.codes.as_slice(),
             credits.as_slice(),
+            speculation.deltas.as_slice(),
             &mut locations,
         );
         shared.board.memory.sweep(version, incarnation, slot.locations.as_slice());
@@ -210,7 +211,10 @@ fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
             continue;
         }
         match conflict.slot {
-            Some(slot) => return write.storage.iter().any(|(written, _)| *written == slot),
+            Some(slot) => {
+                return write.storage.iter().any(|(written, _)| *written == slot)
+                    || speculation.deltas.iter().any(|delta| delta.address == conflict.address && delta.key == slot)
+            }
             None => return write.balance.is_some() && (conflict.fields & !evm::FIELD_BALANCE & !evm::FIELD_CODE) == 0,
         }
     }
@@ -222,7 +226,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
     let _ = shared.board.validations.fetch_add(1, Ordering::Relaxed);
     let slot = locked(&shared.board.slots[tx as usize]);
     let verdict = match &slot.speculation {
-        Some(speculation) => shared.board.memory.check(shared.base, &speculation.reads, version, false),
+        Some(speculation) => shared.board.memory.check(shared.base, &speculation.reads, speculation.guards.as_slice(), version, false),
         None => Check::Holds,
     };
     let conflict = match verdict {
@@ -384,7 +388,7 @@ impl Board {
     ) -> Board {
         let memory = Memory::new();
         let mut ignored: Vec<Location> = Vec::new();
-        let _ = memory.record(0, 0, overlay, overlay_codes, &[], &mut ignored);
+        let _ = memory.record(0, 0, overlay, overlay_codes, &[], &[], &mut ignored);
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
         let mut index: usize = 0;
         while index < count {

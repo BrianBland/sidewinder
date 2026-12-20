@@ -9,13 +9,81 @@ pub const FIELD_NONCE: u8 = 2;
 pub const FIELD_CODE: u8 = 4;
 pub const FIELD_ALL: u8 = 7;
 pub const FIELD_LIVE: u8 = 8;
+pub const TAG_NONE: u32 = 0;
+pub const TAG_CONCRETE: u32 = u32::MAX;
+const TAG_OVERWRITTEN: u32 = 1 << 31;
+
+fn origin_of(tag: u32) -> u32 {
+    if tag == TAG_CONCRETE {
+        TAG_NONE
+    } else {
+        tag & !TAG_OVERWRITTEN
+    }
+}
+
+fn overwritten(symbol: u32) -> u32 {
+    if symbol == TAG_NONE {
+        TAG_CONCRETE
+    } else {
+        symbol | TAG_OVERWRITTEN
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Test {
+    Lt,
+    Gt,
+    Eq,
+    IsZero,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Predicate {
+    pub symbol: u32,
+    pub test: Test,
+    pub offset: U256,
+    pub operand: U256,
+    pub same: bool,
+    pub holds: bool,
+}
+
+impl Predicate {
+    pub fn holds_for(&self, base: U256) -> bool {
+        let x = base.add(self.offset);
+        let y = if self.same { base.add(self.operand) } else { self.operand };
+        let result = match self.test {
+            Test::Lt => x.lt(y),
+            Test::Gt => y.lt(x),
+            Test::Eq => x == y,
+            Test::IsZero => x.is_zero(),
+        };
+        result == self.holds
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Symbol {
+    pub account: usize,
+    pub slot: usize,
+    pub address: Address,
+    pub key: U256,
+    pub value: U256,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Affine(U256),
+    Concrete(U256),
+}
 
 pub struct Slot {
     pub key: U256,
     pub db_value: U256,
     pub original: U256,
     pub present: U256,
-    pub accessed_tx: u64,
+    pub accessed_tx: u32,
+    pub tag: u32,
 }
 
 pub struct Account {
@@ -86,7 +154,7 @@ enum Undo {
     Balance { account: usize, previous: U256 },
     Nonce { account: usize, previous: u64 },
     Code { account: usize, previous_hash: B256, previous_code: Option<Rc<Bytecode>> },
-    Storage { account: usize, slot: usize, previous: U256 },
+    Storage { account: usize, slot: usize, previous: U256, previous_tag: u32 },
     Transient { address: Address, key: [u64; 4], previous: U256 },
     Touched { account: usize },
     Created { account: usize, previous_created_tx: u64, previous_storage_cleared: bool },
@@ -103,6 +171,9 @@ pub struct Journal<D> {
     reads: ReadSet,
     tx: u64,
     empty_code: Rc<Bytecode>,
+    tracing: bool,
+    symbols: Vec<Symbol>,
+    predicates: Vec<Predicate>,
 }
 
 impl<D: Database> Journal<D> {
@@ -117,6 +188,9 @@ impl<D: Database> Journal<D> {
             reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
             tx: 1,
             empty_code: Rc::new(Bytecode::empty()),
+            tracing: false,
+            symbols: Vec::new(),
+            predicates: Vec::new(),
         }
     }
 
@@ -349,6 +423,10 @@ impl<D: Database> Journal<D> {
         }
         let mut index: usize = 0;
         while index < self.accounts[account].slots.len() {
+            if self.tracing {
+                let tag = self.accounts[account].slots[index].tag;
+                self.trace_pin(tag);
+            }
             if !self.accounts[account].slots[index].present.is_zero() {
                 return true;
             }
@@ -397,17 +475,18 @@ impl<D: Database> Journal<D> {
             original: value,
             present: value,
             accessed_tx: 0,
+            tag: TAG_NONE,
         });
         self.accounts[account].slot_index.insert(key.0, position as u32);
         position
     }
 
     fn warm_slot_at(&mut self, account: usize, slot: usize) -> bool {
-        if self.accounts[account].slots[slot].accessed_tx == self.tx {
+        if self.accounts[account].slots[slot].accessed_tx == self.tx as u32 {
             return false;
         }
         let present = self.accounts[account].slots[slot].present;
-        self.accounts[account].slots[slot].accessed_tx = self.tx;
+        self.accounts[account].slots[slot].accessed_tx = self.tx as u32;
         self.accounts[account].slots[slot].original = present;
         self.undo.push(Undo::SlotWarmed { account, slot });
         true
@@ -416,20 +495,183 @@ impl<D: Database> Journal<D> {
     pub fn sload(&mut self, account: usize, key: U256) -> (U256, bool) {
         let slot = self.slot_position(account, key);
         let cold = self.warm_slot_at(account, slot);
+        if self.tracing {
+            self.observe_slot(account, slot);
+        }
         (self.accounts[account].slots[slot].present, cold)
+    }
+
+    #[inline(never)]
+    fn observe_slot(&mut self, account: usize, slot: usize) {
+        let tag = self.accounts[account].slots[slot].tag;
+        if tag == TAG_NONE {
+            self.accounts[account].slots[slot].tag = TAG_CONCRETE;
+        } else {
+            self.trace_pin(tag);
+        }
+    }
+
+    pub fn sload_traced(&mut self, account: usize, key: U256) -> (U256, bool, u32) {
+        let slot = self.slot_position(account, key);
+        let cold = self.warm_slot_at(account, slot);
+        let mut tag = TAG_NONE;
+        if self.tracing {
+            let _ = self.symbol_at(account, slot);
+            let current = self.accounts[account].slots[slot].tag;
+            if (current & TAG_OVERWRITTEN) == 0 {
+                tag = current;
+            }
+        }
+        (self.accounts[account].slots[slot].present, cold, tag)
+    }
+
+    pub fn set_tracing(&mut self, on: bool) {
+        self.tracing = on;
+    }
+
+    pub fn tracing(&self) -> bool {
+        self.tracing
     }
 
     pub fn sstore(&mut self, account: usize, key: U256, value: U256) -> SstoreState {
         let slot = self.slot_position(account, key);
+        if self.tracing {
+            return self.store_concrete(account, slot, value);
+        }
         let cold = self.warm_slot_at(account, slot);
         let original = self.accounts[account].slots[slot].original;
         let present = self.accounts[account].slots[slot].present;
         if present != value {
             self.touch(account);
-            self.undo.push(Undo::Storage { account, slot, previous: present });
+            let previous_tag = self.accounts[account].slots[slot].tag;
+            self.undo.push(Undo::Storage { account, slot, previous: present, previous_tag });
             self.accounts[account].slots[slot].present = value;
         }
         SstoreState { original, present, cold }
+    }
+
+    #[inline(never)]
+    fn store_concrete(&mut self, account: usize, slot: usize, value: U256) -> SstoreState {
+        let tag = self.accounts[account].slots[slot].tag;
+        let symbol = origin_of(tag);
+        self.trace_pin(symbol);
+        self.store_at(account, slot, value, overwritten(symbol))
+    }
+
+    fn store_at(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState {
+        let cold = self.warm_slot_at(account, slot);
+        let original = self.accounts[account].slots[slot].original;
+        let present = self.accounts[account].slots[slot].present;
+        let previous_tag = self.accounts[account].slots[slot].tag;
+        if present != value {
+            self.touch(account);
+        }
+        if present != value || previous_tag != tag {
+            self.undo.push(Undo::Storage { account, slot, previous: present, previous_tag });
+            self.accounts[account].slots[slot].present = value;
+            self.accounts[account].slots[slot].tag = tag;
+        }
+        SstoreState { original, present, cold }
+    }
+
+    pub fn symbols(&self) -> &[Symbol] {
+        self.symbols.as_slice()
+    }
+
+    pub fn predicates(&self) -> &[Predicate] {
+        self.predicates.as_slice()
+    }
+
+    fn symbol_at(&mut self, account: usize, slot: usize) -> u32 {
+        let tag = self.accounts[account].slots[slot].tag;
+        if tag != TAG_NONE {
+            return origin_of(tag);
+        }
+        if self.accounts[account].storage_cleared {
+            self.accounts[account].slots[slot].tag = TAG_CONCRETE;
+            return TAG_NONE;
+        }
+        self.symbols.push(Symbol {
+            account,
+            slot,
+            address: self.accounts[account].address,
+            key: self.accounts[account].slots[slot].key,
+            value: self.accounts[account].slots[slot].present,
+            pinned: false,
+        });
+        let symbol = self.symbols.len() as u32;
+        self.accounts[account].slots[slot].tag = symbol;
+        symbol
+    }
+
+    pub fn trace_pin(&mut self, tag: u32) {
+        if tag != TAG_NONE && (tag & TAG_OVERWRITTEN) == 0 {
+            self.symbols[(tag - 1) as usize].pinned = true;
+        }
+    }
+
+    pub fn trace_live(&self, tag: u32) -> bool {
+        tag != TAG_NONE && (tag & TAG_OVERWRITTEN) == 0 && !self.symbols[(tag - 1) as usize].pinned
+    }
+
+    pub fn trace_test(&mut self, symbol: u32, test: Test, x: U256, y: Side, holds: bool) {
+        if !self.trace_live(symbol) {
+            return;
+        }
+        let base = self.symbols[(symbol - 1) as usize].value;
+        let (operand, same) = match y {
+            Side::Affine(value) => (value.sub(base), true),
+            Side::Concrete(value) => (value, false),
+        };
+        self.predicates.push(Predicate { symbol, test, offset: x.sub(base), operand, same, holds });
+    }
+
+    fn trace_equal(&mut self, symbol: u32, left: Side, right: Side) {
+        match (left, right) {
+            (Side::Affine(x), Side::Concrete(y)) | (Side::Concrete(y), Side::Affine(x)) => {
+                self.trace_test(symbol, Test::Eq, x, Side::Concrete(y), x == y);
+            }
+            _ => {}
+        }
+    }
+
+    fn trace_zero(&mut self, symbol: u32, side: Side) {
+        match side {
+            Side::Affine(x) => self.trace_test(symbol, Test::IsZero, x, Side::Concrete(U256::ZERO), x.is_zero()),
+            Side::Concrete(_) => {}
+        }
+    }
+
+    pub fn trace_store(&mut self, account: usize, key: U256, value: U256, value_tag: u32) -> SstoreState {
+        let slot = self.slot_position(account, key);
+        if !self.tracing {
+            let tag = self.accounts[account].slots[slot].tag;
+            return self.store_at(account, slot, value, tag);
+        }
+        let symbol = self.symbol_at(account, slot);
+        let original = self.accounts[account].slots[slot].original;
+        let present = self.accounts[account].slots[slot].present;
+        let present_tag = self.accounts[account].slots[slot].tag;
+        if self.trace_live(symbol) {
+            if self.symbols[(symbol - 1) as usize].value != original {
+                self.trace_pin(symbol);
+            } else {
+                let original_side = Side::Affine(original);
+                let present_side = if present_tag == symbol { Side::Affine(present) } else { Side::Concrete(present) };
+                let value_side = if value_tag == symbol { Side::Affine(value) } else { Side::Concrete(value) };
+                self.trace_equal(symbol, present_side, value_side);
+                self.trace_equal(symbol, original_side, value_side);
+                self.trace_zero(symbol, present_side);
+                self.trace_zero(symbol, value_side);
+            }
+        }
+        let tag = if value_tag == symbol && self.trace_live(symbol) {
+            symbol
+        } else {
+            self.trace_pin(value_tag);
+            overwritten(symbol)
+        };
+        self.store_at(account, slot, value, tag)
     }
 
     pub fn tload(&self, address: &Address, key: U256) -> U256 {
@@ -508,7 +750,8 @@ impl<D: Database> Journal<D> {
                 self.accounts[account].info.code_hash = previous_hash;
                 self.accounts[account].code = previous_code;
             }
-            Undo::Storage { account, slot, previous } => {
+            Undo::Storage { account, slot, previous, previous_tag } => {
+                self.accounts[account].slots[slot].tag = previous_tag;
                 self.accounts[account].slots[slot].present = previous;
             }
             Undo::Transient { address, key, previous } => {

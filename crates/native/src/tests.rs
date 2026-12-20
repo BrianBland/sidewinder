@@ -94,7 +94,62 @@ fn settled_gas(standard: u64, floor: u64, native_gas: u64, refund_counter: i64) 
     used
 }
 
+struct Observed {
+    success: bool,
+    output: Vec<u8>,
+    gas: u64,
+    logs: Vec<evm::Log>,
+}
+
 fn run_vector(journal: &mut Journal<InMemoryDb>, config: &ChainConfig, spec: &Spec, vector: &TxVector) -> u8 {
+    let observed = execute_vector(journal, config, spec, vector);
+    problems_of(&observed, vector)
+}
+
+fn problems_of(observed: &Observed, vector: &TxVector) -> u8 {
+    let mut problems: u8 = 0;
+    if observed.success != vector.success {
+        problems |= 1;
+    }
+    let expected_output = unhex(vector.output);
+    if !same(observed.output.as_slice(), expected_output.as_slice()) {
+        problems |= 2;
+    }
+    if vector.mode == MODE_CALL && observed.gas != vector.gas_used {
+        problems |= 4;
+    }
+    let logs = &observed.logs;
+    if observed.success {
+        if logs.len() != vector.logs.len() {
+            problems |= 8;
+        } else {
+            let mut at: usize = 0;
+            while at < logs.len() {
+                let expected = &vector.logs[at];
+                let data = unhex(expected.data);
+                if logs[at].address != expected.address || !same(logs[at].data.as_slice(), data.as_slice()) {
+                    problems |= 8;
+                }
+                if logs[at].topic_count != expected.topics.len() {
+                    problems |= 8;
+                } else {
+                    let mut topic: usize = 0;
+                    while topic < expected.topics.len() {
+                        let wanted = unhex(expected.topics[topic]);
+                        if !same(&logs[at].topics[topic], wanted.as_slice()) {
+                            problems |= 8;
+                        }
+                        topic += 1;
+                    }
+                }
+                at += 1;
+            }
+        }
+    }
+    problems
+}
+
+fn execute_vector(journal: &mut Journal<InMemoryDb>, config: &ChainConfig, spec: &Spec, vector: &TxVector) -> Observed {
     let env = env_for(vector.block, &vector.from);
     let natives = BaseNatives::for_chain(config, env.block.timestamp);
     let input = unhex(vector.input);
@@ -142,57 +197,118 @@ fn run_vector(journal: &mut Journal<InMemoryDb>, config: &ChainConfig, spec: &Sp
         NativeStatus::Success => true,
         _ => false,
     };
-    let mut problems: u8 = 0;
-    if success != vector.success {
-        problems |= 1;
-    }
-    let expected_output = unhex(vector.output);
-    if !same(outcome.output.as_slice(), expected_output.as_slice()) {
-        problems |= 2;
-    }
-    if vector.mode == MODE_CALL {
-        let native_gas = match outcome.status {
-            NativeStatus::OutOfGas => request.gas_limit,
-            NativeStatus::Fatal => request.gas_limit,
-            _ => outcome.gas_used,
-        };
-        if settled_gas(intrinsic.standard, intrinsic.floor, native_gas, outcome.gas_refund) != vector.gas_used {
-            problems |= 4;
-        }
-    }
+    let native_gas = match outcome.status {
+        NativeStatus::OutOfGas => request.gas_limit,
+        NativeStatus::Fatal => request.gas_limit,
+        _ => outcome.gas_used,
+    };
+    let gas = settled_gas(intrinsic.standard, intrinsic.floor, native_gas, outcome.gas_refund);
     if !success {
         journal.revert(checkpoint);
     }
     let logs = journal.take_logs();
-    if success {
-        if logs.len() != vector.logs.len() {
-            problems |= 8;
-        } else {
-            let mut at: usize = 0;
-            while at < logs.len() {
-                let expected = &vector.logs[at];
-                let data = unhex(expected.data);
-                if logs[at].address != expected.address || !same(logs[at].data.as_slice(), data.as_slice()) {
+    journal.end_tx();
+    Observed { success, output: outcome.output, gas, logs }
+}
+
+fn perturbations(base: U256, predicates: &[evm::Predicate]) -> Vec<U256> {
+    let mut candidates: Vec<U256> = vec![
+        U256::ZERO,
+        U256::ONE,
+        U256::MAX,
+        base.add(U256::ONE),
+        base.sub(U256::ONE),
+        base.add(base),
+        base.add(U256::from_u64(1_000_000_007)),
+        base.shr_bits(1),
+        base.add(U256([0, 1, 0, 0])),
+    ];
+    for predicate in predicates.iter() {
+        if predicate.same {
+            continue;
+        }
+        let edge = predicate.operand.sub(predicate.offset);
+        candidates.push(edge.sub(U256::ONE));
+        candidates.push(edge);
+        candidates.push(edge.add(U256::ONE));
+        let zero = U256::ZERO.sub(predicate.offset);
+        candidates.push(zero);
+        candidates.push(zero.add(U256::ONE));
+    }
+    candidates.retain(|candidate| *candidate != base && predicates.iter().all(|predicate| predicate.holds_for(*candidate)));
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.dedup();
+    candidates
+}
+
+#[test]
+fn traced_slot_symbols_reproduce_every_outcome_for_any_base_their_predicates_admit() {
+    let config = &chainspec::BASE_MAINNET;
+    let spec = Spec::base_current();
+    let mut db = prestate_db();
+    let mut failures: Vec<(usize, u8)> = Vec::new();
+    let mut checked: usize = 0;
+    let mut moved: usize = 0;
+    let mut index: usize = 0;
+    while index < TXS.len() {
+        let vector = &TXS[index];
+        let mut traced = Journal::new(db);
+        traced.set_tracing(true);
+        let observed = execute_vector(&mut traced, config, &spec, vector);
+        if problems_of(&observed, vector) != 0 {
+            failures.push((index, 16));
+        }
+        let mut symbols: Vec<(evm::Symbol, Vec<evm::Predicate>, U256, bool)> = Vec::new();
+        for (at, symbol) in traced.symbols().iter().enumerate() {
+            let account = traced.account(symbol.account);
+            if symbol.pinned || account.storage_cleared {
+                continue;
+            }
+            let id = (at + 1) as u32;
+            let slot = &account.slots[symbol.slot];
+            let predicates: Vec<evm::Predicate> = traced.predicates().iter().filter(|p| p.symbol == id).copied().collect();
+            symbols.push((*symbol, predicates, slot.present, slot.tag == id));
+        }
+        let diff = traced.finalize();
+        db = traced.into_db();
+        for (symbol, predicates, present, symbolic) in symbols.iter() {
+            if *symbolic && *present != symbol.value {
+                moved += 1;
+            }
+            for candidate in perturbations(symbol.value, predicates.as_slice()) {
+                db.set_storage(&symbol.address, symbol.key, candidate);
+                let mut probe = Journal::new(db);
+                let seen = execute_vector(&mut probe, config, &spec, vector);
+                let account = probe.load_account(&symbol.address);
+                let (after, _) = probe.sload(account, symbol.key);
+                let expected = if *symbolic { candidate.add(present.sub(symbol.value)) } else { *present };
+                let mut problems: u8 = 0;
+                if seen.success != observed.success || seen.output != observed.output {
+                    problems |= 1;
+                }
+                if seen.gas != observed.gas {
+                    problems |= 2;
+                }
+                if seen.logs != observed.logs {
+                    problems |= 4;
+                }
+                if after != expected {
                     problems |= 8;
                 }
-                if logs[at].topic_count != expected.topics.len() {
-                    problems |= 8;
-                } else {
-                    let mut topic: usize = 0;
-                    while topic < expected.topics.len() {
-                        let wanted = unhex(expected.topics[topic]);
-                        if !same(&logs[at].topics[topic], wanted.as_slice()) {
-                            problems |= 8;
-                        }
-                        topic += 1;
-                    }
+                if problems != 0 {
+                    failures.push((index, problems));
                 }
-                at += 1;
+                checked += 1;
+                db = probe.into_db();
+                db.set_storage(&symbol.address, symbol.key, symbol.value);
             }
         }
+        db.apply(&diff);
+        index += 1;
     }
-    journal.end_tx();
-    problems
+    assert_eq!(failures, Vec::new());
+    assert!(moved > 20, "moved {}", moved);
+    assert!(checked > 200, "checked {}", checked);
 }
 
 #[test]

@@ -7,6 +7,7 @@ use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
 use evm::FIELD_NONCE;
 use executor::AccountWrite;
+use executor::SlotDelta;
 use u256::U256;
 
 use crate::versions::Versions;
@@ -54,6 +55,7 @@ pub struct AccountView {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SlotView {
     pub value: Option<U256>,
+    pub delta: U256,
     pub blocker: Option<u32>,
 }
 
@@ -176,10 +178,6 @@ impl Shard {
     }
 
     pub fn slot(&self, address: &Address, key: &U256, tx: u32, check_cleared: bool) -> SlotView {
-        let written = match self.slots.get(&(*address, key.0)) {
-            Some(versions) => versions.below(tx),
-            None => None,
-        };
         let cleared = if check_cleared {
             match self.accounts.get(address) {
                 Some(cell) => cell.cleared.below(tx),
@@ -188,26 +186,40 @@ impl Shard {
         } else {
             None
         };
-        match written {
-            Some(entry) => {
-                let shadowed = match cleared {
-                    Some(clear) => clear.tx > entry.tx,
-                    None => false,
-                };
-                if !shadowed {
-                    return SlotView {
-                        value: Some(entry.value),
-                        blocker: if entry.estimate { Some(entry.tx) } else { None },
-                    };
+        let floor = match cleared {
+            Some(clear) => clear.tx,
+            None => 0,
+        };
+        let mut sum = U256::ZERO;
+        let mut blocker: Option<u32> = None;
+        match self.slots.get(&(*address, key.0)) {
+            Some(versions) => {
+                let mut position = versions.lower_bound(tx);
+                while position > 0 {
+                    position -= 1;
+                    let entry = versions.at(position);
+                    if entry.tx < floor {
+                        break;
+                    }
+                    if entry.estimate && blocker.is_none() {
+                        blocker = Some(entry.tx);
+                    }
+                    if !entry.delta {
+                        return SlotView { value: Some(entry.value.add(sum)), delta: U256::ZERO, blocker };
+                    }
+                    sum = sum.add(entry.value);
                 }
             }
             None => {}
         }
         match cleared {
             Some(clear) => {
-                SlotView { value: Some(U256::ZERO), blocker: if clear.estimate { Some(clear.tx) } else { None } }
+                if clear.estimate && blocker.is_none() {
+                    blocker = Some(clear.tx);
+                }
+                SlotView { value: Some(sum), delta: U256::ZERO, blocker }
             }
-            None => SlotView { value: None, blocker: None },
+            None => SlotView { value: None, delta: sum, blocker },
         }
     }
 
@@ -283,6 +295,18 @@ impl Shard {
             index += 1;
         }
         fresh
+    }
+
+    pub fn delta(&mut self, tx: u32, round: u32, delta: &SlotDelta, locations: &mut Vec<Location>) -> bool {
+        let composite = (delta.address, delta.key.0);
+        if !self.slots.contains_key(&composite) {
+            self.slots.insert(composite, Versions::new());
+        }
+        locations.push(Location::Slot(delta.address, delta.key));
+        match self.slots.get_mut(&composite) {
+            Some(versions) => versions.put_delta(tx, round, delta.delta),
+            None => false,
+        }
     }
 
     pub fn credit(&mut self, tx: u32, round: u32, address: &Address, amount: U256, locations: &mut Vec<Location>) -> bool {

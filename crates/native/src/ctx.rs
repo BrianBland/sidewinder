@@ -126,7 +126,25 @@ impl<'a, D: Database> Ctx<'a, D> {
         Ok(value)
     }
 
+    pub fn sload_traced(&mut self, address: &Address, key: U256) -> Res<(U256, u32)> {
+        let account = self.journal.load_account(address);
+        let (value, cold, tag) = self.journal.sload_traced(account, key);
+        self.deduct_gas(WARM_READ_GAS)?;
+        if cold {
+            self.deduct_gas(COLD_SLOAD_EXTRA_GAS)?;
+        }
+        Ok((value, tag))
+    }
+
     pub fn sstore(&mut self, address: &Address, key: U256, value: U256) -> Res<()> {
+        self.store_tagged(address, key, value, None)
+    }
+
+    pub fn sstore_traced(&mut self, address: &Address, key: U256, value: U256, tag: u32) -> Res<()> {
+        self.store_tagged(address, key, value, Some(tag))
+    }
+
+    fn store_tagged(&mut self, address: &Address, key: U256, value: U256, tag: Option<u32>) -> Res<()> {
         if self.is_static {
             return Err(Fail::StaticCallViolation);
         }
@@ -134,7 +152,10 @@ impl<'a, D: Database> Ctx<'a, D> {
             return Err(Fail::OutOfGas);
         }
         let account = self.journal.load_account(address);
-        let state = self.journal.sstore(account, key, value);
+        let state = match tag {
+            Some(tag) => self.journal.trace_store(account, key, value, tag),
+            None => self.journal.sstore(account, key, value),
+        };
         self.deduct_gas(WARM_READ_GAS)?;
         let mut dynamic: u64 = 0;
         if state.cold {

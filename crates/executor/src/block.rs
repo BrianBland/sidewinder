@@ -19,7 +19,9 @@ use crate::receipt::bloom_of;
 use crate::receipt::receipts_root;
 use crate::receipt::ExecutedReceipt;
 use crate::transaction::evm_spec_for;
+use crate::speculative::apply_deltas;
 use crate::speculative::apply_writes;
+use crate::speculative::guards_hold;
 use crate::speculative::capture_writes;
 use crate::speculative::reads_hold;
 use crate::speculative::AccountWrite;
@@ -276,7 +278,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn commit(&mut self, speculation: Speculation) -> bool {
-        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, codes } = speculation;
+        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, guards, deltas, codes } = speculation;
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(_) => return false,
@@ -290,11 +292,12 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         {
             return false;
         }
-        if !reads_hold(&mut self.journal, &reads) {
+        if !reads_hold(&mut self.journal, &reads) || !guards_hold(&mut self.journal, guards.as_slice()) {
             self.journal.end_tx();
             return false;
         }
         apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
+        apply_deltas(&mut self.journal, deltas.as_slice());
         for (address, amount) in credits.iter() {
             let account = self.journal.load_account(address);
             self.journal.credit(account, *amount);
