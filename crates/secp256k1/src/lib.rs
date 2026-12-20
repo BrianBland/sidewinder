@@ -4,6 +4,10 @@ mod field;
 mod field5;
 mod g_table;
 mod group;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma_kernels;
 mod limbs;
 mod modinv;
 mod nonce;
@@ -11,6 +15,8 @@ mod scalar;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma_tests;
 #[cfg(test)]
 mod vectors;
 
@@ -28,6 +34,11 @@ use nonce::NonceGenerator;
 use scalar::Scalar;
 
 pub const RECOVER_BATCH_CHUNK: usize = 64;
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+pub const RECOVER_LANES: usize = ifma::LANES;
+#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma")))]
+pub const RECOVER_LANES: usize = 1;
 
 #[derive(Clone, Copy)]
 pub struct RecoverInput {
@@ -68,7 +79,16 @@ struct Prepared {
     z: Scalar,
 }
 
-fn prepare(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<Prepared> {
+#[derive(Clone, Copy)]
+struct Parsed {
+    x: [u64; 4],
+    odd: bool,
+    r: Scalar,
+    s: Scalar,
+    z: Scalar,
+}
+
+fn parse(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<Parsed> {
     if recid > 3 {
         return None;
     }
@@ -88,11 +108,19 @@ fn prepare(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option
         let (sum, _) = add4(&x, &ORDER_N);
         x = sum;
     }
-    let point = match Ge::lift_x(&x, (recid & 1) == 1) {
+    Some(Parsed { x, odd: (recid & 1) == 1, r: r_scalar, s: s_scalar, z: Scalar::from_be_bytes_reduced(msg_hash) })
+}
+
+fn prepare(msg_hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recid: u8) -> Option<Prepared> {
+    let parsed = match parse(msg_hash, r, s, recid) {
         Some(value) => value,
         None => return None,
     };
-    Some(Prepared { point, r: r_scalar, s: s_scalar, z: Scalar::from_be_bytes_reduced(msg_hash) })
+    let point = match Ge::lift_x(&parsed.x, parsed.odd) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(Prepared { point, r: parsed.r, s: parsed.s, z: parsed.z })
 }
 
 fn combine(prepared: &Prepared, r_inverse: &Scalar) -> Gej {
@@ -219,10 +247,68 @@ fn recover_chunk(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     }
 }
 
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+pub const WIDE_MIN: usize = 4;
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+fn recover_wide(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
+    let mut parsed: Vec<(usize, Parsed)> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        out[i] = None;
+        if let Some(value) = parse(&item.msg_hash, &item.r, &item.s, item.recid) {
+            parsed.push((i, value));
+        }
+    }
+    if parsed.is_empty() {
+        return;
+    }
+    let one = Scalar([1, 0, 0, 0]);
+    let mut prefix = Vec::with_capacity(parsed.len());
+    let mut running = one;
+    for (_, value) in parsed.iter() {
+        prefix.push(running);
+        running = running.mul(&value.r);
+    }
+    let mut inverse = running.inv_var();
+    let mut jobs = vec![ifma::Job { x: [0; 4], odd: false, u1: one, u2: one }; parsed.len()];
+    for k in (0..parsed.len()).rev() {
+        let value = &parsed[k].1;
+        let r_inverse = inverse.mul(&prefix[k]);
+        inverse = inverse.mul(&value.r);
+        jobs[k] = ifma::Job { x: value.x, odd: value.odd, u1: value.z.mul(&r_inverse).neg(), u2: value.s.mul(&r_inverse) };
+    }
+    let mut start = 0;
+    while start < jobs.len() {
+        let end = (start + ifma::LANES).min(jobs.len());
+        let mut group = [jobs[start]; ifma::LANES];
+        group[..end - start].copy_from_slice(&jobs[start..end]);
+        let outcomes = ifma::recover(&group);
+        for k in start..end {
+            let index = parsed[k].0;
+            out[index] = match outcomes[k - start] {
+                ifma::Outcome::Point(bytes) => Some(address_of(&bytes)),
+                ifma::Outcome::Invalid => None,
+                ifma::Outcome::Fallback => {
+                    let item = &items[index];
+                    recover_address(&item.msg_hash, &item.r, &item.s, item.recid)
+                }
+            };
+        }
+        start = end;
+    }
+}
+
 pub fn recover_batch(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     let mut count = items.len();
     if out.len() < count {
         count = out.len();
+    }
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    {
+        if count >= WIDE_MIN {
+            recover_wide(&items[..count], &mut out[..count]);
+            return;
+        }
     }
     let mut start = 0;
     while start < count {

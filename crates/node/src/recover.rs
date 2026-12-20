@@ -120,7 +120,9 @@ impl Recovery {
         }
         let threads = if self.workers.len() == 0 { 1 } else { self.workers.len() };
         let even = (count + threads - 1) / threads;
-        let size = if even > CHUNK { even } else { CHUNK };
+        let least = if even > CHUNK { even } else { CHUNK };
+        let lanes = secp256k1::RECOVER_LANES;
+        let size = (least + lanes - 1) / lanes * lanes;
         let shared = Arc::new(body.to_vec());
         let mut senders: Vec<Address> = Vec::with_capacity(count);
         senders.resize(count, [0u8; 20]);
