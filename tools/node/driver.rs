@@ -975,7 +975,7 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
     Ok((result.outcome, result.stats))
 }
 
-fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: bool) -> Result<String, String> {
+fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: u8) -> Result<String, String> {
     let own = match node::transactions_of(bodies[0].0) {
         Some(list) => list,
         None => return Err("shadow body undecodable".to_string()),
@@ -1020,7 +1020,26 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         let warm_started = now_ns();
         let (mut pool, _) = shadow_pool(bodies)?;
         let (outcome, _) = shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Record } else { ShadowMode::Speculate }, &stash)?;
-        if warm_root {
+        if warm_root == 2 {
+            if let builder::Outcome::Sealed(built) = outcome {
+                let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+                for account in built.state.accounts.iter() {
+                    let key = keccak::keccak256(&account.address);
+                    touches.push((key, None));
+                    for (slot, _) in account.storage.iter() {
+                        touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
+                    }
+                }
+                run.roots.hint(&mut run.store, touches.as_slice());
+                loop {
+                    match run.store.prefetch_poll(true) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) => return Err(format!("shadow prefetch {:?}", error)),
+                    }
+                }
+            }
+        } else if warm_root == 1 {
             if let builder::Outcome::Sealed(built) = outcome {
                 let mut changes = coil::ChangeSet::new();
                 if let Err(error) = follow::changes_from_diff(&built.state, &mut changes) {
@@ -1454,7 +1473,7 @@ fn main() {
     let mut shadow_parallel: usize = 0;
     let mut shadow_budget: u64 = 200;
     let mut shadow_prespeculate = false;
-    let mut shadow_warm_root = false;
+    let mut shadow_warm_root: u8 = 0;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1521,7 +1540,7 @@ fn main() {
             "--shadow-parallel" => shadow_parallel = value().parse().expect("shadow parallel"),
             "--shadow-budget" => shadow_budget = value().parse().expect("shadow budget"),
             "--shadow-prespeculate" => shadow_prespeculate = value() == "1",
-            "--shadow-warm-root" => shadow_warm_root = value() == "1",
+            "--shadow-warm-root" => shadow_warm_root = value().parse().expect("shadow warm root"),
             "--shadow-order" => {
                 shadow_order = match value().as_str() {
                     "insertion" => builder::PlanOrder::Insertion,
