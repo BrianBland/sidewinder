@@ -237,6 +237,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
     let conflict = match (conflict, &slot.speculation) {
         (Some(mut conflict), Some(speculation)) => {
             conflict.rewritten = rewrites(speculation, &conflict);
+            conflict.tainted = slot.tainted;
             Some(conflict)
         }
         (conflict, _) => conflict,

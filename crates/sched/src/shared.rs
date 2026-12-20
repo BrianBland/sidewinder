@@ -52,6 +52,7 @@ pub struct Conflict {
     pub fields: u8,
     pub rewritten: bool,
     pub guard: bool,
+    pub tainted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -229,7 +230,7 @@ impl Memory {
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
             let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false };
+            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false, tainted: false };
             if (now.estimates & estimated(read.fields)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
@@ -242,7 +243,7 @@ impl Memory {
         while index < reads.storage.len() {
             let read = &reads.storage[index];
             let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut unbounded);
-            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false };
+            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false, tainted: false };
             match now.blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
@@ -254,7 +255,7 @@ impl Memory {
         }
         for guard in guards.iter() {
             let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut unbounded);
-            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true };
+            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true, tainted: false };
             match now.absolute_blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
