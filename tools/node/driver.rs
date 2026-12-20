@@ -847,6 +847,185 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
     }
 }
 
+struct ShadowClock {
+    origin: std::time::Instant,
+}
+
+impl builder::Clock for ShadowClock {
+    fn nanos(&self) -> u64 {
+        self.origin.elapsed().as_nanos() as u64
+    }
+}
+
+const MESSAGE_PASSER: [u8; 20] = [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16];
+
+fn shadow_pool(bodies: &[(&[u8], Option<Vec<Address>>)]) -> Result<(builder::Pool, usize), String> {
+    let mut pool = builder::Pool::new();
+    let mut candidates: usize = 0;
+    for (body, senders) in bodies.iter() {
+        let list = match node::transactions_of(body) {
+            Some(list) => list,
+            None => return Err("shadow body undecodable".to_string()),
+        };
+        let mut index: usize = 0;
+        while index < list.len() {
+            let raw = list[index];
+            if !raw.is_empty() && raw[0] != types::DEPOSIT_TX_TYPE {
+                let inserted = match senders {
+                    Some(known) if index < known.len() => pool.insert_recovered(raw, &known[index], 0),
+                    _ => pool.insert(raw, 0),
+                };
+                if inserted.is_ok() {
+                    candidates += 1;
+                }
+            }
+            index += 1;
+        }
+    }
+    Ok((pool, candidates))
+}
+
+fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats), String> {
+    let result = {
+        let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
+        let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
+        builder::build(chain, Overlay::with_cache(backing, cache), natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings)
+    };
+    match result.db {
+        Some(mut overlay) => {
+            run.codes = overlay.take_cache();
+            if let Some(error) = overlay.backing_mut().failure {
+                return Err(format!("shadow store read {:?}", error));
+            }
+        }
+        None => run.codes = node::CodeCache::new(512 << 20),
+    }
+    Ok((result.outcome, result.stats))
+}
+
+fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool) -> Result<String, String> {
+    let own = match node::transactions_of(bodies[0].0) {
+        Some(list) => list,
+        None => return Err("shadow body undecodable".to_string()),
+    };
+    let mut sequencer: usize = 0;
+    while sequencer < own.len() && !own[sequencer].is_empty() && own[sequencer][0] == types::DEPOSIT_TX_TYPE {
+        sequencer += 1;
+    }
+    let params = match chainspec::decode_jovian_extra_data(header.extra_data.as_slice()) {
+        Ok(params) => params,
+        Err(_) => return Ok(format!("B\t{}\tskip:extra_data", header.number)),
+    };
+    let parent_header = builder::ParentHeader {
+        hash: header.parent_hash,
+        number: parent.number,
+        timestamp: parent.timestamp,
+        gas_limit: parent.gas_limit,
+        gas_used: parent.gas_used,
+        base_fee: Some(parent.base_fee.low_u64()),
+        blob_gas_used: parent.blob_gas_used,
+        extra_data: parent.extra_data.as_slice(),
+    };
+    let attributes = builder::PayloadAttributes {
+        timestamp: header.timestamp,
+        prev_randao: header.prevrandao,
+        fee_recipient: header.coinbase,
+        gas_limit: header.gas_limit,
+        eip1559_denominator: params.denominator,
+        eip1559_elasticity: params.elasticity,
+        min_base_fee: match params.min_base_fee {
+            Some(fee) => fee,
+            None => 0,
+        },
+        parent_beacon_block_root: header.parent_beacon_block_root,
+        sequencer_transactions: &own[0..sequencer],
+        no_tx_pool: false,
+    };
+    let settings = builder::BuildSettings { order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+    let mut warm_nanos: u64 = 0;
+    if warm {
+        let warm_started = now_ns();
+        let (mut pool, _) = shadow_pool(bodies)?;
+        shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings)?;
+        warm_nanos = now_ns() - warm_started;
+    }
+    let ingest_started = now_ns();
+    let (mut pool, candidates) = shadow_pool(bodies)?;
+    let ingest = now_ns() - ingest_started;
+    let clock = ShadowClock { origin: std::time::Instant::now() };
+    let misses_before = run.store.stats().page_misses;
+    let started = now_ns();
+    let (outcome, stats) = shadow_run(run, chain, natives, &clock, &parent_header, &attributes, &mut pool, &settings)?;
+    let built_at = now_ns();
+    let built = match outcome {
+        builder::Outcome::Sealed(built) => built,
+        builder::Outcome::Vetoed { candidate: _, reason } => return Ok(format!("B\t{}\tvetoed:{}", header.number, reason.name())),
+        builder::Outcome::Failed(error) => return Ok(format!("B\t{}\tfailed:{:?}", header.number, error).replace(' ', "")),
+    };
+    let misses = run.store.stats().page_misses - misses_before;
+    let mut changes = coil::ChangeSet::new();
+    if let Err(error) = follow::changes_from_diff(&built.state, &mut changes) {
+        return Err(format!("shadow diff {:?}", error));
+    }
+    let prior = run.roots.root();
+    let root_started = now_ns();
+    let applied = run.roots.apply(&mut run.store, &mut changes, header.number);
+    let withdrawals = match applied {
+        Ok(_) => run.roots.warm_storage(&mut run.store, &keccak::keccak256(&MESSAGE_PASSER)),
+        Err(_) => Ok([0u8; 32]),
+    };
+    let rooted = now_ns();
+    roots_revert(run, &built.state, header.number - 1, &prior)?;
+    let reverted = now_ns();
+    let state_root = match applied {
+        Ok(root) => root,
+        Err(error) => return Err(format!("shadow rootd {:?}", error)),
+    };
+    let withdrawals_root = match withdrawals {
+        Ok(root) => root,
+        Err(error) => return Err(format!("shadow withdrawals root {:?}", error)),
+    };
+    let built_count = built.transaction_count();
+    let complete = built.included.len() + sequencer == own.len() && order == builder::PlanOrder::Insertion;
+    let mut sealed = built.header;
+    sealed.state_root = state_root;
+    sealed.withdrawals_root = withdrawals_root;
+    let status = if sealed.hash() == *hash {
+        "same"
+    } else if complete && header.withdrawals_root.is_some() && header.withdrawals_root != Some(withdrawals_root) {
+        "withdrawals"
+    } else if state_root == header.state_root {
+        "state"
+    } else {
+        "differ"
+    };
+    let build_nanos = built_at - started;
+    let root_nanos = rooted - root_started;
+    Ok(format!(
+        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}",
+        header.number,
+        status,
+        warm_nanos as f64 / 1e6,
+        candidates,
+        built_count,
+        own.len(),
+        sealed.gas_used,
+        header.gas_used,
+        stats.considered,
+        stats.rejected_total(),
+        misses,
+        ingest as f64 / 1e6,
+        stats.stages.pre as f64 / 1e6,
+        stats.stages.plan as f64 / 1e6,
+        stats.stages.exec as f64 / 1e6,
+        stats.stages.seal as f64 / 1e6,
+        root_nanos as f64 / 1e6,
+        (build_nanos + root_nanos) as f64 / 1e6,
+        (reverted - rooted) as f64 / 1e6,
+        stats.fees.priority.low_u128()
+    ))
+}
+
 fn scrub_confirm(run: &mut CoilRun, findings: Vec<follow::ScrubFinding>) -> Option<String> {
     let mut halt = None;
     for finding in findings {
@@ -1177,6 +1356,9 @@ fn main() {
     let mut sieve_step: usize = 16;
     let mut scrub_pages: u64 = 0;
     let mut fetch_ahead: u64 = 16384;
+    let mut shadow_pool: i64 = -1;
+    let mut shadow_order = builder::PlanOrder::Insertion;
+    let mut shadow_warm = false;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1238,6 +1420,15 @@ fn main() {
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
             "--fetch-ahead" => fetch_ahead = value().parse().expect("fetch ahead"),
+            "--shadow-pool" => shadow_pool = value().parse().expect("shadow pool"),
+            "--shadow-warm" => shadow_warm = value() == "1",
+            "--shadow-order" => {
+                shadow_order = match value().as_str() {
+                    "insertion" => builder::PlanOrder::Insertion,
+                    "tip" => builder::PlanOrder::TipDescending,
+                    other => panic!("unknown shadow order {}", other),
+                }
+            }
             "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
             "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
@@ -1374,6 +1565,7 @@ fn main() {
     let mut fetch_done_at: Option<u64> = None;
     let mut backfill_started_at = 0u64;
     let mut parent = anchor_hash;
+    let mut previous: Option<ExecHeader> = None;
     let mut next_number = anchor_number + 1;
     let mut executed = 0u64;
     let mut verified = 0u64;
@@ -1604,6 +1796,28 @@ fn main() {
                 Some(run) => run.parallel > 0,
                 None => false,
             };
+            if shadow_pool >= 0 {
+                if let (Some(run), Some(prior)) = (coil_run.as_mut(), previous.as_ref()) {
+                    let mut bodies: Vec<(&[u8], Option<Vec<Address>>)> = vec![(block.body.as_slice(), recovery.peek(block.number))];
+                    let mut ahead = block.number + 1;
+                    while ahead <= block.number + shadow_pool as u64 {
+                        match pending.get(&ahead) {
+                            Some(items) if !items.is_empty() => bodies.push((items[0].body.as_slice(), recovery.peek(ahead))),
+                            _ => break,
+                        }
+                        ahead += 1;
+                    }
+                    if bodies.len() as i64 == shadow_pool + 1 {
+                        match shadow_build(run, chain, &natives, prior, &header, &block.hash, bodies.as_slice(), shadow_order, shadow_warm) {
+                            Ok(line) => writeln!(lock, "{}", line).unwrap(),
+                            Err(reason) => {
+                                halted = Some(format!("{} {}", block.number, reason));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let senders = if parallel_now { recovery.take_ready(block.number) } else { recovery.take(block.number) };
             let began = now_ns();
             recover_wait_nanos += began - waited;
@@ -1653,6 +1867,7 @@ fn main() {
                     if report.verified() {
                         verified += 1;
                         parent = block.hash;
+                        previous = Some(header.clone());
                         next_number += 1;
                         head_stamp = (block.number, header.timestamp);
                         if first_stamp.is_none() {

@@ -47,3 +47,23 @@ Base has no public mempool. Simulated pool for block N:
 
 ## Speculation (implemented)
 `build_with(.., speculator)`: plan dry-run, `sched::speculate_all`, then the serial selection loop with `commit` before `execute`. Output equals the serial builder's. Details and numbers: docs/SCHED.md.
+
+## Shadow build on mainnet state (`tools/node`, `--shadow-pool K`)
+Before the follower executes block N, the driver builds a block on the same parent state (coil + rootd), seals it with rootd's state root and the message passer storage root as withdrawals root, then reverts rootd to N-1 (`roots_revert`, checked against the prior root). Coil is never written by the shadow path.
+- Attributes come from block N: timestamp, prevrandao, fee recipient, gas limit, Jovian extra data, beacon root, deposits. Parent fields from block N-1.
+- Pool: non-deposit txs of blocks N..N+K (senders from the recovery threads when ready). `--shadow-order insertion|tip`.
+- `--shadow-warm 1`: an untimed build of the same pool first, standing in for pre-execution of pool txs at arrival (pages and code resident before attributes arrive).
+- Oracle: K=0 with insertion order must reproduce block N's hash (status `same`); any other status with K=0 is a builder bug. Other statuses: `withdrawals` (all txs included, withdrawals root differs), `state`, `differ` (expected for K>0 or tip order).
+- B line fields: warm, candidates, txs, gas, considered, rejected, page misses, ingest, pre, plan, exec, seal, root, total (build + root), revert, priority fees.
+
+Run: `tools/node/run.py --coil <snapshot> --overlay <scratch> --roots <rootd> --anchor A --count N --shadow-pool K [--shadow-order tip] [--shadow-warm 1]`.
+
+First numbers (300 blocks after 72131931, serial exec, 40M gas limit):
+
+| mode | built gas p50 | txs p50 | exec p50 | root p50 | total p50 / p99 (ms) |
+|---|---|---|---|---|---|
+| K=0 insertion, warm (299/299 `same`) | 3.5M | 26 | 1.4 | 1.1 | 2.7 / 15.2 |
+| K=10 tip, cold | 38.4M | 275 | 28.1 | 3.4 | 35.0 / 138 |
+| K=10 tip, warm | 38.7M | 278 | 14.8 | 4.1 | 20.9 / 31.0 |
+
+Cold builds are bound by blocking page reads (about 150 per block); warm full blocks by serial execution (about 2.6 Ggas/s) and the root. Next: speculative lanes over coil (the follower's `sched::Crew`), root work streamed during exec, warm stage as real arrival-time pre-execution.

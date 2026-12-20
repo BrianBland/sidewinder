@@ -18,6 +18,8 @@ pub struct ExecHeader {
     pub base_fee: U256,
     pub blob_gas_used: Option<u64>,
     pub parent_beacon_block_root: Option<B256>,
+    pub extra_data: Vec<u8>,
+    pub withdrawals_root: Option<B256>,
 }
 
 fn field<'a>(fields: &[Rlp<'a>], index: usize) -> Option<Rlp<'a>> {
@@ -85,6 +87,11 @@ pub fn parse_header(raw: &[u8]) -> Option<ExecHeader> {
         Ok(bytes) => U256::from_be_bytes(&bytes),
         Err(_) => return None,
     };
+    let extra_data = match fields[12].as_bytes() {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => return None,
+    };
+    let withdrawals_root = if fields.len() > 16 { Some(hash_at(fields.as_slice(), 16)?) } else { None };
     let blob_gas_used = if fields.len() > 17 { Some(number_at(fields.as_slice(), 17)?) } else { None };
     let parent_beacon_block_root = if fields.len() > 19 { Some(hash_at(fields.as_slice(), 19)?) } else { None };
     Some(ExecHeader {
@@ -101,5 +108,7 @@ pub fn parse_header(raw: &[u8]) -> Option<ExecHeader> {
         base_fee,
         blob_gas_used,
         parent_beacon_block_root,
+        extra_data,
+        withdrawals_root,
     })
 }

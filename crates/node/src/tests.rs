@@ -76,6 +76,11 @@ fn header_fields_match_mainnet_block() {
     assert!(header.gas_used == vectors::HEADER_GAS_USED);
     assert!(header.timestamp == vectors::HEADER_TIMESTAMP);
     assert!(header.blob_gas_used == Some(vectors::HEADER_BLOB_GAS_USED));
+    assert!(header.extra_data.as_slice() == vectors::HEADER_EXTRA_DATA);
+    match header.withdrawals_root {
+        Some(root) => assert!(root.as_slice() == vectors::HEADER_WITHDRAWALS_ROOT),
+        None => assert!(false),
+    }
     match header.parent_beacon_block_root {
         Some(root) => assert!(root.as_slice() == vectors::HEADER_BEACON_ROOT),
         None => assert!(false),

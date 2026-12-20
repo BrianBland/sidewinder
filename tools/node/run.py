@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types"]
+DIRECT = ["chainspec", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder"]
 
 
 def deps_of(name):
@@ -131,6 +131,9 @@ def main():
     parser.add_argument("--scrub-window-ms", type=int, default=60)
     parser.add_argument("--scrub-extent-cap", type=int, default=64)
     parser.add_argument("--fetch-ahead", type=int, default=16384)
+    parser.add_argument("--shadow-pool", type=int, default=-1)
+    parser.add_argument("--shadow-order", default="insertion")
+    parser.add_argument("--shadow-warm", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
@@ -217,6 +220,8 @@ def main():
     if args.scrub_pages:
         command.extend(["--scrub-pages", str(args.scrub_pages), "--scrub-window-ms", str(args.scrub_window_ms), "--scrub-extent-cap", str(args.scrub_extent_cap)])
     command.extend(["--fetch-ahead", str(args.fetch_ahead)])
+    if args.shadow_pool >= 0:
+        command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
     if args.coil:
