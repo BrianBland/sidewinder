@@ -66,4 +66,17 @@ First numbers (300 blocks after 72131931, serial exec, 40M gas limit):
 | K=10 tip, cold | 38.4M | 275 | 28.1 | 3.4 | 35.0 / 138 |
 | K=10 tip, warm | 38.7M | 278 | 14.8 | 4.1 | 20.9 / 31.0 |
 
-Cold builds are bound by blocking page reads (about 150 per block); warm full blocks by serial execution (about 2.6 Ggas/s) and the root. Next: speculative lanes over coil (the follower's `sched::Crew`), root work streamed during exec, warm stage as real arrival-time pre-execution.
+Speculation over coil (`--shadow-parallel W`, `follow::CrewSpeculator`: the follower's `sched::Crew` with parked reads served by the build thread; the build reads through `sched::ReaderDb` over the same `Settled` view). `--shadow-budget P` sets the plan budget in percent of remaining gas (by tx gas limit). `--shadow-prespeculate 1` (with warm and W>0) runs the speculation in the untimed warm pass and hands the results, keyed by tx hash, to the timed build: the model of speculating pool txs at arrival against the parent, so the timed build is validation and commit only. The K=0 oracle holds with speculation and with replayed speculations (299/299 `same` each).
+
+| mode (K=10 tip, warm, 8 workers unless noted) | planned | committed | speculate | exec | root | total p50 / p99 (ms) |
+|---|---|---|---|---|---|---|
+| serial | - | - | - | 14.4 | 4.8 | 20.9 / 31.0 |
+| budget 200 | ~180 | 169 | 3.4 | 13.4 | 4.6 | 20.6 / 33.0 |
+| budget 1000 | 326 | 286 | 7.6 | 9.0 | 4.5 | 15.0 / 25.3 |
+| budget 1000, 16 workers | 312 | 280 | 9.3 | 11.0 | 5.0 | 17.3 / 43.8 |
+| budget 1000, prespeculated | 322 | 284 | 0.4 | 3.3 | 5.3 | 9.5 / 21.8 |
+| budget 1000, prespeculated, warm root | 329 | 288 | 0.5 | 4.0 | 2.6 | 8.7 / 13.4 |
+
+Exec and root columns are means. `--shadow-warm-root 1` also applies and reverts the warm pass's block in rootd (untimed): an upper bound for warming rootd and coil paths from arrival-time write sets; root drops to 2.5 p50 / 6.4 p99, so most of the root's cost and almost all of its tail are cold pages. With prespeculation the timed build is plan 0.15, commit loop about 3.3 (about 10 us per commit), seal 1.3 (tx and receipts roots), state root 4.1 p50 / 17.6 p99. The speculate stage scales poorly past 8 workers (abort chains on same-sender nonce chains); off the critical path that matters less than root and commit cost.
+
+Next: root work during the commit loop (speculated write sets are known before the build: pre-hash storage tries), cheaper commit validation, seal roots in keccak lanes, warm stage as real arrival-time pre-execution in the follower.

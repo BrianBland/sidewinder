@@ -1,4 +1,5 @@
 pub mod backing;
+pub mod build;
 pub mod commit;
 pub mod gossip;
 pub mod parallel;
@@ -10,6 +11,7 @@ pub mod verify;
 mod tests;
 
 pub use backing::CoilBacking;
+pub use build::CrewSpeculator;
 pub use commit::changes_from_diff;
 pub use commit::commit_block;
 pub use commit::CommitError;

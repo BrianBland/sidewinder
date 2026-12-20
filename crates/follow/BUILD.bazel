@@ -5,9 +5,11 @@ rattle_library(
     proved = False,
     deps = [
         "@rattle//library/std",
+        "//crates/builder",
         "//crates/chainspec",
         "//crates/coil",
         "//crates/evm",
+        "//crates/executor",
         "//crates/keccak",
         "//crates/node",
         "//crates/payload",

@@ -885,7 +885,79 @@ fn shadow_pool(bodies: &[(&[u8], Option<Vec<Address>>)]) -> Result<(builder::Poo
     Ok((pool, candidates))
 }
 
-fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowMode {
+    Speculate,
+    Record,
+    Replay,
+}
+
+struct ShadowStash {
+    entries: std::cell::RefCell<HashMap<B256, executor::Speculation>>,
+}
+
+struct Recording<'a, P> {
+    inner: P,
+    stash: &'a ShadowStash,
+}
+
+impl<'a, D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder::Speculator<D, N> for Recording<'a, P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        let speculations = self.inner.speculate(executor, transactions, senders, stats);
+        let mut entries = self.stash.entries.borrow_mut();
+        entries.clear();
+        for (raw, speculation) in transactions.iter().zip(speculations.into_iter()) {
+            if let Some(speculation) = speculation {
+                entries.insert(keccak::keccak256(raw), speculation);
+            }
+        }
+        Vec::new()
+    }
+}
+
+struct Replay<'a> {
+    stash: &'a ShadowStash,
+    budget_percent: u64,
+}
+
+impl<'a, D: evm::Database, N: evm::NativeSet> builder::Speculator<D, N> for Replay<'a> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        gas_remaining.saturating_mul(self.budget_percent) / 100
+    }
+
+    fn speculate(&self, _executor: &executor::BlockExecutor<'_, D, N>, transactions: &[&[u8]], _senders: &[Address], _stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        let mut entries = self.stash.entries.borrow_mut();
+        transactions.iter().map(|raw| entries.remove(&keccak::keccak256(raw))).collect()
+    }
+}
+
+fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash) -> Result<(builder::Outcome, builder::BuildStats), String> {
+    if workers > 0 {
+        run.parked.wake();
+        run.parked.clear();
+        let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
+        let (outcome, stats) = {
+            let settled = run.crew.base().settled(&source);
+            let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers, budget_percent };
+            let db = sched::ReaderDb::new(&settled);
+            let result = match mode {
+                ShadowMode::Speculate => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator),
+                ShadowMode::Record => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Recording { inner: speculator, stash }),
+                ShadowMode::Replay => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Replay { stash, budget_percent }),
+            };
+            (result.outcome, result.stats)
+        };
+        let mut source = source.into_inner();
+        source.finish();
+        if let Some(error) = source.failure {
+            return Err(format!("shadow store read {:?}", error));
+        }
+        return Ok((outcome, stats));
+    }
     let result = {
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
@@ -903,7 +975,7 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
     Ok((result.outcome, result.stats))
 }
 
-fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool) -> Result<String, String> {
+fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: bool) -> Result<String, String> {
     let own = match node::transactions_of(bodies[0].0) {
         Some(list) => list,
         None => return Err("shadow body undecodable".to_string()),
@@ -943,10 +1015,24 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     };
     let settings = builder::BuildSettings { order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
     let mut warm_nanos: u64 = 0;
+    let stash = ShadowStash { entries: std::cell::RefCell::new(HashMap::new()) };
     if warm {
         let warm_started = now_ns();
         let (mut pool, _) = shadow_pool(bodies)?;
-        shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings)?;
+        let (outcome, _) = shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Record } else { ShadowMode::Speculate }, &stash)?;
+        if warm_root {
+            if let builder::Outcome::Sealed(built) = outcome {
+                let mut changes = coil::ChangeSet::new();
+                if let Err(error) = follow::changes_from_diff(&built.state, &mut changes) {
+                    return Err(format!("shadow diff {:?}", error));
+                }
+                let prior = run.roots.root();
+                if let Err(error) = run.roots.apply(&mut run.store, &mut changes, header.number) {
+                    return Err(format!("shadow warm rootd {:?}", error));
+                }
+                roots_revert(run, &built.state, header.number - 1, &prior)?;
+            }
+        }
         warm_nanos = now_ns() - warm_started;
     }
     let ingest_started = now_ns();
@@ -955,7 +1041,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     let clock = ShadowClock { origin: std::time::Instant::now() };
     let misses_before = run.store.stats().page_misses;
     let started = now_ns();
-    let (outcome, stats) = shadow_run(run, chain, natives, &clock, &parent_header, &attributes, &mut pool, &settings)?;
+    let (outcome, stats) = shadow_run(run, chain, natives, &clock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Replay } else { ShadowMode::Speculate }, &stash)?;
     let built_at = now_ns();
     let built = match outcome {
         builder::Outcome::Sealed(built) => built,
@@ -1002,7 +1088,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     let build_nanos = built_at - started;
     let root_nanos = rooted - root_started;
     Ok(format!(
-        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}",
+        "B\t{}\t{}\twarm\t{:.3}\tcandidates\t{}\ttxs\t{}\tactual_txs\t{}\tgas\t{}\tactual_gas\t{}\tconsidered\t{}\trejected\t{}\tmisses\t{}\tingest\t{:.3}\tpre\t{:.3}\tplan\t{:.3}\texec\t{:.3}\tseal\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\trevert\t{:.3}\tpriority\t{}\tspeculate\t{:.3}\tplanned\t{}\texecutions\t{}\taborts\t{}\tcommitted\t{}\tstale\t{}",
         header.number,
         status,
         warm_nanos as f64 / 1e6,
@@ -1022,7 +1108,13 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         root_nanos as f64 / 1e6,
         (build_nanos + root_nanos) as f64 / 1e6,
         (reverted - rooted) as f64 / 1e6,
-        stats.fees.priority.low_u128()
+        stats.fees.priority.low_u128(),
+        stats.stages.speculate as f64 / 1e6,
+        stats.speculation.planned,
+        stats.speculation.executions,
+        stats.speculation.aborts,
+        stats.speculation.committed,
+        stats.speculation.stale
     ))
 }
 
@@ -1359,6 +1451,10 @@ fn main() {
     let mut shadow_pool: i64 = -1;
     let mut shadow_order = builder::PlanOrder::Insertion;
     let mut shadow_warm = false;
+    let mut shadow_parallel: usize = 0;
+    let mut shadow_budget: u64 = 200;
+    let mut shadow_prespeculate = false;
+    let mut shadow_warm_root = false;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1422,6 +1518,10 @@ fn main() {
             "--fetch-ahead" => fetch_ahead = value().parse().expect("fetch ahead"),
             "--shadow-pool" => shadow_pool = value().parse().expect("shadow pool"),
             "--shadow-warm" => shadow_warm = value() == "1",
+            "--shadow-parallel" => shadow_parallel = value().parse().expect("shadow parallel"),
+            "--shadow-budget" => shadow_budget = value().parse().expect("shadow budget"),
+            "--shadow-prespeculate" => shadow_prespeculate = value() == "1",
+            "--shadow-warm-root" => shadow_warm_root = value() == "1",
             "--shadow-order" => {
                 shadow_order = match value().as_str() {
                     "insertion" => builder::PlanOrder::Insertion,
@@ -1808,7 +1908,7 @@ fn main() {
                         ahead += 1;
                     }
                     if bodies.len() as i64 == shadow_pool + 1 {
-                        match shadow_build(run, chain, &natives, prior, &header, &block.hash, bodies.as_slice(), shadow_order, shadow_warm) {
+                        match shadow_build(run, chain, &natives, prior, &header, &block.hash, bodies.as_slice(), shadow_order, shadow_warm, shadow_parallel, shadow_budget, shadow_warm && shadow_prespeculate && shadow_parallel > 0, shadow_warm_root) {
                             Ok(line) => writeln!(lock, "{}", line).unwrap(),
                             Err(reason) => {
                                 halted = Some(format!("{} {}", block.number, reason));

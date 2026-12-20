@@ -134,6 +134,10 @@ def main():
     parser.add_argument("--shadow-pool", type=int, default=-1)
     parser.add_argument("--shadow-order", default="insertion")
     parser.add_argument("--shadow-warm", type=int, default=0)
+    parser.add_argument("--shadow-parallel", type=int, default=0)
+    parser.add_argument("--shadow-budget", type=int, default=200)
+    parser.add_argument("--shadow-prespeculate", type=int, default=0)
+    parser.add_argument("--shadow-warm-root", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
     args = parser.parse_args()
@@ -221,7 +225,7 @@ def main():
         command.extend(["--scrub-pages", str(args.scrub_pages), "--scrub-window-ms", str(args.scrub_window_ms), "--scrub-extent-cap", str(args.scrub_extent_cap)])
     command.extend(["--fetch-ahead", str(args.fetch_ahead)])
     if args.shadow_pool >= 0:
-        command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm)])
+        command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm), "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget), "--shadow-prespeculate", str(args.shadow_prespeculate), "--shadow-warm-root", str(args.shadow_warm_root)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
     if args.coil:
