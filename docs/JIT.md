@@ -26,6 +26,13 @@ Profile after tier 1 (rustc, window): `interpreter::run` self 50%, of which the 
 - Admission: decode on the Nth execution of a code hash (N around 2) so one-shot initcode stays on tier 1. Decode is linear.
 - Proof status: Rust dialect, memory-safe by construction, same as tier 1. Oracle: tier 1 (differential test: run both tiers on every EEST case and window tx, compare `FrameResult`, gas and journal diff).
 
+## Measured limits of tier 1 (Zen 5, rattle o3, window stride 4)
+
+- 2.88 Ggas/s; `interpreter::run` 58.6% self, keccak-f 8.8%.
+- Dispatch: the opcode `match` becomes a jump table over 0xf0..0x60 and a 4-compare chain for the PUSH/DUP/SWAP/LOG range arms. Spelling the ranges as literal alternatives gives one 256-entry table: instructions -1.7%, branch misses +18%, L1i misses +13%, 13% slower. One shared indirect jump predicts worse than the split dispatch. Threaded dispatch (a jump per handler) cannot be written in source.
+- Store forwarding: about 100M `ls_bad_status2.stli_other` per window pass (4.6G cycles); at 10-15 cycles each that is up to a quarter of the cycles. Samples sit after the 32-byte SWAP load of the stack top, the 32-byte `vandps`/`vorps` memory operands of AND/OR, and the second 16-byte half of DUP. Results computed in GPRs (arithmetic, comparisons, pushes) are stored as four 8-byte moves; `U256` copies are 16- or 32-byte loads, which cannot forward from them. Limb-wise loads behind `black_box` cut the stalls 30% but add 19% instructions (net 9% slower); a `Simd<u64, 4>` store in `poke` compiles to the same code. Source cannot pick access widths here.
+- Consequence for tier 3: templates keep a stack slot's store and load widths consistent (scalar limbs for GPR results and loads, or ymm both ways) and cache the top of stack in registers across a block, which removes both the dispatch and the forwarding stalls.
+
 ## Tier 3: native template JIT (x86-64)
 
 Scope: straight-line template emission per basic block, no register allocation across blocks in v1.
