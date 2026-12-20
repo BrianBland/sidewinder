@@ -32,6 +32,7 @@ pub struct HashBuilder {
     open: usize,
     key: Nibbles,
     value: Vec<u8>,
+    hint: Option<NodeRef>,
     has_leaf: bool,
     shallowest: usize,
     buf: Vec<u8>,
@@ -48,6 +49,7 @@ impl HashBuilder {
             open: 0,
             key: Nibbles::new(),
             value: Vec::new(),
+            hint: None,
             has_leaf: false,
             shallowest: 0,
             buf: Vec::new(),
@@ -60,6 +62,7 @@ impl HashBuilder {
 
     pub fn reset(&mut self) {
         self.open = 0;
+        self.hint = None;
         self.has_leaf = false;
         self.shallowest = 0;
         self.buf.clear();
@@ -122,7 +125,14 @@ impl HashBuilder {
         self.key = *path;
         self.value.clear();
         self.value.extend_from_slice(value);
+        self.hint = None;
         self.has_leaf = true;
+        Ok(())
+    }
+
+    pub fn add_leaf_hinted(&mut self, path: &Nibbles, value: &[u8], node: &NodeRef) -> Result<(), Error> {
+        self.add_leaf_path(path, value)?;
+        self.hint = Some(*node);
         Ok(())
     }
 
@@ -232,6 +242,13 @@ impl HashBuilder {
     fn attach_leaf(&mut self) {
         let frame = self.open - 1;
         let depth = self.frames[frame].depth;
+        if let Some(node) = self.hint {
+            if self.targets.len() == 0 {
+                let nibble = self.key.at(depth) as usize;
+                self.frames[frame].children[nibble] = node;
+                return;
+            }
+        }
         let start = self.buf.len();
         encode_leaf(&mut self.buf, &self.key.as_slice()[depth + 1..], self.value.as_slice());
         if self.buf.len() - start >= 32 {

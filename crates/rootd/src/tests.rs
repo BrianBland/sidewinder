@@ -1,4 +1,4 @@
-use crate::state::{Config, Error, RootState};
+use crate::state::{Config, Error, RootState, Stats};
 use crate::subtrie::{combine, nibble_at, subtrie_ref, Fold, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::io::path;
 use coil::store::{BlockInfo, Store};
@@ -182,10 +182,13 @@ struct Harness {
 
 impl Harness {
     fn new(tag: u32, seed: u64, account_leaves: u64, storage_leaves: u64) -> Harness {
+        Harness::with_config(tag, seed, root_config(account_leaves, storage_leaves))
+    }
+
+    fn with_config(tag: u32, seed: u64, config: Config) -> Harness {
         let prefix = prefix(tag);
         remove_files(prefix.as_slice());
         let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
-        let config = root_config(account_leaves, storage_leaves);
         let state = RootState::build(&mut store, config, 0).unwrap();
         assert!(state.root() == EMPTY_ROOT);
         Harness {
@@ -485,6 +488,36 @@ fn lifecycle_sparse_frontier() {
         lifecycle(200 + seed, 0x51de_0002 + ((seed as u64) << 32), 2, 3, 1400, 5200);
         seed += 1;
     }
+}
+
+#[test]
+fn memoised_slots_reuse_leaf_nodes_and_reach_the_same_roots_as_rescanning() {
+    let mut runs: Vec<Stats> = Vec::new();
+    for memo_leaves in [0usize, 1 << 16] {
+        let mut config = root_config(1, 1);
+        config.memo_leaves = memo_leaves;
+        let mut harness = Harness::with_config(80 + runs.len() as u32, 0x3e30_0001, config);
+        let mut round = 0u64;
+        while round < 8 {
+            harness.block(120, 4, 0, 40, 300, 0);
+            round += 1;
+        }
+        harness.state.reset_stats();
+        round = 0;
+        while round < 40 {
+            harness.block(2, 30, 1, 60, 40, 10);
+            round += 1;
+        }
+        runs.push(harness.state.stats());
+        harness.rebuild_matches();
+        harness.finish();
+    }
+    let (plain, memo) = (runs[0], runs[1]);
+    assert_eq!(plain.slots_refreshed, memo.slots_refreshed);
+    assert_eq!(plain.memo_hits, 0);
+    assert!(memo.memo_hits * 2 > memo.slots_refreshed);
+    assert!(memo.leaves_scanned * 2 < plain.leaves_scanned);
+    assert!(memo.leaves_hashed * 3 < plain.leaves_hashed);
 }
 
 #[test]

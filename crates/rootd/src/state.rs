@@ -2,6 +2,7 @@ use crate::subtrie::{
     combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, prefix_end, prefix_of, prefix_start, root_of,
     root_of_ref, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
 };
+use crate::memo::{settle, Leaf, Memo, MemoKey};
 use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
@@ -12,6 +13,7 @@ use std::cmp::Ordering;
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::PageBacking;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
+use u256::U256;
 
 const SIDECAR_MAGIC: u64 = 0x3144_544f_4f52_5753;
 const SIDECAR_FIXED: usize = 120;
@@ -117,6 +119,7 @@ pub struct Config {
     pub backing: PageBacking,
     pub account_hint: u64,
     pub eager_storage: bool,
+    pub memo_leaves: usize,
 }
 
 impl Config {
@@ -128,6 +131,7 @@ impl Config {
             backing: PageBacking::Transparent,
             account_hint: 0,
             eager_storage: true,
+            memo_leaves: 1 << 21,
         }
     }
 }
@@ -143,6 +147,8 @@ pub struct Stats {
     pub fills: u64,
     pub collapses: u64,
     pub storage_tries: u64,
+    pub memo_hits: u64,
+    pub memo_misses: u64,
 }
 
 impl Stats {
@@ -157,6 +163,8 @@ impl Stats {
             fills: 0,
             collapses: 0,
             storage_tries: 0,
+            memo_hits: 0,
+            memo_misses: 0,
         }
     }
 }
@@ -219,6 +227,76 @@ impl<'a> Source<'a> {
         }
         low
     }
+}
+
+fn merge_accounts(old: &[Leaf<AccountValue>], overlay: &mut [AccountOverlay], low: usize, high: usize) -> Vec<Leaf<AccountValue>> {
+    let mut out = Vec::with_capacity(old.len() + high - low);
+    let mut i = 0usize;
+    let mut j = low;
+    while i < old.len() || j < high {
+        let order = if j >= high {
+            Ordering::Greater
+        } else if i >= old.len() {
+            Ordering::Less
+        } else {
+            overlay[j].key.cmp(&old[i].key)
+        };
+        match order {
+            Ordering::Less => {
+                if let Some(fresh) = resolve(&mut overlay[j], None) {
+                    out.push(Leaf::fresh(overlay[j].key, fresh));
+                }
+                j += 1;
+            }
+            Ordering::Equal => {
+                if let Some(fresh) = resolve(&mut overlay[j], Some(&old[i].value)) {
+                    out.push(if fresh == old[i].value { old[i] } else { Leaf::fresh(old[i].key, fresh) });
+                }
+                i += 1;
+                j += 1;
+            }
+            Ordering::Greater => {
+                out.push(old[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn merge_storage(old: &[Leaf<U256>], slots: &[SlotChange], low: usize, high: usize) -> Vec<Leaf<U256>> {
+    let mut out = Vec::with_capacity(old.len() + high - low);
+    let mut i = 0usize;
+    let mut j = low;
+    while i < old.len() || j < high {
+        let order = if j >= high {
+            Ordering::Greater
+        } else if i >= old.len() {
+            Ordering::Less
+        } else {
+            slots[j].slot_key.cmp(&old[i].key)
+        };
+        match order {
+            Ordering::Less => {
+                if !slots[j].value.is_zero() {
+                    out.push(Leaf::fresh(slots[j].slot_key, slots[j].value));
+                }
+                j += 1;
+            }
+            Ordering::Equal => {
+                if !slots[j].value.is_zero() {
+                    out.push(if slots[j].value == old[i].value { old[i] } else { Leaf::fresh(old[i].key, slots[j].value) });
+                }
+                i += 1;
+                j += 1;
+            }
+            Ordering::Greater => {
+                out.push(old[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 fn resolve(entry: &mut AccountOverlay, old: Option<&AccountValue>) -> Option<AccountValue> {
@@ -399,20 +477,43 @@ struct Core {
     scratch: Vec<usize>,
     free: Vec<Vec<u32>>,
     stats: Stats,
+    account_memo: Memo<AccountValue>,
+    storage_memo: Memo<U256>,
+    generations: Vec<u32>,
+    encoded: Vec<u8>,
 }
 
 impl Core {
     fn alloc(&mut self, depth: usize) -> Result<u32, Error> {
-        if let Some(id) = self.free[depth].pop() {
-            return Ok(id);
-        }
-        stored(self.frontier.create(depth))
+        let id = match self.free[depth].pop() {
+            Some(id) => id,
+            None => stored(self.frontier.create(depth))?,
+        };
+        self.renew(id);
+        Ok(id)
     }
 
     fn release(&mut self, state: TrieState) {
         if state.depth > 0 {
+            self.renew(state.id);
             self.free[state.depth].push(state.id);
         }
+    }
+
+    fn renew(&mut self, id: u32) {
+        let at = id as usize;
+        while self.generations.len() <= at {
+            self.generations.push(0);
+        }
+        self.generations[at] = self.generations[at].wrapping_add(1);
+    }
+
+    fn memo_key(&self, id: u32, depth: usize, prefix: usize) -> MemoKey {
+        let generation = match self.generations.get(id as usize) {
+            Some(generation) => *generation,
+            None => 0,
+        };
+        (id, generation, depth as u8, prefix as u64)
     }
 
     fn fold_error(&self) -> Result<(), Error> {
@@ -430,23 +531,81 @@ impl Core {
     fn refresh_slot(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, prefix: usize) -> Result<(u64, u64), Error> {
         let start = prefix_start(prefix, depth);
         let end = prefix_end(prefix, depth);
-        let fold = &mut self.fold;
-        fold.begin(depth);
-        let before = merged_scan(store, source, &start, end.as_ref(), &mut self.leaf, |key, value| {
-            fold.leaf(key, value);
-            true
-        })?;
+        let low = source.lower_bound(&start);
+        let high = match end.as_ref() {
+            Some(end) => source.lower_bound(end),
+            None => source.len(),
+        };
+        let key = self.memo_key(id, depth, prefix);
+        let (before, after, scanned, hashed) = match source {
+            Source::Accounts(overlay) => {
+                let (old, scanned) = match self.account_memo.take(&key) {
+                    Some(old) => (old, 0u64),
+                    None => {
+                        let mut old: Vec<Leaf<AccountValue>> = Vec::new();
+                        stored(store.scan_accounts(&start, end.as_ref(), |key, value| {
+                            old.push(Leaf::fresh(*key, *value));
+                            true
+                        }))?;
+                        let count = old.len() as u64;
+                        (old, count)
+                    }
+                };
+                let mut fresh = merge_accounts(old.as_slice(), overlay, low, high);
+                let hashed = settle(fresh.as_mut_slice(), depth, &mut self.leaf);
+                self.fold_leaves(fresh.as_slice(), depth);
+                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed);
+                self.account_memo.put(key, fresh);
+                counts
+            }
+            Source::Storage(account_key, slots) => {
+                let (old, scanned) = match self.storage_memo.take(&key) {
+                    Some(old) => (old, 0u64),
+                    None => {
+                        let mut old: Vec<Leaf<U256>> = Vec::new();
+                        stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
+                            old.push(Leaf::fresh(*key, value));
+                            true
+                        }))?;
+                        let count = old.len() as u64;
+                        (old, count)
+                    }
+                };
+                let mut fresh = merge_storage(old.as_slice(), slots, low, high);
+                let hashed = settle(fresh.as_mut_slice(), depth, &mut self.leaf);
+                self.fold_leaves(fresh.as_slice(), depth);
+                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed);
+                self.storage_memo.put(key, fresh);
+                counts
+            }
+        };
         let sub = self.fold.close();
         self.fold_error()?;
-        let after = self.fold.total();
         match sub {
             Some(sub) => store_ref(&mut self.frontier, id, depth, prefix, &sub.node, sub.branch),
             None => store_ref(&mut self.frontier, id, depth, prefix, &NodeRef::empty(), false),
         }
         self.stats.slots_refreshed += 1;
-        self.stats.leaves_scanned += before;
-        self.stats.leaves_hashed += after;
+        self.stats.leaves_scanned += scanned;
+        self.stats.leaves_hashed += hashed;
+        if scanned == 0 && before > 0 {
+            self.stats.memo_hits += 1;
+        } else {
+            self.stats.memo_misses += 1;
+        }
         Ok((before, after))
+    }
+
+    fn fold_leaves<V: crate::memo::LeafValue>(&mut self, leaves: &[Leaf<V>], depth: usize) {
+        self.fold.begin(depth);
+        let mut index = 0usize;
+        while index < leaves.len() {
+            let leaf = &leaves[index];
+            self.encoded.clear();
+            leaf.value.encode(&mut self.encoded);
+            self.fold.leaf_hinted(&leaf.key, self.encoded.as_slice(), &leaf.node);
+            index += 1;
+        }
     }
 
     fn recompute(&mut self, store: &mut Store, source: &mut Source, depth: usize, slot: usize, base: usize) -> Result<NodeRef, Error> {
@@ -944,6 +1103,10 @@ impl RootState {
                 scratch: Vec::new(),
                 free,
                 stats: Stats::new(),
+                account_memo: Memo::new(config.memo_leaves),
+                storage_memo: Memo::new(config.memo_leaves),
+                generations: Vec::new(),
+                encoded: Vec::new(),
             },
             accounts: TrieState::untracked(),
             storage: Table::new(),

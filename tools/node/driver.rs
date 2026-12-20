@@ -367,7 +367,7 @@ fn failure_label(failure: Failure) -> String {
     }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize) -> CoilRun {
     let mut config = coil::Config::new();
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
@@ -383,6 +383,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     root_config.account_leaves = 1;
     root_config.storage_leaves = 8;
     root_config.arena_bytes = arena_gb << 30;
+    root_config.memo_leaves = memo_leaves;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
     let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes());
@@ -866,6 +867,7 @@ fn main() {
     let mut pool_gb: usize = 4;
     let mut recover_threads: usize = 2;
     let mut arena_gb: usize = 48;
+    let mut memo_leaves: usize = 1 << 21;
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
     let mut follow = false;
@@ -907,6 +909,7 @@ fn main() {
             "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
+            "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
             "--persist" => persist = value(),
             "--follow" => follow = true,
             "--cl-peer" => cl_peers.push(value()),
@@ -939,7 +942,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -1430,7 +1433,7 @@ fn main() {
             println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
         }
         println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries);
+        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses);
         println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
         println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
         println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());

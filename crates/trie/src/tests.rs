@@ -10,6 +10,7 @@ use crate::verify_proof;
 use crate::verify_storage_proof;
 use crate::Error;
 use crate::HashBuilder;
+use crate::Nibbles;
 use crate::NodeRef;
 use crate::ProofNodes;
 use crate::SparseTrie;
@@ -339,7 +340,7 @@ fn sparse_trie_treats_empty_value_as_removal() {
 }
 
 #[test]
-fn proofs_verify_and_match_reference() {
+fn proofs_verify_and_match_reference_and_ignore_leaf_hints() {
     let pool = unhex_all(vectors::PROOF_NODES);
     let mut checked: usize = 0;
     let mut index: usize = 0;
@@ -362,6 +363,14 @@ fn proofs_verify_and_match_reference() {
             builder.add_leaf(unhex(key).as_slice(), unhex(value).as_slice()).unwrap();
         }
         assert_eq!(builder.root(), root);
+        let mut hinted = HashBuilder::new();
+        hinted.set_proof_targets(targets.as_slice()).unwrap();
+        let stale = NodeRef::of_node(b"stale".as_slice());
+        for (key, value) in *pairs {
+            let path = Nibbles::from_key(unhex(key).as_slice()).unwrap();
+            hinted.add_leaf_hinted(&path, unhex(value).as_slice(), &stale).unwrap();
+        }
+        assert_eq!(hinted.root(), root);
         let mut sparse_proof = ProofNodes::new();
         if *prefix_free {
             let mut trie = SparseTrie::new();
@@ -383,6 +392,9 @@ fn proofs_verify_and_match_reference() {
             assert_eq!(verify_proof(&root, key, expected.as_slice()), Ok(wanted));
             let mut retained: Vec<&[u8]> = Vec::new();
             assert!(builder.proof().proof_for(key, &mut retained));
+            assert_eq!(retained, expected);
+            let mut retained: Vec<&[u8]> = Vec::new();
+            assert!(hinted.proof().proof_for(key, &mut retained));
             assert_eq!(retained, expected);
             if *prefix_free {
                 let mut retained: Vec<&[u8]> = Vec::new();

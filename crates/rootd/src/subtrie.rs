@@ -1,6 +1,6 @@
 use coil::AccountValue;
 use keccak::keccak256;
-use trie::{HashBuilder, NodeRef, EMPTY_ROOT};
+use trie::{HashBuilder, Nibbles, NodeRef, EMPTY_ROOT};
 use u256::U256;
 
 pub const MAX_DEPTH: usize = 8;
@@ -159,6 +159,26 @@ impl Fold {
     }
 
     pub fn leaf(&mut self, key: &[u8; 32], value: &[u8]) -> Option<Sub> {
+        let done = self.enter(key);
+        if let Err(error) = self.builder.add_leaf(key.as_slice(), value) {
+            self.error = Some(error);
+        }
+        done
+    }
+
+    pub fn leaf_hinted(&mut self, key: &[u8; 32], value: &[u8], node: &NodeRef) -> Option<Sub> {
+        let done = self.enter(key);
+        let result = match Nibbles::from_key(key.as_slice()) {
+            Some(path) => self.builder.add_leaf_hinted(&path, value, node),
+            None => Err(trie::Error::KeyTooLong),
+        };
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+        done
+    }
+
+    fn enter(&mut self, key: &[u8; 32]) -> Option<Sub> {
         let prefix = prefix_of(key, self.depth);
         let nibble = nibble_at(key, self.depth);
         let mut done = None;
@@ -173,9 +193,6 @@ impl Fold {
             self.leaves = 0;
         } else if nibble != self.first {
             self.branch = true;
-        }
-        if let Err(error) = self.builder.add_leaf(key.as_slice(), value) {
-            self.error = Some(error);
         }
         self.leaves += 1;
         self.total += 1;

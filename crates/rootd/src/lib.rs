@@ -1,3 +1,4 @@
+pub mod memo;
 pub mod state;
 pub mod subtrie;
 pub mod table;
