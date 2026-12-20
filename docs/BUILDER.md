@@ -81,3 +81,16 @@ Speculation over coil (`--shadow-parallel W`, `follow::CrewSpeculator`: the foll
 Exec and root columns are means. `--shadow-warm-root 2` hands the warm pass's written keys to `RootState::hint` and drains the prefetches (what a sequencer can do with arrival-time write sets); `--shadow-warm-root 1` instead applies and reverts the warm pass's block in rootd (untimed): an upper bound for warming rootd and coil paths from arrival-time write sets; root drops to 2.5 p50 / 6.4 p99, so most of the root's cost and almost all of its tail are cold pages. With prespeculation the timed build is plan 0.15, commit loop about 3.3 (about 10 us per commit), seal 1.3 (tx and receipts roots), state root 4.1 p50 / 17.6 p99. The speculate stage scales poorly past 8 workers (abort chains on same-sender nonce chains); off the critical path that matters less than root and commit cost.
 
 Next: root work during the commit loop (speculated write sets are known before the build: pre-hash storage tries), cheaper commit validation, seal roots in keccak lanes, warm stage as real arrival-time pre-execution in the follower.
+
+### Gas headroom (Stage 0)
+`--shadow-gas-limit G` overrides the attributes' gas limit; `--shadow-late P` drops the prespeculated result of P% of txs (by tx hash), standing in for txs that arrive too late to speculate; they execute in the commit loop. With `--shadow-pool K > 0` the driver waits until blocks N..N+K are fetched.
+
+| gas limit | pool | late | built gas mean | txs | exec | seal | root | total p50 / p99 (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 40M | 10 blocks | 0% | 35.6M | 286 | 3.1 | 1.3 | 3.0 | 7.8 / 12.3 |
+| 40M | 10 blocks | 10% | 33.9M | 257 | 4.8 | - | 2.9 | 9.4 / 12.1 |
+| 400M | 100 blocks | 0% | 334M | 2690 | 25.7 | 11.4 | 16.5 | 54.6 / 72.9 |
+| 400M | 100 blocks | 10% | 334M | 2690 | 40.9 | 11.5 | 17.2 | 71.7 / 101.0 |
+
+At ten times today's gas limit the build fits the 150 ms seal offset with margin. Per tx at 400M: commit about 9.5 us, late tx about 53 us, seal about 4 us (transactions and receipts roots, serial), root about 6 us.
+
