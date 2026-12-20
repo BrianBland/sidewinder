@@ -113,6 +113,7 @@ pub struct Scheduler {
     requests: Vec<Request>,
     peers: Vec<PeerState>,
     emit_index: usize,
+    floor: [usize; 3],
     ceiling: u64,
     next_id: u64,
     rotor: usize,
@@ -177,6 +178,7 @@ impl Scheduler {
             requests: Vec::new(),
             peers: Vec::new(),
             emit_index: 0,
+            floor: [0; 3],
             ceiling: u64::MAX,
             next_id: 1,
             rotor: 0,
@@ -308,6 +310,9 @@ impl Scheduler {
             }
             return;
         }
+        if request.first < self.floor[request.kind] {
+            self.floor[request.kind] = request.first;
+        }
         let mut index = request.first;
         while index < request.first + request.count {
             self.slots[index].busy[request.kind] = false;
@@ -332,12 +337,24 @@ impl Scheduler {
         number >= self.peers[peer].earliest && number <= self.peers[peer].latest
     }
 
+    fn advance_floor(&mut self, kind: usize) {
+        let mut end = self.emit_index + self.config.window as usize;
+        if end > self.slots.len() {
+            end = self.slots.len();
+        }
+        let mut index = if self.floor[kind] > self.emit_index { self.floor[kind] } else { self.emit_index };
+        while index < end && (self.slots[index].have[kind] || self.slots[index].busy[kind]) {
+            index += 1;
+        }
+        self.floor[kind] = index;
+    }
+
     fn find_run(&self, peer: usize, kind: usize, limit: usize) -> Option<(usize, usize)> {
         let mut end = self.emit_index + self.config.window as usize;
         if end > self.slots.len() {
             end = self.slots.len();
         }
-        let mut index = self.emit_index;
+        let mut index = if self.floor[kind] > self.emit_index { self.floor[kind] } else { self.emit_index };
         while index < end {
             let slot = &self.slots[index];
             if slot.verified && !slot.have[kind] && !slot.busy[kind] && self.has_block(peer, index) {
@@ -405,6 +422,8 @@ impl Scheduler {
                 }
             }
         }
+        self.advance_floor(KIND_BODIES);
+        self.advance_floor(KIND_RECEIPTS);
         let bodies = if self.peers[peer].disabled[KIND_BODIES] { None } else { self.find_run(peer, KIND_BODIES, self.config.body_batch) };
         let receipts =
             if self.peers[peer].disabled[KIND_RECEIPTS] { None } else { self.find_run(peer, KIND_RECEIPTS, self.config.receipt_batch) };
