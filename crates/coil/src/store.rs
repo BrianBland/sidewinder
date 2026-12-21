@@ -2245,6 +2245,38 @@ impl Store {
         result
     }
 
+    pub fn unwind_changes(&mut self, changes: &mut ChangeSet) -> Result<BlockInfo, Error> {
+        let info = self.unwind()?;
+        changes.clear();
+        let mut reader = record::body(self.record.as_slice());
+        let mut section = 0u32;
+        while section < record::section_count(self.record.as_slice()) {
+            let key = key32(need(reader.take(32), CORRUPT_RECORD)?);
+            let flags = need(reader.u8(), CORRUPT_RECORD)?;
+            if flags & FLAG_OLD != 0 {
+                need(reader.short(), CORRUPT_RECORD)?;
+            }
+            let new = if flags & FLAG_NEW != 0 { Some(need(reader.short(), CORRUPT_RECORD)?) } else { None };
+            if flags & FLAG_ACCOUNT != 0 {
+                match new {
+                    Some(bytes) => changes.set_account_hashed(&key, &need(decode_account(bytes), CORRUPT_RECORD)?.0),
+                    None => changes.delete_account_hashed(&key),
+                }
+            }
+            let slots = need(reader.u32(), CORRUPT_RECORD)?;
+            let mut slot = 0u32;
+            while slot < slots {
+                let slot_key = key32(need(reader.take(32), CORRUPT_RECORD)?);
+                need(reader.short(), CORRUPT_RECORD)?;
+                let value = need(decode_word(need(reader.short(), CORRUPT_RECORD)?), CORRUPT_RECORD)?;
+                changes.set_slot_hashed(&key, &slot_key, value);
+                slot += 1;
+            }
+            section += 1;
+        }
+        Ok(info)
+    }
+
     pub fn sync(&mut self) -> Result<(), Error> {
         self.pool.sync_file(self.wal.fd())?;
         self.pool.stats.wal_syncs += 1;

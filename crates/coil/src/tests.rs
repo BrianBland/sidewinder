@@ -2715,3 +2715,54 @@ fn saved_sieve_filters_answer_after_reopen_only_for_the_exact_saved_state() {
     assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn unwound_changes_restore_every_key_the_block_touched() {
+    let prefix = prefix(998);
+    remove_files(prefix.as_slice());
+    let universe = universe(13, 150);
+    let mut rng = Rng(505);
+    let mut model = empty_model();
+    let mut snapshots: Vec<Model> = vec![model.clone()];
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.undo_blocks = 8;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    while number <= 12 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 15);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        snapshots.push(model.clone());
+        number += 1;
+    }
+    let mut restored = ChangeSet::new();
+    let mut undone = 0u64;
+    while undone < 6 {
+        assert_eq!(store.unwind_changes(&mut restored).unwrap(), block_info(12 - undone));
+        let mut replayed = snapshots[(12 - undone) as usize].clone();
+        for change in restored.accounts.iter() {
+            match change.value {
+                Some(value) => {
+                    replayed.accounts.insert(change.key, value);
+                }
+                None => {
+                    replayed.accounts.remove(&change.key);
+                }
+            }
+        }
+        for change in restored.slots.iter() {
+            if change.value.is_zero() {
+                replayed.slots.remove(&(change.account_key, change.slot_key));
+            } else {
+                replayed.slots.insert((change.account_key, change.slot_key), change.value);
+            }
+        }
+        let expected = &snapshots[(11 - undone) as usize];
+        assert!(restored.accounts.len() + restored.slots.len() > 0);
+        assert!(replayed.accounts == expected.accounts);
+        assert!(replayed.slots == expected.slots);
+        check(&mut store, expected, &universe, &mut rng);
+        undone += 1;
+    }
+    remove_files(prefix.as_slice());
+}

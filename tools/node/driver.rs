@@ -816,6 +816,32 @@ fn diff_lines(diff: &evm::StateDiff) -> Vec<String> {
     out
 }
 
+fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String> {
+    let mut changes = coil::ChangeSet::new();
+    let info = match run.store.unwind_changes(&mut changes) {
+        Ok(info) => info,
+        Err(error) => return Err(format!("coil unwind {:?}", error)),
+    };
+    if info.hash != *hash {
+        return Err(format!("coil unwound 0x{} expected 0x{}", hex(&info.hash), hex(hash)));
+    }
+    match run.roots.apply(&mut run.store, &mut changes, info.number - 1) {
+        Ok(root) if root == *want => {}
+        Ok(root) => {
+            run.roots_dirty = true;
+            return Err(format!("rootd unwind to {} gave 0x{} want 0x{}", info.number - 1, hex(&root), hex(want)));
+        }
+        Err(error) => {
+            run.roots_dirty = true;
+            return Err(format!("rootd unwind {:?}", error));
+        }
+    }
+    run.hashes.remove(&info.number);
+    run.stamps.remove(&info.number);
+    run.last_persist = 0;
+    Ok(())
+}
+
 fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u8; 32]) -> Result<(), String> {
     let mut changes = coil::ChangeSet::new();
     let mut addresses: Vec<Address> = diff.accounts.iter().map(|account| account.address).collect();

@@ -19,6 +19,7 @@ const CANYON_DENOMINATOR: u32 = 250;
 const CANYON_ELASTICITY: u32 = 6;
 const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
+const REORG_DEPTH: usize = 64;
 
 struct Built {
     ssz: Vec<u8>,
@@ -35,6 +36,13 @@ struct Sealed {
     prior: B256,
     root: B256,
     changes: coil::ChangeSet,
+}
+
+struct Block {
+    header: ExecHeader,
+    hash: B256,
+    transactions: Vec<Vec<u8>>,
+    body: Vec<u8>,
 }
 
 struct Pending {
@@ -65,6 +73,9 @@ pub struct Engine<'r> {
     error: Vec<u8>,
     stash: crate::ShadowStash,
     sealed: Option<Sealed>,
+    canon: Vec<Block>,
+    base: (B256, ExecHeader),
+    side: HashMap<B256, Block>,
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -87,13 +98,56 @@ pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
     body
 }
 
+fn decode_block(payload: &Payload, parent_beacon_block_root: [u8; 32]) -> Result<Block, String> {
+    let header = match payload.to_header(Some(parent_beacon_block_root)) {
+        Ok(header) => header,
+        Err(error) => return Err(format!("header {:?}", error)),
+    };
+    let mut raw: Vec<u8> = Vec::new();
+    header.encode(&mut raw);
+    let parsed = match node::parse_header(raw.as_slice()) {
+        Some(parsed) => parsed,
+        None => return Err("header parse".to_string()),
+    };
+    let mut transactions: Vec<Vec<u8>> = Vec::with_capacity(payload.transaction_count());
+    let mut index: usize = 0;
+    while index < payload.transaction_count() {
+        match payload.transaction(index) {
+            Some(raw) => transactions.push(raw.to_vec()),
+            None => return Err("payload transaction".to_string()),
+        }
+        index += 1;
+    }
+    let spans: Vec<&[u8]> = transactions.iter().map(|raw| raw.as_slice()).collect();
+    let body = block_body(spans.as_slice());
+    Ok(Block { header: parsed, hash: payload.block_hash(), transactions, body })
+}
+
 fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_error: Option<&'a [u8]>) -> PayloadStatus<'a> {
     PayloadStatus { status, latest_valid_hash, validation_error }
 }
 
 impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256) -> Engine<'r> {
-        Engine { run, chain, settings, head, head_hash, payloads: HashMap::new(), pending: Vec::new(), arrivals: 0, warmed: 0, system: Vec::new(), error: Vec::new(), stash: crate::ShadowStash::new(), sealed: None }
+        let base = (head_hash, head.clone());
+        Engine {
+            run,
+            chain,
+            settings,
+            head,
+            head_hash,
+            payloads: HashMap::new(),
+            pending: Vec::new(),
+            arrivals: 0,
+            warmed: 0,
+            system: Vec::new(),
+            error: Vec::new(),
+            stash: crate::ShadowStash::new(),
+            sealed: None,
+            canon: Vec::new(),
+            base,
+            side: HashMap::new(),
+        }
     }
 
     pub fn unseal(&mut self) -> Result<(), String> {
@@ -205,32 +259,11 @@ impl<'r> Engine<'r> {
         Ok(id)
     }
 
-    fn import(&mut self, payload: &Payload, parent_beacon_block_root: [u8; 32]) -> Result<(), String> {
-        let header = match payload.to_header(Some(parent_beacon_block_root)) {
-            Ok(header) => header,
-            Err(error) => return Err(format!("header {:?}", error)),
-        };
-        let mut raw: Vec<u8> = Vec::new();
-        header.encode(&mut raw);
-        let exec = match node::parse_header(raw.as_slice()) {
-            Some(exec) => exec,
-            None => return Err("header parse".to_string()),
-        };
-        let hash = payload.block_hash();
-        let mut transactions: Vec<&[u8]> = Vec::with_capacity(payload.transaction_count());
-        let mut index: usize = 0;
-        while index < payload.transaction_count() {
-            match payload.transaction(index) {
-                Some(raw) => transactions.push(raw),
-                None => return Err("payload transaction".to_string()),
-            }
-            index += 1;
-        }
-        let body = block_body(transactions.as_slice());
+    fn import(&mut self, block: Block) -> Result<(), String> {
         let started = crate::now_ns();
-        let natives = native::BaseNatives::for_chain(self.chain, exec.timestamp);
+        let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
         let matched = match &self.sealed {
-            Some(sealed) => sealed.hash == hash,
+            Some(sealed) => sealed.hash == block.hash,
             None => false,
         };
         if !matched {
@@ -238,45 +271,115 @@ impl<'r> Engine<'r> {
         }
         let mut reused: Option<evm::StateDiff> = None;
         for built in self.payloads.values_mut() {
-            if built.hash == hash {
+            if built.hash == block.hash {
                 reused = built.state.take();
             }
         }
         let mode = match reused {
             Some(state) => {
                 let sealed = match self.sealed.take() {
-                    Some(sealed) if sealed.hash == hash => Some((sealed.prior, sealed.root, sealed.changes)),
+                    Some(sealed) if sealed.hash == block.hash => Some((sealed.prior, sealed.root, sealed.changes)),
                     _ => None,
                 };
                 let mode = if sealed.is_some() { "sealed" } else { "built" };
-                crate::coil_commit(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None, &state, false, started, sealed)?;
+                crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None, &state, false, started, sealed)?;
                 mode
             }
             None => {
                 self.unseal()?;
-                let report = crate::coil_block(self.run, self.chain, &natives, &exec, &hash, body.as_slice(), None)?;
+                let report = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None)?;
                 if !report.verified() {
                     return Err("block did not verify".to_string());
                 }
                 "executed"
             }
         };
-        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", exec.number, crate::hex(&hash), mode, transactions.len(), exec.gas_used, (crate::now_ns() - started) as f64 / 1e6);
-        let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(transactions.len());
-        for raw in transactions.iter() {
+        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6);
+        let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
+        for raw in block.transactions.iter() {
             included.insert(keccak::keccak256(raw));
         }
         self.system.clear();
-        if let Some(first) = transactions.first() {
+        if let Some(first) = block.transactions.first() {
             self.system.extend_from_slice(first);
         }
-        let number = exec.number;
+        let number = block.header.number;
         self.pending.retain(|entry| !included.contains(&entry.hash) && entry.height + PENDING_BLOCKS > number);
-        self.head = exec;
-        self.head_hash = hash;
+        self.head = block.header.clone();
+        self.head_hash = block.hash;
         self.payloads.clear();
         self.stash.entries.borrow_mut().clear();
+        self.canon.push(block);
+        if self.canon.len() > REORG_DEPTH {
+            let oldest = self.canon.remove(0);
+            self.base = (oldest.hash, oldest.header);
+            let floor = self.base.1.number;
+            self.side.retain(|_, side| side.header.number > floor);
+        }
         Ok(())
+    }
+
+    fn canonical(&self, hash: &B256) -> bool {
+        self.base.0 == *hash || self.canon.iter().any(|block| block.hash == *hash)
+    }
+
+    fn unwind_head(&mut self) -> Result<(), String> {
+        self.unseal()?;
+        let block = match self.canon.pop() {
+            Some(block) => block,
+            None => return Err("reorg below the tracked window".to_string()),
+        };
+        let (parent_hash, parent) = match self.canon.last() {
+            Some(parent) => (parent.hash, parent.header.clone()),
+            None => (self.base.0, self.base.1.clone()),
+        };
+        if let Err(error) = crate::coil_unwind(self.run, &block.hash, &parent.state_root) {
+            self.canon.push(block);
+            return Err(error);
+        }
+        self.system = match self.canon.last() {
+            Some(parent) => parent.transactions.first().cloned().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.head = parent;
+        self.head_hash = parent_hash;
+        self.payloads.clear();
+        self.stash.entries.borrow_mut().clear();
+        println!("E\tunwind\t{}\t0x{}", block.header.number, crate::hex(&block.hash));
+        for raw in block.transactions.iter() {
+            if !raw.is_empty() && raw[0] != types::DEPOSIT_TX_TYPE {
+                let _ = self.ingest(raw.as_slice());
+            }
+        }
+        self.side.insert(block.hash, block);
+        Ok(())
+    }
+
+    fn reorg(&mut self, target: &B256) -> Result<bool, String> {
+        let mut path: Vec<B256> = Vec::new();
+        let mut cursor = *target;
+        while !self.canonical(&cursor) {
+            match self.side.get(&cursor) {
+                Some(block) => {
+                    path.push(cursor);
+                    cursor = block.header.parent_hash;
+                }
+                None => return Ok(false),
+            }
+            if path.len() > REORG_DEPTH {
+                return Ok(false);
+            }
+        }
+        while self.head_hash != cursor {
+            self.unwind_head()?;
+        }
+        while let Some(hash) = path.pop() {
+            match self.side.remove(&hash) {
+                Some(block) => self.import(block)?,
+                None => return Err("side block vanished".to_string()),
+            }
+        }
+        Ok(true)
     }
 
     fn next_timestamp(&self) -> u64 {
@@ -391,7 +494,15 @@ impl<'r> Handler for Engine<'r> {
             Request::GetClientVersion(_) => Reply::ClientVersions(engine::ClientVersion { code: b"SW", name: CLIENT, version: b"0", commit: [0u8; 4] }),
             Request::ForkchoiceUpdated(update) => {
                 if update.state.head_block_hash != self.head_hash {
-                    return Reply::ForkchoiceUpdated { status: status(Status::Syncing, None, None), payload_id: None };
+                    match self.reorg(&update.state.head_block_hash) {
+                        Ok(true) => {}
+                        Ok(false) => return Reply::ForkchoiceUpdated { status: status(Status::Syncing, None, None), payload_id: None },
+                        Err(error) => {
+                            println!("E\treorg_error\t0x{}\t{}", crate::hex(&update.state.head_block_hash), error);
+                            self.error = error.into_bytes();
+                            return Reply::ForkchoiceUpdated { status: status(Status::Invalid, Some(self.head_hash), Some(self.error.as_slice())), payload_id: None };
+                        }
+                    }
                 }
                 match &update.attributes {
                     None => Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: None },
@@ -440,14 +551,30 @@ impl<'r> Handler for Engine<'r> {
                     return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"block hash mismatch")));
                 }
                 let hash = payload.block_hash();
-                if hash == self.head_hash {
+                if self.canonical(&hash) {
                     return Reply::PayloadStatus(status(Status::Valid, Some(hash), None));
                 }
-                if payload.parent_hash() != self.head_hash {
+                if payload.parent_hash() != self.head_hash && self.side.contains_key(&hash) {
+                    return Reply::PayloadStatus(status(Status::Accepted, None, None));
+                }
+                self.side.remove(&hash);
+                let block = match decode_block(&payload, submitted.parent_beacon_block_root) {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.error = error.into_bytes();
+                        return Reply::PayloadStatus(status(Status::Invalid, None, Some(self.error.as_slice())));
+                    }
+                };
+                let parent = block.header.parent_hash;
+                if parent != self.head_hash {
+                    if self.canonical(&parent) || self.side.contains_key(&parent) {
+                        println!("E\tside\t{}\t0x{}", block.header.number, crate::hex(&hash));
+                        self.side.insert(hash, block);
+                        return Reply::PayloadStatus(status(Status::Accepted, None, None));
+                    }
                     return Reply::PayloadStatus(status(Status::Syncing, None, None));
                 }
-                let parent = self.head_hash;
-                match self.import(&payload, submitted.parent_beacon_block_root) {
+                match self.import(block) {
                     Ok(()) => Reply::PayloadStatus(status(Status::Valid, Some(hash), None)),
                     Err(error) => {
                         println!("E\timport_error\t{}\t{}", payload.block_number(), error);
