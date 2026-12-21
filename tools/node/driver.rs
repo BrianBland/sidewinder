@@ -487,8 +487,9 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     GenesisStart { chain: Box::leak(Box::new(config)), header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace) -> CoilRun {
     let mut config = coil::Config::new();
+    config.checkpoint_pace = pace;
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
@@ -1777,6 +1778,8 @@ fn main() {
     let mut probe_rounds: u32 = 0;
     let mut prewarm: usize = 8;
     let mut prewarm_rounds: u32 = 3;
+    let mut checkpoint_pace_mb_s: u64 = 0;
+    let mut checkpoint_depth: usize = 0;
     let mut lookahead: u64 = 0;
     let mut warm_workers: usize = 4;
     let mut parallel: usize = 0;
@@ -1850,6 +1853,8 @@ fn main() {
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--prewarm" => prewarm = value().parse().expect("prewarm"),
             "--prewarm-rounds" => prewarm_rounds = value().parse().expect("prewarm rounds"),
+            "--checkpoint-pace-mb-s" => checkpoint_pace_mb_s = value().parse().expect("checkpoint pace"),
+            "--checkpoint-depth" => checkpoint_depth = value().parse().expect("checkpoint depth"),
             "--parallel" => parallel = value().parse().expect("parallel"),
             "--lookahead" => lookahead = value().parse().expect("lookahead"),
             "--patience" => patience = value().parse().expect("patience"),
@@ -1928,7 +1933,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves, root_lanes);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth });
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }

@@ -6,7 +6,7 @@ use crate::codec::{
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
-use crate::store::{BlockInfo, Config, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
+use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
 use crate::view::Miss;
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2907,4 +2907,40 @@ fn hot_cache_fills_empty_ways_before_evicting_fresh_entries() {
     assert_eq!(hot.slot(&[0x77; 20], &[9; 32]), Some(U256::from_u64(99)));
     let kept = (0..4u8).filter(|index| hot.slot(&[0x77; 20], &[*index; 32]).is_some()).count();
     assert_eq!(kept, 3);
+}
+
+#[test]
+fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
+    let prefix = prefix(98);
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.checkpoint_dirty_pages = 0;
+    config.checkpoint_background = true;
+    config.checkpoint_pace = Pace { bytes_per_second: 4 << 20, depth: 2 };
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let universe = universe(41, 400);
+    let mut rng = Rng(17);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut number = 1u64;
+    while number <= 40 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        assert_eq!(store.commit(&block_info(number), &mut changes).unwrap(), number);
+        number += 1;
+    }
+    let dirty = store.stats().page_writes;
+    let began = sys::time::monotonic_nanos();
+    store.checkpoint_background().unwrap();
+    store.checkpoint_settle().unwrap();
+    let spent = sys::time::monotonic_nanos() - began;
+    let written = store.stats().page_writes - dirty;
+    assert!(written >= 64);
+    assert!(spent as u128 >= written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / (4u128 << 20) * 9 / 10);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.head(), block_info(40));
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
 }

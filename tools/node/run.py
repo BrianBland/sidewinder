@@ -140,6 +140,8 @@ def main():
     parser.add_argument("--probe-rounds", type=int, default=0)
     parser.add_argument("--prewarm", type=int, default=None)
     parser.add_argument("--prewarm-rounds", type=int, default=None)
+    parser.add_argument("--checkpoint-pace-mb-s", type=int, default=0)
+    parser.add_argument("--checkpoint-depth", type=int, default=0)
     parser.add_argument("--parallel", type=int, default=0)
     parser.add_argument("--miss-profile", action="store_true")
     parser.add_argument("--sync-checkpoints", action="store_true")
@@ -234,6 +236,8 @@ def main():
         command.extend(["--prewarm", str(args.prewarm)])
     if args.prewarm_rounds is not None:
         command.extend(["--prewarm-rounds", str(args.prewarm_rounds)])
+    if args.checkpoint_pace_mb_s:
+        command.extend(["--checkpoint-pace-mb-s", str(args.checkpoint_pace_mb_s), "--checkpoint-depth", str(args.checkpoint_depth)])
     if args.parallel:
         command.extend(["--parallel", str(args.parallel)])
     if args.patience:

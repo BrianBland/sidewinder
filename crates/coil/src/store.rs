@@ -64,6 +64,7 @@ pub struct Config {
     pub checkpoint_blocks: u64,
     pub checkpoint_background: bool,
     pub background_fault: u8,
+    pub checkpoint_pace: Pace,
     pub sieve_bytes: usize,
     pub sieve_heat: u32,
 }
@@ -86,6 +87,7 @@ impl Config {
             checkpoint_blocks: 0,
             checkpoint_background: false,
             background_fault: FAULT_NONE,
+            checkpoint_pace: Pace { bytes_per_second: 0, depth: 0 },
             sieve_bytes: 0,
             sieve_heat: 32,
         }
@@ -255,29 +257,53 @@ struct Snapshot {
     head: Vec<u8>,
     meta_at: usize,
     fault: u8,
+    code: i32,
+    sync_pages: bool,
+    pace: Pace,
 }
 
-fn ring_write(ring: &mut Ring, fd: i32, staging: &[u8], base: usize, ids: &[u64], sequential: bool) -> Result<(), Error> {
+#[derive(Clone, Copy)]
+pub struct Pace {
+    pub bytes_per_second: u64,
+    pub depth: usize,
+}
+
+const SEQUENTIAL_RUN: usize = 256;
+
+fn ring_write(ring: &mut Ring, fd: i32, staging: &[u8], base: usize, ids: &[u64], sequential: bool, pace: Pace) -> Result<(), Error> {
     let mut issued = 0usize;
     let mut done = 0usize;
+    let mut inflight = 0usize;
     let mut failed = false;
-    let depth = ring.sq_entries() as usize;
+    let ring_depth = ring.sq_entries() as usize;
+    let depth = if pace.depth > 0 && pace.depth < ring_depth { pace.depth } else { ring_depth };
+    let began = sys::time::monotonic_nanos();
     while done < ids.len() {
-        while issued < ids.len() && issued - done < depth {
+        while issued < ids.len() && inflight < depth {
+            let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { 1 };
             let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
-            let data = staging[base + issued * PAGE_SIZE..base + (issued + 1) * PAGE_SIZE].as_ptr();
-            let sqe = Sqe::write(fd, data, PAGE_SIZE as u32, offset, issued as u64);
+            let data = staging[base + issued * PAGE_SIZE..base + (issued + pages) * PAGE_SIZE].as_ptr();
+            let sqe = Sqe::write(fd, data, (pages * PAGE_SIZE) as u32, offset, pages as u64);
             if !unsafe { ring.push(&sqe) } {
                 break;
             }
-            issued += 1;
+            issued += pages;
+            inflight += 1;
         }
         io(ring.submit_and_wait(1))?;
         while let Some(cqe) = ring.pop() {
-            if cqe.result != PAGE_SIZE as i32 {
+            if cqe.result != (cqe.user_data as usize * PAGE_SIZE) as i32 {
                 failed = true;
             }
-            done += 1;
+            done += cqe.user_data as usize;
+            inflight -= 1;
+        }
+        if pace.bytes_per_second > 0 {
+            let due = (done as u128 * PAGE_SIZE as u128 * 1_000_000_000 / pace.bytes_per_second as u128) as u64;
+            let spent = sys::time::monotonic_nanos() - began;
+            if due > spent {
+                std::thread::sleep(std::time::Duration::from_nanos(due - spent));
+            }
         }
     }
     if failed { Err(Error::Io(EIO)) } else { Ok(()) }
@@ -352,6 +378,10 @@ fn write_snapshot(mut snapshot: Snapshot) -> Written {
 }
 
 fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
+    io(sys::file::fsync(snapshot.code))?;
+    if snapshot.sync_pages {
+        io(sys::file::fsync(snapshot.pages))?;
+    }
     if let Some(fd) = wal::open_segment(snapshot.wal_prefix.as_slice(), snapshot.wal_seq)? {
         let synced = io(sys::file::fsync(fd));
         let _ = sys::file::close(fd);
@@ -374,7 +404,7 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     let mut ring = io(Ring::new(RingConfig::new(128)))?;
     let fault = snapshot.fault;
     let images = if fault == FAULT_IMAGES { count / 2 } else { count };
-    ring_write(&mut ring, snapshot.images, snapshot.staging.as_slice(), base, &snapshot.ids[0..images], true)?;
+    ring_write(&mut ring, snapshot.images, snapshot.staging.as_slice(), base, &snapshot.ids[0..images], true, snapshot.pace)?;
     ring_sync(&mut ring, snapshot.images)?;
     let head_len = if fault == FAULT_JOURNAL { snapshot.head.len() / 2 } else { snapshot.head.len() };
     io(sys::file::ftruncate(snapshot.journal, 0))?;
@@ -384,11 +414,11 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
         return Err(Error::Injected);
     }
     let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
-    ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..in_place], false)?;
+    ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..in_place], false, snapshot.pace)?;
     if fault == FAULT_IN_PLACE {
         if count > 0 {
             snapshot.staging[base..base + PAGE_SIZE].fill(0xa5);
-            ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..1], false)?;
+            ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..1], false, snapshot.pace)?;
         }
         return Err(Error::Injected);
     }
@@ -2461,12 +2491,9 @@ impl Store {
     fn background_start(&mut self) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         let durable = (self.wal.seq(), self.wal.offset());
-        io(sys::file::fsync(self.code.fd()))?;
         self.code.persist_index()?;
-        if self.pages_unsynced {
-            self.pool.sync_file(self.files.pages)?;
-            self.pages_unsynced = false;
-        }
+        let sync_pages = self.pages_unsynced;
+        self.pages_unsynced = false;
         let seq = self.checkpoint_seq + 1;
         let mut keep = self.wal.seq();
         if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
@@ -2521,6 +2548,9 @@ impl Store {
             head,
             meta_at,
             fault: self.config.background_fault,
+            code: self.code.fd(),
+            sync_pages,
+            pace: self.config.checkpoint_pace,
         };
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&done);
