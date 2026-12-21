@@ -5,6 +5,7 @@ use crate::subtrie::{
 use crate::lanes::{fold_settled, join_tops, merge_accounts, merge_storage, ref_entry, resolve, AccountOverlay, AccountWork, Batch, Done, Lane, SlotWork, TrieDone, TrieWork, MODE_DELETE, MODE_INHERIT, MODE_SET};
 use crate::memo::{Leaf, Memo, MemoKey};
 use crate::pool::Pool;
+use crate::spill::{open_direct, Spill};
 use coil::view::Miss;
 use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
@@ -13,6 +14,7 @@ use coil::io::{path, read_full, write_all};
 use coil::{AccountValue, ChangeSet, Frontier, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
+use std::sync::atomic::AtomicBool;
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::PageBacking;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
@@ -926,35 +928,53 @@ impl PersistJob {
     }
 
     pub fn run(&self) -> Result<usize, Error> {
-        self.run_with(0)
+        self.run_with(0, 0, &AtomicBool::new(false))
     }
 
-    fn run_with(&self, fault: u8) -> Result<usize, Error> {
+    pub fn run_paced(&self, bytes_per_second: u64, hurry: &AtomicBool) -> Result<usize, Error> {
+        self.run_with(0, bytes_per_second, hurry)
+    }
+
+    fn run_with(&self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool) -> Result<usize, Error> {
         if self.image.is_empty() {
             return Ok(self.pages);
         }
         let prefix = self.prefix.as_slice();
-        let journal = open_file(prefix, b".fjournal".as_slice(), O_RDWR | O_CREAT)?;
-        let mut result = os(sys::file::ftruncate(journal, 0));
-        if result.is_ok() {
-            result = stored(write_all(journal, self.image.as_slice(), 0));
-        }
-        if result.is_ok() {
-            result = os(sys::file::fsync(journal));
-        }
-        let _ = sys::file::close(journal);
-        result?;
-        if fault == 1 {
+        let mut spill = Spill::new(bytes_per_second, hurry)?;
+        write_journal(prefix, self.image.as_slice(), fault == 3, &mut spill)?;
+        if fault == 1 || fault == 3 {
             return Ok(self.pages);
         }
-        if !apply_journal(prefix, self.image.as_slice(), fault)? {
+        if !apply_journal(prefix, self.image.as_slice(), fault, &mut spill)? {
             return Err(Error::Corrupt);
         }
         Ok(self.pages)
     }
 }
 
-fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8) -> Result<bool, Error> {
+fn spilled(prefix: &[u8], suffix: &[u8], write: impl FnOnce(i32) -> Result<(), Error>) -> Result<(), Error> {
+    let fd = open_direct(path(prefix, suffix).as_slice())?;
+    let result = write(fd).and_then(|()| os(sys::file::fsync(fd)));
+    let _ = sys::file::close(fd);
+    result
+}
+
+fn write_journal(prefix: &[u8], image: &[u8], headless: bool, spill: &mut Spill) -> Result<(), Error> {
+    let head = image.len().min(coil::frontier::PAGE);
+    spilled(prefix, b".fjournal".as_slice(), |fd| {
+        os(sys::file::ftruncate(fd, 0))?;
+        spill.stream(fd, image, head)?;
+        os(sys::file::ftruncate(fd, image.len() as u64))?;
+        os(sys::file::fsync(fd))?;
+        if headless {
+            return Ok(());
+        }
+        spill.stream(fd, &image[..head], 0)?;
+        os(sys::file::ftruncate(fd, image.len() as u64))
+    })
+}
+
+fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8, spill: &mut Spill) -> Result<bool, Error> {
     if bytes.len() < JOURNAL_HEADER || get_u64(bytes, 0) != JOURNAL_MAGIC {
         return Ok(false);
     }
@@ -980,23 +1000,16 @@ fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8) -> Result<bool, Error> 
     if sum != get_u64(bytes, 32) {
         return Ok(false);
     }
-    let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR)?;
-    let mut result = Ok(());
-    index = 0;
-    while result.is_ok() && index < count {
-        let at = get_u64(bytes, JOURNAL_HEADER + index * 8) as usize;
-        result = stored(write_all(fd, &bytes[data_at + index * page..data_at + index * page + page], (at * page) as u64));
-        index += 1;
-    }
-    if result.is_ok() {
-        result = os(sys::file::fsync(fd));
-    }
-    let _ = sys::file::close(fd);
-    result?;
+    spilled(prefix, b".fpages".as_slice(), |fd| {
+        spill.scatter(fd, &bytes[data_at..side_at], |index| get_u64(bytes, JOURNAL_HEADER + index * 8) as usize)
+    })?;
     if fault == 2 {
         return Ok(true);
     }
-    replace_file(prefix, b".fstate".as_slice(), &bytes[side_at..side_at + side_len])?;
+    spilled(prefix, b".fstate".as_slice(), |fd| {
+        spill.stream(fd, &bytes[side_at..side_at + side_len], 0)?;
+        os(sys::file::ftruncate(fd, side_len as u64))
+    })?;
     replace_file(prefix, b".fjournal".as_slice(), &[])?;
     Ok(true)
 }
@@ -1882,7 +1895,7 @@ impl RootState {
 
     fn persist_with(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
         let job = self.persist_begin(prefix)?;
-        let result = job.run_with(fault);
+        let result = job.run_with(fault, 0, &AtomicBool::new(false));
         if result.is_err() {
             self.poisoned = true;
         }
@@ -1973,7 +1986,12 @@ impl RootState {
             Some(bytes) => bytes,
             None => return Ok(false),
         };
-        apply_journal(prefix, bytes.as_slice(), 0)
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let hurry = AtomicBool::new(true);
+        let mut spill = Spill::new(0, &hurry)?;
+        apply_journal(prefix, bytes.as_slice(), 0, &mut spill)
     }
 
     pub fn frontier_pages(&self) -> usize {

@@ -331,6 +331,9 @@ struct CoilRun {
     persisted_pages: u64,
     persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64, Vec<u8>), String>>>,
     persist_background_nanos: u64,
+    persist_rate: u64,
+    persist_alternate: bool,
+    persist_hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     persist_join_nanos: u64,
     persist_split: [u64; 3],
     changes: coil::ChangeSet,
@@ -574,6 +577,9 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         persists: 0,
         persisted_pages: 0,
         persist_thread: None,
+        persist_rate: 0,
+        persist_alternate: false,
+        persist_hurry: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         persist_background_nanos: 0,
         persist_join_nanos: 0,
         persist_split: [0u64; 3],
@@ -664,6 +670,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
 fn persist_join(run: &mut CoilRun) {
     if let Some(handle) = run.persist_thread.take() {
         let waited = now_ns();
+        run.persist_hurry.store(true, std::sync::atomic::Ordering::Release);
         let (pages, nanos, image) = handle.join().expect("persist thread").expect("rootd persist");
         run.roots.recycle(image);
         run.persisted_pages += pages as u64;
@@ -698,7 +705,11 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persist_split[0] += text_done - began;
     run.persist_split[1] += synced - text_done;
     run.persist_split[2] += now_ns() - synced;
-    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}", run.roots.block(), job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000);
+    let rate = if background && (!run.persist_alternate || run.persists % 2 == 0) { run.persist_rate } else { 0 };
+    let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run.persist_hurry = hurry.clone();
+    let block = run.roots.block();
+    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000, rate >> 20);
     run.last_persist = run.roots.block();
     run.persists += 1;
     let work = move || -> Result<(usize, u64, Vec<u8>), String> {
@@ -711,7 +722,8 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
             file.sync_all().map_err(|error| format!("{}", error))?;
         }
         std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
-        let pages = job.run().map_err(|error| format!("{:?}", error))?;
+        let pages = job.run_paced(rate, &hurry).map_err(|error| format!("{:?}", error))?;
+        eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8);
         Ok((pages, now_ns() - started, job.into_image()))
     };
     if background {
@@ -1772,6 +1784,8 @@ fn main() {
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
+    let mut persist_pace_mb_s: u64 = 0;
+    let mut persist_pace_alternate = false;
     let mut follow = false;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut cl_book_path = String::new();
@@ -1902,6 +1916,8 @@ fn main() {
             "--parallel-toggle-s" => parallel_toggle_s = value().parse().expect("parallel toggle"),
             "--checkpoint-pages" => checkpoint_pages = value().parse().expect("checkpoint pages"),
             "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
+            "--persist-pace-mb-s" => persist_pace_mb_s = value().parse().expect("persist pace"),
+            "--persist-pace-alternate" => persist_pace_alternate = value() == "1",
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
         }
@@ -1938,6 +1954,8 @@ fn main() {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
         run.persist_every = persist_every;
+        run.persist_rate = persist_pace_mb_s << 20;
+        run.persist_alternate = persist_pace_alternate;
         run.sieve_step = sieve_step;
         if scrub_pages > 0 {
             run.scrubber = Some(follow::Scrubber::new());

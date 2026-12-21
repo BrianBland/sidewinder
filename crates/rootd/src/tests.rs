@@ -943,6 +943,22 @@ fn persisted_frontier_resumes_after_crashes() {
     assert!(small > 0 && small * 4 < harness.state_pages() && small <= 3 * (harness.state.account_trie().depth + 1));
     persisted_root = harness.state.root();
     harness.block(12, 30, 4, 50, 2, 1);
+    harness.state.persist_interrupted(saved.as_slice(), 3).unwrap();
+    harness.state = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(harness.state.root() == persisted_root);
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn torn_journal_resumes_at_the_previous_persist() {
+    let mut harness = Harness::new(74, 0x51de_0740, 1, 1);
+    let saved = prefix(75);
+    remove_files(saved.as_slice());
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    let persisted_root = harness.state.root();
+    harness.block(12, 30, 4, 50, 2, 1);
     harness.state.persist_interrupted(saved.as_slice(), 1).unwrap();
     truncate_tail(saved.as_slice(), b".fjournal".as_slice());
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
@@ -985,6 +1001,42 @@ fn background_persist_captures_the_block_it_began_at() {
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     assert!(resumed.account_trie() == harness.state.account_trie());
     assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
+    harness.state = resumed;
+    harness.rebuild_matches();
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
+    let mut harness = Harness::new(76, 0x51de_0760, 1, 1);
+    let saved = prefix(77);
+    remove_files(saved.as_slice());
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    harness.block(3000, 60, 8, 80, 40, 1);
+    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let bytes = 2 * (job.pages() * coil::frontier::PAGE) as u64;
+    let rate = bytes * 4;
+    let began = sys::time::monotonic_nanos();
+    job.run_paced(rate, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    assert!(sys::time::monotonic_nanos() - began >= 240_000_000);
+    harness.state.recycle(job.into_image());
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == harness.state.root());
+    harness.block(3000, 60, 8, 80, 40, 1);
+    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let hurry = std::sync::atomic::AtomicBool::new(false);
+    let began = sys::time::monotonic_nanos();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| job.run_paced(bytes / 600, &hurry).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!writer.is_finished());
+        hurry.store(true, std::sync::atomic::Ordering::Release);
+    });
+    assert!(sys::time::monotonic_nanos() - began < 60_000_000_000);
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     harness.state = resumed;
     harness.rebuild_matches();
     remove_files(saved.as_slice());

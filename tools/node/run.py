@@ -97,6 +97,9 @@ def build(work):
     return os.path.join(build_dir, "target", "release", "node_driver")
 
 
+JOURNAL_MAGIC = 0x4c4e524a44544f52
+
+
 def call(rpc, method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(rpc, body, {"content-type": "application/json"})
@@ -114,6 +117,17 @@ def enodes(path, start, end):
     if start:
         text = text[text.find(start):text.find(end)]
     return re.findall(r"enode://[0-9a-f]{128}@[0-9.]+:[0-9]+", text)
+
+
+def persisted_block(prefix):
+    def words(suffix, count):
+        path = prefix + suffix
+        data = open(path, "rb").read(count * 8) if os.path.exists(path) else b""
+        return [int.from_bytes(data[at:at + 8], "little") for at in range(0, len(data) - 7, 8)]
+    journal = words(".fjournal", 4)
+    if len(journal) == 4 and journal[0] == JOURNAL_MAGIC and os.path.getsize(prefix + ".fjournal") == 40 + journal[2] * (8 + 4096) + journal[3]:
+        return journal[1]
+    return words(".fstate", 2)[1]
 
 
 def main():
@@ -134,6 +148,8 @@ def main():
     parser.add_argument("--arena-gb", type=int, default=48)
     parser.add_argument("--persist", default="")
     parser.add_argument("--persist-every", type=int, default=512)
+    parser.add_argument("--persist-pace-mb-s", type=int, default=0)
+    parser.add_argument("--persist-pace-alternate", type=int, default=0)
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--cl-peer", action="append", default=[])
     parser.add_argument("--cl-book", default="")
@@ -194,7 +210,7 @@ def main():
             sys.exit("--coil needs --overlay and --roots")
         persist = os.path.expanduser(args.persist)
         if persist and os.path.exists(persist + ".fstate") and os.path.exists(persist + ".hashes"):
-            block = int.from_bytes(open(persist + ".fstate", "rb").read(16)[8:16], "little")
+            block = persisted_block(persist)
             table = {}
             for line in open(persist + ".hashes"):
                 number, digest, stamp = line.split()
@@ -292,7 +308,7 @@ def main():
         command += ["--coil", os.path.expanduser(args.coil), "--overlay", os.path.expanduser(args.overlay), "--roots",
                     os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb)]
         if persist:
-            command += ["--persist", persist, "--persist-every", str(args.persist_every)]
+            command += ["--persist", persist, "--persist-every", str(args.persist_every), "--persist-pace-mb-s", str(args.persist_pace_mb_s), "--persist-pace-alternate", str(args.persist_pace_alternate)]
     for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
         command += ["--bootnode", enode]
     for enode in enodes(default_compose, "", ""):

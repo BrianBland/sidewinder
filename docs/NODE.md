@@ -5,7 +5,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 ## Status
 - Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), serial execution, per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
 - The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
-- Execution: serial with prewarm (default) or speculative parallel (`--parallel N`, sched). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
+- Execution: speculative parallel (`--parallel N`, sched; use this to follow mainnet) or serial with prewarm (the flag default, `--parallel 0`; it wins only on chains of dependent transactions, where speculation keeps aborting). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
 - Not done: reorg handling beyond parent choice among pending candidates, destroy+recreate in one block (`WipedAndRecreated` halts).
 
 ## Crate `node` (proved, Rust dialect)
@@ -19,7 +19,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - `run.py` builds the driver (cargo, `DIRECT` crates) under `--work`, then runs it. Two state modes:
   - coil (`--coil SNAPSHOT --overlay TOP --roots ROOTD`): `Store::open_overlay` over the read-only snapshot, `follow::CoilBacking`, rootd over the read-only frontier snapshot. Each block: execute, `changes_from_diff`, `commit_block` (coil commit + rootd apply, root compared with header).
   - rpc (default): lazy `eth_get*` reads at `latest` from a frozen local reth (oracle; slow, historical).
-- `--persist PREFIX` (+ `--persist-every N`, default 512): coil sync + rootd incremental frontier persist (`.fpages/.fstate/.fjournal`) + `PREFIX.hashes` (last 1100 `number hash timestamp`). Restart with the same flags resumes: rootd block from `.fstate`, coil unwound to it.
+- `--persist PREFIX` (+ `--persist-every N`, default 512): coil sync + rootd incremental frontier persist (`.fpages/.fstate/.fjournal`) + `PREFIX.hashes` (last 1100 `number hash timestamp`). Restart with the same flags resumes: rootd block from a complete `.fjournal`, else `.fstate`; coil unwound to it. `--persist-pace-mb-s R` spreads each background persist at R MB/s (0 = as fast as one write at a time); shutdown or the next persist lifts the limit. `--persist-pace-alternate 1` paces every other persist, for a paired comparison.
 - `--follow`: clnet reactor in the loop. Gossip V4 envelopes -> `follow::block_from_envelope` (header keccak == block hash) -> pending map keyed by number, candidate whose parent matches the head wins. Gaps go to elnet `start_backfill_known`; the proven tip is the lowest pending gossip block, else the time estimate head + (wall - head_ts - 2 s) * observed block rate (covers silent gossip), else peers' advertised latest.
 - `--recover-threads N`: `node::Recovery` workers recover senders when a block arrives; execution takes them in order.
 - `--arena-gb`, `--pool-gb`: rootd arena and coil page pool sizes. `--wrap CMD`: prefix the driver (e.g. `perf record ... --`). `--cl-peer ip:port`: static clnet peer.
