@@ -7,6 +7,8 @@ use evm::PrecompileSet;
 use evm::PrecompileStatus;
 use evm::Spec;
 
+pub mod memo;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -43,6 +45,7 @@ pub struct BasePrecompiles {
     modexp_rules: modexp::Rules,
     pairing_rules: bn254::Rules,
     bls_limits: bls12_381::InputLimits,
+    epoch: u8,
 }
 
 pub fn low_address_index(address: &Address) -> Option<u16> {
@@ -79,6 +82,10 @@ fn owned(bytes: &[u8]) -> Vec<u8> {
     let mut output: Vec<u8> = Vec::with_capacity(bytes.len());
     output.extend_from_slice(bytes);
     output
+}
+
+fn memoized(index: u16) -> bool {
+    index == ECRECOVER || index == MODEXP || index == BN254_MUL || index == BN254_PAIRING || index == KZG_POINT_EVALUATION || index == P256_VERIFY || (index >= BLS12_FIRST && index <= BLS12_LAST)
 }
 
 fn word_priced(base: u64, per_word: u64, input_len: usize) -> u64 {
@@ -119,6 +126,7 @@ impl BasePrecompiles {
             },
             pairing_rules,
             bls_limits,
+            epoch: fork.rank(),
         }
     }
 
@@ -142,6 +150,20 @@ impl BasePrecompiles {
         if !self.contains_index(index) {
             return failure();
         }
+        if !memoized(index) || !memo::enabled() {
+            return self.compute(index, input, gas_limit);
+        }
+        if let Some((gas_used, output)) = memo::lookup(index, self.epoch, input, gas_limit) {
+            return success(gas_used, output);
+        }
+        let result = self.compute(index, input, gas_limit);
+        if result.status == PrecompileStatus::Success {
+            memo::store(index, self.epoch, input, result.gas_used, result.output.as_slice());
+        }
+        result
+    }
+
+    fn compute(&self, index: u16, input: &[u8], gas_limit: u64) -> PrecompileResult {
         if index == ECRECOVER {
             if gas_limit < ECRECOVER_GAS {
                 return out_of_gas(gas_limit);

@@ -131,3 +131,26 @@ fn fork_rules_change_oracle_outcomes() {
     let modexp_azul = find("modexp_base_1025", Fork::Azul.rank());
     assert!(modexp_jovian.6 && !modexp_azul.6);
 }
+
+#[test]
+fn memoized_results_match_fresh_computation_and_respect_the_gas_limit() {
+    crate::memo::enable();
+    let set = BasePrecompiles::new(Fork::Isthmus);
+    let input = unhex("0000000000000000000000000000000002c23f3db7c3f38fc1d6017c21cae530c0df0164fb6945a3148d65deca22eb0e26b81cbaeeb2cf68c34ebb9c325b35f500000000000000000000000000000000035fa55df26d4e73184555d011eea6824962e9a0a540c1ad4f5e87d5f3b0d8cc32f6e92239bcdeba72ea0fbf86c3e215");
+    let fresh = set.run_index(0x11, input.as_slice(), 1_000_000);
+    assert!(fresh.status == PrecompileStatus::Success);
+    let hits = crate::memo::hits();
+    let again = set.run_index(0x11, input.as_slice(), fresh.gas_used);
+    assert!(crate::memo::hits() > hits);
+    assert!(again.status == PrecompileStatus::Success && again.gas_used == fresh.gas_used && again.output == fresh.output);
+    let starved = set.run_index(0x11, input.as_slice(), fresh.gas_used - 1);
+    let direct = set.compute(0x11, input.as_slice(), fresh.gas_used - 1);
+    assert!(starved.status != PrecompileStatus::Success);
+    assert!(starved.status == direct.status && starved.gas_used == direct.gas_used && starved.output == direct.output);
+    let mut other = input.clone();
+    other[100] ^= 1;
+    let changed = set.run_index(0x11, other.as_slice(), 1_000_000);
+    assert!(changed.status == PrecompileStatus::Success && changed.output != fresh.output);
+    let earlier = BasePrecompiles::new(Fork::Ecotone).run_index(0x11, input.as_slice(), 1_000_000);
+    assert!(earlier.status == PrecompileStatus::Failure);
+}

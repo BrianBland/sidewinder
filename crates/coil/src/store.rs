@@ -768,7 +768,7 @@ pub(crate) fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)
     Some((&blob[at..at + 32], &blob[at + 33..at + 33 + len], at + 33 + len))
 }
 
-fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
+pub(crate) fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
     let mut at = 0usize;
     while at < blob.len() {
         let (key, value, next) = need(blob_entry(blob, at), CORRUPT_SEGMENT)?;
@@ -1347,6 +1347,18 @@ impl Store {
         let value = self.storage_hashed(&account_key, &slot_key)?;
         self.hot.put_slot(address, slot, &account_key, &slot_key, value);
         Ok(value)
+    }
+
+    pub fn warm_account(&mut self, address: &[u8; 20], key: &[u8; 32], value: Option<AccountValue>) {
+        if self.hot.account(address).is_none() {
+            self.hot.put_account(address, key, value);
+        }
+    }
+
+    pub fn warm_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], account_key: &[u8; 32], slot_key: &[u8; 32], value: U256) {
+        if self.hot.slot(address, slot).is_none() {
+            self.hot.put_slot(address, slot, account_key, slot_key, value);
+        }
     }
 
     pub fn code(&mut self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {

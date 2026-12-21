@@ -551,3 +551,160 @@ fn scrubber_passes_clean_state_and_reports_a_slot_lost_behind_rootd() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+fn legacy_call(nonce: u64, to: &Address, input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let marker = rlp::begin_list(&mut out);
+    rlp::encode_u64(&mut out, nonce);
+    rlp::encode_u64(&mut out, 1);
+    rlp::encode_u64(&mut out, 200_000);
+    rlp::encode_bytes(&mut out, to.as_slice());
+    rlp::encode_u64(&mut out, 0);
+    rlp::encode_bytes(&mut out, input);
+    rlp::encode_u64(&mut out, 27);
+    rlp::encode_u64(&mut out, 1);
+    rlp::encode_u64(&mut out, 1);
+    rlp::end_list(&mut out, marker);
+    out
+}
+
+#[test]
+fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
+    let prefix = prefix(53);
+    remove_files(prefix.as_slice());
+    let mut config = store_config();
+    config.hot_account_sets = 256;
+    config.hot_slot_sets = 256;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let sender: Address = [0x11; 20];
+    let contract: Address = [0xc0; 20];
+    let code: Vec<u8> = vec![0x60, 0x00, 0x35, 0x54, 0x50, 0x60, 0x20, 0x35, 0x54, 0x50, 0x00];
+    let code_hash = keccak::keccak256(code.as_slice());
+    let mut changes = ChangeSet::new();
+    let mut funded = coil::AccountValue::empty();
+    funded.nonce = 3;
+    funded.balance = U256::from_u64(1 << 40);
+    changes.set_account(&sender, &funded);
+    let mut deployed = coil::AccountValue::empty();
+    deployed.nonce = 1;
+    deployed.code_hash = code_hash;
+    changes.set_account(&contract, &deployed);
+    changes.add_code(&code_hash, code.as_slice());
+    let mut words: BTreeMap<u64, U256> = BTreeMap::new();
+    let mut at = 0u64;
+    while at < 24 {
+        let word = U256::from_u64(mixed(at + 7000) | 1);
+        changes.set_slot(&contract, &U256::from_u64(at * 3).to_be_bytes(), word);
+        words.insert(at * 3, word);
+        at += 1;
+    }
+    store.commit(&block(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut raws: Vec<Vec<u8>> = Vec::new();
+    let mut read_slots: Vec<u64> = Vec::new();
+    at = 0;
+    while at < 8 {
+        let first = at * 9;
+        let second = at * 9 + 1;
+        let mut input = U256::from_u64(first).to_be_bytes().to_vec();
+        input.extend_from_slice(&U256::from_u64(second).to_be_bytes());
+        raws.push(legacy_call(funded.nonce + at, &contract, input.as_slice()));
+        read_slots.push(first);
+        read_slots.push(second);
+        at += 1;
+    }
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let senders: Vec<Address> = vec![sender; transactions.len()];
+    let chain = chainspec::chain_config_by_id(8453).unwrap();
+    let header = node::ExecHeader {
+        parent_hash: block(1).hash,
+        coinbase: [0x42; 20],
+        state_root: [0u8; 32],
+        receipts_root: [0u8; 32],
+        logs_bloom: [0u8; 256],
+        number: 2,
+        gas_limit: 60_000_000,
+        gas_used: 0,
+        timestamp: 1_765_000_000,
+        prevrandao: [0x07; 32],
+        base_fee: U256::ONE,
+        blob_gas_used: Some(0),
+        parent_beacon_block_root: Some([0u8; 32]),
+        extra_data: Vec::new(),
+        withdrawals_root: None,
+    };
+    let hashes: HashMap<u64, B256> = HashMap::new();
+    let mirror = crate::CodeMirror::new(64);
+    let cold = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 4);
+    assert!(cold.misses > 0);
+    assert!(cold.accounts.iter().all(|account| account.value.is_some()));
+    assert!(cold.slots.is_empty());
+    store.prefetch_account(&keccak::keccak256(sender.as_slice())).unwrap();
+    store.prefetch_account(&keccak::keccak256(contract.as_slice())).unwrap();
+    store.prefetch_account(&keccak::keccak256(header.coinbase.as_slice())).unwrap();
+    for slot in read_slots.iter() {
+        store.prefetch_slot(&keccak::keccak256(contract.as_slice()), &keccak::keccak256(U256::from_u64(*slot).to_be_bytes().as_slice())).unwrap();
+    }
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    let codeless = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 4);
+    assert_eq!(codeless.misses, 0);
+    assert_eq!(codeless.runs, transactions.len() as u64);
+    assert!(codeless.slots.is_empty());
+    assert!(codeless.missing_codes.contains(&code_hash));
+    let mut fetched = Vec::new();
+    assert!(store.code(&code_hash, &mut fetched).unwrap());
+    mirror.put(&code_hash, fetched);
+    let warmed = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 4);
+    assert_eq!(warmed.misses, 0);
+    assert!(warmed.missing_codes.is_empty());
+    let mut seen: Vec<u64> = Vec::new();
+    for slot in warmed.slots.iter() {
+        assert_eq!(slot.address, contract);
+        let number = U256::from_be_bytes(&slot.slot).low_u64();
+        let expected = match words.get(&number) {
+            Some(word) => *word,
+            None => U256::ZERO,
+        };
+        assert_eq!(slot.value, expected);
+        seen.push(number);
+    }
+    seen.sort();
+    let mut wanted = read_slots.clone();
+    wanted.sort();
+    assert_eq!(seen, wanted);
+    let held = read_slots[0];
+    let held_bytes = U256::from_u64(held).to_be_bytes();
+    let truth = store.storage(&contract, &held_bytes).unwrap();
+    for account in warmed.accounts.iter() {
+        let expected = if account.address == sender {
+            Some(funded)
+        } else if account.address == contract {
+            Some(deployed)
+        } else {
+            None
+        };
+        assert_eq!(account.value.map(|value| (value.nonce, value.balance, value.code_hash)), expected.map(|value| (value.nonce, value.balance, value.code_hash)));
+        store.warm_account(&account.address, &account.key, account.value);
+    }
+    for slot in warmed.slots.iter() {
+        let value = if slot.slot == held_bytes { truth.add(U256::ONE) } else { slot.value };
+        store.warm_slot(&slot.address, &slot.slot, &slot.account_key, &slot.slot_key, value);
+    }
+    let before = store.stats();
+    for slot in read_slots.iter() {
+        let expected = match words.get(slot) {
+            Some(word) => *word,
+            None => U256::ZERO,
+        };
+        assert_eq!(store.storage(&contract, &U256::from_u64(*slot).to_be_bytes()).unwrap(), expected);
+    }
+    assert_eq!(store.account(&sender).unwrap().map(|value| value.nonce), Some(funded.nonce));
+    let after = store.stats();
+    assert_eq!(after.hot_slot_hits - before.hot_slot_hits, read_slots.len() as u64);
+    assert_eq!(after.hot_slot_misses, before.hot_slot_misses);
+    assert_eq!(after.hot_account_misses, before.hot_account_misses);
+    drop(store);
+    remove_files(prefix.as_slice());
+}

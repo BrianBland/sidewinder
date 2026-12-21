@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "precompiles",
+    const_eval = True,
     deps = [
         "@rattle//library/std",
         "//crates/evm",

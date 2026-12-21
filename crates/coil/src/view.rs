@@ -1,4 +1,5 @@
 use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, key32};
+use crate::store::blob_find;
 use crate::page;
 use crate::pool::PoolView;
 use crate::segment::{Segment, full_key};
@@ -61,6 +62,35 @@ impl<'a> StoreRead<'a> {
                 None => Err(Miss::Corrupt),
             },
             None => Ok(None),
+        }
+    }
+
+    pub fn slot(&self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
+        if locator.kind == LOCATOR_SMALL {
+            let small = self.small;
+            let blob = match self.find(&small, account_key)? {
+                Some(blob) => blob,
+                None => return Err(Miss::Corrupt),
+            };
+            return match blob_find(blob, slot_key) {
+                Ok(Some(value)) => match decode_word(value) {
+                    Some(word) => Ok(word),
+                    None => Err(Miss::Corrupt),
+                },
+                Ok(None) => Ok(U256::ZERO),
+                Err(_) => Err(Miss::Corrupt),
+            };
+        }
+        if locator.kind != LOCATOR_EXTENT {
+            return Ok(U256::ZERO);
+        }
+        let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        match self.find(&segment, slot_key)? {
+            Some(bytes) => match decode_word(bytes) {
+                Some(word) => Ok(word),
+                None => Err(Miss::Corrupt),
+            },
+            None => Ok(U256::ZERO),
         }
     }
 
