@@ -16,12 +16,16 @@ pub enum Failure {
     Execution(BlockError),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ReceiptSummary {
     pub type_byte: u8,
     pub success: bool,
+    pub gas_used: u64,
     pub cumulative_gas_used: u64,
     pub log_count: usize,
+    pub logs: Vec<evm::Log>,
+    pub deposit_nonce: Option<u64>,
+    pub deposit_receipt_version: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -107,8 +111,12 @@ pub fn report_of(header: &ExecHeader, count: usize, output: &BlockOutput) -> Blo
         receipts.push(ReceiptSummary {
             type_byte: receipt.type_byte,
             success: receipt.success,
+            gas_used: receipt.gas_used,
             cumulative_gas_used: receipt.cumulative_gas_used,
             log_count: receipt.logs.len(),
+            logs: receipt.logs.clone(),
+            deposit_nonce: receipt.deposit_nonce,
+            deposit_receipt_version: receipt.deposit_receipt_version,
         });
         index += 1;
     }

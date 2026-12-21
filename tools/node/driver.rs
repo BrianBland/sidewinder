@@ -1,4 +1,5 @@
 mod engine;
+mod history;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -425,6 +426,60 @@ fn failure_label(failure: Failure) -> String {
         Failure::Body => "body undecodable".to_string(),
         Failure::Execution(error) => format!("execution error tx {} {:?}", error.transaction_index, error.error),
     }
+}
+
+struct GenesisStart {
+    chain: &'static chainspec::ChainConfig,
+    header: Vec<u8>,
+    hash: B256,
+    timestamp: u64,
+    base: String,
+    overlay: String,
+    roots: String,
+    hashes: String,
+}
+
+fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
+    let text = std::fs::read(path).expect("genesis file");
+    let genesis = genesis::decode(text.as_slice()).expect("genesis json");
+    let header = genesis.encoded_header();
+    let hash = keccak::keccak256(header.as_slice());
+    let base = format!("{}/base", datadir);
+    let overlay = format!("{}/live", datadir);
+    let roots = format!("{}/roots", datadir);
+    let hashes = format!("{}/hashes", datadir);
+    std::fs::create_dir_all(datadir).expect("datadir");
+    if !std::path::Path::new(&format!("{}.meta", base)).exists() {
+        let mut config = coil::Config::new();
+        config.pool_pages = 1 << 14;
+        config.backing = sysraw::PageBacking::Transparent;
+        let mut store = coil::Store::create(base.as_bytes(), config).expect("genesis store");
+        let mut changes = coil::ChangeSet::new();
+        for account in genesis.accounts.iter() {
+            let code_hash = if account.code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(account.code.as_slice()) };
+            if !account.code.is_empty() {
+                changes.add_code(&code_hash, account.code.as_slice());
+            }
+            changes.set_account(&account.address, &coil::AccountValue { nonce: account.nonce, balance: account.balance, code_hash, storage_root: coil::EMPTY_STORAGE_ROOT });
+            for (slot, value) in account.storage.iter() {
+                changes.set_slot(&account.address, slot, U256::from_be_bytes(value));
+            }
+        }
+        let mut root_config = rootd::Config::new();
+        root_config.arena_bytes = 1 << 30;
+        root_config.backing = sysraw::PageBacking::Transparent;
+        let mut roots_state = rootd::RootState::empty(root_config).expect("genesis rootd");
+        let root = roots_state.apply(&mut store, &mut changes, 0).expect("genesis root");
+        assert_eq!(root, genesis::state_root(genesis.accounts.as_slice()), "rootd genesis root disagrees with the trie");
+        store.commit(&coil::BlockInfo { number: 0, hash, parent_hash: [0u8; 32] }, &mut changes).expect("genesis commit");
+        store.checkpoint().expect("genesis checkpoint");
+        roots_state.save(roots.as_bytes()).expect("genesis rootd save");
+        std::fs::write(&hashes, format!("0 {} {}\n", hex(&hash), genesis.timestamp)).expect("hashes file");
+        println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(&hash), hex(&root), genesis.accounts.len());
+    }
+    let mut config = genesis.config;
+    config.block_time = block_time;
+    GenesisStart { chain: Box::leak(Box::new(config)), header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
 fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize) -> CoilRun {
@@ -1634,6 +1689,10 @@ fn main() {
     let mut shadow_gas_limit: u64 = 0;
     let mut shadow_late: u8 = 0;
     let mut engine_port: u16 = 0;
+    let mut http_port: u16 = 0;
+    let mut genesis_path = String::new();
+    let mut datadir = String::new();
+    let mut block_time: u64 = 2;
     let mut engine_jwt = String::new();
     let mut engine_parent = String::new();
     let mut engine_warm = true;
@@ -1707,6 +1766,10 @@ fn main() {
             "--shadow-gas-limit" => shadow_gas_limit = value().parse().expect("shadow gas limit"),
             "--shadow-late" => shadow_late = value().parse().expect("shadow late"),
             "--engine-port" => engine_port = value().parse().expect("engine port"),
+            "--http-port" => http_port = value().parse().expect("http port"),
+            "--genesis" => genesis_path = value(),
+            "--datadir" => datadir = value(),
+            "--block-time" => block_time = value().parse().expect("block time"),
             "--engine-jwt" => engine_jwt = value(),
             "--engine-parent" => engine_parent = value(),
             "--engine-warm" => engine_warm = value() == "1",
@@ -1727,9 +1790,27 @@ fn main() {
             other => panic!("unknown argument {}", other),
         }
     }
+    let started_from = if genesis_path.is_empty() {
+        None
+    } else {
+        assert!(!datadir.is_empty(), "--genesis needs --datadir");
+        let start = genesis_start(&genesis_path, &datadir, block_time);
+        coil_snapshot = start.base.clone();
+        coil_overlay = start.overlay.clone();
+        coil_roots = start.roots.clone();
+        coil_hashes = start.hashes.clone();
+        engine_parent = hex(start.header.as_slice());
+        config.head_number = 0;
+        config.head_hash = start.hash;
+        config.head_timestamp = start.timestamp;
+        Some(start)
+    };
     let anchor_number = config.head_number;
     let anchor_hash = config.head_hash;
-    let chain = chainspec::chain_config_by_id(8453).expect("chain");
+    let chain = match &started_from {
+        Some(start) => start.chain,
+        None => chainspec::chain_config_by_id(8453).expect("chain"),
+    };
     let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::new(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
     state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
@@ -1806,12 +1887,17 @@ fn main() {
         let mut server = rpcserver::Server::new(16);
         server.listen([127, 0, 0, 1], engine_port, rpc::Policy { scope: rpc::Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS }).expect("engine listen");
         println!("I\tengine\tlistening={}", engine_port);
+        if http_port > 0 {
+            server.listen([127, 0, 0, 1], http_port, rpc::Policy { scope: rpc::Scope::Public, secret: None, limits: http::DEFAULT_LIMITS }).expect("http listen");
+            println!("I\thttp\tlistening={}", http_port);
+        }
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order };
-        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash);
+        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone());
         let began = now_ns();
         while now_ns() - began < duration_ms * 1_000_000 {
-            server.poll_once(&mut serving, 2).expect("engine poll");
-            if !engine_warm {
+            let ready = server.poll_once(&mut serving, 2).expect("engine poll");
+            serving.background();
+            if !engine_warm || ready > 0 {
                 continue;
             }
             if let Err(error) = serving.idle() {

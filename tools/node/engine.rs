@@ -21,8 +21,12 @@ const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
 const REORG_DEPTH: usize = 64;
 const IDLE_BUDGET_NS: u64 = 4_000_000;
+const SUGGESTED_TIP: u64 = 1_000_000;
+const HISTORY_BLOCKS: usize = 1 << 16;
+const RECOVER_SPLIT: usize = 16;
 
 struct Built {
+    receipts: Vec<crate::history::Receipt>,
     ssz: Vec<u8>,
     block_value: [u8; 32],
     parent_beacon_block_root: [u8; 32],
@@ -47,6 +51,7 @@ struct Open {
 
 struct Block {
     header: ExecHeader,
+    header_rlp: Vec<u8>,
     hash: B256,
     transactions: Vec<Vec<u8>>,
     body: Vec<u8>,
@@ -85,6 +90,30 @@ pub struct Engine<'r> {
     side: HashMap<B256, Block>,
     guessed: Vec<Vec<u8>>,
     open: Option<Open>,
+    history: crate::history::History,
+    deferred: Option<([u8; 8], engine::PayloadAttributes)>,
+    recovered: HashMap<B256, Address>,
+    pending_hashes: std::collections::HashSet<B256>,
+}
+
+pub fn recover_parallel(raws: &[&[u8]]) -> Vec<Option<Address>> {
+    let threads = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
+    let lanes = (raws.len() / RECOVER_SPLIT).clamp(1, threads);
+    if lanes == 1 {
+        return executor::recover_senders(raws);
+    }
+    let per = raws.len().div_ceil(lanes);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(lanes);
+        for chunk in raws.chunks(per) {
+            handles.push(scope.spawn(move || executor::recover_senders(chunk)));
+        }
+        let mut out: Vec<Option<Address>> = Vec::with_capacity(raws.len());
+        for handle in handles {
+            out.extend(handle.join().expect("recovery thread"));
+        }
+        out
+    })
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -129,7 +158,7 @@ fn decode_block(payload: &Payload, parent_beacon_block_root: [u8; 32]) -> Result
     }
     let spans: Vec<&[u8]> = transactions.iter().map(|raw| raw.as_slice()).collect();
     let body = block_body(spans.as_slice());
-    Ok(Block { header: parsed, hash: payload.block_hash(), transactions, body })
+    Ok(Block { header: parsed, header_rlp: raw, hash: payload.block_hash(), transactions, body })
 }
 
 fn sequencer_list(attributes: &engine::PayloadAttributes) -> Result<Vec<&[u8]>, String> {
@@ -171,8 +200,10 @@ fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_er
 }
 
 impl<'r> Engine<'r> {
-    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256) -> Engine<'r> {
+    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>) -> Engine<'r> {
         let base = (head_hash, head.clone());
+        let mut history = crate::history::History::new(HISTORY_BLOCKS);
+        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new());
         Engine {
             run,
             chain,
@@ -192,6 +223,10 @@ impl<'r> Engine<'r> {
             side: HashMap::new(),
             guessed: Vec::new(),
             open: None,
+            history,
+            deferred: None,
+            recovered: HashMap::new(),
+            pending_hashes: std::collections::HashSet::new(),
         }
     }
 
@@ -234,7 +269,7 @@ impl<'r> Engine<'r> {
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
         let (outcome, stats) = crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, if build_attributes.no_tx_pool { crate::ShadowMode::Reuse } else { crate::ShadowMode::Extend }, &self.stash, 0, 0)?;
-        let built = match outcome {
+        let mut built = match outcome {
             builder::Outcome::Sealed(built) => built,
             builder::Outcome::Vetoed { candidate: _, reason } => return Err(format!("vetoed {}", reason.name())),
             builder::Outcome::Failed(error) => return Err(format!("build failed {:?}", error)),
@@ -243,6 +278,8 @@ impl<'r> Engine<'r> {
         let (state_root, withdrawals_root, rooted, prior, changes) = crate::seal_roots_applied(self.run, &built.state, self.head.number + 1)?;
         let reverted = crate::now_ns();
         let mut sealed = built.header;
+        let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::Receipt::from_executed).collect();
+        built.receipts.clear();
         let state = built.state;
         sealed.state_root = state_root;
         sealed.withdrawals_root = withdrawals_root;
@@ -257,7 +294,7 @@ impl<'r> Engine<'r> {
         }
         let id = engine::payload_id(&self.head_hash, attributes, 3);
         let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
-        self.payloads.insert(id, Built { ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
+        self.payloads.insert(id, Built { receipts, ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
         self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, changes });
         self.open = if build_attributes.no_tx_pool { None } else { Some(Open { id, attributes: attributes.clone(), arrivals }) };
         let encoded = crate::now_ns() - reverted;
@@ -292,10 +329,13 @@ impl<'r> Engine<'r> {
         if !matched {
             self.unseal()?;
         }
+        let mut recover_nanos = 0u64;
         let mut reused: Option<evm::StateDiff> = None;
+        let mut receipts: Vec<crate::history::Receipt> = Vec::new();
         for built in self.payloads.values_mut() {
             if built.hash == block.hash {
                 reused = built.state.take();
+                receipts = std::mem::take(&mut built.receipts);
             }
         }
         let mode = match reused {
@@ -310,10 +350,23 @@ impl<'r> Engine<'r> {
             }
             None => {
                 self.unseal()?;
-                let report = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None)?;
+                let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
+                let recover_began = crate::now_ns();
+                let recovered = recover_parallel(raws.as_slice());
+                recover_nanos = crate::now_ns() - recover_began;
+                let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
+                for sender in recovered.iter() {
+                    match sender {
+                        Some(sender) => senders.push(*sender),
+                        None => break,
+                    }
+                }
+                let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
+                let report = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), known)?;
                 if !report.verified() {
                     return Err("block did not verify".to_string());
                 }
+                receipts = report.receipts.iter().map(crate::history::Receipt::from_summary).collect();
                 "executed"
             }
         };
@@ -325,7 +378,21 @@ impl<'r> Engine<'r> {
             "differs"
         };
         self.guessed.clear();
-        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\tguess\t{}\twindow\t{}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6, guess, self.canon.len());
+        println!(
+            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}",
+            block.header.number,
+            crate::hex(&block.hash),
+            mode,
+            block.transactions.len(),
+            block.header.gas_used,
+            (crate::now_ns() - started) as f64 / 1e6,
+            recover_nanos as f64 / 1e6,
+            self.run.phase[0] as f64 / 1e6,
+            self.run.phase[1] as f64 / 1e6,
+            self.run.phase[2] as f64 / 1e6,
+            guess,
+            self.canon.len()
+        );
         let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
         for raw in block.transactions.iter() {
             included.insert(keccak::keccak256(raw));
@@ -336,6 +403,11 @@ impl<'r> Engine<'r> {
         }
         let number = block.header.number;
         self.pending.retain(|entry| !included.contains(&entry.hash) && entry.height + PENDING_BLOCKS > number);
+        self.pending_hashes.clear();
+        for entry in self.pending.iter() {
+            self.pending_hashes.insert(entry.hash);
+        }
+        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), receipts);
         self.head = block.header.clone();
         self.head_hash = block.hash;
         self.payloads.clear();
@@ -373,6 +445,7 @@ impl<'r> Engine<'r> {
             Some(parent) => parent.transactions.first().cloned().unwrap_or_default(),
             None => Vec::new(),
         };
+        self.history.truncate_from(block.header.number);
         self.head = parent;
         self.head_hash = parent_hash;
         self.payloads.clear();
@@ -580,25 +653,181 @@ impl<'r> Engine<'r> {
         Ok((covered >= pool.len(), warm_stats.speculation.executions))
     }
 
+    fn resolve(&self, tag: rpc::BlockTag) -> Option<u64> {
+        match tag {
+            rpc::BlockTag::Number(number) => Some(number),
+            rpc::BlockTag::Earliest => self.history.earliest(),
+            _ => Some(self.head.number),
+        }
+    }
+
+    fn at_head(&mut self, tag: rpc::BlockTag) -> Result<(), Reply<'static>> {
+        match self.resolve(tag) {
+            Some(number) if number == self.head.number => Ok(()),
+            _ => Err(Reply::Error { code: SERVER_ERROR, message: b"state is only kept for the head block" }),
+        }
+    }
+
+    fn account(&mut self, address: &[u8; 20]) -> Result<Option<coil::AccountValue>, Reply<'static>> {
+        match self.run.store.account(address) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+        }
+    }
+
+    fn pending_nonce(&self, address: &[u8; 20], floor: u64) -> u64 {
+        let mut next = floor;
+        loop {
+            let found = self.pending.iter().any(|entry| entry.sender == *address && types::decode(entry.raw.as_slice()).map(|tx| tx.nonce == next).unwrap_or(false));
+            if !found {
+                return next;
+            }
+            next += 1;
+        }
+    }
+
+    fn query<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+        match request {
+            Request::BlockByNumber { tag, full } => match self.resolve(*tag) {
+                Some(number) => match self.history.block_json(number, *full) {
+                    Some(json) => Reply::Json(json),
+                    None => Reply::Null,
+                },
+                None => Reply::Null,
+            },
+            Request::BlockByHash { hash, full } => match self.history.number_of(hash) {
+                Some(number) => match self.history.block_json(number, *full) {
+                    Some(json) => Reply::Json(json),
+                    None => Reply::Null,
+                },
+                None => Reply::Null,
+            },
+            Request::TransactionReceipt(hash) => match self.history.receipt_json(hash) {
+                Some(json) => Reply::Json(json),
+                None => Reply::Null,
+            },
+            Request::TransactionByHash(hash) => match self.history.transaction_json(hash) {
+                Some(json) => Reply::Json(json),
+                None => Reply::Null,
+            },
+            Request::Balance { address, tag } => {
+                if let Err(reply) = self.at_head(*tag) {
+                    return reply;
+                }
+                match self.account(address) {
+                    Ok(value) => Reply::Word(value.map(|account| account.balance.to_be_bytes()).unwrap_or([0u8; 32])),
+                    Err(reply) => reply,
+                }
+            }
+            Request::TransactionCount { address, tag } => {
+                if let Err(reply) = self.at_head(*tag) {
+                    return reply;
+                }
+                let nonce = match self.account(address) {
+                    Ok(value) => value.map(|account| account.nonce).unwrap_or(0),
+                    Err(reply) => return reply,
+                };
+                let count = if *tag == rpc::BlockTag::Pending { self.pending_nonce(address, nonce) } else { nonce };
+                Reply::Word(u256::U256::from_u64(count).to_be_bytes())
+            }
+            Request::Code { address, tag } => {
+                if let Err(reply) = self.at_head(*tag) {
+                    return reply;
+                }
+                let code_hash = match self.account(address) {
+                    Ok(Some(account)) => account.code_hash,
+                    Ok(None) => return Reply::Data(&[]),
+                    Err(reply) => return reply,
+                };
+                self.error.clear();
+                if code_hash != evm::KECCAK_EMPTY {
+                    match self.run.store.code(&code_hash, &mut self.error) {
+                        Ok(_) => {}
+                        Err(_) => return Reply::Error { code: SERVER_ERROR, message: b"code read failed" },
+                    }
+                }
+                Reply::Data(self.error.as_slice())
+            }
+            Request::StorageAt { address, slot, tag } => {
+                if let Err(reply) = self.at_head(*tag) {
+                    return reply;
+                }
+                match self.run.store.storage(address, slot) {
+                    Ok(value) => Reply::Word(value.to_be_bytes()),
+                    Err(_) => Reply::Error { code: SERVER_ERROR, message: b"state read failed" },
+                }
+            }
+            Request::GasPrice => Reply::Word(self.head.base_fee.add(u256::U256::from_u64(SUGGESTED_TIP)).to_be_bytes()),
+            Request::MaxPriorityFeePerGas => Reply::Word(u256::U256::from_u64(SUGGESTED_TIP).to_be_bytes()),
+            Request::Syncing => Reply::Flag(false),
+            Request::NetVersion => {
+                self.error = self.chain.chain_id.to_string().into_bytes();
+                Reply::Text(self.error.as_slice())
+            }
+            _ => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+        }
+    }
+
     fn ingest(&mut self, raw: &[u8]) -> Result<B256, String> {
+        let hash = keccak::keccak256(raw);
+        if self.pending_hashes.contains(&hash) {
+            return Ok(hash);
+        }
         let mut probe = builder::Pool::new();
-        let id = match probe.insert(raw, 0) {
+        let inserted = match self.recovered.remove(&hash) {
+            Some(sender) => probe.insert_recovered(raw, &sender, 0),
+            None => probe.insert(raw, 0),
+        };
+        let id = match inserted {
             Ok(id) => id,
             Err(error) => return Err(format!("rejected {:?}", error)),
         };
-        let candidate = probe.candidate(id);
-        let hash = candidate.hash;
-        if self.pending.iter().any(|entry| entry.hash == hash) {
-            return Ok(hash);
-        }
+        let sender = probe.candidate(id).sender;
         self.arrivals += 1;
-        self.pending.push(Pending { raw: raw.to_vec(), hash, sender: candidate.sender, arrival: self.arrivals, height: self.head.number });
+        self.pending_hashes.insert(hash);
+        self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
         Ok(hash)
+    }
+
+    fn finish_deferred(&mut self) {
+        let (id, attributes) = match self.deferred.take() {
+            Some(deferred) => deferred,
+            None => return,
+        };
+        match self.build(&attributes, "fcu") {
+            Ok(built) => {
+                if built != id {
+                    println!("E	build_error	{}	payload id drifted", self.head.number + 1);
+                }
+            }
+            Err(error) => println!("E	build_error	{}	{}", self.head.number + 1, error),
+        }
+    }
+
+    pub fn background(&mut self) {
+        self.finish_deferred();
     }
 }
 
 impl<'r> Handler for Engine<'r> {
+    fn prepare(&mut self, raws: &[&[u8]]) {
+        if raws.len() < RECOVER_SPLIT {
+            return;
+        }
+        let recovered = recover_parallel(raws);
+        self.recovered.clear();
+        for index in 0..raws.len() {
+            if let Some(sender) = recovered[index] {
+                self.recovered.insert(keccak::keccak256(raws[index]), sender);
+            }
+        }
+    }
+
     fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+        match request {
+            Request::SendRawTransaction(_) | Request::ChainId | Request::BlockNumber | Request::ClientVersion => {}
+            _ => self.finish_deferred(),
+        }
         match request {
             Request::ClientVersion => Reply::ClientVersion(CLIENT),
             Request::ChainId => Reply::ChainId(self.chain.chain_id),
@@ -622,14 +851,19 @@ impl<'r> Handler for Engine<'r> {
                 }
                 match &update.attributes {
                     None => Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: None },
-                    Some(attributes) => match self.build(attributes, "fcu") {
-                        Ok(id) => Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: Some(id) },
-                        Err(error) => {
-                            println!("E\tbuild_error\t{}\t{}", self.head.number + 1, error);
-                            self.error = error.into_bytes();
-                            Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() }
+                    Some(attributes) => {
+                        if attributes.timestamp <= self.head.timestamp {
+                            self.error = b"payload timestamp must follow the head".to_vec();
+                            return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
                         }
-                    },
+                        if let Err(error) = sequencer_list(attributes) {
+                            self.error = error.into_bytes();
+                            return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
+                        }
+                        let id = engine::payload_id(&self.head_hash, attributes, 3);
+                        self.deferred = Some((id, attributes.clone()));
+                        Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: Some(id) }
+                    }
                 }
             }
             Request::GetPayload { version, id } => {
@@ -664,7 +898,20 @@ impl<'r> Handler for Engine<'r> {
                     Reply::Error { code: SERVER_ERROR, message: self.error.as_slice() }
                 }
             },
+            Request::BlockByNumber { .. }
+            | Request::BlockByHash { .. }
+            | Request::Balance { .. }
+            | Request::TransactionCount { .. }
+            | Request::Code { .. }
+            | Request::StorageAt { .. }
+            | Request::TransactionReceipt(_)
+            | Request::TransactionByHash(_)
+            | Request::GasPrice
+            | Request::MaxPriorityFeePerGas
+            | Request::Syncing
+            | Request::NetVersion => self.query(request),
             Request::NewPayload(submitted) => {
+                let arrived = crate::now_ns();
                 let payload = match submitted.payload() {
                     Ok(payload) => payload,
                     Err(_) => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"undecodable payload"))),
@@ -687,6 +934,7 @@ impl<'r> Handler for Engine<'r> {
                         return Reply::PayloadStatus(status(Status::Invalid, None, Some(self.error.as_slice())));
                     }
                 };
+                println!("E\tpayload\t{}\tdecode\t{:.3}", block.header.number, (crate::now_ns() - arrived) as f64 / 1e6);
                 let parent = block.header.parent_hash;
                 if parent != self.head_hash {
                     if self.canonical(&parent) || self.side.contains_key(&parent) {

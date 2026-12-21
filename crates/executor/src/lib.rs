@@ -12,7 +12,7 @@ pub use block::{
     execute_block, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
-pub use receipt::{receipts_root, ExecutedReceipt};
+pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use speculative::{
     account_read_holds, apply_deltas, apply_writes, capture_writes, fold_symbols, guards_hold, reads_hold, speculate, AccountWrite, ContextStamp, SlotDelta, SlotGuard, Speculation,
 };
