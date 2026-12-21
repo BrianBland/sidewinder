@@ -1747,6 +1747,45 @@ fn plain_reads_record_the_hashed_keys_they_touch_while_recording() {
 }
 
 #[test]
+fn prefetches_wait_out_retried_reads_and_resolve_every_level() {
+    let prefix = prefix(997);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(9797);
+    let mut config = small_config();
+    config.account_bits = 8;
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let bytes = rng.bytes32();
+    let mut holder = [0u8; 20];
+    holder.copy_from_slice(&bytes[0..20]);
+    let value = random_account(&mut rng, false);
+    changes.set_account(&holder, &value);
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    let mut words: Vec<U256> = Vec::new();
+    for _ in 0..300 {
+        let slot = rng.bytes32();
+        let word = rng.word();
+        changes.set_slot(&holder, &slot, word);
+        slots.push(slot);
+        words.push(word);
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
+    cold.reset_stats();
+    cold.fault_reads(7);
+    assert_eq!(cold.try_storage(&holder, &slots[5]).unwrap(), None);
+    while cold.prefetch_poll(true).unwrap() > 0 {}
+    assert_eq!(cold.stats().read_retries, 7);
+    assert_eq!(cold.try_storage(&holder, &slots[5]).unwrap(), Some(words[5]));
+    assert_eq!(cold.try_account(&holder).unwrap(), Some(Some(value)));
+    drop(cold);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
     let prefix = prefix(936);
     remove_files(prefix.as_slice());

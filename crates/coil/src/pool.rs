@@ -604,6 +604,13 @@ impl Pool {
         Ok(frame)
     }
 
+    pub fn loading(&self, page: u64) -> bool {
+        match self.lookup(page) {
+            Some(frame) => self.state[frame] & LOADING != 0,
+            None => false,
+        }
+    }
+
     pub fn prefetch(&mut self, page: u64) -> Result<(), Error> {
         if let Some(frame) = self.lookup(page) {
             if self.state[frame] & FAILED == 0 {

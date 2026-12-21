@@ -1543,21 +1543,29 @@ impl Store {
         }
     }
 
-    fn advance(&mut self, item: &Pending) -> Result<bool, Error> {
+    fn advance(&mut self, item: &mut Pending) -> Result<bool, Error> {
         let wanted = match self.needed_page(item)? {
             Some(id) => id,
             None => return Ok(true),
         };
+        if self.pool.loading(wanted) {
+            return Ok(false);
+        }
+        if item.tries >= 4 {
+            return Ok(true);
+        }
         match self.pool.prefetch(wanted) {
-            Ok(()) => Ok(item.tries >= 4),
+            Ok(()) => {
+                item.tries += 1;
+                Ok(false)
+            }
             Err(Error::PoolFull) => Ok(true),
             Err(error) => Err(error),
         }
     }
 
     fn enqueue(&mut self, mut item: Pending) -> Result<(), Error> {
-        if !self.advance(&item)? {
-            item.tries += 1;
+        if !self.advance(&mut item)? {
             self.pending.push(item);
         }
         Ok(())
@@ -1622,12 +1630,11 @@ impl Store {
         let mut index = 0usize;
         while index < self.pending.len() {
             let mut item = self.pending[index];
-            if self.advance(&item)? {
+            if self.advance(&mut item)? {
                 let last = self.pending.len() - 1;
                 self.pending[index] = self.pending[last];
                 self.pending.truncate(last);
             } else {
-                item.tries += 1;
                 self.pending[index] = item;
                 index += 1;
             }
