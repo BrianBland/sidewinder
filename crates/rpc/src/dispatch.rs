@@ -13,6 +13,9 @@ use jsonrpc::Method;
 use jsonrpc::Namespace;
 use payload::Version;
 
+use crate::eth;
+use crate::eth::BlockTag;
+
 pub const MAX_BATCH_CALLS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +34,18 @@ pub enum Request<'a> {
     GetPayload { version: EnvelopeVersion, id: [u8; 8] },
     NewPayload(NewPayloadRequest),
     SendRawTransaction(Vec<u8>),
+    BlockByNumber { tag: BlockTag, full: bool },
+    BlockByHash { hash: [u8; 32], full: bool },
+    Balance { address: [u8; 20], tag: BlockTag },
+    TransactionCount { address: [u8; 20], tag: BlockTag },
+    Code { address: [u8; 20], tag: BlockTag },
+    StorageAt { address: [u8; 20], slot: [u8; 32], tag: BlockTag },
+    TransactionReceipt([u8; 32]),
+    TransactionByHash([u8; 32]),
+    GasPrice,
+    MaxPriorityFeePerGas,
+    Syncing,
+    NetVersion,
 }
 
 #[derive(Clone, Copy)]
@@ -44,10 +59,17 @@ pub enum Reply<'a> {
     PayloadStatus(PayloadStatus<'a>),
     Payload(Envelope<'a>),
     TransactionHash([u8; 32]),
+    Word([u8; 32]),
+    Data(&'a [u8]),
+    Json(&'a [u8]),
+    Text(&'a [u8]),
+    Flag(bool),
+    Null,
     Error { code: i32, message: &'a [u8] },
 }
 
 pub trait Handler {
+    fn prepare(&mut self, _raw_transactions: &[&[u8]]) {}
     fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a>;
 }
 
@@ -119,6 +141,36 @@ pub fn decode_request<'a>(scope: Scope, call: &Call<'a>) -> Result<Request<'a>, 
         Method::EthChainId => without_params(call, Request::ChainId),
         Method::EthBlockNumber => without_params(call, Request::BlockNumber),
         Method::EthSendRawTransaction => send_raw_transaction(call),
+        Method::EthGetBlockByNumber => {
+            let (tag, full) = eth::block_by_number(call)?;
+            Ok(Request::BlockByNumber { tag, full })
+        }
+        Method::EthGetBlockByHash => {
+            let (hash, full) = eth::block_by_hash(call)?;
+            Ok(Request::BlockByHash { hash, full })
+        }
+        Method::EthGetBalance => {
+            let (address, tag) = eth::account_at(call)?;
+            Ok(Request::Balance { address, tag })
+        }
+        Method::EthGetTransactionCount => {
+            let (address, tag) = eth::account_at(call)?;
+            Ok(Request::TransactionCount { address, tag })
+        }
+        Method::EthGetCode => {
+            let (address, tag) = eth::account_at(call)?;
+            Ok(Request::Code { address, tag })
+        }
+        Method::EthGetStorageAt => {
+            let (address, slot, tag) = eth::storage_at(call)?;
+            Ok(Request::StorageAt { address, slot, tag })
+        }
+        Method::EthGetTransactionReceipt => Ok(Request::TransactionReceipt(eth::transaction_hash(call)?)),
+        Method::EthGetTransactionByHash => Ok(Request::TransactionByHash(eth::transaction_hash(call)?)),
+        Method::EthGasPrice => without_params(call, Request::GasPrice),
+        Method::EthMaxPriorityFeePerGas => without_params(call, Request::MaxPriorityFeePerGas),
+        Method::EthSyncing => without_params(call, Request::Syncing),
+        Method::NetVersion => without_params(call, Request::NetVersion),
         Method::EngineExchangeCapabilities => match engine::decode_exchange_capabilities(positional(call)?) {
             Ok(offered) => Ok(Request::ExchangeCapabilities { offered }),
             Err(_) => Err(jsonrpc::INVALID_PARAMS),
@@ -160,41 +212,60 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
         Reply::PayloadStatus(status) => engine::write_payload_status(writer, &status),
         Reply::Payload(envelope) => engine::write_envelope(writer, &envelope),
         Reply::TransactionHash(hash) => writer.hex_bytes(hash.as_slice()),
+        Reply::Word(word) => crate::render::write_quantity_word(writer, &word),
+        Reply::Data(bytes) => writer.hex_bytes(bytes),
+        Reply::Json(rendered) => writer.raw(rendered),
+        Reply::Text(text) => writer.string(text),
+        Reply::Flag(value) => writer.boolean(value),
+        Reply::Null => writer.null(),
         Reply::Error { code: _, message: _ } => writer.null(),
     }
     jsonrpc::end_result(writer);
 }
 
-fn serve_call<H: Handler>(handler: &mut H, scope: Scope, value: Value, writer: &mut Writer) -> bool {
+enum Decoded<'a> {
+    Fault(jsonrpc::Fault<'a>),
+    Call { id: &'a [u8], silent: bool, request: Result<Request<'a>, i32> },
+}
+
+fn decode_call<'a>(scope: Scope, value: Value<'a>) -> Decoded<'a> {
     let call = match jsonrpc::parse_call(value) {
         Ok(call) => call,
-        Err(fault) => {
-            jsonrpc::write_fault(writer, &fault);
-            return true;
-        }
+        Err(fault) => return Decoded::Fault(fault),
     };
-    let id = call.id.raw_or_null();
-    let silent = call.id.is_notification();
-    match decode_request(scope, &call) {
-        Ok(request) => {
+    Decoded::Call { id: call.id.raw_or_null(), silent: call.id.is_notification(), request: decode_request(scope, &call) }
+}
+
+fn answer<H: Handler>(handler: &mut H, decoded: &Decoded, writer: &mut Writer) -> bool {
+    match decoded {
+        Decoded::Fault(fault) => {
+            jsonrpc::write_fault(writer, fault);
+            true
+        }
+        Decoded::Call { id, silent, request: Ok(request) } => {
             let reply = match request {
                 Request::ExchangeCapabilities { offered: _ } => Reply::Capabilities,
-                _ => handler.handle(&request),
+                _ => handler.handle(request),
             };
-            if silent {
+            if *silent {
                 return false;
             }
             write_reply(writer, id, &reply);
             true
         }
-        Err(code) => {
-            if silent {
+        Decoded::Call { id, silent, request: Err(code) } => {
+            if *silent {
                 return false;
             }
-            jsonrpc::write_error(writer, id, code, jsonrpc::message_for(code));
+            jsonrpc::write_error(writer, id, *code, jsonrpc::message_for(*code));
             true
         }
     }
+}
+
+fn serve_call<H: Handler>(handler: &mut H, scope: Scope, value: Value, writer: &mut Writer) -> bool {
+    let decoded = decode_call(scope, value);
+    answer(handler, &decoded, writer)
 }
 
 pub fn handle_body<H: Handler>(handler: &mut H, scope: Scope, body: &[u8], out: &mut Vec<u8>) {
@@ -225,18 +296,33 @@ pub fn handle_body<H: Handler>(handler: &mut H, scope: Scope, body: &[u8], out: 
         out.extend_from_slice(writer.as_slice());
         return;
     }
-    let mut answered: usize = 0;
-    writer.begin_array();
+    let mut decoded: Vec<Decoded> = Vec::with_capacity(root.len());
     let mut cursor = root.iter_array();
     loop {
         match cursor.next() {
-            Some(value) => {
-                if serve_call(handler, scope, value, &mut writer) {
-                    answered += 1;
-                }
-            }
+            Some(value) => decoded.push(decode_call(scope, value)),
             None => break,
         }
+    }
+    let mut raw_transactions: Vec<&[u8]> = Vec::new();
+    let mut index: usize = 0;
+    while index < decoded.len() {
+        if let Decoded::Call { id: _, silent: _, request: Ok(Request::SendRawTransaction(raw)) } = &decoded[index] {
+            raw_transactions.push(raw.as_slice());
+        }
+        index += 1;
+    }
+    if !raw_transactions.is_empty() {
+        handler.prepare(raw_transactions.as_slice());
+    }
+    let mut answered: usize = 0;
+    writer.begin_array();
+    index = 0;
+    while index < decoded.len() {
+        if answer(handler, &decoded[index], &mut writer) {
+            answered += 1;
+        }
+        index += 1;
     }
     writer.end_array();
     if answered > 0 {

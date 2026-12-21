@@ -81,6 +81,18 @@ impl Handler for Node {
                 }
                 Reply::TransactionHash(hash)
             }
+            Request::Syncing => Reply::Flag(false),
+            Request::GasPrice => Reply::Word([0x11u8; 32]),
+            Request::NetVersion => Reply::Text(b"8453"),
+            Request::BlockByNumber { tag: _, full: _ } => Reply::Json(b"{\"number\":\"0x1\"}"),
+            Request::BlockByHash { hash: _, full: _ } => Reply::Null,
+            Request::Balance { address: _, tag: _ } => Reply::Word([0u8; 32]),
+            Request::TransactionCount { address: _, tag: _ } => Reply::Word([0u8; 32]),
+            Request::Code { address: _, tag: _ } => Reply::Data(b"\x60\x00"),
+            Request::StorageAt { address: _, slot: _, tag: _ } => Reply::Word([0u8; 32]),
+            Request::TransactionReceipt(_) => Reply::Null,
+            Request::TransactionByHash(_) => Reply::Null,
+            Request::MaxPriorityFeePerGas => Reply::Word([0u8; 32]),
             Request::GetPayload { version, id } => {
                 if self.stored_id != Some(*id) {
                     return failure(engine::UNKNOWN_PAYLOAD);
