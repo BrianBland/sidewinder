@@ -10,7 +10,7 @@ mod tests;
 mod vectors;
 
 pub use build::{
-    build, build_with, BuildError, BuildResult, BuildSettings, BuildStats, BuiltBlock, Clock, CommitGate, FeeTotals,
+    build, build_with, extend, BuildError, BuildResult, BuildSettings, BuildStats, BuiltBlock, Clock, CommitGate, Continuation, ExtendResult, Extension, FeeTotals,
     NoClock, NoSpeculation, OpenGate, Outcome, ParentHeader, PayloadAttributes, PlanOrder, SpeculationStats,
     Speculator, StageNanos, MIN_TRANSACTION_GAS,
 };

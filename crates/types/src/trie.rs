@@ -407,3 +407,152 @@ pub fn ordered_trie_root(items: &[&[u8]]) -> [u8; 32] {
     }
     sorted_trie_root(keys.as_slice(), values.as_slice())
 }
+
+type SubtrieKey = (usize, usize, usize, usize);
+
+pub struct OrderedRoot {
+    bytes: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+    memo: std::collections::BTreeMap<SubtrieKey, Vec<u8>>,
+}
+
+struct Ordered<'a> {
+    keys: Vec<&'a [u8]>,
+    values: Vec<&'a [u8]>,
+    items: Vec<usize>,
+}
+
+fn reference_of(node: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_reference(&mut out, node);
+    out
+}
+
+fn memo_reference(
+    ordered: &Ordered,
+    low: usize,
+    high: usize,
+    depth: usize,
+    old: &std::collections::BTreeMap<SubtrieKey, Vec<u8>>,
+    fresh: &mut std::collections::BTreeMap<SubtrieKey, Vec<u8>>,
+) -> Vec<u8> {
+    let key = (depth, ordered.items[low], ordered.items[high - 1], high - low);
+    let reference = match old.get(&key) {
+        Some(reference) => reference.clone(),
+        None => {
+            let node = memo_node(ordered, low, high, depth, old, fresh);
+            reference_of(node.as_slice())
+        }
+    };
+    fresh.insert(key, reference.clone());
+    reference
+}
+
+fn memo_node(
+    ordered: &Ordered,
+    low: usize,
+    high: usize,
+    depth: usize,
+    old: &std::collections::BTreeMap<SubtrieKey, Vec<u8>>,
+    fresh: &mut std::collections::BTreeMap<SubtrieKey, Vec<u8>>,
+) -> Vec<u8> {
+    let keys = ordered.keys.as_slice();
+    let mut payload: Vec<u8> = Vec::new();
+    let first = keys[low];
+    if high - low == 1 {
+        push_path(&mut payload, first, depth, nibble_count(first), true);
+        deps::put_bytes(&mut payload, ordered.values[low]);
+    } else {
+        let shared = shared_nibbles(first, keys[high - 1], depth);
+        if shared > 0 {
+            let child = memo_reference(ordered, low, high, depth + shared, old, fresh);
+            push_path(&mut payload, first, depth, depth + shared, false);
+            payload.extend_from_slice(child.as_slice());
+        } else {
+            let mut at = low;
+            while at < high && nibble_count(keys[at]) == depth {
+                at += 1;
+            }
+            let mut nibble: u8 = 0;
+            while nibble < 16 {
+                let start = at;
+                while at < high && nibble_at(keys[at], depth) == nibble {
+                    at += 1;
+                }
+                if at > start {
+                    let child = memo_reference(ordered, start, at, depth + 1, old, fresh);
+                    payload.extend_from_slice(child.as_slice());
+                } else {
+                    payload.push(0x80);
+                }
+                nibble += 1;
+            }
+            if nibble_count(first) == depth {
+                deps::put_bytes(&mut payload, ordered.values[low]);
+            } else {
+                payload.push(0x80);
+            }
+        }
+    }
+    let mut node: Vec<u8> = Vec::new();
+    deps::put_list(&mut node, payload.as_slice());
+    node
+}
+
+impl OrderedRoot {
+    pub fn new() -> OrderedRoot {
+        OrderedRoot { bytes: Vec::new(), spans: Vec::new(), memo: std::collections::BTreeMap::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn push(&mut self, value: &[u8]) {
+        self.spans.push((self.bytes.len(), value.len()));
+        self.bytes.extend_from_slice(value);
+    }
+
+    pub fn root(&mut self) -> [u8; 32] {
+        let count = self.spans.len();
+        if count == 0 {
+            let empty = [0x80u8];
+            return deps::keccak256(empty.as_slice());
+        }
+        let mut items: Vec<usize> = Vec::with_capacity(count);
+        let mut index: usize = 1;
+        while index < count && index < 128 {
+            items.push(index);
+            index += 1;
+        }
+        items.push(0);
+        index = 128;
+        while index < count {
+            items.push(index);
+            index += 1;
+        }
+        let mut key_bytes: Vec<u8> = Vec::with_capacity(count * 3);
+        let mut key_ends: Vec<usize> = Vec::with_capacity(count);
+        let mut position: usize = 0;
+        while position < count {
+            push_index_key(&mut key_bytes, items[position]);
+            key_ends.push(key_bytes.len());
+            position += 1;
+        }
+        let mut ordered = Ordered { keys: Vec::with_capacity(count), values: Vec::with_capacity(count), items };
+        let mut start: usize = 0;
+        position = 0;
+        while position < count {
+            ordered.keys.push(&key_bytes[start..key_ends[position]]);
+            let (at, len) = self.spans[ordered.items[position]];
+            ordered.values.push(&self.bytes[at..at + len]);
+            start = key_ends[position];
+            position += 1;
+        }
+        let mut fresh: std::collections::BTreeMap<SubtrieKey, Vec<u8>> = std::collections::BTreeMap::new();
+        let node = memo_node(&ordered, 0, count, 0, &self.memo, &mut fresh);
+        drop(ordered);
+        self.memo = fresh;
+        deps::keccak256(node.as_slice())
+    }
+}

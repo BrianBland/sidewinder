@@ -30,6 +30,7 @@ impl RootHook for NoRoots {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct BuiltHeader {
     pub parent_hash: B256,
     pub beneficiary: Address,

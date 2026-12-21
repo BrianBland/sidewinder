@@ -697,6 +697,55 @@ fn ordered_trie_roots_match_reference() {
 }
 
 #[test]
+fn appended_ordered_roots_match_reference_vectors() {
+    let mut c: usize = 0;
+    while c < ORDERED_TRIE.len() {
+        let count = ORDERED_TRIE[c].0;
+        let length = ORDERED_TRIE[c].1;
+        let mut root = crate::OrderedRoot::new();
+        let mut i: usize = 0;
+        while i < count {
+            root.push(pattern_item(i, length).as_slice());
+            if i % 7 == 3 {
+                root.root();
+            }
+            i += 1;
+        }
+        let expected = unhex(ORDERED_TRIE[c].2);
+        assert!(same(root.root().as_slice(), expected.as_slice()));
+        c += 1;
+    }
+}
+
+#[test]
+fn appended_ordered_roots_track_full_recomputation() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut storage: Vec<Vec<u8>> = Vec::new();
+    let mut root = crate::OrderedRoot::new();
+    while storage.len() < 3100 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let batch = if storage.len() < 300 { 1 } else { 1 + (state % 97) as usize };
+        let mut b: usize = 0;
+        while b < batch {
+            let length = 1 + ((state >> 8) % 120) as usize;
+            let item = pattern_item(storage.len() * 13 + b, length);
+            root.push(item.as_slice());
+            storage.push(item);
+            b += 1;
+        }
+        let mut items: Vec<&[u8]> = Vec::with_capacity(storage.len());
+        let mut j: usize = 0;
+        while j < storage.len() {
+            items.push(storage[j].as_slice());
+            j += 1;
+        }
+        assert_eq!(root.root(), crate::ordered_trie_root(items.as_slice()), "after {} items", storage.len());
+    }
+}
+
+#[test]
 fn keyed_trie_roots_match_reference() {
     let mut c: usize = 0;
     while c < KEYED_TRIE.len() {

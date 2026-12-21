@@ -133,7 +133,66 @@ pub fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockI
     }
 }
 
+pub struct Progress {
+    pub receipts: Vec<ExecutedReceipt>,
+    pub gas_used: u64,
+    pub da_footprint_used: u64,
+    pub logs_bloom: [u8; 256],
+}
+
+fn block_context(config: &ChainConfig, block: &BlockInput, l1_info: Option<L1BlockInfo>) -> Result<BlockContext, TxError> {
+    let fork = config.fork_at(block.timestamp);
+    let spec = match evm_spec_for(fork) {
+        Some(spec) => spec,
+        None => return Err(TxError::UnsupportedFork),
+    };
+    Ok(BlockContext {
+        chain_id: config.chain_id,
+        fork,
+        spec,
+        block: BlockEnv {
+            number: block.number,
+            coinbase: block.coinbase,
+            timestamp: block.timestamp,
+            gas_limit: block.gas_limit,
+            basefee: block.base_fee,
+            prevrandao: block.prevrandao,
+            blob_basefee: U256::ONE,
+        },
+        precompiles: BasePrecompiles::new(fork),
+        l1_info,
+    })
+}
+
 impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
+    pub fn resume(
+        config: &ChainConfig,
+        db: D,
+        natives: &'a N,
+        block: &BlockInput,
+        l1_info: Option<L1BlockInfo>,
+        progress: Progress,
+    ) -> Result<BlockExecutor<'a, D, N>, TxError> {
+        let context = block_context(config, block, l1_info)?;
+        let spec = context.spec;
+        Ok(BlockExecutor {
+            context,
+            natives,
+            machine: Machine::new(spec),
+            journal: Journal::new(db),
+            receipts: progress.receipts,
+            gas_used: progress.gas_used,
+            da_footprint_used: progress.da_footprint_used,
+            logs_bloom: progress.logs_bloom,
+        })
+    }
+
+    pub fn finish_delta(mut self) -> (StateDiff, Progress, D) {
+        let state = self.journal.finalize();
+        let progress = Progress { receipts: self.receipts, gas_used: self.gas_used, da_footprint_used: self.da_footprint_used, logs_bloom: self.logs_bloom };
+        (state, progress, self.journal.into_db())
+    }
+
     pub fn new(
         config: &ChainConfig,
         db: D,
@@ -141,27 +200,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         block: &BlockInput,
         l1_info: Option<L1BlockInfo>,
     ) -> Result<BlockExecutor<'a, D, N>, TxError> {
-        let fork = config.fork_at(block.timestamp);
-        let spec = match evm_spec_for(fork) {
-            Some(spec) => spec,
-            None => return Err(TxError::UnsupportedFork),
-        };
-        let context = BlockContext {
-            chain_id: config.chain_id,
-            fork,
-            spec,
-            block: BlockEnv {
-                number: block.number,
-                coinbase: block.coinbase,
-                timestamp: block.timestamp,
-                gas_limit: block.gas_limit,
-                basefee: block.base_fee,
-                prevrandao: block.prevrandao,
-                blob_basefee: U256::ONE,
-            },
-            precompiles: BasePrecompiles::new(fork),
-            l1_info,
-        };
+        let context = block_context(config, block, l1_info)?;
+        let fork = context.fork;
+        let spec = context.spec;
         let mut executor = BlockExecutor {
             context,
             natives,

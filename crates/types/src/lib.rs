@@ -32,6 +32,7 @@ pub use transaction::TxType;
 pub use transaction::BASE_TX_TYPE;
 pub use transaction::DEPOSIT_TX_TYPE;
 pub use trie::ordered_trie_root;
+pub use trie::OrderedRoot;
 pub use trie::sorted_trie_root;
 
 #[cfg(test)]

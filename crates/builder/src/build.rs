@@ -345,6 +345,132 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
 
 const PARALLEL_TRANSACTIONS_ROOT: usize = 256;
 
+struct FillParams<'c> {
+    context: &'c ScanContext,
+    l1_info: &'c Option<L1BlockInfo>,
+    gas_limit: u64,
+    da_footprint_active: bool,
+    operator_fee_active: bool,
+    fork: chainspec::Fork,
+    base_fee: U256,
+    max_uncompressed_block_size: Option<u64>,
+}
+
+fn fill<D: Database, N: NativeSet, G: CommitGate>(
+    block_executor: &mut BlockExecutor<'_, D, N>,
+    gate: &G,
+    pool: &mut Pool,
+    params: &FillParams,
+    counters: &mut ScanCounters,
+    stats: &mut BuildStats,
+    uncompressed: &mut u64,
+    included: &mut Vec<u32>,
+    speculations: &mut Vec<Option<Speculation>>,
+    speculation_of: &[u32],
+) -> Option<(u32, RejectReason)> {
+    loop {
+        if params.gas_limit.saturating_sub(block_executor.gas_used()) < MIN_TRANSACTION_GAS {
+            break;
+        }
+        let head = match pool.pop_head(params.context.by_tip) {
+            Some(head) => head,
+            None => break,
+        };
+        let chain = head.chain as usize;
+        let id = head.candidate;
+        let gas_remaining = params.gas_limit - block_executor.gas_used();
+        if pool.candidate(id).gas_limit > gas_remaining {
+            pool.reject_head(chain, RejectReason::BlockGasLimit, params.context, counters);
+            continue;
+        }
+        let info = match params.l1_info {
+            Some(info) => info,
+            None => {
+                pool.reject_head(chain, RejectReason::Unexecutable, params.context, counters);
+                continue;
+            }
+        };
+        let fastlz_size = pool.candidate(id).fastlz_size;
+        if params.da_footprint_active {
+            let footprint = l1fee::da_footprint_from_fastlz_size(fastlz_size, info.da_footprint_gas_scalar);
+            if footprint > params.gas_limit.saturating_sub(block_executor.da_footprint_used()) {
+                pool.reject_head(chain, RejectReason::DaFootprintLimit, params.context, counters);
+                continue;
+            }
+        }
+        let raw_len = pool.candidate(id).raw_len as u64;
+        match params.max_uncompressed_block_size {
+            Some(limit) => {
+                if uncompressed.saturating_add(raw_len) > limit {
+                    pool.reject_head(chain, RejectReason::UncompressedSizeLimit, params.context, counters);
+                    continue;
+                }
+            }
+            None => {}
+        }
+        let sender = pool.candidate(id).sender;
+        let mut speculation: Option<Speculation> = None;
+        if (id as usize) < speculation_of.len() {
+            let position = speculation_of[id as usize] as usize;
+            if position < speculations.len() {
+                speculation = std::mem::replace(&mut speculations[position], None);
+            }
+        }
+        gate.begin();
+        let committed = match speculation {
+            Some(speculation) => {
+                let applied = block_executor.commit(speculation);
+                if applied {
+                    stats.speculation.committed += 1;
+                } else {
+                    stats.speculation.stale += 1;
+                }
+                applied
+            }
+            None => false,
+        };
+        if !committed {
+            gate.begin();
+            match block_executor.execute(pool.raw(id), Some(&sender)) {
+                Ok(()) => {}
+                Err(error) => {
+                    pool.reject_head(chain, reason_for(error), params.context, counters);
+                    continue;
+                }
+            }
+        }
+        stats.executed += 1;
+        match gate.veto() {
+            Some(reason) => {
+                let hash = pool.candidate(id).hash;
+                pool.rejections_mut().insert(&hash, reason);
+                counters.rejected[reason.ordinal()] += 1;
+                return Some((id, reason));
+            }
+            None => {}
+        }
+        let receipts = block_executor.receipts();
+        let gas_used = receipts[receipts.len() - 1].gas_used;
+        let tip = match effective_tip(pool.candidate(id), params.base_fee) {
+            Some(tip) => tip,
+            None => U256::ZERO,
+        };
+        stats.fees.priority = stats.fees.priority.add(times_gas(tip, gas_used));
+        stats.fees.base = stats.fees.base.add(times_gas(params.base_fee, gas_used));
+        let l1_fee = l1fee::l1_data_fee_from_fastlz_size(info, pool.raw(id), fastlz_size);
+        stats.fees.l1 = stats.fees.l1.add(U256::from_be_bytes(&l1_fee));
+        if params.operator_fee_active {
+            stats.fees.operator = stats.fees.operator.add(U256::from_u128(l1fee::operator_fee(info, gas_used, params.fork)));
+        }
+        *uncompressed += raw_len;
+        included.push(id);
+        pool.expected[chain] = pool.candidate(id).nonce + 1;
+        pool.cursor[chain] += 1;
+        pool.schedule(chain, params.context, counters);
+    }
+    None
+}
+
 pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
     config: &ChainConfig,
     db: D,
@@ -517,7 +643,6 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
     let operator_fee_active = fork.has(Feature::OperatorFee);
     let da_footprint_active = fork.has(Feature::DaFootprint);
     let mut included: Vec<u32> = Vec::new();
-    let mut vetoed: Option<(u32, RejectReason)> = None;
     let mut speculations: Vec<Option<Speculation>> = Vec::new();
     let mut speculation_of: Vec<u32> = Vec::new();
     let budget = if use_pool { speculator.budget(gas_limit.saturating_sub(block_executor.gas_used())) } else { 0 };
@@ -540,107 +665,17 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
         }
         stats.stages.speculate = clock.nanos() - exec_started;
     }
-    loop {
-        if gas_limit.saturating_sub(block_executor.gas_used()) < MIN_TRANSACTION_GAS {
-            break;
-        }
-        let head = match pool.pop_head(by_tip) {
-            Some(head) => head,
-            None => break,
-        };
-        let chain = head.chain as usize;
-        let id = head.candidate;
-        let gas_remaining = gas_limit - block_executor.gas_used();
-        if pool.candidate(id).gas_limit > gas_remaining {
-            pool.reject_head(chain, RejectReason::BlockGasLimit, &context, &mut counters);
-            continue;
-        }
-        let info = match &l1_info {
-            Some(info) => info,
-            None => {
-                pool.reject_head(chain, RejectReason::Unexecutable, &context, &mut counters);
-                continue;
-            }
-        };
-        let fastlz_size = pool.candidate(id).fastlz_size;
-        if da_footprint_active {
-            let footprint = l1fee::da_footprint_from_fastlz_size(fastlz_size, info.da_footprint_gas_scalar);
-            if footprint > gas_limit.saturating_sub(block_executor.da_footprint_used()) {
-                pool.reject_head(chain, RejectReason::DaFootprintLimit, &context, &mut counters);
-                continue;
-            }
-        }
-        let raw_len = pool.candidate(id).raw_len as u64;
-        match settings.max_uncompressed_block_size {
-            Some(limit) => {
-                if uncompressed.saturating_add(raw_len) > limit {
-                    pool.reject_head(chain, RejectReason::UncompressedSizeLimit, &context, &mut counters);
-                    continue;
-                }
-            }
-            None => {}
-        }
-        let sender = pool.candidate(id).sender;
-        let mut speculation: Option<Speculation> = None;
-        if (id as usize) < speculation_of.len() {
-            let position = speculation_of[id as usize] as usize;
-            if position < speculations.len() {
-                speculation = std::mem::replace(&mut speculations[position], None);
-            }
-        }
-        gate.begin();
-        let committed = match speculation {
-            Some(speculation) => {
-                let applied = block_executor.commit(speculation);
-                if applied {
-                    stats.speculation.committed += 1;
-                } else {
-                    stats.speculation.stale += 1;
-                }
-                applied
-            }
-            None => false,
-        };
-        if !committed {
-            gate.begin();
-            match block_executor.execute(pool.raw(id), Some(&sender)) {
-                Ok(()) => {}
-                Err(error) => {
-                    pool.reject_head(chain, reason_for(error), &context, &mut counters);
-                    continue;
-                }
-            }
-        }
-        stats.executed += 1;
-        match gate.veto() {
-            Some(reason) => {
-                let hash = pool.candidate(id).hash;
-                pool.rejections_mut().insert(&hash, reason);
-                counters.rejected[reason.ordinal()] += 1;
-                vetoed = Some((id, reason));
-                break;
-            }
-            None => {}
-        }
-        let receipts = block_executor.receipts();
-        let gas_used = receipts[receipts.len() - 1].gas_used;
-        let tip = match effective_tip(pool.candidate(id), base_fee_word) {
-            Some(tip) => tip,
-            None => U256::ZERO,
-        };
-        stats.fees.priority = stats.fees.priority.add(times_gas(tip, gas_used));
-        stats.fees.base = stats.fees.base.add(times_gas(base_fee_word, gas_used));
-        let l1_fee = l1fee::l1_data_fee_from_fastlz_size(info, pool.raw(id), fastlz_size);
-        stats.fees.l1 = stats.fees.l1.add(U256::from_be_bytes(&l1_fee));
-        if operator_fee_active {
-            stats.fees.operator = stats.fees.operator.add(U256::from_u128(l1fee::operator_fee(info, gas_used, fork)));
-        }
-        uncompressed += raw_len;
-        included.push(id);
-        pool.expected[chain] = pool.candidate(id).nonce + 1;
-        pool.cursor[chain] += 1;
-        pool.schedule(chain, &context, &mut counters);
-    }
+    let params = FillParams {
+        context: &context,
+        l1_info: &l1_info,
+        gas_limit,
+        da_footprint_active,
+        operator_fee_active,
+        fork,
+        base_fee: base_fee_word,
+        max_uncompressed_block_size: settings.max_uncompressed_block_size,
+    };
+    let vetoed = fill(&mut block_executor, gate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, speculation_of.as_slice());
     loop {
         let head = match pool.pop_head(by_tip) {
             Some(head) => head,
@@ -750,4 +785,194 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
     };
     stats.stages.seal = clock.nanos() - seal_started;
     BuildResult { db: Some(db), outcome: Outcome::Sealed(built), stats }
+}
+
+pub struct Continuation {
+    pub header: BuiltHeader,
+    pub transaction_bytes: Vec<u8>,
+    pub transaction_spans: Vec<(usize, usize)>,
+    pub sequencer_count: usize,
+    pub fees: FeeTotals,
+    progress: Option<executor::Progress>,
+    transactions_root: types::OrderedRoot,
+    receipts_root: types::OrderedRoot,
+}
+
+pub enum Extension {
+    Extended { state: StateDiff, appended: usize },
+    Failed(BuildError),
+}
+
+pub struct ExtendResult<D> {
+    pub db: Option<D>,
+    pub outcome: Extension,
+    pub stats: BuildStats,
+}
+
+fn add_fees(total: &mut FeeTotals, more: &FeeTotals) {
+    total.priority = total.priority.add(more.priority);
+    total.base = total.base.add(more.base);
+    total.l1 = total.l1.add(more.l1);
+    total.operator = total.operator.add(more.operator);
+}
+
+impl Continuation {
+    pub fn start(built: &mut BuiltBlock, fees: FeeTotals) -> Continuation {
+        let receipts = std::mem::take(&mut built.receipts);
+        let gas_used = built.header.gas_used;
+        let da_footprint_used = match built.header.blob_gas_used {
+            Some(used) => used,
+            None => 0,
+        };
+        Continuation {
+            header: built.header,
+            transaction_bytes: built.transaction_bytes.clone(),
+            transaction_spans: built.transaction_spans.clone(),
+            sequencer_count: built.sequencer_count,
+            fees,
+            progress: Some(executor::Progress { receipts, gas_used, da_footprint_used, logs_bloom: built.header.logs_bloom }),
+            transactions_root: types::OrderedRoot::new(),
+            receipts_root: types::OrderedRoot::new(),
+        }
+    }
+
+    pub fn receipts(&self) -> &[ExecutedReceipt] {
+        match &self.progress {
+            Some(progress) => progress.receipts.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn transaction_count(&self) -> usize {
+        self.transaction_spans.len()
+    }
+
+    fn seal_roots(&mut self, receipts: &[ExecutedReceipt]) {
+        let mut index = self.transactions_root.len();
+        while index < self.transaction_spans.len() {
+            let (at, len) = self.transaction_spans[index];
+            self.transactions_root.push(&self.transaction_bytes[at..at + len]);
+            index += 1;
+        }
+        index = self.receipts_root.len();
+        let mut encoded: Vec<u8> = Vec::new();
+        while index < receipts.len() {
+            encoded.clear();
+            receipts[index].encode_for_root(&mut encoded);
+            self.receipts_root.push(encoded.as_slice());
+            index += 1;
+        }
+        self.header.transactions_root = self.transactions_root.root();
+        self.header.receipts_root = self.receipts_root.root();
+    }
+}
+
+pub fn extend<D: Database, N: NativeSet, C: Clock>(
+    config: &ChainConfig,
+    mut db: D,
+    natives: &N,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    continuation: &mut Continuation,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+) -> ExtendResult<D> {
+    let mut stats = empty_stats();
+    let fork = config.fork_at(attributes.timestamp);
+    if executor::evm_spec_for(fork).is_none() || !fork.has(Feature::MinBaseFee) || attributes.no_tx_pool {
+        return ExtendResult { db: Some(db), outcome: Extension::Failed(BuildError::UnsupportedFork), stats };
+    }
+    let progress = match continuation.progress.take() {
+        Some(progress) => progress,
+        None => return ExtendResult { db: Some(db), outcome: Extension::Failed(BuildError::UnsupportedFork), stats },
+    };
+    let started = clock.nanos();
+    let base_fee_word = U256::from_u64(continuation.header.base_fee);
+    let l1_info = sequencer_l1_info(attributes.sequencer_transactions);
+    let context = ScanContext {
+        visible_until: settings.visible_until,
+        base_fee: base_fee_word,
+        chain_id: config.chain_id,
+        gas_limit_cap: if fork.has(Feature::TransactionGasLimitCap) { Some(TX_GAS_LIMIT_CAP) } else { None },
+        by_tip: settings.order == PlanOrder::TipDescending,
+    };
+    let mut counters = ScanCounters { rejected: [0u32; REJECT_REASON_COUNT], not_visible: 0, considered: 0 };
+    pool.reset_scan();
+    let mut chain: usize = 0;
+    while chain < pool.chain_count() {
+        let sender = pool.chain(chain).sender;
+        pool.expected[chain] = match db.basic(&sender) {
+            Some(info) => info.nonce,
+            None => 0,
+        };
+        chain += 1;
+    }
+    chain = 0;
+    while chain < pool.chain_count() {
+        pool.schedule(chain, &context, &mut counters);
+        chain += 1;
+    }
+    let block = BlockInput {
+        number: parent.number + 1,
+        timestamp: attributes.timestamp,
+        gas_limit: attributes.gas_limit,
+        base_fee: base_fee_word,
+        coinbase: attributes.fee_recipient,
+        prevrandao: attributes.prev_randao,
+        parent_hash: parent.hash,
+        parent_beacon_block_root: attributes.parent_beacon_block_root,
+        transactions: attributes.sequencer_transactions,
+        senders: None,
+    };
+    let mut block_executor = match BlockExecutor::resume(config, db, natives, &block, l1_info, progress) {
+        Ok(block_executor) => block_executor,
+        Err(error) => return ExtendResult { db: None, outcome: Extension::Failed(BuildError::Executor(error)), stats },
+    };
+    let gas_limit = match settings.gas_limit_cap {
+        Some(cap) if cap < attributes.gas_limit => cap,
+        _ => attributes.gas_limit,
+    };
+    let params = FillParams {
+        context: &context,
+        l1_info: &l1_info,
+        gas_limit,
+        da_footprint_active: fork.has(Feature::DaFootprint),
+        operator_fee_active: fork.has(Feature::OperatorFee),
+        fork,
+        base_fee: base_fee_word,
+        max_uncompressed_block_size: settings.max_uncompressed_block_size,
+    };
+    let mut uncompressed = continuation.transaction_bytes.len() as u64;
+    let mut included: Vec<u32> = Vec::new();
+    let mut speculations: Vec<Option<Speculation>> = Vec::new();
+    let gas_before = block_executor.gas_used();
+    let _ = fill(&mut block_executor, &OpenGate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, &[]);
+    absorb(&mut stats, &counters);
+    stats.included = included.len() as u32;
+    stats.pool_gas_used = block_executor.gas_used() - gas_before;
+    let executed = clock.nanos();
+    stats.stages.exec = executed - started;
+    let (state, progress, db) = block_executor.finish_delta();
+    let mut index: usize = 0;
+    while index < included.len() {
+        let raw = pool.raw(included[index]);
+        continuation.transaction_spans.push((continuation.transaction_bytes.len(), raw.len()));
+        continuation.transaction_bytes.extend_from_slice(raw);
+        index += 1;
+    }
+    continuation.seal_roots(progress.receipts.as_slice());
+    continuation.header.gas_used = progress.gas_used;
+    continuation.header.logs_bloom = progress.logs_bloom;
+    continuation.header.blob_gas_used = if fork.has(Feature::DaFootprint) {
+        Some(progress.da_footprint_used)
+    } else if fork.has(Feature::BlobHeader) {
+        Some(0)
+    } else {
+        None
+    };
+    add_fees(&mut continuation.fees, &stats.fees);
+    continuation.progress = Some(progress);
+    stats.stages.seal = clock.nanos() - executed;
+    ExtendResult { db: Some(db), outcome: Extension::Extended { state, appended: included.len() }, stats }
 }

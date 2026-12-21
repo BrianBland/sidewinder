@@ -112,6 +112,11 @@ impl<B: Backing> Overlay<B> {
         }
     }
 
+    pub fn rebind<C>(self, backing: C) -> (Overlay<C>, B) {
+        let Overlay { backing: old, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads } = self;
+        (Overlay { backing, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads }, old)
+    }
+
     pub fn take_cache(&mut self) -> CodeCache {
         std::mem::replace(&mut self.cache, CodeCache::new(0))
     }

@@ -584,3 +584,177 @@ fn transactions_of_the_next_slot_are_visible_only_if_they_arrived_before_sealing
         index += 1;
     }
 }
+
+struct DiffDb {
+    base: WindowDb,
+    accounts: std::collections::HashMap<Address, Option<evm::AccountInfo>>,
+    storage: std::collections::HashMap<(Address, [u64; 4]), U256>,
+    wiped: std::collections::HashSet<Address>,
+    codes: std::collections::HashMap<B256, Rc<evm::Bytecode>>,
+}
+
+impl DiffDb {
+    fn new(base: WindowDb) -> DiffDb {
+        DiffDb {
+            base,
+            accounts: std::collections::HashMap::new(),
+            storage: std::collections::HashMap::new(),
+            wiped: std::collections::HashSet::new(),
+            codes: std::collections::HashMap::new(),
+        }
+    }
+
+    fn apply(&mut self, diff: &evm::StateDiff) {
+        for (hash, code) in diff.code.iter() {
+            self.codes.insert(*hash, Rc::clone(code));
+        }
+        for address in diff.destroyed.iter() {
+            self.wiped.insert(*address);
+            self.storage.retain(|key, _| key.0 != *address);
+            self.accounts.insert(*address, None);
+        }
+        for account in diff.accounts.iter() {
+            if account.storage_wiped {
+                self.wiped.insert(account.address);
+                self.storage.retain(|key, _| key.0 != account.address);
+            }
+            self.accounts.insert(account.address, Some(account.info));
+            for (slot, value) in account.storage.iter() {
+                self.storage.insert((account.address, slot.0), *value);
+            }
+        }
+    }
+}
+
+impl evm::Database for DiffDb {
+    fn basic(&mut self, address: &Address) -> Option<evm::AccountInfo> {
+        match self.accounts.get(address) {
+            Some(found) => *found,
+            None => self.base.basic(address),
+        }
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<evm::Bytecode> {
+        match self.codes.get(code_hash) {
+            Some(code) => Rc::clone(code),
+            None => self.base.code_by_hash(code_hash),
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        match self.storage.get(&(*address, slot.0)) {
+            Some(value) => *value,
+            None if self.wiped.contains(address) => U256::ZERO,
+            None => self.base.storage(address, slot),
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        self.base.block_hash(number)
+    }
+
+    fn has_storage(&mut self, address: &Address) -> bool {
+        self.base.has_storage(address)
+    }
+}
+
+fn user_pool(fixture: &Fixture, from: usize, to: usize) -> Pool {
+    let mut pool = Pool::new();
+    let mut index = from;
+    while index < to {
+        let _ = insert_user(fixture, &mut pool, index, index as u64);
+        index += 1;
+    }
+    pool
+}
+
+fn touched(diff: &evm::StateDiff, addresses: &mut Vec<Address>, slots: &mut Vec<(Address, U256)>) {
+    for account in diff.accounts.iter() {
+        addresses.push(account.address);
+        for (slot, _) in account.storage.iter() {
+            slots.push((account.address, *slot));
+        }
+    }
+    for address in diff.destroyed.iter() {
+        addresses.push(*address);
+    }
+}
+
+#[test]
+fn extending_a_sealed_block_matches_building_it_whole() {
+    use evm::Database;
+    let fixture = fixture();
+    let users = user_count();
+    let mut whole_pool = user_pool(&fixture, 0, users);
+    let whole_outcome = run(&fixture, &[], &mut whole_pool, &replay_settings());
+    let whole = sealed(&whole_outcome);
+    let cuts = [0, users / 3, (2 * users) / 3, users];
+    let mut first_pool = user_pool(&fixture, cuts[0], cuts[1]);
+    let first_outcome = run(&fixture, &[], &mut first_pool, &replay_settings());
+    let first_fees = first_outcome.result.stats.fees;
+    let mut first = match first_outcome.result.outcome {
+        Outcome::Sealed(built) => built,
+        _ => panic!("first part did not seal"),
+    };
+    let mut continuation = builder::Continuation::start(&mut first, first_fees);
+    let mut layered = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
+    layered.apply(&first.state);
+    let mut addresses: Vec<Address> = Vec::new();
+    let mut slots: Vec<(Address, U256)> = Vec::new();
+    touched(&first.state, &mut addresses, &mut slots);
+    let slices = slices_of(&fixture);
+    let block = block_of(&vectors::ANCHOR, fixture.extra_data.as_slice(), slices.as_slice(), fixture.senders.as_slice());
+    let none: Vec<&[u8]> = Vec::new();
+    let parent_block = block_of(&vectors::PARENT, fixture.parent_extra_data.as_slice(), none.as_slice(), &[]);
+    let parent = parent_of(&parent_block);
+    let attributes = attributes_of(&block).unwrap();
+    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet).unwrap();
+    let probe = SimProbe::new(Rc::clone(&fixture.misses));
+    let mut deltas: Vec<evm::StateDiff> = Vec::new();
+    let mut step = 1;
+    while step < 3 {
+        let mut pool = user_pool(&fixture, cuts[step], cuts[step + 1]);
+        let result = builder::extend(config, layered, &probe, &NoClock, &parent, &attributes, &mut continuation, &mut pool, &replay_settings());
+        layered = result.db.unwrap();
+        match result.outcome {
+            builder::Extension::Extended { state, appended } => {
+                assert_eq!(appended, cuts[step + 1] - cuts[step]);
+                touched(&state, &mut addresses, &mut slots);
+                layered.apply(&state);
+                deltas.push(state);
+            }
+            builder::Extension::Failed(error) => panic!("extend failed {:?}", error),
+        }
+        step += 1;
+    }
+    assert!(continuation.transaction_bytes == whole.transaction_bytes);
+    assert!(continuation.transaction_spans == whole.transaction_spans);
+    assert!(continuation.header.transactions_root == block.transactions_root);
+    assert!(continuation.header.receipts_root == block.receipts_root);
+    assert!(continuation.header.gas_used == block.gas_used);
+    assert!(continuation.header.blob_gas_used == block.blob_gas_used);
+    assert!(continuation.header.logs_bloom == whole.header.logs_bloom);
+    assert!(continuation.fees.priority == U256::from_u128(vectors::ACTUAL_PRIORITY_FEES));
+    assert!(continuation.fees.base == U256::from_u128(vectors::ACTUAL_BASE_FEES));
+    assert!(continuation.fees.l1 == U256::from_u128(vectors::ACTUAL_L1_FEES));
+    let mut reference = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
+    reference.apply(&whole.state);
+    touched(&whole.state, &mut addresses, &mut slots);
+    assert!(addresses.len() >= users && slots.len() > 0);
+    let mut merged = first.state;
+    for delta in deltas {
+        assert!(merged.absorb(delta));
+    }
+    let mut absorbed = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
+    absorbed.apply(&merged);
+    for address in addresses.iter() {
+        let expected = reference.basic(address);
+        assert_eq!(layered.basic(address), expected, "account {:?}", address);
+        assert_eq!(absorbed.basic(address), expected, "absorbed account {:?}", address);
+    }
+    for (address, slot) in slots.iter() {
+        let expected = reference.storage(address, slot);
+        assert_eq!(layered.storage(address, slot), expected);
+        assert_eq!(absorbed.storage(address, slot), expected);
+    }
+}

@@ -136,6 +136,64 @@ pub struct StateDiff {
     pub code: Vec<(B256, Rc<Bytecode>)>,
 }
 
+impl StateDiff {
+    pub fn simple(&self) -> bool {
+        if !self.destroyed.is_empty() {
+            return false;
+        }
+        let mut index = 0usize;
+        while index < self.accounts.len() {
+            if self.accounts[index].storage_wiped {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    pub fn absorb(&mut self, delta: StateDiff) -> bool {
+        if !self.simple() || !delta.simple() {
+            return false;
+        }
+        let mut position: std::collections::HashMap<Address, usize> = std::collections::HashMap::with_capacity(self.accounts.len());
+        let mut index = 0usize;
+        while index < self.accounts.len() {
+            position.insert(self.accounts[index].address, index);
+            index += 1;
+        }
+        let StateDiff { accounts, destroyed: _, code } = delta;
+        for account in accounts {
+            match position.get(&account.address) {
+                Some(at) => {
+                    let existing = &mut self.accounts[*at];
+                    existing.info = account.info;
+                    for (slot, value) in account.storage {
+                        let mut found = false;
+                        let mut cursor = 0usize;
+                        while cursor < existing.storage.len() {
+                            if existing.storage[cursor].0 == slot {
+                                existing.storage[cursor].1 = value;
+                                found = true;
+                                break;
+                            }
+                            cursor += 1;
+                        }
+                        if !found {
+                            existing.storage.push((slot, value));
+                        }
+                    }
+                }
+                None => {
+                    position.insert(account.address, self.accounts.len());
+                    self.accounts.push(account);
+                }
+            }
+        }
+        self.code.extend(code);
+        true
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checkpoint {
     pub undo_len: usize,
