@@ -1,4 +1,5 @@
 mod block;
+mod credits;
 mod crew;
 mod engine;
 mod memory;

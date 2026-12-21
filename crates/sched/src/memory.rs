@@ -10,6 +10,7 @@ use executor::AccountWrite;
 use executor::SlotDelta;
 use u256::U256;
 
+use crate::credits::Credits;
 use crate::versions::Versions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,7 +36,7 @@ pub fn location_address(location: &Location) -> Address {
 
 pub struct AccountCell {
     balance: Versions,
-    credit: Versions,
+    credit: Credits,
     nonce: Versions,
     code: Versions,
     cleared: Versions,
@@ -68,7 +69,7 @@ pub struct Shard {
 fn new_cell() -> AccountCell {
     AccountCell {
         balance: Versions::new(),
-        credit: Versions::new(),
+        credit: Credits::new(),
         nonce: Versions::new(),
         code: Versions::new(),
         cleared: Versions::new(),
@@ -141,17 +142,14 @@ impl Shard {
             }
             None => {}
         }
-        let mut position = cell.credit.lower_bound(credits_from);
-        let end = cell.credit.lower_bound(tx);
-        while position < end {
-            let entry = cell.credit.at(position);
-            view.credit = view.credit.add(entry.value);
+        let credited = cell.credit.range(credits_from, tx);
+        if credited.any {
+            view.credit = credited.sum;
             view.written = true;
-            if entry.estimate {
-                view.estimates |= FIELD_BALANCE;
-                view.blocker = entry.tx;
-            }
-            position += 1;
+        }
+        if let Some(blocker) = credited.estimate {
+            view.estimates |= FIELD_BALANCE;
+            view.blocker = blocker;
         }
         match cell.nonce.below(tx) {
             Some(entry) => {
@@ -333,10 +331,7 @@ impl Shard {
                 Some(cell) => Some(&mut cell.balance),
                 None => None,
             },
-            Location::Credit(address) => match self.accounts.get_mut(address) {
-                Some(cell) => Some(&mut cell.credit),
-                None => None,
-            },
+            Location::Credit(_) => None,
             Location::Nonce(address) => match self.accounts.get_mut(address) {
                 Some(cell) => Some(&mut cell.nonce),
                 None => None,
@@ -353,6 +348,12 @@ impl Shard {
     }
 
     pub fn mark(&mut self, tx: u32, location: &Location) {
+        if let Location::Credit(address) = location {
+            if let Some(cell) = self.accounts.get_mut(address) {
+                cell.credit.mark(tx);
+            }
+            return;
+        }
         match self.versions(location) {
             Some(versions) => versions.mark(tx),
             None => {}
@@ -360,6 +361,12 @@ impl Shard {
     }
 
     pub fn sweep(&mut self, tx: u32, round: u32, location: &Location) {
+        if let Location::Credit(address) = location {
+            if let Some(cell) = self.accounts.get_mut(address) {
+                cell.credit.sweep(tx, round);
+            }
+            return;
+        }
         match self.versions(location) {
             Some(versions) => versions.sweep(tx, round),
             None => {}

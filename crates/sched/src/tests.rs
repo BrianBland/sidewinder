@@ -1540,3 +1540,63 @@ fn parked_reads_give_up_at_the_cutoff_and_find_the_value_once_it_lands() {
     parked.set_cutoff(0);
     assert_eq!(parked.account(&address), Some(Some(info)));
 }
+
+#[test]
+fn chunked_credits_answer_ranges_like_a_sorted_ledger() {
+    let mut state: u64 = 0x9e3779b97f4a7c15;
+    let mut next = move |bound: u64| -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let mut credits = crate::credits::Credits::new();
+    let mut model: std::collections::BTreeMap<u32, (u32, U256, bool)> = std::collections::BTreeMap::new();
+    let mut promoted_queries = 0u32;
+    let mut operation = 0u32;
+    while operation < 20000 {
+        let tx = next(700) as u32;
+        let round = next(3) as u32;
+        match next(8) {
+            0 => {
+                credits.mark(tx);
+                if let Some(entry) = model.get_mut(&tx) {
+                    entry.2 = true;
+                }
+            }
+            1 => {
+                credits.sweep(tx, round);
+                if model.get(&tx).map(|entry| entry.0 != round).unwrap_or(false) {
+                    model.remove(&tx);
+                }
+            }
+            2 | 3 => {
+                let from = next(720) as u32;
+                let to = from + next(720 - from as u64 + 1) as u32;
+                let found = credits.range(from, to);
+                let mut sum = U256::ZERO;
+                let mut any = false;
+                let mut estimate: Option<u32> = None;
+                for (at, entry) in model.range(from..to) {
+                    sum = sum.add(entry.1);
+                    any = true;
+                    if entry.2 {
+                        estimate = Some(*at);
+                    }
+                }
+                assert!(found.sum == sum && found.any == any && found.estimate == estimate, "operation {}", operation);
+                if model.len() > 32 {
+                    promoted_queries += 1;
+                }
+            }
+            _ => {
+                let value = U256::from_u64(next(1 << 40)).shl_bits(next(200) as u32);
+                let fresh = credits.put(tx, round, value);
+                assert!(fresh == !model.contains_key(&tx));
+                model.insert(tx, (round, value, false));
+            }
+        }
+        operation += 1;
+    }
+    assert!(promoted_queries > 1000);
+}
