@@ -421,7 +421,7 @@ impl<'r> Engine<'r> {
         };
         self.guessed.clear();
         println!(
-            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}",
+            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}",
             block.header.number,
             crate::hex(&block.hash),
             mode,
@@ -433,7 +433,13 @@ impl<'r> Engine<'r> {
             self.run.phase[1] as f64 / 1e6,
             self.run.phase[2] as f64 / 1e6,
             guess,
-            self.canon.len()
+            self.canon.len(),
+            self.run.par_phases[0] as f64 / 1e6,
+            self.run.par_phases[1] as f64 / 1e6,
+            self.run.par_phases[2] as f64 / 1e6,
+            self.run.par_phases[3] as f64 / 1e6,
+            self.run.block_work[1],
+            self.run.block_work[2]
         );
         let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
         for raw in block.transactions.iter() {

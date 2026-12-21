@@ -12,10 +12,12 @@ use evm::Database;
 use evm::ReadSet;
 use evm::B256;
 use evm::FIELD_ALL;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_NONCE;
 use evm::FIELD_LIVE;
 use executor::account_read_holds;
 use executor::AccountWrite;
-use executor::FeeCredits;
 use executor::SlotDelta;
 use executor::SlotGuard;
 use u256::U256;
@@ -234,7 +236,9 @@ impl Memory {
             if (now.estimates & estimated(read.fields)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
-            if !only_blockers && !account_read_holds(&read.info, &now.info, read.fields) {
+            if !only_blockers && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
+                let mut conflict = conflict;
+                conflict.fields = changed_fields(&read.info, &now.info, read.fields);
                 return Check::Fails(conflict);
             }
             index += 1;
@@ -268,46 +272,34 @@ impl Memory {
     }
 }
 
+fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> u8 {
+    let (before, after) = match (seen, now) {
+        (Some(before), Some(after)) => (before, after),
+        _ => return fields,
+    };
+    let mut changed: u8 = 0;
+    if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
+        changed |= FIELD_BALANCE;
+    }
+    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
+        changed |= FIELD_NONCE;
+    }
+    if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
+        changed |= FIELD_CODE;
+    }
+    if changed == 0 {
+        fields
+    } else {
+        changed
+    }
+}
+
 fn estimated(fields: u8) -> u8 {
     if (fields & FIELD_LIVE) != 0 {
         fields | FIELD_ALL
     } else {
         fields
     }
-}
-
-pub fn merge_credits(coinbase: &Address, fees: &Option<FeeCredits>) -> Vec<(Address, U256)> {
-    let mut credits: Vec<(Address, U256)> = Vec::new();
-    let fees = match fees {
-        Some(fees) => fees,
-        None => return credits,
-    };
-    let targets: [(Address, U256); 4] = [
-        (*coinbase, fees.tip),
-        (chainspec::L1_FEE_VAULT, fees.l1),
-        (chainspec::BASE_FEE_VAULT, fees.base),
-        (chainspec::OPERATOR_FEE_VAULT, fees.operator),
-    ];
-    let mut index: usize = 0;
-    while index < 4 {
-        let (address, amount) = targets[index];
-        if !amount.is_zero() {
-            let mut merged = false;
-            let mut at: usize = 0;
-            while at < credits.len() {
-                if credits[at].0 == address {
-                    credits[at].1 = credits[at].1.add(amount);
-                    merged = true;
-                }
-                at += 1;
-            }
-            if !merged {
-                credits.push((address, amount));
-            }
-        }
-        index += 1;
-    }
-    credits
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

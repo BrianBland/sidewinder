@@ -494,11 +494,6 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         Some(cost) => cost,
         None => return Err(TxError::InsufficientFunds),
     };
-    let balance = journal.balance(sender_account);
-    if balance.lt(additional_cost) {
-        return Err(TxError::InsufficientFunds);
-    }
-    let after_additional = balance.sub(additional_cost);
     let max_gas_cost = match times_gas(tx.max_fee_per_gas, tx.gas_limit) {
         Some(cost) => cost,
         None => return Err(TxError::InsufficientFunds),
@@ -507,7 +502,11 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         Some(cost) => cost,
         None => return Err(TxError::InsufficientFunds),
     };
-    if after_additional.lt(max_spend) {
+    let required = match checked_add(additional_cost, max_spend) {
+        Some(cost) => cost,
+        None => return Err(TxError::InsufficientFunds),
+    };
+    if !journal.covers(sender_account, required) {
         return Err(TxError::InsufficientFunds);
     }
     let gas_cost = match times_gas(gas_price, tx.gas_limit) {
@@ -515,7 +514,7 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         None => return Err(TxError::InsufficientFunds),
     };
     journal.touch(sender_account);
-    journal.set_balance(sender_account, after_additional.sub(gas_cost));
+    journal.debit(sender_account, additional_cost.add(gas_cost));
     if !tx.is_create() {
         journal.set_nonce(sender_account, nonce + 1);
     }
@@ -542,7 +541,7 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         reimbursement = reimbursement.add(U256::from_u128(refund));
     }
     let sender_account = journal.load_account(sender);
-    journal.add_balance(sender_account, reimbursement);
+    journal.credit(sender_account, reimbursement);
     let tip = gas_price.sub(base_fee);
     let tip_amount = match times_gas(tip, gas_used) {
         Some(amount) => amount,

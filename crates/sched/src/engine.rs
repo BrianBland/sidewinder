@@ -15,7 +15,6 @@ use crate::memory::Location;
 use crate::scheduler::Scheduler;
 use crate::scheduler::Task;
 use crate::shared::locked;
-use crate::shared::merge_credits;
 use crate::shared::Check;
 use crate::shared::Conflict;
 use crate::shared::Memory;
@@ -41,6 +40,7 @@ pub struct Report {
     pub rounds: u32,
     pub exec_nanos: u64,
     pub longest_nanos: u64,
+    pub phase_nanos: [u64; 4],
     pub conflicts: Vec<Conflict>,
 }
 
@@ -60,6 +60,7 @@ impl Report {
             rounds: 0,
             exec_nanos: 0,
             longest_nanos: 0,
+            phase_nanos: [0u64; 4],
             conflicts: Vec::new(),
         }
     }
@@ -265,8 +266,8 @@ fn execute<'a, S: StateReader, L: Lanes>(
     }
 }
 
-fn credits_of(coinbase: &Address, speculation: &Speculation) -> Vec<(Address, u256::U256)> {
-    let mut credits = merge_credits(coinbase, &speculation.fees);
+fn credits_of(_coinbase: &Address, speculation: &Speculation) -> Vec<(Address, u256::U256)> {
+    let mut credits: Vec<(Address, u256::U256)> = Vec::with_capacity(speculation.credits.len());
     for (address, amount) in speculation.credits.iter() {
         match credits.iter_mut().find(|credit| credit.0 == *address) {
             Some(credit) => credit.1 = credit.1.add(*amount),

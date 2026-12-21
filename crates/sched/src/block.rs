@@ -138,6 +138,7 @@ fn run<C: StateReader, N: NativeSet, F>(
 where
     F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool) -> (Vec<Option<Speculation>>, Report, u64),
 {
+    let began = sys::time::monotonic_nanos();
     let l1_info = l1_info_of(block.transactions);
     let db = ReaderDb::new(serial);
     let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
@@ -172,6 +173,7 @@ where
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
     let mut round: u32 = 0;
+    let prepared = sys::time::monotonic_nanos();
     let (speculations, mut report) = loop {
         let probing = round < probe_rounds;
         let (speculations, mut report, missed) = step(
@@ -191,6 +193,7 @@ where
         }
         round += 1;
     };
+    let speculated = sys::time::monotonic_nanos();
     let mut position: usize = 0;
     let mut pending = speculations.into_iter();
     while position < rest.len() {
@@ -227,6 +230,8 @@ where
         }
         position += 1;
     }
+    let committed = sys::time::monotonic_nanos();
     let (output, _) = executor.finish();
+    report.phase_nanos = [prepared - began, speculated - prepared, committed - speculated, sys::time::monotonic_nanos() - committed];
     Ok((output, report))
 }

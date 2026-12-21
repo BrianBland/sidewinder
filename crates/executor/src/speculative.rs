@@ -110,7 +110,7 @@ impl ContextStamp {
     }
 }
 
-pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> bool {
+pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8, floor: U256) -> bool {
     let before = match seen {
         Some(info) => *info,
         None => AccountInfo::empty(),
@@ -142,7 +142,7 @@ pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>,
     if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
         return false;
     }
-    true
+    !after.balance.lt(floor)
 }
 
 pub fn capture_writes<D: Database>(
@@ -161,7 +161,7 @@ pub fn capture_writes<D: Database>(
         };
         let after = if account.exists { account.info } else { AccountInfo::empty() };
         let mut balance = if after.balance != before.balance { Some(after.balance) } else { None };
-        if after.balance.gt(before.balance) {
+        if after.balance.gt(before.balance) || (after.balance.lt(before.balance) && account.exists && !journal.balance_observed(index)) {
             match &mut credits {
                 Some(credits) => {
                     credits.push((account.address, after.balance.sub(before.balance)));
@@ -284,7 +284,7 @@ pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> boo
         let account = journal.load_account(&read.address);
         let current = journal.account(account);
         let now = if current.exists { Some(current.info) } else { None };
-        if !account_read_holds(&read.info, &now, read.fields) {
+        if !account_read_holds(&read.info, &now, read.fields, read.floor) {
             return false;
         }
         index += 1;

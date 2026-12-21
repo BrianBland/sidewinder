@@ -383,6 +383,7 @@ struct CoilRun {
     capture: Option<std::fs::File>,
     par_blocks: u64,
     par_executions: u64,
+    par_phases: [u64; 4],
     par_fallbacks: u64,
     par_rounds: u64,
     block_rounds: u64,
@@ -620,6 +621,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         capture: None,
         par_blocks: 0,
         par_executions: 0,
+        par_phases: [0u64; 4],
         par_fallbacks: 0,
         par_rounds: 0,
         block_rounds: 0,
@@ -1454,6 +1456,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     let entered = now_ns();
     run.phase = [0u64; 6];
     run.block_work = [0u64; 6];
+    run.par_phases = [0u64; 4];
     run.block_ck = run.store.checkpointing() as u8;
     if run.sieve_toggle_s > 0 {
         let on = ((entered - run.sieve_epoch) / 1_000_000_000 / run.sieve_toggle_s) % 2 == 0;
@@ -1571,6 +1574,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
                 Err(failure) => return Err(failure_label(failure)),
             };
             run.par_blocks += 1;
+            run.par_phases = stats.phase_nanos;
             run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before];
             run.block_work[1] = stats.executions as u64;
             run.block_work[2] = stats.aborts as u64;

@@ -220,7 +220,7 @@ impl Machine {
         }
         let moves_value = request.kind == CallKind::Call || request.kind == CallKind::CallCode;
         if moves_value && !request.value.is_zero() {
-            if journal.balance(parent.account).lt(request.value) {
+            if !journal.covers(parent.account, request.value) {
                 return soft_failure(request.gas_limit, HaltReason::InsufficientBalance);
             }
         }
@@ -315,7 +315,7 @@ impl Machine {
         if parent.child_depth > CALL_DEPTH_LIMIT {
             return soft_failure(request.gas_limit, HaltReason::CallDepth);
         }
-        if journal.balance(parent.account).lt(request.value) {
+        if !journal.covers(parent.account, request.value) {
             return soft_failure(request.gas_limit, HaltReason::InsufficientBalance);
         }
         let nonce = journal.nonce(parent.account);

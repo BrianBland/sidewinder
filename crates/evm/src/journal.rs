@@ -108,6 +108,7 @@ pub struct AccountRead {
     pub address: Address,
     pub info: Option<AccountInfo>,
     pub fields: u8,
+    pub floor: U256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,7 +298,7 @@ impl<D: Database> Journal<D> {
         };
         let position = self.accounts.len();
         let read_index = self.reads.accounts.len();
-        self.reads.accounts.push(AccountRead { address: *address, info: db_info, fields: 0 });
+        self.reads.accounts.push(AccountRead { address: *address, info: db_info, fields: 0, floor: U256::ZERO });
         self.accounts.push(Account {
             address: *address,
             info,
@@ -324,6 +325,55 @@ impl<D: Database> Journal<D> {
 
     pub fn account_count(&self) -> usize {
         self.accounts.len()
+    }
+
+    pub fn balance_observed(&self, account: usize) -> bool {
+        let read_index = self.accounts[account].read_index;
+        if read_index < self.reads.accounts.len() && self.reads.accounts[read_index].address == self.accounts[account].address {
+            return (self.reads.accounts[read_index].fields & FIELD_BALANCE) != 0;
+        }
+        true
+    }
+
+    pub fn covers(&mut self, account: usize, amount: U256) -> bool {
+        let current = self.accounts[account].info.balance;
+        if current.lt(amount) {
+            self.observe(account, FIELD_BALANCE);
+            return false;
+        }
+        let base = match self.accounts[account].db_info {
+            Some(info) => info.balance,
+            None => U256::ZERO,
+        };
+        let floor = if current.lt(base) {
+            amount.add(base.sub(current))
+        } else {
+            let gained = current.sub(base);
+            if gained.lt(amount) {
+                amount.sub(gained)
+            } else {
+                U256::ZERO
+            }
+        };
+        let read_index = self.accounts[account].read_index;
+        if read_index < self.reads.accounts.len() && self.reads.accounts[read_index].address == self.accounts[account].address {
+            if self.reads.accounts[read_index].floor.lt(floor) {
+                self.reads.accounts[read_index].floor = floor;
+            }
+        } else {
+            self.observe(account, FIELD_BALANCE);
+        }
+        true
+    }
+
+    pub fn debit(&mut self, account: usize, amount: U256) {
+        self.touch(account);
+        let previous = self.accounts[account].info.balance;
+        let balance = previous.sub(amount);
+        if previous != balance {
+            self.undo.push(Undo::Balance { account, previous });
+            self.accounts[account].info.balance = balance;
+        }
     }
 
     fn observe(&mut self, account: usize, fields: u8) {
@@ -454,14 +504,13 @@ impl<D: Database> Journal<D> {
         if amount.is_zero() {
             return true;
         }
-        self.observe(from, FIELD_BALANCE);
-        if self.accounts[from].info.balance.lt(amount) {
+        if !self.covers(from, amount) {
             return false;
         }
         if from == to {
             return true;
         }
-        let _ = self.sub_balance(from, amount);
+        self.debit(from, amount);
         self.credit(to, amount);
         true
     }
