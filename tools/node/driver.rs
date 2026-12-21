@@ -372,7 +372,8 @@ struct CoilRun {
     probe_nanos: u64,
     prewarm: usize,
     mirror: follow::CodeMirror,
-    prewarm_stats: [u64; 7],
+    prewarm_stats: [u64; 9],
+    prewarm_rounds: u32,
     exec_settle_nanos: u64,
     root_settle_nanos: u64,
     codes: node::CodeCache,
@@ -614,7 +615,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         probe_nanos: 0,
         prewarm: 0,
         mirror: follow::CodeMirror::new(4096),
-        prewarm_stats: [0u64; 7],
+        prewarm_stats: [0u64; 9],
+        prewarm_rounds: 3,
         exec_settle_nanos: 0,
         root_settle_nanos: 0,
         parallel: 0,
@@ -1224,7 +1226,7 @@ fn print_run_stats(run: &CoilRun) {
         println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
     }
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-    println!("F\tprewarm\tworkers={} blocks={} runs={} chained={} misses={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
+    println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
     println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
@@ -1461,43 +1463,26 @@ fn relaid_verify(run: &mut CoilRun, number: u64) -> Result<(), String> {
 
 const PREWARM_MIN_TXS: usize = 4;
 
-fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, body: &[u8], senders: &[Address]) {
+fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, body: &[u8], senders: &[Address]) -> Result<(), String> {
     let began = now_ns();
     let transactions = match node::transactions_of(body) {
         Some(transactions) => transactions,
-        None => return,
+        None => return Ok(()),
     };
     if transactions.len() != senders.len() || transactions.len() < PREWARM_MIN_TXS {
-        return;
+        return Ok(());
     }
-    let warmed = {
-        let read = run.store.reader();
-        follow::prewarm(chain, &read, &run.mirror, &run.hashes, natives, header, transactions.as_slice(), senders, run.prewarm)
-    };
-    for account in warmed.accounts.iter() {
-        run.store.warm_account(&account.address, &account.key, account.value);
-    }
-    for slot in warmed.slots.iter() {
-        run.store.warm_slot(&slot.address, &slot.slot, &slot.account_key, &slot.slot_key, slot.value);
-    }
-    let mut fetched = 0u64;
-    for hash in warmed.missing_codes.iter() {
-        if run.mirror.contains(hash) {
-            continue;
-        }
-        let mut code = Vec::new();
-        if let Ok(true) = run.store.code(hash, &mut code) {
-            run.mirror.put(hash, code);
-            fetched += 1;
-        }
-    }
+    let warming = follow::prewarm_store(&mut run.store, chain, &run.mirror, &run.hashes, natives, header, transactions.as_slice(), senders, run.prewarm, run.prewarm_rounds).map_err(|error| format!("prewarm {:?}", error))?;
     run.prewarm_stats[0] += 1;
-    run.prewarm_stats[1] += warmed.runs;
-    run.prewarm_stats[2] += warmed.misses;
-    run.prewarm_stats[3] += warmed.slots.len() as u64;
-    run.prewarm_stats[4] += fetched;
+    run.prewarm_stats[1] += warming.runs;
+    run.prewarm_stats[2] += warming.misses;
+    run.prewarm_stats[3] += warming.slots;
+    run.prewarm_stats[4] += warming.codes;
     run.prewarm_stats[5] += now_ns() - began;
-    run.prewarm_stats[6] += warmed.chained;
+    run.prewarm_stats[6] += warming.chained;
+    run.prewarm_stats[7] += warming.rounds;
+    run.prewarm_stats[8] += warming.fetched;
+    Ok(())
 }
 
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
@@ -1550,7 +1535,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     let (report, diff) = {
         if run.parallel == 0 && run.prewarm > 0 {
             if let Some(senders) = senders {
-                prewarm_block(run, chain, natives, header, body, senders);
+                prewarm_block(run, chain, natives, header, body, senders)?;
             }
         }
         if run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
@@ -1791,6 +1776,7 @@ fn main() {
     let mut cl_book_path = String::new();
     let mut probe_rounds: u32 = 0;
     let mut prewarm: usize = 8;
+    let mut prewarm_rounds: u32 = 3;
     let mut lookahead: u64 = 0;
     let mut warm_workers: usize = 4;
     let mut parallel: usize = 0;
@@ -1863,6 +1849,7 @@ fn main() {
             "--cl-book" => cl_book_path = value(),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--prewarm" => prewarm = value().parse().expect("prewarm"),
+            "--prewarm-rounds" => prewarm_rounds = value().parse().expect("prewarm rounds"),
             "--parallel" => parallel = value().parse().expect("parallel"),
             "--lookahead" => lookahead = value().parse().expect("lookahead"),
             "--patience" => patience = value().parse().expect("patience"),
@@ -1964,6 +1951,7 @@ fn main() {
         }
         run.root_hints = root_hints;
         run.prewarm = prewarm;
+        run.prewarm_rounds = prewarm_rounds;
         if prewarm > 0 {
             precompiles::memo::enable();
         }

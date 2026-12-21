@@ -124,16 +124,24 @@ impl HotCache {
         let at = match found {
             Some(at) => at,
             None => {
-                let victim;
+                let mut victim = base + WAYS;
                 let mut way = 0usize;
-                loop {
-                    let entry = &mut self.accounts[base + way % WAYS];
-                    if entry.generation != self.generation || !entry.referenced || way >= WAYS {
-                        victim = base + way % WAYS;
+                while way < WAYS {
+                    if self.accounts[base + way].generation != self.generation {
+                        victim = base + way;
                         break;
                     }
-                    entry.referenced = false;
                     way += 1;
+                }
+                way = 0;
+                while victim == base + WAYS {
+                    let entry = &mut self.accounts[base + way % WAYS];
+                    if !entry.referenced || way >= WAYS {
+                        victim = base + way % WAYS;
+                    } else {
+                        entry.referenced = false;
+                        way += 1;
+                    }
                 }
                 victim
             }
@@ -177,16 +185,24 @@ impl HotCache {
         let at = match found {
             Some(at) => at,
             None => {
-                let victim;
+                let mut victim = base + WAYS;
                 let mut way = 0usize;
-                loop {
-                    let entry = &mut self.slots[base + way % WAYS];
-                    if entry.generation != self.generation || !entry.referenced || way >= WAYS {
-                        victim = base + way % WAYS;
+                while way < WAYS {
+                    if self.slots[base + way].generation != self.generation {
+                        victim = base + way;
                         break;
                     }
-                    entry.referenced = false;
                     way += 1;
+                }
+                way = 0;
+                while victim == base + WAYS {
+                    let entry = &mut self.slots[base + way % WAYS];
+                    if !entry.referenced || way >= WAYS {
+                        victim = base + way % WAYS;
+                    } else {
+                        entry.referenced = false;
+                        way += 1;
+                    }
                 }
                 victim
             }

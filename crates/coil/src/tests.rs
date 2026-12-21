@@ -2885,3 +2885,26 @@ fn records_built_from_hot_values_unwind_to_the_committed_slots() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn hot_cache_fills_empty_ways_before_evicting_fresh_entries() {
+    let mut hot = crate::hot::HotCache::new(1, 1);
+    let mut value = AccountValue::empty();
+    let mut index = 0u8;
+    while index < 4 {
+        value.nonce = index as u64 + 1;
+        hot.put_account(&[index; 20], &[index; 32], Some(value));
+        hot.put_slot(&[0x77; 20], &[index; 32], &[0x77; 32], &[index; 32], U256::from_u64(index as u64 + 10));
+        index += 1;
+    }
+    index = 0;
+    while index < 4 {
+        assert_eq!(hot.account(&[index; 20]).map(|(_, value)| value.map(|value| value.nonce)), Some(Some(index as u64 + 1)));
+        assert_eq!(hot.slot(&[0x77; 20], &[index; 32]), Some(U256::from_u64(index as u64 + 10)));
+        index += 1;
+    }
+    hot.put_slot(&[0x77; 20], &[9; 32], &[0x77; 32], &[9; 32], U256::from_u64(99));
+    assert_eq!(hot.slot(&[0x77; 20], &[9; 32]), Some(U256::from_u64(99)));
+    let kept = (0..4u8).filter(|index| hot.slot(&[0x77; 20], &[*index; 32]).is_some()).count();
+    assert_eq!(kept, 3);
+}

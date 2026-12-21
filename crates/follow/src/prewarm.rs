@@ -6,6 +6,7 @@ use chainspec::ChainConfig;
 use coil::codec::Locator;
 use coil::view::StoreRead;
 use coil::AccountValue;
+use coil::Store;
 use evm::AccountInfo;
 use evm::Address;
 use evm::BlockEnv;
@@ -69,6 +70,7 @@ pub struct Prewarmed {
     pub accounts: Vec<WarmAccount>,
     pub slots: Vec<WarmSlot>,
     pub missing_codes: Vec<B256>,
+    pub missed: Vec<([u8; 32], Option<[u8; 32]>)>,
     pub misses: u64,
     pub runs: u64,
     pub chained: u64,
@@ -76,7 +78,7 @@ pub struct Prewarmed {
 
 impl Prewarmed {
     fn new() -> Prewarmed {
-        Prewarmed { accounts: Vec::new(), slots: Vec::new(), missing_codes: Vec::new(), misses: 0, runs: 0, chained: 0 }
+        Prewarmed { accounts: Vec::new(), slots: Vec::new(), missing_codes: Vec::new(), missed: Vec::new(), misses: 0, runs: 0, chained: 0 }
     }
 }
 
@@ -107,6 +109,7 @@ impl<'a> WarmBacking<'a> {
             }
             Err(_) => {
                 self.out.misses += 1;
+                self.out.missed.push((key, None));
                 None
             }
         }
@@ -133,6 +136,7 @@ impl<'a> Backing for WarmBacking<'a> {
             }
             Err(_) => {
                 self.out.misses += 1;
+                self.out.missed.push((key, None));
                 None
             }
         }
@@ -153,6 +157,7 @@ impl<'a> Backing for WarmBacking<'a> {
             }
             Err(_) => {
                 self.out.misses += 1;
+                self.out.missed.push((account_key, Some(slot_key)));
                 U256::ZERO
             }
         }
@@ -246,6 +251,7 @@ fn spread<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirror: &C
         merged.accounts.extend(part.warmed.accounts);
         merged.slots.extend(part.warmed.slots);
         merged.missing_codes.extend(part.warmed.missing_codes);
+        merged.missed.extend(part.warmed.missed);
         merged.misses += part.warmed.misses;
         merged.runs += part.warmed.runs;
         writes.extend(part.writes);
@@ -298,4 +304,64 @@ pub fn prewarm<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirro
         let _ = spread(chain, read, mirror, hashes, natives, &block, transactions, senders, again.as_slice(), workers, &mut merged);
     }
     merged
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Warming {
+    pub rounds: u64,
+    pub runs: u64,
+    pub chained: u64,
+    pub misses: u64,
+    pub fetched: u64,
+    pub slots: u64,
+    pub codes: u64,
+}
+
+pub fn prewarm_store<N: NativeSet + Sync>(store: &mut Store, chain: &ChainConfig, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, header: &ExecHeader, transactions: &[&[u8]], senders: &[Address], workers: usize, rounds: u32) -> Result<Warming, coil::Error> {
+    let mut warming = Warming::default();
+    let mut round = 0u32;
+    while round < rounds {
+        round += 1;
+        let mut warmed = {
+            let read = store.reader();
+            prewarm(chain, &read, mirror, hashes, natives, header, transactions, senders, workers)
+        };
+        warming.rounds += 1;
+        warming.runs += warmed.runs;
+        warming.chained += warmed.chained;
+        warming.misses += warmed.misses;
+        warming.slots += warmed.slots.len() as u64;
+        for account in warmed.accounts.iter() {
+            store.warm_account(&account.address, &account.key, account.value);
+        }
+        for slot in warmed.slots.iter() {
+            store.warm_slot(&slot.address, &slot.slot, &slot.account_key, &slot.slot_key, slot.value);
+        }
+        let mut codes = 0u64;
+        for hash in warmed.missing_codes.iter() {
+            if mirror.contains(hash) {
+                continue;
+            }
+            let mut code = Vec::new();
+            if store.code(hash, &mut code)? {
+                mirror.put(hash, code);
+                codes += 1;
+            }
+        }
+        warming.codes += codes;
+        if (warmed.missed.is_empty() && codes == 0) || round == rounds {
+            break;
+        }
+        warmed.missed.sort();
+        warmed.missed.dedup();
+        for (account_key, slot_key) in warmed.missed.iter() {
+            match slot_key {
+                Some(slot_key) => store.prefetch_slot(account_key, slot_key)?,
+                None => store.prefetch_account(account_key)?,
+            }
+        }
+        warming.fetched += warmed.missed.len() as u64;
+        while store.prefetch_poll(true)? > 0 {}
+    }
+    Ok(warming)
 }

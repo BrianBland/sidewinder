@@ -138,6 +138,8 @@ def main():
     parser.add_argument("--cl-peer", action="append", default=[])
     parser.add_argument("--cl-book", default="")
     parser.add_argument("--probe-rounds", type=int, default=0)
+    parser.add_argument("--prewarm", type=int, default=None)
+    parser.add_argument("--prewarm-rounds", type=int, default=None)
     parser.add_argument("--parallel", type=int, default=0)
     parser.add_argument("--miss-profile", action="store_true")
     parser.add_argument("--sync-checkpoints", action="store_true")
@@ -228,6 +230,10 @@ def main():
         command.extend(["--cl-book", os.path.expanduser(args.cl_book)])
     if args.probe_rounds:
         command.extend(["--probe-rounds", str(args.probe_rounds)])
+    if args.prewarm is not None:
+        command.extend(["--prewarm", str(args.prewarm)])
+    if args.prewarm_rounds is not None:
+        command.extend(["--prewarm-rounds", str(args.prewarm_rounds)])
     if args.parallel:
         command.extend(["--parallel", str(args.parallel)])
     if args.patience:
