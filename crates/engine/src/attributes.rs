@@ -27,6 +27,51 @@ pub struct PayloadAttributes {
     pub min_base_fee: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AttributeForks {
+    pub canyon: bool,
+    pub ecotone: bool,
+    pub holocene: bool,
+    pub jovian: bool,
+}
+
+pub fn check_attributes(attributes: &PayloadAttributes, forks: AttributeForks) -> Result<(), &'static [u8]> {
+    if attributes.gas_limit.is_none() {
+        return Err(b"gasLimit parameter is required");
+    }
+    match &attributes.withdrawals {
+        Some(_) if !forks.canyon => return Err(b"invalid withdrawals: withdrawals before canyon"),
+        Some(list) if !list.is_empty() => return Err(b"invalid withdrawals: withdrawals must be empty"),
+        None if forks.canyon => return Err(b"invalid withdrawals: missing withdrawals after canyon"),
+        _ => {}
+    }
+    match attributes.parent_beacon_block_root {
+        Some(_) if !forks.ecotone => return Err(b"invalid parent beacon block root: present before ecotone"),
+        None if forks.ecotone => return Err(b"invalid parent beacon block root: missing after ecotone"),
+        _ => {}
+    }
+    match attributes.eip1559_params {
+        Some(params) => {
+            if !forks.holocene {
+                return Err(b"eip1559Params not supported prior to holocene");
+            }
+            let denominator = u32::from_be_bytes([params[0], params[1], params[2], params[3]]);
+            let elasticity = u32::from_be_bytes([params[4], params[5], params[6], params[7]]);
+            if denominator == 0 && elasticity != 0 {
+                return Err(b"eip1559Params cannot have a zero denominator unless elasticity is also zero");
+            }
+        }
+        None if forks.holocene => return Err(b"eip1559Params required after holocene"),
+        None => {}
+    }
+    match attributes.min_base_fee {
+        Some(_) if !forks.jovian => return Err(b"minBaseFee not supported prior to jovian"),
+        None if forks.jovian => return Err(b"minBaseFee required after jovian"),
+        _ => {}
+    }
+    Ok(())
+}
+
 pub struct ForkchoiceUpdatedRequest {
     pub state: ForkchoiceState,
     pub attributes: Option<PayloadAttributes>,

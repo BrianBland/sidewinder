@@ -9,6 +9,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use attributes::check_attributes;
 pub use attributes::decode_forkchoice_state;
 pub use attributes::decode_forkchoice_updated;
 pub use attributes::decode_payload_attributes;
@@ -16,6 +17,7 @@ pub use attributes::payload_id;
 pub use attributes::write_forkchoice_state;
 pub use attributes::write_forkchoice_updated_params;
 pub use attributes::write_payload_attributes;
+pub use attributes::AttributeForks;
 pub use attributes::ForkchoiceState;
 pub use attributes::ForkchoiceUpdatedRequest;
 pub use attributes::PayloadAttributes;

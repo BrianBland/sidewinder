@@ -3,12 +3,12 @@ use crate::vectors::{
     NEW_PAYLOAD_MUTANTS, OP_GETH_PARITY_CASES, PAYLOAD_STATUSES, SMALL_NEW_PAYLOAD_PARAMS,
 };
 use crate::{
-    decode_client_version, decode_envelope, decode_exchange_capabilities, decode_execution_payload,
+    check_attributes, AttributeForks, decode_client_version, decode_envelope, decode_exchange_capabilities, decode_execution_payload,
     decode_forkchoice_updated, decode_forkchoice_updated_result, decode_get_payload, decode_new_payload,
     decode_payload_attributes, decode_payload_status, payload_id, write_capabilities, write_client_versions,
     write_envelope, write_execution_payload, write_forkchoice_updated_params, write_forkchoice_updated_result,
     write_get_payload_params, write_new_payload_params, write_payload_attributes, write_payload_status, ClientVersion,
-    Envelope, EnvelopeVersion, Error, PayloadStatus, CAPABILITIES,
+    Envelope, EnvelopeVersion, Error, PayloadAttributes, PayloadStatus, CAPABILITIES,
 };
 use json::{Document, Writer};
 use payload::{Payload, Version};
@@ -411,4 +411,52 @@ fn capabilities_and_client_version_round_trip() {
     write_client_versions(&mut versions, &version);
     let parsed = Document::parse(versions.as_slice()).unwrap();
     assert!(decode_client_version(parsed.root()) == Ok(version));
+}
+
+#[test]
+fn payload_attributes_are_checked_against_the_active_forks() {
+    let jovian = AttributeForks { canyon: true, ecotone: true, holocene: true, jovian: true };
+    let holocene = AttributeForks { canyon: true, ecotone: true, holocene: true, jovian: false };
+    let granite = AttributeForks { canyon: true, ecotone: true, holocene: false, jovian: false };
+    let document = Document::parse(ATTRIBUTES[1].0).unwrap();
+    let base = decode_payload_attributes(document.root()).unwrap();
+    let mut full = base.clone();
+    full.eip1559_params = Some([0, 0, 0, 0xfa, 0, 0, 0, 6]);
+    assert!(check_attributes(&full, jovian) == Ok(()));
+    let mut zeroed = full.clone();
+    zeroed.eip1559_params = Some([0u8; 8]);
+    assert!(check_attributes(&zeroed, jovian) == Ok(()));
+    let mut cases: Vec<(PayloadAttributes, AttributeForks, &[u8])> = Vec::new();
+    let mut case = full.clone();
+    case.gas_limit = None;
+    cases.push((case, jovian, b"gasLimit parameter is required"));
+    case = full.clone();
+    case.eip1559_params = Some([0, 0, 0, 0, 0, 0, 0, 6]);
+    cases.push((case, jovian, b"eip1559Params cannot have a zero denominator unless elasticity is also zero"));
+    case = full.clone();
+    case.eip1559_params = None;
+    cases.push((case, jovian, b"eip1559Params required after holocene"));
+    case = full.clone();
+    case.min_base_fee = None;
+    cases.push((case, jovian, b"minBaseFee required after jovian"));
+    cases.push((full.clone(), holocene, b"minBaseFee not supported prior to jovian"));
+    cases.push((full.clone(), granite, b"eip1559Params not supported prior to holocene"));
+    case = full.clone();
+    case.withdrawals = None;
+    cases.push((case, jovian, b"invalid withdrawals: missing withdrawals after canyon"));
+    case = full.clone();
+    case.parent_beacon_block_root = None;
+    cases.push((case, jovian, b"invalid parent beacon block root: missing after ecotone"));
+    case = full.clone();
+    case.min_base_fee = None;
+    case.eip1559_params = None;
+    cases.push((case.clone(), AttributeForks { canyon: true, ecotone: false, holocene: false, jovian: false }, b"invalid parent beacon block root: present before ecotone"));
+    case.parent_beacon_block_root = None;
+    cases.push((case, AttributeForks { canyon: false, ecotone: false, holocene: false, jovian: false }, b"invalid withdrawals: withdrawals before canyon"));
+    let mut index = 0usize;
+    while index < cases.len() {
+        let (attributes, forks, expected) = &cases[index];
+        assert!(check_attributes(attributes, *forks) == Err(*expected), "case {}", index);
+        index += 1;
+    }
 }
