@@ -169,7 +169,7 @@ pub struct TxOutcome {
     pub output: Vec<u8>,
 }
 
-fn times_gas(price: U256, gas: u64) -> Option<U256> {
+pub(crate) fn times_gas(price: U256, gas: u64) -> Option<U256> {
     let (product, carry) = price.mul_u64(gas);
     if carry != 0 {
         None
@@ -178,7 +178,7 @@ fn times_gas(price: U256, gas: u64) -> Option<U256> {
     }
 }
 
-fn checked_add(left: U256, right: U256) -> Option<U256> {
+pub(crate) fn checked_add(left: U256, right: U256) -> Option<U256> {
     let (sum, overflowed) = left.overflowing_add(right);
     if overflowed {
         None

@@ -23,6 +23,7 @@ pub use write::end_request;
 pub use write::end_result;
 pub use write::message_for;
 pub use write::write_error;
+pub use write::write_error_data;
 pub use write::write_fault;
 pub use write::INTERNAL_ERROR;
 pub use write::INVALID_PARAMS;

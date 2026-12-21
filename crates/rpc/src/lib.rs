@@ -25,6 +25,7 @@ pub use dispatch::Request;
 pub use dispatch::Scope;
 pub use dispatch::MAX_BATCH_CALLS;
 pub use eth::BlockTag;
+pub use eth::CallRequest;
 pub use render::block_size;
 pub use render::create_address;
 pub use render::effective_gas_price;

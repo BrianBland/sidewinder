@@ -233,3 +233,36 @@ fn create_address_matches_the_nonce_derivation() {
     }
     assert!(CREATES.len() == 4);
 }
+
+#[test]
+fn call_requests_decode_the_call_object_and_reject_overrides() {
+    let body = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_estimateGas\",\"params\":[{\"from\":\"0x705dcacf3a9f00556c6d432ff501cedec1a779c0\",\"input\":\"0x4e83a9d5\",\"maxFeePerGas\":\"0xf4242\",\"maxPriorityFeePerGas\":\"0xf4240\",\"to\":\"0x279bda655b17bfc4b36f62cd52eefa9381d204db\",\"value\":\"0x0\",\"gas\":\"0x5208\"}]}";
+    let document = Document::parse(body).unwrap();
+    let call = jsonrpc::parse_call(document.root()).unwrap();
+    match decode_request(Scope::Public, &call) {
+        Ok(Request::EstimateGas { request, tag }) => {
+            assert!(tag == BlockTag::Latest);
+            assert!(request.from == Some(fixed::<20>("0x705dcacf3a9f00556c6d432ff501cedec1a779c0")));
+            assert!(request.to == Some(fixed::<20>("0x279bda655b17bfc4b36f62cd52eefa9381d204db")));
+            assert!(request.input == bytes("0x4e83a9d5"));
+            assert!(request.gas == Some(21000));
+            assert!(request.max_fee_per_gas.unwrap()[29..32] == [0x0f, 0x42, 0x42]);
+            assert!(request.gas_price.is_none() && request.value == [0u8; 32]);
+        }
+        _ => panic!("estimate"),
+    }
+    let bad = [
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[]}".as_slice(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[\"0x12\"]}".as_slice(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"data\":\"12\"}]}".as_slice(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{},\"latest\",{\"0x00\":{}}]}".as_slice(),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_estimateGas\",\"params\":[{\"gas\":\"0x01\"}]}".as_slice(),
+    ];
+    let mut index: usize = 0;
+    while index < bad.len() {
+        let document = Document::parse(bad[index]).unwrap();
+        let call = jsonrpc::parse_call(document.root()).unwrap();
+        assert!(matches!(decode_request(Scope::Public, &call), Err(jsonrpc::INVALID_PARAMS)), "case {}", index);
+        index += 1;
+    }
+}

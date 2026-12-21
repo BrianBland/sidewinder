@@ -1,0 +1,225 @@
+use chainspec::ChainConfig;
+use evm::intrinsic_gas;
+use evm::Address;
+use evm::BlockEnv;
+use evm::Database;
+use evm::Env;
+use evm::ExitStatus;
+use evm::HaltReason;
+use evm::Journal;
+use evm::Machine;
+use evm::Message;
+use evm::NativeSet;
+use evm::TxEnv;
+use precompiles::BasePrecompiles;
+use u256::U256;
+
+use crate::transaction::checked_add;
+use crate::transaction::evm_spec_for;
+use crate::transaction::times_gas;
+use crate::transaction::BlockContext;
+use crate::transaction::TxError;
+use crate::transaction::TX_GAS_LIMIT_CAP;
+
+pub const TRANSFER_GAS: u64 = 21_000;
+const CALL_STIPEND: u64 = 2_300;
+
+pub struct Simulation {
+    pub from: Address,
+    pub to: Option<Address>,
+    pub value: U256,
+    pub input: Vec<u8>,
+    pub gas_price: U256,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Simulated {
+    Success { gas_used: u64, refund: u64, output: Vec<u8> },
+    Revert { gas_used: u64, output: Vec<u8> },
+    Halt { reason: HaltReason },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Estimate {
+    Gas(u64),
+    Revert(Vec<u8>),
+    Halt { reason: HaltReason, limit: u64 },
+}
+
+pub struct Simulator<'a, D, N> {
+    context: BlockContext,
+    natives: &'a N,
+    machine: Machine,
+    journal: Journal<D>,
+}
+
+fn charged(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> (u64, u64) {
+    let used = gas_limit - gas_left;
+    let mut refund: u64 = if refund_counter > 0 { refund_counter as u64 } else { 0 };
+    if refund > used / 5 {
+        refund = used / 5;
+    }
+    let settled = used - refund;
+    if settled < floor {
+        (floor, 0)
+    } else {
+        (settled, refund)
+    }
+}
+
+impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
+    pub fn new(config: &ChainConfig, db: D, natives: &'a N, block: BlockEnv) -> Result<Simulator<'a, D, N>, TxError> {
+        let fork = config.fork_at(block.timestamp);
+        let spec = match evm_spec_for(fork) {
+            Some(spec) => spec,
+            None => return Err(TxError::UnsupportedFork),
+        };
+        let context = BlockContext { chain_id: config.chain_id, fork, spec, block, precompiles: BasePrecompiles::new(fork), l1_info: None };
+        Ok(Simulator { context, natives, machine: Machine::new(spec), journal: Journal::new(db) })
+    }
+
+    pub fn into_db(self) -> D {
+        self.journal.into_db()
+    }
+
+    pub fn gas_cap(&self) -> u64 {
+        let limit = self.context.block.gas_limit;
+        if self.context.spec.eip7825_tx_gas_cap && limit > TX_GAS_LIMIT_CAP {
+            TX_GAS_LIMIT_CAP
+        } else {
+            limit
+        }
+    }
+
+    pub fn run(&mut self, call: &Simulation, gas_limit: u64) -> Result<Simulated, TxError> {
+        let input = call.input.as_slice();
+        let create = call.to.is_none();
+        let intrinsic = intrinsic_gas(&self.context.spec, input, create, 0, 0, 0);
+        if gas_limit < intrinsic.standard || gas_limit < intrinsic.floor {
+            return Err(TxError::IntrinsicGasAboveLimit);
+        }
+        if create && input.len() > self.context.spec.max_initcode_size {
+            return Err(TxError::InitcodeTooLarge);
+        }
+        let gas_cost = match times_gas(call.gas_price, gas_limit) {
+            Some(cost) => cost,
+            None => return Err(TxError::InsufficientFunds),
+        };
+        let required = match checked_add(gas_cost, call.value) {
+            Some(cost) => cost,
+            None => return Err(TxError::InsufficientFunds),
+        };
+        let start = self.journal.checkpoint();
+        let sender = self.journal.load_account(&call.from);
+        if !self.journal.covers(sender, required) {
+            self.journal.revert(start);
+            self.journal.end_tx();
+            return Err(TxError::InsufficientFunds);
+        }
+        let nonce = self.journal.nonce(sender);
+        if nonce == 0xffff_ffff_ffff_ffff {
+            self.journal.revert(start);
+            self.journal.end_tx();
+            return Err(TxError::NonceOverflow);
+        }
+        self.journal.touch(sender);
+        self.journal.debit(sender, gas_cost);
+        if !create {
+            self.journal.set_nonce(sender, nonce + 1);
+        }
+        let env = Env {
+            chain_id: self.context.chain_id,
+            block: self.context.block.clone(),
+            tx: TxEnv { origin: call.from, gas_price: call.gas_price, blob_hashes: Vec::new() },
+        };
+        let message = Message { caller: call.from, to: call.to, value: call.value, input, gas_limit: gas_limit - intrinsic.standard };
+        let result = self.machine.transact(&mut self.journal, &env, &self.context.precompiles, self.natives, &message);
+        self.journal.revert(start);
+        self.journal.end_tx();
+        Ok(match result.status {
+            ExitStatus::Success => {
+                let (gas_used, refund) = charged(gas_limit, result.gas_left, result.gas_refund, intrinsic.floor);
+                Simulated::Success { gas_used, refund, output: result.output }
+            }
+            ExitStatus::Revert => {
+                let (gas_used, _) = charged(gas_limit, result.gas_left, 0, intrinsic.floor);
+                Simulated::Revert { gas_used, output: result.output }
+            }
+            ExitStatus::Halt(reason) => Simulated::Halt { reason },
+        })
+    }
+
+    fn succeeds(&mut self, call: &Simulation, gas_limit: u64) -> Result<bool, TxError> {
+        match self.run(call, gas_limit) {
+            Ok(Simulated::Success { .. }) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(TxError::IntrinsicGasAboveLimit) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn plain_transfer(&mut self, call: &Simulation) -> bool {
+        match call.to {
+            Some(to) if call.input.is_empty() => {
+                let account = self.journal.load_account(&to);
+                let empty = self.journal.code(account).is_empty();
+                self.journal.end_tx();
+                empty
+            }
+            _ => false,
+        }
+    }
+
+    pub fn estimate(&mut self, call: &Simulation, requested: Option<u64>) -> Result<Estimate, TxError> {
+        let cap = self.gas_cap();
+        let mut highest = match requested {
+            Some(gas) if gas < cap => gas,
+            _ => cap,
+        };
+        if !call.gas_price.is_zero() {
+            let sender = self.journal.load_account(&call.from);
+            let balance = self.journal.balance(sender);
+            self.journal.end_tx();
+            if balance.lt(call.value) {
+                return Err(TxError::InsufficientFunds);
+            }
+            let (allowance, _) = balance.sub(call.value).div_rem(call.gas_price);
+            if allowance.lt(U256::from_u64(highest)) {
+                highest = allowance.low_u64();
+            }
+        }
+        if self.plain_transfer(call) && highest >= TRANSFER_GAS && self.succeeds(call, TRANSFER_GAS)? {
+            return Ok(Estimate::Gas(TRANSFER_GAS));
+        }
+        let (gas_used, refund) = match self.run(call, highest)? {
+            Simulated::Success { gas_used, refund, output: _ } => (gas_used, refund),
+            Simulated::Revert { gas_used: _, output } => return Ok(Estimate::Revert(output)),
+            Simulated::Halt { reason } => return Ok(Estimate::Halt { reason, limit: highest }),
+        };
+        let mut lowest = gas_used - 1;
+        let optimistic = (gas_used + refund + CALL_STIPEND) * 64 / 63;
+        if optimistic < highest {
+            if self.succeeds(call, optimistic)? {
+                highest = optimistic;
+            } else {
+                lowest = optimistic;
+            }
+        }
+        let mut middle = (highest + lowest) / 2;
+        if gas_used * 3 < middle {
+            middle = gas_used * 3;
+        }
+        while lowest + 1 < highest {
+            if (highest - lowest) * 1000 < highest * 15 {
+                break;
+            }
+            if self.succeeds(call, middle)? {
+                highest = middle;
+            } else {
+                lowest = middle;
+            }
+            middle = (highest + lowest) / 2;
+        }
+        Ok(Estimate::Gas(highest))
+    }
+}

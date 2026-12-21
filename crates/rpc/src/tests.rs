@@ -72,6 +72,14 @@ impl Handler for Node {
                     validation_error: None,
                 })
             }
+            Request::Call { request, tag: _ } => {
+                if request.input.is_empty() {
+                    Reply::Reverted(b"\x08\xc3\x79\xa0")
+                } else {
+                    Reply::Data(b"\x01\x02")
+                }
+            }
+            Request::EstimateGas { request, tag: _ } => Reply::Quantity(request.gas.unwrap_or(21000)),
             Request::SendRawTransaction(raw) => {
                 let mut hash = [0u8; 32];
                 let mut index: usize = 0;
@@ -307,4 +315,16 @@ fn send_raw_transaction_decodes_hex_and_returns_the_hash() {
         case += 1;
     }
     assert!(node.calls == 1);
+}
+
+#[test]
+fn call_results_render_as_data_and_reverts_carry_their_output() {
+    let mut node = Node::new();
+    let data_call = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"eth_call\",\"params\":[{\"to\":\"0x279bda655b17bfc4b36f62cd52eefa9381d204db\",\"data\":\"0xee2bb32b\"},\"latest\"]}";
+    assert!(public_call(&mut node, data_call).as_slice() == b"{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":\"0x0102\"}");
+    let reverting = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"eth_call\",\"params\":[{\"to\":\"0x279bda655b17bfc4b36f62cd52eefa9381d204db\"}]}";
+    assert!(public_call(&mut node, reverting).as_slice() == b"{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":3,\"message\":\"execution reverted\",\"data\":\"0x08c379a0\"}}");
+    let estimate = b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"eth_estimateGas\",\"params\":[{\"gas\":\"0x10\"}]}";
+    assert!(public_call(&mut node, estimate).as_slice() == b"{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":\"0x10\"}");
+    assert!(node.calls == 3);
 }

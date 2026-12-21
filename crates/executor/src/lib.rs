@@ -1,8 +1,11 @@
 mod block;
 mod receipt;
+mod simulate;
 mod speculative;
 mod transaction;
 
+#[cfg(test)]
+mod simulate_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -13,6 +16,7 @@ pub use block::{
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
+pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use speculative::{
     account_read_holds, apply_deltas, apply_writes, capture_writes, fold_symbols, guards_hold, reads_hold, speculate, AccountWrite, ContextStamp, SlotDelta, SlotGuard, Speculation,
 };

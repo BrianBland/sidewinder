@@ -15,6 +15,7 @@ use payload::Version;
 
 use crate::eth;
 use crate::eth::BlockTag;
+use crate::eth::CallRequest;
 
 pub const MAX_BATCH_CALLS: usize = 1024;
 
@@ -40,6 +41,8 @@ pub enum Request<'a> {
     TransactionCount { address: [u8; 20], tag: BlockTag },
     Code { address: [u8; 20], tag: BlockTag },
     StorageAt { address: [u8; 20], slot: [u8; 32], tag: BlockTag },
+    Call { request: CallRequest, tag: BlockTag },
+    EstimateGas { request: CallRequest, tag: BlockTag },
     TransactionReceipt([u8; 32]),
     TransactionByHash([u8; 32]),
     GasPrice,
@@ -64,6 +67,8 @@ pub enum Reply<'a> {
     Json(&'a [u8]),
     Text(&'a [u8]),
     Flag(bool),
+    Quantity(u64),
+    Reverted(&'a [u8]),
     Null,
     Error { code: i32, message: &'a [u8] },
 }
@@ -165,6 +170,14 @@ pub fn decode_request<'a>(scope: Scope, call: &Call<'a>) -> Result<Request<'a>, 
             let (address, slot, tag) = eth::storage_at(call)?;
             Ok(Request::StorageAt { address, slot, tag })
         }
+        Method::EthCall => {
+            let (request, tag) = eth::call_at(call)?;
+            Ok(Request::Call { request, tag })
+        }
+        Method::EthEstimateGas => {
+            let (request, tag) = eth::call_at(call)?;
+            Ok(Request::EstimateGas { request, tag })
+        }
         Method::EthGetTransactionReceipt => Ok(Request::TransactionReceipt(eth::transaction_hash(call)?)),
         Method::EthGetTransactionByHash => Ok(Request::TransactionByHash(eth::transaction_hash(call)?)),
         Method::EthGasPrice => without_params(call, Request::GasPrice),
@@ -197,6 +210,10 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
             jsonrpc::write_error(writer, id, code, message);
             return;
         }
+        Reply::Reverted(data) => {
+            jsonrpc::write_error_data(writer, id, 3, b"execution reverted", data);
+            return;
+        }
         _ => {}
     }
     jsonrpc::begin_result(writer, id);
@@ -217,6 +234,8 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
         Reply::Json(rendered) => writer.raw(rendered),
         Reply::Text(text) => writer.string(text),
         Reply::Flag(value) => writer.boolean(value),
+        Reply::Quantity(value) => writer.quantity_u64(value),
+        Reply::Reverted(_) => writer.null(),
         Reply::Null => writer.null(),
         Reply::Error { code: _, message: _ } => writer.null(),
     }

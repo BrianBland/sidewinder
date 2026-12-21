@@ -19,6 +19,24 @@ const CANYON_DENOMINATOR: u32 = 250;
 const CANYON_ELASTICITY: u32 = 6;
 const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
+
+enum Answer {
+    Gas(u64),
+    Output(Vec<u8>),
+    Reverted(Vec<u8>),
+    Failed(String),
+    Rejected(executor::TxError),
+}
+
+fn rejection(error: executor::TxError) -> &'static [u8] {
+    match error {
+        executor::TxError::InsufficientFunds => b"insufficient funds for gas * price + value",
+        executor::TxError::IntrinsicGasAboveLimit => b"intrinsic gas too low",
+        executor::TxError::InitcodeTooLarge => b"max initcode size exceeded",
+        executor::TxError::NonceOverflow => b"nonce has max value",
+        _ => b"call rejected",
+    }
+}
 const REORG_DEPTH: usize = 64;
 const IDLE_BUDGET_NS: u64 = 4_000_000;
 const SUGGESTED_TIP: u64 = 1_000_000;
@@ -894,8 +912,92 @@ impl<'r> Engine<'r> {
         }
     }
 
+    fn simulate<'a>(&'a mut self, call: &rpc::CallRequest, tag: rpc::BlockTag, estimate: bool) -> Reply<'a> {
+        if let Err(reply) = self.at_head(tag) {
+            return reply;
+        }
+        let basefee = self.head.base_fee;
+        let gas_price = match (call.gas_price, call.max_fee_per_gas) {
+            (Some(price), _) => u256::U256::from_be_bytes(&price),
+            (None, Some(cap)) => {
+                let cap = u256::U256::from_be_bytes(&cap);
+                let tip = call.max_priority_fee_per_gas.map(|tip| u256::U256::from_be_bytes(&tip)).unwrap_or(u256::U256::ZERO);
+                let offered = basefee.add(tip);
+                if cap.lt(offered) { cap } else { offered }
+            }
+            (None, None) => u256::U256::ZERO,
+        };
+        let simulation = executor::Simulation {
+            from: call.from.unwrap_or([0u8; 20]),
+            to: call.to,
+            value: u256::U256::from_be_bytes(&call.value),
+            input: call.input.clone(),
+            gas_price,
+        };
+        let block = evm::BlockEnv {
+            number: self.head.number,
+            coinbase: self.head.coinbase,
+            timestamp: self.head.timestamp,
+            gas_limit: self.head.gas_limit,
+            basefee,
+            prevrandao: self.head.prevrandao,
+            blob_basefee: u256::U256::ONE,
+        };
+        let natives = native::BaseNatives::for_chain(self.chain, self.head.timestamp);
+        let cache = std::mem::replace(&mut self.run.codes, node::CodeCache::new(0));
+        let overlay = node::Overlay::with_cache(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes), cache);
+        let mut simulator = match executor::Simulator::new(self.chain, overlay, &natives, block) {
+            Ok(simulator) => simulator,
+            Err(_) => return Reply::Error { code: SERVER_ERROR, message: b"unsupported fork" },
+        };
+        let answer = if estimate {
+            match simulator.estimate(&simulation, call.gas) {
+                Ok(executor::Estimate::Gas(gas)) => Answer::Gas(gas),
+                Ok(executor::Estimate::Revert(output)) => Answer::Reverted(output),
+                Ok(executor::Estimate::Halt { reason: _, limit }) => Answer::Failed(format!("gas required exceeds allowance ({})", limit)),
+                Err(error) => Answer::Rejected(error),
+            }
+        } else {
+            let cap = simulator.gas_cap();
+            let gas = match call.gas {
+                Some(gas) if gas < cap => gas,
+                _ => cap,
+            };
+            match simulator.run(&simulation, gas) {
+                Ok(executor::Simulated::Success { gas_used: _, refund: _, output }) => Answer::Output(output),
+                Ok(executor::Simulated::Revert { gas_used: _, output }) => Answer::Reverted(output),
+                Ok(executor::Simulated::Halt { reason: evm::HaltReason::OutOfGas }) => Answer::Failed(String::from("out of gas")),
+                Ok(executor::Simulated::Halt { reason }) => Answer::Failed(format!("execution halted: {:?}", reason)),
+                Err(error) => Answer::Rejected(error),
+            }
+        };
+        let mut overlay = simulator.into_db();
+        self.run.codes = overlay.take_cache();
+        if overlay.backing_mut().failure.take().is_some() {
+            return Reply::Error { code: SERVER_ERROR, message: b"state read failed" };
+        }
+        match answer {
+            Answer::Gas(gas) => Reply::Quantity(gas),
+            Answer::Output(output) => {
+                self.error = output;
+                Reply::Data(self.error.as_slice())
+            }
+            Answer::Reverted(output) => {
+                self.error = output;
+                Reply::Reverted(self.error.as_slice())
+            }
+            Answer::Failed(message) => {
+                self.error = message.into_bytes();
+                Reply::Error { code: SERVER_ERROR, message: self.error.as_slice() }
+            }
+            Answer::Rejected(error) => Reply::Error { code: SERVER_ERROR, message: rejection(error) },
+        }
+    }
+
     fn query<'a>(&'a mut self, request: &Request) -> Reply<'a> {
         match request {
+            Request::Call { request, tag } => self.simulate(request, *tag, false),
+            Request::EstimateGas { request, tag } => self.simulate(request, *tag, true),
             Request::BlockByNumber { tag, full } => match self.resolve(*tag) {
                 Some(number) => match self.history.block_json(number, *full) {
                     Some(json) => Reply::Json(json),
@@ -1132,7 +1234,9 @@ impl<'r> Handler for Engine<'r> {
             | Request::GasPrice
             | Request::MaxPriorityFeePerGas
             | Request::Syncing
-            | Request::NetVersion => self.query(request),
+            | Request::NetVersion
+            | Request::Call { .. }
+            | Request::EstimateGas { .. } => self.query(request),
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
                 let payload = match submitted.payload() {

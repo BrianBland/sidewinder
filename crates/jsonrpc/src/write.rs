@@ -85,6 +85,21 @@ pub fn write_error(writer: &mut Writer, id: &[u8], code: i32, message: &[u8]) {
     writer.end_object();
 }
 
+pub fn write_error_data(writer: &mut Writer, id: &[u8], code: i32, message: &[u8], data: &[u8]) {
+    open(writer, id);
+    writer.key(b"error");
+    writer.begin_object();
+    writer.key(b"code");
+    let (digits, count) = signed_decimal(code);
+    writer.raw(&digits[0..count]);
+    writer.key(b"message");
+    writer.string(message);
+    writer.key(b"data");
+    writer.hex_bytes(data);
+    writer.end_object();
+    writer.end_object();
+}
+
 pub fn write_fault(writer: &mut Writer, fault: &Fault) {
     write_error(writer, fault.id, fault.code, message_for(fault.code));
 }
