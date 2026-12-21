@@ -24,6 +24,7 @@ const IDLE_BUDGET_NS: u64 = 4_000_000;
 const SUGGESTED_TIP: u64 = 1_000_000;
 const HISTORY_BLOCKS: usize = 1 << 16;
 const RECOVER_SPLIT: usize = 16;
+const RESEAL_LIMIT: u32 = 1024;
 
 struct Built {
     receipts: Vec<crate::history::Receipt>,
@@ -33,6 +34,28 @@ struct Built {
     hash: B256,
     state: Option<evm::StateDiff>,
     rendered: Vec<u8>,
+    continuation: Option<(builder::Continuation, builder::Pool)>,
+    reseals: u32,
+}
+
+struct Detached;
+
+impl node::Backing for Detached {
+    fn account(&mut self, _address: &Address) -> Option<evm::AccountInfo> {
+        None
+    }
+
+    fn storage(&mut self, _address: &Address, _slot: &u256::U256) -> u256::U256 {
+        u256::U256::ZERO
+    }
+
+    fn code(&mut self, _code_hash: &B256) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn block_hash(&mut self, _number: u64) -> B256 {
+        [0u8; 32]
+    }
 }
 
 fn render_envelope(ssz: &[u8], block_value: [u8; 32], parent_beacon_block_root: [u8; 32]) -> Vec<u8> {
@@ -106,6 +129,7 @@ pub struct Engine<'r> {
     deferred: Option<([u8; 8], engine::PayloadAttributes)>,
     recovered: HashMap<B256, Address>,
     pending_hashes: std::collections::HashSet<B256>,
+    layer: Option<node::Overlay<Detached>>,
 }
 
 pub fn recover_parallel(raws: &[&[u8]]) -> Vec<Option<Address>> {
@@ -239,6 +263,7 @@ impl<'r> Engine<'r> {
             deferred: None,
             recovered: HashMap::new(),
             pending_hashes: std::collections::HashSet::new(),
+            layer: None,
         }
     }
 
@@ -291,6 +316,8 @@ impl<'r> Engine<'r> {
         let reverted = crate::now_ns();
         let mut sealed = built.header;
         let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::Receipt::from_executed).collect();
+        let pooled = pool.len();
+        let continuation = if build_attributes.no_tx_pool { None } else { Some((builder::Continuation::start(&mut built, stats.fees), pool)) };
         built.receipts.clear();
         let state = built.state;
         sealed.state_root = state_root;
@@ -308,7 +335,8 @@ impl<'r> Engine<'r> {
         let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
         let block_value = stats.fees.priority.to_be_bytes();
         let rendered = render_envelope(ssz.as_slice(), block_value, parent_beacon_block_root);
-        self.payloads.insert(id, Built { receipts, ssz, block_value, parent_beacon_block_root, hash, state: Some(state), rendered });
+        self.layer = None;
+        self.payloads.insert(id, Built { receipts, ssz, block_value, parent_beacon_block_root, hash, state: Some(state), rendered, continuation, reseals: 0 });
         self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, changes });
         self.open = if build_attributes.no_tx_pool { None } else { Some(Open { id, attributes: attributes.clone(), arrivals }) };
         let encoded = crate::now_ns() - reverted;
@@ -317,7 +345,7 @@ impl<'r> Engine<'r> {
             sealed.number,
             crate::hex(&hash),
             cause,
-            pool.len(),
+            pooled,
             transactions.len(),
             sealed.gas_used,
             (executed - started) as f64 / 1e6,
@@ -426,6 +454,7 @@ impl<'r> Engine<'r> {
         self.head_hash = block.hash;
         self.payloads.clear();
         self.open = None;
+        self.layer = None;
         self.stash.entries.borrow_mut().clear();
         self.canon.push(block);
         if self.canon.len() > REORG_DEPTH {
@@ -464,6 +493,7 @@ impl<'r> Engine<'r> {
         self.head_hash = parent_hash;
         self.payloads.clear();
         self.open = None;
+        self.layer = None;
         self.stash.entries.borrow_mut().clear();
         println!("E\tunwind\t{}\t0x{}", block.header.number, crate::hex(&block.hash));
         for raw in block.transactions.iter() {
@@ -549,11 +579,156 @@ impl<'r> Engine<'r> {
     }
 
     fn extend(&mut self, id: &[u8; 8], cause: &str) -> Result<bool, String> {
-        let attributes = match &self.open {
-            Some(open) if open.id == *id && open.arrivals != self.arrivals => open.attributes.clone(),
+        let (attributes, since) = match &self.open {
+            Some(open) if open.id == *id && open.arrivals != self.arrivals => (open.attributes.clone(), open.arrivals),
             _ => return Ok(false),
         };
+        if self.reseal(id, &attributes, since, cause)? {
+            return Ok(true);
+        }
         self.build(&attributes, cause)?;
+        Ok(true)
+    }
+
+    fn restore_state(&mut self, id: &[u8; 8], state: evm::StateDiff) {
+        if let Some(built) = self.payloads.get_mut(id) {
+            built.state = Some(state);
+        }
+    }
+
+    fn reseal(&mut self, id: &[u8; 8], attributes: &engine::PayloadAttributes, since: u64, cause: &str) -> Result<bool, String> {
+        let started = crate::now_ns();
+        let arrivals = self.arrivals;
+        match &self.sealed {
+            Some(sealed) if sealed.id == *id => {}
+            _ => return Ok(false),
+        }
+        let sequencer = sequencer_list(attributes)?;
+        let parent = builder::ParentHeader {
+            hash: self.head_hash,
+            number: self.head.number,
+            timestamp: self.head.timestamp,
+            gas_limit: self.head.gas_limit,
+            gas_used: self.head.gas_used,
+            base_fee: Some(self.head.base_fee.low_u64()),
+            blob_gas_used: self.head.blob_gas_used,
+            extra_data: self.head.extra_data.as_slice(),
+        };
+        let build_attributes = slot_attributes(&self.head, attributes, sequencer.as_slice());
+        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let ((mut continuation, mut pool), mut state) = match self.payloads.get_mut(id) {
+            Some(built) if built.reseals < RESEAL_LIMIT && built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => {
+                (built.continuation.take().unwrap(), built.state.take().unwrap())
+            }
+            _ => return Ok(false),
+        };
+        for entry in self.pending.iter() {
+            if entry.arrival > since {
+                let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
+            }
+        }
+        let layer = match self.layer.take() {
+            Some(layer) => layer,
+            None => {
+                let mut layer = node::Overlay::new(Detached);
+                layer.apply(&state);
+                layer
+            }
+        };
+        let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
+        let clock = crate::ShadowClock { origin: std::time::Instant::now() };
+        let (db, _) = layer.rebind(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes));
+        let result = builder::extend(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings);
+        let (delta, appended, layer) = match (result.outcome, result.db) {
+            (builder::Extension::Extended { state: delta, appended }, Some(mut db)) => {
+                if let Some(error) = db.backing_mut().failure.take() {
+                    self.restore_state(id, state);
+                    return Err(format!("reseal store read {:?}", error));
+                }
+                (delta, appended, db.rebind(Detached).0)
+            }
+            _ => {
+                self.restore_state(id, state);
+                return Ok(false);
+            }
+        };
+        if !delta.simple() {
+            self.restore_state(id, state);
+            return Ok(false);
+        }
+        let executed = crate::now_ns();
+        let mut layer = layer;
+        layer.apply(&delta);
+        if !state.absorb(delta) {
+            self.restore_state(id, state);
+            return Ok(false);
+        }
+        let number = self.head.number + 1;
+        let (state_root, withdrawals_root, rooted, _, changes) = match crate::seal_roots_applied(self.run, &state, number) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                self.restore_state(id, state);
+                return Err(error);
+            }
+        };
+        let mut header = continuation.header;
+        header.state_root = state_root;
+        header.withdrawals_root = withdrawals_root;
+        let hash = header.hash();
+        let mut transactions: Vec<&[u8]> = Vec::with_capacity(continuation.transaction_spans.len());
+        for (at, len) in continuation.transaction_spans.iter() {
+            transactions.push(&continuation.transaction_bytes[*at..*at + *len]);
+        }
+        let mut ssz: Vec<u8> = Vec::new();
+        if let Err(error) = payload::encode_payload(Version::V4, &header.header(), &hash, transactions.as_slice(), &mut ssz) {
+            return Err(format!("encode payload {:?}", error));
+        }
+        let count = transactions.len();
+        drop(transactions);
+        let block_value = continuation.fees.priority.to_be_bytes();
+        let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
+        let rendered = render_envelope(ssz.as_slice(), block_value, parent_beacon_block_root);
+        let built = match self.payloads.get_mut(id) {
+            Some(built) => built,
+            None => return Err("reseal lost its payload".to_string()),
+        };
+        let receipts = continuation.receipts();
+        let mut index = built.receipts.len();
+        while index < receipts.len() {
+            built.receipts.push(crate::history::Receipt::from_executed(&receipts[index]));
+            index += 1;
+        }
+        built.ssz = ssz;
+        built.block_value = block_value;
+        built.hash = hash;
+        built.rendered = rendered;
+        built.state = Some(state);
+        built.continuation = Some((continuation, pool));
+        built.reseals += 1;
+        let reseals = built.reseals;
+        if let Some(sealed) = self.sealed.as_mut() {
+            sealed.hash = hash;
+            sealed.root = state_root;
+            sealed.changes = changes;
+        }
+        if let Some(open) = self.open.as_mut() {
+            open.arrivals = arrivals;
+        }
+        self.layer = Some(layer);
+        let finished = crate::now_ns();
+        println!(
+            "E\treseal\t{}\t0x{}\tcause\t{}\tappended\t{}\ttxs\t{}\texec\t{:.3}\troot\t{:.3}\tencode\t{:.3}\ttotal\t{:.3}\treseals\t{}",
+            number,
+            crate::hex(&hash),
+            cause,
+            appended,
+            count,
+            (executed - started) as f64 / 1e6,
+            (rooted - executed) as f64 / 1e6,
+            (finished - rooted) as f64 / 1e6,
+            (finished - started) as f64 / 1e6,
+            reseals
+        );
         Ok(true)
     }
 
@@ -870,6 +1045,16 @@ impl<'r> Handler for Engine<'r> {
                             self.error = b"payload timestamp must follow the head".to_vec();
                             return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
                         }
+                        let forks = engine::AttributeForks {
+                            canyon: self.chain.is_active(chainspec::Fork::Canyon, attributes.timestamp),
+                            ecotone: self.chain.is_active(chainspec::Fork::Ecotone, attributes.timestamp),
+                            holocene: self.chain.is_active(chainspec::Fork::Holocene, attributes.timestamp),
+                            jovian: self.chain.is_active(chainspec::Fork::Jovian, attributes.timestamp),
+                        };
+                        if let Err(message) = engine::check_attributes(attributes, forks) {
+                            self.error = message.to_vec();
+                            return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
+                        }
                         if let Err(error) = sequencer_list(attributes) {
                             self.error = error.into_bytes();
                             return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
@@ -883,6 +1068,8 @@ impl<'r> Handler for Engine<'r> {
             Request::GetPayload { version, id } => {
                 if let Err(error) = self.extend(id, "get") {
                     println!("E\textend_error\t{}\t{}", self.head.number + 1, error);
+                }
+                if self.open.as_ref().map(|open| open.id == *id).unwrap_or(false) {
                     self.open = None;
                 }
                 match self.payloads.get(id) {
