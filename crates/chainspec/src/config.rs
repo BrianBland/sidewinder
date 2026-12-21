@@ -59,6 +59,7 @@ pub struct ChainConfig {
 pub enum Chain {
     BaseMainnet,
     BaseSepolia,
+    Custom,
 }
 
 pub const PREDEPLOY_COUNT: usize = 25;
@@ -211,10 +212,11 @@ pub static BASE_SEPOLIA: ChainConfig = ChainConfig {
     depositor_account: DEPOSITOR_ACCOUNT,
 };
 
-pub fn chain_config(chain: Chain) -> &'static ChainConfig {
+pub fn chain_config(chain: Chain) -> Option<&'static ChainConfig> {
     match chain {
-        Chain::BaseMainnet => &BASE_MAINNET,
-        Chain::BaseSepolia => &BASE_SEPOLIA,
+        Chain::BaseMainnet => Some(&BASE_MAINNET),
+        Chain::BaseSepolia => Some(&BASE_SEPOLIA),
+        Chain::Custom => None,
     }
 }
 

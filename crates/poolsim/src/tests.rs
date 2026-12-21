@@ -211,7 +211,7 @@ fn run(fixture: &Fixture, extra: &[&Prestate], pool: &mut Pool, settings: &Build
     prestates.push(&fixture.prestate);
     let db = WindowDb::merge(vectors::ANCHOR.0, prestates.as_slice(), &fixture.codes, Rc::clone(&fixture.misses));
     let probe = SimProbe::new(Rc::clone(&fixture.misses));
-    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet);
+    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet).unwrap();
     simulate(config, db, &probe, &mut NoRoots, &NoClock, &parent, &attributes, pool, settings)
 }
 
@@ -270,7 +270,7 @@ fn replaying_a_mainnet_block_reproduces_its_hash_and_fees() {
     let probe = SimProbe::new(Rc::clone(&fixture.misses));
     let mut roots =
         KnownRoots { roots: SealRoots { state_root: block.state_root, withdrawals_root: block.withdrawals_root } };
-    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet);
+    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet).unwrap();
     let outcome =
         simulate(config, db, &probe, &mut roots, &NoClock, &parent, &attributes, &mut pool, &replay_settings());
     let built = sealed(&outcome);

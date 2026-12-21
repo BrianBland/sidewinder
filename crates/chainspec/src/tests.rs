@@ -52,9 +52,9 @@ fn same_time(left: Option<u64>, right: Option<u64>) -> bool {
 
 fn config_of(index: u8) -> &'static ChainConfig {
     if index == 0 {
-        crate::chain_config(Chain::BaseMainnet)
+        crate::chain_config(Chain::BaseMainnet).unwrap()
     } else {
-        crate::chain_config(Chain::BaseSepolia)
+        crate::chain_config(Chain::BaseSepolia).unwrap()
     }
 }
 

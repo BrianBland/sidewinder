@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "genesis",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/json",
+        "//crates/keccak",
+        "//crates/rlp",
+        "//crates/sha256",
+        "//crates/trie",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "genesis_test",
+    size = "small",
+    crate = ":genesis",
+)
