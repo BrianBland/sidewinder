@@ -92,6 +92,14 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     }
 
     pub fn run(&mut self, call: &Simulation, gas_limit: u64) -> Result<Simulated, TxError> {
+        self.execute(call, gas_limit, &[], None)
+    }
+
+    pub fn run_assuming(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: &mut Vec<(Address, U256, U256, U256)>) -> Result<Simulated, TxError> {
+        self.execute(call, gas_limit, assume, Some(writes))
+    }
+
+    fn execute(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: Option<&mut Vec<(Address, U256, U256, U256)>>) -> Result<Simulated, TxError> {
         let input = call.input.as_slice();
         let create = call.to.is_none();
         let intrinsic = intrinsic_gas(&self.context.spec, input, create, 0, 0, 0);
@@ -110,6 +118,11 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             None => return Err(TxError::InsufficientFunds),
         };
         let start = self.journal.checkpoint();
+        for (address, key, value) in assume.iter() {
+            let account = self.journal.load_account(address);
+            let _ = self.journal.sstore(account, *key, *value);
+        }
+        let own = self.journal.checkpoint();
         let sender = self.journal.load_account(&call.from);
         if !self.journal.covers(sender, required) {
             self.journal.revert(start);
@@ -134,6 +147,9 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         };
         let message = Message { caller: call.from, to: call.to, value: call.value, input, gas_limit: gas_limit - intrinsic.standard };
         let result = self.machine.transact(&mut self.journal, &env, &self.context.precompiles, self.natives, &message);
+        if let Some(writes) = writes {
+            self.journal.written_since(own, writes);
+        }
         self.journal.revert(start);
         self.journal.end_tx();
         Ok(match result.status {

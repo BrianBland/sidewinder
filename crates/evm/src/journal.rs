@@ -844,6 +844,25 @@ impl<D: Database> Journal<D> {
         }
     }
 
+    pub fn written_since(&self, checkpoint: Checkpoint, out: &mut Vec<(Address, U256, U256, U256)>) {
+        let first = out.len();
+        let mut index = checkpoint.undo_len;
+        while index < self.undo.len() {
+            if let Undo::Storage { account, slot, previous, .. } = &self.undo[index] {
+                let address = self.accounts[*account].address;
+                let entry = &self.accounts[*account].slots[*slot];
+                let mut seen = first;
+                while seen < out.len() && (out[seen].0 != address || out[seen].1 != entry.key) {
+                    seen += 1;
+                }
+                if seen == out.len() {
+                    out.push((address, entry.key, *previous, entry.present));
+                }
+            }
+            index += 1;
+        }
+    }
+
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint { undo_len: self.undo.len(), logs_len: self.logs.len() }
     }

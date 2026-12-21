@@ -71,11 +71,12 @@ pub struct Prewarmed {
     pub missing_codes: Vec<B256>,
     pub misses: u64,
     pub runs: u64,
+    pub chained: u64,
 }
 
 impl Prewarmed {
     fn new() -> Prewarmed {
-        Prewarmed { accounts: Vec::new(), slots: Vec::new(), missing_codes: Vec::new(), misses: 0, runs: 0 }
+        Prewarmed { accounts: Vec::new(), slots: Vec::new(), missing_codes: Vec::new(), misses: 0, runs: 0, chained: 0 }
     }
 }
 
@@ -175,34 +176,107 @@ impl<'a> Backing for WarmBacking<'a> {
     }
 }
 
-fn worker<N: NativeSet>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, block: &BlockEnv, transactions: &[&[u8]], senders: &[Address], next: &AtomicUsize) -> Prewarmed {
+type Write = (Address, U256, U256, U256);
+
+struct Job {
+    at: usize,
+    assume: Vec<(Address, U256, U256)>,
+}
+
+struct Done {
+    warmed: Prewarmed,
+    writes: Vec<(usize, Vec<Write>)>,
+}
+
+fn worker<N: NativeSet>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, block: &BlockEnv, transactions: &[&[u8]], senders: &[Address], jobs: &[Job], next: &AtomicUsize) -> Done {
     let backing = WarmBacking { read, mirror, hashes, located: HashMap::new(), out: Prewarmed::new() };
+    let mut done = Done { warmed: Prewarmed::new(), writes: Vec::new() };
     let mut simulator = match Simulator::new(chain, Overlay::new(backing), natives, block.clone()) {
         Ok(simulator) => simulator,
-        Err(_) => return Prewarmed::new(),
+        Err(_) => return done,
     };
     let mut runs = 0u64;
     loop {
-        let at = next.fetch_add(1, Ordering::Relaxed);
-        if at >= transactions.len() {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if index >= jobs.len() {
             break;
         }
-        let tx = match types::decode(transactions[at]) {
+        let job = &jobs[index];
+        let tx = match types::decode(transactions[job.at]) {
             Ok(tx) => tx,
             Err(_) => continue,
         };
         if tx.is_deposit() || (tx.to.is_some() && tx.input().is_empty()) {
             continue;
         }
-        let call = Simulation { from: senders[at], to: tx.to, value: tx.value, input: tx.input().to_vec(), gas_price: U256::ZERO };
-        let _ = simulator.run(&call, tx.gas_limit);
+        let call = Simulation { from: senders[job.at], to: tx.to, value: tx.value, input: tx.input().to_vec(), gas_price: U256::ZERO };
+        let mut writes = Vec::new();
+        let _ = simulator.run_assuming(&call, tx.gas_limit, job.assume.as_slice(), &mut writes);
+        if !writes.is_empty() {
+            done.writes.push((job.at, writes));
+        }
         runs += 1;
     }
     let mut overlay = simulator.into_db();
     let backing = overlay.backing_mut();
-    let mut out = std::mem::replace(&mut backing.out, Prewarmed::new());
-    out.runs = runs;
-    out
+    done.warmed = std::mem::replace(&mut backing.out, Prewarmed::new());
+    done.warmed.runs = runs;
+    done
+}
+
+fn spread<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, block: &BlockEnv, transactions: &[&[u8]], senders: &[Address], jobs: &[Job], workers: usize, merged: &mut Prewarmed) -> Vec<(usize, Vec<Write>)> {
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Done> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut spawned = 1usize;
+        while spawned < workers && spawned < jobs.len() {
+            handles.push(scope.spawn(|| worker(chain, read, mirror, hashes, natives, block, transactions, senders, jobs, &next)));
+            spawned += 1;
+        }
+        let mut parts = vec![worker(chain, read, mirror, hashes, natives, block, transactions, senders, jobs, &next)];
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                parts.push(part);
+            }
+        }
+        parts
+    });
+    let mut writes = Vec::new();
+    for part in parts.into_iter() {
+        merged.accounts.extend(part.warmed.accounts);
+        merged.slots.extend(part.warmed.slots);
+        merged.missing_codes.extend(part.warmed.missing_codes);
+        merged.misses += part.warmed.misses;
+        merged.runs += part.warmed.runs;
+        writes.extend(part.writes);
+    }
+    writes
+}
+
+fn chained(writes: &mut Vec<(usize, Vec<Write>)>) -> Vec<Job> {
+    writes.sort_by_key(|(at, _)| *at);
+    let mut sums: HashMap<(Address, [u64; 4]), (U256, u32)> = HashMap::new();
+    let mut jobs = Vec::new();
+    for (at, list) in writes.iter() {
+        let mut assume = Vec::new();
+        for (address, key, start, end) in list.iter() {
+            let delta = end.overflowing_sub(*start).0;
+            match sums.get_mut(&(*address, key.0)) {
+                Some((sum, writers)) => {
+                    assume.push((*address, *key, start.add(*sum)));
+                    *sum = sum.add(delta);
+                    *writers += 1;
+                }
+                None => {
+                    sums.insert((*address, key.0), (delta, 1));
+                }
+            }
+        }
+        if !assume.is_empty() {
+            jobs.push(Job { at: *at, assume });
+        }
+    }
+    jobs
 }
 
 pub fn prewarm<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, header: &ExecHeader, transactions: &[&[u8]], senders: &[Address], workers: usize) -> Prewarmed {
@@ -215,29 +289,13 @@ pub fn prewarm<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirro
         prevrandao: header.prevrandao,
         blob_basefee: U256::ONE,
     };
-    let next = AtomicUsize::new(0);
-    let parts: Vec<Prewarmed> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut spawned = 1usize;
-        while spawned < workers {
-            handles.push(scope.spawn(|| worker(chain, read, mirror, hashes, natives, &block, transactions, senders, &next)));
-            spawned += 1;
-        }
-        let mut parts = vec![worker(chain, read, mirror, hashes, natives, &block, transactions, senders, &next)];
-        for handle in handles {
-            if let Ok(part) = handle.join() {
-                parts.push(part);
-            }
-        }
-        parts
-    });
     let mut merged = Prewarmed::new();
-    for part in parts.into_iter() {
-        merged.accounts.extend(part.accounts);
-        merged.slots.extend(part.slots);
-        merged.missing_codes.extend(part.missing_codes);
-        merged.misses += part.misses;
-        merged.runs += part.runs;
+    let jobs: Vec<Job> = (0..transactions.len()).map(|at| Job { at, assume: Vec::new() }).collect();
+    let mut writes = spread(chain, read, mirror, hashes, natives, &block, transactions, senders, jobs.as_slice(), workers, &mut merged);
+    let again = chained(&mut writes);
+    merged.chained = again.len() as u64;
+    if !again.is_empty() {
+        let _ = spread(chain, read, mirror, hashes, natives, &block, transactions, senders, again.as_slice(), workers, &mut merged);
     }
     merged
 }

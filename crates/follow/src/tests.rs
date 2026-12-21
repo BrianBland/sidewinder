@@ -568,6 +568,26 @@ fn legacy_call(nonce: u64, to: &Address, input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn prewarm_header() -> node::ExecHeader {
+    node::ExecHeader {
+        parent_hash: block(1).hash,
+        coinbase: [0x42; 20],
+        state_root: [0u8; 32],
+        receipts_root: [0u8; 32],
+        logs_bloom: [0u8; 256],
+        number: 2,
+        gas_limit: 60_000_000,
+        gas_used: 0,
+        timestamp: 1_765_000_000,
+        prevrandao: [0x07; 32],
+        base_fee: U256::ONE,
+        blob_gas_used: Some(0),
+        parent_beacon_block_root: Some([0u8; 32]),
+        extra_data: Vec::new(),
+        withdrawals_root: None,
+    }
+}
+
 #[test]
 fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
     let prefix = prefix(53);
@@ -618,23 +638,7 @@ fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
     let senders: Vec<Address> = vec![sender; transactions.len()];
     let chain = chainspec::chain_config_by_id(8453).unwrap();
-    let header = node::ExecHeader {
-        parent_hash: block(1).hash,
-        coinbase: [0x42; 20],
-        state_root: [0u8; 32],
-        receipts_root: [0u8; 32],
-        logs_bloom: [0u8; 256],
-        number: 2,
-        gas_limit: 60_000_000,
-        gas_used: 0,
-        timestamp: 1_765_000_000,
-        prevrandao: [0x07; 32],
-        base_fee: U256::ONE,
-        blob_gas_used: Some(0),
-        parent_beacon_block_root: Some([0u8; 32]),
-        extra_data: Vec::new(),
-        withdrawals_root: None,
-    };
+    let header = prewarm_header();
     let hashes: HashMap<u64, B256> = HashMap::new();
     let mirror = crate::CodeMirror::new(64);
     let cold = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 4);
@@ -705,6 +709,59 @@ fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
     assert_eq!(after.hot_slot_hits - before.hot_slot_hits, read_slots.len() as u64);
     assert_eq!(after.hot_slot_misses, before.hot_slot_misses);
     assert_eq!(after.hot_account_misses, before.hot_account_misses);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn prewarm_composes_counter_deltas_to_reach_the_slots_later_transactions_read() {
+    let prefix = prefix(59);
+    remove_files(prefix.as_slice());
+    let mut config = store_config();
+    config.hot_account_sets = 256;
+    config.hot_slot_sets = 256;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let sender: Address = [0x12; 20];
+    let contract: Address = [0xc1; 20];
+    let code: Vec<u8> = vec![0x60, 0x00, 0x54, 0x80, 0x61, 0x03, 0xe8, 0x01, 0x54, 0x50, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+    let code_hash = keccak::keccak256(code.as_slice());
+    let cursor = 5u64;
+    let mut changes = ChangeSet::new();
+    let mut funded = coil::AccountValue::empty();
+    funded.balance = U256::from_u64(1 << 40);
+    changes.set_account(&sender, &funded);
+    let mut deployed = coil::AccountValue::empty();
+    deployed.nonce = 1;
+    deployed.code_hash = code_hash;
+    changes.set_account(&contract, &deployed);
+    changes.add_code(&code_hash, code.as_slice());
+    changes.set_slot(&contract, &U256::ZERO.to_be_bytes(), U256::from_u64(cursor));
+    let mut at = 0u64;
+    while at < 16 {
+        changes.set_slot(&contract, &U256::from_u64(1000 + cursor + at).to_be_bytes(), U256::from_u64(mixed(at) | 1));
+        at += 1;
+    }
+    store.commit(&block(1), &mut changes).unwrap();
+    let raws: Vec<Vec<u8>> = (0..8u64).map(|nonce| legacy_call(nonce, &contract, &[0x01])).collect();
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let senders: Vec<Address> = vec![sender; transactions.len()];
+    let chain = chainspec::chain_config_by_id(8453).unwrap();
+    let header = prewarm_header();
+    let hashes: HashMap<u64, B256> = HashMap::new();
+    let mirror = crate::CodeMirror::new(64);
+    mirror.put(&code_hash, code.clone());
+    let warmed = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 3);
+    assert_eq!(warmed.misses, 0);
+    assert_eq!(warmed.chained, transactions.len() as u64 - 1);
+    let mut read: Vec<u64> = warmed.slots.iter().map(|slot| U256::from_be_bytes(&slot.slot).low_u64()).filter(|slot| *slot >= 1000).collect();
+    read.sort();
+    read.dedup();
+    let wanted: Vec<u64> = (0..transactions.len() as u64).map(|offset| 1000 + cursor + offset).collect();
+    assert_eq!(read, wanted);
+    for slot in warmed.slots.iter() {
+        let number = U256::from_be_bytes(&slot.slot).low_u64();
+        assert_eq!(slot.value, store.storage(&contract, &slot.slot).unwrap(), "slot {}", number);
+    }
     drop(store);
     remove_files(prefix.as_slice());
 }

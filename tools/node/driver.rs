@@ -372,7 +372,7 @@ struct CoilRun {
     probe_nanos: u64,
     prewarm: usize,
     mirror: follow::CodeMirror,
-    prewarm_stats: [u64; 6],
+    prewarm_stats: [u64; 7],
     exec_settle_nanos: u64,
     root_settle_nanos: u64,
     codes: node::CodeCache,
@@ -614,7 +614,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         probe_nanos: 0,
         prewarm: 0,
         mirror: follow::CodeMirror::new(4096),
-        prewarm_stats: [0u64; 6],
+        prewarm_stats: [0u64; 7],
         exec_settle_nanos: 0,
         root_settle_nanos: 0,
         parallel: 0,
@@ -1224,7 +1224,7 @@ fn print_run_stats(run: &CoilRun) {
         println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
     }
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-    println!("F\tprewarm\tworkers={} blocks={} runs={} misses={} slots={} codes={} ms={} memo_hits={} memo_stores={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[1], run.prewarm_stats[2], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores());
+    println!("F\tprewarm\tworkers={} blocks={} runs={} chained={} misses={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
     println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
@@ -1497,6 +1497,7 @@ fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &na
     run.prewarm_stats[3] += warmed.slots.len() as u64;
     run.prewarm_stats[4] += fetched;
     run.prewarm_stats[5] += now_ns() - began;
+    run.prewarm_stats[6] += warmed.chained;
 }
 
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
