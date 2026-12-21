@@ -132,23 +132,32 @@ pub struct Engine<'r> {
     layer: Option<node::Overlay<Detached>>,
 }
 
-pub fn recover_parallel(raws: &[&[u8]]) -> Vec<Option<Address>> {
+fn recover_and_hash(raws: &[&[u8]]) -> (Vec<Option<Address>>, Vec<B256>) {
+    let mut hashes: Vec<B256> = vec![[0u8; 32]; raws.len()];
+    keccak::keccak256_many(raws, hashes.as_mut_slice());
+    (executor::recover_senders(raws), hashes)
+}
+
+pub fn recover_parallel(raws: &[&[u8]]) -> (Vec<Option<Address>>, Vec<B256>) {
     let threads = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
     let lanes = (raws.len() / RECOVER_SPLIT).clamp(1, threads);
     if lanes == 1 {
-        return executor::recover_senders(raws);
+        return recover_and_hash(raws);
     }
     let per = raws.len().div_ceil(lanes);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(lanes);
         for chunk in raws.chunks(per) {
-            handles.push(scope.spawn(move || executor::recover_senders(chunk)));
+            handles.push(scope.spawn(move || recover_and_hash(chunk)));
         }
-        let mut out: Vec<Option<Address>> = Vec::with_capacity(raws.len());
+        let mut senders: Vec<Option<Address>> = Vec::with_capacity(raws.len());
+        let mut hashes: Vec<B256> = Vec::with_capacity(raws.len());
         for handle in handles {
-            out.extend(handle.join().expect("recovery thread"));
+            let (chunk_senders, chunk_hashes) = handle.join().expect("recovery thread");
+            senders.extend(chunk_senders);
+            hashes.extend(chunk_hashes);
         }
-        out
+        (senders, hashes)
     })
 }
 
@@ -239,7 +248,7 @@ impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>) -> Engine<'r> {
         let base = (head_hash, head.clone());
         let mut history = crate::history::History::new(HISTORY_BLOCKS);
-        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new());
+        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new(), Vec::new());
         Engine {
             run,
             chain,
@@ -372,6 +381,7 @@ impl<'r> Engine<'r> {
             self.unseal()?;
         }
         let mut recover_nanos = 0u64;
+        let mut tx_hashes: Vec<B256> = Vec::new();
         let mut reused: Option<evm::StateDiff> = None;
         let mut receipts: Vec<crate::history::Receipt> = Vec::new();
         for built in self.payloads.values_mut() {
@@ -394,7 +404,8 @@ impl<'r> Engine<'r> {
                 self.unseal()?;
                 let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
                 let recover_began = crate::now_ns();
-                let recovered = recover_parallel(raws.as_slice());
+                let (recovered, hashes) = recover_parallel(raws.as_slice());
+                tx_hashes = hashes;
                 recover_nanos = crate::now_ns() - recover_began;
                 let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
                 for sender in recovered.iter() {
@@ -441,10 +452,12 @@ impl<'r> Engine<'r> {
             self.run.block_work[1],
             self.run.block_work[2]
         );
-        let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
-        for raw in block.transactions.iter() {
-            included.insert(keccak::keccak256(raw));
+        if tx_hashes.len() != block.transactions.len() {
+            let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
+            tx_hashes = vec![[0u8; 32]; raws.len()];
+            keccak::keccak256_many(raws.as_slice(), tx_hashes.as_mut_slice());
         }
+        let included: std::collections::HashSet<B256> = tx_hashes.iter().copied().collect();
         self.system.clear();
         if let Some(first) = block.transactions.first() {
             self.system.extend_from_slice(first);
@@ -455,7 +468,7 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.hash);
         }
-        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), receipts);
+        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts);
         self.head = block.header.clone();
         self.head_hash = block.hash;
         self.payloads.clear();
@@ -1009,11 +1022,11 @@ impl<'r> Handler for Engine<'r> {
         if raws.len() < RECOVER_SPLIT {
             return;
         }
-        let recovered = recover_parallel(raws);
+        let (recovered, hashes) = recover_parallel(raws);
         self.recovered.clear();
         for index in 0..raws.len() {
             if let Some(sender) = recovered[index] {
-                self.recovered.insert(keccak::keccak256(raws[index]), sender);
+                self.recovered.insert(hashes[index], sender);
             }
         }
     }

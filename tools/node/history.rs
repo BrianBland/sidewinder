@@ -46,6 +46,7 @@ pub struct Entry {
     pub header: Vec<u8>,
     pub transactions: Vec<Vec<u8>>,
     pub receipts: Vec<Receipt>,
+    tx_hashes: Vec<B256>,
     senders: Vec<Address>,
 }
 
@@ -66,13 +67,13 @@ impl History {
         History { blocks: BTreeMap::new(), numbers: HashMap::new(), located: HashMap::new(), capacity, out: Writer::new() }
     }
 
-    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, receipts: Vec<Receipt>) {
+    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, tx_hashes: Vec<B256>, receipts: Vec<Receipt>) {
         self.truncate_from(number);
-        for (index, raw) in transactions.iter().enumerate() {
-            self.located.insert(keccak::keccak256(raw), (number, index as u32));
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            self.located.insert(*tx_hash, (number, index as u32));
         }
         self.numbers.insert(hash, number);
-        self.blocks.insert(number, Entry { hash, header, transactions, receipts, senders: Vec::new() });
+        self.blocks.insert(number, Entry { hash, header, transactions, receipts, tx_hashes, senders: Vec::new() });
         while self.blocks.len() > self.capacity {
             let oldest = *self.blocks.keys().next().unwrap();
             self.forget(oldest);
@@ -82,10 +83,9 @@ impl History {
     fn forget(&mut self, number: u64) {
         if let Some(entry) = self.blocks.remove(&number) {
             self.numbers.remove(&entry.hash);
-            for raw in entry.transactions.iter() {
-                let hash = keccak::keccak256(raw);
-                if self.located.get(&hash).map(|at| at.0) == Some(number) {
-                    self.located.remove(&hash);
+            for hash in entry.tx_hashes.iter() {
+                if self.located.get(hash).map(|at| at.0) == Some(number) {
+                    self.located.remove(hash);
                 }
             }
         }
@@ -156,9 +156,7 @@ impl History {
             }
             rendered.end_array();
         } else {
-            for raw in entry.transactions.iter() {
-                hashes.push(keccak::keccak256(raw));
-            }
+            hashes.extend_from_slice(entry.tx_hashes.as_slice());
         }
         self.out.clear();
         let body = if full { rpc::Body::Full(rendered.as_slice()) } else { rpc::Body::Hashes(hashes.as_slice()) };
