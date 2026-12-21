@@ -54,6 +54,8 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
         let overlay = executor.overlay(&mut codes);
         let bodies: Arc<Vec<Vec<u8>>> = Arc::new(transactions.iter().map(|body| body.to_vec()).collect());
         let mut server = Server { parked: self.crew.base(), source: self.source };
+        let deadline = if self.budget_ns == 0 { 0 } else { sys::time::monotonic_nanos() + self.budget_ns };
+        self.crew.base().set_cutoff(deadline);
         let (speculations, report) = self.crew.speculate(
             executor.context(),
             OwnedNatives { natives: self.natives },
@@ -62,10 +64,11 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
             &bodies,
             Some(senders),
             known,
-            if self.budget_ns == 0 { 0 } else { sys::time::monotonic_nanos() + self.budget_ns },
+            deadline,
             self.workers,
             &mut server,
         );
+        self.crew.base().set_cutoff(0);
         stats.workers = report.workers;
         stats.executions = report.executions;
         stats.aborts = report.aborts;

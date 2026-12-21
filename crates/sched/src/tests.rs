@@ -1516,3 +1516,27 @@ fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations
     assert!(report.executions >= 5 && report.executions < 10);
     assert_eq!(commit_credit_block(&block, &input, resumed), vec![true; 10]);
 }
+
+#[test]
+fn parked_reads_give_up_at_the_cutoff_and_find_the_value_once_it_lands() {
+    let parked = Parked::new();
+    let address: Address = [0x5c; 20];
+    let info = AccountInfo { balance: U256::from_u64(7), nonce: 3, code_hash: KECCAK_EMPTY };
+    let began = sys::time::monotonic_nanos();
+    parked.set_cutoff(began + 2_000_000);
+    let (seen, finished) = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| (parked.account(&address), sys::time::monotonic_nanos()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        parked.put_account(&address, Some(info));
+        parked.wake();
+        match waiting.join() {
+            Ok(done) => done,
+            Err(_) => panic!("reader panicked"),
+        }
+    });
+    assert_eq!(seen, None);
+    assert!(finished - began < 250_000_000);
+    assert_eq!(parked.account(&address), Some(Some(info)));
+    parked.set_cutoff(0);
+    assert_eq!(parked.account(&address), Some(Some(info)));
+}

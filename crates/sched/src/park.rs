@@ -201,6 +201,7 @@ pub struct Parked {
     probes: AtomicU64,
     thaws: AtomicU64,
     park_nanos: AtomicU64,
+    cutoff: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,6 +269,7 @@ impl Parked {
             probes: AtomicU64::new(0),
             thaws: AtomicU64::new(0),
             park_nanos: AtomicU64::new(0),
+            cutoff: AtomicU64::new(0),
         }
     }
 
@@ -310,6 +312,18 @@ impl Parked {
 
     pub fn set_patience(&self, rounds: u32) {
         self.patience.store(if rounds == 0 { u32::MAX } else { rounds }, Ordering::Release);
+    }
+
+    pub fn set_cutoff(&self, nanos: u64) {
+        self.cutoff.store(nanos, Ordering::Release);
+    }
+
+    fn left_until_cutoff(&self) -> Option<u64> {
+        let cutoff = self.cutoff.load(Ordering::Acquire);
+        if cutoff == 0 {
+            return None;
+        }
+        Some(cutoff.saturating_sub(sys::time::monotonic_nanos()))
     }
 
     pub fn set_waits(&self, waits: u32) {
@@ -390,6 +404,9 @@ impl Parked {
             self.missed.fetch_add(1, Ordering::AcqRel);
             return None;
         }
+        if self.left_until_cutoff() == Some(0) {
+            return None;
+        }
         let mut counted = false;
         if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
             return None;
@@ -424,6 +441,9 @@ impl Parked {
             }
             std::hint::spin_loop();
             spins += 1;
+            if spins & 63 == 0 && self.left_until_cutoff() == Some(0) {
+                return None;
+            }
         }
         self.naps.fetch_add(1, Ordering::Relaxed);
         let mut cells = locked(&self.shards[shard]);
@@ -439,10 +459,20 @@ impl Parked {
                 Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
                 _ => {}
             }
+            let left = self.left_until_cutoff();
+            if left == Some(0) {
+                return None;
+            }
             cells.waiters += 1;
-            cells = match self.filled[shard].wait(cells) {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
+            cells = match left {
+                None => match self.filled[shard].wait(cells) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                },
+                Some(nanos) => match self.filled[shard].wait_timeout(cells, std::time::Duration::from_nanos(nanos)) {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                },
             };
             cells.waiters -= 1;
         }
