@@ -32,6 +32,18 @@ struct Built {
     parent_beacon_block_root: [u8; 32],
     hash: B256,
     state: Option<evm::StateDiff>,
+    rendered: Vec<u8>,
+}
+
+fn render_envelope(ssz: &[u8], block_value: [u8; 32], parent_beacon_block_root: [u8; 32]) -> Vec<u8> {
+    match Payload::decode(Version::V4, ssz) {
+        Ok(payload) => {
+            let mut writer = json::Writer::new();
+            engine::write_envelope(&mut writer, &engine::Envelope { version: EnvelopeVersion::V4, payload, block_value, should_override_builder: false, parent_beacon_block_root, execution_requests: &[] });
+            writer.into_bytes()
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 struct Sealed {
@@ -294,7 +306,9 @@ impl<'r> Engine<'r> {
         }
         let id = engine::payload_id(&self.head_hash, attributes, 3);
         let parent_beacon_block_root = attributes.parent_beacon_block_root.unwrap_or([0u8; 32]);
-        self.payloads.insert(id, Built { receipts, ssz, block_value: stats.fees.priority.to_be_bytes(), parent_beacon_block_root, hash, state: Some(state) });
+        let block_value = stats.fees.priority.to_be_bytes();
+        let rendered = render_envelope(ssz.as_slice(), block_value, parent_beacon_block_root);
+        self.payloads.insert(id, Built { receipts, ssz, block_value, parent_beacon_block_root, hash, state: Some(state), rendered });
         self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, changes });
         self.open = if build_attributes.no_tx_pool { None } else { Some(Open { id, attributes: attributes.clone(), arrivals }) };
         let encoded = crate::now_ns() - reverted;
@@ -876,6 +890,9 @@ impl<'r> Handler for Engine<'r> {
                     Some(built) => {
                         if version.payload_version() != Version::V4 {
                             return Reply::Error { code: engine::UNSUPPORTED_FORK, message: engine::message_for(engine::UNSUPPORTED_FORK) };
+                        }
+                        if *version == EnvelopeVersion::V4 && !built.rendered.is_empty() {
+                            return Reply::Json(built.rendered.as_slice());
                         }
                         match Payload::decode(Version::V4, built.ssz.as_slice()) {
                             Ok(payload) => Reply::Payload(engine::Envelope {
