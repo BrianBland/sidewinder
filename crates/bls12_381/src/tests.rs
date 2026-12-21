@@ -335,3 +335,94 @@ fn bucket_msm_agrees_with_windowed_multiplication_at_every_width() {
         choice += 1;
     }
 }
+
+struct Stream {
+    state: u64,
+}
+
+impl Stream {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn field(&mut self) -> Fp {
+        let mut limbs = [0u64; 6];
+        let mut index: usize = 0;
+        while index < 6 {
+            limbs[index] = self.next();
+            index += 1;
+        }
+        limbs[5] &= 0x0fff_ffff_ffff_ffff;
+        crate::fp::fp_from_canonical_limbs(&limbs).unwrap()
+    }
+}
+
+fn euler(a: &Fp) -> i32 {
+    let power = crate::fp::fp_pow(a, &crate::constants::FP_HALF_MODULUS);
+    if fp_is_zero(&power) {
+        0
+    } else if fp_eq(&power, &crate::constants::FP_ONE) {
+        1
+    } else {
+        -1
+    }
+}
+
+#[test]
+fn variable_time_inversion_and_symbols_agree_with_exponentiation() {
+    let mut stream = Stream { state: 0x9e37_79b9_7f4a_7c15 };
+    let minus_one = fp_sub(&crate::fp::FP_ZERO, &crate::constants::FP_ONE);
+    let mut cases: Vec<Fp> = vec![crate::fp::FP_ZERO, crate::constants::FP_ONE, minus_one, Fp { limbs: [1, 0, 0, 0, 0, 0] }];
+    let mut index: usize = 0;
+    while index < 600 {
+        cases.push(stream.field());
+        index += 1;
+    }
+    let mut squares: usize = 0;
+    index = 0;
+    while index < cases.len() {
+        let a = cases[index];
+        assert!(fp_eq(&fp_inv(&a), &crate::fp::fp_inv_fermat(&a)));
+        let symbol = crate::fp::fp_legendre(&a);
+        assert!(symbol == euler(&a));
+        if symbol == 1 {
+            squares += 1;
+        }
+        assert!(crate::fp::fp_legendre(&fp_square(&a)) == if fp_is_zero(&a) { 0 } else { 1 });
+        let exponent = [stream.next(), stream.next(), stream.next(), stream.next(), stream.next(), stream.next() >> (index % 64)];
+        assert!(fp_eq(&crate::fp::fp_pow_window(&a, &exponent), &crate::fp::fp_pow(&a, &exponent)));
+        index += 1;
+    }
+    assert!(squares > 250 && squares < 350);
+}
+
+#[test]
+fn square_roots_in_the_extension_exist_exactly_for_squares() {
+    let mut stream = Stream { state: 0x2545_f491_4f6c_dd1d };
+    let mut found: usize = 0;
+    let mut index: usize = 0;
+    while index < 300 {
+        let a = Fp2 { c0: stream.field(), c1: if index % 7 == 0 { crate::fp::FP_ZERO } else { stream.field() } };
+        let root = fp2_sqrt(&a);
+        let norm = crate::fp2::fp2_norm(&a);
+        assert!(root.is_some() == (euler(&norm) >= 0));
+        assert!(root.is_some() == crate::fp2::fp2_is_square(&a));
+        match root {
+            Some(value) => {
+                assert!(fp2_eq(&fp2_square(&value), &a));
+                found += 1;
+            }
+            None => {}
+        }
+        let squared = fp2_square(&a);
+        match fp2_sqrt(&squared) {
+            Some(value) => assert!(fp2_eq(&fp2_square(&value), &squared)),
+            None => panic!("square without a root"),
+        }
+        index += 1;
+    }
+    assert!(found > 100 && found < 200);
+}

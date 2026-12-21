@@ -6,10 +6,10 @@ use crate::constants::{
     G2_SSWU_Z,
 };
 use crate::fp::{
-    fp_add, fp_inv, fp_is_odd, fp_is_zero, fp_mul, fp_neg, fp_sqrt, fp_square, Fp, FP_ZERO,
+    fp_add, fp_inv, fp_is_odd, fp_is_zero, fp_legendre, fp_mul, fp_neg, fp_sqrt, fp_square, Fp, FP_ZERO,
 };
 use crate::fp2::{
-    fp2_add, fp2_inv, fp2_is_zero, fp2_mul, fp2_neg, fp2_sign, fp2_sqrt, fp2_square, Fp2,
+    fp2_add, fp2_inv, fp2_is_square, fp2_is_zero, fp2_mul, fp2_neg, fp2_sign, fp2_sqrt, fp2_square, Fp2,
     FP2_ONE, FP2_ZERO,
 };
 use crate::g1::{g1_clear_cofactor, g1_to_affine, G1Affine, G1Projective};
@@ -28,15 +28,16 @@ fn g1_sswu(u: &Fp) -> (Fp, Fp) {
     } else {
         fp_mul(&G1_SSWU_MINUS_B_OVER_A, &fp_add(&FP_ONE, &fp_inv(&tv1)))
     };
-    let (x, root) = match fp_sqrt(&g1_sswu_right_side(&x1)) {
-        Some(found) => (x1, found),
-        None => {
-            let x2 = fp_mul(&zu2, &x1);
-            match fp_sqrt(&g1_sswu_right_side(&x2)) {
-                Some(found) => (x2, found),
-                None => (x2, FP_ZERO),
-            }
-        }
+    let first = g1_sswu_right_side(&x1);
+    let (x, right) = if fp_legendre(&first) >= 0 {
+        (x1, first)
+    } else {
+        let x2 = fp_mul(&zu2, &x1);
+        (x2, g1_sswu_right_side(&x2))
+    };
+    let root = match fp_sqrt(&right) {
+        Some(found) => found,
+        None => FP_ZERO,
     };
     let y = if fp_is_odd(u) == fp_is_odd(&root) { root } else { fp_neg(&root) };
     (x, y)
@@ -83,15 +84,16 @@ fn g2_sswu(u: &Fp2) -> (Fp2, Fp2) {
     } else {
         fp2_mul(&G2_SSWU_MINUS_B_OVER_A, &fp2_add(&FP2_ONE, &fp2_inv(&tv1)))
     };
-    let (x, root) = match fp2_sqrt(&g2_sswu_right_side(&x1)) {
-        Some(found) => (x1, found),
-        None => {
-            let x2 = fp2_mul(&zu2, &x1);
-            match fp2_sqrt(&g2_sswu_right_side(&x2)) {
-                Some(found) => (x2, found),
-                None => (x2, FP2_ZERO),
-            }
-        }
+    let first = g2_sswu_right_side(&x1);
+    let (x, right) = if fp2_is_square(&first) {
+        (x1, first)
+    } else {
+        let x2 = fp2_mul(&zu2, &x1);
+        (x2, g2_sswu_right_side(&x2))
+    };
+    let root = match fp2_sqrt(&right) {
+        Some(found) => found,
+        None => FP2_ZERO,
     };
     let y = if fp2_sign(u) == fp2_sign(&root) { root } else { fp2_neg(&root) };
     (x, y)

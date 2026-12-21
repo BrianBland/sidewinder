@@ -1,7 +1,8 @@
 use crate::constants::{
-    FP_HALF_MODULUS, FP_MODULUS, FP_MODULUS_MINUS_TWO, FP_MODULUS_PLUS_ONE_OVER_FOUR,
-    FP_NEGATIVE_INVERSE, FP_ONE, FP_R_SQUARED,
+    FP_HALF_MODULUS, FP_MODULUS, FP_MODULUS_INVERSE62, FP_MODULUS_MINUS_TWO, FP_MODULUS_SIGNED62,
+    FP_NEGATIVE_INVERSE, FP_ONE, FP_PROGENITOR_EXPONENT, FP_R_CUBED, FP_R_SQUARED,
 };
+use crate::modinv::{invert_var, jacobi_var};
 
 #[derive(Clone, Copy)]
 pub struct Fp {
@@ -168,12 +169,76 @@ pub fn fp_pow(a: &Fp, exponent: &[u64; 6]) -> Fp {
     result
 }
 
+pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
+    let mut odd = [*a; 16];
+    let squared = fp_square(a);
+    let mut index: usize = 1;
+    while index < 16 {
+        odd[index] = fp_mul(&odd[index - 1], &squared);
+        index += 1;
+    }
+    let mut result = FP_ONE;
+    let mut started = false;
+    let mut bit: i32 = 383;
+    while bit >= 0 {
+        if (exponent[(bit / 64) as usize] >> (bit % 64)) & 1 == 0 {
+            if started {
+                result = fp_square(&result);
+            }
+            bit -= 1;
+            continue;
+        }
+        let mut low = if bit >= 4 { bit - 4 } else { 0 };
+        while (exponent[(low / 64) as usize] >> (low % 64)) & 1 == 0 {
+            low += 1;
+        }
+        let mut window: usize = 0;
+        let mut at = bit;
+        while at >= low {
+            window = (window << 1) | ((exponent[(at / 64) as usize] >> (at % 64)) & 1) as usize;
+            if started {
+                result = fp_square(&result);
+            }
+            at -= 1;
+        }
+        result = if started { fp_mul(&result, &odd[window >> 1]) } else { odd[window >> 1] };
+        started = true;
+        bit = low - 1;
+    }
+    result
+}
+
 pub fn fp_inv(a: &Fp) -> Fp {
+    let raw = Fp { limbs: invert_var(&a.limbs, &FP_MODULUS_SIGNED62, FP_MODULUS_INVERSE62) };
+    fp_mul(&raw, &FP_R_CUBED)
+}
+
+pub fn fp_inv_fermat(a: &Fp) -> Fp {
     fp_pow(a, &FP_MODULUS_MINUS_TWO)
 }
 
+pub fn fp_legendre(a: &Fp) -> i32 {
+    let symbol = jacobi_var(&a.limbs, &FP_MODULUS_SIGNED62);
+    if symbol != 2 {
+        return symbol;
+    }
+    let progenitor = fp_pow_window(a, &FP_PROGENITOR_EXPONENT);
+    let euler = fp_mul(&fp_square(&progenitor), a);
+    if fp_is_zero(&euler) {
+        0
+    } else if fp_eq(&euler, &FP_ONE) {
+        1
+    } else {
+        -1
+    }
+}
+
+pub fn fp_progenitor(a: &Fp) -> Fp {
+    fp_pow_window(a, &FP_PROGENITOR_EXPONENT)
+}
+
 pub fn fp_sqrt(a: &Fp) -> Option<Fp> {
-    let candidate = fp_pow(a, &FP_MODULUS_PLUS_ONE_OVER_FOUR);
+    let candidate = fp_mul(&fp_progenitor(a), a);
     if fp_eq(&fp_square(&candidate), a) {
         Some(candidate)
     } else {

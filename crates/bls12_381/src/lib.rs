@@ -5,6 +5,7 @@ pub mod fp2;
 pub mod g1;
 pub mod g2;
 pub mod map;
+mod modinv;
 pub mod pairing;
 pub mod scalar;
 

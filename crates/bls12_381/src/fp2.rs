@@ -1,7 +1,7 @@
 use crate::constants::{FP_ONE, FP_TWO_INVERSE};
 use crate::fp::{
-    fp_add, fp_double, fp_eq, fp_inv, fp_is_odd, fp_is_zero, fp_mul, fp_neg, fp_sqrt, fp_square,
-    fp_sub, Fp, FP_ZERO,
+    fp_add, fp_double, fp_eq, fp_inv, fp_is_odd, fp_is_zero, fp_legendre, fp_mul, fp_neg,
+    fp_progenitor, fp_square, fp_sub, Fp, FP_ZERO,
 };
 
 #[derive(Clone, Copy)]
@@ -72,32 +72,32 @@ pub fn fp2_inv(a: &Fp2) -> Fp2 {
     Fp2 { c0: fp_mul(&a.c0, &norm_inverse), c1: fp_neg(&fp_mul(&a.c1, &norm_inverse)) }
 }
 
+pub fn fp2_is_square(a: &Fp2) -> bool {
+    fp_legendre(&fp2_norm(a)) >= 0
+}
+
 pub fn fp2_sqrt(a: &Fp2) -> Option<Fp2> {
     if fp_is_zero(&a.c1) {
-        return match fp_sqrt(&a.c0) {
-            Some(root) => Some(Fp2 { c0: root, c1: FP_ZERO }),
-            None => match fp_sqrt(&fp_neg(&a.c0)) {
-                Some(root) => Some(Fp2 { c0: FP_ZERO, c1: root }),
-                None => None,
-            },
-        };
-    }
-    let norm_root = match fp_sqrt(&fp2_norm(a)) {
-        Some(root) => root,
-        None => return None,
-    };
-    let first = fp_mul(&fp_add(&a.c0, &norm_root), &FP_TWO_INVERSE);
-    let real = match fp_sqrt(&first) {
-        Some(root) => root,
-        None => {
-            let second = fp_mul(&fp_sub(&a.c0, &norm_root), &FP_TWO_INVERSE);
-            match fp_sqrt(&second) {
-                Some(root) => root,
-                None => return None,
-            }
+        if fp_legendre(&a.c0) >= 0 {
+            let root = fp_mul(&fp_progenitor(&a.c0), &a.c0);
+            return Some(Fp2 { c0: root, c1: FP_ZERO });
         }
-    };
-    let imaginary = fp_mul(&a.c1, &fp_inv(&fp_double(&real)));
+        let negated = fp_neg(&a.c0);
+        let root = fp_mul(&fp_progenitor(&negated), &negated);
+        return Some(Fp2 { c0: FP_ZERO, c1: root });
+    }
+    let norm = fp2_norm(a);
+    if fp_legendre(&norm) < 0 {
+        return None;
+    }
+    let norm_root = fp_mul(&fp_progenitor(&norm), &norm);
+    let mut half = fp_mul(&fp_add(&a.c0, &norm_root), &FP_TWO_INVERSE);
+    if fp_legendre(&half) < 0 {
+        half = fp_mul(&fp_sub(&a.c0, &norm_root), &FP_TWO_INVERSE);
+    }
+    let progenitor = fp_progenitor(&half);
+    let real = fp_mul(&progenitor, &half);
+    let imaginary = fp_mul(&fp_mul(&a.c1, &progenitor), &FP_TWO_INVERSE);
     let root = Fp2 { c0: real, c1: imaginary };
     if fp2_eq(&fp2_square(&root), a) {
         Some(root)
