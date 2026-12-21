@@ -204,6 +204,29 @@ fn header_hashes_match_block_hashes() {
 }
 
 #[test]
+fn decoded_headers_reencode_to_the_block_hash() {
+    let mut i: usize = 0;
+    while i < HEADERS.len() {
+        let case = &HEADERS[i];
+        let extra_data = unhex(case.extra_data);
+        let mut encoded: Vec<u8> = Vec::new();
+        build_header(case, extra_data.as_slice()).encode(&mut encoded);
+        let decoded = crate::decode_header(encoded.as_slice()).unwrap();
+        assert!(same(decoded.hash().as_slice(), unhex(case.hash).as_slice()));
+        assert!(decoded.number == case.number);
+        assert!(same(decoded.extra_data, extra_data.as_slice()));
+        assert!(decoded.requests_hash.is_some() == case.requests_hash.is_some());
+        assert!(decoded.blob_gas_used == case.blob_gas_used);
+        let mut trailing = encoded.clone();
+        trailing.push(0x80);
+        assert!(crate::decode_header(trailing.as_slice()).is_err());
+        let cut = encoded.len() - 1;
+        assert!(crate::decode_header(&encoded[0..cut]).is_err());
+        i += 1;
+    }
+}
+
+#[test]
 fn header_with_gap_in_optional_fields_is_flagged() {
     let mut flagged: usize = 0;
     let mut i: usize = 0;

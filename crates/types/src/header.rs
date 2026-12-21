@@ -1,5 +1,7 @@
 use crate::deps;
 use crate::deps::U256;
+use crate::error::Error;
+use crate::reader::Reader;
 
 pub struct Header<'a> {
     pub parent_hash: [u8; 32],
@@ -148,4 +150,65 @@ impl<'a> Header<'a> {
         self.encode(&mut encoded);
         deps::keccak256(encoded.as_slice())
     }
+}
+
+fn fixed_span<const N: usize>(raw: &[u8], reader: &mut Reader) -> Result<[u8; N], Error> {
+    let span = reader.string()?;
+    if span.len != N {
+        return Err(Error::WrongLength);
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(span.of(raw));
+    Ok(out)
+}
+
+pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error> {
+    let mut outer = Reader::new(raw, 0, raw.len());
+    let mut fields = outer.list()?;
+    outer.finish()?;
+    let parent_hash = fields.hash()?;
+    let ommers_hash = fields.hash()?;
+    let beneficiary = fields.address()?;
+    let state_root = fields.hash()?;
+    let transactions_root = fields.hash()?;
+    let receipts_root = fields.hash()?;
+    let logs_bloom = fixed_span::<256>(raw, &mut fields)?;
+    let difficulty = fields.word()?;
+    let number = fields.u64()?;
+    let gas_limit = fields.u64()?;
+    let gas_used = fields.u64()?;
+    let timestamp = fields.u64()?;
+    let extra_data = fields.string()?.of(raw);
+    let mix_hash = fields.hash()?;
+    let nonce = fixed_span::<8>(raw, &mut fields)?;
+    let base_fee = if fields.is_done() { None } else { Some(fields.word()?) };
+    let withdrawals_root = if fields.is_done() { None } else { Some(fields.hash()?) };
+    let blob_gas_used = if fields.is_done() { None } else { Some(fields.u64()?) };
+    let excess_blob_gas = if fields.is_done() { None } else { Some(fields.u64()?) };
+    let parent_beacon_block_root = if fields.is_done() { None } else { Some(fields.hash()?) };
+    let requests_hash = if fields.is_done() { None } else { Some(fields.hash()?) };
+    fields.finish()?;
+    Ok(Header {
+        parent_hash,
+        ommers_hash,
+        beneficiary,
+        state_root,
+        transactions_root,
+        receipts_root,
+        logs_bloom,
+        difficulty,
+        number,
+        gas_limit,
+        gas_used,
+        timestamp,
+        extra_data,
+        mix_hash,
+        nonce,
+        base_fee,
+        withdrawals_root,
+        blob_gas_used,
+        excess_blob_gas,
+        parent_beacon_block_root,
+        requests_hash,
+    })
 }

@@ -8,6 +8,7 @@ mod trie;
 
 pub use deps::U256;
 pub use error::Error;
+pub use header::decode_header;
 pub use header::Header;
 pub use reader::Span;
 pub use receipt::bloom_add;
