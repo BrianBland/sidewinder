@@ -1,7 +1,7 @@
 use crate::changes::ChangeSet;
 use crate::codec::{
     ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator,
-    PAGE_SIZE, decode_account, decode_word, encode_account, encode_word,
+    PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_word, put_u64,
 };
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::io::{CORRUPT_BASE, Error};
@@ -373,6 +373,44 @@ fn account_encoding_round_trips_and_rejects_truncation() {
     }
     assert!(decode_word(&[0u8, 1u8]).is_none());
     assert_eq!(decode_word(&[]), Some(U256::ZERO));
+}
+
+fn filled_page(rng: &mut Rng, id: u64) -> Vec<u8> {
+    let mut bytes = vec![0u8; PAGE_SIZE];
+    page::init(bytes.as_mut_slice(), page::KIND_SLOT, 1, id);
+    let mut index = 0;
+    while index < 40 {
+        let key = rng.bytes32();
+        let (_, at) = page::search(bytes.as_slice(), &key[1..32]);
+        assert!(page::insert(bytes.as_mut_slice(), at, &key[1..32], &key[0..(index % 32) + 1]));
+        index += 1;
+    }
+    bytes
+}
+
+#[test]
+fn legacy_and_wide_sealed_pages_verify_and_catch_corruption() {
+    let mut rng = Rng(11);
+    let mut legacy = filled_page(&mut rng, 77);
+    let sum = checksum(&legacy[0..32]) ^ checksum(&legacy[page::HEADER..PAGE_SIZE]).rotate_left(1);
+    put_u64(legacy.as_mut_slice(), 32, sum);
+    assert!(page::verify(legacy.as_slice(), 77));
+    let mut wide = legacy.clone();
+    page::seal(wide.as_mut_slice());
+    assert!(page::verify(wide.as_slice(), 77));
+    assert_eq!(page::kind(wide.as_slice()), page::KIND_SLOT);
+    assert_ne!(page::stored_checksum(wide.as_slice()), sum);
+    for image in [legacy, wide] {
+        let mut position = 0;
+        while position < PAGE_SIZE {
+            if position < 32 || position >= 40 {
+                let mut flipped = image.clone();
+                flipped[position] ^= 1 << (position % 8);
+                assert!(!page::verify(flipped.as_slice(), 77), "flip at {} went unnoticed", position);
+            }
+            position += 1;
+        }
+    }
 }
 
 #[test]

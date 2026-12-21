@@ -1,4 +1,4 @@
-use crate::codec::{PAGE_SIZE, checksum, compare, get_u16, get_u64, put_u16, put_u64};
+use crate::codec::{PAGE_SIZE, checksum, compare, get_u16, get_u64, put_u16, put_u64, wide_sum};
 
 pub const HEADER: usize = 40;
 pub const CAPACITY: usize = PAGE_SIZE - HEADER;
@@ -16,6 +16,7 @@ const AT_NEXT: usize = 8;
 const AT_LSN: usize = 16;
 const AT_ID: usize = 24;
 const AT_CHECKSUM: usize = 32;
+const WIDE_SEALED: u8 = 0x80;
 
 pub fn init(page: &mut [u8], kind: u8, skip: usize, id: u64) {
     page.fill(0);
@@ -26,7 +27,7 @@ pub fn init(page: &mut [u8], kind: u8, skip: usize, id: u64) {
 }
 
 pub fn kind(page: &[u8]) -> u8 {
-    page[AT_KIND]
+    page[AT_KIND] & !WIDE_SEALED
 }
 
 pub fn skip(page: &[u8]) -> usize {
@@ -66,16 +67,20 @@ pub fn stored_checksum(page: &[u8]) -> u64 {
 }
 
 fn compute_checksum(page: &[u8]) -> u64 {
+    if page[AT_KIND] & WIDE_SEALED != 0 {
+        return wide_sum(&page[0..AT_CHECKSUM]) ^ wide_sum(&page[HEADER..PAGE_SIZE]).rotate_left(1);
+    }
     checksum(&page[0..AT_CHECKSUM]) ^ checksum(&page[HEADER..PAGE_SIZE]).rotate_left(1)
 }
 
 pub fn seal(page: &mut [u8]) {
+    page[AT_KIND] |= WIDE_SEALED;
     let sum = compute_checksum(page);
     put_u64(page, AT_CHECKSUM, sum);
 }
 
 pub fn verify(page: &[u8], id: u64) -> bool {
-    let kind = page[AT_KIND];
+    let kind = kind(page);
     if kind == KIND_BLANK || kind > KIND_SLOT || page[AT_SKIP] > 5 {
         return false;
     }
