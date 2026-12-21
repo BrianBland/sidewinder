@@ -72,7 +72,8 @@ Deviations from the design above:
 - reverse diffs = WAL records with pre-images, segments retained for last N blocks; unwind appends an inverse record.
 - account delete expands to explicit slot deletes; destroy+recreate in one block not expressible (`InvalidChange`).
 - store opened by path prefix (sys has no mkdir/fstat/rename).
-- hot cache 4-way set-assoc with per-set ref bit.
+- hot cache 4-way set-assoc with per-set ref bit. Inserts fill an empty way first, then run the clock (a fresh entry is unreferenced, so filling the clock first would evict it on the next insert into its set). `warm_account`/`warm_slot` insert only where no entry exists (prewarm). Building a block record takes a written slot's old value from the hot cache when the change is plain (hot is coherent: plain commits write through, non-plain commits and unwinds clear it).
+- `Store::reader()` -> `StoreRead`: a shared read-only view (accounts, slots by locator) that returns `Miss` for a page not resident in the pool instead of doing IO; used by parallel prewarm threads.
 - open/create split: `open` needs non-empty .meta (else `Missing`), `create` refuses one (`Exists`); `open` refuses a prefix with .base.
 - persistent code index `.cidx`: header 64B magic|first|covered|slots|count|chk(0..40); then slots x (tag u64 = hash[0..8] LE, 0->1; offset u64), linear probing, load <= 1/2, mmap read, pwrite insert. A hit counts only after the 48B code header at offset matches the full hash and checksum, so stale/torn entries are misses. Complete for code offsets [first, covered). Written at each checkpoint after the code fsync (insert in place, or rewrite with header-last when growing/first changes); open scans only [covered, code_len) into the in-memory delta. Overlays: own index first = base code_len, base `<base>.cidx` (first 0) used read-only when present, else the base region is scanned; `Store::index_code(prefix)` builds a store's index from its code file read-only.
 - copy-on-write overlay `open_overlay(base, top)`: base .pages/.code opened O_RDONLY (writes impossible by construction); all page writes land in sparse top.pages at the same offsets; per-page bitmap (bit = page lives in top) rebuilt at open by SEEK_DATA/SEEK_HOLE over top.pages, marked at runtime by write_frames/ExtentWriter spans/fault write; pages >= base page count always top. Code reads below base code_len go to base.code, appends to sparse top.code. top.base pins the exact base .meta bytes (mismatch -> Corrupt(8)); first open copies base WAL segments from wal_first and base .meta; refuses a base with a pending newer journal. Never fallocate top.pages (unwritten extents read as holes).
@@ -89,12 +90,16 @@ LE ints. checksum = 64-bit multiply-rotate mix.
  allocator: per-order(0..40) free lists + bump; persisted in meta
 .wal.<seq>: hdr magic u64|seq u64; record 8-aligned: hdr 32B "CWAL" u32|kind u8(1 apply,2 unwind)|pad|body_len u32|pad|lsn u64|checksum u64
  body: block u64|hash 32|parent 32|code_count u32|section_count u32; codes [hash][len u32][bytes]; sections asc account key: key 32|flags u8(1 acct op,2 old,4 new)|[old len u8+rec]|[new]|slot_count u32|slots: key 32|old len+bytes|new len+bytes
-checkpoint: fsync wal/code/direct pages -> .dwb images -> fsync -> .journal (magic|seq|count|meta_len|chk|chk hdr|table (page_id,page_chk)*|meta) fsync [commit] -> in-place writes fsync -> .meta fsync
+checkpoint (writer thread; the committing thread only copies dirty frames and snapshots meta): fsync wal/code/direct pages -> .dwb images (1 MiB sequential runs) -> fsync -> .journal (magic|seq|count|meta_len|chk|chk hdr|table (page_id,page_chk)*|meta) fsync [commit] -> in-place writes fsync -> .meta fsync
  meta: magic|seq|lsn|head num|head hash|parent|accounts base,bits,bytes|small base,bits,bytes|code_len|wal_first_seq|allocator
 recovery: valid journal with seq>meta seq and matching images -> redo; else meta. truncate .code, scan code tail past .cidx covered, scan WAL from wal_first_seq (stop at invalid/lsn gap), rebuild undo ring, apply lsn>checkpoint, truncate tail.
 .code append-only: [hash 32][len u32][pad 4][checksum u64][bytes][pad8]
 frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (depth,base)|arena; per level d: 64-aligned 16^d refs(32B), 16^d tags(0 empty,1..31 inline len,32 hash), dirty bitmap
 ```
+Checkpoint writes can be paced (`Config.checkpoint_pace`: bytes/s and queue depth; driver `--checkpoint-pace-mb-s`, `--checkpoint-depth`) so they do not queue in front of foreground cold reads.
+
+Planned, staged: (1) pacing (done); (2) copy-on-write checkpoints over a logical->physical page table (base snapshot and overlay become physical ranges; per-checkpoint (logical, physical) delta log with periodic compaction; one sequential data write plus meta, no .dwb; freed slots quarantined until the next meta is durable; durable, in-flight and live table views); (3) steal (a stolen page goes to a slot no table view references and stays in the checkpoint set); (4) growth by splitting buckets b -> 2b, 2b+1 into a virtual extent, on write and by an idle sweeper, logged as content-neutral WAL records, instead of synchronous doubling.
+
 Left: overlay squash (fold top into a new full store), background doubling + steal path, multi-thread sharing, group commit, allocator split/coalesce, import sink (base on ExtentWriter), plain-key prefetch into hot cache, coil_bench.
 
 ## Frontier persistence (rootd)

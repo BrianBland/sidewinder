@@ -5,7 +5,8 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 ## Status
 - Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), serial execution, per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
 - The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
-- Not done: parallel/speculative execution, RPC, reorg handling beyond parent choice among pending candidates, destroy+recreate in one block (`WipedAndRecreated` halts).
+- Execution: serial with prewarm (default) or speculative parallel (`--parallel N`, sched). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
+- Not done: reorg handling beyond parent choice among pending candidates, destroy+recreate in one block (`WipedAndRecreated` halts).
 
 ## Crate `node` (proved, Rust dialect)
 - `header::parse_header(raw) -> Option<ExecHeader>`: header RLP fields needed for execution and checks (parent, coinbase, stateRoot, receiptsRoot, bloom, number, gasLimit, gasUsed, timestamp, mixHash, baseFee, blobGasUsed, parentBeaconBlockRoot).
@@ -22,8 +23,11 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - `--follow`: clnet reactor in the loop. Gossip V4 envelopes -> `follow::block_from_envelope` (header keccak == block hash) -> pending map keyed by number, candidate whose parent matches the head wins. Gaps go to elnet `start_backfill_known`; the proven tip is the lowest pending gossip block, else the time estimate head + (wall - head_ts - 2 s) * observed block rate (covers silent gossip), else peers' advertised latest.
 - `--recover-threads N`: `node::Recovery` workers recover senders when a block arrives; execution takes them in order.
 - `--arena-gb`, `--pool-gb`: rootd arena and coil page pool sizes. `--wrap CMD`: prefix the driver (e.g. `perf record ... --`). `--cl-peer ip:port`: static clnet peer.
+- Prewarm (serial path; `--prewarm N` workers, default 8, 0 disables; `--prewarm-rounds R`, default 3): `follow::prewarm_store` simulates every non-deposit, non-transfer tx of the block in parallel against the pre-block state (`executor::Simulator` over `StoreRead`, gas price 0, journal reverted per tx). Accounts and slots read go into the coil hot cache where absent; reads that miss the pool are never recorded as absent but queued as prefetches, and the next round runs once they land. Codes come from a shared mirror filled from the store between rounds.
+- Value prediction: each run reports the slots it wrote with start and end values. A tx that writes a slot an earlier tx also wrote is re-run with that slot set to start + the sum of the earlier writers' deltas in tx order, so counters, cursors, nonces and balances reach the keys serial execution will read.
+- Precompile memo (`precompiles::memo`, enabled with prewarm): sharded table keyed by (precompile, fork rank, full input) holding gas used and output for pure precompiles; a hit counts only when the recorded gas fits the call's limit. Prewarm computes distinct inputs in parallel; serial execution hits them.
 - Analyzed bytecode is cached across blocks by code hash (`node::CodeCache`, two generations, 512 MB budget).
-- Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `G number txs exec_ms receive_to_commit_ms slot_to_commit_ms` (gossip blocks), `P` progress every 5 s, `C` clnet counters every 5 s, `T`/`W` mismatch triage, `F` final counters. Execution halts at the first mismatch or error.
+- Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `G number txs exec_ms receive_to_commit_ms slot_to_commit_ms` (gossip blocks), `P` progress every 5 s, `C` clnet counters every 5 s, `T`/`W` mismatch triage, `H` per-block phases (exec, root, commit, misses, rounds, io, `ck` checkpoint phase), `F` final counters (incl. `F prewarm`: rounds, runs, chained re-runs, misses, fetched, memo hits). Execution halts at the first mismatch or error.
 
 ## Commands
 ```
@@ -47,7 +51,7 @@ python3 -I crates/node/vectors/gen.py
 - Fix: both methods implemented on `BaseNatives` (fixed warm list; target/storage address split; refund passed through). Regression test `mainnet_token_address_is_native_but_not_prewarmed`.
 
 ## Next
-1. Parallel/speculative execution; per-tx sender recovery at the tip; persist off the critical path.
+1. rootd off the critical path: root pipelined during execution, trie-input prefetch at SSTORE, incremental updates inside bottom cells, level-batched wide keccak; target is under 1 ms added after the last tx even when it is a gas-cap tx of cold writes (bench: `tools/rootd/worst.py` key files with `tools/rootd/run.py bench`).
 2. Parallel startup verification of the rootd snapshot (chunk sums are independent).
 3. Inbound clnet reachability (CL mesh starves behind NAT; most op-nodes refuse at their connection limit).
 4. Rattle o3 `rattle_binary` replacing the rustc stand-in.
