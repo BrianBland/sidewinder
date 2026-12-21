@@ -13,6 +13,7 @@ pub struct ForkchoiceState {
     pub finalized_block_hash: [u8; 32],
 }
 
+#[derive(Clone)]
 pub struct PayloadAttributes {
     pub timestamp: u64,
     pub prev_randao: [u8; 32],

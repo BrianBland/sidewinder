@@ -920,6 +920,7 @@ enum ShadowMode {
     Replay,
     Keep,
     Reuse,
+    Extend,
 }
 
 struct ShadowStash {
@@ -1083,6 +1084,7 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
                 ShadowMode::Replay => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Replay { stash, budget_percent, late_percent }),
                 ShadowMode::Keep => builder::build_with(chain, db, natives, &IdleGate { sequencer: std::cell::Cell::new(attributes.sequencer_transactions.len()) }, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Keeping { inner: speculator, stash }),
                 ShadowMode::Reuse => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Reusing { inner: speculator, stash }),
+                ShadowMode::Extend => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Keeping { inner: speculator, stash }),
             };
             (result.outcome, result.stats)
         };

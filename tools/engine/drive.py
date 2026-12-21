@@ -229,8 +229,11 @@ def main():
     parser.add_argument("--trickle", type=int, default=1)
     parser.add_argument("--reorg-every", type=int, default=0)
     parser.add_argument("--finalized-lag", type=int, default=8)
+    parser.add_argument("--open-slot", action="store_true")
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.open_slot and not args.pool:
+        sys.exit("--open-slot sends the block's transactions after forkchoiceUpdated, so it needs --pool")
     if args.reorg_every and args.finalized_lag < 4:
         sys.exit("--reorg-every rewinds three blocks, so --finalized-lag must be at least 4")
     os.makedirs(args.work, exist_ok=True)
@@ -265,12 +268,12 @@ def main():
                 return 0.0
             return engine.batch("eth_sendRawTransaction", chunks[0])[1]
 
-        send_ms = send(blocks[0]) if args.pool else 0.0
+        send_ms = send(blocks[0]) if args.pool and not args.open_slot else 0.0
         for position, block in enumerate(blocks):
             parent = block["parentHash"]
             settled = blocks[position - args.finalized_lag]["hash"] if position >= args.finalized_lag else UNKNOWN
             state = {"headBlockHash": parent, "safeBlockHash": settled, "finalizedBlockHash": settled}
-            if args.pool:
+            if args.pool and not args.open_slot:
                 step = args.gap_ms / 1000.0 / (len(later) + 1)
                 for chunk in later:
                     time.sleep(step)
@@ -279,6 +282,13 @@ def main():
             result, fcu_ms = engine.call("engine_forkchoiceUpdatedV3", [state, attributes(block, args.pool)])
             if result["payloadStatus"]["status"] != "VALID" or not result.get("payloadId"):
                 sys.exit("block %d: forkchoiceUpdated %r" % (int(block["number"], 16), result))
+            if args.open_slot:
+                send_ms = send(block)
+                step = args.gap_ms / 1000.0 / (len(later) + 1)
+                for chunk in later:
+                    time.sleep(step)
+                    engine.batch("eth_sendRawTransaction", chunk)
+                time.sleep(step)
             envelope, get_ms = engine.call("engine_getPayloadV4", [result["payloadId"]])
             payload = envelope["executionPayload"]
             match = payload["blockHash"] == block["hash"]
@@ -293,7 +303,7 @@ def main():
                 sys.exit("block %d: built %s, mainnet %s, newPayload %s" % (int(block["number"], 16), payload["blockHash"], block["hash"], status))
             if args.reorg_every and position % args.reorg_every == args.reorg_every - 1:
                 reorg(engine, block, args.pool, blocks[position - 3]["hash"] if position >= 3 else None, settled)
-            send_ms = send(blocks[position + 1]) if args.pool and position + 1 < len(blocks) else 0.0
+            send_ms = send(blocks[position + 1]) if args.pool and not args.open_slot and position + 1 < len(blocks) else 0.0
         print("engine\tsame\t%d/%d" % (same, len(blocks)))
     finally:
         stop(process)

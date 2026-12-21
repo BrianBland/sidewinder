@@ -3,6 +3,7 @@ use json::Kind;
 use json::Value;
 use json::Writer;
 
+#[derive(Clone)]
 pub struct ByteList {
     bytes: Vec<u8>,
     ends: Vec<usize>,
