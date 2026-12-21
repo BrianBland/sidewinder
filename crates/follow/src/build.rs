@@ -19,6 +19,7 @@ pub struct CrewSpeculator<'a, S, N> {
     pub natives: N,
     pub workers: usize,
     pub budget_percent: u64,
+    pub budget_ns: u64,
 }
 
 impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send + Sync + 'static> Speculator<D, M>
@@ -61,6 +62,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
             &bodies,
             Some(senders),
             known,
+            if self.budget_ns == 0 { 0 } else { sys::time::monotonic_nanos() + self.budget_ns },
             self.workers,
             &mut server,
         );

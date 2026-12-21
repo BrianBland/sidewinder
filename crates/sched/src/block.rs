@@ -65,7 +65,7 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
 ) -> Result<(BlockOutput, Report), BlockError> {
     run(config, base, natives, block, 0, |context, overlay, codes, rest, senders, _| {
         let (speculations, report) =
-            speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), workers, None);
+            speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None);
         (speculations, report, 0)
     })
 }
@@ -85,7 +85,7 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing| {
         server.probe(probing);
         let (speculations, report) =
-            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), workers, Some(&mut server));
+            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server));
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);
@@ -118,7 +118,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
         };
         server.probe(probing);
         let (speculations, report) =
-            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), workers, &mut server);
+            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server);
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);

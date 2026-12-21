@@ -23,6 +23,7 @@ pub struct Scheduler {
     status: Vec<Status>,
     incarnation: Vec<u32>,
     dependents: Vec<Vec<u32>>,
+    halted: bool,
 }
 
 impl Scheduler {
@@ -37,7 +38,15 @@ impl Scheduler {
             dependents.push(Vec::new());
             index += 1;
         }
-        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, halted: false }
+    }
+
+    pub fn halt(&mut self) {
+        self.halted = true;
+    }
+
+    pub fn halted(&self) -> bool {
+        self.halted
     }
 
     pub fn preset_executed(&mut self, tx: u32) {
@@ -69,7 +78,7 @@ impl Scheduler {
                     self.active += 1;
                     return Task::Validate { tx, incarnation: self.incarnation[tx as usize] };
                 }
-            } else if self.execution_index < self.count {
+            } else if !self.halted && self.execution_index < self.count {
                 let tx = self.execution_index;
                 self.execution_index += 1;
                 if self.status[tx as usize] == Status::Ready {
@@ -136,7 +145,7 @@ impl Scheduler {
             if self.validation_index > tx + 1 {
                 self.validation_index = tx + 1;
             }
-            if self.execution_index > tx {
+            if self.execution_index > tx && !self.halted {
                 self.status[tx as usize] = Status::Executing;
                 return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
             }

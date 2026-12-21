@@ -1477,7 +1477,7 @@ fn known_speculations_stand_in_for_execution_and_later_transactions_read_through
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
     let batch = |known: Vec<Option<executor::Speculation>>| {
-        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 4, None)
+        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 0, 4, None)
     };
     let (full, _) = batch(Vec::new());
     assert_eq!(commit_credit_block(&block, &input, full.clone()), vec![true; 10]);
@@ -1494,4 +1494,25 @@ fn known_speculations_stand_in_for_execution_and_later_transactions_read_through
     assert_eq!(report.executions, 1);
     assert_eq!(report.aborts, 1);
     assert_eq!(commit_credit_block(&block, &input, refreshed), vec![true; 10]);
+}
+
+#[test]
+fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations() {
+    let block = credit_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let context = credit_executor(&block, &input, &natives).context().clone();
+    let batch = |known: Vec<Option<executor::Speculation>>, deadline: u64| {
+        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, deadline, 4, None)
+    };
+    let (full, _) = batch(Vec::new(), 0);
+    let (halted, report) = batch(full[..5].to_vec(), 1);
+    assert_eq!(report.executions, 0);
+    assert_eq!(halted.iter().map(|speculation| speculation.is_some()).collect::<Vec<bool>>(), vec![true, true, true, true, true, false, false, false, false, false]);
+    let (resumed, report) = batch(halted, 0);
+    assert!(report.executions >= 5 && report.executions < 10);
+    assert_eq!(commit_credit_block(&block, &input, resumed), vec![true; 10]);
 }

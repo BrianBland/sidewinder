@@ -960,6 +960,24 @@ impl ShadowStash {
     }
 }
 
+struct IdleGate {
+    sequencer: std::cell::Cell<usize>,
+}
+
+impl builder::CommitGate for IdleGate {
+    fn begin(&self) {}
+
+    fn veto(&self) -> Option<builder::RejectReason> {
+        match self.sequencer.get() {
+            0 => Some(builder::RejectReason::BlockGasLimit),
+            left => {
+                self.sequencer.set(left - 1);
+                None
+            }
+        }
+    }
+}
+
 struct Keeping<'a, P> {
     inner: P,
     stash: &'a ShadowStash,
@@ -1050,20 +1068,20 @@ impl<'a, D: evm::Database, N: evm::NativeSet> builder::Speculator<D, N> for Repl
     }
 }
 
-fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8) -> Result<(builder::Outcome, builder::BuildStats), String> {
+fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8, budget_ns: u64) -> Result<(builder::Outcome, builder::BuildStats), String> {
     if workers > 0 {
         run.parked.wake();
         run.parked.clear();
         let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
         let (outcome, stats) = {
             let settled = run.crew.base().settled(&source);
-            let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers, budget_percent };
+            let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers, budget_percent, budget_ns };
             let db = sched::ReaderDb::new(&settled);
             let result = match mode {
                 ShadowMode::Speculate => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator),
                 ShadowMode::Record => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Recording { inner: speculator, stash }),
                 ShadowMode::Replay => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Replay { stash, budget_percent, late_percent }),
-                ShadowMode::Keep => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Keeping { inner: speculator, stash }),
+                ShadowMode::Keep => builder::build_with(chain, db, natives, &IdleGate { sequencer: std::cell::Cell::new(attributes.sequencer_transactions.len()) }, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Keeping { inner: speculator, stash }),
                 ShadowMode::Reuse => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &Reusing { inner: speculator, stash }),
             };
             (result.outcome, result.stats)
@@ -1165,7 +1183,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     if warm {
         let warm_started = now_ns();
         let (mut pool, _) = shadow_pool(bodies)?;
-        let (outcome, _) = shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Record } else { ShadowMode::Speculate }, &stash, late_percent)?;
+        let (outcome, _) = shadow_run(run, chain, natives, &builder::NoClock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Record } else { ShadowMode::Speculate }, &stash, late_percent, 0)?;
         if warm_root == 2 {
             if let builder::Outcome::Sealed(built) = outcome {
                 let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
@@ -1206,7 +1224,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
     let clock = ShadowClock { origin: std::time::Instant::now() };
     let misses_before = run.store.stats().page_misses;
     let started = now_ns();
-    let (outcome, stats) = shadow_run(run, chain, natives, &clock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Replay } else { ShadowMode::Speculate }, &stash, late_percent)?;
+    let (outcome, stats) = shadow_run(run, chain, natives, &clock, &parent_header, &attributes, &mut pool, &settings, workers, budget_percent, if prespeculate { ShadowMode::Replay } else { ShadowMode::Speculate }, &stash, late_percent, 0)?;
     let built_at = now_ns();
     let built = match outcome {
         builder::Outcome::Sealed(built) => built,

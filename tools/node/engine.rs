@@ -20,6 +20,7 @@ const CANYON_ELASTICITY: u32 = 6;
 const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
 const REORG_DEPTH: usize = 64;
+const IDLE_BUDGET_NS: u64 = 4_000_000;
 
 struct Built {
     ssz: Vec<u8>,
@@ -212,7 +213,7 @@ impl<'r> Engine<'r> {
         self.stash.unstamped.set(0);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
-        let (outcome, stats) = crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Reuse, &self.stash, 0)?;
+        let (outcome, stats) = crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Reuse, &self.stash, 0, 0)?;
         let built = match outcome {
             builder::Outcome::Sealed(built) => built,
             builder::Outcome::Vetoed { candidate: _, reason } => return Err(format!("vetoed {}", reason.name())),
@@ -428,19 +429,31 @@ impl<'r> Engine<'r> {
         }
         let natives = native::BaseNatives::for_chain(self.chain, self.next_timestamp());
         let arrivals = self.arrivals;
-        let (outcome, warm_stats) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0)?;
+        let (_, warm_stats) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, &attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0, IDLE_BUDGET_NS)?;
         let kept = self.stash.hits.get();
         let speculated = crate::now_ns();
         let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
-        if let builder::Outcome::Sealed(built) = outcome {
-            for account in built.state.accounts.iter() {
-                let key = keccak::keccak256(&account.address);
-                touches.push((key, None));
-                for (slot, _) in account.storage.iter() {
-                    touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
+        let covered = {
+            let entries = self.stash.entries.borrow();
+            for speculation in entries.values() {
+                for write in speculation.writes.iter() {
+                    let key = keccak::keccak256(&write.address);
+                    touches.push((key, None));
+                    for (slot, _) in write.storage.iter() {
+                        touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
+                    }
+                }
+                for (address, _) in speculation.credits.iter() {
+                    touches.push((keccak::keccak256(address), None));
+                }
+                for delta in speculation.deltas.iter() {
+                    touches.push((keccak::keccak256(&delta.address), Some(keccak::keccak256(&delta.key.to_be_bytes()))));
                 }
             }
-        }
+            entries.len()
+        };
+        touches.sort_unstable();
+        touches.dedup();
         self.run.roots.hint(&mut self.run.store, touches.as_slice());
         let hinted = crate::now_ns();
         loop {
@@ -450,7 +463,9 @@ impl<'r> Engine<'r> {
                 Err(error) => return Err(format!("warm prefetch {:?}", error)),
             }
         }
-        self.warmed = arrivals;
+        if covered >= pool.len() || warm_stats.speculation.executions == 0 {
+            self.warmed = arrivals;
+        }
         let drained = crate::now_ns();
         println!(
             "E\twarm\t{}\tpool\t{}\tkept\t{}\texecuted\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}",

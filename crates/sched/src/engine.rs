@@ -95,11 +95,15 @@ pub(crate) struct Board {
     exec_nanos: AtomicU64,
     longest_nanos: AtomicU64,
     conflicts: Mutex<Vec<Conflict>>,
+    deadline: u64,
 }
 
 fn next_task<S, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
     let mut scheduler = locked(&shared.board.scheduler);
     loop {
+        if shared.board.deadline != 0 && !scheduler.halted() && sys::time::monotonic_nanos() > shared.board.deadline {
+            scheduler.halt();
+        }
         match scheduler.next_task() {
             Task::Done => {
                 shared.board.wake.notify_all();
@@ -371,7 +375,7 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
     senders: Option<&[Address]>,
     workers: usize,
 ) -> (Vec<Option<Speculation>>, Report) {
-    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), workers, None)
+    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), 0, workers, None)
 }
 
 pub trait Serve {
@@ -401,6 +405,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     transactions: &[&[u8]],
     senders: Option<&[Address]>,
     known: Vec<Option<Speculation>>,
+    deadline: u64,
     workers: usize,
     serve: Option<&mut V>,
 ) -> (Vec<Option<Speculation>>, Report) {
@@ -411,7 +416,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     if count == 0 {
         return (speculations, report);
     }
-    let board = Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known);
+    let board = Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known, deadline);
     let shared = Shared { context, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
@@ -456,6 +461,7 @@ impl Board {
         count: usize,
         coinbase: &Address,
         known: Vec<Option<Speculation>>,
+        deadline: u64,
     ) -> Board {
         let memory = Memory::new();
         let mut ignored: Vec<Location> = Vec::new();
@@ -509,6 +515,7 @@ impl Board {
             exec_nanos: AtomicU64::new(0),
             longest_nanos: AtomicU64::new(0),
             conflicts: Mutex::new(Vec::new()),
+            deadline,
         }
     }
 
@@ -526,11 +533,14 @@ impl Board {
             report.conflicts = std::mem::replace(&mut *conflicts, Vec::new());
         }
         speculations.reserve(self.slots.len());
+        let scheduler = locked(&self.scheduler);
         let mut index: usize = 0;
         while index < self.slots.len() {
             let mut slot = locked(&self.slots[index]);
             let speculation = std::mem::replace(&mut slot.speculation, None);
-            if slot.tainted {
+            if scheduler.status(index as u32) != crate::scheduler::Status::Executed {
+                speculations.push(None);
+            } else if slot.tainted {
                 report.tainted += 1;
                 speculations.push(None);
             } else {
