@@ -156,18 +156,21 @@ def stop(process):
     os.killpg(process.pid, signal.SIGKILL)
 
 
-def forkchoice(engine, head, parent, attributes=None):
-    state = {"headBlockHash": head, "safeBlockHash": parent, "finalizedBlockHash": parent}
+UNKNOWN = "0x" + "00" * 32
+
+
+def forkchoice(engine, head, settled, attributes=None):
+    state = {"headBlockHash": head, "safeBlockHash": settled, "finalizedBlockHash": settled}
     result, ms = engine.call("engine_forkchoiceUpdatedV3", [state, attributes])
     return result, ms
 
 
-def reorg(engine, block, pool, ancestor):
+def reorg(engine, block, pool, ancestor, settled):
     number = int(block["number"], 16)
     parent = block["parentHash"]
     deposits = dict(attributes(block, True), noTxPool=True)
     started = time.monotonic()
-    result, _ = forkchoice(engine, parent, parent, deposits)
+    result, _ = forkchoice(engine, parent, settled, deposits)
     if result["payloadStatus"]["status"] != "VALID" or not result.get("payloadId"):
         sys.exit("block %d: rewind to parent for a sibling %r" % (number, result))
     sibling = engine.call("engine_getPayloadV4", [result["payloadId"]])[0]["executionPayload"]
@@ -176,31 +179,37 @@ def reorg(engine, block, pool, ancestor):
     status = engine.call("engine_newPayloadV4", [sibling, [], block["parentBeaconBlockRoot"], []])[0]
     if status["status"] != "VALID":
         sys.exit("block %d: sibling on the rewound head %r" % (number, status))
-    result, _ = forkchoice(engine, block["hash"], parent)
+    result, _ = forkchoice(engine, block["hash"], settled)
     if result["payloadStatus"]["status"] != "VALID":
         sys.exit("block %d: back to the block %r" % (number, result))
     status = engine.call("engine_newPayloadV4", [sibling, [], block["parentBeaconBlockRoot"], []])[0]
     if status["status"] != "ACCEPTED":
         sys.exit("block %d: known sibling %r" % (number, status))
-    result, _ = forkchoice(engine, sibling["blockHash"], parent)
+    result, _ = forkchoice(engine, sibling["blockHash"], settled)
     if result["payloadStatus"]["status"] != "VALID":
         sys.exit("block %d: reorg to the sibling %r" % (number, result))
-    result, _ = forkchoice(engine, block["hash"], parent)
+    result, _ = forkchoice(engine, block["hash"], settled)
     if result["payloadStatus"]["status"] != "VALID":
         sys.exit("block %d: reorg back %r" % (number, result))
-    result, _ = forkchoice(engine, parent, parent, attributes(block, pool))
+    try:
+        forkchoice(engine, block["hash"], sibling["blockHash"])
+        sys.exit("block %d: a side block was accepted as finalized" % number)
+    except RuntimeError as error:
+        if "-38002" not in str(error):
+            raise
+    result, _ = forkchoice(engine, parent, settled, attributes(block, pool))
     rebuilt = engine.call("engine_getPayloadV4", [result["payloadId"]])[0]["executionPayload"] if result.get("payloadId") else None
     if rebuilt is None or rebuilt["blockHash"] != block["hash"]:
         sys.exit("block %d: rebuild after rewind %r" % (number, result if rebuilt is None else rebuilt["blockHash"]))
     status = engine.call("engine_newPayloadV4", [rebuilt, [], block["parentBeaconBlockRoot"], []])[0]
-    result, _ = forkchoice(engine, block["hash"], parent)
+    result, _ = forkchoice(engine, block["hash"], settled)
     if status["status"] != "VALID" or result["payloadStatus"]["status"] != "VALID":
         sys.exit("block %d: reimport %r %r" % (number, status, result))
     if ancestor is not None:
-        result, _ = forkchoice(engine, ancestor, ancestor)
+        result, _ = forkchoice(engine, ancestor, settled)
         if result["payloadStatus"]["status"] != "VALID":
             sys.exit("block %d: rewind to an ancestor %r" % (number, result))
-        result, _ = forkchoice(engine, block["hash"], parent)
+        result, _ = forkchoice(engine, block["hash"], settled)
         if result["payloadStatus"]["status"] != "VALID":
             sys.exit("block %d: forward from the ancestor %r" % (number, result))
     print("reorg\t%d\tsibling\t%s\tms\t%.3f" % (number, sibling["blockHash"], (time.monotonic() - started) * 1000.0), flush=True)
@@ -219,8 +228,11 @@ def main():
     parser.add_argument("--gap-ms", type=int, default=100)
     parser.add_argument("--trickle", type=int, default=1)
     parser.add_argument("--reorg-every", type=int, default=0)
+    parser.add_argument("--finalized-lag", type=int, default=8)
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.reorg_every and args.finalized_lag < 4:
+        sys.exit("--reorg-every rewinds three blocks, so --finalized-lag must be at least 4")
     os.makedirs(args.work, exist_ok=True)
     directory = os.path.join(args.work, "engine-blocks")
     os.makedirs(directory, exist_ok=True)
@@ -256,7 +268,8 @@ def main():
         send_ms = send(blocks[0]) if args.pool else 0.0
         for position, block in enumerate(blocks):
             parent = block["parentHash"]
-            state = {"headBlockHash": parent, "safeBlockHash": parent, "finalizedBlockHash": parent}
+            settled = blocks[position - args.finalized_lag]["hash"] if position >= args.finalized_lag else UNKNOWN
+            state = {"headBlockHash": parent, "safeBlockHash": settled, "finalizedBlockHash": settled}
             if args.pool:
                 step = args.gap_ms / 1000.0 / (len(later) + 1)
                 for chunk in later:
@@ -271,15 +284,15 @@ def main():
             match = payload["blockHash"] == block["hash"]
             same += match
             status, new_ms = engine.call("engine_newPayloadV4", [payload, [], block["parentBeaconBlockRoot"], []])
-            head = {"headBlockHash": payload["blockHash"], "safeBlockHash": payload["blockHash"], "finalizedBlockHash": parent}
-            settled, head_ms = engine.call("engine_forkchoiceUpdatedV3", [head, None])
+            head = {"headBlockHash": payload["blockHash"], "safeBlockHash": settled, "finalizedBlockHash": settled}
+            landed, head_ms = engine.call("engine_forkchoiceUpdatedV3", [head, None])
             print("%d\t%s\ttxs\t%d\tsend_ms\t%.3f\tbuild_ms\t%.3f\tget_ms\t%.3f\tnew_ms\t%.3f\thead_ms\t%.3f\tnew\t%s\thead\t%s" % (
                 int(block["number"], 16), "same" if match else "differ", len(block["raw"]), send_ms, fcu_ms, get_ms, new_ms, head_ms,
-                status["status"], settled["payloadStatus"]["status"]), flush=True)
+                status["status"], landed["payloadStatus"]["status"]), flush=True)
             if not match or status["status"] != "VALID":
                 sys.exit("block %d: built %s, mainnet %s, newPayload %s" % (int(block["number"], 16), payload["blockHash"], block["hash"], status))
             if args.reorg_every and position % args.reorg_every == args.reorg_every - 1:
-                reorg(engine, block, args.pool, blocks[position - 3]["hash"] if position >= 3 else None)
+                reorg(engine, block, args.pool, blocks[position - 3]["hash"] if position >= 3 else None, settled)
             send_ms = send(blocks[position + 1]) if args.pool and position + 1 < len(blocks) else 0.0
         print("engine\tsame\t%d/%d" % (same, len(blocks)))
     finally:

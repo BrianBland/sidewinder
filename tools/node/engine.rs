@@ -305,7 +305,7 @@ impl<'r> Engine<'r> {
             "differs"
         };
         self.guessed.clear();
-        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\tguess\t{}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6, guess);
+        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\tguess\t{}\twindow\t{}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6, guess, self.canon.len());
         let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
         for raw in block.transactions.iter() {
             included.insert(keccak::keccak256(raw));
@@ -391,6 +391,21 @@ impl<'r> Engine<'r> {
             }
         }
         Ok(true)
+    }
+
+    fn settle(&mut self, safe: &B256, finalized: &B256) -> bool {
+        if self.side.contains_key(safe) || self.side.contains_key(finalized) {
+            return false;
+        }
+        if let Some(position) = self.canon.iter().position(|block| block.hash == *finalized) {
+            let floor = self.canon[position].header.number;
+            let settled: Vec<Block> = self.canon.drain(..=position).collect();
+            if let Some(last) = settled.into_iter().last() {
+                self.base = (last.hash, last.header);
+            }
+            self.side.retain(|_, side| side.header.number > floor);
+        }
+        true
     }
 
     fn guessed_deposits(&self, number: u64, timestamp: u64) -> Vec<Vec<u8>> {
@@ -554,6 +569,9 @@ impl<'r> Handler for Engine<'r> {
                             return Reply::ForkchoiceUpdated { status: status(Status::Invalid, Some(self.head_hash), Some(self.error.as_slice())), payload_id: None };
                         }
                     }
+                }
+                if !self.settle(&update.state.safe_block_hash, &update.state.finalized_block_hash) {
+                    return Reply::Error { code: engine::INVALID_FORKCHOICE_STATE, message: engine::message_for(engine::INVALID_FORKCHOICE_STATE) };
                 }
                 match &update.attributes {
                     None => Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: None },
