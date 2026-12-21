@@ -29,6 +29,8 @@ const HASH_LANES: usize = 64;
 const SCAN_WEIGHT: usize = 48;
 const ACCOUNT_TOP: usize = 1;
 const ACCOUNT_LANE_MIN: usize = 64;
+const STORAGE_TOP: usize = 1;
+const STORAGE_SPLIT_MIN: usize = 32;
 const ACCOUNT_BATCH: usize = 1 << 16;
 const NO_CHANGE: usize = 0xffff_ffff_ffff_ffff;
 const UNLIMITED: u64 = 0xffff_ffff_ffff_ffff;
@@ -161,6 +163,7 @@ pub struct Stats {
     pub hint_nanos: u64,
     pub settle_nanos: u64,
     pub account_lanes: u64,
+    pub storage_lanes: u64,
 }
 
 impl Stats {
@@ -184,6 +187,7 @@ impl Stats {
             hint_nanos: 0,
             settle_nanos: 0,
             account_lanes: 0,
+            storage_lanes: 0,
         }
     }
 }
@@ -801,7 +805,7 @@ impl Core {
             weight += if scan { SCAN_WEIGHT } else { old.len() } + at - low;
             items.push(SlotWork { prefix, key, old, scan, low: base + low, high: base + at });
         }
-        Ok(TrieWork { entry, account: *account_key, id: state.id, depth, count: state.count, weight, items })
+        Ok(TrieWork { entry, account: *account_key, id: state.id, depth, top: 0, count: state.count, weight, items })
     }
 
     fn ensure_pool(&mut self, lanes: usize) {
@@ -846,6 +850,44 @@ impl Core {
         }
         Ok((root, fresh))
     }
+}
+
+fn split_storage(work: &mut [TrieWork], lanes: usize) -> (Vec<TrieWork>, Vec<usize>, Vec<bool>) {
+    let mut parts: Vec<TrieWork> = Vec::new();
+    let mut origin: Vec<usize> = Vec::new();
+    let mut split: Vec<bool> = Vec::new();
+    let mut index = 0usize;
+    while index < work.len() {
+        let task = &mut work[index];
+        let items = std::mem::take(&mut task.items);
+        if lanes < 2 || task.depth <= STORAGE_TOP || items.len() < STORAGE_SPLIT_MIN {
+            parts.push(TrieWork { entry: task.entry, account: task.account, id: task.id, depth: task.depth, top: 0, count: task.count, weight: task.weight, items });
+            origin.push(index);
+            split.push(false);
+            index += 1;
+            continue;
+        }
+        let shift = 4 * (task.depth - STORAGE_TOP) as u32;
+        let target = (items.len() + lanes - 1) / lanes;
+        let groups: Vec<usize> = items.iter().map(|item| item.prefix >> shift).collect();
+        let mut current: Vec<SlotWork<U256>> = Vec::new();
+        let mut weight = 0usize;
+        let mut at = 0usize;
+        for item in items.into_iter() {
+            weight += if item.scan { SCAN_WEIGHT } else { item.old.len() } + item.high - item.low;
+            current.push(item);
+            at += 1;
+            let boundary = at == groups.len() || groups[at] != groups[at - 1];
+            if boundary && (current.len() >= target || at == groups.len()) {
+                parts.push(TrieWork { entry: task.entry, account: task.account, id: task.id, depth: task.depth, top: STORAGE_TOP, count: task.count, weight, items: std::mem::take(&mut current) });
+                origin.push(index);
+                weight = 0;
+            }
+        }
+        split.push(true);
+        index += 1;
+    }
+    (parts, origin, split)
 }
 
 fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &Store, batch: &Batch, count: usize) -> Result<Vec<(usize, Done)>, Error> {
@@ -1513,6 +1555,42 @@ impl RootState {
         Ok(Some((root, fresh)))
     }
 
+    fn join_storage(&mut self, task: &TrieWork, parts: Vec<TrieDone<U256>>) -> TrieDone<U256> {
+        let mut combined: TrieDone<U256> = TrieDone::new();
+        for part in parts.iter() {
+            if part.miss.is_some() {
+                combined.miss = part.miss;
+                return combined;
+            }
+        }
+        for part in parts.iter() {
+            if part.error.is_some() {
+                combined.error = part.error;
+                return combined;
+            }
+        }
+        if parts.iter().any(|part| part.chained) {
+            combined.chained = true;
+            return combined;
+        }
+        let mut joined = join_tops(&mut self.core.lane, self.core.frontier.reader(task.id), parts.as_slice(), task.depth, STORAGE_TOP);
+        if joined.error.is_some() || joined.chained {
+            combined.error = joined.error;
+            combined.chained = joined.chained;
+            return combined;
+        }
+        for part in parts.into_iter() {
+            joined.fresh.extend(part.fresh);
+            joined.before += part.before;
+            joined.after += part.after;
+            joined.hashed += part.hashed;
+            joined.nodes += part.nodes;
+            joined.scanned += part.scanned;
+        }
+        self.core.stats.storage_lanes += 1;
+        joined
+    }
+
     fn settle_prefetches(&mut self, store: &mut Store) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         while stored(store.prefetch_poll(true))? > 0 {}
@@ -1522,23 +1600,44 @@ impl RootState {
 
     fn run_lanes(&mut self, store: &mut Store, changes: &ChangeSet, overlay: &mut [AccountOverlay], mut work: Vec<TrieWork>) -> Result<(), Error> {
         work.sort_by(|left, right| right.weight.cmp(&left.weight));
-        if work.len() > 1 {
-            self.core.ensure_pool(self.config.root_lanes);
+        let lanes = self.config.root_lanes;
+        let (parts, origin, split) = split_storage(&mut work, lanes);
+        if parts.len() > 1 {
+            self.core.ensure_pool(lanes);
         }
         let slots = changes.slots.as_slice();
         self.settle_prefetches(store)?;
         let outcome = {
             let frontier = &self.core.frontier;
-            let readers: Vec<coil::frontier::TrieRead> = work.iter().map(|task| frontier.reader(task.id)).collect();
-            let batch = Batch::Storage { readers: readers.as_slice(), slots, work: work.as_slice() };
-            run_batch(&mut self.core.pool, &mut self.core.lane, store, &batch, work.len())
+            let readers: Vec<coil::frontier::TrieRead> = parts.iter().map(|task| frontier.reader(task.id)).collect();
+            let batch = Batch::Storage { readers: readers.as_slice(), slots, work: parts.as_slice() };
+            run_batch(&mut self.core.pool, &mut self.core.lane, store, &batch, parts.len())
         };
-        let mut results: Vec<(usize, TrieDone<U256>)> = Vec::with_capacity(work.len());
-        for (at, done) in outcome?.into_iter() {
+        let mut gathered: Vec<Vec<TrieDone<U256>>> = Vec::with_capacity(work.len());
+        while gathered.len() < work.len() {
+            gathered.push(Vec::new());
+        }
+        let outcome = outcome?;
+        for (at, done) in outcome.into_iter() {
             match done {
-                Done::Storage(done) => results.push((at, done)),
+                Done::Storage(done) => gathered[origin[at]].push(done),
                 Done::Accounts(_) => return Err(Error::Corrupt),
             }
+        }
+        for (part, index) in parts.into_iter().zip(origin.iter()) {
+            work[*index].items.extend(part.items);
+        }
+        let mut results: Vec<(usize, TrieDone<U256>)> = Vec::with_capacity(work.len());
+        for (index, mut pieces) in gathered.into_iter().enumerate() {
+            if !split[index] {
+                match pieces.pop() {
+                    Some(done) => results.push((index, done)),
+                    None => return Err(Error::Corrupt),
+                }
+                continue;
+            }
+            let joined = self.join_storage(&work[index], pieces);
+            results.push((index, joined));
         }
         let mut position = 0usize;
         while position < results.len() {

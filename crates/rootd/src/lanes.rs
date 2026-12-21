@@ -218,6 +218,7 @@ pub struct TrieWork {
     pub account: [u8; 32],
     pub id: u32,
     pub depth: usize,
+    pub top: usize,
     pub count: u64,
     pub weight: usize,
     pub items: Vec<SlotWork<U256>>,
@@ -253,7 +254,7 @@ pub struct TrieDone<V: LeafValue> {
 }
 
 impl<V: LeafValue> TrieDone<V> {
-    fn new() -> TrieDone<V> {
+    pub fn new() -> TrieDone<V> {
         TrieDone { writes: Vec::new(), ranges: [(0usize, 0usize); MAX_DEPTH + 1], fresh: Vec::new(), before: 0, after: 0, hashed: 0, nodes: 0, error: None, chained: false, scanned: 0, miss: None, overlay: Vec::new() }
     }
 }
@@ -512,7 +513,7 @@ pub fn run_trie(lane: &mut Lane, reader: TrieRead, store: &StoreRead, slots: &[S
     let mut view = View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] };
     view.ranges[depth] = (0, writes.len());
     parents(lane, &writes, view.ranges[depth]);
-    if !climb(lane, &mut view, &mut writes, depth, depth - 1, 0, &mut done) {
+    if !climb(lane, &mut view, &mut writes, depth, depth - 1, work.top, &mut done) {
         return done;
     }
     done.ranges = view.ranges;
@@ -557,7 +558,7 @@ pub fn run_accounts(lane: &mut Lane, reader: TrieRead, store: &StoreRead, depth:
     done
 }
 
-pub fn join_tops(lane: &mut Lane, reader: TrieRead, parts: &[TrieDone<AccountValue>], depth: usize, top: usize) -> TrieDone<AccountValue> {
+pub fn join_tops<V: LeafValue>(lane: &mut Lane, reader: TrieRead, parts: &[TrieDone<V>], depth: usize, top: usize) -> TrieDone<V> {
     let mut done = TrieDone::new();
     let mut writes: Vec<Write> = Vec::new();
     let mut view = View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] };

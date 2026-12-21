@@ -551,6 +551,12 @@ fn parallel_lanes_reach_the_serial_roots_with_identical_work() {
             seen.push(harness.state.root());
             round += 1;
         }
+        round = 0;
+        while round < 6 {
+            harness.block(0, 2, 0, 10, 500, 60);
+            seen.push(harness.state.root());
+            round += 1;
+        }
         runs.push(harness.state.stats());
         roots.push(seen);
         harness.rebuild_matches();
@@ -565,6 +571,8 @@ fn parallel_lanes_reach_the_serial_roots_with_identical_work() {
     assert_eq!(serial.memo_hits, lanes.memo_hits);
     assert_eq!(serial.account_lanes, 0);
     assert!(lanes.account_lanes > 0);
+    assert_eq!(serial.storage_lanes, 0);
+    assert!(lanes.storage_lanes > 0);
 }
 
 #[test]
