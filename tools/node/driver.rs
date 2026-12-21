@@ -1173,6 +1173,71 @@ fn seal_roots(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<
     Ok((state_root, withdrawals_root, rooted))
 }
 
+fn print_run_stats(run: &CoilRun) {
+    println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
+    println!("F\tcode_cache\tentries={} hits={} misses={}", run.codes.len(), run.codes.hits, run.codes.misses);
+    println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
+    let rs = run.roots.stats();
+    println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
+    println!("F\texec_misses\taccount_present={} account_absent={} slot_nonzero={} slot_zero={} code={}", run.miss_kinds[0], run.miss_kinds[1], run.miss_kinds[2], run.miss_kinds[3], run.miss_kinds[4]);
+    let mp = &run.profile;
+    println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
+    let ps = run.parked.stats();
+    println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds);
+    let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, u8), &u64)> = run.conflicts.iter().collect();
+    tally.sort_by(|left, right| right.1.cmp(left.1));
+    let names = ["read", "rmw", "guard", "tainted"];
+    let mut by_class = [[0u64; 4]; 4];
+    for ((_, slot, fields, class), count) in run.conflicts.iter() {
+        let kind = match slot {
+            Some(_) => 0,
+            None => {
+                if (fields & 2) != 0 {
+                    1
+                } else if (fields & 1) != 0 {
+                    2
+                } else {
+                    3
+                }
+            }
+        };
+        by_class[*class as usize][kind] += *count;
+    }
+    let total: u64 = run.conflicts.values().sum();
+    println!("F\tconflicts\ttotal={} keys={}", total, run.conflicts.len());
+    for class in 0..4 {
+        println!("F\tconflict_class\t{}\tslot={}\tnonce={}\tbalance={}\tother={}", names[class], by_class[class][0], by_class[class][1], by_class[class][2], by_class[class][3]);
+    }
+    for ((address, slot, fields, class), count) in tally.iter().filter(|(key, _)| key.3 != 3).take(25) {
+        let slot = match slot {
+            Some(slot) => hex(slot),
+            None => "-".to_string(),
+        };
+        println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
+    }
+    println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
+    println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes);
+    println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
+    println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
+    println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
+    let mut mix = [0u64; 4];
+    let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
+    for (_, counts) in ranked.iter() {
+        let mut kind = 0usize;
+        while kind < 4 {
+            mix[kind] += counts[kind];
+            kind += 1;
+        }
+    }
+    let sieve = run.store.sieve_stats();
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages);
+    println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
+    ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
+    for (address, counts) in ranked.iter().take(25) {
+        println!("F\tmiss_top\t0x{}\tslots={}\tzero_slots={}\taccount={}", hex(address), counts[2], counts[3], counts[0] + counts[1]);
+    }
+}
+
 fn seal_roots_applied(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<(B256, B256, u64, B256, coil::ChangeSet), String> {
     let mut changes = coil::ChangeSet::new();
     if let Err(error) = follow::changes_from_diff(state, &mut changes) {
@@ -1908,6 +1973,10 @@ fn main() {
             println!("E\tunseal_error\t{}", error);
         }
         server.shutdown();
+        drop(serving);
+        if let Some(run) = coil_run.as_ref() {
+            print_run_stats(run);
+        }
         println!("F\tengine\tdone");
         return;
     }
@@ -2405,68 +2474,7 @@ fn main() {
         println!("F\tsync_mgas_per_s\t{:.1}", gas as f64 * 1e3 / sync_nanos as f64);
     }
     if let Some(run) = coil_run.as_mut() {
-        println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
-        println!("F\tcode_cache\tentries={} hits={} misses={}", run.codes.len(), run.codes.hits, run.codes.misses);
-        println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
-        let rs = run.roots.stats();
-        println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
-        println!("F\texec_misses\taccount_present={} account_absent={} slot_nonzero={} slot_zero={} code={}", run.miss_kinds[0], run.miss_kinds[1], run.miss_kinds[2], run.miss_kinds[3], run.miss_kinds[4]);
-        let mp = &run.profile;
-        println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
-        let ps = run.parked.stats();
-        println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds);
-        let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, u8), &u64)> = run.conflicts.iter().collect();
-        tally.sort_by(|left, right| right.1.cmp(left.1));
-        let names = ["read", "rmw", "guard", "tainted"];
-        let mut by_class = [[0u64; 4]; 4];
-        for ((_, slot, fields, class), count) in run.conflicts.iter() {
-            let kind = match slot {
-                Some(_) => 0,
-                None => {
-                    if (fields & 2) != 0 {
-                        1
-                    } else if (fields & 1) != 0 {
-                        2
-                    } else {
-                        3
-                    }
-                }
-            };
-            by_class[*class as usize][kind] += *count;
-        }
-        let total: u64 = run.conflicts.values().sum();
-        println!("F\tconflicts\ttotal={} keys={}", total, run.conflicts.len());
-        for class in 0..4 {
-            println!("F\tconflict_class\t{}\tslot={}\tnonce={}\tbalance={}\tother={}", names[class], by_class[class][0], by_class[class][1], by_class[class][2], by_class[class][3]);
-        }
-        for ((address, slot, fields, class), count) in tally.iter().filter(|(key, _)| key.3 != 3).take(25) {
-            let slot = match slot {
-                Some(slot) => hex(slot),
-                None => "-".to_string(),
-            };
-            println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
-        }
-        println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
-        println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes);
-        println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
-        println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
-        println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
-        let mut mix = [0u64; 4];
-        let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
-        for (_, counts) in ranked.iter() {
-            let mut kind = 0usize;
-            while kind < 4 {
-                mix[kind] += counts[kind];
-                kind += 1;
-            }
-        }
-        let sieve = run.store.sieve_stats();
-        println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages);
-        println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
-        ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
-        for (address, counts) in ranked.iter().take(25) {
-            println!("F\tmiss_top\t0x{}\tslots={}\tzero_slots={}\taccount={}", hex(address), counts[2], counts[3], counts[0] + counts[1]);
-        }
+        print_run_stats(run);
         let stats = run.store.stats();
         println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_sync_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_sync_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
