@@ -77,6 +77,7 @@ pub struct Engine<'r> {
     canon: Vec<Block>,
     base: (B256, ExecHeader),
     side: HashMap<B256, Block>,
+    guessed: Vec<Vec<u8>>,
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -148,6 +149,7 @@ impl<'r> Engine<'r> {
             canon: Vec::new(),
             base,
             side: HashMap::new(),
+            guessed: Vec::new(),
         }
     }
 
@@ -295,7 +297,15 @@ impl<'r> Engine<'r> {
                 "executed"
             }
         };
-        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6);
+        let guess = if self.guessed.is_empty() {
+            "none"
+        } else if block.transactions.len() >= self.guessed.len() && self.guessed.iter().zip(block.transactions.iter()).all(|(guessed, real)| guessed == real) {
+            "exact"
+        } else {
+            "differs"
+        };
+        self.guessed.clear();
+        println!("E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\tguess\t{}", block.header.number, crate::hex(&block.hash), mode, block.transactions.len(), block.header.gas_used, (crate::now_ns() - started) as f64 / 1e6, guess);
         let mut included: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(block.transactions.len());
         for raw in block.transactions.iter() {
             included.insert(keccak::keccak256(raw));
@@ -383,6 +393,30 @@ impl<'r> Engine<'r> {
         Ok(true)
     }
 
+    fn guessed_deposits(&self, number: u64, timestamp: u64) -> Vec<Vec<u8>> {
+        let mut deposits: Vec<Vec<u8>> = Vec::with_capacity(2);
+        let next = match types::decode(self.system.as_slice()) {
+            Ok(tx) => match l1fee::parse_l1_info(tx.input()) {
+                Ok(info) if info.version != l1fee::L1InfoVersion::Bedrock && tx.input().len() >= 20 => {
+                    let mut calldata = tx.input().to_vec();
+                    calldata[12..20].copy_from_slice(&(info.sequence_number + 1).to_be_bytes());
+                    Some(derive::l1_info_deposit_tx(self.chain, calldata.as_slice(), &info.block_hash, info.sequence_number + 1, timestamp))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        deposits.push(next.unwrap_or_else(|| self.system.clone()));
+        if self.chain.is_active(chainspec::Fork::Denim, timestamp) {
+            if let Some(schedule) = self.chain.denim_schedule() {
+                if let Some(tx) = derive::base_time_deposit_tx(self.chain, number, schedule.timestamp_parts_for_block(number).1) {
+                    deposits.push(tx);
+                }
+            }
+        }
+        deposits
+    }
+
     fn next_timestamp(&self) -> u64 {
         match self.chain.denim_schedule() {
             Some(schedule) => schedule.timestamp_parts_for_block(self.head.number + 1).0,
@@ -409,7 +443,9 @@ impl<'r> Engine<'r> {
             blob_gas_used: self.head.blob_gas_used,
             extra_data: self.head.extra_data.as_slice(),
         };
-        let system: [&[u8]; 1] = [self.system.as_slice()];
+        let deposits = self.guessed_deposits(self.head.number + 1, self.next_timestamp());
+        let system: Vec<&[u8]> = deposits.iter().map(|raw| raw.as_slice()).collect();
+        self.guessed = deposits.clone();
         let attributes = builder::PayloadAttributes {
             timestamp: self.next_timestamp(),
             prev_randao: self.head.prevrandao,
