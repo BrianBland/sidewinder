@@ -1785,7 +1785,11 @@ impl Store {
             } else {
                 let mut at = s;
                 while at < end {
-                    let old = self.read_slot(&locator, &key, &slots[at].slot_key)?;
+                    let cached = if slots[at].plain { self.hot.slot(&slots[at].address, &slots[at].slot) } else { None };
+                    let old = match cached {
+                        Some(value) => value,
+                        None => self.read_slot(&locator, &key, &slots[at].slot_key)?,
+                    };
                     let new = slots[at].value;
                     if old != new {
                         if !exists_after {

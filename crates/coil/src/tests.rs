@@ -2843,3 +2843,45 @@ fn unwound_changes_restore_every_key_the_block_touched() {
     }
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn records_built_from_hot_values_unwind_to_the_committed_slots() {
+    let prefix = prefix(97);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    let holder = [0x5au8; 20];
+    let mut value = AccountValue::empty();
+    value.nonce = 1;
+    let slots: Vec<[u8; 32]> = (0..12u64).map(|slot| U256::from_u64(slot * 7 + 1).to_be_bytes()).collect();
+    let mut number = 1u64;
+    let mut history: Vec<Vec<U256>> = Vec::new();
+    while number <= 4 {
+        let mut changes = ChangeSet::new();
+        changes.set_account(&holder, &value);
+        let words: Vec<U256> = (0..slots.len() as u64).map(|slot| U256::from_u64(number * 100 + slot)).collect();
+        for (slot, word) in slots.iter().zip(words.iter()) {
+            changes.set_slot(&holder, slot, *word);
+        }
+        if number > 1 {
+            for slot in slots.iter().step_by(3) {
+                let _ = store.storage(&holder, slot).unwrap();
+            }
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        history.push(words);
+        number += 1;
+    }
+    let mut undone = 3usize;
+    while undone > 0 {
+        let _ = store.unwind().unwrap();
+        let expected = &history[undone - 1];
+        let account_key = keccak::keccak256_20(&holder);
+        for (slot, word) in slots.iter().zip(expected.iter()) {
+            assert_eq!(store.storage_hashed(&account_key, &keccak::keccak256_32(slot)).unwrap(), *word);
+            assert_eq!(store.storage(&holder, slot).unwrap(), *word);
+        }
+        undone -= 1;
+    }
+    drop(store);
+    remove_files(prefix.as_slice());
+}
