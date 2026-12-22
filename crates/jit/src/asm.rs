@@ -60,6 +60,24 @@ pub struct Code {
     pub fixups: Vec<Fixup>,
 }
 
+impl At {
+    fn extra(self) -> u8 {
+        match self {
+            At::Base { base, .. } => base >> 3,
+            At::Index { base, index, .. } => (base >> 3) | ((index >> 3) << 1),
+            At::Fixed(_) => 0,
+        }
+    }
+
+    pub fn plus(self, bytes: i32) -> At {
+        match self {
+            At::Base { base, disp } => At::Base { base, disp: disp + bytes },
+            At::Index { base, index, scale, disp } => At::Index { base, index, scale, disp: disp + bytes },
+            At::Fixed(target) => At::Fixed(target.wrapping_add(bytes as i64 as u64)),
+        }
+    }
+}
+
 pub fn small(value: u64) -> bool {
     (value as i64) >= -0x8000_0000 && (value as i64) <= 0x7fff_ffff
 }
@@ -101,12 +119,7 @@ impl Code {
     }
 
     fn rex_at(&mut self, base: u8, reg: u8, at: At) {
-        let extra = match at {
-            At::Base { base, .. } => base >> 3,
-            At::Index { base, index, .. } => (base >> 3) | ((index >> 3) << 1),
-            At::Fixed(_) => 0,
-        };
-        self.byte(0x40 | base | ((reg >> 3) << 2) | extra);
+        self.byte(0x40 | base | ((reg >> 3) << 2) | at.extra());
     }
 
     fn reg(&mut self, reg: u8, rm: u8) {
@@ -383,6 +396,45 @@ impl Code {
         self.byte(((wide as u8) << 7) | (((second ^ 15) & 15) << 3) | prefix);
     }
 
+    fn vex_short(&mut self, reg: u8, extra: u8, second: u8, prefix: u8) {
+        if extra == 0 {
+            self.byte(0xc5);
+            self.byte((((reg >> 3) ^ 1) << 7) | (((second ^ 15) & 15) << 3) | prefix);
+        } else {
+            self.vex(reg, extra, 1, false, second, prefix);
+        }
+    }
+
+    pub fn wide_zero(&mut self, to: u8) {
+        self.vex_short(to, to >> 3, to, 1);
+        self.byte(0xef);
+        self.reg(to, to);
+    }
+
+    pub fn wide_from(&mut self, to: u8, from: u8) {
+        self.vex(to, from >> 3, 1, true, 0, 1);
+        self.byte(0x6e);
+        self.reg(to, from);
+    }
+
+    pub fn wide_from_at(&mut self, to: u8, at: At) {
+        self.vex_short(to, at.extra(), 0, 2);
+        self.byte(0x7e);
+        self.at(to, at);
+    }
+
+    pub fn store_half(&mut self, at: At, from: u8) {
+        self.vex_short(from, at.extra(), 0, 2);
+        self.byte(0x7f);
+        self.at(from, at);
+    }
+
+    pub fn store_wide(&mut self, at: At, from: u8) {
+        self.vex_short(from, at.extra(), 0, 6);
+        self.byte(0x7f);
+        self.at(from, at);
+    }
+
     pub fn mulx(&mut self, high: u8, low: u8, by: u8) {
         self.vex(high, by >> 3, 2, true, low, 3);
         self.byte(0xf6);
@@ -390,12 +442,7 @@ impl Code {
     }
 
     pub fn mulx_at(&mut self, high: u8, low: u8, at: At) {
-        let extra = match at {
-            At::Base { base, .. } => base >> 3,
-            At::Index { base, index, .. } => (base >> 3) | ((index >> 3) << 1),
-            At::Fixed(_) => 0,
-        };
-        self.vex(high, extra, 2, true, low, 3);
+        self.vex(high, at.extra(), 2, true, low, 3);
         self.byte(0xf6);
         self.at(high, at);
     }

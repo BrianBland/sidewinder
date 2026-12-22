@@ -58,6 +58,8 @@ def groups():
     yield "imul", ["imul %s, %s" % (Q[a], Q[b]) for a, b in pairs]
     yield "imul_at", ["imul %s, qword ptr %s" % (Q[r], at) for r, _, at in spots]
     yield "mulx", ["mulx %s, %s, %s" % (Q[a], Q[(a + b) % 16], Q[b]) for a, b in pairs]
+    yield "wide", [line for x in range(8) for line in ["vpxor xmm%d, xmm%d, xmm%d" % (x, x, x)] + ["vmovq xmm%d, %s" % (x, Q[r]) for r in SOME]]
+    yield "wide_at", ["%s" % (form % ((x, at) if load else (at, x))) for i, (_, at) in enumerate(places()) for x in [i % 8] for load, form in [(True, "vmovq xmm%d, qword ptr %s"), (False, "vmovdqu xmmword ptr %s, xmm%d"), (False, "vmovdqu ymmword ptr %s, ymm%d")]]
     yield "mulx_at", ["mulx %s, %s, qword ptr %s" % (Q[r], Q[(r + 3) % 16], at) for r, _, at in spots]
     yield "flag", [line for a in lone for c in CONDITIONS for line in ["%sset%s %s" % ("" if a >= 4 else "rex ", c, B[a]), "%smovzx %s, %s" % ("" if a >= 4 else "rex ", D[a], B[a])]]
     yield "low_byte", ["%smovzx %s, %s" % (plain([a, b]) if b < 4 else "", D[a], B[b]) for a, b in pairs]

@@ -66,6 +66,37 @@ pub fn home_at(home: Home) -> At {
     }
 }
 
+fn store_short(code: &mut Code, at: At, word: [Option<Place>; 4], zeroed: &mut bool) -> [bool; 4] {
+    let zero = |limb: usize| word[limb] == Some(Place::Set(0));
+    if !zero(2) || !zero(3) {
+        return [false; 4];
+    }
+    let mut from = 0;
+    if zero(1) && word[0].is_some() {
+        match word[0] {
+            Some(Place::Reg(reg)) => code.wide_from(0, reg),
+            Some(Place::At(held)) => code.wide_from_at(0, held),
+            Some(Place::Set(value)) if value != 0 => {
+                code.set(R15, value);
+                code.wide_from(0, R15);
+            }
+            _ => from = 1,
+        }
+    } else {
+        from = 1;
+    }
+    if from == 1 && !*zeroed {
+        code.wide_zero(1);
+        *zeroed = true;
+    }
+    if zero(1) && word[0].is_some() {
+        code.store_wide(at, from);
+        return [true; 4];
+    }
+    code.store_half(at.plus(16), 1);
+    [false, false, true, true]
+}
+
 pub fn width(value: u64) -> u32 {
     64 - value.leading_zeros()
 }
@@ -238,10 +269,20 @@ impl Pool {
 
     pub fn hand_over(&mut self, count: usize) {
         let mut position: usize = 0;
+        let mut zeroed = false;
+        let mut done = [false; 4];
         while position < count * 4 {
             let word = self.peek((position / 4) as i32 + 1);
             let id = word[position % 4];
             let at = home_at(Home::Argument(position as u8));
+            if position % 4 == 0 {
+                let places = word.map(|id| Some(self.place(id)));
+                done = store_short(&mut self.code, at, places, &mut zeroed);
+            }
+            if done[position % 4] {
+                position += 1;
+                continue;
+            }
             match self.place(id) {
                 Place::Reg(reg) => self.code.store(at, reg),
                 Place::Set(value) if small(value) => self.code.store_set(at, value as i32),
@@ -620,6 +661,26 @@ impl Pool {
             Some(cold) => cold,
             None => &mut self.code,
         };
+        let mut zeroed = false;
+        index = if targets.is_empty() { 0 } else { count };
+        while index < count {
+            if readers[index..index + 4] == [0u16; 4] {
+                let word = [moves[index], moves[index + 1], moves[index + 2], moves[index + 3]];
+                let at = At::Base { base: RBP, disp: base + (index as i32) * 8 };
+                let done = store_short(code, at, word, &mut zeroed);
+                let mut limb: usize = 0;
+                while limb < 4 {
+                    if done[limb] {
+                        if let Some(source) = word[limb].and_then(source_of) {
+                            readers[source] -= 1;
+                        }
+                        moves[index + limb] = None;
+                    }
+                    limb += 1;
+                }
+            }
+            index += 4;
+        }
         let mut ready: Vec<usize> = Vec::with_capacity(count);
         let mut left: usize = 0;
         index = count;

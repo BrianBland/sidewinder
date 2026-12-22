@@ -66,6 +66,22 @@ fn emit(name: &str, code: &mut Code) {
         "imul" => pairs(code, |code, a, b| code.imul(a, b)),
         "imul_at" => spots(code, |code, reg, at| code.imul_at(reg, at)),
         "mulx" => pairs(code, |code, a, b| code.mulx(a, (a + b) % 16, b)),
+        "wide" => {
+            for x in 0..8u8 {
+                code.wide_zero(x);
+                for reg in SOME {
+                    code.wide_from(x, reg);
+                }
+            }
+        }
+        "wide_at" => {
+            for (index, at) in places().into_iter().enumerate() {
+                let x = (index % 8) as u8;
+                code.wide_from_at(x, at);
+                code.store_half(at, x);
+                code.store_wide(at, x);
+            }
+        }
         "mulx_at" => spots(code, |code, reg, at| code.mulx_at(reg, (reg + 3) % 16, at)),
         "test" => pairs(code, |code, a, b| code.test(a, b)),
         "low_byte" => pairs(code, |code, a, b| code.low_byte(a, b)),

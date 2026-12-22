@@ -812,7 +812,7 @@ impl<'a> Builder<'a> {
         let mut index: usize = 0;
         while index < 4 {
             let reg = self.pool.grab();
-            self.pool.code.load(reg, Builder::shifted(at, (index as i32) * 8));
+            self.pool.code.load(reg, at.plus((index as i32) * 8));
             word[index] = self.pool.bind(reg, 64);
             index += 1;
         }
@@ -1118,20 +1118,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn shifted(at: At, more: i32) -> At {
-        match at {
-            At::Base { base, disp } => At::Base { base, disp: disp + more },
-            At::Index { base, index, scale, disp } => At::Index { base, index, scale, disp: disp + more },
-            other => other,
-        }
-    }
-
     fn swapped_word(&mut self, at: At) -> Word {
         let mut word = [ZERO; 4];
         let mut index: usize = 0;
         while index < 4 {
             let reg = self.pool.grab();
-            self.pool.code.load_swapped(reg, Builder::shifted(at, 24 - (index as i32) * 8));
+            self.pool.code.load_swapped(reg, at.plus(24 - (index as i32) * 8));
             word[index] = self.pool.bind(reg, 64);
             index += 1;
         }
@@ -1212,7 +1204,7 @@ impl<'a> Builder<'a> {
         self.pool.code.load(R15, base(INPUT));
         limb = 0;
         while limb < 4 {
-            self.pool.code.load_swapped(regs[limb], Builder::shifted(at, 24 - (limb as i32) * 8));
+            self.pool.code.load_swapped(regs[limb], at.plus(24 - (limb as i32) * 8));
             limb += 1;
         }
         self.cold.aim(back, Goal::Hot(self.pool.code.len()));
@@ -1247,10 +1239,17 @@ impl<'a> Builder<'a> {
             Some(at) => at,
             None => return self.host(pc, true),
         };
+        let places = value.map(|id| self.pool.place(id));
+        let blank = places.iter().filter(|place| **place == Place::Set(0)).count() >= 2;
+        if blank {
+            self.pool.code.wide_zero(0);
+            self.pool.code.store_wide(at, 0);
+        }
         let mut index: usize = 0;
         while index < 4 {
-            let to = Builder::shifted(at, 24 - (index as i32) * 8);
-            match self.pool.place(value[index]) {
+            let to = at.plus(24 - (index as i32) * 8);
+            match places[index] {
+                Place::Set(0) if blank => {}
                 Place::Reg(reg) => self.pool.code.store_swapped(to, reg),
                 Place::At(from) => {
                     self.pool.code.load_swapped(R15, from);
