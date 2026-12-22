@@ -15,6 +15,7 @@ A map. Most of these were written by and for the agents that build sidewinder, s
 | Document | What it answers |
 |---|---|
 | [NODE.md](NODE.md) | The node's modes and flags, its output lines, following with and without L1 |
+| [RPC.md](RPC.md) | JSON-RPC while following or syncing: methods, limits, errors, and why the block path does not wait for it |
 | [BUILDER.md](BUILDER.md) | Block building and the Engine API modes, with the harnesses that drive them |
 
 ## Design, by part

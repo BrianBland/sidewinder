@@ -24,6 +24,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
   - rpc (default): lazy `eth_get*` reads at `latest` from a frozen local reth (oracle; slow, historical).
 - `--persist PREFIX` (+ `--persist-every N`, default 512): coil sync + rootd incremental frontier persist (`.fpages/.fstate/.fjournal`) + `PREFIX.hashes` (last 1100 `number hash timestamp`). Restart with the same flags resumes: rootd block from a complete `.fjournal`, else `.fstate`; coil unwound to it. `--persist-pace-mb-s R` spreads each background persist at R MB/s (0 = as fast as one write at a time); shutdown or the next persist lifts the limit. `--persist-pace-alternate 1` paces every other persist, for a paired comparison.
 - `--follow`: clnet reactor in the loop. Gossip V4 envelopes -> `follow::block_from_envelope` (header keccak == block hash) -> pending map keyed by number, candidate whose parent matches the head wins. Gaps go to elnet `start_backfill_known`; the proven tip is the lowest pending gossip block, else the time estimate head + (wall - head_ts - 2 s) * observed block rate (covers silent gossip), else peers' advertised latest.
+- `--rpc-listen [ADDR:]PORT`: JSON-RPC in `--coil` and `--genesis` mode, on its own threads (RPC.md). `rpc_service.rs` gets each committed block, rewind and checkpoint through a channel.
 - `--recover-threads N`: `node::Recovery` workers recover senders when a block arrives; execution takes them in order.
 - `--arena-gb`, `--pool-gb`: rootd arena and coil page pool sizes. `--wrap CMD`: prefix the driver (e.g. `perf record ... --`). `--cl-peer ip:port`: static clnet peer.
 - Prewarm (serial path; `--prewarm N` workers, default 8, 0 disables; `--prewarm-rounds R`, default 3): `follow::prewarm_store` simulates every non-deposit, non-transfer tx of the block in parallel against the pre-block state (`executor::Simulator` over `StoreRead`, gas price 0, journal reverted per tx). Accounts and slots read go into the coil hot cache where absent; reads that miss the pool are never recorded as absent but queued as prefetches, and the next round runs once they land. Codes come from a shared mirror filled from the store between rounds.
@@ -79,6 +80,7 @@ What was run: the import and the frontier build once each on Base mainnet at blo
 ## Commands
 ```
 python3 -I tools/node/run.py --genesis base.json --datadir D --until 10000000 --parallel 4 --quiet
+python3 -I tools/node/run.py --genesis base.json --datadir D --count 100000000 --parallel 4 --quiet --rpc-listen 8545
 python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --anchor 72131931 --count 2000 --pool-gb 4 --quiet
 python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --persist R/rootd --count 1000000 --duration 3600 --pool-gb 16 --quiet --follow
 python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --persist R/rootd --count 1000000 --duration 3600 --pool-gb 16 --quiet --follow --l1 http://127.0.0.1:8545 --l1-beacon http://127.0.0.1:5052

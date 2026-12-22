@@ -1,0 +1,87 @@
+# RPC
+
+JSON-RPC over HTTP while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads), `tools/node/history.rs` (recent blocks), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rpc` (decoding and rendering), `crates/rpcserver` (connections).
+
+## Turning it on
+```
+./sidewinder run --datadir D --rpc-listen 8545
+python3 -I tools/node/run.py --genesis base.json --datadir D --count 100000000 --rpc-listen 8545
+python3 -I tools/node/run.py --coil ... --follow --rpc-listen 8545 --rpc-sequencer http://127.0.0.1:9000
+```
+Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` bind 127.0.0.1. Any other IPv4 address has to be written out. There is no authentication and no TLS: put a proxy in front before exposing it.
+
+| flag | default | meaning |
+|---|---|---|
+| `--rpc-listen [ADDR:]PORT` | off | address to serve on |
+| `--rpc-workers N` | 4 | threads that answer requests |
+| `--rpc-history N` | 65536 | most blocks kept |
+| `--rpc-history-mb N` | 1024 | most memory for them, whichever limit comes first |
+| `--rpc-sequencer URL` | none | where `eth_sendRawTransaction` goes, `http://` only |
+| `--rpc-cors ORIGIN` | none | one allowed browser origin, or `*` |
+| `--rpc-max-body-mb N` | 5 | largest request |
+| `--rpc-max-response-mb N` | 16 | largest response, a batch counted as one |
+| `--rpc-max-batch N` | 100 | most calls in a batch |
+| `--rpc-idle-timeout S` | 30 | patience with silent and slow clients, 0 turns it off |
+
+## Methods
+| method | answered from |
+|---|---|
+| `web3_clientVersion` `net_version` `eth_chainId` | constants |
+| `eth_blockNumber` `eth_syncing` `eth_gasPrice` `eth_maxPriorityFeePerGas` | head. Syncing is an object when peers are more than 50 blocks ahead. The suggested tip is a constant 1,000,000 wei |
+| `eth_getBalance` `eth_getTransactionCount` `eth_getCode` `eth_getStorageAt` | state of the head block |
+| `eth_call` `eth_estimateGas` | state of the head block, no state overrides, at most 50M gas and never more than one transaction may use |
+| `eth_getBlockByNumber` `eth_getBlockByHash` `eth_getBlockTransactionCountByNumber` `eth_getBlockTransactionCountByHash` | history |
+| `eth_getTransactionByHash` `eth_getTransactionByBlockNumberAndIndex` `eth_getTransactionByBlockHashAndIndex` | history |
+| `eth_getTransactionReceipt` `eth_getBlockReceipts` | history |
+| `eth_getLogs` | history, at most 10,000 blocks and 10,000 logs a query. Header blooms skip blocks |
+| `eth_feeHistory` | history, at most 1,024 blocks |
+| `eth_sendRawTransaction` | forwarded to the sequencer, whose answer or error is returned. There is no local pool |
+
+Not served: `eth_getProof` (the trie belongs to the block thread and a proof would have to stop it), subscriptions and WebSocket, filters (`eth_newFilter`), `debug_*`, `trace_*`.
+
+The Engine API mode (driver flag `--http-port`) answers the same methods on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
+
+## Which blocks
+- State exists for the head block only. A state read naming another known block gives -32000 `state is only kept for the head block`. Blocks arrive every 200 ms, so ask for `latest`, not for a number read a moment ago.
+- History starts at the block the node started from, is kept in memory and is empty after a restart. A block outside it gives 4444 `pruned history unavailable`; a hash or transaction that is not in it gives `null`, because the node cannot tell a pruned one from an unknown one.
+- `pending` is `latest`. `earliest` is the oldest block in history.
+- `safe` and `finalized` need `--l1`. Until L1 has confirmed one, and always without `--l1`, blocks give `null` and state reads -32001.
+- After a start from a snapshot the first block has to arrive before `eth_call` and `eth_gasPrice` work, because the header of the start block is not stored.
+- A reorg takes effect in one step for the head and the state. For a moment history may still hold blocks above the new head.
+
+## Errors
+| code | when |
+|---|---|
+| 3 | reverted, with the revert data if there is any |
+| 4444 | block outside the history |
+| -32000 | state not available, transaction refused, sequencer unreachable |
+| -32001 | block not found |
+| -32005 | a limit: log range, log count, response size, server busy |
+| -32600 -32601 -32602 -32700 | JSON-RPC standard. A log or fee range beyond the head is -32602 |
+
+When a batch exceeds the response limit, the call that crossed it and all later ones get -32005 with their own ids.
+
+## Fields
+Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l1BaseFeeScalar` `l1BlobBaseFee` `l1BlobBaseFeeScalar` since, `operatorFeeScalar` `operatorFeeConstant` when set, `daFootprintGasScalar` and `blobGasUsed` since Jovian, `depositNonce` and `depositReceiptVersion` for deposits. Blocks with the time deposit have `timestampMs`; their transactions and logs `blockTimestampMs`.
+
+## Why the block path does not wait
+- The block thread sends each committed block into a channel and never takes a lock a reader holds. It moves the receipts, the body and the state changes instead of copying them.
+- One updater thread turns them into layers of changes on top of the last store checkpoint. Layers merge by weight, so a lookup passes a logarithmic number of them. Readers take an `Arc` of the current view and keep it for the whole request.
+- Below the layers, workers read the checkpoint's pages with `pread`. The store overwrites pages in place during a checkpoint, so every page is checked for its checksum, id and LSN. A page that is too new sends the reader to the next checkpoint; if that is newer than the request's view, the request starts again on a new view.
+- Everything is ordered by LSN, which grows with rewinds as well as with blocks.
+- Calls run in the interpreter with their own code cache. They do not use the compiled code or the table of precompile results that block execution uses, because callers could fill both and the table has locks.
+- If the updater falls 2,048 blocks behind, the block thread drops blocks for the RPC instead of queueing them. State reads then answer `state is catching up` until the next checkpoint, and the dropped blocks are missing from history.
+- Serving threads run at nice 10, the updater at nice 5.
+
+## Clients
+- 256 connections. At the limit a new one replaces the client that has been silent longest, or is closed if none has been silent for 200 ms.
+- A request has to arrive, and a response has to be taken, at 64 KiB/s or faster once the idle timeout has passed.
+- Buffers of all connections together may hold 256 MB; beyond that the largest holder is closed.
+- `eth_sendRawTransaction` has two threads of its own, 5 s to connect and 12 s in all, so a dead sequencer does not hold up reads.
+
+## Tests
+- `crates/follow/src/tail_tests.rs`: 600 random blocks with rewinds and paced background checkpoints, four readers compared with a model at every view.
+- `crates/coil`: snapshots stay exact while checkpoints overwrite the pages under them.
+- `crates/rpc`: responses captured from another Base node, receipts across the forks. `crates/rpcserver`: slow clients, many connections, memory limit.
+- Fuzzing: `rpc-body` and `http` (FUZZING.md).
+- `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks into a private store with the RPC on. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.

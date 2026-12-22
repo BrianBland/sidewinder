@@ -18,7 +18,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
 - Executes a block's transactions speculatively on several cores and commits them in order.
 - Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
-- JSON-RPC (`eth_call`, `eth_estimateGas` and the usual `eth_*` reads) in Engine API mode only.
+- JSON-RPC while following or syncing (`--rpc-listen`) and in Engine API mode: the usual `eth_*` reads, `eth_call`, logs, receipts and fee history over a window of recent blocks, state at the head only. [docs/RPC.md](docs/RPC.md)
 
 ## Evidence
 
@@ -59,7 +59,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
 - No packaged binary, no metrics endpoint.
-- JSON-RPC is served only in Engine API mode. There is no `eth_getLogs`, no `eth_getProof`, no historical state and no websockets.
+- JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
 - The JIT keeps nothing between runs.

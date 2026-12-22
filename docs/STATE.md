@@ -64,7 +64,7 @@ Details: [NET.md](NET.md).
 ## Does not work yet
 
 ### The node
-- JSON-RPC is served only in Engine API mode. No `eth_getLogs`, `eth_getProof`, historical state or websockets.
+- JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - Sync from genesis has not reached the tip of either network. From genesis only Base Sepolia has crossed the Canyon transition (block 2,106,456), and neither run has reached Ecotone.
 - Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
