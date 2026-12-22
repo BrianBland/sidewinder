@@ -521,6 +521,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         config.checkpoint_dirty_pages = checkpoint_pages;
     }
     config.backing = sysraw::PageBacking::Transparent;
+    config.till = true;
     let started = now_ns();
     let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
     store.record_relaid(true);

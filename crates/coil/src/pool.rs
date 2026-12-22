@@ -2,7 +2,8 @@ use crate::codec::{PAGE_SIZE, get_u64};
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::page;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use sysraw::{HugeArena, Mapping, PageBacking};
 use uring::layout::IORING_FSYNC_DATASYNC;
 use uring::{Config, IoVec, Ring, Sqe, iovec};
@@ -33,6 +34,7 @@ const READ_RETRIES: u8 = 8;
 
 const TRACKED_PAGES: u64 = 1 << 30;
 const LANDINGS: usize = 1024;
+const TILLED_STEP: usize = 512;
 const PAGE_TOKEN: u64 = 1 << 63;
 const LANE_TOKEN: u64 = 1 << 62;
 
@@ -112,8 +114,58 @@ enum Lane {
     Landed(i32),
 }
 
+pub struct Tilled {
+    pub ready: AtomicUsize,
+    stop: AtomicBool,
+}
+
+struct Tiller {
+    shared: Arc<Tilled>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tiller {
+    fn start(arena: usize, frames: usize) -> Option<Tiller> {
+        let shared = Arc::new(Tilled { ready: AtomicUsize::new(0), stop: AtomicBool::new(false) });
+        let theirs = Arc::clone(&shared);
+        let thread = std::thread::Builder::new().name("tiller".to_string()).spawn(move || {
+            let mut at = 0usize;
+            while at < frames && !theirs.stop.load(Ordering::Acquire) {
+                let end = (at + TILLED_STEP).min(frames);
+                while at < end {
+                    let word = (arena + at * PAGE_SIZE) as *const AtomicU64;
+                    unsafe { (&*word).store(0, Ordering::Relaxed) };
+                    at += 1;
+                }
+                theirs.ready.store(at, Ordering::Release);
+            }
+        });
+        match thread {
+            Ok(thread) => Some(Tiller { shared, thread: Some(thread) }),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for Tiller {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.tiller = None;
+    }
+}
+
 pub struct Pool {
     index: Arc<Index>,
+    tiller: Option<Tiller>,
+    fresh: usize,
     frames: usize,
     lent: bool,
     spare: Vec<u32>,
@@ -184,7 +236,7 @@ fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
 }
 
 impl Pool {
-    pub fn new(fd: i32, frames: usize, ring_entries: u32, backing: PageBacking) -> Result<Pool, Error> {
+    pub fn new(fd: i32, frames: usize, ring_entries: u32, backing: PageBacking, till: bool) -> Result<Pool, Error> {
         if frames < 8 {
             return Err(Error::PoolFull);
         }
@@ -202,8 +254,11 @@ impl Pool {
             Ok(()) => true,
             Err(_) => false,
         };
+        let tiller = if till && !fixed { Tiller::start(arena.as_ptr() as usize, frames) } else { None };
         let mut pool = Pool {
             index: Arc::new(Index::new(arena, frames)),
+            tiller,
+            fresh: 0,
             frames,
             lent: false,
             spare: Vec::new(),
@@ -705,11 +760,34 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
+    pub fn till_by_hand(&mut self, ready: usize) -> Arc<Tilled> {
+        let shared = Arc::new(Tilled { ready: AtomicUsize::new(ready), stop: AtomicBool::new(false) });
+        self.tiller = Some(Tiller { shared: Arc::clone(&shared), thread: None });
+        shared
+    }
+
+    fn tilled(&self) -> usize {
+        match &self.tiller {
+            Some(tiller) => tiller.shared.ready.load(Ordering::Acquire),
+            None => self.frames,
+        }
+    }
+
+    pub fn fallow(&self) -> usize {
+        let tilled = self.tilled();
+        if tilled == self.frames { usize::MAX } else { tilled - self.fresh }
+    }
+
     fn evict(&mut self) -> Option<usize> {
+        if self.fresh < self.tilled() {
+            self.fresh += 1;
+            return Some(self.fresh - 1);
+        }
         let mut steps = 0usize;
-        while steps < self.frames * 2 {
+        while steps < self.fresh * 2 {
             let frame = self.hand;
-            self.hand = if frame + 1 == self.frames { 0 } else { frame + 1 };
+            self.hand = if frame + 1 == self.fresh { 0 } else { frame + 1 };
             steps += 1;
             let state = self.flags(frame);
             if state & (DIRTY | LOADING | STICKY | SPARE) != 0 {
@@ -740,10 +818,13 @@ impl Pool {
             if let Some(frame) = self.evict() {
                 return Ok(frame);
             }
-            if self.reads_inflight == 0 {
+            if self.reads_inflight > 0 {
+                self.drain(1)?;
+            } else if self.fresh < self.frames {
+                std::thread::yield_now();
+            } else {
                 return Err(Error::PoolFull);
             }
-            self.drain(1)?;
         }
     }
 

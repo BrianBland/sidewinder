@@ -55,6 +55,7 @@ pub struct Config {
     pub pool_pages: usize,
     pub ring_entries: u32,
     pub backing: PageBacking,
+    pub till: bool,
     pub direct_io: bool,
     pub account_bits: u8,
     pub small_bits: u8,
@@ -78,6 +79,7 @@ impl Config {
             pool_pages: 1 << 18,
             ring_entries: 256,
             backing: PageBacking::Huge1G,
+            till: false,
             direct_io: true,
             account_bits: 16,
             small_bits: 12,
@@ -1059,7 +1061,7 @@ impl Store {
         let opened_files = sys::time::monotonic_nanos();
         let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code, Some(own_index.as_slice()), base_index)?;
         let code_done = sys::time::monotonic_nanos();
-        let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing)?;
+        let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing, config.till)?;
         let pool_done = sys::time::monotonic_nanos();
         let mut cover_loaded = false;
         if files.base_pages >= 0 {
@@ -3086,6 +3088,10 @@ impl Store {
             if started >= limit {
                 break;
             }
+            while self.pool.fallow() == 0 {
+                self.pool.drain(0)?;
+                std::thread::yield_now();
+            }
             self.pool.prefetch(*page)?;
             started += 1;
         }
@@ -3095,9 +3101,14 @@ impl Store {
         Ok(started)
     }
 
+    #[cfg(test)]
+    pub fn till_by_hand(&mut self, ready: usize) -> std::sync::Arc<crate::pool::Tilled> {
+        self.pool.till_by_hand(ready)
+    }
+
     pub fn prewarm_trickle(&mut self, pages: &[u64], inflight: u32) -> Result<usize, Error> {
         let mut used = 0usize;
-        while used < pages.len() && self.pool.reads_inflight() < inflight {
+        while used < pages.len() && self.pool.reads_inflight() < inflight && self.pool.fallow() > 2 * SPARE_FRAMES {
             self.pool.prefetch(pages[used])?;
             used += 1;
         }

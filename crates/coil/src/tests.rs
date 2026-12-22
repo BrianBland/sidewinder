@@ -60,7 +60,12 @@ fn fresh_prefix() -> Vec<u8> {
     prefix(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+static TAGS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
 fn prefix(tag: u32) -> Vec<u8> {
+    let mut tags = TAGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(!tags.contains(&tag), "two tests write to the files of tag {tag}");
+    tags.push(tag);
     format!("/tmp/coil-test-{}-{}", sys::thread::getpid(), tag).into_bytes()
 }
 
@@ -2283,6 +2288,76 @@ fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
 }
 
 #[test]
+fn a_pool_that_tills_its_memory_ahead_keeps_every_page_while_frames_are_left() {
+    let path = prefix(989);
+    remove_files(path.as_slice());
+    let mut rng = Rng(995);
+    let mut config = small_config();
+    config.account_bits = 12;
+    config.pool_pages = 1 << 13;
+    config.wal_segment_bytes = 4 << 20;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut accounts: Vec<([u8; 32], AccountValue)> = Vec::new();
+    for _ in 0..20_000 {
+        let key = rng.bytes32();
+        let value = random_account(&mut rng, false);
+        changes.set_account_hashed(&key, &value);
+        accounts.push((key, value));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let pages = store.warm_pages();
+    assert!(pages.len() > 4_000 && pages.len() < 6_000);
+    drop(store);
+    config.till = true;
+    for trickle in [false, true] {
+        let mut store = Store::open(path.as_slice(), config).unwrap();
+        store.reset_stats();
+        let mut at = 0usize;
+        while at < pages.len() {
+            at += if trickle { store.prewarm_trickle(&pages[at..], 16).unwrap() } else { store.prewarm(pages.as_slice()).unwrap() };
+        }
+        while store.prefetch_poll(true).unwrap() > 0 {}
+        assert_eq!(store.stats().page_evictions, 0);
+        for (key, value) in accounts.iter() {
+            assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
+        }
+        assert_eq!((store.stats().page_misses, store.stats().page_evictions), (0, 0));
+    }
+    config.till = false;
+    let mut store = Store::open(path.as_slice(), config).unwrap();
+    store.reset_stats();
+    let tilled = store.till_by_hand(700);
+    assert_eq!(store.prewarm_trickle(pages.as_slice(), 16).unwrap(), 0);
+    for (key, value) in accounts.iter() {
+        assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
+    }
+    let held = store.stats();
+    assert!(held.page_misses - held.page_evictions <= 700, "{} loads and {} evictions in 700 frames", held.page_misses, held.page_evictions);
+    tilled.ready.store(config.pool_pages, std::sync::atomic::Ordering::Release);
+    for (key, value) in accounts.iter().chain(accounts.iter()) {
+        assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
+    }
+    assert_eq!(store.stats().page_evictions, held.page_evictions);
+    drop(store);
+    let mut store = Store::open(path.as_slice(), config).unwrap();
+    store.reset_stats();
+    let tilled = store.till_by_hand(700);
+    let growing = std::thread::spawn(move || {
+        for frames in (700..=(1usize << 13)).step_by(100).chain([1usize << 13]) {
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            tilled.ready.store(frames, std::sync::atomic::Ordering::Release);
+        }
+    });
+    assert_eq!(store.prewarm(pages.as_slice()).unwrap(), pages.len());
+    growing.join().unwrap();
+    assert_eq!(store.stats().page_evictions, 0);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
 fn relaid_lists_exactly_the_accounts_whose_storage_layout_changed() {
     let path = prefix(994);
     remove_files(path.as_slice());
@@ -3480,7 +3555,7 @@ fn pages_changed_dropped_or_replaced_while_a_checkpoint_copies_are_kept_as_they_
     let mut path = name.clone();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(fd, 64, 8, PageBacking::Base).unwrap();
+    let mut pool = crate::pool::Pool::new(fd, 64, 8, PageBacking::Base, false).unwrap();
     let pages: Vec<u64> = (0..40u64).map(|index| (index * 7919) % 5000 + 1).collect();
     for page in pages.iter() {
         let frame = pool.create(*page).unwrap();
