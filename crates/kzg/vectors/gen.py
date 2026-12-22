@@ -275,6 +275,35 @@ def rs_array(data):
     return "[" + ", ".join("0x%02x" % b for b in data) + "]"
 
 
+def fixed_lines(q):
+    point = q
+    for bit in bin(-bls.X)[3:]:
+        for doubling in range(1, -int(bit), -1):
+            x, y = point
+            if doubling:
+                slope = F2.mul(F2.mul(F2.small(3), F2.mul(x, x)), F2.inv(F2.add(y, y)))
+                point = bls.ec_double(F2, point)
+            else:
+                slope = F2.mul(F2.sub(q[1], y), F2.inv(F2.sub(q[0], x)))
+                point = bls.ec_add(F2, point, q)
+            yield F2.sub(F2.mul(slope, x), y), F2.neg(slope)
+    assert point == bls.ec_mul(F2, -bls.X, q)
+
+
+def emit_lines():
+    points = [bls.ec_neg(F2, bls.G2_GENERATOR), TAU_G2]
+    pairs = list(zip(*(fixed_lines(q) for q in points), strict=True))
+    assert len(pairs) == 68
+    out = ["use bls12_381::fp::Fp;", "use bls12_381::fp2::Fp2;", "",
+           "pub static LINES: [[[Fp2; 2]; 2]; 68] = ["]
+    for pair in pairs:
+        out.append("    [")
+        for intercept, slope in pair:
+            out.append("        [%s, %s]," % (bls.rs_fp2(intercept), bls.rs_fp2(slope)))
+        out.append("    ],")
+    return "\n".join(out + ["];", ""])
+
+
 def emit_constants():
     out = [
         "use bls12_381::fp::Fp;",
@@ -355,6 +384,8 @@ def check_rpc(url, cases):
 
 def main():
     cases = precompile_cases()
+    with open(os.path.join(HERE, "..", "src", "lines.rs"), "w") as f:
+        f.write(emit_lines())
     with open(os.path.join(HERE, "..", "src", "constants.rs"), "w") as f:
         f.write(emit_constants())
     with open(os.path.join(HERE, "..", "src", "vectors.rs"), "w") as f:

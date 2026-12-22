@@ -60,12 +60,10 @@ pub fn fp6_mul_fp2(a: &Fp6, b: &Fp2) -> Fp6 {
 pub fn fp6_mul_by_01(a: &Fp6, b0: &Fp2, b1: &Fp2) -> Fp6 {
     let v0 = fp2_mul(&a.c0, b0);
     let v1 = fp2_mul(&a.c1, b1);
-    let cross12 = fp2_mul(&fp2_add(&a.c1, &a.c2), b1);
-    let cross01 = fp2_mul(&fp2_add(&a.c0, &a.c1), &fp2_add(b0, b1));
-    let cross02 = fp2_mul(&fp2_add(&a.c0, &a.c2), b0);
-    let c0 = fp2_add(&v0, &fp2_mul_xi(&fp2_sub(&cross12, &v1)));
-    let c1 = fp2_sub(&fp2_sub(&cross01, &v0), &v1);
-    let c2 = fp2_add(&fp2_sub(&cross02, &v0), &v1);
+    let cross = fp2_mul(&fp2_add(&a.c0, &a.c1), &fp2_add(b0, b1));
+    let c0 = fp2_add(&v0, &fp2_mul_xi(&fp2_mul(&a.c2, b1)));
+    let c1 = fp2_sub(&fp2_sub(&cross, &v0), &v1);
+    let c2 = fp2_add(&fp2_mul(&a.c2, b0), &v1);
     Fp6 { c0, c1, c2 }
 }
 

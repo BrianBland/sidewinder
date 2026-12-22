@@ -152,3 +152,148 @@ fn field_arithmetic_matches_oracle() {
         index += 1;
     }
 }
+
+#[test]
+fn batch_errors_keep_input_order() {
+    let mut i = 0;
+    let mut count = 0;
+    while i < PAIRING_CASES.len() {
+        let (_, input, _, status) = PAIRING_CASES[i];
+        if input.len() == 192 && status != STATUS_OK {
+            let mut data = [0u8; 1536];
+            data[192..384].copy_from_slice(input);
+            data[384..416].copy_from_slice(&[255u8; 32]);
+            assert!(pairing_result_matches(ecpairing(&data), 0, status));
+            count += 1;
+        }
+        i += 1;
+    }
+    assert!(count > 10);
+}
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn packed_miller_matches_scalar_for_full_batches_and_tail() {
+    use crate::g1::g1_decode;
+    use crate::g2::g2_decode;
+    use crate::pairing::{miller_pair, multi_miller_loop};
+    let mut pairs = Vec::new();
+    let mut data = Vec::new();
+    for &(_, input, _, status) in PAIRING_CASES {
+        if status != STATUS_OK {
+            continue;
+        }
+        for bytes in input.chunks_exact(192) {
+            let p = g1_decode(&bytes[..64]).unwrap();
+            let q = g2_decode(&bytes[64..]).unwrap();
+            if !p.infinity && !q.infinity {
+                pairs.push(miller_pair(&p, &q));
+                data.extend_from_slice(bytes);
+            }
+        }
+    }
+    for n in [3, 4, 7, 8, 9, 16, 17] {
+        let mut decoded = Vec::new();
+        for chunk in data[..n * 192].chunks(1536) {
+            assert!(crate::batch::decode(chunk, &mut decoded));
+        }
+        decoded.extend_from_slice(&pairs[decoded.len()..n]);
+        let a = multi_miller_loop(&mut pairs[..n].to_vec());
+        let b = crate::lanes::miller(&mut decoded);
+        assert!(crate::fp6::fp6_eq(&a.c0, &b.c0));
+        assert!(crate::fp6::fp6_eq(&a.c1, &b.c1));
+    }
+}
+
+#[test]
+fn loose_products_at_twice_the_modulus() {
+    use crate::fp::{Fp, fp_add_loose, fp_eq, portable_mul, FP_ZERO};
+    let mut limbs = crate::constants::FP_MODULUS;
+    limbs[0] -= 1;
+    let high = Fp(limbs);
+    let loose = fp_add_loose(&high, &high);
+    let canonical = fp_add(&high, &high);
+    let expected = portable_mul(&canonical, &canonical);
+    assert!(fp_eq(&fp_mul(&loose, &loose), &expected));
+    assert!(fp_eq(&portable_mul(&loose, &loose), &expected));
+    assert!(fp_eq(&fp_mul(&loose, &FP_ZERO), &FP_ZERO));
+    assert!(fp_eq(&fp_mul(&high, &crate::fp::fp_inv(&high)), &crate::constants::FP_ONE));
+}
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn independent_lanes_and_montgomery_bounds() {
+    use crate::fp::{Fp, fp_add_loose, fp_eq, portable_mul, FP_ZERO};
+    use crate::ifma::{Wide, Field};
+    let mut limbs = crate::constants::FP_MODULUS;
+    limbs[0] -= 1;
+    let high = Fp(limbs);
+    let mut words = [FP_ZERO; 8];
+    words[1] = crate::constants::FP_ONE;
+    words[2] = high;
+    for i in 3..8 {
+        words[i] = fp_add(&words[i-1], &words[i-2]);
+    }
+    for _ in 0..64 {
+        let left = Wide::pack(words);
+        let mut others = words;
+        others.rotate_left(3);
+        let right = Wide::pack(others);
+        let (a, b) = left.pair(right, right, right);
+        let products = a.unpack();
+        let squares = b.unpack();
+        let diffs = left.sub(right).unpack();
+        for i in 0..8 {
+            assert!(fp_eq(&products[i], &portable_mul(&words[i], &others[i])));
+            assert!(fp_eq(&squares[i], &portable_mul(&others[i], &others[i])));
+            assert!(fp_eq(&diffs[i], &fp_sub(&words[i], &others[i])));
+            let sum = fp_add_loose(&words[i], &others[i]);
+            assert!(fp_eq(&fp_mul(&sum, &sum), &portable_mul(&sum, &sum)));
+            words[i] = fp_add(&squares[i], &crate::constants::FP_ONE);
+        }
+    }
+    let mut twice = fp_add_loose(&high, &high).0;
+    twice[0] += 1;
+    let mut edge = Wide::transpose([Fp(twice); 8]);
+    let mut expected = Wide::transpose([high; 8]).unpack()[0];
+    for _ in 0..1 {
+        edge = edge.twice();
+        expected = fp_add(&expected, &expected);
+    }
+    let negative = Wide::pack([FP_ZERO; 8]).sub(edge);
+    assert!(fp_eq(&edge.unpack()[0], &expected));
+    assert!(fp_eq(&negative.unpack()[0], &fp_sub(&FP_ZERO, &expected)));
+    assert!(fp_eq(&edge.mul(negative).unpack()[0], &fp_sub(&FP_ZERO, &portable_mul(&expected, &expected))));
+}
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn packed_seed_runs_match_full_squares() {
+    use crate::fp12::{fp12_conjugate, fp12_frobenius_2, fp12_inv, fp12_mul, fp12_square};
+    use crate::g1::g1_decode;
+    use crate::g2::g2_decode;
+    use crate::pairing::{miller_pair, multi_miller_loop};
+    let mut checked = 0;
+    for &(_, input, _, status) in PAIRING_CASES {
+        if status != STATUS_OK || input.len() < 192 {
+            continue;
+        }
+        let p = g1_decode(&input[..64]).unwrap();
+        let q = g2_decode(&input[64..192]).unwrap();
+        if p.infinity || q.infinity {
+            continue;
+        }
+        let f = multi_miller_loop(&mut [miller_pair(&p, &q)]);
+        let t = fp12_mul(&fp12_conjugate(&f), &fp12_inv(&f));
+        let g = fp12_mul(&fp12_frobenius_2(&t), &t);
+        let mut a = g;
+        for n in 1..10 {
+            a = fp12_square(&a);
+            let b = crate::ifma::cyclotomic_run(&g, n);
+            assert!(crate::fp6::fp6_eq(&a.c0, &b.c0));
+            assert!(crate::fp6::fp6_eq(&a.c1, &b.c1));
+        }
+        checked += 1;
+    }
+    assert!(checked > 8);
+}

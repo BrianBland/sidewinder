@@ -1,3 +1,11 @@
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod lanes;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod batch;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+mod adx;
 pub mod constants;
 pub mod fp;
 pub mod fp12;
@@ -24,11 +32,11 @@ use crate::constants::{
 use crate::fp::{fp_from_be_bytes, fp_is_zero, fp_to_be_bytes, Fp};
 use crate::fp2::{fp2_is_zero, Fp2};
 use crate::g1::{
-    g1_add_affine, g1_affine_in_subgroup, g1_affine_is_on_curve, g1_from_affine, g1_msm,
+    g1_affine_in_subgroup, g1_affine_is_on_curve, g1_subgroup_msm,
     g1_to_affine, G1Affine, G1_AFFINE_INFINITY,
 };
 use crate::g2::{
-    g2_add_affine, g2_affine_in_subgroup, g2_affine_is_on_curve, g2_from_affine, g2_msm,
+    g2_affine_in_subgroup, g2_affine_is_on_curve, g2_subgroup_msm,
     g2_to_affine, G2Affine, G2_AFFINE_INFINITY,
 };
 use crate::map::{map_fp2_to_g2, map_fp_to_g1};
@@ -298,8 +306,7 @@ pub fn g1_add_precompile(input: &[u8]) -> Option<[u8; 128]> {
         Some(point) => point,
         None => return None,
     };
-    let sum = g1_add_affine(&g1_from_affine(&left), &right);
-    Some(encode_g1(&g1_to_affine(&sum)))
+    Some(encode_g1(&crate::g1::g1_sum(&left, &right)))
 }
 
 pub fn g2_add_precompile(input: &[u8]) -> Option<[u8; 256]> {
@@ -314,8 +321,7 @@ pub fn g2_add_precompile(input: &[u8]) -> Option<[u8; 256]> {
         Some(point) => point,
         None => return None,
     };
-    let sum = g2_add_affine(&g2_from_affine(&left), &right);
-    Some(encode_g2(&g2_to_affine(&sum)))
+    Some(encode_g2(&crate::g2::g2_sum(&left, &right)))
 }
 
 pub fn g1_msm_precompile(input: &[u8]) -> Option<[u8; 128]> {
@@ -326,6 +332,24 @@ pub fn g1_msm_precompile(input: &[u8]) -> Option<[u8; 128]> {
     let mut points: Vec<G1Affine> = Vec::new();
     let mut scalars: Vec<[u8; 32]> = Vec::new();
     let mut offset: usize = 0;
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    while total - offset >= 4 * G1_MSM_ITEM_BYTES {
+        let lanes = ((total - offset) / G1_MSM_ITEM_BYTES).min(8);
+        let mut group = [G1_AFFINE_INFINITY; 8];
+        for i in 0..lanes {
+            let pos = offset + i * G1_MSM_ITEM_BYTES;
+            group[i] = decode_g1(input, pos, false)?;
+            let scalar = decode_scalar(input, pos + G1_ENCODED_BYTES);
+            if !group[i].infinity && !scalar_is_zero(&scalar) {
+                points.push(group[i]);
+                scalars.push(scalar);
+            }
+        }
+        if !batch::g1_valid(&group) {
+            return None;
+        }
+        offset += lanes * G1_MSM_ITEM_BYTES;
+    }
     while offset < total {
         let point = match decode_g1(input, offset, true) {
             Some(point) => point,
@@ -338,7 +362,7 @@ pub fn g1_msm_precompile(input: &[u8]) -> Option<[u8; 128]> {
         }
         offset += G1_MSM_ITEM_BYTES;
     }
-    let sum = g1_msm(points.as_slice(), scalars.as_slice());
+    let sum = g1_subgroup_msm(points.as_slice(), scalars.as_slice());
     Some(encode_g1(&g1_to_affine(&sum)))
 }
 
@@ -350,6 +374,24 @@ pub fn g2_msm_precompile(input: &[u8]) -> Option<[u8; 256]> {
     let mut points: Vec<G2Affine> = Vec::new();
     let mut scalars: Vec<[u8; 32]> = Vec::new();
     let mut offset: usize = 0;
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    while total - offset >= 4 * G2_MSM_ITEM_BYTES {
+        let lanes = ((total - offset) / G2_MSM_ITEM_BYTES).min(8);
+        let mut group = [G2_AFFINE_INFINITY; 8];
+        for i in 0..lanes {
+            let pos = offset + i * G2_MSM_ITEM_BYTES;
+            group[i] = decode_g2(input, pos, false)?;
+            let scalar = decode_scalar(input, pos + G2_ENCODED_BYTES);
+            if !group[i].infinity && !scalar_is_zero(&scalar) {
+                points.push(group[i]);
+                scalars.push(scalar);
+            }
+        }
+        if !batch::g2_valid(&group) {
+            return None;
+        }
+        offset += lanes * G2_MSM_ITEM_BYTES;
+    }
     while offset < total {
         let point = match decode_g2(input, offset, true) {
             Some(point) => point,
@@ -362,7 +404,7 @@ pub fn g2_msm_precompile(input: &[u8]) -> Option<[u8; 256]> {
         }
         offset += G2_MSM_ITEM_BYTES;
     }
-    let sum = g2_msm(points.as_slice(), scalars.as_slice());
+    let sum = g2_subgroup_msm(points.as_slice(), scalars.as_slice());
     Some(encode_g2(&g2_to_affine(&sum)))
 }
 
@@ -374,6 +416,25 @@ pub fn pairing_check_precompile(input: &[u8]) -> Option<[u8; 32]> {
     let mut g1_points: Vec<G1Affine> = Vec::new();
     let mut g2_points: Vec<G2Affine> = Vec::new();
     let mut offset: usize = 0;
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    while total - offset >= 4 * PAIRING_ITEM_BYTES {
+        let lanes = ((total - offset) / PAIRING_ITEM_BYTES).min(8);
+        let mut left = [G1_AFFINE_INFINITY; 8];
+        let mut right = [G2_AFFINE_INFINITY; 8];
+        for i in 0..lanes {
+            let pos = offset + i * PAIRING_ITEM_BYTES;
+            left[i] = decode_g1(input, pos, false)?;
+            right[i] = decode_g2(input, pos + G1_ENCODED_BYTES, false)?;
+            if !left[i].infinity && !right[i].infinity {
+                g1_points.push(left[i]);
+                g2_points.push(right[i]);
+            }
+        }
+        if !batch::g1_valid(&left) || !batch::g2_valid(&right) {
+            return None;
+        }
+        offset += lanes * PAIRING_ITEM_BYTES;
+    }
     while offset < total {
         let g1_point = match decode_g1(input, offset, true) {
             Some(point) => point,

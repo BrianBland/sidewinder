@@ -1,7 +1,7 @@
 use crate::constants::{BN_X, BN_X_BITS, FP_ONE, FROBENIUS_1, TWIST_B};
 use crate::fp::{fp_from_be_bytes, FP_ZERO};
 use crate::fp2::{
-    fp2_add, fp2_conjugate, fp2_double, fp2_eq, fp2_is_zero, fp2_mul, fp2_neg, fp2_square,
+    fp2_add, fp2_conjugate, fp2_double, fp2_half, fp2_eq, fp2_is_zero, fp2_mul, fp2_neg, fp2_square,
     fp2_sub, Fp2, FP2_ZERO,
 };
 use crate::Error;
@@ -36,7 +36,7 @@ fn fp2_decode(bytes: &[u8]) -> Result<Fp2, Error> {
     Ok(Fp2 { c0: real, c1: imaginary })
 }
 
-pub fn g2_decode(bytes: &[u8]) -> Result<G2Affine, Error> {
+pub fn decode_curve(bytes: &[u8]) -> Result<G2Affine, Error> {
     if bytes.len() != 128 {
         return Err(Error::InvalidLength);
     }
@@ -56,7 +56,14 @@ pub fn g2_decode(bytes: &[u8]) -> Result<G2Affine, Error> {
     if !fp2_eq(&left, &right) {
         return Err(Error::PointNotOnCurve);
     }
-    let point = G2Affine { x, y, infinity: false };
+    Ok(G2Affine { x, y, infinity: false })
+}
+
+pub fn g2_decode(bytes: &[u8]) -> Result<G2Affine, Error> {
+    let point = match decode_curve(bytes) {
+        Ok(point) => point,
+        Err(error) => return Err(error),
+    };
     if !g2_in_subgroup(&point) {
         return Err(Error::PointNotInSubgroup);
     }
@@ -98,14 +105,11 @@ pub fn g2_double(point: &G2Jacobian) -> G2Jacobian {
     let a = fp2_square(&point.x);
     let b = fp2_square(&point.y);
     let c = fp2_square(&b);
-    let x_plus_b = fp2_add(&point.x, &b);
-    let d = fp2_double(&fp2_sub(&fp2_sub(&fp2_square(&x_plus_b), &a), &c));
-    let e = fp2_add(&fp2_double(&a), &a);
-    let f = fp2_square(&e);
-    let x3 = fp2_sub(&f, &fp2_double(&d));
-    let eight_c = fp2_double(&fp2_double(&fp2_double(&c)));
-    let y3 = fp2_sub(&fp2_mul(&e, &fp2_sub(&d, &x3)), &eight_c);
-    let z3 = fp2_double(&fp2_mul(&point.y, &point.z));
+    let d = fp2_mul(&point.x, &b);
+    let e = fp2_add(&fp2_half(&a), &a);
+    let x3 = fp2_sub(&fp2_square(&e), &fp2_double(&d));
+    let y3 = fp2_sub(&fp2_mul(&e, &fp2_sub(&d, &x3)), &c);
+    let z3 = fp2_mul(&point.y, &point.z);
     G2Jacobian { x: x3, y: y3, z: z3 }
 }
 
@@ -173,9 +177,13 @@ pub fn g2_in_subgroup(point: &G2Affine) -> bool {
     }
     let base = g2_from_affine(point);
     let x_times = g2_mul_by_x(&base);
-    let psi_1 = g2_psi(&x_times);
+    check_subgroup(&base, &x_times)
+}
+
+pub fn check_subgroup(base: &G2Jacobian, x_times: &G2Jacobian) -> bool {
+    let psi_1 = g2_psi(x_times);
     let psi_2 = g2_psi(&psi_1);
-    let left = g2_add(&g2_add(&g2_add(&x_times, &base), &psi_1), &psi_2);
-    let right = g2_psi(&g2_psi(&g2_psi(&g2_double(&x_times))));
+    let left = g2_add(&g2_add(&g2_add(x_times, base), &psi_1), &psi_2);
+    let right = g2_psi(&g2_psi(&g2_psi(&g2_double(x_times))));
     g2_eq(&left, &right)
 }

@@ -1,3 +1,11 @@
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod lanes;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod batch;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+mod adx;
 mod constants;
 mod fp;
 mod fp12;
@@ -5,6 +13,7 @@ mod fp2;
 mod fp6;
 mod g1;
 mod g2;
+mod modinv;
 mod pairing;
 
 #[cfg(test)]
@@ -12,7 +21,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-use crate::g1::{g1_add, g1_decode, g1_encode, g1_from_affine, g1_mul, g1_to_affine};
+use crate::g1::{g1_sum, g1_decode, g1_encode, g1_mul, g1_to_affine};
 use crate::g2::g2_decode;
 use crate::pairing::{miller_pair, pairing_product_is_one, MillerPair};
 
@@ -78,8 +87,7 @@ pub fn ecadd(input: &[u8]) -> Result<[u8; 64], Error> {
         Ok(point) => point,
         Err(error) => return Err(error),
     };
-    let sum = g1_add(&g1_from_affine(&left), &g1_from_affine(&right));
-    Ok(g1_encode(&g1_to_affine(&sum)))
+    Ok(g1_encode(&g1_sum(&left, &right)))
 }
 
 pub fn ecmul(input: &[u8]) -> Result<[u8; 64], Error> {
@@ -117,6 +125,15 @@ pub fn ecpairing_with_rules(input: &[u8], rules: Rules) -> Result<[u8; 32], Erro
     let count = input.len() / ECPAIRING_PAIR_LEN;
     let mut pairs: Vec<MillerPair> = Vec::with_capacity(count);
     let mut index = 0;
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    while count - index >= 3 {
+        let lanes = (count - index).min(8);
+        let start = index * ECPAIRING_PAIR_LEN;
+        if !batch::decode(&input[start..start + lanes * ECPAIRING_PAIR_LEN], &mut pairs) {
+            break;
+        }
+        index += lanes;
+    }
     while index < count {
         let start = index * ECPAIRING_PAIR_LEN;
         let g1 = match g1_decode(&input[start..start + 64]) {

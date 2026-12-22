@@ -2,7 +2,14 @@ use crate::fp::Fp;
 use crate::fp2::Fp2;
 
 pub const FP_MODULUS: [u64; 4] = [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029];
-pub const FP_MODULUS_MINUS_TWO: [u64; 4] = [0x3c208c16d87cfd45, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029];
+pub const FP_R_CUBED: Fp = Fp([0xb1cd6dafda1530df, 0x62f210e6a7283db6, 0xef7f0b0c0ada0afb, 0x20fd6e902d592544]);
+pub const FP_SIGNED62: [i64; 5] = [4332616871279656263, 2163322412065040948, 361514372735272409, 1806960190875503214, 48];
+pub const FP_INVERSE62: u64 = 4048164856291499127;
+pub const GLV_BETA: Fp = Fp([0x71930c11d782e155, 0xa6bb947cffbe3323, 0xaa303344d4741444, 0x2c3b3f0d26594943]);
+pub const GLV_U: u128 = 9931322734385697763;
+pub const GLV_U_SCALED: [u64; 3] = [15644699364383830999, 2, 0];
+pub const GLV_V: u128 = 147946756881789319000765030803803410728;
+pub const GLV_V_SCALED: [u64; 3] = [8825887400277225870, 5534624963584316111, 2];
 pub const FP_MONTGOMERY_INVERSE: u64 = 0x87d20782e4866389;
 pub const FP_ONE: Fp = Fp([0xd35d438dc58f0d9d, 0x0a78eb28f5c70b3d, 0x666ea36f7879462c, 0x0e0a77c19a07df2f]);
 pub const FP_MONTGOMERY_R2: Fp = Fp([0xf32cfc5b538afa89, 0xb5e71911d44501fb, 0x47ab1eff0a417ff6, 0x06d89f71cab8351f]);
@@ -10,6 +17,7 @@ pub const CURVE_B: Fp = Fp([0x7a17caa950ad28d7, 0x1f6ac17ae15521b9, 0x334bea4e69
 pub const TWIST_B: Fp2 = Fp2 { c0: Fp([0x3bf938e377b802a8, 0x020b1b273633535d, 0x26b7edf049755260, 0x2514c6324384a86d]), c1: Fp([0x38e7ecccd1dcff67, 0x65f0b37d93ce0d3e, 0xd749d0dd22ac00aa, 0x0141b9ce4a688d4d]) };
 pub const BN_X: u64 = 0x44e992b44a6909f1;
 pub const BN_X_BITS: usize = 63;
+pub const X_WINDOW: [i8; 63] = [1, 0, 0, 0, -1, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, -7, 0, 0, 0, 7, 0, 0, 0, 0, 5, 0, 0, 0, 0, 1, 0, 0, 0, -3, 0, 0, 0, -5, 0, 0, 0, 5, 0, 0, 0, 0, 3, 0, 0, 0, -3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1];
 pub const ATE_LOOP_NAF_LEN: usize = 66;
 pub const ATE_LOOP_NAF: [u8; 66] = [0, 0, 0, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 2, 0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 2, 0, 0, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 1, 0, 2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1, 0, 2, 0, 1];
 pub const FROBENIUS_1: [Fp2; 6] = [

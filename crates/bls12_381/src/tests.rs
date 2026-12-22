@@ -426,3 +426,194 @@ fn square_roots_in_the_extension_exist_exactly_for_squares() {
     }
     assert!(found > 100 && found < 200);
 }
+
+#[test]
+fn split_scalars_match_unsplit_multiplication() {
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let mut scalars = [[0u8; 32], one, crate::constants::SCALAR_MODULUS_BE, [255u8; 32], mixed_scalar(10), mixed_scalar(15)];
+    let mut i = 0;
+    while i < 12 {
+        let a = g1_mul_u64(&g1_from_affine(&G1_GENERATOR), 37 + i);
+        let b = g2_mul_u64(&g2_from_affine(&G2_GENERATOR), 53 + i);
+        let p = g1_to_affine(&a);
+        let q = g2_to_affine(&b);
+        let mut j = 0;
+        while j < scalars.len() {
+            let scalar = scalars[j];
+            let left = crate::g1::g1_subgroup_msm(&[p], &[scalar]);
+            let right = crate::g2::g2_subgroup_msm(&[q], &[scalar]);
+            assert!(g1_eq(&left, &g1_mul_scalar(&a, &scalar)));
+            assert!(g2_eq(&right, &g2_mul_scalar(&b, &scalar)));
+            scalars[j] = mixed_scalar((i as usize) * 6 + j);
+            j += 1;
+        }
+        let opposite = [p, crate::g1::g1_affine_neg(&p), crate::g1::G1_AFFINE_INFINITY];
+        let equal = [q, q, crate::g2::G2_AFFINE_INFINITY];
+        let k = [scalars[0], scalars[0], scalars[1]];
+        assert!(g1_eq(&crate::g1::g1_subgroup_msm(&opposite, &k), &G1_INFINITY));
+        let single = g2_mul_scalar(&b, &k[0]);
+        assert!(g2_eq(&crate::g2::g2_subgroup_msm(&equal, &k), &crate::g2::g2_double(&single)));
+        i += 1;
+    }
+}
+
+#[test]
+fn full_batches_validate_even_zero_scalar_and_infinity_pairs() {
+    let mut i = 0;
+    while i < G1_MSM_CASES.len() {
+        let (input, valid, _, _) = G1_MSM_CASES[i];
+        if input.len() == 160 {
+            let mut data = [0u8; 1280];
+            data[7 * 160..].copy_from_slice(input);
+            assert!(crate::g1_msm_precompile(&data).is_some() == valid);
+            data[1248..].copy_from_slice(&[0u8; 32]);
+            assert!(crate::g1_msm_precompile(&data).is_some() == valid);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < G2_MSM_CASES.len() {
+        let (input, valid, _, _) = G2_MSM_CASES[i];
+        if input.len() == 288 {
+            let mut data = [0u8; 2304];
+            data[2 * 288..3 * 288].copy_from_slice(input);
+            assert!(crate::g2_msm_precompile(&data).is_some() == valid);
+            data[832..864].copy_from_slice(&[0u8; 32]);
+            assert!(crate::g2_msm_precompile(&data).is_some() == valid);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < PAIRING_CASES.len() {
+        let (input, valid, _, _) = PAIRING_CASES[i];
+        if input.len() == 384 {
+            let mut data = [0u8; 3072];
+            data[3 * 384..4 * 384].copy_from_slice(input);
+            assert!(crate::pairing_check_precompile(&data).is_some() == valid);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn packed_miller_and_cyclotomic_powers_match_scalar_towers() {
+    use crate::fp12::{fp12_eq, fp12_square};
+    use crate::pairing::{final_exponentiation, miller_loop};
+    let mut points = [G1_GENERATOR; 17];
+    let mut twists = [G2_GENERATOR; 17];
+    for i in 0..17 {
+        let k = mixed_scalar(i + 7);
+        points[i] = g1_to_affine(&g1_mul_scalar(&g1_from_affine(&G1_GENERATOR), &k));
+        twists[i] = g2_to_affine(&g2_mul_scalar(&g2_from_affine(&G2_GENERATOR), &mixed_scalar(i)));
+    }
+    assert!(crate::batch::g1_valid(points[..8].try_into().unwrap()));
+    assert!(crate::batch::g2_valid(twists[..8].try_into().unwrap()));
+    for n in [4, 5, 7, 8, 9, 16, 17] {
+        let a = final_exponentiation(&miller_loop(&points[..n], &twists[..n]));
+        let b = final_exponentiation(&crate::lanes::miller(&points[..n], &twists[..n]));
+        assert!(fp12_eq(&a, &b));
+        let mut v = a;
+        for _ in 0..32 {
+            v = fp12_square(&v);
+        }
+        assert!(fp12_eq(&v, &crate::ifma::cyclotomic_run(&a, 32)));
+    }
+}
+
+#[test]
+fn loose_products_at_twice_the_modulus() {
+    use crate::fp::{Fp, fp_add_loose, fp_eq, portable_mul, FP_ZERO};
+    let mut limbs = crate::constants::FP_MODULUS;
+    limbs[0] -= 1;
+    let high = Fp { limbs };
+    let loose = fp_add_loose(&high, &high);
+    let canonical = fp_add(&high, &high);
+    let expected = portable_mul(&canonical, &canonical);
+    assert!(fp_eq(&fp_mul(&loose, &loose), &expected));
+    assert!(fp_eq(&portable_mul(&loose, &loose), &expected));
+    assert!(fp_eq(&fp_mul(&loose, &FP_ZERO), &FP_ZERO));
+    assert!(fp_eq(&fp_mul(&high, &crate::fp::fp_inv(&high)), &crate::constants::FP_ONE));
+}
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn independent_lanes_and_montgomery_bounds() {
+    use crate::fp::{Fp, fp_add_loose, fp_eq, portable_mul, FP_ZERO};
+    use crate::ifma::{Wide, Field};
+    let mut limbs = crate::constants::FP_MODULUS;
+    limbs[0] -= 1;
+    let high = Fp { limbs };
+    let mut words = [FP_ZERO; 8];
+    words[1] = crate::constants::FP_ONE;
+    words[2] = high;
+    for i in 3..8 {
+        words[i] = fp_add(&words[i-1], &words[i-2]);
+    }
+    for _ in 0..64 {
+        let left = Wide::pack(words);
+        let mut others = words;
+        others.rotate_left(3);
+        let right = Wide::pack(others);
+        let (a, b) = left.pair(right, right, right);
+        let products = a.unpack();
+        let squares = b.unpack();
+        let diffs = left.sub(right).unpack();
+        for i in 0..8 {
+            assert!(fp_eq(&products[i], &portable_mul(&words[i], &others[i])));
+            assert!(fp_eq(&squares[i], &portable_mul(&others[i], &others[i])));
+            assert!(fp_eq(&diffs[i], &fp_sub(&words[i], &others[i])));
+            let sum = fp_add_loose(&words[i], &others[i]);
+            assert!(fp_eq(&fp_mul(&sum, &sum), &portable_mul(&sum, &sum)));
+            words[i] = fp_add(&squares[i], &crate::constants::FP_ONE);
+        }
+    }
+    let mut twice = fp_add_loose(&high, &high).limbs;
+    twice[0] += 1;
+    let mut edge = Wide::transpose([Fp { limbs: twice }; 8]);
+    let mut expected = Wide::transpose([high; 8]).unpack()[0];
+    for _ in 0..9 {
+        edge = edge.twice();
+        expected = fp_add(&expected, &expected);
+    }
+    let negative = Wide::pack([FP_ZERO; 8]).sub(edge);
+    assert!(fp_eq(&edge.unpack()[0], &expected));
+    assert!(fp_eq(&negative.unpack()[0], &fp_sub(&FP_ZERO, &expected)));
+    assert!(fp_eq(&edge.mul(negative).unpack()[0], &fp_sub(&FP_ZERO, &portable_mul(&expected, &expected))));
+}
+
+#[test]
+fn affine_buckets_handle_doubling_cancellation_and_empty_windows() {
+    let mut points = [G1_GENERATOR; 129];
+    let mut twists = [G2_GENERATOR; 129];
+    let mut scalars = [[0u8; 32]; 129];
+    let mut i = 0;
+    while i < points.len() {
+        if i % 4 == 0 {
+            points[i] = crate::g1::g1_affine_neg(&G1_GENERATOR);
+            twists[i] = crate::g2::g2_affine_neg(&G2_GENERATOR);
+        } else if i % 7 == 0 {
+            points[i] = crate::g1::G1_AFFINE_INFINITY;
+            twists[i] = crate::g2::G2_AFFINE_INFINITY;
+        } else if i % 5 == 0 {
+            points[i] = g1_to_affine(&g1_mul_u64(&g1_from_affine(&G1_GENERATOR), i as u64));
+            twists[i] = g2_to_affine(&g2_mul_u64(&g2_from_affine(&G2_GENERATOR), i as u64));
+        }
+        scalars[i][31] = 1;
+        i += 1;
+    }
+    let mut round = 0;
+    while round < 2 {
+        let a = crate::g1::g1_subgroup_msm(&points, &scalars);
+        let b = crate::g2::g2_subgroup_msm(&twists, &scalars);
+        assert!(g1_eq(&a, &g1_msm_buckets(&points, &scalars, 129, 5)));
+        assert!(g2_eq(&b, &g2_msm_buckets(&twists, &scalars, 129, 5)));
+        i = 0;
+        while i < scalars.len() {
+            scalars[i] = mixed_scalar(i);
+            i += 1;
+        }
+        round += 1;
+    }
+}

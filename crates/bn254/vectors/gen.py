@@ -939,7 +939,20 @@ def emit_constants(path):
     lines.append("use crate::fp2::Fp2;")
     lines.append("")
     lines.append("pub const FP_MODULUS: [u64; 4] = %s;" % limb_text(P))
-    lines.append("pub const FP_MODULUS_MINUS_TWO: [u64; 4] = %s;" % limb_text(P - 2))
+    lines.append("pub const FP_R_CUBED: Fp = %s;" % fp_text(MONT_R**2))
+    lines.append("pub const FP_SIGNED62: [i64; 5] = %s;" % [(P >> (62*i)) % 2**62 for i in range(5)])
+    lines.append("pub const FP_INVERSE62: u64 = %d;" % pow(P, -1, 2**62))
+    u, v = 2*X+1, 6*X**2+2*X
+    assert u*u + u*v + v*v == R and 2*u + v < 2**127
+    eigenvalue = u * pow(v, -1, R) % R
+    beta, y = g1_mul(G1, eigenvalue)
+    assert y == G1[1] and beta**3 % P == 1 and beta != 1
+    lines.append("pub const GLV_BETA: Fp = %s;" % fp_text(beta))
+    for name, value in [("U", u), ("V", v)]:
+        lines.append(f"pub const GLV_{name}: u128 = {value};")
+        reciprocal = ((value << 256) + R//2)//R
+        assert reciprocal < 2**192 and abs(reciprocal * R - (value << 256))*2 < R
+        lines.append(f"pub const GLV_{name}_SCALED: [u64; 3] = {limbs(reciprocal)[:3]};")
     lines.append("pub const FP_MONTGOMERY_INVERSE: u64 = 0x%016x;" % inv)
     lines.append("pub const FP_ONE: Fp = %s;" % fp_text(1))
     lines.append("pub const FP_MONTGOMERY_R2: Fp = %s;" % fp_text(MONT_R))
@@ -947,6 +960,13 @@ def emit_constants(path):
     lines.append("pub const TWIST_B: Fp2 = %s;" % fp2_text(TWIST_B))
     lines.append("pub const BN_X: u64 = 0x%016x;" % X)
     lines.append("pub const BN_X_BITS: usize = %d;" % X.bit_length())
+    x, window = X, []
+    while x:
+        digit = ((x+8) % 16 - 8) if x & 1 else 0
+        window.append(digit)
+        x = (x - digit) // 2
+    assert sum(d << i for i, d in enumerate(window)) == X and window[-1] > 0
+    lines.append(f"pub const X_WINDOW: [i8; {len(window)}] = {window};")
     digits = [d % 3 for d in ATE_NAF]
     lines.append("pub const ATE_LOOP_NAF_LEN: usize = %d;" % len(digits))
     lines.append("pub const ATE_LOOP_NAF: [u8; %d] = [%s];" % (len(digits), ", ".join(str(d) for d in digits)))

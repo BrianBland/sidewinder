@@ -1,4 +1,4 @@
-use crate::constants::{ATE_LOOP_NAF, ATE_LOOP_NAF_LEN, BN_X, BN_X_BITS};
+use crate::constants::{ATE_LOOP_NAF, ATE_LOOP_NAF_LEN, X_WINDOW};
 use crate::fp::Fp;
 use crate::fp12::{
     fp12_conjugate, fp12_cyclotomic_square, fp12_frobenius_1, fp12_frobenius_2,
@@ -99,13 +99,35 @@ pub fn multi_miller_loop(pairs: &mut [MillerPair]) -> Fp12 {
 }
 
 fn cyclotomic_pow_x(a: &Fp12) -> Fp12 {
-    let mut acc = *a;
-    let mut bit = BN_X_BITS - 1;
+    let squared = fp12_cyclotomic_square(a);
+    let mut odd = [*a; 4];
+    let mut i = 1;
+    while i < 4 {
+        odd[i] = fp12_mul(&odd[i - 1], &squared);
+        i += 1;
+    }
+    let mut bit = X_WINDOW.len() - 1;
+    let mut acc = odd[X_WINDOW[bit] as usize / 2];
+    let mut previous = bit;
     while bit > 0 {
         bit -= 1;
-        acc = fp12_cyclotomic_square(&acc);
-        if (BN_X >> bit) & 1 == 1 {
-            acc = fp12_mul(&acc, a);
+        let digit = X_WINDOW[bit];
+        if digit != 0 {
+            #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+            if previous - bit >= 4 {
+                acc = crate::ifma::cyclotomic_run(&acc, (previous - bit) as u32);
+                previous = bit;
+            }
+            while previous > bit {
+                acc = fp12_cyclotomic_square(&acc);
+                previous -= 1;
+            }
+            let term = odd[digit.unsigned_abs() as usize / 2];
+            if digit < 0 {
+                acc = fp12_mul(&acc, &fp12_conjugate(&term));
+            } else {
+                acc = fp12_mul(&acc, &term);
+            }
         }
     }
     acc
@@ -132,6 +154,10 @@ pub fn final_exponentiation(f: &Fp12) -> Fp12 {
 pub fn pairing_product_is_one(pairs: &mut [MillerPair]) -> bool {
     if pairs.len() == 0 {
         return true;
+    }
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    if pairs.len() >= 3 {
+        return fp12_is_one(&final_exponentiation(&crate::lanes::miller(pairs)));
     }
     let f = multi_miller_loop(pairs);
     fp12_is_one(&final_exponentiation(&f))

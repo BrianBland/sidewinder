@@ -1,6 +1,6 @@
-use crate::constants::{FP_ONE, FP_TWO_INVERSE};
+use crate::constants::FP_ONE;
 use crate::fp::{
-    fp_add, fp_double, fp_eq, fp_inv, fp_is_odd, fp_is_zero, fp_legendre, fp_mul, fp_neg,
+    fp_add, fp_add_loose, fp_half, fp_double, fp_eq, fp_inv, fp_is_odd, fp_is_zero, fp_legendre, fp_mul, fp_neg,
     fp_progenitor, fp_square, fp_sub, Fp, FP_ZERO,
 };
 
@@ -33,6 +33,10 @@ pub fn fp2_sub(a: &Fp2, b: &Fp2) -> Fp2 {
     Fp2 { c0: fp_sub(&a.c0, &b.c0), c1: fp_sub(&a.c1, &b.c1) }
 }
 
+pub fn fp2_half(a: &Fp2) -> Fp2 {
+    Fp2 { c0: fp_half(&a.c0), c1: fp_half(&a.c1) }
+}
+
 pub fn fp2_neg(a: &Fp2) -> Fp2 {
     Fp2 { c0: fp_neg(&a.c0), c1: fp_neg(&a.c1) }
 }
@@ -44,12 +48,12 @@ pub fn fp2_conjugate(a: &Fp2) -> Fp2 {
 pub fn fp2_mul(a: &Fp2, b: &Fp2) -> Fp2 {
     let low = fp_mul(&a.c0, &b.c0);
     let high = fp_mul(&a.c1, &b.c1);
-    let cross = fp_mul(&fp_add(&a.c0, &a.c1), &fp_add(&b.c0, &b.c1));
+    let cross = fp_mul(&fp_add_loose(&a.c0, &a.c1), &fp_add_loose(&b.c0, &b.c1));
     Fp2 { c0: fp_sub(&low, &high), c1: fp_sub(&fp_sub(&cross, &low), &high) }
 }
 
 pub fn fp2_square(a: &Fp2) -> Fp2 {
-    let sum = fp_add(&a.c0, &a.c1);
+    let sum = fp_add_loose(&a.c0, &a.c1);
     let difference = fp_sub(&a.c0, &a.c1);
     let product = fp_mul(&a.c0, &a.c1);
     Fp2 { c0: fp_mul(&sum, &difference), c1: fp_double(&product) }
@@ -87,20 +91,17 @@ pub fn fp2_sqrt(a: &Fp2) -> Option<Fp2> {
         return Some(Fp2 { c0: FP_ZERO, c1: root });
     }
     let norm = fp2_norm(a);
-    if fp_legendre(&norm) < 0 {
-        return None;
-    }
     let norm_root = fp_mul(&fp_progenitor(&norm), &norm);
-    let mut half = fp_mul(&fp_add(&a.c0, &norm_root), &FP_TWO_INVERSE);
-    if fp_legendre(&half) < 0 {
-        half = fp_mul(&fp_sub(&a.c0, &norm_root), &FP_TWO_INVERSE);
-    }
+    let half = fp_half(&fp_add(&a.c0, &norm_root));
     let progenitor = fp_progenitor(&half);
     let real = fp_mul(&progenitor, &half);
-    let imaginary = fp_mul(&fp_mul(&a.c1, &progenitor), &FP_TWO_INVERSE);
+    let imaginary = fp_half(&fp_mul(&a.c1, &progenitor));
     let root = Fp2 { c0: real, c1: imaginary };
-    if fp2_eq(&fp2_square(&root), a) {
+    let square = fp2_square(&root);
+    if fp2_eq(&square, a) {
         Some(root)
+    } else if fp2_eq(&fp2_neg(&square), a) {
+        Some(Fp2 { c0: fp_neg(&imaginary), c1: real })
     } else {
         None
     }

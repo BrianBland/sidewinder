@@ -25,30 +25,23 @@ fn limbs_at_least_modulus(limbs: &[u64; 6]) -> bool {
     true
 }
 
-fn limbs_minus_modulus(limbs: &[u64; 6]) -> [u64; 6] {
+#[inline(always)]
+pub(crate) fn reduce_once(limbs: [u64; 6]) -> Fp {
     let mut out = [0u64; 6];
     let mut borrow = false;
-    let mut index: usize = 0;
-    while index < 6 {
-        let (difference, next) = limbs[index].borrowing_sub(FP_MODULUS[index], borrow);
-        out[index] = difference;
+    let mut i = 0;
+    while i < 6 {
+        let (word, next) = limbs[i].borrowing_sub(FP_MODULUS[i], borrow);
+        out[i] = word;
         borrow = next;
-        index += 1;
+        i += 1;
     }
-    out
-}
-
-fn limbs_plus_modulus(limbs: &[u64; 6]) -> [u64; 6] {
-    let mut out = [0u64; 6];
-    let mut carry = false;
-    let mut index: usize = 0;
-    while index < 6 {
-        let (sum, next) = limbs[index].carrying_add(FP_MODULUS[index], carry);
-        out[index] = sum;
-        carry = next;
-        index += 1;
+    i = 0;
+    while i < 6 {
+        out[i] = if borrow { limbs[i] } else { out[i] };
+        i += 1;
     }
-    out
+    Fp { limbs: out }
 }
 
 pub fn fp_is_zero(a: &Fp) -> bool {
@@ -65,86 +58,125 @@ pub fn fp_eq(a: &Fp, b: &Fp) -> bool {
     difference == 0
 }
 
-pub fn fp_add(a: &Fp, b: &Fp) -> Fp {
+#[inline(always)]
+pub(crate) fn fp_add_loose(a: &Fp, b: &Fp) -> Fp {
     let mut out = [0u64; 6];
     let mut carry = false;
-    let mut index: usize = 0;
-    while index < 6 {
-        let (sum, next) = a.limbs[index].carrying_add(b.limbs[index], carry);
-        out[index] = sum;
+    let mut i = 0;
+    while i < 6 {
+        let (sum, next) = a.limbs[i].carrying_add(b.limbs[i], carry);
+        out[i] = sum;
         carry = next;
-        index += 1;
-    }
-    if limbs_at_least_modulus(&out) {
-        out = limbs_minus_modulus(&out);
+        i += 1;
     }
     Fp { limbs: out }
 }
 
+#[inline(always)]
+pub fn fp_add(a: &Fp, b: &Fp) -> Fp {
+    reduce_once(fp_add_loose(a, b).limbs)
+}
+
+#[inline(always)]
 pub fn fp_double(a: &Fp) -> Fp {
     fp_add(a, a)
 }
 
+#[inline(always)]
 pub fn fp_sub(a: &Fp, b: &Fp) -> Fp {
     let mut out = [0u64; 6];
     let mut borrow = false;
-    let mut index: usize = 0;
-    while index < 6 {
-        let (difference, next) = a.limbs[index].borrowing_sub(b.limbs[index], borrow);
-        out[index] = difference;
+    let mut i = 0;
+    while i < 6 {
+        let (word, next) = a.limbs[i].borrowing_sub(b.limbs[i], borrow);
+        out[i] = word;
         borrow = next;
-        index += 1;
+        i += 1;
     }
-    if borrow {
-        out = limbs_plus_modulus(&out);
+    let mask = 0u64.wrapping_sub(borrow as u64);
+    let mut carry = false;
+    i = 0;
+    while i < 6 {
+        let (word, next) = out[i].carrying_add(FP_MODULUS[i] & mask, carry);
+        out[i] = word;
+        carry = next;
+        i += 1;
     }
     Fp { limbs: out }
+}
+
+#[inline(always)]
+pub fn fp_half(a: &Fp) -> Fp {
+    let mask = 0u64.wrapping_sub(a.limbs[0] & 1);
+    let mut carry = false;
+    let mut words = [0u64; 6];
+    let mut i = 0;
+    while i < 6 {
+        let (word, next) = a.limbs[i].carrying_add(FP_MODULUS[i] & mask, carry);
+        words[i] = word;
+        carry = next;
+        i += 1;
+    }
+    i = 0;
+    while i + 1 < 6 {
+        words[i] = (words[i] >> 1) | (words[i + 1] << 63);
+        i += 1;
+    }
+    words[6 - 1] >>= 1;
+    Fp { limbs: words }
 }
 
 pub fn fp_neg(a: &Fp) -> Fp {
     fp_sub(&FP_ZERO, a)
 }
 
-pub fn fp_mul(a: &Fp, b: &Fp) -> Fp {
-    let mut acc = [0u64; 6];
-    let mut acc_high: u64 = 0;
-    let mut outer: usize = 0;
-    while outer < 6 {
-        let multiplier = b.limbs[outer];
-        let mut carry: u64 = 0;
-        let mut inner: usize = 0;
-        while inner < 6 {
-            let (low, high) = a.limbs[inner].carrying_mul_add(multiplier, acc[inner], carry);
-            acc[inner] = low;
-            carry = high;
-            inner += 1;
-        }
-        let (top, top_carry) = acc_high.carrying_add(carry, false);
-        let reducer = acc[0].wrapping_mul(FP_NEGATIVE_INVERSE);
-        let (_, first_high) = reducer.carrying_mul_add(FP_MODULUS[0], acc[0], 0);
-        carry = first_high;
-        inner = 1;
-        while inner < 6 {
-            let (low, high) = reducer.carrying_mul_add(FP_MODULUS[inner], acc[inner], carry);
-            acc[inner - 1] = low;
-            carry = high;
-            inner += 1;
-        }
-        let (last, last_carry) = top.carrying_add(carry, false);
-        acc[5] = last;
-        acc_high = 0;
-        if top_carry {
-            acc_high += 1;
-        }
-        if last_carry {
-            acc_high += 1;
-        }
-        outer += 1;
+#[inline(always)]
+fn product_loose(a: &Fp, b: &Fp) -> Fp {
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+    {
+        Fp { limbs: crate::adx::product(&a.limbs, &b.limbs) }
     }
-    if acc_high != 0 || limbs_at_least_modulus(&acc) {
-        acc = limbs_minus_modulus(&acc);
+    #[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2")))]
+    {
+        portable_product(a, b)
+    }
+}
+
+fn portable_product(a: &Fp, b: &Fp) -> Fp {
+    let mut acc = [0u64; 6];
+    let mut i = 0;
+    while i < 6 {
+        let (lo, mut hi) = a.limbs[0].carrying_mul_add(b.limbs[i], acc[0], 0);
+        let m = lo.wrapping_mul(FP_NEGATIVE_INVERSE);
+        let (_, mut upper) = m.carrying_mul_add(FP_MODULUS[0], lo, 0);
+        let mut j = 1;
+        while j < 6 {
+            let (word, next) = a.limbs[j].carrying_mul_add(b.limbs[i], acc[j], hi);
+            hi = next;
+            let (low, high) = m.carrying_mul_add(FP_MODULUS[j], word, upper);
+            acc[j - 1] = low;
+            upper = high;
+            j += 1;
+        }
+        acc[5] = hi + upper;
+        i += 1;
     }
     Fp { limbs: acc }
+}
+
+#[inline(never)]
+fn pow_product(a: &Fp, b: &Fp) -> Fp {
+    product_loose(a, b)
+}
+
+#[inline(never)]
+pub fn fp_mul(a: &Fp, b: &Fp) -> Fp {
+    reduce_once(product_loose(a, b).limbs)
+}
+
+#[cfg(test)]
+pub(crate) fn portable_mul(a: &Fp, b: &Fp) -> Fp {
+    reduce_once(portable_product(a, b).limbs)
 }
 
 pub fn fp_square(a: &Fp) -> Fp {
@@ -171,10 +203,10 @@ pub fn fp_pow(a: &Fp, exponent: &[u64; 6]) -> Fp {
 
 pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
     let mut odd = [*a; 16];
-    let squared = fp_square(a);
+    let squared = pow_product(a, a);
     let mut index: usize = 1;
     while index < 16 {
-        odd[index] = fp_mul(&odd[index - 1], &squared);
+        odd[index] = pow_product(&odd[index - 1], &squared);
         index += 1;
     }
     let mut result = FP_ONE;
@@ -183,7 +215,7 @@ pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
     while bit >= 0 {
         if (exponent[(bit / 64) as usize] >> (bit % 64)) & 1 == 0 {
             if started {
-                result = fp_square(&result);
+                result = pow_product(&result, &result);
             }
             bit -= 1;
             continue;
@@ -197,15 +229,15 @@ pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
         while at >= low {
             window = (window << 1) | ((exponent[(at / 64) as usize] >> (at % 64)) & 1) as usize;
             if started {
-                result = fp_square(&result);
+                result = pow_product(&result, &result);
             }
             at -= 1;
         }
-        result = if started { fp_mul(&result, &odd[window >> 1]) } else { odd[window >> 1] };
+        result = if started { pow_product(&result, &odd[window >> 1]) } else { odd[window >> 1] };
         started = true;
         bit = low - 1;
     }
-    result
+    reduce_once(result.limbs)
 }
 
 pub fn fp_inv(a: &Fp) -> Fp {

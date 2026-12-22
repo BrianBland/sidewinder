@@ -1,0 +1,58 @@
+
+impl Wide {
+    fn select(self, other: Self, mask: u8) -> Self {
+        Self(core::array::from_fn(|i| unsafe { _mm512_mask_blend_epi64(mask, self.0[i], other.0[i]) }))
+    }
+
+    fn reorder(self, indices: [i64; 8]) -> Self {
+        unsafe {
+            let order = core::mem::transmute::<[i64; 8], __m512i>(indices);
+            Self(self.0.map(|v| _mm512_permutexvar_epi64(order, v)))
+        }
+    }
+}
+
+impl Quad {
+    fn select(self, other: Self, mask: u8) -> Self {
+        Self(self.0.select(other.0, mask), self.1.select(other.1, mask))
+    }
+
+    fn reorder(self, indices: [i64; 8]) -> Self {
+        Self(self.0.reorder(indices), self.1.reorder(indices))
+    }
+
+    fn cyclotomic(self) -> Self {
+        let a = self.reorder([0, 1, 2, 3, 0, 1, 2, 3]);
+        let b = self.reorder([4, 5, 6, 7, 4, 5, 6, 7]);
+        let left = a.select(a.add(b), 0xf0);
+        let right = b.select(a.add(b.times_xi()), 0xf0);
+        let products = left.mul(right);
+        let ab = products.reorder([0, 1, 2, 3, 0, 1, 2, 3]);
+        let real = products.sub(ab).sub(ab.times_xi());
+        let both = real.select(ab.twice(), 0x0f);
+        let shuffled = both.reorder([4, 2, 5, 3, 0, 6, 1, 7]);
+        let scaled = shuffled.select(shuffled.times_xi(), 2);
+        let triple = scaled.twice().add(scaled);
+        let double = self.twice();
+        triple.sub(double).select(triple.add(double), 0x52)
+    }
+}
+
+pub fn cyclotomic_run(value: &crate::fp12::Fp12, count: u32) -> crate::fp12::Fp12 {
+    let zero = crate::fp2::FP2_ZERO;
+    let mut z = Quad::pack([value.c0.c0, value.c1.c0, value.c0.c1, zero,
+                            value.c1.c1, value.c0.c2, value.c1.c2, zero]);
+    let one = Wide::pack([FP_ONE; 8]);
+    for i in 0..count {
+        z = z.cyclotomic();
+        if N == 8 && i % 3 == 2 && i + 1 < count {
+            let (x, y) = z.0.pair(one, z.1, one);
+            z = Quad(x, y);
+        }
+    }
+    let out = z.unpack();
+    crate::fp12::Fp12 {
+        c0: Fp6 { c0: out[0], c1: out[2], c2: out[5] },
+        c1: Fp6 { c0: out[1], c1: out[4], c2: out[6] },
+    }
+}

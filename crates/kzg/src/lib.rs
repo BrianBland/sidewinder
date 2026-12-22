@@ -1,5 +1,6 @@
 mod blob;
 mod ceremony;
+mod lines;
 pub mod constants;
 
 #[cfg(test)]
@@ -9,18 +10,14 @@ mod vectors;
 
 use bls12_381::g1::{
     g1_add_affine, g1_affine_from_compressed, g1_affine_in_subgroup, g1_affine_neg,
-    g1_from_affine, g1_mul_scalar, g1_to_affine, G1Affine, G1_GENERATOR,
+    g1_subgroup_msm, g1_to_affine, G1Affine, G1_GENERATOR,
 };
-use bls12_381::g2::{
-    g2_add_affine, g2_affine_neg, g2_from_affine, g2_mul_scalar, g2_to_affine, G2Affine,
-    G2_GENERATOR,
-};
-use bls12_381::pairing::pairing_product_is_one;
+use bls12_381::pairing::prepared_pairing_check;
 use bls12_381::scalar::scalar_is_canonical;
 
 use crate::constants::{
     POINT_EVALUATION_GAS, POINT_EVALUATION_INPUT_BYTES, POINT_EVALUATION_RETURN,
-    TRUSTED_SETUP_TAU_G2, VERSIONED_HASH_VERSION_KZG,
+    VERSIONED_HASH_VERSION_KZG,
 };
 
 pub use crate::blob::{BlobClaim, Committer, BYTES_PER_BLOB};
@@ -56,19 +53,10 @@ pub fn verify_kzg_proof(commitment: &[u8; 48], z: &[u8; 32], y: &[u8; 32], proof
     if !scalar_is_canonical(z) || !scalar_is_canonical(y) {
         return false;
     }
-    let y_g1 = g1_to_affine(&g1_mul_scalar(&g1_from_affine(&G1_GENERATOR), y));
-    let commitment_minus_y = g1_to_affine(&g1_add_affine(
-        &g1_from_affine(&commitment_point),
-        &g1_affine_neg(&y_g1),
-    ));
-    let z_g2 = g2_to_affine(&g2_mul_scalar(&g2_from_affine(&G2_GENERATOR), z));
-    let tau_minus_z = g2_to_affine(&g2_add_affine(
-        &g2_from_affine(&TRUSTED_SETUP_TAU_G2),
-        &g2_affine_neg(&z_g2),
-    ));
-    let g1_points: [G1Affine; 2] = [commitment_minus_y, proof_point];
-    let g2_points: [G2Affine; 2] = [g2_affine_neg(&G2_GENERATOR), tau_minus_z];
-    pairing_product_is_one(g1_points.as_slice(), g2_points.as_slice())
+    let terms = [g1_affine_neg(&G1_GENERATOR), proof_point];
+    let linear = g1_subgroup_msm(&terms, &[*y, *z]);
+    let left = g1_to_affine(&g1_add_affine(&linear, &commitment_point));
+    prepared_pairing_check(&[left, proof_point], &lines::LINES)
 }
 
 pub fn point_evaluation_precompile(input: &[u8]) -> Option<[u8; 64]> {

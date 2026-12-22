@@ -1,5 +1,5 @@
 use crate::fp::{
-    fp_add, fp_double, fp_eq, fp_inv, fp_is_zero, fp_mul, fp_neg, fp_square, fp_sub, Fp, FP_ZERO,
+    fp_add, fp_add_loose, fp_half, fp_double, fp_eq, fp_inv, fp_is_zero, fp_mul, fp_neg, fp_square, fp_sub, Fp, FP_ZERO,
 };
 
 #[derive(Clone, Copy)]
@@ -30,6 +30,10 @@ pub fn fp2_sub(a: &Fp2, b: &Fp2) -> Fp2 {
     Fp2 { c0: fp_sub(&a.c0, &b.c0), c1: fp_sub(&a.c1, &b.c1) }
 }
 
+pub fn fp2_half(a: &Fp2) -> Fp2 {
+    Fp2 { c0: fp_half(&a.c0), c1: fp_half(&a.c1) }
+}
+
 pub fn fp2_neg(a: &Fp2) -> Fp2 {
     Fp2 { c0: fp_neg(&a.c0), c1: fp_neg(&a.c1) }
 }
@@ -41,12 +45,12 @@ pub fn fp2_conjugate(a: &Fp2) -> Fp2 {
 pub fn fp2_mul(a: &Fp2, b: &Fp2) -> Fp2 {
     let low = fp_mul(&a.c0, &b.c0);
     let high = fp_mul(&a.c1, &b.c1);
-    let cross = fp_mul(&fp_add(&a.c0, &a.c1), &fp_add(&b.c0, &b.c1));
+    let cross = fp_mul(&fp_add_loose(&a.c0, &a.c1), &fp_add_loose(&b.c0, &b.c1));
     Fp2 { c0: fp_sub(&low, &high), c1: fp_sub(&fp_sub(&cross, &low), &high) }
 }
 
 pub fn fp2_square(a: &Fp2) -> Fp2 {
-    let sum = fp_add(&a.c0, &a.c1);
+    let sum = fp_add_loose(&a.c0, &a.c1);
     let difference = fp_sub(&a.c0, &a.c1);
     let product = fp_mul(&a.c0, &a.c1);
     Fp2 { c0: fp_mul(&sum, &difference), c1: fp_double(&product) }
