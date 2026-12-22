@@ -1052,8 +1052,8 @@ impl<'r> Engine<'r> {
                 self.error.clear();
                 if code_hash != evm::KECCAK_EMPTY {
                     match self.run.store.code(&code_hash, &mut self.error) {
-                        Ok(_) => {}
-                        Err(_) => return Reply::Error { code: SERVER_ERROR, message: b"code read failed" },
+                        Ok(true) => {}
+                        _ => return Reply::Error { code: SERVER_ERROR, message: b"code read failed" },
                     }
                 }
                 Reply::Data(self.error.as_slice())

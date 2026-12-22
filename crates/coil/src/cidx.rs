@@ -1,5 +1,5 @@
 use crate::codec::{checksum, get_u64, put_u64};
-use crate::io::{Error, io, read_full, write_all};
+use crate::io::{CORRUPT_CODE, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::Mapping;
 
@@ -7,6 +7,7 @@ pub const INDEX_MAGIC: u64 = 0x3158_4449_4c49_4f43;
 pub const HEADER: usize = 64;
 pub const ENTRY: usize = 16;
 pub const MIN_SLOTS: u64 = 1024;
+const CHUNK_SLOTS: usize = 1 << 16;
 
 pub struct IndexFile {
     fd: i32,
@@ -102,23 +103,28 @@ impl IndexFile {
         }
     }
 
-    pub fn candidates<F: FnMut(u64) -> bool>(&self, hash: &[u8; 32], mut visit: F) {
-        if self.slots == 0 {
-            return;
-        }
-        let tag = tag_of(hash);
-        let mask = self.slots - 1;
-        let mut slot = tag & mask;
-        loop {
-            let (stored, offset) = self.entry(slot);
-            if stored == 0 {
-                return;
+    pub fn each<F: FnMut(u64, u64)>(&self, mut visit: F) -> Result<(), Error> {
+        let mut chunk = Vec::new();
+        chunk.resize(CHUNK_SLOTS * ENTRY, 0u8);
+        let mut slot = 0u64;
+        while slot < self.slots {
+            let left = self.slots - slot;
+            let count = if left < CHUNK_SLOTS as u64 { left as usize } else { CHUNK_SLOTS };
+            let bytes = &mut chunk[0..count * ENTRY];
+            if read_full(self.fd, bytes, HEADER as u64 + slot * ENTRY as u64)? != count * ENTRY {
+                return Err(Error::Corrupt(CORRUPT_CODE));
             }
-            if stored == tag && visit(offset) {
-                return;
+            let mut at = 0usize;
+            while at < count {
+                let tag = get_u64(bytes, at * ENTRY);
+                if tag != 0 {
+                    visit(tag, get_u64(bytes, at * ENTRY + 8));
+                }
+                at += 1;
             }
-            slot = (slot + 1) & mask;
+            slot += count as u64;
         }
+        Ok(())
     }
 
     fn rewrite(&mut self, first: u64, entries: &[(u64, u64)], keep: bool) -> Result<(), Error> {

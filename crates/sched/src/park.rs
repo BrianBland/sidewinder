@@ -16,6 +16,7 @@ use evm::Address;
 use evm::FrozenCode;
 use evm::Vision;
 use evm::B256;
+use evm::KECCAK_EMPTY;
 use u256::U256;
 
 use crate::engine::Serve;
@@ -38,7 +39,7 @@ pub enum Fetch<T> {
 pub trait Source {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>>;
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>>;
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>>;
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>>;
     fn block_hash(&mut self, number: u64) -> Option<B256>;
     fn progress(&mut self, wait: bool) -> bool;
 }
@@ -176,6 +177,10 @@ struct Images {
 }
 
 impl Images {
+    fn holds(&self, code_hash: &B256) -> bool {
+        self.young.contains_key(code_hash) || self.old.contains_key(code_hash)
+    }
+
     fn get(&mut self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
         match self.young.get(code_hash) {
             Some(image) => return Some(Arc::clone(image)),
@@ -308,7 +313,10 @@ fn fetch<S: Source>(source: &mut S, key: &Key) -> Fetch<Value> {
             Fetch::Ready(value) => Fetch::Ready(Value::Slot(value)),
             Fetch::Pending => Fetch::Pending,
         },
-        Key::Code(hash) => Fetch::Ready(Value::Code(source.code(hash))),
+        Key::Code(hash) => match source.code(hash) {
+            Fetch::Ready(value) => Fetch::Ready(Value::Code(value)),
+            Fetch::Pending => Fetch::Pending,
+        },
         Key::Hash(number) => Fetch::Ready(Value::Hash(source.block_hash(*number))),
     }
 }
@@ -470,14 +478,9 @@ impl Parked {
             Look::Found(value) => return Some(value),
             Look::Waiting => {}
             Look::Absent => {
-                if self.hint_credit.fetch_sub(1, Ordering::Relaxed) <= 0 {
-                    self.hint_credit.fetch_add(1, Ordering::Relaxed);
+                if !self.suggest(&mut cells, key) {
                     return None;
                 }
-                cells.reserve(&key);
-                cells.hinted.insert(key, false);
-                self.hints_posted.fetch_add(1, Ordering::Relaxed);
-                self.hint(key);
             }
         }
         match self.settle(&key, shard, cells) {
@@ -488,6 +491,36 @@ impl Parked {
 
     fn unclaimed(&self, key: &Key) -> bool {
         locked(&self.shards[shard_of_key(key)]).hinted.contains_key(key)
+    }
+
+    fn suggest(&self, cells: &mut Cells, key: Key) -> bool {
+        if self.hint_credit.fetch_sub(1, Ordering::Relaxed) <= 0 {
+            self.hint_credit.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        cells.reserve(&key);
+        cells.hinted.insert(key, false);
+        self.hints_posted.fetch_add(1, Ordering::Relaxed);
+        self.hint(key);
+        true
+    }
+
+    fn fill_hint(&self, key: &Key, value: Value) {
+        let code_hash = match &value {
+            Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => Some(info.code_hash),
+            _ => None,
+        };
+        self.fill(key, value);
+        if let Some(code_hash) = code_hash {
+            if locked(&self.images).holds(&code_hash) {
+                return;
+            }
+            let key = Key::Code(code_hash);
+            let mut cells = locked(&self.shards[shard_of_key(&key)]);
+            if let Look::Absent = cells.look(&key) {
+                let _ = self.suggest(&mut cells, key);
+            }
+        }
     }
 
     fn abandon(&self, key: &Key) {
@@ -833,7 +866,7 @@ impl Parked {
                     continue;
                 }
                 match fetch(&mut *source, key) {
-                    Fetch::Ready(value) => self.fill(key, value),
+                    Fetch::Ready(value) => self.fill_hint(key, value),
                     Fetch::Pending => {
                         self.defer(key);
                         hopeful.push_back(*key);
@@ -849,7 +882,7 @@ impl Parked {
                 match hopeful.pop_front() {
                     Some(key) if !self.unclaimed(&key) => {}
                     Some(key) => match fetch(&mut *source, &key) {
-                        Fetch::Ready(value) => self.fill(&key, value),
+                        Fetch::Ready(value) => self.fill_hint(&key, value),
                         Fetch::Pending => hopeful.push_back(key),
                     },
                     None => {}

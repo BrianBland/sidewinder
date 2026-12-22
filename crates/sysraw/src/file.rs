@@ -44,6 +44,10 @@ pub fn size(fd: i32) -> Result<u64, Errno> {
     lseek(fd, 0, SEEK_END)
 }
 
+pub fn expect_random(fd: i32) -> Result<(), Errno> {
+    check_unit(unsafe { raw::syscall4(SYS_FADVISE64, fd as i64, 0, 0, FADV_RANDOM) })
+}
+
 pub fn fchmod(fd: i32, mode: u32) -> Result<(), Errno> {
     check_unit(unsafe { raw::syscall2(SYS_FCHMOD, fd as i64, mode as i64) })
 }

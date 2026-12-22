@@ -108,6 +108,13 @@ struct UndoEntry {
 }
 
 #[derive(Clone, Copy)]
+struct Awaited {
+    hash: [u8; 32],
+    offset: u64,
+    lane: usize,
+}
+
+#[derive(Clone, Copy)]
 struct Pending {
     account_key: [u8; 32],
     slot_key: [u8; 32],
@@ -212,6 +219,7 @@ pub struct Store {
     dirty_list: Vec<u32>,
     journal_head: Vec<u8>,
     pending: Vec<Pending>,
+    awaited: Vec<Awaited>,
     pages_unsynced: bool,
     poisoned: bool,
     background: Option<Background>,
@@ -1107,6 +1115,7 @@ impl Store {
             dirty_list: Vec::new(),
             journal_head: Vec::new(),
             pending: Vec::new(),
+            awaited: Vec::new(),
             pages_unsynced: false,
             poisoned: false,
             background: None,
@@ -1396,7 +1405,39 @@ impl Store {
         self.code.get(hash, out)
     }
 
-    pub fn code_len(&self, hash: &[u8; 32]) -> Option<usize> {
+    pub fn poke_code(&mut self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<Option<bool>, Error> {
+        if let Some(at) = self.awaited.iter().position(|awaited| awaited.hash == *hash) {
+            let awaited = self.awaited[at];
+            let whole = match self.pool.landed_code(awaited.lane) {
+                Some(bytes) => self.code.accept(hash, awaited.offset, bytes, out),
+                None => return Ok(None),
+            };
+            self.pool.free_code(awaited.lane);
+            self.awaited.swap_remove(at);
+            return if whole { Ok(Some(true)) } else { Ok(Some(self.code.get(hash, out)?)) };
+        }
+        let offset = match self.code.locate(hash) {
+            Some(offset) => offset,
+            None => return Ok(Some(false)),
+        };
+        self.pool.stats.code_reads += 1;
+        let fd = self.code.source(offset);
+        let mut lane = self.pool.start_code(fd, offset)?;
+        if lane.is_none() {
+            let pool = &self.pool;
+            if let Some(at) = self.awaited.iter().position(|awaited| pool.landed_code(awaited.lane).is_some()) {
+                self.pool.free_code(self.awaited[at].lane);
+                self.awaited.swap_remove(at);
+                lane = self.pool.start_code(fd, offset)?;
+            }
+        }
+        if let Some(lane) = lane {
+            self.awaited.push(Awaited { hash: *hash, offset, lane });
+        }
+        Ok(None)
+    }
+
+    pub fn code_len(&self, hash: &[u8; 32]) -> Result<Option<usize>, Error> {
         self.code.code_len(hash)
     }
 
@@ -1525,7 +1566,7 @@ impl Store {
     }
 
     pub fn reads_completed(&self) -> u64 {
-        self.pool.stats.page_reads
+        self.pool.stats.page_reads + self.pool.stats.code_fills
     }
 
     fn account_or_start(&mut self, address: &[u8; 20], follow: bool) -> Result<Option<Option<AccountValue>>, Error> {
@@ -1721,7 +1762,7 @@ impl Store {
         let mut index = 0usize;
         while index < changes.codes.len() {
             let change = &changes.codes[index];
-            if !self.code.contains(&change.hash) {
+            if !self.code.contains(&change.hash)? {
                 out.extend_from_slice(change.hash.as_slice());
                 push_u32(out, change.len as u32);
                 out.extend_from_slice(&changes.code_bytes[change.start..change.start + change.len]);

@@ -136,18 +136,22 @@ impl<'a> Source for CoilSource<'a> {
         }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
         self.code_reads += 1;
         let mut out = Vec::new();
         let began = sys::time::monotonic_nanos();
-        let found = self.store.code(code_hash, &mut out);
+        let found = self.store.poke_code(code_hash, &mut out);
         self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match found {
-            Ok(true) => Some(out),
-            Ok(false) => None,
+            Ok(Some(true)) => Fetch::Ready(Some(out)),
+            Ok(Some(false)) => Fetch::Ready(None),
+            Ok(None) => {
+                self.deferred += 1;
+                Fetch::Pending
+            }
             Err(error) => {
                 self.fail(error);
-                None
+                Fetch::Ready(None)
             }
         }
     }

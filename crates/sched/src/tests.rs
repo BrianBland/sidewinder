@@ -354,8 +354,8 @@ impl<'a> Source for LaggingSource<'a> {
         if self.arrived(key) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
-        self.state.code(code_hash)
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -649,7 +649,7 @@ impl<'a> Source for SlowSource<'a> {
         self.inner.storage(address, slot)
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
         self.inner.code(code_hash)
     }
 
@@ -1464,6 +1464,12 @@ fn slot_key(address: &Address, slot: &U256) -> Vec<u8> {
     key
 }
 
+fn code_key(code_hash: &B256) -> Vec<u8> {
+    let mut key = vec![2u8];
+    key.extend_from_slice(code_hash);
+    key
+}
+
 impl<'a> JitterSource<'a> {
     fn new(state: &'a VectorState, seed: u64) -> JitterSource<'a> {
         JitterSource { state, seed, clock: 0, due: HashMap::default(), asked: Vec::new(), held: None, release: None, stuck: HashSet::default(), watched: None }
@@ -1518,8 +1524,8 @@ impl<'a> Source for JitterSource<'a> {
         if self.arrived(slot_key(address, slot)) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
-        self.state.code(code_hash)
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -1677,6 +1683,25 @@ fn reads_that_do_not_need_the_missing_value_are_posted_before_it_lands() {
     assert!(before.contains(&slot(0)));
     assert!(!before.contains(&slot(77)));
     assert!(source.asked.contains(&slot(77)));
+}
+
+#[test]
+fn the_code_of_a_contract_a_copy_could_not_enter_is_read_before_the_blocked_read_lands() {
+    let caller: Address = [0xe6; 20];
+    let callee: Address = [0xe7; 20];
+    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x50, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+    code.extend_from_slice(&callee);
+    code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+    let inner: Vec<u8> = vec![0x60, 1, 0x54, 0x00];
+    let inner_hash = keccak::keccak256(&inner);
+    let stage = stage(&[(caller, code, vec![(0, 9)]), (callee, inner, vec![(1, 4)])], &[caller]);
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    let source = RefCell::new(JitterSource::new(&stage.state, 41));
+    source.borrow_mut().held = Some((slot_key(&caller, &U256::ZERO), vec![account_key(&callee), code_key(&inner_hash)]));
+    let output = play_ahead(&stage, &parked, &source, 2);
+    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
+    assert!(source.into_inner().release.is_some());
 }
 
 #[test]

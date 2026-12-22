@@ -1387,10 +1387,11 @@ fn main() {
                 for batch in receiver.iter() {
                     for hash in batch.iter() {
                         with_code += 1;
-                        if store.code_len(hash).is_none() {
+                        let found = store.code_len(hash);
+                        if !matches!(found, Ok(Some(_))) {
                             missing_codes += 1;
                             if missing_codes <= 8 {
-                                board.say(&format!("ERROR code {} referenced by an account is missing", hex(hash)));
+                                board.say(&format!("ERROR code {} referenced by an account is not readable: {:?}", hex(hash), found));
                             }
                         }
                     }

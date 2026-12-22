@@ -1,7 +1,7 @@
 use crate::codec::PAGE_SIZE;
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::page;
-use sysraw::{HugeArena, PageBacking};
+use sysraw::{HugeArena, Mapping, PageBacking};
 use uring::layout::IORING_FSYNC_DATASYNC;
 use uring::{Config, IoVec, Ring, Sqe, iovec};
 
@@ -17,6 +17,9 @@ const TAG_SHIFT: u32 = 56;
 const TAG_READ: u64 = 0;
 const TAG_WRITE: u64 = 1;
 const TAG_SYNC: u64 = 2;
+const TAG_CODE: u64 = 3;
+const CODE_LANES: usize = 64;
+pub const CODE_SPAN: usize = 32 << 10;
 const INDEX_MASK: u64 = (1 << TAG_SHIFT) - 1;
 const FIXED_CHUNK: usize = 1 << 30;
 const EIO: i32 = 5;
@@ -56,6 +59,13 @@ impl<'a> PoolView<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Free,
+    Reading,
+    Landed(i32),
+}
+
 pub struct Pool {
     arena: HugeArena,
     frames: usize,
@@ -83,6 +93,8 @@ pub struct Pool {
     resubmit: Vec<usize>,
     fault_reads: u32,
     loaded: Vec<u64>,
+    lanes: [Lane; CODE_LANES],
+    spans: Mapping,
     pub stats: Stats,
 }
 
@@ -138,6 +150,8 @@ impl Pool {
             resubmit: Vec::new(),
             fault_reads: 0,
             loaded: Vec::new(),
+            lanes: [Lane::Free; CODE_LANES],
+            spans: io(Mapping::anonymous(CODE_LANES * CODE_SPAN, 0))?,
             stats: Stats::new(),
         };
         pool.page_of.resize(frames, NO_PAGE);
@@ -388,6 +402,10 @@ impl Pool {
                 good = page::verify(bytes, id);
             }
             self.state[frame] = if good { VALID | REFERENCED } else { FAILED };
+        } else if tag == TAG_CODE {
+            self.reads_inflight -= 1;
+            self.stats.code_fills += 1;
+            self.lanes[(user_data & INDEX_MASK) as usize] = Lane::Landed(result);
         } else {
             self.writes_inflight -= 1;
             let expected = if tag == TAG_WRITE { PAGE_SIZE as i32 } else { 0 };
@@ -395,6 +413,41 @@ impl Pool {
                 self.write_failed = true;
             }
         }
+    }
+
+    pub fn start_code(&mut self, fd: i32, offset: u64) -> Result<Option<usize>, Error> {
+        let mut lane = 0usize;
+        while lane < CODE_LANES && self.lanes[lane] != Lane::Free {
+            lane += 1;
+        }
+        if lane == CODE_LANES {
+            return Ok(None);
+        }
+        let span = unsafe { self.spans.as_ptr().add(lane * CODE_SPAN) };
+        self.lanes[lane] = Lane::Reading;
+        self.reads_inflight += 1;
+        match self.push(&Sqe::read(fd, span, CODE_SPAN as u32, offset, TAG_CODE << TAG_SHIFT | lane as u64)) {
+            Ok(()) => Ok(Some(lane)),
+            Err(error) => {
+                self.reads_inflight -= 1;
+                self.lanes[lane] = Lane::Free;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn landed_code(&self, lane: usize) -> Option<&[u8]> {
+        match self.lanes[lane] {
+            Lane::Landed(result) => {
+                let got = if result > 0 { result as usize } else { 0 };
+                Some(unsafe { std::slice::from_raw_parts(self.spans.as_ptr().add(lane * CODE_SPAN) as *const u8, got) })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn free_code(&mut self, lane: usize) {
+        self.lanes[lane] = Lane::Free;
     }
 
     pub fn drain(&mut self, wait_for: u32) -> Result<(), Error> {

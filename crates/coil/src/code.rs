@@ -1,5 +1,6 @@
 use crate::codec::{checksum, get_u32, get_u64, put_u32, put_u64};
 use crate::cidx::{IndexFile, tag_of};
+use crate::directory::Directory;
 use crate::io::{CORRUPT_CODE, Error, io, read_full, write_all};
 
 const ENTRY_HEADER: usize = 48;
@@ -21,8 +22,10 @@ pub struct CodeStore {
     table: Vec<Slot>,
     count: usize,
     scratch: Vec<u8>,
+    directory: Directory,
     own: Option<IndexFile>,
     shared: Option<IndexFile>,
+    own_indexed: bool,
 }
 
 fn blank() -> Slot {
@@ -54,8 +57,10 @@ impl CodeStore {
             table: Vec::new(),
             count: 0,
             scratch: Vec::new(),
+            directory: Directory::sized(0),
             own: None,
             shared: None,
+            own_indexed: false,
         };
         if base < 0 {
             store.base_len = 0;
@@ -89,7 +94,40 @@ impl CodeStore {
         store.scan(base_covered, region)?;
         store.scan(own_covered, durable_len)?;
         store.len = durable_len;
+        store.own_indexed = own_covered > region;
+        store.fill_directory()?;
+        let _ = sysraw::file::expect_random(fd);
+        if base >= 0 {
+            let _ = sysraw::file::expect_random(base);
+        }
         Ok(store)
+    }
+
+    fn fill_directory(&mut self) -> Result<(), Error> {
+        let mut entries = 0u64;
+        if let Some(index) = &self.shared {
+            entries += index.count;
+        }
+        if let Some(index) = &self.own {
+            entries += index.count;
+        }
+        loop {
+            let mut directory = Directory::sized(entries);
+            let mut fits = true;
+            if let Some(index) = &self.shared {
+                fits = directory.load(index, 0, self.base_len)?;
+            }
+            if self.own_indexed {
+                if let Some(index) = &self.own {
+                    fits = fits && directory.load(index, self.base_len, self.len)?;
+                }
+            }
+            if fits {
+                self.directory = directory;
+                return Ok(());
+            }
+            entries = entries * 2 + 1;
+        }
     }
 
     fn scan(&mut self, from: u64, to: u64) -> Result<(), Error> {
@@ -114,58 +152,70 @@ impl CodeStore {
         Ok(())
     }
 
-    fn verify(&self, hash: &[u8; 32], offset: u64) -> Option<u32> {
-        if offset >= self.len {
+    fn entry_len(&self, offset: u64, header: &[u8]) -> Option<u32> {
+        let len = get_u32(header, 32);
+        if get_u64(header, 40) != checksum(&header[0..36]) || len as usize > MAX_CODE || offset + padded(len as usize) > self.len {
             return None;
         }
-        let mut header = [0u8; ENTRY_HEADER];
-        match read_full(self.source(offset), header.as_mut_slice(), offset) {
-            Ok(got) => {
-                if got != ENTRY_HEADER || header[0..32] != hash[0..32] || get_u64(header.as_slice(), 40) != checksum(&header[0..36]) {
-                    return None;
-                }
-                let len = get_u32(header.as_slice(), 32);
-                if len as usize > MAX_CODE || offset + padded(len as usize) > self.len {
-                    return None;
-                }
-                Some(len)
+        Some(len)
+    }
+
+    pub fn accept(&self, hash: &[u8; 32], offset: u64, landed: &[u8], out: &mut Vec<u8>) -> bool {
+        if landed.len() < ENTRY_HEADER || landed[0..32] != hash[0..32] {
+            return false;
+        }
+        match self.entry_len(offset, &landed[0..ENTRY_HEADER]) {
+            Some(len) if ENTRY_HEADER + len as usize <= landed.len() => {
+                out.clear();
+                out.extend_from_slice(&landed[ENTRY_HEADER..ENTRY_HEADER + len as usize]);
+                true
             }
-            Err(_) => None,
+            _ => false,
         }
     }
 
-    fn find(&self, hash: &[u8; 32]) -> Option<(u64, u32)> {
-        if let Some(found) = self.lookup(hash) {
-            return Some(found);
+    pub fn locate(&self, hash: &[u8; 32]) -> Option<u64> {
+        if let Some((offset, _)) = self.lookup(hash) {
+            return Some(offset);
         }
-        let mut found: Option<(u64, u32)> = None;
-        if let Some(index) = &self.own {
-            index.candidates(hash, |offset| match self.verify(hash, offset) {
-                Some(len) => {
-                    found = Some((offset, len));
-                    true
-                }
-                None => false,
-            });
-        }
-        if found.is_some() {
-            return found;
-        }
-        if let Some(index) = &self.shared {
-            index.candidates(hash, |offset| {
-                if offset >= self.base_len {
-                    return false;
-                }
-                match self.verify(hash, offset) {
-                    Some(len) => {
-                        found = Some((offset, len));
-                        true
-                    }
-                    None => false,
-                }
-            });
-        }
+        let mut found: Option<u64> = None;
+        self.directory.candidates(hash, |offset| {
+            found = Some(offset);
+            true
+        });
         found
+    }
+
+    fn verify(&self, hash: &[u8; 32], offset: u64) -> Result<Option<(u64, u32)>, Error> {
+        if offset + ENTRY_HEADER as u64 > self.len {
+            return Ok(None);
+        }
+        let mut header = [0u8; ENTRY_HEADER];
+        if read_full(self.source(offset), header.as_mut_slice(), offset)? != ENTRY_HEADER {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
+        if header[0..32] != hash[0..32] {
+            return Ok(None);
+        }
+        match self.entry_len(offset, header.as_slice()) {
+            Some(len) => Ok(Some((offset, len))),
+            None => Err(Error::Corrupt(CORRUPT_CODE)),
+        }
+    }
+
+    fn find(&self, hash: &[u8; 32]) -> Result<Option<(u64, u32)>, Error> {
+        if let Some(found) = self.lookup(hash) {
+            return Ok(Some(found));
+        }
+        let mut outcome: Result<Option<(u64, u32)>, Error> = Ok(None);
+        self.directory.candidates(hash, |offset| {
+            outcome = self.verify(hash, offset);
+            match &outcome {
+                Ok(None) => false,
+                _ => true,
+            }
+        });
+        outcome
     }
 
     pub fn persist_index(&mut self) -> Result<(), Error> {
@@ -190,6 +240,14 @@ impl CodeStore {
             None => return Ok(()),
         };
         index.persist(region, covered, entries.as_slice())?;
+        self.own_indexed = true;
+        let mut fits = self.directory.has_room(entries.len());
+        for (tag, offset) in entries.iter() {
+            fits = fits && self.directory.insert(*tag, *offset);
+        }
+        if !fits {
+            self.fill_directory()?;
+        }
         self.table.clear();
         self.table.resize(1024, blank());
         self.count = 0;
@@ -206,7 +264,7 @@ impl CodeStore {
         self.fd
     }
 
-    fn source(&self, offset: u64) -> i32 {
+    pub fn source(&self, offset: u64) -> i32 {
         if offset < self.base_len { self.base } else { self.fd }
     }
 
@@ -283,14 +341,14 @@ impl CodeStore {
         self.count += 1;
     }
 
-    pub fn contains(&self, hash: &[u8; 32]) -> bool {
-        self.find(hash).is_some()
+    pub fn contains(&self, hash: &[u8; 32]) -> Result<bool, Error> {
+        Ok(self.find(hash)?.is_some())
     }
 
-    pub fn code_len(&self, hash: &[u8; 32]) -> Option<usize> {
-        match self.find(hash) {
-            Some((_, len)) => Some(len as usize),
-            None => None,
+    pub fn code_len(&self, hash: &[u8; 32]) -> Result<Option<usize>, Error> {
+        match self.find(hash)? {
+            Some((_, len)) => Ok(Some(len as usize)),
+            None => Ok(None),
         }
     }
 
@@ -298,7 +356,7 @@ impl CodeStore {
         if code.len() > MAX_CODE {
             return Err(Error::TooLarge);
         }
-        if self.find(hash).is_some() {
+        if self.contains(hash)? {
             return Ok(false);
         }
         let total = padded(code.len()) as usize;
@@ -318,7 +376,7 @@ impl CodeStore {
 
     pub fn get(&self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {
         out.clear();
-        match self.find(hash) {
+        match self.find(hash)? {
             Some((offset, len)) => {
                 out.resize(len as usize, 0);
                 if read_full(self.source(offset), out.as_mut_slice(), offset + ENTRY_HEADER as u64)? != len as usize {

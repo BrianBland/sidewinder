@@ -3,6 +3,7 @@ pub mod changes;
 pub mod cidx;
 pub mod code;
 pub mod codec;
+pub mod directory;
 pub mod frontier;
 pub mod hot;
 pub mod io;

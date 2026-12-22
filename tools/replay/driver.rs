@@ -296,8 +296,8 @@ impl<'a> sched::Source for ReadySource<'a> {
         sched::Fetch::Ready(self.state.storage.get(&(*address, slot.0)).copied())
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
-        self.state.codes.get(code_hash).cloned()
+    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
+        sched::Fetch::Ready(self.state.codes.get(code_hash).cloned())
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -344,8 +344,8 @@ impl<'a> sched::Source for LateSource<'a> {
         if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Fetch::Pending }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
-        self.inner.code(code_hash)
+    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
+        if self.arrived(([0xc0; 20], Some(U256::from_be_bytes(code_hash).0))) { self.inner.code(code_hash) } else { sched::Fetch::Pending }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {

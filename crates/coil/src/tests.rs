@@ -1035,7 +1035,7 @@ fn code_is_content_addressed_and_replayed_after_a_crash() {
     let mut out = Vec::new();
     for code in codes.iter() {
         let hash = keccak::keccak256(code.as_slice());
-        assert_eq!(store.code_len(&hash), Some(code.len()));
+        assert_eq!(store.code_len(&hash), Ok(Some(code.len())));
         assert!(store.code(&hash, &mut out).unwrap());
         assert!(out == *code);
     }
@@ -1529,7 +1529,7 @@ fn all_codes_readable(store: &mut Store, codes: &[Vec<u8>], rng: &mut Rng) {
     let mut out = Vec::new();
     for code in codes.iter() {
         let hash = keccak::keccak256(code.as_slice());
-        assert_eq!(store.code_len(&hash), Some(code.len()));
+        assert_eq!(store.code_len(&hash), Ok(Some(code.len())));
         assert!(store.code(&hash, &mut out).unwrap());
         assert!(out == *code);
     }
@@ -1538,6 +1538,73 @@ fn all_codes_readable(store: &mut Store, codes: &[Vec<u8>], rng: &mut Rng) {
         assert!(!store.code(&rng.bytes32(), &mut out).unwrap());
         misses += 1;
     }
+}
+
+fn poke_all(store: &mut Store, wanted: &[([u8; 32], Option<Vec<u8>>)]) -> u64 {
+    let mut left: Vec<usize> = (0..wanted.len()).collect();
+    let mut out = Vec::new();
+    let mut polls = 0u64;
+    while left.len() > 0 {
+        left.retain(|at| match store.poke_code(&wanted[*at].0, &mut out).unwrap() {
+            Some(found) => {
+                assert_eq!(if found { Some(&out) } else { None }, wanted[*at].1.as_ref());
+                false
+            }
+            None => true,
+        });
+        store.prefetch_poll(false).unwrap();
+        polls += 1;
+        assert!(polls < 1_000_000);
+    }
+    polls
+}
+
+#[test]
+fn poked_code_arrives_whole_with_more_requests_than_lanes_and_colliding_hashes() {
+    let prefix = prefix(938);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(3131);
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    let mut wanted: Vec<([u8; 32], Option<Vec<u8>>)> = Vec::new();
+    let mut hash = rng.bytes32();
+    for at in 0..300usize {
+        if at % 5 != 0 {
+            hash[31] = hash[31].wrapping_add(1);
+        } else {
+            hash = rng.bytes32();
+        }
+        let len = match at {
+            0 => 0,
+            7 => 40_000,
+            8 => crate::pool::CODE_SPAN - 48,
+            9 => crate::pool::CODE_SPAN - 47,
+            _ => 1 + (rng.next() % 3000) as usize,
+        };
+        wanted.push((hash, Some((0..len).map(|_| rng.next() as u8).collect())));
+    }
+    for (number, half) in wanted.chunks(150).enumerate() {
+        let mut changes = ChangeSet::new();
+        for (hash, code) in half.iter() {
+            changes.add_code(hash, code.as_ref().unwrap());
+        }
+        store.commit(&block_info(number as u64 + 1), &mut changes).unwrap();
+        if number == 0 {
+            store.checkpoint().unwrap();
+        }
+    }
+    let mut missing = wanted[1].0;
+    missing[31] = missing[31].wrapping_add(100);
+    wanted.push((missing, None));
+    wanted.push((rng.bytes32(), None));
+    let reads = store.stats().code_fills;
+    let polls = poke_all(&mut store, wanted.as_slice());
+    assert!(polls > 1);
+    assert!(store.stats().code_fills - reads >= 300);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    wanted.truncate(150);
+    poke_all(&mut store, wanted.as_slice());
+    remove_files(prefix.as_slice());
 }
 
 #[test]
@@ -1605,6 +1672,45 @@ fn code_index_skips_scans_and_survives_crash_corruption_and_layers() {
 
 fn prefix_tag_suffix(tag: u32) -> Vec<u8> {
     format!("/tmp/coil-test-{}-{}-top", sys::thread::getpid(), tag).into_bytes()
+}
+
+#[test]
+fn a_damaged_code_entry_is_an_error_and_never_a_missing_code() {
+    let prefix = prefix(939);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(77);
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    let hash = rng.bytes32();
+    let mut changes = ChangeSet::new();
+    changes.add_code(&hash, [0x60u8; 100].as_slice());
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let mut out = Vec::new();
+    assert_eq!(store.code(&hash, &mut out), Ok(true));
+    let fd = sys::file::openat(AT_FDCWD, crate::io::path(prefix.as_slice(), b".code").as_slice(), O_RDWR, 0).unwrap();
+    for (at, stranger) in [(33u64, false), (41, false), (5, true)] {
+        let mut byte = [0u8; 1];
+        sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
+        sys::file::pwrite(fd, [byte[0] ^ 0x5a].as_slice(), at).unwrap();
+        let expected = if stranger { Ok(false) } else { Err(Error::Corrupt(crate::io::CORRUPT_CODE)) };
+        assert_eq!(store.code(&hash, &mut out), expected);
+        let poked = loop {
+            match store.poke_code(&hash, &mut out) {
+                Ok(None) => store.prefetch_poll(false).unwrap(),
+                Ok(Some(found)) => break Ok(found),
+                Err(error) => break Err(error),
+            };
+        };
+        assert_eq!(poked, expected);
+        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
+    }
+    sys::file::ftruncate(fd, 60).unwrap();
+    assert_eq!(store.code(&hash, &mut out), Err(Error::Corrupt(crate::io::CORRUPT_CODE)));
+    sys::file::ftruncate(fd, 20).unwrap();
+    assert_eq!(store.code(&hash, &mut out), Err(Error::Corrupt(crate::io::CORRUPT_CODE)));
+    let _ = sys::file::close(fd);
+    drop(store);
+    remove_files(prefix.as_slice());
 }
 
 #[test]
