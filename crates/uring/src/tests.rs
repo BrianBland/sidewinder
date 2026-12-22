@@ -1,6 +1,7 @@
 use sys::file;
 use sysraw::memory::{Mapping, PAGE_4K};
 use sys::net;
+use sys::numbers::ENOMEM;
 use sysraw::numbers::*;
 use sys::time;
 
@@ -283,7 +284,14 @@ fn registered_buffers_and_files_carry_fixed_io() {
         }
     }
     let buffers = [iovec(source.as_ptr(), len), iovec(target.as_ptr(), len)];
-    unsafe { ring.register_buffers(&buffers) }.unwrap();
+    let mut outcome = unsafe { ring.register_buffers(&buffers) };
+    let mut waits = 0;
+    while waits < 400 && matches!(outcome, Err(error) if error.0 == ENOMEM) {
+        time::nanosleep(0, 50_000_000).unwrap();
+        outcome = unsafe { ring.register_buffers(&buffers) };
+        waits += 1;
+    }
+    outcome.unwrap();
     ring.register_files(&[fd]).unwrap();
 
     let write = complete_one(&mut ring, Sqe::write_fixed(0, source.as_ptr(), len as u32, 0, 0, 50).fixed_file());
