@@ -81,6 +81,12 @@ pub fn fp2_is_square(a: &Fp2) -> bool {
 }
 
 pub fn fp2_sqrt(a: &Fp2) -> Option<Fp2> {
+    let norm = fp2_norm(a);
+    let norm_root = fp_mul(&fp_progenitor(&norm), &norm);
+    sqrt_with_norm(a, &norm_root)
+}
+
+pub(crate) fn sqrt_with_norm(a: &Fp2, norm_root: &Fp) -> Option<Fp2> {
     if fp_is_zero(&a.c1) {
         if fp_legendre(&a.c0) >= 0 {
             let root = fp_mul(&fp_progenitor(&a.c0), &a.c0);
@@ -90,9 +96,7 @@ pub fn fp2_sqrt(a: &Fp2) -> Option<Fp2> {
         let root = fp_mul(&fp_progenitor(&negated), &negated);
         return Some(Fp2 { c0: FP_ZERO, c1: root });
     }
-    let norm = fp2_norm(a);
-    let norm_root = fp_mul(&fp_progenitor(&norm), &norm);
-    let half = fp_half(&fp_add(&a.c0, &norm_root));
+    let half = fp_half(&fp_add(&a.c0, norm_root));
     let progenitor = fp_progenitor(&half);
     let real = fp_mul(&progenitor, &half);
     let imaginary = fp_half(&fp_mul(&a.c1, &progenitor));

@@ -1199,7 +1199,6 @@ def emit_constants():
     w("pub const FP_ONE: Fp = %s;" % rs_fp(1))
     w("pub const FP_R_SQUARED: Fp = Fp { limbs: %s };" % rs_limbs(pow(2, 768, P)))
     w("pub const FP_MODULUS_MINUS_TWO: [u64; 6] = %s;" % rs_limbs(P - 2))
-    w("pub const FP_MODULUS_PLUS_ONE_OVER_FOUR: [u64; 6] = %s;" % rs_limbs((P + 1) // 4))
     w("pub const FP_HALF_MODULUS: [u64; 6] = %s;" % rs_limbs((P - 1) // 2))
     w("pub const FP_TWO_INVERSE: Fp = %s;" % rs_fp(pow(2, -1, P)))
     w("pub const SCALAR_MODULUS_BE: [u8; 32] = %s;" % rs_array(R.to_bytes(32, "big")))
@@ -1228,6 +1227,10 @@ def emit_constants():
     w("pub const G1_SSWU_A: Fp = %s;" % rs_fp(ISO_G1_A))
     w("pub const G1_SSWU_B: Fp = %s;" % rs_fp(ISO_G1_B))
     w("pub const G1_SSWU_Z: Fp = %s;" % rs_fp(SSWU_Z1))
+    for name, value in (("G1_SSWU_ROOT", SSWU_Z1), ("G2_SSWU_NORM_ROOT", sum(v*v for v in SSWU_Z2))):
+        root = pow(-value, (P + 1) // 4, P)
+        assert (root**2 + value) % P == 0
+        w("pub const %s: Fp = %s;" % (name, rs_fp(root)))
     w("pub const G1_SSWU_MINUS_B_OVER_A: Fp = %s;" % rs_fp(-ISO_G1_B * pow(ISO_G1_A, -1, P)))
     w("pub const G1_SSWU_B_OVER_ZA: Fp = %s;" % rs_fp(ISO_G1_B * pow(SSWU_Z1 * ISO_G1_A, -1, P)))
     for name, table in zip(("X_NUMERATOR", "X_DENOMINATOR", "Y_NUMERATOR", "Y_DENOMINATOR"), G1_ISO):
@@ -1262,6 +1265,11 @@ def emit_constants():
         for i in range(0, 128, 16):
             w("    " + ", ".join(str(v) for v in table[i : i + 16]) + ",")
         w("];")
+    w("pub const FP_R_CUBED: Fp = %s;" % rs_fp(1 << 768))
+    signed62 = [(P >> (62*i)) % (1 << 62) for i in range(7)]
+    w("pub const FP_MODULUS_SIGNED62: [i64; 7] = [%s];" % ", ".join(hex(v) for v in signed62))
+    w("pub const FP_MODULUS_INVERSE62: u64 = %s;" % hex(pow(P, -1, 1 << 62)))
+    w("pub const FP_PROGENITOR_EXPONENT: [u64; 6] = %s;" % rs_limbs((P - 3) // 4))
     return "\n".join(out) + "\n"
 
 
