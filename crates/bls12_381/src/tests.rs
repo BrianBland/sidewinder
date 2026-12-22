@@ -617,3 +617,28 @@ fn affine_buckets_handle_doubling_cancellation_and_empty_windows() {
         round += 1;
     }
 }
+
+#[test]
+fn subgroup_windows_match_buckets_through_the_crossover() {
+    let mut g1 = [G1_GENERATOR; 16];
+    let mut g2 = [G2_GENERATOR; 16];
+    let mut scalars = [[0u8; 32]; 16];
+    let mut i = 0;
+    while i < 16 {
+        g1[i] = g1_to_affine(&g1_mul_u64(&g1_from_affine(&G1_GENERATOR), 13 + i as u64));
+        g2[i] = g2_to_affine(&g2_mul_u64(&g2_from_affine(&G2_GENERATOR), 19 + i as u64));
+        scalars[i] = mixed_scalar(i + 71);
+        i += 1;
+    }
+    scalars[1] = crate::constants::SCALAR_MODULUS_BE;
+    scalars[4] = [0u8; 32];
+    scalars[7] = [255u8; 32];
+    i = 8;
+    while i <= 16 {
+        let left = crate::g1::g1_subgroup_msm(&g1[..i], &scalars[..i]);
+        let right = crate::g2::g2_subgroup_msm(&g2[..i], &scalars[..i]);
+        assert!(g1_eq(&left, &g1_msm_buckets(&g1, &scalars, i, 4)));
+        assert!(g2_eq(&right, &g2_msm_buckets(&g2, &scalars, i, 4)));
+        i += 1;
+    }
+}

@@ -213,7 +213,7 @@ pub fn g2_subgroup_msm(points: &[G2Affine], scalars: &[[u8; 32]]) -> G2Projectiv
     if count >= 64 {
         return g2_batch_buckets(points, scalars, count, msm_window_width(count));
     }
-    if count >= MSM_BUCKET_THRESHOLD {
+    if count >= 16 {
         return g2_msm_buckets(points, scalars, count, msm_window_width(count));
     }
     let mut digits: Vec<[i8; 129]> = Vec::new();
@@ -221,6 +221,10 @@ pub fn g2_subgroup_msm(points: &[G2Affine], scalars: &[[u8; 32]]) -> G2Projectiv
     let mut index = 0;
     while index < count {
         let words = seed_digits(&scalars[index]);
+        if points[index].infinity || (words[0] | words[1] | words[2] | words[3]) == 0 {
+            index += 1;
+            continue;
+        }
         let parts = [words[0] as u128, words[1] as u128, words[2] as u128, words[3] as u128];
         let mut odd = [g2_from_affine(&points[index]); 8];
         let step = g2_double(&odd[0]);
@@ -231,7 +235,7 @@ pub fn g2_subgroup_msm(points: &[G2Affine], scalars: &[[u8; 32]]) -> G2Projectiv
         }
         let mut part = 0;
         while part < parts.len() {
-            if parts[part] != 0 && !points[index].infinity {
+            if parts[part] != 0 {
                 digits.push(signed_window(parts[part]));
                 tables.push(odd);
             }
@@ -245,6 +249,9 @@ pub fn g2_subgroup_msm(points: &[G2Affine], scalars: &[[u8; 32]]) -> G2Projectiv
             }
         }
         index += 1;
+    }
+    if digits.len() == 0 {
+        return G2_INFINITY;
     }
     let mut result = G2_INFINITY;
     let mut bit = 65;
