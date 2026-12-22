@@ -254,7 +254,7 @@ impl<'a> Source for CoilSource<'a> {
     }
 }
 
-pub fn execute_parallel<S: Source, N: NativeSet + Copy + Send + Sync + 'static>(
+pub fn execute_parallel<S: Source, N: NativeSet + Clone + Send + Sync + 'static>(
     config: &ChainConfig,
     crew: &Crew<Parked, OwnedNatives<N>>,
     source: &RefCell<S>,
@@ -270,7 +270,7 @@ pub fn execute_parallel<S: Source, N: NativeSet + Copy + Send + Sync + 'static>(
         None => return Err(Failure::Body),
     };
     let input = node::block_input(header, transactions.as_slice(), senders);
-    let lanes = OwnedNatives { natives: *natives };
+    let lanes = OwnedNatives { natives: natives.clone() };
     let (output, report) = match sched::execute_block_crewed(config, crew, source, natives, &lanes, &input, workers, probe_rounds) {
         Ok(done) => done,
         Err(error) => return Err(Failure::Execution(error)),

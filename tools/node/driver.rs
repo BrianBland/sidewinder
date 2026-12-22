@@ -48,18 +48,18 @@ fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
-type Natives = forge::Compiled<native::BaseNatives>;
+type Natives = forge::Compiled<native::BaseNatives, std::sync::Arc<forge::Engine>>;
 
-static ENGINE: std::sync::OnceLock<forge::Engine> = std::sync::OnceLock::new();
+static FORGE: std::sync::OnceLock<forge::Forge> = std::sync::OnceLock::new();
 
 fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
-    forge::Compiled { inner: native::BaseNatives::for_chain(config, timestamp), engine: ENGINE.get() }
+    forge::Compiled { inner: native::BaseNatives::for_chain(config, timestamp), engine: FORGE.get().and_then(forge::Forge::engine) }
 }
 
 fn report_engine() {
-    if let Some(engine) = ENGINE.get() {
+    if let Some(engine) = FORGE.get().and_then(forge::Forge::engine) {
         let tally = engine.tally();
-        eprintln!("J\tcontracts={}\tfurnished={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}", tally.contracts, tally.furnished, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000);
+        eprintln!("J\tcontracts={}\tfurnished={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}\tswaps={}\tkept={}\twakes={}", tally.contracts, tally.furnished, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000, tally.swaps, tally.kept, tally.wakes);
     }
 }
 
@@ -1346,7 +1346,7 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
         let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
         let (outcome, stats) = {
             let settled = run.crew.base().settled(&source);
-            let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers, budget_percent, budget_ns };
+            let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: natives.clone(), workers, budget_percent, budget_ns };
             let db = sched::ReaderDb::new(&settled);
             let result = match mode {
                 ShadowMode::Speculate => builder::build_with(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator),
@@ -2302,8 +2302,11 @@ fn main() {
         None => chainspec::chain_config_by_id(8453).expect("chain"),
     };
     if jit > 0 {
-        match forge::Engine::new(jit_mb << 20, jit) {
-            Some(engine) => assert!(ENGINE.set(engine).is_ok()),
+        match forge::Forge::new(jit_mb << 20, jit) {
+            Some(forge) => {
+                assert!(FORGE.set(forge).is_ok());
+                let _ = std::thread::Builder::new().name("jit".to_string()).spawn(|| FORGE.wait().work()).expect("jit thread");
+            }
             None => eprintln!("I\tjit\tunavailable"),
         }
     }

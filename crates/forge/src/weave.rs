@@ -1,3 +1,5 @@
+use std::ops::Deref;
+
 use evm::{Address, BlockEnv, Database, Env, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NativeSet, NoNatives, Spec, TxEnv};
 use u256::U256;
 
@@ -814,14 +816,18 @@ pub fn loop_limits<C: Choice>(source: &mut C) -> Scene {
     Scene { programs, spec, input, limits }
 }
 
-pub fn contest(scene: &Scene, engine: &'static Engine) -> Result<u64, String> {
-    let natives = Compiled { inner: NoNatives, engine: Some(engine) };
+pub fn contest(scene: &Scene, engine: &Engine) -> Result<u64, String> {
+    contest_by(scene, || engine)
+}
+
+pub fn contest_by<E: Deref<Target = Engine>>(scene: &Scene, engine: impl Fn() -> E) -> Result<u64, String> {
     let mut plain = world(scene.programs.as_slice());
     let mut fast = world(scene.programs.as_slice());
     let mut digest: u64 = 0;
     for limit in scene.limits.iter() {
         let (expected, back) = perform(plain, &NoNatives, scene.spec, scene.input.as_slice(), *limit);
         plain = back;
+        let natives = Compiled { inner: NoNatives, engine: Some(engine()) };
         let (found, back) = perform(fast, &natives, scene.spec, scene.input.as_slice(), *limit);
         fast = back;
         if expected.text != found.text || !same_logs(&expected.logs, &found.logs) {

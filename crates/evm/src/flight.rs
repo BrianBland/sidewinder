@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use u256::U256;
 
 use crate::analysis::Analysis;
@@ -13,7 +13,7 @@ pub enum Touch {
 }
 
 pub struct Script<'a> {
-    pub handle: &'a AtomicU32,
+    pub handle: &'a AtomicU64,
     pub code: &'a [u8],
     pub len: usize,
     pub blocks: &'a Analysis,

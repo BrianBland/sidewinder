@@ -22,7 +22,7 @@ pub struct CrewSpeculator<'a, S, N> {
     pub budget_ns: u64,
 }
 
-impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send + Sync + 'static> Speculator<D, M>
+impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Clone + Send + Sync + 'static> Speculator<D, M>
     for CrewSpeculator<'a, S, N>
 {
     fn budget(&self, gas_remaining: u64) -> u64 {
@@ -58,7 +58,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
         self.crew.base().set_cutoff(deadline);
         let (speculations, report) = self.crew.speculate(
             executor.context(),
-            OwnedNatives { natives: self.natives },
+            OwnedNatives { natives: self.natives.clone() },
             overlay.as_slice(),
             codes.as_slice(),
             &bodies,

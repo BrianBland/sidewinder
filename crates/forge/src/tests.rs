@@ -7,8 +7,8 @@ use evm::{
     PrecompileResult, Script, Spec, B256,
 };
 
-use crate::weave::{agree, contest, perform, scene, world, Dice, Scene};
-use crate::{Compiled, Engine};
+use crate::weave::{agree, contest, contest_by, perform, scene, world, Dice, Scene};
+use crate::{Compiled, Engine, Forge, Tally};
 
 fn engine(threshold: u16) -> &'static Engine {
     Box::leak(Box::new(Engine::new(192 << 20, threshold).unwrap()))
@@ -111,6 +111,97 @@ fn code_memory_goes_only_to_contracts_that_get_hot() {
         agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), hot);
     }
     assert!(hot.tally().furnished > 0 && hot.tally().used > fresh);
+}
+
+fn helped(bytes: usize, threshold: u16) -> &'static Forge {
+    let forge: &'static Forge = Box::leak(Box::new(Forge::new(bytes, threshold).unwrap()));
+    std::thread::spawn(|| forge.work());
+    forge
+}
+
+fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool) -> Tally {
+    for round in 0..1000 {
+        for seed in 0..seeds {
+            let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
+            contest_by(&scene, || forge.engine().unwrap()).unwrap();
+        }
+        let tally = forge.engine().unwrap().tally();
+        if enough(&tally) {
+            return tally;
+        }
+        assert!(round < 999, "{tally:?}");
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_helper_thread_does_the_compiling() {
+    work_until(helped(192 << 20, 2), 100, |tally| tally.traces >= 300);
+}
+
+#[test]
+fn a_full_engine_hands_its_best_traces_to_a_fresh_one() {
+    let tally = work_until(helped(1 << 20, 2), 400, |tally| tally.swaps >= 6 && tally.wakes >= 1000);
+    assert!(tally.kept > 0 && tally.crowded == 0, "{tally:?}");
+}
+
+#[test]
+fn rested_traces_serve_the_next_visit() {
+    let engine = engine(1);
+    for seed in 0..300u64 {
+        let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
+        contest(&scene, engine).unwrap();
+        let built = engine.tally().traces;
+        engine.rest_all();
+        contest(&scene, engine).unwrap();
+        assert_eq!(engine.tally().traces, built);
+    }
+    engine.rest_all();
+    engine.rest_all();
+    assert!(engine.tally().wakes > 300);
+}
+
+fn keeps_the_hot_eighth(visit: impl Fn(&Engine, &[Scene], &[Scene])) {
+    let forge = Forge::new(256 << 10, 1).unwrap();
+    let engine = forge.engine().unwrap();
+    let mut scenes: Vec<Scene> = Vec::new();
+    while engine.tally().used < 220 << 10 {
+        scenes.push(scene(&mut Dice((scenes.len() as u64).wrapping_mul(0x2545_f491_4f6c_dd1d))));
+        contest(&scenes[scenes.len() - 1], &engine).unwrap();
+    }
+    let (hot, cold) = scenes.split_at(scenes.len() / 8);
+    visit(&engine, hot, cold);
+    let heir = engine.heir().unwrap();
+    heir.dismiss();
+    let first = heir.tally();
+    assert!(first.kept > 0 && first.used < 160 << 10, "{first:?}");
+    let added = |scenes: &[Scene]| {
+        let before = heir.tally().traces;
+        scenes.iter().for_each(|scene| assert!(contest(scene, &heir).is_ok()));
+        heir.tally().traces - before
+    };
+    let (hot, cold) = (added(hot), added(cold));
+    assert!(hot * 10 < cold, "{hot} {cold} {first:?}");
+}
+
+#[test]
+fn an_heir_keeps_the_traces_that_come_back() {
+    keeps_the_hot_eighth(|engine, hot, _| {
+        for _ in 0..6 {
+            engine.rest_all();
+            hot.iter().for_each(|scene| assert!(contest(scene, engine).is_ok()));
+        }
+    });
+}
+
+#[test]
+fn an_heir_keeps_the_traces_that_come_back_soonest() {
+    keeps_the_hot_eighth(|engine, hot, cold| {
+        engine.rest_all();
+        hot.iter().for_each(|scene| assert!(contest(scene, engine).is_ok()));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cold.iter().for_each(|scene| assert!(contest(scene, engine).is_ok()));
+    });
 }
 
 struct Forgetful(Compiled<NoNatives>);

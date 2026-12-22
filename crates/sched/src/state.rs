@@ -230,11 +230,11 @@ impl<N: NativeSet> Lane for OwnedNatives<N> {
     }
 }
 
-impl<N: NativeSet + Copy> Lanes for OwnedNatives<N> {
+impl<N: NativeSet + Clone> Lanes for OwnedNatives<N> {
     type Lane = OwnedNatives<N>;
 
     fn open(&self) -> OwnedNatives<N> {
-        OwnedNatives { natives: self.natives }
+        OwnedNatives { natives: self.natives.clone() }
     }
 }
 

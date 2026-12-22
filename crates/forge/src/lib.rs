@@ -2,6 +2,7 @@ mod arena;
 mod engine;
 #[cfg(not(feature = "rattle"))]
 mod helpers;
+mod swap;
 
 #[cfg(all(test, not(feature = "rattle")))]
 mod tests;
@@ -17,23 +18,26 @@ mod absent {
 }
 
 pub use engine::{Engine, Tally};
+pub use swap::Forge;
+
+use std::ops::Deref;
 
 use evm::{
     Address, Database, Desk, Env, Flight, Journal, Landing, NativeCall, NativeResult, NativeSet, PrecompileResult, Script, Spec,
 };
 
 #[derive(Clone, Copy)]
-pub struct Compiled<N> {
+pub struct Compiled<N, E = &'static Engine> {
     pub inner: N,
-    pub engine: Option<&'static Engine>,
+    pub engine: Option<E>,
 }
 
-impl<N: NativeSet> NativeSet for Compiled<N> {
+impl<N: NativeSet, E: Deref<Target = Engine>> NativeSet for Compiled<N, E> {
     const COMPILES: bool = true;
 
     #[inline]
     fn ready(&self, script: &Script, cell: u32) -> u32 {
-        match self.engine {
+        match &self.engine {
             Some(engine) => engine.ready(script, cell),
             None => 0,
         }
@@ -41,7 +45,7 @@ impl<N: NativeSet> NativeSet for Compiled<N> {
 
     #[inline]
     fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
-        self.engine?.fly(flight, desk)
+        self.engine.as_ref()?.fly(flight, desk)
     }
 
     fn contains(&self, address: &Address) -> bool {

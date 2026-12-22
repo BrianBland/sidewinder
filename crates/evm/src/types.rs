@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use u256::U256;
 
@@ -92,8 +92,8 @@ struct Image {
     merge: OnceLock<Box<Elder>>,
     shanghai: OnceLock<Box<Elder>>,
     identity: OnceLock<u64>,
-    native: AtomicU32,
-    native_clz: AtomicU32,
+    native: AtomicU64,
+    native_clz: AtomicU64,
 }
 
 struct Elder {
@@ -146,8 +146,8 @@ impl Bytecode {
                 merge: OnceLock::new(),
                 shanghai: OnceLock::new(),
                 identity: OnceLock::new(),
-                native: AtomicU32::new(0),
-                native_clz: AtomicU32::new(0),
+                native: AtomicU64::new(0),
+                native_clz: AtomicU64::new(0),
             }),
         }
     }
@@ -182,7 +182,7 @@ impl Bytecode {
         (self.image.padded.as_slice(), cell.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table)))
     }
 
-    pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU32> {
+    pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
             Fork::Osaka => Some(&self.image.native_clz),
             Fork::Prague | Fork::Cancun => Some(&self.image.native),

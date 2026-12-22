@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use u256::{slot, U256};
 
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
@@ -377,7 +377,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     let mut sp = frame.sp;
     let mut gas = frame.gas;
     let compiled = N::COMPILES && !LEARN && code_handle.native(spec.fork).is_some();
-    let spare = AtomicU32::new(0);
+    let spare = AtomicU64::new(0);
     let script = Script {
         handle: code_handle.native(spec.fork).unwrap_or(&spare),
         code,

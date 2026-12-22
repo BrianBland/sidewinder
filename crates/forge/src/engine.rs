@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use std::mem::{offset_of, MaybeUninit};
 
@@ -19,7 +20,19 @@ const CONTRACTS: usize = 1 << 16;
 const MOST_BLOCKS: usize = 60_000;
 const MOST_JOINTS: usize = 512;
 const REFUSED: u32 = u32::MAX;
+const MEETING: u32 = 1 << 31;
+const ASKED: u16 = 1 << 15;
+const COUNTED: u16 = ASKED - 1;
 const MOST_FOLLOWED: usize = 48;
+const MOST_MEETINGS: u32 = 32;
+const LINE: usize = 64;
+const DOOR: usize = 5;
+const GROUPS: usize = 4;
+const ROUNDS: usize = 32;
+const MOST_WORTH: usize = 40;
+const RECLAIM_EVERY: Duration = Duration::from_millis(100);
+
+static GENERATIONS: AtomicU32 = AtomicU32::new(1);
 
 #[repr(C)]
 pub struct Context {
@@ -84,6 +97,24 @@ struct Contract {
     room: u32,
 }
 
+impl Contract {
+    fn key(&self) -> (u64, bool) {
+        (fingerprint(&self.code[0..self.len]), self.clz)
+    }
+
+    fn again(&self) -> Contract {
+        Contract {
+            code: self.code.clone(),
+            len: self.len,
+            blocks: self.blocks.clone(),
+            clz: self.clz,
+            cells: AtomicUsize::new(0),
+            heat: self.heat.iter().map(|heat| AtomicU16::new(heat.load(Ordering::Relaxed) & COUNTED)).collect(),
+            room: self.room,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Tally {
     pub contracts: usize,
@@ -94,11 +125,40 @@ pub struct Tally {
     pub crowded: usize,
     pub used: usize,
     pub nanos: usize,
+    pub swaps: usize,
+    pub kept: usize,
+    pub wakes: usize,
+}
+
+#[derive(Default)]
+struct Registry {
+    known: BTreeMap<(u64, bool), Vec<u32>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Orders {
+    list: Vec<(u32, u32)>,
+    dozing: bool,
+    spent: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Piece {
+    handle: u32,
+    cell: u32,
+    origin: usize,
+    bytes: usize,
+    ops: usize,
+    gap: f64,
+    rested: u64,
 }
 
 struct Shop {
-    known: BTreeMap<(u64, bool), Vec<u32>>,
     made: Vec<Vec<u32>>,
+    pieces: Vec<Piece>,
+    turn: usize,
+    tended: usize,
     used: usize,
     full: bool,
     tally: Tally,
@@ -108,9 +168,35 @@ pub struct Engine {
     arena: Arena,
     stubs: Stubs,
     threshold: u16,
+    generation: u32,
+    inherited: bool,
+    born: Instant,
+    round: AtomicU64,
     contracts: Vec<OnceLock<Contract>>,
     count: AtomicU32,
+    registry: Mutex<Registry>,
     shop: Mutex<Shop>,
+    helped: AtomicBool,
+    orders: Mutex<Orders>,
+    bell: Condvar,
+}
+
+fn jump(after: u64, target: u64) -> [u8; DOOR] {
+    let [a, b, c, d] = (target.wrapping_sub(after) as u32).to_le_bytes();
+    [0xe9, a, b, c, d]
+}
+
+fn squeeze(nanos: u64) -> u16 {
+    let nanos = nanos.max(1);
+    let scale = 63 - nanos.leading_zeros();
+    let part = if scale >= 8 { nanos >> (scale - 8) } else { nanos << (8 - scale) } & 0xff;
+    COUNTED - (((scale as u16) << 8) | part as u16)
+}
+
+fn stretch(squeezed: u16) -> f64 {
+    let packed = COUNTED - (squeezed & COUNTED);
+    let whole = 1u64 << (packed >> 8).min(63);
+    whole as f64 * (1.0 + (packed & 0xff) as f64 / 256.0)
 }
 
 fn round(value: usize, to: usize) -> usize {
@@ -143,39 +229,64 @@ impl Engine {
         Some(Engine {
             arena,
             stubs,
-            threshold: threshold.max(1),
+            threshold: threshold.clamp(1, COUNTED),
+            generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
+            inherited: false,
+            born: Instant::now(),
+            round: AtomicU64::new(0),
             contracts,
             count: AtomicU32::new(0),
-            shop: Mutex::new(Shop { known: BTreeMap::new(), made: Vec::new(), used, full: false, tally: Tally::default() }),
+            registry: Mutex::new(Registry::default()),
+            shop: Mutex::new(Shop { made: Vec::new(), pieces: Vec::new(), turn: 0, tended: 0, used, full: false, tally: Tally::default() }),
+            helped: AtomicBool::new(false),
+            orders: Mutex::new(Orders::default()),
+            bell: Condvar::new(),
         })
     }
 
     pub fn tally(&self) -> Tally {
         match self.shop.lock() {
-            Ok(shop) => Tally { used: shop.used, ..shop.tally },
+            Ok(shop) => Tally { contracts: self.count.load(Ordering::Relaxed) as usize, used: shop.used, ..shop.tally },
             Err(_) => Tally::default(),
         }
     }
 
     fn contract(&self, handle: u32) -> Option<&Contract> {
-        if handle == 0 || handle == REFUSED {
-            return None;
-        }
-        self.contracts.get(handle as usize - 1)?.get()
+        self.contracts.get((handle as usize).wrapping_sub(1))?.get()
     }
 
     #[cold]
-    fn register(&self, script: &Script) -> u32 {
+    fn meet(&self, script: &Script, mark: u64, handle: u32) -> u32 {
+        let newest = (mark >> 32) as u32;
+        if newest > self.generation || handle == REFUSED {
+            return 0;
+        }
+        let met = (handle & !MEETING) + 1;
+        let admit = met >= (self.threshold as u32 / 2).min(MOST_MEETINGS);
+        let mut handle = 0;
+        if admit || (met == 1 && self.inherited) {
+            handle = self.register(script, admit);
+        }
+        if handle == 0 && !admit {
+            handle = MEETING | met;
+        }
+        if handle != 0 {
+            script.handle.store((self.generation as u64) << 32 | handle as u64, Ordering::Relaxed);
+        }
+        handle
+    }
+
+    fn register(&self, script: &Script, admit: bool) -> u32 {
         if script.blocks.count() > MOST_BLOCKS {
             return REFUSED;
         }
-        let bytes = &script.code[0..script.len];
-        let key = (fingerprint(bytes), script.clz);
-        let mut shop = match self.shop.try_lock() {
-            Ok(shop) => shop,
+        let mut registry = match self.registry.try_lock() {
+            Ok(registry) => registry,
             Err(_) => return 0,
         };
-        if let Some(handles) = shop.known.get(&key) {
+        let bytes = &script.code[0..script.len];
+        let key = (fingerprint(bytes), script.clz);
+        if let Some(handles) = registry.known.get(&key) {
             for handle in handles {
                 if let Some(contract) = self.contract(*handle) {
                     if contract.code[0..contract.len] == *bytes {
@@ -184,15 +295,18 @@ impl Engine {
                 }
             }
         }
+        if !admit {
+            return 0;
+        }
         let blocks = script.blocks.count();
-        if shop.full || self.count.load(Ordering::Relaxed) as usize >= CONTRACTS {
+        if self.count.load(Ordering::Relaxed) as usize >= CONTRACTS || registry.bytes > self.arena.len() / 2 {
+            self.spend();
             return REFUSED;
         }
         let room = (script.len / 32 + 8).min(MOST_JOINTS);
         let mut heat: Vec<AtomicU16> = Vec::new();
         heat.resize_with(blocks + 1 + room, || AtomicU16::new(0));
-        let slot = self.count.fetch_add(1, Ordering::Relaxed);
-        let _ = self.contracts[slot as usize].set(Contract {
+        self.enlist(&mut registry, key, Contract {
             code: script.code.to_vec(),
             len: script.len,
             blocks: script.blocks.clone(),
@@ -200,10 +314,14 @@ impl Engine {
             cells: AtomicUsize::new(0),
             heat,
             room: room as u32,
-        });
-        shop.known.entry(key).or_default().push(slot + 1);
-        shop.made.push(Vec::new());
-        shop.tally.contracts += 1;
+        })
+    }
+
+    fn enlist(&self, registry: &mut Registry, key: (u64, bool), contract: Contract) -> u32 {
+        registry.bytes += contract.code.len() * 2 + contract.heat.len() * 2;
+        let slot = self.count.fetch_add(1, Ordering::Relaxed);
+        let _ = self.contracts[slot as usize].set(contract);
+        registry.known.entry(key).or_default().push(slot + 1);
         slot + 1
     }
 
@@ -241,33 +359,242 @@ impl Engine {
 
     #[inline]
     pub fn ready(&self, script: &Script, cell: u32) -> u32 {
-        let mut handle = script.handle.load(Ordering::Relaxed);
-        if handle == 0 {
-            handle = self.register(script);
-            if handle == 0 {
-                return 0;
-            }
-            script.handle.store(handle, Ordering::Relaxed);
-        }
+        let mark = script.handle.load(Ordering::Relaxed);
+        let mut handle = if (mark >> 32) as u32 == self.generation { mark as u32 } else { 0 };
         let contract = match self.contract(handle) {
             Some(contract) => contract,
-            None => return 0,
+            None => {
+                handle = self.meet(script, mark, handle);
+                match self.contract(handle) {
+                    Some(contract) => contract,
+                    None => return 0,
+                }
+            }
         };
         let cells = contract.cells.load(Ordering::Acquire);
-        if cells != 0 && self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss {
-            return handle;
+        if cells != 0 {
+            let slot = self.arena.cell(cells + cell as usize * 8);
+            let entry = slot.load(Ordering::Relaxed);
+            if entry != self.stubs.miss {
+                if entry % LINE as u64 != 0 {
+                    self.wake(contract, slot, cell, entry);
+                }
+                return handle;
+            }
         }
         let heat = &contract.heat[cell as usize];
         let seen = heat.load(Ordering::Relaxed);
-        if seen == u16::MAX {
+        if seen & ASKED != 0 {
             return 0;
         }
-        heat.store(seen + 1, Ordering::Relaxed);
-        if seen + 1 >= self.threshold && self.build(handle, contract, cell) {
-            handle
-        } else {
-            0
+        let seen = (seen + 1).min(COUNTED);
+        heat.store(seen, Ordering::Relaxed);
+        if seen < self.threshold {
+            return 0;
         }
+        if self.helped.load(Ordering::Relaxed) {
+            self.order(heat, handle, cell);
+            return 0;
+        }
+        match self.shop.try_lock() {
+            Ok(mut shop) => {
+                if self.build(&mut shop, handle, contract, cell, true) {
+                    handle
+                } else {
+                    0
+                }
+            }
+            Err(_) => 0,
+        }
+    }
+
+    #[cold]
+    fn wake(&self, contract: &Contract, slot: &AtomicU64, cell: u32, door: u64) {
+        if slot.compare_exchange(door, door + DOOR as u64, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            let waited = self.nanos().saturating_sub(self.round.load(Ordering::Relaxed));
+            contract.heat[cell as usize].store(ASKED | squeeze(waited), Ordering::Relaxed);
+        }
+    }
+
+    fn nanos(&self) -> u64 {
+        self.born.elapsed().as_nanos() as u64 + 1
+    }
+
+    #[cold]
+    fn order(&self, heat: &AtomicU16, handle: u32, cell: u32) {
+        let mut orders = match self.orders.try_lock() {
+            Ok(orders) => orders,
+            Err(_) => return,
+        };
+        heat.fetch_or(ASKED, Ordering::Relaxed);
+        orders.list.push((handle, cell));
+        self.ring(orders);
+    }
+
+    fn spend(&self) {
+        if let Ok(mut orders) = self.orders.lock() {
+            orders.spent = true;
+            self.ring(orders);
+        }
+    }
+
+    fn ring(&self, mut orders: MutexGuard<Orders>) {
+        let dozing = std::mem::replace(&mut orders.dozing, false);
+        drop(orders);
+        if dozing {
+            self.bell.notify_one();
+        }
+    }
+
+    pub fn dismiss(&self) {
+        self.helped.store(false, Ordering::Relaxed);
+    }
+
+    pub fn help(&self, retired: &mut Vec<Arc<Engine>>) -> bool {
+        self.helped.store(true, Ordering::Relaxed);
+        while let Ok(mut orders) = self.orders.lock() {
+            while orders.list.is_empty() && !orders.spent {
+                orders.dozing = true;
+                orders = if retired.is_empty() {
+                    match self.bell.wait(orders) {
+                        Ok(orders) => orders,
+                        Err(_) => return false,
+                    }
+                } else {
+                    match self.bell.wait_timeout(orders, RECLAIM_EVERY) {
+                        Ok((orders, _)) => orders,
+                        Err(_) => return false,
+                    }
+                };
+                retired.retain(|engine| Arc::strong_count(engine) > 1);
+            }
+            if orders.spent {
+                return true;
+            }
+            orders.dozing = false;
+            let list = std::mem::take(&mut orders.list);
+            drop(orders);
+            for (handle, cell) in list {
+                if let (Some(contract), Ok(mut shop)) = (self.contract(handle), self.shop.lock()) {
+                    self.build(&mut shop, handle, contract, cell, true);
+                    if shop.full {
+                        return true;
+                    }
+                }
+            }
+            self.tend();
+        }
+        false
+    }
+
+    fn slot_of(&self, piece: &Piece) -> Option<(&AtomicU64, &AtomicU16)> {
+        let contract = self.contract(piece.handle)?;
+        let cells = contract.cells.load(Ordering::Relaxed);
+        Some((self.arena.cell(cells + piece.cell as usize * 8), &contract.heat[piece.cell as usize]))
+    }
+
+    fn tend(&self) {
+        let mut shop = match self.shop.lock() {
+            Ok(shop) => shop,
+            Err(_) => return,
+        };
+        if shop.used < self.arena.len() / 2 || shop.used - shop.tended < self.arena.len() / ROUNDS {
+            return;
+        }
+        shop.tended = shop.used;
+        self.rest(&mut shop);
+    }
+
+    fn gather(&self, shop: &mut Shop) {
+        let last = self.round.load(Ordering::Relaxed);
+        for piece in shop.pieces.iter_mut() {
+            if let Some((slot, heat)) = self.slot_of(piece) {
+                if piece.rested != 0 && slot.load(Ordering::Relaxed) == self.arena.address(piece.origin) {
+                    let waited = last.saturating_sub(piece.rested) as f64 + stretch(heat.load(Ordering::Relaxed));
+                    piece.gap = if piece.gap == 0.0 { waited } else { piece.gap * 0.75 + waited * 0.25 };
+                    piece.rested = 0;
+                    shop.tally.wakes += 1;
+                }
+            }
+        }
+    }
+
+    fn rest(&self, shop: &mut Shop) {
+        self.gather(shop);
+        shop.turn = (shop.turn + 1) % GROUPS;
+        let turn = shop.turn;
+        let now = self.nanos();
+        self.round.store(now, Ordering::Relaxed);
+        for (index, piece) in shop.pieces.iter_mut().enumerate() {
+            if index % GROUPS == turn && piece.rested == 0 {
+                if let Some((slot, _)) = self.slot_of(piece) {
+                    piece.rested = now;
+                    slot.store(self.arena.address(piece.origin - DOOR), Ordering::Release);
+                }
+            }
+        }
+    }
+
+    pub fn heir(&self) -> Option<Engine> {
+        let mut next = Engine::new(self.arena.len(), self.threshold)?;
+        next.inherited = true;
+        next.helped.store(true, Ordering::Relaxed);
+        let (pieces, made, mut tally) = match self.shop.lock() {
+            Ok(mut shop) => {
+                self.gather(&mut shop);
+                (shop.pieces.clone(), shop.made.clone(), shop.tally)
+            }
+            Err(_) => return None,
+        };
+        let now = self.nanos();
+        let mut ranked: Vec<(f64, usize)> = Vec::with_capacity(pieces.len());
+        for (index, piece) in pieces.iter().enumerate() {
+            let idle = if piece.rested != 0 { now.saturating_sub(piece.rested) as f64 } else { 0.0 };
+            ranked.push((piece.ops.min(MOST_WORTH) as f64 / piece.bytes as f64 / piece.gap.max(idle), index));
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut places: Vec<u32> = vec![0; made.len()];
+        if let (Ok(mut shop), Ok(mut registry)) = (next.shop.lock(), next.registry.lock()) {
+            shop.made.resize_with(made.len(), Vec::new);
+            for (_, index) in ranked {
+                let piece = &pieces[index];
+                let Some(contract) = self.contract(piece.handle) else { continue };
+                let place = piece.handle as usize - 1;
+                let handle = if shop.used >= next.arena.len() / 2 || shop.full {
+                    0
+                } else if places[place] != 0 {
+                    places[place]
+                } else {
+                    let handle = next.enlist(&mut registry, contract.key(), contract.again());
+                    shop.made[handle as usize - 1] = made[place].clone();
+                    places[place] = handle;
+                    handle
+                };
+                match next.contract(handle) {
+                    Some(contract) => {
+                        let before = shop.pieces.len();
+                        next.build(&mut shop, handle, contract, piece.cell, false);
+                        for built in shop.pieces[before..].iter_mut() {
+                            built.gap = piece.gap;
+                        }
+                    }
+                    None => {
+                        if let Some(contract) = next.contract(places[place]) {
+                            contract.heat[piece.cell as usize].store(0, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            tally.furnished += shop.tally.furnished;
+            tally.traces += shop.tally.traces;
+            tally.bytes += shop.tally.bytes;
+            tally.nanos += shop.tally.nanos;
+            tally.swaps += 1;
+            tally.kept = shop.pieces.len();
+            shop.tended = shop.used;
+            shop.tally = tally;
+        }
+        Some(next)
     }
 
     fn start_of(contract: &Contract, made: &[u32], cell: u32) -> Option<usize> {
@@ -279,22 +606,21 @@ impl Engine {
     }
 
     #[cold]
-    fn build(&self, handle: u32, contract: &Contract, cell: u32) -> bool {
-        let mut shop = match self.shop.try_lock() {
-            Ok(shop) => shop,
-            Err(_) => return false,
-        };
+    fn build(&self, shop: &mut Shop, handle: u32, contract: &Contract, cell: u32, onward: bool) -> bool {
         if shop.full {
-            contract.heat[cell as usize].store(u16::MAX, Ordering::Relaxed);
+            contract.heat[cell as usize].fetch_or(ASKED, Ordering::Relaxed);
             shop.tally.crowded += 1;
             return false;
         }
-        let began = std::time::Instant::now();
-        let cells = match self.furnish(&mut shop, contract) {
+        let began = Instant::now();
+        let cells = match self.furnish(shop, contract) {
             Some(cells) => cells,
             None => return false,
         };
-        let heat: Vec<u16> = contract.heat.iter().map(|heat| heat.load(Ordering::Relaxed)).collect();
+        let heat: Vec<u16> = contract.heat.iter().map(|heat| heat.load(Ordering::Relaxed) & COUNTED).collect();
+        if shop.made.len() < handle as usize {
+            shop.made.resize_with(handle as usize, Vec::new);
+        }
         let mut joints = Joints {
             first: contract.blocks.count() as u32 + 1,
             room: contract.room,
@@ -314,7 +640,7 @@ impl Engine {
                 Some(start) => start,
                 None => continue,
             };
-            let origin = round(shop.used, 64);
+            let origin = round(shop.used + DOOR, LINE);
             let plan = Plan {
                 code: contract.code.as_slice(),
                 len: contract.len,
@@ -333,19 +659,23 @@ impl Engine {
                         shop.full = true;
                         continue;
                     }
+                    self.arena.write(origin - DOOR, jump(self.arena.address(origin), self.stubs.miss).as_slice());
                     self.arena.write(origin, trace.bytes.as_slice());
+                    shop.pieces.push(Piece { handle, cell, origin, bytes: trace.bytes.len(), ops: trace.ops, gap: 0.0, rested: 0 });
                     shop.used = origin + trace.bytes.len();
                     shop.tally.traces += 1;
                     shop.tally.bytes += trace.bytes.len();
                     slot.store(self.arena.address(origin), Ordering::Release);
-                    for next in trace.follow {
-                        if queue.len() < MOST_FOLLOWED && !queue.contains(&next) {
+                    for next in trace.follow.into_iter().filter(|_| onward) {
+                        let block = Engine::start_of(contract, joints.made.as_slice(), next).map(|pc| contract.blocks.holding(pc) as usize + 1);
+                        let warm = block.is_some_and(|block| heat[block] as u32 * 4 >= self.threshold as u32);
+                        if warm && queue.len() < MOST_FOLLOWED && !queue.contains(&next) {
                             queue.push(next);
                         }
                     }
                 }
                 None => {
-                    contract.heat[cell as usize].store(u16::MAX, Ordering::Relaxed);
+                    contract.heat[cell as usize].fetch_or(ASKED, Ordering::Relaxed);
                     shop.tally.refused += 1;
                 }
             }
@@ -353,6 +683,14 @@ impl Engine {
         shop.made[handle as usize - 1] = joints.made;
         shop.tally.nanos += began.elapsed().as_nanos() as usize;
         self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss
+    }
+
+    #[cfg(all(test, not(feature = "rattle")))]
+    pub fn rest_all(&self) {
+        let mut shop = self.shop.lock().unwrap();
+        for _ in 0..GROUPS {
+            self.rest(&mut shop);
+        }
     }
 
     #[cfg(feature = "rattle")]
@@ -368,7 +706,7 @@ impl Engine {
             return None;
         }
         let entry = self.arena.cell(cells + flight.cell as usize * 8).load(Ordering::Acquire);
-        if entry == self.stubs.miss {
+        if entry == self.stubs.miss || entry % LINE as u64 != 0 {
             return None;
         }
         let stack_start = flight.stack.as_mut_ptr() as u64;

@@ -30,6 +30,11 @@ impl Analysis {
         Some(self.ranks[pc >> 6] + (word & (bit - 1)).count_ones())
     }
 
+    pub fn holding(&self, pc: usize) -> u32 {
+        let upto = self.starts[pc >> 6] & (u64::MAX >> (63 - (pc & 63) as u32));
+        (self.ranks[pc >> 6] + upto.count_ones()).saturating_sub(1)
+    }
+
     pub fn start_of(&self, rank: u32) -> Option<usize> {
         let word_index = self.ranks.partition_point(|first| *first <= rank).checked_sub(1)?;
         let mut word = self.starts[word_index];

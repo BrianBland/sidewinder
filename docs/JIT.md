@@ -22,7 +22,7 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 
 ## JIT
 
-`--jit N` in the node: a block is compiled once it has been visited N times (0, the default, is off). One `forge::Engine` per process, shared by all threads. `--jit-mb` bounds the code memory.
+`--jit N` in the node: a block is compiled once it has been visited N times (0, the default, is off). The node keeps one `forge::Forge`, which holds the current `forge::Engine`; a block takes the engine once and keeps it to its end, so all threads of a block share it. `--jit-mb` bounds the code memory of one engine.
 
 ### Pieces
 | crate | what | proved |
@@ -37,8 +37,13 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 - A trace starts at a cell, follows fallthroughs and inlines static JUMP targets. At a JUMPI it prefers a branch back to its own start at the original stack height, then uses dead ends and visit counts to choose a side. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.
 - Cells: one 64-bit code address per block start, plus one per joint (the operation after one that left compiled code). A cell first points to a stub that reports a miss. Traces jump to each other through cells, so nothing is ever patched in code. A dynamic jump goes pc -> 16-bit rank (0: not a JUMPDEST) -> cell.
 - A contract gets its cells and jump table in code memory when its first block is compiled; until then it has only visit counters. Most contracts never get that far. Joint cells are capped at one per 32 bytes of code plus 8 (512 at most); without a free one, the interpreter goes on to the next block start.
-- Compiling happens on the thread that crossed the threshold, under one lock; other threads keep interpreting. A trace takes tens of microseconds.
-- Code memory is one memfd mapped twice, writable and executable, never both in one mapping. When it is full, nothing more is compiled and each block is turned away once; nothing is evicted, so a long-running node keeps what it compiled first.
+- In the node a helper thread compiles (`Forge::work`, `Engine::help`): the thread that crosses the threshold leaves an order and keeps interpreting, so no transaction waits for the compiler. Without a helper (state tests, replay, fuzzing) the thread that crossed the threshold compiles, so results do not depend on timing. A trace takes about 30 microseconds and saves about 0.1 per visit.
+- Traces that a new trace leads to are compiled with it if their block has at least a quarter of the visits needed. The others wait for their own visits.
+- A contract is copied into the engine after 32 block visits (half the threshold if that is less). Until then its handle in the code image is only a counter.
+- Code memory is one memfd mapped twice, writable and executable, never both in one mapping. Nothing in it is ever freed or moved. Without a helper, a full engine compiles nothing more and turns each block away once.
+- With a helper, a full engine is replaced. `Engine::heir` ranks the traces by visits per second times opcodes (at most 40) over bytes, compiles the best into a fresh engine until half of its memory is used, best first, and `Forge` publishes it. Running blocks finish on the old engine; the helper frees it when the last one lets go. A contract table that is full, or whose copies of code exceed half the code memory, ends an engine the same way. Peak memory is two engines for the length of the changeover.
+- Visit rates come without counters. From half full on, each 1/32 of memory filled starts a round: a quarter of the traces have their table entry pointed at a 5-byte door in front of the trace, which jumps to the miss exit. The next visit costs one trip through the interpreter, which restores the entry and notes how long that took. The moving average of those waits is the reciprocal of the rate. A trace that has not come back by the time of the ranking counts its wait so far.
+- A contract handle carries the number of the engine that gave it, so code cached across blocks never reaches a trace of another engine. An older engine still in use ignores newer handles.
 
 ### Values
 - The operand stack exists only at compile time inside a trace. PUSH, DUP, SWAP and POP emit nothing, and return addresses pushed by an internal call become static jumps.

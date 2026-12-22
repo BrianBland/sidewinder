@@ -314,7 +314,7 @@ impl<'a, D: evm::Database, M: evm::NativeSet, S: sched::Source> builder::Specula
         let mut server = sched::Server { parked: self.crew.base(), source: self.source };
         let deadline = if self.budget_ns == 0 { 0 } else { crate::now_ns() + self.budget_ns };
         self.crew.base().set_cutoff(deadline);
-        let (speculations, report) = self.crew.speculate(executor.context(), sched::OwnedNatives { natives: self.natives }, self.overlay, &[], &bodies, Some(senders), Vec::new(), deadline, self.workers, &mut server, None);
+        let (speculations, report) = self.crew.speculate(executor.context(), sched::OwnedNatives { natives: self.natives.clone() }, self.overlay, &[], &bodies, Some(senders), Vec::new(), deadline, self.workers, &mut server, None);
         self.crew.base().set_cutoff(0);
         stats.workers = report.workers;
         stats.executions = report.executions;
@@ -699,7 +699,7 @@ fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static c
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &Stop::Never, &run.parked));
     let (outcome, stats, cold) = {
         let settled = run.crew.base().settled(&source);
-        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
+        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: natives.clone(), workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
         let speculator = RootsWarm {
             inner: Preemptible { inner: crate::Keeping { inner: crew, stash }, stop: Stop::Never },
             source: &source,
@@ -726,7 +726,7 @@ fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: B
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), stop, &run.parked));
     let stats = {
         let settled = run.crew.base().settled(&source);
-        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
+        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: natives.clone(), workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
         let speculator = Preemptible { inner: crate::Keeping { inner: crew, stash }, stop: stop.clone() };
         let db = node::Overlay::new(SettledBacking { settled: &settled, source: &source, stop: stop.clone(), failed: false, abandoned: false });
         let gate = crate::IdleGate { sequencer: std::cell::Cell::new(attributes.sequencer_transactions.len()) };
@@ -1366,7 +1366,7 @@ impl<'r> Engine<'r> {
             let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &stop, &run.parked));
             let (outcome, stats, layer, failed) = {
                 let settled = run.crew.base().settled(&source);
-                let speculator = ResealSpeculator { crew: &run.crew, source: &source, natives, workers, budget_percent: self.settings.budget_percent, budget_ns, overlay };
+                let speculator = ResealSpeculator { crew: &run.crew, source: &source, natives: natives.clone(), workers, budget_percent: self.settings.budget_percent, budget_ns, overlay };
                 let (db, _) = layer.rebind(SettledBacking { settled: &settled, source: &source, stop: stop.clone(), failed: false, abandoned: false });
                 let result = if inclusion == builder::Inclusion::Covered {
                     let speculator = RootsWarm {
