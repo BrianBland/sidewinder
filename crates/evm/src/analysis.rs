@@ -20,6 +20,10 @@ impl Analysis {
         self.blocks.len()
     }
 
+    pub fn windows(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.starts.iter().zip(&self.ranks).map(|(starts, before)| (*starts, *before))
+    }
+
     #[inline]
     pub fn rank(&self, pc: usize) -> Option<u32> {
         let word = *self.starts.get(pc >> 6)?;

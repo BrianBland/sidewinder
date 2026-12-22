@@ -3,7 +3,7 @@ use evm::Analysis;
 use crate::arith::opposite;
 use crate::asm::{
     link, At, Code, Goal, ABOVE, ABOVE_EQUAL, ADD, BELOW, BELOW_EQUAL, CMP, EQUAL, NOT_EQUAL, OR, R12, R13, R14, R15, RAX, RBP, RBX, RCX,
-    RDI, RDX, RSI, SAR, SBB, SUB, XOR,
+    RDI, RDX, RSI, SAR, SBB, SHR, SUB, XOR,
 };
 use crate::frame::*;
 use crate::loops::Header;
@@ -59,7 +59,7 @@ pub struct Plan<'a> {
     pub heat: &'a [u16],
     pub stubs: Stubs,
     pub cells: u64,
-    pub ranks: u64,
+    pub doors: u64,
     pub origin: u64,
     pub facts: Facts,
 }
@@ -1318,12 +1318,28 @@ impl<'a> Builder<'a> {
         let word = self.pool.pop();
         self.flush();
         self.pool.code.mov(RAX, reg);
-        self.pool.code.lea(R15, At::Fixed(self.plan.ranks));
-        self.pool.code.load16(RCX, At::Index { base: R15, index: RAX, scale: 1, disp: 0 });
-        self.pool.code.lea(R15, At::Fixed(self.plan.cells));
-        self.pool.code.jump_at(At::Index { base: R15, index: RCX, scale: 3, disp: 0 });
+        self.dispatch();
         self.pool.drop_word(word);
         Next::Done
+    }
+
+    fn dispatch(&mut self) {
+        let code = &mut self.pool.code;
+        code.mov32(RCX, RAX);
+        code.shift(SHR, RCX, 6);
+        code.lea(RCX, At::Index { base: RCX, index: RCX, scale: 1, disp: 0 });
+        code.lea(R15, At::Fixed(self.plan.doors));
+        code.lea(R15, At::Index { base: R15, index: RCX, scale: 3, disp: 0 });
+        code.load(RCX, At::Base { base: R15, disp: DOOR_TARGETS });
+        code.test_bit(RCX, RAX);
+        code.branch(ABOVE_EQUAL, Goal::Fixed(self.plan.stubs.bad_jump));
+        code.load(RDX, At::Base { base: R15, disp: DOOR_STARTS });
+        code.mov(RCX, RAX);
+        code.not(RCX);
+        code.shift_left_by(RCX, RDX, RCX);
+        code.count_ones(RCX, RCX);
+        code.load(R15, At::Base { base: R15, disp: DOOR_CELLS });
+        code.jump_at(At::Index { base: R15, index: RCX, scale: 3, disp: 0 });
     }
 
     fn jump_if(&mut self, pc: usize) -> Next {

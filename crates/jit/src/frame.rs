@@ -22,6 +22,11 @@ pub const SPILLS: i32 = 368;
 pub const ARGUMENT_COUNT: usize = 6;
 pub const SPILL_COUNT: usize = 256;
 
+pub const DOOR_STARTS: i32 = 0;
+pub const DOOR_TARGETS: i32 = 8;
+pub const DOOR_CELLS: i32 = 16;
+pub const DOOR_SIZE: usize = 24;
+
 pub const KIND_OP: u64 = 0;
 pub const KIND_BLOCK: u64 = 1;
 pub const KIND_MISS: u64 = 2;

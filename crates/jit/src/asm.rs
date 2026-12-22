@@ -213,13 +213,6 @@ impl Code {
         self.at(to, at);
     }
 
-    pub fn load16(&mut self, to: u8, at: At) {
-        self.rex_at(0, to, at);
-        self.byte(0x0f);
-        self.byte(0xb7);
-        self.at(to, at);
-    }
-
     pub fn load8(&mut self, to: u8, at: At) {
         self.rex_at(0, to, at);
         self.byte(0x0f);
@@ -439,6 +432,27 @@ impl Code {
         self.vex(high, by >> 3, 2, true, low, 3);
         self.byte(0xf6);
         self.reg(high, by);
+    }
+
+    pub fn shift_left_by(&mut self, to: u8, from: u8, count: u8) {
+        self.vex(to, from >> 3, 2, true, count, 1);
+        self.byte(0xf7);
+        self.reg(to, from);
+    }
+
+    pub fn count_ones(&mut self, to: u8, from: u8) {
+        self.byte(0xf3);
+        self.rex_reg(8, to, from);
+        self.byte(0x0f);
+        self.byte(0xb8);
+        self.reg(to, from);
+    }
+
+    pub fn test_bit(&mut self, word: u8, index: u8) {
+        self.rex_reg(8, index, word);
+        self.byte(0x0f);
+        self.byte(0xa3);
+        self.reg(index, word);
     }
 
     pub fn mulx_at(&mut self, high: u8, low: u8, at: At) {

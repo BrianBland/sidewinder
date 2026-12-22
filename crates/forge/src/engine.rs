@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use std::mem::{offset_of, MaybeUninit};
 
 use evm::{Analysis, Database, Desk, Env, Flight, Frame, Landing, Script, Touch};
-use jit::frame::{Facts, ARGUMENT_COUNT, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, SPILL_COUNT};
+use jit::frame::{Facts, ARGUMENT_COUNT, DOOR_SIZE, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, SPILL_COUNT};
 use jit::{compile, stubs, Joints, Plan, Stubs};
 use u256::U256;
 
@@ -332,7 +332,7 @@ impl Engine {
         }
         let cells = contract.heat.len();
         let at = round(shop.used, 64);
-        let need = cells * 8 + (contract.len + 1) * 2;
+        let need = cells * 8 + (contract.len / 64 + 1) * DOOR_SIZE;
         if at + need > self.arena.len() {
             shop.full = true;
             return None;
@@ -344,14 +344,22 @@ impl Engine {
             self.arena.cell(at + index * 8).store(stub, Ordering::Relaxed);
             index += 1;
         }
-        let mut table: Vec<u8> = Vec::with_capacity((contract.len + 1) * 2);
-        let mut pc: usize = 0;
-        while pc <= contract.len {
-            let rank = if contract.blocks.is_jump_target(pc) { contract.blocks.rank(pc).map(|rank| rank + 1).unwrap_or(0) } else { 0 };
-            table.extend_from_slice(&(rank as u16).to_le_bytes());
-            pc += 1;
+        let mut doors: Vec<u8> = Vec::with_capacity(need - cells * 8);
+        for (index, (starts, before)) in contract.blocks.windows().enumerate() {
+            let mut targets: u64 = 0;
+            let mut rest = starts;
+            while rest != 0 {
+                let bit = rest.trailing_zeros();
+                if contract.blocks.is_jump_target(index * 64 + bit as usize) {
+                    targets |= 1u64 << bit;
+                }
+                rest &= rest - 1;
+            }
+            for word in [starts, targets, self.arena.address(at) + before as u64 * 8] {
+                doors.extend_from_slice(&word.to_le_bytes());
+            }
         }
-        self.arena.write(at + cells * 8, table.as_slice());
+        self.arena.write(at + cells * 8, doors.as_slice());
         contract.cells.store(at, Ordering::Release);
         shop.tally.furnished += 1;
         Some(at)
@@ -649,7 +657,7 @@ impl Engine {
                 heat: heat.as_slice(),
                 stubs: self.stubs,
                 cells: self.arena.address(cells),
-                ranks: self.arena.address(cells + contract.heat.len() * 8),
+                doors: self.arena.address(cells + contract.heat.len() * 8),
                 origin: self.arena.address(origin),
                 facts: FACTS,
             };

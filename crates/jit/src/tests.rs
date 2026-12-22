@@ -54,7 +54,6 @@ fn emit(name: &str, code: &mut Code) {
         }
         "load" => spots(code, |code, reg, at| code.load(reg, at)),
         "load32" => spots(code, |code, reg, at| code.load32(reg, at)),
-        "load16" => spots(code, |code, reg, at| code.load16(reg, at)),
         "load8" => spots(code, |code, reg, at| code.load8(reg, at)),
         "store" => spots(code, |code, reg, at| code.store(at, reg)),
         "store32" => spots(code, |code, reg, at| code.store32(at, reg)),
@@ -82,6 +81,11 @@ fn emit(name: &str, code: &mut Code) {
                 code.store_wide(at, x);
             }
         }
+        "bits" => pairs(code, |code, a, b| {
+            code.shift_left_by(a, b, (a + b) % 16);
+            code.count_ones(a, b);
+            code.test_bit(a, b);
+        }),
         "mulx_at" => spots(code, |code, reg, at| code.mulx_at(reg, (reg + 3) % 16, at)),
         "test" => pairs(code, |code, a, b| code.test(a, b)),
         "low_byte" => pairs(code, |code, a, b| code.low_byte(a, b)),
