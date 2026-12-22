@@ -2051,6 +2051,13 @@ impl Store {
     }
 
     fn build_record(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<bool, Error> {
+        for address in changes.renewed.iter() {
+            if let Some((_, locator)) = self.read_account(&keccak::keccak256_20(address))? {
+                if locator.kind != LOCATOR_NONE {
+                    return Err(Error::InvalidChange);
+                }
+            }
+        }
         record::begin(out, block.number, &block.hash, &block.parent_hash);
         let mut codes = 0u32;
         let mut index = 0usize;

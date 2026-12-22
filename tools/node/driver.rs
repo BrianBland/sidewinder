@@ -1306,9 +1306,7 @@ fn print_run_stats(run: &CoilRun) {
 
 fn seal_roots_applied(run: &mut CoilRun, state: &evm::StateDiff, number: u64) -> Result<(B256, B256, u64, B256, coil::ChangeSet), String> {
     let mut changes = coil::ChangeSet::new();
-    if let Err(error) = follow::changes_from_diff(state, &mut changes) {
-        return Err(format!("seal diff {:?}", error));
-    }
+    follow::changes_from_diff(state, &mut changes);
     let prior = run.roots.root();
     let applied = run.roots.apply(&mut run.store, &mut changes, number);
     let withdrawals = match applied {
@@ -1394,9 +1392,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nat
         } else if warm_root == 1 {
             if let builder::Outcome::Sealed(built) = outcome {
                 let mut changes = coil::ChangeSet::new();
-                if let Err(error) = follow::changes_from_diff(&built.state, &mut changes) {
-                    return Err(format!("shadow diff {:?}", error));
-                }
+                follow::changes_from_diff(&built.state, &mut changes);
                 let prior = run.roots.root();
                 if let Err(error) = run.roots.apply(&mut run.store, &mut changes, header.number) {
                     return Err(format!("shadow warm rootd {:?}", error));
@@ -1722,9 +1718,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
 }
 
 fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
-    if let Err(error) = follow::changes_from_diff(diff, &mut run.changes) {
-        return Err(format!("diff {:?}", error));
-    }
+    follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(&header.number.to_le_bytes());
@@ -1775,9 +1769,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
                 if !serial_report.verified() {
                     return Err(format!("serial retry after parallel root 0x{} failed verification", hex(&root)));
                 }
-                if let Err(error) = follow::changes_from_diff(&serial_diff, &mut run.changes) {
-                    return Err(format!("diff {:?}", error));
-                }
+                follow::changes_from_diff(&serial_diff, &mut run.changes);
                 applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
                 if let Ok(again) = applied {
                     if again != header.state_root {

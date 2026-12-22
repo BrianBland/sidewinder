@@ -2582,3 +2582,63 @@ fn chunked_credits_answer_ranges_like_a_sorted_ledger() {
     }
     assert!(promoted_queries > 1000);
 }
+
+fn ordered(state: &evm::StateDiff) -> (Vec<(Address, AccountInfo, Vec<([u64; 4], U256)>, bool)>, Vec<Address>) {
+    let mut accounts: Vec<_> = state
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut storage: Vec<([u64; 4], U256)> = account.storage.iter().map(|(slot, value)| (slot.0, *value)).collect();
+            storage.sort_by_key(|entry| entry.0);
+            (account.address, account.info, storage, account.storage_wiped)
+        })
+        .collect();
+    accounts.sort_by_key(|account| account.0);
+    let mut destroyed = state.destroyed.clone();
+    destroyed.sort();
+    (accounts, destroyed)
+}
+
+#[test]
+fn an_address_destroyed_and_paid_again_in_one_block_ends_the_same_at_any_worker_count() {
+    let factory: Address = [0xe5; 20];
+    let initcode: [u8; 2] = [0x33, 0xff];
+    let child = evm::create2_address(&factory, U256::ZERO, &keccak::keccak256(&initcode));
+    let code: Vec<u8> = vec![0x61, 0x33, 0xff, 0x5f, 0x52, 0x5f, 0x60, 2, 0x60, 30, 0x5f, 0xf5, 0x00];
+    let funded = AccountInfo { balance: U256::from_u64(5), nonce: 0, code_hash: KECCAK_EMPTY };
+    let cases: [(&[Address], Option<u64>, u64); 4] = [
+        (&[factory, child], Some(3), 5),
+        (&[child, factory], None, 8),
+        (&[factory, child, factory, child], Some(3), 8),
+        (&[factory, factory], None, 5),
+    ];
+    for (calls, left, collected) in cases {
+        let mut stage = stage(&[(factory, code.clone(), Vec::new())], calls);
+        stage.state.accounts.insert(child, Some(funded));
+        stage.db.set_account(&child, funded.balance, funded.nonce);
+        let expected = serial_output(&stage);
+        let (accounts, destroyed) = ordered(&expected.state);
+        let found = accounts.iter().find(|account| account.0 == child);
+        match left {
+            Some(balance) => {
+                let info = AccountInfo { balance: U256::from_u64(balance), nonce: 0, code_hash: KECCAK_EMPTY };
+                assert_eq!(found, Some(&(child, info, Vec::new(), true)));
+                assert!(destroyed.is_empty());
+            }
+            None => {
+                assert!(found.is_none());
+                assert_eq!(destroyed, vec![child]);
+            }
+        }
+        let factories = calls.iter().filter(|to| **to == factory).count() as u64;
+        let holder = accounts.iter().find(|account| account.0 == factory).unwrap();
+        assert_eq!(holder.1.balance, U256::from_u64(5000 + 3 * factories + collected));
+        for workers in [1usize, 2, 4, 8] {
+            let parked = Parked::new();
+            let source = RefCell::new(JitterSource::new(&stage.state, 77 + workers as u64));
+            let output = play_ahead(&stage, &parked, &source, workers);
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+        }
+    }
+}

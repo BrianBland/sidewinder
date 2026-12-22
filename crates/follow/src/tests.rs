@@ -148,7 +148,7 @@ fn block(number: u64) -> BlockInfo {
 
 fn step(store: &mut Store, roots: &mut RootState, diff: &StateDiff, number: u64, root: &[u8; 32]) -> Result<[u8; 32], CommitError> {
     let mut changes = ChangeSet::new();
-    changes_from_diff(diff, &mut changes)?;
+    changes_from_diff(diff, &mut changes);
     commit_block(store, roots, &mut changes, &block(number), root)
 }
 
@@ -224,11 +224,40 @@ fn diffs_commit_against_header_roots_and_read_back() {
     model.apply(&third);
     assert_eq!(step(&mut store, &mut roots, &third, 3, &wrong), Err(CommitError::RootMismatch(model.root())));
     assert_eq!(store.lsn(), 2);
-    let mut wiped = account(d, 0, 2, KECCAK_EMPTY, &[]);
-    wiped.storage_wiped = true;
-    let fourth = StateDiff { accounts: vec![wiped], destroyed: vec![], code: vec![] };
-    let mut changes = ChangeSet::new();
-    assert_eq!(changes_from_diff(&fourth, &mut changes), Err(CommitError::WipedAndRecreated(d)));
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn an_address_destroyed_and_used_again_in_one_block_is_committed() {
+    let prefix = prefix(67);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let paid: Address = [0xd1; 20];
+    let holder: Address = [0xc1; 20];
+    let first = StateDiff {
+        accounts: vec![account(paid, 0, 5, KECCAK_EMPTY, &[]), account(holder, 1, 7, KECCAK_EMPTY, &[(1, 11), (2, 22)])],
+        destroyed: vec![],
+        code: vec![],
+    };
+    model.apply(&first);
+    assert_eq!(step(&mut store, &mut roots, &first, 1, &model.root()), Ok(model.root()));
+    let mut again = account(paid, 1, 3, KECCAK_EMPTY, &[(3, 9)]);
+    again.storage_wiped = true;
+    let second = StateDiff { accounts: vec![again], destroyed: vec![], code: vec![] };
+    model.apply(&second);
+    assert_eq!(step(&mut store, &mut roots, &second, 2, &model.root()), Ok(model.root()));
+    assert_eq!(store.account(&paid).unwrap().unwrap().balance, U256::from_u64(3));
+    assert_eq!(store.storage(&paid, &U256::from_u64(3).to_be_bytes()).unwrap(), U256::from_u64(9));
+    let mut held = account(holder, 1, 8, KECCAK_EMPTY, &[]);
+    let kept = StateDiff { accounts: vec![held], destroyed: vec![], code: vec![] };
+    model.apply(&kept);
+    held = account(holder, 1, 8, KECCAK_EMPTY, &[]);
+    held.storage_wiped = true;
+    let third = StateDiff { accounts: vec![held], destroyed: vec![], code: vec![] };
+    assert_eq!(step(&mut store, &mut roots, &third, 3, &model.root()), Err(CommitError::Store(coil::Error::InvalidChange)));
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -955,7 +984,7 @@ fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
         let mut sealed = Model { accounts: model.accounts.clone() };
         sealed.apply(&first);
         let mut changes = ChangeSet::new();
-        changes_from_diff(&first, &mut changes).unwrap();
+        changes_from_diff(&first, &mut changes);
         assert!(roots.apply(&mut store, &mut changes, number).unwrap() == sealed.root());
         let mut state = builder::Cumulative::new(first);
         for _ in 0..12 {
@@ -974,7 +1003,7 @@ fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
             }
         }
         let mut whole = ChangeSet::new();
-        changes_from_diff(state.diff(), &mut whole).unwrap();
+        changes_from_diff(state.diff(), &mut whole);
         let root = sealed.root();
         assert!(commit_block(&mut store, &mut roots, &mut whole, &block(number), &root).unwrap() == root);
         model = sealed;

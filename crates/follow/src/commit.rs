@@ -3,19 +3,17 @@ use coil::BlockInfo;
 use coil::ChangeSet;
 use coil::Store;
 use coil::EMPTY_STORAGE_ROOT;
-use evm::Address;
 use evm::StateDiff;
 use rootd::RootState;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitError {
-    WipedAndRecreated(Address),
     Root(rootd::Error),
     RootMismatch([u8; 32]),
     Store(coil::Error),
 }
 
-pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) -> Result<(), CommitError> {
+pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) {
     changes.clear();
     let mut index = 0usize;
     while index < diff.code.len() {
@@ -31,16 +29,17 @@ pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) -> Result<()
     index = 0;
     while index < diff.accounts.len() {
         let account = &diff.accounts[index];
-        if account.storage_wiped {
-            return Err(CommitError::WipedAndRecreated(account.address));
-        }
         let value = AccountValue {
             nonce: account.info.nonce,
             balance: account.info.balance,
             code_hash: account.info.code_hash,
             storage_root: EMPTY_STORAGE_ROOT,
         };
-        changes.set_account(&account.address, &value);
+        if account.storage_wiped {
+            changes.renew_account(&account.address, &value);
+        } else {
+            changes.set_account(&account.address, &value);
+        }
         let mut at = 0usize;
         while at < account.storage.len() {
             let (slot, word) = account.storage[at];
@@ -49,7 +48,6 @@ pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) -> Result<()
         }
         index += 1;
     }
-    Ok(())
 }
 
 pub fn adopt_storage_roots(changes: &mut ChangeSet, places: &keyed::HashMap<[u8; 32], [u8; 32]>) -> bool {

@@ -37,6 +37,7 @@ pub struct ChangeSet {
     unhashed_slots: Vec<usize>,
     spare_accounts: Vec<AccountChange>,
     spare_slots: Vec<SlotChange>,
+    pub(crate) renewed: Vec<[u8; 20]>,
 }
 
 fn ordering(order: i32) -> Ordering {
@@ -93,6 +94,7 @@ impl ChangeSet {
             unhashed_slots: Vec::new(),
             spare_accounts: Vec::new(),
             spare_slots: Vec::new(),
+            renewed: Vec::new(),
         }
     }
 
@@ -103,6 +105,7 @@ impl ChangeSet {
         self.code_bytes.clear();
         self.unhashed_accounts.clear();
         self.unhashed_slots.clear();
+        self.renewed.clear();
         self.sealed = true;
     }
 
@@ -114,6 +117,11 @@ impl ChangeSet {
         self.unhashed_accounts.push(self.accounts.len());
         self.accounts.push(AccountChange { key: [0u8; 32], address: *address, plain: true, value: Some(*value) });
         self.sealed = false;
+    }
+
+    pub fn renew_account(&mut self, address: &[u8; 20], value: &AccountValue) {
+        self.renewed.push(*address);
+        self.set_account(address, value);
     }
 
     pub fn delete_account(&mut self, address: &[u8; 20]) {
