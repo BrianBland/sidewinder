@@ -204,6 +204,18 @@ fn an_heir_keeps_the_traces_that_come_back_soonest() {
     });
 }
 
+#[test]
+fn a_thread_compiles_for_itself_when_the_helper_is_late() {
+    let deserted = Forge::new(16 << 20, 1).unwrap().engine().unwrap().heir().unwrap();
+    let scene = scene(&mut Dice(7));
+    contest(&scene, &deserted).unwrap();
+    assert_eq!(deserted.tally().traces, 0);
+    for _ in 0..300 {
+        contest(&scene, &deserted).unwrap();
+    }
+    assert!(deserted.tally().traces > 0);
+}
+
 struct Forgetful(Compiled<NoNatives>);
 
 impl NativeSet for Forgetful {

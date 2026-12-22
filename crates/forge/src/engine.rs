@@ -23,6 +23,8 @@ const REFUSED: u32 = u32::MAX;
 const MEETING: u32 = 1 << 31;
 const ASKED: u16 = 1 << 15;
 const COUNTED: u16 = ASKED - 1;
+const NEVER: u16 = u16::MAX;
+const PATIENCE: u16 = 256;
 const MOST_FOLLOWED: usize = 48;
 const MOST_MEETINGS: u32 = 32;
 const LINE: usize = 64;
@@ -229,7 +231,7 @@ impl Engine {
         Some(Engine {
             arena,
             stubs,
-            threshold: threshold.clamp(1, COUNTED),
+            threshold: threshold.clamp(1, COUNTED / 2),
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             inherited: false,
             born: Instant::now(),
@@ -392,21 +394,34 @@ impl Engine {
         }
         let heat = &contract.heat[cell as usize];
         let seen = heat.load(Ordering::Relaxed);
-        if seen & ASKED != 0 {
+        if seen == NEVER {
             return 0;
         }
-        let seen = (seen + 1).min(COUNTED);
-        heat.store(seen, Ordering::Relaxed);
-        if seen < self.threshold {
+        let count = ((seen & COUNTED) + 1).min(COUNTED - 1);
+        heat.store(seen & ASKED | count, Ordering::Relaxed);
+        if count < self.threshold {
             return 0;
         }
-        if self.helped.load(Ordering::Relaxed) {
-            self.order(heat, handle, cell);
-            return 0;
+        let helped = self.helped.load(Ordering::Relaxed);
+        if helped {
+            if seen & ASKED == 0 {
+                self.order(heat, handle, cell);
+                return 0;
+            }
+            if (count - self.threshold) % PATIENCE != PATIENCE - 1 {
+                return 0;
+            }
         }
         match self.shop.try_lock() {
+            Ok(shop) if helped && shop.full => 0,
             Ok(mut shop) => {
-                if self.build(&mut shop, handle, contract, cell, true) {
+                let built = self.build(&mut shop, handle, contract, cell, true);
+                let filled = shop.full;
+                drop(shop);
+                if helped && filled {
+                    self.spend();
+                }
+                if built {
                     handle
                 } else {
                     0
@@ -616,7 +631,7 @@ impl Engine {
     #[cold]
     fn build(&self, shop: &mut Shop, handle: u32, contract: &Contract, cell: u32, onward: bool) -> bool {
         if shop.full {
-            contract.heat[cell as usize].fetch_or(ASKED, Ordering::Relaxed);
+            contract.heat[cell as usize].store(NEVER, Ordering::Relaxed);
             shop.tally.crowded += 1;
             return false;
         }
@@ -683,7 +698,7 @@ impl Engine {
                     }
                 }
                 None => {
-                    contract.heat[cell as usize].fetch_or(ASKED, Ordering::Relaxed);
+                    contract.heat[cell as usize].store(NEVER, Ordering::Relaxed);
                     shop.tally.refused += 1;
                 }
             }
