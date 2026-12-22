@@ -1,25 +1,88 @@
 # sidewinder
 
-A zero-dependency Base node and block builder, written in [Rattle](https://github.com/anthropics/rattle), aiming to be the fastest Base block builder on earth.
+An experimental Base node and block builder with no third-party dependencies. It is written in the Rust dialect of [Rattle](https://github.com/anthropics/rattle). The aim is a fast block builder. This page makes no speed claim.
 
-Status:
-- Follows Base mainnet at the tip from its own state store (coil) and incremental state-root engine (rootd). Every block is executed and its state root, receipts root, bloom and gas are checked against the header.
-- Syncs from public peers, from a state snapshot or from the genesis block. The genesis path has been run over the first 2.7 million blocks, not yet to the tip.
-- Reads L1 itself (`--l1`): derives the chain from the batches posted there, knows which blocks are safe and finalized without a consensus client, and keeps building from L1 when the sequencer goes quiet.
-- Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (newPayload). base-bench's base-mainnet-simulation workload passes end to end, both sidewinder to sidewinder and with base-reth-node validating sidewinder-built blocks.
-- Executes a block's transactions speculatively on several cores and commits them in order. A run that meets a cold read continues past it to find the next ones.
-- JSON-RPC: eth_call, eth_estimateGas and the usual eth_* reads.
+## Status
 
-[docs/STATE.md](docs/STATE.md) is the detailed progress snapshot.
+- **Experimental and days old.** The first commit is from 18 December 2026. Do not put funds or a service behind it.
+- **Built by AI agents directed by one engineer.** AI agents wrote the code, most of them Claude: more than 200 commits in the first five days. One person sets the goals and decides what is kept. Do not assume that a person has read every line. [How it is built and reviewed](#how-it-is-built-and-reviewed) says what is relied on instead.
+- **Checked against every mainnet block it executes.** For each block the node computes the state root, the receipts root, the logs bloom and the gas used, and compares them with the header. It stops at the first difference.
+- It has followed Base mainnet since 19 December 2026, more than 1.3 million blocks. It has never accepted a block whose roots did not match. On 20 December it stopped twice at a block it could not reproduce: a bug in its store had kept a stale copy of a page (fixed in `9572774`). The state was then synced again from the snapshot.
+- It has had one kind of user: its authors, on one machine.
 
-## Reading order
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): what exists and how it fits together, including what is missing.
-- [docs/PROOFS.md](docs/PROOFS.md): what is proved and what is only tested.
-- [docs/NODE.md](docs/NODE.md): running it.
+## What it does
 
-It is experimental. It has followed mainnet for a long time without a wrong block, but it has had one kind of user: its authors, on one machine.
+- Follows Base mainnet at the tip from its own state store (`coil`) and its own incremental state-root engine (`rootd`).
+- Syncs from public peers, from a state snapshot or from the genesis block. The genesis path has not reached the tip yet: about 3.8 million blocks of Base mainnet and 5.6 million of Base Sepolia so far.
+- Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs.
+- Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
+- Executes a block's transactions speculatively on several cores and commits them in order.
+- Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
+- JSON-RPC (`eth_call`, `eth_estimateGas` and the usual `eth_*` reads) in Engine API mode only.
 
-## License
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+## Evidence
+
+Each row is a check that can fail, with the command that runs it. Sizes are as of 22 December 2026.
+
+| Check | Size | Command |
+|---|---|---|
+| Every followed block reproduces its header: state root, receipts root, bloom, gas | Base mainnet since 19 December 2026, more than 1.3 million blocks | a node started from a snapshot and left running ([docs/NODE.md](docs/NODE.md)); it stops at a difference |
+| Sync from genesis with every state root and receipts root checked | about 3.8 million blocks of Base mainnet and 5.6 million of Base Sepolia, both still running | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
+| Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka, interpreted | 58,542 of 58,542 | `EEST_FIXTURES=DIR RUSTFLAGS="-C target-cpu=native" python3 -I tools/eest/run.py` |
+| The same tests with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 | the same with `--jit 1` |
+| Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
+| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 32 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 78 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 71 of 78 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+
+- `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0).
+- Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#correctness) lists every check, strongest first.
+
+<!-- performance -->
+
+## What "proved" means
+
+- Rattle's verifier proves memory safety for the portable build of 71 of the 78 crates: no undefined behaviour, whatever the input. The other seven hold the state store, the state-root engine and the code that runs what the JIT compiled.
+- Nothing is proved about results. No theorem says the EVM here is the EVM. That rests on the checks above.
+- The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. [docs/PROOFS.md](docs/PROOFS.md) has the details.
+
+## Quickstart
+
+```
+./sidewinder check --datadir DIR
+./sidewinder run --network base-sepolia --datadir DIR
+```
+
+[docs/QUICKSTART.md](docs/QUICKSTART.md) says what you need, what you will see and where the tested ground ends. Leave `--network` out for Base mainnet. The tests need only stable Rust and Python 3: `python3 -I tools/rustc_check.py`.
+
+## Limits
+
+- Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
+- No packaged binary, no metrics endpoint.
+- JSON-RPC is served only in Engine API mode. There is no `eth_getLogs`, no `eth_getProof`, no historical state and no websockets.
+- L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
+- Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
+- The JIT keeps nothing between runs.
+- Nobody has run a sync from genesis to the tip of either network.
+- Starting from a snapshot needs an import from another node's database. Only the genesis path starts from nothing.
+
+[docs/STATE.md](docs/STATE.md) is the status page: what works, what does not, what is next.
+
+## How it is built and reviewed
+
+- AI agents write the code, the tests and most of these documents. [AGENTS.md](AGENTS.md) holds the rules they work under.
+- A change lands only if `tools/gate.sh` passes: the proofs, the unit tests under both toolchains, the state tests and a short run of every fuzz target. The gate runs on the authors' machine. Where the Rattle toolchain or the fixtures are missing it says so and skips those steps. The hosted CI job runs only the rustc build and the unit tests.
+- A test must be able to fail: official vectors, round trips through independent code, differences against a reference node or mainnet data ([docs/CONVENTIONS.md](docs/CONVENTIONS.md)). The fuzzers had to find bugs planted on purpose ([docs/FUZZING.md](docs/FUZZING.md)).
+- The last line of defence is the chain itself: a wrong result changes a root, and the node stops.
+- The source has no comments. Reasons are in [docs/](docs/).
+
+## Security
+
+Report a vulnerability privately through GitHub: [SECURITY.md](SECURITY.md). Please do not open a public issue for one.
+
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. [THIRD_PARTY.md](THIRD_PARTY.md) lists what comes from other projects and their notices. `toolchain/rattle-isa.patch` is a patch to Rattle and is Apache-2.0 only.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
