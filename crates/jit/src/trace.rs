@@ -6,7 +6,8 @@ use crate::asm::{
     RDI, RDX, RSI, SAR, SBB, SUB, XOR,
 };
 use crate::frame::*;
-use crate::pool::{Kind, Place, Pool, Word, POOL, ZERO};
+use crate::loops::Header;
+use crate::pool::{Home, Kind, Place, Pool, Word, POOL, ZERO};
 
 const MOST_OPS: usize = 600;
 const MOST_CODE: usize = 24 << 10;
@@ -75,6 +76,13 @@ struct Opened {
     shape: u64,
 }
 
+struct Body {
+    hot: Code,
+    cold: Code,
+    follow: Vec<u32>,
+    ops: usize,
+}
+
 struct Builder<'a> {
     plan: &'a Plan<'a>,
     joints: &'a mut Joints,
@@ -83,6 +91,11 @@ struct Builder<'a> {
     start: usize,
     starts_block: bool,
     loop_top: usize,
+    header: Option<Header>,
+    counters: Vec<(i32, Word)>,
+    closed: bool,
+    zero_test: Option<(Word, Word)>,
+    nonzero: Option<Word>,
     lowest: i32,
     highest: i32,
     opened: Vec<Opened>,
@@ -190,21 +203,26 @@ fn aside(code: &mut Code, helper: usize, size: u64, broke: Option<u64>) -> usize
 }
 
 pub fn compile(plan: &Plan, joints: &mut Joints, start: usize) -> Option<Trace> {
-    let mut builder = Builder {
-        plan,
-        joints,
-        pool: Pool::new(),
-        cold: Code::new(),
-        start,
-        starts_block: plan.blocks.rank(start).is_some(),
-        loop_top: 0,
-        lowest: 0,
-        highest: 0,
-        opened: Vec::new(),
-        memory_known: 0,
-        follow: Vec::new(),
-    };
-    builder.build()
+    let mut first = Builder::new(plan, joints, start, None);
+    let ops = first.build()?;
+    let header = if first.closed { Header::layout(&first.pool, first.counters.as_slice()) } else { None };
+    let ordinary = first.finish(ops);
+    if let Some(header) = header {
+        let guarded = !header.narrow.is_empty();
+        let mut second = Builder::new(plan, joints, start, Some(header));
+        if let Some(ops) = second.build() {
+            if second.closed {
+                let body = second.finish(ops);
+                let mut bytes = link(body.hot, body.cold, plan.origin);
+                if guarded {
+                    let fallback = link(ordinary.hot, ordinary.cold, plan.origin + bytes.len() as u64);
+                    bytes.extend_from_slice(fallback.as_slice());
+                }
+                return Some(Trace { bytes, follow: body.follow, ops: body.ops });
+            }
+        }
+    }
+    Some(Trace { bytes: link(ordinary.hot, ordinary.cold, plan.origin), follow: ordinary.follow, ops: ordinary.ops })
 }
 
 fn base(disp: i32) -> At {
@@ -212,6 +230,47 @@ fn base(disp: i32) -> At {
 }
 
 impl<'a> Builder<'a> {
+    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>) -> Builder<'a> {
+        Builder {
+            plan,
+            joints,
+            pool: Pool::new(),
+            cold: Code::new(),
+            start,
+            starts_block: plan.blocks.rank(start).is_some(),
+            loop_top: 0,
+            header,
+            counters: Vec::new(),
+            closed: false,
+            zero_test: None,
+            nonzero: None,
+            lowest: 0,
+            highest: 0,
+            opened: Vec::new(),
+            memory_known: 0,
+            follow: Vec::new(),
+        }
+    }
+
+    fn finish(self, ops: usize) -> Body {
+        Body { hot: self.pool.code, cold: self.cold, follow: self.follow, ops }
+    }
+
+    fn close_loop(&mut self) {
+        self.pool.settle();
+        let fallback = self.cold.len();
+        if let Some(header) = &self.header {
+            header.guard(&mut self.pool, Goal::Cold(fallback));
+            self.pool.transfer(None, header.floor, header.targets.as_slice());
+            self.pool.code.jump(Goal::Hot(self.loop_top));
+            if !header.narrow.is_empty() {
+                self.flush_cold();
+                self.cold.load(R13, base(MEMORY));
+                self.cold.load(R14, base(MEMORY_LIMIT));
+            }
+        }
+    }
+
     fn cell_at(&self, cell: u32) -> u64 {
         self.plan.cells + (cell as u64) * 8
     }
@@ -239,7 +298,7 @@ impl<'a> Builder<'a> {
         if self.plan.blocks.is_jump_target(pc) { Some(pc) } else { None }
     }
 
-    fn build(mut self) -> Option<Trace> {
+    fn build(&mut self) -> Option<usize> {
         self.pool.code.mov(R15, RBP);
         self.pool.code.alu_at(SUB, R15, base(STACK_START));
         let need_at = self.pool.code.alu_set_wide(SUB, R15, 0);
@@ -253,10 +312,17 @@ impl<'a> Builder<'a> {
             self.cold.set(RCX, 0);
             self.cold.jump(Goal::Fixed(self.plan.stubs.op));
         }
+        let guards = self.pool.code.fixups.len();
+        if let Some(header) = &self.header {
+            header.guard(&mut self.pool, Goal::Cold(0));
+            header.enter(&mut self.pool);
+        }
+        let guarded = self.pool.code.fixups.len();
         self.loop_top = self.pool.code.len();
         let mut pc = self.start;
         let mut ops: usize = 0;
         let mut inside = !self.starts_block;
+        let mut unrolled = false;
         loop {
             if !inside && self.plan.blocks.rank(pc).is_some() {
                 if ops >= MOST_OPS || self.pool.code.len() > MOST_CODE || self.pool.limbs.len() > MOST_LIMBS {
@@ -264,13 +330,30 @@ impl<'a> Builder<'a> {
                     break;
                 }
                 if self.revisits(pc) {
-                    self.leave_to(pc);
+                    self.closed = pc == self.start && self.starts_block && self.pool.height == 0;
+                    if let Some(header) = &self.header {
+                        if !self.closed || header.floor != self.pool.floor || header.floor < self.lowest {
+                            return None;
+                        }
+                        if !unrolled && ops <= 32 && self.pool.spilled == 0 && header.rotated(&mut self.pool) {
+                            self.opened.clear();
+                            self.closed = false;
+                            unrolled = true;
+                            continue;
+                        }
+                        self.close_loop();
+                    } else {
+                        self.leave_to(pc);
+                    }
                     break;
                 }
                 pc = self.open(pc);
             }
             inside = false;
             ops += 1;
+            if self.header.is_some() && !matches!(self.plan.code[pc], 0x01..=0x03 | 0x10..=0x19 | 0x50 | 0x56..=0x58 | 0x5a | 0x5f..=0x9f) {
+                return None;
+            }
             let next = self.step(pc);
             self.pool.release();
             if self.pool.overflow {
@@ -294,9 +377,10 @@ impl<'a> Builder<'a> {
         if ops < 2 && self.follow.is_empty() && self.pool.code.len() < 8 {
             return None;
         }
-        let hot = core::mem::replace(&mut self.pool.code, Code::new());
-        let bytes = link(hot, self.cold, self.plan.origin);
-        Some(Trace { bytes, follow: self.follow, ops })
+        for index in guards..guarded {
+            self.pool.code.fixups[index].goal = Goal::Cold(self.cold.len());
+        }
+        Some(ops)
     }
 
     fn open(&mut self, pc: usize) -> usize {
@@ -367,7 +451,11 @@ impl<'a> Builder<'a> {
                 return;
             }
         };
-        let again = pc == self.start && self.starts_block && self.pool.height == 0;
+        if cold && self.header.is_some() {
+            self.cold.load(R13, base(MEMORY));
+            self.cold.load(R14, base(MEMORY_LIMIT));
+        }
+        let again = self.header.is_none() && pc == self.start && self.starts_block && self.pool.height == 0;
         let top = self.loop_top;
         let code = if cold { &mut self.cold } else { &mut self.pool.code };
         if again {
@@ -412,6 +500,9 @@ impl<'a> Builder<'a> {
     }
 
     fn follows_target(&self, to: usize, after: usize) -> bool {
+        if to == self.start && self.pool.height == 0 {
+            return true;
+        }
         let (code, len) = (self.plan.code, self.plan.len);
         match (evm::dead_end(code, len, to), evm::dead_end(code, len, after)) {
             (true, false) => false,
@@ -450,7 +541,18 @@ impl<'a> Builder<'a> {
         let op = self.plan.code[pc];
         let facts = self.plan.facts;
         match op {
-            0x01 => self.binary(|pool, a, b| pool.sum(a, b)),
+            0x01 => {
+                if self.header.is_some() && matches!(self.plan.code[pc + 1], 0x90..=0x9f) && self.plan.code[pc + 2] == 0x50 {
+                    let depth = (self.plan.code[pc + 1] - 0x8f) as i32;
+                    let old = self.pool.peek(depth + 2);
+                    self.pool.drop_word(old);
+                    self.adjust(false);
+                    let sum = self.pool.pop();
+                    self.pool.words[(self.pool.height - depth + crate::pool::BIAS) as usize] = sum;
+                    return Next::Go(pc + 3);
+                }
+                self.adjust(false);
+            }
             0x02 => {
                 self.pool.settle();
                 let (a, b) = (self.pool.peek(1), self.pool.peek(2));
@@ -460,7 +562,7 @@ impl<'a> Builder<'a> {
                 }
                 self.replace(2, out);
             }
-            0x03 => self.binary(|pool, a, b| pool.difference(a, b)),
+            0x03 => self.adjust(true),
             0x04 | 0x06 => self.divide(pc, op == 0x06),
             0x05 => self.divide_signed(pc),
             0x07 => self.remain_signed(),
@@ -485,6 +587,9 @@ impl<'a> Builder<'a> {
             0x15 => {
                 let a = self.pool.peek(1);
                 let out = self.pool.is_zero_word(a);
+                if self.header.is_some() {
+                    self.zero_test = Some((out, a));
+                }
                 self.replace(1, out);
             }
             0x16 => self.binary(|pool, a, b| pool.both(a, b)),
@@ -616,6 +721,34 @@ impl<'a> Builder<'a> {
             index += 1;
         }
         self.pool.push(out);
+    }
+
+    fn adjust(&mut self, subtract: bool) {
+        self.pool.settle();
+        let (a, b) = (self.pool.peek(1), self.pool.peek(2));
+        let out = if subtract {
+            if self.nonzero == Some(a) && self.pool.bits_of(a) <= 31 && self.pool.word_value(b) == Some([1, 0, 0, 0]) {
+                let reg = self.pool.copy(a[0], true);
+                self.pool.code.alu_set(SUB, reg, 1);
+                [self.pool.bind(reg, 31), self.pool.zero(), self.pool.zero(), self.pool.zero()]
+            } else {
+                self.pool.difference(a, b)
+            }
+        } else if self.header.is_some() && self.pool.limb(b[0]).refs == 1 && self.pool.limb(a[0]).refs > 1 {
+            self.pool.sum(b, a)
+        } else {
+            self.pool.sum(a, b)
+        };
+        if self.header.is_none() && self.counters.len() < 16 {
+            let input = if !subtract && self.pool.bits_of(a) <= 31 { b } else { a };
+            let step = if input == a { b } else { a };
+            if let Home::Slot(position, 0) = self.pool.limb(input[0]).home {
+                if self.pool.bits_of(step) <= 31 {
+                    self.counters.push((position, out));
+                }
+            }
+        }
+        self.replace(2, out);
     }
 
     fn binary(&mut self, action: impl Fn(&mut Pool, Word, Word) -> Word) {
@@ -762,30 +895,11 @@ impl<'a> Builder<'a> {
         core::mem::swap(&mut self.cold, &mut self.pool.code);
     }
 
-    fn any_set(&mut self, limbs: &[u32]) -> bool {
-        let mut first = true;
-        for id in limbs {
-            if self.pool.is_zero(*id) {
-                continue;
-            }
-            if first {
-                self.pool.fetch(R15, *id);
-                first = false;
-            } else {
-                self.pool.apply(OR, R15, *id);
-            }
-        }
-        if !first {
-            self.pool.code.test(R15, R15);
-        }
-        !first
-    }
-
     fn undo_product(&mut self, pc: usize, x: Word, y: Word) {
         let spare = self.pool.bits_of(x) + self.pool.bits_of(y) <= 256;
         let upper: Vec<u32> = if spare { Vec::new() } else { [x[2], x[3], y[2], y[3]].to_vec() };
         let entry = self.cold.len();
-        let wide = self.any_set(&upper);
+        let wide = self.pool.any_set(&upper);
         if wide {
             self.pool.code.branch(NOT_EQUAL, Goal::Cold(entry));
         }
@@ -793,7 +907,7 @@ impl<'a> Builder<'a> {
         let mut skip = usize::MAX;
         if !known {
             let limbs = if wide { [x[0], x[1], ZERO, ZERO] } else { x };
-            if self.any_set(&limbs) {
+            if self.pool.any_set(&limbs) {
                 skip = self.pool.code.len();
                 self.pool.code.branch(EQUAL, Goal::Cold(0));
             }
@@ -1255,6 +1369,13 @@ impl<'a> Builder<'a> {
         } else {
             (pc + 1, to)
         };
+        if likely != to {
+            if let Some((test, word)) = self.zero_test {
+                if test == condition {
+                    self.nonzero = Some(word);
+                }
+            }
+        }
         let stub = self.cold.len();
         self.pool.code.branch(taken, Goal::Cold(stub));
         self.flush_cold();

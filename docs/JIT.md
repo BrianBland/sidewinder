@@ -34,7 +34,7 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 `NativeSet::{COMPILES, ready, fly}` is the interface the interpreter sees. `forge::Compiled { inner, engine }` wraps any set of native contracts and adds the JIT to it. `ready` returns the contract's handle and `fly` is given that same handle. The slot in the shared code image can be written by another thread between the two calls, so it is read once. If `fly` still declines, the interpreter charges for the block itself.
 
 ### Unit of compilation: a trace
-- A trace starts at a cell and follows the code: falls through, takes a static JUMP by inlining the target, and at a JUMPI continues along the side that has been visited more. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.
+- A trace starts at a cell, follows fallthroughs and inlines static JUMP targets. At a JUMPI it prefers a branch back to its own start at the original stack height, then uses dead ends and visit counts to choose a side. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.
 - Cells: one 64-bit code address per block start, plus one per joint (the operation after one that left compiled code). A cell first points to a stub that reports a miss. Traces jump to each other through cells, so nothing is ever patched in code. A dynamic jump goes pc -> 16-bit rank (0: not a JUMPDEST) -> cell.
 - A contract gets its cells and jump table in code memory when its first block is compiled; until then it has only visit counters. Most contracts never get that far. Joint cells are capped at one per 32 bytes of code plus 8 (512 at most); without a free one, the interpreter goes on to the next block start.
 - Compiling happens on the thread that crossed the threshold, under one lock; other threads keep interpreting. A trace takes tens of microseconds.
@@ -47,8 +47,18 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 - `x * y / x` (the overflow check compilers emit) becomes a test that the product fits. Division by a known word multiplies by a reciprocal computed at compile time and stored after the trace.
 - Registers: rbx context, rbp the stack slot at entry, r12 gas, r13 memory base, r14 memory length minus 31, r15 and rdx scratch, the other eight allocated.
 
+### Loop headers
+
+A trace that returns to its own block at the original stack height can jump directly to a register entry. The ordinary compilation tells `Header` in `crates/jit/src/loops.rs` which slots change and which words look like counters. A second compilation starts from fresh, independent 256-bit inputs. No equality, constant, product or bit bound inferred from one turn carries over by default.
+
+- The stack check covers the whole compiled path. The first entry then loads changed limbs into up to eight general registers. Excess limbs keep their stack slots. A register input has no memory home, even on the first turn, since that slot can be stale on later turns.
+- Up to two words updated by small additions or subtractions get a guarded 31-bit representation in r13 and r14. This is why the second pass accepts only stack operations, simple arithmetic, comparisons, bitwise operations, PC, GAS and branches. It restores the memory registers before transferring to another trace. A fallthrough past a branch on ISZERO proves that particular word nonzero, so decrementing it by one needs no borrow into higher limbs.
+- The initial entry and the back edge must establish the same bounds. The initial guard checks memory. The back edge checks every bound the emitted arithmetic has not already proved. On failure, execution enters the ordinary full-width trace at the header, writing back current values first if the loop has run. No gas for the next turn has been charged yet.
+- The back edge moves limbs to their header locations in parallel. The scheduler writes a destination only after its last reader, breaking cycles with rdx and using r15 for memory copies. Short spill-free loops that rotate registers can inline a second turn to cancel swaps. Both turns retain every block charge and side exit. An ADD followed by SWAP and POP can reuse the overwritten operand directly.
+- The second pass must close at the same height and cover the same stack depth. Otherwise the original trace stands. The compiler skips the second pass for traces over 2 KiB of hot code or more than 16 live input words.
+
 ### Leaving
-- Every exit writes the live stack back in 8-byte moves, in cold code after the trace where possible, so the interpreter continues from ordinary state.
+- Every exit that resumes execution writes the live stack back in 8-byte moves, in cold code after the trace where possible, so the interpreter continues from ordinary state.
 - Exit kinds: `Op` (interpreter runs one operation, then returns at a joint), `Block` (stack bounds would fail: the interpreter raises the right halt), `Miss`, `BadJump`, and `Broke` (out of gas: the frame's state no longer matters, nothing is written back).
 - Host operations (SLOAD, SSTORE, KECCAK256, logs, copies, balances and so on) are calls into `forge::helpers`. A helper answers done, broke, or refused. Refused means it changed nothing and the interpreter must run the operation, which is how a cold read, a tracing run or a static-call violation keeps one implementation. CALL and CREATE always leave.
 - Memory growth, calldata past the end and product checks run in side stubs that save every register, so the straight path keeps its values.
@@ -58,12 +68,12 @@ Block gas is charged at block entry exactly as in the interpreter, and blocks en
 
 ### Why it is believed to be right
 The interpreter is the reference; results, gas, refunds, logs, storage, read sets and noted block fields must be the same.
-- `crates/forge/src/weave.rs` invents programs: loops, branches, jump tables, internal calls, contracts calling each other and themselves, memory at awkward offsets, words at the edges of limbs. Each runs at five gas limits, including one short of enough. The unit tests run a few thousand in the gate, `tools/fuzz` target `compiled` runs them from mutated input.
+- `crates/forge/src/weave.rs` generates programs with loops, branches, jump tables, internal calls, contracts calling each other and themselves, memory at awkward offsets and words at the edges of limbs. Each runs at five gas limits, including one short of enough. Dedicated loops rotate words, cross limb and counter bounds, nest, and expose intermediate gas and side exits. The unit suite also sweeps every gas limit through completion for generated loops. The unit tests run a few thousand in the gate, `tools/fuzz` target `compiled` runs them from mutated input.
 - The state tests pass with every block compiled at its first visit (`tools/eest/run.py --jit 1`), and mainnet blocks replay identically, serial and speculative (`SW_REPLAY_JIT=1 tools/replay/replay.py`).
 - In the node, every block is still checked against its header.
 
 ### Not done
-- Values kept in registers around a loop's back edge; a loop writes its live stack at each turn.
+- Loops through memory operations, helpers, or a different trace still pass their live values through the stack.
 - Jumps through a return address the trace did not push are always indirect.
 - Nothing is saved between runs: counters start at zero.
 

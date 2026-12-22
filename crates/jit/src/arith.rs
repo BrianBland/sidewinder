@@ -571,7 +571,7 @@ impl Pool {
             regs[index] = self.grab();
             index += 1;
         }
-        let spare = self.grab();
+        let spare = if rows == 1 { RDX } else { self.grab() };
         let mut row: usize = 0;
         while row < rows {
             self.fetch(RDX, a[row]);

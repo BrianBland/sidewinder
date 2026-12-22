@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::mem::{offset_of, MaybeUninit};
 
 use evm::{Analysis, Database, Desk, Env, Flight, Frame, Landing, Script, Touch};
-use jit::frame::{Facts, ARGUMENT_COUNT, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, PARK_COUNT, SPILL_COUNT};
+use jit::frame::{Facts, ARGUMENT_COUNT, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, SPILL_COUNT};
 use jit::{compile, stubs, Joints, Plan, Stubs};
 use u256::U256;
 
@@ -43,7 +43,7 @@ pub struct Context {
     exit_kind: u64,
     pub arguments: [U256; ARGUMENT_COUNT],
     pub result: U256,
-    spills: [u64; SPILL_COUNT + PARK_COUNT],
+    spills: [u64; SPILL_COUNT],
 }
 
 const FACTS: Facts = Facts {

@@ -1,5 +1,5 @@
-use crate::asm::{small, At, Code, CMP, R10, R11, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI};
-use crate::frame::{ARGUMENTS, PARK_COUNT, SPILLS, SPILL_COUNT};
+use crate::asm::{small, At, Code, CMP, OR, R10, R11, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI};
+use crate::frame::{ARGUMENTS, SPILLS, SPILL_COUNT};
 
 pub const NONE: u8 = 255;
 pub const ZERO: u32 = 0;
@@ -353,11 +353,8 @@ impl Pool {
     }
 
     pub fn fetch(&mut self, to: u8, id: u32) {
-        match self.place(id) {
-            Place::Set(value) => self.code.set(to, value),
-            Place::Reg(reg) => self.code.mov(to, reg),
-            Place::At(at) => self.code.load(to, at),
-        }
+        let place = self.place(id);
+        load_into(&mut self.code, to, place);
     }
 
     pub fn need(&mut self, id: u32) -> u8 {
@@ -408,6 +405,25 @@ impl Pool {
             Place::Reg(reg) => self.code.alu(op, to, reg),
             Place::At(at) => self.code.alu_at(op, to, at),
         }
+    }
+
+    pub fn any_set(&mut self, limbs: &[u32]) -> bool {
+        let mut first = true;
+        for id in limbs {
+            if self.is_zero(*id) {
+                continue;
+            }
+            if first {
+                self.fetch(R15, *id);
+                first = false;
+            } else {
+                self.apply(OR, R15, *id);
+            }
+        }
+        if !first {
+            self.code.test(R15, R15);
+        }
+        !first
     }
 
     pub fn compare(&mut self, left: u32, right: u32) {
@@ -547,18 +563,39 @@ impl Pool {
     }
 
     pub fn write_back(&mut self, cold: Option<&mut Code>, keep: i32) {
-        let floor = self.floor.max(self.height - keep);
+        self.transfer(cold, self.floor.max(self.height - keep), &[]);
+    }
+
+    pub fn transfer(&mut self, cold: Option<&mut Code>, floor: i32, targets: &[Place]) {
         let count = ((self.height - floor).max(0) as usize) * 4;
         let mut readers: Vec<u16> = Vec::new();
         readers.resize(count, 0u16);
         let mut moves: Vec<Option<Place>> = Vec::with_capacity(count);
         let base = floor * 32;
+        let mut destinations = [usize::MAX; 16];
+        for (index, target) in targets.iter().enumerate() {
+            if let Place::Reg(reg) = target {
+                destinations[*reg as usize] = index;
+            }
+        }
+        let destination = |index: usize| -> Place {
+            if !targets.is_empty() {
+                targets[index]
+            } else {
+                Place::At(At::Base { base: RBP, disp: base + (index as i32) * 8 })
+            }
+        };
         let source_of = |place: Place| -> Option<usize> {
             match place {
                 Place::At(At::Base { base: RBP, disp }) => {
                     let index = (disp - base) / 8;
-                    if index >= 0 && (index as usize) < count { Some(index as usize) } else { None }
+                    if index >= 0 && (index as usize) < count && destination(index as usize) == place {
+                        Some(index as usize)
+                    } else {
+                        None
+                    }
                 }
+                Place::Reg(reg) if destinations[reg as usize] != usize::MAX => Some(destinations[reg as usize]),
                 _ => None,
             }
         };
@@ -567,10 +604,11 @@ impl Pool {
             let word = self.words[Pool::at(floor + (index / 4) as i32)];
             let id = word[index % 4];
             let home = Home::Slot(floor + (index / 4) as i32, (index % 4) as u8);
-            if self.limb(id).home == home {
+            let place = self.place(id);
+            let target = destination(index);
+            if matches!(target, Place::Set(_)) || place == target || (self.limb(id).home == home && target == Place::At(home_at(home))) {
                 moves.push(None);
             } else {
-                let place = self.place(id);
                 if let Some(source) = source_of(place) {
                     readers[source] += 1;
                 }
@@ -595,7 +633,6 @@ impl Pool {
             }
         }
         let mut hint: usize = 0;
-        let mut parked: usize = 0;
         while left > 0 {
             let to = match ready.pop() {
                 Some(to) => to,
@@ -603,19 +640,12 @@ impl Pool {
                     while moves[hint].is_none() || readers[hint] == 0 {
                         hint += 1;
                     }
-                    let at = At::Base { base: RBP, disp: base + (hint as i32) * 8 };
-                    if parked >= PARK_COUNT {
-                        self.overflow = true;
-                        return;
-                    }
-                    let held = At::Base { base: RBX, disp: SPILLS + ((SPILL_COUNT + parked) as i32) * 8 };
-                    parked += 1;
-                    code.load(R15, at);
-                    code.store(held, R15);
+                    let held = destination(hint);
+                    load_into(code, RDX, held);
                     let mut other: usize = 0;
                     while other < count {
-                        if moves[other] == Some(Place::At(at)) {
-                            moves[other] = Some(Place::At(held));
+                        if moves[other] == Some(held) {
+                            moves[other] = Some(Place::Reg(RDX));
                         }
                         other += 1;
                     }
@@ -627,22 +657,7 @@ impl Pool {
                 Some(place) => place,
                 None => continue,
             };
-            let at = At::Base { base: RBP, disp: base + (to as i32) * 8 };
-            match place {
-                Place::Reg(reg) => code.store(at, reg),
-                Place::Set(value) => {
-                    if small(value) {
-                        code.store_set(at, value as i32);
-                    } else {
-                        code.set(R15, value);
-                        code.store(at, R15);
-                    }
-                }
-                Place::At(from) => {
-                    code.load(R15, from);
-                    code.store(at, R15);
-                }
-            }
+            move_to(code, destination(to), place);
             moves[to] = None;
             left -= 1;
             if let Some(source) = source_of(place) {
@@ -652,5 +667,28 @@ impl Pool {
                 }
             }
         }
+    }
+}
+
+fn load_into(code: &mut Code, to: u8, source: Place) {
+    match source {
+        Place::Reg(reg) => code.mov(to, reg),
+        Place::Set(value) => code.set(to, value),
+        Place::At(at) => code.load(to, at),
+    }
+}
+
+fn move_to(code: &mut Code, target: Place, source: Place) {
+    match target {
+        Place::Reg(to) => load_into(code, to, source),
+        Place::At(at) => match source {
+            Place::Reg(reg) => code.store(at, reg),
+            Place::Set(value) if small(value) => code.store_set(at, value as i32),
+            _ => {
+                load_into(code, R15, source);
+                code.store(at, R15);
+            }
+        },
+        Place::Set(_) => {}
     }
 }

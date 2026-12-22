@@ -413,6 +413,106 @@ impl<'a, C: Choice> Weave<'a, C> {
         self.op(0xa0 + topics as u8, 2 + topics, 0);
     }
 
+    fn carried(&mut self) {
+        let lanes = 2 + self.source.pick(10) as usize;
+        let nested = self.source.pick(4) == 0;
+        let turns = 12 + self.source.pick(20);
+        if nested {
+            self.small(3);
+        }
+        let outer = self.code.len() as u32;
+        self.code.push(0x5b);
+        self.small(turns);
+        let start = match self.source.pick(5) {
+            0 => 7,
+            1 => 0x7fff_fff8,
+            2 => u64::MAX - 8,
+            3 => 1 << 63,
+            _ => self.limb(),
+        };
+        self.bytes(&start.to_be_bytes());
+        for index in 1..lanes {
+            if index == 1 {
+                self.small(0);
+                self.op(0x35, 1, 1);
+            } else {
+                self.push();
+            }
+        }
+        let top = self.code.len() as u32;
+        self.code.push(0x5b);
+        self.op(0x80 + lanes as u8, lanes + 1, lanes + 2);
+        self.op(0x15, 1, 1);
+        let done = self.aim();
+        self.op(0x57, 2, 0);
+        let swap = 0x8e + lanes as u8;
+        self.op(swap, lanes, lanes);
+        self.small(1);
+        if self.source.pick(4) == 0 {
+            self.op(0x90, 2, 2);
+            self.op(0x03, 2, 1);
+        } else {
+            self.op(0x01, 2, 1);
+        }
+        self.op(swap, lanes, lanes);
+        if self.source.pick(2) == 0 {
+            self.op(0x5a, 0, 1);
+            self.op(0x18, 2, 1);
+        }
+        let mut exit = None;
+        if self.source.pick(3) == 0 {
+            self.op(0x80 + lanes as u8, lanes + 1, lanes + 2);
+            let early = 1 + self.source.pick(4);
+            self.small(early);
+            self.op(0x14, 2, 1);
+            exit = Some(self.aim());
+            self.op(0x57, 2, 0);
+        }
+        for depth in 1..lanes - 1 {
+            self.op(0x8f + depth as u8, depth + 1, depth + 1);
+        }
+        match self.source.pick(5) {
+            0 => {}
+            1 if lanes > 2 => {
+                self.op(0x81, 2, 3);
+                self.op(0x81, 2, 3);
+                self.op(0x01, 2, 1);
+                self.op(0x91, 3, 3);
+                self.op(0x50, 1, 0);
+            }
+            pick => {
+                self.op(0x81, 2, 3);
+                self.op(if pick == 2 { 0x02 } else { 0x01 }, 2, 1);
+            }
+        }
+        self.op(swap + 1, lanes + 1, lanes + 1);
+        self.small(1);
+        self.op(0x90, 2, 2);
+        self.op(0x03, 2, 1);
+        self.op(swap + 1, lanes + 1, lanes + 1);
+        self.small(top);
+        self.op(0x56, 1, 0);
+        self.land(done);
+        if let Some(exit) = exit {
+            self.land(exit);
+        }
+        for index in 0..=lanes {
+            self.small(index as u32 * 32);
+            self.op(0x52, 2, 0);
+        }
+        if nested {
+            self.small(1);
+            self.op(0x90, 2, 2);
+            self.op(0x03, 2, 1);
+            self.op(0x80, 1, 2);
+            self.small(outer);
+            self.op(0x57, 2, 0);
+        }
+        self.small((lanes as u32 + 1) * 32);
+        self.small(0);
+        self.op(0xf3, 2, 0);
+    }
+
     fn repeat(&mut self) {
         let times = if self.source.pick(6) == 0 { 40 + self.source.pick(200) } else { 1 + self.source.pick(9) };
         self.small(times);
@@ -604,8 +704,17 @@ impl<'a, C: Choice> Weave<'a, C> {
 }
 
 pub fn program<C: Choice>(source: &mut C) -> Vec<u8> {
+    let carried = source.pick(5) == 0;
+    build(source, carried)
+}
+
+fn build<C: Choice>(source: &mut C, carried: bool) -> Vec<u8> {
     let mut weave = Weave { source, code: Vec::new(), height: 0, depth: 0, calls: Vec::new(), routines: 0 };
-    weave.whole();
+    if carried {
+        weave.carried();
+    } else {
+        weave.whole();
+    }
     weave.code
 }
 
@@ -690,6 +799,18 @@ pub fn scene<C: Choice>(source: &mut C) -> Scene {
     let mut limits = vec![most];
     let used = most - perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), most).0.left;
     limits.extend(shares.iter().map(|share| (used * *share as u64 >> 16).saturating_sub(1).max(1)));
+    Scene { programs, spec, input, limits }
+}
+
+#[cfg(test)]
+pub fn loop_limits<C: Choice>(source: &mut C) -> Scene {
+    let programs = vec![build(source, true)];
+    let spec = Spec::osaka();
+    let input = vec![0xff; 32];
+    let most = 100_000;
+    let used = most - perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), most).0.left;
+    let mut limits = vec![most];
+    limits.extend(0..=used + 1);
     Scene { programs, spec, input, limits }
 }
 

@@ -37,6 +37,16 @@ fn compiled_programs_match_the_interpreter_once_warm() {
 }
 
 #[test]
+fn loop_exits_match_at_every_gas_limit() {
+    let engine = engine(1);
+    for seed in 0..4 {
+        let scene = crate::weave::loop_limits(&mut Dice(seed));
+        contest(&scene, engine).unwrap();
+    }
+    assert!(engine.tally().traces > 0);
+}
+
+#[test]
 fn threads_share_one_engine() {
     let engine = engine(2);
     std::thread::scope(|scope| {

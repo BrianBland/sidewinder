@@ -21,7 +21,6 @@ pub const RESULT: i32 = 336;
 pub const SPILLS: i32 = 368;
 pub const ARGUMENT_COUNT: usize = 6;
 pub const SPILL_COUNT: usize = 256;
-pub const PARK_COUNT: usize = 64;
 
 pub const KIND_OP: u64 = 0;
 pub const KIND_BLOCK: u64 = 1;

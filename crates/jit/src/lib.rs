@@ -1,6 +1,7 @@
 mod arith;
 mod asm;
 pub mod frame;
+mod loops;
 mod pool;
 mod trace;
 
