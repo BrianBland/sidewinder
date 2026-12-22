@@ -34,6 +34,8 @@ USAGE = """usage: ./sidewinder <command> [flags]
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
   check   look at this machine and say what would stop the node    [--datadir DIR]
   build   build the node and print the path of the binary
+  import    turn the state in a reth database into a snapshot     (./sidewinder import --help)
+  frontier  build the state-root frontier of a snapshot           (./sidewinder frontier --help)
 
 docs/NODE.md has the details."""
 
@@ -405,6 +407,11 @@ def command_check(argv):
     return 0 if preflight.report(preflight.preflight(os.path.expanduser(args.datadir), args.network, machine())) else 1
 
 
+def command_tool(script, argv):
+    refuse_platform()
+    return subprocess.call([sys.executable, "-I", os.path.join(root, "tools", *script)] + argv)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
@@ -416,5 +423,9 @@ def main(argv):
         return command_check(rest)
     if name == "build":
         return command_run(["--build-only"] + rest)
+    if name == "import":
+        return command_tool(("import", "run.py"), rest)
+    if name == "frontier":
+        return command_tool(("rootd", "run.py"), ["frontier"] + rest)
     sys.stderr.write("sidewinder: unknown command %s\n\n%s\n" % (name, USAGE))
     return 2

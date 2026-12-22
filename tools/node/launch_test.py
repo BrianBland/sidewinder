@@ -1,11 +1,15 @@
+import contextlib
 import gzip
 import hashlib
+import http.server
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -207,6 +211,94 @@ class Flags(unittest.TestCase):
         with self.assertRaises(SystemExit):
             with contextlib_silence():
                 self.plan(["--datadir", "/tmp/x", "--no-such-flag"])
+
+
+def tool(*path):
+    name = "tool_" + "_".join(path).replace(".", "_")
+    spec = importlib.util.spec_from_file_location(name, os.path.join(launch.root, "tools", *path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RethStandIn(http.server.BaseHTTPRequestHandler):
+    answers = {}
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": self.answers.get(request["method"])}).encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *arguments):
+        pass
+
+
+class Snapshots(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def asked(self, answers):
+        RethStandIn.answers = answers
+        server = http.server.HTTPServer(("127.0.0.1", 0), RethStandIn)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return tool("import", "run.py").hashing_block("http://127.0.0.1:%d" % server.server_address[1])
+
+    def test_the_import_block_is_where_both_hashing_stages_stand(self):
+        stages = [{"name": "Execution", "block": "0x30"}, {"name": "AccountHashing", "block": "0x2a"}, {"name": "StorageHashing", "block": "0x2a"}]
+        self.assertEqual(self.asked({"eth_syncing": {"stages": stages}}), 42)
+
+    def test_hashing_stages_at_different_blocks_stop_the_import(self):
+        stages = [{"name": "AccountHashing", "block": "0x2a"}, {"name": "StorageHashing", "block": "0x29"}]
+        with self.assertRaises(SystemExit) as stopped:
+            self.asked({"eth_syncing": {"stages": stages}})
+        self.assertIn("differ", str(stopped.exception))
+
+    def test_a_node_that_is_not_syncing_is_taken_at_its_head(self):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(self.asked({"eth_syncing": False, "eth_blockNumber": "0x10"}), 16)
+        self.assertIn("block 16", said.getvalue())
+
+    def test_a_node_that_is_not_there_is_named_in_the_refusal(self):
+        with self.assertRaises(SystemExit) as stopped:
+            tool("import", "run.py").hashing_block("http://127.0.0.1:1")
+        self.assertIn("http://127.0.0.1:1", str(stopped.exception))
+        self.assertIn("--rpc", str(stopped.exception))
+
+    def test_the_frontier_takes_its_root_from_the_checked_import(self):
+        rootd = tool("rootd", "run.py")
+        snapshot = os.path.join(self.directory, "mainnet-7")
+        os.makedirs(snapshot)
+        launch.write(os.path.join(snapshot, "coil.pages"), "")
+        with self.assertRaises(SystemExit) as stopped:
+            rootd.frontier_plan(["--store", os.path.join(snapshot, "coil"), "--out", os.path.join(self.directory, "r", "state")])
+        self.assertIn("--expected", str(stopped.exception))
+        launch.write(snapshot + ".READY", "0x" + "ab" * 32 + "\n")
+        store, out, flags = rootd.frontier_plan(["--store", os.path.join(snapshot, "coil"), "--out", os.path.join(self.directory, "r", "state"), "--threads", "3"])
+        self.assertEqual(flags[flags.index("--expected") + 1], "ab" * 32)
+        self.assertEqual(flags[flags.index("--threads") + 1], "3")
+        self.assertEqual((store, out), (os.path.join(snapshot, "coil"), os.path.join(self.directory, "r", "state")))
+        store, out, flags = rootd.frontier_plan(["--store", os.path.join(snapshot, "coil"), "--out", "x", "--expected", "0x" + "cd" * 32])
+        self.assertEqual(flags[flags.index("--expected") + 1], "cd" * 32)
+
+    def test_a_snapshot_that_is_not_there_is_refused_before_anything_is_built(self):
+        with self.assertRaises(SystemExit) as stopped:
+            tool("rootd", "run.py").frontier_plan(["--store", os.path.join(self.directory, "none", "coil"), "--out", "x"])
+        self.assertIn("no snapshot", str(stopped.exception))
+
+    def test_the_launcher_hands_import_and_frontier_to_their_tools(self):
+        for command, word in ((["import", "--help"], "--db FILE"), (["frontier", "--help"], "--store P")):
+            done = subprocess.run([sys.executable, "-I", os.path.join(launch.root, "sidewinder")] + command, capture_output=True, text=True)
+            self.assertIn(word, done.stdout + done.stderr)
+        missing = subprocess.run([sys.executable, "-I", os.path.join(launch.root, "sidewinder"), "import", "--db", os.path.join(self.directory, "mdbx.dat")], capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no reth database", missing.stderr)
 
 
 class contextlib_silence:

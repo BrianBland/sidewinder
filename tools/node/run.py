@@ -136,7 +136,7 @@ def arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", default=default_work)
     parser.add_argument("--rpc", default=default_rpc)
-    parser.add_argument("--anchor", type=int, default=0)
+    parser.add_argument("--anchor", type=int, default=None)
     parser.add_argument("--count", type=int, default=2000)
     parser.add_argument("--until", type=int, default=0)
     parser.add_argument("--driver", default="")
@@ -255,7 +255,7 @@ def plan(args, driver):
                 sys.exit("persisted rootd block %d missing from %s.hashes" % (block, persist))
             resume = (block, table[block][0], table[block][1])
             anchor = block
-        elif not args.anchor:
+        elif args.anchor is None:
             sys.exit("--coil needs --anchor unless --persist holds a resumable state")
         else:
             anchor = args.anchor

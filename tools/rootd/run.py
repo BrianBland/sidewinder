@@ -54,7 +54,7 @@ def build():
     env = dict(os.environ)
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = "-C target-cpu=native -A warnings"
+    env["RUSTFLAGS"] = "-C target-cpu=%s -A warnings" % os.environ.get("SW_TARGET_CPU", "native")
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "rootd_driver"], cwd=WORK, env=env, check=True)
     return os.path.join(WORK, "target", "release", "rootd_driver")
 
@@ -96,15 +96,73 @@ def take(arguments, name, default):
     return default
 
 
+FRONTIER = """usage: tools/rootd/run.py frontier --store SNAPSHOT/coil --out DIR/state [--expected 0xROOT] [--threads N] [--arena-gb G] [--account-hint N]
+
+Reads every account and slot of a snapshot once and writes the upper levels of the state trie, which the node
+keeps in memory, as DIR/state.frontier and DIR/state.rootd. The snapshot is not changed.
+
+  --store P      the snapshot written by tools/import/run.py (its files are P.pages, P.code, ...)
+  --out P        where to write; the node takes the same P as --roots
+  --expected R   the state root the result must have (default: the line in the snapshot's .READY file)
+  --threads N    worker threads (default: every core)
+  --arena-gb G   address space for the trie while it is built (default 48; Base mainnet in late 2026 fills 19)
+  --account-hint N   the number of accounts, as the importer printed it; saves the pass that counts them
+
+It ends with "frontier root equals header state root: true" and RESULT ok, or it writes nothing worth keeping.
+Time: tens of minutes to an hour on many cores and NVMe. Memory: what the arena fills, about 20 GB for Base mainnet."""
+
+
+def frontier_plan(arguments):
+    if "-h" in arguments or "--help" in arguments or "--store" not in arguments or "--out" not in arguments:
+        sys.exit(FRONTIER)
+    store = os.path.abspath(os.path.expanduser(take(arguments, "--store", "")))
+    out = os.path.abspath(os.path.expanduser(take(arguments, "--out", "")))
+    expected = take(arguments, "--expected", None)
+    threads = take(arguments, "--threads", str(os.cpu_count() or 1))
+    arena = take(arguments, "--arena-gb", "48")
+    if not os.path.exists(store + ".pages"):
+        sys.exit("frontier: no snapshot at %s (expected %s.pages)" % (store, store))
+    ready = os.path.dirname(store) + ".READY"
+    if expected is None and os.path.exists(ready):
+        with open(ready) as found:
+            expected = found.read().strip()
+    if not expected:
+        sys.exit("frontier: give the state root of the snapshot's block with --expected 0xROOT (no %s)" % ready)
+    flags = ["--blocks", "0", "--verify", "0", "--save", "1", "--snapshot", out, "--expected", expected.removeprefix("0x"),
+             "--threads", threads, "--arena-gb", arena, "--account-leaves", "1", "--storage-leaves", "8"]
+    return store, out, flags + arguments
+
+
+def frontier(binary, plan):
+    store, out, flags = plan
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    os.makedirs(WORK, exist_ok=True)
+    keys = os.path.join(WORK, "no-keys.txt")
+    with open(keys, "w"):
+        pass
+    code = subprocess.run([binary, "bench", "--store", store, "--overlay", overlay(store), "--keys", keys] + flags).returncode
+    if code == 0:
+        print("wrote %s.frontier and %s.rootd; start the node with --roots %s" % (out, out, out))
+    else:
+        for suffix in (".frontier", ".rootd"):
+            if os.path.exists(out + suffix):
+                os.unlink(out + suffix)
+        print("frontier: FAILED (code %d); nothing was kept at %s" % (code, out))
+    return code
+
+
 def main():
     arguments = sys.argv[1:]
-    if not arguments or arguments[0] not in ("synth", "bench", "build", "open", "index", "replay"):
-        sys.exit("usage: run.py build | synth --out PREFIX ... | bench --store PREFIX [--header BLOCK] [--key-blocks N] ...")
+    if not arguments or arguments[0] not in ("synth", "bench", "build", "open", "index", "replay", "frontier"):
+        sys.exit("usage: run.py build | frontier --store PREFIX --out PREFIX | synth --out PREFIX ... | bench --store PREFIX [--header BLOCK] [--key-blocks N] ...")
     mode = arguments.pop(0)
+    plan = frontier_plan(arguments) if mode == "frontier" else None
     binary = build()
     if mode == "build":
         print(binary)
         return
+    if plan is not None:
+        sys.exit(frontier(binary, plan))
     command = [binary, mode]
     if mode in ("bench", "open", "replay"):
         at = arguments.index("--store")
