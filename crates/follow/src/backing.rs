@@ -17,16 +17,24 @@ pub struct CoilBacking<'a> {
     pub code_reads: u64,
     pub misses: [u64; 6],
     pub trace: Option<Vec<(bool, Address, Option<U256>)>>,
+    witness: Option<&'a std::cell::Cell<Option<Error>>>,
 }
 
 impl<'a> CoilBacking<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilBacking<'a> {
-        CoilBacking { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, misses: [0u64; 6], trace: None }
+        CoilBacking { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, misses: [0u64; 6], trace: None, witness: None }
+    }
+
+    pub fn watched(store: &'a mut Store, hashes: &'a HashMap<u64, B256>, witness: &'a std::cell::Cell<Option<Error>>) -> CoilBacking<'a> {
+        CoilBacking { witness: Some(witness), ..CoilBacking::new(store, hashes) }
     }
 
     fn fail(&mut self, error: Error) {
         if self.failure.is_none() {
             self.failure = Some(error);
+            if let Some(witness) = self.witness {
+                witness.set(Some(error));
+            }
         }
     }
 }

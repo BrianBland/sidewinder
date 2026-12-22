@@ -966,7 +966,7 @@ impl<'r> Engine<'r> {
         }
         let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
         let body = block_body(raws.as_slice());
-        let (report, _) = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known, false)?;
+        let (report, _) = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known, false).map_err(crate::Stop::reason)?;
         if !report.verified() {
             return Err("block did not verify".to_string());
         }
@@ -986,7 +986,7 @@ impl<'r> Engine<'r> {
             let sealed = Some((sealed.prior, sealed.root, sealed.places));
             if let Err(error) = crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed) {
                 self.run.roots_dirty = true;
-                return Err(error);
+                return Err(error.reason());
             }
         }
         let committed = crate::now_ns();

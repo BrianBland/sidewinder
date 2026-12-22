@@ -2,13 +2,14 @@
 compile_error!("sidewinder runs on x86-64 Linux only: its store uses io_uring and its JIT emits x86-64 code");
 
 mod engine;
+mod guide;
+mod halt;
 mod history;
 mod keeper;
 mod l1;
 mod metrics;
 mod rpc_service;
 
-use std::collections::BTreeMap;
 use keyed::HashMap;
 use std::io::Read;
 use std::io::Write;
@@ -27,6 +28,8 @@ use node::Overlay;
 use node::BlockReport;
 use node::ExecHeader;
 use u256::U256;
+
+use guide::{Guide, Shelf, Stop, View};
 
 fn scrub_on(run: &CoilRun, number: u64) -> bool {
     run.scrub_pages > 0 && (run.scrub_alternate == 0 || (number / run.scrub_alternate) % 2 == 0)
@@ -70,10 +73,11 @@ fn report_engine() {
 }
 
 const WARM_PAGES: usize = 1 << 23;
-const LONG_GAP: u64 = 8192;
 const FAR_GOSSIP: u64 = 4096;
 const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
 const PENDING_BYTES: usize = 512 << 20;
+const INDEPENDENT: usize = 3;
+const CODE_CACHE: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -337,27 +341,11 @@ struct Item {
     received_ms: u64,
     slot_ms: u64,
     vouched: bool,
+    supplier: u64,
 }
 
 fn sender_key(hash: &B256) -> u64 {
     u64::from_le_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]])
-}
-
-fn take_next(pending: &mut BTreeMap<u64, Vec<Item>>, next_number: u64, parent: &B256) -> Result<Option<Item>, Vec<Item>> {
-    while let Some((&number, _)) = pending.iter().next() {
-        if number >= next_number {
-            break;
-        }
-        pending.remove(&number);
-    }
-    let mut candidates = match pending.remove(&next_number) {
-        Some(candidates) => candidates,
-        None => return Ok(None),
-    };
-    match candidates.iter().position(|item| item.parent_hash == *parent) {
-        Some(at) => Ok(Some(candidates.swap_remove(at))),
-        None => Err(candidates),
-    }
 }
 
 struct CoilRun {
@@ -501,7 +489,7 @@ struct GenesisStart {
 
 fn persisted_head(persist: &str) -> Option<(u64, B256, u64)> {
     let number = rootd::RootState::persisted_block(persist.as_bytes()).expect("persisted rootd state")?;
-    let text = std::fs::read_to_string(format!("{}.hashes", persist)).expect("persisted hashes");
+    let text = std::fs::read_to_string(format!("{}.hashes", persist)).unwrap_or_else(|error| halt::stop(&format!("{}.hashes, which names the saved blocks, cannot be read: {}", persist, error)));
     let line = text.lines().find(|line| line.split(' ').next() == Some(number.to_string().as_str())).expect("persisted block is missing from the hashes file");
     let mut parts = line.split(' ').skip(1);
     Some((number, unhex32(parts.next().expect("hash")), parts.next().expect("timestamp").parse().expect("timestamp")))
@@ -559,13 +547,13 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     GenesisStart { chain, header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb: usize, arena_mb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
     let mut config = coil::Config::new();
     if undo_blocks > 0 {
         config.undo_blocks = undo_blocks;
     }
     config.checkpoint_pace = pace;
-    config.pool_pages = pool_gb << 18;
+    config.pool_pages = pool_mb << 8;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
     (config.hot_account_sets, config.hot_slot_sets) = coil::hot::HotCache::sets_within(value_mb << 20);
@@ -581,7 +569,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     let mut root_config = rootd::Config::new();
     root_config.account_leaves = 1;
     root_config.storage_leaves = 8;
-    root_config.arena_bytes = arena_gb << 30;
+    root_config.arena_bytes = arena_mb << 20;
     root_config.memo_leaves = memo_leaves;
     root_config.root_lanes = root_lanes;
     root_config.backing = sysraw::PageBacking::Transparent;
@@ -738,7 +726,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         par_polled_nanos: 0,
         miss_profile: false,
         profile: MissProfile { blocks: 0, total: 0, worst: 0, heavy_blocks: 0, single_tx_share: 0, trace: None },
-        codes: node::CodeCache::new(512 << 20),
+        codes: node::CodeCache::new(CODE_CACHE),
         divergences: 0,
         roots_dirty: false,
         relaid: follow::RelaidCheck::new(),
@@ -758,7 +746,7 @@ fn persist_join(run: &mut CoilRun) {
     if let Some(handle) = run.persist_thread.take() {
         let waited = now_ns();
         run.persist_hurry.store(true, std::sync::atomic::Ordering::Release);
-        let (pages, nanos, image) = handle.join().expect("persist thread").expect("rootd persist");
+        let (pages, nanos, image) = handle.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died")).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
         run.roots.recycle(image);
         run.persisted_pages += pages as u64;
         run.persist_background_nanos += nanos;
@@ -816,7 +804,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     if background {
         run.persist_thread = Some(std::thread::spawn(work));
     } else {
-        let (pages, nanos, image) = work().expect("rootd persist");
+        let (pages, nanos, image) = work().unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
         run.roots.recycle(image);
         run.persisted_pages += pages as u64;
         run.persist_background_nanos += nanos;
@@ -938,8 +926,14 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
     Ok((report, output.state, state))
 }
 
-fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), String> {
-        let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
+fn wrong(reason: String) -> Stop {
+    metrics::WRONG_BLOCKS.add(1);
+    Stop::Block(reason)
+}
+
+fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), Stop> {
+        let unread = std::cell::Cell::new(None);
+        let backing = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
         let executed = if run.miss_profile {
             miss_profiled(&mut run.profile, chain, Overlay::with_cache(backing, cache), natives, header, body, senders)
@@ -949,14 +943,17 @@ fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
         let (report, diff, mut overlay) = match executed {
             Ok(done) => done,
             Err(failure) => {
-                metrics::WRONG_BLOCKS.add(1);
-                return Err(failure_label(failure));
+                run.codes = node::CodeCache::new(CODE_CACHE);
+                return Err(match unread.get() {
+                    Some(error) => Stop::Node(format!("store read failed {:?}", error)),
+                    None => wrong(failure_label(failure)),
+                });
             }
         };
         run.codes = overlay.take_cache();
         let backing = overlay.backing_mut();
         if let Some(error) = backing.failure {
-            return Err(format!("store read failed {:?}", error));
+            return Err(Stop::Node(format!("store read failed {:?}", error)));
         }
         run.account_reads += backing.account_reads;
         run.storage_reads += backing.storage_reads;
@@ -1118,6 +1115,7 @@ fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &saf
         received_ms: 0,
         slot_ms: 0,
         vouched: true,
+        supplier: 0,
     }))
 }
 
@@ -1392,7 +1390,7 @@ fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConf
                 return Err(format!("shadow store read {:?}", error));
             }
         }
-        None => run.codes = node::CodeCache::new(512 << 20),
+        None => run.codes = node::CodeCache::new(CODE_CACHE),
     }
     Ok((result.outcome, result.stats))
 }
@@ -1723,7 +1721,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     line
 }
 
-fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), String> {
+fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), Stop> {
     let entered = now_ns();
     run.phase = [0u64; 6];
     run.block_work = [0u64; 6];
@@ -1796,7 +1794,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
                     }
                 }
                 if run.codes.budget() == 0 {
-                    run.codes = node::CodeCache::new(512 << 20);
+                    run.codes = node::CodeCache::new(CODE_CACHE);
                 }
                 run.probe_misses += misses;
                 round += 1;
@@ -1808,7 +1806,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
                     match run.store.prefetch_poll(true) {
                         Ok(0) => break,
                         Ok(_) => {}
-                        Err(error) => return Err(format!("prefetch {:?}", error)),
+                        Err(error) => return Err(Stop::Node(format!("prefetch {:?}", error))),
                     }
                 }
             }
@@ -1831,7 +1829,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
             let mut source = source.into_inner();
             source.finish();
             if let Some(error) = source.failure {
-                return Err(format!("store read failed {:?}", error));
+                return Err(Stop::Node(format!("store read failed {:?}", error)));
             }
             run.account_reads += source.account_reads;
             run.storage_reads += source.storage_reads;
@@ -1852,10 +1850,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
             run.par_polled_nanos += source.polled_nanos;
             let (report, diff, stats) = match result {
                 Ok(done) => done,
-                Err(failure) => {
-                    metrics::WRONG_BLOCKS.add(1);
-                    return Err(failure_label(failure));
-                }
+                Err(failure) => return Err(wrong(failure_label(failure))),
             };
             run.par_blocks += 1;
             run.par_phases = stats.phase_nanos;
@@ -1884,12 +1879,12 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         metrics::WRONG_BLOCKS.add(1);
         return Ok((report, None));
     }
-    coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered, None)?;
-    let changes = if want_changes { Some(follow::tail::BlockChanges::new(diff)) } else { None };
+    let corrected = coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered, None)?;
+    let changes = if want_changes { Some(follow::tail::BlockChanges::new(corrected.unwrap_or(diff))) } else { None };
     Ok((report, changes))
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<Option<evm::StateDiff>, Stop> {
     let prebuilt = sealed.is_some();
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
@@ -1901,7 +1896,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
         run.changes.encode(&mut out);
         let framed = (out.len() as u64).to_le_bytes();
         if file.write_all(&framed).and_then(|_| file.write_all(&out)).is_err() {
-            return Err("capture write".to_string());
+            return Err(Stop::Node("capture write".to_string()));
         }
     }
     let settled = run.store.stats().settle_nanos;
@@ -1919,12 +1914,13 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
         None => None,
     };
     if let Err(error) = run.store.prefetch_changes(&mut run.changes) {
-        return Err(format!("commit prefetch {:?}", error));
+        return Err(Stop::Node(format!("commit prefetch {:?}", error)));
     }
     let (prior, mut applied) = match sealed {
         Some((prior, root)) => (prior, Ok(root)),
         None => (run.roots.root(), run.roots.apply(&mut run.store, &mut run.changes, header.number)),
     };
+    let mut corrected: Option<evm::StateDiff> = None;
     if let Ok(root) = applied {
         if root != header.state_root {
             roots_revert(run, &diff, header.number - 1, &prior)?;
@@ -1941,18 +1937,32 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 run.divergences += 1;
                 metrics::DIVERGENCES.add(1);
                 if !serial_report.verified() {
-                    metrics::WRONG_BLOCKS.add(1);
-                    return Err(format!("serial retry after parallel root 0x{} failed verification", hex(&root)));
+                    return Err(wrong(format!("serial retry after parallel root 0x{} failed verification", hex(&root))));
                 }
                 follow::changes_from_diff(&serial_diff, &mut run.changes);
                 applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
                 if let Ok(again) = applied {
                     if again != header.state_root {
                         roots_revert(run, &serial_diff, header.number - 1, &prior)?;
+                    } else {
+                        corrected = Some(serial_diff);
                     }
                 }
             }
         }
+    }
+    let mut wrong_withdrawals = false;
+    if let (Ok(root), Some(claimed)) = (&applied, header.withdrawals_root) {
+        if *root == header.state_root && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
+            match run.roots.warm_storage(&mut run.store, &keccak::keccak256(&MESSAGE_PASSER)) {
+                Ok(found) => wrong_withdrawals = found != claimed,
+                Err(error) => applied = Err(error),
+            }
+        }
+    }
+    if wrong_withdrawals {
+        roots_revert(run, corrected.as_ref().unwrap_or(diff), header.number - 1, &prior)?;
+        return Err(wrong("the header's withdrawals root is not the message passer's storage root".to_string()));
     }
     let result = match applied {
         Err(error) => {
@@ -1999,10 +2009,10 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 run.stamps.remove(&(header.number - 1100));
             }
             if let Err(error) = run.store.checkpoint_copy(2048) {
-                return Err(format!("checkpoint copy {:?}", error));
+                return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
             }
             if let Err(error) = run.store.sieve_step(run.sieve_step) {
-                return Err(format!("sieve {:?}", error));
+                return Err(Stop::Node(format!("sieve {:?}", error)));
             }
             if header.number - run.last_persist >= run.persist_every {
                 relaid_settle(run)?;
@@ -2010,13 +2020,10 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 coil_persist(run, true);
                 run.phase[3] = now_ns() - persist_began;
             }
-            Ok(())
+            Ok(corrected)
         }
-        Err(follow::CommitError::RootMismatch(root)) => {
-            metrics::WRONG_BLOCKS.add(1);
-            Err(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))
-        }
-        Err(error) => Err(format!("commit {:?}", error)),
+        Err(follow::CommitError::RootMismatch(root)) => Err(wrong(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))),
+        Err(error) => Err(Stop::Node(format!("commit {:?}", error))),
     }
 }
 
@@ -2069,15 +2076,14 @@ fn sync_state(starting: u64, current: u64, peers: u64) -> Option<rpc_service::Sy
     if peers > current + SYNCED_WITHIN { Some(rpc_service::SyncState { starting, current, highest: peers }) } else { None }
 }
 
-fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut keeper::Keeper, net: &mut Node, pending: &mut BTreeMap<u64, Vec<Item>>, recovery: &mut node::Recovery, parent: &mut B256, previous: &mut Option<ExecHeader>, next_number: &mut u64, idle: bool, workers: usize, rpc: Option<&rpc_service::RpcService>, anchor_number: u64, far_tip: u64) -> Result<(), String> {
+fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut keeper::Keeper, net: &mut Node, pending: &mut Shelf, recovery: &mut node::Recovery, parent: &mut B256, previous: &mut Option<ExecHeader>, next_number: &mut u64, idle: bool, workers: usize, rpc: Option<&rpc_service::RpcService>, anchor_number: u64, far_tip: u64) -> Result<(), String> {
     let marks = keeper.proven();
     keeper.listen();
     if let Some(switch) = keeper.arrived(net, run) {
         rewind_served(run, keeper, switch.target, &switch.hash, &switch.header, rpc)?;
         (*parent, *next_number, *previous) = (switch.hash, switch.target + 1, Some(switch.header));
         for item in switch.items {
-            recovery.submit(sender_key(&item.hash), item.body.as_slice());
-            pending.entry(item.number).or_insert_with(Vec::new).push(Item { vouched: true, ..item });
+            pending.put(Item { vouched: true, ..item }, recovery);
         }
     }
     if let Some((build, step)) = keeper.due(parent) {
@@ -2096,7 +2102,8 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
         match derived? {
             Derived::Block(item) => {
                 keeper.built(item.number);
-                pending.insert(item.number, vec![item]);
+                pending.clear(item.number, recovery);
+                pending.put(item, recovery);
             }
             Derived::Refused(reason) => {
                 println!("R\tl1\trefused\t{}\t{}", step.number + 1, reason);
@@ -2528,7 +2535,23 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     }
 }
 
+fn refuse(block: &Item, reason: &str, follow: bool, guide: &mut Guide, net: &mut Node, pending: &mut Shelf, recovery: &mut node::Recovery, halted: &mut Option<String>) {
+    let now = now_ns();
+    recovery.forget(sender_key(&block.hash));
+    let range = net.range_of_supplier(block.supplier);
+    let ranges = guide.refuse(block.number, block.hash, range, now);
+    println!("E\t{}\t{}\t0\t0.000\tREFUSED 0x{} {}\tfrom\t{:?}\tranges\t{}\tvouched\t{}", block.number, block.transaction_count, hex(&block.hash), reason, range, ranges, block.vouched as u8);
+    if block.vouched || (!follow && ranges >= INDEPENDENT) {
+        *halted = Some(format!("{} {}", block.number, reason));
+        return;
+    }
+    net.ban(block.supplier);
+    pending.clear_unvouched(recovery);
+    guide.rest(net, now, 0);
+}
+
 fn main() {
+    halt::install();
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
     sys::file::fill_random(&mut secret).expect("random");
@@ -2547,9 +2570,9 @@ fn main() {
     let mut coil_overlay = String::new();
     let mut coil_roots = String::new();
     let mut coil_hashes = String::new();
-    let mut pool_gb: usize = 4;
+    let mut pool_mb: usize = 4096;
     let mut recover_threads: usize = 2;
-    let mut arena_gb: usize = 48;
+    let mut arena_mb: usize = 48 << 10;
     let mut memo_leaves: usize = 1 << 21;
     let mut root_lanes: usize = 8;
     let mut root_hints = true;
@@ -2566,8 +2589,10 @@ fn main() {
     let mut stray_every: u64 = 0;
     let mut rewind_crash: u32 = 0;
     let mut undo_blocks: usize = 0;
+    let mut first_word_s: u64 = 20;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut cl_book_path = String::new();
+    let mut unsafe_signer = String::new();
     let mut probe_rounds: u32 = 0;
     let mut prewarm: usize = 8;
     let mut prewarm_rounds: u32 = 3;
@@ -2659,9 +2684,11 @@ fn main() {
             "--overlay" => coil_overlay = value(),
             "--roots" => coil_roots = value(),
             "--hashes" => coil_hashes = value(),
-            "--pool-gb" => pool_gb = value().parse().expect("pool gb"),
+            "--pool-gb" => pool_mb = value().parse::<usize>().expect("pool gb") << 10,
+            "--pool-mb" => pool_mb = value().parse().expect("pool mb"),
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
-            "--arena-gb" => arena_gb = value().parse().expect("arena gb"),
+            "--arena-gb" => arena_mb = value().parse::<usize>().expect("arena gb") << 10,
+            "--arena-mb" => arena_mb = value().parse().expect("arena mb"),
             "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
             "--root-hints" => root_hints = value() == "1",
@@ -2675,8 +2702,10 @@ fn main() {
             "--rewind-crash" => rewind_crash = value().parse().expect("rewind crash"),
             "--stray-every" => stray_every = value().parse().expect("stray every"),
             "--undo-blocks" => undo_blocks = value().parse().expect("undo blocks"),
+            "--first-word-s" => first_word_s = value().parse().expect("first word s"),
             "--cl-peer" => cl_peers.push(value()),
             "--cl-book" => cl_book_path = value(),
+            "--unsafe-signer" => unsafe_signer = value(),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--prewarm" => prewarm = value().parse().expect("prewarm"),
             "--prewarm-rounds" => prewarm_rounds = value().parse().expect("prewarm rounds"),
@@ -2812,6 +2841,10 @@ fn main() {
         config.head_number = 0;
         config.head_hash = start.hash;
         config.head_timestamp = start.timestamp;
+        config.network_id = start.chain.chain_id;
+        config.genesis_hash = start.hash;
+        config.genesis_timestamp = start.timestamp;
+        config.time_forks = start.chain.time_forks_after(start.timestamp);
         if engine_port == 0 {
             if persist.is_empty() {
                 persist = format!("{}/head", datadir);
@@ -2858,7 +2891,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -2953,7 +2986,7 @@ fn main() {
         let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
         let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone(), outbox, inbox.asked());
         let began = now_ns();
-        while now_ns() - began < duration_ms * 1_000_000 && !serving.unsound() {
+        while now_ns() - began < duration_ms.saturating_mul(1_000_000) && !serving.unsound() && !halt::asked() {
             if let Some(signal) = stop_signal() {
                 println!("I\tstopping\tsignal={}", signal);
                 break;
@@ -3027,11 +3060,11 @@ fn main() {
     let started = now_ns();
     let mut tip: u64 = 0;
     let mut statuses = 0u64;
+    let mut settled = false;
     let mut ready = 0u64;
     let mut first_ready_at: Option<u64> = None;
     let mut last: u64 = 0;
-    let mut pending: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
-    let mut pending_bytes: usize = 0;
+    let mut pending = Shelf::new();
     let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
     let mut cl_conn_peer: keyed::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = keyed::HashMap::default();
     let mut cl_book_saved_at: u64 = 0;
@@ -3039,7 +3072,17 @@ fn main() {
     let mut reactor = if follow && !keeper.only_l1() {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");
-        let mut cl = clnet::Node::new(if sepolia { clnet::Config::base_sepolia() } else { clnet::Config::base_mainnet() }, &seed).expect("clnet node");
+        let mut gossip = if sepolia { clnet::Config::base_sepolia() } else { clnet::Config::base_mainnet() };
+        if chain.chain_id != gossip.chain_id {
+            gossip.chain_id = chain.chain_id;
+            gossip.bootnodes = Vec::new();
+            gossip.discovery = false;
+            gossip.unsafe_signer = chain.unsafe_block_signer.unwrap_or_default();
+        }
+        if !unsafe_signer.is_empty() {
+            gossip.unsafe_signer = hex::decode_into_array(hex::strip_prefix(unsafe_signer.as_bytes())).expect("--unsafe-signer takes an address");
+        }
+        let mut cl = clnet::Node::new(gossip, &seed).expect("clnet node");
         for peer in cl_peers.iter() {
             let (host, port) = peer.rsplit_once(':').expect("cl peer ip:port");
             let octets: Vec<u8> = host.split('.').map(|part| part.parse().expect("cl peer ip")).collect();
@@ -3056,14 +3099,12 @@ fn main() {
     } else {
         None
     };
-    let mut backfill_end: u64 = 0;
-    let mut backfill_vouched = false;
-    let mut gap_requested_at: u64 = 0;
+    let mut guide = Guide::new(reactor.is_some(), undo_blocks as u64, first_word_s, anchor_number, started);
     let mut first_stamp: Option<(u64, u64)> = None;
     let mut cl_agents: keyed::HashMap<u64, String> = keyed::HashMap::default();
     let mut head_stamp: (u64, u64) = (0, 0);
     let mut gossip_received = 0u64;
-    let mut far_tip = 0u64;
+    let mut far: Option<(u64, B256)> = None;
     let mut gossip_unusable = 0u64;
     let mut gossip_executed = 0u64;
     let mut gossip_lags: Vec<u64> = Vec::new();
@@ -3081,7 +3122,10 @@ fn main() {
     let mut exec_nanos = 0u64;
     let mut recover_wait_nanos = 0u64;
     let mut recovery = node::Recovery::new(recover_threads);
+    let mut clock_doubted_at: Option<u64> = None;
+    let mut contradicted: Option<(u64, B256)> = None;
     let mut halted: Option<String> = None;
+    let mut poll_failed_at = 0u64;
     let mut last_report = started;
     loop {
         let mut sieved = 0usize;
@@ -3091,7 +3135,7 @@ fn main() {
                 sieved = run.store.sieve_step(64).expect("sieve step");
                 if run.relaid.waiting() > 0 {
                     if let Err(reason) = relaid_step(run, RELAID_IDLE_SLOTS) {
-                        halted = Some(reason);
+                        halt::stop(&reason);
                     }
                     sieved += 1;
                 }
@@ -3106,7 +3150,7 @@ fn main() {
                         let findings = scrubber.findings();
                         if !findings.is_empty() {
                             if let Some(reason) = scrub_confirm(run, findings) {
-                                halted = Some(reason);
+                                halt::stop(&reason);
                             }
                         }
                     }
@@ -3123,7 +3167,13 @@ fn main() {
                 }
             }
         }
-        net.poll(if pending.is_empty() && sieved == 0 { if trickling || keeper.building() { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
+        net.poll(if pending.is_empty() && sieved == 0 { if trickling || keeper.building() { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).unwrap_or_else(|error| {
+            if now_ns() - poll_failed_at > 10_000_000_000 {
+                poll_failed_at = now_ns();
+                println!("E\tnetwork_poll\t{}", halt::explain(&format!("Io({})", error.0)));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
         if let Some(reactor) = reactor.as_mut() {
             reactor.run_once(0);
             for event in reactor.take_events() {
@@ -3142,22 +3192,33 @@ fn main() {
                 }
                 if let clnet::Event::Block(gossip) = event {
                     gossip_received += 1;
+                    if !gossip.timely && clock_doubted_at.is_none_or(|at| now_ns() - at > 60_000_000_000) {
+                        clock_doubted_at = Some(now_ns());
+                        let apart = gossip.timestamp as i128 - gossip.received_wall_ms as i128 / 1000;
+                        writeln!(out.lock(), "E\tclock\tsigned block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", gossip.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" }).unwrap();
+                    }
                     if let Some((key, peer)) = cl_conn_peer.get(&gossip.conn) {
                         let entry = cl_book.entry(*key).or_insert((*peer, 0));
                         entry.0 = *peer;
                         entry.1 += 1;
                     }
                     if gossip.number < next_number {
-                        continue;
-                    }
-                    if gossip.number >= next_number + FAR_GOSSIP {
-                        far_tip = far_tip.max(gossip.number);
+                        if gossip.number > guide.signed() {
+                            match coil_run.as_ref().and_then(|run| keeper.ours(run, gossip.number)) {
+                                Some(ours) if ours == gossip.hash => guide.executed(gossip.number, true),
+                                Some(_) => contradicted = Some((gossip.number, gossip.hash)),
+                                None => {}
+                            }
+                        }
                         continue;
                     }
                     if let Some(block) = follow::block_from_envelope(gossip.version, gossip.envelope.as_slice()) {
-                        recovery.submit(sender_key(&block.hash), block.body.as_slice());
-                        let slot_ms = gossip.timestamp * 1000 + gossip.millis_part.map(|part| part as u64).unwrap_or(0);
-                        pending.entry(block.number).or_insert_with(Vec::new).push(Item {
+                        if block.number >= next_number + FAR_GOSSIP {
+                            far = Some((block.number, block.parent_hash));
+                            continue;
+                        }
+                        let slot_ms = gossip.timestamp.saturating_mul(1000) + gossip.millis_part.map(|part| part as u64).unwrap_or(0);
+                        let item = Item {
                             number: block.number,
                             hash: block.hash,
                             parent_hash: block.parent_hash,
@@ -3168,7 +3229,9 @@ fn main() {
                             received_ms: gossip.received_wall_ms,
                             slot_ms,
                             vouched: true,
-                        });
+                            supplier: 0,
+                        };
+                        pending.put(item, &mut recovery);
                     } else {
                         gossip_unusable += 1;
                         writeln!(out.lock(), "I\tgossip_unusable\t{}", gossip.number).unwrap();
@@ -3183,9 +3246,6 @@ fn main() {
                 Event::Status { status, verdict, .. } => {
                     if let (Status::WithBlockRange(range), Ok(())) = (&status, &verdict) {
                         statuses += 1;
-                        if range.latest_block > tip {
-                            tip = range.latest_block;
-                        }
                     }
                 }
                 Event::Ready { .. } => {
@@ -3197,28 +3257,12 @@ fn main() {
                 _ => {}
             }
         }
-        if last == 0 && tip > anchor_number {
-            let settled = match first_ready_at {
-                Some(at) => statuses >= 3 || now - at > 3_000_000_000,
-                None => false,
-            };
-            if settled {
-                last = if tip - anchor_number > count { anchor_number + count } else { tip };
-                if last == anchor_number {
-                } else if last - anchor_number > LONG_GAP {
-                    net.start_onward(anchor_hash, anchor_number + 1, last);
-                } else {
-                    net.start_backfill(anchor_number + 1, last, None);
-                }
-                backfill_end = last;
-                backfill_started_at = now;
-                writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", anchor_number + 1, last, tip, ready, (now - started) / 1_000_000).unwrap();
-            }
+        tip = net.peer_latest();
+        if !settled && first_ready_at.is_some_and(|at| statuses >= 3 || now - at > first_word_s.min(3) * 1_000_000_000) {
+            settled = true;
         }
-        if pending.is_empty() {
-            pending_bytes = 0;
-        }
-        net.set_emit_ceiling(next_number + if pending_bytes > PENDING_BYTES { 0 } else { fetch_ahead });
+        net.set_emit_ceiling(next_number + if pending.fetched_bytes() > PENDING_BYTES { 0 } else { fetch_ahead });
+        pending.shed(PENDING_BYTES, next_number.max(guide.last()), &mut recovery);
         for block in net.take_blocks() {
             fetched += 1;
             let parent_hash = match node::parse_header(block.header.as_slice()) {
@@ -3235,68 +3279,70 @@ fn main() {
                 transaction_count: block.transaction_count,
                 received_ms: 0,
                 slot_ms: 0,
-                vouched: backfill_vouched,
+                vouched: guide.vouched(),
+                supplier: block.supplier,
             };
             if keeper.takes(item.number) {
                 keeper.take(item);
                 continue;
             }
-            pending_bytes += item.body.len() + item.receipts.len();
-            recovery.submit(sender_key(&item.hash), item.body.as_slice());
-            pending.entry(item.number).or_insert_with(Vec::new).push(item);
+            pending.put(item, &mut recovery);
         }
-        if follow && last != 0 {
+        if follow && (settled || !pending.is_empty()) {
             if let Some(run) = coil_run.as_mut() {
-                let idle = next_number > backfill_end && pending.is_empty() && next_number + FAR_GOSSIP > far_tip.max(net.peer_latest());
-                if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel, rpc_svc.as_ref(), anchor_number, far_tip) {
-                    halted = Some(reason);
+                let idle = !guide.busy() && pending.is_empty() && next_number > last;
+                if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel, rpc_svc.as_ref(), anchor_number, far.map_or(0, |(number, _)| number)) {
+                    halt::stop(&reason);
                 }
                 if head_stamp.0 >= next_number {
                     first_stamp = None;
                     head_stamp = (next_number - 1, previous.as_ref().map_or(0, |header| header.timestamp));
-                    backfill_end = next_number - 1;
-                    gap_requested_at = 0;
+                    guide.rewound(next_number - 1);
                 }
             }
         }
-        if follow && !keeper.only_l1() && !keeper.weighing() && last != 0 && now - gap_requested_at > 2_000_000_000 && (next_number > backfill_end || net.is_done() || now - gap_requested_at > 30_000_000_000) {
-            let first = pending.keys().next().copied();
-            let bound = pending.values().next().and_then(|items| items.iter().find(|item| item.vouched)).map(|item| item.parent_hash);
-            let peer_latest = net.peer_latest();
-            let elapsed_estimate = match first_stamp {
-                Some((number, timestamp)) if head_stamp.1 >= timestamp + 60 => {
+        if let (Some((number, hash)), Some(run), false) = (contradicted.take(), coil_run.as_ref(), keeper.weighing()) {
+            if number < next_number && keeper.weigh(&mut net, run, number, hash, true) {
+                guide.reset();
+            }
+        }
+        if !keeper.weighing() && (settled || !pending.is_empty()) {
+            let estimate = match first_stamp {
+                Some((number, timestamp)) if follow && head_stamp.1 >= timestamp + 60 => {
                     let wall = clnet::reactor::clock().wall_ms / 1000;
-                    let settled = wall.saturating_sub(head_stamp.1 + 2);
-                    let estimate = head_stamp.0 + settled * (head_stamp.0 - number) / (head_stamp.1 - timestamp);
-                    if estimate > next_number + LONG_GAP { 0 } else { estimate }
+                    let past = wall.saturating_sub(head_stamp.1 + 2);
+                    head_stamp.0.saturating_add(past.saturating_mul(head_stamp.0 - number) / (head_stamp.1 - timestamp))
                 }
                 _ => 0,
             };
-            let wanted = match first {
-                Some(first) if first > next_number => first - 1,
-                Some(_) => 0,
-                None => elapsed_estimate.max(peer_latest).max(far_tip),
-            };
-            let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted > peer_latest && (wanted == elapsed_estimate || wanted == far_tip));
-            let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
-            if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
-                keeper.drop_older();
-                backfill_vouched = false;
-                if gap_end - next_number > LONG_GAP {
-                    net.start_onward(parent, next_number, gap_end);
-                } else {
-                    let anchor = bound.filter(|_| first == Some(gap_end + 1));
-                    backfill_vouched = anchor.is_some();
-                    net.start_backfill_known(next_number, gap_end, anchor, if proven { gap_end } else { 0 });
-                }
-                backfill_end = gap_end;
-                gap_requested_at = now;
-                writeln!(lock, "I	gap	{}..{}", next_number, gap_end).unwrap();
+            let limit = if keeper.only_l1() && last != 0 { last } else if follow { u64::MAX } else { anchor_number.saturating_add(count) };
+            let view = View { now, next: next_number, parent, lead: pending.lead(next_number).or(far.filter(|(number, _)| *number > next_number)), held: !pending.at(next_number).is_empty(), tip, estimate, limit };
+            let rival = guide.step(&mut net, &view);
+            if let Some(number) = guide.take_doubtful() {
+                pending.clear(number, &mut recovery);
+                far = far.filter(|(at, _)| *at != number);
             }
-        }
-        if keeper.only_l1() && last >= next_number && !keeper.weighing() && now - gap_requested_at > 2_000_000_000 && net.is_done() && !pending.contains_key(&next_number) {
-            net.start_backfill(next_number, last, None);
-            gap_requested_at = now;
+            if guide.busy() {
+                keeper.drop_older();
+                if guide.last() != 0 && (last == 0 || guide.last() != last) {
+                    if last == 0 {
+                        backfill_started_at = now;
+                        writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, guide.last(), tip, ready, (now - started) / 1_000_000).unwrap();
+                    }
+                    last = guide.last();
+                }
+            }
+            if let (Some((rival, signed)), Some(run)) = (rival, coil_run.as_ref()) {
+                if !keeper.weigh(&mut net, run, next_number - 1, rival, signed) {
+                    guide.rest(&mut net, now, 5);
+                }
+            }
+            if keeper.out_of_reach() {
+                halted = Some(format!("the signed chain left ours more blocks ago than can be undone, we are at {} 0x{}: start again from an older snapshot", next_number - 1, hex(&parent)));
+            }
+            if !follow && guide.hopeless(now) {
+                halted = Some(format!("no peer has given an acceptable block {}", next_number));
+            }
         }
         if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
             fetch_done_at = Some(now);
@@ -3310,7 +3356,7 @@ fn main() {
                     need = last;
                 }
                 let mut ahead = next_number;
-                while ahead <= need && pending.get(&ahead).map_or(false, |items| !items.is_empty()) {
+                while ahead <= need && !pending.at(ahead).is_empty() {
                     ahead += 1;
                 }
                 if ahead <= need {
@@ -3318,10 +3364,11 @@ fn main() {
                 }
             }
             if stray_every != 0 && next_number / 4 % (stray_every / 4) == 0 && keeper.strays < next_number {
-                if let (Some(run), Some(real)) = (coil_run.as_mut(), pending.get(&next_number).and_then(|items| items.first()).cloned()) {
+                if let (Some(run), Some(real)) = (coil_run.as_mut(), pending.at(next_number).first().cloned()) {
                     match stray_block(run, chain, &keeper, &real, parallel) {
                         Ok(Some(stray)) => {
-                            pending.insert(next_number, vec![stray]);
+                            pending.clear(next_number, &mut recovery);
+                            pending.put(stray, &mut recovery);
                         }
                         Ok(None) => {}
                         Err(reason) => {
@@ -3332,31 +3379,48 @@ fn main() {
                     keeper.strays = next_number;
                 }
             }
-            let block = match take_next(&mut pending, next_number, &parent) {
+            let block = match pending.take_next(next_number, &parent, &mut recovery) {
                 Ok(Some(block)) => block,
                 Ok(None) => break,
                 Err(candidates) => {
-                    let rival = candidates.iter().find(|item| item.vouched || stray_every != 0).map(|item| item.parent_hash);
-                    if !follow {
-                        halted = Some(format!("{} does not extend {} 0x{}", next_number, next_number - 1, hex(&parent)));
-                    } else if rival.is_some_and(|rival| coil_run.as_ref().is_some_and(|run| keeper.weigh(&mut net, run, next_number - 1, rival))) {
-                        pending.insert(next_number, candidates);
-                    } else {
-                        writeln!(lock, "I	dropped	{}	candidates	{}", next_number, candidates.len()).unwrap();
+                    let trusted = guide.agreed() || stray_every != 0;
+                    let rival = candidates.iter().find(|item| item.vouched || trusted).map(|item| (item.parent_hash, item.vouched));
+                    writeln!(lock, "I\tapart\t{}\tcandidates\t{}", next_number, candidates.len()).unwrap();
+                    match (rival, coil_run.as_ref()) {
+                        (Some((rival, signed)), Some(run)) if keeper.weigh(&mut net, run, next_number - 1, rival, signed) => {
+                            guide.reset();
+                            for item in candidates {
+                                pending.put(item, &mut recovery);
+                            }
+                        }
+                        (Some(_), _) if !follow => halted = Some(format!("{} does not extend {} 0x{}", next_number, next_number - 1, hex(&parent))),
+                        (Some(_), _) => guide.rest(&mut net, now, 2),
+                        (None, _) => {
+                            for item in candidates.iter() {
+                                guide.refuse(next_number, item.hash, net.range_of_supplier(item.supplier), now);
+                                net.ban(item.supplier);
+                            }
+                            pending.clear_unvouched(&mut recovery);
+                            guide.rest(&mut net, now, 0);
+                        }
                     }
                     break;
                 }
             };
-            pending_bytes = pending_bytes.saturating_sub(block.body.len() + block.receipts.len());
             let header = match node::parse_header(block.header.as_slice()) {
-                Some(header) => header,
-                None => {
+                Some(header) if header.parent_hash == parent => header,
+                _ => {
                     halted = Some(format!("{} header undecodable", block.number));
                     break;
                 }
             };
-            if block.number != next_number || header.number != next_number || header.parent_hash != parent {
-                halted = Some(format!("{} does not extend {} 0x{}", block.number, next_number - 1, hex(&parent)));
+            let fault = match previous.as_ref() {
+                Some(above) => node::header_fault(chain, above, &header, block.header.as_slice()),
+                None if head_stamp.1 > header.timestamp => Some(node::HeaderFault::Timestamp),
+                None => None,
+            };
+            if let Some(fault) = fault {
+                refuse(&block, &format!("header fault {:?}", fault), follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
                 break;
             }
             let natives = natives_for(chain, header.timestamp);
@@ -3366,9 +3430,9 @@ fn main() {
                     let mut ahead = next_number + 1;
                     while ahead <= next_number + run.lookahead {
                         if ahead > run.warm_sent {
-                            let found = match pending.get(&ahead) {
-                                Some(items) if !items.is_empty() => match node::parse_header(items[0].header.as_slice()) {
-                                    Some(parsed) => Some((parsed, items[0].body.clone(), sender_key(&items[0].hash))),
+                            let found = match pending.at(ahead).first() {
+                                Some(item) => match node::parse_header(item.header.as_slice()) {
+                                    Some(parsed) => Some((parsed, item.body.clone(), sender_key(&item.hash))),
                                     None => None,
                                 },
                                 _ => None,
@@ -3394,8 +3458,8 @@ fn main() {
                     let mut bodies: Vec<(&[u8], Option<Vec<Address>>)> = vec![(block.body.as_slice(), recovery.peek(sender_key(&block.hash)))];
                     let mut ahead = block.number + 1;
                     while ahead <= block.number + shadow_pool as u64 {
-                        match pending.get(&ahead) {
-                            Some(items) if !items.is_empty() => bodies.push((items[0].body.as_slice(), recovery.peek(sender_key(&items[0].hash)))),
+                        match pending.at(ahead).first() {
+                            Some(item) => bodies.push((item.body.as_slice(), recovery.peek(sender_key(&item.hash)))),
                             _ => break,
                         }
                         ahead += 1;
@@ -3420,11 +3484,12 @@ fn main() {
             let outcome = match coil_run.as_mut() {
                 Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()) {
                     Ok((report, changes)) => Ok((report, state.take().unwrap(), changes)),
-                    Err(reason) => {
-                        let spent = now_ns() - began;
-                        writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, reason).unwrap();
-                        halted = Some(format!("{} {}", block.number, reason));
+                    Err(Stop::Block(reason)) => {
+                        refuse(&block, &reason, follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
                         break;
+                    }
+                    Err(Stop::Node(reason)) => {
+                        halt::stop(&format!("block {} {}", block.number, reason));
                     }
                 },
                 None => match node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()) {
@@ -3459,7 +3524,7 @@ fn main() {
                     if !quiet || !report.verified() {
                         writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status).unwrap();
                     }
-                    if !report.verified() {
+                    if !report.verified() && block.vouched {
                         for (index, receipt) in report.receipts.iter().enumerate() {
                             writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count).unwrap();
                         }
@@ -3471,6 +3536,7 @@ fn main() {
                         parent = block.hash;
                         previous = Some(header.clone());
                         next_number += 1;
+                        guide.executed(block.number, block.vouched);
                         if follow {
                             keeper.executed(&block);
                         }
@@ -3489,7 +3555,7 @@ fn main() {
                                 changes,
                                 safe,
                                 finalized,
-                                syncing: sync_state(anchor_number, block.number, net.peer_latest().max(far_tip)),
+                                syncing: sync_state(anchor_number, block.number, net.peer_latest().max(far.map_or(0, |(number, _)| number))),
                             });
                         }
                         head_stamp = (block.number, header.timestamp);
@@ -3517,7 +3583,8 @@ fn main() {
                             }
                         }
                     } else {
-                        halted = Some(format!("{} verification mismatch", report.number));
+                        refuse(&block, "verification mismatch", follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
+                        break;
                     }
                 }
                 Err(failure) => {
@@ -3537,7 +3604,7 @@ fn main() {
             metrics::downloads(&stats, fetched, net.peer_latest());
             writeln!(
                 lock,
-                "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\texec_s={:.1}\tmgas={:.1}",
+                "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\thash=0x{}\texec_s={:.1}\tmgas={:.1}",
                 (now - started) / 1_000_000,
                 stats.ready,
                 net.peer_latest(),
@@ -3545,6 +3612,7 @@ fn main() {
                 pending.len(),
                 verified,
                 next_number - 1,
+                hex(&parent),
                 exec_nanos as f64 / 1e9,
                 gas as f64 / 1e6
             )
@@ -3576,7 +3644,7 @@ fn main() {
         if !follow && last != 0 && next_number > last {
             break;
         }
-        if (now - started) / 1_000_000 >= duration_ms {
+        if (now - started) / 1_000_000 >= duration_ms || halt::asked() {
             break;
         }
         stopped = stop_signal();
@@ -3587,9 +3655,12 @@ fn main() {
     if let Some(signal) = stopped {
         println!("I\tstopping\tsignal={}", signal);
     }
+    if halt::asked() {
+        println!("I\tasked_to_stop\thead\t{}", next_number - 1);
+    }
     if let Some(run) = coil_run.as_mut() {
         if let Err(reason) = relaid_settle(run) {
-            println!("E\trelaid\t{}", reason);
+            halt::stop(&reason);
         }
         coil_persist(run, false);
     }
@@ -3681,7 +3752,7 @@ fn main() {
     }
     report_engine();
     match &halted {
-        Some(reason) => println!("F\thalted\t{}", reason),
+        Some(reason) => println!("F\thalted\t{}", halt::explain(reason)),
         None => println!("F\thalted\t-"),
     }
     if !cl_book_path.is_empty() {

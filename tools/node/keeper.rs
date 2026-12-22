@@ -14,6 +14,9 @@ const FIRST_SPAN: u64 = 64;
 const FETCH_LIMIT_NS: u64 = 20_000_000_000;
 const GOSSIP_GRACE_NS: u64 = 10_000_000_000;
 const RESTART_NS: u64 = 60_000_000_000;
+const REFUSED_NS: u64 = 5_000_000_000;
+const REFUSED_AT_MOST_NS: u64 = 600_000_000_000;
+const DEEP_REFUSALS: u32 = 3;
 
 enum Purpose {
     Older,
@@ -25,6 +28,7 @@ struct Fetch {
     last: u64,
     anchor: B256,
     purpose: Purpose,
+    signed: bool,
     items: Vec<Item>,
     began: u64,
 }
@@ -48,6 +52,9 @@ pub struct Keeper {
     trail: Trail,
     fetch: Option<Fetch>,
     refused: B256,
+    refused_until: u64,
+    refused_for: u64,
+    too_deep: u32,
     floor: u64,
     source: Option<Source>,
     watch: Option<Watch>,
@@ -67,7 +74,7 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn new(chain: &'static chainspec::ChainConfig, source: Option<Source>) -> Keeper {
-        Keeper { chain, trail: Trail::new(TRAIL), fetch: None, refused: [0; 32], floor: 0, source, watch: None, watch_from: 0, wanted: None, moved_at: now_ns(), turns: 0, safe: 0, confirmed: false, finalized: 0, l1_seen: 0, switches: 0, rebuilt: 0, built_at: 0, strays: 0 }
+        Keeper { chain, trail: Trail::new(TRAIL), fetch: None, refused: [0; 32], refused_until: 0, refused_for: 0, too_deep: 0, floor: 0, source, watch: None, watch_from: 0, wanted: None, moved_at: now_ns(), turns: 0, safe: 0, confirmed: false, finalized: 0, l1_seen: 0, switches: 0, rebuilt: 0, built_at: 0, strays: 0 }
     }
 
     pub fn head(&self) -> Option<&Step> {
@@ -109,36 +116,58 @@ impl Keeper {
             self.wanted = None;
         }
         self.moved_at = now_ns();
+        if block.vouched {
+            self.too_deep = 0;
+        }
         if let Some(watch) = &self.watch {
             watch.tell(Told::Block(step.clone()));
         }
         self.trail.push(step);
     }
 
-    fn ours(&self, run: &CoilRun, number: u64) -> Option<B256> {
+    pub fn ours(&self, run: &CoilRun, number: u64) -> Option<B256> {
         self.trail.at(number).map(|step| step.hash).or_else(|| run.hashes.get(&number).copied())
     }
 
-    fn lowest(&self, run: &CoilRun, head: u64) -> u64 {
-        self.floor.max(head.saturating_sub(run.store.unwindable_blocks() as u64))
+    fn lowest(&self, run: &CoilRun) -> u64 {
+        self.floor.max(run.store.head().number.saturating_sub(run.store.unwindable_blocks() as u64))
     }
 
-    fn request(&mut self, net: &mut elnet::Node, purpose: Purpose, first: u64, last: u64, anchor: B256) {
+    fn refuse_rival(&mut self, rival: B256) {
+        self.refused_for = if rival == self.refused { (self.refused_for * 2).min(REFUSED_AT_MOST_NS) } else { REFUSED_NS };
+        self.refused_until = now_ns() + self.refused_for;
+        self.refused = rival;
+    }
+
+    fn count_depth(&mut self, run: &CoilRun, signed: bool) {
+        if signed && self.lowest(run) > self.floor {
+            self.too_deep += 1;
+        }
+    }
+
+    pub fn out_of_reach(&self) -> bool {
+        self.too_deep >= DEEP_REFUSALS
+    }
+
+    fn request(&mut self, net: &mut elnet::Node, purpose: Purpose, signed: bool, first: u64, last: u64, anchor: B256) {
+        net.set_anchor_certain(false);
         net.start_backfill(first, last, Some(anchor));
-        self.fetch = Some(Fetch { first, last, anchor, purpose, items: Vec::new(), began: now_ns() });
+        self.fetch = Some(Fetch { first, last, anchor, purpose, signed, items: Vec::new(), began: now_ns() });
     }
 
-    pub fn weigh(&mut self, net: &mut elnet::Node, run: &CoilRun, head: u64, rival: B256) -> bool {
-        if rival == self.refused || self.weighing() {
+    pub fn weigh(&mut self, net: &mut elnet::Node, run: &CoilRun, head: u64, rival: B256, signed: bool) -> bool {
+        if (rival == self.refused && now_ns() < self.refused_until) || self.weighing() {
             return self.weighing();
         }
-        let lowest = self.lowest(run, head);
+        let lowest = self.lowest(run);
         if lowest >= head {
-            self.refused = rival;
+            println!("I\trival_refused\t0x{}\tbelow\t{}", hex(&rival), lowest);
+            self.count_depth(run, signed);
+            self.refuse_rival(rival);
             return false;
         }
         println!("I\trival\t{}\t0x{}", head, hex(&rival));
-        self.request(net, Purpose::Rival, lowest.max((head + 1).saturating_sub(FIRST_SPAN)), head, rival);
+        self.request(net, Purpose::Rival, signed, lowest.max((head + 1).saturating_sub(FIRST_SPAN)), head, rival);
         true
     }
 
@@ -152,7 +181,7 @@ impl Keeper {
         if !whole {
             println!("I\tancestors_late\t{}..{}\tgot\t{}", fetch.first, fetch.last, fetch.items.len());
             if matches!(fetch.purpose, Purpose::Rival) {
-                self.refused = fetch.anchor;
+                self.refuse_rival(fetch.anchor);
             }
             return None;
         }
@@ -180,18 +209,20 @@ impl Keeper {
                         let shared = &fetch.items[at];
                         let header = node::parse_header(&shared.header)?;
                         self.switches += 1;
+                        self.too_deep = 0;
                         println!("R\trival\tfrom\t{}\tto\t{}\t0x{}\treplaced\t{}", head, shared.number, hex(&shared.hash), items.len());
                         Some(Switch { target: shared.number, hash: shared.hash, header, items })
                     }
-                    None if fetch.first <= self.lowest(run, head) => {
+                    None if fetch.first <= self.lowest(run) => {
                         println!("I\trival_refused\t0x{}\tbelow\t{}", hex(&fetch.anchor), fetch.first);
-                        self.refused = fetch.anchor;
+                        self.count_depth(run, fetch.signed);
+                        self.refuse_rival(fetch.anchor);
                         None
                     }
                     None => {
                         let span = (head + 1 - fetch.first) * 4;
-                        let first = self.lowest(run, head).max((head + 1).saturating_sub(span));
-                        self.request(net, Purpose::Rival, first, head, fetch.anchor);
+                        let first = self.lowest(run).max((head + 1).saturating_sub(span));
+                        self.request(net, Purpose::Rival, fetch.signed, first, head, fetch.anchor);
                         None
                     }
                 }
@@ -235,11 +266,11 @@ impl Keeper {
             None => (head, hash),
         };
         if last >= from {
-            self.request(net, Purpose::Older, from.max((last + 1).saturating_sub(CHUNK)), last, anchor);
+            self.request(net, Purpose::Older, false, from.max((last + 1).saturating_sub(CHUNK)), last, anchor);
             return;
         }
         let Some(source) = self.source.as_ref() else { return };
-        let doubt = l1::Doubt { every: source.doubt_every, above: self.lowest(run, head) };
+        let doubt = l1::Doubt { every: source.doubt_every, above: self.lowest(run) };
         let safe = head.saturating_sub(PROVEN_BACK).max(from);
         self.safe = safe;
         self.confirmed = false;
