@@ -1455,7 +1455,7 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     let mut config = small_config();
     config.pool_pages = 1024;
     config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
+    config.sieve_bytes = 6000;
     config.sieve_heat = 1;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let address = [0x11u8; 20];
@@ -1525,20 +1525,18 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     remove_files(prefix.as_slice());
 }
 
-#[test]
-fn a_filter_is_built_anew_when_its_account_outgrows_it() {
-    let prefix = prefix(977);
-    remove_files(prefix.as_slice());
-    let mut rng = Rng(0x0dd5e);
+fn sieved_account(prefix: &[u8], slots: u64) -> (Store, [u8; 20], BTreeMap<u64, u64>, Rng) {
+    remove_files(prefix);
+    let mut rng = Rng(slots);
     let mut config = small_config();
     config.pool_pages = 1024;
     config.hot_slot_sets = 1;
     config.sieve_bytes = 1 << 20;
     config.sieve_heat = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix, config).unwrap();
     let address = [0x31u8; 20];
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let first: Vec<(u64, u64)> = (0..2000u64).map(|index| (index * 2, index + 1)).collect();
+    let first: Vec<(u64, u64)> = (0..slots).map(|index| (index * 2, index + 1)).collect();
     sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
     store.checkpoint().unwrap();
     let mut probe = 1u64;
@@ -1549,29 +1547,54 @@ fn a_filter_is_built_anew_when_its_account_outgrows_it() {
     while store.sieve_stats().built == 0 {
         store.sieve_step(16).unwrap();
     }
-    let small = store.sieve_stats().bytes;
-    let mut number = 2u64;
-    while number < 32 {
+    (store, address, model, rng)
+}
+
+fn mostly_answered(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>) {
+    let before = store.sieve_stats().answered;
+    let mut probe = 1u64;
+    while probe < 4001 {
+        assert_eq!(store.storage(address, &sieve_slot(probe)).unwrap(), U256::ZERO);
+        probe += 2;
+    }
+    let answered = store.sieve_stats().answered - before;
+    assert!(answered > 1700, "{}", answered);
+    sieve_check(store, address, model, 14_000);
+}
+
+#[test]
+fn a_growing_account_keeps_a_filter_of_the_right_size() {
+    let prefix = prefix(977);
+    let (mut store, address, mut model, mut rng) = sieved_account(prefix.as_slice(), 2000);
+    let small = store.sieve_stats();
+    for number in 2..32u64 {
         let more: Vec<(u64, u64)> = (0..1000u64).map(|index| ((number * 1000 + index) * 2, number)).collect();
         sieve_commit(&mut store, number, &address, &mut rng, more.as_slice(), &mut model);
-        store.sieve_step(1).unwrap();
-        number += 1;
     }
+    let stats = store.sieve_stats();
+    assert!(stats.pages == small.pages && stats.filters == 1 && stats.bytes > small.bytes * 4, "{:?}", stats);
+    mostly_answered(&mut store, &address, &model);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_filter_full_of_deleted_slots_is_built_anew() {
+    let prefix = prefix(978);
+    let (mut store, address, mut model, mut rng) = sieved_account(prefix.as_slice(), 4000);
+    for number in 2..40u64 {
+        let turn: Vec<(u64, u64)> = (0..1000u64).flat_map(|index| [((number * 1000 + index) * 2 + 4000, number), ((number * 1000 + index) * 2 - 4000, 0)]).collect();
+        sieve_commit(&mut store, number, &address, &mut rng, turn.as_slice(), &mut model);
+    }
+    let before = store.sieve_stats();
     let mut steps = 0u32;
-    while store.sieve_step(16).unwrap() > 0 {
+    while store.sieve_step(1).unwrap() > 0 {
         steps += 1;
         assert!(steps < 10_000);
     }
     let stats = store.sieve_stats();
-    assert!(stats.built >= 2 && stats.filters == 1 && stats.bytes > small * 4, "{:?}", stats);
-    let mut probe = 1u64;
-    while probe < 4001 {
-        assert_eq!(store.storage(&address, &sieve_slot(probe)).unwrap(), U256::ZERO);
-        probe += 2;
-    }
-    let answered = store.sieve_stats().answered - stats.answered;
-    assert!(answered > 1700, "{}", answered);
-    sieve_check(&mut store, &address, &model, 14_000);
+    assert!(stats.built > before.built && stats.filters == 1 && stats.pages > before.pages, "{:?} {:?}", before, stats);
+    mostly_answered(&mut store, &address, &model);
     drop(store);
     remove_files(prefix.as_slice());
 }

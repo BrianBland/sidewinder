@@ -163,6 +163,9 @@ impl Drop for Pool {
     }
 }
 
+const RUN_PAGES: usize = 257;
+const RUN_BRIDGE: usize = 32;
+
 pub struct Pool {
     index: Arc<Index>,
     tiller: Option<Tiller>,
@@ -922,18 +925,31 @@ impl Pool {
     }
 
     pub fn read_run(&mut self, first: u64, count: usize, out: &mut [u8]) -> Result<bool, Error> {
+        let mut held = [None; RUN_PAGES];
+        if count > RUN_PAGES {
+            return Err(Error::TooLarge);
+        }
         let mut index = 0usize;
         while index < count {
-            let page = first + index as u64;
-            if let Some(frame) = self.valid_frame(page) {
+            held[index] = self.valid_frame(first + index as u64);
+            index += 1;
+        }
+        let mut index = 0usize;
+        while index < count {
+            if let Some(frame) = held[index] {
                 out[index * PAGE_SIZE..(index + 1) * PAGE_SIZE].copy_from_slice(self.page(frame));
                 index += 1;
                 continue;
             }
+            let page = first + index as u64;
             let fd = self.source(page);
             let mut end = index + 1;
-            while end < count && self.valid_frame(first + end as u64).is_none() && self.source(first + end as u64) == fd {
-                end += 1;
+            let mut at = end;
+            while at < count && at - end < RUN_BRIDGE && self.source(first + at as u64) == fd {
+                at += 1;
+                if held[at - 1].is_none() {
+                    end = at;
+                }
             }
             let span = &mut out[index * PAGE_SIZE..end * PAGE_SIZE];
             let mut filled = 0usize;
@@ -945,14 +961,18 @@ impl Pool {
                 }
                 filled += got;
             }
-            let mut at = index;
-            while at < end {
-                if !page::verify(&out[at * PAGE_SIZE..(at + 1) * PAGE_SIZE], first + at as u64) {
-                    return Ok(false);
+            while index < end {
+                let bytes = &mut out[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
+                match held[index] {
+                    Some(frame) => bytes.copy_from_slice(self.page(frame)),
+                    None => {
+                        if !page::verify(bytes, first + index as u64) {
+                            return Ok(false);
+                        }
+                    }
                 }
-                at += 1;
+                index += 1;
             }
-            index = end;
         }
         Ok(true)
     }

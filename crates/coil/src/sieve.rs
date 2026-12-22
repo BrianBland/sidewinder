@@ -61,8 +61,11 @@ impl Filter {
     }
 
     pub fn insert(&mut self, key: &[u8; 32]) {
-        let at = block_of(key, self.blocks) * 8;
-        let mix = mix_of(key);
+        self.mark(block_of(key, self.blocks) * 8, mix_of(key));
+    }
+
+    #[inline]
+    fn mark(&mut self, at: usize, mix: u32) {
         let mut lane = 0usize;
         while lane < 8 {
             self.words[at + lane] |= 1u32 << (mix.wrapping_mul(SALTS[lane]) >> 27);
@@ -93,6 +96,40 @@ impl Filter {
         self.fresh = 0;
         self.strays = 0;
         crowded
+    }
+}
+
+const SOWING: usize = 16;
+
+pub struct Sower {
+    filter: Filter,
+    waiting: [(usize, u32); SOWING],
+    count: usize,
+}
+
+impl Sower {
+    pub fn new(filter: Filter) -> Sower {
+        Sower { filter, waiting: [(0, 0); SOWING], count: 0 }
+    }
+
+    #[inline]
+    pub fn sow(&mut self, key: &[u8; 32]) {
+        let place = self.count % SOWING;
+        if self.count >= SOWING {
+            let (at, mix) = self.waiting[place];
+            self.filter.mark(at, mix);
+        }
+        let at = block_of(key, self.filter.blocks) * 8;
+        crate::approach::touch(&self.filter.words[at]);
+        self.waiting[place] = (at, mix_of(key));
+        self.count += 1;
+    }
+
+    pub fn finish(mut self) -> Filter {
+        for (at, mix) in &self.waiting[..self.count.min(SOWING)] {
+            self.filter.mark(*at, *mix);
+        }
+        self.filter
     }
 }
 
@@ -261,6 +298,23 @@ impl Sieve {
     pub fn forget(&mut self, account: &[u8; 32]) {
         self.heat.remove(account);
         self.outgrown.retain(|other| other != account);
+    }
+
+    pub fn wants(&self, account: &[u8; 32]) -> bool {
+        let hot = match self.heat.get(account) {
+            Some(heat) => *heat >= self.floor,
+            None => false,
+        };
+        self.budget > 0 && (hot || self.filters.contains_key(account))
+    }
+
+    pub fn replace(&mut self, account: &[u8; 32], filter: Filter) {
+        if let Some(build) = &self.building {
+            if build.account == *account {
+                self.building = None;
+            }
+        }
+        self.install(Build { account: *account, base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter });
     }
 
     pub fn fits(&self, account: &[u8; 32], bytes: usize) -> bool {

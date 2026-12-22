@@ -17,7 +17,7 @@ use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
-use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats};
+use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats, Sower};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use uring::layout::IORING_FSYNC_DATASYNC;
@@ -2291,24 +2291,40 @@ impl Store {
         Ok(extent)
     }
 
-    fn relay(&mut self, old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
-        if !self.pooled(bits) {
-            return Ok(self.rebuild(old, bits, lsn)?.0);
+    fn relay(&mut self, account_key: &[u8; 32], old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
+        let mut sower: Option<Sower> = None;
+        if self.sieve.wants(account_key) {
+            let filter = Filter::with_capacity(EXTENT_GROW_SLOTS << bits);
+            if self.sieve.fits(account_key, filter.bytes()) {
+                sower = Some(Sower::new(filter));
+            }
         }
-        self.merged.clear();
-        self.overflow.clear();
-        let merged = &mut self.merged;
-        segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
-            blob_push(merged, key.as_slice(), value);
-            true
-        })?;
-        let fresh = self.lay(bits, lsn)?;
-        self.pool.stats.rebuilds += 1;
-        self.release(old)?;
+        let fresh = if self.pooled(bits) {
+            self.merged.clear();
+            self.overflow.clear();
+            let merged = &mut self.merged;
+            let sower = &mut sower;
+            segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
+                if let Some(sower) = sower.as_mut() {
+                    sower.sow(key);
+                }
+                blob_push(merged, key.as_slice(), value);
+                true
+            })?;
+            let fresh = self.lay(bits, lsn)?;
+            self.pool.stats.rebuilds += 1;
+            self.release(old)?;
+            fresh
+        } else {
+            self.rebuild(old, bits, lsn, &mut sower)?.0
+        };
+        if let Some(sower) = sower {
+            self.sieve.replace(account_key, sower.finish());
+        }
         Ok(fresh)
     }
 
-    fn rebuild(&mut self, old: Segment, bits: u8, lsn: u64) -> Result<(Segment, u64), Error> {
+    fn rebuild(&mut self, old: Segment, bits: u8, lsn: u64, sower: &mut Option<Sower>) -> Result<(Segment, u64), Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), old.kind, bits, lsn, scratch.len());
         self.overflow.clear();
@@ -2319,6 +2335,9 @@ impl Store {
             let failure = &mut failure;
             let scratch = &mut *scratch;
             segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
+                if let Some(sower) = sower.as_mut() {
+                    sower.sow(key);
+                }
                 match writer.push(allocator, scratch, key, value) {
                     Ok(()) => true,
                     Err(error) => {
@@ -2408,7 +2427,7 @@ impl Store {
             if count > EXTENT_GROW_SLOTS * buckets || (extent.bits > 0 && count < EXTENT_SHRINK_SLOTS * buckets) {
                 let bits = ideal_bits(count);
                 if bits != extent.bits {
-                    extent = self.relay(extent, bits, lsn)?;
+                    extent = self.relay(account_key, extent, bits, lsn)?;
                 }
             }
             return Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count });
@@ -2509,7 +2528,7 @@ impl Store {
             while bits < MAX_BITS && self.account_bytes > GLOBAL_TARGET_BYTES << bits {
                 bits += 1;
             }
-            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn)?;
+            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn, &mut None)?;
             self.relaid_segments += 1;
             self.accounts = fresh;
             self.account_bytes = bytes;
@@ -2519,7 +2538,7 @@ impl Store {
             while bits < MAX_BITS && self.small_bytes > GLOBAL_TARGET_BYTES << bits {
                 bits += 1;
             }
-            let (fresh, bytes) = self.rebuild(self.small, bits, lsn)?;
+            let (fresh, bytes) = self.rebuild(self.small, bits, lsn, &mut None)?;
             self.relaid_segments += 1;
             self.small = fresh;
             self.small_bytes = bytes;
@@ -3104,6 +3123,7 @@ impl Store {
         }
         let segment = Segment { base: build.base, bits: build.bits, kind: page::KIND_SLOT };
         let buckets = segment.buckets();
+        let mut sower = Sower::new(build.filter);
         let mut done = 0usize;
         while done < limit {
             let (first, count, chained) = match build.overflow.pop() {
@@ -3137,7 +3157,7 @@ impl Store {
                 let mut entry = 0usize;
                 while entry < entries {
                     let key = segment::full_key(&segment, bucket, page::key_at(bytes, entry));
-                    build.filter.insert(&key);
+                    sower.sow(&key);
                     entry += 1;
                 }
                 let next = page::next(bytes);
@@ -3151,6 +3171,7 @@ impl Store {
             }
             done += count;
         }
+        build.filter = sower.finish();
         self.sieve.stats.pages += done as u64;
         if build.bucket >= buckets && build.overflow.is_empty() {
             self.sieve.install(build);
