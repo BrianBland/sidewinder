@@ -2301,6 +2301,15 @@ fn main() {
         Some(start) => start.chain,
         None => chainspec::chain_config_by_id(8453).expect("chain"),
     };
+    let sepolia = chain.chain_id == elnet::node::BASE_SEPOLIA_CHAIN_ID;
+    if sepolia {
+        assert!(l1_url.is_empty(), "--l1 needs the blob schedule of the L1 chain, and only Ethereum mainnet's is built in");
+        let identity = Config::base_sepolia(&secret, &seed);
+        config.network_id = identity.network_id;
+        config.genesis_hash = identity.genesis_hash;
+        config.genesis_timestamp = identity.genesis_timestamp;
+        config.time_forks = identity.time_forks;
+    }
     if jit > 0 {
         match forge::Forge::new(jit_mb << 20, jit) {
             Some(forge) => {
@@ -2477,7 +2486,7 @@ fn main() {
     let mut reactor = if follow && !keeper.only_l1() {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");
-        let mut cl = clnet::Node::new(clnet::Config::base_mainnet(), &seed).expect("clnet node");
+        let mut cl = clnet::Node::new(if sepolia { clnet::Config::base_sepolia() } else { clnet::Config::base_mainnet() }, &seed).expect("clnet node");
         for peer in cl_peers.iter() {
             let (host, port) = peer.rsplit_once(':').expect("cl peer ip:port");
             let octets: Vec<u8> = host.split('.').map(|part| part.parse().expect("cl peer ip")).collect();
