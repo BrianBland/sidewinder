@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 
 use coil::io::path;
@@ -177,7 +177,7 @@ fn diffs_commit_against_header_roots_and_read_back() {
     model.apply(&first);
     let expected = model.root();
     assert_eq!(step(&mut store, &mut roots, &first, 1, &expected), Ok(expected));
-    let mut hashes: HashMap<u64, B256> = HashMap::new();
+    let mut hashes: HashMap<u64, B256> = HashMap::default();
     hashes.insert(1, block(1).hash);
     {
         let mut backing = CoilBacking::new(&mut store, &hashes);
@@ -338,7 +338,7 @@ fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
     store.checkpoint().unwrap();
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    let mut hashes: HashMap<u64, B256> = HashMap::new();
+    let mut hashes: HashMap<u64, B256> = HashMap::default();
     hashes.insert(1, block(1).hash);
     let parked = sched::Parked::new();
     let source = std::cell::RefCell::new(crate::CoilSource::new(&mut store, &hashes));
@@ -639,7 +639,7 @@ fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
     let senders: Vec<Address> = vec![sender; transactions.len()];
     let chain = chainspec::chain_config_by_id(8453).unwrap();
     let header = prewarm_header();
-    let hashes: HashMap<u64, B256> = HashMap::new();
+    let hashes: HashMap<u64, B256> = HashMap::default();
     let mirror = crate::CodeMirror::new(64);
     let cold = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 4);
     assert!(cold.misses > 0);
@@ -747,7 +747,7 @@ fn prewarm_composes_counter_deltas_to_reach_the_slots_later_transactions_read() 
     let senders: Vec<Address> = vec![sender; transactions.len()];
     let chain = chainspec::chain_config_by_id(8453).unwrap();
     let header = prewarm_header();
-    let hashes: HashMap<u64, B256> = HashMap::new();
+    let hashes: HashMap<u64, B256> = HashMap::default();
     let mirror = crate::CodeMirror::new(64);
     mirror.put(&code_hash, code.clone());
     let warmed = crate::prewarm(chain, &store.reader(), &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 3);
@@ -811,7 +811,7 @@ fn prewarm_store_fetches_what_a_cold_pool_missed_until_every_read_is_hot() {
     let senders: Vec<Address> = vec![sender; transactions.len()];
     let chain = chainspec::chain_config_by_id(8453).unwrap();
     let header = prewarm_header();
-    let hashes: HashMap<u64, B256> = HashMap::new();
+    let hashes: HashMap<u64, B256> = HashMap::default();
     let mirror = crate::CodeMirror::new(64);
     let warming = crate::prewarm_store(&mut store, chain, &mirror, &hashes, &evm::NoNatives, &header, transactions.as_slice(), senders.as_slice(), 3, 6).unwrap();
     assert!(warming.misses > 0);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use coil::Error;
 use coil::Store;

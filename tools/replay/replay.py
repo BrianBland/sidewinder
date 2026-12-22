@@ -222,7 +222,7 @@ def build_driver():
              'name = "replay_driver"', 'path = "%s"' % os.path.join(HERE, "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee", "native", "sched"]]
+              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native", "sched"]]
     open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",

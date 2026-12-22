@@ -1,5 +1,9 @@
-use crate::codec::{AccountValue, get_u64};
+use std::hash::{BuildHasher, Hasher};
+
+use keyed::Keyed;
 use u256::U256;
+
+use crate::codec::AccountValue;
 
 const WAYS: usize = 4;
 
@@ -30,20 +34,20 @@ pub struct HotCache {
     slots: Vec<SlotEntry>,
     account_mask: usize,
     slot_mask: usize,
+    keyed: Keyed,
 }
 
-fn spread(word: u64) -> u64 {
-    let stirred = word.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    stirred ^ (stirred >> 29)
+fn address_hash(keyed: &Keyed, address: &[u8; 20]) -> u64 {
+    let mut hasher = keyed.build_hasher();
+    hasher.write(address.as_slice());
+    hasher.finish()
 }
 
-fn address_hash(address: &[u8; 20]) -> u64 {
-    spread(get_u64(address.as_slice(), 0) ^ spread(get_u64(address.as_slice(), 12)))
-}
-
-fn slot_hash(address: &[u8; 20], slot: &[u8; 32]) -> u64 {
-    let low = get_u64(slot.as_slice(), 24) ^ spread(get_u64(slot.as_slice(), 0));
-    spread(address_hash(address) ^ spread(low ^ get_u64(slot.as_slice(), 12)))
+fn slot_hash(keyed: &Keyed, address: &[u8; 20], slot: &[u8; 32]) -> u64 {
+    let mut hasher = keyed.build_hasher();
+    hasher.write(address.as_slice());
+    hasher.write(slot.as_slice());
+    hasher.finish()
 }
 
 fn power_of_two(sets: usize) -> usize {
@@ -64,6 +68,7 @@ impl HotCache {
             slots: Vec::new(),
             account_mask: account_sets - 1,
             slot_mask: slot_sets - 1,
+            keyed: Keyed::default(),
         };
         cache.accounts.resize(
             account_sets * WAYS,
@@ -96,7 +101,7 @@ impl HotCache {
     }
 
     fn account_at(&self, address: &[u8; 20]) -> (usize, Option<usize>) {
-        let base = (address_hash(address) as usize & self.account_mask) * WAYS;
+        let base = (address_hash(&self.keyed, address) as usize & self.account_mask) * WAYS;
         let mut way = 0usize;
         while way < WAYS {
             let entry = &self.accounts[base + way];
@@ -158,7 +163,7 @@ impl HotCache {
     }
 
     fn slot_at(&self, address: &[u8; 20], slot: &[u8; 32]) -> (usize, Option<usize>) {
-        let base = (slot_hash(address, slot) as usize & self.slot_mask) * WAYS;
+        let base = (slot_hash(&self.keyed, address, slot) as usize & self.slot_mask) * WAYS;
         let mut way = 0usize;
         while way < WAYS {
             let entry = &self.slots[base + way];

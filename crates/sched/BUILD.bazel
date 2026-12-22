@@ -5,6 +5,7 @@ rattle_library(
     crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/executor",
         "//crates/evm",
         "//crates/types",

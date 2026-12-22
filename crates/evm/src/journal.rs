@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use u256::U256;
 
@@ -156,7 +156,7 @@ impl StateDiff {
         if !self.simple() || !delta.simple() {
             return false;
         }
-        let mut position: std::collections::HashMap<Address, usize> = std::collections::HashMap::with_capacity(self.accounts.len());
+        let mut position: keyed::HashMap<Address, usize> = keyed::HashMap::with_capacity_and_hasher(self.accounts.len(), keyed::Keyed::default());
         let mut index = 0usize;
         while index < self.accounts.len() {
             position.insert(self.accounts[index].address, index);
@@ -248,11 +248,11 @@ impl<D: Database> Journal<D> {
     pub fn new(db: D) -> Journal<D> {
         Journal {
             db,
-            index: HashMap::new(),
+            index: HashMap::default(),
             accounts: Vec::new(),
             undo: Vec::new(),
             logs: Vec::new(),
-            transient: HashMap::new(),
+            transient: HashMap::default(),
             reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
             tx: 1,
             empty_code: Rc::new(Bytecode::empty()),
@@ -312,7 +312,7 @@ impl<D: Database> Journal<D> {
             warm_tx: 0,
             created_tx: 0,
             read_index,
-            slot_index: HashMap::new(),
+            slot_index: HashMap::default(),
             slots: Vec::new(),
         });
         self.index.insert(*address, position as u32);

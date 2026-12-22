@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::io::Write;
 use std::rc::Rc;
 use std::time::Instant;
@@ -353,12 +353,12 @@ fn main() {
         budget_percent: if arguments.len() > 14 { arguments[14].parse().unwrap() } else { 200 },
     };
     let probe_lanes = poolsim::ProbeLanes;
-    let mut codes = Codes { directory: arguments[2].clone(), store: CodeStore::new(), named: HashMap::new() };
+    let mut codes = Codes { directory: arguments[2].clone(), store: CodeStore::new(), named: HashMap::default() };
     let config = chainspec::chain_config_by_id(8453).unwrap();
     let clock = WallClock { origin: Instant::now() };
     let misses: Rc<Cell<u32>> = Rc::new(Cell::new(0));
     let probe = SimProbe::new(Rc::clone(&misses));
-    let mut records: HashMap<u64, Record> = HashMap::new();
+    let mut records: HashMap<u64, Record> = HashMap::default();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut number = options.first;

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::io::Read;
 use std::io::Write;
 use std::rc::Rc;
@@ -227,7 +227,7 @@ fn render(output: &executor::BlockOutput) -> String {
     accounts.sort_by(|left, right| left.address.cmp(&right.address));
     let mut destroyed: Vec<Address> = output.state.destroyed.clone();
     destroyed.sort();
-    let mut changed_code: HashMap<B256, Rc<Bytecode>> = HashMap::new();
+    let mut changed_code: HashMap<B256, Rc<Bytecode>> = HashMap::default();
     for (code_hash, code) in output.state.code.iter() {
         changed_code.insert(*code_hash, Rc::clone(code));
     }
@@ -385,7 +385,7 @@ fn serial_reference(
 
 fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut state =
-        SharedState { accounts: HashMap::new(), codes: HashMap::new(), storage: HashMap::new(), hashes: HashMap::new() };
+        SharedState { accounts: HashMap::default(), codes: HashMap::default(), storage: HashMap::default(), hashes: HashMap::default() };
     let mut raw_transactions: Vec<Vec<u8>> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -531,10 +531,10 @@ fn main() {
     }
     let misses: Rc<RefCell<Vec<Miss>>> = Rc::new(RefCell::new(Vec::new()));
     let mut db = ReplayDb {
-        accounts: HashMap::new(),
-        codes: HashMap::new(),
-        storage: HashMap::new(),
-        hashes: HashMap::new(),
+        accounts: HashMap::default(),
+        codes: HashMap::default(),
+        storage: HashMap::default(),
+        hashes: HashMap::default(),
         misses: Rc::clone(&misses),
         empty: Rc::new(Bytecode::empty()),
     };

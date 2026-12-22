@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,7 @@ pub struct CodeMirror {
 
 impl CodeMirror {
     pub fn new(budget: usize) -> CodeMirror {
-        CodeMirror { codes: Mutex::new(HashMap::new()), budget }
+        CodeMirror { codes: Mutex::new(HashMap::default()), budget }
     }
 
     pub fn get(&self, hash: &B256) -> Option<Arc<Vec<u8>>> {
@@ -194,7 +194,7 @@ struct Done {
 }
 
 fn worker<N: NativeSet>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirror, hashes: &HashMap<u64, B256>, natives: &N, block: &BlockEnv, transactions: &[&[u8]], senders: &[Address], jobs: &[Job], next: &AtomicUsize) -> Done {
-    let backing = WarmBacking { read, mirror, hashes, located: HashMap::new(), out: Prewarmed::new() };
+    let backing = WarmBacking { read, mirror, hashes, located: HashMap::default(), out: Prewarmed::new() };
     let mut done = Done { warmed: Prewarmed::new(), writes: Vec::new() };
     let mut simulator = match Simulator::new(chain, Overlay::new(backing), natives, block.clone()) {
         Ok(simulator) => simulator,
@@ -261,7 +261,7 @@ fn spread<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirror: &C
 
 fn chained(writes: &mut Vec<(usize, Vec<Write>)>) -> Vec<Job> {
     writes.sort_by_key(|(at, _)| *at);
-    let mut sums: HashMap<(Address, [u64; 4]), (U256, u32)> = HashMap::new();
+    let mut sums: HashMap<(Address, [u64; 4]), (U256, u32)> = HashMap::default();
     let mut jobs = Vec::new();
     for (at, list) in writes.iter() {
         let mut assume = Vec::new();

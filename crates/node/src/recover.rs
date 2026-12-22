@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
@@ -93,8 +93,8 @@ impl Recovery {
         Recovery {
             jobs: if threads == 0 { None } else { Some(jobs) },
             results,
-            pending: HashMap::new(),
-            ready: HashMap::new(),
+            pending: HashMap::default(),
+            ready: HashMap::default(),
             workers,
             hits: 0,
             misses: 0,

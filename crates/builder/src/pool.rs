@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use evm::Address;
 use evm::B256;
@@ -104,8 +104,8 @@ impl Pool {
             arena: Vec::new(),
             candidates: Vec::new(),
             chains: Vec::new(),
-            chain_of: HashMap::new(),
-            by_hash: HashMap::new(),
+            chain_of: HashMap::default(),
+            by_hash: HashMap::default(),
             rejections: RejectionCache::new(),
             cursor: Vec::new(),
             expected: Vec::new(),

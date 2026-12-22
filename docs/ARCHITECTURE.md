@@ -23,7 +23,7 @@ One binary, `sidewinder`. Thread roles, each pinned:
 | Layer | Crates |
 |---|---|
 | sys | `sys` (FFI raw syscalls: mmap, madvise, mprotect, io_uring_setup/enter/register, socket ops, clock_gettime, sched_setaffinity), `ring` (io_uring SQ/CQ over `sys`), `hugemem` (MAP_HUGETLB / THP arenas) |
-| primitives | `bytes`, `hex`, `u256` (4×u64 limbs, proved), `keccak` (scalar spec plus batch SIMD `asm fn`), `sha256`, `rlp`, `json` |
+| primitives | `bytes`, `hex`, `u256` (4×u64 limbs, proved), `keyed` (seeded folded-multiply hash for all in-memory maps), `keccak` (scalar spec plus batch SIMD `asm fn`), `sha256`, `rlp`, `json` |
 | crypto | `secp256k1` (field, scalar, GLV, wNAF; batch SIMD with 32-bit limbs on vpmuludq pending the IFMA decision), `bn254`, `bls12_381`, `kzg`, `p256`, `blake2f`, `ripemd160`, `modexp`, `x25519`, `chacha20poly1305`, `aes` (software, constant time; no AES-NI in asm fn), `hmac` |
 | codecs | `snappy`, `brotli` (decode), `zlib` (decode), `fastlz`, `ssz` (payload envelopes) |
 | chain | `types` (tx envelopes 0/1/2/3/4/0x7e/0x79, header, receipt, bloom), `chainspec` (fork ladder, constants), `l1fee`, `roots` (ordered trie roots) |

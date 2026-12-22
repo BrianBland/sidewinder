@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -181,7 +181,7 @@ pub struct ReaderDb<'a, S> {
 
 impl<'a, S: StateReader> ReaderDb<'a, S> {
     pub fn new(base: &'a S) -> ReaderDb<'a, S> {
-        ReaderDb { base, codes: HashMap::new(), empty: Rc::new(Bytecode::empty()), missing: 0 }
+        ReaderDb { base, codes: HashMap::default(), empty: Rc::new(Bytecode::empty()), missing: 0 }
     }
 }
 

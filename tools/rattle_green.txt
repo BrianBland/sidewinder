@@ -34,6 +34,7 @@ json
 jsonrpc
 jwt
 keccak
+keyed
 kzg
 l1fee
 mdbx

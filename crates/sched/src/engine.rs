@@ -471,7 +471,7 @@ impl Board {
         let mut known = known.into_iter();
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
         let mut previous: Vec<Option<u32>> = Vec::with_capacity(count);
-        let mut last: std::collections::HashMap<Address, u32> = std::collections::HashMap::new();
+        let mut last: keyed::HashMap<Address, u32> = keyed::HashMap::default();
         let mut index: usize = 0;
         while index < count {
             let sender = match senders {

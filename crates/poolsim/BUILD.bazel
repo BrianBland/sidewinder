@@ -4,6 +4,7 @@ rattle_library(
     name = "poolsim",
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/builder",
         "//crates/sched",
         "//crates/executor",

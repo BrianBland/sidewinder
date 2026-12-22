@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ pub struct CodeStore {
 
 impl CodeStore {
     pub fn new() -> CodeStore {
-        CodeStore { codes: HashMap::new(), bytes: HashMap::new() }
+        CodeStore { codes: HashMap::default(), bytes: HashMap::default() }
     }
 
     pub fn add(&mut self, code: &[u8]) -> B256 {
@@ -117,12 +117,12 @@ pub struct WindowDb {
 impl WindowDb {
     pub fn merge(first_block: u64, prestates: &[&Prestate], codes: &CodeStore, misses: Rc<Cell<u32>>) -> WindowDb {
         let mut state = WindowState {
-            accounts: HashMap::new(),
-            slots: HashMap::new(),
-            block_hashes: HashMap::new(),
-            codes: HashMap::new(),
+            accounts: HashMap::default(),
+            slots: HashMap::default(),
+            block_hashes: HashMap::default(),
+            codes: HashMap::default(),
         };
-        let mut rc_codes: HashMap<B256, Rc<Bytecode>> = HashMap::new();
+        let mut rc_codes: HashMap<B256, Rc<Bytecode>> = HashMap::default();
         let mut applied: Vec<bool> = Vec::with_capacity(prestates.len());
         let mut index: usize = 0;
         while index < prestates.len() {

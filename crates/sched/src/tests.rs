@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use keyed::HashMap;
+use keyed::HashSet;
 
 use crate::execute_block;
 use crate::execute_block_served;
@@ -290,7 +290,7 @@ impl StateReader for VectorState {
 
 fn shared_state(vector: &BlockVector) -> VectorState {
     let mut state =
-        VectorState { accounts: HashMap::new(), storage: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new() };
+        VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
     let mut index: usize = 0;
     while index < vector.accounts.len() {
         let account = &vector.accounts[index];
@@ -394,7 +394,7 @@ fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
         let lanes = SharedNatives { natives: &natives };
         let parked = Parked::new();
         let source =
-            RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+            RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
         let result = if served {
             execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, probe_rounds)
         } else {
@@ -549,7 +549,7 @@ fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale(
     let parked = Parked::new();
     let head = std::sync::atomic::AtomicU64::new(0);
     let source =
-        RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+        RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
     std::thread::scope(|scope| {
         let parked_ref = &parked;
         let head_ref = &head;
@@ -614,7 +614,7 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     while round < 2 {
         parked.clear();
         let source =
-            RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+            RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
         let thaws_before = parked.stats().thaws;
         let (output, report) =
             match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
@@ -679,7 +679,7 @@ fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_
         let parked = Parked::new();
         parked.set_patience(1);
         let source = RefCell::new(SlowSource {
-            inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
+            inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
         });
         let (output, report) =
             match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
@@ -728,7 +728,7 @@ fn crewed_replays(crew: &crate::Crew<Parked, ThreadLanes>, lanes: &ThreadLanes, 
             let state = shared_state(vector);
             crew.base().clear();
             let source =
-                RefCell::new(LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 });
+                RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
             let (output, _) =
                 match crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, 4, 1) {
                     Ok(done) => done,
@@ -746,7 +746,7 @@ fn crewed_replays(crew: &crate::Crew<Parked, ThreadLanes>, lanes: &ThreadLanes, 
 
 fn thread_lanes() -> ThreadLanes {
     ThreadLanes {
-        seen: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
+        seen: std::sync::Arc::new(std::sync::Mutex::new(HashSet::default())),
         poison: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
 }
@@ -1179,7 +1179,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let pool: Address = [0xe1; 20];
     let key = U256::from_u64(9);
     let mut state =
-        VectorState { accounts: HashMap::new(), storage: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new() };
+        VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
     state.storage.insert((pool, key.0), U256::from_u64(100));
     let memory = crate::shared::Memory::new();
     let mut locations: Vec<crate::Location> = Vec::new();
@@ -1352,7 +1352,7 @@ fn chase(patience: u32, waits: u32) -> crate::Report {
     parked.set_patience(patience);
     parked.set_waits(waits);
     let source = RefCell::new(SlowSource {
-        inner: LaggingSource { state: &state, issued: HashSet::new(), landed: HashSet::new(), progressed: 0 },
+        inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
     });
     let (parallel, report) =
         match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use builder::BuildResult;
 use builder::BuildSettings;
@@ -164,7 +164,7 @@ fn same_slots(left: &[(U256, U256)], right: &[(U256, U256)]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut known: HashMap<[u64; 4], [u64; 4]> = HashMap::new();
+    let mut known: HashMap<[u64; 4], [u64; 4]> = HashMap::default();
     let mut index: usize = 0;
     while index < right.len() {
         let (slot, value) = right[index];
@@ -206,7 +206,7 @@ fn same_state(left: &StateDiff, right: &StateDiff) -> bool {
         }
         index += 1;
     }
-    let mut positions: HashMap<Address, usize> = HashMap::new();
+    let mut positions: HashMap<Address, usize> = HashMap::default();
     index = 0;
     while index < right.accounts.len() {
         positions.insert(right.accounts[index].address, index);

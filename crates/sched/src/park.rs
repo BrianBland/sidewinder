@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use keyed::HashMap;
+use keyed::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -70,7 +70,7 @@ enum Look {
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::new(), slots: HashMap::new(), codes: HashMap::new(), hashes: HashMap::new(), deferred: HashSet::new(), waiters: 0 }
+        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), waiters: 0 }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -170,7 +170,7 @@ impl Images {
         self.young_bytes += image.bytes();
         self.young.insert(*code_hash, image);
         if self.young_bytes > self.budget / 2 {
-            self.old = std::mem::replace(&mut self.young, HashMap::new());
+            self.old = std::mem::replace(&mut self.young, HashMap::default());
             self.young_bytes = 0;
         }
     }
@@ -258,7 +258,7 @@ impl Parked {
             ring: Condvar::new(),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
-            images: Mutex::new(Images { young: HashMap::new(), old: HashMap::new(), young_bytes: 0, budget: 512 << 20 }),
+            images: Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: 512 << 20 }),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
             probing: AtomicBool::new(false),

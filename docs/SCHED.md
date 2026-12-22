@@ -90,7 +90,7 @@ The builder path is correct and currently slower than serial. With one worker th
 ## Open
 1. Wake latency: every scheduler step does `notify_all`. Spin-then-futex, wake-one, and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.
 2. Persistent pinned worker pool, NUMA-local.
-3. MV memory layout: per-location version arrays in a `HugeArena`, cache-line aligned, locations pre-hashed once with a fixed hash, batched AVX-512 compares for read-set validation. Not started. Measure shard-lock and HashMap cost on a quiet host first.
+3. MV memory layout: per-location version arrays in a `HugeArena`, cache-line aligned, locations pre-hashed once with `keyed`, batched AVX-512 compares for read-set validation. Not started. Measure shard-lock and HashMap cost on a quiet host first.
 4. Same-sender nonce chains in the builder plan: execute a chain as one lane.
 5. The speculation budget is static (sum of gas limits); at 200%, 45% of included txs were not planned.
 6. Sender recovery runs inside the workers; move it to ingest.

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use coil::AccountValue;
 use coil::BlockInfo;
@@ -254,8 +254,8 @@ fn run(options: &Options) -> u64 {
                 feed.drain(..used);
             }
         }
-        let mut before_slots: HashMap<([u8; 32], [u8; 32]), Option<U256>> = HashMap::new();
-        let mut before_accounts: HashMap<[u8; 32], Option<AccountValue>> = HashMap::new();
+        let mut before_slots: HashMap<([u8; 32], [u8; 32]), Option<U256>> = HashMap::default();
+        let mut before_accounts: HashMap<[u8; 32], Option<AccountValue>> = HashMap::default();
         changes.clear();
         let mut touched: Vec<[u8; 32]> = Vec::new();
         for (index, grower) in growers.iter().enumerate() {
@@ -385,7 +385,7 @@ fn run(options: &Options) -> u64 {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    let mut values: HashMap<String, String> = HashMap::new();
+    let mut values: HashMap<String, String> = HashMap::default();
     let mut index = 1;
     while index + 1 < raw.len() {
         values.insert(raw[index].trim_start_matches("--").to_string(), raw[index + 1].clone());

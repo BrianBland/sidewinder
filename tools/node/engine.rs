@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use engine::EnvelopeVersion;
 use engine::PayloadStatus;
@@ -146,7 +146,7 @@ pub struct Engine<'r> {
     history: crate::history::History,
     deferred: Option<([u8; 8], engine::PayloadAttributes)>,
     recovered: HashMap<B256, Address>,
-    pending_hashes: std::collections::HashSet<B256>,
+    pending_hashes: keyed::HashSet<B256>,
     layer: Option<node::Overlay<Detached>>,
 }
 
@@ -273,7 +273,7 @@ impl<'r> Engine<'r> {
             settings,
             head,
             head_hash,
-            payloads: HashMap::new(),
+            payloads: HashMap::default(),
             pending: Vec::new(),
             arrivals: 0,
             warmed: 0,
@@ -283,13 +283,13 @@ impl<'r> Engine<'r> {
             sealed: None,
             canon: Vec::new(),
             base,
-            side: HashMap::new(),
+            side: HashMap::default(),
             guessed: Vec::new(),
             open: None,
             history,
             deferred: None,
-            recovered: HashMap::new(),
-            pending_hashes: std::collections::HashSet::new(),
+            recovered: HashMap::default(),
+            pending_hashes: keyed::HashSet::default(),
             layer: None,
         }
     }
@@ -475,7 +475,7 @@ impl<'r> Engine<'r> {
             tx_hashes = vec![[0u8; 32]; raws.len()];
             keccak::keccak256_many(raws.as_slice(), tx_hashes.as_mut_slice());
         }
-        let included: std::collections::HashSet<B256> = tx_hashes.iter().copied().collect();
+        let included: keyed::HashSet<B256> = tx_hashes.iter().copied().collect();
         self.system.clear();
         if let Some(first) = block.transactions.first() {
             self.system.extend_from_slice(first);

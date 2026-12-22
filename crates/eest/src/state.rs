@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use u256::U256;
 
@@ -45,8 +45,8 @@ impl MemoryState {
     pub fn new() -> MemoryState {
         MemoryState {
             accounts: Vec::new(),
-            index: HashMap::new(),
-            codes: HashMap::new(),
+            index: HashMap::default(),
+            codes: HashMap::default(),
             empty_code: Rc::new(Bytecode::empty()),
         }
     }
@@ -97,7 +97,7 @@ impl MemoryState {
                     info: AccountInfo::empty(),
                     live: false,
                     slots: Vec::new(),
-                    slot_index: HashMap::new(),
+                    slot_index: HashMap::default(),
                 });
                 self.index.insert(*address, position as u32);
                 position

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use chainspec::ChainConfig;
 use coil::Error;
@@ -35,7 +35,7 @@ pub struct CoilSource<'a> {
     pub polled_nanos: u64,
     pub missed: Vec<(Address, u8)>,
     pub fetch_nanos: u64,
-    waiting: std::collections::HashSet<(Address, [u64; 4], bool)>,
+    waiting: keyed::HashSet<(Address, [u64; 4], bool)>,
     last_poll: u64,
     roots: Option<&'a mut rootd::RootState>,
     touched: Vec<([u8; 32], Option<[u8; 32]>)>,
@@ -48,7 +48,7 @@ pub const MISS_SLOT_ZERO: u8 = 3;
 
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: std::collections::HashSet::new(), last_poll: 0, roots: None, touched: Vec::new() }
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: keyed::HashSet::default(), last_poll: 0, roots: None, touched: Vec::new() }
     }
 
     pub fn with_hints(mut self, roots: &'a mut rootd::RootState) -> CoilSource<'a> {

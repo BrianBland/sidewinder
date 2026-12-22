@@ -2910,6 +2910,36 @@ fn hot_cache_fills_empty_ways_before_evicting_fresh_entries() {
 }
 
 #[test]
+fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
+    let mut hot = crate::hot::HotCache::new(4096, 4096);
+    let holder = [0x77u8; 20];
+    let mut index = 0u8;
+    while index < 32 {
+        let mut address = [0x11u8; 20];
+        address[8 + (index % 4) as usize] = index;
+        hot.put_account(&address, &[index; 32], None);
+        for at in [8usize, 20usize] {
+            let mut slot = [0x22u8; 32];
+            slot[at + (index % 4) as usize] = index;
+            hot.put_slot(&holder, &slot, &[0x77; 32], &[index; 32], U256::from_u64(index as u64));
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < 32 {
+        let mut address = [0x11u8; 20];
+        address[8 + (index % 4) as usize] = index;
+        assert_eq!(hot.account(&address).map(|(key, _)| key), Some([index; 32]));
+        for at in [8usize, 20usize] {
+            let mut slot = [0x22u8; 32];
+            slot[at + (index % 4) as usize] = index;
+            assert_eq!(hot.slot(&holder, &slot), Some(U256::from_u64(index as u64)));
+        }
+        index += 1;
+    }
+}
+
+#[test]
 fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
     let prefix = prefix(98);
     remove_files(prefix.as_slice());

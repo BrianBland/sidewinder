@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use evm::AccountInfo;
 use evm::Address;
@@ -112,7 +112,7 @@ pub fn compose(base: Option<AccountInfo>, view: &AccountView) -> Option<AccountI
 
 impl Shard {
     pub fn new() -> Shard {
-        Shard { accounts: HashMap::new(), slots: HashMap::new() }
+        Shard { accounts: HashMap::default(), slots: HashMap::default() }
     }
 
     pub fn account(&self, address: &Address, tx: u32) -> Option<AccountView> {

@@ -1,6 +1,6 @@
 use crate::codec::{get_u64, put_u64, wide_sum};
 use crate::io::{Error, io, path, read_full, write_all};
-use std::collections::HashMap;
+use keyed::HashMap;
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 const SALTS: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31];
@@ -116,9 +116,9 @@ impl Sieve {
             budget,
             answering: true,
             used: 0,
-            filters: HashMap::new(),
+            filters: HashMap::default(),
             building: None,
-            heat: HashMap::new(),
+            heat: HashMap::default(),
             floor: if floor == 0 { 1 } else { floor },
             ready: Vec::new(),
             stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0 },

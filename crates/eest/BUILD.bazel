@@ -4,6 +4,7 @@ rattle_library(
     name = "eest",
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/blake2f",
         "//crates/bls12_381",
         "//crates/bn254",

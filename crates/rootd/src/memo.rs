@@ -1,7 +1,7 @@
 use crate::subtrie::{encode_account_leaf, encode_slot_leaf};
 use coil::AccountValue;
 use keccak::keccak256_batch;
-use std::collections::HashMap;
+use keyed::HashMap;
 use trie::{encode_leaf, Nibbles, NodeRef};
 use u256::U256;
 
@@ -52,7 +52,7 @@ pub struct Memo<V: LeafValue> {
 
 impl<V: LeafValue> Memo<V> {
     pub fn new(budget: usize) -> Memo<V> {
-        Memo { entries: HashMap::new(), leaves: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
+        Memo { entries: HashMap::default(), leaves: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
     }
 
     pub fn take(&mut self, key: &MemoKey) -> Option<Vec<Leaf<V>>> {

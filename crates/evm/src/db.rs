@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use u256::U256;
 
@@ -20,16 +20,16 @@ pub struct InMemoryDb {
 impl InMemoryDb {
     pub fn new() -> InMemoryDb {
         InMemoryDb {
-            accounts: HashMap::new(),
-            codes: HashMap::new(),
-            block_hashes: HashMap::new(),
+            accounts: HashMap::default(),
+            codes: HashMap::default(),
+            block_hashes: HashMap::default(),
             empty_code: Rc::new(Bytecode::empty()),
         }
     }
 
     fn ensure_account(&mut self, address: &Address) {
         if !self.accounts.contains_key(address) {
-            self.accounts.insert(*address, DbAccount { info: AccountInfo::empty(), storage: HashMap::new() });
+            self.accounts.insert(*address, DbAccount { info: AccountInfo::empty(), storage: HashMap::default() });
         }
     }
 

@@ -5,6 +5,7 @@ rattle_library(
     const_eval = True,
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/evm",
         "//crates/chainspec",
         "//crates/secp256k1",

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use evm::Address;
 use evm::B256;
@@ -64,7 +64,7 @@ fn header_of(entry: &Entry) -> types::Header<'_> {
 
 impl History {
     pub fn new(capacity: usize) -> History {
-        History { blocks: BTreeMap::new(), numbers: HashMap::new(), located: HashMap::new(), capacity, out: Writer::new() }
+        History { blocks: BTreeMap::new(), numbers: HashMap::default(), located: HashMap::default(), capacity, out: Writer::new() }
     }
 
     pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, tx_hashes: Vec<B256>, receipts: Vec<Receipt>) {

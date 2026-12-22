@@ -1,7 +1,7 @@
 use coil::store::{BlockInfo, Store};
 use coil::{AccountValue, ChangeSet, EMPTY_STORAGE_ROOT};
 use rootd::{Config, RootState};
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -90,7 +90,7 @@ impl Args {
     fn parse() -> (String, Args) {
         let raw: Vec<String> = std::env::args().collect();
         let mode = raw.get(1).cloned().unwrap_or_default();
-        let mut values = HashMap::new();
+        let mut values = HashMap::default();
         let mut index = 2;
         while index + 1 < raw.len() {
             values.insert(raw[index].trim_start_matches("--").to_string(), raw[index + 1].clone());
@@ -904,7 +904,7 @@ fn bench(args: &Args) {
         }
         changes.clear();
         let read_started = Instant::now();
-        let mut olds: HashMap<[u8; 20], Option<AccountValue>> = HashMap::new();
+        let mut olds: HashMap<[u8; 20], Option<AccountValue>> = HashMap::default();
         for address in keys.accounts.iter() {
             olds.insert(*address, store.account(address).expect("account"));
         }
@@ -925,7 +925,7 @@ fn bench(args: &Args) {
                 }
             }
         }
-        let mut written: HashMap<[u8; 20], bool> = HashMap::new();
+        let mut written: HashMap<[u8; 20], bool> = HashMap::default();
         for (index, (address, slot)) in keys.slots.iter().enumerate() {
             if rng.below(100) >= write_percent {
                 continue;

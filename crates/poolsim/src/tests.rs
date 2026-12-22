@@ -587,20 +587,20 @@ fn transactions_of_the_next_slot_are_visible_only_if_they_arrived_before_sealing
 
 struct DiffDb {
     base: WindowDb,
-    accounts: std::collections::HashMap<Address, Option<evm::AccountInfo>>,
-    storage: std::collections::HashMap<(Address, [u64; 4]), U256>,
-    wiped: std::collections::HashSet<Address>,
-    codes: std::collections::HashMap<B256, Rc<evm::Bytecode>>,
+    accounts: keyed::HashMap<Address, Option<evm::AccountInfo>>,
+    storage: keyed::HashMap<(Address, [u64; 4]), U256>,
+    wiped: keyed::HashSet<Address>,
+    codes: keyed::HashMap<B256, Rc<evm::Bytecode>>,
 }
 
 impl DiffDb {
     fn new(base: WindowDb) -> DiffDb {
         DiffDb {
             base,
-            accounts: std::collections::HashMap::new(),
-            storage: std::collections::HashMap::new(),
-            wiped: std::collections::HashSet::new(),
-            codes: std::collections::HashMap::new(),
+            accounts: keyed::HashMap::default(),
+            storage: keyed::HashMap::default(),
+            wiped: keyed::HashSet::default(),
+            codes: keyed::HashMap::default(),
         }
     }
 

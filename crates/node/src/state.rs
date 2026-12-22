@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 
 use evm::AccountInfo;
@@ -28,7 +28,7 @@ pub struct CodeCache {
 
 impl CodeCache {
     pub fn new(budget: usize) -> CodeCache {
-        CodeCache { young: HashMap::new(), old: HashMap::new(), young_bytes: 0, budget, hits: 0, misses: 0 }
+        CodeCache { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget, hits: 0, misses: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -99,12 +99,12 @@ impl<B: Backing> Overlay<B> {
     pub fn with_cache(backing: B, cache: CodeCache) -> Overlay<B> {
         Overlay {
             backing,
-            accounts: HashMap::new(),
-            storage: HashMap::new(),
-            wiped: HashMap::new(),
-            codes: HashMap::new(),
+            accounts: HashMap::default(),
+            storage: HashMap::default(),
+            wiped: HashMap::default(),
+            codes: HashMap::default(),
             cache,
-            hashes: HashMap::new(),
+            hashes: HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
             backing_account_reads: 0,
             backing_storage_reads: 0,
@@ -165,7 +165,7 @@ impl<B: Backing> Overlay<B> {
             self.accounts.insert(account.address, Some(account.info));
             if account.storage.len() > 0 {
                 if !self.storage.contains_key(&account.address) {
-                    self.storage.insert(account.address, HashMap::new());
+                    self.storage.insert(account.address, HashMap::default());
                 }
                 match self.storage.get_mut(&account.address) {
                     Some(slots) => {
@@ -233,7 +233,7 @@ impl<B: Backing> Database for Overlay<B> {
         self.backing_storage_reads += 1;
         let value = self.backing.storage(address, slot);
         if !self.storage.contains_key(address) {
-            self.storage.insert(*address, HashMap::new());
+            self.storage.insert(*address, HashMap::default());
         }
         match self.storage.get_mut(address) {
             Some(slots) => {

@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_COILFUZZ_BUILD", "/tmp/sw-coilfuzz-build")
 DATA = os.environ.get("SW_COILFUZZ_DIR", "/var/tmp/sw-coilfuzz")
-DIRECT = ["coil", "u256", "sysraw"]
+DIRECT = ["coil", "keyed", "u256", "sysraw"]
 
 
 def deps_of(name):

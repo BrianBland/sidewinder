@@ -6,6 +6,7 @@ rattle_binary(
     whole_program = True,
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/chainspec",
         "//crates/evm",
         "//crates/executor",

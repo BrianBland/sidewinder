@@ -2,7 +2,7 @@ mod engine;
 mod history;
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
@@ -45,10 +45,10 @@ fn unhex(text: &str) -> Vec<u8> {
 const WARM_PAGES: usize = 1 << 23;
 const WARM_FIRST: usize = 1 << 18;
 
-type Book = std::collections::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
+type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
 
 fn book_load(path: &str) -> Book {
-    let mut book = Book::new();
+    let mut book = Book::default();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) => return book,
@@ -395,7 +395,7 @@ struct CoilRun {
     par_rounds: u64,
     block_rounds: u64,
     par_aborts: u64,
-    conflicts: std::collections::HashMap<(Address, Option<[u8; 32]>, u8, u8), u64>,
+    conflicts: keyed::HashMap<(Address, Option<[u8; 32]>, u8, u8), u64>,
     par_deferred: u64,
     par_nanos: u64,
     par_waits: u64,
@@ -568,8 +568,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     CoilRun {
         store,
         roots,
-        hashes: HashMap::new(),
-        stamps: HashMap::new(),
+        hashes: HashMap::default(),
+        stamps: HashMap::default(),
         persist: persist.to_string(),
         persist_every: 512,
         last_persist: block,
@@ -600,7 +600,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         warm_rest: manifest.get(WARM_FIRST..).map(|rest| rest.to_vec()).unwrap_or_default(),
         warm_at: 0,
         warm_began: now_ns(),
-        miss_mix: HashMap::new(),
+        miss_mix: HashMap::default(),
         sieve_step: 16,
         sieve_toggle_s: 0,
         root_hints: true,
@@ -641,7 +641,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         par_rounds: 0,
         block_rounds: 0,
         par_aborts: 0,
-        conflicts: std::collections::HashMap::new(),
+        conflicts: keyed::HashMap::default(),
         par_deferred: 0,
         par_nanos: 0,
         par_waits: 0,
@@ -1009,7 +1009,7 @@ struct ShadowStash {
 
 impl ShadowStash {
     fn new() -> ShadowStash {
-        ShadowStash { entries: std::cell::RefCell::new(HashMap::new()), hits: std::cell::Cell::new(0), unstamped: std::cell::Cell::new(0) }
+        ShadowStash { entries: std::cell::RefCell::new(HashMap::default()), hits: std::cell::Cell::new(0), unstamped: std::cell::Cell::new(0) }
     }
 
     fn known(&self, context: &executor::BlockContext, hashes: &[B256], take: bool) -> Vec<Option<executor::Speculation>> {
@@ -1943,7 +1943,7 @@ fn main() {
         Some(start) => start.chain,
         None => chainspec::chain_config_by_id(8453).expect("chain"),
     };
-    let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::new(), calls: 0, nanos: 0 };
+    let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::default(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
     state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
     let mut coil_run = if coil_snapshot.is_empty() {
@@ -2073,8 +2073,8 @@ fn main() {
     let mut first_ready_at: Option<u64> = None;
     let mut last: u64 = 0;
     let mut pending: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
-    let mut cl_book: Book = if cl_book_path.is_empty() { Book::new() } else { book_load(&cl_book_path) };
-    let mut cl_conn_peer: std::collections::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = std::collections::HashMap::new();
+    let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
+    let mut cl_conn_peer: keyed::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = keyed::HashMap::default();
     let mut cl_book_saved_at: u64 = 0;
     let mut reactor = if follow {
         let mut seed = [0u8; 32];
@@ -2099,7 +2099,7 @@ fn main() {
     let mut backfill_end: u64 = 0;
     let mut gap_requested_at: u64 = 0;
     let mut first_stamp: Option<(u64, u64)> = None;
-    let mut cl_agents: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut cl_agents: keyed::HashMap<u64, String> = keyed::HashMap::default();
     let mut head_stamp: (u64, u64) = (0, 0);
     let mut gossip_received = 0u64;
     let mut gossip_unusable = 0u64;

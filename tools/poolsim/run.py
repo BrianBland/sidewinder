@@ -48,7 +48,7 @@ def build_driver(unchecked):
              'name = "poolsim_driver"', 'path = "%s"' % os.path.join(ROOT, "tools", "poolsim", "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["poolsim", "builder", "executor", "evm", "chainspec", "u256", "types", "sched"]]
+              for dep in ["poolsim", "builder", "executor", "evm", "chainspec", "keyed", "u256", "types", "sched"]]
     open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["poolsim_driver"]) + "]", "",

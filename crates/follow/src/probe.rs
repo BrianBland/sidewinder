@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 
 use coil::Store;
 use evm::AccountInfo;

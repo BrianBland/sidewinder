@@ -30,7 +30,7 @@ def closure(names):
 
 
 def build():
-    direct = ["coil", "keccak", "rlp", "rootd", "sys", "sysraw", "trie", "u256"]
+    direct = ["coil", "keccak", "keyed", "rlp", "rootd", "sys", "sysraw", "trie", "u256"]
     members = closure(direct)
     for name in members:
         directory = os.path.join(WORK, name)

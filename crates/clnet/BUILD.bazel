@@ -4,6 +4,7 @@ rattle_library(
     name = "clnet",
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/chainspec",
         "//crates/discv5",
         "//crates/gossipsub",

@@ -4,6 +4,7 @@ rattle_library(
     name = "builder",
     deps = [
         "@rattle//library/std",
+        "//crates/keyed",
         "//crates/executor",
         "//crates/sched",
         "//crates/evm",

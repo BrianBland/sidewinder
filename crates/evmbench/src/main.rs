@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -374,10 +374,10 @@ struct Verdict {
 
 fn run_block(block: &mut BlockCase, codes: &Rc<HashMap<B256, Rc<Bytecode>>>, empty: &Rc<Bytecode>) -> Verdict {
     let mut db = BenchDb {
-        accounts: HashMap::new(),
+        accounts: HashMap::default(),
         codes: Rc::clone(codes),
-        storage: HashMap::new(),
-        hashes: HashMap::new(),
+        storage: HashMap::default(),
+        hashes: HashMap::default(),
         empty: Rc::clone(empty),
         misses: 0,
     };
@@ -510,7 +510,7 @@ fn main() {
             return;
         }
     };
-    let mut code_map: HashMap<B256, Rc<Bytecode>> = HashMap::new();
+    let mut code_map: HashMap<B256, Rc<Bytecode>> = HashMap::default();
     let mut blocks = load(text.as_slice(), &mut code_map);
     let codes = Rc::new(code_map);
     let empty = Rc::new(Bytecode::empty());
@@ -542,7 +542,7 @@ fn main() {
         rep += 1;
     }
     let mut tallies: Vec<Tally> = Vec::new();
-    let mut positions: HashMap<Address, usize> = HashMap::new();
+    let mut positions: HashMap<Address, usize> = HashMap::default();
     let mut total_gas: u64 = 0;
     let mut total_tx_ns: u64 = 0;
     let mut total_block_ns: u64 = 0;

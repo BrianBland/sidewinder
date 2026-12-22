@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use keyed::{HashMap, Keyed};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -21,17 +22,14 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static STORES: AtomicU64 = AtomicU64::new(0);
 
 fn shards() -> &'static [Mutex<Shard>] {
-    SHARDED.get_or_init(|| (0..SHARDS).map(|_| Mutex::new(Shard { entries: HashMap::new(), count: 0 })).collect())
+    SHARDED.get_or_init(|| (0..SHARDS).map(|_| Mutex::new(Shard { entries: HashMap::default(), count: 0 })).collect())
 }
 
 fn shard_of(index: u16, input: &[u8]) -> usize {
-    let mut mixed = (index as u64) ^ ((input.len() as u64) << 16);
-    let mut at = 0usize;
-    while at < input.len() && at < 64 {
-        mixed = (mixed ^ input[at] as u64).wrapping_mul(0x0100_0000_01b3);
-        at += 1;
-    }
-    (mixed ^ (mixed >> 29)) as usize % SHARDS
+    let mut hasher = Keyed::default().build_hasher();
+    hasher.write_u16(index);
+    hasher.write(input);
+    hasher.finish() as usize % SHARDS
 }
 
 pub fn enable() {
@@ -76,7 +74,7 @@ pub fn store(index: u16, epoch: u8, input: &[u8], gas_used: u64, output: &[u8]) 
     key.extend_from_slice(input);
     let mut value: Vec<u8> = Vec::with_capacity(output.len());
     value.extend_from_slice(output);
-    let fresh = shard.entries.entry((index, epoch)).or_insert_with(HashMap::new).insert(key, Entry { gas_used, output: value }).is_none();
+    let fresh = shard.entries.entry((index, epoch)).or_insert_with(HashMap::default).insert(key, Entry { gas_used, output: value }).is_none();
     if fresh {
         shard.count += 1;
         STORES.fetch_add(1, Ordering::Relaxed);

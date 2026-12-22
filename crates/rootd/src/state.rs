@@ -1024,8 +1024,8 @@ pub struct RootState {
     block: u64,
     poisoned: bool,
     spare: Vec<u8>,
-    hinted_slots: std::collections::HashSet<([u8; 32], usize)>,
-    hinted_accounts: std::collections::HashSet<usize>,
+    hinted_slots: keyed::HashSet<([u8; 32], usize)>,
+    hinted_accounts: keyed::HashSet<usize>,
 }
 
 const COPY_LANES: usize = 8;
@@ -1114,8 +1114,8 @@ impl RootState {
             block: 0,
             spare: Vec::new(),
             poisoned: false,
-            hinted_slots: std::collections::HashSet::new(),
-            hinted_accounts: std::collections::HashSet::new(),
+            hinted_slots: keyed::HashSet::default(),
+            hinted_accounts: keyed::HashSet::default(),
         }
     }
 

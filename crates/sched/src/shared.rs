@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use keyed::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
@@ -328,7 +328,7 @@ impl<'a, S: StateReader> View<'a, S> {
             memory,
             base,
             tx: 0,
-            codes: HashMap::new(),
+            codes: HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
             missing: 0,
             patience: u32::MAX,
