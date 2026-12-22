@@ -1,17 +1,17 @@
 # Quickstart
 
-One command builds the node and runs it. This page says what you need, what you will see, and where the tested ground ends.
+One command runs the node: from a packed release, which needs no Rust, or from the sources, which it builds first. This page says what you need, what you will see, and where the tested ground ends.
 
 ## What you need
 - An x86-64 machine running Linux. Not ARM, not macOS. Kernel 5.15 or newer; it was developed on a current kernel and older ones are untried.
-- Rust 1.85 or newer with cargo (https://rustup.rs), Python 3 (3.9 or newer), git. Nothing else is downloaded or installed: the node has no dependencies.
+- Python 3 (3.9 or newer). To build from source also Rust 1.85 or newer with cargo (https://rustup.rs) and git; a packed release needs neither. Nothing else is downloaded or installed: the node has no dependencies.
 - A local disk with ext4 or xfs for the data, 20 GB free to begin. An SSD, better NVMe.
 - 8 GB of memory to begin.
 - An internet connection that allows outgoing TCP and UDP. No port has to be opened.
 
 The CPU decides the speed, not whether it runs: the build uses what the CPU has. With AVX-512 (IFMA and VBMI) every fast path is used; with AVX2 only, slower portable code stands in; a CPU without BMI2 runs without the JIT (that case is covered by tests, not by such a machine).
 
-## The command
+## The command, from source
 ```
 git clone https://github.com/BrianBland/sidewinder.git
 cd sidewinder
@@ -23,6 +23,23 @@ cd sidewinder
 `run` then builds the node with cargo (a few minutes the first time, seconds after that), writes the genesis block of the chain into the data directory, finds peers on the public network and starts at block 1. Every block is executed and its state root, receipts and gas are compared with the block's header before the next one. Nothing is trusted but the genesis file in this repository, whose hash the node checks.
 
 Base Sepolia is the network to start with. For Base mainnet leave `--network` out or say `--network base-mainnet`, and use a different data directory: a directory belongs to one network.
+
+## Without Rust: a packed release
+Releases are on https://github.com/BrianBland/sidewinder/releases, each marked as a pre-release. If that page is empty, none has been made yet and building from source is the only way. A release is two files, `sidewinder-<commit>-linux-x86-64.tar.gz` and `SHA256SUMS`. Put both in one directory, then:
+```
+sha256sum -c SHA256SUMS
+tar xzf sidewinder-*-linux-x86-64.tar.gz
+cd sidewinder-*-linux-x86-64
+./sidewinder check --network base-sepolia --datadir ~/sidewinder-data
+./sidewinder run --network base-sepolia --datadir ~/sidewinder-data
+```
+The first line must answer `OK`. It tells a damaged download from a whole one. It cannot tell a replaced one, because both files come from the same page.
+
+The archive holds the node built three times: for x86-64-v3 (AVX2; CPUs since about 2015), for x86-64-v4 (AVX-512), and for v4 with IFMA, VBMI, VBMI2, ADX and SHA, which Intel has had since Ice Lake and AMD since Zen 4. The launcher runs the widest build whose every feature the CPU has, and says which; below v3 it says so and stops.
+
+How fast each is: on the CPU we measured, the third build ran the EVM benchmark within a few percent of a build made on the machine itself. The other two were much slower there, far more than a few percent: the fast interpreter is compiled only where VBMI is certain and the wide field arithmetic only where IFMA is, which is why the third build exists. A CPU without those features gets the v3 or v4 build and could not use those paths anyway. What it does lose is ADX and SHA, which neither build assumes and many such CPUs have; how much that costs was not measured. If `check` names the v3 or v4 build and speed matters, build from source on that machine as in the section above: that build uses everything the CPU has.
+
+The binaries also need a glibc at least as new as the one they were built against, which `check` and `run` compare for you. Everything else on this page holds for both ways. To update, unpack the next release and give it the same data directory. `--build`, `import` and `frontier` need the sources.
 
 ## What you will see
 First the check, then one line about the build, then every five seconds a line like this:
@@ -63,6 +80,7 @@ git pull
 - `FAIL io_uring`: the kernel or the container forbids it. On the host: `sysctl kernel.io_uring_disabled=0`. In Docker: `--security-opt seccomp=unconfined`. The store cannot work without io_uring.
 - `FAIL disk ... direct I/O`: the file system of the data directory refuses direct I/O. Put it on ext4 or xfs on a local disk.
 - `FAIL rust`: `rustup update stable`.
+- `FAIL binary` in a packed release: the sentence names what is missing, a CPU feature below x86-64-v3 or a newer glibc. On that machine, build from source.
 - The build fails with a sentence about x86-64 Linux: that is the platform limit above.
 - No peers after a minute (`peers 0+0`): most likely outgoing UDP or TCP is blocked.
 - `killed before the state was written`: something killed the node, most often the kernel for lack of memory (`dmesg` says so). Start again; it continues from the last state on disk.

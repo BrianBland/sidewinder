@@ -58,7 +58,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 ## Limits
 
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
-- No packaged binary, no metrics endpoint.
+- Packed binaries (Linux with glibc; x86-64-v3, x86-64-v4, and v4 with IFMA and VBMI) are built by a workflow when a version tag is pushed, and published as pre-releases with checksums, not signatures. No metrics endpoint.
 - JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
