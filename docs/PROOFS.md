@@ -1,19 +1,17 @@
-# Functional-correctness theorems
+# What is proved
 
-Status values: `proved` (plain `bazel build //crates/X/...` verdict), `trial` (`X.dev` passed, no build verdict yet), `partial`, `blocked`, `not started`.
-Spec files are `crates/X/specs/*.antt`; they use only ℕ and `List ℕ` and never name the implementation.
+Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## hex
+## Memory safety: proved, for 68 of 74 crates
+- `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour, whatever input it is given.
+- That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
+- Six crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store and the state-root engine, so the proofs do not cover how state is stored.
+- `sys` proves its wrappers over `std::os::linux` with one `.antt` file.
+- The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
-| id | statement | where | proof | status |
-|---|---|---|---|---|
-| hex.encode_into.spec | `encode_into(input, output)`: `output.new ≡ output.old ++ specs.encode input.now`, with `encode [] = []`, `encode (b ∷ r) = hex_digit (b / 16) ∷ hex_digit (bit_and b 15) ∷ encode r`, `hex_digit n = get_or "0123456789abcdef" n 0` | contract in `crates/hex/src/codec.rt`, spec in `crates/hex/specs/Lib.antt` | `crates/hex/proofs/Invariants.antt` (loop invariant `output ++ encode (drop index input) ≡ output0 ++ encode input`), default ruleset in `crates/hex/proofs/Lib.antt` | trial: `bazel run //crates/hex:hex.dev` printed `hex passes its trial`, and `tools/rustc_check.py hex` passed; no `bazel build` verdict and no `bazel test` run. Not in the tree: the change is `patch-k-hex-unverified.patch`, held by the lead until a build verdict exists |
-| hex.encode.length | `length (encode bytes) ≡ 2 * length bytes` | none in tree | drafted as induction with `omega`, never checked | not started |
-| hex.roundtrip | `decode(encode(b)) = Ok b` | none | none | not started; needs `decode_into` in `codec.rt`, a spec `unhex`, and an invariant relating the `seen` OR-accumulator to "every digit so far is valid" (`bit_or a b < 16 ↔ a < 16 × b < 16` for the table's range `{0..15, 255}`) |
-| hex.decode.rejects | odd length gives `Err OddLength`, a non-hex byte gives `Err InvalidDigit` | none | none | not started; same prerequisites |
+## Functional correctness: nothing is proved
+No theorem says that a crate computes the right answer: not that the interpreter follows the EVM specification, not that keccak is keccak. That rests on tests against outside references (docs/ARCHITECTURE.md, Correctness).
 
-Scope note for the held patch: `encode_prefixed`, `encode_to_slice` and the quantity codecs stay in `lib.rs` without contracts. Under rustc (`tools/rustc_check.py`) `encode_into` comes from `src/standin.rs`, a clause-free copy of the same body.
-
-## rlp, ssz, snappy, fastlz, trie, modexp, blake2f, ripemd160, chainspec
-
-Not started. No functional theorem exists; safety proofs only. Each needs the `.rt` + stand-in split described in `docs/RATTLE_NOTES.md` ("Functional contracts on wave A code") before any contract can be stated.
+## The binary that runs is not the binary that is proved
+- The node is built by rustc from the same sources, with `target-cpu=native`. The verifier reads the source, not the machine code, and rustc is trusted. Release builds do not check arithmetic overflow, so what would stop the proved build wraps in the running one; the unit tests, the EEST run and the fuzzers are built with the checks on.
+- `keccak` and `secp256k1` have a second implementation written with `core::arch` AVX-512 intrinsics behind `cfg(target_feature)`. Rattle has no `core::arch`, so the verifier sees only the portable version. The fast version is checked against the portable one by differential tests and by `tools/fuzz/run.py --compare`, which replays the whole fuzzing corpus through both builds.

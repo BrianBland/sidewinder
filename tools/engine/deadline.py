@@ -226,7 +226,11 @@ def replay(args):
         if not drive.wait_ready(args.log, args.port, process, args.startup):
             sys.exit("engine did not come up; see %s" % args.log)
         control = Connection(args.port, secret)
-        for entry in entries:
+        origin = dict(entries[0]["forkchoice"], headBlockHash=entries[0]["envelope"]["executionPayload"]["parentHash"])
+        for position, entry in enumerate(entries * args.replay_rounds):
+            if position and position % len(entries) == 0:
+                back = control.call("engine_forkchoiceUpdatedV3", [origin, None])
+                print("back\t%s" % back["payloadStatus"]["status"], flush=True)
             payload = entry["envelope"]["executionPayload"]
             began = time.perf_counter()
             status = control.call("engine_newPayloadV4", [payload, [], entry["parentBeaconBlockRoot"], entry["envelope"].get("executionRequests", [])])
@@ -245,9 +249,9 @@ def replay(args):
     measured = rows[args.skip:] if len(rows) > args.skip else rows
     valid = sum(1 for row in rows if row["status"] == "VALID")
     times = [row["new_ms"] for row in measured]
-    print("replay\tvalid\t%d/%d\tnew_ms\tp50\t%.3f\tp99\t%.3f\tmax\t%.3f\tgas_mean\t%.0f" % (valid, len(entries), percentile(times, 0.5), percentile(times, 0.99), max(times or [0]), sum(row["gas"] for row in measured) / max(1, len(measured))))
-    if valid != len(entries):
-        sys.exit("replay: %d of %d payloads valid" % (valid, len(entries)))
+    print("replay\tvalid\t%d/%d\tnew_ms\tp50\t%.3f\tp99\t%.3f\tmax\t%.3f\tgas_mean\t%.0f" % (valid, len(entries) * args.replay_rounds, percentile(times, 0.5), percentile(times, 0.99), max(times or [0]), sum(row["gas"] for row in measured) / max(1, len(measured))))
+    if valid != len(entries) * args.replay_rounds:
+        sys.exit("replay: %d of %d payloads valid" % (valid, len(entries) * args.replay_rounds))
 
 
 def main():
@@ -276,6 +280,7 @@ def main():
     parser.add_argument("--finalized-lag", type=int, default=8)
     parser.add_argument("--save-payloads", default="")
     parser.add_argument("--replay-payloads", default="")
+    parser.add_argument("--replay-rounds", type=int, default=1)
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     sys.setswitchinterval(0.0001)

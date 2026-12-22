@@ -4,8 +4,21 @@ A zero-dependency Base node and block builder, written in [Rattle](https://githu
 
 Status:
 - Follows Base mainnet at the tip from its own state store (coil) and incremental state-root engine (rootd). Every block is executed and its state root, receipts root, bloom and gas are checked against the header.
+- Syncs from public peers, from a state snapshot or from the genesis block. The genesis path has been run over the first 2.7 million blocks, not yet to the tip.
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (newPayload). base-bench's base-mainnet-simulation workload passes end to end, both sidewinder to sidewinder and with base-reth-node validating sidewinder-built blocks.
-- Execution: serial with parallel prewarm (simulation of the block's txs against the pre-block state, with value prediction for read-modify-write slots), or speculative parallel (sched).
+- Executes a block's transactions speculatively on several cores and commits them in order. A run that meets a cold read continues past it to find the next ones.
 - JSON-RPC: eth_call, eth_estimateGas and the usual eth_* reads.
 
-See [docs/](docs/). [docs/STATE.md](docs/STATE.md) is the progress snapshot.
+[docs/STATE.md](docs/STATE.md) is the detailed progress snapshot.
+
+## Reading order
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): what exists and how it fits together, including what is missing.
+- [docs/PROOFS.md](docs/PROOFS.md): what is proved and what is only tested.
+- [docs/NODE.md](docs/NODE.md): running it.
+
+It is experimental. It has followed mainnet for a long time without a wrong block, but it has had one kind of user: its authors, on one machine.
+
+## License
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

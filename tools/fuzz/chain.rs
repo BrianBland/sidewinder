@@ -1,0 +1,347 @@
+use fuzz_engine::Digest;
+use u256::U256;
+
+pub const LATEST: u64 = 1_797_000_000;
+
+fn put_list(fields: &[Vec<u8>]) -> Vec<u8> {
+    let body = fields.concat();
+    let mut out = Vec::new();
+    rlp::encode_list_header(&mut out, body.len());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    rlp::encode_bytes(&mut out, bytes);
+    out
+}
+
+fn number(value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    rlp::encode_u64(&mut out, value);
+    out
+}
+
+pub fn sample_transaction(kind: u8) -> Vec<u8> {
+    let to = string(&[0xc0; 20]);
+    let access = put_list(&[put_list(&[to.clone(), put_list(&[string(&[1; 32]), string(&[2; 32])])])]);
+    let end = |parity: u64| [number(parity), string(&[0x11; 32]), string(&[0x12; 32])];
+    let fees = [number(8453), number(7), number(1_000_000), number(2_000_000_000), number(100_000)];
+    let fields: Vec<Vec<u8>> = match kind {
+        0 => [vec![number(7), number(2_000_000_000), number(100_000), to, number(3), string(&[1, 2, 3])], end(8453 * 2 + 35).to_vec()].concat(),
+        1 => [vec![number(8453), number(7), number(2_000_000_000), number(100_000), to, number(3), string(&[]), access], end(1).to_vec()].concat(),
+        3 => [fees.to_vec(), vec![to, number(3), string(&[]), access, number(9), put_list(&[string(&[1; 32])])], end(0).to_vec()].concat(),
+        4 => {
+            let grant = put_list(&[[vec![number(8453), string(&[0xc1; 20]), number(1)], end(1).to_vec()].concat()].concat());
+            [fees.to_vec(), vec![to, number(3), string(&[]), access, put_list(&[grant])], end(0).to_vec()].concat()
+        }
+        0x7e => vec![string(&[5; 32]), string(&[6; 20]), to, number(9), number(3), number(100_000), number(0), string(&[1, 2])],
+        _ => [fees.to_vec(), vec![to, number(3), string(&[1, 2, 3, 4]), access], end(1).to_vec()].concat(),
+    };
+    if kind == 0 { put_list(&fields) } else { [vec![kind], put_list(&fields)].concat() }
+}
+
+pub fn sample_header() -> Vec<u8> {
+    put_list(&[
+        string(&[1; 32]),
+        string(&payload::EMPTY_OMMERS_HASH),
+        string(&[2; 20]),
+        string(&[3; 32]),
+        string(&payload::EMPTY_TRIE_ROOT),
+        string(&payload::EMPTY_TRIE_ROOT),
+        string(&[0; 256]),
+        number(0),
+        number(5),
+        number(400_000_000),
+        number(21_000),
+        number(LATEST),
+        string(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        string(&[4; 32]),
+        string(&[0; 8]),
+        number(1000),
+        string(&payload::EMPTY_TRIE_ROOT),
+        number(0),
+        number(0),
+        string(&[7; 32]),
+        string(&payload::EMPTY_REQUESTS_HASH),
+    ])
+}
+
+pub fn sample_envelope(kind: u8) -> Vec<u8> {
+    let version = payload::Version::from_topic_index(kind).unwrap();
+    let raw = sample_header();
+    let mut header = types::decode_header(&raw).unwrap();
+    header.withdrawals_root = version.has_withdrawals().then_some(payload::EMPTY_TRIE_ROOT);
+    header.blob_gas_used = version.has_blob_gas().then_some(0);
+    header.excess_blob_gas = version.has_blob_gas().then_some(0);
+    header.parent_beacon_block_root = version.has_parent_beacon_block_root().then_some([7; 32]);
+    header.requests_hash = version.has_requests_hash().then_some(payload::EMPTY_REQUESTS_HASH);
+    let transactions = [sample_transaction(0x7e), sample_transaction(2)];
+    let mut block = Vec::new();
+    payload::encode_payload(version, &header, &[9; 32], &[&transactions[0], &transactions[1]], &mut block).unwrap();
+    let hash = match payload::Payload::decode(version, &block).unwrap().compute_block_hash(header.parent_beacon_block_root) {
+        Ok(hash) => hash,
+        Err(_) => [9; 32],
+    };
+    block.clear();
+    payload::encode_payload(version, &header, &hash, &[&transactions[0], &transactions[1]], &mut block).unwrap();
+    let mut signature = [0x21; 65];
+    signature[64] = 1;
+    let mut out = Vec::new();
+    payload::encode_envelope(version, &signature, header.parent_beacon_block_root, &block, &mut out).unwrap();
+    out
+}
+
+pub fn transactions(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let raw = match input.split_first() {
+        Some((0, rest)) => rest,
+        _ => input,
+    };
+    let canonical = types::validate_canonical(raw);
+    digest.text(&canonical);
+    if let Ok(transaction) = types::decode(raw) {
+        digest.bytes(&transaction.hash());
+        digest.text(&(transaction.signing_hash(), transaction.signature(), transaction.check_permitted_in_base_block()));
+        digest.text(&transaction.effective_gas_price(U256::from_u64(1000)).map(|price| price.0));
+        let mut entries = transaction.access_list();
+        while let Some(entry) = entries.next() {
+            for index in 0..entry.storage_key_count() {
+                digest.bytes(&entry.storage_key(index));
+            }
+        }
+        let mut grants = transaction.authorizations();
+        while let Some(grant) = grants.next() {
+            digest.bytes(&transaction.authorization_signing_hash(&grant));
+        }
+        for index in 0..transaction.blob_versioned_hash_count {
+            digest.text(&transaction.blob_versioned_hash(index));
+        }
+    }
+    let mut writer = json::Writer::new();
+    if rpc::write_transaction(&mut writer, raw, &[1; 20], None, None) {
+        assert!(json::Document::parse(writer.as_slice()).is_ok());
+        digest.bytes(writer.as_slice());
+    }
+    let mut pool = builder::Pool::new();
+    match pool.insert(raw, 1) {
+        Ok(id) => {
+            assert!(canonical.is_ok());
+            assert_eq!(pool.raw(id), raw);
+            digest.word(id as u64);
+        }
+        Err(error) => digest.text(&error),
+    }
+    digest.word(fastlz::flz_compress_len(raw) as u64);
+    digest.finish()
+}
+
+pub fn transaction_seeds() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<Vec<u8>> = [1, 2, 3, 4, 0x7e].iter().map(|kind| sample_transaction(*kind)).collect();
+    seeds.push([vec![0], sample_transaction(0)].concat());
+    seeds
+}
+
+pub fn headers(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    if let Ok(header) = types::decode_header(input) {
+        let mut again = Vec::new();
+        header.encode(&mut again);
+        digest.bytes(&header.hash());
+        if again != input {
+            digest.word(again.len() as u64);
+            assert!(types::decode_header(&again).is_ok());
+        }
+        let mut writer = json::Writer::new();
+        writer.begin_object();
+        rpc::write_header_fields(&mut writer, &header, &[1; 32]);
+        writer.end_object();
+        assert!(json::Document::parse(writer.as_slice()).is_ok());
+        digest.bytes(writer.as_slice());
+        for fork in [chainspec::Fork::Holocene, chainspec::Fork::Jovian] {
+            digest.word(chainspec::decode_extra_data(header.extra_data, fork).is_ok() as u64);
+        }
+    }
+    let light = elnet::chain::parse_header(input);
+    let running = node::parse_header(input);
+    digest.word(light.is_ok() as u64 | (running.is_some() as u64) << 1);
+    if let Ok(header) = types::decode_header(input) {
+        if header.optional_field_count() == 6 {
+            let (light, running) = (light.unwrap(), running.unwrap());
+            assert_eq!((light.hash, light.parent_hash, light.number, light.timestamp), (header.hash(), header.parent_hash, header.number, header.timestamp));
+            assert_eq!((running.parent_hash, running.state_root, running.receipts_root, running.number), (header.parent_hash, header.state_root, header.receipts_root, header.number));
+            assert_eq!((running.coinbase, running.gas_limit, running.gas_used, running.timestamp), (header.beneficiary, header.gas_limit, header.gas_used, header.timestamp));
+            assert_eq!((Some(running.base_fee), running.blob_gas_used, running.withdrawals_root), (header.base_fee, header.blob_gas_used, header.withdrawals_root));
+            assert_eq!((running.prevrandao, running.extra_data.as_slice()), (header.mix_hash, header.extra_data));
+        }
+    }
+    digest.finish()
+}
+
+pub fn header_seeds() -> Vec<Vec<u8>> {
+    vec![sample_header()]
+}
+
+pub fn compression(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let Some((kind, data)) = input.split_first() else { return 0 };
+    let mut out = Vec::new();
+    let limit = 1 << 20;
+    match kind & 3 {
+        0 => digest.text(&brotli::decompress(data, limit, &mut out)),
+        1 => digest.text(&inflate::decompress_zlib(data, limit, &mut out)),
+        2 => digest.text(&inflate::decompress_raw(data, limit, &mut out)),
+        _ => digest.text(&zstd::decompress(data, None, limit, &mut out)),
+    }
+    assert!(out.len() <= limit);
+    digest.bytes(&out);
+    digest.finish()
+}
+
+pub fn compression_seeds() -> Vec<Vec<u8>> {
+    let zlib = vec![1, 0x78, 0x9c, 0x4b, 0x4c, 0x4c, 0x4c, 0x4a, 0x4a, 0x4a, 0x4e, 0x4e, 0x4e, 0x01, 0x00, 0x0e, 0x18, 0x03, 0x98];
+    let raw = [vec![2], zlib[3..zlib.len() - 4].to_vec()].concat();
+    let brotli = vec![0, 0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
+    let stored = vec![2, 1, 3, 0, 0xfc, 0xff, 7, 8, 9];
+    let zstd = vec![3, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x29, 0x00, 0x00, b'h', b'e', b'l', b'l', b'o'];
+    vec![zlib, raw, brotli, stored, zstd]
+}
+
+pub fn derive_frames(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let Some((kind, data)) = input.split_first() else { return 0 };
+    if kind & 1 != 0 {
+        let mut blob = data.to_vec();
+        blob.resize(derive::BYTES_PER_BLOB, 0);
+        match derive::decode_blob(&blob) {
+            Ok(bytes) => digest.bytes(&bytes),
+            Err(error) => digest.text(&error),
+        }
+        return digest.finish();
+    }
+    let config = &chainspec::BASE_MAINNET;
+    if kind & 2 != 0 {
+        if let Ok(mut reader) = derive::BatchReader::new(data, 1 << 20, true) {
+            while let Some(batch) = reader.next_batch(config) {
+                digest.text(&batch);
+            }
+        }
+        return digest.finish();
+    }
+    if let Ok(mut frames) = derive::parse_frames(data) {
+        derive::prune_frame_queue(&mut frames);
+        for frame in &frames {
+            digest.bytes(&frame.data);
+            digest.word(frame.number as u64);
+        }
+        if let Some(first) = frames.first() {
+            let mut channel = derive::Channel::new(first.id, 5);
+            for frame in frames {
+                digest.word(channel.add_frame(frame, 6).is_ok() as u64);
+            }
+            digest.word(channel.is_ready() as u64);
+        }
+    }
+    digest.finish()
+}
+
+fn sample_single() -> Vec<u8> {
+    let batch = derive::SingleBatch { parent_hash: [1; 32], epoch_num: 5, epoch_hash: [2; 32], timestamp: LATEST, transactions: vec![sample_transaction(2), vec![2, 3]] };
+    let mut out = Vec::new();
+    derive::encode_single_batch(&batch, &mut out);
+    out
+}
+
+pub fn derive_seeds() -> Vec<Vec<u8>> {
+    let frame = derive::Frame { id: [3; 16], number: 0, data: vec![5; 40], is_last: true };
+    let mut frames = vec![0, 0];
+    frame.encode_into(&mut frames);
+    let batch = string(&sample_single());
+    let stored = [vec![0x78, 0x01, 1], (batch.len() as u16).to_le_bytes().to_vec(), (!(batch.len() as u16)).to_le_bytes().to_vec(), batch].concat();
+    vec![frames, [vec![2], stored].concat(), vec![1, 0, 0, 0, 0, 20, 1, 2, 3, 4]]
+}
+
+pub fn derive_batch(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    match derive::decode_batch(input, &chainspec::BASE_MAINNET) {
+        Ok(batch) => digest.text(&batch),
+        Err(error) => digest.text(&error),
+    }
+    digest.finish()
+}
+
+pub fn batch_seeds() -> Vec<Vec<u8>> {
+    let mut span = vec![1];
+    for word in [1000u64, 5] {
+        derive::write_uvarint(&mut span, word);
+    }
+    span.extend_from_slice(&[1; 40]);
+    derive::write_uvarint(&mut span, 2);
+    span.push(0);
+    for word in [1u64, 0] {
+        derive::write_uvarint(&mut span, word);
+    }
+    span.extend_from_slice(&[0, 0]);
+    span.extend_from_slice(&[0x11; 64]);
+    span.extend_from_slice(&[0xc0; 20]);
+    span.extend_from_slice(&[2, 0xc8, 0x83, 1, 2, 3, 0x80, 0x80, 0x80, 0xc0]);
+    derive::write_uvarint(&mut span, 7);
+    derive::write_uvarint(&mut span, 100_000);
+    vec![sample_single(), span]
+}
+
+const PRECOMPILES: [u16; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0x100, 5, 8];
+
+pub fn precompile_calls(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let Some((kind, data)) = input.split_first() else { return 0 };
+    let index = PRECOMPILES[*kind as usize % PRECOMPILES.len()];
+    let fork = if kind & 0x80 != 0 { chainspec::Fork::Isthmus } else { chainspec::BASE_MAINNET.fork_at(LATEST) };
+    let natives = precompiles::BasePrecompiles::new(fork);
+    let result = natives.run_index(index, data, 30_000_000);
+    digest.word(result.gas_used);
+    digest.word(result.status as u64);
+    digest.bytes(&result.output);
+    if result.status == evm::PrecompileStatus::Success {
+        assert!(result.gas_used <= 30_000_000);
+        if result.gas_used > 0 {
+            let short = natives.run_index(index, data, result.gas_used - 1);
+            assert!(short.status != evm::PrecompileStatus::Success);
+        }
+    }
+    digest.finish()
+}
+
+fn g1() -> Vec<u8> {
+    let mut point = vec![0u8; 64];
+    point[31] = 1;
+    point[63] = 2;
+    point
+}
+
+pub fn precompile_seeds() -> Vec<Vec<u8>> {
+    let word = |value: u8| [vec![0u8; 31], vec![value]].concat();
+    let digest = keccak::keccak256(b"fuzz");
+    let mut secret = [9u8; 32];
+    secret[0] = 1;
+    let (signature, recovery) = secp256k1::sign_recoverable(&secret, &digest).unwrap();
+    let mut seeds = vec![
+        [vec![0], digest.to_vec(), word(27 + recovery), signature.to_vec()].concat(),
+        [vec![1], vec![1; 70]].concat(),
+        [vec![2], vec![1; 70]].concat(),
+        [vec![3], vec![1; 70]].concat(),
+        [vec![4], word(1), word(1), word(1), vec![3, 5, 7]].concat(),
+        [vec![4], word(40), word(3), word(40), vec![3; 40], vec![1, 0, 1], vec![0xf1; 40]].concat(),
+        [vec![5], g1(), g1()].concat(),
+        [vec![6], g1(), word(9)].concat(),
+        [vec![7], g1(), vec![0; 128]].concat(),
+        [vec![8], vec![0, 0, 0, 12], vec![7; 192], vec![0; 16], vec![1]].concat(),
+        [vec![9], vec![1; 192]].concat(),
+        [vec![17], vec![1; 160]].concat(),
+    ];
+    for (index, size) in [(10u8, 256), (11, 160), (12, 512), (13, 288), (14, 384), (15, 64), (16, 128)] {
+        seeds.push([vec![index], vec![0; size]].concat());
+    }
+    seeds
+}

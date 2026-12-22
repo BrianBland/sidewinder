@@ -1,60 +1,74 @@
 # Architecture
 
-Terse, machine-oriented. Research and baselines live in the private notes repo (`$SIDEWINDER_NOTES/prior-art`); this file holds decisions.
+What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
-## Target
+## In one paragraph
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 74 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
-- Chain: Base mainnet (8453), with Base Sepolia (84532) as the staging net. Current EVM fork is Osaka (Azul+). Denim is live: 200 ms native blocks, whole-second header timestamps, BaseTime deposit at tx[1], seal offset 150 ms, one-shot builds. **Flashblocks no longer exist.** Everest (0x79 Base tx, EIP-8430) is unscheduled; design for it, implement it later.
-- Builder metric: wall time and CPU from payload attributes to sealed block (roots included) for a given pool, and gas/s at fixed quality. Quality: fee revenue and gas included per slot. Baselines: base/base and needlefish replays of the same blocks.
-- Baseline numbers for base/base, needlefish and guillotine are in the notes repo.
+## The program
+- One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
+- It runs in one of four ways:
+  - sync: fetch blocks from execution-layer peers and execute them, from a state snapshot or from genesis (`--genesis`);
+  - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip;
+  - Engine API (`--engine-port`): a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) or a validator (`newPayload`) driven by a consensus client, with JSON-RPC on the same process;
+  - oracle modes for testing, which read state from another node's RPC.
 
-## Process
+## Life of a block, following the chain
+1. `clnet` receives it on the gossip topic (discv5, noise, yamux, gossipsub), checks the sequencer's signature and the block hash (`payload`).
+2. `node::Recovery` threads recover the senders, eight signatures at a time.
+3. `follow` picks the candidate whose parent is our head. A gap is filled over devp2p (`elnet`: discv4, RLPx, eth/68 and 69), checked against the hash chain.
+4. `sched` executes the transactions speculatively on N workers over multi-version memory. A run that meets a cold read continues past it on a copy of the machine to find the next reads (runahead). `coil` serves reads: any worker may look up pages in memory; one thread owns the disk ring.
+5. The main thread commits speculations in order, checking each value they read, and re-executes any that no longer hold (`executor`).
+6. `rootd` folds the changed slots and accounts into the trie frontier and returns the state root.
+7. Gas used, receipts root, logs bloom, blob gas and state root must equal the header, or the node stops. Then the change set goes to `coil`'s log, and pages are written later by a background checkpoint.
 
-One binary, `sidewinder`. Thread roles, each pinned:
-- `net`: one io_uring ring per net thread. Runs devp2p (RLPx, eth/68+) and libp2p (noise, yamux, gossipsub v1.1) over the same reactor.
-- `exec`: block execution and building, on N worker cores with speculative parallelism.
-- `hash`: trie commit and keccak batch service.
-- `store`: storage reactor over io_uring. Reads are synchronous to callers via prefetch plus a completion wait. Writes are async: WAL first, then background merges.
-- `ingest`: tx decode and sender recovery with batched SIMD ecrecover, run ahead of building.
-- `rpc`: HTTP/JSON-RPC and Engine API.
+## Life of a block, building
+`front` parses the request and keeps the socket off the block thread. `builder` runs the system calls and deposits, then picks transactions from its pool by effective tip within the gas, data and size limits, committing speculations made ahead of time where they still hold. While it waits for `getPayload` it reseals incrementally, so the answer is ready when asked for. A sealed block is answered before it is stored, and accepting our own block again costs no execution. docs/BUILDER.md.
 
-## Crate map (planned; `crates/NAME`)
-
-| Layer | Crates |
+## Threads
+| thread | work |
 |---|---|
-| sys | `sys` (FFI raw syscalls: mmap, madvise, mprotect, io_uring_setup/enter/register, socket ops, clock_gettime, sched_setaffinity), `ring` (io_uring SQ/CQ over `sys`), `hugemem` (MAP_HUGETLB / THP arenas) |
-| primitives | `bytes`, `hex`, `u256` (4×u64 limbs, proved), `keyed` (seeded folded-multiply hash for all in-memory maps), `keccak` (scalar spec plus batch SIMD `asm fn`), `sha256`, `rlp`, `json` |
-| crypto | `secp256k1` (field, scalar, GLV, wNAF; batch SIMD with 32-bit limbs on vpmuludq pending the IFMA decision), `bn254`, `bls12_381`, `kzg`, `p256`, `blake2f`, `ripemd160`, `modexp`, `x25519`, `chacha20poly1305`, `aes` (software, constant time; no AES-NI in asm fn), `hmac` |
-| codecs | `snappy`, `brotli` (decode), `zlib` (decode), `fastlz`, `ssz` (payload envelopes) |
-| chain | `types` (tx envelopes 0/1/2/3/4/0x7e/0x79, header, receipt, bloom), `chainspec` (fork ladder, constants), `l1fee`, `roots` (ordered trie roots) |
-| evm | `evm` (analysis, dispatch schedule, interpreter), `precompiles`, `native` (ActivationRegistry, PolicyRegistry, B-20 factory and tokens, NonceManager, TxContext), `jit` (x86-64 emitter, unproved, behind `sys`) |
-| state | `trie` (MPT nodes, sparse trie, batch hasher), `store` (hugepage top-trie arena, flat leaf store, WAL, LSM levels), `import` (reth MDBX read-only reader for HashedAccounts/HashedStorages/Bytecodes) |
-| exec | `executor` (block transition, OP rules, system calls), `sched` (speculative parallel executor: MV memory, value validation, conflict prediction) |
-| node | `p2p_el` (discv4, RLPx, ECIES, eth), `p2p_cl` (discv5, multistream, noise, yamux, gossipsub, op-stack blocks topic), `engine` (Engine API types), `builder` (pool, ordering, slot loop), `rpc`, `node` (binary) |
-| tools | `replay` (fixture replay and diff), `poolsim` (future-block pool), `bench` |
+| main | networking poll loop, block commit, builder, store writes, disk ring |
+| `crew*` | speculative execution workers (`sched`) |
+| `rootd*` | trie folding lanes |
+| `recover*` | sender recovery |
+| `front` | Engine API and JSON-RPC intake |
+| `tiller` | touches the page pool's memory after start, then ends |
+| checkpoint | seals and writes pages while commits continue |
+| `scrub` | re-reads stored pages and checks them against the trie |
 
-## Correctness ladder (each rung is a gate in `tools/gate.sh` once it exists)
+## Crates by layer
+| layer | crates |
+|---|---|
+| system | `sys` (proved wrappers over the kernel), `sysraw`, `uring` (raw memory and io_uring; not proved) |
+| numbers, hashing | `u256`, `keyed` (hash for in-memory maps), `keccak`, `sha256`, `ripemd160`, `blake2f`, `hmac` |
+| curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
+| codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
+| chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `derive` (L1 data to L2 blocks) |
+| execution | `evm`, `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
+| state | `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
+| importing | `import`, `mdbx`, `staticfile` (read another node's files) |
+| execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
+| consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet` |
+| RPC | `http`, `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front` |
+| testing | `eest`, `evmbench` |
 
-1. Header hash, tx hashes, tx root, receipt root and bloom recomputed from captured blocks.
-2. Sender recovery matches the RPC `from` field for every non-deposit tx in the fixtures.
-3. EEST state tests (Osaka), plus OP deposit and L1-fee vectors from captured receipts.
-4. Stateless replay: execute captured mainnet blocks against prestate or witness fixtures; receipts, gas and logs must match exactly.
-5. State root: witness-based post-state root equals the header.
-6. Full state import from the local reth DB, with the recomputed root equal to the header root.
-7. Follow the tip: gossip v4 blocks plus devp2p fallback, every block executed and checked.
-8. Build: replay with the future-block pool, and every built block re-executed by the follower path.
+`node` holds the pieces the driver shares: header parsing, sender recovery, code cache, block checks.
 
-## Performance plan (ordered by expected payoff)
+## Correctness
+What stands behind the claim that blocks are executed correctly, strongest first:
+1. Every block followed or synced must reproduce its header: state root, receipts root, bloom and gas. A difference stops the node.
+2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full, and run in the gate when the fixtures are present (`tools/eest`).
+3. The speculative and runahead paths are compared with plain serial execution on captured mainnet blocks (`tools/replay`), with random read delays.
+4. The engine paths are compared with a second node's answers over captured payloads, including reorgs (`tools/engine`).
+5. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
+6. Unit tests with vectors generated from reference implementations.
+7. Memory-safety proofs for 68 of the 74 crates (docs/PROOFS.md).
+`tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Every commit on main has passed it.
 
-1. State access. Prefetch the sender, recipient, access list and predicted slots for the whole pool ahead of building. Keep a hugepage hot-state cache. Reads must never block the exec core on a cold disk read inside the slot.
-2. State root. Run incremental parallel commit while execution proceeds, with an 8-way SIMD keccak per trie level, and hold the top trie levels in a hugepage arena.
-3. Pool selection. Build from a precomputed, incrementally maintained order; avoid snapshot construction per build.
-4. Speculative parallel execution. Base mainnet conflicts are high, so predict conflicts per (to, selector) and schedule non-conflicting lanes.
-5. EVM. Analyzed dispatch with per-block gas and stack batching, fused ops, and a 4-limb TOS in registers where the backend allows. Template JIT for the hot code set, admitted deterministically by code hash.
-6. Crypto. Batched ecrecover for ingest, the keccak cache, and SIMD keccak.
-
-## Open decisions
-
-- IFMA and rotate instructions for the verified asm: patch the Rattle x86 model, or use 32-bit limbs. Decide with numbers.
-- How to read the local reth MDBX while that node is live: a consistent read, or a frozen copy. Disk budget is about 1.9 TB.
-- io_uring through FFI on the hot path versus batching through the shim. Measure the adapter cost.
+## Not there yet
+- L1 derivation is a library only (`derive`): the node does not read L1, so it cannot tell which blocks are safe or finalized by itself.
+- No reorg handling beyond choosing among competing candidates while following; the Engine API path handles reorgs.
+- No RPC while following from gossip; no `eth_getLogs`, `eth_getProof`, historical state or websockets.
+- No JIT (docs/JIT.md is a design), no metrics endpoint, no packaged binary.
+- One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.

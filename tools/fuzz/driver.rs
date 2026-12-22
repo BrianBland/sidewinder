@@ -1,0 +1,57 @@
+mod blocks;
+mod chain;
+mod network;
+mod serve;
+
+use fuzz_engine::{Meter, Shape, Target};
+
+#[global_allocator]
+static METER: Meter = Meter;
+
+const MIB: usize = 1 << 20;
+
+const fn bytes(name: &'static str, run: fn(&[u8]) -> u64, seeds: fn() -> Vec<Vec<u8>>) -> Target {
+    Target { name, run, seeds, words: &[], shape: Shape::Bytes, max_len: 4096, peak_bytes: 16 * MIB, cpu_ms: 200 }
+}
+
+const fn items(name: &'static str, skip: usize, run: fn(&[u8]) -> u64, seeds: fn() -> Vec<Vec<u8>>) -> Target {
+    Target { name, run, seeds, words: &[], shape: Shape::Rlp { skip }, max_len: 8192, peak_bytes: 16 * MIB, cpu_ms: 200 }
+}
+
+static TARGETS: &[Target] = &[
+    items("rlp", 0, network::rlp_walk, network::rlp_seeds),
+    items("ethwire", 1, network::ethwire_messages, network::ethwire_seeds),
+    items("rlpx-peer", 1, network::rlpx_peer, network::ethwire_seeds),
+    bytes("rlpx-auth", network::rlpx_auth, network::rlpx_auth_seeds),
+    items("backfill", 1, network::backfill, network::backfill_seeds),
+    items("discv4", 1, network::discv4_packets, network::discv4_seeds),
+    bytes("discv5", network::discv5_packets, network::discv5_seeds),
+    bytes("discv5-header", network::discv5_headers, network::discv5_header_seeds),
+    items("discv5-message", 1, network::discv5_messages, network::discv5_message_seeds),
+    items("enr", 0, network::enr_records, network::enr_seeds),
+    bytes("addresses", network::addresses, network::address_seeds),
+    bytes("libp2p-open", network::libp2p_open, network::libp2p_open_seeds),
+    bytes("yamux", network::yamux_frames, network::yamux_seeds),
+    bytes("gossip-rpc", network::gossip_rpc, network::gossip_rpc_seeds),
+    Target { max_len: 65536, peak_bytes: 64 * MIB, ..bytes("gossip-block", network::gossip_block, network::gossip_block_seeds) },
+    bytes("snappy", network::snappy_blocks, network::snappy_seeds),
+    Target { words: serve::WORDS, ..bytes("http", serve::http_connection, serve::http_seeds) },
+    Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },
+    Target { words: serve::WORDS, ..bytes("json", serve::json_document, serve::rpc_seeds) },
+    bytes("jwt", serve::jwt_token, serve::jwt_seeds),
+    items("transaction", 1, chain::transactions, chain::transaction_seeds),
+    items("header", 0, chain::headers, chain::header_seeds),
+    Target { peak_bytes: 128 * MIB, ..bytes("compression", chain::compression, chain::compression_seeds) },
+    Target { peak_bytes: 128 * MIB, max_len: 16384, ..bytes("derive-frames", chain::derive_frames, chain::derive_seeds) },
+    items("derive-batch", 1, chain::derive_batch, chain::batch_seeds),
+    Target { max_len: 2048, cpu_ms: 2000, ..bytes("precompiles", chain::precompile_calls, chain::precompile_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("evm", blocks::one_call, blocks::call_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks", blocks::whole_blocks, blocks::block_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks-vault", blocks::shared_vault, blocks::vault_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("transfers", blocks::token_transfers, blocks::transfer_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("natives", blocks::native_calls, blocks::native_seeds) },
+];
+
+fn main() {
+    fuzz_engine::start(TARGETS);
+}

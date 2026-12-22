@@ -23,10 +23,11 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 - node: 10,000 consecutive mainnet blocks 72131932..72141931 (317,810 txs, 47,166 Mgas) match peer headers on gasUsed/receiptsRoot/logsBloom/blobGasUsed + parent chain. State came from RPC, not coil; no state root yet.
 - sched: speculative parallel execution equals serial on 1887/1887 blocks, 61477/61477 txs at 1..31 workers; ~1.95x at 8 workers on a loaded host. Conflicts 99.9% contract state.
 - EEST state tests 58,542/58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517; replay 71988786..71990672 1887/1887 incl. natives.
+- Fuzzing (docs/FUZZING.md): 31 targets, about 27 million inputs, no open findings; six planted bugs of different kinds all found.
 - evm block-analysed interpreter: instr/gas 8.26 -> 5.55 (Rattle O3).
 - secp256k1 recover 1.8-1.95x faster (5x52, GLV, wNAF, Strauss, batch); x25519 ~OpenSSL; codecs 1.1-1.8x scalar.
 - net: clnet 31 min mainnet soak 9305/9305 blocks, 0 gaps; elnet 100k-block backfill in 83 s; Base Sepolia elnet 6000/6000, clnet 6355 consecutive.
-- Sync from genesis: Base mainnet blocks 0..2,200,000 fetched from public peers and executed from the genesis allocation, every receipts root and state root checked, resumed across restarts and a kill. Later blocks (and the Canyon and Ecotone transitions) are still being run.
+- Sync from genesis: Base mainnet blocks 0..2,700,000 fetched from public peers and executed from the genesis allocation, every receipts root and state root checked, resumed across restarts and a kill. Later blocks (and the Canyon and Ecotone transitions) are still being run.
 - rootd: matches full recompute in randomized tests; synthetic 4M accounts 10-25 ms/block, keccak-bound. Not mainnet-benchmarked.
 - builder/poolsim: 887 blocks rebuild to exact hash.
 - base-bench (local fork) base-mainnet-simulation: sidewinder sequencer + sidewinder validator, and sidewinder sequencer + base-reth-node validator, both pass (reth accepts every sidewinder-built block).

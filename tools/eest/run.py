@@ -29,9 +29,10 @@ def closure(name, seen):
         closure(dep, seen)
 
 
-def build(work):
+def build(work, driver=os.path.join(here, "driver.rs"), uses=("eest",), label="eest_driver", profile=("overflow-checks = true",)):
     names = set()
-    closure("eest", names)
+    for name in uses:
+        closure(name, names)
     os.makedirs(work, exist_ok=True)
     for name in sorted(names):
         d = os.path.join(work, name)
@@ -51,23 +52,23 @@ def build(work):
             lines.append(f'{dep} = {{ path = "../{dep}" }}')
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    d = os.path.join(work, "eest_driver")
+    d = os.path.join(work, label)
     os.makedirs(d, exist_ok=True)
     lines = [
         "[package]",
-        'name = "eest_driver"',
+        f'name = "{label}"',
         'version = "0.0.0"',
         'edition = "2024"',
         "",
         "[[bin]]",
-        'name = "eest_driver"',
-        f'path = "{os.path.join(here, "driver.rs")}"',
+        f'name = "{label}"',
+        f'path = "{driver}"',
         "",
         "[dependencies]",
-        'eest = { path = "../eest" }',
     ]
+    lines += [f'{name} = {{ path = "../{name}" }}' for name in uses]
     open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    members = sorted(names) + ["eest_driver"]
+    members = sorted(names) + [label]
     ws = [
         "[workspace]",
         'resolver = "2"',
@@ -75,7 +76,7 @@ def build(work):
         "",
         "[profile.release]",
         "opt-level = 3",
-        "overflow-checks = true",
+        *profile,
         "debug = 1",
         "",
     ]
@@ -83,10 +84,10 @@ def build(work):
     env = dict(os.environ)
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "eest_driver"], cwd=work, env=env)
+    r = subprocess.run(["cargo", "build", "-q", "--release", "-p", label], cwd=work, env=env)
     if r.returncode != 0:
-        sys.exit("eest: driver build failed")
-    return os.path.join(work, "target", "release", "eest_driver")
+        sys.exit(f"{label}: driver build failed")
+    return os.path.join(work, "target", "release", label)
 
 
 def run_file(driver, path, extra, timeout):
@@ -176,6 +177,8 @@ def main():
     open(os.path.join(args.out, "summary.txt"), "w").write(summary)
     sys.stdout.write(summary)
     print(f"failures: {os.path.join(args.out, 'failures.tsv')}")
+    if total[1] or not total[0]:
+        sys.exit("eest: %d of %d cases failed" % (total[1], sum(total)))
 
 
 if __name__ == "__main__":

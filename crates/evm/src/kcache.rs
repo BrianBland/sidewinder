@@ -17,7 +17,7 @@ fn word_at(bytes: &[u8], at: usize) -> u64 {
 
 pub fn keccak_cached(input: &[u8]) -> [u8; 32] {
     let len = input.len();
-    if len != 32 && len != 64 {
+    if cfg!(no_keccak_memo) || (len != 32 && len != 64) {
         return keccak::keccak256(input);
     }
     let mut words = [0u64; 8];
