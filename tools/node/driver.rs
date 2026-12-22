@@ -508,6 +508,30 @@ fn clear_unfinished(datadir: &str) {
     }
 }
 
+fn claim(paths: &[&str]) {
+    use std::os::unix::fs::MetadataExt;
+    let mut held: Vec<(u64, u64)> = Vec::new();
+    for path in paths {
+        let name = if path.is_empty() { "." } else { path };
+        let found = std::fs::metadata(name).unwrap_or_else(|error| halt::stop(&format!("the data directory {} cannot be used: {}", name, error)));
+        if held.contains(&(found.dev(), found.ino())) {
+            continue;
+        }
+        held.push((found.dev(), found.ino()));
+        let text = [name.as_bytes(), b"\0"].concat();
+        let taken = sysraw::file::openat(sys::numbers::AT_FDCWD, &text, sys::numbers::O_RDONLY | sys::numbers::O_DIRECTORY | sys::numbers::O_CLOEXEC, 0).and_then(sysraw::file::lock_alone);
+        match taken {
+            Ok(true) => {}
+            Ok(false) => halt::stop(&format!("another node is using {}: stop it first, or give this one a directory of its own", name)),
+            Err(errno) => halt::stop(&format!("the data directory {} cannot be locked: {}", name, std::io::Error::from_raw_os_error(errno.0))),
+        }
+    }
+}
+
+fn directory_of(prefix: &str) -> &str {
+    prefix.rsplit_once('/').map_or("", |(directory, _)| if directory.is_empty() { "/" } else { directory })
+}
+
 fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let text = std::fs::read(path).expect("genesis file");
     let genesis = genesis::decode(text.as_slice()).expect("genesis json");
@@ -517,7 +541,6 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let overlay = format!("{}/live", datadir);
     let roots = format!("{}/roots", datadir);
     let hashes = format!("{}/hashes", datadir);
-    std::fs::create_dir_all(datadir).expect("datadir");
     if !std::path::Path::new(&hashes).exists() {
         clear_unfinished(datadir);
         let mut config = coil::Config::new();
@@ -2859,13 +2882,27 @@ fn main() {
         metrics::serve(&metrics_listen).expect("metrics");
     }
     if !replay_chain_path.is_empty() {
+        assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
+        std::fs::create_dir_all(&datadir).expect("datadir");
+        claim(&[&datadir]);
         run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
         return;
     }
+    let mut claimed: Vec<&str> = Vec::new();
+    if !genesis_path.is_empty() {
+        assert!(!datadir.is_empty(), "--genesis needs --datadir");
+        std::fs::create_dir_all(&datadir).expect("datadir");
+        claimed.push(&datadir);
+    }
+    for prefix in [&coil_overlay, &persist] {
+        if !prefix.is_empty() {
+            claimed.push(directory_of(prefix));
+        }
+    }
+    claim(&claimed);
     let started_from = if genesis_path.is_empty() {
         None
     } else {
-        assert!(!datadir.is_empty(), "--genesis needs --datadir");
         let start = genesis_start(&genesis_path, &datadir, block_time);
         coil_snapshot = start.base.clone();
         coil_overlay = start.overlay.clone();

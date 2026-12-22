@@ -255,3 +255,18 @@ fn a_blocked_signal_waits_to_be_taken_once() {
     assert!(fails_with(signal::block(&[0]), EINVAL));
     assert!(fails_with(signal::take(&[65]), EINVAL));
 }
+
+#[test]
+fn a_lock_has_one_holder_until_the_file_is_closed() {
+    let name = format!("/tmp/sysraw-lock-{}\0", thread::gettid()).into_bytes();
+    let own = || crate::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    let first = own();
+    let second = own();
+    assert!(crate::file::lock_alone(first) == Ok(true));
+    assert!(crate::file::lock_alone(second) == Ok(false));
+    assert!(crate::file::lock_alone(first) == Ok(true));
+    file::close(first).unwrap();
+    assert!(crate::file::lock_alone(second) == Ok(true));
+    file::close(second).unwrap();
+    file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+}

@@ -30,6 +30,7 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 - Our own faults (`Stop::Node`) are kept apart from faults of a block (`Stop::Block`): a failed read never bans a peer. They stop the node with exit status 1 and one line `E stopped REASON`, which names a full disk, failed IO or too few descriptors.
 - Failing to accept or open a connection is not fatal. SIGTERM and SIGINT save and stop, exit status 0.
 
+- One node per directory: the driver takes `flock` on the directories of `--datadir`, `--overlay` and `--persist` before it opens a file there and holds it until the process ends, however it ends. A second one says `another node is using DIR` and stops.
 - The word on why it stopped is written past the lock of standard output, which another thread may hold for ever.
 
 ## Memory
@@ -58,7 +59,7 @@ python3 -I tools/siege/run.py --seed 7 killed_often   other moments
 ```
 Builds the node, makes a chain of its own from an invented genesis, serves it from honest and hostile peers on 127.x addresses and starts the node as a process. It needs no network and no data. `full_disk` needs user namespaces.
 - `chain.rs` makes chains: forks, wrong state root, withdrawals root, gas, limit, time. `peers.rs` serves them: late, silent, claiming heights they do not have, and signs gossip. `faults.rs` starts the node under ptrace with a seccomp filter and makes chosen system calls fail after a count, or kills the node there and cuts every file back to what was synced (a power cut).
-- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; 34 power cuts at chosen system calls, 18 of them in the first start; milestones against a majority with an invented chain; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory.
+- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; 34 power cuts at chosen system calls, 18 of them in the first start; a second node on the same directory; milestones against a majority with an invented chain; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory.
 
 ## Open
 - Without signed gossip and without `--l1` the node follows the majority of address ranges. Whoever holds most ranges that the node reaches can keep it on an invented chain, until a signed block arrives. `E unproven` warns when fewer than three ranges agree.

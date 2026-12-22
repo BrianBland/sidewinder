@@ -531,6 +531,26 @@ def asked_to_stop(siege):
     expect(opened and opened.groups() == (str(BLOCKS), "0"), "the next start did not go on at the last block")
 
 
+def two_on_one_directory(siege):
+    honest, digest = siege.chain("honest", KILLED)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, KILLED, KILLED)])
+    first, log = siege.node(enodes)
+    expect(siege.wait_for(log, block_line(50), 40), "the first node did not start")
+    apart = ["--genesis", "", "--coil", siege.path("data/base"), "--overlay", siege.path("data/live"), "--roots", siege.path("data/roots")]
+    for extra in ([], ["--datadir", siege.path("data/../data/")], apart, apart + ["--overlay", siege.path("other"), "--persist", siege.path("data/head")]):
+        second, words = siege.node(enodes, extra=extra)
+        expect(siege.exit_of(second, words, 20) == 1, "a second node started on the same directory with %s" % extra)
+        clean_stop(words)
+        expect("another node is using" in open(words).read(), "the refusal does not say why:\n" + open(words).read()[-1500:])
+    expect(first.poll() is None, "the first node ended early")
+    first.kill()
+    first.wait()
+    child, log = siege.node(enodes)
+    reaches(siege, child, log, KILLED, 60)
+    expect(siege.exit_of(child, log, 30) == 0, "the first node did not go on")
+    head_is(log, KILLED, digest)
+
+
 def too_little_memory(siege):
     honest, digest = siege.chain("honest", 5)
     child, log = siege.node([], extra=["--memory-mb", "1000"])
@@ -555,7 +575,7 @@ def claims_the_impossible(siege):
 
 
 CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
-         killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, too_little_memory]
+         killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, two_on_one_directory, too_little_memory]
 
 
 def main():

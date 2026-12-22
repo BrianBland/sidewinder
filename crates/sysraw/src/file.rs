@@ -52,6 +52,19 @@ pub fn fchmod(fd: i32, mode: u32) -> Result<(), Errno> {
     check_unit(unsafe { raw::syscall2(SYS_FCHMOD, fd as i64, mode as i64) })
 }
 
+pub fn lock_alone(fd: i32) -> Result<bool, Errno> {
+    match check_unit(unsafe { raw::syscall2(SYS_FLOCK, fd as i64, LOCK_EX | LOCK_NB) }) {
+        Ok(()) => Ok(true),
+        Err(errno) => {
+            if errno.0 == EAGAIN {
+                Ok(false)
+            } else {
+                Err(errno)
+            }
+        }
+    }
+}
+
 const FIEMAP_HEADER: usize = 32;
 const FIEMAP_EXTENT: usize = 56;
 const FIEMAP_BATCH: usize = 1024;
