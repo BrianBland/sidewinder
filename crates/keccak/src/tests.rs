@@ -317,3 +317,28 @@ fn many_keeps_input_order_across_sorted_chunks() {
         k += 1;
     }
 }
+
+#[test]
+fn every_length_hashes_alike_with_and_without_vectors() {
+    let mut data = [0u8; 420];
+    let mut index = 0;
+    while index < data.len() {
+        data[index] = (index as u8).wrapping_mul(37) ^ 0x5a;
+        index += 1;
+    }
+    let mut length = 0;
+    while length <= data.len() {
+        let found = crate::keccak256(&data[0..length]);
+        assert_eq!(found, crate::plain::keccak256(&data[0..length]));
+        if let Ok(short) = <&[u8; 20]>::try_from(&data[0..length]) {
+            assert_eq!(found, crate::keccak256_20(short));
+        }
+        if let Ok(word) = <&[u8; 32]>::try_from(&data[0..length]) {
+            assert_eq!(found, crate::keccak256_32(word));
+        }
+        if let Ok(pair) = <&[u8; 64]>::try_from(&data[0..length]) {
+            assert_eq!(found, crate::keccak256_64(pair));
+        }
+        length += 1;
+    }
+}

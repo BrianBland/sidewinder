@@ -2,8 +2,11 @@ mod analysis;
 mod auth;
 mod branch;
 mod db;
+mod desk;
+mod flight;
 mod gas;
 mod host;
+mod index;
 mod interpreter;
 mod journal;
 mod kcache;
@@ -21,9 +24,14 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use analysis::{Analysis, GAS_MASK as BLOCK_GAS_MASK, GROWTH_SHIFT as BLOCK_GROWTH_SHIFT, HEIGHT_MASK as BLOCK_HEIGHT_MASK, REQUIRED_SHIFT as BLOCK_REQUIRED_SHIFT};
+pub use branch::dead_end;
 pub use auth::{apply_authorization, authorization_digest, AuthOutcome, Authorization, RecoverAuthority};
 pub use db::{DbAccount, InMemoryDb};
+pub use desk::{Desk, Served};
+pub use flight::{Flight, Landing, Script, Touch};
 pub use gas::{intrinsic_gas, IntrinsicGas};
+pub use host::Frame;
 pub use journal::{
     Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead,
     ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP, FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE, Predicate, Side, Symbol, Test, TAG_CONCRETE, TAG_NONE,

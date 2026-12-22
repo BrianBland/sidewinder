@@ -295,9 +295,9 @@ impl<'a, S: sched::Source> node::Backing for SettledBacking<'a, S> {
 }
 
 struct ResealSpeculator<'a, S> {
-    crew: &'a sched::Crew<sched::Parked, sched::OwnedNatives<native::BaseNatives>>,
+    crew: &'a sched::Crew<sched::Parked, sched::OwnedNatives<crate::Natives>>,
     source: &'a std::cell::RefCell<S>,
-    natives: native::BaseNatives,
+    natives: crate::Natives,
     workers: usize,
     budget_percent: u64,
     budget_ns: u64,
@@ -693,7 +693,7 @@ struct Budget {
     nanos: u64,
 }
 
-fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &native::BaseNatives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
+fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
     run.parked.wake();
     run.parked.clear();
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &Stop::Never, &run.parked));
@@ -720,7 +720,7 @@ fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static c
     Ok((outcome, stats, cold))
 }
 
-fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &native::BaseNatives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, stop: &Stop) -> Result<builder::BuildStats, String> {
+fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, stop: &Stop) -> Result<builder::BuildStats, String> {
     run.parked.wake();
     run.parked.clear();
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), stop, &run.parked));
@@ -833,7 +833,7 @@ impl<'r> Engine<'r> {
         self.stash.hits.set(0);
         self.stash.unstamped.set(0);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
-        let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
+        let natives = crate::natives_for(self.chain, attributes.timestamp);
         let mut cold = 0;
         let (outcome, stats) = if covered {
             let budget = Budget { workers: self.settings.workers, percent: self.settings.budget_percent, nanos: self.settings.reseal_budget_us * 1000 };
@@ -948,7 +948,7 @@ impl<'r> Engine<'r> {
     }
 
     fn execute(&mut self, block: Block, started: u64) -> Result<Landing, String> {
-        let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
+        let natives = crate::natives_for(self.chain, block.header.timestamp);
         let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
         let recover_began = crate::now_ns();
         let (recovered, tx_hashes) = recover_parallel(raws.as_slice());
@@ -978,7 +978,7 @@ impl<'r> Engine<'r> {
         let mode = if own.is_some() { "sealed" } else { "executed" };
         let landing = crate::now_ns();
         if let Some((state, sealed)) = own {
-            let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
+            let natives = crate::natives_for(self.chain, block.header.timestamp);
             let sealed = Some((sealed.prior, sealed.root, sealed.places));
             if let Err(error) = crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed) {
                 self.run.roots_dirty = true;
@@ -1349,7 +1349,7 @@ impl<'r> Engine<'r> {
                 layer
             }
         };
-        let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
+        let natives = crate::natives_for(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let workers = self.settings.workers;
         let stop = match &track {
@@ -1649,7 +1649,7 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
         }
-        let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
+        let natives = crate::natives_for(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let stop = if self.settings.workers > 0 { Stop::Asked(self.asked.clone()) } else { Stop::Never };
         let warm_stats = if self.settings.workers > 0 {
@@ -1758,7 +1758,7 @@ impl<'r> Engine<'r> {
             prevrandao: self.head.prevrandao,
             blob_basefee: u256::U256::ONE,
         };
-        let natives = native::BaseNatives::for_chain(self.chain, self.head.timestamp);
+        let natives = crate::natives_for(self.chain, self.head.timestamp);
         let cache = std::mem::replace(&mut self.run.codes, node::CodeCache::new(0));
         let overlay = node::Overlay::with_cache(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes), cache);
         let mut simulator = match executor::Simulator::new(self.chain, overlay, &natives, block) {

@@ -29,7 +29,7 @@ def closure(name, seen):
         closure(dep, seen)
 
 
-def build(work, driver=os.path.join(here, "driver.rs"), uses=("eest",), label="eest_driver", profile=("overflow-checks = true",)):
+def build(work, driver=os.path.join(here, "driver.rs"), uses=("eest", "evm", "forge"), label="eest_driver", profile=("overflow-checks = true",)):
     names = set()
     for name in uses:
         closure(name, names)
@@ -124,6 +124,7 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--haze", type=int, default=0)
+    parser.add_argument("--jit", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--depth", type=int, default=3)
     args = parser.parse_args()
@@ -138,6 +139,8 @@ def main():
     extra = []
     if args.explain:
         extra.append("--explain")
+    if args.jit:
+        extra += ["--jit", str(args.jit)]
     if args.haze:
         extra += ["--haze", str(args.haze)]
     if args.fork:

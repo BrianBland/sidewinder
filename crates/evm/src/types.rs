@@ -1,5 +1,6 @@
-use std::cell::OnceCell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, OnceLock};
 use u256::U256;
 
 use crate::analysis::{analyze, without_unknown, Analysis};
@@ -83,14 +84,16 @@ pub struct VisionEnd {
     pub output: Vec<u8>,
 }
 
-pub struct Bytecode {
+struct Image {
     padded: Vec<u8>,
     len: usize,
-    analysis: OnceCell<Analysis>,
-    analysis_clz: OnceCell<Analysis>,
-    merge: OnceCell<Box<Elder>>,
-    shanghai: OnceCell<Box<Elder>>,
-    identity: OnceCell<u64>,
+    analysis: OnceLock<Analysis>,
+    analysis_clz: OnceLock<Analysis>,
+    merge: OnceLock<Box<Elder>>,
+    shanghai: OnceLock<Box<Elder>>,
+    identity: OnceLock<u64>,
+    native: AtomicU32,
+    native_clz: AtomicU32,
 }
 
 struct Elder {
@@ -98,64 +101,35 @@ struct Elder {
     analysis: Analysis,
 }
 
+pub struct Bytecode {
+    image: Arc<Image>,
+}
+
 pub struct FrozenCode {
-    padded: Vec<u8>,
-    len: usize,
-    analysis: Option<Analysis>,
-    analysis_clz: Option<Analysis>,
-    identity: Option<u64>,
+    image: Arc<Image>,
 }
 
 impl FrozenCode {
     pub fn bytes(&self) -> usize {
-        self.padded.len() * 2
+        self.image.padded.len() * 2
     }
 
     pub fn delegation_target(&self) -> Option<Address> {
-        delegation_of(&self.padded[0..self.len])
+        delegation_of(&self.image.padded[0..self.image.len])
     }
-}
-
-fn thawed(analysis: &Option<Analysis>) -> OnceCell<Analysis> {
-    let cell = OnceCell::new();
-    match analysis {
-        Some(analysis) => {
-            let _ = cell.set(analysis.clone());
-        }
-        None => {}
-    }
-    cell
 }
 
 impl Bytecode {
     pub fn freeze(&self) -> FrozenCode {
-        FrozenCode {
-            padded: self.padded.clone(),
-            len: self.len,
-            analysis: self.analysis.get().cloned(),
-            analysis_clz: self.analysis_clz.get().cloned(),
-            identity: self.identity.get().copied(),
-        }
+        FrozenCode { image: Arc::clone(&self.image) }
     }
 
-    pub fn thaw(image: &FrozenCode) -> Bytecode {
-        let identity = OnceCell::new();
-        if let Some(known) = image.identity {
-            let _ = identity.set(known);
-        }
-        Bytecode {
-            identity,
-            padded: image.padded.clone(),
-            len: image.len,
-            analysis: thawed(&image.analysis),
-            analysis_clz: thawed(&image.analysis_clz),
-            merge: OnceCell::new(),
-            shanghai: OnceCell::new(),
-        }
+    pub fn thaw(frozen: &FrozenCode) -> Bytecode {
+        Bytecode { image: Arc::clone(&frozen.image) }
     }
 
     pub fn analyzed(&self) -> bool {
-        self.analysis.get().is_some() || self.analysis_clz.get().is_some()
+        self.image.analysis.get().is_some() || self.image.analysis_clz.get().is_some()
     }
 
     pub fn new(code: &[u8]) -> Bytecode {
@@ -164,13 +138,17 @@ impl Bytecode {
         padded.extend_from_slice(code);
         padded.resize(len + CODE_PADDING, 0u8);
         Bytecode {
-            padded,
-            len,
-            analysis: OnceCell::new(),
-            analysis_clz: OnceCell::new(),
-            merge: OnceCell::new(),
-            shanghai: OnceCell::new(),
-            identity: OnceCell::new(),
+            image: Arc::new(Image {
+                padded,
+                len,
+                analysis: OnceLock::new(),
+                analysis_clz: OnceLock::new(),
+                merge: OnceLock::new(),
+                shanghai: OnceLock::new(),
+                identity: OnceLock::new(),
+                native: AtomicU32::new(0),
+                native_clz: AtomicU32::new(0),
+            }),
         }
     }
 
@@ -179,48 +157,56 @@ impl Bytecode {
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.image.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.image.len == 0
     }
 
     pub fn padded(&self) -> &[u8] {
-        self.padded.as_slice()
+        self.image.padded.as_slice()
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.padded[0..self.len]
+        &self.image.padded[0..self.image.len]
     }
 
     pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
         let cell = match fork {
-            Fork::Osaka => &self.analysis_clz,
-            Fork::Prague | Fork::Cancun => &self.analysis,
-            Fork::Shanghai => return self.elder(&self.shanghai, table),
-            Fork::Merge => return self.elder(&self.merge, table),
+            Fork::Osaka => &self.image.analysis_clz,
+            Fork::Prague | Fork::Cancun => &self.image.analysis,
+            Fork::Shanghai => return self.elder(&self.image.shanghai, table),
+            Fork::Merge => return self.elder(&self.image.merge, table),
         };
-        (self.padded.as_slice(), cell.get_or_init(|| analyze(self.padded.as_slice(), self.len, table)))
+        (self.image.padded.as_slice(), cell.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table)))
+    }
+
+    pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU32> {
+        match fork {
+            Fork::Osaka => Some(&self.image.native_clz),
+            Fork::Prague | Fork::Cancun => Some(&self.image.native),
+            Fork::Shanghai | Fork::Merge => None,
+        }
     }
 
     #[cold]
-    fn elder<'a>(&'a self, cell: &'a OnceCell<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis) {
+    fn elder<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis) {
         let elder = cell.get_or_init(|| {
-            let padded = without_unknown(self.padded.as_slice(), self.len, table);
-            let analysis = analyze(padded.as_slice(), self.len, table);
+            let padded = without_unknown(self.image.padded.as_slice(), self.image.len, table);
+            let analysis = analyze(padded.as_slice(), self.image.len, table);
             Box::new(Elder { padded, analysis })
         });
         (elder.padded.as_slice(), &elder.analysis)
     }
 
     pub(crate) fn identity(&self) -> u64 {
-        *self.identity.get_or_init(|| {
-            let mut mixed = (self.len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let stride = (self.len / IDENTITY_SAMPLES).max(8);
+        *self.image.identity.get_or_init(|| {
+            let mut mixed = (self.image.len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let stride = (self.image.len / IDENTITY_SAMPLES).max(8);
             let mut at: usize = 0;
-            while at < self.len {
-                let window = &self.padded[at..at + 8];
+            while at < self.image.len {
+                let window = &self.image.padded[at..at + 8];
                 let word = u64::from_le_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]]);
                 mixed = (mixed ^ word).wrapping_mul(0xd6e8_feb8_6659_fd93);
                 mixed ^= mixed >> 32;
@@ -231,7 +217,7 @@ impl Bytecode {
     }
 
     pub fn delegation_target(&self) -> Option<Address> {
-        delegation_of(&self.padded[0..self.len])
+        delegation_of(&self.image.padded[0..self.image.len])
     }
 }
 

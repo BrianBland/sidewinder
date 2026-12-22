@@ -1,6 +1,8 @@
 use u256::U256;
 
+use crate::desk::Desk;
 use crate::journal::Journal;
+use crate::flight::{Flight, Landing, Script};
 use crate::types::{Address, Database, Env, Spec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +41,13 @@ pub struct NativeCall {
 }
 
 pub trait NativeSet {
+    const COMPILES: bool = false;
+    fn ready(&self, _script: &Script, _cell: u32) -> bool {
+        false
+    }
+    fn fly<D: Database>(&self, _flight: Flight, _desk: &mut Desk<D>) -> Option<Landing> {
+        None
+    }
     fn contains(&self, address: &Address) -> bool;
     fn run<D: Database>(
         &self,

@@ -2,7 +2,7 @@ use u256::U256;
 
 use evm::{
     apply_authorization, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Env, ExitStatus, Journal, Log,
-    Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
+    Machine, Message, NativeSet, RecoverAuthority, Spec, TxEnv, B256,
 };
 
 use crate::fixture::{AccessEntry, BlobSchedule, ForkName, PostEntry, StateTest};
@@ -307,7 +307,7 @@ fn check_envelope(test: &StateTest, post: &PostEntry) -> Result<(), Rejection> {
     Ok(())
 }
 
-pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> Result<Receipt, Rejection> {
+pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N) -> Result<Receipt, Rejection> {
     let fork = post.fork;
     let spec = spec_for(fork);
     let template = &test.transaction;
@@ -569,7 +569,7 @@ pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> R
         input,
         gas_limit: gas_limit - intrinsic.standard,
     };
-    let result = machine.transact(&mut journal, &env, &precompiles, &NoNatives, &message);
+    let result = machine.transact(&mut journal, &env, &precompiles, natives, &message);
     let mut gas_used = gas_limit - result.gas_left;
     if result.status == ExitStatus::Success && result.gas_refund > 0 {
         refund += result.gas_refund as u64;
@@ -601,10 +601,10 @@ pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> R
     })
 }
 
-pub fn run_post(test: &StateTest, post: &PostEntry, haze: u64) -> PostOutcome {
+pub fn run_post<N: NativeSet>(test: &StateTest, post: &PostEntry, haze: u64, natives: &N) -> PostOutcome {
     let mut state = MemoryState::from_accounts(test.pre.as_slice());
     state.haze = haze;
-    let result = execute(&mut state, test, post);
+    let result = execute(&mut state, test, post, natives);
     let root = state_root(&state);
     let logs = match &result {
         Ok(receipt) => logs_hash(receipt.logs.as_slice()),

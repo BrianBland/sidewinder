@@ -2,72 +2,97 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 const SETS: usize = 1 << 16;
-const WORDS: usize = 16;
-const LEN_AT: usize = 13;
 
-static TABLE: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
-
-fn table() -> &'static [AtomicU64] {
-    TABLE.get_or_init(|| (0..SETS * WORDS).map(|_| AtomicU64::new(0)).collect())
+#[repr(align(128))]
+struct Entry {
+    turn: AtomicU64,
+    len: AtomicU64,
+    input: [AtomicU64; 8],
+    digest: [AtomicU64; 4],
 }
 
-fn word_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+static TABLE: OnceLock<Box<[Entry]>> = OnceLock::new();
+
+#[cold]
+fn fresh() -> Box<[Entry]> {
+    (0..SETS)
+        .map(|_| Entry {
+            turn: AtomicU64::new(0),
+            len: AtomicU64::new(0),
+            input: [const { AtomicU64::new(0) }; 8],
+            digest: [const { AtomicU64::new(0) }; 4],
+        })
+        .collect()
 }
 
-pub fn keccak_cached(input: &[u8]) -> [u8; 32] {
-    let len = input.len();
-    if cfg!(no_keccak_memo) || (len != 32 && len != 64) {
-        return keccak::keccak256(input);
-    }
-    let mut words = [0u64; 8];
+#[inline(always)]
+fn place(words: &[u64; 8]) -> usize {
+    let numbers = words[3].swap_bytes().wrapping_add(words[7].swap_bytes().wrapping_mul(0xd6e8_feb8_6659_fd93));
+    let others = words[2] ^ words[0].rotate_left(17) ^ words[4].rotate_left(29) ^ words[1].rotate_left(41);
+    ((numbers ^ others.wrapping_mul(0xa24b_aed4_963e_e407)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+}
+
+#[inline(always)]
+fn look(entry: &Entry, words: &[u64; 8], len: u64) -> Option<[u8; 32]> {
+    let turn = entry.turn.load(Ordering::Acquire);
+    let mut differing = (turn & 1) | (entry.len.load(Ordering::Relaxed) ^ len);
     let mut index = 0usize;
-    while index < len / 8 {
-        words[index] = word_at(input, index * 8);
+    while index < 8 {
+        differing |= entry.input[index].load(Ordering::Relaxed) ^ words[index];
         index += 1;
     }
-    let mixed = (words[0] ^ words[3].rotate_left(17) ^ words[4].rotate_left(29) ^ words[7].rotate_left(41) ^ len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let base = (mixed >> 48) as usize * WORDS;
-    let cells = table();
-    let seq = cells[base].load(Ordering::Acquire);
-    if seq != 0 && seq & 1 == 0 && cells[base + LEN_AT].load(Ordering::Relaxed) == len as u64 {
-        let mut same = true;
-        index = 0;
-        while index < 8 {
-            if cells[base + 1 + index].load(Ordering::Relaxed) != words[index] {
-                same = false;
-                break;
-            }
-            index += 1;
-        }
-        if same {
-            let mut out = [0u8; 32];
-            index = 0;
-            while index < 4 {
-                out[index * 8..index * 8 + 8].copy_from_slice(&cells[base + 9 + index].load(Ordering::Relaxed).to_le_bytes());
-                index += 1;
-            }
-            fence(Ordering::Acquire);
-            if cells[base].load(Ordering::Relaxed) == seq {
-                return out;
-            }
-        }
+    let mut out = [0u8; 32];
+    for (bytes, limb) in out.as_chunks_mut::<8>().0.iter_mut().zip(&entry.digest) {
+        *bytes = limb.load(Ordering::Relaxed).to_le_bytes();
     }
+    fence(Ordering::Acquire);
+    if differing == 0 && entry.turn.load(Ordering::Relaxed) == turn { Some(out) } else { None }
+}
+
+#[cold]
+fn keep(entry: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> [u8; 32] {
     let out = keccak::keccak256(input);
-    if seq & 1 == 0 && cells[base].compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+    let turn = entry.turn.load(Ordering::Relaxed);
+    if turn & 1 == 0 && entry.turn.compare_exchange(turn, turn + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         fence(Ordering::Release);
-        index = 0;
-        while index < 8 {
-            cells[base + 1 + index].store(words[index], Ordering::Relaxed);
-            index += 1;
+        for (limb, word) in entry.input.iter().zip(words) {
+            limb.store(*word, Ordering::Relaxed);
         }
-        index = 0;
-        while index < 4 {
-            cells[base + 9 + index].store(word_at(&out, index * 8), Ordering::Relaxed);
-            index += 1;
+        for (limb, bytes) in entry.digest.iter().zip(out.as_chunks::<8>().0) {
+            limb.store(u64::from_le_bytes(*bytes), Ordering::Relaxed);
         }
-        cells[base + LEN_AT].store(len as u64, Ordering::Relaxed);
-        cells[base].store(seq + 2, Ordering::Release);
+        entry.len.store(len, Ordering::Relaxed);
+        entry.turn.store(turn + 2, Ordering::Release);
     }
     out
+}
+
+#[inline(always)]
+fn remembered<const N: usize>(input: &[u8; N]) -> [u8; 32] {
+    let mut words = [0u64; 8];
+    for (word, bytes) in words.iter_mut().zip(input.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*bytes);
+    }
+    let entry = &TABLE.get_or_init(fresh)[place(&words) & (SETS - 1)];
+    match look(entry, &words, N as u64) {
+        Some(digest) => digest,
+        None => keep(entry, &words, N as u64, input),
+    }
+}
+
+#[inline]
+pub fn keccak_cached(input: &[u8]) -> [u8; 32] {
+    if cfg!(not(no_keccak_memo)) {
+        if input.len() == 64 {
+            if let Some(pair) = input.first_chunk::<64>() {
+                return remembered(pair);
+            }
+        }
+        if input.len() == 32 {
+            if let Some(word) = input.first_chunk::<32>() {
+                return remembered(word);
+            }
+        }
+    }
+    keccak::keccak256(input)
 }

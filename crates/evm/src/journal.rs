@@ -2,6 +2,7 @@ use keyed::HashMap;
 use std::rc::Rc;
 use u256::U256;
 
+use crate::index::SlotIndex;
 use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_EMPTY};
 
 pub const FIELD_BALANCE: u8 = 1;
@@ -77,13 +78,20 @@ pub enum Side {
     Concrete(U256),
 }
 
+#[repr(C)]
 pub struct Slot {
-    pub key: U256,
-    pub db_value: U256,
-    pub original: U256,
-    pub present: U256,
     pub accessed_tx: u32,
     pub tag: u32,
+    pub key: U256,
+    pub present: U256,
+    pub original: U256,
+    pub db_value: U256,
+}
+
+struct Fleeting {
+    address: Address,
+    key: [u64; 4],
+    present: U256,
 }
 
 pub struct Account {
@@ -99,7 +107,7 @@ pub struct Account {
     pub warm_tx: u64,
     pub created_tx: u64,
     pub read_index: usize,
-    pub slot_index: HashMap<[u64; 4], u32>,
+    pub slot_index: SlotIndex,
     pub slots: Vec<Slot>,
 }
 
@@ -209,17 +217,19 @@ pub struct SstoreState {
 }
 
 enum Undo {
-    AccountWarmed { account: usize },
-    SlotWarmed { account: usize, slot: usize },
-    Balance { account: usize, previous: U256 },
-    Nonce { account: usize, previous: u64 },
-    Code { account: usize, previous_hash: B256, previous_code: Option<Rc<Bytecode>> },
-    Storage { account: usize, slot: usize, previous: U256, previous_tag: u32 },
-    Transient { address: Address, key: [u64; 4], previous: U256 },
-    Touched { account: usize },
-    Created { account: usize, previous_created_tx: u64, previous_storage_cleared: bool },
-    Destroyed { account: usize },
+    AccountWarmed { account: u32 },
+    SlotWarmed { account: u32, slot: u32 },
+    Balance { account: u32, previous: U256 },
+    Nonce { account: u32, previous: u64 },
+    Code { account: u32, previous: Box<(B256, Option<Rc<Bytecode>>)> },
+    Storage { account: u32, slot: u32, previous_tag: u32, previous: U256 },
+    Transient { position: u32, previous: U256 },
+    Touched { account: u32 },
+    Created { account: u32, previous_created_tx: u64, previous_storage_cleared: bool },
+    Destroyed { account: u32 },
 }
+
+const _: () = assert!(std::mem::size_of::<Undo>() == 48);
 
 pub struct Journal<D> {
     pub db: D,
@@ -227,7 +237,8 @@ pub struct Journal<D> {
     accounts: Vec<Account>,
     undo: Vec<Undo>,
     logs: Vec<Log>,
-    transient: HashMap<(Address, [u64; 4]), U256>,
+    fleeting: Vec<Fleeting>,
+    transient: HashMap<(Address, [u64; 4]), u32>,
     reads: ReadSet,
     tx: u64,
     empty_code: Rc<Bytecode>,
@@ -240,7 +251,8 @@ pub struct Journal<D> {
 pub(crate) struct Past<'a> {
     index: &'a HashMap<Address, u32>,
     accounts: &'a [Account],
-    transient: &'a HashMap<(Address, [u64; 4]), U256>,
+    fleeting: &'a [Fleeting],
+    transient: &'a HashMap<(Address, [u64; 4]), u32>,
     undo: &'a [Undo],
     tx: u64,
 }
@@ -279,9 +291,9 @@ impl<'a> Past<'a> {
             Some(account) => account,
             None => return None,
         };
-        match account.slot_index.get(&key.0) {
+        match account.slot_index.find(key, account.slots.as_slice()) {
             Some(position) => {
-                let slot = &account.slots[*position as usize];
+                let slot = &account.slots[position];
                 let warm = slot.accessed_tx == self.tx as u32;
                 Some(PastSlot { present: slot.present, original: if warm { slot.original } else { slot.present }, warm })
             }
@@ -297,7 +309,7 @@ impl<'a> Past<'a> {
 
     pub(crate) fn transient(&self, address: &Address, key: U256) -> U256 {
         match self.transient.get(&(*address, key.0)) {
-            Some(value) => *value,
+            Some(position) => self.fleeting[*position as usize].present,
             None => U256::ZERO,
         }
     }
@@ -306,40 +318,40 @@ impl<'a> Past<'a> {
         self.undo.len() - checkpoint.undo_len
     }
 
+    fn slot_name(&self, account: u32, slot: u32) -> (Address, U256) {
+        let account = &self.accounts[account as usize];
+        (account.address, account.slots[slot as usize].key)
+    }
+
     pub(crate) fn undone(&self, checkpoint: Checkpoint) -> Vec<Undone> {
         let mut out: Vec<Undone> = Vec::new();
         let mut index = self.undo.len();
         while index > checkpoint.undo_len {
             index -= 1;
             match &self.undo[index] {
-                Undo::Storage { account, slot, previous, .. } => out.push(Undone::Slot {
-                    address: self.accounts[*account].address,
-                    key: self.accounts[*account].slots[*slot].key,
-                    value: *previous,
-                }),
-                Undo::SlotWarmed { account, slot } => out.push(Undone::SlotWarmth {
-                    address: self.accounts[*account].address,
-                    key: self.accounts[*account].slots[*slot].key,
-                }),
-                Undo::Transient { address, key, previous } => {
-                    out.push(Undone::Transient { address: *address, key: *key, value: *previous })
+                Undo::Storage { account, slot, previous, .. } => {
+                    let (address, key) = self.slot_name(*account, *slot);
+                    out.push(Undone::Slot { address, key, value: *previous })
+                }
+                Undo::SlotWarmed { account, slot } => {
+                    let (address, key) = self.slot_name(*account, *slot);
+                    out.push(Undone::SlotWarmth { address, key })
+                }
+                Undo::Transient { position, previous } => {
+                    let held = &self.fleeting[*position as usize];
+                    out.push(Undone::Transient { address: held.address, key: held.key, value: *previous })
                 }
                 Undo::Balance { account, previous } => {
-                    out.push(Undone::Balance { address: self.accounts[*account].address, value: *previous })
+                    out.push(Undone::Balance { address: self.accounts[*account as usize].address, value: *previous })
                 }
                 Undo::Nonce { account, previous } => {
-                    out.push(Undone::Nonce { address: self.accounts[*account].address, value: *previous })
+                    out.push(Undone::Nonce { address: self.accounts[*account as usize].address, value: *previous })
                 }
-                Undo::Code { account, previous_hash, previous_code } => out.push(Undone::Code {
-                    address: self.accounts[*account].address,
-                    hash: *previous_hash,
-                    code: match previous_code {
-                        Some(code) => Some(Rc::clone(code)),
-                        None => None,
-                    },
-                }),
+                Undo::Code { account, previous } => {
+                    out.push(Undone::Code { address: self.accounts[*account as usize].address, hash: previous.0, code: previous.1.clone() })
+                }
                 Undo::AccountWarmed { account } => {
-                    out.push(Undone::AccountWarmth { address: self.accounts[*account].address })
+                    out.push(Undone::AccountWarmth { address: self.accounts[*account as usize].address })
                 }
                 Undo::Touched { .. } | Undo::Created { .. } | Undo::Destroyed { .. } => {}
             }
@@ -363,6 +375,7 @@ impl<D: Database> Journal<D> {
             accounts: Vec::new(),
             undo: Vec::new(),
             logs: Vec::new(),
+            fleeting: Vec::new(),
             transient: HashMap::default(),
             reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
             tx: 1,
@@ -391,6 +404,7 @@ impl<D: Database> Journal<D> {
         let past = Past {
             index: &self.index,
             accounts: self.accounts.as_slice(),
+            fleeting: self.fleeting.as_slice(),
             transient: &self.transient,
             undo: self.undo.as_slice(),
             tx: self.tx,
@@ -439,7 +453,7 @@ impl<D: Database> Journal<D> {
             warm_tx: 0,
             created_tx: 0,
             read_index,
-            slot_index: HashMap::default(),
+            slot_index: SlotIndex::new(),
             slots: Vec::new(),
         });
         self.index.insert(*address, position as u32);
@@ -498,7 +512,7 @@ impl<D: Database> Journal<D> {
         let previous = self.accounts[account].info.balance;
         let balance = previous.sub(amount);
         if previous != balance {
-            self.undo.push(Undo::Balance { account, previous });
+            self.undo.push(Undo::Balance { account: account as u32, previous });
             self.accounts[account].info.balance = balance;
         }
     }
@@ -522,9 +536,14 @@ impl<D: Database> Journal<D> {
         let cold = self.accounts[account].warm_tx != self.tx;
         if cold {
             self.accounts[account].warm_tx = self.tx;
-            self.undo.push(Undo::AccountWarmed { account });
+            self.undo.push(Undo::AccountWarmed { account: account as u32 });
         }
         cold
+    }
+
+    #[inline]
+    pub fn is_warm(&self, account: usize) -> bool {
+        self.accounts[account].warm_tx == self.tx
     }
 
     pub fn warm_slot(&mut self, address: &Address, key: U256) {
@@ -591,7 +610,7 @@ impl<D: Database> Journal<D> {
     pub fn touch(&mut self, account: usize) {
         if !self.accounts[account].touched {
             self.accounts[account].touched = true;
-            self.undo.push(Undo::Touched { account });
+            self.undo.push(Undo::Touched { account: account as u32 });
         }
     }
 
@@ -600,7 +619,7 @@ impl<D: Database> Journal<D> {
         self.observe(account, FIELD_BALANCE);
         let previous = self.accounts[account].info.balance;
         if previous != balance {
-            self.undo.push(Undo::Balance { account, previous });
+            self.undo.push(Undo::Balance { account: account as u32, previous });
             self.accounts[account].info.balance = balance;
         }
     }
@@ -616,7 +635,7 @@ impl<D: Database> Journal<D> {
         let previous = self.accounts[account].info.balance;
         let balance = previous.add(amount);
         if previous != balance {
-            self.undo.push(Undo::Balance { account, previous });
+            self.undo.push(Undo::Balance { account: account as u32, previous });
             self.accounts[account].info.balance = balance;
         }
     }
@@ -652,7 +671,7 @@ impl<D: Database> Journal<D> {
         self.observe(account, FIELD_NONCE);
         let previous = self.accounts[account].info.nonce;
         if previous != nonce {
-            self.undo.push(Undo::Nonce { account, previous });
+            self.undo.push(Undo::Nonce { account: account as u32, previous });
             self.accounts[account].info.nonce = nonce;
         }
     }
@@ -662,7 +681,7 @@ impl<D: Database> Journal<D> {
         self.observe(account, FIELD_CODE);
         let previous_hash = self.accounts[account].info.code_hash;
         let previous_code = std::mem::replace(&mut self.accounts[account].code, Some(code));
-        self.undo.push(Undo::Code { account, previous_hash, previous_code });
+        self.undo.push(Undo::Code { account: account as u32, previous: Box::new((previous_hash, previous_code)) });
         self.accounts[account].info.code_hash = code_hash;
     }
 
@@ -701,7 +720,7 @@ impl<D: Database> Journal<D> {
         self.touch(account);
         let previous_created_tx = self.accounts[account].created_tx;
         let previous_storage_cleared = self.accounts[account].storage_cleared;
-        self.undo.push(Undo::Created { account, previous_created_tx, previous_storage_cleared });
+        self.undo.push(Undo::Created { account: account as u32, previous_created_tx, previous_storage_cleared });
         self.accounts[account].created_tx = self.tx;
         self.accounts[account].storage_cleared = true;
         self.set_nonce(account, 1);
@@ -709,10 +728,8 @@ impl<D: Database> Journal<D> {
 
     #[inline]
     pub fn held_slot(&self, account: usize, key: U256) -> Option<usize> {
-        match self.accounts[account].slot_index.get(&key.0) {
-            Some(position) => Some(*position as usize),
-            None => None,
-        }
+        let account = &self.accounts[account];
+        account.slot_index.find(key, account.slots.as_slice())
     }
 
     fn slot_position(&mut self, account: usize, key: U256) -> usize {
@@ -748,7 +765,7 @@ impl<D: Database> Journal<D> {
             accessed_tx: 0,
             tag: TAG_NONE,
         });
-        self.accounts[account].slot_index.insert(key.0, position as u32);
+        self.accounts[account].slot_index.insert(key, position);
         position
     }
 
@@ -759,7 +776,7 @@ impl<D: Database> Journal<D> {
         let present = self.accounts[account].slots[slot].present;
         self.accounts[account].slots[slot].accessed_tx = self.tx as u32;
         self.accounts[account].slots[slot].original = present;
-        self.undo.push(Undo::SlotWarmed { account, slot });
+        self.undo.push(Undo::SlotWarmed { account: account as u32, slot: slot as u32 });
         true
     }
 
@@ -825,7 +842,7 @@ impl<D: Database> Journal<D> {
         if present != value {
             self.touch(account);
             let previous_tag = self.accounts[account].slots[slot].tag;
-            self.undo.push(Undo::Storage { account, slot, previous: present, previous_tag });
+            self.undo.push(Undo::Storage { account: account as u32, slot: slot as u32, previous: present, previous_tag });
             self.accounts[account].slots[slot].present = value;
         }
         SstoreState { original, present, cold }
@@ -848,7 +865,7 @@ impl<D: Database> Journal<D> {
             self.touch(account);
         }
         if present != value || previous_tag != tag {
-            self.undo.push(Undo::Storage { account, slot, previous: present, previous_tag });
+            self.undo.push(Undo::Storage { account: account as u32, slot: slot as u32, previous: present, previous_tag });
             self.accounts[account].slots[slot].present = value;
             self.accounts[account].slots[slot].tag = tag;
         }
@@ -956,18 +973,26 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn tload(&self, address: &Address, key: U256) -> U256 {
-        let composite = (*address, key.0);
-        match self.transient.get(&composite) {
-            Some(value) => *value,
+        match self.transient.get(&(*address, key.0)) {
+            Some(position) => self.fleeting[*position as usize].present,
             None => U256::ZERO,
         }
     }
 
     pub fn tstore(&mut self, address: &Address, key: U256, value: U256) {
-        let previous = self.tload(address, key);
-        if previous != value {
-            self.undo.push(Undo::Transient { address: *address, key: key.0, previous });
-            self.transient.insert((*address, key.0), value);
+        let position = match self.transient.get(&(*address, key.0)) {
+            Some(position) => *position,
+            None => {
+                let position = self.fleeting.len() as u32;
+                self.fleeting.push(Fleeting { address: *address, key: key.0, present: U256::ZERO });
+                self.transient.insert((*address, key.0), position);
+                position
+            }
+        };
+        let held = &mut self.fleeting[position as usize].present;
+        if *held != value {
+            self.undo.push(Undo::Transient { position, previous: *held });
+            *held = value;
         }
     }
 
@@ -994,7 +1019,7 @@ impl<D: Database> Journal<D> {
             self.set_balance(account, U256::ZERO);
             if !self.accounts[account].destroyed {
                 self.accounts[account].destroyed = true;
-                self.undo.push(Undo::Destroyed { account });
+                self.undo.push(Undo::Destroyed { account: account as u32 });
             }
         }
     }
@@ -1004,8 +1029,8 @@ impl<D: Database> Journal<D> {
         let mut index = checkpoint.undo_len;
         while index < self.undo.len() {
             if let Undo::Storage { account, slot, previous, .. } = &self.undo[index] {
-                let address = self.accounts[*account].address;
-                let entry = &self.accounts[*account].slots[*slot];
+                let address = self.accounts[*account as usize].address;
+                let entry = &self.accounts[*account as usize].slots[*slot as usize];
                 let mut seen = first;
                 while seen < out.len() && (out[seen].0 != address || out[seen].1 != entry.key) {
                     seen += 1;
@@ -1035,37 +1060,38 @@ impl<D: Database> Journal<D> {
     fn apply_undo(&mut self, entry: Undo) {
         match entry {
             Undo::AccountWarmed { account } => {
-                self.accounts[account].warm_tx = 0;
+                self.accounts[account as usize].warm_tx = 0;
             }
             Undo::SlotWarmed { account, slot } => {
-                self.accounts[account].slots[slot].accessed_tx = 0;
+                self.accounts[account as usize].slots[slot as usize].accessed_tx = 0;
             }
             Undo::Balance { account, previous } => {
-                self.accounts[account].info.balance = previous;
+                self.accounts[account as usize].info.balance = previous;
             }
             Undo::Nonce { account, previous } => {
-                self.accounts[account].info.nonce = previous;
+                self.accounts[account as usize].info.nonce = previous;
             }
-            Undo::Code { account, previous_hash, previous_code } => {
-                self.accounts[account].info.code_hash = previous_hash;
-                self.accounts[account].code = previous_code;
+            Undo::Code { account, previous } => {
+                let (previous_hash, previous_code) = *previous;
+                self.accounts[account as usize].info.code_hash = previous_hash;
+                self.accounts[account as usize].code = previous_code;
             }
             Undo::Storage { account, slot, previous, previous_tag } => {
-                self.accounts[account].slots[slot].tag = previous_tag;
-                self.accounts[account].slots[slot].present = previous;
+                self.accounts[account as usize].slots[slot as usize].tag = previous_tag;
+                self.accounts[account as usize].slots[slot as usize].present = previous;
             }
-            Undo::Transient { address, key, previous } => {
-                self.transient.insert((address, key), previous);
+            Undo::Transient { position, previous } => {
+                self.fleeting[position as usize].present = previous;
             }
             Undo::Touched { account } => {
-                self.accounts[account].touched = false;
+                self.accounts[account as usize].touched = false;
             }
             Undo::Created { account, previous_created_tx, previous_storage_cleared } => {
-                self.accounts[account].created_tx = previous_created_tx;
-                self.accounts[account].storage_cleared = previous_storage_cleared;
+                self.accounts[account as usize].created_tx = previous_created_tx;
+                self.accounts[account as usize].storage_cleared = previous_storage_cleared;
             }
             Undo::Destroyed { account } => {
-                self.accounts[account].destroyed = false;
+                self.accounts[account as usize].destroyed = false;
             }
         }
     }
@@ -1100,8 +1126,8 @@ impl<D: Database> Journal<D> {
         let mut index: usize = 0;
         while index < self.undo.len() {
             let settled: Option<usize> = match &self.undo[index] {
-                Undo::Touched { account } => Some(*account),
-                Undo::Destroyed { account } => Some(*account),
+                Undo::Touched { account } => Some(*account as usize),
+                Undo::Destroyed { account } => Some(*account as usize),
                 _ => None,
             };
             match settled {
@@ -1112,6 +1138,7 @@ impl<D: Database> Journal<D> {
         }
         self.undo.clear();
         self.transient.clear();
+        self.fleeting.clear();
         self.tx += 1;
     }
 

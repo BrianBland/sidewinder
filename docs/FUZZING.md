@@ -27,6 +27,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | clients | `http` `rpc-body` `json` `jwt` | as above |
 | chain data | `transaction` `header` `compression` `derive-frames` `derive-batch` | as above |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
+| interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
 | serial against parallel | `blocks` `blocks-vault` `transfers` | an invented block gives the same result executed in order and executed speculatively by 2 to 5 workers with random read delays |
 
 ## Does it find bugs

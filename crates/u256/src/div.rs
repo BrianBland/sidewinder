@@ -1,206 +1,288 @@
-use crate::U256;
+use crate::reciprocal::{divide_three, divide_two, of_limb, of_pair};
+use crate::{U256, U512};
 
-const LIMB_MAX: u128 = 0xffff_ffff_ffff_ffff;
-
-#[inline]
-pub(crate) fn significant_limbs_4(limbs: &[u64; 4]) -> usize {
-    let mut count = 4usize;
-    while count > 0 && limbs[count - 1] == 0 {
-        count -= 1;
-    }
-    count
+#[inline(always)]
+pub(crate) fn above(word: u64, shift: u32) -> u64 {
+    (word >> 1) >> (63 - shift)
 }
 
-#[inline]
-pub(crate) fn significant_limbs_8(limbs: &[u64; 8]) -> usize {
-    let mut count = 8usize;
-    while count > 0 && limbs[count - 1] == 0 {
-        count -= 1;
-    }
-    count
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Divisor {
+    pub value: U256,
+    pub scaled: U256,
+    pub inverse: u64,
+    pub shift: u32,
 }
 
-#[inline]
-fn bits_above(word: u64, shift: u32) -> u64 {
-    if shift == 0 {
-        0
-    } else {
-        word >> (64 - shift)
+impl Divisor {
+    #[inline(always)]
+    pub fn new(value: U256) -> Divisor {
+        let [a, b, c, d] = value.0;
+        let top = if d != 0 {
+            d
+        } else if c != 0 {
+            c
+        } else if b != 0 {
+            b
+        } else {
+            a
+        };
+        let shift = top.leading_zeros() & 63;
+        let scaled = [a << shift, (b << shift) | above(a, shift), (c << shift) | above(b, shift), (d << shift) | above(c, shift)];
+        let inverse = if d != 0 {
+            of_pair(scaled[3], scaled[2])
+        } else if c != 0 {
+            of_pair(scaled[2], scaled[1])
+        } else if b != 0 {
+            of_pair(scaled[1], scaled[0])
+        } else {
+            of_limb(scaled[0])
+        };
+        Divisor { value, scaled: U256(scaled), inverse, shift }
+    }
+
+    pub fn words(&self) -> [u64; 10] {
+        let ([a, b, c, d], [e, f, g, h]) = (self.value.0, self.scaled.0);
+        [a, b, c, d, e, f, g, h, self.inverse, self.shift as u64]
     }
 }
 
-#[inline]
-fn bits_below(word: u64, shift: u32) -> u64 {
-    if shift == 0 {
-        0
-    } else {
-        word << (64 - shift)
+#[inline(always)]
+fn by_limb<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], u64) {
+    let mut quotient = [0u64; N];
+    if N == 0 {
+        return (quotient, 0);
     }
+    let shift = divisor.shift & 63;
+    let scaled = divisor.scaled.0[0];
+    let mut held = numerator[N - 1];
+    let mut rest = above(held, shift);
+    let mut index = N;
+    while index > 1 {
+        index -= 1;
+        let next = numerator[index - 1];
+        (quotient[index], rest) = divide_two(rest, (held << shift) | above(next, shift), scaled, divisor.inverse);
+        held = next;
+    }
+    (quotient[0], rest) = divide_two(rest, held << shift, scaled, divisor.inverse);
+    (quotient, rest >> shift)
 }
 
-#[inline]
-pub(crate) fn rem_by_limb(numerator: &[u64; 4], divisor: u64) -> u64 {
-    if divisor == 0 {
+#[inline(always)]
+fn step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M], inverse: u64) -> u64 {
+    if M < 2 {
         return 0;
     }
-    let wide_divisor = divisor as u128;
-    let mut remainder = 0u64;
-    let mut index = 4usize;
-    while index > 0 {
-        index -= 1;
-        let current = ((remainder as u128) << 64) | (numerator[index] as u128);
-        remainder = (current % wide_divisor) as u64;
+    let below = if M > 2 { rest[M - 3] } else { next };
+    let (upper, lower) = (divisor[M - 1], divisor[M - 2]);
+    let (high, middle) = (rest[M - 1], rest[M - 2]);
+    if high > upper || (high == upper && middle >= lower) {
+        core::hint::cold_path();
+        return overflowing_step(rest, next, divisor);
     }
-    remainder
+    let (mut digit, top, second) = divide_three(high, middle, below, upper, lower, inverse);
+    let mut carry = 0u64;
+    let mut borrow = false;
+    let mut incoming = next;
+    let mut index = 0usize;
+    while index + 2 < M {
+        let (low, high) = digit.carrying_mul(divisor[index], carry);
+        carry = high;
+        let held = rest[index];
+        (rest[index], borrow) = incoming.borrowing_sub(low, borrow);
+        incoming = held;
+        index += 1;
+    }
+    let (second, borrow) = second.borrowing_sub(carry, borrow);
+    let (top, short) = top.borrowing_sub(0, borrow);
+    rest[M - 2] = second;
+    rest[M - 1] = top;
+    if short {
+        core::hint::cold_path();
+        digit = digit.wrapping_sub(1);
+        add_back(rest, divisor);
+    }
+    digit
 }
 
-pub(crate) fn div_rem_limbs(
-    numerator: &[u64; 8],
-    numerator_len: usize,
-    divisor: &[u64; 4],
-    divisor_len: usize,
-) -> ([u64; 8], [u64; 4]) {
-    let mut quotient = [0u64; 8];
+#[inline(always)]
+fn add_back<const M: usize>(rest: &mut [u64; M], divisor: &[u64; M]) {
+    let mut carried = false;
+    let mut index = 0usize;
+    while index < M {
+        (rest[index], carried) = rest[index].carrying_add(divisor[index], carried);
+        index += 1;
+    }
+}
+
+#[cold]
+fn overflowing_step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M]) -> u64 {
+    let mut digit = u64::MAX;
+    let mut carry = 0u64;
+    let mut borrow = false;
+    let mut incoming = next;
+    let mut index = 0usize;
+    while index < M {
+        let (low, high) = digit.carrying_mul(divisor[index], carry);
+        carry = high;
+        let held = rest[index];
+        (rest[index], borrow) = incoming.borrowing_sub(low, borrow);
+        incoming = held;
+        index += 1;
+    }
+    let (_, short) = incoming.borrowing_sub(carry, borrow);
+    if short {
+        digit = digit.wrapping_sub(1);
+        add_back(rest, divisor);
+    }
+    digit
+}
+
+#[inline(always)]
+fn long<const N: usize, const M: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4]) {
+    let mut quotient = [0u64; N];
     let mut remainder = [0u64; 4];
-    if divisor_len == 0 || divisor_len > 4 || numerator_len > 8 {
+    if M < 2 || M > 4 || N < M {
         return (quotient, remainder);
     }
-    if numerator_len < divisor_len {
-        let mut index = 0usize;
-        while index < numerator_len {
-            remainder[index] = numerator[index];
-            index += 1;
-        }
-        return (quotient, remainder);
+    let shift = divisor.shift & 63;
+    let mut scaled = [0u64; M];
+    let mut rest = [0u64; M];
+    scaled[0] = divisor.scaled.0[0];
+    rest[M - 1] = above(numerator[N - 1], shift);
+    let mut index = 1usize;
+    while index < M {
+        scaled[index] = divisor.scaled.0[index];
+        rest[M - 1 - index] = (numerator[N - index] << shift) | above(numerator[N - 1 - index], shift);
+        index += 1;
     }
-    if divisor_len == 1 {
-        let wide_divisor = divisor[0] as u128;
-        if wide_divisor == 0 {
-            return (quotient, remainder);
-        }
-        let mut carried = 0u64;
-        let mut index = numerator_len;
-        while index > 0 {
-            index -= 1;
-            let current = ((carried as u128) << 64) | (numerator[index] as u128);
-            quotient[index] = (current / wide_divisor) as u64;
-            carried = (current % wide_divisor) as u64;
-        }
-        remainder[0] = carried;
-        return (quotient, remainder);
-    }
-    if divisor[divisor_len - 1] == 0 {
-        return (quotient, remainder);
-    }
-
-    let shift = divisor[divisor_len - 1].leading_zeros();
-    let mut scaled_divisor = [0u64; 4];
-    let mut index = divisor_len - 1;
-    while index > 0 {
-        scaled_divisor[index] = (divisor[index] << shift) | bits_above(divisor[index - 1], shift);
-        index -= 1;
-    }
-    scaled_divisor[0] = divisor[0] << shift;
-
-    let mut working = [0u64; 9];
-    working[numerator_len] = bits_above(numerator[numerator_len - 1], shift);
-    index = numerator_len - 1;
-    while index > 0 {
-        working[index] = (numerator[index] << shift) | bits_above(numerator[index - 1], shift);
-        index -= 1;
-    }
-    working[0] = numerator[0] << shift;
-
-    let leading = scaled_divisor[divisor_len - 1] as u128;
-    let following = scaled_divisor[divisor_len - 2] as u128;
-    let mut position = numerator_len - divisor_len + 1;
+    let mut position = N - M + 1;
     while position > 0 {
         position -= 1;
-        let top = position + divisor_len;
-        let window = ((working[top] as u128) << 64) | (working[top - 1] as u128);
-        let mut estimate = window / leading;
-        let mut rest = window % leading;
-        let below = working[top - 2] as u128;
-        while estimate > LIMB_MAX || estimate * following > ((rest << 64) | below) {
-            estimate -= 1;
-            rest += leading;
-            if rest > LIMB_MAX {
-                break;
-            }
-        }
-        let mut digit = estimate as u64;
-
-        let mut carry = 0u64;
-        let mut borrow = false;
-        let mut offset = 0usize;
-        while offset < divisor_len {
-            let (low, high) = digit.carrying_mul(scaled_divisor[offset], carry);
-            carry = high;
-            let (difference, borrowed) = working[position + offset].borrowing_sub(low, borrow);
-            working[position + offset] = difference;
-            borrow = borrowed;
-            offset += 1;
-        }
-        let (difference, borrowed) = working[top].borrowing_sub(carry, borrow);
-        working[top] = difference;
-
-        if borrowed {
-            digit = digit.wrapping_sub(1);
-            let mut carried = false;
-            offset = 0;
-            while offset < divisor_len {
-                let (sum, overflowed) =
-                    working[position + offset].carrying_add(scaled_divisor[offset], carried);
-                working[position + offset] = sum;
-                carried = overflowed;
-                offset += 1;
-            }
-            working[top] = working[top].wrapping_add(carried as u64);
-        }
-        quotient[position] = digit;
+        let lower = if position > 0 { above(numerator[position - 1], shift) } else { 0 };
+        quotient[position] = step(&mut rest, (numerator[position] << shift) | lower, &scaled, divisor.inverse);
     }
-
     index = 0;
-    while index < divisor_len {
-        remainder[index] = (working[index] >> shift) | bits_below(working[index + 1], shift);
+    while index < M {
+        let upper = if index + 1 < M { rest[index + 1] } else { 0 };
+        remainder[index] = (rest[index] >> shift) | ((upper << 1) << (63 - shift));
         index += 1;
     }
     (quotient, remainder)
 }
 
+#[inline(always)]
+fn by_any<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4]) {
+    let [_, b, c, d] = divisor.value.0;
+    if d != 0 {
+        long::<N, 4>(numerator, divisor)
+    } else if c != 0 {
+        long::<N, 3>(numerator, divisor)
+    } else if b != 0 {
+        long::<N, 2>(numerator, divisor)
+    } else {
+        let (quotient, rest) = by_limb(numerator, divisor);
+        (quotient, [rest, 0, 0, 0])
+    }
+}
+
+#[inline(always)]
+fn rem_wide(numerator: &[u64; 8], divisor: &Divisor) -> [u64; 4] {
+    let [a, b, c, d, e, f, g, h] = *numerator;
+    if h != 0 {
+        by_any(numerator, divisor).1
+    } else if g != 0 {
+        by_any(&[a, b, c, d, e, f, g], divisor).1
+    } else {
+        by_any(&[a, b, c, d, e, f], divisor).1
+    }
+}
+
+pub(crate) fn quotient_wide(numerator: &[u64; 8], divisor: U256) -> U256 {
+    let ([a, b, c, d, ..], _) = by_any(numerator, &Divisor::new(divisor));
+    U256([a, b, c, d])
+}
+
+impl U512 {
+    pub fn rem_u256(self, modulus: U256) -> U256 {
+        if self.fits_u256() {
+            return self.low_u256().rem(modulus);
+        }
+        if modulus.is_zero() {
+            return U256::ZERO;
+        }
+        U256(rem_wide(&self.0, &Divisor::new(modulus)))
+    }
+}
+
 impl U256 {
+    #[inline(always)]
+    fn split(self, divisor: U256) -> (U256, U256) {
+        let [a, b, c, d] = self.0;
+        let [e, f, g, h] = divisor.0;
+        if f | g | h == 0 {
+            if e == 0 {
+                return (U256::ZERO, U256::ZERO);
+            }
+            if b | c | d == 0 {
+                return (U256::from_u64(a / e), U256::from_u64(a % e));
+            }
+        } else {
+            let (_, less) = self.overflowing_sub(divisor);
+            if less {
+                return (U256::ZERO, self);
+            }
+        }
+        self.split_by(&Divisor::new(divisor))
+    }
+
+    #[inline(always)]
+    fn split_by(self, divisor: &Divisor) -> (U256, U256) {
+        let [a, b, c, d] = self.0;
+        if d != 0 {
+            let (quotient, remainder) = by_any(&[a, b, c, d], divisor);
+            (U256(quotient), U256(remainder))
+        } else if c != 0 {
+            let ([x, y, z], remainder) = by_any(&[a, b, c], divisor);
+            (U256([x, y, z, 0]), U256(remainder))
+        } else {
+            let ([x, y], remainder) = by_any(&[a, b], divisor);
+            (U256([x, y, 0, 0]), U256(remainder))
+        }
+    }
+
+    #[inline(always)]
+    fn split_known(self, divisor: &Divisor) -> (U256, U256) {
+        let (_, less) = self.overflowing_sub(divisor.value);
+        if less || divisor.value.is_zero() {
+            return (U256::ZERO, if less { self } else { U256::ZERO });
+        }
+        self.split_by(divisor)
+    }
+
+    #[inline]
+    pub fn div_by(self, divisor: &Divisor) -> U256 {
+        self.split_known(divisor).0
+    }
+
+    #[inline]
+    pub fn rem_by(self, divisor: &Divisor) -> U256 {
+        self.split_known(divisor).1
+    }
+
+    #[inline(never)]
     pub fn div_rem(self, divisor: U256) -> (U256, U256) {
-        let divisor_len = significant_limbs_4(&divisor.0);
-        if divisor_len == 0 {
-            return (U256::ZERO, U256::ZERO);
-        }
-        let numerator_len = significant_limbs_4(&self.0);
-        if numerator_len <= 1 && divisor_len == 1 {
-            return (
-                U256::from_u64(self.0[0] / divisor.0[0]),
-                U256::from_u64(self.0[0] % divisor.0[0]),
-            );
-        }
-        if self.lt(divisor) {
-            return (U256::ZERO, self);
-        }
-        let numerator = [self.0[0], self.0[1], self.0[2], self.0[3], 0, 0, 0, 0];
-        let (quotient, remainder) = div_rem_limbs(&numerator, numerator_len, &divisor.0, divisor_len);
-        (
-            U256([quotient[0], quotient[1], quotient[2], quotient[3]]),
-            U256(remainder),
-        )
+        self.split(divisor)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn div(self, divisor: U256) -> U256 {
-        let (quotient, _) = self.div_rem(divisor);
-        quotient
+        self.split(divisor).0
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn rem(self, divisor: U256) -> U256 {
-        let (_, remainder) = self.div_rem(divisor);
-        remainder
+        self.split(divisor).1
     }
 }

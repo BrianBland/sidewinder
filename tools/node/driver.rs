@@ -48,6 +48,21 @@ fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
+type Natives = forge::Compiled<native::BaseNatives>;
+
+static ENGINE: std::sync::OnceLock<forge::Engine> = std::sync::OnceLock::new();
+
+fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
+    forge::Compiled { inner: native::BaseNatives::for_chain(config, timestamp), engine: ENGINE.get() }
+}
+
+fn report_engine() {
+    if let Some(engine) = ENGINE.get() {
+        let tally = engine.tally();
+        eprintln!("J\tcontracts={}\ttraces={}\tbytes={}\trefused={}\tcompile_us={}", tally.contracts, tally.traces, tally.bytes, tally.refused, tally.nanos / 1000);
+    }
+}
+
 const WARM_PAGES: usize = 1 << 23;
 const LONG_GAP: u64 = 8192;
 const PENDING_BYTES: usize = 512 << 20;
@@ -410,7 +425,7 @@ struct CoilRun {
     codes: node::CodeCache,
     parallel: usize,
     parked: std::sync::Arc<sched::Parked>,
-    crew: sched::Crew<sched::Parked, sched::OwnedNatives<native::BaseNatives>>,
+    crew: sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>,
     warm_head: std::sync::Arc<std::sync::atomic::AtomicU64>,
     warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
     warm_sent: u64,
@@ -829,7 +844,7 @@ fn start_warmers(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, thre
                 None => continue,
             };
             let input = node::block_input(&job.header, transactions.as_slice(), job.senders.as_deref());
-            let natives = native::BaseNatives::for_chain(chain, job.header.timestamp);
+            let natives = natives_for(chain, job.header.timestamp);
             let lanes = sched::SharedNatives { natives: &natives };
             let warm = sched::Warm::new(&parked, &head, job.number);
             let _ = sched::execute_block(chain, &warm, &natives, &lanes, &input, workers);
@@ -915,7 +930,7 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
     Ok((report, output.state, state))
 }
 
-fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), String> {
+fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), String> {
         let backing = follow::CoilBacking::new(&mut run.store, &run.hashes);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
         let executed = if run.miss_profile {
@@ -1034,7 +1049,7 @@ enum Derived {
 
 fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &safehead::Step, attributes: &derive::PayloadAttributes, workers: usize) -> Result<Derived, String> {
     let header = node::parse_header(parent.header.as_slice()).ok_or("parent header undecodable")?;
-    let natives = native::BaseNatives::for_chain(chain, attributes.timestamp);
+    let natives = natives_for(chain, attributes.timestamp);
     let parent_header = builder::ParentHeader {
         hash: parent.hash,
         number: header.number,
@@ -1324,7 +1339,7 @@ impl<'a, D: evm::Database, N: evm::NativeSet> builder::Speculator<D, N> for Repl
     }
 }
 
-fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8, budget_ns: u64) -> Result<(builder::Outcome, builder::BuildStats), String> {
+fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8, budget_ns: u64) -> Result<(builder::Outcome, builder::BuildStats), String> {
     if workers > 0 {
         run.parked.wake();
         run.parked.clear();
@@ -1462,7 +1477,7 @@ fn seal_roots_applied(run: &mut CoilRun, state: &evm::StateDiff, number: u64) ->
     sealed
 }
 
-fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: u8, gas_limit: u64, late_percent: u8) -> Result<String, String> {
+fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, parent: &ExecHeader, header: &ExecHeader, hash: &B256, bodies: &[(&[u8], Option<Vec<Address>>)], order: builder::PlanOrder, warm: bool, workers: usize, budget_percent: u64, prespeculate: bool, warm_root: u8, gas_limit: u64, late_percent: u8) -> Result<String, String> {
     let own = match node::transactions_of(bodies[0].0) {
         Some(list) => list,
         None => return Err("shadow body undecodable".to_string()),
@@ -1656,7 +1671,7 @@ const RELAID_CEILING: usize = 256;
 
 const PREWARM_MIN_TXS: usize = 4;
 
-fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, body: &[u8], senders: &[Address]) -> Result<(), String> {
+fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: &[Address]) -> Result<(), String> {
     let began = now_ns();
     let transactions = match node::transactions_of(body) {
         Some(transactions) => transactions,
@@ -1693,7 +1708,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     line
 }
 
-fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
+fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
     run.block_work = [0u64; 6];
@@ -1854,7 +1869,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     Ok(report)
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
         let mut out: Vec<u8> = Vec::new();
@@ -2099,6 +2114,8 @@ fn main() {
     let mut keepalive_ms: u64 = 0;
     let mut sieve_mb: usize = 0;
     let mut value_mb: usize = 256;
+    let mut jit: u16 = 0;
+    let mut jit_mb: usize = 512;
     let mut sieve_step: usize = 16;
     let mut scrub_pages: u64 = 0;
     let mut scrub_alternate: u64 = 0;
@@ -2199,6 +2216,8 @@ fn main() {
             "--miss-trace" => miss_trace = value(),
             "--sync-checkpoints" => sync_checkpoints = true,
             "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
+            "--jit" => jit = value().parse().expect("jit"),
+            "--jit-mb" => jit_mb = value().parse().expect("jit mb"),
             "--value-mb" => value_mb = value().parse().expect("value mb"),
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
@@ -2282,6 +2301,12 @@ fn main() {
         Some(start) => start.chain,
         None => chainspec::chain_config_by_id(8453).expect("chain"),
     };
+    if jit > 0 {
+        match forge::Engine::new(jit_mb << 20, jit) {
+            Some(engine) => assert!(ENGINE.set(engine).is_ok()),
+            None => eprintln!("I\tjit\tunavailable"),
+        }
+    }
     let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::default(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
     state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
@@ -2763,7 +2788,7 @@ fn main() {
                 halted = Some(format!("{} does not extend {} 0x{}", block.number, next_number - 1, hex(&parent)));
                 break;
             }
-            let natives = native::BaseNatives::for_chain(chain, header.timestamp);
+            let natives = natives_for(chain, header.timestamp);
             let waited = now_ns();
             if let Some(run) = coil_run.as_mut() {
                 if let Some(jobs) = run.warm_jobs.as_ref() {
@@ -2929,6 +2954,7 @@ fn main() {
                     Some(scrubber) => (scrubber.steps, scrubber.totals),
                     None => (0, coil::scrub::ScrubStep::default()),
                 };
+                report_engine();
                 writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads).unwrap();
             }
             if let Some(reactor) = reactor.as_ref() {

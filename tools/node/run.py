@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
+DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
 
 
 def deps_of(name):
@@ -175,6 +175,8 @@ def main():
     parser.add_argument("--keepalive-ms", type=int, default=0)
     parser.add_argument("--sieve-mb", type=int, default=0)
     parser.add_argument("--value-mb", type=int, default=256)
+    parser.add_argument("--jit", type=int, default=0)
+    parser.add_argument("--jit-mb", type=int, default=512)
     parser.add_argument("--root-memo-leaves", type=int)
     parser.add_argument("--root-lanes", type=int)
     parser.add_argument("--root-hints", type=int)
@@ -322,7 +324,7 @@ def main():
         command += ["--root-lanes", str(args.root_lanes)]
     if args.root_hints is not None:
         command += ["--root-hints", str(args.root_hints)]
-    command += ["--value-mb", str(args.value_mb)]
+    command += ["--value-mb", str(args.value_mb), "--jit", str(args.jit), "--jit-mb", str(args.jit_mb)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]
     if args.keepalive_ms:

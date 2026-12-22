@@ -16,7 +16,7 @@ work = os.environ.get("SW_EVMSPEED_DIR", "/tmp/sw-evmspeed")
 def build(memo):
     place = os.path.join(work, "memo" if memo else "plain")
     os.environ["RUSTFLAGS"] = "-Ctarget-cpu=native" + ("" if memo else " --cfg no_keccak_memo")
-    return eest.build(place, os.path.join(here, "driver.rs"), ["eest", "evm", "u256"], "evmspeed", ['panic = "abort"', "overflow-checks = false"])
+    return eest.build(place, os.path.join(here, "driver.rs"), ["eest", "evm", "forge", "u256"], "evmspeed", ['panic = "abort"', "overflow-checks = false"])
 
 
 def ready(path):

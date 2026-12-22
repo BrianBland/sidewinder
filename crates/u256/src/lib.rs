@@ -4,13 +4,18 @@ mod convert;
 mod div;
 mod modular;
 mod parse;
+mod reciprocal;
 mod shift;
 mod signed;
+pub mod slot;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;
+
+pub use div::Divisor;
+pub use modular::Modulus;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct U256(pub [u64; 4]);

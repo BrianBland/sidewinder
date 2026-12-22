@@ -1,12 +1,12 @@
-# EVM execution tiers and JIT design
+# EVM interpreter and JIT
 
-Machine-oriented. Tier 1 is implemented; tiers 2 and 3 are designs. Measurements: `tools/bench/bench.py` (see "Bench").
+Machine-oriented. Two tiers: a block-analysed interpreter (`crates/evm`), and a compiler of hot paths to x86-64 (`crates/jit`, `crates/forge`). The interpreter runs everything the first few times, every operation that needs the host in a way compiled code does not cover, and everything when the JIT is off.
 
-## Tier 1 (implemented): block-analysed interpreter
+## Interpreter
 
 Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::analysis`).
 
-- `analyze(padded, len, table) -> Analysis { blocks: Vec<u64> }`, one entry per pc (`len + 1`), non-zero only at block starts. Cached in `Bytecode` (two `OnceCell`s: opcode table with and without CLZ), so it is shared by code hash wherever the `Rc<Bytecode>` is shared.
+- `analyze(padded, len, table) -> Analysis { blocks: Vec<u64> }`, one entry per pc (`len + 1`), non-zero only at block starts. Cached in the code image behind `Bytecode` (two `OnceLock`s: opcode table with and without CLZ). `Bytecode` and `FrozenCode` share one image, so every worker thread sees the same analysis and the same JIT handle.
 - Entry layout: bits 0..40 static gas of the block, 40..51 stack items required on entry, 51..62 max stack growth, bit 63 "starts with JUMPDEST". Heights clamp at 1025, which always fails the check.
 - Block starts: pc 0, every JUMPDEST, the op after a terminator. Terminators: STOP, JUMP, JUMPI, RETURN, REVERT, SELFDESTRUCT, undefined ops, and every op that observes exact gas: GAS, SSTORE (sentry), CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE, CREATE2. Because gas observers end their block, no per-instruction gas correction table exists.
 - Runtime: block entry charges static gas and checks both stack bounds once. Entry points: `run()` entry (frame start or resume after CALL/CREATE), JUMP/JUMPI taken (the table lookup is also the jumpdest check; the JUMPDEST op is skipped), JUMPI fallthrough, after GAS, after SSTORE, fallthrough into a JUMPDEST.
@@ -14,55 +14,57 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 - Soundness: within a block an early OutOfGas, StackUnderflow or StackOverflow replaces a later exceptional halt of the same frame. Every exceptional halt consumes all gas and reverts the frame, so the observable result is identical. Dynamic gas inside a block sees gas lowered by the rest of the block's static gas; a charge that fails only because of that would be followed by OutOfGas later in the same block. Checked by EEST (both suites) and the mainnet window.
 - CLZ is the only spec-dependent opcode; its handler checks `spec.eip7939_clz`, and the analysis is keyed by that flag.
 
-## Tier 2 (next): pre-decoded stream with superinstructions
-
-Profile after tier 1 (rustc, window): `interpreter::run` self 50%, of which the indirect dispatch branch and the U256 stack traffic dominate (46 M branch misses per 1.15 G gas). u256 mul/div are under 2%. So the next win is fewer dispatches, not faster arithmetic.
-
-- `Decoded { ops: Vec<Ins>, pc_to_ip: Vec<u32> (block starts only), consts: Vec<U256> }`, cached beside `Analysis`.
-- `Ins { op: u16, arg: u32 }` (8 bytes). `arg`: small immediate, const-pool index, jump target ip, or original pc (PC op).
-- Block header becomes an instruction (`BLOCK gas/req/growth` in a side array indexed by `arg`), so entry needs no table lookup.
-- Fusion set, chosen by pair/triple frequency over the window (generate with a counting build; do not guess): `PUSHn JUMP` (static target resolved at decode; invalid target becomes `INVALID`), `PUSHn JUMPI`, `ISZERO PUSHn JUMPI`, `PUSH1 ADD/SUB/AND/SHL/SHR`, `DUPn PUSHn EQ`, `SWAP1 POP`, `PUSH1 MLOAD`, `PUSH1 MSTORE`, `DUP1 ISZERO`, `PUSH4 EQ PUSHn JUMPI` (selector dispatch).
-- Fused instructions never span a block boundary and never contain a gas observer, so tier 1 accounting is unchanged.
-- Admission: decode on the Nth execution of a code hash (N around 2) so one-shot initcode stays on tier 1. Decode is linear.
-- Proof status: Rust dialect, memory-safe by construction, same as tier 1. Oracle: tier 1 (differential test: run both tiers on every EEST case and window tx, compare `FrameResult`, gas and journal diff).
-
-## Measured limits of tier 1 (Zen 5, rattle o3, window stride 4)
+### Measured limits (Zen 5, rattle o3, window stride 4)
 
 - 2.88 Ggas/s; `interpreter::run` 58.6% self, keccak-f 8.8%.
 - Dispatch: the opcode `match` becomes a jump table over 0xf0..0x60 and a 4-compare chain for the PUSH/DUP/SWAP/LOG range arms. Spelling the ranges as literal alternatives gives one 256-entry table: instructions -1.7%, branch misses +18%, L1i misses +13%, 13% slower. One shared indirect jump predicts worse than the split dispatch. Threaded dispatch (a jump per handler) cannot be written in source.
 - Store forwarding: about 100M `ls_bad_status2.stli_other` per window pass (4.6G cycles); at 10-15 cycles each that is up to a quarter of the cycles. Samples sit after the 32-byte SWAP load of the stack top, the 32-byte `vandps`/`vorps` memory operands of AND/OR, and the second 16-byte half of DUP. Results computed in GPRs (arithmetic, comparisons, pushes) are stored as four 8-byte moves; `U256` copies are 16- or 32-byte loads, which cannot forward from them. Limb-wise loads behind `black_box` cut the stalls 30% but add 19% instructions (net 9% slower); a `Simd<u64, 4>` store in `poke` compiles to the same code. Source cannot pick access widths here.
-- Consequence for tier 3: templates keep a stack slot's store and load widths consistent (scalar limbs for GPR results and loads, or ymm both ways) and cache the top of stack in registers across a block, which removes both the dispatch and the forwarding stalls.
 
-## Tier 3: native template JIT (x86-64)
+## JIT
 
-Scope: straight-line template emission per basic block, no register allocation across blocks in v1.
+`--jit N` in the node: a block is compiled once it has been visited N times (0, the default, is off). One `forge::Engine` per process, shared by all threads. `--jit-mb` bounds the code memory.
 
-### Memory
-- `sysraw::Mapping` RW region (2 MiB hugepage granules), emit, then `mprotect` to RX; never RWX. One arena per exec thread; bump allocation; whole-arena reset on fork change or when full (hot set is small: about 5 k code hashes in the window).
-- Entry: `extern "C" fn(ctx: *mut JitCtx) -> u32` reached through Rattle FFI. Measure the FFI adapter cost first (RATTLE_NOTES: register-shuffling adapter); it is paid once per `run()` entry, i.e. per frame start and per CALL return, not per op.
+### Pieces
+| crate | what | proved |
+|---|---|---|
+| `jit` | a pure function from bytecode and its analysis to machine code: `compile(plan, joints, start) -> Trace`. Never runs anything. | memory safety, like any crate; not that the emitted code is right |
+| `forge` | the runtime: code memory, counters, the jump into compiled code, host functions called from it | no (UNPROVED.md) |
+| `evm::Desk` | what a host function may do with the running frame (storage, memory growth, hashing, logs), in safe code | yes |
 
-### Register convention inside JIT code
-- `rbx` = stack top pointer (`&stack[sp]`, 32-byte slots), `r12` = gas left, `r13` = `JitCtx*`, `r14` = memory base pointer, `r15` = memory size. TOS cached in `r8..r11` (4 limbs) in v2.
-- `JitCtx` (repr(C)): stack base, memory ptr/len/cap, gas, pc for resume, exit code, pointers to helper table.
+`NativeSet::{COMPILES, ready, fly}` is the interface the interpreter sees. `forge::Compiled { inner, engine }` wraps any set of native contracts and adds the JIT to it.
 
-### Templates
-- Block prologue: `sub r12, gas; jb oog` plus two stack-bound compares, from the tier 1 block entry.
-- ADD/SUB: `add/adc` chains on `[rbx-32..]`. LT/GT/EQ/ISZERO: `sub/sbb` + `setb`, `or` chains. AND/OR/XOR/NOT: two AVX `vmovdqu`/`vpand` on ymm. PUSH: `mov imm64` per non-zero limb, zero limbs via `vmovdqu` of a zero ymm. DUP/SWAP: ymm load/store. SHL/SHR by constant: `shld/shrd` with immediates after constant propagation, else helper. MUL: `mulx` + `adcx/adox` 4x4 low half. MLOAD/MSTORE: bounds compare against `r15`, `movbe` (or `bswap`) four limbs; slow path calls `grow_memory`.
-- JUMP with constant target: direct `jmp rel32`. Dynamic: jump table indexed by pc (`Analysis.blocks` gains a parallel `Vec<u32>` of code offsets).
-- Everything else (SLOAD, SSTORE, CALL family, CREATE, LOG, KECCAK256, copies, DIV/MOD family, EXP, ADDMOD/MULMOD) exits to the interpreter-side helper through `JitCtx.exit = op` and resumes at the next block. These ops are dominated by host cost. This keeps emitted code free of calls into Rattle code, so no Rattle ABI is assumed.
+### Unit of compilation: a trace
+- A trace starts at a cell and follows the code: falls through, takes a static JUMP by inlining the target, and at a JUMPI continues along the side that has been visited more. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.
+- Cells: one 64-bit code address per block start, plus one per joint (the operation after one that left compiled code). A cell first points to a stub that reports a miss. Traces jump to each other through cells, so nothing is ever patched in code. A dynamic jump goes pc -> 16-bit rank (0: not a JUMPDEST) -> cell.
+- Counters live beside the cells. Compiling happens on the thread that crossed the threshold, under one lock; other threads keep interpreting. A trace takes tens of microseconds.
+- Code memory is one memfd mapped twice, writable and executable, never both in one mapping. When it is full, nothing more is compiled.
 
-### Tiering
-- Counters per `Bytecode` (Cell<u32>): frames started. Tier 2 at 2, tier 3 at about 1000 or by a static allow-list of code hashes shipped with the node (deterministic admission; no timing-dependent behaviour in consensus-visible results because all tiers are equivalent).
-- Compile on the exec thread at block boundaries, or on a helper thread with the arena handed over when done.
+### Values
+- The operand stack exists only at compile time inside a trace. PUSH, DUP, SWAP and POP emit nothing, and return addresses pushed by an internal call become static jumps.
+- A word is four limb ids. A limb is a constant, or a value with a register, a home in memory (its stack slot, or a spill cell) and a bound on its bits. Constants fold per limb; masks and shifts by whole limbs only rename; an addition skips carries the bounds rule out.
+- Comparisons stay in the CPU flags until used. ISZERO flips the condition, JUMPI consumes it.
+- `x * y / x` (the overflow check compilers emit) becomes a test that the product fits. Division by a known word multiplies by a reciprocal computed at compile time and stored after the trace.
+- Registers: rbx context, rbp the stack slot at entry, r12 gas, r13 memory base, r14 memory length minus 31, r15 and rdx scratch, the other eight allocated.
 
-### What is provable
-- Proved (Rattle, with contracts): the emitter as a pure function `fn emit(block: &[Ins]) -> Vec<u8>`: buffer bounds, encodings as data (`ensures` relating each emitted template to a byte-level spec list), jump fixup arithmetic (rel32 range), arena bookkeeping.
-- Proved with the x86 model where practical: single templates expressed as `asm fn` (ADD, SUB, LT, MUL kernels) against the `u256` spec; the JIT copies those verified byte sequences, so template semantics inherit the `asm fn` proofs. Model gaps (adcx/adox, vprolq, vpmadd52) limit this today; see RATTLE_NOTES.
-- Unproved (list in UNPROVED.md when it lands): `jit_rt` crate = mmap/mprotect, the indirect call into emitted code, `JitCtx` raw pointers. Exit plan: per-call contracts as axioms plus translation validation (differential run of tier 1 vs tier 3 on the admission corpus before a code hash is admitted).
+### Leaving
+- Every exit writes the live stack back in 8-byte moves, in cold code after the trace where possible, so the interpreter continues from ordinary state.
+- Exit kinds: `Op` (interpreter runs one operation, then returns at a joint), `Block` (stack bounds would fail: the interpreter raises the right halt), `Miss`, `BadJump`, and `Broke` (out of gas: the frame's state no longer matters, nothing is written back).
+- Host operations (SLOAD, SSTORE, KECCAK256, logs, copies, balances and so on) are calls into `forge::helpers`. A helper answers done, broke, or refused. Refused means it changed nothing and the interpreter must run the operation, which is how a cold read, a tracing run or a static-call violation keeps one implementation. CALL and CREATE always leave.
+- Memory growth, calldata past the end and product checks run in side stubs that save every register, so the straight path keeps its values.
 
-## u256 kernels (not done; planned with the compiler fork)
+### Gas
+Block gas is charged at block entry exactly as in the interpreter, and blocks end at operations that observe gas, so gas is exact wherever it can be seen.
 
-Generator-script-produced `asm fn` kernels (`mulx` + dual carry chains for MUL/MULMOD/ADDMOD, `shlx/shrx` shifts, `lzcnt` normalisation in div) are specified but not implemented. Measured share of u256 arithmetic in the window is small (`div_rem_limbs` 0.85%, mul not visible), so they matter for microbenches and for tier 3 templates, not for window throughput. An unproved build runs an `asm fn` reference body, so they must be benchmarked from proved builds.
+### Why it is believed to be right
+The interpreter is the reference; results, gas, refunds, logs, storage, read sets and noted block fields must be the same.
+- `crates/forge/src/weave.rs` invents programs: loops, branches, jump tables, internal calls, contracts calling each other and themselves, memory at awkward offsets, words at the edges of limbs. Each runs at five gas limits, including one short of enough. The unit tests run a few thousand in the gate, `tools/fuzz` target `compiled` runs them from mutated input.
+- The state tests pass with every block compiled at its first visit (`tools/eest/run.py --jit 1`), and mainnet blocks replay identically, serial and speculative (`SW_REPLAY_JIT=1 tools/replay/replay.py`).
+- In the node, every block is still checked against its header.
+
+### Not done
+- Values kept in registers around a loop's back edge; a loop writes its live stack at each turn.
+- Jumps through a return address the trace did not push are always indirect.
+- Nothing is saved between runs: counters start at zero.
 
 ## Bench
 

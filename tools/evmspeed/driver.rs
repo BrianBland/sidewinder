@@ -2,7 +2,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use eest::{decode_fixture_file, run_post, spec_for, L1Precompiles, MemoryState, PostEntry, StateAccount, StateTest};
-use evm::{intrinsic_gas, BlockEnv, Env, ExitStatus, IntrinsicGas, Journal, Machine, Message, NoNatives, Spec, TxEnv};
+use evm::{intrinsic_gas, BlockEnv, Env, ExitStatus, IntrinsicGas, Journal, Machine, Message, NativeSet, NoNatives, Spec, TxEnv};
+use forge::{Compiled, Engine};
 use u256::U256;
 
 struct Case<'a> {
@@ -65,7 +66,7 @@ impl<'a> Case<'a> {
         }
     }
 
-    fn run(&self, machine: &mut Machine, journal: &mut Journal<MemoryState>) -> (u64, ExitStatus) {
+    fn run<N: NativeSet>(&self, machine: &mut Machine, journal: &mut Journal<MemoryState>, natives: &N) -> (u64, ExitStatus) {
         let template = &self.test.transaction;
         let (sender, _) = journal.warm_address(&template.sender);
         let nonce = journal.nonce(sender);
@@ -80,7 +81,7 @@ impl<'a> Case<'a> {
             input: template.data[0].as_slice(),
             gas_limit: self.gas_limit - self.intrinsic.standard,
         };
-        let result = machine.transact(journal, &self.env, &self.precompiles, &NoNatives, &message);
+        let result = machine.transact(journal, &self.env, &self.precompiles, natives, &message);
         let mut used = self.gas_limit - result.gas_left;
         if result.status == ExitStatus::Success && result.gas_refund > 0 {
             used -= (result.gas_refund as u64).min(used / 5);
@@ -93,11 +94,11 @@ impl<'a> Case<'a> {
         (used, result.status)
     }
 
-    fn measure(&self, budget: Duration) -> (u64, ExitStatus, f64, f64, usize) {
+    fn measure<N: NativeSet>(&self, budget: Duration, natives: &N) -> (u64, ExitStatus, f64, f64, usize) {
         let mut machine = Machine::new(self.spec);
         let mut first = Journal::new(copy(&self.prepared));
         let started = Instant::now();
-        let (used, status) = self.run(&mut machine, &mut first);
+        let (used, status) = self.run(&mut machine, &mut first, natives);
         let batch = (Duration::from_micros(200).as_nanos() / started.elapsed().as_nanos().max(1)).clamp(1, 64) as usize;
         let mut samples: Vec<f64> = Vec::new();
         let opened = Instant::now();
@@ -105,7 +106,7 @@ impl<'a> Case<'a> {
             let mut journals: Vec<Journal<MemoryState>> = (0..batch).map(|_| Journal::new(copy(&self.prepared))).collect();
             let started = Instant::now();
             for journal in &mut journals {
-                std::hint::black_box(self.run(&mut machine, journal));
+                std::hint::black_box(self.run(&mut machine, journal, natives));
             }
             samples.push(started.elapsed().as_nanos() as f64 / batch as f64);
         }
@@ -117,6 +118,7 @@ impl<'a> Case<'a> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let budget = Duration::from_millis(args.next().and_then(|text| text.parse().ok()).unwrap());
+    let threshold: Option<u16> = std::env::var("SW_JIT").ok().and_then(|text| text.parse().ok());
     for file in args {
         let bytes = std::fs::read(&file).unwrap();
         let stem = std::path::Path::new(&file).file_stem().unwrap().to_string_lossy().to_string();
@@ -127,8 +129,19 @@ fn main() {
                 Err(error) => panic!("{} {}: {}", stem, name, error),
             };
             let post = &test.posts[0];
-            let checked = if run_post(&test, post, 0).passed { "ok" } else { "differs" };
-            let (gas, status, median, best, samples) = Case::new(&test, post).measure(budget);
+            let case = Case::new(&test, post);
+            let (passed, (gas, status, median, best, samples)) = match threshold {
+                Some(threshold) => {
+                    let engine: &'static Engine = Box::leak(Box::new(Engine::new(256 << 20, threshold).unwrap()));
+                    let natives = Compiled { inner: NoNatives, engine: Some(engine) };
+                    let measured = (run_post(&test, post, 0, &natives).passed, case.measure(budget, &natives));
+                    let tally = engine.tally();
+                    eprintln!("{}\t{} contracts, {} traces, {} bytes, {} refused, {} us", stem, tally.contracts, tally.traces, tally.bytes, tally.refused, tally.nanos / 1000);
+                    measured
+                }
+                None => (run_post(&test, post, 0, &NoNatives).passed, case.measure(budget, &NoNatives)),
+            };
+            let checked = if passed { "ok" } else { "differs" };
             println!("{}\t{}\t{}\t{:?}\t{}\t{:.1}\t{:.1}\t{}", stem, name, checked, status, gas, median, best, samples);
         }
     }

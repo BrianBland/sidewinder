@@ -2,10 +2,10 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 70 of 76 crates
+## Memory safety: proved, for 71 of 78 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour, whatever input it is given.
 - That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
-- Six crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store and the state-root engine, so the proofs do not cover how state is stored.
+- Seven crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine and the part of the JIT that runs compiled code, so the proofs do not cover how state is stored, nor anything the JIT's machine code does.
 - `sys` proves its wrappers over `std::os::linux` with one `.antt` file.
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 

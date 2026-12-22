@@ -16,6 +16,35 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    pub fn count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn rank(&self, pc: usize) -> Option<u32> {
+        let word = *self.starts.get(pc >> 6)?;
+        let bit = 1u64 << ((pc & 63) as u32);
+        if (word & bit) == 0 {
+            return None;
+        }
+        Some(self.ranks[pc >> 6] + (word & (bit - 1)).count_ones())
+    }
+
+    pub fn start_of(&self, rank: u32) -> Option<usize> {
+        let word_index = self.ranks.partition_point(|first| *first <= rank).checked_sub(1)?;
+        let mut word = self.starts[word_index];
+        let mut skip = rank - self.ranks[word_index];
+        while skip > 0 && word != 0 {
+            word &= word - 1;
+            skip -= 1;
+        }
+        if word == 0 { None } else { Some(word_index * 64 + word.trailing_zeros() as usize) }
+    }
+
+    pub fn is_jump_target(&self, pc: usize) -> bool {
+        (self.lookup(pc) & JUMPDEST_FLAG) != 0
+    }
+
     #[inline]
     pub fn lookup(&self, pc: usize) -> u64 {
         let word_index = pc >> 6;

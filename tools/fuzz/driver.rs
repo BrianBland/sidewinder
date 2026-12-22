@@ -1,8 +1,10 @@
 mod blocks;
 mod chain;
+mod compiled;
 mod network;
 mod serve;
 
+use forge::{Compiled, Engine};
 use fuzz_engine::{Meter, Shape, Target};
 
 #[global_allocator]
@@ -46,6 +48,7 @@ static TARGETS: &[Target] = &[
     items("derive-batch", 1, chain::derive_batch, chain::batch_seeds),
     Target { max_len: 2048, cpu_ms: 2000, ..bytes("precompiles", chain::precompile_calls, chain::precompile_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("evm", blocks::one_call, blocks::call_seeds) },
+    Target { peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("compiled", compiled::programs, compiled::program_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks", blocks::whole_blocks, blocks::block_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks-vault", blocks::shared_vault, blocks::vault_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("transfers", blocks::token_transfers, blocks::transfer_seeds) },

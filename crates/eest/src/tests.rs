@@ -20,10 +20,10 @@ fn embedded_fixture_posts_match_expected_roots() {
             };
             let mut entry: usize = 0;
             while entry < test.posts.len() {
-                let outcome = run_post(test, &test.posts[entry], 0);
+                let outcome = run_post(test, &test.posts[entry], 0, &evm::NoNatives);
                 assert!(outcome.passed, "{} case {} post {}", FIXTURES[index].0, at, entry);
                 for haze in 1..4 {
-                    let hazed = run_post(test, &test.posts[entry], haze);
+                    let hazed = run_post(test, &test.posts[entry], haze, &evm::NoNatives);
                     assert!(hazed.passed, "{} case {} post {} haze {}", FIXTURES[index].0, at, entry, haze);
                 }
                 if outcome.result.is_err() {
@@ -57,7 +57,7 @@ fn perturbed_pre_state_changes_the_root() {
         };
         let last = test.pre.len() - 1;
         test.pre[last].balance = test.pre[last].balance.add(U256::ONE);
-        let outcome = run_post(test, &test.posts[0], 0);
+        let outcome = run_post(test, &test.posts[0], 0, &evm::NoNatives);
         if !outcome.passed && outcome.state_root != test.posts[0].hash {
             detected += 1;
         }
@@ -93,7 +93,7 @@ fn tampered_signature_is_rejected() {
                 }
                 None => {}
             }
-            let outcome = run_post(test, &test.posts[0], 0);
+            let outcome = run_post(test, &test.posts[0], 0, &evm::NoNatives);
             assert!(outcome.result.is_err(), "{}", FIXTURES[index].0);
             checked += 1;
         }

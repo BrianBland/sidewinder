@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forge",
+    cc_deps = [],
+    const_eval = True,
+    crate_features = ["rattle"],
+    proved = False,
+    deps = ["@rattle//library/std", "//crates/evm", "//crates/jit", "//crates/sysraw", "//crates/u256"],
+)
+
+rattle_test(
+    name = "forge_test",
+    size = "small",
+    cc_deps = [],
+    crate = ":forge",
+    proved = False,
+)

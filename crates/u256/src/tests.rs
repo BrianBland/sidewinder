@@ -1,7 +1,9 @@
 use crate::mul_full;
+use crate::slot;
 use crate::vectors::*;
 use crate::U256;
 use crate::U512;
+use crate::{Divisor, Modulus};
 
 fn word(row: &[u64], at: usize) -> U256 {
     U256([row[at], row[at + 1], row[at + 2], row[at + 3]])
@@ -121,6 +123,8 @@ fn div_and_rem_match_limb_edge_vectors() {
         assert!(same(remainder, word(row, DIVISION_REM)));
         assert!(same(a.div(b), word(row, DIVISION_DIV)));
         assert!(same(a.rem(b), word(row, DIVISION_REM)));
+        let known = Divisor::new(b);
+        assert_eq!((a.div_by(&known), a.rem_by(&known)), (quotient, remainder));
         index += 1;
     }
 }
@@ -202,6 +206,7 @@ fn mulmod_matches_vectors() {
         let b = word(row, MODULAR_B);
         let m = word(row, MODULAR_M);
         assert!(same(a.mulmod(b, m), word(row, MODULAR_MULMOD)));
+        assert!(same(Modulus::new(m).mulmod(a, b), word(row, MODULAR_MULMOD)));
         index += 1;
     }
 }
@@ -334,6 +339,94 @@ fn hex_text_matches_vectors() {
     index = 0;
     while index < REJECTED_HEX_COUNT {
         assert!(U256::from_hex_str(REJECTED_HEX[index]).is_none());
+        index += 1;
+    }
+}
+
+#[test]
+fn slot_kernels_match_the_plain_operations() {
+    let mut index = 0usize;
+    while index < ARITH_COUNT {
+        let row = &ARITH[index];
+        let value = word(row, ARITH_A);
+        let mut held = word(row, ARITH_B);
+        slot::put(&mut held, value);
+        assert!(same(held, value));
+        assert!(slot::is_zero(&held) == value.is_zero());
+        let mut bytes = [0u8; 32];
+        slot::get_be(&held, &mut bytes);
+        assert!(same(U256::from_be_bytes(&bytes), value));
+        slot::put_be(&mut held, &bytes);
+        assert!(same(held, value));
+        let mut count = 0usize;
+        while count <= 32 {
+            slot::put_be_prefix(&mut held, &bytes, count);
+            assert!(same(held, value.shr_bits(((32 - count) * 8) as u32)));
+            count += 1;
+        }
+        let mut bits = 0u32;
+        while bits < 256 {
+            let mut left = value;
+            slot::shl(&mut left, bits as u8);
+            assert!(same(left, value.shl_bits(bits)));
+            let mut right = value;
+            slot::shr(&mut right, bits as u8);
+            assert!(same(right, value.shr_bits(bits)));
+            let mut signed = value;
+            slot::sar(&mut signed, bits as u8);
+            assert!(same(signed, value.sar_bits(bits)));
+            bits += 1;
+        }
+        slot::put_low(&mut held, value.0[1]);
+        assert!(same(held, U256::from_u64(value.0[1])));
+        index += 1;
+    }
+}
+
+fn edge_limb(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    match *state >> 61 {
+        0 => 0,
+        1 => u64::MAX,
+        2 => 1u64 << (*state & 63),
+        3 => (1u64 << (*state & 63)).wrapping_sub(1),
+        4 => u64::MAX - (*state & 3),
+        _ => state.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    }
+}
+
+fn edge_word(state: &mut u64) -> U256 {
+    U256([edge_limb(state), edge_limb(state), edge_limb(state), edge_limb(state)])
+}
+
+#[test]
+fn division_undoes_multiplication_on_edge_limbs() {
+    let mut state = 0x6a09_e667_f3bc_c908u64;
+    let mut index = 0usize;
+    while index < 200_000 {
+        let (a, b) = (edge_word(&mut state), edge_word(&mut state));
+        let (quotient, remainder) = a.div_rem(b);
+        if !b.is_zero() {
+            let [q, r, s, t, u, v, w, x] = quotient.mul_full(b).0;
+            assert_eq!([u, v, w, x], [0; 4]);
+            assert_eq!(U256([q, r, s, t]).overflowing_add(remainder), (a, false));
+            assert!(remainder.lt(b));
+        }
+        let known = Divisor::new(b);
+        assert_eq!((a.div_by(&known), a.rem_by(&known)), (quotient, remainder));
+        index += 1;
+    }
+}
+
+#[test]
+fn both_ways_to_multiply_modulo_agree_on_edge_limbs() {
+    let mut state = 0xbb67_ae85_84ca_a73bu64;
+    let mut index = 0usize;
+    while index < 200_000 {
+        let (a, b, m) = (edge_word(&mut state), edge_word(&mut state), edge_word(&mut state));
+        assert_eq!(Modulus::new(m).mulmod(a, b), a.mulmod(b, m));
         index += 1;
     }
 }

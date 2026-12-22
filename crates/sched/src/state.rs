@@ -6,13 +6,17 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::Bytecode;
 use evm::Database;
+use evm::Desk;
 use evm::Env;
+use evm::Flight;
 use evm::FrozenCode;
 use evm::Journal;
+use evm::Landing;
 use evm::NativeCall;
 use evm::NativeResult;
 use evm::NativeSet;
 use evm::PrecompileResult;
+use evm::Script;
 use evm::Spec;
 use evm::Vision;
 use evm::B256;
@@ -110,6 +114,18 @@ pub struct SharedLane<'a, N> {
 }
 
 impl<'a, N: NativeSet> NativeSet for SharedLane<'a, N> {
+    const COMPILES: bool = N::COMPILES;
+
+    #[inline]
+    fn ready(&self, script: &Script, cell: u32) -> bool {
+        self.natives.ready(script, cell)
+    }
+
+    #[inline]
+    fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
+        self.natives.fly(flight, desk)
+    }
+
     fn contains(&self, address: &Address) -> bool {
         self.natives.contains(address)
     }
@@ -163,6 +179,18 @@ pub struct OwnedNatives<N> {
 }
 
 impl<N: NativeSet> NativeSet for OwnedNatives<N> {
+    const COMPILES: bool = N::COMPILES;
+
+    #[inline]
+    fn ready(&self, script: &Script, cell: u32) -> bool {
+        self.natives.ready(script, cell)
+    }
+
+    #[inline]
+    fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
+        self.natives.fly(flight, desk)
+    }
+
     fn contains(&self, address: &Address) -> bool {
         self.natives.contains(address)
     }

@@ -1,5 +1,8 @@
 mod many;
 mod permutation;
+mod plain;
+#[cfg(not(feature = "rattle"))]
+mod single;
 #[cfg(not(feature = "rattle"))]
 mod wide;
 #[cfg(feature = "rattle")]
@@ -8,6 +11,8 @@ mod narrow;
 use crate::wide as group;
 #[cfg(feature = "rattle")]
 use crate::narrow as group;
+#[cfg(feature = "rattle")]
+use crate::plain as single;
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +20,12 @@ mod tests;
 mod vectors;
 
 pub use crate::many::keccak256_many;
+#[cfg(feature = "rattle")]
 pub use crate::permutation::keccak_f1600;
+#[cfg(not(feature = "rattle"))]
+pub use crate::single::keccak_f1600;
+
+use crate::plain::{absorb_blocks, absorb_remainder, finish};
 
 const RATE: usize = 136;
 const RATE_LANES: usize = 17;
@@ -69,115 +79,44 @@ fn absorb_byte(state: &mut [u64; 25], position: usize, byte: u8) {
     state[position >> 3] ^= (byte as u64) << shift;
 }
 
-fn absorb_block(state: &mut [u64; 25], data: &[u8], at: usize) {
-    let mut lane = 0;
-    while lane < RATE_LANES {
-        state[lane] ^= load_lane(data, at + lane * 8);
-        lane += 1;
-    }
-    keccak_f1600(state);
-}
-
-fn absorb_blocks(state: &mut [u64; 25], data: &[u8], start: usize) -> usize {
-    let length = data.len();
-    let mut at = start;
-    while length - at >= RATE {
-        absorb_block(state, data, at);
-        at += RATE;
-    }
-    at
-}
-
-fn absorb_remainder(state: &mut [u64; 25], data: &[u8], start: usize) -> usize {
-    let length = data.len();
-    let mut at = start;
-    let mut lane = 0;
-    while length - at >= 8 {
-        state[lane] ^= load_lane(data, at);
-        lane += 1;
-        at += 8;
-    }
-    let mut position = lane * 8;
-    while at < length {
-        absorb_byte(state, position, data[at]);
-        position += 1;
-        at += 1;
-    }
-    position
-}
-
-fn finish(state: &mut [u64; 25], position: usize) -> [u8; 32] {
-    absorb_byte(state, position, DOMAIN_BYTE);
-    state[FINAL_LANE] ^= FINAL_BIT;
-    keccak_f1600(state);
-    squeeze(state)
-}
-
-fn squeeze(state: &[u64; 25]) -> [u8; 32] {
-    let mut digest = [0u8; 32];
-    let mut lane = 0;
-    while lane < 4 {
-        let bytes = state[lane].to_le_bytes();
-        let mut index = 0;
-        while index < 8 {
-            digest[lane * 8 + index] = bytes[index];
-            index += 1;
-        }
-        lane += 1;
-    }
-    digest
-}
-
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut state = [0u64; 25];
-    let at = absorb_blocks(&mut state, data, 0);
-    let position = absorb_remainder(&mut state, data, at);
-    finish(&mut state, position)
+    if let Some(pair) = whole::<64>(data) {
+        return keccak256_64(pair);
+    }
+    if let Some(word) = whole::<32>(data) {
+        return keccak256_32(word);
+    }
+    single::keccak256(data)
+}
+
+fn whole<const N: usize>(data: &[u8]) -> Option<&[u8; N]> {
+    if data.len() == N { data.first_chunk::<N>() } else { None }
 }
 
 pub fn keccak256_20(data: &[u8; 20]) -> [u8; 32] {
     let bytes = data.as_slice();
-    let mut state = [0u64; 25];
-    state[0] = load_lane(bytes, 0);
-    state[1] = load_lane(bytes, 8);
-    state[2] = (bytes[16] as u64)
-        | ((bytes[17] as u64) << 8)
-        | ((bytes[18] as u64) << 16)
-        | ((bytes[19] as u64) << 24)
-        | ((DOMAIN_BYTE as u64) << 32);
-    state[FINAL_LANE] = FINAL_BIT;
-    keccak_f1600(&mut state);
-    squeeze(&state)
+    let last = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    single::keccak256_words(&[load_lane(bytes, 0), load_lane(bytes, 8)], (last as u64) | ((DOMAIN_BYTE as u64) << 32))
 }
 
 pub fn keccak256_32(data: &[u8; 32]) -> [u8; 32] {
     let bytes = data.as_slice();
-    let mut state = [0u64; 25];
-    state[0] = load_lane(bytes, 0);
-    state[1] = load_lane(bytes, 8);
-    state[2] = load_lane(bytes, 16);
-    state[3] = load_lane(bytes, 24);
-    state[4] = DOMAIN_BYTE as u64;
-    state[FINAL_LANE] = FINAL_BIT;
-    keccak_f1600(&mut state);
-    squeeze(&state)
+    single::keccak256_words(&[load_lane(bytes, 0), load_lane(bytes, 8), load_lane(bytes, 16), load_lane(bytes, 24)], DOMAIN_BYTE as u64)
 }
 
 pub fn keccak256_64(data: &[u8; 64]) -> [u8; 32] {
     let bytes = data.as_slice();
-    let mut state = [0u64; 25];
-    state[0] = load_lane(bytes, 0);
-    state[1] = load_lane(bytes, 8);
-    state[2] = load_lane(bytes, 16);
-    state[3] = load_lane(bytes, 24);
-    state[4] = load_lane(bytes, 32);
-    state[5] = load_lane(bytes, 40);
-    state[6] = load_lane(bytes, 48);
-    state[7] = load_lane(bytes, 56);
-    state[8] = DOMAIN_BYTE as u64;
-    state[FINAL_LANE] = FINAL_BIT;
-    keccak_f1600(&mut state);
-    squeeze(&state)
+    let words = [
+        load_lane(bytes, 0),
+        load_lane(bytes, 8),
+        load_lane(bytes, 16),
+        load_lane(bytes, 24),
+        load_lane(bytes, 32),
+        load_lane(bytes, 40),
+        load_lane(bytes, 48),
+        load_lane(bytes, 56),
+    ];
+    single::keccak256_words(&words, DOMAIN_BYTE as u64)
 }
 
 pub fn keccak256_batch(inputs: &[&[u8]], out: &mut [[u8; 32]]) {

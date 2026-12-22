@@ -2,6 +2,8 @@ use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use eest::{decode_fixture_file, explain_state, run_post, ForkName, PostEntry, StateTest};
+use evm::NoNatives;
+use forge::{Compiled, Engine};
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2 + 2);
@@ -12,8 +14,11 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64) -> (bool, String) {
-    let outcome = run_post(test, post, haze);
+fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine: Option<&'static Engine>) -> (bool, String) {
+    let outcome = match engine {
+        Some(engine) => run_post(test, post, haze, &Compiled { inner: NoNatives, engine: Some(engine) }),
+        None => run_post(test, post, haze, &NoNatives),
+    };
     let mut detail = String::new();
     match &outcome.result {
         Ok(receipt) => {
@@ -46,6 +51,7 @@ fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64) -> (boo
 fn main() {
     let mut explain = false;
     let mut haze: u64 = 0;
+    let mut engine: Option<&'static Engine> = None;
     let mut only: Option<String> = None;
     let mut fork_filter: Option<ForkName> = None;
     let mut files: Vec<String> = Vec::new();
@@ -55,6 +61,9 @@ fn main() {
             explain = true;
         } else if arg == "--haze" {
             haze = args.next().and_then(|seed| seed.parse().ok()).unwrap();
+        } else if arg == "--jit" {
+            let threshold = args.next().and_then(|text| text.parse().ok()).unwrap();
+            engine = Engine::new(512 << 20, threshold).map(|engine| &*Box::leak(Box::new(engine)));
         } else if arg == "--only" {
             only = args.next();
         } else if arg == "--fork" {
@@ -106,7 +115,7 @@ fn main() {
                         continue;
                     }
                 }
-                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(test, post, explain, haze)));
+                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(test, post, explain, haze, engine)));
                 let (passed, detail) = match attempt {
                     Ok(found) => found,
                     Err(payload) => {

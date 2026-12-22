@@ -7,4 +7,7 @@ if [ ! -d "$fixtures" ]; then
   exit 0
 fi
 work=${SW_EEST_DIR:-${SW_RUSTC_DIR:-/tmp/sw-eest}-eest}
-python3 "$here/tools/eest/run.py" --fixtures "$fixtures" --work "$work" --out "$work/out" 2>&1 | grep -E "^(files|fork|total|failures|eest)"
+for tier in 0 1; do
+  echo "eest: jit $tier"
+  python3 "$here/tools/eest/run.py" --fixtures "$fixtures" --work "$work" --out "$work/out" --jit "$tier" 2>&1 | grep -E "^(files|fork|total|failures|eest)"
+done

@@ -620,7 +620,7 @@ fn run_script(journal: &mut crate::Journal<crate::InMemoryDb>) -> (Vec<StoreSeen
     seen.push(store_seen(journal.trace_store(account, keys[4], e.add(U256::ONE), te), e.add(U256::ONE)));
     let mut finals = [U256::ZERO; 5];
     for at in 0..5 {
-        let position = journal.account(account).slot_index[&keys[at].0] as usize;
+        let position = journal.held_slot(account, keys[at]).unwrap();
         finals[at] = journal.account(account).slots[position].present;
     }
     (seen, e, finals)

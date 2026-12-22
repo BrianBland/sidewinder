@@ -1,8 +1,11 @@
 use std::rc::Rc;
-use u256::U256;
+use std::sync::atomic::{AtomicU32, Ordering};
+use u256::{slot, U256};
 
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::branch::observe;
+use crate::desk::Desk;
+use crate::flight::{Flight, Script, Touch};
 use crate::gas::{
     memory_cost, sstore_cost, sstore_refund, word_count, CALL_STIPEND, CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD,
     COPY_WORD, EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, MEMORY_LIMIT, NEW_ACCOUNT, SSTORE_SENTRY,
@@ -82,8 +85,18 @@ macro_rules! enter_at {
     }};
 }
 
+macro_rules! open {
+    ($compiled:ident, $opening:ident, $gas:ident, $sp:ident, $pc:ident, $blocks:ident) => {{
+        if $compiled {
+            $opening = true;
+            continue;
+        }
+        enter_at!($gas, $sp, $pc, $blocks);
+    }};
+}
+
 macro_rules! jump {
-    ($gas:ident, $sp:ident, $pc:ident, $blocks:ident, $target:expr) => {{
+    ($compiled:ident, $opening:ident, $gas:ident, $sp:ident, $pc:ident, $blocks:ident, $target:expr) => {{
         let target: U256 = $target;
         if !target.fits_u64() {
             return Step::Halt(HaltReason::InvalidJump);
@@ -92,6 +105,11 @@ macro_rules! jump {
         let landed: u64 = $blocks.lookup(destination);
         if (landed & JUMPDEST_FLAG) == 0 {
             return Step::Halt(HaltReason::InvalidJump);
+        }
+        if $compiled {
+            $pc = destination;
+            $opening = true;
+            continue;
         }
         enter!($gas, $sp, landed);
         $pc = destination.wrapping_add(1);
@@ -107,6 +125,37 @@ macro_rules! binary {
     }};
 }
 
+macro_rules! compare {
+    ($stack:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
+        let $a = peek($stack, $sp, 1);
+        let $b = peek($stack, $sp, 2);
+        poke_low($stack, $sp, 2, $value as u64);
+        $sp = $sp.wrapping_sub(1);
+    }};
+}
+
+macro_rules! blend {
+    ($stack:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
+        let $a = peek($stack, $sp, 1);
+        let $b = peek($stack, $sp, 2);
+        place!($stack, $sp, 2) = $value;
+        $sp = $sp.wrapping_sub(1);
+    }};
+}
+
+macro_rules! shift {
+    ($stack:ident, $sp:ident, $kernel:path, $beyond:expr) => {{
+        let amount = peek($stack, $sp, 1);
+        let target = &mut place!($stack, $sp, 2);
+        if (amount.0[0] >> 8) | amount.0[1] | amount.0[2] | amount.0[3] == 0 {
+            $kernel(target, amount.0[0] as u8);
+        } else {
+            *target = $beyond(*target);
+        }
+        $sp = $sp.wrapping_sub(1);
+    }};
+}
+
 macro_rules! unary {
     ($stack:ident, $sp:ident, $a:ident, $value:expr) => {{
         let $a = peek($stack, $sp, 1);
@@ -118,6 +167,14 @@ macro_rules! push {
     ($stack:ident, $sp:ident, $value:expr) => {{
         let pushed: U256 = $value;
         poke($stack, $sp, 0, pushed);
+        $sp = $sp.wrapping_add(1);
+    }};
+}
+
+macro_rules! push_low {
+    ($stack:ident, $sp:ident, $value:expr) => {{
+        let pushed: u64 = $value;
+        poke_low($stack, $sp, 0, pushed);
         $sp = $sp.wrapping_add(1);
     }};
 }
@@ -176,12 +233,26 @@ fn peek(stack: &[U256; 1024], sp: usize, depth: usize) -> U256 {
 
 #[inline]
 fn poke(stack: &mut [U256; 1024], sp: usize, depth: usize, value: U256) {
-    stack[sp.wrapping_sub(depth) & STACK_MASK] = value;
+    slot::put(&mut stack[sp.wrapping_sub(depth) & STACK_MASK], value);
 }
 
 #[inline]
-fn bool_word(flag: bool) -> U256 {
-    U256([flag as u64, 0, 0, 0])
+fn poke_low(stack: &mut [U256; 1024], sp: usize, depth: usize, value: u64) {
+    slot::put_low(&mut stack[sp.wrapping_sub(depth) & STACK_MASK], value);
+}
+
+#[inline]
+fn window(bytes: &[u8], at: usize) -> &[u8; 32] {
+    match bytes[at..at + 32].first_chunk::<32>() {
+        Some(window) => window,
+        None => &[0u8; 32],
+    }
+}
+
+macro_rules! place {
+    ($stack:ident, $sp:expr, $depth:expr) => {
+        $stack[$sp.wrapping_sub($depth) & STACK_MASK]
+    };
 }
 
 fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<u64> {
@@ -246,8 +317,13 @@ fn load_be(code: &[u8], at: usize) -> u64 {
 }
 
 #[inline]
+fn push_low(code: &[u8], at: usize, count: usize) -> u64 {
+    load_be(code, at) >> (((8 - count) * 8) as u32)
+}
+
+#[inline]
 pub(crate) fn push_small(code: &[u8], at: usize, count: usize) -> U256 {
-    U256([load_be(code, at) >> (((8 - count) * 8) as u32), 0, 0, 0])
+    U256([push_low(code, at, count), 0, 0, 0])
 }
 
 pub(crate) fn push_wide(code: &[u8], at: usize, count: usize) -> U256 {
@@ -300,8 +376,59 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     let mut pc = frame.pc;
     let mut sp = frame.sp;
     let mut gas = frame.gas;
-    enter_at!(gas, sp, pc, blocks);
+    let compiled = N::COMPILES && !LEARN && code_handle.native(spec.fork).is_some();
+    let spare = AtomicU32::new(0);
+    let script = Script {
+        handle: code_handle.native(spec.fork).unwrap_or(&spare),
+        code,
+        len: code_handle.len(),
+        blocks,
+        clz: spec.eip7939_clz,
+    };
+    let mut flying: u32 = 0;
+    let mut resuming: u32 = 0;
+    let mut opening = true;
     loop {
+        if N::COMPILES && resuming != 0 {
+            if natives.ready(&script, resuming) {
+                flying = resuming;
+            }
+            resuming = 0;
+        }
+        if opening {
+            opening = false;
+            if compiled {
+                if let Some(rank) = blocks.rank(pc) {
+                    if natives.ready(&script, rank + 1) {
+                        flying = rank + 1;
+                    }
+                }
+            }
+            if flying == 0 {
+                enter_at!(gas, sp, pc, blocks);
+            }
+        }
+        if N::COMPILES && flying != 0 {
+            let flight = Flight { handle: script.handle.load(Ordering::Relaxed), cell: flying, sp, stack: &mut *stack };
+            let mut desk = Desk { journal: &mut *journal, frame: &mut *frame, memory: &mut *memory, return_data, env, gas, out: U256::ZERO };
+            flying = 0;
+            if let Some(landing) = natives.fly(flight, &mut desk) {
+                pc = landing.pc;
+                sp = landing.sp;
+                gas = landing.gas;
+                resuming = landing.next;
+                match landing.touch {
+                    Touch::Op => {}
+                    Touch::Block => enter_at!(gas, sp, pc, blocks),
+                    Touch::Miss => {
+                        opening = true;
+                        continue;
+                    }
+                    Touch::BadJump => return Step::Halt(HaltReason::InvalidJump),
+                    Touch::Broke => return Step::Halt(HaltReason::OutOfGas),
+                }
+            }
+        }
         let op = code[pc];
         pc = pc.wrapping_add(1);
         match op {
@@ -336,20 +463,23 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 sp = sp.wrapping_sub(1);
             }
             0x0b => binary!(stack, sp, byte_index, value, value.signextend(byte_index)),
-            0x10 => binary!(stack, sp, a, b, bool_word(a.lt(b))),
-            0x11 => binary!(stack, sp, a, b, bool_word(b.lt(a))),
-            0x12 => binary!(stack, sp, a, b, bool_word(a.slt(b))),
-            0x13 => binary!(stack, sp, a, b, bool_word(a.sgt(b))),
-            0x14 => binary!(stack, sp, a, b, bool_word(a == b)),
-            0x15 => unary!(stack, sp, a, bool_word(a.is_zero())),
-            0x16 => binary!(stack, sp, a, b, a.and(b)),
-            0x17 => binary!(stack, sp, a, b, a.or(b)),
-            0x18 => binary!(stack, sp, a, b, a.xor(b)),
-            0x19 => unary!(stack, sp, a, a.not()),
+            0x10 => compare!(stack, sp, a, b, a.lt(b)),
+            0x11 => compare!(stack, sp, a, b, b.lt(a)),
+            0x12 => compare!(stack, sp, a, b, a.slt(b)),
+            0x13 => compare!(stack, sp, a, b, a.sgt(b)),
+            0x14 => compare!(stack, sp, a, b, a == b),
+            0x15 => {
+                let target = &mut place!(stack, sp, 1);
+                slot::put_low(target, slot::is_zero(target) as u64);
+            }
+            0x16 => blend!(stack, sp, a, b, a.and(b)),
+            0x17 => blend!(stack, sp, a, b, a.or(b)),
+            0x18 => blend!(stack, sp, a, b, a.xor(b)),
+            0x19 => place!(stack, sp, 1) = place!(stack, sp, 1).not(),
             0x1a => binary!(stack, sp, index, value, value.byte(index)),
-            0x1b => binary!(stack, sp, amount, value, value.shl(amount)),
-            0x1c => binary!(stack, sp, amount, value, value.shr(amount)),
-            0x1d => binary!(stack, sp, amount, value, value.sar(amount)),
+            0x1b => shift!(stack, sp, slot::shl, |_| U256::ZERO),
+            0x1c => shift!(stack, sp, slot::shr, |_| U256::ZERO),
+            0x1d => shift!(stack, sp, slot::sar, |value: U256| value.sar_bits(256)),
             0x1e => {
                 if !spec.eip7939_clz {
                     return Step::Halt(HaltReason::InvalidOpcode);
@@ -380,7 +510,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 let index = peek(stack, sp, 1);
                 poke(stack, sp, 1, calldata_word(memory.as_slice(), frame.input_offset, frame.input_len, index));
             }
-            0x36 => push!(stack, sp, U256::from_u64(frame.input_len as u64)),
+            0x36 => push_low!(stack, sp, frame.input_len as u64),
             0x37 => {
                 let source_offset = peek(stack, sp, 2);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 3));
@@ -388,7 +518,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 copy_padded_within(memory, start, len, frame.input_offset, frame.input_len, source_offset);
                 sp = sp.wrapping_sub(3);
             }
-            0x38 => push!(stack, sp, U256::from_u64(code_handle.len() as u64)),
+            0x38 => push_low!(stack, sp, code_handle.len() as u64),
             0x39 => {
                 let source_offset = peek(stack, sp, 2);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 3));
@@ -421,7 +551,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                     leave!(frame, pc, sp, gas, Step::Resume);
                 }
             }
-            0x3d => push!(stack, sp, U256::from_u64(return_data.len() as u64)),
+            0x3d => push_low!(stack, sp, return_data.len() as u64),
             0x3e => {
                 let source_offset = peek(stack, sp, 2);
                 let requested = peek(stack, sp, 3);
@@ -471,11 +601,11 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
             }
             0x42 => {
                 journal.note_env(ENV_TIMESTAMP);
-                push!(stack, sp, U256::from_u64(env.block.timestamp));
+                push_low!(stack, sp, env.block.timestamp);
             }
             0x43 => {
                 journal.note_env(ENV_NUMBER);
-                push!(stack, sp, U256::from_u64(env.block.number));
+                push_low!(stack, sp, env.block.number);
             }
             0x44 => {
                 journal.note_env(ENV_PREVRANDAO);
@@ -483,9 +613,9 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
             }
             0x45 => {
                 journal.note_env(ENV_GAS_LIMIT);
-                push!(stack, sp, U256::from_u64(env.block.gas_limit));
+                push_low!(stack, sp, env.block.gas_limit);
             }
-            0x46 => push!(stack, sp, U256::from_u64(env.chain_id)),
+            0x46 => push_low!(stack, sp, env.chain_id),
             0x47 => push!(stack, sp, journal.balance(frame.account)),
             0x48 => push!(stack, sp, env.block.basefee),
             0x49 => {
@@ -505,13 +635,14 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
             }
             0x51 => {
                 let start = word_region!(gas, memory, memory_base, peek(stack, sp, 1));
-                poke(stack, sp, 1, U256::from_be_slice(&memory[start..start + 32]));
+                slot::put_be(&mut place!(stack, sp, 1), window(memory.as_slice(), start));
             }
             0x52 => {
-                let value = peek(stack, sp, 2);
                 let start = word_region!(gas, memory, memory_base, peek(stack, sp, 1));
-                let bytes = value.to_be_bytes();
-                memory[start..start + 32].copy_from_slice(bytes.as_slice());
+                match memory[start..start + 32].first_chunk_mut::<32>() {
+                    Some(bytes) => slot::get_be(&place!(stack, sp, 2), bytes),
+                    None => {}
+                }
                 sp = sp.wrapping_sub(2);
             }
             0x53 => {
@@ -567,12 +698,12 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 if stalled {
                     leave!(frame, pc, sp, gas, Step::Resume);
                 }
-                enter_at!(gas, sp, pc, blocks);
+                open!(compiled, opening, gas, sp, pc, blocks);
             }
             0x56 => {
                 let target = peek(stack, sp, 1);
                 sp = sp.wrapping_sub(1);
-                jump!(gas, sp, pc, blocks, target);
+                jump!(compiled, opening, gas, sp, pc, blocks, target);
             }
             0x57 => {
                 let target = peek(stack, sp, 1);
@@ -582,20 +713,20 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                     observe(code_handle.identity(), pc.wrapping_sub(1), !condition.is_zero());
                 }
                 if condition.is_zero() {
-                    enter_at!(gas, sp, pc, blocks);
+                    open!(compiled, opening, gas, sp, pc, blocks);
                 } else {
-                    jump!(gas, sp, pc, blocks, target);
+                    jump!(compiled, opening, gas, sp, pc, blocks, target);
                 }
             }
-            0x58 => push!(stack, sp, U256::from_u64(pc.wrapping_sub(1) as u64)),
-            0x59 => push!(stack, sp, U256::from_u64((memory.len() - memory_base) as u64)),
+            0x58 => push_low!(stack, sp, pc.wrapping_sub(1) as u64),
+            0x59 => push_low!(stack, sp, (memory.len() - memory_base) as u64),
             0x5a => {
-                push!(stack, sp, U256::from_u64(gas));
-                enter_at!(gas, sp, pc, blocks);
+                push_low!(stack, sp, gas);
+                open!(compiled, opening, gas, sp, pc, blocks);
             }
             0x5b => {
                 pc = pc.wrapping_sub(1);
-                enter_at!(gas, sp, pc, blocks);
+                open!(compiled, opening, gas, sp, pc, blocks);
             }
             0x5c => {
                 let key = peek(stack, sp, 1);
@@ -625,31 +756,33 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 }
                 sp = sp.wrapping_sub(3);
             }
-            0x5f => push!(stack, sp, U256::ZERO),
+            0x5f => push_low!(stack, sp, 0),
             0x60 => {
-                push!(stack, sp, U256([code[pc] as u64, 0, 0, 0]));
+                push_low!(stack, sp, code[pc] as u64);
                 pc = pc.wrapping_add(1);
             }
             0x61..=0x67 => {
                 let count = (op - 0x5f) as usize;
-                push!(stack, sp, push_small(code, pc, count));
+                push_low!(stack, sp, push_low(code, pc, count));
                 pc = pc.wrapping_add(count);
             }
             0x68..=0x7f => {
                 let count = (op - 0x5f) as usize;
-                push!(stack, sp, push_wide(code, pc, count));
+                slot::put_be_prefix(&mut place!(stack, sp, 0), window(code, pc), count);
+                sp = sp.wrapping_add(1);
                 pc = pc.wrapping_add(count);
             }
             0x80..=0x8f => {
                 let depth = (op - 0x7f) as usize;
-                push!(stack, sp, peek(stack, sp, depth));
+                place!(stack, sp, 0) = place!(stack, sp, depth);
+                sp = sp.wrapping_add(1);
             }
             0x90..=0x9f => {
                 let depth = (op - 0x8e) as usize;
                 let upper = peek(stack, sp, 1);
                 let lower = peek(stack, sp, depth);
-                poke(stack, sp, 1, lower);
-                poke(stack, sp, depth, upper);
+                place!(stack, sp, 1) = lower;
+                place!(stack, sp, depth) = upper;
             }
             0xa0..=0xa4 => {
                 if frame.is_static {

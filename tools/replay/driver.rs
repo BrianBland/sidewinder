@@ -417,7 +417,7 @@ impl NativeSet for PlainNatives {
 fn serial_reference(
     config: &chainspec::ChainConfig,
     state: &SharedState,
-    natives: &PlainNatives,
+    natives: &forge::Compiled<PlainNatives>,
     input: &BlockInput,
 ) -> Result<(executor::BlockOutput, u32), String> {
     let l1_info = if input.transactions.is_empty() {
@@ -489,7 +489,11 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     };
     let chain_id: u64 = header[8].parse().unwrap();
     let config = chainspec::chain_config_by_id(chain_id).unwrap();
-    let natives = PlainNatives { inner: native::BaseNatives::for_chain(config, input.timestamp) };
+    let engine: Option<&'static forge::Engine> = match std::env::var("SW_REPLAY_JIT").ok().and_then(|text| text.parse().ok()) {
+        Some(threshold) => forge::Engine::new(256 << 20, threshold).map(|engine| &*Box::leak(Box::new(engine))),
+        None => None,
+    };
+    let natives = forge::Compiled { inner: PlainNatives { inner: native::BaseNatives::for_chain(config, input.timestamp) }, engine };
     let lanes = sched::SharedNatives { natives: &natives };
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());

@@ -3,7 +3,7 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 76 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 78 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
@@ -46,7 +46,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 | curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
 | chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
-| execution | `evm`, `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
+| execution | `evm`, `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
 | state | `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
@@ -59,18 +59,20 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 ## Correctness
 What stands behind the claim that blocks are executed correctly, strongest first:
 1. Every block followed or synced must reproduce its header: state root, receipts root, bloom and gas. A difference stops the node.
-2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full, and run in the gate when the fixtures are present (`tools/eest`).
+2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full, interpreted and compiled, and run in the gate when the fixtures are present (`tools/eest`).
 3. The speculative and runahead paths are compared with plain serial execution on captured mainnet blocks (`tools/replay`), with random read delays.
 4. The engine paths are compared with a second node's answers over captured payloads, including reorgs (`tools/engine`).
 5. Following with `--l1`, every block the sequencer signed is compared with what L1 says it must be, and drills force the node to unwind and rebuild blocks from L1 and to find its way back from blocks of its own making (docs/NODE.md).
-6. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
-7. Unit tests with vectors generated from reference implementations.
-8. Memory-safety proofs for 70 of the 76 crates (docs/PROOFS.md).
+6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
+7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
+8. Unit tests with vectors generated from reference implementations.
+9. Memory-safety proofs for 71 of the 78 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Every commit on main has passed it.
 
 ## Not there yet
 - L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, following handles no reorgs beyond choosing among competing candidates.
 - No RPC while following from gossip; no `eth_getLogs`, `eth_getProof`, historical state or websockets.
-- No JIT (docs/JIT.md is a design), no metrics endpoint, no packaged binary.
+- The JIT is off unless asked for (`--jit N`), and keeps nothing between runs.
+- No metrics endpoint, no packaged binary.
 - One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.
