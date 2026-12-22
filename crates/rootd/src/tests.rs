@@ -602,8 +602,15 @@ fn hinted_touches_load_every_page_the_root_reads() {
             for change in changes.slots.iter() {
                 touches.push((change.account_key, Some(change.slot_key)));
             }
+            let settled = harness.store.stats().settle_nanos;
             harness.state.hint(&mut harness.store, touches.as_slice());
-            while harness.store.prefetch_poll(true).unwrap() > 0 {}
+            assert!(harness.state.unreached() > 0);
+            while harness.store.reads_inflight() > 0 {
+                harness.store.prefetch_poll(true).unwrap();
+                harness.state.hint(&mut harness.store, &[]);
+            }
+            assert_eq!(harness.state.unreached(), 0);
+            assert_eq!(harness.store.stats().settle_nanos, settled);
             assert!(harness.state.stats().hinted_ranges > 0);
         }
         harness.commit(&mut changes);

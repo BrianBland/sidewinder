@@ -1884,7 +1884,32 @@ impl Store {
         Ok(page - first)
     }
 
+    fn missing_account_page(&mut self, account_key: Option<&[u8; 32]>) -> Result<Option<u64>, Error> {
+        let accounts = self.accounts;
+        match account_key {
+            Some(account_key) => match segment::probe(&mut self.pool, &accounts, account_key)? {
+                Probe::Need(page) => Ok(Some(page)),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    pub fn try_prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
+        if let Some(page) = self.missing_account_page(account_key)? {
+            return match self.pool.prefetch(page) {
+                Ok(()) | Err(Error::PoolFull) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
+        self.prefetch_range(account_key, start, end, limit)?;
+        Ok(true)
+    }
+
     pub fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
+        if self.missing_account_page(account_key)?.is_some() {
+            return Ok(false);
+        }
         let (first, past) = self.range_pages(account_key, start, end, limit)?;
         let view = self.pool.view();
         let mut page = first;

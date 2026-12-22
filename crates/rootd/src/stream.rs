@@ -360,8 +360,7 @@ impl RootState {
         changes.seal();
         if !self.stream.open {
             self.stream.begin();
-            self.hinted_slots.clear();
-            self.hinted_accounts.clear();
+            self.forget_hints();
         }
         self.stream.stats.feeds += 1;
         self.stream.take(store, changes)?;

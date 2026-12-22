@@ -24,7 +24,7 @@ use sched::Source;
 use u256::U256;
 
 pub struct CoilSource<'a> {
-    store: &'a mut Store,
+    pub(crate) store: &'a mut Store,
     hashes: &'a HashMap<u64, B256>,
     pub failure: Option<Error>,
     pub account_reads: u64,
@@ -76,7 +76,7 @@ impl<'a> CoilSource<'a> {
         if let Some(roots) = self.roots.as_mut() {
             self.store.take_touches(&mut self.touched);
             let end = self.touched.len().min(self.hinted.saturating_add(most));
-            if self.hinted < end {
+            if self.hinted < end || roots.unreached() > 0 {
                 roots.hint(self.store, &self.touched[self.hinted..end]);
                 self.hinted = end;
             }
@@ -208,7 +208,6 @@ impl<'a> Source for CoilSource<'a> {
             self.polled_nanos += now - self.last_poll;
         }
         self.last_poll = now;
-        let before = self.store.reads_completed();
         let began = if wait {
             self.waits += 1;
             self.inflight_at_wait += self.store.reads_inflight() as u64;
@@ -223,7 +222,7 @@ impl<'a> Source for CoilSource<'a> {
         if wait {
             self.wait_nanos += sys::time::monotonic_nanos() - began;
         }
-        self.store.reads_completed() != before || self.store.reads_inflight() == 0
+        self.store.landings() != self.landings || self.store.reads_inflight() == 0
     }
 
     fn chores(&mut self) -> bool {

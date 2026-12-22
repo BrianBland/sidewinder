@@ -1073,6 +1073,7 @@ struct Need {
     account: Option<[u8; 32]>,
     start: [u8; 32],
     end: Option<[u8; 32]>,
+    asked: bool,
 }
 
 pub struct RootState {
@@ -1087,6 +1088,8 @@ pub struct RootState {
     spare: Vec<u8>,
     pub(crate) hinted_slots: keyed::HashSet<([u8; 32], usize)>,
     pub(crate) hinted_accounts: keyed::HashSet<usize>,
+    unreached: Vec<([u8; 32], [u8; 32])>,
+    unreached_at: u64,
     pub(crate) stream: Stream,
 }
 
@@ -1178,6 +1181,8 @@ impl RootState {
             poisoned: false,
             hinted_slots: keyed::HashSet::default(),
             hinted_accounts: keyed::HashSet::default(),
+            unreached: Vec::new(),
+            unreached_at: 0,
             stream: Stream::new(),
         }
     }
@@ -1347,8 +1352,7 @@ impl RootState {
             self.poisoned = false;
             return Ok(root);
         }
-        self.hinted_slots.clear();
-        self.hinted_accounts.clear();
+        self.forget_hints();
         changes.seal();
         let mut overlay = std::mem::take(&mut self.overlay);
         let result = self.apply_inner(store, changes, &mut overlay);
@@ -1576,7 +1580,7 @@ impl RootState {
         }
         let mut needs: Vec<Need> = Vec::new();
         for item in work.iter().flat_map(|task| task.items.iter()).filter(|item| item.scan) {
-            needs.push(Need { account: None, start: prefix_start(item.prefix, depth), end: prefix_end(item.prefix, depth) });
+            needs.push(Need { account: None, start: prefix_start(item.prefix, depth), end: prefix_end(item.prefix, depth), asked: false });
         }
         self.settle_ranges(store, needs)?;
         let outcome = {
@@ -1710,9 +1714,9 @@ impl RootState {
 
     fn settle_ranges(&mut self, store: &mut Store, mut needs: Vec<Need>) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
-        let mut asked = false;
         loop {
             let mut index = 0usize;
+            let mut fresh = false;
             while index < needs.len() {
                 let need = needs[index];
                 let account = need.account.as_ref();
@@ -1720,13 +1724,13 @@ impl RootState {
                     needs.swap_remove(index);
                     continue;
                 }
-                if !asked {
-                    let _ = store.prefetch_range(account, &need.start, need.end.as_ref(), PREFETCH_PAGES);
+                if !need.asked && stored(store.try_prefetch_range(account, &need.start, need.end.as_ref(), PREFETCH_PAGES))? {
+                    needs[index].asked = true;
+                    fresh = true;
                 }
                 index += 1;
             }
-            asked = true;
-            if needs.len() == 0 || stored(store.prefetch_poll(true))? == 0 {
+            if needs.len() == 0 || (stored(store.prefetch_poll(true))? == 0 && !fresh) {
                 break;
             }
         }
@@ -1744,7 +1748,7 @@ impl RootState {
         let mut needs: Vec<Need> = Vec::new();
         for task in parts.iter() {
             for item in task.items.iter().filter(|item| item.scan) {
-                needs.push(Need { account: Some(task.account), start: prefix_start(item.prefix, task.depth), end: prefix_end(item.prefix, task.depth) });
+                needs.push(Need { account: Some(task.account), start: prefix_start(item.prefix, task.depth), end: prefix_end(item.prefix, task.depth), asked: false });
             }
         }
         self.settle_ranges(store, needs)?;
@@ -1885,21 +1889,48 @@ impl RootState {
         Ok(())
     }
 
+    pub(crate) fn forget_hints(&mut self) {
+        self.hinted_slots.clear();
+        self.hinted_accounts.clear();
+        self.unreached.clear();
+    }
+
+    pub fn unreached(&self) -> usize {
+        self.unreached.len()
+    }
+
+    fn hint_slot(&mut self, store: &mut Store, account_key: &[u8; 32], slot_key: &[u8; 32]) {
+        let depth = match self.storage.get(account_key) {
+            Some(state) => state.depth,
+            None => 0,
+        };
+        let prefix = prefix_of(slot_key, depth);
+        if self.hinted_slots.contains(&(*account_key, prefix)) {
+            return;
+        }
+        let end = prefix_end(prefix, depth);
+        if let Ok(false) = store.try_prefetch_range(Some(account_key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES) {
+            self.unreached.push((*account_key, *slot_key));
+            return;
+        }
+        self.hinted_slots.insert((*account_key, prefix));
+        self.core.stats.hinted_ranges += 1;
+    }
+
     pub fn hint(&mut self, store: &mut Store, touches: &[([u8; 32], Option<[u8; 32]>)]) {
         let began = sys::time::monotonic_nanos();
+        let landings = store.landings();
+        if self.unreached.len() > 0 && self.unreached_at != landings {
+            let unreached = std::mem::take(&mut self.unreached);
+            for (account_key, slot_key) in unreached.iter() {
+                self.hint_slot(store, account_key, slot_key);
+            }
+        }
+        self.unreached_at = landings;
         let account_depth = self.accounts.depth;
         for (account_key, slot) in touches.iter() {
             if let Some(slot_key) = slot {
-                let depth = match self.storage.get(account_key) {
-                    Some(state) => state.depth,
-                    None => 0,
-                };
-                let prefix = prefix_of(slot_key, depth);
-                if self.hinted_slots.insert((*account_key, prefix)) {
-                    let end = prefix_end(prefix, depth);
-                    let _ = store.prefetch_range(Some(account_key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
-                    self.core.stats.hinted_ranges += 1;
-                }
+                self.hint_slot(store, account_key, slot_key);
             }
             if account_depth > 0 {
                 let prefix = prefix_of(account_key, account_depth);
@@ -1913,35 +1944,39 @@ impl RootState {
         self.core.stats.hint_nanos += sys::time::monotonic_nanos() - began;
     }
 
+    fn prefetch_entry(&mut self, store: &mut Store, slots: &[SlotChange], entry: &AccountOverlay) -> bool {
+        let depth = match self.storage.get(&entry.key) {
+            Some(state) => state.depth,
+            None => 0,
+        };
+        let mut at = entry.slot_start;
+        while at < entry.slot_end {
+            let prefix = prefix_of(&slots[at].slot_key, depth);
+            at += 1;
+            while at < entry.slot_end && prefix_of(&slots[at].slot_key, depth) == prefix {
+                at += 1;
+            }
+            let end = prefix_end(prefix, depth);
+            if let Ok(false) = store.try_prefetch_range(Some(&entry.key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn prefetch_refreshes(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &[AccountOverlay]) {
+        let mut behind: Vec<usize> = Vec::new();
         let mut index = 0usize;
         while index < overlay.len() {
             let entry = overlay[index];
+            if entry.mode != MODE_DELETE && entry.slot_end > entry.slot_start && !self.prefetch_entry(store, slots, &entry) {
+                behind.push(index);
+            }
             index += 1;
-            if entry.mode == MODE_DELETE || entry.slot_end == entry.slot_start {
-                continue;
-            }
-            let depth = match self.storage.get(&entry.key) {
-                Some(state) => state.depth,
-                None => 0,
-            };
-            if depth == 0 {
-                let _ = store.prefetch_range(Some(&entry.key), &[0u8; 32], None, PREFETCH_PAGES);
-                continue;
-            }
-            let mut at = entry.slot_start;
-            while at < entry.slot_end {
-                let prefix = prefix_of(&slots[at].slot_key, depth);
-                at += 1;
-                while at < entry.slot_end && prefix_of(&slots[at].slot_key, depth) == prefix {
-                    at += 1;
-                }
-                let end = prefix_end(prefix, depth);
-                let _ = store.prefetch_range(Some(&entry.key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
-            }
         }
         let depth = self.accounts.depth;
         if depth == 0 {
+            self.prefetch_behind(store, slots, overlay, behind);
             return;
         }
         index = 0;
@@ -1953,6 +1988,21 @@ impl RootState {
             }
             let end = prefix_end(prefix, depth);
             let _ = store.prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+        }
+        self.prefetch_behind(store, slots, overlay, behind);
+    }
+
+    fn prefetch_behind(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &[AccountOverlay], mut behind: Vec<usize>) {
+        while behind.len() > 0 {
+            match store.prefetch_poll(true) {
+                Ok(left) => {
+                    behind.retain(|index| !self.prefetch_entry(store, slots, &overlay[*index]));
+                    if left == 0 && store.reads_inflight() == 0 {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
         }
     }
 

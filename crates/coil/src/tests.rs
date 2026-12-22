@@ -3304,6 +3304,37 @@ fn a_range_counts_as_resident_only_when_its_own_pages_are_loaded() {
 }
 
 #[test]
+fn asking_for_a_range_behind_a_cold_account_does_not_wait_for_the_account() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x4e52);
+    let address = [0x53u8; 20];
+    let key = keccak::keccak256_20(&address);
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    let writes: Vec<(u64, u64)> = (0..4_000u64).map(|index| (index, index + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    let before = store.stats();
+    assert!(!store.range_resident(Some(&key), &ZERO, None, 1_000).unwrap());
+    assert_eq!(store.reads_inflight(), 0);
+    let mut asked = 0u32;
+    while !store.try_prefetch_range(Some(&key), &ZERO, None, 1_000).unwrap() {
+        assert_eq!(store.reads_inflight(), 1);
+        assert_eq!(store.stats().settle_nanos, before.settle_nanos);
+        while store.prefetch_poll(true).unwrap() > 0 {}
+        asked += 1;
+    }
+    assert!(asked > 0);
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    assert!(store.range_resident(Some(&key), &ZERO, None, 1_000).unwrap());
+    assert_eq!(store.stats().settle_nanos, before.settle_nanos);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn queued_log_records_reach_the_disk_in_order_across_segments() {
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());

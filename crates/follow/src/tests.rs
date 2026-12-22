@@ -396,6 +396,56 @@ fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
 }
 
 #[test]
+fn a_read_that_lands_during_other_work_still_counts_as_landed() {
+    let prefix = prefix(43);
+    remove_files(prefix.as_slice());
+    let mut config = store_config();
+    config.account_bits = 6;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut addresses: Vec<Address> = Vec::new();
+    for at in 0..256u64 {
+        let mut address = [0u8; 20];
+        address[0..8].copy_from_slice(&mixed(at).to_le_bytes());
+        let mut value = coil::AccountValue::empty();
+        value.nonce = at + 1;
+        changes.set_account(&address, &value);
+        addresses.push(address);
+    }
+    store.commit(&block(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let hashes: HashMap<u64, B256> = HashMap::default();
+    let mut source = crate::CoilSource::new(&mut store, &hashes);
+    let mut slow = 0usize;
+    for pair in addresses.chunks_exact(2) {
+        let token = match sched::Source::account(&mut source, &pair[0]) {
+            sched::Fetch::Pending(token) => token,
+            sched::Fetch::Ready(_) => continue,
+        };
+        while source.store.reads_inflight() > 0 {
+            source.store.prefetch_poll(true).unwrap();
+        }
+        if let sched::Fetch::Pending(_) = sched::Source::account(&mut source, &pair[1]) {
+            slow += (source.store.reads_inflight() > 0) as usize;
+        }
+        assert!(sched::Source::progress(&mut source, false));
+        let mut landed: Vec<u64> = Vec::new();
+        assert!(sched::Source::landed(&mut source, &mut landed));
+        assert!(landed.contains(&token));
+        match sched::Source::account(&mut source, &pair[0]) {
+            sched::Fetch::Ready(Some(Some(info))) => assert!(info.nonce > 0),
+            _ => panic!("a landed account is there"),
+        }
+    }
+    assert!(slow > 8);
+    drop(source);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     let prefix = prefix(7);
     remove_files(prefix.as_slice());
