@@ -6,7 +6,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), serial execution, per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
 - The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
 - Execution: speculative parallel (`--parallel N`, sched; use this to follow mainnet) or serial with prewarm (the flag default, `--parallel 0`; it wins only on chains of dependent transactions, where speculation keeps aborting). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
-- `--jit N`: compile contract code to x86-64 once a block of it has been visited N times (JIT.md; off by default). `--jit-mb` bounds the memory for it. `J` lines report contracts, traces, bytes and compile time.
+- `--jit N`: compile contract code to x86-64 once a block of it has been visited N times (JIT.md; off by default). `--jit-mb` bounds the memory for it. `J` lines, printed about every five seconds and at exit, report contracts, traces, trace bytes, blocks turned away because the memory was full (`crowded`), memory used and compile time.
 - Sync from genesis: blocks 0 onward over public peers with every state root checked; docs/STATE.md says how far it has been run.
 - Follows L1 as well (`--l1`): safe and finalized heads, sequencer and L1 reorgs, building from L1 when gossip stops.
 

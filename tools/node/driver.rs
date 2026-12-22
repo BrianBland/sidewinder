@@ -59,7 +59,7 @@ fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
 fn report_engine() {
     if let Some(engine) = ENGINE.get() {
         let tally = engine.tally();
-        eprintln!("J\tcontracts={}\ttraces={}\tbytes={}\trefused={}\tcompile_us={}", tally.contracts, tally.traces, tally.bytes, tally.refused, tally.nanos / 1000);
+        eprintln!("J\tcontracts={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}", tally.contracts, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000);
     }
 }
 
@@ -3071,6 +3071,7 @@ fn main() {
         let rpc = overlay.backing_mut();
         println!("F\tbacking_rpc\tcalls={} ms={}", rpc.calls, rpc.nanos / 1_000_000);
     }
+    report_engine();
     match &halted {
         Some(reason) => println!("F\thalted\t{}", reason),
         None => println!("F\thalted\t-"),

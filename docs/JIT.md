@@ -37,7 +37,7 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 - A trace starts at a cell and follows the code: falls through, takes a static JUMP by inlining the target, and at a JUMPI continues along the side that has been visited more. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.
 - Cells: one 64-bit code address per block start, plus one per joint (the operation after one that left compiled code). A cell first points to a stub that reports a miss. Traces jump to each other through cells, so nothing is ever patched in code. A dynamic jump goes pc -> 16-bit rank (0: not a JUMPDEST) -> cell.
 - Counters live beside the cells. Compiling happens on the thread that crossed the threshold, under one lock; other threads keep interpreting. A trace takes tens of microseconds.
-- Code memory is one memfd mapped twice, writable and executable, never both in one mapping. When it is full, nothing more is compiled.
+- Code memory is one memfd mapped twice, writable and executable, never both in one mapping. When it is full, nothing more is compiled and each block is turned away once; nothing is evicted, so a long-running node keeps what it compiled first.
 
 ### Values
 - The operand stack exists only at compile time inside a trace. PUSH, DUP, SWAP and POP emit nothing, and return addresses pushed by an internal call become static jumps.

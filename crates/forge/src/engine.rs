@@ -90,6 +90,8 @@ pub struct Tally {
     pub traces: usize,
     pub bytes: usize,
     pub refused: usize,
+    pub crowded: usize,
+    pub used: usize,
     pub nanos: usize,
 }
 
@@ -149,7 +151,7 @@ impl Engine {
 
     pub fn tally(&self) -> Tally {
         match self.shop.lock() {
-            Ok(shop) => shop.tally,
+            Ok(shop) => Tally { used: shop.used, ..shop.tally },
             Err(_) => Tally::default(),
         }
     }
@@ -262,6 +264,11 @@ impl Engine {
             Ok(shop) => shop,
             Err(_) => return false,
         };
+        if shop.full {
+            contract.heat[cell as usize].store(u16::MAX, Ordering::Relaxed);
+            shop.tally.crowded += 1;
+            return false;
+        }
         let began = std::time::Instant::now();
         let heat: Vec<u16> = contract.heat.iter().map(|heat| heat.load(Ordering::Relaxed)).collect();
         let mut joints = Joints {

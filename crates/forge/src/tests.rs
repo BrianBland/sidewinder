@@ -55,3 +55,18 @@ fn a_product_by_zero_divided_by_zero_is_zero() {
         contest(&scene, engine).unwrap();
     }
 }
+
+#[test]
+fn a_full_engine_gives_up_on_each_block_once() {
+    let engine: &'static Engine = Box::leak(Box::new(Engine::new(256 << 10, 1).unwrap()));
+    for seed in 0..400u64 {
+        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+    }
+    let settled = engine.tally();
+    assert!(settled.traces > 0 && settled.crowded > 0);
+    for seed in 0..400u64 {
+        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+    }
+    let after = engine.tally();
+    assert_eq!((after.traces, after.crowded), (settled.traces, settled.crowded));
+}
