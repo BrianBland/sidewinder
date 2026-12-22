@@ -25,6 +25,7 @@ pub enum Error {
     Missing,
     Exists,
     Lent,
+    Unsettled,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

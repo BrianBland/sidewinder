@@ -181,7 +181,7 @@ pub struct Pool {
     fd: i32,
     base: i32,
     base_pages: u64,
-    covered: Vec<u64>,
+    covered: std::sync::Arc<Vec<AtomicU64>>,
     fixed: bool,
     reads_inflight: u32,
     writes_inflight: u32,
@@ -274,7 +274,7 @@ impl Pool {
             fd,
             base: -1,
             base_pages: 0,
-            covered: Vec::new(),
+            covered: std::sync::Arc::new(Vec::new()),
             fixed,
             reads_inflight: 0,
             writes_inflight: 0,
@@ -305,7 +305,11 @@ impl Pool {
     pub fn layer(&mut self, base: i32, base_pages: u64, covered: Vec<u64>) {
         self.base = base;
         self.base_pages = base_pages;
-        self.covered = covered;
+        let mut shared: Vec<AtomicU64> = Vec::with_capacity(covered.len());
+        for word in covered.iter() {
+            shared.push(AtomicU64::new(*word));
+        }
+        self.covered = std::sync::Arc::new(shared);
     }
 
     pub fn cover(&mut self, first: u64, count: u64) {
@@ -315,27 +319,28 @@ impl Pool {
         let mut page = first;
         let end = if first + count < self.base_pages { first + count } else { self.base_pages };
         while page < end {
-            self.covered[(page >> 6) as usize] |= 1u64 << (page & 63);
+            let word = &self.covered[(page >> 6) as usize];
+            word.store(word.load(Ordering::Relaxed) | 1u64 << (page & 63), Ordering::Release);
             page += 1;
         }
     }
 
-    pub fn coverage(&self) -> (u64, &[u64]) {
-        (self.base_pages, self.covered.as_slice())
+    pub fn coverage(&self) -> (u64, &std::sync::Arc<Vec<AtomicU64>>) {
+        (self.base_pages, &self.covered)
     }
 
     pub fn covered_pages(&self) -> u64 {
         let mut total = 0u64;
         let mut index = 0usize;
         while index < self.covered.len() {
-            total += self.covered[index].count_ones() as u64;
+            total += self.covered[index].load(Ordering::Relaxed).count_ones() as u64;
             index += 1;
         }
         total
     }
 
     fn source(&self, page: u64) -> i32 {
-        if self.base < 0 || page >= self.base_pages || self.covered[(page >> 6) as usize] & (1u64 << (page & 63)) != 0 {
+        if self.base < 0 || page >= self.base_pages || self.covered[(page >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (page & 63)) != 0 {
             self.fd
         } else {
             self.base

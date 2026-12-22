@@ -54,18 +54,11 @@ impl CodeStore {
         CodeStore::open_layered(fd, durable_len, -1, 0, None, None)
     }
 
-    pub fn open_layered(
-        fd: i32,
-        durable_len: u64,
-        base: i32,
-        base_len: u64,
-        own_index: Option<&[u8]>,
-        base_index: Option<&[u8]>,
-    ) -> Result<CodeStore, Error> {
-        let mut store = CodeStore {
-            fd,
-            base,
-            base_len,
+    pub fn empty() -> CodeStore {
+        CodeStore {
+            fd: -1,
+            base: -1,
+            base_len: 0,
             len: 0,
             table: Vec::new(),
             count: 0,
@@ -74,7 +67,85 @@ impl CodeStore {
             own: None,
             shared: None,
             own_indexed: false,
-        };
+        }
+    }
+
+    pub fn open_readonly(
+        fd: i32,
+        durable_len: u64,
+        base: i32,
+        base_len: u64,
+        own_index: Option<&[u8]>,
+        base_index: Option<&[u8]>,
+    ) -> Result<CodeStore, Error> {
+        let mut store = CodeStore::empty();
+        store.fd = fd;
+        store.base = base;
+        store.base_len = base_len;
+        if base < 0 {
+            store.base_len = 0;
+        }
+        if durable_len < store.base_len {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
+        store.table.resize(1024, blank());
+        let region = store.base_len;
+        if let Some(path) = own_index {
+            store.own = IndexFile::open(path, false)?;
+        }
+        let mut own_covered = region;
+        if let Some(index) = &store.own {
+            if index.valid() && index.first == region && index.covered > region {
+                own_covered = if index.covered < durable_len { index.covered } else { durable_len };
+            }
+        }
+        let mut base_covered = 0u64;
+        if base >= 0 {
+            if let Some(path) = base_index {
+                if let Some(index) = IndexFile::open(path, false)? {
+                    if index.first == 0 {
+                        base_covered = if index.covered < region { index.covered } else { region };
+                        store.shared = Some(index);
+                    }
+                }
+            }
+        }
+        store.scan(base_covered, region)?;
+        store.scan(own_covered, durable_len)?;
+        store.len = durable_len;
+        store.own_indexed = own_covered > region;
+        store.fill_directory()?;
+        store.own = None;
+        store.shared = None;
+        Ok(store)
+    }
+
+    pub fn advance_readonly(&mut self, new_len: u64) -> Result<(), Error> {
+        if new_len <= self.len {
+            return Ok(());
+        }
+        let old = self.len;
+        self.scan(old, new_len)?;
+        self.len = new_len;
+        Ok(())
+    }
+
+    pub fn base_len(&self) -> u64 {
+        self.base_len
+    }
+
+    pub fn open_layered(
+        fd: i32,
+        durable_len: u64,
+        base: i32,
+        base_len: u64,
+        own_index: Option<&[u8]>,
+        base_index: Option<&[u8]>,
+    ) -> Result<CodeStore, Error> {
+        let mut store = CodeStore::empty();
+        store.fd = fd;
+        store.base = base;
+        store.base_len = base_len;
         if base < 0 {
             store.base_len = 0;
         }

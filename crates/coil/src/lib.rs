@@ -15,6 +15,7 @@ pub mod record;
 pub mod scrub;
 pub mod segment;
 pub mod sieve;
+pub mod snapshot;
 pub mod store;
 pub mod view;
 pub mod wal;
@@ -27,4 +28,5 @@ pub use crate::codec::{AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, PAGE_S
 pub use crate::frontier::Frontier;
 pub use crate::io::{Error, Stats};
 pub use crate::lens::{Glance, Lens};
+pub use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot};
 pub use crate::store::{BlockInfo, Config, Pace, Store, WalHandle};

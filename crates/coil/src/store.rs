@@ -18,6 +18,7 @@ use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
 use crate::sieve::{ACCOUNTS, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
+use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot as ReadSnapshot, StagedPages};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use uring::layout::IORING_FSYNC_DATASYNC;
@@ -197,6 +198,7 @@ impl Drop for Files {
 pub struct Store {
     config: Config,
     prefix: Vec<u8>,
+    base_prefix: Option<Vec<u8>>,
     pool: Pool,
     scratch: HugeArena,
     alloc: Allocator,
@@ -246,6 +248,7 @@ pub struct Store {
     relaid_segments: u64,
     scrub: crate::scrub::ScrubCursor,
     open_nanos: [u64; 4],
+    checkpoint_hook: Option<CheckpointHook>,
 }
 
 struct Written {
@@ -288,6 +291,8 @@ struct Snapshot {
     index: Option<IndexUpdate>,
     sync_pages: bool,
     pace: Pace,
+    hook: Option<CheckpointHook>,
+    state: Option<CheckpointState>,
 }
 
 #[derive(Clone, Copy)]
@@ -424,6 +429,15 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
         return Err(Error::Injected);
     }
+    let announced = match (&snapshot.hook, snapshot.state.take()) {
+        (Some(hook), Some(mut state)) => {
+            state.staged = Some(std::sync::Arc::new(StagedPages::new(snapshot.ids.as_slice())));
+            let lsn = state.lsn;
+            hook(CheckpointEvent::Starting(std::sync::Arc::new(state)));
+            Some(lsn)
+        }
+        _ => None,
+    };
     let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
     ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..in_place], false, snapshot.pace)?;
     if fault == FAULT_IN_PLACE {
@@ -437,7 +451,11 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     if fault == FAULT_META {
         return Err(Error::Injected);
     }
-    write_meta(snapshot.meta, &snapshot.head[snapshot.meta_at..snapshot.head.len()])
+    write_meta(snapshot.meta, &snapshot.head[snapshot.meta_at..snapshot.head.len()])?;
+    if let (Some(hook), Some(lsn)) = (&snapshot.hook, announced) {
+        hook(CheckpointEvent::Finished { lsn });
+    }
+    Ok(())
 }
 
 impl Drop for Store {
@@ -982,12 +1000,14 @@ impl Store {
         let mut layer_pages = 0u64;
         let mut layer_code = 0u64;
         let mut layer_index: Option<Vec<u8>> = None;
+        let mut base_prefix: Option<Vec<u8>> = None;
         if let Some(layer) = layer {
             files.base_pages = layer.pages;
             files.base_code = layer.code;
             layer_pages = layer.page_count;
             layer_code = layer.code_len;
             layer_index = Some(path(layer.prefix.as_slice(), b".cidx".as_slice()));
+            base_prefix = Some(layer.prefix);
         }
         files.pages = open_file(prefix, b".pages".as_slice(), config.direct_io)?;
         files.images = open_file(prefix, b".dwb".as_slice(), config.direct_io)?;
@@ -1093,6 +1113,7 @@ impl Store {
         let mut store = Store {
             config,
             prefix: owned,
+            base_prefix,
             pool,
             scratch,
             alloc,
@@ -1142,6 +1163,7 @@ impl Store {
             relaid_segments: 0,
             scrub: crate::scrub::ScrubCursor::new(),
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
+            checkpoint_hook: None,
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
         if fresh {
@@ -1153,6 +1175,37 @@ impl Store {
         }
         store.open_nanos[3] = sys::time::monotonic_nanos() - layer_done;
         Ok(store)
+    }
+
+    pub fn set_checkpoint_hook(&mut self, hook: Option<CheckpointHook>) {
+        self.checkpoint_hook = hook;
+    }
+
+    fn checkpoint_state(&self, lsn: u64) -> CheckpointState {
+        let (base_pages, covered) = self.pool.coverage();
+        CheckpointState {
+            lsn,
+            accounts: self.accounts,
+            small: self.small,
+            base_pages,
+            covered: std::sync::Arc::clone(covered),
+            code_len: self.code.len(),
+            staged: None,
+            settled: true,
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<(ReadSnapshot, CheckpointState), Error> {
+        if self.background.is_some() || self.lsn != self.checkpoint_lsn {
+            return Err(Error::Unsettled);
+        }
+        let base = match &self.base_prefix {
+            Some(base) => Some(base.as_slice()),
+            None => None,
+        };
+        let reader = ReadSnapshot::open(self.prefix.as_slice(), base, self.code.len(), self.code.base_len())?;
+        let state = self.checkpoint_state(self.checkpoint_lsn);
+        Ok((reader, state))
     }
 
     pub fn stats(&self) -> Stats {
@@ -2248,7 +2301,7 @@ impl Store {
         push_u64(&mut bytes, covered.len() as u64);
         push_u64(&mut bytes, 0);
         for word in covered.iter() {
-            push_u64(&mut bytes, *word);
+            push_u64(&mut bytes, word.load(std::sync::atomic::Ordering::Relaxed));
         }
         let sum = wide_sum(&bytes[COVER_FIXED..bytes.len()]);
         put_u64(&mut bytes, 32, sum);
@@ -2888,6 +2941,17 @@ impl Store {
         if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
             return Err(Error::Injected);
         }
+        let hook = self.checkpoint_hook.clone();
+        if let Some(hook) = &hook {
+            let mut ids: Vec<u64> = Vec::with_capacity(list.len());
+            for frame in list.iter() {
+                ids.push(self.pool.page_id(*frame as usize));
+            }
+            let mut state = self.checkpoint_state(self.lsn);
+            state.settled = false;
+            state.staged = Some(std::sync::Arc::new(StagedPages::new(ids.as_slice())));
+            hook(CheckpointEvent::Starting(std::sync::Arc::new(state)));
+        }
         let in_place = if fault == FAULT_IN_PLACE { &list[0..list.len() / 2] } else { list };
         self.pool.write_frames(self.files.pages, in_place, None)?;
         if fault == FAULT_IN_PLACE {
@@ -2905,6 +2969,9 @@ impl Store {
             return Err(Error::Injected);
         }
         write_meta(self.files.meta, &head[meta_at..head.len()])?;
+        if let Some(hook) = &hook {
+            hook(CheckpointEvent::Finished { lsn: self.lsn });
+        }
         self.pool.clean(list);
         self.pool.stats.journal_pages += list.len() as u64;
         Ok(())
@@ -2962,6 +3029,14 @@ impl Store {
         put_u64(head.as_mut_slice(), 16, count as u64);
         let meta_len = (head.len() - meta_at) as u64;
         put_u64(head.as_mut_slice(), 24, meta_len);
+        let hook = self.checkpoint_hook.clone();
+        let state = if hook.is_some() {
+            let mut state = self.checkpoint_state(self.lsn);
+            state.settled = false;
+            Some(state)
+        } else {
+            None
+        };
         let snapshot = Snapshot {
             wal_prefix: self.prefix.clone(),
             wal_seq: durable.0,
@@ -2980,6 +3055,8 @@ impl Store {
             index: self.code.take_index(),
             sync_pages,
             pace: self.config.checkpoint_pace,
+            hook,
+            state,
         };
         self.background = Some(Background {
             snapshot: Some(snapshot),

@@ -4332,3 +4332,124 @@ fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+fn fleet_block(block: u64, first: u64) -> ChangeSet {
+    let mut changes = ChangeSet::new();
+    let grown = |start: u64| U256::from_u64(start + block);
+    let code = vec![0x60u8, block as u8, 0x60, 0x00, 0xf3];
+    let code_hash = keccak::keccak256(code.as_slice());
+    changes.add_code(&code_hash, code.as_slice());
+    changes.set_account(&[0x11u8; 20], &AccountValue { nonce: 7, balance: grown(1000), code_hash, storage_root: EMPTY_STORAGE_ROOT });
+    changes.set_slot(&[0x11u8; 20], &sieve_slot(1), grown(42));
+    changes.set_account(&[0x22u8; 20], &AccountValue { nonce: 1, balance: U256::from_u64(500), code_hash: EMPTY_CODE_HASH, storage_root: EMPTY_STORAGE_ROOT });
+    let mut slot = if block == first { 0 } else { 99 };
+    while slot < 120 {
+        changes.set_slot(&[0x22u8; 20], &sieve_slot(slot), grown(1000 + slot));
+        slot += 7;
+    }
+    changes
+}
+
+fn snapshot_reads_are_exact(background: bool) {
+    use crate::snapshot::Glance;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, RwLock};
+    let base_prefix = fresh_prefix();
+    let top_prefix = fresh_prefix();
+    remove_files(base_prefix.as_slice());
+    remove_files(top_prefix.as_slice());
+    let mut base_store = Store::create(base_prefix.as_slice(), small_config()).unwrap();
+    base_store.commit(&block_info(1), &mut fleet_block(1, 1)).unwrap();
+    base_store.checkpoint().unwrap();
+    drop(base_store);
+
+    let mut config = small_config();
+    config.checkpoint_background = background;
+    config.checkpoint_blocks = 2;
+    config.checkpoint_pace.bytes_per_second = 4 << 20;
+    let mut store = Store::open_overlay(base_prefix.as_slice(), top_prefix.as_slice(), config).unwrap();
+    store.checkpoint().unwrap();
+    let (reader, initial) = store.snapshot().unwrap();
+    let first_lsn = initial.lsn;
+    let reader = Arc::new(reader);
+    let shared = Arc::new(RwLock::new(Arc::new(initial)));
+    let (hook_shared, hook_reader) = (Arc::clone(&shared), Arc::clone(&reader));
+    store.set_checkpoint_hook(Some(Arc::new(move |event| match event {
+        crate::CheckpointEvent::Starting(state) => {
+            hook_reader.advance_code(state.code_len).unwrap();
+            *hook_shared.write().unwrap() = state;
+        }
+        crate::CheckpointEvent::Finished { lsn } => {
+            let mut guard = hook_shared.write().unwrap();
+            assert_eq!(guard.lsn, lsn);
+            *guard = Arc::new(guard.settle());
+        }
+    })));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let unsettled = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let (reader, shared, stop, unsettled) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&unsettled));
+        handles.push(std::thread::spawn(move || {
+            let mut reads = 0u64;
+            let mut code = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                let state = Arc::clone(&*shared.read().unwrap());
+                let block = 1 + state.lsn - first_lsn;
+                match reader.account(&state, &[0x11u8; 20]).unwrap() {
+                    Glance::Ready(Some(account)) => {
+                        assert_eq!(account.balance, U256::from_u64(1000 + block));
+                        assert!(reader.code(&account.code_hash, &mut code).unwrap());
+                        assert_eq!(code[1], block as u8);
+                    }
+                    Glance::Ready(None) => panic!("account vanished"),
+                    Glance::Superseded => continue,
+                }
+                match reader.slot(&state, &[0x11u8; 20], &sieve_slot(1)).unwrap() {
+                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(42 + block)),
+                    Glance::Superseded => continue,
+                }
+                match reader.slot(&state, &[0x22u8; 20], &sieve_slot(0)).unwrap() {
+                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(1001)),
+                    Glance::Superseded => continue,
+                }
+                match reader.slot(&state, &[0x22u8; 20], &sieve_slot(if block == 1 { 98 } else { 99 })).unwrap() {
+                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(if block == 1 { 1099 } else { 1099 + block })),
+                    Glance::Superseded => continue,
+                }
+                reads += 1;
+                unsettled.fetch_add(!state.settled as u64, Ordering::Relaxed);
+            }
+            reads
+        }));
+    }
+    for block in 2..=60u64 {
+        store.commit(&block_info(block), &mut fleet_block(block, 1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    store.checkpoint().unwrap();
+    stop.store(true, Ordering::Release);
+    for handle in handles {
+        assert!(handle.join().unwrap() > 0);
+    }
+    assert!(!background || unsettled.load(Ordering::Relaxed) > 0);
+    let last = Arc::clone(&*shared.read().unwrap());
+    assert_eq!(last.lsn, store.lsn());
+    assert_eq!(reader.slot(&last, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(102)));
+    assert_eq!(reader.slot(&last, &[0x33u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::ZERO));
+    drop(reader);
+    drop(store);
+    remove_files(top_prefix.as_slice());
+    remove_files(base_prefix.as_slice());
+}
+
+#[test]
+fn snapshot_reads_match_their_checkpoint_while_background_checkpoints_overwrite_pages() {
+    snapshot_reads_are_exact(true);
+}
+
+#[test]
+fn snapshot_reads_match_their_checkpoint_while_foreground_checkpoints_overwrite_pages() {
+    snapshot_reads_are_exact(false);
+}
