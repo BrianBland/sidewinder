@@ -109,10 +109,11 @@ pub(crate) struct Board {
     deadline: u64,
 }
 
-fn next_task<S, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
+fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
     let mut scheduler = locked(&shared.board.scheduler);
     loop {
-        if shared.board.deadline != 0 && !scheduler.halted() && sys::time::monotonic_nanos() > shared.board.deadline {
+        let late = shared.board.deadline != 0 && sys::time::monotonic_nanos() > shared.board.deadline;
+        if !scheduler.halted() && (late || shared.base.expired()) {
             scheduler.halt();
         }
         match scheduler.next_task() {

@@ -328,3 +328,76 @@ fn call_results_render_as_data_and_reverts_carry_their_output() {
     assert!(public_call(&mut node, estimate).as_slice() == b"{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":\"0x10\"}");
     assert!(node.calls == 3);
 }
+
+struct Bulky {
+    served: usize,
+    size: usize,
+}
+
+impl crate::Desk for Bulky {
+    fn submit(&mut self, _client: u64, _scope: Scope, _body: &[u8]) -> crate::Submitted {
+        let filler = self.served as u8;
+        self.served += 1;
+        crate::Submitted::Now(vec![crate::Chunk::Owned(vec![filler; self.size])])
+    }
+}
+
+#[test]
+fn replies_wait_while_the_client_does_not_read_and_then_all_arrive_in_order() {
+    let mut request: Vec<u8> = Vec::new();
+    http::write_request(&mut request, b"POST", b"/", b"127.0.0.1", &[], b"{}");
+    let total: usize = 41;
+    let mut stream: Vec<u8> = Vec::new();
+    for _ in 0..total {
+        stream.extend_from_slice(request.as_slice());
+    }
+    let mut desk = Bulky { served: 0, size: crate::UNSENT_LIMIT / 4 };
+    let mut connection = Connection::new();
+    connection.receive_for(&mut desk, &policy(0), NOW, stream.as_slice());
+    assert!(desk.served == 4 && !connection.reads());
+    assert!(!connection.resume(&mut desk, &policy(0), NOW) && desk.served == 4);
+    let limits = http::Limits { max_head_bytes: 16 * 1024, max_headers: 16, max_body_bytes: desk.size };
+    let mut received: usize = 0;
+    loop {
+        let mut out: Vec<u8> = Vec::new();
+        while !connection.pending().is_empty() {
+            drain(&mut connection, &mut out);
+        }
+        let mut position: usize = 0;
+        while position < out.len() {
+            let response = http::parse_response(&out[position..], &limits).unwrap().unwrap();
+            let body = response.body.of(&out[position..]);
+            assert!(body.len() == desk.size && body[0] == received as u8 && body[desk.size - 1] == received as u8);
+            position += response.total_len;
+            received += 1;
+        }
+        if !connection.resume(&mut desk, &policy(0), NOW) {
+            break;
+        }
+    }
+    assert!(received == total && desk.served == total && connection.reads() && connection.buffered() == 0);
+}
+
+#[test]
+fn a_slow_reader_never_makes_the_connection_keep_what_was_already_sent() {
+    let mut request: Vec<u8> = Vec::new();
+    http::write_request(&mut request, b"POST", b"/", b"127.0.0.1", &[], b"{}");
+    let mut desk = Bulky { served: 0, size: 100 };
+    let mut connection = Connection::new();
+    let mut sent: usize = 0;
+    for _ in 0..200 {
+        connection.receive_for(&mut desk, &policy(0), NOW, request.as_slice());
+    }
+    let behind = connection.retained();
+    for _ in 0..20_000 {
+        connection.receive_for(&mut desk, &policy(0), NOW, request.as_slice());
+        let mut left = behind / 200;
+        while left > 0 {
+            let count = left.min(connection.pending().len());
+            connection.advance(count);
+            sent += count;
+            left -= count;
+        }
+    }
+    assert!(sent > 2_000_000 && connection.retained() < behind + 128 * 1024);
+}

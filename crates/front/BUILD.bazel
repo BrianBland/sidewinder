@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "front",
+    deps = [
+        "@rattle//library/std",
+        "//crates/engine",
+        "//crates/hex",
+        "//crates/http",
+        "//crates/json",
+        "//crates/jsonrpc",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/payload",
+        "//crates/rpc",
+        "//crates/sys",
+        "//crates/types",
+    ],
+)
+
+rattle_test(
+    name = "front_test",
+    size = "medium",
+    crate = ":front",
+)

@@ -276,6 +276,7 @@ struct Queue {
     hints: Vec<Key>,
     left: u32,
     asleep: bool,
+    nudged: bool,
 }
 
 pub struct Parked {
@@ -401,7 +402,7 @@ impl Parked {
             shards,
             filled,
             fills,
-            queue: Mutex::new(Queue { keys: Vec::new(), hints: Vec::new(), left: 0, asleep: false }),
+            queue: Mutex::new(Queue { keys: Vec::new(), hints: Vec::new(), left: 0, asleep: false, nudged: false }),
             ring: Condvar::new(),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
@@ -718,6 +719,7 @@ impl Parked {
             index += 1;
         }
         self.hint_credit.store(HINT_CREDIT, Ordering::Relaxed);
+        self.cutoff.store(0, Ordering::Release);
     }
 
     pub fn put_account(&self, address: &Address, value: Option<AccountInfo>) {
@@ -952,6 +954,15 @@ impl Parked {
         }
     }
 
+    pub fn nudge(&self) {
+        let mut queue = locked(&self.queue);
+        queue.nudged = true;
+        self.posted.fetch_add(1, Ordering::Release);
+        if queue.asleep {
+            self.ring.notify_one();
+        }
+    }
+
     fn hint(&self, key: Key) {
         let mut queue = locked(&self.queue);
         queue.hints.push(key);
@@ -1006,7 +1017,7 @@ impl Parked {
             }
             let gone = {
                 let mut queue = locked(&self.queue);
-                while rest && queue.keys.len() == 0 && queue.hints.len() == 0 && queue.left < workers {
+                while rest && !queue.nudged && queue.keys.len() == 0 && queue.hints.len() == 0 && queue.left < workers {
                     queue.asleep = true;
                     queue = match self.ring.wait(queue) {
                         Ok(guard) => guard,
@@ -1014,6 +1025,7 @@ impl Parked {
                     };
                     queue.asleep = false;
                 }
+                queue.nudged = false;
                 fresh.append(&mut queue.keys);
                 hints.extend(queue.hints.drain(..));
                 queue.left >= workers
@@ -1132,6 +1144,10 @@ impl Parked {
 }
 
 impl StateReader for Parked {
+    fn expired(&self) -> bool {
+        self.left_until_cutoff() == Some(0)
+    }
+
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         match self.get(Key::Account(*address)) {
             Some(Value::Account(value)) => value,

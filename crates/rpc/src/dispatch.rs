@@ -8,7 +8,6 @@ use json::Document;
 use json::Kind;
 use json::Value;
 use json::Writer;
-use jsonrpc::Call;
 use jsonrpc::Method;
 use jsonrpc::Namespace;
 use payload::Version;
@@ -74,11 +73,10 @@ pub enum Reply<'a> {
 }
 
 pub trait Handler {
-    fn prepare(&mut self, _raw_transactions: &[&[u8]]) {}
     fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a>;
 }
 
-fn without_params<'a>(call: &Call<'a>, request: Request<'a>) -> Result<Request<'a>, i32> {
+fn without_params<'a>(call: &jsonrpc::Call<'a>, request: Request<'a>) -> Result<Request<'a>, i32> {
     match call.params {
         None => Ok(request),
         Some(params) => {
@@ -90,28 +88,28 @@ fn without_params<'a>(call: &Call<'a>, request: Request<'a>) -> Result<Request<'
     }
 }
 
-fn positional<'a>(call: &Call<'a>) -> Result<Value<'a>, i32> {
+fn positional<'a>(call: &jsonrpc::Call<'a>) -> Result<Value<'a>, i32> {
     match call.params {
         Some(params) => Ok(params),
         None => Err(jsonrpc::INVALID_PARAMS),
     }
 }
 
-fn get_payload<'a>(call: &Call<'a>, version: EnvelopeVersion) -> Result<Request<'a>, i32> {
+fn get_payload<'a>(call: &jsonrpc::Call<'a>, version: EnvelopeVersion) -> Result<Request<'a>, i32> {
     match engine::decode_get_payload(positional(call)?) {
         Ok(id) => Ok(Request::GetPayload { version, id }),
         Err(_) => Err(jsonrpc::INVALID_PARAMS),
     }
 }
 
-fn new_payload<'a>(call: &Call<'a>, version: Version) -> Result<Request<'a>, i32> {
+fn new_payload<'a>(call: &jsonrpc::Call<'a>, version: Version) -> Result<Request<'a>, i32> {
     match engine::decode_new_payload(positional(call)?, version) {
         Ok(request) => Ok(Request::NewPayload(request)),
         Err(_) => Err(jsonrpc::INVALID_PARAMS),
     }
 }
 
-fn send_raw_transaction<'a>(call: &Call<'a>) -> Result<Request<'a>, i32> {
+fn send_raw_transaction<'a>(call: &jsonrpc::Call<'a>) -> Result<Request<'a>, i32> {
     let params = positional(call)?;
     if params.kind() != Kind::Array || params.len() != 1 {
         return Err(jsonrpc::INVALID_PARAMS);
@@ -133,7 +131,7 @@ fn send_raw_transaction<'a>(call: &Call<'a>) -> Result<Request<'a>, i32> {
     }
 }
 
-pub fn decode_request<'a>(scope: Scope, call: &Call<'a>) -> Result<Request<'a>, i32> {
+pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Request<'a>, i32> {
     let method = match Method::from_value(call.method) {
         Some(method) => method,
         None => return Err(jsonrpc::METHOD_NOT_FOUND),
@@ -242,109 +240,133 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
     jsonrpc::end_result(writer);
 }
 
-enum Decoded<'a> {
-    Fault(jsonrpc::Fault<'a>),
-    Call { id: &'a [u8], silent: bool, request: Result<Request<'a>, i32> },
+pub enum Call {
+    Settled(Vec<u8>),
+    Open { id: Vec<u8>, silent: bool, request: Request<'static> },
 }
 
-fn decode_call<'a>(scope: Scope, value: Value<'a>) -> Decoded<'a> {
+pub struct Calls {
+    pub batch: bool,
+    pub calls: Vec<Call>,
+}
+
+fn detached(request: Request) -> Request<'static> {
+    match request {
+        Request::ClientVersion => Request::ClientVersion,
+        Request::ChainId => Request::ChainId,
+        Request::BlockNumber => Request::BlockNumber,
+        Request::ExchangeCapabilities { offered } => Request::ExchangeCapabilities { offered },
+        Request::GetClientVersion(version) => Request::GetClientVersion(ClientVersion { code: b"", name: b"", version: b"", commit: version.commit }),
+        Request::ForkchoiceUpdated(update) => Request::ForkchoiceUpdated(update),
+        Request::GetPayload { version, id } => Request::GetPayload { version, id },
+        Request::NewPayload(submitted) => Request::NewPayload(submitted),
+        Request::SendRawTransaction(raw) => Request::SendRawTransaction(raw),
+        Request::BlockByNumber { tag, full } => Request::BlockByNumber { tag, full },
+        Request::BlockByHash { hash, full } => Request::BlockByHash { hash, full },
+        Request::Balance { address, tag } => Request::Balance { address, tag },
+        Request::TransactionCount { address, tag } => Request::TransactionCount { address, tag },
+        Request::Code { address, tag } => Request::Code { address, tag },
+        Request::StorageAt { address, slot, tag } => Request::StorageAt { address, slot, tag },
+        Request::Call { request, tag } => Request::Call { request, tag },
+        Request::EstimateGas { request, tag } => Request::EstimateGas { request, tag },
+        Request::TransactionReceipt(hash) => Request::TransactionReceipt(hash),
+        Request::TransactionByHash(hash) => Request::TransactionByHash(hash),
+        Request::GasPrice => Request::GasPrice,
+        Request::MaxPriorityFeePerGas => Request::MaxPriorityFeePerGas,
+        Request::Syncing => Request::Syncing,
+        Request::NetVersion => Request::NetVersion,
+    }
+}
+
+pub fn render_reply(id: &[u8], silent: bool, reply: &Reply) -> Vec<u8> {
+    if silent {
+        return Vec::new();
+    }
+    let mut writer = Writer::new();
+    write_reply(&mut writer, id, reply);
+    writer.into_bytes()
+}
+
+fn decode_call(scope: Scope, value: Value) -> Call {
     let call = match jsonrpc::parse_call(value) {
         Ok(call) => call,
-        Err(fault) => return Decoded::Fault(fault),
+        Err(fault) => {
+            let mut writer = Writer::new();
+            jsonrpc::write_fault(&mut writer, &fault);
+            return Call::Settled(writer.into_bytes());
+        }
     };
-    Decoded::Call { id: call.id.raw_or_null(), silent: call.id.is_notification(), request: decode_request(scope, &call) }
-}
-
-fn answer<H: Handler>(handler: &mut H, decoded: &Decoded, writer: &mut Writer) -> bool {
-    match decoded {
-        Decoded::Fault(fault) => {
-            jsonrpc::write_fault(writer, fault);
-            true
-        }
-        Decoded::Call { id, silent, request: Ok(request) } => {
-            let reply = match request {
-                Request::ExchangeCapabilities { offered: _ } => Reply::Capabilities,
-                _ => handler.handle(request),
-            };
-            if *silent {
-                return false;
-            }
-            write_reply(writer, id, &reply);
-            true
-        }
-        Decoded::Call { id, silent, request: Err(code) } => {
-            if *silent {
-                return false;
-            }
-            jsonrpc::write_error(writer, id, *code, jsonrpc::message_for(*code));
-            true
-        }
+    let id = call.id.raw_or_null();
+    let silent = call.id.is_notification();
+    match decode_request(scope, &call) {
+        Ok(Request::ExchangeCapabilities { offered: _ }) => Call::Settled(render_reply(id, silent, &Reply::Capabilities)),
+        Ok(request) => Call::Open { id: id.to_vec(), silent, request: detached(request) },
+        Err(code) => Call::Settled(render_reply(id, silent, &Reply::Error { code, message: jsonrpc::message_for(code) })),
     }
 }
 
-fn serve_call<H: Handler>(handler: &mut H, scope: Scope, value: Value, writer: &mut Writer) -> bool {
-    let decoded = decode_call(scope, value);
-    answer(handler, &decoded, writer)
+fn refusal(code: i32) -> Calls {
+    let mut writer = Writer::new();
+    jsonrpc::write_error(&mut writer, jsonrpc::NULL_ID, code, jsonrpc::message_for(code));
+    let mut calls: Vec<Call> = Vec::with_capacity(1);
+    calls.push(Call::Settled(writer.into_bytes()));
+    Calls { batch: false, calls }
 }
 
-pub fn handle_body<H: Handler>(handler: &mut H, scope: Scope, body: &[u8], out: &mut Vec<u8>) {
+pub fn decode_body(scope: Scope, body: &[u8]) -> Calls {
     let document = match Document::parse_with_max_depth(body, 64) {
         Ok(document) => document,
-        Err(_) => {
-            let mut writer = Writer::new();
-            jsonrpc::write_error(&mut writer, jsonrpc::NULL_ID, jsonrpc::PARSE_ERROR, jsonrpc::message_for(jsonrpc::PARSE_ERROR));
-            out.extend_from_slice(writer.as_slice());
-            return;
-        }
+        Err(_) => return refusal(jsonrpc::PARSE_ERROR),
     };
     let root = document.root();
-    let mut writer = Writer::new();
     if root.kind() != Kind::Array {
-        if serve_call(handler, scope, root, &mut writer) {
-            out.extend_from_slice(writer.as_slice());
-        }
-        return;
+        let mut calls: Vec<Call> = Vec::with_capacity(1);
+        calls.push(decode_call(scope, root));
+        return Calls { batch: false, calls };
     }
     if root.len() == 0 || root.len() > MAX_BATCH_CALLS {
-        jsonrpc::write_error(
-            &mut writer,
-            jsonrpc::NULL_ID,
-            jsonrpc::INVALID_REQUEST,
-            jsonrpc::message_for(jsonrpc::INVALID_REQUEST),
-        );
-        out.extend_from_slice(writer.as_slice());
-        return;
+        return refusal(jsonrpc::INVALID_REQUEST);
     }
-    let mut decoded: Vec<Decoded> = Vec::with_capacity(root.len());
+    let mut calls: Vec<Call> = Vec::with_capacity(root.len());
     let mut cursor = root.iter_array();
     loop {
         match cursor.next() {
-            Some(value) => decoded.push(decode_call(scope, value)),
+            Some(value) => calls.push(decode_call(scope, value)),
             None => break,
         }
     }
-    let mut raw_transactions: Vec<&[u8]> = Vec::new();
-    let mut index: usize = 0;
-    while index < decoded.len() {
-        if let Decoded::Call { id: _, silent: _, request: Ok(Request::SendRawTransaction(raw)) } = &decoded[index] {
-            raw_transactions.push(raw.as_slice());
+    Calls { batch: true, calls }
+}
+
+pub fn join_replies(batch: bool, replies: &[Vec<u8>], out: &mut Vec<u8>) {
+    if !batch {
+        for reply in replies.iter() {
+            out.extend_from_slice(reply.as_slice());
         }
-        index += 1;
-    }
-    if !raw_transactions.is_empty() {
-        handler.prepare(raw_transactions.as_slice());
+        return;
     }
     let mut answered: usize = 0;
-    writer.begin_array();
-    index = 0;
-    while index < decoded.len() {
-        if answer(handler, &decoded[index], &mut writer) {
-            answered += 1;
+    for reply in replies.iter() {
+        if reply.is_empty() {
+            continue;
         }
-        index += 1;
+        out.push(if answered == 0 { b'[' } else { b',' });
+        out.extend_from_slice(reply.as_slice());
+        answered += 1;
     }
-    writer.end_array();
     if answered > 0 {
-        out.extend_from_slice(writer.as_slice());
+        out.push(b']');
     }
+}
+
+pub fn handle_body<H: Handler>(handler: &mut H, scope: Scope, body: &[u8], out: &mut Vec<u8>) {
+    let decoded = decode_body(scope, body);
+    let mut replies: Vec<Vec<u8>> = Vec::with_capacity(decoded.calls.len());
+    for call in decoded.calls {
+        match call {
+            Call::Settled(reply) => replies.push(reply),
+            Call::Open { id, silent, request } => replies.push(render_reply(id.as_slice(), silent, &handler.handle(&request))),
+        }
+    }
+    join_replies(decoded.batch, replies.as_slice(), out);
 }

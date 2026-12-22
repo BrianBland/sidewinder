@@ -210,3 +210,121 @@ fn connection_cap_closes_extra_clients() {
     sys::file::close(second).unwrap();
     server.shutdown();
 }
+
+struct Later {
+    waiting: Vec<u64>,
+    submitted: usize,
+    released: bool,
+}
+
+impl rpc::Desk for Later {
+    fn submit(&mut self, client: u64, _scope: Scope, _body: &[u8]) -> rpc::Submitted {
+        self.submitted += 1;
+        self.waiting.push(client);
+        rpc::Submitted::Later
+    }
+
+    fn settle(&mut self) -> Option<(u64, Vec<rpc::Chunk>)> {
+        if !self.released {
+            return None;
+        }
+        let client = self.waiting.pop()?;
+        self.released = false;
+        Some((client, vec![rpc::Chunk::Owned(b"{}".to_vec())]))
+    }
+
+    fn work(&mut self) -> bool {
+        self.released
+    }
+}
+
+#[test]
+fn a_client_that_keeps_sending_is_held_back_until_its_answer_is_out() {
+    let mut server = Server::new(4);
+    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let client = connect(port);
+    let mut desk = Later { waiting: Vec::new(), submitted: 0, released: false };
+    let mut request: Vec<u8> = Vec::new();
+    post(&mut request, b"eth_chainId", 1, None);
+    let mut burst: Vec<u8> = Vec::new();
+    while burst.len() < 1 << 20 {
+        burst.extend_from_slice(request.as_slice());
+    }
+    let offered: usize = 256;
+    let mut accepted: usize = 0;
+    let mut stuck: usize = 0;
+    while accepted < offered * burst.len() && stuck < 50 {
+        let from = accepted % burst.len();
+        match sys::net::send(client, &burst[from..], sys::numbers::MSG_DONTWAIT) {
+            Ok(count) => {
+                accepted += count;
+                stuck = 0;
+            }
+            Err(errno) => {
+                assert!(errno.0 == sys::numbers::EAGAIN);
+                stuck += 1;
+            }
+        }
+        server.poll_desk(&mut desk, 0).unwrap();
+    }
+    assert!(accepted < offered * burst.len() && desk.submitted == 1);
+    desk.released = true;
+    server.poll_desk(&mut desk, 0).unwrap();
+    assert!(desk.submitted == 2 && desk.waiting.len() == 1);
+    let mut buffer = [0u8; 4096];
+    let count = sys::file::read(client, &mut buffer).unwrap();
+    let response = http::parse_response(&buffer[0..count], &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(response.status == 200 && response.total_len == count);
+    sys::file::close(client).unwrap();
+    server.shutdown();
+}
+
+struct Relay {
+    line: Vec<u64>,
+    answered: Vec<u64>,
+}
+
+impl rpc::Desk for Relay {
+    fn submit(&mut self, client: u64, _scope: Scope, _body: &[u8]) -> rpc::Submitted {
+        self.line.push(client);
+        rpc::Submitted::Later
+    }
+
+    fn settle(&mut self) -> Option<(u64, Vec<rpc::Chunk>)> {
+        Some((self.answered.pop()?, vec![rpc::Chunk::Owned(b"{}".to_vec())]))
+    }
+
+    fn work(&mut self) -> bool {
+        self.answered.append(&mut self.line);
+        !self.answered.is_empty()
+    }
+}
+
+#[test]
+fn requests_queued_behind_an_answer_are_worked_on_in_the_same_poll() {
+    let mut server = Server::new(4);
+    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let client = connect(server.port(endpoint).unwrap());
+    let mut desk = Relay { line: Vec::new(), answered: Vec::new() };
+    server.poll_desk(&mut desk, 1000).unwrap();
+    let mut burst: Vec<u8> = Vec::new();
+    for id in 0..5 {
+        post(&mut burst, b"eth_chainId", id, None);
+    }
+    assert!(sys::net::send(client, burst.as_slice(), 0).unwrap() == burst.len());
+    server.poll_desk(&mut desk, 1000).unwrap();
+    let mut buffer = [0u8; 4096];
+    let count = sys::file::read(client, &mut buffer).unwrap();
+    let mut position: usize = 0;
+    let mut answers: usize = 0;
+    while position < count {
+        position += http::parse_response(&buffer[position..count], &http::DEFAULT_LIMITS).unwrap().unwrap().total_len;
+        answers += 1;
+    }
+    assert!(answers == 5 && desk.line.is_empty());
+    sys::file::close(client).unwrap();
+    server.shutdown();
+}

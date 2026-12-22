@@ -2407,6 +2407,98 @@ fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations
     assert_eq!(commit_credit_block(&block, &input, resumed), vec![true; 10]);
 }
 
+struct Patient<'a> {
+    state: &'a VectorState,
+    asked: AtomicU64,
+}
+
+impl StateReader for Patient<'_> {
+    fn expired(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::AcqRel) >= 4
+    }
+
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        self.state.account(address)
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        self.state.storage(address, slot)
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.state.code(code_hash)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        self.state.block_hash(number)
+    }
+}
+
+#[test]
+fn a_reader_that_expires_during_the_batch_stops_new_executions() {
+    let block = credit_block();
+    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(block.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let context = credit_executor(&block, &input, &natives).context().clone();
+    let patient = Patient { state: &block.state, asked: AtomicU64::new(0) };
+    let (speculations, report) = crate::speculate_all(&context, &patient, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), 1);
+    assert!(report.executions >= 1 && report.executions <= 4);
+    assert_eq!(speculations.iter().filter(|speculation| speculation.is_some()).count() as u32, report.executions);
+}
+
+struct Beat {
+    progressed: Arc<AtomicU64>,
+}
+
+impl Source for Beat {
+    fn account(&mut self, _address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        Fetch::Ready(None)
+    }
+
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
+        Fetch::Ready(None)
+    }
+
+    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        Fetch::Ready(None)
+    }
+
+    fn block_hash(&mut self, _number: u64) -> Option<B256> {
+        None
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        let _ = self.progressed.fetch_add(1, Ordering::AcqRel);
+        false
+    }
+}
+
+#[test]
+fn a_nudge_makes_a_sleeping_server_look_again() {
+    let parked = Parked::new();
+    let progressed = Arc::new(AtomicU64::new(0));
+    let source = RefCell::new(Beat { progressed: progressed.clone() });
+    std::thread::scope(|scope| {
+        let parked = &parked;
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let before = progressed.load(Ordering::Acquire);
+            parked.nudge();
+            let began = sys::time::monotonic_nanos();
+            while progressed.load(Ordering::Acquire) == before && sys::time::monotonic_nanos() - began < 5_000_000_000 {
+                std::thread::yield_now();
+            }
+            let after = progressed.load(Ordering::Acquire);
+            parked.leave();
+            assert!(before == 0 && after > 0);
+        });
+        parked.serve(&source, 1, &mut || {});
+    });
+}
+
 #[test]
 fn parked_reads_give_up_at_the_cutoff_and_find_the_value_once_it_lands() {
     let parked = Parked::new();

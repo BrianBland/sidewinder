@@ -12,6 +12,8 @@ use rpc::Handler;
 use rpc::Reply;
 use rpc::Request;
 
+use builder::Cumulative;
+
 use crate::CoilRun;
 
 const CLIENT: &[u8] = b"sidewinder";
@@ -19,6 +21,7 @@ const CANYON_DENOMINATOR: u32 = 250;
 const CANYON_ELASTICITY: u32 = 6;
 const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
+const STATE_LOST: &[u8] = b"state root store failed";
 
 enum Answer {
     Gas(u64),
@@ -42,8 +45,11 @@ const IDLE_BUDGET_NS: u64 = 4_000_000;
 const SUGGESTED_TIP: u64 = 1_000_000;
 const HISTORY_BLOCKS: usize = 1 << 16;
 const RECOVER_SPLIT: usize = 16;
-const RESEAL_LIMIT: u32 = 1024;
 const WARM_INTERVAL_NS: u64 = 10_000_000;
+const HOLD_AFTER_CLOSE_NS: u64 = 20_000_000;
+const SPIN_READS_NS: u64 = 300_000;
+const HALT_GRACE_NS: u64 = 200_000_000;
+const HOLD_AFTER_IMPORT_NS: u64 = 1_000_000;
 
 struct Built {
     receipts: Vec<crate::history::Receipt>,
@@ -58,6 +64,8 @@ struct Built {
     rendered_hash: Option<B256>,
     continuation: Option<(builder::Continuation, builder::Pool)>,
     reseals: u32,
+    count: usize,
+    publisher: Option<front::Publisher>,
 }
 
 impl Built {
@@ -83,187 +91,194 @@ impl Built {
         Ok(())
     }
 
-    fn transaction_count(&self) -> usize {
-        match (&self.body, &self.continuation) {
-            (Some((_, spans)), _) => spans.len(),
-            (None, Some((continuation, _))) => continuation.transaction_count(),
-            (None, None) => 0,
+    fn freeze(&mut self, continuation: builder::Continuation) {
+        let mut spans = continuation.transaction_spans;
+        let mut bytes = continuation.transaction_bytes;
+        spans.truncate(self.count);
+        bytes.truncate(spans.last().map(|(at, len)| at + len).unwrap_or(0));
+        self.body = Some((bytes, spans));
+        self.continuation = None;
+    }
+
+    fn track(&self) -> Option<std::sync::Arc<front::Track>> {
+        self.publisher.as_ref().map(|publisher| publisher.track().clone())
+    }
+}
+
+fn closed(track: &Option<std::sync::Arc<front::Track>>) -> bool {
+    match track {
+        Some(track) => track.closed().is_some(),
+        None => false,
+    }
+}
+
+#[derive(Clone)]
+enum Stop {
+    Never,
+    Closed(std::sync::Arc<front::Track>),
+    Asked(std::sync::Arc<front::Asked>),
+}
+
+impl Stop {
+    fn armed(&self) -> bool {
+        !matches!(self, Stop::Never)
+    }
+
+    fn now(&self) -> bool {
+        match self {
+            Stop::Never => false,
+            Stop::Closed(track) => track.closed().is_some(),
+            Stop::Asked(asked) => asked.waiting(),
         }
     }
 }
 
-struct Cumulative {
-    simple: bool,
-    diff: evm::StateDiff,
-    accounts: HashMap<Address, usize>,
-    slots: Vec<HashMap<[u64; 4], usize>>,
-    codes: keyed::HashSet<B256>,
-    recent: Vec<usize>,
-    recent_codes: Vec<usize>,
-    writes: Vec<executor::AccountWrite>,
-    keys: Vec<[u8; 32]>,
-    bucket_depth: usize,
-    buckets: HashMap<usize, Vec<usize>>,
+fn pause(since: u64) {
+    if crate::now_ns() - since < SPIN_READS_NS {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(20));
+    }
 }
 
-impl Cumulative {
-    fn new(diff: evm::StateDiff) -> Cumulative {
-        if !diff.simple() {
-            return Cumulative { simple: false, diff, accounts: HashMap::default(), slots: Vec::new(), codes: keyed::HashSet::default(), recent: Vec::new(), recent_codes: Vec::new(), writes: Vec::new(), keys: Vec::new(), bucket_depth: usize::MAX, buckets: HashMap::default() };
-        }
-        let mut cumulative = Cumulative {
-            simple: true,
-            diff: evm::StateDiff { accounts: Vec::new(), destroyed: Vec::new(), code: Vec::new() },
-            accounts: HashMap::default(),
-            slots: Vec::new(),
-            codes: keyed::HashSet::default(),
-            recent: Vec::new(),
-            recent_codes: Vec::new(),
-            writes: Vec::new(),
-            keys: Vec::new(),
-            bucket_depth: usize::MAX,
-            buckets: HashMap::default(),
-        };
-        cumulative.absorb(diff);
-        cumulative
+struct Watched<'a> {
+    inner: follow::CoilSource<'a>,
+    stop: Stop,
+    parked: std::sync::Arc<sched::Parked>,
+    cancelled: bool,
+    waiting_since: u64,
+}
+
+impl<'a> Watched<'a> {
+    fn new(inner: follow::CoilSource<'a>, stop: &Stop, parked: &std::sync::Arc<sched::Parked>) -> Watched<'a> {
+        Watched { inner, stop: stop.clone(), parked: parked.clone(), cancelled: false, waiting_since: 0 }
+    }
+}
+
+impl<'a> sched::Source for Watched<'a> {
+    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<evm::AccountInfo>>> {
+        self.inner.account(address)
     }
 
-    fn absorb(&mut self, delta: evm::StateDiff) -> bool {
-        if !self.simple || !delta.simple() {
-            return false;
-        }
-        self.recent.clear();
-        self.recent_codes.clear();
-        let evm::StateDiff { accounts, destroyed: _, code } = delta;
-        for account in accounts {
-            let at = match self.accounts.get(&account.address).copied() {
-                Some(at) => {
-                    self.diff.accounts[at].info = account.info;
-                    self.writes[at].balance = Some(account.info.balance);
-                    self.writes[at].nonce = Some(account.info.nonce);
-                    for (slot, value) in account.storage {
-                        match self.slots[at].get(&slot.0).copied() {
-                            Some(position) => {
-                                self.diff.accounts[at].storage[position].1 = value;
-                                self.writes[at].storage[position].1 = value;
-                            }
-                            None => {
-                                self.slots[at].insert(slot.0, self.diff.accounts[at].storage.len());
-                                self.diff.accounts[at].storage.push((slot, value));
-                                self.writes[at].storage.push((slot, value));
-                            }
-                        }
-                    }
-                    at
-                }
-                None => {
-                    let at = self.diff.accounts.len();
-                    let mut index: HashMap<[u64; 4], usize> = HashMap::with_capacity_and_hasher(account.storage.len(), keyed::Keyed::default());
-                    for (position, (slot, _)) in account.storage.iter().enumerate() {
-                        index.insert(slot.0, position);
-                    }
-                    self.writes.push(executor::AccountWrite { address: account.address, balance: Some(account.info.balance), nonce: Some(account.info.nonce), code: None, cleared: false, storage: account.storage.clone() });
-                    self.accounts.insert(account.address, at);
-                    self.slots.push(index);
-                    let key = keccak::keccak256(&account.address);
-                    if self.bucket_depth != usize::MAX {
-                        self.buckets.entry(rootd::subtrie::prefix_of(&key, self.bucket_depth)).or_default().push(at);
-                    }
-                    self.keys.push(key);
-                    self.diff.accounts.push(account);
-                    at
-                }
-            };
-            self.recent.push(at);
-        }
-        for (hash, bytecode) in code {
-            if self.codes.insert(hash) {
-                self.recent_codes.push(self.diff.code.len());
-                self.diff.code.push((hash, bytecode));
-            }
-        }
-        true
+    fn storage(&mut self, address: &Address, slot: &u256::U256) -> sched::Fetch<Option<u256::U256>> {
+        self.inner.storage(address, slot)
     }
 
-    fn bucket_changes(&mut self, depth: usize) -> Result<coil::ChangeSet, String> {
-        if depth != self.bucket_depth {
-            self.buckets.clear();
-            for (at, key) in self.keys.iter().enumerate() {
-                self.buckets.entry(rootd::subtrie::prefix_of(key, depth)).or_default().push(at);
-            }
-            self.bucket_depth = depth;
-        }
-        let mut prefixes: keyed::HashSet<usize> = keyed::HashSet::with_capacity_and_hasher(self.recent.len(), keyed::Keyed::default());
-        for at in self.recent.iter() {
-            prefixes.insert(rootd::subtrie::prefix_of(&self.keys[*at], depth));
-        }
-        let mut changes = coil::ChangeSet::new();
-        for at in self.recent_codes.iter() {
-            let (hash, code) = &self.diff.code[*at];
-            changes.add_code(hash, code.bytes());
-        }
-        for prefix in prefixes.iter() {
-            let members = match self.buckets.get(prefix) {
-                Some(members) => members,
-                None => continue,
-            };
-            for at in members.iter() {
-                let account = &self.diff.accounts[*at];
-                if account.storage_wiped {
-                    return Err("reseal wiped storage".to_string());
-                }
-                changes.set_account(&account.address, &coil::AccountValue { nonce: account.info.nonce, balance: account.info.balance, code_hash: account.info.code_hash, storage_root: coil::EMPTY_STORAGE_ROOT });
-                for (slot, word) in account.storage.iter() {
-                    changes.set_slot(&account.address, &slot.to_be_bytes(), *word);
-                }
-            }
-        }
-        Ok(changes)
+    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
+        self.inner.code(code_hash)
     }
 
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        if !self.stop.armed() {
+            return self.inner.progress(wait);
+        }
+        if !self.cancelled && self.stop.now() {
+            self.cancelled = true;
+            self.parked.set_cutoff(1);
+            self.parked.wake();
+        }
+        let landed = self.inner.progress(false);
+        if landed || !wait {
+            self.waiting_since = 0;
+            return landed;
+        }
+        if self.waiting_since == 0 {
+            self.waiting_since = crate::now_ns();
+        }
+        pause(self.waiting_since);
+        false
+    }
+
+    fn landed(&mut self, tokens: &mut Vec<u64>) -> bool {
+        self.inner.landed(tokens)
+    }
+
+    fn chores(&mut self) -> bool {
+        self.inner.chores()
+    }
+
+    fn lend(&mut self) -> Option<std::sync::Arc<dyn sched::Lens>> {
+        self.inner.lend()
+    }
+
+    fn starving(&mut self) -> bool {
+        self.inner.starving()
+    }
+
+    fn recall(&mut self) {
+        self.inner.recall();
+    }
 }
 
 struct SettledBacking<'a, S> {
     settled: &'a sched::Settled<'a, S>,
+    source: &'a std::cell::RefCell<S>,
+    stop: Stop,
     failed: bool,
+    abandoned: bool,
+}
+
+impl<'a, S: sched::Source> SettledBacking<'a, S> {
+    fn arrives<T>(&mut self, fetch: impl Fn(&mut S) -> sched::Fetch<T>) -> bool {
+        if !self.stop.armed() {
+            return true;
+        }
+        loop {
+            if self.abandoned {
+                return false;
+            }
+            let mut source = self.source.borrow_mut();
+            if let sched::Fetch::Ready(_) = fetch(&mut *source) {
+                return true;
+            }
+            let _ = source.progress(true);
+            self.abandoned = self.stop.now();
+        }
+    }
+
+    fn missed(&mut self) {
+        if !self.abandoned {
+            self.failed = true;
+        }
+    }
 }
 
 impl<'a, S: sched::Source> node::Backing for SettledBacking<'a, S> {
     fn account(&mut self, address: &Address) -> Option<evm::AccountInfo> {
-        match sched::StateReader::account(self.settled, address) {
-            Some(found) => found,
-            None => {
-                self.failed = true;
-                None
-            }
-        }
+        let found = if self.arrives(|source| source.account(address)) { sched::StateReader::account(self.settled, address) } else { None };
+        found.unwrap_or_else(|| {
+            self.missed();
+            None
+        })
     }
 
     fn storage(&mut self, address: &Address, slot: &u256::U256) -> u256::U256 {
-        match sched::StateReader::storage(self.settled, address, slot) {
-            Some(value) => value,
-            None => {
-                self.failed = true;
-                u256::U256::ZERO
-            }
-        }
+        let found = if self.arrives(|source| source.storage(address, slot)) { sched::StateReader::storage(self.settled, address, slot) } else { None };
+        found.unwrap_or_else(|| {
+            self.missed();
+            u256::U256::ZERO
+        })
     }
 
     fn code(&mut self, code_hash: &B256) -> Vec<u8> {
-        match sched::StateReader::code(self.settled, code_hash) {
-            Some(code) => code,
-            None => {
-                self.failed = true;
-                Vec::new()
-            }
-        }
+        let found = if self.arrives(|source| source.code(code_hash)) { sched::StateReader::code(self.settled, code_hash) } else { None };
+        found.unwrap_or_else(|| {
+            self.missed();
+            Vec::new()
+        })
     }
 
     fn block_hash(&mut self, number: u64) -> B256 {
         match sched::StateReader::block_hash(self.settled, number) {
             Some(hash) => hash,
             None => {
-                self.failed = true;
+                self.missed();
                 [0u8; 32]
             }
         }
@@ -298,6 +313,67 @@ impl<'a, D: evm::Database, M: evm::NativeSet, S: sched::Source> builder::Specula
         stats.suspensions = report.suspensions;
         stats.tainted = report.tainted;
         speculations
+    }
+}
+
+struct Preemptible<P> {
+    inner: P,
+    stop: Stop,
+}
+
+impl<D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> builder::Speculator<D, M> for Preemptible<P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        if self.stop.now() {
+            return transactions.iter().map(|_| None).collect();
+        }
+        self.inner.speculate(executor, transactions, senders, stats)
+    }
+}
+
+struct RootsWarm<'a, 'b, P> {
+    inner: Preemptible<P>,
+    source: &'a std::cell::RefCell<Watched<'b>>,
+    roots: &'a rootd::RootState,
+    warmth: std::cell::RefCell<&'a mut follow::Warmth>,
+    budget_ns: u64,
+    cold: std::cell::Cell<usize>,
+}
+
+impl<'a, 'b, D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> builder::Speculator<D, M> for RootsWarm<'a, 'b, P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        builder::Speculator::<D, M>::budget(&self.inner.inner, gas_remaining)
+    }
+
+    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+        let speculations = self.inner.speculate(executor, transactions, senders, stats);
+        let touches: Vec<Option<Vec<follow::Touch>>> = speculations.iter().map(|speculation| speculation.as_ref().map(follow::root_touches)).collect();
+        let ready = touches.iter().flatten().count();
+        let since = crate::now_ns();
+        let warm: Vec<bool> = loop {
+            if self.inner.stop.now() {
+                return transactions.iter().map(|_| None).collect();
+            }
+            let mut source = self.source.borrow_mut();
+            let warm: Vec<bool> = touches
+                .iter()
+                .map(|touches| match touches {
+                    Some(touches) => source.inner.warm_roots(self.roots, &mut self.warmth.borrow_mut(), touches.as_slice()),
+                    None => false,
+                })
+                .collect();
+            if ready == 0 || warm.contains(&true) || crate::now_ns() - since > self.budget_ns {
+                break warm;
+            }
+            let _ = sched::Source::progress(&mut *source, false);
+            drop(source);
+            pause(since);
+        };
+        self.cold.set(ready - warm.iter().filter(|warm| **warm).count());
+        speculations.into_iter().zip(warm).map(|(speculation, warm)| if warm { speculation } else { None }).collect()
     }
 }
 
@@ -378,6 +454,72 @@ fn render_envelope(ssz: &[u8], block_value: [u8; 32], parent_beacon_block_root: 
     }
 }
 
+enum Resealed {
+    Done,
+    Rebuild,
+    Closed(&'static str),
+}
+
+fn seal_of(header: &builder::BuiltHeader, hash: B256, block_value: [u8; 32], restart: bool, before: usize, bytes: &[u8], spans: &[(usize, usize)]) -> Result<front::Seal, String> {
+    let added: Vec<&[u8]> = spans.iter().map(|(at, len)| &bytes[*at..*at + *len]).collect();
+    match front::Seal::new(&header.header(), hash, block_value, restart, before, added.as_slice()) {
+        Ok(seal) => Ok(seal),
+        Err(error) => Err(format!("encode payload {:?}", error)),
+    }
+}
+
+fn admission(raw: &[u8], known: Option<Address>) -> Result<Address, String> {
+    let mut probe = builder::Pool::new();
+    let inserted = match known {
+        Some(sender) => probe.insert_recovered(raw, &sender, 0),
+        None => probe.insert(raw, 0),
+    };
+    match inserted {
+        Ok(id) => Ok(probe.candidate(id).sender),
+        Err(error) => Err(format!("rejected {:?}", error)),
+    }
+}
+
+pub struct Recoverer;
+
+impl front::Intake for Recoverer {
+    fn admit(&self, raws: &[&[u8]], known: &[Option<Address>]) -> Vec<front::Admission> {
+        let unknown: Vec<&[u8]> = raws.iter().zip(known.iter()).filter(|(_, sender)| sender.is_none()).map(|(raw, _)| *raw).collect();
+        let mut recovered = executor::recover_senders(unknown.as_slice()).into_iter();
+        raws.iter()
+            .zip(known.iter())
+            .map(|(raw, sender)| {
+                let sender = match sender {
+                    Some(sender) => Some(*sender),
+                    None => recovered.next().flatten(),
+                };
+                admission(raw, sender)
+            })
+            .collect()
+    }
+}
+
+pub fn attend(mut server: rpcserver::Server, mut desk: front::Front<Recoverer>) {
+    let mut halted_at = 0u64;
+    loop {
+        let timeout = desk.timeout_millis();
+        if let Err(error) = server.poll_desk(&mut desk, timeout) {
+            eprintln!("front poll {:?}", error);
+            break;
+        }
+        if desk.halted() {
+            let now = crate::now_ns();
+            if halted_at == 0 {
+                halted_at = now;
+            }
+            if now - halted_at > HALT_GRACE_NS {
+                break;
+            }
+        }
+    }
+    server.shutdown();
+}
+
 struct Sealed {
     id: [u8; 8],
     hash: B256,
@@ -390,11 +532,8 @@ struct Sealed {
 struct Open {
     id: [u8; 8],
     attributes: engine::PayloadAttributes,
-    arrivals: u64,
-    deferred: usize,
-    waiting_since: u64,
-    attempted: u64,
-    fruitless: u32,
+    held: Vec<u64>,
+    retry: builder::Retry,
 }
 
 struct Block {
@@ -443,8 +582,13 @@ pub struct Engine<'r> {
     guessed: Vec<Vec<u8>>,
     open: Option<Open>,
     history: crate::history::History,
-    deferred: Option<([u8; 8], engine::PayloadAttributes)>,
-    recovered: HashMap<B256, Address>,
+    deferred: Option<([u8; 8], engine::PayloadAttributes, Option<front::Publisher>)>,
+    outbox: front::Outbox,
+    asked: std::sync::Arc<front::Asked>,
+    warmth: follow::Warmth,
+    hold_until: u64,
+    interrupted: &'static str,
+    retreat_nanos: u64,
     pending_hashes: keyed::HashSet<B256>,
     layer: Option<node::Overlay<Detached>>,
     warm_started: u64,
@@ -558,33 +702,69 @@ fn slot_attributes<'a>(head: &ExecHeader, attributes: &engine::PayloadAttributes
     }
 }
 
+fn resident(store: &mut coil::Store, address: &Address) -> bool {
+    !matches!(store.poke_account(address), Ok(None))
+}
+
 fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_error: Option<&'a [u8]>) -> PayloadStatus<'a> {
     PayloadStatus { status, latest_valid_hash, validation_error }
 }
 
-fn covered_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: (usize, u64, u64), stash: &crate::ShadowStash, natives: &native::BaseNatives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats), String> {
-    let (workers, budget_percent, budget_ns) = budget;
+struct Budget {
+    workers: usize,
+    percent: u64,
+    nanos: u64,
+}
+
+fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &native::BaseNatives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
     run.parked.wake();
     run.parked.clear();
-    let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
-    let (outcome, stats) = {
+    let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &Stop::Never, &run.parked));
+    let (outcome, stats, cold) = {
         let settled = run.crew.base().settled(&source);
-        let speculator = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers, budget_percent, budget_ns };
+        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
+        let speculator = RootsWarm {
+            inner: Preemptible { inner: crate::Keeping { inner: crew, stash }, stop: Stop::Never },
+            source: &source,
+            roots: &run.roots,
+            warmth: std::cell::RefCell::new(warmth),
+            budget_ns: 0,
+            cold: std::cell::Cell::new(0),
+        };
         let db = sched::ReaderDb::new(&settled);
-        let keeping = crate::Keeping { inner: speculator, stash };
-        let result = builder::build_inclusion(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &keeping, builder::Inclusion::Covered);
-        (result.outcome, result.stats)
+        let result = builder::build_inclusion(chain, db, natives, &builder::OpenGate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator, builder::Inclusion::Covered);
+        (result.outcome, result.stats, speculator.cold.get())
     };
-    let mut source = source.into_inner();
+    let mut source = source.into_inner().inner;
     source.finish();
     if let Some(error) = source.failure {
         return Err(format!("covered build store read {:?}", error));
     }
-    Ok((outcome, stats))
+    Ok((outcome, stats, cold))
+}
+
+fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &native::BaseNatives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, stop: &Stop) -> Result<builder::BuildStats, String> {
+    run.parked.wake();
+    run.parked.clear();
+    let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), stop, &run.parked));
+    let stats = {
+        let settled = run.crew.base().settled(&source);
+        let crew = follow::CrewSpeculator { crew: &run.crew, source: &source, natives: *natives, workers: budget.workers, budget_percent: budget.percent, budget_ns: budget.nanos };
+        let speculator = Preemptible { inner: crate::Keeping { inner: crew, stash }, stop: stop.clone() };
+        let db = node::Overlay::new(SettledBacking { settled: &settled, source: &source, stop: stop.clone(), failed: false, abandoned: false });
+        let gate = crate::IdleGate { sequencer: std::cell::Cell::new(attributes.sequencer_transactions.len()) };
+        builder::build_with(chain, db, natives, &gate, &mut builder::NoRoots, clock, parent, attributes, pool, settings, &speculator).stats
+    };
+    let mut source = source.into_inner().inner;
+    source.finish();
+    match source.failure {
+        Some(error) => Err(format!("warm store read {:?}", error)),
+        None => Ok(stats),
+    }
 }
 
 impl<'r> Engine<'r> {
-    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>) -> Engine<'r> {
+    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
         run.parked.set_ahead(run.runahead);
         let base = (head_hash, head.clone());
         let mut history = crate::history::History::new(HISTORY_BLOCKS);
@@ -610,7 +790,12 @@ impl<'r> Engine<'r> {
             open: None,
             history,
             deferred: None,
-            recovered: HashMap::default(),
+            outbox,
+            asked,
+            warmth: follow::Warmth::new(),
+            hold_until: 0,
+            interrupted: "",
+            retreat_nanos: 0,
             pending_hashes: keyed::HashSet::default(),
             layer: None,
             warm_started: 0,
@@ -623,7 +808,7 @@ impl<'r> Engine<'r> {
             None => return Ok(()),
         };
         match self.payloads.get(&sealed.id).and_then(|built| built.state.as_ref()) {
-            Some(state) => crate::roots_revert(self.run, &state.diff, sealed.number - 1, &sealed.prior),
+            Some(state) => crate::roots_revert(self.run, state.diff(), sealed.number - 1, &sealed.prior),
             None => Err("sealed payload lost its state".to_string()),
         }
     }
@@ -636,10 +821,11 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn build(&mut self, attributes: &engine::PayloadAttributes, cause: &str) -> Result<[u8; 8], String> {
+    fn build(&mut self, attributes: &engine::PayloadAttributes, cause: &str, publisher: Option<front::Publisher>, restart: bool) -> Result<([u8; 8], bool), String> {
         let started = crate::now_ns();
         let arrivals = self.arrivals;
         self.unseal()?;
+        self.harvest()?;
         let sequencer = sequencer_list(attributes)?;
         let parent = builder::ParentHeader {
             hash: self.head_hash,
@@ -654,8 +840,14 @@ impl<'r> Engine<'r> {
         let build_attributes = slot_attributes(&self.head, attributes, sequencer.as_slice());
         let build_settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
         let mut pool = builder::Pool::new();
+        let covered = self.inclusion() == builder::Inclusion::Covered && !build_attributes.no_tx_pool;
+        let mut held: Vec<u64> = Vec::new();
         if !build_attributes.no_tx_pool {
             for entry in self.pending.iter() {
+                if covered && !resident(&mut self.run.store, &entry.sender) {
+                    held.push(entry.arrival);
+                    continue;
+                }
                 let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
             }
         }
@@ -663,9 +855,12 @@ impl<'r> Engine<'r> {
         self.stash.unstamped.set(0);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
-        let covered = self.inclusion() == builder::Inclusion::Covered && !build_attributes.no_tx_pool;
+        let mut cold = 0;
         let (outcome, stats) = if covered {
-            covered_run(self.run, self.chain, (self.settings.workers, self.settings.budget_percent, self.settings.reseal_budget_us * 1000), &self.stash, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings)?
+            let budget = Budget { workers: self.settings.workers, percent: self.settings.budget_percent, nanos: self.settings.reseal_budget_us * 1000 };
+            let (outcome, stats, skipped) = covered_run(self.run, &mut self.warmth, self.chain, budget, &self.stash, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings)?;
+            cold = skipped;
+            (outcome, stats)
         } else {
             crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, if build_attributes.no_tx_pool { crate::ShadowMode::Reuse } else { crate::ShadowMode::Extend }, &self.stash, 0, 0)?
         };
@@ -679,7 +874,8 @@ impl<'r> Engine<'r> {
         let mut sealed = built.header;
         let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::Receipt::from_executed).collect();
         let pooled = pool.len();
-        let deferred = pool.deferred_chains();
+        let deferred = pool.deferred_chains() + held.len();
+        let holding = held.len();
         sealed.state_root = state_root;
         sealed.withdrawals_root = withdrawals_root;
         built.header = sealed;
@@ -694,12 +890,24 @@ impl<'r> Engine<'r> {
         let block_value = stats.fees.priority.to_be_bytes();
         self.layer = None;
         let open = continuation.is_some();
-        self.payloads.insert(id, Built { receipts, header: sealed, body, block_value, parent_beacon_block_root, hash, state, ssz: Vec::new(), rendered: Vec::new(), rendered_hash: None, continuation, reseals: 0 });
+        let mut publisher = publisher;
+        let mut handed = true;
+        if let Some(publisher) = publisher.as_mut() {
+            let (bytes, spans) = match (&body, &continuation) {
+                (Some((bytes, spans)), _) => (bytes, spans.as_slice()),
+                (None, Some((continuation, _))) => (&continuation.transaction_bytes, continuation.transaction_spans.as_slice()),
+                (None, None) => return Err("payload has no body".to_string()),
+            };
+            let seal = seal_of(&sealed, hash, block_value, restart, 0, bytes, spans)?;
+            handed = publisher.publish(seal);
+        }
+        self.payloads.insert(id, Built { receipts, header: sealed, body, block_value, parent_beacon_block_root, hash, state, ssz: Vec::new(), rendered: Vec::new(), rendered_hash: None, continuation, reseals: 0, count, publisher });
         self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, parts: vec![changes] });
         let now = crate::now_ns();
-        self.open = if open { Some(Open { id, attributes: attributes.clone(), arrivals, deferred, waiting_since: now, attempted: now, fruitless: 0 }) } else { None };
+        let attempt = builder::Attempt { arrivals, deferred, unfinished: holding > 0 || stats.speculation.unfinished > 0, reads: self.run.store.reads_completed(), progressed: true };
+        self.open = if open { Some(Open { id, attributes: attributes.clone(), held, retry: builder::Retry::after_first(now, &attempt) }) } else { None };
         println!(
-            "E\tbuild\t{}\t0x{}\tcause\t{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\treused\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\tunstamped\t{}\tdeferred\t{}",
+            "E\tbuild\t{}\t0x{}\tcause\t{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\treused\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\tunstamped\t{}\tdeferred\t{}\theld\t{}\tcold\t{}",
             sealed.number,
             crate::hex(&hash),
             cause,
@@ -714,9 +922,11 @@ impl<'r> Engine<'r> {
             stats.speculation.committed,
             stats.speculation.stale,
             self.stash.unstamped.get(),
-            stats.deferred
+            stats.deferred,
+            holding,
+            cold
         );
-        Ok(id)
+        Ok((id, handed))
     }
 
     fn import(&mut self, block: Block) -> Result<(), String> {
@@ -746,7 +956,7 @@ impl<'r> Engine<'r> {
                     _ => None,
                 };
                 let mode = if sealed.is_some() { "sealed" } else { "built" };
-                crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None, &state.diff, false, started, sealed)?;
+                crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None, state.diff(), false, started, sealed)?;
                 mode
             }
             None => {
@@ -820,10 +1030,7 @@ impl<'r> Engine<'r> {
         self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts);
         self.head = block.header.clone();
         self.head_hash = block.hash;
-        self.payloads.clear();
-        self.open = None;
-        self.layer = None;
-        self.stash.entries.borrow_mut().clear();
+        self.forget_payloads();
         self.canon.push(block);
         if self.canon.len() > REORG_DEPTH {
             let oldest = self.canon.remove(0);
@@ -832,6 +1039,16 @@ impl<'r> Engine<'r> {
             self.side.retain(|_, side| side.header.number > floor);
         }
         Ok(())
+    }
+
+    fn forget_payloads(&mut self) {
+        self.outbox.clear();
+        self.payloads.clear();
+        self.open = None;
+        self.layer = None;
+        self.hold_until = crate::now_ns() + HOLD_AFTER_IMPORT_NS;
+        self.warmth.clear();
+        self.stash.entries.borrow_mut().clear();
     }
 
     fn canonical(&self, hash: &B256) -> bool {
@@ -859,10 +1076,7 @@ impl<'r> Engine<'r> {
         self.history.truncate_from(block.header.number);
         self.head = parent;
         self.head_hash = parent_hash;
-        self.payloads.clear();
-        self.open = None;
-        self.layer = None;
-        self.stash.entries.borrow_mut().clear();
+        self.forget_payloads();
         println!("E\tunwind\t{}\t0x{}", block.header.number, crate::hex(&block.hash));
         for raw in block.transactions.iter() {
             if !raw.is_empty() && raw[0] != types::DEPOSIT_TX_TYPE {
@@ -946,22 +1160,57 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn extend(&mut self, id: &[u8; 8], cause: &str) -> Result<bool, String> {
+    fn extend(&mut self, id: &[u8; 8], cause: &str) -> Result<(), String> {
         let (attributes, since) = match &self.open {
-            Some(open) if open.id == *id && (open.arrivals != self.arrivals || open.deferred > 0) => (open.attributes.clone(), open.arrivals),
-            _ => return Ok(false),
+            Some(open) if open.id == *id && !open.retry.idle(self.arrivals) => (open.attributes.clone(), open.retry.seen()),
+            _ => return Ok(()),
         };
-        match self.reseal(id, &attributes, since, cause) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
+        let outcome = self.reseal(id, &attributes, since, cause);
+        match outcome {
+            Ok(Resealed::Done) => Ok(()),
+            Ok(Resealed::Closed(stage)) => {
+                self.shut(stage);
+                Ok(())
+            }
+            Ok(Resealed::Rebuild) => self.rebuild(id, &attributes, cause),
             Err(error) => {
                 self.payloads.remove(id);
                 self.open = None;
-                return Err(error);
+                Err(error)
             }
         }
-        self.build(&attributes, cause)?;
-        Ok(true)
+    }
+
+    fn shut(&mut self, stage: &'static str) {
+        self.open = None;
+        self.layer = None;
+        self.interrupted = stage;
+        self.hold_until = crate::now_ns() + HOLD_AFTER_CLOSE_NS;
+    }
+
+    fn rebuild(&mut self, id: &[u8; 8], attributes: &engine::PayloadAttributes, cause: &str) -> Result<(), String> {
+        self.unseal()?;
+        let mut old = self.payloads.remove(id);
+        let publisher = old.as_mut().and_then(|built| built.publisher.take());
+        let tracked = publisher.is_some();
+        match self.build(attributes, cause, publisher, true) {
+            Ok((_, true)) => Ok(()),
+            Ok((_, false)) => {
+                self.unseal()?;
+                if let Some(old) = old {
+                    self.payloads.insert(*id, old);
+                }
+                self.shut("rebuild");
+                Ok(())
+            }
+            Err(error) => {
+                if let (true, Some(old)) = (tracked, old) {
+                    self.payloads.insert(*id, old);
+                }
+                self.open = None;
+                Err(error)
+            }
+        }
     }
 
     fn restore(&mut self, id: &[u8; 8], state: Cumulative, continuation: (builder::Continuation, builder::Pool)) {
@@ -971,16 +1220,23 @@ impl<'r> Engine<'r> {
         }
     }
 
+    fn abandon(&mut self, id: &[u8; 8], state: Cumulative, continuation: builder::Continuation) {
+        if let Some(built) = self.payloads.get_mut(id) {
+            built.state = Some(state);
+            built.freeze(continuation);
+        }
+    }
+
     fn apply_buckets(&mut self, state: &mut Cumulative, number: u64, prior: &B256) -> Result<(B256, B256, u64, coil::ChangeSet), String> {
         let depth = self.run.roots.account_trie().depth;
-        let mut changes = state.bucket_changes(depth)?;
+        let mut changes = follow::reseal_changes(state, depth);
         let root = match self.run.roots.apply(&mut self.run.store, &mut changes, number) {
             Ok(root) => root,
             Err(error) => return Err(format!("reseal rootd {:?}", error)),
         };
         if self.run.roots.account_trie().depth != depth {
-            crate::roots_revert(self.run, &state.diff, number - 1, prior)?;
-            let (root, withdrawals, rooted, _, changes) = crate::seal_roots_applied(self.run, &state.diff, number)?;
+            crate::roots_revert(self.run, state.diff(), number - 1, prior)?;
+            let (root, withdrawals, rooted, _, changes) = crate::seal_roots_applied(self.run, state.diff(), number)?;
             println!("E\treseal_whole\t{}\tdepth\t{}\t{}", number, depth, self.run.roots.account_trie().depth);
             return Ok((root, withdrawals, rooted, changes));
         }
@@ -991,29 +1247,82 @@ impl<'r> Engine<'r> {
         Ok((root, withdrawals, crate::now_ns(), changes))
     }
 
-    fn reseal(&mut self, id: &[u8; 8], attributes: &engine::PayloadAttributes, since: u64, cause: &str) -> Result<bool, String> {
+    fn root_work(&self) -> (u64, u64) {
+        let stats = self.run.roots.stats();
+        (self.run.store.reads_completed(), stats.fills + stats.whole_recomputes)
+    }
+
+    fn harvest(&mut self) -> Result<(), String> {
+        match self.run.store.prefetch_poll(false) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(format!("prefetch {:?}", error)),
+        }
+    }
+
+    fn retreat(&mut self, state: &mut Cumulative, number: u64, prior: &B256, want: &B256) -> Result<bool, String> {
+        let depth = self.run.roots.account_trie().depth;
+        let (mut changes, dropped) = match follow::retreat_changes(state, depth, &mut self.run.store) {
+            Ok(retreat) => retreat,
+            Err(error) => return Err(format!("retreat read {:?}", error)),
+        };
+        match self.run.roots.apply(&mut self.run.store, &mut changes, number) {
+            Ok(root) if root == *want => return Ok(true),
+            Ok(_) => {}
+            Err(error) => return Err(format!("retreat rootd {:?}", error)),
+        }
+        let all = follow::diff_with(state.diff(), dropped.as_slice());
+        crate::roots_revert(self.run, &all, number - 1, prior)?;
+        self.sealed = None;
+        Ok(false)
+    }
+
+    fn reseal(&mut self, id: &[u8; 8], attributes: &engine::PayloadAttributes, since: u64, cause: &str) -> Result<Resealed, String> {
         let started = crate::now_ns();
         let arrivals = self.arrivals;
         let prior = match &self.sealed {
             Some(sealed) if sealed.id == *id => sealed.prior,
-            _ => return Ok(false),
+            _ => return Ok(Resealed::Rebuild),
         };
+        let track = self.payloads.get(id).and_then(|built| built.track());
+        if closed(&track) {
+            return Ok(Resealed::Closed("before"));
+        }
         let (mut continuation, mut pool, mut state) = match self.payloads.get_mut(id) {
-            Some(built) if built.reseals < RESEAL_LIMIT && built.continuation.is_some() && built.state.as_ref().map(|state| state.simple).unwrap_or(false) => {
+            Some(built) if built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => {
                 let (continuation, pool) = built.continuation.take().unwrap();
                 (continuation, pool, built.state.take().unwrap())
             }
-            _ => return Ok(false),
+            _ => return Ok(Resealed::Rebuild),
         };
-        let first = self.pending.partition_point(|entry| entry.arrival <= since);
-        let mut senders: Vec<Address> = Vec::with_capacity(self.pending.len() - first);
+        let inclusion = self.inclusion();
+        let waiting = match self.open.as_mut() {
+            Some(open) => std::mem::take(&mut open.held),
+            None => Vec::new(),
+        };
+        let mut held: Vec<u64> = Vec::new();
+        let mut fresh = 0usize;
+        let first = self.pending.partition_point(|entry| entry.arrival <= since && waiting.first().map(|oldest| entry.arrival < *oldest).unwrap_or(true));
         for entry in self.pending[first..].iter() {
+            if entry.arrival <= since && waiting.binary_search(&entry.arrival).is_err() {
+                continue;
+            }
+            if inclusion == builder::Inclusion::Covered && !resident(&mut self.run.store, &entry.sender) {
+                held.push(entry.arrival);
+                continue;
+            }
             if pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival).is_ok() {
-                senders.push(entry.sender);
+                fresh += 1;
             }
         }
-        let fresh = senders.len();
-        let inclusion = self.inclusion();
+        let landed = self.run.store.reads_completed();
+        if fresh == 0 && !held.is_empty() && pool.deferred_chains() == 0 {
+            self.restore(id, state, (continuation, pool));
+            if let Some(open) = self.open.as_mut() {
+                open.retry.after(crate::now_ns(), &builder::Attempt { arrivals, deferred: held.len(), unfinished: true, reads: landed, progressed: false });
+                open.held = held;
+            }
+            return Ok(Resealed::Done);
+        }
         let sequencer = sequencer_list(attributes)?;
         let parent = builder::ParentHeader {
             hash: self.head_hash,
@@ -1031,25 +1340,44 @@ impl<'r> Engine<'r> {
             Some(layer) => layer,
             None => {
                 let mut layer = node::Overlay::new(Detached);
-                layer.apply(&state.diff);
+                layer.apply(state.diff());
                 layer
             }
         };
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let workers = self.settings.workers;
+        let stop = match &track {
+            Some(track) => Stop::Closed(track.clone()),
+            None => Stop::Never,
+        };
+        let mut cold = 0;
         let (outcome, stats, layer, failure) = if workers > 0 {
             let budget_ns = if inclusion == builder::Inclusion::Covered { self.settings.reseal_budget_us * 1000 } else { 0 };
-            let overlay = state.writes.as_slice();
+            let overlay = state.writes();
             let run = &mut *self.run;
             run.parked.wake();
             run.parked.clear();
-            let source = std::cell::RefCell::new(follow::CoilSource::new(&mut run.store, &run.hashes));
+            let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &stop, &run.parked));
             let (outcome, stats, layer, failed) = {
                 let settled = run.crew.base().settled(&source);
                 let speculator = ResealSpeculator { crew: &run.crew, source: &source, natives, workers, budget_percent: self.settings.budget_percent, budget_ns, overlay };
-                let (db, _) = layer.rebind(SettledBacking { settled: &settled, failed: false });
-                let result = builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings, &speculator, inclusion);
+                let (db, _) = layer.rebind(SettledBacking { settled: &settled, source: &source, stop: stop.clone(), failed: false, abandoned: false });
+                let result = if inclusion == builder::Inclusion::Covered {
+                    let speculator = RootsWarm {
+                        inner: Preemptible { inner: speculator, stop: stop.clone() },
+                        source: &source,
+                        roots: &run.roots,
+                        warmth: std::cell::RefCell::new(&mut self.warmth),
+                        budget_ns,
+                        cold: std::cell::Cell::new(0),
+                    };
+                    let result = builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings, &speculator, inclusion);
+                    cold = speculator.cold.get();
+                    result
+                } else {
+                    builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings, &speculator, inclusion)
+                };
                 match result.db {
                     Some(db) => {
                         let failed = db.backing().failed;
@@ -1058,7 +1386,7 @@ impl<'r> Engine<'r> {
                     None => (result.outcome, result.stats, None, false),
                 }
             };
-            let mut source = source.into_inner();
+            let mut source = source.into_inner().inner;
             source.finish();
             let failure = match source.failure {
                 Some(error) => Some(format!("reseal store read {:?}", error)),
@@ -1079,22 +1407,27 @@ impl<'r> Engine<'r> {
         };
         let number = self.head.number + 1;
         if let Some(error) = failure {
-            let reverted = crate::roots_revert(self.run, &state.diff, number - 1, &prior);
+            let reverted = crate::roots_revert(self.run, state.diff(), number - 1, &prior);
             self.sealed = None;
             return match reverted {
                 Ok(()) => Err(error),
                 Err(again) => Err(format!("{}; revert {}", error, again)),
             };
         }
+        if closed(&track) {
+            self.abandon(id, state, continuation);
+            return Ok(Resealed::Closed("executing"));
+        }
         let (delta, appended, mut layer) = match (outcome, layer) {
             (builder::Extension::Extended { state: delta, appended }, Some(layer)) if delta.simple() => (delta, appended, layer),
             _ => {
                 self.restore(id, state, (continuation, pool));
-                return Ok(false);
+                return Ok(Resealed::Rebuild);
             }
         };
         let executed = crate::now_ns();
         let mut changes: Option<coil::ChangeSet> = None;
+        let mut root_work = (0, 0);
         let mut roots = match self.payloads.get(id) {
             Some(built) => (built.header.state_root, built.header.withdrawals_root, executed),
             None => return Err("reseal lost its payload".to_string()),
@@ -1102,13 +1435,16 @@ impl<'r> Engine<'r> {
         if appended > 0 || !delta.accounts.is_empty() || !delta.code.is_empty() {
             layer.apply(&delta);
             state.absorb(delta);
+            let before = self.root_work();
             match self.apply_buckets(&mut state, number, &prior) {
                 Ok((state_root, withdrawals_root, rooted, delta_changes)) => {
                     roots = (state_root, withdrawals_root, rooted);
                     changes = Some(delta_changes);
+                    let after = self.root_work();
+                    root_work = (after.0 - before.0, after.1 - before.1);
                 }
                 Err(error) => {
-                    let reverted = crate::roots_revert(self.run, &state.diff, number - 1, &prior);
+                    let reverted = crate::roots_revert(self.run, state.diff(), number - 1, &prior);
                     self.sealed = None;
                     return match reverted {
                         Ok(()) => Err(error),
@@ -1124,7 +1460,34 @@ impl<'r> Engine<'r> {
         let hash = header.hash();
         let count = continuation.transaction_count();
         let block_value = continuation.fees.priority.to_be_bytes();
-        let deferred = pool.deferred_chains();
+        let holding = held.len();
+        let deferred = pool.deferred_chains() + holding;
+        let built = match self.payloads.get_mut(id) {
+            Some(built) => built,
+            None => return Err("reseal lost its payload".to_string()),
+        };
+        let handed = match built.publisher.as_mut() {
+            Some(publisher) if hash != built.hash => {
+                publisher.publish(seal_of(&header, hash, block_value, false, built.count, &continuation.transaction_bytes, &continuation.transaction_spans[built.count..])?)
+            }
+            _ => true,
+        };
+        if !handed {
+            let want = built.header.state_root;
+            let began = crate::now_ns();
+            let stage = match self.retreat(&mut state, number, &prior, &want) {
+                Ok(true) => "rooted",
+                Ok(false) => "rooted_reverted",
+                Err(error) => {
+                    self.sealed = None;
+                    self.run.roots_dirty = true;
+                    return Err(error);
+                }
+            };
+            self.retreat_nanos = crate::now_ns() - began;
+            self.abandon(id, state, continuation);
+            return Ok(Resealed::Closed(stage));
+        }
         let built = match self.payloads.get_mut(id) {
             Some(built) => built,
             None => return Err("reseal lost its payload".to_string()),
@@ -1135,6 +1498,7 @@ impl<'r> Engine<'r> {
             built.receipts.push(crate::history::Receipt::from_executed(&receipts[index]));
             index += 1;
         }
+        built.count = count;
         built.header = header;
         built.block_value = block_value;
         built.hash = hash;
@@ -1151,15 +1515,12 @@ impl<'r> Engine<'r> {
         }
         let finished = crate::now_ns();
         if let Some(open) = self.open.as_mut() {
-            open.arrivals = arrivals;
-            open.deferred = deferred;
-            open.attempted = finished;
-            open.waiting_since = finished;
-            open.fruitless = if appended == 0 { open.fruitless.saturating_add(1) } else { 0 };
+            open.retry.after(finished, &builder::Attempt { arrivals, deferred, unfinished: holding > 0 || stats.speculation.unfinished > 0, reads: landed, progressed: appended > 0 });
+            open.held = held;
         }
         self.layer = Some(layer);
         println!(
-            "E\treseal\t{}\t0x{}\tcause\t{}\tfresh\t{}\tappended\t{}\tdeferred\t{}\ttxs\t{}\tspeculate\t{:.3}\texec\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\treseals\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}",
+            "E\treseal\t{}\t0x{}\tcause\t{}\tfresh\t{}\tappended\t{}\tdeferred\t{}\ttxs\t{}\tnonces\t{:.3}\tspeculate\t{:.3}\texec\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\treseals\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\theld\t{}\tcold\t{}\treads\t{}\tfills\t{}",
             number,
             crate::hex(&hash),
             cause,
@@ -1167,6 +1528,7 @@ impl<'r> Engine<'r> {
             appended,
             deferred,
             count,
+            stats.stages.plan as f64 / 1e6,
             stats.stages.speculate as f64 / 1e6,
             (executed - started) as f64 / 1e6,
             (rooted - executed) as f64 / 1e6,
@@ -1174,30 +1536,28 @@ impl<'r> Engine<'r> {
             reseals,
             stats.speculation.planned,
             stats.speculation.committed,
-            stats.speculation.stale
+            stats.speculation.stale,
+            holding,
+            cold,
+            root_work.0,
+            root_work.1
         );
-        Ok(true)
+        Ok(Resealed::Done)
     }
 
     fn due_in(&self, now: u64) -> Option<u64> {
         let open = self.open.as_ref()?;
-        let fresh = self.arrivals - open.arrivals;
-        if fresh == 0 && open.deferred == 0 {
-            return None;
-        }
-        if fresh >= self.settings.reseal_txs.max(1) {
-            return Some(0);
-        }
-        let wait = self.settings.reseal_ms * 1_000_000;
-        let due = if fresh > 0 {
-            open.waiting_since + wait
-        } else {
-            open.attempted + (wait.max(1_000_000) << open.fruitless.min(4))
-        };
-        Some(due.saturating_sub(now))
+        open.retry.due_in(now, self.arrivals, self.run.store.reads_completed(), self.settings.reseal_txs, self.settings.reseal_ms * 1_000_000)
+    }
+
+    fn reading(&self) -> bool {
+        self.open.as_ref().map(|open| open.retry.eager()).unwrap_or(false) && self.run.store.reads_inflight() > 0
     }
 
     pub fn poll_timeout(&self) -> i32 {
+        if self.reading() {
+            return 0;
+        }
         match self.due_in(crate::now_ns()) {
             Some(wait) => wait.div_ceil(1_000_000).min(2) as i32,
             None => 2,
@@ -1206,6 +1566,9 @@ impl<'r> Engine<'r> {
 
     pub fn idle(&mut self, ready: usize) -> Result<(), String> {
         let now = crate::now_ns();
+        if self.reading() {
+            self.harvest()?;
+        }
         if let Some(open) = &self.open {
             let id = open.id;
             match self.due_in(now) {
@@ -1215,13 +1578,19 @@ impl<'r> Engine<'r> {
                         return Err(error);
                     }
                 }
+                Some(_) if self.reading() => std::thread::sleep(std::time::Duration::from_micros(20)),
                 Some(_) => {}
                 None => {
                     if let Some(built) = self.payloads.get_mut(&id) {
-                        built.render()?;
+                        if built.publisher.is_none() {
+                            built.render()?;
+                        }
                     }
                 }
             }
+            return Ok(());
+        }
+        if now < self.hold_until {
             return Ok(());
         }
         if ready > 0 && now.saturating_sub(self.warm_started) < WARM_INTERVAL_NS {
@@ -1276,43 +1645,36 @@ impl<'r> Engine<'r> {
             let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
         }
         let natives = native::BaseNatives::for_chain(self.chain, attributes.timestamp);
-        let (_, warm_stats) = crate::shadow_run(self.run, self.chain, &natives, &crate::ShadowClock { origin: std::time::Instant::now() }, &parent, attributes, &mut pool, &settings, self.settings.workers, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0, IDLE_BUDGET_NS)?;
+        let clock = crate::ShadowClock { origin: std::time::Instant::now() };
+        let stop = if self.settings.workers > 0 { Stop::Asked(self.asked.clone()) } else { Stop::Never };
+        let warm_stats = if self.settings.workers > 0 {
+            let budget = Budget { workers: self.settings.workers, percent: self.settings.budget_percent, nanos: IDLE_BUDGET_NS };
+            warm_run(self.run, self.chain, budget, &self.stash, &natives, &clock, &parent, attributes, &mut pool, &settings, &stop)?
+        } else {
+            crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, attributes, &mut pool, &settings, 0, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0, IDLE_BUDGET_NS)?.1
+        };
         let kept = self.stash.hits.get();
         let speculated = crate::now_ns();
         let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
         let covered = {
             let entries = self.stash.entries.borrow();
             for speculation in entries.values() {
-                for write in speculation.writes.iter() {
-                    let key = keccak::keccak256(&write.address);
-                    touches.push((key, None));
-                    for (slot, _) in write.storage.iter() {
-                        touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
-                    }
-                }
-                for (address, _) in speculation.credits.iter() {
-                    touches.push((keccak::keccak256(address), None));
-                }
-                for delta in speculation.deltas.iter() {
-                    touches.push((keccak::keccak256(&delta.address), Some(keccak::keccak256(&delta.key.to_be_bytes()))));
-                }
+                touches.extend(follow::root_touches(speculation));
             }
             entries.len()
         };
         touches.sort_unstable();
         touches.dedup();
-        self.run.roots.hint(&mut self.run.store, touches.as_slice());
+        self.warmth.warm(&mut self.run.store, &self.run.roots, touches.as_slice());
         let hinted = crate::now_ns();
-        loop {
-            match self.run.store.prefetch_poll(true) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => return Err(format!("warm prefetch {:?}", error)),
-            }
+        while !stop.now() && !self.warmth.warm(&mut self.run.store, &self.run.roots, touches.as_slice()) {
+            self.harvest()?;
+            pause(hinted);
         }
         let drained = crate::now_ns();
+        let stopped = stop.now();
         println!(
-            "E\twarm\t{}\tpool\t{}\tkept\t{}\texecuted\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}",
+            "E\twarm\t{}\tpool\t{}\tkept\t{}\texecuted\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}\tstopped\t{}",
             self.head.number + 1,
             pool.len(),
             kept,
@@ -1321,9 +1683,10 @@ impl<'r> Engine<'r> {
             (speculated - started) as f64 / 1e6,
             (hinted - speculated) as f64 / 1e6,
             (drained - hinted) as f64 / 1e6,
-            (drained - started) as f64 / 1e6
+            (drained - started) as f64 / 1e6,
+            stopped
         );
-        Ok((covered >= pool.len(), warm_stats.speculation.executions))
+        Ok((covered >= pool.len(), warm_stats.speculation.executions.max(stopped as u32)))
     }
 
     fn resolve(&self, tag: rpc::BlockTag) -> Option<u64> {
@@ -1530,34 +1893,33 @@ impl<'r> Engine<'r> {
         if self.pending_hashes.contains(&hash) {
             return Ok(hash);
         }
-        let mut probe = builder::Pool::new();
-        let inserted = match self.recovered.remove(&hash) {
-            Some(sender) => probe.insert_recovered(raw, &sender, 0),
-            None => probe.insert(raw, 0),
-        };
-        let id = match inserted {
-            Ok(id) => id,
-            Err(error) => return Err(format!("rejected {:?}", error)),
-        };
-        let sender = probe.candidate(id).sender;
-        if let Some(open) = self.open.as_mut() {
-            if open.arrivals == self.arrivals {
-                open.waiting_since = crate::now_ns();
-            }
-        }
-        self.arrivals += 1;
-        self.pending_hashes.insert(hash);
-        self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
+        let sender = admission(raw, None)?;
+        self.accept(raw, hash, sender);
         Ok(hash)
     }
 
+    fn accept(&mut self, raw: &[u8], hash: B256, sender: Address) {
+        if !self.pending_hashes.insert(hash) {
+            return;
+        }
+        if let Some(open) = self.open.as_mut() {
+            open.retry.arrived(crate::now_ns(), self.arrivals);
+        }
+        self.arrivals += 1;
+        let target = types::decode(raw).ok().and_then(|tx| tx.to);
+        for address in std::iter::once(sender).chain(target) {
+            self.warmth.warm(&mut self.run.store, &self.run.roots, &[(keccak::keccak256(&address), None)]);
+        }
+        self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
+    }
+
     fn finish_deferred(&mut self) {
-        let (id, attributes) = match self.deferred.take() {
+        let (id, attributes, publisher) = match self.deferred.take() {
             Some(deferred) => deferred,
             None => return,
         };
-        match self.build(&attributes, "fcu") {
-            Ok(built) => {
+        match self.build(&attributes, "fcu", publisher, false) {
+            Ok((built, _)) => {
                 if built != id {
                     println!("E	build_error	{}	payload id drifted", self.head.number + 1);
                 }
@@ -1566,29 +1928,61 @@ impl<'r> Engine<'r> {
         }
     }
 
+    pub fn take(&mut self, job: &front::Job) {
+        match job {
+            front::Job::Transaction { raw, hash, sender } => self.accept(raw.as_slice(), *hash, *sender),
+            front::Job::Call { client, part, id, silent, request } => {
+                let body = rpc::render_reply(id.as_slice(), *silent, &self.handle(request));
+                self.outbox.answer(*client, *part, body);
+            }
+            front::Job::Served { id, track, count, transactions, arrived, claimed, rendered } => {
+                let now = crate::now_ns();
+                let current = self.payloads.get(id).and_then(Built::track).map(|open| std::sync::Arc::ptr_eq(&open, track)).unwrap_or(false);
+                let (unsealed, deferred) = match &self.open {
+                    Some(open) if current && open.id == *id => (self.arrivals - open.retry.seen(), open.retry.deferred()),
+                    _ => (0, 0),
+                };
+                if current && self.open.as_ref().map(|open| open.id == *id).unwrap_or(false) {
+                    self.shut("");
+                }
+                let hash = self.payloads.get(id).map(|built| built.hash).unwrap_or([0u8; 32]);
+                println!(
+                    "E\tget\t{}\t0x{}\ttxs\t{}\treseals\t{}\tunsealed\t{}\tdeferred\t{}\tinterrupted\t{}\tclaim\t{:.3}\trender\t{:.3}\tlag\t{:.3}\tretreat\t{:.3}",
+                    self.head.number + 1,
+                    crate::hex(&hash),
+                    transactions,
+                    count - 1,
+                    unsealed,
+                    deferred,
+                    if self.interrupted.is_empty() { "no" } else { self.interrupted },
+                    (claimed - arrived) as f64 / 1e6,
+                    (rendered - claimed) as f64 / 1e6,
+                    now.saturating_sub(*rendered) as f64 / 1e6,
+                    self.retreat_nanos as f64 / 1e6
+                );
+                self.interrupted = "";
+                self.retreat_nanos = 0;
+            }
+        }
+    }
+
+    pub fn unsound(&self) -> bool {
+        self.run.roots_dirty
+    }
+
     pub fn background(&mut self) {
         self.finish_deferred();
     }
 }
 
 impl<'r> Handler for Engine<'r> {
-    fn prepare(&mut self, raws: &[&[u8]]) {
-        if raws.len() < RECOVER_SPLIT {
-            return;
-        }
-        let (recovered, hashes) = recover_parallel(raws);
-        self.recovered.clear();
-        for index in 0..raws.len() {
-            if let Some(sender) = recovered[index] {
-                self.recovered.insert(hashes[index], sender);
-            }
-        }
-    }
-
     fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
         match request {
             Request::SendRawTransaction(_) | Request::ChainId | Request::BlockNumber | Request::ClientVersion => {}
             _ => self.finish_deferred(),
+        }
+        if self.unsound() {
+            return Reply::Error { code: SERVER_ERROR, message: STATE_LOST };
         }
         match request {
             Request::ClientVersion => Reply::ClientVersion(CLIENT),
@@ -1637,15 +2031,19 @@ impl<'r> Handler for Engine<'r> {
                             return Reply::Error { code: engine::INVALID_PAYLOAD_ATTRIBUTES, message: self.error.as_slice() };
                         }
                         let id = engine::payload_id(&self.head_hash, attributes, 3);
-                        self.deferred = Some((id, attributes.clone()));
+                        let publisher = if self.inclusion() == builder::Inclusion::Covered { Some(self.outbox.open(id)) } else { None };
+                        self.deferred = Some((id, attributes.clone(), publisher));
                         Reply::ForkchoiceUpdated { status: status(Status::Valid, Some(self.head_hash), None), payload_id: Some(id) }
                     }
                 }
             }
             Request::GetPayload { version, id } => {
                 let arrived = crate::now_ns();
+                if let Some(track) = self.payloads.get(id).and_then(|built| built.track()) {
+                    let _ = track.close();
+                }
                 let (unsealed, deferred) = match &self.open {
-                    Some(open) if open.id == *id => (self.arrivals - open.arrivals, open.deferred),
+                    Some(open) if open.id == *id => (self.arrivals - open.retry.seen(), open.retry.deferred()),
                     _ => (0, 0),
                 };
 
@@ -1656,7 +2054,7 @@ impl<'r> Handler for Engine<'r> {
                     }
                 }
                 if self.open.as_ref().map(|open| open.id == *id).unwrap_or(false) {
-                    self.open = None;
+                    self.shut("");
                 }
                 let resealed = crate::now_ns();
                 let number = self.head.number + 1;
@@ -1676,7 +2074,7 @@ impl<'r> Handler for Engine<'r> {
                             "E\tget\t{}\t0x{}\ttxs\t{}\treseals\t{}\tunsealed\t{}\tdeferred\t{}\texecuted\t{}\trendered\t{}\treseal\t{:.3}\trender\t{:.3}",
                             number,
                             crate::hex(&built.hash),
-                            built.transaction_count(),
+                            built.count,
                             built.reseals,
                             unsealed,
                             deferred,
@@ -1761,6 +2159,9 @@ impl<'r> Handler for Engine<'r> {
                     Ok(()) => Reply::PayloadStatus(status(Status::Valid, Some(hash), None)),
                     Err(error) => {
                         println!("E\timport_error\t{}\t{}", payload.block_number(), error);
+                        if self.unsound() {
+                            return Reply::Error { code: SERVER_ERROR, message: STATE_LOST };
+                        }
                         self.error = error.into_bytes();
                         Reply::PayloadStatus(status(Status::Invalid, Some(parent), Some(self.error.as_slice())))
                     }

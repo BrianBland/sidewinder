@@ -936,6 +936,7 @@ fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String
         Err(error) => return Err(format!("coil unwind {:?}", error)),
     };
     if info.hash != *hash {
+        run.roots_dirty = true;
         return Err(format!("coil unwound 0x{} expected 0x{}", hex(&info.hash), hex(hash)));
     }
     match run.roots.apply(&mut run.store, &mut changes, info.number - 1) {
@@ -963,7 +964,10 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
         match run.store.account(address) {
             Ok(Some(value)) => changes.set_account(address, &coil::AccountValue { nonce: value.nonce, balance: value.balance, code_hash: value.code_hash, storage_root: coil::EMPTY_STORAGE_ROOT }),
             Ok(None) => changes.delete_account(address),
-            Err(error) => return Err(format!("revert read {:?}", error)),
+            Err(error) => {
+                run.roots_dirty = true;
+                return Err(format!("revert read {:?}", error));
+            }
         }
     }
     for account in diff.accounts.iter() {
@@ -971,7 +975,10 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
             let key = slot.to_be_bytes();
             match run.store.storage(&account.address, &key) {
                 Ok(value) => changes.set_slot(&account.address, &key, value),
-                Err(error) => return Err(format!("revert read {:?}", error)),
+                Err(error) => {
+                    run.roots_dirty = true;
+                    return Err(format!("revert read {:?}", error));
+                }
             }
         }
     }
@@ -2121,11 +2128,28 @@ fn main() {
             println!("I\thttp\tlistening={}", http_port);
         }
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
-        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone());
+        let parked = std::sync::Arc::clone(&run.parked);
+        let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
+        let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 4).clamp(1, 8)).unwrap_or(1);
+        let desk = front::Front::new(ends, engine::Recoverer, recoverers);
+        let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
+        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone(), outbox, inbox.asked());
         let began = now_ns();
-        while now_ns() - began < duration_ms * 1_000_000 {
-            let timeout = if engine_warm { serving.poll_timeout() } else { 2 };
-            let ready = server.poll_once(&mut serving, timeout).expect("engine poll");
+        while now_ns() - began < duration_ms * 1_000_000 && !serving.unsound() {
+            inbox.wait(if engine_warm { serving.poll_timeout() } else { 2 });
+            let mut ready = 0;
+            while let Some(job) = inbox.next() {
+                if let Some(job) = job.value() {
+                    serving.take(job);
+                    ready += 1;
+                }
+                if serving.unsound() {
+                    break;
+                }
+            }
+            if serving.unsound() {
+                break;
+            }
             serving.background();
             if !engine_warm {
                 continue;
@@ -2134,11 +2158,17 @@ fn main() {
                 println!("E\twarm_error\t{}", error);
             }
         }
-        if let Err(error) = serving.unseal() {
+        let lost = serving.unsound();
+        if lost {
+            println!("E\tstate_lost");
+        } else if let Err(error) = serving.unseal() {
             println!("E\tunseal_error\t{}", error);
         }
-        server.shutdown();
         drop(serving);
+        let _ = attending.join();
+        if lost {
+            std::process::exit(1);
+        }
         if let Some(run) = coil_run.as_ref() {
             print_run_stats(run);
         }

@@ -1,5 +1,7 @@
 use crate::os;
 use rpc::Connection;
+use rpc::Desk;
+use rpc::Direct;
 use rpc::Handler;
 use rpc::Policy;
 use sys::numbers::AF_INET;
@@ -39,6 +41,7 @@ pub struct Server {
     slots: Vec<Slot>,
     max_connections: usize,
     scratch: Vec<u8>,
+    admitted: u64,
 }
 
 fn would_block(errno: Errno) -> bool {
@@ -57,7 +60,7 @@ impl Server {
             scratch.push(0);
             index += 1;
         }
-        Server { endpoints: Vec::new(), slots: Vec::new(), max_connections, scratch }
+        Server { endpoints: Vec::new(), slots: Vec::new(), max_connections, scratch, admitted: 0 }
     }
 
     pub fn listen(&mut self, ip: [u8; 4], port: u16, policy: Policy) -> Result<usize, Errno> {
@@ -114,11 +117,12 @@ impl Server {
                 continue;
             }
             let _ = sys::net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-            self.slots.push(Slot { fd, endpoint, connection: Connection::new(), peer_closed: false, failed: false });
+            self.admitted += 1;
+            self.slots.push(Slot { fd, endpoint, connection: Connection::numbered(self.admitted), peer_closed: false, failed: false });
         }
     }
 
-    fn read_ready<H: Handler>(&mut self, handler: &mut H, index: usize, now: u64) {
+    fn read_ready<D: Desk>(&mut self, desk: &mut D, index: usize, now: u64) {
         let mut rounds: usize = 0;
         while rounds < READS_PER_WAKE {
             let count = match sys::file::read(self.slots[index].fd, self.scratch.as_mut_slice()) {
@@ -135,8 +139,8 @@ impl Server {
                 return;
             }
             let policy = self.endpoints[self.slots[index].endpoint].policy;
-            self.slots[index].connection.receive(handler, &policy, now, &self.scratch[0..count]);
-            if count < self.scratch.len() {
+            self.slots[index].connection.receive_for(desk, &policy, now, &self.scratch[0..count]);
+            if count < self.scratch.len() || !self.slots[index].connection.reads() {
                 return;
             }
             rounds += 1;
@@ -161,12 +165,25 @@ impl Server {
         }
     }
 
+    fn flush<D: Desk>(&mut self, desk: &mut D, index: usize, now: u64) {
+        let policy = self.endpoints[self.slots[index].endpoint].policy;
+        loop {
+            if self.slots[index].failed {
+                return;
+            }
+            self.write_ready(index);
+            if !self.slots[index].connection.resume(desk, &policy, now) {
+                return;
+            }
+        }
+    }
+
     fn reap(&mut self) {
         let mut kept: Vec<Slot> = Vec::with_capacity(self.slots.len());
         loop {
             match self.slots.pop() {
                 Some(slot) => {
-                    let idle = slot.connection.pending().len() == 0;
+                    let idle = slot.connection.pending().len() == 0 && !slot.connection.awaiting();
                     if slot.failed || slot.connection.finished() || (slot.peer_closed && idle) {
                         let _ = sys::file::close(slot.fd);
                     } else {
@@ -185,9 +202,59 @@ impl Server {
     }
 
     pub fn poll_once<H: Handler>(&mut self, handler: &mut H, timeout_millis: i32) -> Result<usize, Errno> {
+        self.poll_desk(&mut Direct { handler }, timeout_millis)
+    }
+
+    fn settle<D: Desk>(&mut self, desk: &mut D) {
+        let now = now_seconds();
+        loop {
+            let (client, body) = match desk.settle() {
+                Some(settled) => settled,
+                None => return,
+            };
+            let mut index: usize = 0;
+            while index < self.slots.len() && self.slots[index].connection.client() != client {
+                index += 1;
+            }
+            if index == self.slots.len() {
+                continue;
+            }
+            let policy = self.endpoints[self.slots[index].endpoint].policy;
+            self.slots[index].connection.fulfil(desk, &policy, now, body);
+            self.flush(desk, index, now);
+        }
+    }
+
+    fn sweep<D: Desk>(&mut self, desk: &mut D, entries: &[u64], endpoint_count: usize, slot_count: usize) {
+        let now = now_seconds();
+        let mut index: usize = 0;
+        while index < slot_count {
+            let events = os::returned_events(entries[endpoint_count + index]);
+            if (events & os::POLLIN) != 0 {
+                self.read_ready(desk, index, now);
+            }
+            if (events & (os::POLLERR | os::POLLNVAL)) != 0 {
+                self.slots[index].failed = true;
+            }
+            if (events & os::POLLHUP) != 0 && (events & os::POLLIN) == 0 {
+                self.slots[index].peer_closed = true;
+            }
+            self.flush(desk, index, now);
+            index += 1;
+        }
+        index = 0;
+        while index < endpoint_count {
+            if (os::returned_events(entries[index]) & os::POLLIN) != 0 {
+                self.accept_ready(index);
+            }
+            index += 1;
+        }
+    }
+
+    pub fn poll_desk<D: Desk>(&mut self, desk: &mut D, timeout_millis: i32) -> Result<usize, Errno> {
         let endpoint_count = self.endpoints.len();
         let slot_count = self.slots.len();
-        let mut entries: Vec<u64> = Vec::with_capacity(endpoint_count + slot_count);
+        let mut entries: Vec<u64> = Vec::with_capacity(endpoint_count + slot_count + 1);
         let mut index: usize = 0;
         while index < endpoint_count {
             entries.push(os::poll_entry(self.endpoints[index].fd, os::POLLIN));
@@ -195,12 +262,17 @@ impl Server {
         }
         index = 0;
         while index < slot_count {
-            let mut events = os::POLLIN;
+            let reads = !self.slots[index].peer_closed && self.slots[index].connection.reads();
+            let mut events = if reads { os::POLLIN } else { 0 };
             if self.slots[index].connection.pending().len() > 0 {
                 events = events | os::POLLOUT;
             }
             entries.push(os::poll_entry(self.slots[index].fd, events));
             index += 1;
+        }
+        match desk.bell() {
+            Some(fd) => entries.push(os::poll_entry(fd, os::POLLIN)),
+            None => {}
         }
         let ready = match os::poll(entries.as_mut_slice(), timeout_millis) {
             Ok(ready) => ready,
@@ -211,33 +283,16 @@ impl Server {
                 return Err(errno);
             }
         };
-        if ready == 0 {
+        if ready > 0 {
+            self.sweep(desk, entries.as_slice(), endpoint_count, slot_count);
+        }
+        let mut worked = false;
+        while desk.work() {
+            worked = true;
+            self.settle(desk);
+        }
+        if ready == 0 && !worked {
             return Ok(0);
-        }
-        let now = now_seconds();
-        index = 0;
-        while index < slot_count {
-            let events = os::returned_events(entries[endpoint_count + index]);
-            if (events & os::POLLIN) != 0 {
-                self.read_ready(handler, index, now);
-            }
-            if (events & (os::POLLERR | os::POLLNVAL)) != 0 {
-                self.slots[index].failed = true;
-            }
-            if (events & os::POLLHUP) != 0 && (events & os::POLLIN) == 0 {
-                self.slots[index].peer_closed = true;
-            }
-            if !self.slots[index].failed {
-                self.write_ready(index);
-            }
-            index += 1;
-        }
-        index = 0;
-        while index < endpoint_count {
-            if (os::returned_events(entries[index]) & os::POLLIN) != 0 {
-                self.accept_ready(index);
-            }
-            index += 1;
         }
         self.reap();
         Ok(ready)
