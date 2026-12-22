@@ -46,6 +46,7 @@ pub struct BasePrecompiles {
     pairing_rules: bn254::Rules,
     bls_limits: bls12_381::InputLimits,
     epoch: u8,
+    remembers: bool,
 }
 
 pub fn low_address_index(address: &Address) -> Option<u16> {
@@ -127,7 +128,12 @@ impl BasePrecompiles {
             pairing_rules,
             bls_limits,
             epoch: fork.rank(),
+            remembers: true,
         }
+    }
+
+    pub fn without_memo(self) -> BasePrecompiles {
+        BasePrecompiles { remembers: false, ..self }
     }
 
     pub fn contains_index(&self, index: u16) -> bool {
@@ -150,7 +156,7 @@ impl BasePrecompiles {
         if !self.contains_index(index) {
             return failure();
         }
-        if !memoized(index) || !memo::enabled() {
+        if !self.remembers || !memoized(index) || !memo::enabled() {
             return self.compute(index, input, gas_limit);
         }
         if let Some((gas_used, output)) = memo::lookup(index, self.epoch, input, gas_limit) {

@@ -78,6 +78,11 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         Ok(Simulator { context, natives, machine: Machine::new(spec), journal: Journal::new(db) })
     }
 
+    pub fn without_memo(mut self) -> Simulator<'a, D, N> {
+        self.context.precompiles = self.context.precompiles.without_memo();
+        self
+    }
+
     pub fn into_db(self) -> D {
         self.journal.into_db()
     }
