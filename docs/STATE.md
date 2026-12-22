@@ -13,7 +13,7 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
   - chain: types, chainspec, l1fee, payload, trie, evm, precompiles, native, executor, eest, derive, stateroot
   - storage: coil (unproved scope), import (mdbx -> coil bulk import), rootd (incremental state root), mdbx (read-only reth DB), staticfile
   - net: enr, discv4, rlpx, ethwire, discv5, multiaddr, multistream, noise, yamux, gossipsub, identify, elnet, clnet
-  - rpc: http, jsonrpc, jwt, engine, rpc, rpcserver
+  - rpc: http, jsonrpc, jwt, engine, rpc, rpcserver, front (request thread: publish/close protocol, transaction intake)
   - system: sys (proved over `std::os::linux`), sysraw (unproved), uring (unproved)
   - build/exec: builder, poolsim, sched, node, evmbench
 

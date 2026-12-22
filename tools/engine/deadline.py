@@ -3,6 +3,7 @@ import bisect
 import concurrent.futures
 import http.client
 import json
+import multiprocessing
 import os
 import random
 import secrets
@@ -24,6 +25,7 @@ class Connection:
         self.secret = secret
         self.link = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
         self.next_id = 0
+        self.wire_ms = 0.0
 
     def call(self, method, params):
         self.next_id += 1
@@ -31,8 +33,11 @@ class Connection:
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + drive.token(self.secret)}
         for attempt in range(2):
             try:
+                began = time.perf_counter()
                 self.link.request("POST", "/", body, headers)
-                reply = json.loads(self.link.getresponse().read())
+                answer = self.link.getresponse().read()
+                self.wire_ms = (time.perf_counter() - began) * 1000
+                reply = json.loads(answer)
                 break
             except (http.client.HTTPException, ConnectionError):
                 self.link.close()
@@ -79,6 +84,45 @@ def offsets(count, args, rng):
 
 class Senders:
     def __init__(self, port, secret, count):
+        context = multiprocessing.get_context("fork")
+        self.link, remote = context.Pipe()
+        self.process = context.Process(target=send_all, args=(remote, port, secret, count), daemon=True)
+        self.process.start()
+        remote.close()
+        self.records = []
+
+    def submit(self, items):
+        slim = []
+        for at, sequence, record in items:
+            group = record if isinstance(record, list) else [record]
+            first = len(self.records)
+            self.records.extend(group)
+            slim.append((at, sequence, [{"index": first + place, "raw": member["raw"]} for place, member in enumerate(group)]))
+        self.link.send(slim)
+
+    def finish(self):
+        self.link.send(None)
+        for index, sent, replied, status in self.link.recv():
+            self.records[index].update(sent=sent, replied=replied, status=status)
+        self.process.join()
+
+
+def send_all(link, port, secret, count):
+    pool = SenderPool(port, secret, count)
+    while True:
+        try:
+            items = link.recv()
+        except EOFError:
+            return
+        if items is None:
+            break
+        pool.submit(items)
+    pool.close()
+    link.send([(member["index"], member["sent"], member["replied"], member["status"]) for member in pool.records])
+
+
+class SenderPool:
+    def __init__(self, port, secret, count):
         self.lock = threading.Condition()
         self.queue = []
         self.records = []
@@ -102,11 +146,10 @@ class Senders:
                     self.lock.wait()
                 if self.closed and not self.queue:
                     return
-                at, sequence, record = self.queue.pop(0)
+                at, sequence, group = self.queue.pop(0)
             wait = at - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
-            group = record if isinstance(record, list) else [record]
             sent = time.perf_counter()
             for member in group:
                 member["sent"] = sent
@@ -127,11 +170,6 @@ class Senders:
                     member["replied"] = replied
                     self.records.append(member)
                 self.lock.notify_all()
-
-    def drain(self):
-        with self.lock:
-            while self.queue:
-                self.lock.wait()
 
     def close(self):
         with self.lock:
@@ -305,6 +343,7 @@ def main():
             asked = time.perf_counter()
             envelope = control.call("engine_getPayloadV4", [result["payloadId"]])
             answered = time.perf_counter()
+            wire_ms = control.wire_ms
             payload = envelope["executionPayload"]
             for raw in payload["transactions"]:
                 included.setdefault(raw.lower(), position)
@@ -312,7 +351,9 @@ def main():
                 saved.write(json.dumps({"number": number, "envelope": envelope, "parentBeaconBlockRoot": block["parentBeaconBlockRoot"],
                                         "forkchoice": {"headBlockHash": payload["blockHash"], "safeBlockHash": settled, "finalizedBlockHash": settled}}) + "\n")
                 saved.flush()
+            resumed = time.perf_counter()
             status = control.call("engine_newPayloadV4", [payload, [], block["parentBeaconBlockRoot"], []])
+            landed_at = time.perf_counter()
             if status["status"] != "VALID":
                 sys.exit("block %d: newPayload %r" % (number, status))
             head = payload["blockHash"]
@@ -321,15 +362,16 @@ def main():
             if landed["payloadStatus"]["status"] != "VALID":
                 sys.exit("block %d: head update %r" % (number, landed))
             imported = time.perf_counter()
+            new_ms = (landed_at - resumed) * 1000
+            head_ms = (imported - landed_at) * 1000
             slot = {"number": number, "position": position, "same": head == block["hash"], "txs": len(payload["transactions"]), "user": len(user),
-                    "fcu_ms": fcu_ms, "get_ms": (answered - asked) * 1000, "overrun_ms": (answered - deadline) * 1000,
-                    "late_ask_ms": (asked - deadline) * 1000, "import_ms": (imported - answered) * 1000, "slip_ms": slip, "backlog": backlog}
+                    "fcu_ms": fcu_ms, "get_ms": (answered - asked) * 1000, "get_wire_ms": wire_ms, "overrun_ms": (answered - deadline) * 1000,
+                    "late_ask_ms": (asked - deadline) * 1000, "import_ms": (imported - answered) * 1000, "new_ms": new_ms, "head_ms": head_ms, "slip_ms": slip, "backlog": backlog}
             slots.append(slot)
             print("%d\t%s\ttxs\t%d\tuser\t%d\tfcu_ms\t%.3f\tget_ms\t%.3f\toverrun_ms\t%.3f\timport_ms\t%.3f\tbacklog\t%d\tslip_ms\t%.1f" % (
                 number, "same" if slot["same"] else "differ", slot["txs"], slot["user"], fcu_ms, slot["get_ms"], slot["overrun_ms"], slot["import_ms"], backlog, slip), flush=True)
             start = start + args.slot_ms / 1000.0
-        senders.drain()
-        senders.close()
+        senders.finish()
     finally:
         drive.stop(process)
     reseals, gets, builds = parse_log(args.log)
@@ -358,6 +400,9 @@ def main():
     overruns = [slot["overrun_ms"] for slot in measured]
     print("deadline\tslots\t%d\tsame\t%d/%d\tarrival\t%s" % (len(measured), sum(slot["same"] for slot in measured), len(measured), args.arrival))
     print("deadline\tget_ms\tp50\t%.3f\tp99\t%.3f\tp999\t%.3f\tmax\t%.3f" % (percentile(gets_ms, 0.5), percentile(gets_ms, 0.99), percentile(gets_ms, 0.999), max(gets_ms or [0])))
+    for name in ("get_wire_ms", "fcu_ms", "new_ms", "head_ms"):
+        values = [slot[name] for slot in measured]
+        print("deadline\t%s\tp50\t%.3f\tp90\t%.3f\tp99\t%.3f\tmax\t%.3f" % (name, percentile(values, 0.5), percentile(values, 0.9), percentile(values, 0.99), max(values or [0])))
     print("deadline\toverrun\tover_1ms\t%d\tover_5ms\t%d\tover_20ms\t%d\tp99_ms\t%.3f" % (sum(1 for value in overruns if value > 1), sum(1 for value in overruns if value > 5), sum(1 for value in overruns if value > 20), percentile(overruns, 0.99)))
     print("deadline\treseals\tper_block_p50\t%d\tper_block_max\t%d\tcost_p50_ms\t%.3f\tcost_p99_ms\t%.3f\tlongest_p99_ms\t%.3f" % (
         percentile([slot["reseals"] for slot in measured], 0.5), max([slot["reseals"] for slot in measured] or [0]),
