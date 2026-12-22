@@ -3,11 +3,13 @@ mod auth;
 mod branch;
 mod db;
 mod desk;
-#[cfg(any(
-    feature = "rattle",
-    not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")),
-    test
-))]
+#[cfg(any(test, not(all(
+    not(any(feature = "rattle", debug_assertions)),
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))))]
 mod exec;
 mod flight;
 mod gas;
@@ -23,7 +25,7 @@ mod program;
 mod runahead;
 mod shade;
 #[cfg(all(
-    not(feature = "rattle"),
+    not(any(feature = "rattle", debug_assertions)),
     target_arch = "x86_64",
     target_feature = "avx512vl",
     target_feature = "avx512vbmi",
@@ -31,6 +33,23 @@ mod shade;
 ))]
 mod threaded;
 mod types;
+
+#[cfg(not(all(
+    not(any(feature = "rattle", debug_assertions)),
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+)))]
+use exec as engine;
+#[cfg(all(
+    not(any(feature = "rattle", debug_assertions)),
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))]
+use threaded as engine;
 
 #[cfg(test)]
 mod runahead_tests;

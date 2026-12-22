@@ -1,6 +1,7 @@
 use u256::{Divisor, U256};
 
 use crate::analysis::{ends_block, Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
+use crate::engine::{assemble, Entry};
 use crate::interpreter::push_wide;
 use crate::opcode::OpInfo;
 
@@ -74,20 +75,9 @@ pub struct RawInst {
 }
 
 pub struct Program {
-    #[cfg(any(
-        feature = "rattle",
-        not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")),
-        test
-    ))]
-    pub insts: Vec<RawInst>,
-    #[cfg(all(
-        not(feature = "rattle"),
-        target_arch = "x86_64",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2"
-    ))]
-    pub threaded: Vec<crate::threaded::ThreadInst>,
+    pub steps: Vec<Entry>,
+    #[cfg(test)]
+    pub plain: Vec<RawInst>,
     pub pool: Vec<U256>,
     pub divisors: Vec<Divisor>,
     pub block_ips: Vec<u32>,
@@ -95,20 +85,7 @@ pub struct Program {
 
 impl Program {
     pub fn heap_bytes(&self) -> usize {
-        #[cfg(all(
-            not(feature = "rattle"),
-            target_arch = "x86_64",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2"
-        ))]
-        let inst_bytes = self.threaded.len() * 16;
-        #[cfg(any(
-            feature = "rattle",
-            not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2"))
-        ))]
-        let inst_bytes = self.insts.len() * 16;
-        inst_bytes + self.pool.len() * 32 + self.divisors.len() * 80 + self.block_ips.len() * 4
+        self.steps.len() * 16 + self.pool.len() * 32 + self.divisors.len() * 80 + self.block_ips.len() * 4
     }
 }
 
@@ -568,30 +545,10 @@ pub fn compile(padded: &[u8], len: usize, table: &[OpInfo; 256], blocks: &Analys
         f += 1;
     }
 
-    #[cfg(all(
-        not(feature = "rattle"),
-        target_arch = "x86_64",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2"
-    ))]
-    let threaded = crate::threaded::build_threaded(insts.as_slice());
-
     Program {
-        #[cfg(any(
-            feature = "rattle",
-            not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")),
-            test
-        ))]
-        insts,
-        #[cfg(all(
-            not(feature = "rattle"),
-            target_arch = "x86_64",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2"
-        ))]
-        threaded,
+        #[cfg(test)]
+        plain: insts.clone(),
+        steps: assemble(insts),
         pool,
         divisors,
         block_ips,

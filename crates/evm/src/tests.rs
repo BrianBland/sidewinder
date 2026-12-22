@@ -751,15 +751,15 @@ fn selfdestruct_removes_an_old_contract_before_cancun() {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-struct EngineOut {
-    status: ExitStatus,
+pub(crate) struct EngineOut {
+    pub(crate) status: ExitStatus,
     gas_left: u64,
     refund: i64,
     output: Vec<u8>,
     slots: Vec<(U256, U256)>,
 }
 
-fn run_engine_once(spec: Spec, code: &[u8], input: &[u8], gas_limit: u64, mode: u8) -> EngineOut {
+pub(crate) fn run_engine_once(spec: Spec, code: &[u8], input: &[u8], gas_limit: u64, mode: u8) -> EngineOut {
     let mut db = InMemoryDb::new();
     let caller: Address = [0x11; 20];
     let target: Address = [0x22; 20];
@@ -868,6 +868,7 @@ fn run_engine_once(spec: Spec, code: &[u8], input: &[u8], gas_limit: u64, mode: 
                 &mut backdrop,
                 prog,
                 blocks,
+                bc_ref.bytes(),
                 (prog.block_ips[rank as usize] as usize) - 1,
             )
         } else {

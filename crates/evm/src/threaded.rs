@@ -2894,7 +2894,9 @@ fn handler_for(inst: RawInst) -> Handler {
     }
 }
 
-pub fn build_threaded(insts: &[RawInst]) -> Vec<ThreadInst> {
+pub type Entry = ThreadInst;
+
+pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
     let mut out: Vec<ThreadInst> = Vec::with_capacity(insts.len());
     let mut i: usize = 0;
     while i < insts.len() {
@@ -2905,7 +2907,7 @@ pub fn build_threaded(insts: &[RawInst]) -> Vec<ThreadInst> {
     out
 }
 
-pub fn run_threaded<D: Database, P: PrecompileSet, N: NativeSet>(
+pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
     stack: &mut [U256; 1024],
     memory: &mut Vec<u8>,
@@ -2961,7 +2963,7 @@ pub fn run_threaded<D: Database, P: PrecompileSet, N: NativeSet>(
             return_data_len: return_data.len(),
             pool_ptr: program.pool.as_ptr(),
             divisors_ptr: program.divisors.as_ptr(),
-            insts_ptr: program.threaded.as_ptr(),
+            insts_ptr: program.steps.as_ptr(),
             block_ips_ptr: program.block_ips.as_ptr(),
             blocks: blocks as *const Analysis,
             frame: frame_ptr,
@@ -2979,8 +2981,12 @@ pub fn run_threaded<D: Database, P: PrecompileSet, N: NativeSet>(
         };
         let sp = stack_base.add(initial_sp);
         let tos = if initial_sp > 0 { load(sp.sub(1)) } else { _mm256_setzero_si256() };
-        let ip = program.threaded.as_ptr().add(start_ip);
+        let ip = program.steps.as_ptr().add(start_ip);
         ((*ip).handler)(&mut ctx, ip, sp, initial_gas, stack_base, tos);
         ctx.exit_step
     }
 }
+
+#[cfg(test)]
+#[path = "threaded_tests.rs"]
+mod tests;

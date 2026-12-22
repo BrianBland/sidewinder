@@ -17,86 +17,13 @@ use crate::host::{
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
+use crate::engine::run_program;
 use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
 use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec};
 
 const STACK_MASK: usize = 1023;
 const WARM_CALLS: u32 = 32;
 const WARM_BACK_JUMPS: u32 = 512;
-
-#[inline]
-fn run_fast<D: Database, P: PrecompileSet, N: NativeSet>(
-    frame: &mut Frame,
-    stack: &mut [U256; 1024],
-    memory: &mut Vec<u8>,
-    return_data: &[u8],
-    journal: &mut Journal<D>,
-    env: &Env,
-    spec: &Spec,
-    table: &[OpInfo; 256],
-    precompiles: &P,
-    natives: &N,
-    backdrop: &mut Backdrop,
-    program: &crate::program::Program,
-    blocks: &crate::analysis::Analysis,
-    code_bytes: &[u8],
-    start_ip: usize,
-) -> Step {
-    #[cfg(all(
-        not(feature = "rattle"),
-        target_arch = "x86_64",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2"
-    ))]
-    {
-        crate::threaded::run_threaded(
-            frame,
-            stack,
-            memory,
-            return_data,
-            journal,
-            env,
-            spec,
-            table,
-            precompiles,
-            natives,
-            backdrop,
-            program,
-            blocks,
-            code_bytes,
-            start_ip,
-        )
-    }
-    #[cfg(any(
-        feature = "rattle",
-        not(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2"
-        ))
-    ))]
-    {
-        let _ = code_bytes;
-        crate::exec::run_program(
-            frame,
-            stack,
-            memory,
-            return_data,
-            journal,
-            env,
-            spec,
-            table,
-            precompiles,
-            natives,
-            backdrop,
-            program,
-            blocks,
-            start_ip,
-        )
-    }
-}
 
 macro_rules! charge {
     ($gas:ident, $amount:expr) => {{
@@ -488,7 +415,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
         }
         if let Some(rank) = blocks.rank(frame.pc) {
             if let Some((prog_blocks, prog)) = code_handle.program_if_ready(spec.fork) {
-                return run_fast(
+                return run_program(
                     frame,
                     stack,
                     memory,
@@ -508,7 +435,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
             }
             if code_handle.touch() >= WARM_CALLS {
                 let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
-                return run_fast(
+                return run_program(
                     frame,
                     stack,
                     memory,
@@ -873,7 +800,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                                     frame.sp = sp;
                                     frame.gas = gas;
                                     let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
-                                    return run_fast(
+                                    return run_program(
                                         frame,
                                         stack,
                                         memory,
@@ -918,7 +845,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                                         frame.sp = sp;
                                         frame.gas = gas;
                                         let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
-                                        return run_fast(
+                                        return run_program(
                                             frame,
                                             stack,
                                             memory,

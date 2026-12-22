@@ -1,7 +1,6 @@
-use std::rc::Rc;
 use u256::{slot, U256};
 
-use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
+use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::gas::{
     sstore_cost, sstore_refund, word_count, CALL_STIPEND, CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, COPY_WORD,
     EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS,
@@ -15,7 +14,7 @@ use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::program::{
-    JUMP_DELTA_SHIFT, JUMP_GAS_MASK, JUMP_GROW_SHIFT, JUMP_REQ_SHIFT, OP_ADD_IMM, OP_AND_IMM, OP_BLOCK_ENTER,
+    Program, RawInst, JUMP_DELTA_SHIFT, JUMP_GAS_MASK, JUMP_GROW_SHIFT, JUMP_REQ_SHIFT, OP_ADD_IMM, OP_AND_IMM, OP_BLOCK_ENTER,
     OP_DIV_CONST, OP_DUP_ADD, OP_DUP_AND, OP_DUP_JUMPI_STATIC, OP_DUP_JUMPI_ZERO_STATIC, OP_DUP_MLOAD, OP_DUP_MSTORE,
     OP_DUP_MUL, OP_DUP_OR, OP_DUP_SUB, OP_DUP_XOR, OP_EQ_IMM, OP_EQ_JUMPI_STATIC, OP_GE_JUMPI_STATIC, OP_GT_IMM,
     OP_GT_JUMPI_STATIC, OP_HALT_INVALID_JUMP, OP_JUMPI_INVALID, OP_JUMPI_STATIC, OP_JUMPI_ZERO_STATIC, OP_JUMP_STATIC,
@@ -245,6 +244,22 @@ fn window(bytes: &[u8], at: usize) -> &[u8; 32] {
     }
 }
 
+pub type Entry = RawInst;
+
+pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
+    insts
+}
+
+#[cfg(not(test))]
+fn steps(program: &Program) -> &[RawInst] {
+    program.steps.as_slice()
+}
+
+#[cfg(test)]
+fn steps(program: &Program) -> &[RawInst] {
+    program.plain.as_slice()
+}
+
 pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
     stack: &mut [U256; 1024],
@@ -257,12 +272,12 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     precompiles: &P,
     natives: &N,
     backdrop: &mut Backdrop,
-    program: &crate::program::Program,
-    blocks: &crate::analysis::Analysis,
+    program: &Program,
+    blocks: &Analysis,
+    code_bytes: &[u8],
     start_ip: usize,
 ) -> Step {
-    let code_handle = Rc::clone(&frame.code);
-    let insts = program.insts.as_slice();
+    let insts = steps(program);
     let pool = program.pool.as_slice();
     let divisors = program.divisors.as_slice();
     let block_ips = program.block_ips.as_slice();
@@ -618,7 +633,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 let source_offset = peek(stack, sp, 2);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 3));
                 charge!(gas, COPY_WORD * word_count(len as u64));
-                copy_padded(memory, start, len, code_handle.bytes(), source_offset);
+                copy_padded(memory, start, len, code_bytes, source_offset);
                 sp = sp.wrapping_sub(3);
             }
             0x3a => push!(stack, sp, env.tx.gas_price),
