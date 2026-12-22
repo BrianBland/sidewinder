@@ -30,11 +30,22 @@ const WORKER_SPIN: u32 = 1 << 12;
 const SERVE_SPIN: u32 = 1 << 12;
 const AHEAD_SPIN: u32 = 1 << 9;
 pub(crate) const HINT_CREDIT: i64 = 2048;
-const HINT_SWEEP: usize = 16;
+const HINT_SLICE: usize = 4;
 
 pub enum Fetch<T> {
     Ready(T),
-    Pending,
+    Pending(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sight<T> {
+    Held(T),
+    Away,
+}
+
+pub trait Lens: Send + Sync {
+    fn account(&self, stripe: usize, address: &Address) -> Sight<Option<AccountInfo>>;
+    fn storage(&self, stripe: usize, address: &Address, slot: &U256) -> Sight<U256>;
 }
 
 pub trait Source {
@@ -43,6 +54,24 @@ pub trait Source {
     fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>>;
     fn block_hash(&mut self, number: u64) -> Option<B256>;
     fn progress(&mut self, wait: bool) -> bool;
+
+    fn landed(&mut self, _tokens: &mut Vec<u64>) -> bool {
+        false
+    }
+
+    fn chores(&mut self) -> bool {
+        false
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        None
+    }
+
+    fn starving(&mut self) -> bool {
+        false
+    }
+
+    fn recall(&mut self) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -69,17 +98,19 @@ struct Cells {
     deferred: HashSet<Key>,
     hinted: HashMap<Key, bool>,
     waiters: u32,
+    lens: Option<Arc<dyn Lens>>,
 }
 
 enum Look {
     Found(Value),
     Waiting,
     Absent,
+    Away,
 }
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), hinted: HashMap::default(), waiters: 0 }
+        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), hinted: HashMap::default(), waiters: 0, lens: None }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -105,6 +136,34 @@ impl Cells {
                 None => Look::Absent,
             },
         }
+    }
+
+    fn resolve(&mut self, shard: usize, key: &Key) -> Look {
+        match self.look(key) {
+            Look::Absent => self.consult(shard, key),
+            seen => seen,
+        }
+    }
+
+    fn consult(&mut self, shard: usize, key: &Key) -> Look {
+        let lens = match &self.lens {
+            Some(lens) => lens,
+            None => return Look::Absent,
+        };
+        let value = match key {
+            Key::Account(address) => match lens.account(shard, address) {
+                Sight::Held(value) => Value::Account(Some(value)),
+                Sight::Away => return Look::Away,
+            },
+            Key::Slot(address, slot) => match lens.storage(shard, address, &U256(*slot)) {
+                Sight::Held(value) => Value::Slot(Some(value)),
+                Sight::Away => return Look::Away,
+            },
+            Key::Code(_) => return Look::Away,
+            Key::Hash(_) => return Look::Absent,
+        };
+        self.fill(value.clone(), key);
+        Look::Found(value)
     }
 
     fn reserve(&mut self, key: &Key) {
@@ -308,15 +367,15 @@ fn fetch<S: Source>(source: &mut S, key: &Key) -> Fetch<Value> {
     match key {
         Key::Account(address) => match source.account(address) {
             Fetch::Ready(value) => Fetch::Ready(Value::Account(value)),
-            Fetch::Pending => Fetch::Pending,
+            Fetch::Pending(token) => Fetch::Pending(token),
         },
         Key::Slot(address, slot) => match source.storage(address, &U256(*slot)) {
             Fetch::Ready(value) => Fetch::Ready(Value::Slot(value)),
-            Fetch::Pending => Fetch::Pending,
+            Fetch::Pending(token) => Fetch::Pending(token),
         },
         Key::Code(hash) => match source.code(hash) {
             Fetch::Ready(value) => Fetch::Ready(Value::Code(value)),
-            Fetch::Pending => Fetch::Pending,
+            Fetch::Pending(token) => Fetch::Pending(token),
         },
         Key::Hash(number) => Fetch::Ready(Value::Hash(source.block_hash(*number))),
     }
@@ -418,7 +477,7 @@ impl Parked {
         }
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
-        match cells.look(&key) {
+        match cells.resolve(shard, &key) {
             Look::Found(_) => return None,
             Look::Waiting => {
                 if self.claim(&mut cells, &key) {
@@ -427,6 +486,11 @@ impl Parked {
             }
             Look::Absent => {
                 cells.reserve(&key);
+                self.post(key);
+            }
+            Look::Away => {
+                cells.reserve(&key);
+                cells.deferred.insert(key);
                 self.post(key);
             }
         }
@@ -475,13 +539,28 @@ impl Parked {
     fn glimpse(&self, key: Key) -> Option<Value> {
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
-        match cells.look(&key) {
+        let seen = match cells.look(&key) {
             Look::Found(value) => return Some(value),
+            Look::Absent => cells.consult(shard, &key),
+            seen => seen,
+        };
+        match seen {
+            Look::Found(value) => {
+                drop(cells);
+                self.foretell(&value);
+                return Some(value);
+            }
             Look::Waiting => {}
             Look::Absent => {
                 if !self.suggest(&mut cells, key) {
                     return None;
                 }
+            }
+            Look::Away => {
+                if self.suggest(&mut cells, key) {
+                    self.chill(&mut cells, &key);
+                }
+                return None;
             }
         }
         match self.settle(&key, shard, cells) {
@@ -507,19 +586,32 @@ impl Parked {
     }
 
     fn fill_hint(&self, key: &Key, value: Value) {
-        let code_hash = match &value {
+        self.fill(key, value.clone());
+        self.foretell(&value);
+    }
+
+    fn foretell(&self, value: &Value) {
+        let code_hash = match value {
             Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => Some(info.code_hash),
             _ => None,
         };
-        self.fill(key, value);
         if let Some(code_hash) = code_hash {
             if locked(&self.images).holds(&code_hash) {
                 return;
             }
             let key = Key::Code(code_hash);
-            let mut cells = locked(&self.shards[shard_of_key(&key)]);
-            if let Look::Absent = cells.look(&key) {
-                let _ = self.suggest(&mut cells, key);
+            let shard = shard_of_key(&key);
+            let mut cells = locked(&self.shards[shard]);
+            match cells.resolve(shard, &key) {
+                Look::Absent => {
+                    let _ = self.suggest(&mut cells, key);
+                }
+                Look::Away => {
+                    if self.suggest(&mut cells, key) {
+                        self.chill(&mut cells, &key);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -643,7 +735,7 @@ impl Parked {
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
         let claimed = self.claim(&mut cells, &key);
-        match cells.look(&key) {
+        match cells.resolve(shard, &key) {
             Look::Found(value) => return Some(value),
             Look::Waiting => {
                 if claimed {
@@ -652,6 +744,11 @@ impl Parked {
             }
             Look::Absent => {
                 cells.reserve(&key);
+                self.post(key);
+            }
+            Look::Away => {
+                cells.reserve(&key);
+                cells.deferred.insert(key);
                 self.post(key);
             }
         }
@@ -735,20 +832,24 @@ impl Parked {
         }
     }
 
+    fn chill(&self, cells: &mut Cells, key: &Key) {
+        cells.deferred.insert(*key);
+        match cells.hinted.get_mut(key) {
+            Some(cold) => {
+                if !*cold {
+                    *cold = true;
+                    self.cold_hints_posted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn defer(&self, key: &Key) {
         let shard = shard_of_key(key);
         let sleepers = {
             let mut cells = locked(&self.shards[shard]);
-            cells.deferred.insert(*key);
-            match cells.hinted.get_mut(key) {
-                Some(cold) => {
-                    if !*cold {
-                        *cold = true;
-                        self.cold_hints_posted.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                None => {}
-            }
+            self.chill(&mut cells, key);
             self.fills[shard].fetch_add(1, Ordering::Release);
             cells.waiters
         };
@@ -800,14 +901,17 @@ impl Parked {
 
     pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut()) {
         let drain = self.probing.load(Ordering::Acquire);
-        let mut waiting: Vec<Key> = Vec::new();
+        let mut waiting: Vec<(Key, u64)> = Vec::new();
+        let mut hopeful: Vec<(Key, u64)> = Vec::new();
         let mut fresh: Vec<Key> = Vec::new();
-        let mut hints: Vec<Key> = Vec::new();
-        let mut hopeful: VecDeque<Key> = VecDeque::new();
-        let mut unswept: usize = 0;
+        let mut hints: VecDeque<Key> = VecDeque::new();
+        let mut arrived: Vec<u64> = Vec::new();
         let mut landed = false;
+        let mut chores = false;
+        self.lend(&mut *source.borrow_mut());
         loop {
-            if waiting.len() == 0 && hopeful.len() == 0 {
+            let rest = waiting.len() == 0 && hopeful.len() == 0 && hints.len() == 0 && !chores;
+            if rest {
                 let seen = self.posted.load(Ordering::Acquire);
                 let mut spins: u32 = 0;
                 while spins < SERVE_SPIN && self.posted.load(Ordering::Acquire) == seen {
@@ -817,12 +921,7 @@ impl Parked {
             }
             let gone = {
                 let mut queue = locked(&self.queue);
-                while queue.keys.len() == 0
-                    && queue.hints.len() == 0
-                    && queue.left < workers
-                    && waiting.len() == 0
-                    && hopeful.len() == 0
-                {
+                while rest && queue.keys.len() == 0 && queue.hints.len() == 0 && queue.left < workers {
                     queue.asleep = true;
                     queue = match self.ring.wait(queue) {
                         Ok(guard) => guard,
@@ -831,82 +930,115 @@ impl Parked {
                     queue.asleep = false;
                 }
                 fresh.append(&mut queue.keys);
-                hints.append(&mut queue.hints);
+                hints.extend(queue.hints.drain(..));
                 queue.left >= workers
             };
             if gone && (!drain || (waiting.len() == 0 && fresh.len() == 0)) {
-                waiting.append(&mut fresh);
                 break;
             }
             idle();
             let mut source = source.borrow_mut();
-            let mut index: usize = 0;
             if landed {
-                while index < waiting.len() {
-                    match fetch(&mut *source, &waiting[index]) {
-                        Fetch::Ready(value) => {
-                            let key = waiting.swap_remove(index);
-                            self.fill(&key, value);
-                        }
-                        Fetch::Pending => index += 1,
+                arrived.clear();
+                let known = source.landed(&mut arrived) && arrived.len() > 0;
+                let due = |token: u64| !known || token == 0 || arrived.contains(&token);
+                self.revisit(&mut *source, &mut waiting, &due, false);
+                self.revisit(&mut *source, &mut hopeful, &due, true);
+            }
+            for key in fresh.drain(..) {
+                match fetch(&mut *source, &key) {
+                    Fetch::Ready(value) => self.fill(&key, value),
+                    Fetch::Pending(token) => {
+                        self.defer(&key);
+                        waiting.push((key, token));
                     }
                 }
             }
-            index = 0;
-            while index < fresh.len() {
-                match fetch(&mut *source, &fresh[index]) {
-                    Fetch::Ready(value) => self.fill(&fresh[index], value),
-                    Fetch::Pending => {
-                        self.defer(&fresh[index]);
-                        waiting.push(fresh[index]);
+            if source.starving() {
+                self.recall(&mut *source);
+                self.lend(&mut *source);
+                self.revisit(&mut *source, &mut waiting, &|token| token == 0, false);
+                self.revisit(&mut *source, &mut hopeful, &|token| token == 0, true);
+            }
+            landed = source.progress(false);
+            let urgent = landed && (waiting.len() > 0 || hopeful.len() > 0);
+            let most = if urgent { 1 } else { HINT_SLICE };
+            let mut slice: usize = 0;
+            while slice < most && hints.len() > 0 {
+                slice += 1;
+                let key = match hints.pop_front() {
+                    Some(key) if self.unclaimed(&key) => key,
+                    _ => continue,
+                };
+                match fetch(&mut *source, &key) {
+                    Fetch::Ready(value) => self.fill_hint(&key, value),
+                    Fetch::Pending(token) => {
+                        self.defer(&key);
+                        hopeful.push((key, token));
                     }
                 }
-                index += 1;
             }
-            fresh.clear();
-            for key in hints.iter() {
-                if !self.unclaimed(key) {
-                    continue;
-                }
-                match fetch(&mut *source, key) {
-                    Fetch::Ready(value) => self.fill_hint(key, value),
-                    Fetch::Pending => {
-                        self.defer(key);
-                        hopeful.push_back(*key);
-                    }
-                }
-            }
-            hints.clear();
-            if landed {
-                unswept = hopeful.len();
-            }
-            let mut swept: usize = 0;
-            while swept < HINT_SWEEP && unswept > 0 {
-                match hopeful.pop_front() {
-                    Some(key) if !self.unclaimed(&key) => {}
-                    Some(key) => match fetch(&mut *source, &key) {
-                        Fetch::Ready(value) => self.fill_hint(&key, value),
-                        Fetch::Pending => hopeful.push_back(key),
-                    },
-                    None => {}
-                }
-                unswept -= 1;
-                swept += 1;
-            }
-            landed = false;
-            if waiting.len() > 0 || hopeful.len() > 0 {
-                landed = source.progress(false);
+            if !urgent {
+                chores = source.chores();
             }
         }
+        self.recall(&mut *source.borrow_mut());
         for key in hints.iter() {
             self.abandon(key);
         }
-        for key in hopeful.iter() {
+        for (key, _) in hopeful.iter() {
             self.abandon(key);
         }
         let mut queue = locked(&self.queue);
-        queue.keys.append(&mut waiting);
+        queue.keys.append(&mut fresh);
+        for (key, _) in waiting.iter() {
+            queue.keys.push(*key);
+        }
         queue.left = 0;
+    }
+
+    fn lend<S: Source>(&self, source: &mut S) {
+        if let Some(lens) = source.lend() {
+            for shard in self.shards.iter() {
+                locked(shard).lens = Some(Arc::clone(&lens));
+            }
+        }
+    }
+
+    fn recall<S: Source>(&self, source: &mut S) {
+        for shard in self.shards.iter() {
+            locked(shard).lens = None;
+        }
+        source.recall();
+    }
+
+    fn revisit<S: Source>(&self, source: &mut S, held: &mut Vec<(Key, u64)>, due: &dyn Fn(u64) -> bool, hint: bool) {
+        let mut index: usize = 0;
+        while index < held.len() {
+            let (key, token) = held[index];
+            if !due(token) {
+                index += 1;
+                continue;
+            }
+            if hint && !self.unclaimed(&key) {
+                let _ = held.swap_remove(index);
+                continue;
+            }
+            match fetch(source, &key) {
+                Fetch::Ready(value) => {
+                    let _ = held.swap_remove(index);
+                    if hint {
+                        self.fill_hint(&key, value);
+                    } else {
+                        self.fill(&key, value);
+                    }
+                }
+                Fetch::Pending(next) => {
+                    held[index].1 = next;
+                    index += 1;
+                }
+            }
+        }
     }
 
     pub fn settled<'a, S: Source>(&'a self, source: &'a RefCell<S>) -> Settled<'a, S> {
@@ -1133,7 +1265,11 @@ impl<'a, S: Source> Settled<'a, S> {
                     self.parked.fill(&key, value.clone());
                     return value;
                 }
-                Fetch::Pending => {
+                Fetch::Pending(token) => {
+                    if token == 0 && source.starving() {
+                        self.parked.recall(&mut *source);
+                        self.parked.lend(&mut *source);
+                    }
                     let _ = source.progress(true);
                 }
             }

@@ -1,4 +1,8 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use keyed::HashMap;
 use keyed::HashSet;
 
@@ -6,7 +10,9 @@ use crate::execute_block;
 use crate::execute_block_served;
 use crate::park::HINT_CREDIT;
 use crate::Fetch;
+use crate::Lens;
 use crate::Parked;
+use crate::Sight;
 use crate::Source;
 use crate::vectors::BlockVector;
 use crate::vectors::BLOCKS;
@@ -344,18 +350,18 @@ impl<'a> Source for LaggingSource<'a> {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
         let mut key = vec![0u8];
         key.extend_from_slice(address);
-        if self.arrived(key) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending }
+        if self.arrived(key) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending(0) }
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
         let mut key = vec![1u8];
         key.extend_from_slice(address);
         key.extend_from_slice(&slot.to_be_bytes());
-        if self.arrived(key) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
+        if self.arrived(key) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending(0) }
     }
 
     fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending }
+        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -1537,15 +1543,15 @@ impl<'a> JitterSource<'a> {
 
 impl<'a> Source for JitterSource<'a> {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived(account_key(address)) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending }
+        if self.arrived(account_key(address)) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending(0) }
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
-        if self.arrived(slot_key(address, slot)) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
+        if self.arrived(slot_key(address, slot)) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending(0) }
     }
 
     fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending }
+        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -1596,6 +1602,350 @@ fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_
     let ahead = parked.ahead_stats();
     assert!(ahead.runs > 100 && ahead.used > 100, "{ahead:?}");
     assert!(ahead.used <= ahead.posted && ahead.cold_used <= ahead.cold_posted, "{ahead:?}");
+}
+
+struct PartialLens {
+    state: VectorState,
+    salt: u8,
+    answers: AtomicU64,
+}
+
+impl PartialLens {
+    fn holds(&self, key: &[u8]) -> bool {
+        key.iter().fold(self.salt, |sum, byte| sum.rotate_left(3) ^ *byte) % 3 != 0
+    }
+}
+
+impl Lens for PartialLens {
+    fn account(&self, _stripe: usize, address: &Address) -> Sight<Option<AccountInfo>> {
+        if !self.holds(address) {
+            return Sight::Away;
+        }
+        self.answers.fetch_add(1, Ordering::Relaxed);
+        match self.state.account(address) {
+            Some(value) => Sight::Held(value),
+            None => Sight::Away,
+        }
+    }
+
+    fn storage(&self, _stripe: usize, address: &Address, slot: &U256) -> Sight<U256> {
+        if !self.holds(&slot.to_be_bytes()) {
+            return Sight::Away;
+        }
+        self.answers.fetch_add(1, Ordering::Relaxed);
+        match self.state.storage(address, slot) {
+            Some(value) => Sight::Held(value),
+            None => Sight::Away,
+        }
+    }
+}
+
+struct LendingSource<'a> {
+    inner: JitterSource<'a>,
+    lens: Arc<PartialLens>,
+    lent: bool,
+    loans: u64,
+    hunger: u64,
+}
+
+impl<'a> Source for LendingSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.inner.storage(address, slot)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.hunger += 1;
+        self.inner.progress(wait)
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        assert!(!self.lent);
+        self.loans += 1;
+        if self.loans % 5 == 0 {
+            return None;
+        }
+        self.lent = true;
+        let lens: Arc<dyn Lens> = Arc::<PartialLens>::clone(&self.lens);
+        Some(lens)
+    }
+
+    fn starving(&mut self) -> bool {
+        self.lent && self.hunger % 40 == 39
+    }
+
+    fn recall(&mut self) {
+        assert_eq!(Arc::strong_count(&self.lens), 1);
+        self.lent = false;
+    }
+}
+
+#[test]
+fn workers_reading_through_a_lens_leave_mainnet_blocks_at_node_receipts_and_state() {
+    let mut answers = 0u64;
+    let mut loans = 0u64;
+    for ahead in [false, true] {
+        let parked = Parked::new();
+        parked.set_ahead(ahead);
+        for (index, vector) in BLOCKS.iter().enumerate() {
+            for (workers, probes) in [(1usize, 0u32), (4, 0), (16, 0), (8, 3)] {
+                let raws = raw_transactions(vector);
+                let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+                let input = block_input(vector, transactions.as_slice());
+                let state = shared_state(vector);
+                let natives = NoNatives;
+                let lanes = SharedNatives { natives: &natives };
+                let lens = Arc::new(PartialLens { state: shared_state(vector), salt: (index * 16 + workers) as u8, answers: AtomicU64::new(0) });
+                let source = RefCell::new(LendingSource { inner: JitterSource::new(&state, 31 + workers as u64), lens, lent: false, loans: 0, hunger: 0 });
+                parked.clear();
+                let (output, report) =
+                    match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, probes) {
+                        Ok(done) => done,
+                        Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+                    };
+                assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
+                assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+                let mut db = prestate(vector);
+                db.apply(&output.state);
+                assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+                assert_eq!(report.fallbacks, 0);
+                let source = source.into_inner();
+                assert!(!source.lent && Arc::strong_count(&source.lens) == 1);
+                answers += source.lens.answers.load(Ordering::Relaxed);
+                loans += source.loans;
+            }
+        }
+    }
+    assert!(answers > 1_000 && loans > 50, "answers {answers} loans {loans}");
+}
+
+struct QueuedSource<'a> {
+    state: &'a VectorState,
+    tokens: HashMap<Address, u64>,
+    inflight: VecDeque<Address>,
+    held: HashSet<Address>,
+    landed: Vec<u64>,
+    fetches: u64,
+}
+
+impl<'a> Source for QueuedSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.fetches += 1;
+        if self.held.contains(address) {
+            return Fetch::Ready(self.state.account(address));
+        }
+        let next = self.tokens.len() as u64 + 1;
+        self.tokens.insert(*address, next);
+        self.inflight.push_back(*address);
+        Fetch::Pending(next)
+    }
+
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
+        Fetch::Ready(None)
+    }
+
+    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        Fetch::Ready(None)
+    }
+
+    fn block_hash(&mut self, _number: u64) -> Option<B256> {
+        None
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        match self.inflight.pop_front() {
+            Some(address) => {
+                self.landed.push(self.tokens[&address]);
+                self.held.insert(address);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn landed(&mut self, tokens: &mut Vec<u64>) -> bool {
+        tokens.append(&mut self.landed);
+        true
+    }
+}
+
+fn state_of(vector: &BlockVector, address: &Address) -> Option<Option<AccountInfo>> {
+    shared_state(vector).account(address)
+}
+
+struct BlankLens;
+
+impl Lens for BlankLens {
+    fn account(&self, _stripe: usize, _address: &Address) -> Sight<Option<AccountInfo>> {
+        Sight::Away
+    }
+
+    fn storage(&self, _stripe: usize, _address: &Address, _slot: &U256) -> Sight<U256> {
+        Sight::Away
+    }
+}
+
+struct OnePageSource<'a> {
+    state: &'a VectorState,
+    held: Option<Vec<u8>>,
+    loading: Option<(Vec<u8>, u64)>,
+    spare: bool,
+    lent: bool,
+    reads: u64,
+    fetches: u64,
+    polls: u64,
+    landed: Vec<u64>,
+}
+
+impl<'a> OnePageSource<'a> {
+    fn ask(&mut self, key: Vec<u8>) -> Option<u64> {
+        self.fetches += 1;
+        if self.held.as_ref() == Some(&key) || self.polls > 300_000 {
+            return None;
+        }
+        if let Some((loading, token)) = &self.loading {
+            return Some(if *loading == key { *token } else { 0 });
+        }
+        if !self.lent {
+            self.evict();
+        }
+        if !self.spare {
+            return Some(0);
+        }
+        self.spare = false;
+        self.reads += 1;
+        self.loading = Some((key, self.reads));
+        Some(self.reads)
+    }
+
+    fn evict(&mut self) {
+        self.held = None;
+        self.spare = self.loading.is_none();
+    }
+}
+
+impl<'a> Source for OnePageSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        match self.ask(account_key(address)) {
+            None => Fetch::Ready(self.state.account(address)),
+            Some(token) => Fetch::Pending(token),
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        match self.ask(slot_key(address, slot)) {
+            None => Fetch::Ready(self.state.storage(address, slot)),
+            Some(token) => Fetch::Pending(token),
+        }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        match self.ask(code_key(code_hash)) {
+            None => Fetch::Ready(self.state.code(code_hash)),
+            Some(token) => Fetch::Pending(token),
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.state.block_hash(number)
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        self.polls += 1;
+        match self.loading.take() {
+            Some((key, token)) => {
+                self.held = Some(key);
+                self.landed.push(token);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn landed(&mut self, tokens: &mut Vec<u64>) -> bool {
+        if self.fetches % 3 == 0 {
+            self.landed.clear();
+            return false;
+        }
+        tokens.append(&mut self.landed);
+        true
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        self.evict();
+        self.lent = true;
+        Some(Arc::new(BlankLens))
+    }
+
+    fn starving(&mut self) -> bool {
+        self.lent && !self.spare
+    }
+
+    fn recall(&mut self) {
+        self.lent = false;
+    }
+}
+
+#[test]
+fn a_source_with_room_for_one_page_answers_every_read() {
+    for vector in BLOCKS.iter() {
+        for workers in [1usize, 8] {
+            let raws = raw_transactions(vector);
+            let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+            let input = block_input(vector, transactions.as_slice());
+            let state = shared_state(vector);
+            let natives = NoNatives;
+            let lanes = SharedNatives { natives: &natives };
+            let parked = Parked::new();
+            let source = RefCell::new(OnePageSource { state: &state, held: None, loading: None, spare: true, lent: false, reads: 0, fetches: 0, polls: 0, landed: Vec::new() });
+            let output = match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, 0) {
+                Ok((output, _)) => output,
+                Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+            };
+            assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+            let source = source.into_inner();
+            assert!(source.polls <= 300_000, "stuck after {} reads", source.reads);
+            assert!(source.reads > 20);
+        }
+    }
+}
+
+#[test]
+fn a_landing_revisits_only_the_reads_it_answers() {
+    let vector = &BLOCKS[0];
+    let state = shared_state(vector);
+    let mut addresses: Vec<Address> = Vec::new();
+    for (address, _) in state.accounts.iter().take(64) {
+        addresses.push(*address);
+    }
+    let count = addresses.len() as u64;
+    assert!(count > 40);
+    let parked = Parked::new();
+    let source = RefCell::new(QueuedSource { state: &state, tokens: HashMap::default(), inflight: VecDeque::new(), held: HashSet::default(), landed: Vec::new(), fetches: 0 });
+    std::thread::scope(|scope| {
+        for address in addresses.iter() {
+            let parked = &parked;
+            scope.spawn(move || {
+                assert_eq!(StateReader::account(parked, address), state_of(vector, address));
+                parked.leave();
+            });
+        }
+        parked.serve(&source, count as u32, &mut || {});
+    });
+    let source = source.into_inner();
+    assert_eq!(source.held.len() as u64, count);
+    assert_eq!(source.fetches, 2 * count);
 }
 
 struct Stage {

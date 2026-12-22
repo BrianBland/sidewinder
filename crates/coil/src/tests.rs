@@ -3482,3 +3482,292 @@ fn pages_changed_dropped_or_replaced_while_a_checkpoint_copies_are_kept_as_they_
     let _ = sys::file::close(fd);
     let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
 }
+
+struct Town {
+    addresses: Vec<[u8; 20]>,
+    spans: Vec<u64>,
+    accounts: Vec<Option<AccountValue>>,
+    words: BTreeMap<(usize, u64), U256>,
+}
+
+impl Town {
+    fn new(rng: &mut Rng, spans: &[(usize, u64)]) -> Town {
+        let mut town = Town { addresses: Vec::new(), spans: Vec::new(), accounts: Vec::new(), words: BTreeMap::new() };
+        for (count, span) in spans.iter() {
+            for _ in 0..*count {
+                let mut address = [0u8; 20];
+                address.copy_from_slice(&rng.bytes32()[0..20]);
+                town.addresses.push(address);
+                town.spans.push(*span);
+                town.accounts.push(None);
+            }
+        }
+        town
+    }
+
+    fn write(&mut self, rng: &mut Rng, changes: &mut ChangeSet, at: usize, slots: &[u64]) {
+        let value = random_account(rng, false);
+        changes.set_account(&self.addresses[at], &value);
+        self.accounts[at] = Some(value);
+        for slot in slots.iter() {
+            let word = if rng.below(5) == 0 { U256::ZERO } else { rng.word() };
+            changes.set_slot(&self.addresses[at], &sieve_slot(*slot), word);
+            self.words.insert((at, *slot), word);
+        }
+    }
+
+    fn word(&self, at: usize, slot: u64) -> U256 {
+        match self.words.get(&(at, slot)) {
+            Some(word) => *word,
+            None => U256::ZERO,
+        }
+    }
+
+    fn pick(&self, rng: &mut Rng) -> (usize, u64) {
+        let among = if rng.below(2) == 0 { 4 } else { self.addresses.len() as u64 };
+        let at = rng.below(among) as usize;
+        (at, rng.below(self.spans[at] + self.spans[at] / 4 + 1))
+    }
+}
+
+struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn shelved(shelves: &[std::sync::Mutex<Option<std::sync::Arc<crate::Lens>>>], lens: Option<std::sync::Arc<crate::Lens>>) {
+    for shelf in shelves.iter() {
+        *shelf.lock().unwrap() = lens.clone();
+    }
+}
+
+#[test]
+fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x1e45);
+    let mut config = small_config();
+    config.pool_pages = 384;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 2;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut town = Town::new(&mut rng, &[(4, 9_000), (60, 30), (300, 0)]);
+    let mut changes = ChangeSet::new();
+    for at in 0..town.addresses.len() {
+        let slots: Vec<u64> = (0..town.spans[at]).collect();
+        town.write(&mut rng, &mut changes, at, slots.as_slice());
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let shelves: Vec<Mutex<Option<std::sync::Arc<crate::Lens>>>> = (0..4).map(|_| Mutex::new(None)).collect();
+    let held = [AtomicU64::new(0), AtomicU64::new(0)];
+    let away = AtomicU64::new(0);
+    let mut loans = 0u64;
+    let mut landed = 0u64;
+    for round in 2..14u64 {
+        let done = AtomicBool::new(false);
+        let lens = store.lend();
+        assert!(lens.is_some());
+        shelved(shelves.as_slice(), lens);
+        std::thread::scope(|scope| {
+            for reader in 0..shelves.len() {
+                let (town, shelf, done, held, away) = (&town, &shelves[reader], &done, &held, &away);
+                scope.spawn(move || {
+                    let mut rng = Rng(round * 100 + reader as u64);
+                    while !done.load(Ordering::Acquire) {
+                        let guard = shelf.lock().unwrap();
+                        let lens = match &*guard {
+                            Some(lens) => lens,
+                            None => continue,
+                        };
+                        let (at, slot) = town.pick(&mut rng);
+                        if rng.below(3) == 0 {
+                            match lens.account(reader, &town.addresses[at]) {
+                                crate::Glance::Held(value) => {
+                                    assert_eq!(value, town.accounts[at]);
+                                    held[0].fetch_add(1, Ordering::Relaxed);
+                                }
+                                crate::Glance::Away => _ = away.fetch_add(1, Ordering::Relaxed),
+                            }
+                        } else {
+                            match lens.slot(reader, &town.addresses[at], &sieve_slot(slot)) {
+                                crate::Glance::Held(value) => {
+                                    assert_eq!(value, town.word(at, slot), "account {} slot {}", at, slot);
+                                    held[1].fetch_add(1, Ordering::Relaxed);
+                                }
+                                crate::Glance::Away => _ = away.fetch_add(1, Ordering::Relaxed),
+                            }
+                        }
+                    }
+                });
+            }
+            let _stop = Stop(&done);
+            for _ in 0..1_500 {
+                let (at, slot) = town.pick(&mut rng);
+                if let Some(value) = store.poke_storage(&town.addresses[at], &sieve_slot(slot)).unwrap() {
+                    assert_eq!(value, town.word(at, slot));
+                    landed += 1;
+                }
+                store.prefetch_poll(false).unwrap();
+                if store.starving() {
+                    shelved(shelves.as_slice(), None);
+                    store.recall().unwrap();
+                    let lens = store.lend();
+                    loans += lens.is_some() as u64;
+                    shelved(shelves.as_slice(), lens);
+                }
+            }
+        });
+        shelved(shelves.as_slice(), None);
+        store.recall().unwrap();
+        for _ in 0..6 {
+            let (at, _) = town.pick(&mut rng);
+            let slots: Vec<u64> = (0..town.spans[at].min(40)).map(|_| rng.below(town.spans[at] + town.spans[at] / 4)).collect();
+            town.write(&mut rng, &mut changes, at, slots.as_slice());
+        }
+        store.commit(&block_info(round), &mut changes).unwrap();
+        store.checkpoint().unwrap();
+        for _ in 0..2_000 {
+            let (at, slot) = town.pick(&mut rng);
+            assert_eq!(store.storage(&town.addresses[at], &sieve_slot(slot)).unwrap(), town.word(at, slot));
+            assert_eq!(store.account(&town.addresses[at]).unwrap(), town.accounts[at]);
+        }
+        store.sieve_step(64).unwrap();
+    }
+    assert!(loans > 20 && landed > 1_000, "loans {} landed {}", loans, landed);
+    assert!(held[0].load(Ordering::Relaxed) > 1_000 && held[1].load(Ordering::Relaxed) > 1_000 && away.load(Ordering::Relaxed) > 1_000);
+    assert!(store.sieve_stats().answered > 0);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_lent_store_refuses_changes_and_keeps_what_its_readers_found() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x1e46);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut town = Town::new(&mut rng, &[(1, 4_000), (2, 0)]);
+    let mut changes = ChangeSet::new();
+    let slots: Vec<u64> = (0..4_000).collect();
+    town.write(&mut rng, &mut changes, 0, slots.as_slice());
+    town.write(&mut rng, &mut changes, 1, &[]);
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let address = town.addresses[0];
+    let key = keccak::keccak256_20(&address);
+    let slot_keys = [keccak::keccak256_32(&sieve_slot(5)), keccak::keccak256_32(&sieve_slot(6)), keccak::keccak256_32(&sieve_slot(7))];
+    for slot_key in slot_keys.iter() {
+        store.prefetch_slot(&key, slot_key).unwrap();
+    }
+    let nobody = [0x99u8; 20];
+    store.prefetch_account(&keccak::keccak256_20(&nobody)).unwrap();
+    while store.prefetch_poll(true).unwrap() > 0 {}
+
+    store.record_touches(true);
+    let lens = store.lend().unwrap();
+    assert!(store.lend().is_none());
+    assert_eq!(lens.slot(3, &address, &sieve_slot(5)), crate::Glance::Held(town.word(0, 5)));
+    assert_eq!(lens.slot(9, &address, &sieve_slot(6)), crate::Glance::Held(town.word(0, 6)));
+    assert_eq!(lens.account(9, &address), crate::Glance::Held(town.accounts[0]));
+    assert_eq!(lens.account(0, &nobody), crate::Glance::Held(None));
+    assert_eq!(lens.slot(0, &nobody, &sieve_slot(5)), crate::Glance::Held(U256::ZERO));
+    let cold = (8..4_000u64).filter(|slot| lens.slot(0, &address, &sieve_slot(*slot)) == crate::Glance::Away).count();
+    assert!(cold > 3_000, "{}", cold);
+    let mut touches = Vec::new();
+    store.take_touches(&mut touches);
+    for wanted in [(key, Some(slot_keys[0])), (key, Some(slot_keys[1])), (key, None)] {
+        assert_eq!(touches.iter().filter(|touch| **touch == wanted).count(), 1);
+    }
+    assert_eq!(lens.slot(9, &address, &sieve_slot(7)), crate::Glance::Held(town.word(0, 7)));
+
+    let mut next = ChangeSet::new();
+    let fresh = U256::from_u64(77_777);
+    next.set_slot(&address, &sieve_slot(5), fresh);
+    assert_eq!(store.commit(&block_info(2), &mut next), Err(Error::Lent));
+    assert_eq!(store.unwind(), Err(Error::Lent));
+    assert_eq!(store.checkpoint(), Err(Error::Lent));
+    assert_eq!(store.save_values(), Err(Error::Lent));
+    assert_eq!(store.recall(), Err(Error::Lent));
+    drop(lens);
+    store.recall().unwrap();
+    store.commit(&block_info(2), &mut next).unwrap();
+    let before = store.stats();
+    assert_eq!(store.storage(&address, &sieve_slot(5)).unwrap(), fresh);
+    assert_eq!(store.storage(&address, &sieve_slot(6)).unwrap(), town.word(0, 6));
+    assert_eq!(store.storage(&address, &sieve_slot(7)).unwrap(), town.word(0, 7));
+    assert_eq!(store.account(&address).unwrap(), town.accounts[0]);
+    let after = store.stats();
+    assert_eq!((after.hot_slot_hits - before.hot_slot_hits, after.hot_account_hits - before.hot_account_hits), (3, 1));
+    assert_eq!(after.page_hits, before.page_hits);
+
+    let mut hashed = ChangeSet::new();
+    hashed.set_slot_hashed(&key, &slot_keys[1], fresh);
+    store.commit(&block_info(3), &mut hashed).unwrap();
+    let lens = store.lend().unwrap();
+    assert_eq!(lens.slot(0, &address, &sieve_slot(6)), crate::Glance::Held(fresh));
+    drop(lens);
+    store.recall().unwrap();
+    store.unwind().unwrap();
+    let mut other = ChangeSet::new();
+    other.set_slot(&address, &sieve_slot(5), U256::from_u64(5));
+    store.commit(&block_info(3), &mut other).unwrap();
+    assert_eq!(store.storage(&address, &sieve_slot(5)).unwrap(), U256::from_u64(5));
+    assert_eq!(store.storage(&address, &sieve_slot(6)).unwrap(), town.word(0, 6));
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x1e47);
+    let config = small_config();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut town = Town::new(&mut rng, &[(1, 9_000)]);
+    let mut changes = ChangeSet::new();
+    let slots: Vec<u64> = (0..9_000).collect();
+    town.write(&mut rng, &mut changes, 0, slots.as_slice());
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let address = town.addresses[0];
+    for slot in 0..2_000 {
+        store.storage(&address, &sieve_slot(slot)).unwrap();
+    }
+    let lens = store.lend().unwrap();
+    let evictions = store.stats().page_evictions;
+    let mut refused = 0u32;
+    let mut slot = 2_000u64;
+    while refused == 0 {
+        if store.poke_storage(&address, &sieve_slot(slot)).unwrap().is_none() && store.awaiting() == 0 {
+            refused += 1;
+        }
+        store.prefetch_poll(true).unwrap();
+        slot += 1;
+    }
+    assert!(store.starving());
+    assert_eq!(store.stats().page_evictions, evictions);
+    drop(lens);
+    store.recall().unwrap();
+    assert!(!store.starving());
+    let lens = store.lend().unwrap();
+    assert!(store.stats().page_evictions > evictions);
+    assert_eq!(store.poke_storage(&address, &sieve_slot(slot - 1)).unwrap(), None);
+    assert!(store.awaiting() != 0);
+    store.prefetch_poll(true).unwrap();
+    assert_eq!(store.poke_storage(&address, &sieve_slot(slot - 1)).unwrap(), Some(town.word(0, slot - 1)));
+    drop(lens);
+    store.recall().unwrap();
+    drop(store);
+    remove_files(prefix.as_slice());
+}

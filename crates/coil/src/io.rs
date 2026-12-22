@@ -24,6 +24,7 @@ pub enum Error {
     ArenaFull,
     Missing,
     Exists,
+    Lent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

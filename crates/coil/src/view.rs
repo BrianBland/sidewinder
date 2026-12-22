@@ -1,7 +1,7 @@
 use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, key32};
 use crate::store::blob_find;
 use crate::page;
-use crate::pool::PoolView;
+use crate::pool::Index;
 use crate::segment::{Segment, full_key};
 use crate::store::blob_entry;
 use u256::U256;
@@ -14,7 +14,7 @@ pub enum Miss {
 
 #[derive(Clone, Copy)]
 pub struct StoreRead<'a> {
-    pool: PoolView<'a>,
+    pool: &'a Index,
     accounts: Segment,
     small: Segment,
 }
@@ -25,7 +25,7 @@ fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
 }
 
 impl<'a> StoreRead<'a> {
-    pub fn new(pool: PoolView<'a>, accounts: Segment, small: Segment) -> StoreRead<'a> {
+    pub fn new(pool: &'a Index, accounts: Segment, small: Segment) -> StoreRead<'a> {
         StoreRead { pool, accounts, small }
     }
 

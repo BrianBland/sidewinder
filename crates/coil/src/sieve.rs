@@ -98,11 +98,20 @@ pub struct SieveStats {
     pub pages: u64,
 }
 
+pub type Filters = HashMap<[u8; 32], Filter>;
+
+pub fn rules_out(filters: &Filters, account: &[u8; 32], slot: &[u8; 32]) -> bool {
+    match filters.get(account) {
+        Some(filter) => !filter.contains(slot),
+        None => false,
+    }
+}
+
 pub struct Sieve {
     pub budget: usize,
     pub answering: bool,
     used: usize,
-    filters: HashMap<[u8; 32], Filter>,
+    filters: Filters,
     pub building: Option<Build>,
     heat: HashMap<[u8; 32], u32>,
     floor: u32,
@@ -126,20 +135,17 @@ impl Sieve {
     }
 
     pub fn absent(&mut self, account: &[u8; 32], slot: &[u8; 32]) -> bool {
-        if !self.answering {
-            return false;
-        }
-        match self.filters.get(account) {
-            Some(filter) => {
-                if filter.contains(slot) {
-                    false
-                } else {
-                    self.stats.answered += 1;
-                    true
-                }
-            }
-            None => false,
-        }
+        let absent = self.answering && rules_out(&self.filters, account, slot);
+        self.stats.answered += absent as u64;
+        absent
+    }
+
+    pub fn lend(&mut self) -> Filters {
+        std::mem::take(&mut self.filters)
+    }
+
+    pub fn recall(&mut self, filters: Filters) {
+        self.filters = filters;
     }
 
     pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32]) {

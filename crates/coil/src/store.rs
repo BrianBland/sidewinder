@@ -7,12 +7,13 @@ use crate::codec::{
     decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
 };
 use crate::hot::{HotAccount, HotCache};
+use crate::lens::{Find, Lens, Stripe, stripes};
 use crate::io::{
     CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
     write_all,
 };
 use crate::page;
-use crate::pool::Pool;
+use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
 use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats};
@@ -46,6 +47,8 @@ const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
 const META_FIXED: usize = 160;
 const JOURNAL_FIXED: usize = 48;
 const ZERO_KEY: [u8; 32] = [0u8; 32];
+const SPARE_FRAMES: usize = 2048;
+const LEAST_SPARES: usize = 16;
 
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -220,12 +223,18 @@ pub struct Store {
     journal_head: Vec<u8>,
     pending: Vec<Pending>,
     awaited: Vec<Awaited>,
+    awaiting: u64,
     pages_unsynced: bool,
     poisoned: bool,
     background: Option<Background>,
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sieve: Sieve,
+    lent: Option<std::sync::Arc<Lens>>,
+    lends: bool,
+    stripes: Vec<Stripe>,
+    finds: Vec<Find>,
+    late: Vec<Find>,
     touches: Option<Vec<([u8; 32], Option<[u8; 32]>)>>,
     relaid: Option<Vec<[u8; 32]>>,
     relaid_segments: u64,
@@ -1106,12 +1115,18 @@ impl Store {
             journal_head: Vec::new(),
             pending: Vec::new(),
             awaited: Vec::new(),
+            awaiting: 0,
             pages_unsynced: false,
             poisoned: false,
             background: None,
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
+            lent: None,
+            lends: false,
+            stripes: stripes(),
+            finds: Vec::new(),
+            late: Vec::new(),
             touches: None,
             relaid: None,
             relaid_segments: 0,
@@ -1225,7 +1240,133 @@ impl Store {
     }
 
     fn live(&self) -> Result<(), Error> {
-        if self.poisoned { Err(Error::Poisoned) } else { Ok(()) }
+        if self.poisoned { Err(Error::Poisoned) } else { self.whole() }
+    }
+
+    fn whole(&self) -> Result<(), Error> {
+        if self.lent.is_some() { Err(Error::Lent) } else { Ok(()) }
+    }
+
+    fn spares(&self) -> usize {
+        SPARE_FRAMES.min(self.pool.frames() / 8)
+    }
+
+    pub fn lend(&mut self) -> Option<std::sync::Arc<Lens>> {
+        if self.live().is_err() {
+            return None;
+        }
+        self.settle_late();
+        let spares = self.spares();
+        if spares < LEAST_SPARES {
+            return None;
+        }
+        let index = self.pool.lend(spares)?;
+        self.lends = true;
+        let lens = std::sync::Arc::new(Lens {
+            index,
+            hot: std::mem::replace(&mut self.hot, HotCache::new(1, 1)),
+            filters: self.sieve.lend(),
+            answering: self.sieve.answering,
+            accounts: self.accounts,
+            small: self.small,
+            stripes: std::mem::take(&mut self.stripes),
+            stirred: std::sync::atomic::AtomicU64::new(0),
+        });
+        self.lent = Some(std::sync::Arc::clone(&lens));
+        Some(lens)
+    }
+
+    pub fn starving(&self) -> bool {
+        self.lent.is_some() && self.pool.spares() * 8 <= self.spares()
+    }
+
+    pub fn recall(&mut self) -> Result<(), Error> {
+        let lens = match self.lent.take() {
+            Some(lens) => lens,
+            None => return Ok(()),
+        };
+        match std::sync::Arc::try_unwrap(lens) {
+            Ok(lens) => {
+                self.gather(&lens);
+                self.hot = lens.hot;
+                self.sieve.recall(lens.filters);
+                self.stripes = lens.stripes;
+                drop(lens.index);
+                self.poisoned |= !self.pool.recall();
+                self.live()
+            }
+            Err(lens) => {
+                self.lent = Some(lens);
+                Err(Error::Lent)
+            }
+        }
+    }
+
+    fn gather(&mut self, lens: &Lens) {
+        let tally = lens.tally();
+        lens.gather(&mut self.finds);
+        self.pool.stats.hot_account_hits += tally.accounts;
+        self.pool.stats.hot_slot_hits += tally.slots;
+        for find in self.finds.iter() {
+            let touch = match find {
+                Find::Account { account, .. } => {
+                    self.pool.stats.hot_account_misses += 1;
+                    (account.key, None)
+                }
+                Find::Slot { account_key, slot_key, sieved, .. } => {
+                    self.sieve.stats.answered += *sieved as u64;
+                    self.pool.stats.hot_slot_misses += !*sieved as u64;
+                    (*account_key, Some(*slot_key))
+                }
+            };
+            if let Some(touches) = self.touches.as_mut() {
+                touches.push(touch);
+            }
+        }
+        self.late.append(&mut self.finds);
+    }
+
+    fn settle_late(&mut self) {
+        for find in self.late.iter() {
+            match find {
+                Find::Account { address, account } => self.hot.put_account(address, *account),
+                Find::Slot { address, slot, value, .. } => self.hot.put_slot(address, slot, *value),
+            }
+        }
+        self.late.clear();
+    }
+
+    fn known_account(&self, address: &[u8; 20]) -> Option<HotAccount> {
+        match &self.lent {
+            Some(lens) => lens.hot.account(address),
+            None => self.hot.account(address),
+        }
+    }
+
+    fn known_slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<U256> {
+        match &self.lent {
+            Some(lens) => lens.hot.slot(address, slot),
+            None => self.hot.slot(address, slot),
+        }
+    }
+
+    fn keep_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], value: U256, account_key: &[u8; 32], slot_key: &[u8; 32]) {
+        if self.lent.is_some() {
+            self.late.push(Find::Slot { address: *address, slot: *slot, value, account_key: *account_key, slot_key: *slot_key, sieved: false });
+        } else {
+            self.hot.put_slot(address, slot, value);
+        }
+    }
+
+    fn ruled_out(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> bool {
+        match &self.lent {
+            Some(lens) => {
+                let absent = lens.rules_out(account_key, slot_key);
+                self.sieve.stats.answered += absent as u64;
+                absent
+            }
+            None => self.sieve.absent(account_key, slot_key),
+        }
     }
 
     fn undo_push(&mut self, entry: UndoEntry) {
@@ -1272,12 +1413,17 @@ impl Store {
             Some((value, locator)) => (Some(value), locator),
             None => (None, Locator::none()),
         };
-        self.hot.put_account(address, HotAccount { key: *key, value, locator: Some(locator) });
+        let account = HotAccount { key: *key, value, locator: Some(locator) };
+        if self.lent.is_some() {
+            self.late.push(Find::Account { address: *address, account });
+        } else {
+            self.hot.put_account(address, account);
+        }
         Ok(value)
     }
 
-    fn located(&mut self, address: &[u8; 20]) -> ([u8; 32], Option<Locator>) {
-        match self.hot.account(address) {
+    fn located(&self, address: &[u8; 20]) -> ([u8; 32], Option<Locator>) {
+        match self.known_account(address) {
             Some(account) => (account.key, account.locator),
             None => (keccak::keccak256_20(address), None),
         }
@@ -1365,7 +1511,7 @@ impl Store {
     }
 
     pub fn account(&mut self, address: &[u8; 20]) -> Result<Option<AccountValue>, Error> {
-        if let Some(account) = self.hot.account(address) {
+        if let Some(account) = self.known_account(address) {
             self.pool.stats.hot_account_hits += 1;
             return Ok(account.value);
         }
@@ -1378,7 +1524,7 @@ impl Store {
     }
 
     pub fn storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<U256, Error> {
-        if let Some(value) = self.hot.slot(address, slot) {
+        if let Some(value) = self.known_slot(address, slot) {
             self.pool.stats.hot_slot_hits += 1;
             return Ok(value);
         }
@@ -1388,23 +1534,23 @@ impl Store {
         if let Some(touches) = self.touches.as_mut() {
             touches.push((account_key, Some(slot_key)));
         }
-        if self.sieve.absent(&account_key, &slot_key) {
-            self.hot.put_slot(address, slot, U256::ZERO);
+        if self.ruled_out(&account_key, &slot_key) {
+            self.keep_slot(address, slot, U256::ZERO, &account_key, &slot_key);
             return Ok(U256::ZERO);
         }
         let value = self.read_located(locator, &account_key, &slot_key)?;
-        self.hot.put_slot(address, slot, value);
+        self.keep_slot(address, slot, value, &account_key, &slot_key);
         Ok(value)
     }
 
     pub fn warm_account(&mut self, address: &[u8; 20], key: &[u8; 32], value: Option<AccountValue>) {
-        if self.hot.account(address).is_none() {
+        if self.lent.is_none() && self.hot.account(address).is_none() {
             self.hot.put_account(address, HotAccount { key: *key, value, locator: None });
         }
     }
 
     pub fn warm_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], value: U256) {
-        if self.hot.slot(address, slot).is_none() {
+        if self.lent.is_none() && self.hot.slot(address, slot).is_none() {
             self.hot.put_slot(address, slot, value);
         }
     }
@@ -1419,7 +1565,10 @@ impl Store {
             let awaited = self.awaited[at];
             let whole = match self.pool.landed_code(awaited.lane) {
                 Some(bytes) => self.code.accept(hash, awaited.offset, bytes, out),
-                None => return Ok(None),
+                None => {
+                    self.awaiting = lane_token(awaited.lane);
+                    return Ok(None);
+                }
             };
             self.pool.free_code(awaited.lane);
             self.awaited.swap_remove(at);
@@ -1440,8 +1589,10 @@ impl Store {
                 lane = self.pool.start_code(fd, offset)?;
             }
         }
+        self.awaiting = 0;
         if let Some(lane) = lane {
             self.awaited.push(Awaited { hash: *hash, offset, lane });
+            self.awaiting = lane_token(lane);
         }
         Ok(None)
     }
@@ -1536,8 +1687,9 @@ impl Store {
     }
 
     fn defer(&mut self, item: Pending, page: u64, follow: bool) -> Result<(), Error> {
+        self.awaiting = 0;
         match self.pool.prefetch(page) {
-            Ok(()) => {}
+            Ok(()) => self.awaiting = page_token(page),
             Err(Error::PoolFull) => return Ok(()),
             Err(error) => return Err(error),
         }
@@ -1569,6 +1721,10 @@ impl Store {
     }
 
     pub fn take_touches(&mut self, out: &mut Vec<([u8; 32], Option<[u8; 32]>)>) {
+        if let Some(lens) = &self.lent {
+            let lens = std::sync::Arc::clone(lens);
+            self.gather(&lens);
+        }
         if let Some(touches) = self.touches.as_mut() {
             out.append(touches);
         }
@@ -1578,12 +1734,24 @@ impl Store {
         self.storage_or_start(address, slot, false)
     }
 
+    pub fn awaiting(&self) -> u64 {
+        self.awaiting
+    }
+
+    pub fn landings(&self) -> u64 {
+        self.pool.landings()
+    }
+
+    pub fn landed_since(&self, seen: &mut u64, out: &mut Vec<u64>) -> bool {
+        self.pool.landed_since(seen, out)
+    }
+
     pub fn reads_completed(&self) -> u64 {
         self.pool.stats.page_reads + self.pool.stats.code_fills
     }
 
     fn account_or_start(&mut self, address: &[u8; 20], follow: bool) -> Result<Option<Option<AccountValue>>, Error> {
-        if let Some(account) = self.hot.account(address) {
+        if let Some(account) = self.known_account(address) {
             self.pool.stats.hot_account_hits += 1;
             return Ok(Some(account.value));
         }
@@ -1605,7 +1773,7 @@ impl Store {
     }
 
     fn storage_or_start(&mut self, address: &[u8; 20], slot: &[u8; 32], follow: bool) -> Result<Option<U256>, Error> {
-        if let Some(value) = self.hot.slot(address, slot) {
+        if let Some(value) = self.known_slot(address, slot) {
             self.pool.stats.hot_slot_hits += 1;
             return Ok(Some(value));
         }
@@ -1614,21 +1782,27 @@ impl Store {
         if let Some(touches) = self.touches.as_mut() {
             touches.push((account_key, Some(slot_key)));
         }
-        if self.sieve.absent(&account_key, &slot_key) {
-            self.hot.put_slot(address, slot, U256::ZERO);
+        if self.ruled_out(&account_key, &slot_key) {
+            self.keep_slot(address, slot, U256::ZERO, &account_key, &slot_key);
             return Ok(Some(U256::ZERO));
         }
         let item = Pending { account_key, slot_key, slot: true, tries: 0 };
         match self.needed_page(&item, locator)? {
             Some(page) => {
-                self.sieve.warm(&account_key);
+                let sieved = match &self.lent {
+                    Some(lens) => lens.filters.contains_key(&account_key),
+                    None => false,
+                };
+                if !sieved {
+                    self.sieve.warm(&account_key);
+                }
                 self.defer(item, page, follow)?;
                 Ok(None)
             }
             None => {
                 self.pool.stats.hot_slot_misses += 1;
                 let value = self.read_located(locator, &account_key, &slot_key)?;
-                self.hot.put_slot(address, slot, value);
+                self.keep_slot(address, slot, value, &account_key, &slot_key);
                 Ok(Some(value))
             }
         }
@@ -1731,6 +1905,9 @@ impl Store {
     pub fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error> {
         let wait_for = if wait && self.pool.reads_inflight() > 0 { 1 } else { 0 };
         self.pool.drain(wait_for)?;
+        if self.pending.len() == 0 {
+            return Ok(self.pool.reads_inflight() as usize);
+        }
         let mut index = 0usize;
         while index < self.pending.len() {
             let mut item = self.pending[index];
@@ -2275,6 +2452,7 @@ impl Store {
     }
 
     fn commit_inner(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
+        self.settle_late();
         let expanded = self.build_record(block, changes, out)?;
         let lsn = self.lsn + 1;
         record::finish(out, KIND_APPLY, lsn);
@@ -2320,6 +2498,9 @@ impl Store {
             self.hot.clear();
         }
         self.after_block()?;
+        if self.lends {
+            self.pool.stock(self.spares());
+        }
         self.poisoned = false;
         Ok(lsn)
     }
@@ -2349,6 +2530,7 @@ impl Store {
         self.apply_record(out.as_slice(), lsn)?;
         self.adopt(out.as_slice());
         self.undo_pop();
+        self.late.clear();
         self.hot.clear();
         self.after_block()?;
         self.poisoned = false;
@@ -2715,21 +2897,25 @@ impl Store {
         if self.sieve.budget == 0 {
             return Ok(0);
         }
+        self.whole()?;
         self.sync()?;
         self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
     pub fn save_values(&mut self) -> Result<(u64, u64), Error> {
+        self.whole()?;
+        self.settle_late();
         self.sync()?;
         self.hot.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
     pub fn restore_values(&mut self) -> Result<(u64, u64), Error> {
+        self.whole()?;
         self.hot.restore(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
     pub fn restore_sieve(&mut self, image: SieveImage) -> usize {
-        if image.lsn != self.lsn || image.head != self.head.hash {
+        if self.whole().is_err() || image.lsn != self.lsn || image.head != self.head.hash {
             return 0;
         }
         let mut restored = 0usize;
@@ -2746,7 +2932,7 @@ impl Store {
     }
 
     pub fn sieve_step(&mut self, max_pages: usize) -> Result<usize, Error> {
-        if self.sieve.budget == 0 {
+        if self.sieve.budget == 0 || self.lent.is_some() {
             return Ok(0);
         }
         if self.sieve.building.is_none() && !self.sieve_begin()? {

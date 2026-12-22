@@ -1,8 +1,10 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 use keyed::HashMap;
 
 use chainspec::ChainConfig;
 use coil::Error;
+use coil::Glance;
 use coil::Store;
 use evm::AccountInfo;
 use evm::Address;
@@ -13,6 +15,8 @@ use node::BlockReport;
 use node::ExecHeader;
 use node::Failure;
 use sched::Fetch;
+use sched::Lens;
+use sched::Sight;
 use sched::Parked;
 use sched::Crew;
 use sched::OwnedNatives;
@@ -39,7 +43,12 @@ pub struct CoilSource<'a> {
     last_poll: u64,
     roots: Option<&'a mut rootd::RootState>,
     touched: Vec<([u8; 32], Option<[u8; 32]>)>,
+    hinted: usize,
+    landings: u64,
 }
+
+const HINT_SLICE: usize = 4;
+
 
 pub const MISS_ACCOUNT: u8 = 0;
 pub const MISS_ACCOUNT_ABSENT: u8 = 1;
@@ -48,7 +57,8 @@ pub const MISS_SLOT_ZERO: u8 = 3;
 
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: keyed::HashSet::default(), last_poll: 0, roots: None, touched: Vec::new() }
+        let landings = store.landings();
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: keyed::HashSet::default(), last_poll: 0, roots: None, touched: Vec::new(), hinted: 0, landings }
     }
 
     pub fn with_hints(mut self, roots: &'a mut rootd::RootState) -> CoilSource<'a> {
@@ -58,16 +68,21 @@ impl<'a> CoilSource<'a> {
     }
 
     pub fn finish(&mut self) {
-        self.hint();
+        self.hint(usize::MAX);
         self.store.record_touches(false);
     }
 
-    fn hint(&mut self) {
+    fn hint(&mut self, most: usize) {
         if let Some(roots) = self.roots.as_mut() {
             self.store.take_touches(&mut self.touched);
-            if self.touched.len() > 0 {
-                roots.hint(self.store, self.touched.as_slice());
+            let end = self.touched.len().min(self.hinted.saturating_add(most));
+            if self.hinted < end {
+                roots.hint(self.store, &self.touched[self.hinted..end]);
+                self.hinted = end;
+            }
+            if self.hinted == self.touched.len() {
                 self.touched.clear();
+                self.hinted = 0;
             }
         }
     }
@@ -79,19 +94,42 @@ impl<'a> CoilSource<'a> {
     }
 }
 
+struct CoilLens {
+    lens: Arc<coil::Lens>,
+}
+
+impl Lens for CoilLens {
+    fn account(&self, stripe: usize, address: &Address) -> Sight<Option<AccountInfo>> {
+        match self.lens.account(stripe, address) {
+            Glance::Held(value) => Sight::Held(value.map(|value| info_of(&value))),
+            Glance::Away => Sight::Away,
+        }
+    }
+
+    fn storage(&self, stripe: usize, address: &Address, slot: &U256) -> Sight<U256> {
+        match self.lens.slot(stripe, address, &slot.to_be_bytes()) {
+            Glance::Held(value) => Sight::Held(value),
+            Glance::Away => Sight::Away,
+        }
+    }
+}
+
+fn info_of(value: &coil::AccountValue) -> AccountInfo {
+    AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash }
+}
+
 impl<'a> Source for CoilSource<'a> {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
         self.account_reads += 1;
         let began = sys::time::monotonic_nanos();
         let poked = self.store.poke_account(address);
-        self.hint();
         self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match poked {
             Ok(Some(Some(value))) => {
                 if self.waiting.remove(&(*address, [0u64; 4], false)) {
                     self.missed.push((*address, MISS_ACCOUNT));
                 }
-                Fetch::Ready(Some(Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash })))
+                Fetch::Ready(Some(Some(info_of(&value))))
             }
             Ok(Some(None)) => {
                 if self.waiting.remove(&(*address, [0u64; 4], false)) {
@@ -102,7 +140,7 @@ impl<'a> Source for CoilSource<'a> {
             Ok(None) => {
                 self.deferred += 1;
                 self.waiting.insert((*address, [0u64; 4], false));
-                Fetch::Pending
+                Fetch::Pending(self.store.awaiting())
             }
             Err(error) => {
                 self.fail(error);
@@ -115,7 +153,6 @@ impl<'a> Source for CoilSource<'a> {
         self.storage_reads += 1;
         let began = sys::time::monotonic_nanos();
         let poked = self.store.poke_storage(address, &slot.to_be_bytes());
-        self.hint();
         self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match poked {
             Ok(Some(value)) => {
@@ -127,7 +164,7 @@ impl<'a> Source for CoilSource<'a> {
             Ok(None) => {
                 self.deferred += 1;
                 self.waiting.insert((*address, slot.0, true));
-                Fetch::Pending
+                Fetch::Pending(self.store.awaiting())
             }
             Err(error) => {
                 self.fail(error);
@@ -147,7 +184,7 @@ impl<'a> Source for CoilSource<'a> {
             Ok(Some(false)) => Fetch::Ready(None),
             Ok(None) => {
                 self.deferred += 1;
-                Fetch::Pending
+                Fetch::Pending(self.store.awaiting())
             }
             Err(error) => {
                 self.fail(error);
@@ -187,6 +224,30 @@ impl<'a> Source for CoilSource<'a> {
             self.wait_nanos += sys::time::monotonic_nanos() - began;
         }
         self.store.reads_completed() != before || self.store.reads_inflight() == 0
+    }
+
+    fn chores(&mut self) -> bool {
+        self.hint(HINT_SLICE);
+        self.hinted < self.touched.len()
+    }
+
+    fn landed(&mut self, out: &mut Vec<u64>) -> bool {
+        self.store.landed_since(&mut self.landings, out)
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        let lens = self.store.lend()?;
+        Some(Arc::new(CoilLens { lens }))
+    }
+
+    fn starving(&mut self) -> bool {
+        self.store.starving()
+    }
+
+    fn recall(&mut self) {
+        if let Err(error) = self.store.recall() {
+            self.fail(error);
+        }
     }
 }
 

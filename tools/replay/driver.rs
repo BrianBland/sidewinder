@@ -337,15 +337,15 @@ impl<'a> LateSource<'a> {
 
 impl<'a> sched::Source for LateSource<'a> {
     fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived((*address, None)) { self.inner.account(address) } else { sched::Fetch::Pending }
+        if self.arrived((*address, None)) { self.inner.account(address) } else { sched::Fetch::Pending(0) }
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
-        if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Fetch::Pending }
+        if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Fetch::Pending(0) }
     }
 
     fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
-        if self.arrived(([0xc0; 20], Some(U256::from_be_bytes(code_hash).0))) { self.inner.code(code_hash) } else { sched::Fetch::Pending }
+        if self.arrived(([0xc0; 20], Some(U256::from_be_bytes(code_hash).0))) { self.inner.code(code_hash) } else { sched::Fetch::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {

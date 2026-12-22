@@ -1,4 +1,5 @@
 use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use keyed::Keyed;
 use u256::U256;
@@ -18,11 +19,10 @@ const HAS_LOCATOR: u8 = 2;
 const LOW: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
-#[derive(Clone, Copy)]
 struct Head {
     tags: u64,
     generation: u32,
-    referenced: u8,
+    referenced: AtomicU8,
     hand: u8,
 }
 
@@ -57,6 +57,16 @@ fn tag_of(hash: u64) -> u8 {
 }
 
 impl Head {
+    fn new(generation: u32) -> Head {
+        Head { tags: 0, generation, referenced: AtomicU8::new(0), hand: 0 }
+    }
+
+    fn refer(&self, way: usize) {
+        if self.referenced.load(Ordering::Relaxed) >> way & 1 == 0 {
+            self.referenced.fetch_or(1 << way, Ordering::Relaxed);
+        }
+    }
+
     fn tag(&mut self, way: usize, tag: u8) {
         let shift = way as u32 * 8;
         self.tags = (self.tags & !(0xffu64 << shift)) | ((tag as u64) << shift);
@@ -67,10 +77,11 @@ impl Head {
         if empty != 0 {
             return (empty.trailing_zeros() / 8) as usize;
         }
-        if self.referenced == 0xff {
-            self.referenced = 0;
+        let referenced = self.referenced.get_mut();
+        if *referenced == 0xff {
+            *referenced = 0;
         }
-        let ahead = (!self.referenced).rotate_right(self.hand as u32);
+        let ahead = (!*referenced).rotate_right(self.hand as u32);
         let way = (self.hand as usize + ahead.trailing_zeros() as usize) % WAYS;
         self.hand = ((way + 1) % WAYS) as u8;
         way
@@ -80,8 +91,10 @@ impl Head {
 impl<K: Copy + Eq, V: Copy> Table<K, V> {
     fn new(sets: usize, key: K, value: V) -> Table<K, V> {
         let sets = if sets < 1 { 1 } else { sets };
-        let mut heads = Vec::new();
-        heads.resize(sets, Head { tags: 0, generation: 0, referenced: 0, hand: 0 });
+        let mut heads = Vec::with_capacity(sets);
+        while heads.len() < sets {
+            heads.push(Head::new(0));
+        }
         let mut entries = Vec::new();
         entries.resize(sets * WAYS, (key, value));
         Table { heads, entries, generation: 1 }
@@ -135,10 +148,10 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
         Ok(count)
     }
 
-    fn get(&mut self, hash: u64, key: &K) -> Option<V> {
+    fn get(&self, hash: u64, key: &K) -> Option<V> {
         match self.find(hash, key) {
             Some((set, way)) => {
-                self.heads[set].referenced |= 1 << way;
+                self.heads[set].refer(way);
                 Some(self.entries[set * WAYS + way].1)
             }
             None => None,
@@ -147,18 +160,18 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
 
     fn put(&mut self, hash: u64, key: &K, value: V) {
         if let Some((set, way)) = self.find(hash, key) {
-            self.heads[set].referenced |= 1 << way;
+            self.heads[set].refer(way);
             self.entries[set * WAYS + way].1 = value;
             return;
         }
         let set = self.set_of(hash);
         let head = &mut self.heads[set];
         if head.generation != self.generation {
-            *head = Head { tags: 0, generation: self.generation, referenced: 0, hand: 0 };
+            *head = Head::new(self.generation);
         }
         let way = head.victim();
         head.tag(way, tag_of(hash));
-        head.referenced &= !(1 << way);
+        *head.referenced.get_mut() &= !(1 << way);
         self.entries[set * WAYS + way] = (*key, value);
     }
 }
@@ -331,7 +344,7 @@ impl HotCache {
         hasher.finish()
     }
 
-    pub fn account(&mut self, address: &[u8; 20]) -> Option<HotAccount> {
+    pub fn account(&self, address: &[u8; 20]) -> Option<HotAccount> {
         let hash = self.account_hash(address);
         self.accounts.get(hash, address)
     }
@@ -341,7 +354,7 @@ impl HotCache {
         self.accounts.put(hash, address, account);
     }
 
-    pub fn slot(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Option<U256> {
+    pub fn slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<U256> {
         let hash = self.slot_hash(address, slot);
         self.slots.get(hash, &(*address, *slot))
     }
