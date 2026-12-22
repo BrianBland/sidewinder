@@ -2257,9 +2257,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         let views: Vec<&[u8]> = block.txs.iter().map(|raw| raw.as_slice()).collect();
         block.senders = executor::recover_senders(views.as_slice()).into_iter().map(|s| s.unwrap_or([0u8; 20])).collect();
     }
-    let dir = if datadir.is_empty() { "/tmp/sw-replay-rpc" } else { datadir };
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).expect("replay datadir");
+    assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
+    let dir = format!("{}/replay-chain", datadir);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("replay datadir");
     let store_prefix = format!("{}/coil", dir);
     let mut cfg = coil::Config::new();
     cfg.pool_pages = 1 << 16;

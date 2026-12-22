@@ -84,4 +84,4 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - `crates/coil`: snapshots stay exact while checkpoints overwrite the pages under them.
 - `crates/rpc`: responses captured from another Base node, receipts across the forks. `crates/rpcserver`: slow clients, many connections, memory limit.
 - Fuzzing: `rpc-body` and `http` (FUZZING.md).
-- `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks into a private store with the RPC on. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.
+- `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.
