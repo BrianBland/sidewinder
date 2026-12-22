@@ -16,7 +16,23 @@ pub const WORDS: &[&[u8]] = &[
     b"\"eth_getBlockByHash\"",
     b"\"eth_getStorageAt\"",
     b"\"eth_getTransactionReceipt\"",
+    b"\"eth_getLogs\"",
+    b"\"eth_feeHistory\"",
+    b"\"eth_getBlockTransactionCountByNumber\"",
+    b"\"eth_getBlockTransactionCountByHash\"",
+    b"\"eth_getTransactionByBlockNumberAndIndex\"",
+    b"\"eth_getTransactionByBlockHashAndIndex\"",
+    b"\"eth_getBlockReceipts\"",
+    b"\"fromBlock\"",
+    b"\"toBlock\"",
+    b"\"blockHash\"",
+    b"\"address\"",
+    b"\"topics\"",
+    b"\"safe\"",
+    b"\"finalized\"",
     b"\"net_version\"",
+    b"OPTIONS / HTTP/1.1\r\n",
+    b"Origin: https://app.example\r\n",
     b"\"latest\"",
     b"\"pending\"",
     b"\"0x\"",
@@ -103,6 +119,40 @@ impl rpc::Handler for Answers {
                 self.digest.text(&(tag, full));
                 rpc::Reply::Null
             }
+            rpc::Request::GetLogs(filter) => {
+                self.digest.text(filter);
+                let mut bloom = [0u8; 256];
+                if let Some(addr) = filter.addresses.first() {
+                    types::bloom_add(&mut bloom, addr.as_slice());
+                }
+                self.digest.word(rpc::BloomProbe::new(filter).may_match(&bloom) as u64);
+                rpc::Reply::Json(b"[]")
+            }
+            rpc::Request::FeeHistory(req) => {
+                self.digest.text(req);
+                rpc::Reply::Json(b"{\"oldestBlock\":\"0x0\",\"baseFeePerGas\":[],\"gasUsedRatio\":[]}")
+            }
+            rpc::Request::BlockTransactionCountByNumber(tag) => {
+                self.digest.text(tag);
+                rpc::Reply::Quantity(0)
+            }
+            rpc::Request::BlockTransactionCountByHash(hash) => {
+                self.digest.bytes(hash);
+                rpc::Reply::Null
+            }
+            rpc::Request::TransactionByBlockNumberAndIndex { tag, index } => {
+                self.digest.text(&(tag, index));
+                rpc::Reply::Null
+            }
+            rpc::Request::TransactionByBlockHashAndIndex { hash, index } => {
+                self.digest.bytes(hash);
+                self.digest.word(*index);
+                rpc::Reply::Null
+            }
+            rpc::Request::BlockReceipts(block_ref) => {
+                self.digest.text(block_ref);
+                rpc::Reply::Json(b"[]")
+            }
             rpc::Request::ExchangeCapabilities { .. } => rpc::Reply::Capabilities,
             _ => rpc::Reply::Error { code: -32000, message: b"no \"such\"\n thing\x01" },
         }
@@ -125,7 +175,19 @@ pub fn rpc_body(input: &[u8]) -> u64 {
 
 pub fn http_connection(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
-    let policy = rpc::Policy { scope: rpc::Scope::Engine, secret: if kind & 1 == 0 { None } else { Some([7; 32]) }, limits: http::DEFAULT_LIMITS };
+    let mut policy = if kind & 1 == 0 {
+        rpc::Policy::engine(None, http::DEFAULT_LIMITS)
+    } else {
+        rpc::Policy::engine(Some([7; 32]), rpc::PUBLIC_LIMITS)
+    };
+    if kind & 2 != 0 {
+        policy.cors = rpc::Cors::from_origin(b"https://app.example").unwrap();
+    } else if kind & 4 != 0 {
+        policy.cors = rpc::Cors::Any;
+    }
+    if kind & 8 != 0 {
+        policy.max_response_bytes = 256;
+    }
     let mut whole = Answers { digest: Digest::new() };
     let mut parts = Answers { digest: Digest::new() };
     let mut once = rpc::Connection::new();
@@ -223,6 +285,16 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
     bodies.push(call("eth_sendRawTransaction", "[\"0x02c0\"]"));
     bodies.push(call("eth_getBlockByNumber", "[\"0x10\",true]"));
     bodies.push(call("eth_getStorageAt", &format!("[{address},\"0x0\",{{\"blockHash\":{hash},\"requireCanonical\":true}}]")));
+    bodies.push(call("eth_getLogs", &format!("[{{\"fromBlock\":\"0x1\",\"toBlock\":\"latest\",\"address\":[{address}],\"topics\":[{hash},null,[{hash}]]}}]")));
+    bodies.push(call("eth_getLogs", &format!("[{{\"blockHash\":{hash}}}]")));
+    bodies.push(call("eth_feeHistory", "[\"0x4\",\"latest\",[10,25.5,99.95]]"));
+    bodies.push(call("eth_feeHistory", "[5,\"safe\",null]"));
+    bodies.push(call("eth_getBlockTransactionCountByNumber", "[\"finalized\"]"));
+    bodies.push(call("eth_getBlockTransactionCountByHash", &format!("[{hash}]")));
+    bodies.push(call("eth_getTransactionByBlockNumberAndIndex", "[\"0x10\",\"0x0\"]"));
+    bodies.push(call("eth_getTransactionByBlockHashAndIndex", &format!("[{hash},\"0x1\"]")));
+    bodies.push(call("eth_getBlockReceipts", &format!("[{hash}]")));
+    bodies.push(call("eth_getBlockReceipts", "[\"safe\"]"));
     bodies.push([b"[".to_vec(), call("eth_chainId", "[]"), b",".to_vec(), call("eth_blockNumber", "[]"), b"]".to_vec()].concat());
     bodies.push(b"{\"id\":\"\\u0041\\ud83d\\ude00\",\"method\":\"net_version\",\"jsonrpc\":\"2.0\"}".to_vec());
     bodies.iter().map(|body| [vec![b' '], body.clone()].concat()).collect()
@@ -245,6 +317,8 @@ pub fn http_seeds() -> Vec<Vec<u8>> {
         seeds.push([b"\x28GET / HTTP/1.1\r\n".to_vec(), b"A: b\r\n".repeat(lines), b"\r\n".to_vec()].concat());
     }
     seeds.push(b"\x28GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".to_vec());
+    seeds.push(b"\x2aOPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: https://app.example\r\n\r\n".to_vec());
+    seeds.push(b"\x2cOPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\r\n".to_vec());
     seeds.push(b"\x28HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec());
     seeds
 }

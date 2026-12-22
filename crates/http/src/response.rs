@@ -48,7 +48,14 @@ pub fn status_for_error(error: Error) -> u16 {
     }
 }
 
-pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], content_length: usize, keep_alive: bool) {
+pub fn write_response_head_with_headers(
+    out: &mut Vec<u8>,
+    status: u16,
+    content_type: &[u8],
+    extra_headers: &[(&[u8], &[u8])],
+    content_length: usize,
+    keep_alive: bool,
+) {
     out.extend_from_slice(b"HTTP/1.1 ");
     head::put_decimal(out, status as usize);
     out.push(b' ');
@@ -59,6 +66,15 @@ pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], 
         out.extend_from_slice(content_type);
         out.extend_from_slice(b"\r\n");
     }
+    let mut index: usize = 0;
+    while index < extra_headers.len() {
+        let (name, value) = extra_headers[index];
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+        index += 1;
+    }
     out.extend_from_slice(b"Content-Length: ");
     head::put_decimal(out, content_length);
     out.extend_from_slice(b"\r\n");
@@ -66,6 +82,10 @@ pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], 
         out.extend_from_slice(b"Connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
+}
+
+pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], content_length: usize, keep_alive: bool) {
+    write_response_head_with_headers(out, status, content_type, &[], content_length, keep_alive);
 }
 
 pub fn write_response(out: &mut Vec<u8>, status: u16, content_type: &[u8], body: &[u8], keep_alive: bool) {

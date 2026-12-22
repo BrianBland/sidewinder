@@ -7,12 +7,49 @@ pub struct Placement {
     pub block_number: u64,
     pub index: u64,
     pub timestamp: u64,
+    pub timestamp_millis: Option<u64>,
     pub base_fee: u64,
+}
+
+pub fn timestamp_millis(timestamp: u64, transactions: &[&[u8]]) -> Option<u64> {
+    let raw: &[u8] = if transactions.len() > 1 { transactions[1] } else { return None };
+    let tx = match types::decode(raw) {
+        Ok(tx) => tx,
+        Err(_) => return None,
+    };
+    if !tx.is_deposit() || tx.to != Some(chainspec::BASE_TIME) {
+        return None;
+    }
+    match chainspec::decode_base_time_calldata(tx.input()) {
+        Ok(part) => Some(timestamp.saturating_mul(1000).saturating_add(part as u64)),
+        Err(_) => None,
+    }
+}
+
+fn write_block_time(writer: &mut Writer, placement: &Placement) {
+    field_u64(writer, b"blockTimestamp", placement.timestamp);
+    if let Some(millis) = placement.timestamp_millis {
+        field_u64(writer, b"blockTimestampMs", millis);
+    }
 }
 
 pub struct DepositFacts {
     pub nonce: u64,
     pub receipt_version: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpReceiptFacts {
+    pub l1_gas_price: U256,
+    pub l1_gas_used: u128,
+    pub l1_fee: U256,
+    pub l1_fee_scalar: Option<u64>,
+    pub l1_base_fee_scalar: u64,
+    pub l1_blob_base_fee: Option<U256>,
+    pub l1_blob_base_fee_scalar: Option<u64>,
+    pub operator_fee_scalar: Option<u64>,
+    pub operator_fee_constant: Option<u64>,
+    pub da_footprint_gas_scalar: Option<u64>,
 }
 
 pub struct ReceiptFacts<'a> {
@@ -26,10 +63,94 @@ pub struct ReceiptFacts<'a> {
     pub deposit_nonce: Option<u64>,
     pub deposit_receipt_version: Option<u64>,
     pub effective_gas_price: U256,
+    pub blob_gas_used: Option<u64>,
     pub from: [u8; 20],
     pub to: Option<[u8; 20]>,
     pub contract_address: Option<[u8; 20]>,
     pub transaction_hash: [u8; 32],
+    pub op: Option<OpReceiptFacts>,
+}
+
+pub fn op_receipt_facts(info: &l1fee::L1BlockInfo, raw: &[u8], fork: chainspec::Fork) -> (Option<u64>, OpReceiptFacts) {
+    let l1_gas_price = U256::from_be_bytes(&info.base_fee);
+    let l1_gas_used = l1fee::l1_gas_used(info, raw, fork);
+    let l1_fee = U256::from_be_bytes(&l1fee::l1_data_fee(info, raw, fork));
+    let ecotone = fork.has(chainspec::Feature::BlobAwareL1Fees) && info.version != l1fee::L1InfoVersion::Bedrock;
+    let (l1_fee_scalar, l1_base_fee_scalar, l1_blob_base_fee, l1_blob_base_fee_scalar) = if !ecotone {
+        let scalar = U256::from_be_bytes(&info.l1_fee_scalar).low_u64();
+        (Some(scalar), scalar, None, None)
+    } else {
+        (None, info.base_fee_scalar as u64, Some(U256::from_be_bytes(&info.blob_base_fee)), Some(info.blob_base_fee_scalar as u64))
+    };
+    let operator_fee_scalar = if info.operator_fee_scalar != 0 { Some(info.operator_fee_scalar as u64) } else { None };
+    let operator_fee_constant = if info.operator_fee_constant != 0 { Some(info.operator_fee_constant) } else { None };
+    let jovian = fork.has(chainspec::Feature::ScaledOperatorFees) || info.version == l1fee::L1InfoVersion::Jovian;
+    let (blob_gas_used, da_footprint_gas_scalar) = if jovian {
+        (Some(l1fee::da_footprint(raw, info.da_footprint_gas_scalar)), Some(info.da_footprint_gas_scalar as u64))
+    } else {
+        (None, None)
+    };
+    (
+        blob_gas_used,
+        OpReceiptFacts {
+            l1_gas_price,
+            l1_gas_used,
+            l1_fee,
+            l1_fee_scalar,
+            l1_base_fee_scalar,
+            l1_blob_base_fee,
+            l1_blob_base_fee_scalar,
+            operator_fee_scalar,
+            operator_fee_constant,
+            da_footprint_gas_scalar,
+        },
+    )
+}
+
+fn write_l1_fee_scalar(writer: &mut Writer, scalar: u64) {
+    let whole = scalar / 1_000_000;
+    let frac = scalar % 1_000_000;
+    let mut text = [0u8; 32];
+    let mut len: usize = 0;
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = whole;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        text[len] = digits[count];
+        len += 1;
+    }
+    if frac != 0 {
+        text[len] = b'.';
+        len += 1;
+        let mut frac_digits = [b'0'; 6];
+        let mut rem = frac;
+        let mut pos: usize = 6;
+        while pos > 0 {
+            pos -= 1;
+            frac_digits[pos] = b'0' + (rem % 10) as u8;
+            rem = rem / 10;
+        }
+        let mut end: usize = 6;
+        while end > 0 && frac_digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        let mut index: usize = 0;
+        while index < end {
+            text[len] = frac_digits[index];
+            len += 1;
+            index += 1;
+        }
+    }
+    writer.string(&text[0..len]);
 }
 
 pub enum Body<'a> {
@@ -182,7 +303,7 @@ fn write_placement(writer: &mut Writer, placement: Option<&Placement>) {
             field_hex(writer, b"blockHash", placement.block_hash.as_slice());
             field_u64(writer, b"blockNumber", placement.block_number);
             field_u64(writer, b"transactionIndex", placement.index);
-            field_u64(writer, b"blockTimestamp", placement.timestamp);
+            write_block_time(writer, placement);
         }
         None => {
             writer.key(b"blockHash");
@@ -329,9 +450,12 @@ pub fn write_transaction(writer: &mut Writer, raw: &[u8], sender: &[u8; 20], pla
     true
 }
 
-pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: u64, body: Body) {
+pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: u64, timestamp_millis: Option<u64>, body: Body) {
     writer.begin_object();
     write_header_fields(writer, header, hash);
+    if let Some(millis) = timestamp_millis {
+        field_u64(writer, b"timestampMs", millis);
+    }
     field_u64(writer, b"size", size);
     writer.key(b"uncles");
     writer.begin_array();
@@ -357,6 +481,29 @@ pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: 
     writer.end_object();
 }
 
+pub fn write_log(writer: &mut Writer, log: &evm::Log, placement: &Placement, transaction_hash: &[u8; 32], log_index: u64) {
+    writer.begin_object();
+    field_hex(writer, b"address", log.address.as_slice());
+    writer.key(b"topics");
+    writer.begin_array();
+    let mut topic: usize = 0;
+    while topic < log.topic_count {
+        writer.hex_bytes(log.topics[topic].as_slice());
+        topic += 1;
+    }
+    writer.end_array();
+    field_hex(writer, b"data", log.data.as_slice());
+    field_hex(writer, b"blockHash", placement.block_hash.as_slice());
+    field_u64(writer, b"blockNumber", placement.block_number);
+    write_block_time(writer, placement);
+    field_hex(writer, b"transactionHash", transaction_hash.as_slice());
+    field_u64(writer, b"transactionIndex", placement.index);
+    field_u64(writer, b"logIndex", log_index);
+    writer.key(b"removed");
+    writer.boolean(false);
+    writer.end_object();
+}
+
 pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Placement) {
     writer.begin_object();
     field_u64(writer, b"type", facts.type_byte as u64);
@@ -366,27 +513,7 @@ pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Plac
     writer.begin_array();
     let mut index: usize = 0;
     while index < facts.logs.len() {
-        let log = &facts.logs[index];
-        writer.begin_object();
-        field_hex(writer, b"address", log.address.as_slice());
-        writer.key(b"topics");
-        writer.begin_array();
-        let mut topic: usize = 0;
-        while topic < log.topic_count {
-            writer.hex_bytes(log.topics[topic].as_slice());
-            topic += 1;
-        }
-        writer.end_array();
-        field_hex(writer, b"data", log.data.as_slice());
-        field_hex(writer, b"blockHash", placement.block_hash.as_slice());
-        field_u64(writer, b"blockNumber", placement.block_number);
-        field_u64(writer, b"blockTimestamp", placement.timestamp);
-        field_hex(writer, b"transactionHash", facts.transaction_hash.as_slice());
-        field_u64(writer, b"transactionIndex", placement.index);
-        field_u64(writer, b"logIndex", facts.first_log_index + index as u64);
-        writer.key(b"removed");
-        writer.boolean(false);
-        writer.end_object();
+        write_log(writer, &facts.logs[index], placement, &facts.transaction_hash, facts.first_log_index + index as u64);
         index += 1;
     }
     writer.end_array();
@@ -403,10 +530,38 @@ pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Plac
     field_u64(writer, b"blockNumber", placement.block_number);
     field_u64(writer, b"gasUsed", facts.gas_used);
     field_word(writer, b"effectiveGasPrice", facts.effective_gas_price);
-    field_u64(writer, b"blobGasUsed", 0);
+    if let Some(blob_gas_used) = facts.blob_gas_used {
+        field_u64(writer, b"blobGasUsed", blob_gas_used);
+    }
     field_hex(writer, b"from", facts.from.as_slice());
     field_address_or_null(writer, b"to", &facts.to);
     field_address_or_null(writer, b"contractAddress", &facts.contract_address);
+    if let Some(op) = facts.op {
+        field_word(writer, b"l1GasPrice", op.l1_gas_price);
+        writer.key(b"l1GasUsed");
+        quantity_u128(writer, op.l1_gas_used);
+        field_word(writer, b"l1Fee", op.l1_fee);
+        if let Some(scalar) = op.l1_fee_scalar {
+            writer.key(b"l1FeeScalar");
+            write_l1_fee_scalar(writer, scalar);
+        }
+        field_u64(writer, b"l1BaseFeeScalar", op.l1_base_fee_scalar);
+        if let Some(blob_base_fee) = op.l1_blob_base_fee {
+            field_word(writer, b"l1BlobBaseFee", blob_base_fee);
+        }
+        if let Some(blob_scalar) = op.l1_blob_base_fee_scalar {
+            field_u64(writer, b"l1BlobBaseFeeScalar", blob_scalar);
+        }
+        if let Some(op_scalar) = op.operator_fee_scalar {
+            field_u64(writer, b"operatorFeeScalar", op_scalar);
+        }
+        if let Some(op_const) = op.operator_fee_constant {
+            field_u64(writer, b"operatorFeeConstant", op_const);
+        }
+        if let Some(da_scalar) = op.da_footprint_gas_scalar {
+            field_u64(writer, b"daFootprintGasScalar", da_scalar);
+        }
+    }
     writer.end_object();
 }
 

@@ -5,11 +5,85 @@ use crate::dispatch::handle_body;
 use crate::dispatch::Handler;
 use crate::dispatch::Scope;
 
+const PUBLIC_HEAD_BYTES: usize = 16 * 1024;
+const PUBLIC_BODY_BYTES: usize = 5 * 1024 * 1024;
+
+pub const PUBLIC_LIMITS: http::Limits = http::Limits {
+    max_head_bytes: PUBLIC_HEAD_BYTES,
+    max_headers: http::MAX_HEADERS,
+    max_body_bytes: PUBLIC_BODY_BYTES,
+};
+
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cors {
+    Off,
+    Any,
+    Origin { bytes: [u8; 256], len: usize },
+}
+
+impl Cors {
+    pub fn from_origin(origin: &[u8]) -> Option<Cors> {
+        if origin.is_empty() {
+            return Some(Cors::Off);
+        }
+        if origin == b"*" {
+            return Some(Cors::Any);
+        }
+        if origin.len() > 256 {
+            return None;
+        }
+        let mut index: usize = 0;
+        while index < origin.len() {
+            let byte = origin[index];
+            if byte < 0x21 || byte >= 0x7f {
+                return None;
+            }
+            index += 1;
+        }
+        let mut bytes = [0u8; 256];
+        bytes[0..origin.len()].copy_from_slice(origin);
+        Some(Cors::Origin { bytes, len: origin.len() })
+    }
+
+    pub fn allow_header(&self) -> Option<&[u8]> {
+        match self {
+            Cors::Off => None,
+            Cors::Any => Some(b"*"),
+            Cors::Origin { bytes, len } => Some(&bytes[0..*len]),
+        }
+    }
+
+    fn matches(&self, origin: Option<&[u8]>) -> bool {
+        match self {
+            Cors::Off => false,
+            Cors::Any => true,
+            Cors::Origin { bytes, len } => match origin {
+                Some(got) => got == &bytes[0..*len],
+                None => false,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Policy {
     pub scope: Scope,
     pub secret: Option<[u8; 32]>,
     pub limits: http::Limits,
+    pub cors: Cors,
+    pub max_response_bytes: usize,
+}
+
+impl Policy {
+    pub fn public(limits: http::Limits) -> Policy {
+        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES }
+    }
+
+    pub fn engine(secret: Option<[u8; 32]>, limits: http::Limits) -> Policy {
+        Policy { scope: Scope::Engine, secret, limits, cors: Cors::Off, max_response_bytes: 0 }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,8 +92,37 @@ pub enum Step {
     Replied { consumed: usize, close: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Share {
+    Hidden,
+    Origin,
+    Preflight,
+}
+
 const JSON_TYPE: &[u8] = b"application/json";
 const TEXT_TYPE: &[u8] = b"text/plain";
+const RESPONSE_TOO_LARGE_BODY: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32005,\"message\":\"response too large\"}}";
+
+fn write_head(policy: &Policy, out: &mut Vec<u8>, status: u16, content_type: &[u8], content_length: usize, keep_alive: bool, share: Share) {
+    let mut extra: [(&[u8], &[u8]); 4] = [(&[], &[]); 4];
+    let mut count: usize = 0;
+    if share != Share::Hidden {
+        if let Some(origin) = policy.cors.allow_header() {
+            extra[count] = (b"Access-Control-Allow-Origin", origin);
+            count += 1;
+        }
+        if policy.cors != Cors::Any {
+            extra[count] = (b"Vary", b"Origin");
+            count += 1;
+        }
+    }
+    if share == Share::Preflight {
+        extra[count] = (b"Access-Control-Allow-Methods", b"POST, OPTIONS");
+        extra[count + 1] = (b"Access-Control-Allow-Headers", b"Content-Type");
+        count += 2;
+    }
+    http::write_response_head_with_headers(out, status, content_type, &extra[0..count], content_length, keep_alive);
+}
 
 fn authorized(policy: &Policy, now_seconds: u64, input: &[u8], request: &http::Request) -> bool {
     let secret = match policy.secret {
@@ -89,7 +192,7 @@ impl<'a, H: Handler> Desk for Direct<'a, H> {
 enum Opened {
     NeedMore,
     Refused { consumed: usize, close: bool },
-    Body { start: usize, end: usize, consumed: usize, keep_alive: bool },
+    Body { start: usize, end: usize, consumed: usize, keep_alive: bool, share: Share },
 }
 
 fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>) -> Opened {
@@ -104,6 +207,15 @@ fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>)
     };
     let keep_alive = request.keep_alive;
     let refused = Opened::Refused { consumed: request.total_len, close: !keep_alive };
+    let shared = policy.cors.matches(request.headers.value(input, b"origin"));
+    if request.method == http::Method::Options && policy.cors != Cors::Off {
+        if shared {
+            write_head(policy, out, 200, b"", 0, keep_alive, Share::Preflight);
+        } else {
+            http::write_response(out, 403, TEXT_TYPE, http::reason_phrase(403), keep_alive);
+        }
+        return refused;
+    }
     if request.method != http::Method::Post {
         http::write_response(out, 405, TEXT_TYPE, http::reason_phrase(405), keep_alive);
         return refused;
@@ -112,17 +224,23 @@ fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>)
         http::write_response(out, 401, TEXT_TYPE, http::reason_phrase(401), keep_alive);
         return refused;
     }
-    Opened::Body { start: request.body.start, end: request.body.end, consumed: request.total_len, keep_alive }
+    Opened::Body { start: request.body.start, end: request.body.end, consumed: request.total_len, keep_alive, share: if shared { Share::Origin } else { Share::Hidden } }
 }
 
 pub fn handle_http<H: Handler>(handler: &mut H, policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>) -> Step {
     match open_http(policy, now_seconds, input, out) {
         Opened::NeedMore => Step::NeedMore,
         Opened::Refused { consumed, close } => Step::Replied { consumed, close },
-        Opened::Body { start, end, consumed, keep_alive } => {
+        Opened::Body { start, end, consumed, keep_alive, share } => {
             let mut body: Vec<u8> = Vec::new();
             handle_body(handler, policy.scope, &input[start..end], &mut body);
-            http::write_response(out, 200, JSON_TYPE, body.as_slice(), keep_alive);
+            let payload = if policy.max_response_bytes > 0 && body.len() > policy.max_response_bytes {
+                RESPONSE_TOO_LARGE_BODY
+            } else {
+                body.as_slice()
+            };
+            write_head(policy, out, 200, JSON_TYPE, payload.len(), keep_alive, share);
+            out.extend_from_slice(payload);
             Step::Replied { consumed, close: !keep_alive }
         }
     }
@@ -139,8 +257,10 @@ pub struct Connection {
     sent: usize,
     unsent: usize,
     held: bool,
-    awaiting: Option<bool>,
+    awaiting: Option<(bool, Share)>,
     closing: bool,
+    submitted: usize,
+    served: u64,
 }
 
 impl Connection {
@@ -149,7 +269,7 @@ impl Connection {
     }
 
     pub fn numbered(client: u64) -> Connection {
-        Connection { client, inbound: Vec::new(), outbound: VecDeque::new(), sent: 0, unsent: 0, held: false, awaiting: None, closing: false }
+        Connection { client, inbound: Vec::new(), outbound: VecDeque::new(), sent: 0, unsent: 0, held: false, awaiting: None, closing: false, submitted: 0, served: 0 }
     }
 
     pub fn client(&self) -> u64 {
@@ -172,20 +292,27 @@ impl Connection {
         self.outbound.push_back(chunk);
     }
 
-    fn reply(&mut self, body: Vec<Chunk>, keep_alive: bool) {
+    fn reply(&mut self, policy: &Policy, body: Vec<Chunk>, keep_alive: bool, share: Share) {
         let mut length: usize = 0;
         for chunk in body.iter() {
             length += chunk.bytes().len();
         }
+        let fits = policy.max_response_bytes == 0 || length <= policy.max_response_bytes;
         let mut head: Vec<u8> = Vec::with_capacity(256);
-        http::write_response_head(&mut head, 200, JSON_TYPE, length, keep_alive);
+        write_head(policy, &mut head, 200, JSON_TYPE, if fits { length } else { RESPONSE_TOO_LARGE_BODY.len() }, keep_alive, share);
+        if !fits {
+            head.extend_from_slice(RESPONSE_TOO_LARGE_BODY);
+        }
         self.enqueue(Chunk::Owned(head));
-        for chunk in body {
-            self.enqueue(chunk);
+        if fits {
+            for chunk in body {
+                self.enqueue(chunk);
+            }
         }
         if !keep_alive {
             self.closing = true;
         }
+        self.served += 1;
     }
 
     fn advance_input<D: Desk>(&mut self, desk: &mut D, policy: &Policy, now_seconds: u64) {
@@ -201,17 +328,19 @@ impl Connection {
                 Opened::NeedMore => break,
                 Opened::Refused { consumed, close } => {
                     self.enqueue(Chunk::Owned(refusal));
+                    self.served += 1;
                     position += consumed;
                     if close {
                         self.closing = true;
                     }
                 }
-                Opened::Body { start, end, consumed, keep_alive } => {
+                Opened::Body { start, end, consumed, keep_alive, share } => {
+                    self.submitted = end - start;
                     let submitted = desk.submit(self.client, policy.scope, &self.inbound[position + start..position + end]);
                     position += consumed;
                     match submitted {
-                        Submitted::Now(body) => self.reply(body, keep_alive),
-                        Submitted::Later => self.awaiting = Some(keep_alive),
+                        Submitted::Now(body) => self.reply(policy, body, keep_alive, share),
+                        Submitted::Later => self.awaiting = Some((keep_alive, share)),
                     }
                 }
             }
@@ -238,8 +367,8 @@ impl Connection {
     }
 
     pub fn fulfil<D: Desk>(&mut self, desk: &mut D, policy: &Policy, now_seconds: u64, body: Vec<Chunk>) {
-        if let Some(keep_alive) = self.awaiting.take() {
-            self.reply(body, keep_alive);
+        if let Some((keep_alive, share)) = self.awaiting.take() {
+            self.reply(policy, body, keep_alive, share);
             self.advance_input(desk, policy, now_seconds);
         }
     }
@@ -282,6 +411,15 @@ impl Connection {
 
     pub fn buffered(&self) -> usize {
         self.inbound.len()
+    }
+
+    pub fn served(&self) -> u64 {
+        self.served
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        let working = if self.awaiting.is_some() { self.submitted } else { 0 };
+        self.inbound.len() + self.unsent + working
     }
 
     pub fn finished(&self) -> bool {

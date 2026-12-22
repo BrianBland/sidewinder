@@ -15,8 +15,11 @@ use payload::Version;
 use crate::eth;
 use crate::eth::BlockTag;
 use crate::eth::CallRequest;
+use crate::eth::FeeHistoryRequest;
+use crate::eth::LogFilter;
 
 pub const MAX_BATCH_CALLS: usize = 1024;
+pub const PUBLIC_MAX_BATCH_CALLS: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -44,6 +47,13 @@ pub enum Request<'a> {
     EstimateGas { request: CallRequest, tag: BlockTag },
     TransactionReceipt([u8; 32]),
     TransactionByHash([u8; 32]),
+    GetLogs(LogFilter),
+    FeeHistory(FeeHistoryRequest),
+    BlockTransactionCountByNumber(BlockTag),
+    BlockTransactionCountByHash([u8; 32]),
+    TransactionByBlockNumberAndIndex { tag: BlockTag, index: u64 },
+    TransactionByBlockHashAndIndex { hash: [u8; 32], index: u64 },
+    BlockReceipts(BlockTag),
     GasPrice,
     MaxPriorityFeePerGas,
     Syncing,
@@ -178,6 +188,19 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         }
         Method::EthGetTransactionReceipt => Ok(Request::TransactionReceipt(eth::transaction_hash(call)?)),
         Method::EthGetTransactionByHash => Ok(Request::TransactionByHash(eth::transaction_hash(call)?)),
+        Method::EthGetLogs => Ok(Request::GetLogs(eth::log_filter(call)?)),
+        Method::EthFeeHistory => Ok(Request::FeeHistory(eth::fee_history(call)?)),
+        Method::EthGetBlockTransactionCountByNumber => Ok(Request::BlockTransactionCountByNumber(eth::block_tag_only(call)?)),
+        Method::EthGetBlockTransactionCountByHash => Ok(Request::BlockTransactionCountByHash(eth::block_hash_only(call)?)),
+        Method::EthGetTransactionByBlockNumberAndIndex => {
+            let (tag, index) = eth::tx_by_block_number_and_index(call)?;
+            Ok(Request::TransactionByBlockNumberAndIndex { tag, index })
+        }
+        Method::EthGetTransactionByBlockHashAndIndex => {
+            let (hash, index) = eth::tx_by_block_hash_and_index(call)?;
+            Ok(Request::TransactionByBlockHashAndIndex { hash, index })
+        }
+        Method::EthGetBlockReceipts => Ok(Request::BlockReceipts(eth::block_id_only(call)?)),
         Method::EthGasPrice => without_params(call, Request::GasPrice),
         Method::EthMaxPriorityFeePerGas => without_params(call, Request::MaxPriorityFeePerGas),
         Method::EthSyncing => without_params(call, Request::Syncing),
@@ -209,7 +232,11 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
             return;
         }
         Reply::Reverted(data) => {
-            jsonrpc::write_error_data(writer, id, 3, b"execution reverted", data);
+            if data.is_empty() {
+                jsonrpc::write_error(writer, id, 3, b"execution reverted");
+            } else {
+                jsonrpc::write_error_data(writer, id, 3, b"execution reverted", data);
+            }
             return;
         }
         _ => {}
@@ -271,6 +298,13 @@ fn detached(request: Request) -> Request<'static> {
         Request::EstimateGas { request, tag } => Request::EstimateGas { request, tag },
         Request::TransactionReceipt(hash) => Request::TransactionReceipt(hash),
         Request::TransactionByHash(hash) => Request::TransactionByHash(hash),
+        Request::GetLogs(filter) => Request::GetLogs(filter),
+        Request::FeeHistory(request) => Request::FeeHistory(request),
+        Request::BlockTransactionCountByNumber(tag) => Request::BlockTransactionCountByNumber(tag),
+        Request::BlockTransactionCountByHash(hash) => Request::BlockTransactionCountByHash(hash),
+        Request::TransactionByBlockNumberAndIndex { tag, index } => Request::TransactionByBlockNumberAndIndex { tag, index },
+        Request::TransactionByBlockHashAndIndex { hash, index } => Request::TransactionByBlockHashAndIndex { hash, index },
+        Request::BlockReceipts(tag) => Request::BlockReceipts(tag),
         Request::GasPrice => Request::GasPrice,
         Request::MaxPriorityFeePerGas => Request::MaxPriorityFeePerGas,
         Request::Syncing => Request::Syncing,
@@ -314,6 +348,10 @@ fn refusal(code: i32) -> Calls {
 }
 
 pub fn decode_body(scope: Scope, body: &[u8]) -> Calls {
+    decode_body_with_limit(scope, body, MAX_BATCH_CALLS)
+}
+
+pub fn decode_body_with_limit(scope: Scope, body: &[u8], max_batch_calls: usize) -> Calls {
     let document = match Document::parse_with_max_depth(body, 64) {
         Ok(document) => document,
         Err(_) => return refusal(jsonrpc::PARSE_ERROR),
@@ -324,7 +362,8 @@ pub fn decode_body(scope: Scope, body: &[u8]) -> Calls {
         calls.push(decode_call(scope, root));
         return Calls { batch: false, calls };
     }
-    if root.len() == 0 || root.len() > MAX_BATCH_CALLS {
+    let limit = if max_batch_calls == 0 || max_batch_calls > MAX_BATCH_CALLS { MAX_BATCH_CALLS } else { max_batch_calls };
+    if root.len() == 0 || root.len() > limit {
         return refusal(jsonrpc::INVALID_REQUEST);
     }
     let mut calls: Vec<Call> = Vec::with_capacity(root.len());

@@ -44,6 +44,9 @@ const REORG_DEPTH: usize = 64;
 const IDLE_BUDGET_NS: u64 = 4_000_000;
 const SUGGESTED_TIP: u64 = 1_000_000;
 const HISTORY_BLOCKS: usize = 1 << 16;
+const HISTORY_BYTES: usize = 1 << 30;
+const MOST_LOG_BLOCKS: u64 = 1_000;
+const MOST_LOGS: usize = 10_000;
 const RECOVER_SPLIT: usize = 16;
 const WARM_INTERVAL_NS: u64 = 10_000_000;
 const HOLD_AFTER_CLOSE_NS: u64 = 20_000_000;
@@ -744,8 +747,8 @@ impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
         run.parked.set_ahead(run.runahead);
         let base = (head_hash, head.clone());
-        let mut history = crate::history::History::new(HISTORY_BLOCKS);
-        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new(), Vec::new());
+        let mut history = crate::history::History::new(HISTORY_BLOCKS, HISTORY_BYTES);
+        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new(), Vec::new(), None);
         Engine {
             run,
             chain,
@@ -966,7 +969,7 @@ impl<'r> Engine<'r> {
         if !report.verified() {
             return Err("block did not verify".to_string());
         }
-        let receipts = report.receipts.iter().map(crate::history::Receipt::from_summary).collect();
+        let receipts = report.receipts.into_iter().map(crate::history::Receipt::from_summary).collect();
         Ok(Landing { block, own: None, tx_hashes, receipts, started, admitted: 0, recover_nanos })
     }
 
@@ -1010,7 +1013,7 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.hash);
         }
-        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts);
+        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
         self.forget_payloads();
         println!(
             "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
@@ -1694,18 +1697,36 @@ impl<'r> Engine<'r> {
         Ok((covered >= pool.len(), warm_stats.speculation.executions.max(stopped as u32)))
     }
 
-    fn resolve(&self, tag: rpc::BlockTag) -> Option<u64> {
-        match tag {
-            rpc::BlockTag::Number(number) => Some(number),
-            rpc::BlockTag::Earliest => self.history.earliest(),
-            _ => Some(self.head.number),
+    fn at_head(&self, tag: rpc::BlockTag) -> Result<(), Reply<'static>> {
+        let known = match tag {
+            rpc::BlockTag::Number(number) => number == self.head.number,
+            rpc::BlockTag::Hash(hash) => hash == self.head_hash,
+            rpc::BlockTag::Earliest => false,
+            _ => true,
+        };
+        if known {
+            return Ok(());
         }
+        Err(Reply::Error { code: SERVER_ERROR, message: b"state is only kept for the head block" })
     }
 
-    fn at_head(&mut self, tag: rpc::BlockTag) -> Result<(), Reply<'static>> {
-        match self.resolve(tag) {
-            Some(number) if number == self.head.number => Ok(()),
-            _ => Err(Reply::Error { code: SERVER_ERROR, message: b"state is only kept for the head block" }),
+    fn recall<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+        let marks = crate::history::Marks { head: self.head.number, safe: Some(self.head.number), finalized: Some(self.head.number) };
+        let gathered = match self.history.gather(request, &marks, MOST_LOG_BLOCKS) {
+            Some(gathered) => gathered,
+            None => return Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+        };
+        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES)) {
+            Ok(crate::history::Found::Nothing) => Reply::Null,
+            Ok(crate::history::Found::Count(count)) => Reply::Quantity(count),
+            Ok(crate::history::Found::Json(json)) => {
+                self.error = json;
+                Reply::Json(self.error.as_slice())
+            }
+            Err(refusal) => {
+                self.error = refusal.message.into_bytes();
+                Reply::Error { code: refusal.code, message: self.error.as_slice() }
+            }
         }
     }
 
@@ -1813,28 +1834,6 @@ impl<'r> Engine<'r> {
         match request {
             Request::Call { request, tag } => self.simulate(request, *tag, false),
             Request::EstimateGas { request, tag } => self.simulate(request, *tag, true),
-            Request::BlockByNumber { tag, full } => match self.resolve(*tag) {
-                Some(number) => match self.history.block_json(number, *full) {
-                    Some(json) => Reply::Json(json),
-                    None => Reply::Null,
-                },
-                None => Reply::Null,
-            },
-            Request::BlockByHash { hash, full } => match self.history.number_of(hash) {
-                Some(number) => match self.history.block_json(number, *full) {
-                    Some(json) => Reply::Json(json),
-                    None => Reply::Null,
-                },
-                None => Reply::Null,
-            },
-            Request::TransactionReceipt(hash) => match self.history.receipt_json(hash) {
-                Some(json) => Reply::Json(json),
-                None => Reply::Null,
-            },
-            Request::TransactionByHash(hash) => match self.history.transaction_json(hash) {
-                Some(json) => Reply::Json(json),
-                None => Reply::Null,
-            },
             Request::Balance { address, tag } => {
                 if let Err(reply) = self.at_head(*tag) {
                     return reply;
@@ -1889,7 +1888,7 @@ impl<'r> Engine<'r> {
                 self.error = self.chain.chain_id.to_string().into_bytes();
                 Reply::Text(self.error.as_slice())
             }
-            _ => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+            _ => self.recall(request),
         }
     }
 
@@ -2139,6 +2138,13 @@ impl<'r> Handler for Engine<'r> {
             | Request::StorageAt { .. }
             | Request::TransactionReceipt(_)
             | Request::TransactionByHash(_)
+            | Request::BlockTransactionCountByNumber(_)
+            | Request::BlockTransactionCountByHash(_)
+            | Request::TransactionByBlockNumberAndIndex { .. }
+            | Request::TransactionByBlockHashAndIndex { .. }
+            | Request::BlockReceipts(_)
+            | Request::GetLogs(_)
+            | Request::FeeHistory(_)
             | Request::GasPrice
             | Request::MaxPriorityFeePerGas
             | Request::Syncing

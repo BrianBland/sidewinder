@@ -100,6 +100,13 @@ impl Handler for Node {
             Request::StorageAt { address: _, slot: _, tag: _ } => Reply::Word([0u8; 32]),
             Request::TransactionReceipt(_) => Reply::Null,
             Request::TransactionByHash(_) => Reply::Null,
+            Request::GetLogs(_) => Reply::Json(b"[]"),
+            Request::FeeHistory(_) => Reply::Json(b"{\"oldestBlock\":\"0x0\",\"baseFeePerGas\":[],\"gasUsedRatio\":[]}"),
+            Request::BlockTransactionCountByNumber(_) => Reply::Quantity(0),
+            Request::BlockTransactionCountByHash(_) => Reply::Null,
+            Request::TransactionByBlockNumberAndIndex { tag: _, index: _ } => Reply::Null,
+            Request::TransactionByBlockHashAndIndex { hash: _, index: _ } => Reply::Null,
+            Request::BlockReceipts(_) => Reply::Json(b"[]"),
             Request::MaxPriorityFeePerGas => Reply::Word([0u8; 32]),
             Request::GetPayload { version, id } => {
                 if self.stored_id != Some(*id) {
@@ -123,9 +130,9 @@ impl Handler for Node {
 
 fn policy(scope: u8) -> Policy {
     if scope == 1 {
-        return Policy { scope: Scope::Engine, secret: Some(SECRET), limits: http::DEFAULT_LIMITS };
+        return Policy::engine(Some(SECRET), http::DEFAULT_LIMITS);
     }
-    Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS }
+    Policy::public(http::DEFAULT_LIMITS)
 }
 
 fn drain(connection: &mut Connection, out: &mut Vec<u8>) {
@@ -247,7 +254,7 @@ fn nothing_is_processed_after_a_close() {
 fn engine_scope_without_secret_needs_no_token_and_time_gates_tokens() {
     let mut node = Node::new();
     let (_, wire, _, body, _) = EXCHANGES[0];
-    let open = Policy { scope: Scope::Engine, secret: None, limits: http::DEFAULT_LIMITS };
+    let open = Policy::engine(None, http::DEFAULT_LIMITS);
     let mut connection = Connection::new();
     connection.receive(&mut node, &open, 0, wire);
     let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
@@ -263,7 +270,7 @@ fn engine_scope_without_secret_needs_no_token_and_time_gates_tokens() {
 fn oversized_bodies_are_refused_before_buffering() {
     let mut node = Node::new();
     let limits = http::Limits { max_head_bytes: 1024, max_headers: 16, max_body_bytes: 64 };
-    let small = Policy { scope: Scope::Public, secret: None, limits };
+    let small = Policy::public(limits);
     let mut connection = Connection::new();
     connection.receive(&mut node, &small, NOW, b"POST / HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
     let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
@@ -400,4 +407,79 @@ fn a_slow_reader_never_makes_the_connection_keep_what_was_already_sent() {
         }
     }
     assert!(sent > 2_000_000 && connection.retained() < behind + 128 * 1024);
+}
+
+#[test]
+fn cors_is_off_by_default_and_handles_preflight_when_configured() {
+    let mut node = Node::new();
+    let options = b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.example\r\n\r\n";
+    let mut out = Vec::new();
+    let off = Policy::public(crate::PUBLIC_LIMITS);
+    assert!(matches!(crate::handle_http(&mut node, &off, NOW, options, &mut out), crate::Step::Replied { .. }));
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 405);
+    assert!(resp.headers.value(out.as_slice(), b"access-control-allow-origin").is_none());
+
+    let mut post_req = Vec::new();
+    let headers: [(&[u8], &[u8]); 2] = [(b"Content-Type", b"application/json"), (b"Origin", b"https://app.example")];
+    http::write_request(&mut post_req, b"POST", b"/", b"127.0.0.1", &headers, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}");
+    out.clear();
+    let _ = crate::handle_http(&mut node, &off, NOW, post_req.as_slice(), &mut out);
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 200);
+    assert!(resp.headers.value(out.as_slice(), b"access-control-allow-origin").is_none());
+
+    let mut exact = Policy::public(crate::PUBLIC_LIMITS);
+    exact.cors = crate::Cors::from_origin(b"https://app.example").unwrap();
+    out.clear();
+    let _ = crate::handle_http(&mut node, &exact, NOW, options, &mut out);
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 200);
+    assert!(resp.headers.value(out.as_slice(), b"access-control-allow-origin") == Some(b"https://app.example".as_slice()));
+    assert!(resp.headers.value(out.as_slice(), b"vary") == Some(b"Origin".as_slice()));
+
+    let bad_options = b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n";
+    out.clear();
+    let _ = crate::handle_http(&mut node, &exact, NOW, bad_options, &mut out);
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 403);
+    assert!(resp.headers.value(out.as_slice(), b"access-control-allow-origin").is_none());
+
+    out.clear();
+    let _ = crate::handle_http(&mut node, &exact, NOW, post_req.as_slice(), &mut out);
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 200);
+    assert!(resp.headers.value(out.as_slice(), b"access-control-allow-origin") == Some(b"https://app.example".as_slice()));
+}
+
+#[test]
+fn response_size_and_batch_limits_are_enforced() {
+    let mut node = Node::new();
+    let mut capped = Policy::public(crate::PUBLIC_LIMITS);
+    capped.max_response_bytes = 20;
+    let mut req = Vec::new();
+    http::write_request(&mut req, b"POST", b"/", b"127.0.0.1", &[], b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"web3_clientVersion\",\"params\":[]}");
+    let mut out = Vec::new();
+    let _ = crate::handle_http(&mut node, &capped, NOW, req.as_slice(), &mut out);
+    let resp = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 200);
+    let body = resp.body.of(out.as_slice());
+    let doc = json::Document::parse(body).unwrap();
+    assert!(doc.root().get(b"error").unwrap().get(b"code").unwrap().as_number_raw() == Some(b"-32005".as_slice()));
+
+    let mut batch = Vec::new();
+    batch.push(b'[');
+    let mut i: usize = 0;
+    while i < 5 {
+        if i > 0 {
+            batch.push(b',');
+        }
+        batch.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}");
+        i += 1;
+    }
+    batch.push(b']');
+    let ok = crate::decode_body_with_limit(Scope::Public, batch.as_slice(), 5);
+    assert!(ok.batch && ok.calls.len() == 5);
+    let too_many = crate::decode_body_with_limit(Scope::Public, batch.as_slice(), 4);
+    assert!(!too_many.batch && too_many.calls.len() == 1);
 }

@@ -14,6 +14,8 @@ pub use reader::Span;
 pub use receipt::bloom_add;
 pub use receipt::bloom_add_many;
 pub use receipt::bloom_add_log;
+pub use receipt::bloom_bits;
+pub use receipt::bloom_has;
 pub use receipt::bloom_union;
 pub use receipt::encode_log;
 pub use receipt::logs_bloom;

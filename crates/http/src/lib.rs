@@ -26,4 +26,5 @@ pub use response::reason_phrase;
 pub use response::status_for_error;
 pub use response::write_response;
 pub use response::write_response_head;
+pub use response::write_response_head_with_headers;
 pub use response::Response;

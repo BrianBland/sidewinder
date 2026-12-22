@@ -202,7 +202,7 @@ def main():
     post(ENGINE, {"jsonrpc": "2.0", "id": 16, "method": "engine_forkchoiceUpdatedV3"}, 200, error(16, -32602, "Invalid params"))
     post(ENGINE, request(17, "eth_chainId", [1]), 200, error(17, -32602, "Invalid params"))
     post(ENGINE, request(18, "engine_forkchoiceUpdatedV2", [state, None]), 200, error(18, -32601, "Method not found"))
-    post(ENGINE, request(19, "eth_feeHistory", []), 200, error(19, -32601, "Method not found"))
+    post(ENGINE, request(19, "eth_mining", []), 200, error(19, -32601, "Method not found"))
     post(ENGINE, {"jsonrpc": "2.0", "method": "eth_chainId"}, 200, "")
     post(ENGINE, {"jsonrpc": "2.0", "method": "eth_unknown"}, 200, "")
     post(ENGINE, {"jsonrpc": "1.0", "id": 20, "method": "eth_chainId"}, 200, error(20, -32600, "Invalid Request"))

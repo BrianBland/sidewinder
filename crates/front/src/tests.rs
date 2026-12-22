@@ -365,7 +365,7 @@ impl Handler for Ledger {
 }
 
 fn policy() -> Policy {
-    Policy { scope: Scope::Engine, secret: None, limits: http::DEFAULT_LIMITS }
+    Policy::engine(None, http::DEFAULT_LIMITS)
 }
 
 fn request_of(body: &[u8]) -> Vec<u8> {

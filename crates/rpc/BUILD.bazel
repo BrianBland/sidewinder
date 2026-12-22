@@ -4,6 +4,7 @@ rattle_library(
     name = "rpc",
     deps = [
         "@rattle//library/std",
+        "//crates/chainspec",
         "//crates/engine",
         "//crates/evm",
         "//crates/hex",
@@ -12,6 +13,7 @@ rattle_library(
         "//crates/jsonrpc",
         "//crates/jwt",
         "//crates/keccak",
+        "//crates/l1fee",
         "//crates/payload",
         "//crates/rlp",
         "//crates/types",

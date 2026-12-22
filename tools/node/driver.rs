@@ -2417,10 +2417,10 @@ fn main() {
         let head = node::parse_header(&raw).expect("engine parent header");
         let secret = jwt::parse_secret(std::fs::read(&engine_jwt).expect("engine jwt file").as_slice()).expect("engine jwt secret");
         let mut server = rpcserver::Server::new(16);
-        server.listen([127, 0, 0, 1], engine_port, rpc::Policy { scope: rpc::Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS }).expect("engine listen");
+        server.listen([127, 0, 0, 1], engine_port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).expect("engine listen");
         println!("I\tengine\tlistening={}", engine_port);
         if http_port > 0 {
-            server.listen([127, 0, 0, 1], http_port, rpc::Policy { scope: rpc::Scope::Public, secret: None, limits: http::DEFAULT_LIMITS }).expect("http listen");
+            server.listen([127, 0, 0, 1], http_port, rpc::Policy::public(rpc::PUBLIC_LIMITS)).expect("http listen");
             println!("I\thttp\tlistening={}", http_port);
         }
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };

@@ -19,14 +19,39 @@ pub fn bloom_add(bloom: &mut [u8; 256], member: &[u8]) {
     bloom_set(bloom, &deps::keccak256(member));
 }
 
-fn bloom_set(bloom: &mut [u8; 256], digest: &[u8; 32]) {
+pub fn bloom_bits(member: &[u8]) -> [u16; 3] {
+    bits_of(&deps::keccak256(member))
+}
+
+pub fn bloom_has(bloom: &[u8; 256], bits: &[u16; 3]) -> bool {
+    let mut index: usize = 0;
+    while index < 3 {
+        let bit = bits[index] as usize & 2047;
+        if (bloom[255 - bit / 8] >> ((bit % 8) as u32)) & 1 == 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn bits_of(digest: &[u8; 32]) -> [u16; 3] {
+    let mut bits = [0u16; 3];
     let mut pair: usize = 0;
     while pair < 3 {
-        let high = digest[pair * 2] as usize;
-        let low = digest[pair * 2 + 1] as usize;
-        let bit = ((high << 8) | low) & 2047;
-        bloom[255 - bit / 8] |= 1u8 << ((bit % 8) as u32);
+        bits[pair] = (((digest[pair * 2] as u16) << 8) | digest[pair * 2 + 1] as u16) & 2047;
         pair += 1;
+    }
+    bits
+}
+
+fn bloom_set(bloom: &mut [u8; 256], digest: &[u8; 32]) {
+    let bits = bits_of(digest);
+    let mut index: usize = 0;
+    while index < 3 {
+        let bit = bits[index] as usize & 2047;
+        bloom[255 - bit / 8] |= 1u8 << ((bit % 8) as u32);
+        index += 1;
     }
 }
 
