@@ -140,7 +140,7 @@ fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool
 
 #[test]
 fn a_helper_thread_does_the_compiling() {
-    work_until(helped(192 << 20, 2), 100, |tally| tally.traces >= 300);
+    work_until(helped(192 << 20, 2), 100, |tally| tally.traces >= 200);
 }
 
 #[test]

@@ -67,6 +67,7 @@ pub struct Plan<'a> {
 pub struct Trace {
     pub bytes: Vec<u8>,
     pub follow: Vec<u32>,
+    pub passed: Vec<u32>,
     pub ops: usize,
 }
 
@@ -80,6 +81,7 @@ struct Body {
     pool: Pool,
     cold: Code,
     follow: Vec<u32>,
+    passed: Vec<u32>,
     ops: usize,
 }
 
@@ -246,10 +248,10 @@ impl Body {
 
     fn seal(self, origin: u64, scratch: &mut Scratch) -> Trace {
         let bytes = link(&self.pool.code, &self.cold, origin);
-        let Body { pool, cold, follow, ops } = self;
+        let Body { pool, cold, follow, passed, ops } = self;
         scratch.cold = cold;
         pool.retire(scratch);
-        Trace { bytes, follow, ops }
+        Trace { bytes, follow, passed, ops }
     }
 }
 
@@ -282,7 +284,8 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(self, ops: usize) -> Body {
-        Body { pool: self.pool, cold: self.cold, follow: self.follow, ops }
+        let passed = self.opened.iter().filter(|opened| opened.pc != self.start).filter_map(|opened| self.block_cell(opened.pc)).collect();
+        Body { pool: self.pool, cold: self.cold, follow: self.follow, passed, ops }
     }
 
     fn loop_header(&self) -> Option<usize> {

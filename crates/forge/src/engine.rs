@@ -406,7 +406,9 @@ impl Engine {
         let helped = self.helped.load(Ordering::Relaxed);
         if helped {
             if seen & ASKED == 0 {
-                self.order(heat, handle, cell);
+                if count % self.threshold == 0 || count == COUNTED - 1 {
+                    self.order(heat, handle, cell);
+                }
                 return 0;
             }
             if (count - self.threshold) % PATIENCE != PATIENCE - 1 {
@@ -500,6 +502,9 @@ impl Engine {
             drop(orders);
             for (handle, cell) in list {
                 if let (Some(contract), Ok(mut shop)) = (self.contract(handle), self.shop.lock()) {
+                    if contract.heat[cell as usize].load(Ordering::Relaxed) & ASKED == 0 {
+                        continue;
+                    }
                     self.build(&mut shop, handle, contract, cell, true);
                     if shop.full {
                         return true;
@@ -690,6 +695,13 @@ impl Engine {
                     shop.tally.traces += 1;
                     shop.tally.bytes += trace.bytes.len();
                     slot.store(self.arena.address(origin), Ordering::Release);
+                    for passed in trace.passed {
+                        let heat = &contract.heat[passed as usize];
+                        let compiled = self.arena.cell(cells + passed as usize * 8).load(Ordering::Relaxed) != self.stubs.miss;
+                        if !compiled && heat.load(Ordering::Relaxed) != NEVER {
+                            heat.fetch_and(!ASKED, Ordering::Relaxed);
+                        }
+                    }
                     for next in trace.follow.into_iter().filter(|_| onward) {
                         let block = Engine::start_of(contract, joints.made.as_slice(), next).map(|pc| contract.blocks.holding(pc) as usize + 1);
                         let warm = block.is_some_and(|block| heat[block] as u32 * 4 >= self.threshold as u32);
