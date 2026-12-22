@@ -1718,7 +1718,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
     Ok(report)
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, coil::ChangeSet)>) -> Result<(), String> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
     if let Err(error) = follow::changes_from_diff(diff, &mut run.changes) {
         return Err(format!("diff {:?}", error));
     }
@@ -1740,11 +1740,16 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
     run.phase[0] = began - entered;
     run.phase[4] = settled - run.exec_settle_mark;
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: header.parent_hash };
-    let (prior, mut applied) = match sealed {
-        Some((prior, root, changes)) => {
-            run.changes = changes;
-            (prior, Ok(root))
+    let sealed = match sealed {
+        Some((prior, root, places)) if follow::adopt_storage_roots(&mut run.changes, &places) => Some((prior, root)),
+        Some((prior, _, _)) => {
+            roots_revert(run, diff, header.number - 1, &prior)?;
+            None
         }
+        None => None,
+    };
+    let (prior, mut applied) = match sealed {
+        Some((prior, root)) => (prior, Ok(root)),
         None => (run.roots.root(), run.roots.apply(&mut run.store, &mut run.changes, header.number)),
     };
     if let Ok(root) = applied {

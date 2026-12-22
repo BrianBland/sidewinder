@@ -100,6 +100,15 @@ impl Built {
         self.continuation = None;
     }
 
+    fn holds(&self, payload: &Payload) -> bool {
+        let (bytes, spans) = match (&self.body, &self.continuation) {
+            (Some((bytes, spans)), _) => (bytes, spans),
+            (None, Some((continuation, _))) => (&continuation.transaction_bytes, &continuation.transaction_spans),
+            (None, None) => return false,
+        };
+        spans.len() == payload.transaction_count() && spans.iter().enumerate().all(|(index, (at, len))| payload.transaction(index) == Some(&bytes[*at..*at + *len]))
+    }
+
     fn track(&self) -> Option<std::sync::Arc<front::Track>> {
         self.publisher.as_ref().map(|publisher| publisher.track().clone())
     }
@@ -377,52 +386,6 @@ impl<'a, 'b, D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> 
     }
 }
 
-fn merge_changes(parts: Vec<coil::ChangeSet>) -> coil::ChangeSet {
-    let mut parts = parts;
-    if parts.len() == 1 {
-        return parts.pop().unwrap_or_else(coil::ChangeSet::new);
-    }
-    let mut merged = coil::ChangeSet::new();
-    let mut codes: keyed::HashSet<[u8; 32]> = keyed::HashSet::default();
-    for mut part in parts.into_iter() {
-        part.seal();
-        merged.accounts.extend_from_slice(part.accounts.as_slice());
-        merged.slots.extend_from_slice(part.slots.as_slice());
-        for code in part.codes.iter() {
-            if codes.insert(code.hash) {
-                merged.add_code(&code.hash, &part.code_bytes[code.start..code.start + code.len]);
-            }
-        }
-    }
-    merged.accounts.sort_by(|left, right| left.key.cmp(&right.key));
-    let mut kept = 0usize;
-    let mut index = 0usize;
-    while index < merged.accounts.len() {
-        if kept > 0 && merged.accounts[kept - 1].key == merged.accounts[index].key {
-            merged.accounts[kept - 1] = merged.accounts[index];
-        } else {
-            merged.accounts[kept] = merged.accounts[index];
-            kept += 1;
-        }
-        index += 1;
-    }
-    merged.accounts.truncate(kept);
-    merged.slots.sort_by(|left, right| left.account_key.cmp(&right.account_key).then(left.slot_key.cmp(&right.slot_key)));
-    kept = 0;
-    index = 0;
-    while index < merged.slots.len() {
-        if kept > 0 && merged.slots[kept - 1].account_key == merged.slots[index].account_key && merged.slots[kept - 1].slot_key == merged.slots[index].slot_key {
-            merged.slots[kept - 1] = merged.slots[index];
-        } else {
-            merged.slots[kept] = merged.slots[index];
-            kept += 1;
-        }
-        index += 1;
-    }
-    merged.slots.truncate(kept);
-    merged
-}
-
 struct Detached;
 
 impl node::Backing for Detached {
@@ -526,7 +489,27 @@ struct Sealed {
     number: u64,
     prior: B256,
     root: B256,
-    parts: Vec<coil::ChangeSet>,
+    places: keyed::HashMap<B256, B256>,
+}
+
+impl Sealed {
+    fn note(&mut self, changes: &coil::ChangeSet) {
+        for change in changes.accounts.iter() {
+            if let Some(value) = &change.value {
+                self.places.insert(change.key, value.storage_root);
+            }
+        }
+    }
+}
+
+struct Landing {
+    block: Block,
+    own: Option<(Cumulative, Sealed)>,
+    tx_hashes: Vec<B256>,
+    receipts: Vec<crate::history::Receipt>,
+    started: u64,
+    admitted: u64,
+    recover_nanos: u64,
 }
 
 struct Open {
@@ -541,7 +524,6 @@ struct Block {
     header_rlp: Vec<u8>,
     hash: B256,
     transactions: Vec<Vec<u8>>,
-    body: Vec<u8>,
 }
 
 struct Pending {
@@ -576,6 +558,7 @@ pub struct Engine<'r> {
     error: Vec<u8>,
     stash: crate::ShadowStash,
     sealed: Option<Sealed>,
+    landing: Option<Landing>,
     canon: Vec<Block>,
     base: (B256, ExecHeader),
     side: HashMap<B256, Block>,
@@ -643,11 +626,7 @@ pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
     body
 }
 
-fn decode_block(payload: &Payload, parent_beacon_block_root: [u8; 32]) -> Result<Block, String> {
-    let header = match payload.to_header(Some(parent_beacon_block_root)) {
-        Ok(header) => header,
-        Err(error) => return Err(format!("header {:?}", error)),
-    };
+fn decode_block(payload: &Payload, header: &types::Header) -> Result<Block, String> {
     let mut raw: Vec<u8> = Vec::new();
     header.encode(&mut raw);
     let parsed = match node::parse_header(raw.as_slice()) {
@@ -663,9 +642,7 @@ fn decode_block(payload: &Payload, parent_beacon_block_root: [u8; 32]) -> Result
         }
         index += 1;
     }
-    let spans: Vec<&[u8]> = transactions.iter().map(|raw| raw.as_slice()).collect();
-    let body = block_body(spans.as_slice());
-    Ok(Block { header: parsed, header_rlp: raw, hash: payload.block_hash(), transactions, body })
+    Ok(Block { header: parsed, header_rlp: raw, hash: payload.block_hash(), transactions })
 }
 
 fn sequencer_list(attributes: &engine::PayloadAttributes) -> Result<Vec<&[u8]>, String> {
@@ -790,6 +767,7 @@ impl<'r> Engine<'r> {
             open: None,
             history,
             deferred: None,
+            landing: None,
             outbox,
             asked,
             warmth: follow::Warmth::new(),
@@ -803,6 +781,7 @@ impl<'r> Engine<'r> {
     }
 
     pub fn unseal(&mut self) -> Result<(), String> {
+        self.land()?;
         let sealed = match self.sealed.take() {
             Some(sealed) => sealed,
             None => return Ok(()),
@@ -902,7 +881,9 @@ impl<'r> Engine<'r> {
             handed = publisher.publish(seal);
         }
         self.payloads.insert(id, Built { receipts, header: sealed, body, block_value, parent_beacon_block_root, hash, state, ssz: Vec::new(), rendered: Vec::new(), rendered_hash: None, continuation, reseals: 0, count, publisher });
-        self.sealed = Some(Sealed { id, hash, number: sealed.number, prior, root: state_root, parts: vec![changes] });
+        let mut seal = Sealed { id, hash, number: sealed.number, prior, root: state_root, places: keyed::HashMap::default() };
+        seal.note(&changes);
+        self.sealed = Some(seal);
         let now = crate::now_ns();
         let attempt = builder::Attempt { arrivals, deferred, unfinished: holding > 0 || stats.speculation.unfinished > 0, reads: self.run.store.reads_completed(), progressed: true };
         self.open = if open { Some(Open { id, attributes: attributes.clone(), held, retry: builder::Retry::after_first(now, &attempt) }) } else { None };
@@ -930,8 +911,12 @@ impl<'r> Engine<'r> {
     }
 
     fn import(&mut self, block: Block) -> Result<(), String> {
+        self.admit(block)?;
+        self.land()
+    }
+
+    fn admit(&mut self, block: Block) -> Result<(), String> {
         let started = crate::now_ns();
-        let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
         let matched = match &self.sealed {
             Some(sealed) => sealed.hash == block.hash,
             None => false,
@@ -939,8 +924,6 @@ impl<'r> Engine<'r> {
         if !matched {
             self.unseal()?;
         }
-        let mut recover_nanos = 0u64;
-        let mut tx_hashes: Vec<B256> = Vec::new();
         let mut reused: Option<Cumulative> = None;
         let mut receipts: Vec<crate::history::Receipt> = Vec::new();
         for built in self.payloads.values_mut() {
@@ -949,39 +932,60 @@ impl<'r> Engine<'r> {
                 receipts = std::mem::take(&mut built.receipts);
             }
         }
-        let mode = match reused {
-            Some(state) => {
-                let sealed = match self.sealed.take() {
-                    Some(sealed) if sealed.hash == block.hash => Some((sealed.prior, sealed.root, merge_changes(sealed.parts))),
-                    _ => None,
-                };
-                let mode = if sealed.is_some() { "sealed" } else { "built" };
-                crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), None, state.diff(), false, started, sealed)?;
-                mode
-            }
-            None => {
+        let landing = match (reused, self.sealed.take()) {
+            (Some(state), Some(sealed)) => Landing { block, own: Some((state, sealed)), tx_hashes: Vec::new(), receipts, started, admitted: 0, recover_nanos: 0 },
+            (_, sealed) => {
+                self.sealed = sealed;
                 self.unseal()?;
-                let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
-                let recover_began = crate::now_ns();
-                let (recovered, hashes) = recover_parallel(raws.as_slice());
-                tx_hashes = hashes;
-                recover_nanos = crate::now_ns() - recover_began;
-                let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
-                for sender in recovered.iter() {
-                    match sender {
-                        Some(sender) => senders.push(*sender),
-                        None => break,
-                    }
-                }
-                let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
-                let report = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, block.body.as_slice(), known)?;
-                if !report.verified() {
-                    return Err("block did not verify".to_string());
-                }
-                receipts = report.receipts.iter().map(crate::history::Receipt::from_summary).collect();
-                "executed"
+                self.execute(block, started)?
             }
         };
+        self.head = landing.block.header.clone();
+        self.head_hash = landing.block.hash;
+        self.open = None;
+        self.landing = Some(Landing { admitted: crate::now_ns(), ..landing });
+        Ok(())
+    }
+
+    fn execute(&mut self, block: Block, started: u64) -> Result<Landing, String> {
+        let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
+        let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
+        let recover_began = crate::now_ns();
+        let (recovered, tx_hashes) = recover_parallel(raws.as_slice());
+        let recover_nanos = crate::now_ns() - recover_began;
+        let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
+        for sender in recovered.iter() {
+            match sender {
+                Some(sender) => senders.push(*sender),
+                None => break,
+            }
+        }
+        let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
+        let body = block_body(raws.as_slice());
+        let report = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known)?;
+        if !report.verified() {
+            return Err("block did not verify".to_string());
+        }
+        let receipts = report.receipts.iter().map(crate::history::Receipt::from_summary).collect();
+        Ok(Landing { block, own: None, tx_hashes, receipts, started, admitted: 0, recover_nanos })
+    }
+
+    fn land(&mut self) -> Result<(), String> {
+        let Landing { block, own, mut tx_hashes, receipts, started, admitted, recover_nanos } = match self.landing.take() {
+            Some(landing) => landing,
+            None => return Ok(()),
+        };
+        let mode = if own.is_some() { "sealed" } else { "executed" };
+        let landing = crate::now_ns();
+        if let Some((state, sealed)) = own {
+            let natives = native::BaseNatives::for_chain(self.chain, block.header.timestamp);
+            let sealed = Some((sealed.prior, sealed.root, sealed.places));
+            if let Err(error) = crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed) {
+                self.run.roots_dirty = true;
+                return Err(error);
+            }
+        }
+        let committed = crate::now_ns();
         let guess = if self.guessed.is_empty() {
             "none"
         } else if block.transactions.len() >= self.guessed.len() && self.guessed.iter().zip(block.transactions.iter()).all(|(guessed, real)| guessed == real) {
@@ -990,27 +994,6 @@ impl<'r> Engine<'r> {
             "differs"
         };
         self.guessed.clear();
-        println!(
-            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}",
-            block.header.number,
-            crate::hex(&block.hash),
-            mode,
-            block.transactions.len(),
-            block.header.gas_used,
-            (crate::now_ns() - started) as f64 / 1e6,
-            recover_nanos as f64 / 1e6,
-            self.run.phase[0] as f64 / 1e6,
-            self.run.phase[1] as f64 / 1e6,
-            self.run.phase[2] as f64 / 1e6,
-            guess,
-            self.canon.len(),
-            self.run.par_phases[0] as f64 / 1e6,
-            self.run.par_phases[1] as f64 / 1e6,
-            self.run.par_phases[2] as f64 / 1e6,
-            self.run.par_phases[3] as f64 / 1e6,
-            self.run.block_work[1],
-            self.run.block_work[2]
-        );
         if tx_hashes.len() != block.transactions.len() {
             let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
             tx_hashes = vec![[0u8; 32]; raws.len()];
@@ -1028,9 +1011,31 @@ impl<'r> Engine<'r> {
             self.pending_hashes.insert(entry.hash);
         }
         self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts);
-        self.head = block.header.clone();
-        self.head_hash = block.hash;
         self.forget_payloads();
+        println!(
+            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
+            number,
+            crate::hex(&block.hash),
+            mode,
+            block.transactions.len(),
+            block.header.gas_used,
+            (admitted - started + crate::now_ns() - landing) as f64 / 1e6,
+            recover_nanos as f64 / 1e6,
+            self.run.phase[0] as f64 / 1e6,
+            self.run.phase[1] as f64 / 1e6,
+            self.run.phase[2] as f64 / 1e6,
+            guess,
+            self.canon.len(),
+            self.run.par_phases[0] as f64 / 1e6,
+            self.run.par_phases[1] as f64 / 1e6,
+            self.run.par_phases[2] as f64 / 1e6,
+            self.run.par_phases[3] as f64 / 1e6,
+            self.run.block_work[1],
+            self.run.block_work[2],
+            (admitted - started) as f64 / 1e6,
+            (committed - landing) as f64 / 1e6,
+            (crate::now_ns() - committed) as f64 / 1e6
+        );
         self.canon.push(block);
         if self.canon.len() > REORG_DEPTH {
             let oldest = self.canon.remove(0);
@@ -1509,8 +1514,8 @@ impl<'r> Engine<'r> {
         if let Some(sealed) = self.sealed.as_mut() {
             sealed.hash = hash;
             sealed.root = state_root;
-            if let Some(changes) = changes {
-                sealed.parts.push(changes);
+            if let Some(changes) = &changes {
+                sealed.note(changes);
             }
         }
         let finished = crate::now_ns();
@@ -1913,7 +1918,20 @@ impl<'r> Engine<'r> {
         self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
     }
 
+    fn landed(&mut self) -> bool {
+        match self.land() {
+            Ok(()) => true,
+            Err(error) => {
+                println!("E\timport_error\t{}\t{}", self.head.number, error);
+                false
+            }
+        }
+    }
+
     fn finish_deferred(&mut self) {
+        if !self.landed() {
+            return;
+        }
         let (id, attributes, publisher) = match self.deferred.take() {
             Some(deferred) => deferred,
             None => return,
@@ -1936,6 +1954,7 @@ impl<'r> Engine<'r> {
                 self.outbox.answer(*client, *part, body);
             }
             front::Job::Served { id, track, count, transactions, arrived, claimed, rendered } => {
+                self.landed();
                 let now = crate::now_ns();
                 let current = self.payloads.get(id).and_then(Built::track).map(|open| std::sync::Arc::ptr_eq(&open, track)).unwrap_or(false);
                 let (unsealed, deferred) = match &self.open {
@@ -2127,10 +2146,13 @@ impl<'r> Handler for Engine<'r> {
                     Ok(payload) => payload,
                     Err(_) => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"undecodable payload"))),
                 };
-                if submitted.check_block_hash().is_err() {
-                    return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"block hash mismatch")));
-                }
                 let hash = payload.block_hash();
+                let known = self.payloads.values().find(|built| built.hash == hash && built.holds(&payload)).map(|built| built.header.transactions_root);
+                let transactions_root = known.unwrap_or_else(|| payload.transactions_root());
+                let header = match payload.to_header_with_transactions_root(Some(submitted.parent_beacon_block_root), transactions_root) {
+                    Ok(header) if header.hash() == hash => header,
+                    _ => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"block hash mismatch"))),
+                };
                 if self.canonical(&hash) {
                     return Reply::PayloadStatus(status(Status::Valid, Some(hash), None));
                 }
@@ -2138,7 +2160,7 @@ impl<'r> Handler for Engine<'r> {
                     return Reply::PayloadStatus(status(Status::Accepted, None, None));
                 }
                 self.side.remove(&hash);
-                let block = match decode_block(&payload, submitted.parent_beacon_block_root) {
+                let block = match decode_block(&payload, &header) {
                     Ok(block) => block,
                     Err(error) => {
                         self.error = error.into_bytes();
@@ -2155,7 +2177,7 @@ impl<'r> Handler for Engine<'r> {
                     }
                     return Reply::PayloadStatus(status(Status::Syncing, None, None));
                 }
-                match self.import(block) {
+                match self.admit(block) {
                     Ok(()) => Reply::PayloadStatus(status(Status::Valid, Some(hash), None)),
                     Err(error) => {
                         println!("E\timport_error\t{}\t{}", payload.block_number(), error);

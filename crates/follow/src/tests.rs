@@ -446,6 +446,25 @@ fn a_read_that_lands_during_other_work_still_counts_as_landed() {
 }
 
 #[test]
+fn storage_roots_kept_from_earlier_seals_replace_the_ones_a_final_diff_lacks() {
+    let addresses = [[1u8; 20], [2u8; 20], [3u8; 20]];
+    let value = coil::AccountValue { nonce: 1, balance: U256::ONE, code_hash: KECCAK_EMPTY, storage_root: coil::EMPTY_STORAGE_ROOT };
+    let mut changes = ChangeSet::new();
+    changes.set_account(&addresses[0], &value);
+    changes.set_account(&addresses[1], &value);
+    changes.delete_account(&addresses[2]);
+    let mut places: keyed::HashMap<[u8; 32], [u8; 32]> = keyed::HashMap::default();
+    places.insert(keccak::keccak256(addresses[0].as_slice()), [7u8; 32]);
+    assert!(!crate::adopt_storage_roots(&mut changes, &places));
+    places.insert(keccak::keccak256(addresses[1].as_slice()), [8u8; 32]);
+    assert!(crate::adopt_storage_roots(&mut changes, &places));
+    for change in changes.accounts.iter() {
+        let expected = [Some([7u8; 32]), Some([8u8; 32]), None][change.address[0] as usize - 1];
+        assert_eq!(change.value.map(|value| value.storage_root), expected);
+    }
+}
+
+#[test]
 fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     let prefix = prefix(7);
     remove_files(prefix.as_slice());

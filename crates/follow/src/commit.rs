@@ -52,6 +52,18 @@ pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) -> Result<()
     Ok(())
 }
 
+pub fn adopt_storage_roots(changes: &mut ChangeSet, places: &keyed::HashMap<[u8; 32], [u8; 32]>) -> bool {
+    changes.seal();
+    changes.accounts.iter_mut().all(|change| match (&mut change.value, places.get(&change.key)) {
+        (Some(value), Some(root)) => {
+            value.storage_root = *root;
+            true
+        }
+        (Some(_), None) => false,
+        (None, _) => true,
+    })
+}
+
 pub fn commit_block(
     store: &mut Store,
     roots: &mut RootState,
