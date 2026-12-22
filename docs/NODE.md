@@ -3,7 +3,7 @@
 Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 
 ## Status
-- Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), serial execution, per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
+- Works end to end on Base mainnet: anchor = coil snapshot block (72131931), EL backfill (elnet), execution (serial or parallel, below), per-block gasUsed/receiptsRoot/logsBloom/blobGasUsed check, coil overlay commit, rootd state root == header stateRoot every block, crash-safe persistence and resume, clnet gossip tip following with EL gap fill.
 - The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
 - Execution: speculative parallel (`--parallel N`, sched; use this to follow mainnet) or serial with prewarm (the flag default, `--parallel 0`; it wins only on chains of dependent transactions, where speculation keeps aborting). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
 - `--jit N`: compile contract code to x86-64 once a block of it has been visited N times (JIT.md; off by default). `--jit-mb` bounds the memory for it. `J` lines, printed about every five seconds and at exit, report contracts, how many of them have tables in code memory (`furnished`), traces, trace bytes, blocks turned away because the memory was full (`crowded`), memory used and compile time.
@@ -85,7 +85,7 @@ python3 -I tools/node/run.py --build-only
 python3 -I crates/node/vectors/gen.py
 ```
 
-## Measured (2026-12-18, loaded shared host, rustc release, target-cpu=native)
+## Measured on the first day (2026-12-18, rustc release, target-cpu=native; state read over RPC from another node, serial execution: not how the node runs now)
 - Run A: anchor 72131931, 300 s budget. 1270 consecutive blocks 72131932..72133201 verified (gas, receipts root, bloom, blob gas), 44286 txs, 6285.0 Mgas, 0 mismatches.
 - Wall: 4.3 blocks/s, 21.3 Mgas/s. Execute loop 288.2 s, of which 261.3 s inside 208966 backing RPC calls (1.25 ms each under load). Excluding backing reads: about 27 s, about 47 blocks/s, about 233 Mgas/s (derived, not separately timed).
 - Backing reads: 19773 accounts, 149647 slots, 4374 codes.

@@ -3,7 +3,7 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 78 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and, in that mode, JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 78 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
@@ -33,6 +33,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 | `rootd*` | trie folding lanes |
 | `recover*` | sender recovery |
 | `front` | Engine API and JSON-RPC intake |
+| `jit` | with `--jit N`: compiles hot contract code off the block thread |
 | `tiller` | touches the page pool's memory after start, then ends |
 | checkpoint | seals and writes pages while commits continue |
 | `l1` | with `--l1`: reads L1 blocks and blobs, checks them, derives payload attributes |
@@ -67,12 +68,12 @@ What stands behind the claim that blocks are executed correctly, strongest first
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
 9. Memory-safety proofs for 71 of the 78 crates (docs/PROOFS.md).
-`tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Every commit on main has passed it.
+`tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet
 - L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, following handles no reorgs beyond choosing among competing candidates.
-- No RPC while following from gossip; no `eth_getLogs`, `eth_getProof`, historical state or websockets.
-- The JIT is off unless asked for (`--jit N`), and keeps nothing between runs.
+- JSON-RPC is served only in Engine API mode (`--engine-port`), on the Engine port behind its JWT, and not while following from gossip. The driver has a listener without authentication (`--http-port`) that `tools/node/run.py` does not pass on. No `eth_getLogs`, `eth_getProof`, historical state or websockets.
+- The JIT keeps nothing between runs.
 - No metrics endpoint, no packaged binary.
 - One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.
