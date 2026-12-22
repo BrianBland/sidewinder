@@ -37,7 +37,7 @@ Details: [BUILDER.md](BUILDER.md).
 
 ### Store and state root
 - `coil` holds the state: one disk read for a cold lookup, an overlay over a read-only snapshot, a write-ahead log, and checkpoints that run in the background while commits continue.
-- Filters per contract answer reads of absent slots without touching the disk (`--sieve-mb`).
+- Filters answer reads of absent slots and absent accounts without touching the disk (`--sieve-mb`).
 - A scrub thread re-reads stored pages and checks them against the trie.
 - `rootd` keeps the state root incrementally, on several lanes. It matches a full recompute in randomized tests and the header's root at every block followed.
 - A clean shutdown saves what the next start needs to skip its scans and to warm the hot pages.
