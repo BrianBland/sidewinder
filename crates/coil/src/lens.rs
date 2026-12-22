@@ -123,13 +123,17 @@ impl Lens {
         Glance::Held(value)
     }
 
-    pub(crate) fn gather(&self, out: &mut Vec<Find>) {
+    pub(crate) fn gather(&self, out: &mut Vec<Find>) -> bool {
+        if self.stirred.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let mut stirred = self.stirred.swap(0, Ordering::Acquire);
         while stirred != 0 {
             let stripe = stirred.trailing_zeros() as usize;
             stirred &= stirred - 1;
             out.append(&mut *locked(&self.stripes[stripe].finds));
         }
+        true
     }
 
     pub(crate) fn tally(&self) -> Tally {

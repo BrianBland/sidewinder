@@ -1293,6 +1293,9 @@ impl Store {
         match std::sync::Arc::try_unwrap(lens) {
             Ok(lens) => {
                 self.gather(&lens);
+                let tally = lens.tally();
+                self.pool.stats.hot_account_hits += tally.accounts;
+                self.pool.stats.hot_slot_hits += tally.slots;
                 self.hot = lens.hot;
                 self.sieve.recall(lens.filters);
                 self.stripes = lens.stripes;
@@ -1308,10 +1311,9 @@ impl Store {
     }
 
     fn gather(&mut self, lens: &Lens) {
-        let tally = lens.tally();
-        lens.gather(&mut self.finds);
-        self.pool.stats.hot_account_hits += tally.accounts;
-        self.pool.stats.hot_slot_hits += tally.slots;
+        if !lens.gather(&mut self.finds) {
+            return;
+        }
         for find in self.finds.iter() {
             let touch = match find {
                 Find::Account { account, .. } => {
@@ -1726,9 +1728,9 @@ impl Store {
     }
 
     pub fn take_touches(&mut self, out: &mut Vec<([u8; 32], Option<[u8; 32]>)>) {
-        if let Some(lens) = &self.lent {
-            let lens = std::sync::Arc::clone(lens);
+        if let Some(lens) = self.lent.take() {
             self.gather(&lens);
+            self.lent = Some(lens);
         }
         if let Some(touches) = self.touches.as_mut() {
             out.append(touches);
