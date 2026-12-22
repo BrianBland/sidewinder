@@ -76,11 +76,16 @@ def main():
     failed = []
     if tools and subprocess.run(["cargo", "check", "-q", "--bins"], cwd=work, env=env).returncode != 0:
         failed.append("tools")
+    cpu = os.environ.get("SW_TARGET_CPU", "native")
+    passes = os.environ.get("SW_RUSTC_PASSES", "debug,release").split(",")
+    modes = [mode for label, mode in (("debug", []), ("release", ["--release"])) if label in passes]
+    if not modes:
+        sys.exit("rustc_check: SW_RUSTC_PASSES names neither debug nor release")
     for name in selected:
-        for mode in ([], ["--release"]):
+        for mode in modes:
             run_env = dict(env)
             if mode:
-                run_env["RUSTFLAGS"] = "-C target-cpu=native"
+                run_env["RUSTFLAGS"] = "-C target-cpu=" + cpu
             r = subprocess.run(["cargo", "test", "-q", "-p", name] + mode, cwd=work, env=run_env)
             if r.returncode != 0:
                 failed.append(f"{name}{' release' if mode else ''}")

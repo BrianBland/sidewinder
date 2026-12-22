@@ -348,3 +348,41 @@ fn a_trace_that_starts_inside_a_loop_leaves_it_to_the_trace_of_the_loop_header()
     assert_eq!((header.0.as_slice(), header.1), (&[][..], 9));
     assert_eq!((body.0.as_slice(), body.1), (&[2][..], 5));
 }
+
+fn host_flags() -> Vec<String> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+    let line = text.lines().find(|line| line.starts_with("flags")).unwrap();
+    line.split(':').nth(1).unwrap().split_whitespace().map(|flag| flag.to_string()).collect()
+}
+
+#[test]
+fn the_probe_reads_what_the_kernel_reports_about_this_cpu() {
+    let cpu = crate::cpu::Cpu::read().unwrap();
+    let flags = host_flags();
+    let has = |name: &str| flags.iter().any(|flag| flag == name);
+    assert_eq!(cpu.basic & crate::cpu::AVX != 0 && cpu.enabled_state & crate::cpu::VECTOR_STATE == crate::cpu::VECTOR_STATE, has("avx"));
+    assert_eq!(cpu.basic & crate::cpu::POPCNT != 0, has("popcnt"));
+    assert_eq!(cpu.basic & crate::cpu::MOVBE != 0, has("movbe"));
+    assert_eq!(cpu.leaves >= 7 && cpu.extended & crate::cpu::BMI2 != 0, has("bmi2"));
+    assert_eq!(cpu.extended & (1 << 5) != 0, has("avx2"));
+    assert_eq!(cpu.extended & (1 << 16) != 0, has("avx512f"));
+    let wanted = has("avx") && has("popcnt") && has("movbe") && has("bmi2");
+    assert_eq!(cpu.runs_compiled_code(), wanted);
+    assert_eq!(Engine::new(1 << 20, 1).is_some(), wanted);
+    assert_eq!(crate::cpu::Cpu::read().unwrap(), cpu);
+}
+
+#[test]
+fn a_cpu_lacking_any_instruction_the_compiler_emits_gets_no_engine() {
+    use crate::cpu::{Cpu, AVX, BMI2, MOVBE, OSXSAVE, POPCNT};
+    let whole = Cpu { basic: MOVBE | POPCNT | OSXSAVE | AVX | 1, extended: BMI2 | 1 << 5, enabled_state: 7, leaves: 13 };
+    assert!(whole.runs_compiled_code());
+    for bit in [MOVBE, POPCNT, OSXSAVE, AVX] {
+        assert!(!Cpu { basic: whole.basic & !bit, ..whole }.runs_compiled_code());
+    }
+    assert!(!Cpu { extended: whole.extended & !BMI2, ..whole }.runs_compiled_code());
+    assert!(!Cpu { enabled_state: 3, ..whole }.runs_compiled_code());
+    assert!(!Cpu { enabled_state: 5, ..whole }.runs_compiled_code());
+    assert!(!Cpu { leaves: 6, ..whole }.runs_compiled_code());
+    assert!(Cpu { enabled_state: 0xe7, ..whole }.runs_compiled_code());
+}

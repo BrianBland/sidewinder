@@ -4,7 +4,7 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 
 ## Exists
 - Repo rules: AGENTS.md. Toolchain pin `toolchain/RATTLE_COMMIT` + `toolchain/setup.sh`; `toolchain/rattle` symlink is gitignored.
-- `tools/gate.sh [crates...]`: hygiene checks, Rattle build+test over `tools/rattle_green.txt` (`SW_RATTLE_CRATES` overrides), rustc stand-in `tools/rustc_check.py` (`SW_RUSTC_DIR`), which also type-checks the program in every `tools/*/driver.rs` (the node among them), `tools/fixtures/*.sh`.
+- `tools/gate.sh [crates...]`: hygiene checks, Rattle build+test over `tools/rattle_green.txt` (`SW_RATTLE_CRATES` overrides), rustc stand-in `tools/rustc_check.py` (`SW_RUSTC_DIR`; `SW_TARGET_CPU` for the release pass, default `native`; `SW_RUSTC_PASSES=release` leaves the debug pass out), which also type-checks the program in every `tools/*/driver.rs` (the node among them), `tools/fixtures/*.sh`.
 - docs: ARCHITECTURE, CONVENTIONS (incl. Performance bar), EVM, JIT, NET, NODE, PROOFS, STORE, BUILDER, SCHED, RATTLE_NOTES, RATTLE_PERF, UNPROVED.
 - Crates (all Rattle green):
   - hashing: keccak, sha256, ripemd160, blake2f, hmac(+hkdf)

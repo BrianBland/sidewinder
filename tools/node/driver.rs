@@ -1,3 +1,6 @@
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+compile_error!("sidewinder runs on x86-64 Linux only: its store uses io_uring and its JIT emits x86-64 code");
+
 mod engine;
 mod history;
 mod keeper;

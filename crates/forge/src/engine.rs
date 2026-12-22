@@ -221,7 +221,7 @@ fn fingerprint(code: &[u8]) -> u64 {
 
 impl Engine {
     pub fn new(bytes: usize, threshold: u16) -> Option<Engine> {
-        if cfg!(feature = "rattle") {
+        if cfg!(feature = "rattle") || !crate::cpu::runs_compiled_code() {
             return None;
         }
         let arena = Arena::new(bytes)?;

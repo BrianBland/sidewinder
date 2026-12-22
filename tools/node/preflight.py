@@ -11,7 +11,7 @@ import sys
 MIN_RUST = (1, 85)
 MIN_KERNEL = (5, 15)
 TRIED_KERNEL = (6, 1)
-JIT_FLAGS = ("avx", "bmi2", "popcnt")
+JIT_FLAGS = ("avx", "bmi2", "popcnt", "movbe")
 WIDE_FLAGS = ("avx512f", "avx512vl", "avx512bw", "avx512ifma", "avx512vbmi", "avx512_vbmi2")
 
 
