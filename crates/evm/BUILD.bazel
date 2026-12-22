@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "evm",
     const_eval = True,
+    crate_features = ["rattle"],
     deps = ["@rattle//library/std", "//crates/keyed", "//crates/u256", "//crates/keccak"],
 )
 
@@ -10,4 +11,5 @@ rattle_test(
     name = "evm_test",
     size = "small",
     crate = ":evm",
+    crate_features = ["rattle"],
 )

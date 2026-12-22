@@ -45,6 +45,21 @@ impl U256 {
     }
 
     #[inline]
+    pub fn eq_u64(self, value: u64) -> bool {
+        ((self.0[0] ^ value) | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
+    pub fn lt_u64(self, value: u64) -> bool {
+        (self.0[1] | self.0[2] | self.0[3]) == 0 && self.0[0] < value
+    }
+
+    #[inline]
+    pub fn gt_u64(self, value: u64) -> bool {
+        (self.0[1] | self.0[2] | self.0[3]) != 0 || self.0[0] > value
+    }
+
+    #[inline]
     pub fn iszero(self) -> bool {
         self.is_zero()
     }

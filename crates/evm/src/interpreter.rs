@@ -21,6 +21,82 @@ use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
 use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec};
 
 const STACK_MASK: usize = 1023;
+const WARM_CALLS: u32 = 32;
+const WARM_BACK_JUMPS: u32 = 512;
+
+#[inline]
+fn run_fast<D: Database, P: PrecompileSet, N: NativeSet>(
+    frame: &mut Frame,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+    program: &crate::program::Program,
+    blocks: &crate::analysis::Analysis,
+    code_bytes: &[u8],
+    start_ip: usize,
+) -> Step {
+    #[cfg(all(
+        not(feature = "rattle"),
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2"
+    ))]
+    {
+        crate::threaded::run_threaded(
+            frame,
+            stack,
+            memory,
+            return_data,
+            journal,
+            env,
+            spec,
+            table,
+            precompiles,
+            natives,
+            backdrop,
+            program,
+            blocks,
+            code_bytes,
+            start_ip,
+        )
+    }
+    #[cfg(any(
+        feature = "rattle",
+        not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2"
+        ))
+    ))]
+    {
+        let _ = code_bytes;
+        crate::exec::run_program(
+            frame,
+            stack,
+            memory,
+            return_data,
+            journal,
+            env,
+            spec,
+            table,
+            precompiles,
+            natives,
+            backdrop,
+            program,
+            blocks,
+            start_ip,
+        )
+    }
+}
 
 macro_rules! charge {
     ($gas:ident, $amount:expr) => {{
@@ -370,13 +446,94 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     natives: &N,
     backdrop: &mut Backdrop,
 ) -> Step {
+    run_inner::<D, P, N, LEARN, true>(frame, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
+}
+
+#[cfg(test)]
+pub(crate) fn run_plain<D: Database, P: PrecompileSet, N: NativeSet>(
+    frame: &mut Frame,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+) -> Step {
+    run_inner::<D, P, N, false, false>(frame, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
+}
+
+fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
+    frame: &mut Frame,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+) -> Step {
     let code_handle = Rc::clone(&frame.code);
     let (code, blocks) = code_handle.script(table, spec.fork);
+    let compiled = N::COMPILES && !LEARN && code_handle.native(spec.fork).is_some();
+    if FAST && !compiled && !LEARN {
+        if frame.pc >= code_handle.len() {
+            return Step::Stop;
+        }
+        if let Some(rank) = blocks.rank(frame.pc) {
+            if let Some((prog_blocks, prog)) = code_handle.program_if_ready(spec.fork) {
+                return run_fast(
+                    frame,
+                    stack,
+                    memory,
+                    return_data,
+                    journal,
+                    env,
+                    spec,
+                    table,
+                    precompiles,
+                    natives,
+                    backdrop,
+                    prog,
+                    prog_blocks,
+                    code_handle.bytes(),
+                    (prog.block_ips[rank as usize] as usize) - 1,
+                );
+            }
+            if code_handle.touch() >= WARM_CALLS {
+                let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
+                return run_fast(
+                    frame,
+                    stack,
+                    memory,
+                    return_data,
+                    journal,
+                    env,
+                    spec,
+                    table,
+                    precompiles,
+                    natives,
+                    backdrop,
+                    prog,
+                    prog_blocks,
+                    code_handle.bytes(),
+                    (prog.block_ips[rank as usize] as usize) - 1,
+                );
+            }
+        }
+    }
     let memory_base = frame.memory_base;
     let mut pc = frame.pc;
     let mut sp = frame.sp;
     let mut gas = frame.gas;
     let compiled = N::COMPILES && !LEARN && code_handle.native(spec.fork).is_some();
+    let mut jumps: u32 = 0;
     let spare = AtomicU64::new(0);
     let script = Script {
         handle: code_handle.native(spec.fork).unwrap_or(&spare),
@@ -705,6 +862,39 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
             0x56 => {
                 let target = peek(stack, sp, 1);
                 sp = sp.wrapping_sub(1);
+                if FAST && !compiled && !LEARN && target.fits_u64() {
+                    let destination = target.low_u64() as usize;
+                    if destination < pc {
+                        jumps = jumps.wrapping_add(1);
+                        if jumps == WARM_BACK_JUMPS {
+                            if let Some((rank, landed)) = blocks.rank_and_block(destination) {
+                                if (landed & JUMPDEST_FLAG) != 0 {
+                                    frame.pc = destination;
+                                    frame.sp = sp;
+                                    frame.gas = gas;
+                                    let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
+                                    return run_fast(
+                                        frame,
+                                        stack,
+                                        memory,
+                                        return_data,
+                                        journal,
+                                        env,
+                                        spec,
+                                        table,
+                                        precompiles,
+                                        natives,
+                                        backdrop,
+                                        prog,
+                                        prog_blocks,
+                                        code_handle.bytes(),
+                                        (prog.block_ips[rank as usize] as usize) - 1,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 jump!(compiled, opening, gas, sp, pc, blocks, target);
             }
             0x57 => {
@@ -717,6 +907,39 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 if condition.is_zero() {
                     open!(compiled, opening, gas, sp, pc, blocks);
                 } else {
+                    if FAST && !compiled && !LEARN && target.fits_u64() {
+                        let destination = target.low_u64() as usize;
+                        if destination < pc {
+                            jumps = jumps.wrapping_add(1);
+                            if jumps == WARM_BACK_JUMPS {
+                                if let Some((rank, landed)) = blocks.rank_and_block(destination) {
+                                    if (landed & JUMPDEST_FLAG) != 0 {
+                                        frame.pc = destination;
+                                        frame.sp = sp;
+                                        frame.gas = gas;
+                                        let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
+                                        return run_fast(
+                                            frame,
+                                            stack,
+                                            memory,
+                                            return_data,
+                                            journal,
+                                            env,
+                                            spec,
+                                            table,
+                                            precompiles,
+                                            natives,
+                                            backdrop,
+                                            prog,
+                                            prog_blocks,
+                                            code_handle.bytes(),
+                                            (prog.block_ips[rank as usize] as usize) - 1,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     jump!(compiled, opening, gas, sp, pc, blocks, target);
                 }
             }

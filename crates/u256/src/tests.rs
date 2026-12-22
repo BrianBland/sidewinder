@@ -430,3 +430,21 @@ fn both_ways_to_multiply_modulo_agree_on_edge_limbs() {
         index += 1;
     }
 }
+
+#[test]
+fn u64_imm_ops_match_full_ops() {
+    let mut state = 0x3c6e_f372_fe94_f82bu64;
+    let mut index = 0usize;
+    while index < 50_000 {
+        let a = edge_word(&mut state);
+        let imm = edge_limb(&mut state);
+        let w = U256::from_u64(imm);
+        assert!(same(a.add_u64(imm), a.add(w)));
+        assert!(same(a.sub_u64(imm), a.sub(w)));
+        assert!(same(a.rsub_u64(imm), w.sub(a)));
+        assert_eq!(a.eq_u64(imm), a.eq(w));
+        assert_eq!(a.lt_u64(imm), a.lt(w));
+        assert_eq!(a.gt_u64(imm), a.gt(w));
+        index += 1;
+    }
+}

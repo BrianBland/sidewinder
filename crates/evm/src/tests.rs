@@ -749,3 +749,588 @@ fn selfdestruct_removes_an_old_contract_before_cancun() {
         assert!(heir.is_some_and(|account| account.info.balance == U256::from_u64(9)));
     }
 }
+
+#[derive(PartialEq, Eq, Debug)]
+struct EngineOut {
+    status: ExitStatus,
+    gas_left: u64,
+    refund: i64,
+    output: Vec<u8>,
+    slots: Vec<(U256, U256)>,
+}
+
+fn run_engine_once(spec: Spec, code: &[u8], input: &[u8], gas_limit: u64, mode: u8) -> EngineOut {
+    let mut db = InMemoryDb::new();
+    let caller: Address = [0x11; 20];
+    let target: Address = [0x22; 20];
+    db.set_account(&caller, U256::from_u64(1_000_000_000), 1);
+    db.set_account(&target, U256::from_u64(1_000_000), 1);
+    db.set_code(&target, code);
+    db.set_storage(&target, U256::from_u64(1), U256::from_u64(42));
+    db.set_storage(&target, U256::from_u64(2), U256::MAX);
+    let env = Env {
+        chain_id: 1,
+        block: BlockEnv {
+            number: 100,
+            coinbase: [0x33; 20],
+            timestamp: 1_700_000_000,
+            gas_limit: 30_000_000,
+            basefee: U256::from_u64(7),
+            prevrandao: [0x44; 32],
+            blob_basefee: U256::from_u64(1),
+        },
+        tx: TxEnv { origin: caller, gas_price: U256::from_u64(10), blob_hashes: Vec::new() },
+    };
+    let table = crate::opcode::build_table(&spec);
+    if mode == 2 {
+        let acc = db.basic(&target).unwrap();
+        let bc = db.code_by_hash(&acc.code_hash);
+        let _ = bc.program(&table, spec.fork);
+        let mut machine = Machine::new(spec);
+        let mut j = Journal::new(db);
+        let msg = Message { caller, to: Some(target), value: U256::ZERO, input, gas_limit };
+        let pre = IdentityOnly { warm_low_addresses: 9, warm_p256: false };
+        let res = machine.transact(&mut j, &env, &pre, &NoNatives, &msg);
+        let diff = j.finalize();
+        let mut slots: Vec<(U256, U256)> = Vec::new();
+        for a in &diff.accounts {
+            if a.address == target {
+                for (k, v) in &a.storage {
+                    slots.push((*k, *v));
+                }
+            }
+        }
+        return EngineOut { status: res.status, gas_left: res.gas_left, refund: res.gas_refund, output: res.output, slots };
+    }
+    let mut journal = Journal::new(db);
+    let _ = journal.warm_address(&caller);
+    let (target_account, _) = journal.warm_address(&target);
+    let bc = journal.code(target_account);
+    let cp = journal.checkpoint();
+    let mut memory: Vec<u8> = Vec::new();
+    memory.extend_from_slice(input);
+    let mut frame = crate::host::Frame {
+        code: bc,
+        pc: 0,
+        gas: gas_limit,
+        refund: 0,
+        sp: 0,
+        stack_base: 0,
+        memory_base: memory.len(),
+        address: target,
+        account: target_account,
+        caller,
+        value: U256::ZERO,
+        input_offset: 0,
+        input_len: input.len(),
+        is_static: false,
+        is_create: false,
+        depth: 0,
+        checkpoint: cp,
+        return_offset: 0,
+        return_len: 0,
+    };
+    let mut stack = [U256::ZERO; 1024];
+    let mut ghost = crate::runahead::Ghost::new();
+    let mut backdrop = crate::runahead::Backdrop { parents: &[], below: &[], ghost: &mut ghost, stalled: false };
+    let pre = IdentityOnly { warm_low_addresses: 9, warm_p256: false };
+    let step = if mode == 0 {
+        crate::interpreter::run_plain(
+            &mut frame,
+            &mut stack,
+            &mut memory,
+            &[],
+            &mut journal,
+            &env,
+            &spec,
+            &table,
+            &pre,
+            &NoNatives,
+            &mut backdrop,
+        )
+    } else {
+        let bc_ref = std::rc::Rc::clone(&frame.code);
+        let (_, blocks, prog) = bc_ref.program(&table, spec.fork);
+        if frame.pc >= bc_ref.len() {
+            crate::host::Step::Stop
+        } else if let Some(rank) = blocks.rank(frame.pc) {
+            crate::exec::run_program(
+                &mut frame,
+                &mut stack,
+                &mut memory,
+                &[],
+                &mut journal,
+                &env,
+                &spec,
+                &table,
+                &pre,
+                &NoNatives,
+                &mut backdrop,
+                prog,
+                blocks,
+                (prog.block_ips[rank as usize] as usize) - 1,
+            )
+        } else {
+            crate::host::Step::Stop
+        }
+    };
+    let (status, gas_left, refund, output) = match step {
+        crate::host::Step::Stop => (ExitStatus::Success, frame.gas, frame.refund, Vec::new()),
+        crate::host::Step::Return { offset, len } => {
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(&memory[offset..offset + len]);
+            (ExitStatus::Success, frame.gas, frame.refund, out)
+        }
+        crate::host::Step::Revert { offset, len } => {
+            journal.revert(cp);
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(&memory[offset..offset + len]);
+            (ExitStatus::Revert, frame.gas, 0, out)
+        }
+        crate::host::Step::Halt(reason) => {
+            journal.revert(cp);
+            (ExitStatus::Halt(reason), 0, 0, Vec::new())
+        }
+        _ => {
+            journal.revert(cp);
+            (ExitStatus::Halt(crate::HaltReason::InvalidOpcode), 0, 0, Vec::new())
+        }
+    };
+    let diff = journal.finalize();
+    let mut slots: Vec<(U256, U256)> = Vec::new();
+    for a in &diff.accounts {
+        if a.address == target {
+            for (k, v) in &a.storage {
+                slots.push((*k, *v));
+            }
+        }
+    }
+    EngineOut { status, gas_left, refund, output, slots }
+}
+
+fn assert_all_engines_match(spec: Spec, code: &[u8], input: &[u8], gas_limit: u64, label: &str) {
+    let plain = run_engine_once(spec, code, input, gas_limit, 0);
+    let predec = run_engine_once(spec, code, input, gas_limit, 1);
+    let fast = run_engine_once(spec, code, input, gas_limit, 2);
+    assert_eq!(plain, predec, "predec mismatch on {} gas={}", label, gas_limit);
+    assert_eq!(plain, fast, "fast mismatch on {} gas={}", label, gas_limit);
+}
+
+#[test]
+fn fusion_jump_into_middle_of_sequence() {
+    let spec = Spec::osaka();
+    let cases: &[(&str, &[u8])] = &[
+        ("push_jumpdest_add", &[0x60, 0x05, 0x60, 0x07, 0x60, 0x09, 0x56, 0x60, 0x01, 0x5b, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+        ("dup_jumpdest_iszero_jumpi", &[0x60, 0x00, 0x60, 0x08, 0x56, 0x00, 0x00, 0x80, 0x5b, 0x15, 0x60, 0x0f, 0x57, 0x00, 0x00, 0x5b, 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+        ("swap_jumpdest_pop", &[0x60, 0x0a, 0x60, 0x0b, 0x60, 0x08, 0x56, 0x90, 0x5b, 0x50, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+        ("push_swap_jumpdest_sub", &[0x60, 0x10, 0x60, 0x03, 0x60, 0x0a, 0x56, 0x60, 0x01, 0x90, 0x5b, 0x03, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+        ("lt_jumpdest_iszero_jumpi", &[0x60, 0x05, 0x60, 0x09, 0x56, 0x00, 0x00, 0x00, 0x10, 0x5b, 0x15, 0x60, 0x10, 0x57, 0x00, 0x00, 0x5b, 0x60, 0x77, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+        ("jump_to_non_jumpdest_inside_fused", &[0x60, 0x01, 0x60, 0x07, 0x56, 0x60, 0x02, 0x01, 0x00]),
+    ];
+    for &(name, code) in cases {
+        assert_all_engines_match(spec, code, &[], 100_000, name);
+    }
+    let bad = run_engine_once(spec, cases[5].1, &[], 100_000, 2);
+    assert_eq!(bad.status, ExitStatus::Halt(crate::HaltReason::InvalidJump));
+}
+
+#[test]
+fn fusion_push_data_looks_like_opcodes() {
+    let spec = Spec::osaka();
+    let code_fake_jd: &[u8] = &[
+        0x62, 0x5b, 0x56, 0x57,
+        0x64, 0x80, 0x15, 0x60, 0x01, 0x57,
+        0x01,
+        0x60, 0x01,
+        0x56,
+    ];
+    assert_all_engines_match(spec, code_fake_jd, &[], 100_000, "fake_jd_in_push");
+    let res = run_engine_once(spec, code_fake_jd, &[], 100_000, 2);
+    assert_eq!(res.status, ExitStatus::Halt(crate::HaltReason::InvalidJump));
+
+    let mut code_wide = Vec::new();
+    code_wide.push(0x7f);
+    let mut k = 0usize;
+    while k < 32 {
+        code_wide.push(if k % 3 == 0 { 0x5b } else if k % 3 == 1 { 0x56 } else { 0x57 });
+        k += 1;
+    }
+    code_wide.extend_from_slice(&[0x60, 0x01, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    assert_all_engines_match(spec, code_wide.as_slice(), &[], 100_000, "push32_fake_ops");
+    let res2 = run_engine_once(spec, code_wide.as_slice(), &[], 100_000, 2);
+    assert_eq!(res2.status, ExitStatus::Success);
+    assert_eq!(res2.output.len(), 32);
+
+    let zero_padded_jump: &[u8] = &[
+        0x6c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        0x56,
+        0xfe,
+        0x5b,
+        0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    assert_all_engines_match(spec, zero_padded_jump, &[], 100_000, "zero_padded_push13_jump");
+    let res3 = run_engine_once(spec, zero_padded_jump, &[], 100_000, 2);
+    assert_eq!(res3.status, ExitStatus::Success);
+    assert_eq!(res3.output[31], 0x42);
+}
+
+#[test]
+fn fusion_code_ends_inside_sequence() {
+    let spec = Spec::osaka();
+    let cases: &[(&str, &[u8])] = &[
+        ("trunc_push2", &[0x61, 0x12]),
+        ("trunc_push32", &[0x7f, 0xaa, 0xbb]),
+        ("end_after_push", &[0x60, 0x01]),
+        ("end_after_push_swap", &[0x60, 0x05, 0x60, 0x01, 0x90]),
+        ("end_after_dup_iszero", &[0x60, 0x00, 0x80, 0x15]),
+        ("end_after_lt_iszero", &[0x60, 0x01, 0x60, 0x02, 0x10, 0x15]),
+        ("end_after_jumpi_fallthrough", &[0x60, 0x00, 0x60, 0x00, 0x57]),
+        ("end_after_dup_jumpi_zero_fallthrough", &[0x60, 0x01, 0x80, 0x15, 0x60, 0x00, 0x57]),
+        ("end_after_invalid_jumpi_not_taken", &[0x60, 0x00, 0x60, 0xff, 0x57]),
+        ("end_after_invalid_jumpi_taken", &[0x60, 0x01, 0x60, 0xff, 0x57]),
+        ("end_after_push_wide_jumpi_not_taken", &[0x60, 0x00, 0x68, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x57]),
+        ("end_after_push_wide_jumpi_taken", &[0x60, 0x01, 0x68, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x57]),
+    ];
+    for &(name, code) in cases {
+        assert_all_engines_match(spec, code, &[], 100_000, name);
+    }
+}
+
+#[test]
+fn fusion_exact_gas_observers_and_errors() {
+    let spec = Spec::osaka();
+    let gas_after_fused: &[u8] = &[
+        0x60, 0x0a,
+        0x60, 0x01, 0x01,
+        0x60, 0x02, 0x90, 0x03,
+        0x60, 0x00, 0x50,
+        0x80, 0x50,
+        0x60, 0x07, 0x90, 0x90, 0x90, 0x50,
+        0x5a,
+        0x60, 0x00, 0x52,
+        0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    for g in [20u64, 40, 60, 80, 100, 100_000] {
+        assert_all_engines_match(spec, gas_after_fused, &[], g, "gas_after_fused");
+    }
+
+    let sstore_sentry: &[u8] = &[
+        0x60, 0x05, 0x60, 0x01, 0x01,
+        0x60, 0x01, 0x55,
+        0x5a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    for g in [2300u64, 2310, 2311, 2312, 2313, 2314, 2315, 2500, 25_000] {
+        assert_all_engines_match(spec, sstore_sentry, &[], g, "sstore_sentry");
+    }
+
+    let call_gas: &[u8] = &[
+        0x60, 0x05, 0x60, 0x01, 0x01,
+        0x60, 0x00, 0x52,
+        0x60, 0x20, 0x60, 0x20, 0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x5a, 0xfa,
+        0x5a, 0x60, 0x40, 0x52,
+        0x60, 0x60, 0x60, 0x00, 0xf3,
+    ];
+    for g in [100u64, 500, 1000, 50_000] {
+        let mut db0 = InMemoryDb::new();
+        let mut db1 = InMemoryDb::new();
+        let caller: Address = [0x11; 20];
+        let target: Address = [0x22; 20];
+        db0.set_account(&caller, U256::from_u64(1_000_000_000), 1);
+        db0.set_account(&target, U256::from_u64(1_000_000), 1);
+        db0.set_code(&target, call_gas);
+        db1.set_account(&caller, U256::from_u64(1_000_000_000), 1);
+        db1.set_account(&target, U256::from_u64(1_000_000), 1);
+        db1.set_code(&target, call_gas);
+        let table = crate::opcode::build_table(&spec);
+        let acc1 = db1.basic(&target).unwrap();
+        let _ = db1.code_by_hash(&acc1.code_hash).program(&table, spec.fork);
+        let env = Env {
+            chain_id: 1,
+            block: BlockEnv {
+                number: 100,
+                coinbase: [0x33; 20],
+                timestamp: 1_700_000_000,
+                gas_limit: 30_000_000,
+                basefee: U256::from_u64(7),
+                prevrandao: [0x44; 32],
+                blob_basefee: U256::from_u64(1),
+            },
+            tx: TxEnv { origin: caller, gas_price: U256::from_u64(10), blob_hashes: Vec::new() },
+        };
+        let pre = IdentityOnly { warm_low_addresses: 9, warm_p256: false };
+        let msg = Message { caller, to: Some(target), value: U256::ZERO, input: &[], gas_limit: g };
+        let mut m0 = Machine::new(spec);
+        let mut j0 = Journal::new(db0);
+        let r0 = m0.transact(&mut j0, &env, &pre, &NoNatives, &msg);
+        let mut m1 = Machine::new(spec);
+        let mut j1 = Journal::new(db1);
+        let r1 = m1.transact(&mut j1, &env, &pre, &NoNatives, &msg);
+        assert_eq!(r0.status, r1.status, "call_gas status g={}", g);
+        assert_eq!(r0.gas_left, r1.gas_left, "call_gas gas_left g={}", g);
+        assert_eq!(r0.output, r1.output, "call_gas output g={}", g);
+    }
+
+    let underflows: &[(&str, &[u8])] = &[
+        ("swap1_swap1_underflow", &[0x60, 0x01, 0x90, 0x90, 0x00]),
+        ("swap1_add_underflow", &[0x60, 0x01, 0x90, 0x01, 0x00]),
+        ("sub_imm_underflow", &[0x60, 0x01, 0x90, 0x03, 0x00]),
+        ("swap_pop_underflow", &[0x60, 0x01, 0x90, 0x50, 0x00]),
+        ("dup2_add_underflow", &[0x60, 0x01, 0x81, 0x01, 0x00]),
+        ("dup3_iszero_jumpi_underflow", &[0x5b, 0x60, 0x01, 0x60, 0x02, 0x82, 0x15, 0x60, 0x00, 0x57]),
+        ("lt_iszero_jumpi_underflow", &[0x5b, 0x60, 0x01, 0x10, 0x15, 0x60, 0x00, 0x57]),
+    ];
+    for &(name, code) in underflows {
+        assert_all_engines_match(spec, code, &[], 100_000, name);
+        let res = run_engine_once(spec, code, &[], 100_000, 2);
+        assert_eq!(res.status, ExitStatus::Halt(crate::HaltReason::StackUnderflow), "{}", name);
+    }
+
+    let overflow_tails: &[(&str, &[u8])] = &[
+        ("push_pop_overflow", &[0x60, 0x00, 0x50, 0x00]),
+        ("dup_pop_overflow", &[0x80, 0x50, 0x00]),
+        ("add_imm_overflow", &[0x60, 0x01, 0x01, 0x00]),
+        ("sub_imm_overflow", &[0x60, 0x01, 0x90, 0x03, 0x00]),
+        ("mload_imm_overflow", &[0x60, 0x40, 0x51, 0x00]),
+        ("dup1_add_overflow", &[0x80, 0x01, 0x00]),
+    ];
+    for &(name, tail) in overflow_tails {
+        let mut code: Vec<u8> = Vec::with_capacity(1032);
+        let mut i = 0usize;
+        while i < 1024 {
+            code.push(0x5f);
+            i += 1;
+        }
+        code.push(0x5b);
+        code.extend_from_slice(tail);
+        assert_all_engines_match(spec, code.as_slice(), &[], 1_000_000, name);
+        let res = run_engine_once(spec, code.as_slice(), &[], 1_000_000, 2);
+        assert_eq!(res.status, ExitStatus::Halt(crate::HaltReason::StackOverflow), "{}", name);
+    }
+}
+
+#[test]
+fn fusion_arith_carry_borrow_div_shift_edges() {
+    let spec = Spec::osaka();
+    let mut code: Vec<u8> = Vec::new();
+    code.push(0x7f);
+    code.extend_from_slice(&[0xff; 32]);
+    code.extend_from_slice(&[0x60, 0x01, 0x01]);
+    code.extend_from_slice(&[0x60, 0x01, 0x90, 0x03]);
+    code.extend_from_slice(&[0x60, 0x00, 0x03]);
+    code.extend_from_slice(&[0x60, 0x07, 0x90, 0x04]);
+    code.extend_from_slice(&[0x60, 0x00, 0x90, 0x04]);
+    code.extend_from_slice(&[0x60, 0x05, 0x01]);
+    code.extend_from_slice(&[0x60, 0x01, 0x90, 0x04]);
+    code.extend_from_slice(&[0x60, 0x02, 0x90, 0x04]);
+    code.extend_from_slice(&[0x60, 0x01, 0x90, 0x06]);
+    code.extend_from_slice(&[0x60, 0x09, 0x01]);
+    code.extend_from_slice(&[0x60, 0x08, 0x90, 0x06]);
+    code.extend_from_slice(&[0x60, 0x0d, 0x01]);
+    code.extend_from_slice(&[0x60, 0x05, 0x90, 0x06]);
+    code.extend_from_slice(&[0x60, 0xff, 0x1b]);
+    code.extend_from_slice(&[0x60, 0x03, 0x1d]);
+    code.extend_from_slice(&[0x61, 0x01, 0x00, 0x1c]);
+    code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    assert_all_engines_match(spec, code.as_slice(), &[], 100_000, "arith_edges");
+
+    let mut carry_code: Vec<u8> = Vec::new();
+    carry_code.push(0x7f);
+    carry_code.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    carry_code.extend_from_slice(&[0x60, 0x01, 0x01]);
+    carry_code.extend_from_slice(&[0x60, 0x01, 0x90, 0x03]);
+    carry_code.extend_from_slice(&[0x80, 0x01]);
+    carry_code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    assert_all_engines_match(spec, carry_code.as_slice(), &[], 100_000, "multi_limb_carry_borrow");
+}
+
+#[test]
+fn fusion_swap_pop_and_dup_all_depths() {
+    let spec = Spec::osaka();
+    let mut depth: u8 = 1;
+    while depth <= 16 {
+        let mut code: Vec<u8> = Vec::new();
+        let mut k: u8 = 1;
+        while k <= depth + 2 {
+            code.push(0x60);
+            code.push(k);
+            k += 1;
+        }
+        code.push(0x8f + depth);
+        code.push(0x50);
+        let mut out_off: u16 = 0;
+        let mut rem = depth + 1;
+        while rem > 0 {
+            code.push(0x61);
+            code.push((out_off >> 8) as u8);
+            code.push((out_off & 0xff) as u8);
+            code.push(0x52);
+            out_off += 32;
+            rem -= 1;
+        }
+        code.push(0x61);
+        code.push((out_off >> 8) as u8);
+        code.push((out_off & 0xff) as u8);
+        code.push(0x60);
+        code.push(0x00);
+        code.push(0xf3);
+        assert_all_engines_match(spec, code.as_slice(), &[], 200_000, "swap_pop_depth");
+        depth += 1;
+    }
+    let mut d: u8 = 1;
+    while d <= 16 {
+        for op in [0x01u8, 0x02, 0x03, 0x16, 0x17, 0x18] {
+            let mut code: Vec<u8> = Vec::new();
+            let mut k: u8 = 1;
+            while k <= d + 1 {
+                code.push(0x60);
+                code.push(k * 7 + 3);
+                k += 1;
+            }
+            code.push(0x7f + d);
+            code.push(op);
+            code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+            assert_all_engines_match(spec, code.as_slice(), &[], 200_000, "dup_binop_depth");
+        }
+        d += 1;
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn pick(&mut self, bound: usize) -> usize {
+        (self.next() as usize) % bound
+    }
+}
+
+fn gen_random_program(rng: &mut Rng) -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::with_capacity(256);
+    let mut jds: Vec<usize> = Vec::new();
+    let blocks = 2 + rng.pick(6);
+    let mut b = 0usize;
+    while b < blocks {
+        if b > 0 {
+            jds.push(code.len());
+            code.push(0x5b);
+        }
+        let ops = 3 + rng.pick(14);
+        let mut i = 0usize;
+        while i < ops {
+            match rng.pick(36) {
+                0 => code.push(0x5f),
+                1 | 2 => {
+                    code.push(0x60);
+                    let v = match rng.pick(6) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 2,
+                        3 => 0x20,
+                        4 => 0x40,
+                        _ => (rng.next() & 0xff) as u8,
+                    };
+                    code.push(v);
+                }
+                3 => {
+                    let n = 1 + rng.pick(8);
+                    code.push(0x5f + (n as u8));
+                    let mut k = 0usize;
+                    while k < n {
+                        code.push((rng.next() & 0xff) as u8);
+                        k += 1;
+                    }
+                }
+                4 => {
+                    let n = 9 + rng.pick(24);
+                    code.push(0x5f + (n as u8));
+                    let fill = match rng.pick(4) {
+                        0 => 0xffu8,
+                        1 => 0x5bu8,
+                        2 => 0x00u8,
+                        _ => 0x80u8,
+                    };
+                    let mut k = 0usize;
+                    while k < n {
+                        code.push(if rng.pick(3) == 0 { fill } else { (rng.next() & 0xff) as u8 });
+                        k += 1;
+                    }
+                }
+                5..=7 => code.push(0x80 + (rng.pick(6) as u8)),
+                8..=10 => code.push(0x90 + (rng.pick(6) as u8)),
+                11 => code.push(0x50),
+                12 => code.push(0x01),
+                13 => code.push(0x02),
+                14 => code.push(0x03),
+                15 => code.push(0x04),
+                16 => code.push(0x05),
+                17 => code.push(0x06),
+                18 => code.push(0x07),
+                19 => code.push(0x08),
+                20 => code.push(0x09),
+                21 => code.push(0x0b),
+                22 => code.push(0x10 + (rng.pick(6) as u8)),
+                23 => code.push(0x16 + (rng.pick(4) as u8)),
+                24 => code.push(0x1a + (rng.pick(5) as u8)),
+                25 => code.push(0x51),
+                26 => code.push(0x52),
+                27 => code.push(0x53),
+                28 => code.push(0x58),
+                29 => code.push(0x38),
+                30 => code.push(0x35),
+                31 => code.push(0x36),
+                32 => code.push(0x5a),
+                33 => code.push(0x54),
+                34 => code.push(0x55),
+                _ => code.push(0x20),
+            }
+            i += 1;
+        }
+        if !jds.is_empty() && rng.pick(3) != 0 {
+            let target = if rng.pick(8) == 0 {
+                rng.pick(code.len() + 4)
+            } else {
+                jds[rng.pick(jds.len())]
+            };
+            if target < 256 {
+                code.push(0x60);
+                code.push(target as u8);
+            } else {
+                code.push(0x61);
+                code.push((target >> 8) as u8);
+                code.push((target & 0xff) as u8);
+            }
+            code.push(if rng.pick(4) == 0 { 0x56 } else { 0x57 });
+        }
+        b += 1;
+    }
+    if rng.pick(2) == 0 {
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    }
+    code
+}
+
+#[test]
+fn differential_random_programs_match_plain_interpreter() {
+    let spec = Spec::osaka();
+    let mut rng = Rng(0x2026_1222_feed_beef);
+    let input = [0x12u8; 64];
+    let mut seed = 0usize;
+    while seed < 600 {
+        let code = gen_random_program(&mut rng);
+        for gas in [15u64, 50, 200, 2500, 50_000] {
+            let plain = run_engine_once(spec, code.as_slice(), &input, gas, 0);
+            let predec = run_engine_once(spec, code.as_slice(), &input, gas, 1);
+            let fast = run_engine_once(spec, code.as_slice(), &input, gas, 2);
+            assert_eq!(plain, predec, "predec diff seed={} gas={}", seed, gas);
+            assert_eq!(plain, fast, "fast diff seed={} gas={}", seed, gas);
+        }
+        seed += 1;
+    }
+}

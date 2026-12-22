@@ -9,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 WORK = os.environ.get("SW_BENCH_DIR", "/tmp/sw-bench")
 DRIVER = os.path.join(ROOT, "crates", "evmbench", "src", "main.rs")
-MEMBERS = ["executor", "evm", "chainspec", "u256", "keccak", "types", "l1fee", "native"]
+MEMBERS = ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native"]
 
 
 def replay_module():

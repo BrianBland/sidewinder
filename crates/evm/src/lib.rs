@@ -3,6 +3,12 @@ mod auth;
 mod branch;
 mod db;
 mod desk;
+#[cfg(any(
+    feature = "rattle",
+    not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")),
+    test
+))]
+mod exec;
 mod flight;
 mod gas;
 mod host;
@@ -13,8 +19,17 @@ mod kcache;
 mod machine;
 mod opcode;
 mod precompile;
+mod program;
 mod runahead;
 mod shade;
+#[cfg(all(
+    not(feature = "rattle"),
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2"
+))]
+mod threaded;
 mod types;
 
 #[cfg(test)]

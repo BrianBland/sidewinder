@@ -55,6 +55,26 @@ impl Analysis {
     }
 
     #[inline]
+    pub fn block_at(&self, rank: u32) -> u64 {
+        self.blocks[rank as usize]
+    }
+
+    #[inline]
+    pub fn rank_and_block(&self, pc: usize) -> Option<(u32, u64)> {
+        let word_index = pc >> 6;
+        if word_index >= self.starts.len() {
+            return None;
+        }
+        let word = self.starts[word_index];
+        let bit = 1u64 << ((pc & 63) as u32);
+        if (word & bit) == 0 {
+            return None;
+        }
+        let rank = self.ranks[word_index] + (word & (bit - 1)).count_ones();
+        Some((rank, self.blocks[rank as usize]))
+    }
+
+    #[inline]
     pub fn lookup(&self, pc: usize) -> u64 {
         let word_index = pc >> 6;
         if word_index >= self.starts.len() {

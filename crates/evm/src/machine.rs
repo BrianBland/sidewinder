@@ -48,10 +48,18 @@ enum Begin {
     Finished(Outcome),
 }
 
+#[cfg(not(feature = "rattle"))]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct AlignedWord(U256);
+
 pub struct Machine {
     spec: Spec,
     table: [OpInfo; 256],
+    #[cfg(feature = "rattle")]
     stack: Vec<U256>,
+    #[cfg(not(feature = "rattle"))]
+    stack: Vec<AlignedWord>,
     memory: Vec<u8>,
     return_data: Vec<u8>,
     frames: Vec<Frame>,
@@ -130,6 +138,10 @@ fn soft_failure(gas_limit: u64, reason: HaltReason) -> Begin {
 }
 
 fn parent_of(frame: &Frame) -> Parent {
+    #[cfg(feature = "rattle")]
+    let child_stack_base = frame.stack_base + frame.sp;
+    #[cfg(not(feature = "rattle"))]
+    let child_stack_base = frame.stack_base + frame.sp + 1;
     Parent {
         address: frame.address,
         account: frame.account,
@@ -137,7 +149,7 @@ fn parent_of(frame: &Frame) -> Parent {
         value: frame.value,
         is_static: frame.is_static,
         child_depth: frame.depth + 1,
-        child_stack_base: frame.stack_base + frame.sp,
+        child_stack_base,
     }
 }
 
@@ -469,7 +481,14 @@ impl Machine {
                 }
             }
         }
-        self.stack[parent.stack_base + parent.sp] = pushed;
+        #[cfg(feature = "rattle")]
+        {
+            self.stack[parent.stack_base + parent.sp] = pushed;
+        }
+        #[cfg(not(feature = "rattle"))]
+        {
+            self.stack[parent.stack_base + parent.sp] = AlignedWord(pushed);
+        }
         parent.sp += 1;
     }
 
@@ -515,6 +534,10 @@ impl Machine {
         if self.spec.eip3651_warm_coinbase {
             let _ = journal.warm_address(&env.block.coinbase);
         }
+        #[cfg(feature = "rattle")]
+        let root_stack_base: usize = 0;
+        #[cfg(not(feature = "rattle"))]
+        let root_stack_base: usize = 1;
         let parent = Parent {
             address: message.caller,
             account: caller_account,
@@ -522,7 +545,7 @@ impl Machine {
             value: U256::ZERO,
             is_static: false,
             child_depth: 0,
-            child_stack_base: 0,
+            child_stack_base: root_stack_base,
         };
         let begin = match message.to {
             Some(to) => {
@@ -580,47 +603,94 @@ impl Machine {
         let mut learning = false;
         loop {
             let base = current.stack_base;
-            if self.stack.len() < base + STACK_LIMIT {
-                self.stack.resize(base + STACK_LIMIT, U256::ZERO);
-            }
-            let (below, window) = self.stack.split_at_mut(base);
-            let mut backdrop =
-                Backdrop { parents: self.frames.as_slice(), below, ghost: &mut self.ghost, stalled: learning };
-            let step = match window[0..STACK_LIMIT].first_chunk_mut::<1024>() {
-                Some(stack) => {
-                    if learning {
-                        run::<D, P, N, true>(
-                            &mut current,
-                            stack,
-                            &mut self.memory,
-                            self.return_data.as_slice(),
-                            journal,
-                            env,
-                            &self.spec,
-                            &self.table,
-                            precompiles,
-                            natives,
-                            &mut backdrop,
-                        )
-                    } else {
-                        run::<D, P, N, false>(
-                            &mut current,
-                            stack,
-                            &mut self.memory,
-                            self.return_data.as_slice(),
-                            journal,
-                            env,
-                            &self.spec,
-                            &self.table,
-                            precompiles,
-                            natives,
-                            &mut backdrop,
-                        )
-                    }
+            #[cfg(feature = "rattle")]
+            let step = {
+                if self.stack.len() < base + STACK_LIMIT {
+                    self.stack.resize(base + STACK_LIMIT, U256::ZERO);
                 }
-                None => Step::Halt(HaltReason::StackOverflow),
+                let (below, window) = self.stack.split_at_mut(base);
+                let mut backdrop =
+                    Backdrop { parents: self.frames.as_slice(), below, ghost: &mut self.ghost, stalled: learning };
+                let step = match window[0..STACK_LIMIT].first_chunk_mut::<1024>() {
+                    Some(stack) => {
+                        if learning {
+                            run::<D, P, N, true>(
+                                &mut current,
+                                stack,
+                                &mut self.memory,
+                                self.return_data.as_slice(),
+                                journal,
+                                env,
+                                &self.spec,
+                                &self.table,
+                                precompiles,
+                                natives,
+                                &mut backdrop,
+                            )
+                        } else {
+                            run::<D, P, N, false>(
+                                &mut current,
+                                stack,
+                                &mut self.memory,
+                                self.return_data.as_slice(),
+                                journal,
+                                env,
+                                &self.spec,
+                                &self.table,
+                                precompiles,
+                                natives,
+                                &mut backdrop,
+                            )
+                        }
+                    }
+                    None => Step::Halt(HaltReason::StackOverflow),
+                };
+                learning = backdrop.stalled;
+                step
             };
-            learning = backdrop.stalled;
+            #[cfg(not(feature = "rattle"))]
+            let step = {
+                if self.stack.len() < base + STACK_LIMIT {
+                    self.stack.resize(base + STACK_LIMIT, AlignedWord(U256::ZERO));
+                }
+                let (below_raw, rest) = self.stack.split_at_mut(base - 1);
+                let below: &[U256] =
+                    unsafe { core::slice::from_raw_parts(below_raw.as_ptr().cast::<U256>(), below_raw.len()) };
+                let stack: &mut [U256; 1024] = unsafe { &mut *(rest.as_mut_ptr().add(1).cast::<[U256; 1024]>()) };
+                let mut backdrop =
+                    Backdrop { parents: self.frames.as_slice(), below, ghost: &mut self.ghost, stalled: learning };
+                let step = if learning {
+                    run::<D, P, N, true>(
+                        &mut current,
+                        stack,
+                        &mut self.memory,
+                        self.return_data.as_slice(),
+                        journal,
+                        env,
+                        &self.spec,
+                        &self.table,
+                        precompiles,
+                        natives,
+                        &mut backdrop,
+                    )
+                } else {
+                    run::<D, P, N, false>(
+                        &mut current,
+                        stack,
+                        &mut self.memory,
+                        self.return_data.as_slice(),
+                        journal,
+                        env,
+                        &self.spec,
+                        &self.table,
+                        precompiles,
+                        natives,
+                        &mut backdrop,
+                    )
+                };
+                learning = backdrop.stalled;
+                step
+            };
             match step {
                 Step::Resume => {}
                 Step::Call(request) => {

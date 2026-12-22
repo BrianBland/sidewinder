@@ -27,9 +27,36 @@ impl U256 {
     }
 
     #[inline]
+    pub fn add_u64(self, value: u64) -> U256 {
+        let (limb0, carry0) = self.0[0].carrying_add(value, false);
+        let (limb1, carry1) = self.0[1].carrying_add(0, carry0);
+        let (limb2, carry2) = self.0[2].carrying_add(0, carry1);
+        let (limb3, _) = self.0[3].carrying_add(0, carry2);
+        U256([limb0, limb1, limb2, limb3])
+    }
+
+    #[inline]
     pub fn sub(self, other: U256) -> U256 {
         let (difference, _) = self.overflowing_sub(other);
         difference
+    }
+
+    #[inline]
+    pub fn sub_u64(self, value: u64) -> U256 {
+        let (limb0, borrow0) = self.0[0].borrowing_sub(value, false);
+        let (limb1, borrow1) = self.0[1].borrowing_sub(0, borrow0);
+        let (limb2, borrow2) = self.0[2].borrowing_sub(0, borrow1);
+        let (limb3, _) = self.0[3].borrowing_sub(0, borrow2);
+        U256([limb0, limb1, limb2, limb3])
+    }
+
+    #[inline]
+    pub fn rsub_u64(self, value: u64) -> U256 {
+        let (limb0, borrow0) = value.borrowing_sub(self.0[0], false);
+        let (limb1, borrow1) = 0u64.borrowing_sub(self.0[1], borrow0);
+        let (limb2, borrow2) = 0u64.borrowing_sub(self.0[2], borrow1);
+        let (limb3, _) = 0u64.borrowing_sub(self.0[3], borrow2);
+        U256([limb0, limb1, limb2, limb3])
     }
 
     #[inline]
