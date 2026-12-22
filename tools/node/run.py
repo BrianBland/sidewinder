@@ -163,6 +163,7 @@ def main():
     parser.add_argument("--sync-checkpoints", action="store_true")
     parser.add_argument("--keepalive-ms", type=int, default=0)
     parser.add_argument("--sieve-mb", type=int, default=0)
+    parser.add_argument("--value-mb", type=int, default=256)
     parser.add_argument("--root-memo-leaves", type=int)
     parser.add_argument("--root-lanes", type=int)
     parser.add_argument("--root-hints", type=int)
@@ -291,6 +292,7 @@ def main():
         command += ["--root-lanes", str(args.root_lanes)]
     if args.root_hints is not None:
         command += ["--root-hints", str(args.root_hints)]
+    command += ["--value-mb", str(args.value_mb)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]
     if args.keepalive_ms:

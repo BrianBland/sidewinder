@@ -6,7 +6,7 @@ use crate::codec::{
     wide_sum,
     decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
 };
-use crate::hot::HotCache;
+use crate::hot::{HotAccount, HotCache};
 use crate::io::{
     CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
     write_all,
@@ -78,7 +78,7 @@ impl Config {
             direct_io: true,
             account_bits: 16,
             small_bits: 12,
-            hot_account_sets: 1 << 16,
+            hot_account_sets: 1 << 15,
             hot_slot_sets: 1 << 18,
             undo_blocks: 2048,
             wal_segment_bytes: 256 << 20,
@@ -1276,6 +1276,30 @@ impl Store {
         }
     }
 
+    fn cache_account(&mut self, address: &[u8; 20], key: &[u8; 32]) -> Result<Option<AccountValue>, Error> {
+        let stored = self.read_account(key)?;
+        let (value, locator) = match stored {
+            Some((value, locator)) => (Some(value), locator),
+            None => (None, Locator::none()),
+        };
+        self.hot.put_account(address, HotAccount { key: *key, value, locator: Some(locator) });
+        Ok(value)
+    }
+
+    fn located(&mut self, address: &[u8; 20]) -> ([u8; 32], Option<Locator>) {
+        match self.hot.account(address) {
+            Some(account) => (account.key, account.locator),
+            None => (keccak::keccak256_20(address), None),
+        }
+    }
+
+    fn read_located(&mut self, locator: Option<Locator>, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
+        match locator {
+            Some(locator) => self.read_slot(&locator, account_key, slot_key),
+            None => self.storage_hashed(account_key, slot_key),
+        }
+    }
+
     fn read_slot(&mut self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
         if locator.kind == LOCATOR_NONE {
             return Ok(U256::ZERO);
@@ -1351,18 +1375,16 @@ impl Store {
     }
 
     pub fn account(&mut self, address: &[u8; 20]) -> Result<Option<AccountValue>, Error> {
-        if let Some((_, value)) = self.hot.account(address) {
+        if let Some(account) = self.hot.account(address) {
             self.pool.stats.hot_account_hits += 1;
-            return Ok(value);
+            return Ok(account.value);
         }
         self.pool.stats.hot_account_misses += 1;
         let key = keccak::keccak256_20(address);
         if let Some(touches) = self.touches.as_mut() {
             touches.push((key, None));
         }
-        let value = self.account_hashed(&key)?;
-        self.hot.put_account(address, &key, value);
-        Ok(value)
+        self.cache_account(address, &key)
     }
 
     pub fn storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<U256, Error> {
@@ -1371,32 +1393,29 @@ impl Store {
             return Ok(value);
         }
         self.pool.stats.hot_slot_misses += 1;
-        let account_key = match self.hot.account(address) {
-            Some((key, _)) => key,
-            None => keccak::keccak256_20(address),
-        };
+        let (account_key, locator) = self.located(address);
         let slot_key = keccak::keccak256_32(slot);
         if let Some(touches) = self.touches.as_mut() {
             touches.push((account_key, Some(slot_key)));
         }
         if self.sieve.absent(&account_key, &slot_key) {
-            self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
+            self.hot.put_slot(address, slot, U256::ZERO);
             return Ok(U256::ZERO);
         }
-        let value = self.storage_hashed(&account_key, &slot_key)?;
-        self.hot.put_slot(address, slot, &account_key, &slot_key, value);
+        let value = self.read_located(locator, &account_key, &slot_key)?;
+        self.hot.put_slot(address, slot, value);
         Ok(value)
     }
 
     pub fn warm_account(&mut self, address: &[u8; 20], key: &[u8; 32], value: Option<AccountValue>) {
         if self.hot.account(address).is_none() {
-            self.hot.put_account(address, key, value);
+            self.hot.put_account(address, HotAccount { key: *key, value, locator: None });
         }
     }
 
-    pub fn warm_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], account_key: &[u8; 32], slot_key: &[u8; 32], value: U256) {
+    pub fn warm_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], value: U256) {
         if self.hot.slot(address, slot).is_none() {
-            self.hot.put_slot(address, slot, account_key, slot_key, value);
+            self.hot.put_slot(address, slot, value);
         }
     }
 
@@ -1495,30 +1514,34 @@ impl Store {
         self.pool.set_sticky(id, pinned)
     }
 
-    fn needed_page(&mut self, item: &Pending) -> Result<Option<u64>, Error> {
-        let accounts = self.accounts;
-        match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
-            Probe::Need(id) => Ok(Some(id)),
-            Probe::Absent => Ok(None),
-            Probe::Found(frame, index) => {
-                if !item.slot {
-                    return Ok(None);
-                }
-                let bytes = page::value_at(self.pool.page(frame), index);
-                let (_, locator) = need(decode_account(bytes), CORRUPT_SEGMENT)?;
-                if locator.kind == LOCATOR_NONE {
-                    return Ok(None);
-                }
-                let (target, key) = if locator.kind == LOCATOR_SMALL {
-                    (self.small, item.account_key)
-                } else {
-                    (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, item.slot_key)
-                };
-                match segment::probe(&mut self.pool, &target, &key)? {
-                    Probe::Need(id) => Ok(Some(id)),
-                    _ => Ok(None),
+    fn needed_page(&mut self, item: &Pending, located: Option<Locator>) -> Result<Option<u64>, Error> {
+        let locator = match located {
+            Some(locator) => locator,
+            None => {
+                let accounts = self.accounts;
+                match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
+                    Probe::Need(id) => return Ok(Some(id)),
+                    Probe::Absent => return Ok(None),
+                    Probe::Found(frame, index) => {
+                        if !item.slot {
+                            return Ok(None);
+                        }
+                        need(decode_account(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?.1
+                    }
                 }
             }
+        };
+        if locator.kind == LOCATOR_NONE {
+            return Ok(None);
+        }
+        let (target, key) = if locator.kind == LOCATOR_SMALL {
+            (self.small, item.account_key)
+        } else {
+            (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, item.slot_key)
+        };
+        match segment::probe(&mut self.pool, &target, &key)? {
+            Probe::Need(id) => Ok(Some(id)),
+            _ => Ok(None),
         }
     }
 
@@ -1570,25 +1593,23 @@ impl Store {
     }
 
     fn account_or_start(&mut self, address: &[u8; 20], follow: bool) -> Result<Option<Option<AccountValue>>, Error> {
-        if let Some((_, value)) = self.hot.account(address) {
+        if let Some(account) = self.hot.account(address) {
             self.pool.stats.hot_account_hits += 1;
-            return Ok(Some(value));
+            return Ok(Some(account.value));
         }
         let key = keccak::keccak256_20(address);
         if let Some(touches) = self.touches.as_mut() {
             touches.push((key, None));
         }
         let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
-        match self.needed_page(&item)? {
+        match self.needed_page(&item, None)? {
             Some(page) => {
                 self.defer(item, page, follow)?;
                 Ok(None)
             }
             None => {
                 self.pool.stats.hot_account_misses += 1;
-                let value = self.account_hashed(&key)?;
-                self.hot.put_account(address, &key, value);
-                Ok(Some(value))
+                Ok(Some(self.cache_account(address, &key)?))
             }
         }
     }
@@ -1598,20 +1619,17 @@ impl Store {
             self.pool.stats.hot_slot_hits += 1;
             return Ok(Some(value));
         }
-        let account_key = match self.hot.account(address) {
-            Some((key, _)) => key,
-            None => keccak::keccak256_20(address),
-        };
+        let (account_key, locator) = self.located(address);
         let slot_key = keccak::keccak256_32(slot);
         if let Some(touches) = self.touches.as_mut() {
             touches.push((account_key, Some(slot_key)));
         }
         if self.sieve.absent(&account_key, &slot_key) {
-            self.hot.put_slot(address, slot, &account_key, &slot_key, U256::ZERO);
+            self.hot.put_slot(address, slot, U256::ZERO);
             return Ok(Some(U256::ZERO));
         }
         let item = Pending { account_key, slot_key, slot: true, tries: 0 };
-        match self.needed_page(&item)? {
+        match self.needed_page(&item, locator)? {
             Some(page) => {
                 self.sieve.warm(&account_key);
                 self.defer(item, page, follow)?;
@@ -1619,15 +1637,15 @@ impl Store {
             }
             None => {
                 self.pool.stats.hot_slot_misses += 1;
-                let value = self.storage_hashed(&account_key, &slot_key)?;
-                self.hot.put_slot(address, slot, &account_key, &slot_key, value);
+                let value = self.read_located(locator, &account_key, &slot_key)?;
+                self.hot.put_slot(address, slot, value);
                 Ok(Some(value))
             }
         }
     }
 
     fn advance(&mut self, item: &mut Pending) -> Result<bool, Error> {
-        let wanted = match self.needed_page(item)? {
+        let wanted = match self.needed_page(item, None)? {
             Some(id) => id,
             None => return Ok(true),
         };
@@ -2277,13 +2295,22 @@ impl Store {
             index = 0;
             while index < changes.accounts.len() {
                 let change = &changes.accounts[index];
-                self.hot.put_account(&change.address, &change.key, change.value);
+                self.cache_account(&change.address, &change.key)?;
                 index += 1;
             }
             index = 0;
+            let mut account = 0usize;
             while index < changes.slots.len() {
                 let change = &changes.slots[index];
-                self.hot.put_slot(&change.address, &change.slot, &change.account_key, &change.slot_key, change.value);
+                if index == 0 || changes.slots[index - 1].account_key != change.account_key {
+                    while account < changes.accounts.len() && changes.accounts[account].key < change.account_key {
+                        account += 1;
+                    }
+                    if account == changes.accounts.len() || changes.accounts[account].key != change.account_key {
+                        self.cache_account(&change.address, &change.account_key)?;
+                    }
+                }
+                self.hot.put_slot(&change.address, &change.slot, change.value);
                 index += 1;
             }
         } else {
@@ -2678,6 +2705,15 @@ impl Store {
         }
         self.sync()?;
         self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
+    }
+
+    pub fn save_values(&mut self) -> Result<(u64, u64), Error> {
+        self.sync()?;
+        self.hot.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
+    }
+
+    pub fn restore_values(&mut self) -> Result<(u64, u64), Error> {
+        self.hot.restore(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
     pub fn restore_sieve(&mut self, image: SieveImage) -> usize {

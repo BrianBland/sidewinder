@@ -4,6 +4,7 @@ use crate::codec::{
     PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_word, put_u64,
 };
 use crate::frontier::{Frontier, TAG_HASH};
+use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
 use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
@@ -52,12 +53,17 @@ impl Rng {
     }
 }
 
+fn fresh_prefix() -> Vec<u8> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 20);
+    prefix(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 fn prefix(tag: u32) -> Vec<u8> {
     format!("/tmp/coil-test-{}-{}", sys::thread::getpid(), tag).into_bytes()
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover", ".sieve"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover", ".sieve", ".values"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -2993,26 +2999,118 @@ fn records_built_from_hot_values_unwind_to_the_committed_slots() {
 }
 
 #[test]
-fn hot_cache_fills_empty_ways_before_evicting_fresh_entries() {
+fn hot_cache_fills_empty_ways_and_then_evicts_the_entry_nobody_read() {
+    let ways = crate::hot::WAYS as u8;
+    let holder = [0x77u8; 20];
     let mut hot = crate::hot::HotCache::new(1, 1);
     let mut value = AccountValue::empty();
     let mut index = 0u8;
-    while index < 4 {
+    while index < ways {
         value.nonce = index as u64 + 1;
-        hot.put_account(&[index; 20], &[index; 32], Some(value));
-        hot.put_slot(&[0x77; 20], &[index; 32], &[0x77; 32], &[index; 32], U256::from_u64(index as u64 + 10));
+        hot.put_account(&[index; 20], HotAccount { key: [index; 32], value: Some(value), locator: None });
+        hot.put_slot(&holder, &[index; 32], U256::from_u64(index as u64 + 10));
         index += 1;
     }
-    index = 0;
-    while index < 4 {
-        assert_eq!(hot.account(&[index; 20]).map(|(_, value)| value.map(|value| value.nonce)), Some(Some(index as u64 + 1)));
-        assert_eq!(hot.slot(&[0x77; 20], &[index; 32]), Some(U256::from_u64(index as u64 + 10)));
-        index += 1;
+    for index in (0..ways).filter(|index| *index != 5) {
+        assert_eq!(hot.account(&[index; 20]).and_then(|account| account.value).map(|value| value.nonce), Some(index as u64 + 1));
+        assert_eq!(hot.slot(&holder, &[index; 32]), Some(U256::from_u64(index as u64 + 10)));
     }
-    hot.put_slot(&[0x77; 20], &[9; 32], &[0x77; 32], &[9; 32], U256::from_u64(99));
-    assert_eq!(hot.slot(&[0x77; 20], &[9; 32]), Some(U256::from_u64(99)));
-    let kept = (0..4u8).filter(|index| hot.slot(&[0x77; 20], &[*index; 32]).is_some()).count();
-    assert_eq!(kept, 3);
+    let absent = HotAccount { key: [90; 32], value: None, locator: Some(Locator::none()) };
+    hot.put_account(&[90; 20], absent);
+    hot.put_slot(&holder, &[90; 32], U256::from_u64(99));
+    assert_eq!(hot.account(&[90; 20]), Some(absent));
+    assert_eq!(hot.slot(&holder, &[90; 32]), Some(U256::from_u64(99)));
+    for index in 0..ways {
+        assert_eq!(hot.account(&[index; 20]).is_some(), index != 5);
+        assert_eq!(hot.slot(&holder, &[index; 32]).is_some(), index != 5);
+    }
+}
+
+#[test]
+fn zero_bytes_flags_exactly_the_zero_bytes() {
+    let mut rng = Rng(0x2e20);
+    for _ in 0..100_000 {
+        let mut bytes = rng.next().to_le_bytes();
+        let shape = rng.next();
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            match (shape >> (at * 2)) & 3 {
+                0 => *byte = 0,
+                1 => *byte = 1,
+                2 => *byte = 0x80,
+                _ => {}
+            }
+        }
+        let expected = bytes.map(|byte| if byte == 0 { 0x80 } else { 0 });
+        assert_eq!(crate::hot::zero_bytes(u64::from_le_bytes(bytes)).to_le_bytes(), expected, "{:x?}", bytes);
+    }
+}
+
+#[test]
+fn a_cleared_hot_cache_never_finds_an_old_entry_beside_a_new_one() {
+    let mut hot = crate::hot::HotCache::new(1, 1);
+    let holder = [0x33u8; 20];
+    let word = |index: u64| U256::from_u64(index).to_be_bytes();
+    for round in 0..100_000u64 {
+        for index in 0..8 {
+            hot.put_slot(&holder, &word(round * 8 + index), U256::ONE);
+        }
+        hot.clear();
+        for index in 0..4 {
+            hot.put_slot(&holder, &word(round * 8 + index), U256::ZERO);
+        }
+        for index in 4..8 {
+            assert_eq!(hot.slot(&holder, &word(round * 8 + index)), None);
+        }
+        hot.clear();
+    }
+}
+
+#[test]
+fn hot_cache_never_serves_a_stale_value() {
+    let mut hot = crate::hot::HotCache::new(8, 256);
+    let mut rng = Rng(0x407);
+    let mut model: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+    let mut hits = 0u64;
+    for step in 0..200_000u64 {
+        let holder = (rng.next() % 5) as u8;
+        let slot = (rng.next() % 900) * (rng.next() % 2 + 1);
+        let word = U256::from_u64(slot).to_be_bytes();
+        match rng.next() % 20_000 {
+            0 => {
+                hot.clear();
+                model.clear();
+            }
+            1..=8_000 => {
+                hot.put_slot(&[holder; 20], &word, U256::from_u64(step));
+                model.insert((holder, slot), step);
+            }
+            _ => {
+                if let Some(value) = hot.slot(&[holder; 20], &word) {
+                    assert_eq!(Some(value), model.get(&(holder, slot)).map(|value| U256::from_u64(*value)));
+                    hits += 1;
+                }
+            }
+        }
+    }
+    assert!(hits > 10_000);
+}
+
+#[test]
+fn hot_cache_keeps_the_read_set_through_a_scan() {
+    let mut hot = crate::hot::HotCache::new(1, 512);
+    let holder = [0x55u8; 20];
+    let word = |index: u64| U256::from_u64(index).to_be_bytes();
+    for index in 0..1024u64 {
+        hot.put_slot(&holder, &word(index), U256::from_u64(index));
+        hot.slot(&holder, &word(index));
+    }
+    for cold in 10_000..14_000u64 {
+        hot.put_slot(&holder, &word(cold), U256::ZERO);
+        let index = cold % 1024;
+        hot.slot(&holder, &word(index));
+    }
+    let kept = (0..1024u64).filter(|index| hot.slot(&holder, &word(*index)).is_some()).count();
+    assert!(kept > 1000, "{}", kept);
 }
 
 #[test]
@@ -3023,11 +3121,11 @@ fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
     while index < 32 {
         let mut address = [0x11u8; 20];
         address[8 + (index % 4) as usize] = index;
-        hot.put_account(&address, &[index; 32], None);
+        hot.put_account(&address, HotAccount { key: [index; 32], value: None, locator: None });
         for at in [8usize, 20usize] {
             let mut slot = [0x22u8; 32];
             slot[at + (index % 4) as usize] = index;
-            hot.put_slot(&holder, &slot, &[0x77; 32], &[index; 32], U256::from_u64(index as u64));
+            hot.put_slot(&holder, &slot, U256::from_u64(index as u64));
         }
         index += 1;
     }
@@ -3035,7 +3133,7 @@ fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
     while index < 32 {
         let mut address = [0x11u8; 20];
         address[8 + (index % 4) as usize] = index;
-        assert_eq!(hot.account(&address).map(|(key, _)| key), Some([index; 32]));
+        assert_eq!(hot.account(&address).map(|account| account.key), Some([index; 32]));
         for at in [8usize, 20usize] {
             let mut slot = [0x22u8; 32];
             slot[at + (index % 4) as usize] = index;
@@ -3077,6 +3175,140 @@ fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state(
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     assert_eq!(store.head(), block_info(40));
     check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_cached_storage_location_follows_growth_wipes_and_unwinds() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x10ca);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = [0x4cu8; 20];
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    sieve_commit(&mut store, 1, &address, &mut rng, &[(0, 1)], &mut model);
+    let mut commit = |store: &mut Store, number: u64, writes: &[(u64, u64)], model: &mut BTreeMap<u64, u64>| {
+        let mut changes = ChangeSet::new();
+        for (index, value) in writes.iter() {
+            changes.set_slot(&address, &sieve_slot(*index), sieve_value(*value));
+            if *value == 0 { model.remove(index) } else { model.insert(*index, *value) };
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        sieve_check(store, &address, model, 6_000);
+    };
+    let mut number = 2u64;
+    let mut size = 4u64;
+    while size <= 4_096 {
+        let writes: Vec<(u64, u64)> = (0..size).map(|index| (index, index + number)).collect();
+        commit(&mut store, number, writes.as_slice(), &mut model);
+        number += 1;
+        size *= 4;
+    }
+    let grown = model.clone();
+    let cleared: Vec<(u64, u64)> = model.keys().map(|index| (*index, 0)).collect();
+    commit(&mut store, number, cleared.as_slice(), &mut model);
+    store.unwind().unwrap();
+    model = grown;
+    sieve_check(&mut store, &address, &model, 6_000);
+    let kept: Vec<(u64, u64)> = model.keys().skip(3).map(|index| (*index, 0)).collect();
+    commit(&mut store, number, kept.as_slice(), &mut model);
+    let mut changes = ChangeSet::new();
+    changes.delete_account(&address);
+    store.commit(&block_info(number + 1), &mut changes).unwrap();
+    model.clear();
+    sieve_check(&mut store, &address, &model, 64);
+    sieve_commit(&mut store, number + 2, &address, &mut rng, &[(9, 5)], &mut model);
+    sieve_check(&mut store, &address, &model, 64);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_slot_of_a_cached_account_needs_one_read_after_its_account_page_is_evicted() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x10cb);
+    let mut config = small_config();
+    config.hot_slot_sets = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let (quiet, busy) = ([0x4du8; 20], [0x4eu8; 20]);
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let writes: Vec<(u64, u64)> = (0..20_000u64).map(|index| (index, index + 1)).collect();
+    sieve_commit(&mut store, 1, &quiet, &mut rng, writes.as_slice(), &mut model);
+    sieve_commit(&mut store, 2, &busy, &mut rng, writes.as_slice(), &mut model);
+    let mut reads = 0u64;
+    for round in 0..16u64 {
+        store.account(&quiet).unwrap();
+        for _ in 0..1_000 {
+            let index = rng.next() % 20_000;
+            store.storage(&busy, &sieve_slot(index)).unwrap();
+        }
+        let before = store.stats().page_reads;
+        assert_eq!(store.storage(&quiet, &sieve_slot(round * 777)).unwrap(), sieve_value(round * 777 + 1));
+        reads += store.stats().page_reads - before;
+    }
+    assert!(reads <= 20, "{}", reads);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn saved_values_answer_without_reads_and_only_for_the_state_they_were_saved_at() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let image = crate::io::path(prefix.as_slice(), b".values");
+    let image = std::str::from_utf8(&image[0..image.len() - 1]).unwrap().to_string();
+    let mut rng = Rng(0x5a1e);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 8_192;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = [0x4fu8; 20];
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let writes: Vec<(u64, u64)> = (0..40_000u64).map(|index| (index, index + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    sieve_check(&mut store, &address, &model, 41_000);
+    let reopen = |store: Store| {
+        drop(store);
+        Store::open(prefix.as_slice(), config).unwrap()
+    };
+
+    let (accounts, slots) = store.save_values().unwrap();
+    assert!(accounts == 1 && slots > 35_000);
+    let whole = std::fs::read(&image).unwrap();
+    let mut store = reopen(store);
+    assert_eq!(store.restore_values().unwrap(), (accounts, slots));
+    assert_eq!(std::fs::metadata(&image).unwrap().len(), 0);
+    let before = store.stats();
+    sieve_check(&mut store, &address, &model, 1_000);
+    assert!(store.stats().hot_slot_hits - before.hot_slot_hits > 900);
+
+    let mut torn = whole.clone();
+    let last = torn.len() - 100;
+    torn[last] ^= 1;
+    std::fs::write(&image, &torn).unwrap();
+    let mut store = reopen(store);
+    let (kept, partial) = store.restore_values().unwrap();
+    assert!(kept == accounts && partial > 0 && partial < slots);
+    sieve_check(&mut store, &address, &model, 41_000);
+
+    for at in [8usize, 20, 50] {
+        torn = whole.clone();
+        torn[at] ^= 1;
+        std::fs::write(&image, &torn).unwrap();
+        store = reopen(store);
+        assert_eq!(store.restore_values().unwrap(), (0, 0));
+    }
+
+    std::fs::write(&image, &whole).unwrap();
+    sieve_commit(&mut store, 2, &address, &mut rng, &[(7, 1_000_000)], &mut model);
+    let mut store = reopen(store);
+    assert_eq!(store.restore_values().unwrap(), (0, 0));
+    sieve_check(&mut store, &address, &model, 1_000);
     drop(store);
     remove_files(prefix.as_slice());
 }

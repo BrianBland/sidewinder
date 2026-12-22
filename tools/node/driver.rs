@@ -495,12 +495,13 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     GenesisStart { chain: Box::leak(Box::new(config)), header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace) -> CoilRun {
     let mut config = coil::Config::new();
     config.checkpoint_pace = pace;
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
+    (config.hot_account_sets, config.hot_slot_sets) = coil::hot::HotCache::sets_within(value_mb << 20);
     if checkpoint_pages > 0 {
         config.checkpoint_dirty_pages = checkpoint_pages;
     }
@@ -536,6 +537,9 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
                 rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot")
             }
         });
+        let began = now_ns();
+        let values = store.restore_values().expect("coil values");
+        println!("I\tvalues_restored\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - began) / 1_000_000);
         let began = now_ns();
         let warmed = store.prewarm(&manifest[..manifest.len().min(WARM_FIRST)]).expect("coil prewarm");
         let warm_report = (manifest.len(), warmed, (now_ns() - began) / 1_000_000);
@@ -1833,6 +1837,7 @@ fn main() {
     let mut sync_checkpoints = false;
     let mut keepalive_ms: u64 = 0;
     let mut sieve_mb: usize = 0;
+    let mut value_mb: usize = 256;
     let mut sieve_step: usize = 16;
     let mut scrub_pages: u64 = 0;
     let mut fetch_ahead: u64 = 16384;
@@ -1924,6 +1929,7 @@ fn main() {
             "--miss-trace" => miss_trace = value(),
             "--sync-checkpoints" => sync_checkpoints = true,
             "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
+            "--value-mb" => value_mb = value().parse().expect("value mb"),
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
@@ -1994,7 +2000,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth });
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth });
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -2609,6 +2615,9 @@ fn main() {
         let sieve_began = now_ns();
         let sieve_saved = run.store.save_sieve().expect("coil sieve save");
         println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
+        let values_began = now_ns();
+        let values = run.store.save_values().expect("coil values save");
+        println!("F\tvalues_saved\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - values_began) / 1_000_000);
         if let Some(scrubber) = run.scrubber.as_mut() {
             let findings = scrubber.drain();
             scrub_confirm(run, findings);

@@ -335,7 +335,7 @@ pub fn prewarm_store<N: NativeSet + Sync>(store: &mut Store, chain: &ChainConfig
             store.warm_account(&account.address, &account.key, account.value);
         }
         for slot in warmed.slots.iter() {
-            store.warm_slot(&slot.address, &slot.slot, &slot.account_key, &slot.slot_key, slot.value);
+            store.warm_slot(&slot.address, &slot.slot, slot.value);
         }
         let mut codes = 0u64;
         for hash in warmed.missing_codes.iter() {

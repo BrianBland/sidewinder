@@ -694,7 +694,7 @@ fn prewarm_reads_pre_block_state_and_warms_only_absent_hot_entries() {
     }
     for slot in warmed.slots.iter() {
         let value = if slot.slot == held_bytes { truth.add(U256::ONE) } else { slot.value };
-        store.warm_slot(&slot.address, &slot.slot, &slot.account_key, &slot.slot_key, value);
+        store.warm_slot(&slot.address, &slot.slot, value);
     }
     let before = store.stats();
     for slot in read_slots.iter() {
