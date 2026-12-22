@@ -6,7 +6,7 @@ import sys
 import time
 import urllib.request
 
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 ANVIL = os.path.expanduser("~/.foundry/bin/anvil")
 ANVIL_PORT = 18999
 ANVIL_RPC = "http://127.0.0.1:%d" % ANVIL_PORT

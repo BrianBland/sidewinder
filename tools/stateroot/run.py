@@ -8,8 +8,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_STATEROOT_DIR", "/tmp/sw-stateroot")
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
-DB = os.environ.get("SW_RETH_MDBX", os.path.expanduser("~/eth/base/reth-data/db/mdbx.dat"))
+RPC = os.environ.get("SW_BASE_RPC", "")
+DB = os.environ.get("SW_RETH_MDBX", "")
 
 
 def deps_of(name):
@@ -60,6 +60,8 @@ def build():
 
 
 def rpc(method, params):
+    if not RPC:
+        sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(RPC, body, {"content-type": "application/json"})
     return json.load(urllib.request.urlopen(request, timeout=30))["result"]
@@ -80,6 +82,8 @@ def main():
         block = int(arguments[at + 1])
         del arguments[at:at + 2]
     binary = build()
+    if not DB:
+        sys.exit("stateroot: set SW_RETH_MDBX to db/mdbx.dat of a synced Base reth node")
     if block is None:
         block = hashing_block()
     header = rpc("eth_getBlockByNumber", [hex(block), False])

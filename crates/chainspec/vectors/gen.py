@@ -3,7 +3,7 @@
 Writes crates/chainspec/src/vectors.rs. Nothing here is typed from memory.
 
 Constants are parsed at run time out of the official Base node checkout
-(BASE_REPO, default ~/eth/base/base; last generated at commit
+(BASE_REPO; last generated at commit
 9b2ddd64ae9bf68507e2f52aad1eb98b38e0bb50, upstream/main; first ported from v1.7.0, 0558628):
 
   crates/common/chains/src/config.rs           MAINNET / SEPOLIA ChainConfig literals,
@@ -27,7 +27,7 @@ Constants are parsed at run time out of the official Base node checkout
   crates/consensus/derive/src/attributes/stateful.rs   Denim activation gas limit / denominator scaling
   alloy-eips 2.5.0 src/eip1559/helpers.rs      calc_next_block_base_fee
 
-Chain data comes from the local Base mainnet node (RPC, default http://localhost:18545):
+Chain data comes from a Base mainnet node (SW_BASE_RPC):
 eth_getBlockByNumber over fixed block ranges. Each base fee case is a real parent header
 and the real child's baseFeePerGas. Each Denim case is a real block number with its header
 timestamp and the BaseTime deposit calldata (tx[1]).
@@ -43,8 +43,8 @@ import subprocess
 import sys
 import urllib.request
 
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
-RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "vectors.rs")
 
 FORKS = [

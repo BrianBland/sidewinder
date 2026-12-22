@@ -3,7 +3,7 @@
 # Emits crates/mdbx/src/vectors.rs.
 #
 # Database fixture. The writer is libmdbx itself: mkdb.c (next to this file) is compiled
-# against the amalgamated mdbx.c that reth vendors (MDBX_SRC, default below, v0.13.12) and
+# against the amalgamated mdbx.c that reth vendors (MDBX_SRC, v0.13.12) and
 # replays the put/del/commit script produced by build_script(). The expected table contents
 # are tracked here in plain Python dicts and sorted with Python's bytes ordering, so the
 # reader in the crate is compared against libmdbx's writer and an independent model.
@@ -22,7 +22,7 @@
 #   CAPTURED_*     raw values read from the local Base mainnet reth datadir (mdbx txnid
 #                  79806570, 2026-12-18) with this crate, and compared at capture time with
 #                  eth_getBalance / eth_getTransactionCount / eth_getStorageAt / eth_getCode
-#                  on http://localhost:18545 for dormant accounts and slots. Captured bytecodes
+#                  on the same node for dormant accounts and slots. Captured bytecodes
 #                  are re-checked here with web3_sha3 when the RPC is reachable.
 
 import hashlib
@@ -36,12 +36,12 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
-MDBX_SRC = os.path.expanduser(os.environ.get(
-    "MDBX_SRC", "~/reth/crates/storage/libmdbx-rs/mdbx-sys/libmdbx"))
+MDBX_SRC = os.path.expanduser(os.environ.get("MDBX_SRC") or sys.exit(
+    "set MDBX_SRC to crates/storage/libmdbx-rs/mdbx-sys/libmdbx of a reth checkout"))
 RETH_CODECS_SRC = os.environ.get(
     "RETH_CODECS_SRC",
     os.path.expanduser("~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/reth-codecs-0.8.2"))
-RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC", "")
 PAGE_SIZE = 512
 DUPSORT = 0x04
 DUPFIXED = 0x10
@@ -362,6 +362,10 @@ CAPTURED_HEADER_NUMBERS = [
 
 
 def check_captured_with_rpc():
+    if not RPC:
+        sys.stderr.write("warning: SW_BASE_RPC is not set, captured vectors not re-checked\n")
+        return
+
     def call(method, params):
         request = urllib.request.Request(
             RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),

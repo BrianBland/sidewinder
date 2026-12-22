@@ -9,9 +9,7 @@ import sys
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
-default_fixtures = os.environ.get(
-    "EEST_FIXTURES", os.path.expanduser("~/work/eest-fixtures/v5.4.0-develop/fixtures/state_tests")
-)
+default_fixtures = os.environ.get("EEST_FIXTURES", "")
 default_work = os.environ.get("SW_EEST_DIR", "/tmp/sw-eest")
 default_out = os.environ.get("SW_EEST_OUT", "/tmp/sw-eest-out")
 
@@ -115,7 +113,7 @@ def run_file(driver, path, extra, timeout):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--fixtures", default=default_fixtures)
+    parser.add_argument("--fixtures", default=default_fixtures, required=not default_fixtures)
     parser.add_argument("--work", default=default_work)
     parser.add_argument("--out", default=default_out)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)

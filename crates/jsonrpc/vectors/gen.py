@@ -2,10 +2,11 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 BASE_CLIENT_SOURCE = os.path.join(BASE_REPO, "crates/common/network/src/engine.rs")
 BASE_SERVER_SOURCE = os.path.join(BASE_REPO, "crates/execution/rpc/src/engine.rs")
 MESSAGES = {-32700: "Parse error", -32600: "Invalid Request", -32601: "Method not found", -32602: "Invalid params", -32603: "Internal error"}

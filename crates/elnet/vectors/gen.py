@@ -1,12 +1,13 @@
 import json
 import os
+import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 FIXTURE = os.environ.get("SW_FIXTURE", os.path.join(REPO, "fixtures", "large", "b71990000.jsonl"))
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
-RPC = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 FIRST = 71990001
 LAST = 71990012
 

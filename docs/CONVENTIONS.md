@@ -61,7 +61,22 @@ Wave A code must also be valid Rust. Before reporting, copy the crate (and the c
 - Cover adversarial inputs for decoders: truncation, non-canonical encodings, oversized lengths.
 - Vector tables: emit bytes as `b"..."` hex in `&[u8]` fields (never `&str`), each literal or static at most 65,536 bytes (chunk larger ones as `&[&[u8]]`); large `&str` tables fail to prove.
 - `tools/rattle_green.txt` lists crates that build, prove and pass tests under Rattle; the gate builds and tests them. A green crate must stay green.
-- No absolute home paths in tracked files (the gate rejects `/home/<user>`). Local sources go behind env vars with `os.path.expanduser("~/...")` defaults; cite sources as `~/...` or by crate name and version.
+- No absolute home paths in tracked files (the gate rejects `/home/<user>`), and no default that fits only one machine. Local sources go behind the environment variables below, with no default; a script that needs one says which and stops. Cite sources by project and path, or by crate name and version.
+
+| Variable | What it points to |
+|---|---|
+| `SW_BASE_RPC` | JSON-RPC URL of a Base mainnet node, read as an oracle |
+| `SW_L1_RPC`, `SW_L1_BEACON` | an Ethereum mainnet execution node and beacon node |
+| `BASE_REPO` | a checkout of base/base, read by the generators |
+| `SW_BASE_CHAINS` | `crates/common/chains/src/config.rs` of that checkout, read by the tools for execution-layer bootnodes |
+| `SW_BASE_COMPOSE` | optional: any file that lists `enode://` URLs of peers to dial first |
+| `EEST_FIXTURES` | the `state_tests` directory of an execution-spec-tests release |
+| `SW_RETH_DATA`, `SW_RETH_MDBX` | the data directory of a synced Base reth node, and its `db/mdbx.dat` |
+| `SW_COIL_DIR` | where `tools/import` writes snapshots |
+| `MDBX_SRC` | the libmdbx source that reth vendors, for the `mdbx` generator |
+| `RATTLE_DIR` | the Rattle checkout that `toolchain/setup.sh` creates or updates |
+
+Build and scratch directories default to `/tmp/sw-*` and have their own variables (`SW_RUSTC_DIR`, `SW_NODE_DIR`, `SW_EEST_DIR`, `SW_FUZZ_DIR` and so on).
 
 ## Performance-shaped APIs (even in wave A)
 

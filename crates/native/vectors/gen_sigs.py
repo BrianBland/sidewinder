@@ -3,7 +3,7 @@ import re
 import subprocess
 import sys
 
-BASE = os.environ.get("BASE_REPO", os.path.expanduser("~/eth/base/base"))
+BASE = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 COMMON = os.path.join(BASE, "crates", "common")
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "sigs.rs")
 

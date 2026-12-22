@@ -4,12 +4,13 @@ import json
 import os
 import random
 import struct
+import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
-STATIC = os.path.expanduser(os.environ.get("SIDEWINDER_STATIC_FILES", "~/eth/base/reth-data/static_files"))
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
+STATIC = os.path.expanduser(os.environ.get("SW_RETH_DATA") or sys.exit("set SW_RETH_DATA to the data directory of a synced Base reth node")) + "/static_files"
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 BLOCKS_PER_FILE = 500000
 
 KINDS = ["headers", "transactions", "receipts", "transaction-senders"]

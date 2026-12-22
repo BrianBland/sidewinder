@@ -75,7 +75,7 @@ Block-STM: `execution_index`, `validation_index`, `active`, per-tx `Status { Rea
 - Threads are spawned per block. No pinning, no spinning, a condvar `notify_all` on every scheduler step.
 
 ## Measured
-rustc release stand-in. The host was shared and overloaded for every run (load average 140 to 450 on 32 cores), so parallel wall times are pessimistic and noisy. Per-block best-of-K.
+rustc release stand-in. The host was shared and overloaded for every run, so parallel wall times are pessimistic and noisy. Per-block best-of-K.
 
 Replay, `tools/replay/replay.py --from 71988786 --to 71990672 --offline --parallel N` (1887 blocks, 61477 txs; serial and parallel output compared as text in the driver, serial compared with mainnet receipts):
 
@@ -87,7 +87,7 @@ Replay, `tools/replay/replay.py --from 71988786 --to 71990672 --offline --parall
 | 16 | 2 | 1887/1887 | 5514 / 25806 | 3110 / 25091 | 1.46x | 1.403 | 0.305 | 0.182 | 0 |
 | 31 | 2 | 1887/1887 | 4872 / 20566 | 2652 / 12599 | 1.77x | 1.487 | 0.354 | 0.241 | 0 |
 
-The 4-worker row was re-measured at host load 115 to 140 (two replay jobs); every row was taken on a loaded host. Serial time includes sender recovery, which the parallel path spreads over the workers. Speedup does not grow past 8 workers: aborts and suspensions rise with the worker count and the blocks are small (33 txs on average).
+The 4-worker row was re-measured with two replay jobs running; every row was taken on a loaded host. Serial time includes sender recovery, which the parallel path spreads over the workers. Speedup does not grow past 8 workers: aborts and suspensions rise with the worker count and the blocks are small (33 txs on average).
 
 Abort causes at 8 workers: 99.9% contract storage or balance, 0.1% B-20 tokens, none on fee vaults. Share of aborts by account: `d201895832661482f3f0ac2300a5bf47d88bd34c` 17.2% (balance + code fields: value transfers into one contract), `e844701934d9c6085b292e428f41b911cc0b3872` 9.2%, WETH `4200..0006` 6.9%, `61040e143a77f165ba44543af4a079f2c809d14b` 5.1%, `66c4aa1fa656240acf941779272b6ba29038b432` 5.0% (slot 2), USDC `833589fc..2913` 4.8%. Slots 0, 2 and 6 of pool contracts lead the per-location list.
 
@@ -99,7 +99,7 @@ Builder, `tools/poolsim/run.py --from 71989000 --to 71989040 --all-visible --loo
 | 1 worker | 37.4 / 141.7 | 39.9 / 156.5 | 17.2 | 146 | 0.55 | 0 |
 | 8 workers | 106.5 / 469.8 | 108.2 / 501.5 | 38.8 | 146 | 0.55 | 0.197 |
 
-The builder path is correct and currently slower than serial. With one worker the speculate-then-commit path costs 1.3x serial. With eight, on a host at load 300 to 450, the speculate stage alone took longer than the whole serial build; candidates from ten blocks contain long same-sender nonce chains, which run as abort chains with a condvar wake per step. 100% fill was not measured.
+The builder path is correct and currently slower than serial. With one worker the speculate-then-commit path costs 1.3x serial. With eight, on an overloaded host, the speculate stage alone took longer than the whole serial build; candidates from ten blocks contain long same-sender nonce chains, which run as abort chains with a condvar wake per step. 100% fill was not measured.
 
 ## Open
 1. Wake latency: every scheduler step does `notify_all`. Spin-then-futex, wake-one, and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.

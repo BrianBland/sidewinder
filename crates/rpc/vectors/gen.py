@@ -5,12 +5,13 @@ import http.client
 import json
 import os
 import re
+import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
-BASE_RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
+BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 BASE_SERVER_SOURCE = os.path.join(BASE_REPO, "crates/execution/rpc/src/engine.rs")
 BLOCK = 11792527
 NOW = 1797638400

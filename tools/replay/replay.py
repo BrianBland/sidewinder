@@ -11,7 +11,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC", "")
 WORK = os.environ.get("SW_REPLAY_DIR", "/tmp/sw-replay")
 LARGE = os.path.join(ROOT, "fixtures", "large")
 PRESTATE = os.environ.get("SW_PRESTATE_DIR", os.path.join(LARGE, "prestate"))
@@ -172,6 +172,8 @@ def stage_blocks():
 
 
 def rpc_batch(calls):
+    if not RPC:
+        sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
     results = []
     for start in range(0, len(calls), BATCH):
         chunk = calls[start:start + BATCH]

@@ -1,16 +1,16 @@
 # sidewinder
 
-A zero-dependency Base node and block builder written in Rattle, built to be the fastest Base block builder in existence.
+A zero-dependency Base node and block builder in Rattle's Rust dialect. The aim is the fastest Base block builder; say only what a measurement in this repository shows.
 
 ## Non-negotiable rules
 
 1. **Trunk only.** Commit and push directly to `main`. Never open pull requests and never create long-lived branches. Local throwaway branches and worktrees for experiments are fine; only `main` is ever pushed.
 2. **Every pushed commit works.** Before `git push`, the commit must build and pass the gates in [Verification before push](#verification-before-push). A red `main` is the worst possible state; if one slips through, fix forward immediately.
 3. **Zero dependencies.** No third-party code in the node. The only external inputs are the Rattle toolchain (pinned in `toolchain/RATTLE_COMMIT`), the Linux kernel ABI, and, while unavoidable, the libc/Rust image that Rattle's FFI links. Every algorithm (keccak, secp256k1, BN254, BLS12-381, KZG, brotli, snappy, RLP, trie, EVM, devp2p, libp2p, JSON-RPC, HTTP) is implemented here.
-4. **No comments in code.** Code is written for machine readers. Names carry meaning. Rationale lives in `docs/` and the private dev log, never in source files. Rattle contracts (`requires`/`ensures`) and AnTT specs are not comments; write them generously.
+4. **No comments in code.** Names carry meaning. Rationale lives in `docs/`, never in source files. Rattle contracts (`requires`/`ensures`) and AnTT specs are not comments; write them generously.
 5. **Prove as much as possible.** Crates are proved by default (`rattle_library` with proofs on). A crate may be `proved = False` only if it is FFI glue, JIT-generated code plumbing, or an explicitly time-boxed prototype listed in `docs/UNPROVED.md` with the reason and an exit plan. Never weaken a contract, add `requires` or axioms to make a proof pass.
 6. **No tautological tests.** A test must be able to fail for a real bug: differential tests against the reference node or official vectors, round-trips through independent implementations, regression fixtures from mainnet. Do not test that a constructor constructs or that a getter gets. Where a proof states the property, don't also test it.
-7. **Keep the dev log, privately.** Every work session appends to `DEVLOG.md` in the private notes repo (`$SIDEWINDER_NOTES`, default `../sidewinder-notes`, GitHub `BrianBland/sidewinder-notes`): what was tried, measurements with methodology, what worked, what failed and why, and crazy ideas. Prior-art research reports live there too, under `prior-art/`. **Never commit the dev log, prior-art reports or notes about other projects or private experiments to this repo.**
+7. **Working notes stay out of this repository.** Keep a log of each session outside it: what was tried, measurements with their method, what worked, what failed and why. **Never commit that log here, nor notes about other projects, private experiments or the machine you work on.** What is stated here must be true at the commit that states it and reproducible from it.
 
 ## Resuming work
 
@@ -18,17 +18,17 @@ Start every session by reading `docs/STATE.md`, a terse machine-oriented snapsho
 
 ## Verification before push
 
-Run `tools/gate.sh` from the repo root. It must exit 0. It builds every target with proofs, runs every test target, and runs the fast differential fixture suite. If you changed hot code, include a before/after measurement in the commit message and the private dev log.
+Run `tools/gate.sh` from the repo root. It must exit 0. With the Rattle toolchain installed it proves every crate in `tools/rattle_green.txt` and runs their tests; without it the gate says `stand-in mode` and proves nothing. It always builds and tests every crate with rustc, checks that the tools compile, and runs `tools/fixtures/*.sh`. The state tests run only when `EEST_FIXTURES` is set. If you changed hot code, include a before/after measurement of our own code in the commit message.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `crates/` | Rattle crates, one Bazel package each, with `src/`, `specs/`, `proofs/` |
+| `crates/` | Rattle crates, one Bazel package each: `src/`, and `vectors/` with the generator of the test vectors. Only `sys` has `proofs/` |
 | `tools/` | Dev tooling: gate script, fixture capture, replay, benchmark harnesses |
-| `fixtures/` | Small, committed mainnet/sepolia fixtures (large ones are fetched, never committed) |
+| `fixtures/large/` | Local data: captured blocks and downloaded test sets. Never committed |
 | `docs/` | Architecture, design notes, protocol notes, `UNPROVED.md` |
-| `toolchain/` | Pinned Rattle commit and setup script |
+| `toolchain/` | Pinned Rattle commit, our patch to it, and the setup script |
 
 ## Toolchain
 
@@ -38,7 +38,7 @@ Bazel (bazelisk) drives builds and proofs. `bazel run //crates/NAME:NAME.dev -- 
 
 ## Oracles
 
-A Base mainnet node runs locally (JSON-RPC `http://localhost:18545`), with Ethereum L1 at `http://localhost:8545` and a beacon node at `http://localhost:5052`. Use them read-only as reference oracles and fixture sources. Never send transactions through them, and never write to their data directories.
+Generators and some tools read a Base mainnet node, an Ethereum mainnet node and a beacon node as reference oracles and fixture sources. Their addresses come from the environment (`SW_BASE_RPC`, `SW_L1_RPC`, `SW_L1_BEACON`; docs/CONVENTIONS.md lists the other variables). Use them read-only. Never send transactions through them, and never write to their data directories.
 
 ## Working with subagents
 

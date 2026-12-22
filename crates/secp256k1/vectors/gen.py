@@ -12,7 +12,7 @@ CRATE = os.path.dirname(HERE)
 REPO = os.path.dirname(os.path.dirname(CRATE))
 FIXTURE = os.path.join(REPO, "fixtures", "large", "b71990000.jsonl")
 CAST = os.path.expanduser("~/.foundry/bin/cast")
-L1_RPC = "http://localhost:8545"
+L1_RPC = os.environ.get("SW_L1_RPC", "")
 
 P = 2**256 - 2**32 - 977
 N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -254,6 +254,8 @@ def precompile(inp):
 
 
 def l1_precompile(inp):
+    if not L1_RPC:
+        raise OSError("SW_L1_RPC is not set")
     body = json.dumps(
         {
             "jsonrpc": "2.0",

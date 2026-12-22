@@ -29,7 +29,7 @@ Facts about Rattle (commit in `toolchain/RATTLE_COMMIT`) that shape sidewinder's
 ## Verified asm instruction coverage (logic/assembly Mnemonics)
 
 - Present: vpaddq/vpsubq, vpmuludq (32×32→64), vpmullq, vpternlogq, vpsllq/vpsrlq/vpsllvq/vpsrlvq, vpermi2q/vpermt2q, vpshufb, vpcompress, vpopcntq, vplzcntq, vpblendm, vpcmp*, masks, vpdpbusd.
-- **Missing: `vprolq`/`vprorq`** (keccak rotates must be shift+shift+ternlog, 3 ops for 1) and **`vpmadd52luq`/`vpmadd52huq` (IFMA)**. So warpseal's 52-bit IFMA field arithmetic can't be expressed today.
+- **Missing: `vprolq`/`vprorq`** (keccak rotates must be shift+shift+ternlog, 3 ops for 1) and **`vpmadd52luq`/`vpmadd52huq` (IFMA)**. So 52-bit IFMA field arithmetic can't be expressed today.
 - Options: (a) 32-bit-limb Montgomery on vpmuludq: 8 lanes, roughly 2× the instructions of IFMA. (b) Extend the x86 model and the assembly logic with IFMA and rotates in a toolchain patch set. The semantics are small, but they grow the trusted model. Decide once (a) has numbers.
 - Portable `Simd<u64, N>` has `mul` (low 64 bits) and no mul-high. Inspect what O3 emits for masked-32-bit products before relying on it.
 

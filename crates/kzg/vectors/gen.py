@@ -6,7 +6,7 @@ Lagrange G1 points of the same file, compressed, in the order of a blob's elemen
 It loads the pure-Python BLS12-381 of crates/bls12_381/vectors/gen.py by path.
 With --check-rpc each precompile vector is sent as eth_call to 0x0a on the endpoint and the
 node answer must equal the expected one. Recorded run 2026-12-18: all vectors matched
-http://localhost:18545 (Base mainnet) and http://localhost:8545 (Ethereum L1).
+a Base mainnet node and an Ethereum mainnet node.
 
 Rules (revm-precompile-43.0.3/src/kzg_point_evaluation.rs and kzg_point_evaluation/blst.rs,
 EIP-4844):

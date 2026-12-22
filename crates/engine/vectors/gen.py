@@ -3,14 +3,15 @@ import hashlib
 import json
 import os
 import re
+import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 FIXTURE = os.path.join(REPO, "fixtures", "large", "b71990000.jsonl")
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
-BASE_RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
+BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 CARGO_REGISTRY = os.path.expanduser(os.environ.get("CARGO_REGISTRY_SRC", "~/.cargo/registry/src"))
 ALLOY_ENGINE = "alloy-rpc-types-engine-2.5.0"
 BASE_TYPES = os.path.join(BASE_REPO, "crates/common/rpc-types-engine/src")

@@ -4,17 +4,18 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 FIXTURE = os.path.join(REPO, "fixtures", "large", "b71990000.jsonl")
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
-BASE_RPC = "http://localhost:18545"
-L1_RPC = "http://localhost:8545"
-BEACON = "http://localhost:5052"
+BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+L1_RPC = os.environ.get("SW_L1_RPC") or sys.exit("set SW_L1_RPC to the JSON-RPC URL of an Ethereum mainnet node")
+BEACON = os.environ.get("SW_L1_BEACON") or sys.exit("set SW_L1_BEACON to the URL of an Ethereum beacon node")
 CAST = os.path.expanduser("~/.foundry/bin/cast")
-REFERENCE_ENVELOPE_SOURCE = os.path.join(os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base")), "crates/common/rpc-types-engine/src/envelope.rs")
+REFERENCE_ENVELOPE_SOURCE = os.path.join(os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base")), "crates/common/rpc-types-engine/src/envelope.rs")
 CHAIN_ID = 8453
 TEST_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 BASE_BLOCKS = [("V1", 1000), ("V2", 9101527), ("V3", 11792527), ("V4", 30008527), ("V4", 71990000)]

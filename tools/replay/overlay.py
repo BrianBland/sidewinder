@@ -7,7 +7,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DATA = os.environ.get("SW_RETH_DATA", os.path.expanduser("~/eth/base/reth-data"))
+DATA = os.environ.get("SW_RETH_DATA") or sys.exit("set SW_RETH_DATA to the data directory of a synced Base reth node")
 STATIC = os.path.join(DATA, "static_files")
 DEFAULT_OUT = os.path.join(ROOT, "fixtures", "large", "overlay.sqlite")
 BLOCKS_PER_FILE = 500000

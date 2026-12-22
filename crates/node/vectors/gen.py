@@ -3,7 +3,7 @@ import os
 import sys
 import urllib.request
 
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 NUMBER = 72131931
 here = os.path.dirname(os.path.abspath(__file__))
 

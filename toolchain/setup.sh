@@ -2,7 +2,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 commit="$(cat "$here/RATTLE_COMMIT")"
-dir="${RATTLE_DIR:-$HOME/work/rattle-fork}"
+dir="${RATTLE_DIR:?set RATTLE_DIR to the directory that holds, or will hold, the Rattle checkout}"
 if ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
   git clone https://github.com/anthropics/rattle.git "$dir"
 fi
@@ -15,6 +15,10 @@ patch_sum="$(sha256sum "$here/rattle-isa.patch" | cut -d' ' -f1)"
 stamp="$dir/.sidewinder-isa"
 rebuild=0
 if [ "$(cat "$stamp" 2>/dev/null)" != "$patch_sum" ]; then
+  if [ ! -e "$stamp" ] && [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+    echo "setup: $dir has changes that are not ours; give RATTLE_DIR a clean checkout" >&2
+    exit 1
+  fi
   git -C "$dir" checkout -- .
   git -C "$dir" apply "$here/rattle-isa.patch"
   echo "$patch_sum" > "$stamp"

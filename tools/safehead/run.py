@@ -40,9 +40,9 @@ def build(work):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", default=os.environ.get("SW_SAFEHEAD_DIR", "/tmp/sw-safehead"))
-    parser.add_argument("--rpc", default=elnet.default_rpc)
-    parser.add_argument("--l1", default=os.environ.get("SW_L1_RPC", "http://127.0.0.1:8545"))
-    parser.add_argument("--beacon", default=os.environ.get("SW_L1_BEACON", "http://127.0.0.1:5052"))
+    parser.add_argument("--rpc", default=elnet.default_rpc, required=not elnet.default_rpc)
+    parser.add_argument("--l1", default=os.environ.get("SW_L1_RPC"), required="SW_L1_RPC" not in os.environ)
+    parser.add_argument("--beacon", default=os.environ.get("SW_L1_BEACON"), required="SW_L1_BEACON" not in os.environ)
     parser.add_argument("--count", type=int, default=9000)
     parser.add_argument("--back", type=int, default=0)
     parser.add_argument("--seconds", type=int, default=600)
@@ -56,10 +56,13 @@ def main():
     head = block(hex(last))
     command = [driver, "--first", str(last - args.count + 1), "--last", str(last), "--anchor", head["hash"], "--timestamp", str(int(head["timestamp"], 16)),
                "--seconds", str(args.seconds), "--l1", args.l1, "--beacon", args.beacon]
+    peers = len(command)
     for enode in elnet.chain_bootnodes(elnet.default_chains, False):
         command += ["--bootnode", enode]
     for enode in elnet.trusted_peers(elnet.default_compose):
         command += ["--peer", enode]
+    if len(command) == peers:
+        sys.exit("safehead: no peers; set SW_BASE_CHAINS to crates/common/chains/src/config.rs of a base/base checkout")
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     wrong, checked, behind = 0, 0, []
     for line in process.stdout:

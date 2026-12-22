@@ -2,8 +2,8 @@
 
 Writes crates/l1fee/src/vectors.rs. Nothing here is typed from memory.
 
-Semantics and constants are those of the official Base node checkout (BASE_REPO, default
-~/eth/base/base; first ported from v1.7.0 0558628, last generated at upstream/main
+Semantics and constants are those of the official Base node checkout (BASE_REPO;
+first ported from v1.7.0 0558628, last generated at upstream/main
 9b2ddd64ae9bf68507e2f52aad1eb98b38e0bb50):
 
   crates/common/l1-fees/src/params.rs        L1FeeParams: data_gas, calculate_tx_l1_cost_{bedrock,
@@ -28,9 +28,9 @@ Chain data:
   file is absent): every non-deposit transaction with its receipt. Transactions longer than
   FIXTURE_TX_MAX_LEN bytes are emitted as their FastLZ length (LARGE_TX_CASES), which is all the
   Fjord formulas read, to keep the generated source small.
-  Local Base mainnet node (BASE_RPC, default http://localhost:18545): eth_getBlockByNumber,
+  A Base mainnet node (SW_BASE_RPC): eth_getBlockByNumber,
   eth_getBlockReceipts, eth_getRawTransactionByHash for older blocks of every fee era.
-  Local Ethereum node (L1_RPC, default http://localhost:8545): eth_getBlockByNumber, to confirm the
+  An Ethereum mainnet node (SW_L1_RPC): eth_getBlockByNumber, to confirm the
   L1 number, hash, timestamp and base fee that each L1-info deposit carries. That node prunes old
   history, so only the deposits whose L1 block it still serves are confirmed (at least the fixture's).
 
@@ -48,9 +48,9 @@ import subprocess
 import sys
 import urllib.request
 
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
-RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
-L1_RPC = os.environ.get("L1_RPC", "http://localhost:8545")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+L1_RPC = os.environ.get("SW_L1_RPC") or sys.exit("set SW_L1_RPC to the JSON-RPC URL of an Ethereum mainnet node")
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
 FIXTURE = os.path.join(HERE, "..", "..", "..", "fixtures", "large", "b71990000.jsonl")

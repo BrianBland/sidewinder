@@ -28,7 +28,7 @@ def block(url, n, prestate):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--rpc", default="http://localhost:18545")
+    p.add_argument("--rpc", default=os.environ.get("SW_BASE_RPC"), required="SW_BASE_RPC" not in os.environ)
     p.add_argument("--start", type=int, required=True)
     p.add_argument("--count", type=int, default=1)
     p.add_argument("--prestate", action="store_true")

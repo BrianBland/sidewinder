@@ -5,7 +5,7 @@ import subprocess
 import sys
 import urllib.request
 
-RPC = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIGS = os.path.join(os.path.dirname(HERE), "src", "sigs.rs")
 OUT = os.path.join(os.path.dirname(HERE), "src", "vectors.rs")

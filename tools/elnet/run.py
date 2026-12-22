@@ -12,10 +12,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
 default_work = os.environ.get("SW_ELNET_DIR", "/tmp/sw-elnet")
-default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
-default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
+default_rpc = os.environ.get("SW_BASE_RPC", "")
+default_chains = os.environ.get("SW_BASE_CHAINS", "")
 sepolia_rpc = os.environ.get("SW_BASE_SEPOLIA_RPC", "https://sepolia.base.org")
-default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
+default_compose = os.environ.get("SW_BASE_COMPOSE", "")
 
 
 def deps_of(name):
@@ -165,6 +165,10 @@ def main():
     args = parser.parse_args()
     if args.sepolia and args.rpc == default_rpc:
         args.rpc = sepolia_rpc
+    if not args.rpc:
+        sys.exit("elnet: pass --rpc or set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+    if not args.no_bootnodes and not os.path.exists(args.chains):
+        sys.exit("elnet: pass --chains or set SW_BASE_CHAINS to crates/common/chains/src/config.rs of a base/base checkout, or pass --no-bootnodes")
     driver = build(args.work)
     head = call(args.rpc, "eth_getBlockByNumber", ["latest", False])
     head_number = int(head["number"], 16)

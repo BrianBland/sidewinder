@@ -2,9 +2,7 @@ import json
 import os
 import sys
 
-FIXTURES = os.environ.get(
-    "EEST_FIXTURES", os.path.expanduser("~/work/eest-fixtures/v5.4.0-develop/fixtures/state_tests")
-)
+FIXTURES = os.environ.get("EEST_FIXTURES") or sys.exit("set EEST_FIXTURES to the state_tests directory of execution-spec-tests v5.4.0")
 RELEASE = "ethereum/execution-spec-tests v5.4.0 fixtures_develop.tar.gz"
 FORKS = ["Cancun", "Prague", "Osaka"]
 TX_BYTES_LIMIT = 2048

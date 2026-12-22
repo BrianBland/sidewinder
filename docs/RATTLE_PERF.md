@@ -4,7 +4,7 @@ Machine-oriented record of what the Rattle compiler (commit in `toolchain/RATTLE
 
 ## Method
 
-- Host: Zen 5, 16C/32T, Linux 7.2. The host was under heavy unrelated load for the whole session (load average 30 to 190), so every number is a minimum: each harness takes 201 or 301 samples of 1 to 4 ms, each binary ran 8 times interleaved with the others, pinned to one core, and the table reports the least sample (ns per operation). Minima were stable to about 1% across Rattle build modes; medians were not and are omitted. Treat differences under 3% as noise.
+- Host: one x86-64 machine with AVX-512. It was under heavy unrelated load for the whole session, so every number is a minimum: each harness takes 201 or 301 samples of 1 to 4 ms, each binary ran 8 times interleaved with the others, pinned to one core, and the table reports the least sample (ns per operation). Minima were stable to about 1% across Rattle build modes; medians were not and are omitted. Treat differences under 3% as noise.
 - Timer: `std::time::Instant` (Rattle and rustc), `clock_gettime(CLOCK_MONOTONIC)` (C).
 - Rattle modes: `o3+wp` = `rattle_binary(proved = False, o3 = True, whole_program = True)`; `proved` = `rattle_binary(o3 = True, whole_program = True)` (verdict build); `dev` = `proved = False` with no level.
 - rustc 1.99.1 stand-in: same sources as path crates, `opt-level=3, lto="fat", codegen-units=1, panic="abort"`; `native` adds `-C target-cpu=native`; `checked` adds `overflow-checks = true`.
@@ -52,7 +52,7 @@ Derived: scalar keccak-f1600 is 6.06 M permutations/s under Rattle against 5.81 
 
 The `chi8` loop is a store-to-load chain through one 64-byte buffer, so it measures latency plus call overhead and not SIMD throughput. It shows that a seven-instruction `asm fn` cannot pay for itself.
 
-Compile and proof times (seconds, one action each, 12 proof threads, least of two measurements; the second, at load 160, was 2x to 3x higher):
+Compile and proof times (seconds, one action each, 12 proof threads, least of two measurements; the second, on a busier host, was 2x to 3x higher):
 
 | Crate | lines (src) | bodies/interface/object | contracts | theorem | theorem of `.tests` |
 |---|---|---|---|---|---|
@@ -130,7 +130,7 @@ Overhead is about 1.2 ns per call over a direct C call (2.15 against 0.98), whic
 
 ## Recommendations
 
-1. Batch keccak: write keccak-f1600 x8 as one `asm fn` over `&mut [u64; 200]` (or a `#[repr(C)]` struct of `u64x8`), with `vpternlogq 0x96` for theta's three-way xor, `vpternlogq 0xd2` for chi, and rotates as `vpsllq` + `vpsrlq` + `vporq` (no `vprolq` in the model). The 25 lanes and the temporaries fit in the 32 `zmm` registers. Do not write it with `Simd<u64, 8>`: that buys 1.13x over scalar. Make it a loop over rounds with a label and a round-constant table argument, so the proof is one round plus induction and not a 2500-instruction straight line. Granularity must be the whole permutation or more; a per-step `asm fn` loses to scalar. `vprolq` is now in the model (toolchain/rattle-isa.patch). The rustc build already has the x8 kernel via `core::arch` (`crates/keccak/src/wide.rs`, rustc-only module; Rattle builds `narrow.rs`, scalar): Zen 5, 39.6 ns/hash up to 135 B, 197 ns at 532 B, 4.5-6.8x scalar; `keccak256_many` sorts each 64-input chunk by block count before grouping. 2000 mainnet blocks: root+commit 17 s -> 13 s.
+1. Batch keccak: write keccak-f1600 x8 as one `asm fn` over `&mut [u64; 200]` (or a `#[repr(C)]` struct of `u64x8`), with `vpternlogq 0x96` for theta's three-way xor, `vpternlogq 0xd2` for chi, and rotates as `vpsllq` + `vpsrlq` + `vporq` (no `vprolq` in the model). The 25 lanes and the temporaries fit in the 32 `zmm` registers. Do not write it with `Simd<u64, 8>`: that buys 1.13x over scalar. Make it a loop over rounds with a label and a round-constant table argument, so the proof is one round plus induction and not a 2500-instruction straight line. Granularity must be the whole permutation or more; a per-step `asm fn` loses to scalar. `vprolq` is now in the model (toolchain/rattle-isa.patch). The rustc build already has the x8 kernel via `core::arch` (`crates/keccak/src/wide.rs`, rustc-only module; Rattle builds `narrow.rs`, scalar): 39.6 ns/hash up to 135 B, 197 ns at 532 B, 4.5-6.8x scalar; `keccak256_many` sorts each 64-input chunk by block count before grouping. 2000 mainnet blocks: root+commit 17 s -> 13 s.
 2. Scalar keccak needs no work: Rattle already beats rustc native. One state is 165 ns; the absorb path adds about 4%.
 3. `crates/secp256k1/src/limbs.rs::sbb`: replace the u128 `wrapping_sub` idiom with `borrowing_sub` (40 to 26 instructions per 4-limb subtract). Same for any borrow chain elsewhere. Keep `carrying_add`, `carrying_mul_add` and the u128 mac as they are.
 4. Put `#[inline(always)]` on limb helpers and `reduce_wide`-class functions (13% on recover). Check the symbol table afterwards; a missing symbol means it inlined.

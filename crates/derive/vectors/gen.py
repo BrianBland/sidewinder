@@ -4,7 +4,7 @@ Writes crates/derive/src/upgrade_code.rs and crates/derive/src/vectors.rs.
 
 Sources (nothing here is typed from memory):
 
-  BASE_REPO (default ~/eth/base/base, generated at 9b2ddd64ae9b)
+  BASE_REPO (a checkout of base/base, generated at 9b2ddd64ae9b)
     crates/consensus/upgrades/src/bytecode/*.hex      deployment bytecode of the upgrade deposits
     crates/consensus/protocol/src/batch/testdata/raw_batch.hex   a raw span batch of the reference tests
   crates/chainspec/src/config.rs                      Base mainnet addresses and activation times
@@ -14,10 +14,10 @@ Sources (nothing here is typed from memory):
   BASE_REPO crates/consensus/upgrades/src/{ecotone,fjord,isthmus,jovian}.rs
                                                       UPGRADE_TX_COUNT, used only to tell user deposits
                                                       from upgrade deposits in an activation block
-  L1_RPC (default http://localhost:8545)              Ethereum mainnet headers, receipts, batcher txs
-  BEACON (default http://localhost:5052)              blob sidecars, and execution payload headers of
+  SW_L1_RPC                                           Ethereum mainnet headers, receipts, batcher txs
+  SW_L1_BEACON                                        blob sidecars, and execution payload headers of
                                                       L1 blocks the execution node has pruned
-  BASE_RPC (default http://localhost:18545)           Base mainnet blocks and raw deposit transactions
+  SW_BASE_RPC                                         Base mainnet blocks and raw deposit transactions
 
 Every expectation is data served by the Base node (header fields, transactionsRoot, transaction
 hashes, raw deposit transactions) except:
@@ -66,10 +66,10 @@ import urllib.error
 import urllib.request
 import zlib
 
-BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO", "~/eth/base/base"))
-BASE_RPC = os.environ.get("BASE_RPC", "http://localhost:18545")
-L1_RPC = os.environ.get("L1_RPC", "http://localhost:8545")
-BEACON = os.environ.get("BEACON", "http://localhost:5052")
+BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
+BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
+L1_RPC = os.environ.get("SW_L1_RPC") or sys.exit("set SW_L1_RPC to the JSON-RPC URL of an Ethereum mainnet node")
+BEACON = os.environ.get("SW_L1_BEACON") or sys.exit("set SW_L1_BEACON to the URL of an Ethereum beacon node")
 REFCHECK_DIR = os.path.expanduser(os.environ.get("SW_DERIVE_REFCHECK_DIR", "/tmp/sw-derive-refcheck"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 LONG_PART_CHARACTERS = 60000

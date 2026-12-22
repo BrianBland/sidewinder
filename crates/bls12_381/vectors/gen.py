@@ -5,19 +5,19 @@ Writes src/constants.rs (field, curve, isogeny, gas constants in Montgomery form
 and src/vectors.rs (test vectors, cfg(test) through the mod declaration).
 With --check-rpc every precompile vector is also sent as eth_call to the given
 JSON-RPC endpoints (read only) and the node answer must equal the pure-Python
-answer. Recorded run 2026-12-18: all vectors matched http://localhost:18545
-(Base mainnet, base/base 0558628) and http://localhost:8545 (Ethereum L1).
+answer. Recorded run 2026-12-18: all vectors matched a Base mainnet node
+(base/base 0558628) and an Ethereum mainnet node.
 
 Sources read for the rules (all on disk):
   revm-precompile-43.0.3/src/bls12_381_const.rs      gas numbers, discount tables, lengths
   revm-precompile-43.0.3/src/bls12_381_utils.rs      msm_required_gas
   revm-precompile-43.0.3/src/bls12_381/*.rs          per precompile flow, blst backend
-  ~/eth/base/base/crates/common/precompiles/src/bls12_381.rs, provider.rs   Base caps
+  base/base crates/common/precompiles/src/bls12_381.rs, provider.rs   Base caps
   ark-bls12-381-0.6.0/src/curves/{g1,g2,g1_swu_iso,g2_swu_iso}.rs   generators, RFC 9380 isogeny
       coefficients (machine transcribed below, checked here: the isogenies map the
       SWU curves onto E and E', and the RFC 9380 NU vectors below reproduce)
   blst hash_to_curve vectors BLS12381G{1,2}_XMD_SHA-256_SSWU_NU_.json (RFC 9380 appendix J.9.2, J.10.2),
-      found at <guillotine checkout>/lib/voltaire/lib/c-kzg-4844/blst/bindings/vectors/hash_to_curve
+      from supranational/blst bindings/vectors/hash_to_curve
 
 Rules (Prague = Osaka for these precompiles; Base enables them at Isthmus):
   Addresses 0x0b G1ADD, 0x0c G1MSM, 0x0d G2ADD, 0x0e G2MSM, 0x0f PAIRING_CHECK,

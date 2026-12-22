@@ -12,7 +12,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
 default_work = os.environ.get("SW_CLNET_DIR", "/tmp/sw-clnet")
-local_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
+local_rpc = os.environ.get("SW_BASE_RPC", "")
 public_rpc = os.environ.get("SW_BASE_PUBLIC_RPC", "https://mainnet.base.org")
 
 
@@ -232,7 +232,7 @@ def main():
     unavailable = 0
     for b in sample:
         source = "local"
-        found = None if args.no_local else block_hash(local_rpc, b["number"])
+        found = None if args.no_local or not local_rpc else block_hash(local_rpc, b["number"])
         if found is None:
             source = "public"
             time.sleep(1.0)

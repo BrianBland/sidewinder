@@ -8,7 +8,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_ROOTD_DIR", "/tmp/sw-rootd")
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
+RPC = os.environ.get("SW_BASE_RPC", "")
 PRESTATE = os.environ.get("SW_PRESTATE_DIR", os.path.join(ROOT, "fixtures", "large", "prestate"))
 
 
@@ -60,6 +60,8 @@ def build():
 
 
 def rpc(method, params):
+    if not RPC:
+        sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(RPC, body, {"content-type": "application/json"})
     return json.load(urllib.request.urlopen(request, timeout=30))["result"]

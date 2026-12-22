@@ -8,18 +8,18 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_IMPORT_DIR", "/tmp/sw-import")
-RPC = os.environ.get("SIDEWINDER_BASE_RPC", "http://localhost:18545")
-DB = os.environ.get("SW_RETH_MDBX", os.path.expanduser("~/eth/base/reth-data/db/mdbx.dat"))
-STORES = os.environ.get("SW_COIL_DIR", os.path.expanduser("~/work/coil"))
+RPC = os.environ.get("SW_BASE_RPC", "")
+DB = os.environ.get("SW_RETH_MDBX", "")
+STORES = os.environ.get("SW_COIL_DIR", "")
 FILES = [".pages", ".code", ".meta", ".dwb", ".journal", ".wal.0000000000000001"]
 USAGE = """usage: tools/import/run.py [--db FILE] [--rpc URL] [--out DIR] [--name NAME] [--block N] [importer flags]
 
 Reads the state out of a reth database and writes it as a sidewinder snapshot, DIR/NAME-N/coil.*,
 where N is the block the database stands at. The database is opened read-only and is not changed.
 
-  --db FILE      reth's db/mdbx.dat                        (default $SW_RETH_MDBX, else ~/eth/base/reth-data/db/mdbx.dat)
-  --rpc URL      JSON-RPC of the reth node on that database (default $SIDEWINDER_BASE_RPC, else http://localhost:18545)
-  --out DIR      where snapshots are kept                   (default $SW_COIL_DIR, else ~/work/coil)
+  --db FILE      reth's db/mdbx.dat                        (default $SW_RETH_MDBX)
+  --rpc URL      JSON-RPC of the reth node on that database (default $SW_BASE_RPC)
+  --out DIR      where snapshots are kept                   (default $SW_COIL_DIR)
   --name NAME    first part of the snapshot's directory name (default mainnet)
   --block N      the block to import, when it should not be asked of the node
   --threads N    importer threads (default: every core)
@@ -161,7 +161,9 @@ def main():
         print(build())
         return
     if not os.path.isfile(database):
-        sys.exit("import: no reth database at %s\n        Give the path of reth's db/mdbx.dat with --db FILE.\n\n%s" % (database, USAGE))
+        sys.exit("import: no reth database at %s\n        Give the path of reth's db/mdbx.dat with --db FILE.\n\n%s" % (database or "(none given)", USAGE))
+    if not address or not stores:
+        sys.exit("import: give the reth node with --rpc URL and the snapshot directory with --out DIR")
     block = hashing_block(address) if block is None else int(block)
     header = rpc(address, "eth_getBlockByNumber", [hex(block), False])
     binary = build()

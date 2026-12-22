@@ -1,8 +1,8 @@
 # 8-lane IFMA ecrecover (design)
 
-Goal: recover_many throughput 3-5 us/sig on Zen 5 (stretch 2.5), one signature per zmm lane.
+Goal: recover_many throughput 3-5 us/sig (stretch 2.5) on a CPU with full-width AVX-512 IFMA, one signature per zmm lane.
 
-## Measured basis (Zen 5, full-width 512-bit)
+## Measured basis (full-width 512-bit)
 - zmm vpmadd52luq/huq: 2/cycle, latency 4. ymm same throughput. vpaddq zmm 4/cycle.
 - Budget: ~2,300 field ops per recover (uniform GLV ladder ~128 dbl x 7 + ~100 madd x 11 + sqrt ~270), ~5-6 cycles per lane-op.
 
