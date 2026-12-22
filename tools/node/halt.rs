@@ -38,8 +38,12 @@ pub fn explain(reason: &str) -> String {
 
 fn say(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{}", line);
-    let _ = writeln!(std::io::stdout(), "{}", line);
+    use std::os::fd::FromRawFd;
+    let text = format!("{}\n", line);
+    for descriptor in [2, 1] {
+        let mut console = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(descriptor) });
+        let _ = console.write_all(text.as_bytes());
+    }
 }
 
 pub fn stop(reason: &str) -> ! {

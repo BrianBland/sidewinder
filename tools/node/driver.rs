@@ -7,6 +7,7 @@ mod halt;
 mod history;
 mod keeper;
 mod l1;
+mod memory;
 mod metrics;
 mod rpc_service;
 
@@ -495,6 +496,17 @@ fn persisted_head(persist: &str) -> Option<(u64, B256, u64)> {
     Some((number, unhex32(parts.next().expect("hash")), parts.next().expect("timestamp").parse().expect("timestamp")))
 }
 
+fn clear_unfinished(datadir: &str) {
+    let names: Vec<String> = std::fs::read_dir(datadir).expect("datadir").filter_map(|entry| entry.ok()).filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    if names.iter().any(|name| name.starts_with("head.")) {
+        halt::stop(&format!("{} holds blocks but its genesis file \"hashes\" is missing", datadir));
+    }
+    for name in names.iter().filter(|name| ["base.", "live.", "roots."].iter().any(|kind| name.starts_with(kind)) || *name == "roots" || *name == "hashes.tmp") {
+        println!("I\tgenesis\tunfinished\t{}\tremoved", name);
+        std::fs::remove_file(format!("{}/{}", datadir, name)).expect("unfinished genesis file");
+    }
+}
+
 fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let text = std::fs::read(path).expect("genesis file");
     let genesis = genesis::decode(text.as_slice()).expect("genesis json");
@@ -505,7 +517,8 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let roots = format!("{}/roots", datadir);
     let hashes = format!("{}/hashes", datadir);
     std::fs::create_dir_all(datadir).expect("datadir");
-    if !std::path::Path::new(&format!("{}.meta", base)).exists() {
+    if !std::path::Path::new(&hashes).exists() {
+        clear_unfinished(datadir);
         let mut config = coil::Config::new();
         config.pool_pages = 1 << 14;
         config.backing = sysraw::PageBacking::Transparent;
@@ -530,7 +543,10 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
         store.commit(&coil::BlockInfo { number: 0, hash, parent_hash: [0u8; 32] }, &mut changes).expect("genesis commit");
         store.checkpoint().expect("genesis checkpoint");
         roots_state.save(roots.as_bytes()).expect("genesis rootd save");
-        std::fs::write(&hashes, format!("0 {} {}\n", hex(&hash), genesis.timestamp)).expect("hashes file");
+        drop(store);
+        let staging = format!("{}.tmp", hashes);
+        let written = std::fs::File::create(&staging).and_then(|mut file| file.write_all(format!("0 {} {}\n", hex(&hash), genesis.timestamp).as_bytes()).and_then(|()| file.sync_all()));
+        written.and_then(|()| sync_directory(&hashes)).and_then(|()| std::fs::rename(&staging, &hashes)).and_then(|()| sync_directory(&hashes)).expect("hashes file");
         println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(&hash), hex(&root), genesis.accounts.len());
     }
     let chain = match chainspec::chain_config_by_id(genesis.config.chain_id) {
@@ -742,6 +758,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     }
 }
 
+fn sync_directory(name: &str) -> std::io::Result<()> {
+    let parent = std::path::Path::new(name).parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
 fn persist_join(run: &mut CoilRun) {
     if let Some(handle) = run.persist_thread.take() {
         let waited = now_ns();
@@ -776,6 +797,17 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     let text_done = now_ns();
     let wal = run.store.wal_handle();
     let synced = now_ns();
+    let safe_on_disk = move || -> Result<(), String> {
+        wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
+        let temporary = format!("{}.tmp", name);
+        {
+            let mut file = std::fs::File::create(&temporary).map_err(|error| format!("hashes file {}", error))?;
+            file.write_all(text.as_bytes()).map_err(|error| format!("{}", error))?;
+            file.sync_all().map_err(|error| format!("{}", error))?;
+        }
+        std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
+        sync_directory(&name).map_err(|error| format!("{}", error))
+    };
     let job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
     run.persist_split[0] += text_done - began;
     run.persist_split[1] += synced - text_done;
@@ -789,14 +821,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persists += 1;
     let work = move || -> Result<(usize, u64, Vec<u8>), String> {
         let started = now_ns();
-        wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
-        let temporary = format!("{}.tmp", name);
-        {
-            let mut file = std::fs::File::create(&temporary).map_err(|error| format!("{}", error))?;
-            file.write_all(text.as_bytes()).map_err(|error| format!("{}", error))?;
-            file.sync_all().map_err(|error| format!("{}", error))?;
-        }
-        std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
+        safe_on_disk()?;
         let pages = job.run_paced(rate, &hurry).map_err(|error| format!("{:?}", error))?;
         eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8);
         Ok((pages, now_ns() - started, job.into_image()))
@@ -2573,6 +2598,7 @@ fn main() {
     let mut pool_mb: usize = 4096;
     let mut recover_threads: usize = 2;
     let mut arena_mb: usize = 48 << 10;
+    let mut memory_mb: u64 = 0;
     let mut memo_leaves: usize = 1 << 21;
     let mut root_lanes: usize = 8;
     let mut root_hints = true;
@@ -2686,6 +2712,7 @@ fn main() {
             "--hashes" => coil_hashes = value(),
             "--pool-gb" => pool_mb = value().parse::<usize>().expect("pool gb") << 10,
             "--pool-mb" => pool_mb = value().parse().expect("pool mb"),
+            "--memory-mb" => memory_mb = value().parse().expect("memory mb"),
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_mb = value().parse::<usize>().expect("arena gb") << 10,
             "--arena-mb" => arena_mb = value().parse().expect("arena mb"),
@@ -2858,6 +2885,16 @@ fn main() {
         }
         Some(start)
     };
+    if genesis_path.is_empty() && engine_port == 0 && !persist.is_empty() && !coil_snapshot.is_empty() {
+        if let Some((number, hash, timestamp)) = persisted_head(&persist) {
+            if number != config.head_number {
+                println!("I\tanchor\tgiven\t{}\tsaved\t{}\tgoing on from the saved one", config.head_number, number);
+            }
+            config.head_number = number;
+            config.head_hash = hash;
+            config.head_timestamp = timestamp;
+        }
+    }
     let anchor_number = config.head_number;
     let anchor_hash = config.head_hash;
     if until != 0 {
@@ -2891,6 +2928,23 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
+        let size_of = |name: String| std::fs::metadata(name).map_or(0, |file| file.len());
+        let wants = memory::Wants {
+            pool: (pool_mb as u64) << 20,
+            arena: (arena_mb as u64) << 20,
+            roots_on_disk: size_of(format!("{}.fpages", persist)).max(size_of(format!("{}.fpages", coil_roots))).max(size_of(coil_roots.clone())),
+            values: (value_mb as u64) << 20,
+            sieve: (sieve_mb as u64) << 20,
+            code: CODE_CACHE as u64,
+            jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
+            memo_leaves: memo_leaves as u64,
+            waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
+            may_use: memory_mb << 20,
+        };
+        match memory::check(&wants) {
+            Ok(line) => println!("{}", line),
+            Err(reason) => halt::stop(&reason),
+        }
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);

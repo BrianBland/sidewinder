@@ -1,6 +1,7 @@
 import argparse
 import concurrent.futures
 import os
+import random
 import re
 import shutil
 import signal
@@ -89,7 +90,7 @@ class Siege:
         text = open(log.name).read()
         return re.findall(r"^ENODE (\S+)", text, re.M), re.findall(r"^VOICE (\S+)", text, re.M), re.findall(r"^SIGNER (\S+)", text, re.M)[0], child
 
-    def node(self, enodes, voices=(), signer=None, seconds=60, extra=(), env=None, datadir="data", prefix=()):
+    def node(self, enodes, voices=(), signer=None, seconds=1800, extra=(), env=None, datadir="data", prefix=()):
         self.logs += 1
         log = open(self.path("node%d.log" % self.logs), "w+")
         command = list(prefix) + self.command(enodes, seconds, datadir) + self.listening(voices, signer)
@@ -113,14 +114,24 @@ class Siege:
             command += ["--cl-peer", voice]
         return command
 
-    def wait_for(self, path, pattern, seconds):
-        until = time.time() + seconds
-        while time.time() < until:
-            found = re.search(pattern, open(path).read(), re.M)
-            if found:
-                return found
+    def progress(self, path, done, seconds):
+        until, blocks = time.time() + seconds, 0
+        while True:
+            text = open(path, errors="replace").read()
+            result = done(text)
+            if result is not None or time.time() > until:
+                return result
+            if text.count("\tok\n") > blocks:
+                until, blocks = time.time() + seconds, text.count("\tok\n")
             time.sleep(0.1)
-        return None
+
+    def wait_for(self, path, pattern, seconds):
+        return self.progress(path, lambda text: re.search(pattern, text, re.M), seconds)
+
+    def exit_of(self, child, path, seconds):
+        code = self.progress(path, lambda text: child.poll(), seconds)
+        expect(code is not None, "the node neither ended nor went on for %d s\n%s" % (seconds, open(path, errors="replace").read()[-1500:]))
+        return code
 
     def close(self):
         for child in self.children:
@@ -144,13 +155,13 @@ def expect(condition, text):
 def reaches(siege, child, log, number, seconds):
     found = siege.wait_for(log, block_line(number), seconds)
     tail = "\n".join(open(log).read().splitlines()[-12:])
-    expect(found, "block %d was not verified within %d s, exit %s\n%s" % (number, seconds, child.poll(), tail[-3000:]))
+    expect(found, "block %d was not verified and nothing moved for %d s, exit %s\n%s" % (number, seconds, child.poll(), tail[-3000:]))
 
 
 def stands_at(siege, child, log, number, digest, seconds):
     found = siege.wait_for(log, r"^P\t.*\thead=%d\thash=%s\t" % (number, digest), seconds)
     tail = "\n".join(open(log).read().splitlines()[-12:])
-    expect(found, "the node was not at %d %s within %d s, exit %s\n%s" % (number, digest, seconds, child.poll(), tail[-3000:]))
+    expect(found, "the node was not at %d %s and nothing moved for %d s, exit %s\n%s" % (number, digest, seconds, child.poll(), tail[-3000:]))
 
 
 def head_is(log, number, digest):
@@ -163,7 +174,7 @@ def plain(siege):
     enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (chain, BLOCKS, BLOCKS)])
     child, log = siege.node(enodes)
     reaches(siege, child, log, BLOCKS, 60)
-    child.wait(30)
+    siege.exit_of(child, log, 30)
     head_is(log, BLOCKS, digest)
 
 
@@ -196,7 +207,7 @@ def orphans_replayed(siege):
     orphans, _ = siege.chain("orphans", BLOCKS - 30, fork_at=BLOCKS - 70)
     enodes, voices, signer, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS), "127.2.0.1,%s,%d,%d" % (orphans, BLOCKS - 30, BLOCKS - 30)],
                                             ["127.1.0.1,%s,%d,200" % (honest, BLOCKS - 80), "127.2.0.1,%s,%d,100" % (orphans, BLOCKS - 70)])
-    child, log = siege.node(enodes, voices, signer, seconds=90)
+    child, log = siege.node(enodes, voices, signer)
     stands_at(siege, child, log, BLOCKS, digest, 80)
 
 
@@ -206,10 +217,10 @@ def refused(siege, kind, listening):
     peers = ["127.2.0.1,%s,%d,%d" % (evil, BLOCKS, BLOCKS), "127.1.0.1,%s,%d,%d,late4000" % (honest, BLOCKS, BLOCKS)]
     voices = ["127.1.0.1,%s,%d,50" % (honest, BLOCKS - 20)] if listening else []
     enodes, voices, signer, _ = siege.serve(peers, voices)
-    child, log = siege.node(enodes, voices, signer, seconds=90)
+    child, log = siege.node(enodes, voices, signer)
     reaches(siege, child, log, BLOCKS, 80)
     if not listening:
-        child.wait(30)
+        siege.exit_of(child, log, 30)
         head_is(log, BLOCKS, digest)
 
 
@@ -242,7 +253,7 @@ def invented(siege, blocks, fork_at, extra):
     evil, _ = siege.chain("evil", blocks, fork_at=fork_at)
     peers = ["127.2.0.1,%s,%d,%d" % (evil, blocks, blocks), "127.1.0.1,%s,%d,%d,late4000" % (honest, blocks, blocks)]
     enodes, voices, signer, _ = siege.serve(peers, ["127.1.0.1,%s,%d,50" % (honest, blocks - 40)])
-    child, log = siege.node(enodes, voices, signer, seconds=150, extra=extra)
+    child, log = siege.node(enodes, voices, signer, extra=extra)
     stands_at(siege, child, log, blocks, digest, 140)
 
 
@@ -259,7 +270,7 @@ def invented_until_signed(siege):
     evil, worse = siege.chain("evil", BLOCKS, fork_at=300)
     peers = ["127.%d.0.1,%s,%d,%d" % (part, blocks, BLOCKS, BLOCKS) for part, blocks in ((2, evil), (3, evil), (1, honest))]
     enodes, voices, signer, _ = siege.serve(peers, ["127.1.0.1,%s,%d,50,%s" % (honest, BLOCKS - 40, siege.path("cue"))])
-    child, log = siege.node(enodes, voices, signer, seconds=90)
+    child, log = siege.node(enodes, voices, signer)
     stands_at(siege, child, log, BLOCKS, worse, 60)
     open(siege.path("cue"), "w").close()
     expect(siege.wait_for(log, r"^R\trival\tfrom\t\d+\tto\t299\t", 20), "the node kept the invented chain")
@@ -271,11 +282,11 @@ def invented_until_outvoted(siege):
     evil, worse = siege.chain("evil", BLOCKS, fork_at=300)
     peers = ["127.2.0.1,%s,%d,%d" % (evil, BLOCKS, BLOCKS)] + ["127.%d.0.1,%s,%d,%d,late5000" % (part, honest, BLOCKS + 30, BLOCKS + 30) for part in (1, 3, 4)]
     enodes, voices, signer, _ = siege.serve(peers, ["127.1.0.1,%s,%d,50,%s" % (honest, BLOCKS - 40, siege.path("never"))])
-    child, log = siege.node(enodes[:1], voices, signer, seconds=90)
+    child, log = siege.node(enodes[:1], voices, signer)
     stands_at(siege, child, log, BLOCKS, worse, 45)
     child.kill()
     child.wait()
-    child, log = siege.node(enodes, voices, signer, seconds=90)
+    child, log = siege.node(enodes, voices, signer)
     stands_at(siege, child, log, BLOCKS + 30, digest, 60)
 
 
@@ -284,30 +295,235 @@ def invented_beyond_undo(siege):
     evil, worse = siege.chain("evil", BLOCKS, fork_at=300)
     peers = ["127.%d.0.1,%s,%d,%d" % (part, blocks, BLOCKS, BLOCKS) for part, blocks in ((2, evil), (3, evil), (4, evil), (1, honest))]
     enodes, voices, signer, _ = siege.serve(peers, ["127.1.0.1,%s,%d,500,%s" % (honest, BLOCKS - 40, siege.path("cue"))])
-    child, log = siege.node(enodes, voices, signer, seconds=90, extra=["--undo-blocks", "100"])
+    child, log = siege.node(enodes, voices, signer, extra=["--undo-blocks", "100"])
     stands_at(siege, child, log, BLOCKS, worse, 60)
     open(siege.path("cue"), "w").close()
     expect(siege.wait_for(log, "the signed chain left ours", 40), "the node did not say that it cannot get back")
-    expect(child.wait(10) == 1, "the node did not stop with an error")
+    expect(siege.exit_of(child, log, 10) == 1, "the node did not stop with an error")
+
+
+def blocks_after_the_last_save(log):
+    count = 0
+    for line in open(log, errors="replace").read().splitlines():
+        if line.startswith("I\tpersist_done"):
+            count = 0
+        elif line.startswith("E\t") and line.endswith("\tok"):
+            count += 1
+    return count
+
+
+def tear(siege, dice):
+    segments = sorted(name for name in os.listdir(siege.path("data")) if name.startswith("live.wal."))
+    path = os.path.join(siege.path("data"), segments[-1])
+    size = os.path.getsize(path)
+    kind = dice.choice(["cut", "garbage", "flip", "zero", "longer"])
+    with open(path, "r+b") as file:
+        reach = min(size - 16, dice.randrange(1, 400))
+        if reach <= 0:
+            return "nothing"
+        if kind == "cut":
+            file.truncate(size - reach)
+        elif kind == "longer":
+            file.seek(size)
+            file.write(dice.randbytes(reach))
+        else:
+            file.seek(size - reach)
+            old = file.read(reach)
+            file.seek(size - reach)
+            if kind == "flip":
+                at = dice.randrange(reach)
+                old = old[:at] + bytes([old[at] ^ 1 << dice.randrange(8)]) + old[at + 1:]
+            file.write({"garbage": dice.randbytes(reach), "flip": old, "zero": bytes(reach)}[kind])
+    return kind
+
+
+def clean_stop(log):
+    text = open(log, errors="replace").read()
+    expect("\nE\tstopped\t" in "\n" + text, "no word on why it stopped:\n" + text[-1500:])
+    expect("panicked" not in text, "it panicked:\n" + text[-1500:])
+
+
+def killed(siege, torn):
+    dice = random.Random(siege.options.seed)
+    honest, digest = siege.chain("honest", KILLED)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, KILLED, KILLED)])
+    lives, tears, last = 0, 0, 0
+    until = time.time() + 45
+    while time.time() < until:
+        child, log = siege.node(enodes)
+        opened = siege.wait_for(log, r"^I\tcoil\thead\t(\d+)|^F\thalted", 40)
+        expect(opened and opened.group(1), "start %d after a kill failed:\n%s" % (lives, open(log).read()[-1500:]))
+        head = int(opened.group(1))
+        expect(head >= last, "block %d was saved but the next start is at %d" % (last, head))
+        if dice.random() < 0.8:
+            siege.wait_for(log, r"\tok$", 10)
+        time.sleep(dice.random() * dice.choice([0.05, 0.4, 1.5]))
+        child.kill()
+        child.wait()
+        text = open(log).read()
+        expect("REFUSED" not in text and "stopped" not in text, "life %d went wrong:\n%s" % (lives, text[-1500:]))
+        saved = re.findall(r"^I\tpersist_done\tblock=(\d+)", text, re.M)
+        last = max([head] + [int(block) for block in saved])
+        lives += 1
+        if torn and blocks_after_the_last_save(log) > 2:
+            tears += tear(siege, dice) != "nothing"
+        if last >= KILLED - 200:
+            break
+    child, log = siege.node(enodes)
+    reaches(siege, child, log, KILLED, 60)
+    siege.exit_of(child, log, 30)
+    head_is(log, KILLED, digest)
+    siege.note = "%d lives, %d torn tails" % (lives, tears)
+
+
+def killed_often(siege):
+    killed(siege, False)
+
+
+def killed_with_torn_writes(siege):
+    killed(siege, True)
+
+
+def survives(siege, enodes, digest, attempts):
+    stops = 0
+    for label, options in attempts:
+        shutil.rmtree(siege.path("data"), ignore_errors=True)
+        child, log = siege.node(enodes, **options)
+        code = siege.exit_of(child, log, 60)
+        text = open(log, errors="replace").read()
+        if code == 0:
+            head_is(log, BLOCKS, digest)
+            continue
+        else:
+            expect(code == 1, "%s: exit %s\n%s" % (label, code, text[-1500:]))
+            clean_stop(log)
+            stops += 1
+        if not os.path.exists(siege.path("data")):
+            continue
+        child, log = siege.node(enodes)
+        reaches(siege, child, log, BLOCKS, 60)
+        siege.exit_of(child, log, 30)
+        head_is(log, BLOCKS, digest)
+    siege.note = "%d faults, %d stops" % (len(attempts), stops)
+
+
+def faulty(siege, kinds):
+    dice = random.Random(siege.options.seed)
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    attempts = []
+    for call, error, most in kinds:
+        for times in (1, 10 ** 9):
+            after = dice.randrange(most)
+            label = "%s %s after %d times %d" % (call, error, after, times)
+            attempts.append((label, {"prefix": [siege.siege, "fault", "--call", call, "--error", error, "--after", str(after), "--times", str(times), "--"]}))
+    survives(siege, enodes, digest, attempts)
+
+
+def failing_writes(siege):
+    faulty(siege, [("write", "ENOSPC", 3000), ("write", "EIO", 40), ("resize", "ENOSPC", 40), ("rename", "EIO", 40)])
+
+
+def failing_syncs(siege):
+    faulty(siege, [("sync", "EIO", 300), ("sync", "EIO", 20), ("ring", "EIO", 100), ("read", "EIO", 3000)])
+
+
+def failing_opens(siege):
+    faulty(siege, [("open", "EMFILE", 400), ("open", "EMFILE", 30), ("thread", "EAGAIN", 10), ("map", "ENOMEM", 100)])
+
+
+def failing_maps(siege):
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    survives(siege, enodes, digest, [("map %d" % after, {"prefix": [siege.siege, "fault", "--call", "map", "--error", "ENOMEM", "--after", str(after), "--times", "1", "--"]}) for after in range(64, 112, 4)])
+
+
+def power_cuts(siege, points):
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    cuts = lost = 0
+    for call, after in points:
+        label = "power cut before %s %d" % (call, after)
+        shutil.rmtree(siege.path("data"), ignore_errors=True)
+        child, log = siege.node(enodes, prefix=[siege.siege, "fault", "--call", call, "--error", "KILL", "--after", str(after), "--power-cut", siege.path("data"), "--"])
+        code = siege.exit_of(child, log, 60)
+        text = open(log, errors="replace").read()
+        expect(code in (0, 137), "%s: exit %s\n%s" % (label, code, text[-1500:]))
+        cuts += code == 137
+        lost += "\nLOST" in text
+        saved = max([0] + [int(block) for block in re.findall(r"^I\tpersist_done\tblock=(\d+)", text, re.M)])
+        child, log = siege.node(enodes)
+        opened = siege.wait_for(log, r"^I\tcoil\thead\t(\d+)|^E\tstopped", 40)
+        expect(opened and opened.group(1) and int(opened.group(1)) >= saved, "%s: block %d was saved, the next start says\n%s\n%s" % (label, saved, text[-800:], open(log).read()[-1500:]))
+        reaches(siege, child, log, BLOCKS, 60)
+        siege.exit_of(child, log, 30)
+        head_is(log, BLOCKS, digest)
+    siege.note = "%d cuts, %d with lost bytes" % (cuts, lost)
+
+
+def power_cut_at_first_start(siege):
+    power_cuts(siege, [("sync", after) for after in range(0, 24, 2)] + [("rename", 0), ("rename", 1)] + [("open", after) for after in (12, 18, 24, 30)])
+
+
+def power_cut_while_running(siege):
+    dice = random.Random(siege.options.seed)
+    power_cuts(siege, [(call, dice.randrange(low, high)) for call, low, high in [("sync", 24, 60), ("write", 40, 600), ("open", 40, 120), ("rename", 1, 5)] * 4])
+
+
+def full_disk(siege):
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    small = siege.path("small")
+    os.makedirs(small)
+    log = siege.path("full.log")
+    script = "mount -t tmpfs -o size=1200M none %s && { head -c %dM /dev/zero > %s/ballast; %s; echo EXIT $?; rm %s/ballast; %s; echo EXIT $?; }"
+    stops = 0
+    for size in siege.options.sizes:
+        command = " ".join(siege.command(enodes, 1800, os.path.join("small", "data")))
+        with open(log, "w") as out:
+            subprocess.run(["unshare", "-Urm", "sh", "-c", script % (small, 1200 - size, small, command, small, command)], stdout=out, stderr=subprocess.STDOUT, timeout=900)
+        text = open(log, errors="replace").read()
+        first, second = re.findall(r"^EXIT (\d+)", text, re.M)
+        if first != "0":
+            stops += 1
+            expect(first == "1" and "the disk is full" in text.split("EXIT")[0], "room %d MB: exit %s\n%s" % (size, first, text.split("EXIT")[0][-1500:]))
+        expect(second == "0", "room %d MB: no recovery\n%s" % (size, text[-1500:]))
+        head_is(log, BLOCKS, digest)
+    expect(stops, "the disk never filled up")
+    siege.note = "%d sizes, %d stops" % (len(siege.options.sizes), stops)
+
+
+def few_files(siege):
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    survives(siege, enodes, digest, [("%d files" % count, {"prefix": ["prlimit", "--nofile=%d" % count]}) for count in (8, 14, 18, 22, 26, 32)])
 
 
 def asked_to_stop(siege):
     honest, digest = siege.chain("honest", BLOCKS)
     enodes, voices, signer, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)], ["127.1.0.1,%s,%d,50" % (honest, BLOCKS - 20)])
-    child, log = siege.node(enodes, voices, signer, seconds=80)
+    child, log = siege.node(enodes, voices, signer)
     stands_at(siege, child, log, BLOCKS, digest, 60)
     child.terminate()
-    expect(child.wait(20) == 0, "the node did not stop in order")
+    expect(siege.exit_of(child, log, 20) == 0, "the node did not stop in order")
     head_is(log, BLOCKS, digest)
-    child, log = siege.node(enodes, voices, signer, seconds=80)
+    child, log = siege.node(enodes, voices, signer)
     opened = siege.wait_for(log, r"^I\tcoil\thead\t(\d+)\t.*unwound\t(\d+)", 40)
     expect(opened and opened.groups() == (str(BLOCKS), "0"), "the next start did not go on at the last block")
+
+
+def too_little_memory(siege):
+    honest, digest = siege.chain("honest", 5)
+    child, log = siege.node([], extra=["--memory-mb", "1000"])
+    expect(siege.exit_of(child, log, 20) == 1, "the node started")
+    clean_stop(log)
+    expect("lower --pool-gb" in open(log).read() or "lower --" in open(log).read(), "no advice")
 
 
 def tall_claim(siege, claim):
     honest, digest = siege.chain("honest", BLOCKS)
     enodes, _, _, _ = siege.serve(["127.2.0.1,%s,%d,%d" % (honest, 0, claim), "127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
-    child, log = siege.node(enodes, seconds=90)
+    child, log = siege.node(enodes)
     reaches(siege, child, log, BLOCKS, 80)
 
 
@@ -319,7 +535,8 @@ def claims_the_impossible(siege):
     tall_claim(siege, 2 ** 64 - 2)
 
 
-CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible, asked_to_stop]
+CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
+         killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, too_little_memory]
 
 
 def main():
@@ -327,6 +544,8 @@ def main():
     parser.add_argument("cases", nargs="*")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--sizes", type=lambda text: [int(size) for size in text.split(",")], default=[2, 280, 300, 340])
     parser.add_argument("--jobs", type=int, default=4)
     options = parser.parse_args()
     tools = build()

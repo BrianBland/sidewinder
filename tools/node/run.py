@@ -174,7 +174,8 @@ def persisted_block(prefix):
     journal = words(".fjournal", 4)
     if len(journal) == 4 and journal[0] == JOURNAL_MAGIC and os.path.getsize(prefix + ".fjournal") == 40 + journal[2] * (8 + 4096) + journal[3]:
         return journal[1]
-    return words(".fstate", 2)[1]
+    state = words(".fstate", 2)
+    return state[1] if len(state) == 2 else None
 
 
 def arguments():
@@ -261,6 +262,8 @@ def arguments():
     parser.add_argument("--shadow-late", type=int, default=0)
     parser.add_argument("--warm-workers", type=int, default=0)
     parser.add_argument("--wrap", default="")
+    parser.add_argument("--memory-mb", type=int, default=0)
+    parser.add_argument("--unsafe-signer", default="")
     parser.add_argument("--engine-port", type=int, default=0)
     parser.add_argument("--engine-jwt", default="")
     parser.add_argument("--engine-warm", type=int, default=1)
@@ -301,8 +304,8 @@ def plan(args, driver):
         if not args.overlay or not args.roots:
             sys.exit("--coil needs --overlay and --roots")
         persist = os.path.expanduser(args.persist)
-        if persist and os.path.exists(persist + ".fstate") and os.path.exists(persist + ".hashes"):
-            block = persisted_block(persist)
+        block = persisted_block(persist) if persist and os.path.exists(persist + ".hashes") else None
+        if block is not None:
             table = {}
             for line in open(persist + ".hashes"):
                 number, digest, stamp = line.split()
@@ -353,6 +356,10 @@ def plan(args, driver):
         command.extend(["--cl-peer", peer])
     if args.cl_book:
         command.extend(["--cl-book", os.path.expanduser(args.cl_book)])
+    if args.memory_mb:
+        command.extend(["--memory-mb", str(args.memory_mb)])
+    if args.unsafe_signer:
+        command.extend(["--unsafe-signer", args.unsafe_signer])
     if args.probe_rounds:
         command.extend(["--probe-rounds", str(args.probe_rounds)])
     if args.prewarm is not None:
