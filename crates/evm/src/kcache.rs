@@ -50,8 +50,12 @@ fn look(entry: &Entry, words: &[u64; 8], len: u64) -> Option<[u8; 32]> {
 }
 
 #[cold]
-fn keep(entry: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> [u8; 32] {
+fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> [u8; 32] {
+    if let Some(digest) = look(far, words, len) {
+        return digest;
+    }
     let out = keccak::keccak256(input);
+    let entry = if near.turn.load(Ordering::Relaxed) <= far.turn.load(Ordering::Relaxed) { near } else { far };
     let turn = entry.turn.load(Ordering::Relaxed);
     if turn & 1 == 0 && entry.turn.compare_exchange(turn, turn + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         fence(Ordering::Release);
@@ -73,10 +77,11 @@ fn remembered<const N: usize>(input: &[u8; N]) -> [u8; 32] {
     for (word, bytes) in words.iter_mut().zip(input.as_chunks::<8>().0) {
         *word = u64::from_le_bytes(*bytes);
     }
-    let entry = &TABLE.get_or_init(fresh)[place(&words) & (SETS - 1)];
-    match look(entry, &words, N as u64) {
+    let table = TABLE.get_or_init(fresh);
+    let at = place(&words) & (SETS - 1);
+    match look(&table[at], &words, N as u64) {
         Some(digest) => digest,
-        None => keep(entry, &words, N as u64, input),
+        None => keep(&table[at], &table[at ^ 1], &words, N as u64, input),
     }
 }
 
