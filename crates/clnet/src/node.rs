@@ -20,7 +20,11 @@ use payload::Version;
 
 pub const AGENT: &[u8] = b"sidewinder/0.0.0";
 const MAX_CANDIDATES: usize = 4096;
+const MAX_CANDIDATES_PER_RANGE: usize = 64;
+const MAX_PEERS_PER_RANGE: usize = 4;
 const TICK_INTERVAL_MS: u64 = 50;
+const MAX_BLOCKS_PER_HEIGHT: usize = 5;
+const MAX_HEIGHTS: usize = 256;
 const MAX_SESSIONS: usize = 1024;
 const MAX_ADDRESS_PROBES: u32 = 4;
 pub const BASE_SEPOLIA_CHAIN_ID: u64 = 84532;
@@ -130,6 +134,8 @@ pub enum CloseReason {
 pub enum IgnoreReason {
     TooOld,
     TooNew,
+    Repeated,
+    TooManyAtHeight,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +150,7 @@ pub struct Block {
     pub transaction_count: usize,
     pub gas_used: u64,
     pub received_wall_ms: u64,
+    pub timely: bool,
     pub envelope: Vec<u8>,
 }
 
@@ -224,6 +231,7 @@ pub struct Stats {
     pub accepted: u64,
     pub rejected: u64,
     pub ignored: u64,
+    pub untimely: u64,
     pub frames_out: u64,
 }
 
@@ -260,8 +268,15 @@ struct Candidate {
     queried: bool,
 }
 
-enum Verdict {
+struct Height {
+    number: u64,
+    hashes: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
     Accept(Block),
+    Keep(Block),
     Reject(payload::Error),
     Ignore(IgnoreReason),
 }
@@ -275,6 +290,8 @@ pub struct Node {
     discovery: Discv5,
     router: Router,
     topics: Vec<Vec<u8>>,
+    heights: Vec<Height>,
+    newest_signed: u64,
     peers: Vec<Peer>,
     candidates: Vec<Candidate>,
     next_conn: u64,
@@ -369,6 +386,10 @@ pub(crate) fn full_dialing_paused(paused: bool, established: usize, high: usize,
     paused
 }
 
+fn same_range(left: [u8; 4], right: [u8; 4]) -> bool {
+    left[0] == right[0] && left[1] == right[1]
+}
+
 fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -454,6 +475,8 @@ impl Node {
             topics: topics,
             peers: Vec::new(),
             candidates: Vec::new(),
+            heights: Vec::new(),
+            newest_signed: 0,
             next_conn: 1,
             budget: DialBudget::new(),
             full_paused: false,
@@ -477,6 +500,7 @@ impl Node {
                 accepted: 0,
                 rejected: 0,
                 ignored: 0,
+                untimely: 0,
                 frames_out: 0,
             },
             started: false,
@@ -601,6 +625,66 @@ impl Node {
         self.candidate_ids.get(node_id).copied()
     }
 
+    fn place_for(&self, ip: [u8; 4]) -> Option<usize> {
+        let mut near: usize = 0;
+        let mut worn: Option<usize> = None;
+        let mut worn_near: Option<usize> = None;
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            let other = &self.candidates[index];
+            if other.record.is_some() {
+                let same = same_range(other.ip, ip);
+                if same {
+                    near += 1;
+                }
+                if !other.active && other.failures > 0 {
+                    let worse = match worn {
+                        Some(best) => other.failures > self.candidates[best].failures,
+                        None => true,
+                    };
+                    if worse {
+                        worn = Some(index);
+                    }
+                    if same {
+                        worn_near = Some(index);
+                    }
+                }
+            }
+            index += 1;
+        }
+        if near >= MAX_CANDIDATES_PER_RANGE {
+            worn_near
+        } else if self.candidates.len() < MAX_CANDIDATES {
+            Some(self.candidates.len())
+        } else {
+            worn
+        }
+    }
+
+    fn peers_near(&self, ip: [u8; 4]) -> usize {
+        let mut count: usize = 0;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if same_range(self.peers[index].ip, ip) {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
+    fn inbound_count(&self) -> usize {
+        let mut count: usize = 0;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if !self.peers[index].outbound {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
     pub fn add_record(&mut self, enr: &Enr) -> bool {
         self.stats.records_seen += 1;
         let found = match record::dialable(enr, self.config.chain_id) {
@@ -624,12 +708,13 @@ impl Node {
                 false
             }
             None => {
-                if self.candidates.len() >= MAX_CANDIDATES {
-                    return false;
-                }
-                self.candidate_ids.insert(found.node_id, self.candidates.len());
-                self.unqueried.push(self.candidates.len());
-                self.candidates.push(Candidate {
+                let place = match self.place_for(found.ip) {
+                    Some(place) => place,
+                    None => return false,
+                };
+                self.candidate_ids.insert(found.node_id, place);
+                self.unqueried.push(place);
+                let candidate = Candidate {
                     node_id: found.node_id,
                     peer: Some(found.peer),
                     ip: found.ip,
@@ -640,7 +725,13 @@ impl Node {
                     full: 0,
                     active: false,
                     queried: false,
-                });
+                };
+                if place < self.candidates.len() {
+                    self.candidate_ids.remove(&self.candidates[place].node_id);
+                    self.candidates[place] = candidate;
+                } else {
+                    self.candidates.push(candidate);
+                }
                 self.stats.candidates += 1;
                 true
             }
@@ -870,12 +961,15 @@ impl Node {
         let burst = self.config.max_dials as u64;
         index = 0;
         while index < self.candidates.len() {
-            if dialing >= self.config.max_dials || self.peers.len() >= self.config.target_peers {
+            let dialed = self.peers.len() - self.inbound_count();
+            let enough = self.peers.len() >= self.config.target_peers && dialed >= self.config.target_peers / 2;
+            if dialing >= self.config.max_dials || enough || self.peers.len() >= self.config.max_peers {
                 return;
             }
             let eligible = !self.candidates[index].active
                 && self.candidates[index].next_dial_ms <= now.mono_ms
-                && !(self.full_paused && self.candidates[index].full > 0);
+                && !(self.full_paused && self.candidates[index].full > 0)
+                && (self.candidates[index].record.is_none() || self.peers_near(self.candidates[index].ip) < MAX_PEERS_PER_RANGE);
             if eligible {
                 if !self.budget.take(now.mono_ms, self.config.dial_interval_ms, burst) {
                     return;
@@ -935,7 +1029,8 @@ impl Node {
     }
 
     pub fn accept(&mut self, ip: [u8; 4], port: u16, now: Now) -> Option<u64> {
-        if self.peers.len() >= self.config.max_peers {
+        let most = self.config.max_peers - self.config.target_peers / 2;
+        if self.peers.len() >= self.config.max_peers || self.inbound_count() >= most || self.peers_near(ip) >= MAX_PEERS_PER_RANGE {
             return None;
         }
         let conn = self.next_conn;
@@ -1190,6 +1285,11 @@ impl Node {
                             self.router.report_validation(&id, topic, data, outcome, now.mono_ms, &mut reported);
                             self.events.push(Event::Block(block));
                         }
+                        Verdict::Keep(block) => {
+                            self.stats.untimely += 1;
+                            self.router.report_validation(&id, topic, data, Validation::Ignore, now.mono_ms, &mut reported);
+                            self.events.push(Event::Block(block));
+                        }
                         Verdict::Reject(error) => {
                             self.stats.rejected += 1;
                             self.router.report_validation(&id, topic, data, Validation::Reject, now.mono_ms, &mut reported);
@@ -1210,7 +1310,43 @@ impl Node {
         self.apply_penalties(events.as_slice(), now);
     }
 
-    fn validate(&self, conn: u64, topic: &[u8], decompressed: bool, plain: &[u8], now: Now) -> Verdict {
+    fn heard(&self, number: u64, hash: &[u8; 32]) -> Option<IgnoreReason> {
+        let mut index: usize = 0;
+        while index < self.heights.len() {
+            if self.heights[index].number == number {
+                let hashes = &self.heights[index].hashes;
+                let mut at: usize = 0;
+                while at < hashes.len() {
+                    if hashes[at] == *hash {
+                        return Some(IgnoreReason::Repeated);
+                    }
+                    at += 1;
+                }
+                return if hashes.len() >= MAX_BLOCKS_PER_HEIGHT { Some(IgnoreReason::TooManyAtHeight) } else { None };
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn remember(&mut self, number: u64, hash: [u8; 32]) {
+        let mut index: usize = 0;
+        while index < self.heights.len() {
+            if self.heights[index].number == number {
+                self.heights[index].hashes.push(hash);
+                return;
+            }
+            index += 1;
+        }
+        if self.heights.len() >= MAX_HEIGHTS {
+            self.heights.remove(0);
+        }
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        hashes.push(hash);
+        self.heights.push(Height { number: number, hashes: hashes });
+    }
+
+    pub(crate) fn validate(&mut self, conn: u64, topic: &[u8], decompressed: bool, plain: &[u8], now: Now) -> Verdict {
         let mut version: Option<Version> = None;
         let mut index: usize = 0;
         while index < self.topics.len() {
@@ -1232,11 +1368,16 @@ impl Node {
         };
         let timestamp = envelope.payload.timestamp();
         let wall_seconds = now.wall_ms / 1000;
-        if timestamp.saturating_add(self.config.max_block_age_seconds) < wall_seconds {
-            return Verdict::Ignore(IgnoreReason::TooOld);
+        let number = envelope.payload.block_number();
+        let hash = envelope.payload.block_hash();
+        match self.heard(number, &hash) {
+            Some(reason) => return Verdict::Ignore(reason),
+            None => {}
         }
-        if timestamp > wall_seconds.saturating_add(self.config.max_block_future_seconds) {
-            return Verdict::Ignore(IgnoreReason::TooNew);
+        let too_old = timestamp.saturating_add(self.config.max_block_age_seconds) < wall_seconds;
+        let too_new = timestamp > wall_seconds.saturating_add(self.config.max_block_future_seconds);
+        if (too_old || too_new) && timestamp <= self.newest_signed {
+            return Verdict::Ignore(if too_old { IgnoreReason::TooOld } else { IgnoreReason::TooNew });
         }
         let da_footprint_active = match chainspec::chain_config_by_id(self.config.chain_id) {
             Some(chain) => chain.is_feature_active(chainspec::Feature::DaFootprint, timestamp),
@@ -1248,19 +1389,26 @@ impl Node {
         }
         let mut copy: Vec<u8> = Vec::with_capacity(plain.len());
         copy.extend_from_slice(plain);
-        Verdict::Accept(Block {
+        self.remember(number, hash);
+        if timestamp > self.newest_signed {
+            self.newest_signed = timestamp;
+        }
+        let timely = !too_old && !too_new;
+        let block = Block {
             conn: conn,
             version: version,
-            number: envelope.payload.block_number(),
-            hash: envelope.payload.block_hash(),
+            number: number,
+            hash: hash,
             parent_hash: envelope.payload.parent_hash(),
             timestamp: timestamp,
             millis_part: base_time_millis_part(&envelope),
             transaction_count: envelope.payload.transaction_count(),
             gas_used: envelope.payload.gas_used(),
             received_wall_ms: now.wall_ms,
+            timely: timely,
             envelope: copy,
-        })
+        };
+        if timely { Verdict::Accept(block) } else { Verdict::Keep(block) }
     }
 
     pub fn publish(&mut self, topic: &[u8], compressed: &[u8], now: Now) -> Result<usize, PublishError> {

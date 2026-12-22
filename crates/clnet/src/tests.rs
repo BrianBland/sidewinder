@@ -10,7 +10,9 @@ use crate::node::DialBudget;
 use crate::node::full_backoff_ms;
 use crate::node::full_dialing_paused;
 use crate::node::Event;
+use crate::node::IgnoreReason;
 use crate::node::Node;
+use crate::node::Verdict;
 use crate::node::Now;
 use crate::reactor::Reactor;
 use crate::record;
@@ -46,6 +48,10 @@ fn peer_of(secret: &[u8; 32]) -> PeerId {
 }
 
 fn signed_block(signer: &[u8; 32], number: u64) -> (Vec<u8>, [u8; 32]) {
+    signed_block_at(signer, number, BLOCK_TIMESTAMP)
+}
+
+fn signed_block_at(signer: &[u8; 32], number: u64, timestamp: u64) -> (Vec<u8>, [u8; 32]) {
     let beacon_root = [0x42u8; 32];
     let header = types::Header {
         parent_hash: [0x11u8; 32],
@@ -59,7 +65,7 @@ fn signed_block(signer: &[u8; 32], number: u64) -> (Vec<u8>, [u8; 32]) {
         number: number,
         gas_limit: 400_000_000,
         gas_used: 0,
-        timestamp: BLOCK_TIMESTAMP,
+        timestamp: timestamp,
         extra_data: &[],
         mix_hash: [0x55u8; 32],
         nonce: [0u8; 8],
@@ -582,4 +588,117 @@ fn full_peer_redial_schedule_backs_off_under_budget() {
     assert!(paused);
     paused = full_dialing_paused(paused, 7, 12, 8);
     assert!(!paused);
+}
+
+fn judged(node: &mut Node, signer: &[u8; 32], number: u64, timestamp: u64, wall_seconds: u64) -> Verdict {
+    let topic = node.topic(0).to_vec();
+    let mut plain: Vec<u8> = Vec::new();
+    let (_, whole) = gossipsub::op_stack::message_id(topic.as_slice(), signed_block_at(signer, number, timestamp).0.as_slice(), &mut plain);
+    node.validate(7, topic.as_slice(), whole, plain.as_slice(), Now { mono_ms: 1_000_000, wall_ms: wall_seconds * 1000 })
+}
+
+fn taken(verdict: &Verdict) -> Option<bool> {
+    match verdict {
+        Verdict::Accept(block) => Some(block.timely),
+        Verdict::Keep(block) => Some(block.timely),
+        _ => None,
+    }
+}
+
+#[test]
+fn replayed_and_contradicting_signed_blocks_are_bounded() {
+    let sequencer = secret(41);
+    let mut node = Node::new(test_config(&sequencer), &[41; 32]).unwrap();
+    let now = BLOCK_TIMESTAMP + 10;
+    assert!(taken(&judged(&mut node, &sequencer, 500, BLOCK_TIMESTAMP, now)) == Some(true));
+    assert!(judged(&mut node, &sequencer, 500, BLOCK_TIMESTAMP, now) == Verdict::Ignore(IgnoreReason::Repeated));
+    let mut other: u64 = 1;
+    while other < 5 {
+        assert!(taken(&judged(&mut node, &sequencer, 500, BLOCK_TIMESTAMP + other, now)) == Some(true));
+        other += 1;
+    }
+    assert!(judged(&mut node, &sequencer, 500, BLOCK_TIMESTAMP + 5, now) == Verdict::Ignore(IgnoreReason::TooManyAtHeight));
+    assert!(judged(&mut node, &sequencer, 90, BLOCK_TIMESTAMP - 3600, now) == Verdict::Ignore(IgnoreReason::TooOld));
+    assert!(judged(&mut node, &secret(42), 501, BLOCK_TIMESTAMP + 6, now) == Verdict::Reject(payload::Error::WrongSigner));
+    assert!(taken(&judged(&mut node, &sequencer, 501, BLOCK_TIMESTAMP + 6, now)) == Some(true));
+}
+
+#[test]
+fn a_wrong_clock_does_not_stop_the_signed_chain() {
+    let sequencer = secret(43);
+    for wall in [BLOCK_TIMESTAMP + 86_400, BLOCK_TIMESTAMP - 86_400, 0] {
+        let mut node = Node::new(test_config(&sequencer), &[43; 32]).unwrap();
+        let reason = if wall > BLOCK_TIMESTAMP { IgnoreReason::TooOld } else { IgnoreReason::TooNew };
+        assert!(taken(&judged(&mut node, &sequencer, 500, BLOCK_TIMESTAMP, wall)) == Some(false));
+        assert!(taken(&judged(&mut node, &sequencer, 501, BLOCK_TIMESTAMP + 1, wall)) == Some(false));
+        assert!(judged(&mut node, &sequencer, 400, BLOCK_TIMESTAMP - 100, wall) == Verdict::Ignore(reason));
+        assert!(judged(&mut node, &secret(44), 502, BLOCK_TIMESTAMP + 2, wall) == Verdict::Reject(payload::Error::WrongSigner));
+        assert!(taken(&judged(&mut node, &sequencer, 502, BLOCK_TIMESTAMP + 2, BLOCK_TIMESTAMP + 3)) == Some(true));
+    }
+}
+
+fn record_at(seed: u16, ip: [u8; 4]) -> discv5::Enr {
+    let mut bytes = [9u8; 32];
+    bytes[0] = seed as u8;
+    bytes[1] = (seed >> 8) as u8;
+    let mut node = Node::new(test_config(&secret(1)), &bytes).unwrap();
+    assert!(node.set_advertised(ip, 9000, 9000));
+    node.local_record().clone()
+}
+
+#[test]
+fn one_address_range_cannot_fill_the_table_or_the_seats() {
+    let mut config = test_config(&secret(45));
+    config.target_peers = 30;
+    config.max_dials = 40;
+    let mut node = Node::new(config, &[45; 32]).unwrap();
+    let mut seed: u16 = 0;
+    let mut added: usize = 0;
+    while seed < 80 {
+        if node.add_record(&record_at(seed, [66, 66, 1, seed as u8])) {
+            added += 1;
+        }
+        seed += 1;
+    }
+    assert!(added == 64);
+    assert!(node.add_record(&record_at(300, [77, 7, 7, 7])));
+    let mut now = Now { mono_ms: 1_000_000, wall_ms: BLOCK_TIMESTAMP * 1000 };
+    let mut near: usize = 0;
+    let mut far: usize = 0;
+    let mut round = 0;
+    while round < 40 {
+        node.tick(now);
+        for action in node.take_actions() {
+            match action {
+                crate::node::Action::Dial { conn: _, ip, port: _ } => {
+                    if ip[0] == 66 {
+                        near += 1;
+                    } else {
+                        far += 1;
+                    }
+                }
+                crate::node::Action::Close { conn: _ } => {}
+            }
+        }
+        now.mono_ms += 100;
+        round += 1;
+    }
+    assert!(near == 4 && far == 1);
+    let mut seated: usize = 0;
+    let mut knock: u8 = 0;
+    while knock < 200 {
+        if node.accept([88, 8, 1, knock], 9000, now).is_some() {
+            seated += 1;
+        }
+        knock += 1;
+    }
+    assert!(seated == 4);
+    knock = 0;
+    while knock < 200 {
+        if node.accept([knock, 9, 1, 1], 9000, now).is_some() {
+            seated += 1;
+        }
+        knock += 1;
+    }
+    assert!(seated <= 25);
 }
