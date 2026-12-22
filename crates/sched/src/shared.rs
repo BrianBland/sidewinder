@@ -399,11 +399,17 @@ impl<'a, S: StateReader> View<'a, S> {
     pub fn begin(&mut self, tx: u32) {
         self.tx = tx;
         self.missing = 0;
-        self.wait = Wait { patience: self.base.patience(), nanos: 0 };
+        self.wait = Wait { patience: self.base.patience(), nanos: 0, stops: 0 };
         self.stalled = 0;
         self.hits.clear();
         self.wanted.clear();
         self.ahead = self.base.ahead();
+    }
+
+    fn count_stop(&mut self, before: u64) {
+        if self.wait.nanos != before {
+            self.wait.stops += 1;
+        }
     }
 
     fn end_stall(&mut self) {
@@ -462,8 +468,10 @@ impl<'a, S: StateReader> View<'a, S> {
 
 impl<'a, S: StateReader> Database for View<'a, S> {
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.wait);
+        self.count_stop(before);
         if resolved.missing {
             self.missing += 1;
             self.wanted.push((*address, None));
@@ -480,7 +488,10 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        match load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut self.wait) {
+        let before = self.wait.nanos;
+        let loaded = load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut self.wait);
+        self.count_stop(before);
+        match loaded {
             Some(code) => return code,
             None => {}
         }
@@ -498,8 +509,10 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.wait);
+        self.count_stop(before);
         if resolved.missing {
             self.missing += 1;
             self.wanted.push((*address, Some(*slot)));

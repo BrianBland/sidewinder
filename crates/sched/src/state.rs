@@ -22,11 +22,12 @@ use u256::U256;
 pub struct Wait {
     pub patience: u32,
     pub nanos: u64,
+    pub stops: u32,
 }
 
 impl Wait {
     pub fn patient() -> Wait {
-        Wait { patience: u32::MAX, nanos: 0 }
+        Wait { patience: u32::MAX, nanos: 0, stops: 0 }
     }
 }
 

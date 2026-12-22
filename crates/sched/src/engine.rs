@@ -41,6 +41,7 @@ pub struct Report {
     pub exec_nanos: u64,
     pub longest_nanos: u64,
     pub longest_wait_nanos: u64,
+    pub longest_stops: u32,
     pub phase_nanos: [u64; 4],
     pub conflicts: Vec<Conflict>,
 }
@@ -62,6 +63,7 @@ impl Report {
             exec_nanos: 0,
             longest_nanos: 0,
             longest_wait_nanos: 0,
+            longest_stops: 0,
             phase_nanos: [0u64; 4],
             conflicts: Vec::new(),
         }
@@ -96,16 +98,9 @@ pub(crate) struct Board {
     retries: AtomicU32,
     rounds: AtomicU32,
     exec_nanos: AtomicU64,
-    longest: AtomicU64,
+    longest: Mutex<(u64, u64, u32)>,
     conflicts: Mutex<Vec<Conflict>>,
     deadline: u64,
-}
-
-const PAIR_NANOS: u64 = 100;
-
-fn paired(spent: u64, waited: u64) -> u64 {
-    let cap = 0xffff_ffffu64;
-    ((spent / PAIR_NANOS).min(cap) << 32) | (waited / PAIR_NANOS).min(cap)
 }
 
 fn next_task<S, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
@@ -212,7 +207,12 @@ fn execute<'a, S: StateReader, L: Lanes>(
         view = returned;
         let spent = sys::time::monotonic_nanos() - began;
         let _ = shared.board.exec_nanos.fetch_add(spent, Ordering::Relaxed);
-        let _ = shared.board.longest.fetch_max(paired(spent, view.wait.nanos), Ordering::Relaxed);
+        {
+            let mut longest = locked(&shared.board.longest);
+            if spent > longest.0 {
+                *longest = (spent, view.wait.nanos, view.wait.stops);
+            }
+        }
         let _ = shared.board.executions.fetch_add(1, Ordering::Relaxed);
         match view.blocker(&speculation.reads) {
             Some(blocker) => {
@@ -523,7 +523,7 @@ impl Board {
             retries: AtomicU32::new(0),
             rounds: AtomicU32::new(0),
             exec_nanos: AtomicU64::new(0),
-            longest: AtomicU64::new(0),
+            longest: Mutex::new((0, 0, 0)),
             conflicts: Mutex::new(Vec::new()),
             deadline,
         }
@@ -537,9 +537,7 @@ impl Board {
         report.retries = self.retries.load(Ordering::Relaxed);
         report.rounds = self.rounds.load(Ordering::Relaxed);
         report.exec_nanos = self.exec_nanos.load(Ordering::Relaxed);
-        let longest = self.longest.load(Ordering::Relaxed);
-        report.longest_nanos = (longest >> 32) * PAIR_NANOS;
-        report.longest_wait_nanos = (longest & 0xffff_ffff) * PAIR_NANOS;
+        (report.longest_nanos, report.longest_wait_nanos, report.longest_stops) = *locked(&self.longest);
         {
             let mut conflicts = locked(&self.conflicts);
             report.conflicts = std::mem::replace(&mut *conflicts, Vec::new());

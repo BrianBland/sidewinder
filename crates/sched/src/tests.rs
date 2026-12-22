@@ -1387,9 +1387,16 @@ fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
 
 #[test]
 fn the_longest_attempt_reports_the_part_of_its_time_spent_waiting() {
+    let (accounts, codes, chained_slots, written_slots) = (2, 1, 6, 1);
+    let every_read = accounts + codes + chained_slots + written_slots;
     for ahead in [false, true] {
         let report = chase(4, 100, ahead);
         assert_eq!(report.executions, 1);
+        if ahead {
+            assert!(report.longest_stops >= chained_slots && report.longest_stops <= every_read);
+        } else {
+            assert_eq!(report.longest_stops, every_read);
+        }
         assert!(report.longest_wait_nanos > 0);
         assert!(report.longest_wait_nanos <= report.longest_nanos);
     }
