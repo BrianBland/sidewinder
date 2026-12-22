@@ -29,6 +29,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --network base-mainnet|base-sepolia   which chain (default base-mainnet)
             --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
+            --raw                              print the node's own machine-readable lines instead of a status line
             --no-check                         skip the preflight
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
   check   look at this machine and say what would stop the node    [--datadir DIR]
@@ -314,6 +315,8 @@ def run_parser():
     parser.add_argument("--driver", default="")
     parser.add_argument("--log", default="")
     parser.add_argument("--target-cpu", default=os.environ.get("SW_TARGET_CPU", "native"))
+    parser.add_argument("--status-every", type=float, default=5.0)
+    parser.add_argument("--raw", action="store_true")
     parser.add_argument("--no-check", action="store_true")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
@@ -382,7 +385,12 @@ def command_run(argv):
     log = Log(own.log or os.path.join(home, "sidewinder.log"))
     sys.stdout.write("starting %s in %s. Everything the node prints goes to %s\n" % (own.network, home, log.path))
     sys.stdout.flush()
-    code = supervise(command, log, Raw(), sys.stdout)
+    if own.raw:
+        view = Raw()
+    else:
+        import status
+        view = status.Readable(own.status_every)
+    code = supervise(command, log, view, sys.stdout)
     log.close()
     held.close()
     return code

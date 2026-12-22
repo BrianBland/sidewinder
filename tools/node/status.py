@@ -1,0 +1,193 @@
+import signal
+import time
+
+
+def fields_of(line):
+    out = {}
+    for part in line.rstrip("\n").split("\t")[1:]:
+        if "=" in part:
+            name, value = part.split("=", 1)
+            out[name] = value
+    return out
+
+
+def grouped(number):
+    return "{:,}".format(int(number))
+
+
+class Status:
+    def __init__(self):
+        self.head = None
+        self.tip = 0
+        self.peers = 0
+        self.gossip_peers = 0
+        self.previous = None
+        self.rate = None
+        self.following = False
+        self.lag_ms = None
+        self.safe = None
+        self.finalized = None
+        self.halted = None
+        self.stopping = False
+        self.last_error = None
+        self.events = []
+
+    def take(self, line):
+        kind = line[:2]
+        if kind == "P\t":
+            fields = fields_of(line)
+            try:
+                now = (int(fields["t_ms"]), int(fields["verified"]), float(fields["mgas"]))
+                self.head = int(fields["head"])
+                self.peers = int(fields["peers"])
+                self.tip = max(self.tip, int(fields["peer_latest"]), self.head)
+            except (KeyError, ValueError):
+                return
+            if self.previous is not None and now[0] > self.previous[0]:
+                seconds = (now[0] - self.previous[0]) / 1000
+                self.rate = ((now[1] - self.previous[1]) / seconds, (now[2] - self.previous[2]) / seconds)
+            self.previous = now
+        elif kind == "C\t":
+            try:
+                self.gossip_peers = int(fields_of(line).get("cl_established", "0"))
+            except ValueError:
+                pass
+        elif kind == "G\t":
+            parts = line.rstrip("\n").split("\t")
+            self.following = True
+            try:
+                self.head = max(self.head or 0, int(parts[1]))
+                self.tip = max(self.tip, self.head)
+                self.lag_ms = int(parts[parts.index("slot_to_commit_ms") + 1])
+            except (ValueError, IndexError):
+                pass
+        elif kind == "S\t":
+            parts = line.rstrip("\n").split("\t")
+            try:
+                self.safe = int(parts[1])
+                self.finalized = int(parts[parts.index("finalized") + 1])
+            except (ValueError, IndexError):
+                pass
+        elif kind == "E\t":
+            parts = line.rstrip("\n").split("\t")
+            if parts[-1] != "ok":
+                self.last_error = " ".join(parts[1:])
+                self.events.append("error: " + self.last_error)
+        elif kind == "R\t":
+            self.events.append("change of course: " + " ".join(line.split()[1:]))
+        elif kind == "F\t":
+            parts = line.rstrip("\n").split("\t")
+            if parts[1:2] == ["halted"] and parts[2:3] != ["-"]:
+                self.halted = " ".join(parts[2:])
+            if parts[1:2] == ["head"] and len(parts) > 2 and parts[2].isdigit():
+                self.head = int(parts[2])
+        elif kind == "I\t":
+            self.note(line.rstrip("\n").split("\t")[1:])
+
+    def note(self, parts):
+        name = parts[0] if parts else ""
+        if name == "genesis" and parts[1:2] == ["initialized"]:
+            self.events.append("wrote the genesis state, block 0 is %s" % parts[2])
+        elif name == "coil" and len(parts) > 2 and parts[1] == "head":
+            if parts[2] != "0":
+                self.events.append("state on disk is at block %s" % grouped(parts[2]))
+            self.head = int(parts[2]) if parts[2].isdigit() else self.head
+        elif name == "backfill" and len(parts) > 5:
+            self.events.append("%s peers answer; they are at block %s. Fetching and executing from block %s." % (parts[5], grouped(parts[3]), grouped(parts[1].split("..")[0])))
+        elif name == "l1_start":
+            self.events.append("reading L1 to learn which blocks are safe and finalized")
+        elif name == "l1":
+            self.events.append("L1: " + " ".join(parts[1:]))
+        elif name == "jit" and parts[1:2] == ["unavailable"]:
+            self.events.append("the JIT is off: this CPU or build lacks what its code needs")
+        elif name == "stopping":
+            self.stopping = True
+
+    def line(self, memory_mb):
+        clock = time.strftime("%H:%M:%S")
+        if self.head is None:
+            return "%s  starting, looking for peers (%d so far)" % (clock, self.peers)
+        behind = max(0, self.tip - self.head)
+        if self.following and behind < 600:
+            where = "block %s  at the tip" % grouped(self.head)
+            if self.lag_ms is not None:
+                where += ", %d ms after its timestamp" % self.lag_ms
+        elif self.tip == 0:
+            where = "block %s  tip unknown yet" % grouped(self.head)
+        else:
+            where = "block %s  %s behind" % (grouped(self.head), grouped(behind))
+        text = "%s  %s" % (clock, where)
+        if self.rate is not None:
+            text += "  %s blocks/s  %.0f Mgas/s" % (grouped(self.rate[0]), self.rate[1])
+        text += "  peers %d+%d" % (self.peers, self.gossip_peers)
+        if self.safe is not None:
+            text += "  safe %s  finalized %s" % (grouped(self.safe), grouped(self.finalized or 0))
+        if memory_mb:
+            text += "  memory %.1f GB" % (memory_mb / 1024)
+        return text
+
+
+def resident_mb(pid):
+    try:
+        with open("/proc/%d/status" % pid) as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+class Readable:
+    def __init__(self, every):
+        self.status = Status()
+        self.every = every
+        self.shown = 0.0
+        self.words = []
+        self.hushed = False
+
+    def aside(self, line):
+        if line.startswith("I\t"):
+            self.status.take(line)
+        else:
+            self.words.append(line)
+            del self.words[:-12]
+
+    def stopping(self, out):
+        self.hushed = True
+        out.write("stopping: finishing the block in hand and writing the state to disk. Again to kill.\n")
+        out.flush()
+
+    def show(self, line, pid, out):
+        self.status.take(line)
+        for event in self.status.events:
+            out.write(time.strftime("%H:%M:%S") + "  " + event + "\n")
+        del self.status.events[:]
+        now = time.monotonic()
+        if line.startswith("P\t") and now - self.shown >= self.every and not self.hushed:
+            self.shown = now
+            out.write(self.status.line(resident_mb(pid)) + "\n")
+        out.flush()
+
+    def ended(self, code, interrupts, log, out):
+        status = self.status
+        head = grouped(status.head) if status.head is not None else "unknown"
+        if status.halted is not None or (code == 1 and status.last_error):
+            out.write("STOPPED by the node itself: %s.\n" % (status.halted or status.last_error))
+            out.write("It refuses to go past a block it cannot reproduce. The state on disk is the last good block, %s. Details: %s\n" % (head, log.path))
+            return 1
+        if code == 0 and interrupts:
+            out.write("stopped cleanly at block %s. The same command resumes from there.\n" % head)
+            return 0
+        if code == 0:
+            out.write("the node ended by itself at block %s (--until or --duration reached).\n" % head)
+            return 0
+        if interrupts > 1 or code == -signal.SIGKILL:
+            out.write("killed before the state was written. Nothing is lost but time: the next start resumes from the last checkpoint on disk.\n")
+            return 1
+        reason = "signal %d" % -code if code < 0 else "exit code %d" % code
+        out.write("STOPPED: the node process died (%s). Its last words:\n" % reason)
+        for line in (self.words or log.tail)[-8:]:
+            out.write("  " + line.rstrip("\n")[:300] + "\n")
+        out.write("The next start resumes from the last checkpoint on disk. Full log: %s\n" % log.path)
+        return 1
