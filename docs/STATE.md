@@ -23,7 +23,7 @@ Details: [NODE.md](NODE.md).
 - Contracts that have become warm are decoded once and run on a second interpreter engine: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
 - Serial execution with prewarm is the flag default (`--parallel 0`).
 - Runahead (`--runahead 1`, off by default): a copy of the machine runs on past a cold read and posts the reads it reaches.
-- The JIT (`--jit N`) compiles hot contract code to x86-64. `./sidewinder run` turns it on at 64 visits; `tools/node/run.py` leaves it off unless asked. Loops without memory or host operations keep their values in registers.
+- The JIT (`--jit N`) compiles hot contract code to x86-64. `./sidewinder run` turns it on at 16 visits; `tools/node/run.py` leaves it off unless asked. Loops without memory or host operations keep their values in registers.
 - Base's built-in contracts (`native`) and the precompiles are our own code.
 
 Details: [EVM.md](EVM.md), [SCHED.md](SCHED.md), [JIT.md](JIT.md).

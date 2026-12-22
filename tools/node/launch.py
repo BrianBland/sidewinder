@@ -142,7 +142,7 @@ def default_flags(sizes):
         "--patience", "32", "--patience-waits", "4", "--runahead", "1",
         "--pool-gb", str(sizes["pool_gb"]), "--arena-gb", str(sizes["arena_gb"]),
         "--value-mb", str(sizes["value_mb"]), "--sieve-mb", str(sizes["sieve_mb"]),
-        "--jit", "64", "--jit-mb", str(sizes["jit_mb"]),
+        "--jit", "16", "--jit-mb", str(sizes["jit_mb"]),
         "--checkpoint-pace-mb-s", "32", "--checkpoint-depth", "4", "--persist-pace-mb-s", "32",
     ]
 

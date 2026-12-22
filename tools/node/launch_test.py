@@ -170,9 +170,9 @@ class Flags(unittest.TestCase):
         self.assertFalse(args.follow)
         self.assertEqual(args.until, 1000)
 
-    def test_defaults_follow_with_the_jit_at_64_and_run_for_ever(self):
+    def test_defaults_follow_with_the_jit_at_16_and_run_for_ever(self):
         own, args, home, snapshot = self.plan(["--datadir", "/tmp/x"])
-        self.assertEqual(args.jit, 64)
+        self.assertEqual(args.jit, 16)
         self.assertGreater(args.parallel, 0)
         self.assertGreaterEqual(args.duration, 10 * 365 * 86400)
         self.assertLess(args.duration * 1000 * 1_000_000, 1 << 63)
