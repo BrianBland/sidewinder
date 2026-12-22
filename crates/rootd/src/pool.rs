@@ -1,5 +1,4 @@
-use crate::lanes::{drain, Batch, Done, Lane};
-use coil::view::StoreRead;
+use crate::lanes::{drain, Batch, Done, Lane, Reads};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -11,7 +10,7 @@ const SPIN: u32 = 1 << 12;
 const PRIMED_SPIN: u32 = 1 << 16;
 
 struct Job<'a> {
-    store: &'a StoreRead<'a>,
+    reads: &'a Reads<'a>,
     batch: &'a Batch<'a>,
     next: &'a AtomicUsize,
 }
@@ -110,7 +109,7 @@ fn worker(shared: Arc<Shared>, index: usize) {
         }
         let mut leave = Leave { shared: &shared, clean: false };
         let job = unsafe { &*(shared.job.load(Ordering::Acquire) as *const Job) };
-        let out = drain(&mut lane, job.store, job.batch, job.next);
+        let out = drain(&mut lane, job.reads, job.batch, job.next);
         match shared.results[index].lock() {
             Ok(mut slot) => *slot = out,
             Err(poisoned) => *poisoned.into_inner() = out,
@@ -172,14 +171,14 @@ impl Pool {
         self.notify();
     }
 
-    pub fn run(&mut self, lane: &mut Lane, store: &StoreRead, batch: &Batch) -> Option<Vec<(usize, Done)>> {
+    pub fn run(&mut self, lane: &mut Lane, reads: &Reads, batch: &Batch) -> Option<Vec<(usize, Done)>> {
         let next = AtomicUsize::new(0);
-        let job = Job { store, batch, next: &next };
+        let job = Job { reads, batch, next: &next };
         self.epoch += 1;
         self.shared.job.store(&job as *const Job as usize, Ordering::Release);
         self.shared.state.store(self.epoch << 32, Ordering::Release);
         self.notify();
-        let mut all = drain(lane, store, batch, &next);
+        let mut all = drain(lane, reads, batch, &next);
         self.shared.state.fetch_or(CLOSED, Ordering::AcqRel);
         while self.shared.state.load(Ordering::Acquire) & COUNT != 0 {
             std::hint::spin_loop();

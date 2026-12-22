@@ -139,6 +139,7 @@ fn root_config(args: &Args) -> Config {
     config.eager_storage = args.number("lazy-storage", 0) == 0;
     config.memo_leaves = args.number("memo-leaves", 1 << 21) as usize;
     config.root_lanes = args.number("root-lanes", 4) as usize;
+    config.stream_fold = args.number("stream-fold", 1) == 1;
     config
 }
 
@@ -162,6 +163,12 @@ fn replay(args: &Args) {
     let limit = args.number("blocks", u64::MAX) as usize;
     let prewarm = args.number("prewarm", 1) == 1;
     let hint = args.number("hint", 0) == 1;
+    let feeds = args.number("feeds", 0) as usize;
+    let last = args.number("last-percent", 100 / feeds.max(1) as u64);
+    let mut overlaps: Vec<u64> = Vec::new();
+    let mut tail_hashes = 0u64;
+    let mut tail_reads = 0u64;
+    let mut tail_slots = 0u64;
     let mut touched: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
     store.record_touches(hint);
     let mut changes = ChangeSet::new();
@@ -204,9 +211,33 @@ fn replay(args: &Args) {
         if applied == warm {
             state.reset_stats();
         }
+        let mut tail: Option<ChangeSet> = None;
+        if feeds >= 2 {
+            changes.seal();
+            let mut parts = split_feeds(&changes, feeds, last);
+            let began = Instant::now();
+            let count = parts.len();
+            for part in parts[0..count - 1].iter_mut() {
+                state.feed(&mut store, part).expect("feed");
+            }
+            if applied >= warm {
+                overlaps.push(began.elapsed().as_nanos() as u64);
+            }
+            tail = parts.pop();
+        }
+        let hashes_at = root_hashes(&state);
+        let reads_at = store.stats().page_reads;
         let started = Instant::now();
+        if let Some(mut part) = tail.take() {
+            state.feed(&mut store, &mut part).expect("last feed");
+        }
         let root = state.apply(&mut store, &mut changes, number).expect("apply");
         let spent = started.elapsed().as_nanos() as u64;
+        if applied >= warm {
+            tail_hashes += root_hashes(&state) - hashes_at;
+            tail_reads += store.stats().page_reads - reads_at;
+            tail_slots += changes.slots.len() as u64;
+        }
         if root != expected {
             println!("MISMATCH block {} computed 0x{} header 0x{}", number, hex(&root), hex(&expected));
             std::process::exit(1);
@@ -231,6 +262,17 @@ fn replay(args: &Args) {
         percentile(&timings, 1.0),
         mean,
         total as f64 / 1e6
+    );
+    overlaps.sort_unstable();
+    println!(
+        "replay residual hashes {} page_reads {} changed_slots {} hashes_per_slot {:.2} feeds {} overlap_ms p50 {:.3} p99 {:.3}",
+        tail_hashes,
+        tail_reads,
+        tail_slots,
+        tail_hashes as f64 / tail_slots.max(1) as f64,
+        feeds,
+        percentile(&overlaps, 0.5),
+        percentile(&overlaps, 0.99)
     );
     println!(
         "replay stats slots {} scanned {} hashed {} nodes {} memo_hits {} memo_misses {} prefetch_ms {} storage_ms {} account_ms {} hinted {} hint_ms {} lane_settle_ms {} account_lanes {}",
@@ -537,6 +579,12 @@ struct Timings {
     tries: Vec<f64>,
     leaves: Vec<f64>,
     nodes: Vec<f64>,
+    root_hashes: Vec<f64>,
+    root_reads: Vec<f64>,
+    overlap: Vec<f64>,
+    last_feed: Vec<f64>,
+    tail_storage: Vec<f64>,
+    tail_account: Vec<f64>,
 }
 
 fn quantile(values: &Vec<f64>, q: f64) -> f64 {
@@ -571,6 +619,12 @@ impl Timings {
             tries: Vec::new(),
             leaves: Vec::new(),
             nodes: Vec::new(),
+            root_hashes: Vec::new(),
+            root_reads: Vec::new(),
+            overlap: Vec::new(),
+            last_feed: Vec::new(),
+            tail_storage: Vec::new(),
+            tail_account: Vec::new(),
         }
     }
 
@@ -581,6 +635,14 @@ impl Timings {
         line("touched storage tries", "", &self.tries);
         line("leaves hashed", "", &self.leaves);
         line("branch nodes hashed", "", &self.nodes);
+        line("root hashes after last tx", "", &self.root_hashes);
+        line("page reads after last tx", "", &self.root_reads);
+        if self.overlap.len() > 0 {
+            line("feeds during exec", "ms", &self.overlap);
+            line("last feed", "ms", &self.last_feed);
+            line("storage tries after last tx", "ms", &self.tail_storage);
+            line("account trie after last tx", "ms", &self.tail_account);
+        }
         line("apply latency", "ms", &self.apply);
         if self.reads.len() > 0 {
             line("pre-read (exec stand-in)", "ms", &self.reads);
@@ -592,14 +654,90 @@ impl Timings {
     }
 }
 
+fn root_hashes(state: &RootState) -> u64 {
+    let stats = state.stats();
+    stats.leaves_hashed + stats.nodes_hashed + stats.cell_nodes_hashed
+}
+
+fn split_feeds(changes: &ChangeSet, feeds: usize, last: u64) -> Vec<ChangeSet> {
+    let mut parts: Vec<ChangeSet> = Vec::new();
+    while parts.len() < feeds {
+        parts.push(ChangeSet::new());
+    }
+    let pick = |key: &[u8; 32]| -> usize {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&key[0..8]);
+        let roll = mix(u64::from_le_bytes(word));
+        if feeds < 2 || roll % 100 < last {
+            feeds - 1
+        } else {
+            ((roll / 100) % (feeds as u64 - 1)) as usize
+        }
+    };
+    let mut owner: HashMap<[u8; 32], usize> = HashMap::default();
+    for change in changes.accounts.iter() {
+        let part = pick(&change.key);
+        owner.insert(change.key, part);
+        parts[part].accounts.push(*change);
+    }
+    for change in changes.slots.iter() {
+        let mut part = pick(&change.slot_key);
+        if let Some(first) = owner.get(&change.account_key) {
+            part = part.max(*first);
+        }
+        parts[part].slots.push(*change);
+    }
+    parts
+}
+
+fn timed_root(state: &mut RootState, store: &mut Store, changes: &mut ChangeSet, block: u64, timings: &mut Timings, feeds: usize, last: u64) -> [u8; 32] {
+    if feeds < 2 {
+        return timed_apply(state, store, changes, block, timings);
+    }
+    changes.seal();
+    let accounts = changes.accounts.len();
+    let slots = changes.slots.len();
+    let mut parts = split_feeds(changes, feeds, last);
+    state.reset_stats();
+    let started = Instant::now();
+    let mut index = 0usize;
+    while index + 1 < parts.len() {
+        state.feed(store, &mut parts[index]).expect("feed");
+        index += 1;
+    }
+    timings.overlap.push(started.elapsed().as_secs_f64() * 1000.0);
+    let hashes = root_hashes(state);
+    let reads = store.stats().page_reads;
+    let marks = state.stats();
+    let tail = Instant::now();
+    state.feed(store, &mut parts[index]).expect("last feed");
+    timings.last_feed.push(tail.elapsed().as_secs_f64() * 1000.0);
+    let root = state.apply(store, changes, block).expect("finish");
+    timings.apply.push(tail.elapsed().as_secs_f64() * 1000.0);
+    timings.root_hashes.push((root_hashes(state) - hashes) as f64);
+    timings.root_reads.push((store.stats().page_reads - reads) as f64);
+    let stats = state.stats();
+    timings.tail_storage.push((stats.storage_nanos - marks.storage_nanos) as f64 / 1e6);
+    timings.tail_account.push((stats.account_nanos - marks.account_nanos) as f64 / 1e6);
+    timings.accounts.push(accounts as f64);
+    timings.slots.push(slots as f64);
+    timings.tries.push(stats.storage_tries as f64);
+    timings.leaves.push(stats.leaves_hashed as f64);
+    timings.nodes.push((stats.nodes_hashed + stats.cell_nodes_hashed) as f64);
+    root
+}
+
 fn timed_apply(state: &mut RootState, store: &mut Store, changes: &mut ChangeSet, block: u64, timings: &mut Timings) -> [u8; 32] {
     changes.seal();
     let accounts = changes.accounts.len();
     let slots = changes.slots.len();
     state.reset_stats();
+    let reads = store.stats().page_reads;
     let started = Instant::now();
     let root = state.apply(store, changes, block).expect("apply");
     timings.apply.push(started.elapsed().as_secs_f64() * 1000.0);
+    timings.root_hashes.push(root_hashes(state) as f64);
+    timings.root_reads.push((store.stats().page_reads - reads) as f64);
     let stats = state.stats();
     timings.accounts.push(accounts as f64);
     timings.slots.push(slots as f64);
@@ -859,6 +997,8 @@ fn bench(args: &Args) {
     let threads = args.number("threads", 1) as usize;
     let do_commit = args.number("commit", 0) == 1;
     let write_percent = args.number("write-percent", 100);
+    let feeds = args.number("feeds", 0) as usize;
+    let last = args.number("last-percent", 100 / feeds.max(1) as u64);
     let config = root_config(args);
     let overlay = args.text("overlay", "");
     let mut store = open_store(&prefix, &overlay, (args.number("pool-gb", 8) as usize) << 18);
@@ -954,7 +1094,7 @@ fn bench(args: &Args) {
         }
         block += 1;
         let before_root = state.root();
-        let root = timed_apply(&mut state, &mut store, &mut changes, block, &mut forward);
+        let root = timed_root(&mut state, &mut store, &mut changes, block, &mut forward, feeds, last);
         forward.reads.push(read_ms);
         if round < verify {
             all_ok = oracle_verify(&mut store, &changes, &root) && all_ok;
@@ -983,7 +1123,7 @@ fn bench(args: &Args) {
             inverse.set_slot_hashed(&change.account_key, &change.slot_key, old);
         }
         block -= 1;
-        let restored = timed_apply(&mut state, &mut store, &mut inverse, block, &mut backward);
+        let restored = timed_root(&mut state, &mut store, &mut inverse, block, &mut backward, feeds, last);
         for change in inverse.accounts.iter() {
             if let (Some(value), Some(old)) = (change.value, store.account_hashed(&change.key).expect("old account")) {
                 if value.storage_root != old.storage_root {
@@ -1001,6 +1141,18 @@ fn bench(args: &Args) {
         backward.report("blocks inverse (apply of pre-images, root must return to base)");
     }
     report_state("after blocks", &state);
+    let stream = state.stream_stats();
+    println!(
+        "stream feeds {} folds {} fed_slots {} fed_accounts {} reconciled {} regrown {} fold_ms {} finish_ms {}",
+        stream.feeds,
+        stream.folds,
+        stream.fed_slots,
+        stream.fed_accounts,
+        stream.reconciled,
+        stream.regrown,
+        stream.fold_nanos / 1_000_000,
+        stream.finish_nanos / 1_000_000
+    );
     println!("lazily warmed storage tries {}", warmed);
     println!("RESULT {}", if all_ok { "ok" } else { "FAILED" });
     if !all_ok {

@@ -1,7 +1,11 @@
+use crate::cell::CellHasher;
+use crate::lanes::merge_storage;
+use crate::memo::Leaf;
 use crate::state::{Config, Error, RootState, Stats};
 use crate::subtrie::{combine, nibble_at, subtrie_ref, Fold, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::io::path;
 use coil::store::{BlockInfo, Store};
+use coil::changes::SlotChange;
 use coil::{AccountValue, ChangeSet};
 use std::collections::{BTreeMap, BTreeSet};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
@@ -1073,4 +1077,408 @@ fn lane_split_copies_and_hashes_every_page_like_a_serial_pass() {
         }
         lanes += 1;
     }
+}
+
+fn copy_changes(changes: &ChangeSet) -> ChangeSet {
+    let mut copy = ChangeSet::new();
+    for change in changes.accounts.iter() {
+        match change.value {
+            Some(value) => copy.set_account_hashed(&change.key, &value),
+            None => copy.delete_account_hashed(&change.key),
+        }
+    }
+    for change in changes.slots.iter() {
+        copy.set_slot_hashed(&change.account_key, &change.slot_key, change.value);
+    }
+    copy
+}
+
+struct Split {
+    feeds: usize,
+    folds: bool,
+    noise: bool,
+    lossy: bool,
+    near: bool,
+}
+
+fn split_feeds(store: &mut Store, changes: &ChangeSet, rng: &mut Rng, split: &Split) -> Vec<ChangeSet> {
+    let feeds = split.feeds;
+    let mut parts: Vec<ChangeSet> = Vec::new();
+    while parts.len() < feeds {
+        parts.push(ChangeSet::new());
+    }
+    let mut placed: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    let mut deleted: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for change in changes.accounts.iter() {
+        let part = rng.below(feeds as u64) as usize;
+        placed.insert(change.key, part);
+        if change.value.is_none() {
+            deleted.insert(change.key);
+        }
+        if split.noise && part > 0 && rng.below(3) == 0 {
+            let early = rng.below(part as u64) as usize;
+            let junk = rng.account();
+            parts[early].set_account_hashed(&change.key, &junk);
+        }
+        let exists = store.account_hashed(&change.key).unwrap().is_some();
+        if (split.lossy || split.near) && exists && rng.below(6) == 0 {
+            if let Some(value) = change.value {
+                if split.near || rng.below(2) == 0 {
+                    let mut near = value;
+                    match rng.below(3) {
+                        0 => near.nonce ^= 1 << rng.below(8),
+                        1 => near.balance = rng.word(),
+                        _ => near.code_hash = rng.bytes32(),
+                    }
+                    parts[part].set_account_hashed(&change.key, &near);
+                }
+            }
+            continue;
+        }
+        match change.value {
+            Some(value) => parts[part].set_account_hashed(&change.key, &value),
+            None => parts[part].delete_account_hashed(&change.key),
+        }
+    }
+    for change in changes.slots.iter() {
+        let low = match placed.get(&change.account_key) {
+            Some(part) => *part,
+            None => 0,
+        };
+        let part = low + rng.below((feeds - low) as u64) as usize;
+        if split.noise && part > low && !deleted.contains(&change.account_key) && rng.below(3) == 0 {
+            let early = low + rng.below((part - low) as u64) as usize;
+            let junk = if rng.below(2) == 0 { U256::ZERO } else { rng.word() };
+            parts[early].set_slot_hashed(&change.account_key, &change.slot_key, junk);
+        }
+        if split.lossy && rng.below(6) == 0 {
+            continue;
+        }
+        parts[part].set_slot_hashed(&change.account_key, &change.slot_key, change.value);
+    }
+    if split.noise {
+        let mut temp = 0u64;
+        while temp < 3 {
+            let key = rng.bytes32();
+            let born = rng.below(feeds as u64) as usize;
+            let dies = born + rng.below((feeds - born) as u64) as usize;
+            let value = rng.account();
+            parts[born].set_account_hashed(&key, &value);
+            if dies > born {
+                parts[born].set_slot_hashed(&key, &rng.bytes32(), rng.word());
+            }
+            parts[dies].delete_account_hashed(&key);
+            temp += 1;
+        }
+    }
+    parts
+}
+
+fn stream_commit(harness: &mut Harness, changes: &mut ChangeSet, rng: &mut Rng, split: &Split) {
+    changes.seal();
+    let parts = split_feeds(&mut harness.store, changes, rng, split);
+    for mut part in parts.into_iter() {
+        harness.state.feed(&mut harness.store, &mut part).unwrap();
+        if split.folds && rng.below(2) == 0 {
+            harness.state.fold(&mut harness.store).unwrap();
+        }
+    }
+    assert!(harness.state.streaming());
+    harness.commit(changes);
+    assert!(!harness.state.streaming());
+}
+
+fn same_accounts(left: &ChangeSet, right: &ChangeSet) -> bool {
+    if left.accounts.len() != right.accounts.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < left.accounts.len() {
+        let (a, b) = (&left.accounts[index], &right.accounts[index]);
+        if a.key != b.key || a.value != b.value {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn streamed_lockstep(tag: u32, seed: u64, config: Config, split: Split) -> crate::StreamStats {
+    let mut plain = Harness::with_config(tag, seed, config);
+    let mut stream_config = config;
+    stream_config.stream_fold = split.folds;
+    let mut streamed = Harness::with_config(tag + 1, seed, stream_config);
+    let mut rng = Rng(seed ^ 0x5157_0000);
+    let schedule: [(u64, u64, u64, u64, u64, u64, u64); 4] =
+        [(14, 70, 6, 2, 30, 260, 0), (10, 3, 6, 30, 20, 0, 160), (4, 60, 4, 4, 20, 200, 0), (16, 2, 10, 50, 10, 0, 300)];
+    for (rounds, creates, updates, deletes, slot_ops, grow, shrink) in schedule.iter() {
+        let mut round = 0u64;
+        while round < *rounds {
+            let mut left = plain.changes(*creates, *updates, *deletes, *slot_ops, *grow, *shrink);
+            let mut right = streamed.changes(*creates, *updates, *deletes, *slot_ops, *grow, *shrink);
+            plain.commit(&mut left);
+            stream_commit(&mut streamed, &mut right, &mut rng, &split);
+            assert!(plain.state.root() == streamed.state.root());
+            assert!(same_accounts(&left, &right));
+            round += 1;
+        }
+    }
+    assert!(plain.max_account_depth >= 2 && plain.max_storage_depth >= 1);
+    streamed.rebuild_matches();
+    let stats = streamed.state.stream_stats();
+    streamed.drain();
+    plain.finish();
+    streamed.finish();
+    stats
+}
+
+#[test]
+fn streamed_feeds_reach_the_applied_roots_and_changes() {
+    let stats = streamed_lockstep(300, 0x57e4_0001, root_config(1, 1), Split { feeds: 5, folds: false, noise: false, lossy: false, near: false });
+    assert!(stats.feeds > 100 && stats.reconciled == 0);
+}
+
+#[test]
+fn streamed_folds_with_rewrites_and_temporaries_reach_the_applied_roots() {
+    let mut config = root_config(1, 1);
+    config.memo_leaves = 0;
+    let stats = streamed_lockstep(302, 0x57e4_0002, config, Split { feeds: 6, folds: true, noise: true, lossy: false, near: false });
+    assert!(stats.folds > stats.feeds && stats.regrown > 0);
+}
+
+#[test]
+fn streamed_lanes_reconcile_lost_feeds_to_the_applied_roots() {
+    let mut config = root_config(1, 8);
+    config.root_lanes = 4;
+    let stats = streamed_lockstep(304, 0x57e4_0003, config, Split { feeds: 4, folds: true, noise: true, lossy: true, near: false });
+    assert!(stats.reconciled > 10);
+}
+
+#[test]
+fn streamed_near_miss_account_feeds_are_reconciled() {
+    let stats = streamed_lockstep(310, 0x57e4_0006, root_config(1, 1), Split { feeds: 3, folds: true, noise: false, lossy: false, near: true });
+    assert!(stats.reconciled > 10);
+}
+
+#[test]
+fn streamed_blocks_revert_and_abandon_to_the_prior_root_exactly() {
+    let mut config = root_config(1, 1);
+    config.stream_fold = true;
+    let mut harness = Harness::with_config(306, 0x57e4_0004, config);
+    let mut rng = Rng(0x57e4_1004);
+    let mut round = 0u64;
+    while round < 8 {
+        harness.block(90, 4, 0, 30, 220, 0);
+        round += 1;
+    }
+    let split = Split { feeds: 5, folds: true, noise: true, lossy: false, near: false };
+    round = 0;
+    while round < 14 {
+        let accounts = harness.model.accounts.clone();
+        let slots = harness.model.slots.clone();
+        let prior = harness.state.root();
+        let mut changes = harness.changes(6, 12, 4, 40, 60, 30);
+        changes.seal();
+        let mut revert = ChangeSet::new();
+        for change in changes.accounts.iter() {
+            match accounts.get(&change.key) {
+                Some(value) => revert.set_account_hashed(&change.key, value),
+                None => revert.delete_account_hashed(&change.key),
+            }
+            if change.value.is_none() {
+                for ((account, slot), value) in slots.range((change.key, [0u8; 32])..=(change.key, [0xffu8; 32])) {
+                    revert.set_slot_hashed(account, slot, *value);
+                }
+            }
+        }
+        for change in changes.slots.iter() {
+            let value = match slots.get(&(change.account_key, change.slot_key)) {
+                Some(value) => *value,
+                None => U256::ZERO,
+            };
+            revert.set_slot_hashed(&change.account_key, &change.slot_key, value);
+        }
+        let mut again = copy_changes(&changes);
+        let forward_accounts = harness.model.accounts.clone();
+        let forward_slots = harness.model.slots.clone();
+        stream_commit(&mut harness, &mut changes, &mut rng, &split);
+        let after = harness.state.root();
+        assert!(after != prior);
+        harness.model = Model { accounts: accounts.clone(), slots: slots.clone() };
+        if round % 2 == 0 {
+            harness.commit(&mut revert);
+        } else {
+            stream_commit(&mut harness, &mut revert, &mut rng, &split);
+        }
+        assert!(harness.state.root() == prior);
+        let mut junk = harness.changes(5, 10, 3, 30, 40, 20);
+        junk.seal();
+        let parts = split_feeds(&mut harness.store, &junk, &mut rng, &split);
+        for mut part in parts.into_iter() {
+            harness.state.feed(&mut harness.store, &mut part).unwrap();
+        }
+        assert!(harness.state.root() != prior);
+        assert!(harness.state.abandon(&mut harness.store).unwrap() == prior);
+        assert!(!harness.state.streaming());
+        harness.model = Model { accounts: forward_accounts, slots: forward_slots };
+        if round % 3 == 0 {
+            harness.commit(&mut again);
+        } else {
+            stream_commit(&mut harness, &mut again, &mut rng, &split);
+        }
+        assert!(harness.state.root() == after);
+        round += 1;
+    }
+    harness.rebuild_matches();
+    harness.drain();
+    harness.finish();
+}
+
+fn same_ref(left: &trie::NodeRef, right: &trie::NodeRef) -> bool {
+    left.as_hash() == right.as_hash() && left.inline_node() == right.inline_node()
+}
+
+fn cell_key(rng: &mut Rng, base: &[u8; 32], shared: usize) -> [u8; 32] {
+    let mut key = rng.bytes32();
+    let mut position = 0usize;
+    while position < shared {
+        let nibble = nibble_at(base, position);
+        if position % 2 == 0 {
+            key[position / 2] = (key[position / 2] & 0x0f) | (nibble << 4);
+        } else {
+            key[position / 2] = (key[position / 2] & 0xf0) | nibble;
+        }
+        position += 1;
+    }
+    key
+}
+
+#[test]
+fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
+    let mut rng = Rng(0xce11_0001);
+    let mut fold = Fold::new();
+    let mut hasher = CellHasher::new();
+    let mut full = CellHasher::new();
+    let mut refs: Vec<crate::cell::CellRef> = Vec::new();
+    let mut full_refs: Vec<crate::cell::CellRef> = Vec::new();
+    let mut spent = 0u64;
+    let mut rescan = 0u64;
+    let mut edits = 0u64;
+    for depth in [0usize, 1, 3] {
+        let base = rng.bytes32();
+        let mut model: BTreeMap<[u8; 32], U256> = BTreeMap::new();
+        let mut leaves: Vec<Leaf<U256>> = Vec::new();
+        let mut round = 0u64;
+        while round < 400 {
+            let ops = if round % 50 == 0 { 120 } else { 1 + rng.below(4) };
+            let mut batch: BTreeMap<[u8; 32], U256> = BTreeMap::new();
+            let mut op = 0u64;
+            while op < ops {
+                let pick = rng.below(4);
+                if pick == 0 && model.len() > 0 {
+                    let probe = cell_key(&mut rng, &base, depth);
+                    let found = model.range(probe..).next().map(|(key, _)| *key);
+                    if let Some(key) = found {
+                        batch.insert(key, U256::ZERO);
+                    }
+                } else if pick == 1 && model.len() > 0 {
+                    let probe = cell_key(&mut rng, &base, depth);
+                    let found = model.range(probe..).next().map(|(key, _)| *key);
+                    if let Some(key) = found {
+                        batch.insert(key, rng.word());
+                    }
+                } else {
+                    let shared = depth + rng.below(5) as usize;
+                    let neighbour = match model.keys().next() {
+                        Some(key) if pick == 2 => *key,
+                        _ => base,
+                    };
+                    batch.insert(cell_key(&mut rng, &neighbour, shared), rng.word());
+                }
+                op += 1;
+            }
+            let mut slots: Vec<SlotChange> = Vec::new();
+            for (key, value) in batch.iter() {
+                slots.push(SlotChange { account_key: base, slot_key: *key, address: [0u8; 20], slot: [0u8; 32], plain: false, value: *value });
+                if value.is_zero() {
+                    model.remove(key);
+                } else {
+                    model.insert(*key, *value);
+                }
+            }
+            leaves = merge_storage(leaves.as_slice(), slots.as_slice(), 0, slots.len());
+            let before = hasher.leaves_hashed + hasher.nodes_hashed;
+            let mut cells = vec![leaves];
+            hasher.hash_cells(cells.as_mut_slice(), &[depth], &mut refs);
+            leaves = cells.pop().unwrap();
+            let cost = hasher.leaves_hashed + hasher.nodes_hashed - before;
+            let mut fresh: Vec<Leaf<U256>> = leaves.iter().map(|leaf| Leaf::fresh(leaf.key, leaf.value)).collect();
+            let full_before = full.leaves_hashed + full.nodes_hashed;
+            let mut fresh_cells = vec![std::mem::take(&mut fresh)];
+            full.hash_cells(fresh_cells.as_mut_slice(), &[depth], &mut full_refs);
+            let full_cost = full.leaves_hashed + full.nodes_hashed - full_before;
+            assert!(leaves.len() == model.len());
+            let keys: Vec<[u8; 32]> = model.keys().copied().collect();
+            let mut encoded: Vec<Vec<u8>> = Vec::new();
+            for value in model.values() {
+                let mut out = Vec::new();
+                crate::subtrie::encode_slot_leaf(&mut out, *value);
+                encoded.push(out);
+            }
+            let values: Vec<&[u8]> = encoded.iter().map(|value| value.as_slice()).collect();
+            match subtrie_ref(&mut fold, depth, keys.as_slice(), values.as_slice()).unwrap() {
+                Some(sub) => {
+                    assert!(same_ref(&sub.node, &refs[0].node), "depth {} round {}", depth, round);
+                    assert!(sub.branch == refs[0].branch);
+                }
+                None => assert!(refs[0].node.is_empty()),
+            }
+            assert!(same_ref(&full_refs[0].node, &refs[0].node));
+            if ops < 8 && model.len() > 60 {
+                spent += cost;
+                rescan += full_cost;
+                edits += slots.len() as u64;
+            }
+            round += 1;
+        }
+    }
+    assert!(edits > 500);
+    assert!(spent * 8 < rescan);
+    assert!(spent < edits * 5);
+}
+
+#[test]
+fn streamed_wipe_and_recreate_is_rejected_only_when_storage_existed() {
+    let mut harness = Harness::new(308, 0x57e4_0005, 1, 1);
+    harness.block(40, 0, 0, 0, 60, 0);
+    let owner = harness.heavy[0];
+    assert!(harness.store.account_hashed(&owner).unwrap().unwrap().storage_root != coil::EMPTY_STORAGE_ROOT);
+    let bare = harness.rng.bytes32();
+    let first = harness.rng.account();
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&bare, &first);
+    harness.model.accounts.insert(bare, first);
+    harness.commit(&mut changes);
+    let again = harness.rng.account();
+    let mut gone = ChangeSet::new();
+    gone.delete_account_hashed(&bare);
+    harness.state.feed(&mut harness.store, &mut gone).unwrap();
+    let mut back = ChangeSet::new();
+    back.set_account_hashed(&bare, &again);
+    harness.state.feed(&mut harness.store, &mut back).unwrap();
+    let mut truth = ChangeSet::new();
+    truth.set_account_hashed(&bare, &again);
+    harness.model.accounts.insert(bare, again);
+    harness.commit(&mut truth);
+    let value = harness.rng.account();
+    let mut wipe = ChangeSet::new();
+    wipe.delete_account_hashed(&owner);
+    harness.state.feed(&mut harness.store, &mut wipe).unwrap();
+    let mut recreate = ChangeSet::new();
+    recreate.set_account_hashed(&owner, &value);
+    harness.state.feed(&mut harness.store, &mut recreate).unwrap();
+    let mut truth = ChangeSet::new();
+    truth.set_account_hashed(&owner, &value);
+    assert!(harness.state.apply(&mut harness.store, &mut truth, harness.block + 1) == Err(Error::InvalidChange));
+    harness.finish();
 }

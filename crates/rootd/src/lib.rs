@@ -1,8 +1,10 @@
+pub mod cell;
 pub mod lanes;
 pub mod memo;
 pub mod pool;
 mod spill;
 pub mod state;
+pub mod stream;
 pub mod subtrie;
 pub mod table;
 
@@ -10,5 +12,6 @@ pub mod table;
 mod tests;
 
 pub use crate::state::{Config, Error, PersistJob, RootState, Stats, StorageBuild};
+pub use crate::stream::StreamStats;
 pub use crate::subtrie::{Fold, Sub, TAG_BRANCH};
 pub use crate::table::{Table, TrieState};
