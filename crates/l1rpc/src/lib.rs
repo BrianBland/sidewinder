@@ -17,6 +17,7 @@ pub use crate::beacon::slot_at;
 pub use crate::beacon::Sidecar;
 pub use crate::block::decode_block;
 pub use crate::block::decode_block_id;
+pub use crate::block::encode_transaction;
 pub use crate::block::Block;
 pub use crate::block::BlobClaim;
 pub use crate::block::BlockId;

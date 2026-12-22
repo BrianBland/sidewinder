@@ -1,6 +1,9 @@
 mod blocks;
 mod chain;
 mod compiled;
+mod l1;
+#[path = "../../crates/l1rpc/src/vectors.rs"]
+mod l1_vectors;
 mod network;
 mod serve;
 
@@ -41,6 +44,7 @@ static TARGETS: &[Target] = &[
     Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },
     Target { words: serve::WORDS, ..bytes("json", serve::json_document, serve::rpc_seeds) },
     bytes("jwt", serve::jwt_token, serve::jwt_seeds),
+    Target { words: l1::WORDS, max_len: 65536, ..bytes("l1-reply", l1::replies, l1::reply_seeds) },
     items("transaction", 1, chain::transactions, chain::transaction_seeds),
     items("header", 0, chain::headers, chain::header_seeds),
     Target { peak_bytes: 128 * MIB, ..bytes("compression", chain::compression, chain::compression_seeds) },

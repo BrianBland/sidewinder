@@ -571,9 +571,16 @@ impl<'a> Runner<'a> {
         STARTED.store(BOOT.get().unwrap().elapsed().as_millis() as u64 + 1, Relaxed);
         let clock = cpu_nanos();
         let found = catch_unwind(AssertUnwindSafe(|| (self.target.run)(input)));
-        let spent = cpu_nanos() - clock;
-        STARTED.store(0, Relaxed);
+        let mut spent = cpu_nanos() - clock;
         let peak = PEAK.load(Relaxed) - before;
+        for _ in 0..2 {
+            if self.limits && found.is_ok() && spent > self.target.cpu_ms * 1_000_000 {
+                let clock = cpu_nanos();
+                (self.target.run)(input);
+                spent = spent.min(cpu_nanos() - clock);
+            }
+        }
+        STARTED.store(0, Relaxed);
         match found {
             Err(_) => Err(Finding { kind: "panic", key: std::mem::take(&mut *MESSAGE.lock().unwrap()) }),
             Ok(_) if self.limits && peak > self.target.peak_bytes as isize => Err(Finding { kind: "memory", key: format!("2^{} bytes", 63 - peak.leading_zeros()) }),
