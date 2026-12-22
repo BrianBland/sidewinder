@@ -29,7 +29,9 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --network base-mainnet|base-sepolia   which chain (default base-mainnet)
             --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
+            --no-check                         skip the preflight
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
+  check   look at this machine and say what would stop the node    [--datadir DIR]
   build   build the node and print the path of the binary
 
 docs/NODE.md has the details."""
@@ -312,6 +314,7 @@ def run_parser():
     parser.add_argument("--driver", default="")
     parser.add_argument("--log", default="")
     parser.add_argument("--target-cpu", default=os.environ.get("SW_TARGET_CPU", "native"))
+    parser.add_argument("--no-check", action="store_true")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     return parser
@@ -361,6 +364,10 @@ def command_run(argv):
     if own.build_only:
         print(build(run, own.work, own.target_cpu))
         return 0
+    if not own.no_check:
+        import preflight
+        if not preflight.report(preflight.preflight(home, own.network, machine())):
+            sys.exit("sidewinder: not starting. Fix the lines marked FAIL, or pass --no-check to try anyway.")
     os.makedirs(home, exist_ok=True)
     held = lock(home)
     claim_network(own.network, home)
@@ -381,6 +388,15 @@ def command_run(argv):
     return code
 
 
+def command_check(argv):
+    import preflight
+    parser = argparse.ArgumentParser(prog="sidewinder check", allow_abbrev=False)
+    parser.add_argument("--datadir", default=".")
+    parser.add_argument("--network", default="base-mainnet", choices=sorted(GENESIS_SHA256))
+    args = parser.parse_args(argv)
+    return 0 if preflight.report(preflight.preflight(os.path.expanduser(args.datadir), args.network, machine())) else 1
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
@@ -388,6 +404,8 @@ def main(argv):
     name, rest = argv[0], argv[1:]
     if name == "run":
         return command_run(rest)
+    if name == "check":
+        return command_check(rest)
     if name == "build":
         return command_run(["--build-only"] + rest)
     sys.stderr.write("sidewinder: unknown command %s\n\n%s\n" % (name, USAGE))

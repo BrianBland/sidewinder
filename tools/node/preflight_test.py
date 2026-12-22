@@ -1,0 +1,81 @@
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, here)
+import launch
+import preflight
+
+
+class Preflight(unittest.TestCase):
+    def test_another_platform_gets_one_plain_refusal(self):
+        kept = sys.platform
+        sys.platform = "darwin"
+        try:
+            lines = preflight.preflight("", "base-mainnet", launch.machine())
+        finally:
+            sys.platform = kept
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0][0], preflight.FAIL)
+        self.assertIn("x86-64 Linux only", lines[0][2])
+        self.assertFalse(preflight.report(lines, io.StringIO()))
+
+    def test_this_machine_gets_one_line_for_each_thing_looked_at(self):
+        directory = tempfile.mkdtemp(dir=os.environ.get("SW_TEST_DIR"))
+        try:
+            lines = preflight.preflight(directory, "base-sepolia", launch.machine())
+        finally:
+            shutil.rmtree(directory)
+        names = [name for _, name, _ in lines]
+        self.assertEqual(names, ["platform", "cpu", "kernel", "io_uring", "open files", "memlock", "memory", "disk", "rust", "clock"])
+        for level, name, text in lines:
+            self.assertIn(level, (preflight.OK, preflight.WARN, preflight.FAIL))
+            self.assertNotIn("\n", text)
+            if level != preflight.OK:
+                self.assertRegex(text, r"[.:]")
+
+    def test_versions_are_read_from_the_usual_strings(self):
+        self.assertEqual(preflight.version_of("rustc 1.84.1 (abc 2025-01-01)"), (1, 84))
+        self.assertEqual(preflight.version_of("6.8.0-45-generic"), (6, 8))
+        self.assertLess(preflight.version_of("rustc 1.84.1"), preflight.MIN_RUST)
+        self.assertEqual(preflight.version_of("none"), (0, 0))
+
+    def test_a_missing_directory_is_judged_by_its_nearest_parent(self):
+        self.assertEqual(preflight.existing("/proc/self/no/such/place"), "/proc/self")
+
+    def test_small_memory_and_old_tools_are_said_in_words(self):
+        directory = tempfile.mkdtemp(dir=os.environ.get("SW_TEST_DIR"))
+        kept = preflight.tool_version
+        try:
+            machine = {"memory": 6 << 30, "bounded": True, "cores": 4, "sizes": launch.sizing(4, 6 << 30)}
+            preflight.tool_version = lambda name: "%s 1.80.0 (old)" % name
+            lines = {name: (level, text) for level, name, text in preflight.preflight(directory, "base-mainnet", machine)}
+            self.assertEqual(lines["memory"][0], preflight.WARN)
+            self.assertIn("6.0 GB (limit of this container or cgroup)", lines["memory"][1])
+            self.assertEqual(lines["rust"][0], preflight.FAIL)
+            self.assertIn("rustup update", lines["rust"][1])
+            preflight.tool_version = lambda name: None
+            lines = {name: (level, text) for level, name, text in preflight.preflight(directory, "base-mainnet", machine)}
+            self.assertIn("https://rustup.rs", lines["rust"][1])
+            machine = {"memory": 2 << 30, "bounded": False, "cores": 4, "sizes": launch.sizing(4, 2 << 30)}
+            lines = {name: (level, text) for level, name, text in preflight.preflight(directory, "base-sepolia", machine)}
+            self.assertEqual(lines["memory"][0], preflight.FAIL)
+        finally:
+            preflight.tool_version = kept
+            shutil.rmtree(directory)
+
+    def test_a_place_without_direct_io_is_refused(self):
+        if not os.path.isdir("/dev/shm") or preflight.direct_refused("/dev/shm") is None:
+            self.skipTest("no tmpfs that refuses direct I/O here")
+        lines = {name: (level, text) for level, name, text in preflight.preflight("/dev/shm", "base-sepolia", launch.machine())}
+        self.assertEqual(lines["disk"][0], preflight.FAIL)
+        self.assertIn("direct I/O", lines["disk"][1])
+
+
+if __name__ == "__main__":
+    unittest.main()
