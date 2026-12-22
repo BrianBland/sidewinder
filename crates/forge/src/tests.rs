@@ -8,7 +8,7 @@ use evm::{
     PrecompileResult, Script, Spec, B256,
 };
 
-use jit::{Joints, Plan};
+use jit::{Joints, Plan, Scratch};
 
 use crate::engine::FACTS;
 use crate::weave::{agree, contest, contest_by, perform, scene, world, Dice, Scene};
@@ -319,7 +319,7 @@ impl NativeSet for Blueprint {
                 origin: 1 << 23,
                 facts: FACTS,
             };
-            let trace = jit::compile(&plan, &mut Joints { first, room: 8, made: Vec::new() }, script.blocks.start_of(block).unwrap()).unwrap();
+            let trace = jit::compile(&plan, &mut Joints { first, room: 8, made: Vec::new() }, script.blocks.start_of(block).unwrap(), &mut Scratch::default()).unwrap();
             (trace.follow, trace.ops)
         }).collect();
         0

@@ -7,7 +7,7 @@ use std::mem::{offset_of, MaybeUninit};
 
 use evm::{Analysis, Database, Desk, Env, Flight, Frame, Landing, Script, Touch};
 use jit::frame::{Facts, ARGUMENT_COUNT, DOOR_SIZE, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, SPILL_COUNT};
-use jit::{compile, stubs, Joints, Plan, Stubs};
+use jit::{compile, stubs, Joints, Plan, Scratch, Stubs};
 use u256::U256;
 
 use crate::arena::Arena;
@@ -157,6 +157,7 @@ struct Piece {
 }
 
 struct Shop {
+    scratch: Scratch,
     made: Vec<Vec<u32>>,
     pieces: Vec<Piece>,
     turn: usize,
@@ -239,7 +240,7 @@ impl Engine {
             contracts,
             count: AtomicU32::new(0),
             registry: Mutex::new(Registry::default()),
-            shop: Mutex::new(Shop { made: Vec::new(), pieces: Vec::new(), turn: 0, tended: 0, used, full: false, tally: Tally::default() }),
+            shop: Mutex::new(Shop { scratch: Scratch::default(), made: Vec::new(), pieces: Vec::new(), turn: 0, tended: 0, used, full: false, tally: Tally::default() }),
             helped: AtomicBool::new(false),
             orders: Mutex::new(Orders::default()),
             bell: Condvar::new(),
@@ -676,7 +677,7 @@ impl Engine {
                 origin: self.arena.address(origin),
                 facts: FACTS,
             };
-            match compile(&plan, &mut joints, start) {
+            match compile(&plan, &mut joints, start, &mut shop.scratch) {
                 Some(trace) => {
                     if origin + trace.bytes.len() > self.arena.len() {
                         shop.full = true;

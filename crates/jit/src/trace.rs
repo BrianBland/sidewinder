@@ -7,7 +7,7 @@ use crate::asm::{
 };
 use crate::frame::*;
 use crate::loops::Header;
-use crate::pool::{Home, Kind, Place, Pool, Word, POOL, ZERO};
+use crate::pool::{Home, Kind, Place, Pool, Scratch, Word, POOL, ZERO};
 
 const MOST_OPS: usize = 600;
 const MOST_CODE: usize = 24 << 10;
@@ -77,7 +77,7 @@ struct Opened {
 }
 
 struct Body {
-    hot: Code,
+    pool: Pool,
     cold: Code,
     follow: Vec<u32>,
     ops: usize,
@@ -151,7 +151,7 @@ pub fn stubs(origin: u64) -> (Vec<u8>, Stubs) {
     let input_word = origin + aside(&mut code, HELP_INPUT_WORD, 0, None) as u64;
     let fits = origin + aside(&mut code, HELP_FITS, 0, None) as u64;
     (
-        link(code, Code::new(), origin),
+        link(&code, &Code::new(), origin),
         Stubs {
             enter,
             op: entries[0],
@@ -203,38 +203,54 @@ fn aside(code: &mut Code, helper: usize, size: u64, broke: Option<u64>) -> usize
     entry
 }
 
-pub fn compile(plan: &Plan, joints: &mut Joints, start: usize) -> Option<Trace> {
-    let mut first = Builder::new(plan, joints, start, None);
+pub fn compile(plan: &Plan, joints: &mut Joints, start: usize, scratch: &mut Scratch) -> Option<Trace> {
+    let mut first = Builder::new(plan, joints, start, None, scratch);
     let ops = first.build()?;
     if let Some(top) = first.loop_header() {
-        let mut lead = Builder::new(plan, joints, start, None);
+        first.finish(ops).retire(scratch);
+        let mut lead = Builder::new(plan, joints, start, None, scratch);
         lead.until = top;
         if let Some(ops) = lead.build() {
             let follow = lead.block_cell(top);
-            let body = lead.finish(ops);
-            return Some(Trace { bytes: link(body.hot, body.cold, plan.origin), follow: body.follow.into_iter().chain(follow).collect(), ops: body.ops });
+            let mut trace = lead.finish(ops).seal(plan.origin, scratch);
+            trace.follow.extend(follow);
+            return Some(trace);
         }
-        first = Builder::new(plan, joints, start, None);
+        first = Builder::new(plan, joints, start, None, scratch);
         first.build()?;
     }
     let header = if first.closed { Header::layout(&first.pool, first.counters.as_slice()) } else { None };
     let ordinary = first.finish(ops);
     if let Some(header) = header {
         let guarded = !header.narrow.is_empty();
-        let mut second = Builder::new(plan, joints, start, Some(header));
+        let mut second = Builder::new(plan, joints, start, Some(header), scratch);
         if let Some(ops) = second.build() {
             if second.closed {
-                let body = second.finish(ops);
-                let mut bytes = link(body.hot, body.cold, plan.origin);
+                let mut trace = second.finish(ops).seal(plan.origin, scratch);
                 if guarded {
-                    let fallback = link(ordinary.hot, ordinary.cold, plan.origin + bytes.len() as u64);
-                    bytes.extend_from_slice(fallback.as_slice());
+                    let fallback = link(&ordinary.pool.code, &ordinary.cold, plan.origin + trace.bytes.len() as u64);
+                    trace.bytes.extend_from_slice(fallback.as_slice());
                 }
-                return Some(Trace { bytes, follow: body.follow, ops: body.ops });
+                return Some(trace);
             }
         }
     }
-    Some(Trace { bytes: link(ordinary.hot, ordinary.cold, plan.origin), follow: ordinary.follow, ops: ordinary.ops })
+    Some(ordinary.seal(plan.origin, scratch))
+}
+
+impl Body {
+    fn retire(self, scratch: &mut Scratch) {
+        scratch.cold = self.cold;
+        self.pool.retire(scratch);
+    }
+
+    fn seal(self, origin: u64, scratch: &mut Scratch) -> Trace {
+        let bytes = link(&self.pool.code, &self.cold, origin);
+        let Body { pool, cold, follow, ops } = self;
+        scratch.cold = cold;
+        pool.retire(scratch);
+        Trace { bytes, follow, ops }
+    }
 }
 
 fn base(disp: i32) -> At {
@@ -242,12 +258,12 @@ fn base(disp: i32) -> At {
 }
 
 impl<'a> Builder<'a> {
-    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>) -> Builder<'a> {
+    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>, scratch: &mut Scratch) -> Builder<'a> {
         Builder {
             plan,
             joints,
-            pool: Pool::new(),
-            cold: Code::new(),
+            pool: Pool::new(scratch),
+            cold: scratch.cold.reuse(),
             start,
             starts_block: plan.blocks.rank(start).is_some(),
             loop_top: 0,
@@ -266,7 +282,7 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(self, ops: usize) -> Body {
-        Body { hot: self.pool.code, cold: self.cold, follow: self.follow, ops }
+        Body { pool: self.pool, cold: self.cold, follow: self.follow, ops }
     }
 
     fn loop_header(&self) -> Option<usize> {
@@ -308,6 +324,9 @@ impl<'a> Builder<'a> {
     }
 
     fn valid_target(&self, word: Word) -> Option<usize> {
+        if self.pool.value(word[0])? >= self.plan.len as u64 {
+            return None;
+        }
         let value = self.pool.word_value(word)?;
         if value[1] | value[2] | value[3] != 0 || value[0] >= self.plan.len as u64 {
             return None;
@@ -347,7 +366,8 @@ impl<'a> Builder<'a> {
                     self.leave_to(pc);
                     break;
                 }
-                if self.revisits(pc) {
+                let shape = self.shape();
+                if self.revisits(pc, shape) {
                     self.closed = pc == self.start && self.starts_block && self.pool.height == 0;
                     if let Some(header) = &self.header {
                         if !self.closed || header.floor != self.pool.floor || header.floor < self.lowest {
@@ -365,7 +385,7 @@ impl<'a> Builder<'a> {
                     }
                     break;
                 }
-                pc = self.open(pc);
+                pc = self.open(pc, shape);
             }
             inside = false;
             ops += 1;
@@ -401,7 +421,7 @@ impl<'a> Builder<'a> {
         Some(ops)
     }
 
-    fn open(&mut self, pc: usize) -> usize {
+    fn open(&mut self, pc: usize, shape: u64) -> usize {
         let info = self.plan.blocks.lookup(pc);
         let gas = info & evm::BLOCK_GAS_MASK;
         let required = ((info >> evm::BLOCK_REQUIRED_SHIFT) & evm::BLOCK_HEIGHT_MASK) as i32;
@@ -409,7 +429,6 @@ impl<'a> Builder<'a> {
         let height = self.pool.height;
         self.lowest = self.lowest.min(height - required);
         self.highest = self.highest.max(height + growth);
-        let shape = self.shape();
         self.opened.push(Opened { pc, height, shape });
         if gas > 0x7fff_ffff {
             self.pool.overflow = true;
@@ -422,7 +441,7 @@ impl<'a> Builder<'a> {
         pc + (info >> 63) as usize
     }
 
-    fn shape(&mut self) -> u64 {
+    fn shape(&self) -> u64 {
         let mut mixed: u64 = 0;
         let mut position = self.pool.floor;
         while position < self.pool.height {
@@ -489,7 +508,7 @@ impl<'a> Builder<'a> {
         self.go(false, pc);
     }
 
-    fn revisits(&mut self, pc: usize) -> bool {
+    fn revisits(&self, pc: usize, shape: u64) -> bool {
         if self.opened.is_empty() {
             return false;
         }
@@ -497,7 +516,6 @@ impl<'a> Builder<'a> {
             return true;
         }
         let height = self.pool.height;
-        let shape = self.shape();
         let mut seen: usize = 0;
         for opened in self.opened.iter() {
             if opened.pc == pc {

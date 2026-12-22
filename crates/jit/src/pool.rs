@@ -41,6 +41,23 @@ pub enum Place {
     At(At),
 }
 
+#[derive(Default)]
+struct Moves {
+    readers: Vec<u16>,
+    places: Vec<Option<Place>>,
+    dirty: Vec<usize>,
+    ready: Vec<usize>,
+}
+
+#[derive(Default)]
+pub struct Scratch {
+    limbs: Vec<Limb>,
+    words: Vec<Word>,
+    moves: Moves,
+    pub hot: Code,
+    pub cold: Code,
+}
+
 pub struct Pool {
     pub limbs: Vec<Limb>,
     pub owner: [u32; 16],
@@ -55,6 +72,7 @@ pub struct Pool {
     pub overflow: bool,
     pub products: Vec<(Word, Word, Word)>,
     pub code: Code,
+    moves: Moves,
 }
 
 pub fn home_at(home: Home) -> At {
@@ -102,10 +120,11 @@ pub fn width(value: u64) -> u32 {
 }
 
 impl Pool {
-    pub fn new() -> Pool {
-        let mut limbs: Vec<Limb> = Vec::with_capacity(1024);
+    pub fn new(scratch: &mut Scratch) -> Pool {
+        let mut limbs = core::mem::take(&mut scratch.limbs);
+        limbs.clear();
         limbs.push(Limb { kind: Kind::Set(0), reg: NONE, home: Home::None, bits: 0, refs: 1 << 30, used: 0 });
-        let mut words: Vec<Word> = Vec::new();
+        let mut words = core::mem::take(&mut scratch.words);
         words.resize((2 * BIAS) as usize, [ZERO; 4]);
         Pool {
             limbs,
@@ -120,8 +139,16 @@ impl Pool {
             clock: 0,
             overflow: false,
             products: Vec::new(),
-            code: Code::new(),
+            code: scratch.hot.reuse(),
+            moves: core::mem::take(&mut scratch.moves),
         }
+    }
+
+    pub fn retire(self, scratch: &mut Scratch) {
+        scratch.limbs = self.limbs;
+        scratch.words = self.words;
+        scratch.moves = self.moves;
+        scratch.hot = self.code;
     }
 
     pub fn limb(&self, id: u32) -> Limb {
@@ -154,7 +181,7 @@ impl Pool {
     }
 
     pub fn value(&self, id: u32) -> Option<u64> {
-        match self.limb(id).kind {
+        match self.limbs[id as usize].kind {
             Kind::Set(value) => Some(value),
             _ => None,
         }
@@ -165,7 +192,7 @@ impl Pool {
     }
 
     pub fn bits(&self, id: u32) -> u32 {
-        self.limb(id).bits
+        self.limbs[id as usize].bits
     }
 
     pub fn word_value(&self, word: Word) -> Option<[u64; 4]> {
@@ -380,7 +407,7 @@ impl Pool {
     }
 
     pub fn place(&self, id: u32) -> Place {
-        let limb = self.limb(id);
+        let limb = &self.limbs[id as usize];
         match limb.kind {
             Kind::Set(value) => Place::Set(value),
             _ => {
@@ -609,9 +636,6 @@ impl Pool {
 
     pub fn transfer(&mut self, cold: Option<&mut Code>, floor: i32, targets: &[Place]) {
         let count = ((self.height - floor).max(0) as usize) * 4;
-        let mut readers: Vec<u16> = Vec::new();
-        readers.resize(count, 0u16);
-        let mut moves: Vec<Option<Place>> = Vec::with_capacity(count);
         let base = floor * 32;
         let mut destinations = [usize::MAX; 16];
         for (index, target) in targets.iter().enumerate() {
@@ -640,56 +664,68 @@ impl Pool {
                 _ => None,
             }
         };
+        let Moves { mut readers, mut places, mut dirty, mut ready } = core::mem::take(&mut self.moves);
+        readers.clear();
+        readers.resize(count, 0);
+        places.clear();
+        places.resize(count, None);
+        dirty.clear();
+        ready.clear();
         let mut index: usize = 0;
         while index < count {
-            let word = self.words[Pool::at(floor + (index / 4) as i32)];
-            let id = word[index % 4];
-            let home = Home::Slot(floor + (index / 4) as i32, (index % 4) as u8);
-            let place = self.place(id);
-            let target = destination(index);
-            if matches!(target, Place::Set(_)) || place == target || (self.limb(id).home == home && target == Place::At(home_at(home))) {
-                moves.push(None);
-            } else {
-                if let Some(source) = source_of(place) {
-                    readers[source] += 1;
-                }
-                moves.push(Some(place));
+            let position = floor + (index / 4) as i32;
+            let word = self.words[Pool::at(position)];
+            let at_home = |limb: usize| self.limbs[word[limb] as usize].home == Home::Slot(position, limb as u8);
+            if targets.is_empty() && at_home(0) && at_home(1) && at_home(2) && at_home(3) {
+                index += 4;
+                continue;
             }
-            index += 1;
+            for (limb, id) in word.iter().enumerate() {
+                let place = self.place(*id);
+                let target = destination(index + limb);
+                let settled = matches!(target, Place::Set(_)) || place == target || (at_home(limb) && target == Place::At(home_at(Home::Slot(position, limb as u8))));
+                if !settled {
+                    if let Some(source) = source_of(place) {
+                        readers[source] += 1;
+                    }
+                    places[index + limb] = Some(place);
+                    dirty.push(index + limb);
+                }
+            }
+            index += 4;
         }
         let code = match cold {
             Some(cold) => cold,
             None => &mut self.code,
         };
         let mut zeroed = false;
-        index = if targets.is_empty() { 0 } else { count };
-        while index < count {
+        let mut done_to: usize = if targets.is_empty() { 0 } else { count };
+        for first in dirty.iter() {
+            let index = first / 4 * 4;
+            if index < done_to {
+                continue;
+            }
+            done_to = index + 4;
             if readers[index..index + 4] == [0u16; 4] {
-                let word = [moves[index], moves[index + 1], moves[index + 2], moves[index + 3]];
+                let word = [places[index], places[index + 1], places[index + 2], places[index + 3]];
                 let at = At::Base { base: RBP, disp: base + (index as i32) * 8 };
                 let done = store_short(code, at, word, &mut zeroed);
-                let mut limb: usize = 0;
-                while limb < 4 {
+                for limb in 0..4 {
                     if done[limb] {
                         if let Some(source) = word[limb].and_then(source_of) {
                             readers[source] -= 1;
                         }
-                        moves[index + limb] = None;
+                        places[index + limb] = None;
                     }
-                    limb += 1;
                 }
             }
-            index += 4;
         }
-        let mut ready: Vec<usize> = Vec::with_capacity(count);
         let mut left: usize = 0;
-        index = count;
-        while index > 0 {
-            index -= 1;
-            if moves[index].is_some() {
+        for index in dirty.iter().rev() {
+            if places[*index].is_some() {
                 left += 1;
-                if readers[index] == 0 {
-                    ready.push(index);
+                if readers[*index] == 0 {
+                    ready.push(*index);
                 }
             }
         }
@@ -698,36 +734,35 @@ impl Pool {
             let to = match ready.pop() {
                 Some(to) => to,
                 None => {
-                    while moves[hint].is_none() || readers[hint] == 0 {
+                    while places[dirty[hint]].is_none() || readers[dirty[hint]] == 0 {
                         hint += 1;
                     }
-                    let held = destination(hint);
+                    let held = destination(dirty[hint]);
                     load_into(code, RDX, held);
-                    let mut other: usize = 0;
-                    while other < count {
-                        if moves[other] == Some(held) {
-                            moves[other] = Some(Place::Reg(RDX));
+                    for other in dirty.iter() {
+                        if places[*other] == Some(held) {
+                            places[*other] = Some(Place::Reg(RDX));
                         }
-                        other += 1;
                     }
-                    readers[hint] = 0;
-                    hint
+                    readers[dirty[hint]] = 0;
+                    dirty[hint]
                 }
             };
-            let place = match moves[to] {
+            let place = match places[to] {
                 Some(place) => place,
                 None => continue,
             };
             move_to(code, destination(to), place);
-            moves[to] = None;
+            places[to] = None;
             left -= 1;
             if let Some(source) = source_of(place) {
                 readers[source] -= 1;
-                if readers[source] == 0 && moves[source].is_some() {
+                if readers[source] == 0 && places[source].is_some() {
                     ready.push(source);
                 }
             }
         }
+        self.moves = Moves { readers, places, dirty, ready };
     }
 }
 
