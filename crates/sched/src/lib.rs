@@ -10,6 +10,8 @@ mod state;
 mod versions;
 
 #[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;

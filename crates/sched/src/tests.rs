@@ -95,7 +95,7 @@ fn unbase64(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn address(text: &str) -> Address {
+pub(crate) fn address(text: &str) -> Address {
     let bytes = unhex(text);
     let mut out = [0u8; 20];
     out.copy_from_slice(bytes.as_slice());
@@ -109,7 +109,7 @@ fn hash(text: &str) -> B256 {
     out
 }
 
-fn word(text: &str) -> U256 {
+pub(crate) fn word(text: &str) -> U256 {
     U256::from_be_slice(unhex(text).as_slice())
 }
 
@@ -142,7 +142,7 @@ fn prestate(vector: &BlockVector) -> InMemoryDb {
     db
 }
 
-fn raw_transactions(vector: &BlockVector) -> Vec<Vec<u8>> {
+pub(crate) fn raw_transactions(vector: &BlockVector) -> Vec<Vec<u8>> {
     let mut raws: Vec<Vec<u8>> = Vec::with_capacity(vector.transactions.len());
     let mut index: usize = 0;
     while index < vector.transactions.len() {
@@ -243,7 +243,7 @@ fn post_state_mismatches(vector: &BlockVector, db: &InMemoryDb) -> usize {
     mismatches
 }
 
-fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]) -> BlockInput<'a> {
+pub(crate) fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]) -> BlockInput<'a> {
     BlockInput {
         number: vector.number,
         timestamp: vector.timestamp,
@@ -258,10 +258,10 @@ fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]) -> BlockI
     }
 }
 
-struct VectorState {
-    accounts: HashMap<Address, Option<AccountInfo>>,
+pub(crate) struct VectorState {
+    pub(crate) accounts: HashMap<Address, Option<AccountInfo>>,
     storage: HashMap<(Address, [u64; 4]), U256>,
-    codes: HashMap<B256, Vec<u8>>,
+    pub(crate) codes: HashMap<B256, Vec<u8>>,
     hashes: HashMap<u64, B256>,
 }
 
@@ -295,7 +295,7 @@ impl StateReader for VectorState {
     }
 }
 
-fn shared_state(vector: &BlockVector) -> VectorState {
+pub(crate) fn shared_state(vector: &BlockVector) -> VectorState {
     let mut state =
         VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
     let mut index: usize = 0;
@@ -793,7 +793,7 @@ fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -
     call_tx(nonce, max_fee, to, value, gas, &[])
 }
 
-fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8]) -> Vec<u8> {
+pub(crate) fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8]) -> Vec<u8> {
     dynamic_fee_tx(nonce, max_fee, to, value, gas, data, &[])
 }
 
