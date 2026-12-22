@@ -1525,6 +1525,57 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn a_filter_is_built_anew_when_its_account_outgrows_it() {
+    let prefix = prefix(977);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x0dd5e);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = [0x31u8; 20];
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let first: Vec<(u64, u64)> = (0..2000u64).map(|index| (index * 2, index + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
+    store.checkpoint().unwrap();
+    let mut probe = 1u64;
+    while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+        probe += 2;
+    }
+    store.prefetch_poll(true).unwrap();
+    while store.sieve_stats().built == 0 {
+        store.sieve_step(16).unwrap();
+    }
+    let small = store.sieve_stats().bytes;
+    let mut number = 2u64;
+    while number < 32 {
+        let more: Vec<(u64, u64)> = (0..1000u64).map(|index| ((number * 1000 + index) * 2, number)).collect();
+        sieve_commit(&mut store, number, &address, &mut rng, more.as_slice(), &mut model);
+        store.sieve_step(1).unwrap();
+        number += 1;
+    }
+    let mut steps = 0u32;
+    while store.sieve_step(16).unwrap() > 0 {
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    let stats = store.sieve_stats();
+    assert!(stats.built >= 2 && stats.filters == 1 && stats.bytes > small * 4, "{:?}", stats);
+    let mut probe = 1u64;
+    while probe < 4001 {
+        assert_eq!(store.storage(&address, &sieve_slot(probe)).unwrap(), U256::ZERO);
+        probe += 2;
+    }
+    let answered = store.sieve_stats().answered - stats.answered;
+    assert!(answered > 1700, "{}", answered);
+    sieve_check(&mut store, &address, &model, 14_000);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
     let mut changes = ChangeSet::new();
     let mut made = 0usize;
@@ -2870,6 +2921,10 @@ fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
     assert_eq!(sieve.hottest(), None);
     sieve.warm(&account(2));
     assert_eq!(sieve.hottest(), Some(account(2)));
+    let before = sieve.pages_due(1);
+    assert!(before > 1 && sieve.pages_due(1) < before);
+    while sieve.pages_due(1) > 1 {}
+    assert_eq!(sieve.pages_due(5), 5);
 }
 
 #[test]

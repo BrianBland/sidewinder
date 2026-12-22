@@ -2382,10 +2382,9 @@ impl Store {
                         count -= 1;
                     }
                 } else {
-                    self.sieve.insert(account_key, &slot_key);
-                    if !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &extent, &slot_key, new, lsn)?.existed {
-                        count += 1;
-                    }
+                    let fresh = !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &extent, &slot_key, new, lsn)?.existed;
+                    count += fresh as u64;
+                    self.sieve.insert(account_key, &slot_key, fresh);
                 }
             }
             if count == 0 {
@@ -3090,6 +3089,8 @@ impl Store {
             self.sieve.forget(&account);
             return Ok(0);
         }
+        let due = if max_pages == 0 { 0 } else { self.sieve.pages_due(max_pages) };
+        let limit = if due > SCRATCH_PAGES - 1 { SCRATCH_PAGES - 1 } else { due };
         let mut build = match self.sieve.building.take() {
             Some(build) => build,
             None => return Ok(0),
@@ -3103,7 +3104,6 @@ impl Store {
         }
         let segment = Segment { base: build.base, bits: build.bits, kind: page::KIND_SLOT };
         let buckets = segment.buckets();
-        let limit = if max_pages > SCRATCH_PAGES - 1 { SCRATCH_PAGES - 1 } else { max_pages };
         let mut done = 0usize;
         while done < limit {
             let (first, count, chained) = match build.overflow.pop() {
@@ -3177,7 +3177,7 @@ impl Store {
                 continue;
             }
             let filter = Filter::with_capacity(locator.count + locator.count / 2 + 64);
-            if !self.sieve.fits(filter.bytes()) {
+            if !self.sieve.fits(&account, filter.bytes()) {
                 self.sieve.forget(&account);
                 continue;
             }

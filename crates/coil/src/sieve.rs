@@ -6,6 +6,10 @@ use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 const SALTS: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31];
 const BITS_PER_KEY: u64 = 12;
 const HEAT_LIMIT: usize = 1 << 16;
+const FRESH_WINDOW: u32 = 4096;
+const STRAYS_ALLOWED: u32 = 256;
+const PAGES_PER_MISS: usize = 4;
+const PAGES_REPLACING: usize = 64;
 const IMAGE_MAGIC: u64 = 0x4547_414d_4945_5653;
 const IMAGE_FIXED: usize = 64;
 const IMAGE_ENTRY: usize = 48;
@@ -14,6 +18,8 @@ const IMAGE_LANES: usize = 8;
 pub struct Filter {
     words: Vec<u32>,
     blocks: u64,
+    fresh: u32,
+    strays: u32,
 }
 
 fn block_of(key: &[u8; 32], blocks: u64) -> usize {
@@ -33,7 +39,7 @@ impl Filter {
         }
         let mut words: Vec<u32> = Vec::new();
         words.resize(blocks as usize * 8, 0u32);
-        Filter { words, blocks }
+        Filter { words, blocks, fresh: 0, strays: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -43,7 +49,7 @@ impl Filter {
     fn zeroed(blocks: u64) -> Filter {
         let mut words: Vec<u32> = Vec::new();
         words.resize(blocks as usize * 8, 0u32);
-        Filter { words, blocks }
+        Filter { words, blocks, fresh: 0, strays: 0 }
     }
 
     fn raw(&self) -> &[u8] {
@@ -75,6 +81,18 @@ impl Filter {
             lane += 1;
         }
         true
+    }
+
+    fn crowded_by(&mut self, key: &[u8; 32]) -> bool {
+        self.strays += self.contains(key) as u32;
+        self.fresh += 1;
+        if self.fresh < FRESH_WINDOW {
+            return false;
+        }
+        let crowded = self.strays >= STRAYS_ALLOWED;
+        self.fresh = 0;
+        self.strays = 0;
+        crowded
     }
 }
 
@@ -116,6 +134,8 @@ pub struct Sieve {
     heat: HashMap<[u8; 32], u32>,
     floor: u32,
     ready: Vec<[u8; 32]>,
+    outgrown: Vec<[u8; 32]>,
+    pressure: usize,
     pub stats: SieveStats,
 }
 
@@ -130,6 +150,8 @@ impl Sieve {
             heat: HashMap::default(),
             floor: if floor == 0 { 1 } else { floor },
             ready: Vec::new(),
+            outgrown: Vec::new(),
+            pressure: 0,
             stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0 },
         }
     }
@@ -148,8 +170,11 @@ impl Sieve {
         self.filters = filters;
     }
 
-    pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32]) {
+    pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32], fresh: bool) {
         if let Some(filter) = self.filters.get_mut(account) {
+            if fresh && filter.crowded_by(slot) && !self.outgrown.contains(account) {
+                self.outgrown.push(*account);
+            }
             filter.insert(slot);
         }
         if let Some(build) = self.building.as_mut() {
@@ -177,6 +202,7 @@ impl Sieve {
         if self.budget == 0 || self.filters.contains_key(account) {
             return;
         }
+        self.pressure += 1;
         if self.heat.len() >= HEAT_LIMIT && !self.heat.contains_key(account) {
             self.heat.clear();
             self.ready.clear();
@@ -188,7 +214,24 @@ impl Sieve {
         }
     }
 
+    pub fn pages_due(&mut self, least: usize) -> usize {
+        let replacing = match &self.building {
+            Some(build) => self.filters.contains_key(&build.account),
+            None => false,
+        };
+        let wanted = self.pressure * PAGES_PER_MISS;
+        self.pressure /= 2;
+        let floor = if replacing && least < PAGES_REPLACING { PAGES_REPLACING } else { least };
+        if wanted > floor { wanted } else { floor }
+    }
+
     pub fn hottest(&mut self) -> Option<[u8; 32]> {
+        while let Some(account) = self.outgrown.last() {
+            if self.filters.contains_key(account) {
+                return Some(*account);
+            }
+            self.outgrown.pop();
+        }
         let mut best: Option<(usize, u32)> = None;
         let mut index = 0usize;
         while index < self.ready.len() {
@@ -217,21 +260,28 @@ impl Sieve {
 
     pub fn forget(&mut self, account: &[u8; 32]) {
         self.heat.remove(account);
+        self.outgrown.retain(|other| other != account);
     }
 
-    pub fn fits(&self, bytes: usize) -> bool {
-        self.used + bytes <= self.budget
+    pub fn fits(&self, account: &[u8; 32], bytes: usize) -> bool {
+        let freed = match self.filters.get(account) {
+            Some(filter) => filter.bytes(),
+            None => 0,
+        };
+        self.used - freed + bytes <= self.budget
     }
 
     pub fn install(&mut self, build: Build) {
-        self.heat.remove(&build.account);
+        self.forget(&build.account);
         self.used += build.filter.bytes();
         self.stats.built += 1;
-        self.filters.insert(build.account, build.filter);
+        if let Some(old) = self.filters.insert(build.account, build.filter) {
+            self.used -= old.bytes();
+        }
     }
 
     pub fn restore(&mut self, account: [u8; 32], filter: Filter) -> bool {
-        if self.filters.contains_key(&account) || !self.fits(filter.bytes()) {
+        if self.filters.contains_key(&account) || !self.fits(&account, filter.bytes()) {
             return false;
         }
         self.heat.remove(&account);
