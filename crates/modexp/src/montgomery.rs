@@ -133,41 +133,6 @@ pub fn square(out: &mut [u64], value: &[u64], modulus: &[u64], negated_inverse: 
     finish(out, scratch, modulus.len(), overflow, modulus);
 }
 
-pub fn window_width(bits: usize) -> usize {
-    if bits <= 8 {
-        1
-    } else if bits <= 24 {
-        2
-    } else if bits <= 80 {
-        3
-    } else if bits <= 240 {
-        4
-    } else if bits <= 672 {
-        5
-    } else {
-        6
-    }
-}
-
-fn radix_residue(modulus: &[u64]) -> Vec<u64> {
-    let count = modulus.len();
-    let mut radix = vec![0u64; count + 1];
-    radix[count] = 1;
-    limbs::remainder(&radix, modulus)
-}
-
-fn lifted(base: &[u64], modulus: &[u64]) -> Vec<u64> {
-    let count = modulus.len();
-    let reduced = limbs::remainder(base, modulus);
-    let mut wide = vec![0u64; 2 * count];
-    let mut index = 0;
-    while index < count {
-        wide[count + index] = reduced[index];
-        index += 1;
-    }
-    limbs::remainder(&wide, modulus)
-}
-
 fn odd_powers(
     first: Vec<u64>,
     width: usize,
@@ -177,9 +142,11 @@ fn odd_powers(
 ) -> Vec<Vec<u64>> {
     let count = modulus.len();
     let entries = 1usize << ((width - 1) as u32);
-    let mut doubled = vec![0u64; count];
-    square(&mut doubled, &first, modulus, negated_inverse, scratch);
     let mut table: Vec<Vec<u64>> = Vec::new();
+    let mut doubled = vec![0u64; count];
+    if entries > 1 {
+        square(&mut doubled, &first, modulus, negated_inverse, scratch);
+    }
     table.push(first);
     let mut index = 1;
     while index < entries {
@@ -191,45 +158,34 @@ fn odd_powers(
     table
 }
 
-pub fn power(base: &[u64], exponent: &Exponent, modulus: &[u64]) -> Vec<u64> {
+pub fn power(base: &[u64], power: &Exponent, modulus: &[u64]) -> Vec<u64> {
     let count = modulus.len();
     let negated_inverse = limbs::inverse_limb(modulus[0]).wrapping_neg();
     let mut scratch = vec![0u64; 2 * count + 2];
-    let bits = exponent::bit_length(exponent);
-    let width = window_width(bits);
-    let table = odd_powers(lifted(base, modulus), width, modulus, negated_inverse, &mut scratch);
-    let mut current = radix_residue(modulus);
+    let mut remaining = exponent::bit_length(power);
+    let width = exponent::window_width(power, remaining);
+    let lifted = limbs::remainder_of_lifted(base, count, modulus);
+    let table = odd_powers(lifted, width, modulus, negated_inverse, &mut scratch);
+    let opening = exponent::turn(power, remaining, width);
+    let mut current = table[opening.digit >> 1].clone();
     let mut spare = vec![0u64; count];
-    let mut remaining = bits;
+    remaining = opening.left;
     while remaining > 0 {
-        if exponent::bit(exponent, remaining - 1) {
-            let mut low = 0;
-            if remaining > width {
-                low = remaining - width;
-            }
-            while !exponent::bit(exponent, low) {
-                low += 1;
-            }
-            let mut digit = 0usize;
-            while remaining > low {
-                remaining -= 1;
-                digit <<= 1;
-                if exponent::bit(exponent, remaining) {
-                    digit |= 1;
-                }
-                square(&mut spare, &current, modulus, negated_inverse, &mut scratch);
-                std::mem::swap(&mut current, &mut spare);
-            }
-            multiply(&mut spare, &current, &table[digit >> 1], modulus, negated_inverse, &mut scratch);
-            std::mem::swap(&mut current, &mut spare);
-        } else {
+        let turn = exponent::turn(power, remaining, width);
+        remaining = turn.left;
+        let mut index = 0;
+        while index < turn.squarings {
             square(&mut spare, &current, modulus, negated_inverse, &mut scratch);
             std::mem::swap(&mut current, &mut spare);
-            remaining -= 1;
+            index += 1;
+        }
+        if turn.digit != 0 {
+            multiply(&mut spare, &current, &table[turn.digit >> 1], modulus, negated_inverse, &mut scratch);
+            std::mem::swap(&mut current, &mut spare);
         }
     }
     let mut doubling = 0u64;
-    while doubling < exponent.doublings {
+    while doubling < power.doublings {
         square(&mut spare, &current, modulus, negated_inverse, &mut scratch);
         std::mem::swap(&mut current, &mut spare);
         doubling += 1;

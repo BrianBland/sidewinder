@@ -2,6 +2,9 @@ mod exponent;
 mod limbs;
 mod montgomery;
 mod power_of_two;
+mod small;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod wide;
 
 #[cfg(test)]
 mod tests;
@@ -172,6 +175,17 @@ pub fn gas(input: &[u8], rules: Rules) -> Result<u64, Error> {
     }
 }
 
+fn power_odd(base: &[u64], power: &exponent::Exponent, modulus: &[u64]) -> Vec<u64> {
+    if modulus.len() <= small::MOST_LIMBS {
+        return small::power(base, power, modulus);
+    }
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    if let Some(result) = wide::power(base, power, modulus) {
+        return result;
+    }
+    montgomery::power(base, power, modulus)
+}
+
 fn power_even(base: &[u64], power: &exponent::Exponent, modulus: &[u64]) -> Vec<u64> {
     let bits = limbs::trailing_zero_bits(modulus);
     let mut odd = limbs::shifted_right(modulus, bits, modulus.len() - bits / 64);
@@ -181,7 +195,7 @@ fn power_even(base: &[u64], power: &exponent::Exponent, modulus: &[u64]) -> Vec<
     if limbs::is_one(&odd) {
         return low;
     }
-    let residue = montgomery::power(base, power, &odd);
+    let residue = power_odd(base, power, &odd);
     power_of_two::combine(&residue, &low, &odd, bits)
 }
 
@@ -203,7 +217,7 @@ fn compute(input: &[u8], found: &Lengths) -> Vec<u8> {
     }
     let base = limbs::from_padded_bytes(input, HEADER_LENGTH, found.base as usize);
     let result = if modulus[0] & 1 == 1 {
-        montgomery::power(&base, &power, &modulus)
+        power_odd(&base, &power, &modulus)
     } else {
         power_even(&base, &power, &modulus)
     };

@@ -33,6 +33,7 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 - builder/poolsim: 887 blocks rebuild to exact hash.
 - base-bench (local fork) base-mainnet-simulation: sidewinder sequencer + sidewinder validator, and sidewinder sequencer + base-reth-node validator, both pass (reth accepts every sidewinder-built block).
 - secp256k1 field: weakly reduced 4x64 limbs with ADX/BMI2 kernels, portable version for the proved build; both checked against the exact field, including inputs above the modulus. sha256: SHA-NI rounds, portable version for the proved build.
+- modexp: fixed-size Montgomery up to 384 bits, AVX-512 IFMA above that (52-bit digits, the quotient digit read straight from the lowest lane), portable version for the proved build. One division to enter Montgomery form; exponents of the power-of-two part are cut to its order. All paths checked against each other, a shift-and-subtract division and Python vectors.
 - bls12_381: inversion by 62-bit signed safegcd, Legendre symbol by Jacobi divsteps, square roots via one progenitor exponentiation with the SSWU branch chosen by Legendre; differential tests against Fermat/Euler forms.
 
 ## Known gaps
