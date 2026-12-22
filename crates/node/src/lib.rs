@@ -1,9 +1,14 @@
 pub mod header;
 pub mod probe;
 pub mod recover;
+pub mod rules;
 pub mod state;
 pub mod sync;
 
+#[cfg(test)]
+mod rule_tests;
+#[cfg(test)]
+mod rule_vectors;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -13,6 +18,8 @@ pub use header::parse_header;
 pub use header::ExecHeader;
 pub use probe::probe_block;
 pub use probe::ProbeReport;
+pub use rules::header_fault;
+pub use rules::HeaderFault;
 pub use recover::senders_of;
 pub use recover::Recovery;
 pub use state::Backing;

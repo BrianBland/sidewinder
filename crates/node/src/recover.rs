@@ -10,12 +10,13 @@ use evm::Address;
 
 use crate::sync::transactions_of;
 
-type Job = (u64, usize, usize, Arc<Vec<u8>>);
-type Done = (u64, usize, Option<Vec<Address>>);
+type Job = (u64, u64, usize, usize, Arc<Vec<u8>>);
+type Done = (u64, u64, usize, Option<Vec<Address>>);
 
 const CHUNK: usize = 8;
 
 struct Assembly {
+    ticket: u64,
     left: usize,
     senders: Vec<Address>,
     failed: bool,
@@ -56,8 +57,8 @@ fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>) {
             Err(_) => return,
         };
         match job {
-            Ok((number, start, end, body)) => {
-                if outbox.send((number, start, chunk_senders(body.as_slice(), start, end))).is_err() {
+            Ok((number, ticket, start, end, body)) => {
+                if outbox.send((number, ticket, start, chunk_senders(body.as_slice(), start, end))).is_err() {
                     return;
                 }
             }
@@ -72,6 +73,7 @@ pub struct Recovery {
     pending: HashMap<u64, Assembly>,
     ready: HashMap<u64, Option<Vec<Address>>>,
     workers: Vec<JoinHandle<()>>,
+    tickets: u64,
     pub hits: u64,
     pub misses: u64,
     pub late: u64,
@@ -96,13 +98,28 @@ impl Recovery {
             pending: HashMap::default(),
             ready: HashMap::default(),
             workers,
+            tickets: 0,
             hits: 0,
             misses: 0,
             late: 0,
         }
     }
 
+    pub fn waiting(&self) -> usize {
+        self.pending.len() + self.ready.len()
+    }
+
+    pub fn forget(&mut self, number: u64) {
+        self.pending.remove(&number);
+        self.ready.remove(&number);
+    }
+
     pub fn submit(&mut self, number: u64, body: &[u8]) {
+        if self.pending.contains_key(&number) || self.ready.contains_key(&number) {
+            return;
+        }
+        self.tickets += 1;
+        let ticket = self.tickets;
         let jobs = match &self.jobs {
             Some(jobs) => jobs,
             None => return,
@@ -130,19 +147,22 @@ impl Recovery {
         let mut start = 0usize;
         while start < count {
             let end = if start + size < count { start + size } else { count };
-            if jobs.send((number, start, end, Arc::clone(&shared))).is_err() {
+            if jobs.send((number, ticket, start, end, Arc::clone(&shared))).is_err() {
                 return;
             }
             left += 1;
             start = end;
         }
-        self.pending.insert(number, Assembly { left, senders, failed: false });
+        self.pending.insert(number, Assembly { ticket, left, senders, failed: false });
     }
 
     fn merge(&mut self, done: Done) {
-        let (number, start, found) = done;
+        let (number, ticket, start, found) = done;
         let finished = match self.pending.get_mut(&number) {
             Some(assembly) => {
+                if assembly.ticket != ticket {
+                    return;
+                }
                 assembly.left -= 1;
                 match found {
                     Some(list) => {

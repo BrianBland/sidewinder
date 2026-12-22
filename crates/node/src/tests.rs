@@ -295,6 +295,39 @@ fn pipelined_recovery_returns_each_blocks_signers_in_order() {
 }
 
 #[test]
+fn a_block_handed_in_again_never_mixes_with_its_first_copy() {
+    let mut recovery = Recovery::new(4);
+    let mut round = 0u64;
+    while round < 40 {
+        let mut first: Vec<Vec<u8>> = Vec::new();
+        let mut second: Vec<Vec<u8>> = Vec::new();
+        let mut first_senders: Vec<Address> = Vec::new();
+        let mut second_senders: Vec<Address> = Vec::new();
+        let mut index = 0u64;
+        while index < 40 {
+            let (secret, address) = signer(2000 + index);
+            first.push(legacy_transaction(&secret, round, false));
+            first_senders.push(address);
+            let (secret, address) = signer(3000 + index);
+            second.push(legacy_transaction(&secret, round, false));
+            second_senders.push(address);
+            index += 1;
+        }
+        let body = body_of(first.as_slice());
+        recovery.submit(round, body.as_slice());
+        recovery.submit(round, body.as_slice());
+        assert_eq!(recovery.waiting(), 1);
+        assert_eq!(recovery.take(round), Some(first_senders));
+        recovery.submit(round, body.as_slice());
+        recovery.forget(round);
+        assert_eq!(recovery.waiting(), 0);
+        recovery.submit(round, body_of(second.as_slice()).as_slice());
+        assert_eq!(recovery.take(round), Some(second_senders));
+        round += 1;
+    }
+}
+
+#[test]
 fn chunked_recovery_keeps_order_across_threads_and_fails_whole_blocks() {
     let mut recovery = Recovery::new(4);
     let mut transactions: Vec<Vec<u8>> = Vec::new();
