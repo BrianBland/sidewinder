@@ -3,8 +3,11 @@
 Machine-oriented. What a peer, a client, a power cut or a broken machine can do to the node, how the node answers, and what tests it. `tools/siege` is the test harness.
 
 ## Which chain
-- A header chain that links and hashes correctly proves nothing. Trust comes from, in this order: a block the sequencer signed (gossip), L1 (`--l1`), and a vote of peers in which every /16 address range has one voice (`crates/elnet/src/ballot.rs`).
-- `tools/node/guide.rs` runs the catch-up. With `--follow` it waits `--first-word-s` (20) for a signed block and fetches backwards from its parent hash. Without one it asks the peers for the hash at a height they have and follows the largest group of ranges. A split vote is asked again after 5 s.
+- A header chain that links and hashes correctly proves nothing. Trust comes from, in this order: a milestone of this repository, a block the sequencer signed (gossip), L1 (`--l1`), and a vote of peers in which every /16 address range has one voice (`crates/elnet/src/ballot.rs`).
+- A milestone is the hash of a settled block, one every 131,072 blocks of Base mainnet and Base Sepolia (`crates/chainspec/src/milestones/`, written by `crates/chainspec/vectors/milestones.py`). Below the last one a gap is filled from the bottom, milestone by milestone: the headers up to the next milestone are walked down from its hash, then fetched and executed, and the walk of the stretch after it runs during the second half. No signed block and no vote is needed there, so a start from genesis runs its first block after one walk.
+- **Trusting the table means trusting this repository**, as with the genesis hash and the signer's address. A wrong entry cannot put a wrong state into the node, since every block is still executed against its header, but it could name another chain, or none, and then the node bans honest peers and gets no further. How the entries were made: Base mainnet from a public JSON-RPC, and those from block 60.5 million on compared with a node of our own; Base Sepolia from the votes of peers in at least four address ranges, all of one mind, and those from block 61.5 million on compared with a public JSON-RPC. Every sync checks them again: the headers below a milestone must reach the milestone before.
+- A chain that is not in the table has no milestones. `--milestone NUMBER:HASH` (repeated) replaces the table.
+- `tools/node/guide.rs` runs the catch-up. Above the last milestone, with `--follow`, it waits `--first-word-s` (20) for a signed block and fetches backwards from its parent hash. Without one it asks the peers for the hash at a height they have and follows the largest group of ranges. A split vote is asked again after 5 s.
 - Gaps of 8,192 blocks and more are walked from the top down by headers first (`crates/elnet/src/spine.rs`), so nothing is executed before the chain is known to reach our head. Shorter gaps are linked to the anchor batch by batch.
 - Blocks that rest on fewer than three agreeing ranges are "unproven". The node goes at most half the undo ring past the last proven block, so it can always get back.
 - A signed block that contradicts an unsigned one of ours makes `tools/node/keeper.rs` fetch the rival chain down to the common ancestor, unwind and switch. If the ancestor lies deeper than the undo ring the node says so three times and stops: it needs an older snapshot.
@@ -26,6 +29,8 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 - An interrupted `--genesis` start is recognized by the missing `hashes` file and begun again.
 - Our own faults (`Stop::Node`) are kept apart from faults of a block (`Stop::Block`): a failed read never bans a peer. They stop the node with exit status 1 and one line `E stopped REASON`, which names a full disk, failed IO or too few descriptors.
 - Failing to accept or open a connection is not fatal. SIGTERM and SIGINT save and stop, exit status 0.
+
+- The word on why it stopped is written past the lock of standard output, which another thread may hold for ever.
 
 ## Memory
 `I memory_mb` at the start lists the budget; the node refuses to start when the sum exceeds the machine's memory or its control group's limit (`--memory-mb` overrides).
@@ -52,13 +57,14 @@ python3 -I tools/siege/run.py --jobs 2 wrong_root     some cases
 python3 -I tools/siege/run.py --seed 7 killed_often   other moments
 ```
 Builds the node, makes a chain of its own from an invented genesis, serves it from honest and hostile peers on 127.x addresses and starts the node as a process. It needs no network and no data. `full_disk` needs user namespaces.
-- `chain.rs` makes chains: forks, wrong state root, withdrawals root, gas, limit, time. `peers.rs` serves them: late, silent, claiming heights they do not have, and signs gossip. `faults.rs` starts the node under ptrace with a seccomp filter and makes chosen system calls fail after a count.
-- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory.
+- `chain.rs` makes chains: forks, wrong state root, withdrawals root, gas, limit, time. `peers.rs` serves them: late, silent, claiming heights they do not have, and signs gossip. `faults.rs` starts the node under ptrace with a seccomp filter and makes chosen system calls fail after a count, or kills the node there and cuts every file back to what was synced (a power cut).
+- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; 34 power cuts at chosen system calls, 18 of them in the first start; milestones against a majority with an invented chain; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory.
 
 ## Open
 - Without signed gossip and without `--l1` the node follows the majority of address ranges. Whoever holds most ranges that the node reaches can keep it on an invented chain, until a signed block arrives. `E unproven` warns when fewer than three ranges agree.
 - A hostile signer key can stop the node: a signed block that fails is taken as our own fault.
 - The first block after a start is checked against its parent's hash and time, not its base fee.
+- A power cut is played by cutting files back to their last sync. Pages overwritten in place and not yet synced are not rolled back; the store's own fuzzer (`tools/coilfuzz`) covers torn pages.
 - Bodies and receipts of an unproven range are still downloaded and executed before the vote can be proved wrong.
 - A page of the store that rots on disk is found by the scrubber or by its checksum, and then the node stops; it does not repair itself.
 - `EIO` on a log sync stops the node; what the disk really holds is known only at the next start.

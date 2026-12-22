@@ -2,6 +2,7 @@ mod basefee;
 mod config;
 mod denim;
 mod fork;
+mod milestones;
 
 #[cfg(test)]
 mod tests;
@@ -70,3 +71,4 @@ pub use crate::fork::FEATURE_COUNT;
 pub use crate::fork::FORK_COUNT;
 pub use crate::fork::Feature;
 pub use crate::fork::Fork;
+pub use crate::milestones::milestone_from;

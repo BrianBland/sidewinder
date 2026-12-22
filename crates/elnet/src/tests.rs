@@ -751,3 +751,33 @@ fn a_flood_of_records_leaves_room_for_other_ranges() {
     assert!(client.stats().candidates <= 4096);
     assert!(client.add_peer(&[8u8; 64], [127, 0, 0, 1], 9));
 }
+
+#[test]
+fn the_next_stretch_is_walked_while_the_present_one_is_fetched() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(60, 1, honest()));
+    let mut settings = config(61);
+    settings.sched.header_batch = 2;
+    settings.sched.body_batch = 1;
+    let mut client = Node::new(settings).unwrap();
+    connect_at(&mut client, &servers[0], 1);
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    let middle = first_number() + BLOCKS.len() as u64 / 2;
+    let joint = parent_of(BLOCKS.len() / 2);
+    client.start_backfill(first_number(), middle - 1, Some(joint));
+    client.walk_ahead(middle, last_number(), last_hash());
+    assert!(client.walks(middle, last_number(), &last_hash()));
+    assert!(!client.walks(first_number(), last_number(), &last_hash()));
+    let start = now();
+    while !client.is_done() || client.walked_parent().is_none() {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(client.walked_parent() == Some(joint));
+    client.start_walk(middle, last_number(), last_hash());
+    assert!(client.walked_parent() == Some(joint));
+    assert!(client.start_walked(joint, middle, last_number()));
+    run_until_done(&mut client, &mut servers, &mut seen);
+    assert_blocks_match(&seen.blocks);
+}

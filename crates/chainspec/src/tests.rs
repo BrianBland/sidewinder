@@ -705,3 +705,28 @@ fn execution_forks_after_genesis_match_the_mainnet_fork_id_schedule() {
     assert!(found.as_slice() == expected.as_slice());
     assert!(config.time_forks_after(1_782_410_400).len() == 2);
 }
+
+#[test]
+fn milestones_start_at_the_genesis_block_and_belong_to_their_chain() {
+    let mut other = crate::BASE_MAINNET.clone();
+    other.genesis_l2_hash = [7u8; 32];
+    assert!(crate::milestone_from(&other, 0).is_none());
+    for chain in [&crate::BASE_MAINNET, &crate::BASE_SEPOLIA] {
+        assert!(crate::milestone_from(chain, 0) == Some((0, chain.genesis_l2_hash)));
+        let (first, hash) = crate::milestone_from(chain, 1).unwrap();
+        assert!(crate::milestone_from(chain, first) == Some((first, hash)));
+        let mut last = first;
+        let mut seen = hash;
+        loop {
+            match crate::milestone_from(chain, last + 1) {
+                Some((number, hash)) => {
+                    assert!(number == last + first && hash != seen);
+                    last = number;
+                    seen = hash;
+                }
+                None => break,
+            }
+        }
+        assert!(last > 70_000_000);
+    }
+}

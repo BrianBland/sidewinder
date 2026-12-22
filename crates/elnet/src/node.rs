@@ -41,6 +41,7 @@ const MAX_CANDIDATES_PER_RANGE: usize = 64;
 const MAX_CRAWL_SEEN: usize = 16384;
 const MAX_CRAWL_QUEUE: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const FIRST_WALK_ID: u64 = 1 << 48;
 const CRAWL_INTERVAL_MS: u64 = 100;
 const CRAWL_QUERIES_PER_ROUND: usize = 8;
 const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
@@ -265,6 +266,7 @@ pub struct Node {
     spine: Option<Spine>,
     ballot: Option<Ballot>,
     next_request_id: u64,
+    next_walk_id: u64,
     certain: bool,
     dissenters: Vec<u64>,
     bans: Vec<Ban>,
@@ -451,6 +453,7 @@ impl Node {
             spine: None,
             ballot: None,
             next_request_id: 1,
+            next_walk_id: FIRST_WALK_ID,
             certain: true,
             dissenters: Vec::new(),
             bans: Vec::new(),
@@ -677,7 +680,22 @@ impl Node {
 
     pub fn start_walk(&mut self, first: u64, last: u64, anchor: [u8; 32]) {
         self.hear_dissent(Some(anchor));
-        let mut spine = Spine::new(first, last, anchor, self.next_request_id, self.config.sched);
+        if !self.walks(first, last, &anchor) {
+            self.abandon();
+            self.walk_ahead(first, last, anchor);
+        }
+    }
+
+    pub fn walks(&self, first: u64, last: u64, anchor: &[u8; 32]) -> bool {
+        match &self.spine {
+            Some(spine) => spine.covers(first, last, anchor),
+            None => false,
+        }
+    }
+
+    pub fn walk_ahead(&mut self, first: u64, last: u64, anchor: [u8; 32]) {
+        self.drop_walk();
+        let mut spine = Spine::new(first, last, anchor, self.next_walk_id, self.config.sched);
         let mut index: usize = 0;
         while index < self.peers.len() {
             if self.peers[index].ready && self.peers[index].dead.is_none() && !self.dissents(self.peers[index].conn.id) {
@@ -686,8 +704,15 @@ impl Node {
             }
             index += 1;
         }
-        self.abandon();
         self.spine = Some(spine);
+    }
+
+    fn drop_walk(&mut self) {
+        match &self.spine {
+            Some(spine) => self.next_walk_id = spine.next_id(),
+            None => {}
+        }
+        self.spine = None;
     }
 
     pub fn walk_left(&self) -> Option<usize> {
@@ -803,16 +828,8 @@ impl Node {
             Some(scheduler) => self.next_request_id = scheduler.next_id(),
             None => {}
         }
-        match &self.spine {
-            Some(spine) => {
-                if spine.next_id() > self.next_request_id {
-                    self.next_request_id = spine.next_id();
-                }
-            }
-            None => {}
-        }
+        self.drop_walk();
         self.scheduler = None;
-        self.spine = None;
         self.ballot = None;
     }
 

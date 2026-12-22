@@ -2619,6 +2619,7 @@ fn main() {
     let mut first_word_s: u64 = 20;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut cl_book_path = String::new();
+    let mut own_milestones: Vec<(u64, B256)> = Vec::new();
     let mut unsafe_signer = String::new();
     let mut probe_rounds: u32 = 0;
     let mut prewarm: usize = 8;
@@ -2733,6 +2734,11 @@ fn main() {
             "--first-word-s" => first_word_s = value().parse().expect("first word s"),
             "--cl-peer" => cl_peers.push(value()),
             "--cl-book" => cl_book_path = value(),
+            "--milestone" => {
+                let text = value();
+                let (number, hash) = text.split_once(':').expect("--milestone takes NUMBER:HASH");
+                own_milestones.push((number.parse().expect("milestone number"), unhex32(hash)));
+            }
             "--unsafe-signer" => unsafe_signer = value(),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
             "--prewarm" => prewarm = value().parse().expect("prewarm"),
@@ -3119,6 +3125,7 @@ fn main() {
     let mut settled = false;
     let mut ready = 0u64;
     let mut first_ready_at: Option<u64> = None;
+    let end = if follow { u64::MAX } else { anchor_number.saturating_add(count) };
     let mut last: u64 = 0;
     let mut pending = Shelf::new();
     let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
@@ -3155,7 +3162,14 @@ fn main() {
     } else {
         None
     };
-    let mut guide = Guide::new(reactor.is_some(), undo_blocks as u64, first_word_s, anchor_number, started);
+    let milestones: Vec<(u64, B256)> = if own_milestones.is_empty() {
+        std::iter::successors(chainspec::milestone_from(chain, anchor_number + 1), |(number, _)| chainspec::milestone_from(chain, number + 1)).collect()
+    } else {
+        own_milestones.sort();
+        own_milestones
+    };
+    println!("I\tmilestones\t{}\tlast\t{}", milestones.len(), milestones.last().map_or(0, |(number, _)| *number));
+    let mut guide = Guide::new(milestones, reactor.is_some(), undo_blocks as u64, first_word_s, anchor_number, started);
     let mut first_stamp: Option<(u64, u64)> = None;
     let mut cl_agents: keyed::HashMap<u64, String> = keyed::HashMap::default();
     let mut head_stamp: (u64, u64) = (0, 0);
@@ -3371,7 +3385,7 @@ fn main() {
                 }
                 _ => 0,
             };
-            let limit = if keeper.only_l1() && last != 0 { last } else if follow { u64::MAX } else { anchor_number.saturating_add(count) };
+            let limit = if keeper.only_l1() && last != 0 { last } else { end };
             let view = View { now, next: next_number, parent, lead: pending.lead(next_number).or(far.filter(|(number, _)| *number > next_number)), held: !pending.at(next_number).is_empty(), tip, estimate, limit };
             let rival = guide.step(&mut net, &view);
             if let Some(number) = guide.take_doubtful() {
@@ -3380,12 +3394,13 @@ fn main() {
             }
             if guide.busy() {
                 keeper.drop_older();
-                if guide.last() != 0 && (last == 0 || guide.last() != last) {
+                let reach = if guide.by_milestones() { guide.last().max(tip).max(last) } else { guide.last() }.min(end);
+                if guide.last() != 0 && reach != last {
                     if last == 0 {
                         backfill_started_at = now;
-                        writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, guide.last(), tip, ready, (now - started) / 1_000_000).unwrap();
+                        writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, reach, tip, ready, (now - started) / 1_000_000).unwrap();
                     }
-                    last = guide.last();
+                    last = reach;
                 }
             }
             if let (Some((rival, signed)), Some(run)) = (rival, coil_run.as_ref()) {
@@ -3400,12 +3415,12 @@ fn main() {
                 halted = Some(format!("no peer has given an acceptable block {}", next_number));
             }
         }
-        if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
+        if last != 0 && fetch_done_at.is_none() && fetched >= last - anchor_number {
             fetch_done_at = Some(now);
             writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000).unwrap();
         }
         let slice_started = now_ns();
-        while halted.is_none() && !keeper.weighing() && now_ns() - slice_started < 30_000_000 {
+        while halted.is_none() && next_number <= end && !keeper.weighing() && now_ns() - slice_started < 30_000_000 {
             if shadow_pool > 0 && coil_run.is_some() && last != 0 {
                 let mut need = next_number + shadow_pool as u64;
                 if need > last {

@@ -168,9 +168,11 @@ pub struct View {
 struct Goal {
     first: u64,
     last: u64,
+    anchor: B256,
     vouched: bool,
     agreed: bool,
     firm: bool,
+    milestone: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -182,6 +184,7 @@ enum State {
 }
 
 pub struct Guide {
+    milestones: Vec<(u64, B256)>,
     state: State,
     listens: bool,
     undo: u64,
@@ -201,8 +204,8 @@ pub struct Guide {
 }
 
 impl Guide {
-    pub fn new(listens: bool, undo: u64, first_word_s: u64, head: u64, now: u64) -> Guide {
-        Guide { state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: Vec::new(), refused_at: None, doubtful: None }
+    pub fn new(milestones: Vec<(u64, B256)>, listens: bool, undo: u64, first_word_s: u64, head: u64, now: u64) -> Guide {
+        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: Vec::new(), refused_at: None, doubtful: None }
     }
 
     pub fn signed(&self) -> u64 {
@@ -226,6 +229,10 @@ impl Guide {
 
     pub fn vouched(&self) -> bool {
         self.goal().is_some_and(|goal| goal.vouched)
+    }
+
+    pub fn by_milestones(&self) -> bool {
+        self.goal().is_some_and(|goal| goal.milestone)
     }
 
     pub fn agreed(&self) -> bool {
@@ -304,7 +311,7 @@ impl Guide {
                         println!("I\tvote\t{}\t0x{}\tranges\t{}/{}", number, hex(&outcome.hash), outcome.ranges, outcome.voters);
                         let agreed = outcome.ranges >= 2 && outcome.ranges * 2 > outcome.voters;
                         self.attempts = 0;
-                        self.fetch(net, view, Goal { first: view.next, last: number, vouched: false, agreed, firm: agreed && outcome.ranges >= FIRM_RANGES }, outcome.hash);
+                        self.fetch(net, view, Goal { first: view.next, last: number, anchor: outcome.hash, vouched: false, agreed, firm: agreed && outcome.ranges >= FIRM_RANGES, milestone: false });
                     }
                     None => {
                         self.attempts += 1;
@@ -333,7 +340,10 @@ impl Guide {
                 Some((found, goal.vouched)).filter(|_| goal.agreed)
             }
             State::Fetch(goal) => {
-                if view.next > goal.last {
+                if goal.milestone && view.next <= view.limit {
+                    self.look_ahead(net, view, goal);
+                }
+                if view.next > self.last() {
                     self.state = State::Idle;
                 } else if !view.held {
                     if net.is_done() {
@@ -346,6 +356,25 @@ impl Guide {
                 }
                 None
             }
+        }
+    }
+
+    fn milestone(&self, first: u64) -> Option<Goal> {
+        let (last, anchor) = *self.milestones.get(self.milestones.partition_point(|(number, _)| *number < first))?;
+        Some(Goal { first, last, anchor, vouched: true, agreed: true, firm: true, milestone: true })
+    }
+
+    fn look_ahead(&mut self, net: &mut elnet::Node, view: &View, goal: Goal) {
+        if goal.last >= view.limit || goal.last.saturating_sub(view.next) > (goal.last - goal.first) / 2 {
+            return;
+        }
+        let Some(ahead) = self.milestone(goal.last + 1) else { return };
+        if !net.walks(ahead.first, ahead.last, &ahead.anchor) {
+            net.walk_ahead(ahead.first, ahead.last, ahead.anchor);
+        }
+        if net.is_done() && view.held && net.walked_parent() == Some(goal.anchor) && net.start_walked(goal.anchor, ahead.first, ahead.last) {
+            println!("I\twalked\t{}..{}\tahead", ahead.first, ahead.last);
+            self.state = State::Fetch(ahead);
         }
     }
 
@@ -369,9 +398,13 @@ impl Guide {
         if view.held || view.now < self.rest_until {
             return;
         }
+        if let Some(goal) = self.milestone(view.next).filter(|_| view.next <= view.limit) {
+            self.fetch(net, view, goal);
+            return;
+        }
         if let Some((number, hash)) = view.lead {
             if number > view.next {
-                self.fetch(net, view, Goal { first: view.next, last: number - 1, vouched: true, agreed: true, firm: true }, hash);
+                self.fetch(net, view, Goal { first: view.next, last: number - 1, anchor: hash, vouched: true, agreed: true, firm: true, milestone: false });
             }
             return;
         }
@@ -408,7 +441,7 @@ impl Guide {
         self.state = State::Vote(target);
     }
 
-    fn fetch(&mut self, net: &mut elnet::Node, view: &View, goal: Goal, anchor: B256) {
+    fn fetch(&mut self, net: &mut elnet::Node, view: &View, goal: Goal) {
         let room = self.proven + self.undo / 2;
         if goal.last < view.next || goal.last - view.next > LONGEST_GAP || (self.listens && !goal.firm && goal.last > room) {
             self.rest(net, view.now, 2);
@@ -416,10 +449,10 @@ impl Guide {
         }
         net.set_anchor_certain(goal.vouched);
         if goal.last - goal.first >= LONG_GAP {
-            net.start_walk(goal.first, goal.last, anchor);
+            net.start_walk(goal.first, goal.last, goal.anchor);
             self.state = State::Walk(goal);
         } else {
-            net.start_backfill_known(goal.first, goal.last, Some(anchor), if goal.vouched { goal.last } else { 0 });
+            net.start_backfill_known(goal.first, goal.last, Some(goal.anchor), if goal.vouched { goal.last } else { 0 });
             self.state = State::Fetch(goal);
         }
         self.mark = (view.next, 0);

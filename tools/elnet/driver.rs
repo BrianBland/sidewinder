@@ -34,6 +34,57 @@ fn now_ms() -> u64 {
     sys::time::monotonic_nanos() / 1_000_000
 }
 
+fn count_votes(node: &mut Node, from: u64, to: u64, every: u64, seats: usize) {
+    let mut number = from;
+    let mut asked = false;
+    let mut seated: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    while number <= to {
+        node.poll(20).expect("poll");
+        for event in node.take_events() {
+            match event {
+                Event::Ready { peer } => {
+                    seated.insert(peer);
+                }
+                Event::Dropped { peer, .. } => {
+                    seated.remove(&peer);
+                }
+                _ => {}
+            }
+        }
+        if !asked && seated.len() >= seats {
+            node.start_vote(number);
+            asked = true;
+        } else if asked && !node.vote_open() {
+            asked = false;
+            match node.vote() {
+                Some(outcome) if outcome.ranges >= 3 && outcome.ranges == outcome.voters => {
+                    println!("M\t{}\t{}\t{}", number, hex(&outcome.hash), outcome.ranges);
+                    number += every;
+                }
+                Some(outcome) => println!("I\tvote\t{}\t{}\t{}/{}", number, hex(&outcome.hash), outcome.ranges, outcome.voters),
+                None => println!("I\tvote\t{}\tnone\tpeers={}", number, seated.len()),
+            }
+        }
+    }
+}
+
+fn walk(node: &mut Node, first: u64, last: u64, anchor: [u8; 32]) {
+    let began = now_ms();
+    let mut started = false;
+    while node.walked_parent().is_none() {
+        node.poll(20).expect("poll");
+        node.take_events();
+        if !started && node.stats().ready >= 8 {
+            println!("I\twalking\tt={}ms", now_ms() - began);
+            started = true;
+        }
+        if node.walk_left().is_none() && started {
+            node.start_walk(first, last, anchor);
+        }
+    }
+    println!("W\t{}\t{}\tt={}ms", first - 1, hex(&node.walked_parent().unwrap()), now_ms() - began);
+}
+
 fn main() {
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
@@ -48,12 +99,18 @@ fn main() {
     let mut peers: Vec<String> = Vec::new();
     let mut duration_ms: u64 = 300_000;
     let mut discover_only_ms: u64 = 0;
+    let mut vote_every: u64 = 0;
+    let mut vote_seats: usize = 8;
+    let mut walking = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
         match arg.as_str() {
             "--first" => first = value().parse().expect("first"),
             "--last" => last = value().parse().expect("last"),
+            "--vote-every" => vote_every = value().parse().expect("vote every"),
+            "--vote-seats" => vote_seats = value().parse().expect("vote seats"),
+            "--walk" => walking = true,
             "--anchor" => anchor = Some(unhex32(&value())),
             "--head-number" => config.head_number = value().parse().expect("head number"),
             "--head-hash" => config.head_hash = unhex32(&value()),
@@ -100,6 +157,12 @@ fn main() {
             }
             None => println!("I\tbad_peer\t{}", text),
         }
+    }
+    if vote_every != 0 {
+        return count_votes(&mut node, first, last, vote_every, vote_seats);
+    }
+    if walking {
+        return walk(&mut node, first, last, anchor.expect("--walk needs --anchor"));
     }
     let started = now_ms();
     let mut backfill_started: Option<u64> = None;

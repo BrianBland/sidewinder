@@ -76,6 +76,10 @@ impl Spine {
         self.next_id
     }
 
+    pub fn covers(&self, first: u64, last: u64, anchor: &[u8; 32]) -> bool {
+        self.first == first && self.last == last && self.anchor == *anchor
+    }
+
     pub fn is_done(&self) -> bool {
         self.proven_from == 0
     }

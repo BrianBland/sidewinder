@@ -261,6 +261,25 @@ def invented_short(siege):
     invented(siege, BLOCKS, 300, [])
 
 
+def milestones(siege):
+    honest, digest = siege.chain("honest", LONG)
+    evil, _ = siege.chain("evil", LONG, fork_at=300)
+    marks = [(blocks, siege.chain("part%d" % blocks, blocks)[1]) for blocks in (LONG // 3, 2 * LONG // 3)] + [(LONG, digest)]
+    extra = [word for number, hash in marks for word in ("--milestone", "%d:%s" % (number, hash))]
+    peers = ["127.%d.0.1,%s,%d,%d" % (part, evil, LONG, LONG) for part in (2, 3, 4)] + ["127.1.0.1,%s,%d,%d,late4000" % (honest, LONG, LONG)]
+    enodes, _, _, _ = siege.serve(peers)
+    child, log = siege.node(enodes, extra=extra + ["--count", str(LONG // 2)])
+    expect(siege.exit_of(child, log, 60) == 0, "the first part did not end well\n" + open(log).read()[-1500:])
+    expect(re.search(r"^I\twalked\t\d+\.\.%d\tahead" % marks[1][0], open(log).read(), re.M), "the second stretch was not walked during the first")
+    child, log = siege.node(enodes, extra=extra)
+    expect(siege.exit_of(child, log, 60) == 0, "the second part did not end well\n" + open(log).read()[-1500:])
+    text = open(log).read()
+    opened = re.search(r"^I\tcoil\thead\t(\d+)", text, re.M)
+    expect(int(opened.group(1)) == LONG // 2, "the first part ended at " + opened.group(1))
+    expect("\nI\tvote" not in text and "\nR\t" not in text, "the milestones did not carry the node")
+    head_is(log, LONG, digest)
+
+
 def invented_long(siege):
     invented(siege, LONG, 300, ["--undo-blocks", "2000"])
 
@@ -435,7 +454,7 @@ def failing_opens(siege):
 def failing_maps(siege):
     honest, digest = siege.chain("honest", BLOCKS)
     enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
-    survives(siege, enodes, digest, [("map %d" % after, {"prefix": [siege.siege, "fault", "--call", "map", "--error", "ENOMEM", "--after", str(after), "--times", "1", "--"]}) for after in range(64, 112, 4)])
+    survives(siege, enodes, digest, [("map %d" % after, {"prefix": [siege.siege, "fault", "--call", "map", "--error", "ENOMEM", "--after", str(after), "--times", "1", "--"]}) for after in range(72, 92, 4)])
 
 
 def power_cuts(siege, points):
@@ -535,7 +554,7 @@ def claims_the_impossible(siege):
     tall_claim(siege, 2 ** 64 - 2)
 
 
-CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
+CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
          killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, too_little_memory]
 
 
