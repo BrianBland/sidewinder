@@ -1,6 +1,6 @@
 use crate::alloc::Allocator;
 use crate::changes::ChangeSet;
-use crate::code::CodeStore;
+use crate::code::{CodeStore, IndexUpdate};
 use crate::codec::{
     ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
     wide_sum,
@@ -236,11 +236,14 @@ pub struct Store {
 struct Written {
     staging: Vec<u8>,
     head: Vec<u8>,
+    index: Option<IndexUpdate>,
+    indexed: Result<(), Error>,
     result: Result<(), Error>,
 }
 
 struct Background {
-    handle: std::thread::JoinHandle<Written>,
+    snapshot: Option<Snapshot>,
+    handle: Option<std::thread::JoinHandle<Written>>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     frames: Vec<u32>,
     ids: Vec<u64>,
@@ -267,6 +270,7 @@ struct Snapshot {
     meta_at: usize,
     fault: u8,
     code: i32,
+    index: Option<IndexUpdate>,
     sync_pages: bool,
     pace: Pace,
 }
@@ -357,35 +361,15 @@ impl WalHandle {
     }
 }
 
-const COPY_LANES: usize = 8;
-
-fn copy_frames(sources: &[&[u8]], target: &mut [u8]) {
-    let count = sources.len();
-    let lanes = if count / 1024 < COPY_LANES { count / 1024 + 1 } else { COPY_LANES };
-    let per = (count + lanes - 1) / lanes;
-    std::thread::scope(|scope| {
-        let mut rest = target;
-        let mut start = 0usize;
-        while start < count {
-            let take = if count - start < per { count - start } else { per };
-            let (lane, next) = rest.split_at_mut(take * PAGE_SIZE);
-            rest = next;
-            let pages = &sources[start..start + take];
-            scope.spawn(move || {
-                let mut index = 0usize;
-                while index < pages.len() {
-                    lane[index * PAGE_SIZE..(index + 1) * PAGE_SIZE].copy_from_slice(pages[index]);
-                    index += 1;
-                }
-            });
-            start += take;
-        }
-    });
-}
+const COPY_PAGES: usize = 64;
 
 fn write_snapshot(mut snapshot: Snapshot) -> Written {
     let result = write_snapshot_inner(&mut snapshot);
-    Written { staging: snapshot.staging, head: snapshot.head, result }
+    let indexed = match (&result, &mut snapshot.index) {
+        (Ok(()), Some(update)) => update.write(),
+        _ => Ok(()),
+    };
+    Written { staging: snapshot.staging, head: snapshot.head, index: snapshot.index, indexed, result }
 }
 
 fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
@@ -444,7 +428,9 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
 impl Drop for Store {
     fn drop(&mut self) {
         if let Some(job) = self.background.take() {
-            let _ = job.handle.join();
+            if let Some(handle) = job.handle {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -2550,9 +2536,10 @@ impl Store {
     }
 
     fn background_step(&mut self) -> Result<(), Error> {
+        self.checkpoint_copy(COPY_PAGES)?;
         let finished = match &self.background {
-            Some(job) => job.done.load(std::sync::atomic::Ordering::Acquire) || job.handle.is_finished(),
-            None => false,
+            Some(Background { handle: Some(handle), done, .. }) => done.load(std::sync::atomic::Ordering::Acquire) || handle.is_finished(),
+            _ => false,
         };
         if finished {
             self.background_finish()?;
@@ -2576,7 +2563,6 @@ impl Store {
     fn background_start(&mut self) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         let durable = (self.wal.seq(), self.wal.offset());
-        self.code.persist_index()?;
         let sync_pages = self.pages_unsynced;
         self.pages_unsynced = false;
         let seq = self.checkpoint_seq + 1;
@@ -2584,35 +2570,16 @@ impl Store {
         if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
             keep = self.undo[self.undo_head].seq;
         }
-        let synced = sys::time::monotonic_nanos();
-        self.pool.stats.start_sync_nanos += synced - began;
-        let mut frames: Vec<u32> = Vec::new();
-        self.pool.collect_dirty(&mut frames);
-        let epoch = self.pool.begin_epoch();
+        let (epoch, frames, ids) = self.pool.freeze_dirty(std::mem::take(&mut self.staging));
         let count = frames.len();
-        let mut staging = std::mem::take(&mut self.staging);
-        let need = count * PAGE_SIZE + PAGE_SIZE;
-        if staging.len() < need {
-            staging = vec![0u8; need];
-        }
-        let base = (PAGE_SIZE - (staging.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
-        let mut ids: Vec<u64> = Vec::with_capacity(count);
         let mut head = std::mem::take(&mut self.journal_head);
         head.clear();
         head.resize(JOURNAL_FIXED + count * 16, 0);
-        let mut sources: Vec<&[u8]> = Vec::with_capacity(count);
         let mut index = 0usize;
         while index < count {
-            let frame = frames[index] as usize;
-            sources.push(self.pool.frame_bytes(frame));
-            let id = self.pool.page_id(frame);
-            ids.push(id);
-            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, id);
+            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, ids[index]);
             index += 1;
         }
-        copy_frames(sources.as_slice(), &mut staging[base..base + count * PAGE_SIZE]);
-        drop(sources);
-        self.pool.stats.start_copy_nanos += sys::time::monotonic_nanos() - synced;
         let meta_at = head.len();
         self.encode_meta_with(&mut head, seq, keep, true);
         put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
@@ -2628,30 +2595,21 @@ impl Store {
             journal: self.files.journal,
             pages: self.files.pages,
             meta: self.files.meta,
-            staging,
-            base,
+            staging: Vec::new(),
+            base: 0,
             ids: ids.clone(),
             head,
             meta_at,
             fault: self.config.background_fault,
             code: self.code.fd(),
+            index: self.code.take_index(),
             sync_pages,
             pace: self.config.checkpoint_pace,
         };
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&done);
-        let gate = std::sync::Arc::clone(&self.hold);
-        let handle = std::thread::spawn(move || {
-            while gate.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let written = write_snapshot(snapshot);
-            flag.store(true, std::sync::atomic::Ordering::Release);
-            written
-        });
         self.background = Some(Background {
-            handle,
-            done,
+            snapshot: Some(snapshot),
+            handle: None,
+            done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frames,
             ids,
             epoch,
@@ -2666,20 +2624,56 @@ impl Store {
         Ok(())
     }
 
+    pub fn checkpoint_copy(&mut self, pages: usize) -> Result<(), Error> {
+        let job = match &mut self.background {
+            Some(job) if job.snapshot.is_some() => job,
+            _ => return Ok(()),
+        };
+        let began = sys::time::monotonic_nanos();
+        let left = self.pool.copy_frozen(pages);
+        self.pool.stats.start_copy_nanos += sys::time::monotonic_nanos() - began;
+        if left > 0 {
+            return Ok(());
+        }
+        let mut snapshot = match job.snapshot.take() {
+            Some(snapshot) => snapshot,
+            None => return Ok(()),
+        };
+        (snapshot.staging, snapshot.base) = self.pool.take_frozen();
+        let flag = std::sync::Arc::clone(&job.done);
+        let gate = std::sync::Arc::clone(&self.hold);
+        job.handle = Some(std::thread::spawn(move || {
+            while gate.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let written = write_snapshot(snapshot);
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            written
+        }));
+        Ok(())
+    }
+
     fn background_finish(&mut self) -> Result<(), Error> {
+        self.checkpoint_copy(usize::MAX)?;
         let job = match self.background.take() {
             Some(job) => job,
             None => return Ok(()),
         };
-        let written = match job.handle.join() {
-            Ok(written) => written,
-            Err(_) => {
+        let written = match job.handle.map(|handle| handle.join()) {
+            Some(Ok(written)) => written,
+            _ => {
                 self.poisoned = true;
                 return Err(Error::Io(EIO));
             }
         };
         self.staging = written.staging;
         self.journal_head = written.head;
+        if let Some(update) = written.index {
+            if let Err(error) = self.code.return_index(update, written.indexed) {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
         if let Err(error) = written.result {
             self.poisoned = true;
             return Err(error);

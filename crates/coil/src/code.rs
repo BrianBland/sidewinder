@@ -36,6 +36,19 @@ fn padded(len: usize) -> u64 {
     ((ENTRY_HEADER + len + 7) & !7) as u64
 }
 
+pub struct IndexUpdate {
+    file: IndexFile,
+    first: u64,
+    covered: u64,
+    entries: Vec<(u64, u64)>,
+}
+
+impl IndexUpdate {
+    pub fn write(&mut self) -> Result<(), Error> {
+        self.file.persist(self.first, self.covered, self.entries.as_slice())
+    }
+}
+
 impl CodeStore {
     pub fn open(fd: i32, durable_len: u64) -> Result<CodeStore, Error> {
         CodeStore::open_layered(fd, durable_len, -1, 0, None, None)
@@ -219,27 +232,36 @@ impl CodeStore {
     }
 
     pub fn persist_index(&mut self) -> Result<(), Error> {
-        let region = self.base_len;
-        let covered = self.len;
-        let mut entries: Vec<(u64, u64)> = Vec::new();
-        let mut keep: Vec<Slot> = Vec::new();
-        let mut at = 0usize;
-        while at < self.table.len() {
-            let slot = self.table[at];
-            if slot.offset != EMPTY {
-                if slot.offset >= region {
-                    entries.push((tag_of(&slot.hash), slot.offset));
-                } else {
-                    keep.push(slot);
-                }
+        match self.take_index() {
+            Some(mut update) => {
+                let written = update.write();
+                self.return_index(update, written)
             }
-            at += 1;
+            None => Ok(()),
         }
-        let index = match &mut self.own {
-            Some(index) => index,
-            None => return Ok(()),
-        };
-        index.persist(region, covered, entries.as_slice())?;
+    }
+
+    pub fn take_index(&mut self) -> Option<IndexUpdate> {
+        let file = self.own.take()?;
+        let mut entries: Vec<(u64, u64)> = Vec::new();
+        for slot in self.table.iter() {
+            if slot.offset != EMPTY && slot.offset >= self.base_len {
+                entries.push((tag_of(&slot.hash), slot.offset));
+            }
+        }
+        Some(IndexUpdate { file, first: self.base_len, covered: self.len, entries })
+    }
+
+    pub fn return_index(&mut self, update: IndexUpdate, written: Result<(), Error>) -> Result<(), Error> {
+        let IndexUpdate { file, first, covered, entries } = update;
+        self.own = Some(file);
+        written?;
+        let mut keep: Vec<Slot> = Vec::new();
+        for slot in self.table.iter() {
+            if slot.offset != EMPTY && (slot.offset < first || slot.offset >= covered) {
+                keep.push(*slot);
+            }
+        }
         self.own_indexed = true;
         let mut fits = self.directory.has_room(entries.len());
         for (tag, offset) in entries.iter() {

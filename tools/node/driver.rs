@@ -1806,6 +1806,9 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
                 run.hashes.remove(&(header.number - 1100));
                 run.stamps.remove(&(header.number - 1100));
             }
+            if let Err(error) = run.store.checkpoint_copy(2048) {
+                return Err(format!("checkpoint copy {:?}", error));
+            }
             if let Err(error) = run.store.sieve_step(run.sieve_step) {
                 return Err(format!("sieve {:?}", error));
             }
@@ -2634,7 +2637,7 @@ fn main() {
     if let Some(run) = coil_run.as_mut() {
         print_run_stats(run);
         let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_sync_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_sync_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
         let final_began = now_ns();
         run.store.checkpoint().expect("coil final checkpoint");

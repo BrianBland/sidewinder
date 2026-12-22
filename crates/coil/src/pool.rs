@@ -1,4 +1,4 @@
-use crate::codec::PAGE_SIZE;
+use crate::codec::{PAGE_SIZE, get_u64};
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::page;
 use sysraw::{HugeArena, Mapping, PageBacking};
@@ -13,6 +13,7 @@ const REFERENCED: u8 = 4;
 const LOADING: u8 = 8;
 const STICKY: u8 = 16;
 const FAILED: u8 = 32;
+const FROZEN: u8 = 64;
 const TAG_SHIFT: u32 = 56;
 const TAG_READ: u64 = 0;
 const TAG_WRITE: u64 = 1;
@@ -95,7 +96,47 @@ pub struct Pool {
     loaded: Vec<u64>,
     lanes: [Lane; CODE_LANES],
     spans: Mapping,
+    freeze: Freeze,
     pub stats: Stats,
+}
+
+struct Freeze {
+    staging: Vec<u8>,
+    base: usize,
+    frames: Vec<u32>,
+    ids: Vec<u64>,
+    next: usize,
+    left: usize,
+}
+
+fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
+    let mut highest = 0u64;
+    for pair in pairs.iter() {
+        highest |= pair.0;
+    }
+    let mut other: Vec<(u64, u32)> = Vec::new();
+    other.resize(pairs.len(), (0, 0));
+    let mut shift = 0u32;
+    while shift < 64 && highest >> shift != 0 {
+        let mut starts = [0usize; 2048];
+        for pair in pairs.iter() {
+            starts[(pair.0 >> shift) as usize & 2047] += 1;
+        }
+        let mut total = 0usize;
+        for start in starts.iter_mut() {
+            let count = *start;
+            *start = total;
+            total += count;
+        }
+        for pair in pairs.iter() {
+            let digit = (pair.0 >> shift) as usize & 2047;
+            other[starts[digit]] = *pair;
+            starts[digit] += 1;
+        }
+        std::mem::swap(&mut pairs, &mut other);
+        shift += 11;
+    }
+    pairs
 }
 
 impl Pool {
@@ -152,6 +193,7 @@ impl Pool {
             loaded: Vec::new(),
             lanes: [Lane::Free; CODE_LANES],
             spans: io(Mapping::anonymous(CODE_LANES * CODE_SPAN, 0))?,
+            freeze: Freeze { staging: Vec::new(), base: 0, frames: Vec::new(), ids: Vec::new(), next: 0, left: 0 },
             stats: Stats::new(),
         };
         pool.page_of.resize(frames, NO_PAGE);
@@ -232,6 +274,7 @@ impl Pool {
     }
 
     pub fn raw_mut(&mut self, frame: usize) -> &mut [u8] {
+        self.keep(frame);
         unsafe { std::slice::from_raw_parts_mut(self.frame_ptr(frame), PAGE_SIZE) }
     }
 
@@ -240,17 +283,74 @@ impl Pool {
         unsafe { std::slice::from_raw_parts_mut(self.frame_ptr(frame), PAGE_SIZE) }
     }
 
+    fn keep(&mut self, frame: usize) {
+        if self.state[frame] & FROZEN == 0 {
+            return;
+        }
+        let page = self.page_of[frame];
+        let (mut low, mut high) = (0usize, self.freeze.ids.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.freeze.ids[middle] < page {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.copy_out(frame, low);
+    }
+
+    fn copy_out(&mut self, frame: usize, slot: usize) {
+        let from = self.freeze.base + slot * PAGE_SIZE;
+        let source = unsafe { std::slice::from_raw_parts(self.frame_ptr(frame) as *const u8, PAGE_SIZE) };
+        self.freeze.staging[from..from + PAGE_SIZE].copy_from_slice(source);
+        self.state[frame] &= !FROZEN;
+        self.freeze.left -= 1;
+    }
+
+    pub fn freeze_dirty(&mut self, mut staging: Vec<u8>) -> (u32, Vec<u32>, Vec<u64>) {
+        let mut frames: Vec<u32> = Vec::new();
+        self.collect_dirty(&mut frames);
+        let mut ids: Vec<u64> = Vec::with_capacity(frames.len());
+        for frame in frames.iter() {
+            ids.push(self.page_of[*frame as usize]);
+            self.state[*frame as usize] |= FROZEN;
+        }
+        let need = (frames.len() + 1) * PAGE_SIZE;
+        if staging.len() < need {
+            staging = vec![0u8; need];
+        }
+        let base = (PAGE_SIZE - (staging.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
+        self.freeze = Freeze { staging, base, frames: frames.clone(), ids: ids.clone(), next: 0, left: frames.len() };
+        self.epoch = self.epoch.wrapping_add(1);
+        (self.epoch, frames, ids)
+    }
+
+    pub fn copy_frozen(&mut self, pages: usize) -> usize {
+        let mut copied = 0usize;
+        while copied < pages && self.freeze.left > 0 && self.freeze.next < self.freeze.frames.len() {
+            let slot = self.freeze.next;
+            let frame = self.freeze.frames[slot] as usize;
+            if self.state[frame] & FROZEN != 0 && self.page_of[frame] == self.freeze.ids[slot] {
+                self.copy_out(frame, slot);
+                copied += 1;
+            }
+            self.freeze.next += 1;
+        }
+        self.freeze.left
+    }
+
+    pub fn take_frozen(&mut self) -> (Vec<u8>, usize) {
+        (std::mem::take(&mut self.freeze.staging), self.freeze.base)
+    }
+
     pub fn mark_dirty(&mut self, frame: usize) {
+        self.keep(frame);
         self.touched[frame] = self.epoch;
         if self.state[frame] & DIRTY == 0 {
             self.state[frame] |= DIRTY;
             self.dirty += 1;
         }
-    }
-
-    pub fn begin_epoch(&mut self) -> u32 {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.epoch
     }
 
     pub fn clean_before(&mut self, frames: &[u32], epoch: u32) {
@@ -263,10 +363,6 @@ impl Pool {
             }
             index += 1;
         }
-    }
-
-    pub fn frame_bytes(&self, frame: usize) -> &[u8] {
-        self.page(frame)
     }
 
     pub fn resident(&self, out: &mut Vec<u64>) {
@@ -353,6 +449,7 @@ impl Pool {
     }
 
     fn drop_frame(&mut self, frame: usize) {
+        self.keep(frame);
         if self.state[frame] & DIRTY != 0 {
             self.dirty -= 1;
         }
@@ -690,6 +787,7 @@ impl Pool {
                 frame
             }
         };
+        self.keep(frame);
         let sticky = self.state[frame] & STICKY;
         if self.state[frame] & DIRTY == 0 {
             self.dirty += 1;
@@ -740,15 +838,25 @@ impl Pool {
     }
 
     pub fn collect_dirty(&self, out: &mut Vec<u32>) {
+        const EVERY: u64 = 0x0101_0101_0101_0101 * DIRTY as u64;
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(self.dirty);
         let mut frame = 0usize;
         while frame < self.frames {
-            if self.state[frame] & DIRTY != 0 {
-                out.push(frame as u32);
+            if frame + 8 <= self.frames && get_u64(self.state.as_slice(), frame) & EVERY == 0 {
+                frame += 8;
+                continue;
             }
-            frame += 1;
+            let end = if frame + 8 < self.frames { frame + 8 } else { self.frames };
+            while frame < end {
+                if self.state[frame] & DIRTY != 0 {
+                    pairs.push((self.page_of[frame], frame as u32));
+                }
+                frame += 1;
+            }
         }
-        let page_of = &self.page_of;
-        out.sort_unstable_by(|left, right| page_of[*left as usize].cmp(&page_of[*right as usize]));
+        for pair in by_page(pairs).iter() {
+            out.push(pair.1);
+        }
     }
 
     fn finish_writes(&mut self) -> Result<(), Error> {

@@ -58,7 +58,6 @@ pub struct Stats {
     pub code_fills: u64,
     pub code_writes: u64,
     pub settle_nanos: u64,
-    pub start_sync_nanos: u64,
     pub start_copy_nanos: u64,
     pub start_nanos: u64,
 }
@@ -96,7 +95,6 @@ impl Stats {
             code_fills: 0,
             code_writes: 0,
             settle_nanos: 0,
-            start_sync_nanos: 0,
             start_copy_nanos: 0,
             start_nanos: 0,
         }

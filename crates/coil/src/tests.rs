@@ -3442,3 +3442,43 @@ fn saved_values_answer_without_reads_and_only_for_the_state_they_were_saved_at()
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+#[test]
+fn pages_changed_dropped_or_replaced_while_a_checkpoint_copies_are_kept_as_they_were() {
+    let name = prefix(1810);
+    let mut path = name.clone();
+    path.push(0);
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
+    let mut pool = crate::pool::Pool::new(fd, 64, 8, PageBacking::Base).unwrap();
+    let pages: Vec<u64> = (0..40u64).map(|index| (index * 7919) % 5000 + 1).collect();
+    for page in pages.iter() {
+        let frame = pool.create(*page).unwrap();
+        pool.page_mut(frame).fill(*page as u8);
+    }
+    let (epoch, frames, ids) = pool.freeze_dirty(Vec::new());
+    let mut sorted = pages.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted);
+    assert_eq!(pool.copy_frozen(5), 35);
+    let changed = pool.fetch(ids[20]).unwrap();
+    pool.page_mut(changed).fill(0xee);
+    pool.page_mut(changed).fill(0xed);
+    let stamped = pool.fetch(ids[21]).unwrap();
+    pool.raw_mut(stamped)[0] = 0xec;
+    pool.discard(ids[22]).unwrap();
+    let again = pool.create(ids[22]).unwrap();
+    pool.page_mut(again).fill(0xeb);
+    let _ = pool.create(ids[23]).unwrap();
+    pool.discard(ids[2]).unwrap();
+    assert_eq!(pool.copy_frozen(usize::MAX), 0);
+    let (staging, base) = pool.take_frozen();
+    for (slot, page) in ids.iter().enumerate() {
+        let copy = &staging[base + slot * PAGE_SIZE..base + (slot + 1) * PAGE_SIZE];
+        assert!(copy.iter().all(|byte| *byte == *page as u8), "page {}", page);
+    }
+    pool.clean_before(frames.as_slice(), epoch);
+    assert_eq!(pool.dirty_pages(), 3);
+    drop(pool);
+    let _ = sys::file::close(fd);
+    let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
+}
