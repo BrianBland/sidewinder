@@ -1,0 +1,91 @@
+# Measured
+
+Measurements of our own code, with their method, moved out of the status page on 22 December 2026. They were taken between 18 and 22 December 2026, most of them under load from other work. Later changes have moved many of them: where a design document gives a newer figure, that one counts. Nothing here compares with another project.
+
+## Reads during execution (2000 cold mainnet blocks, 4 GB pool)
+
+- Execution took 41 s: main thread blocked on synchronous page reads 27.8 s (EVM 21.9, rootd 5.8), ~110 us/read at QD1; user CPU ~15 s.
+- Execution misses: slots 85% (35% of all are absent-slot reads), accounts 15%, code 0.
+- Warm tip (16 GB pool): ~47 misses/block.
+- Probe-then-execute with zero guesses: break-even (diverges).
+
+## Parallel execution and lookahead (docs/SCHED.md)
+
+- Speculative parallel execution equals serial on 1887/1887 blocks, 61477/61477 txs at 1..31 workers; about 1.95x at 8 workers.
+- Conflicts 99.9% contract state.
+- Parallel (`--parallel N`, sched::Parked + follow::CoilSource, 1000 cold blocks): exec phase 9.1 ms/block vs 13.6 sequential; 0 fallbacks, roots match.
+- Mean reads in flight 1.93.
+- Oracle (`--miss-profile`, per-tx misses on the sequential path): ideal cross-tx QD = sum(misses)/sum(worst tx) = 2.38; worst tx holds 37% of a block's misses.
+- Cross-tx parallelism is near its IO ceiling; remaining stall is intra-tx dependent read chains.
+- Probe rounds (zero-guess pre-execution) diverge and lose.
+- Catch-up lookahead (`--lookahead K`: K persistent warm threads run sched::execute_block over sched::Warm for blocks head+1..head+K, sharing Parked cells; waiting cells survive clear(); a warmer goes inert once head reaches its block): parallel phase 9.1 -> 7.3 (K=4) -> 6.3 (K=8) -> 6.0 ms/block (K=16), mean in flight ~3; exec total 12.4 ms/block vs ~20 sequential; rootd+commit now equal to exec (6.4 ms/block, 3.8 of it read stalls).
+- Worker CPU: per-execution bytecode analysis ~38% (no shared analyzed-code cache yet).
+- Handoff cost (replay 1887 blocks, 8 workers, in-memory always-ready source via `SW_REPLAY_SERVED=1`): direct execute_block 5.66 s; served through Parked 8.49 s with condvar handoff, 7.27 s with spin-then-park (workers spin on a per-shard fill generation, fills notify only counted sleepers, server spins on a post counter before sleeping).
+- Remaining ~0.85 ms/block is the single serving thread; next step is a Sync resident-page read path in coil so workers read hits directly and only misses queue.
+- Miss rounds (sched, `--patience N` < u32::MAX; `--patience-alternate 1` = even blocks on, odd off): main marks a cell deferred when the source returns Pending; a running worker that hits a deferred cell reads a placeholder instead of parking.
+- At the end of such a run its writes are published as ESTIMATE entries under a unique speculative round, it waits for every key it wanted at once (Parked fills them in one IO burst), and reruns; after MISS_ROUNDS=4 the next run blocks.
+- Converts intra-tx dependent misses into rounds of parallel IO. 700 mainnet blocks: exec 7.6-8.0 s -> 6.1-6.4 s, aborts -30%, fallbacks 0.
+- H lines: rounds, io_max (slowest page read), rq_main/rq_all (run-queue delay, from schedstat).
+- Builder speculation is slower than serial where one sender's transactions follow each other (aborts on the nonce chain).
+
+## Runahead (docs/EVM.md, docs/SCHED.md)
+
+- Runahead (sched + evm, `--runahead 1`; `--runahead-alternate 1` = even blocks; off by default): a copy of the machine runs on past a cold read and posts the reads it reaches (EVM.md, SCHED.md).
+- Replaces miss rounds while on. 300 mainnet blocks, per-block medians of 6 interleaved runs, blocks with 100+ misses: exec p50 8.0 -> 5.0 ms, p90 23.5 -> 15.9, p99 76 -> 32 (miss rounds: 6.3 / 24.0 / 45); longest tx run 1.8x shorter in total.
+- About 88% of posted reads are used.
+- What is left in the longest txs: a third of their time is not read stalls; of the stalled time, about a third waits on reads already posted, a third follows a skipped call (account or code not loaded, or unknown address), 15% is reads the copy did not reach before the blocked read landed.
+- With contract code read asynchronously too (STORE.md, `poke_code`), 300 cold blocks, medians of 4 runs: exec p50 7.7 -> 3.6 ms, p90 23.7 -> 9.5, p99 82 -> 22.5 against neither; 2.6x in total, longest tx 3.0x (runahead alone 1.7x, async code alone 1.15x).
+- Next: keep running after the read lands; predict an account's code hash so the copy can enter the call.
+- H lines: ra, ra_runs, ra_posted, ra_used, ra_cold, ra_cold_used, ra_work, pt, lwait and lstops = how long and how often that longest attempt waited for a read; pre, spec, keep, seal = the parallel path's phases (serial prefix, speculation, committing speculations, block end) (`--block-lines 1` prints them in replay).
+- Replay check: `SW_REPLAY_AHEAD=1` (random read delays).
+- EEST check: `tools/eest/run.py --haze N` starts a copy at every cold read and hides the awaited value and a seeded quarter of the others.
+
+## State root (`rootd`)
+
+- rootd matches a full recompute in randomized tests; synthetic 4M accounts 10-25 ms/block, keccak-bound.
+- Not mainnet-benchmarked.
+- `apply` prefetches every dirty storage/account prefix range, plus exec-read hints (coil Store::record_touches -> RootState::hint prefetches the frontier slots exec touched, during exec).
+- Lanes on a persistent pool (rootdN threads): storage tries and first-nibble account subtrees fold and propagate in parallel from a borrowed coil StoreRead view (memo misses scanned by the lanes themselves); the owner gathers, joins tops and applies writes.
+- Hot frontier slots memoized.
+- Root-only replay bench (rootd_driver replay over captured changesets): apply p50 2.05 ms serial -> 0.68 ms (8 lanes + hints + account lanes), p99 ~2.8 ms.
+- Live tip: root p50 0.90 / p99 5.5 ms.
+- Skewed-trie splitting done: a hot storage trie is cut at top-nibble group boundaries across lanes and joined.
+- Streaming root (rootd::stream): `RootState::feed` takes each committed tx's changes during exec, hints their paths and (with `Config::stream_fold`) folds only cells holding dirty keys; `apply` on an open stream finishes with a digest check against the block changeset (reconcile on mismatch), `abandon` returns to the prior root; trie counts stay exact across folds.
+- Bottom cells hash incrementally (per-leaf cached leaf node and owned subtree, keyed by hang depth), with leaf/branch jobs and the frontier climb batched by level across all tries of a pack.
+- Bench (16 blocks per shape, rootd_driver bench, keccak counted in the timed window): spread apply cold 20.9 -> 11.6 ms p50, resident 14.6 -> 6.2 ms, keccak per changed slot 42 -> 26 cold, 31 -> 9.4 resident; deep resident 12.7 -> 7.2 ms.
+- Split into 64 feeds, last feed -> root: spread resident p50 0.34-0.40 ms (p99 0.42-2.2 ms across runs), deep resident p99 0.29-0.60 ms, accounts resident p99 0.15 ms; cold 0.6-1.3 ms p99 with 15-62 page reads, except a deep run with 4-5 ms p90/p99 blocks.
+- Replay (700 blocks, 8 lanes + hints): apply p50 0.73 -> 0.50 ms, p99 2.29 -> 1.75 ms; with 8 feeds per block the residual is p50 0.18 ms, p99 0.66 ms.
+- Next: wire feed into the executor's per-tx commit path (no hook today); fold on a lane concurrently with exec (needs a store view usable during exec); per-fold fixed cost (about 0.25 ms resident, half of it the account trie) bounds how fine feeds can be.
+- 8-way AVX-512 keccak is in (rustc build); bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
+
+## Store (`coil`, docs/STORE.md)
+
+- Density is 2-3x over the design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
+- The checkpoint start fsyncs (code, direct-written pages) run on the writer thread before the journal; writes can be paced (STORE.md).
+- Copy-on-write checkpoints and split-based growth are designed and staged (STORE.md).
+- Checkpoints run in the background by default (`Config.checkpoint_background`; driver `--sync-checkpoints` restores the old path): the main thread syncs the WAL, copies dirty frames into aligned staging and snapshots meta (free list + pending at snapshot); a thread seals and writes images -> journal -> in-place -> meta over its own io_uring while commits continue.
+- Frames re-dirtied in the window stay dirty (per-frame epoch); only pending frees older than the snapshot are released.
+- Backpressure joins at min(2x dirty threshold, pool/2).
+- A 65K-page checkpoint went from 1.75 s of commit stall to ~0 (2000 cold blocks: wall 22.6 -> 20.5 s).
+- Sieve (crates/coil/src/sieve.rs): per-contract split-block Bloom filters (12 bits/key, 8 salted lanes in a 256-bit block, indexed straight from keccak slot-key bytes) answer absent-slot reads with no IO. Built incrementally from idle-time scans (Store::sieve_step; Pool::read_run copies resident frames and preads the rest without inserting into the pool), candidates = contracts with the most slot reads needing IO, every EXTENT slot insert feeds live and in-progress filters, any locator leaving EXTENT drops the filter, extent resize restarts the scan.
+- Cold miss mix (2000 blocks): zero slots 36% of keys needing IO; top contracts' extents are multi-GB, so filters complete at the tip, not in catch-up benches.
+- Driver: --sieve-mb, --sieve-step, --sieve-toggle-s (A/B of answering, G-line tag sv).
+- Live A/B: once filters are built, misses 48 -> 15 per block, zero-slot misses 18 -> 3, exec 7-8.5 -> 5.3-5.5 ms; always on now.
+- Restart state (done): clean shutdown runs a final checkpoint, then writes `<overlay>.cover` (coverage bitmap tagged with checkpoint seq; open skips the FIEMAP/SEEK scan) and `<overlay>.sieve` (all sieve filters, 8 lanes, per-filter wide_sum, header last).
+- Both are consumed on load; the sieve image is restored only when the post-replay store lsn and head hash equal the saved ones, so a crash or rewind can never reuse filters that miss later inserts.
+- Warm manifest `<persist>.warm` (<= 256K resident pages) prefetches the hot set while rootd loads.
+
+## Following the tip
+
+- 20 minutes live: 6853 blocks, receive to commit p50 16 ms, p90 61 ms.
+- Tip A/B harness: `--parallel-toggle-s` (G tag pw) alternates parallel and sequential execution; H tag ck marks blocks overlapping a background checkpoint.
+
+## EVM
+
+- Block-analysed interpreter: instr/gas 8.26 -> 5.55 (Rattle O3).
+- KECCAK256 cache (evm kcache): global seqlocked table (64K entries, two places per key, atomics) for 32- and 64-byte inputs (mapping and array slot keys); window bench +10% single-thread with one rep.
+- Dynamic op mix of the window (docs/JIT.md): 130.7M ops for 2.34 Ggas (~4 ns/op); top pairs PUSH2 JUMPI 4.9%, PUSH1 PUSH1 2.9%, PUSH2 JUMP 2.4%, POP POP 2.1%, ISZERO PUSH2 1.8%, PUSH1 SHL 1.7%; top triples ISZERO PUSH2 JUMPI 1.8%, PUSH1 PUSH1 SHL 1.3%, EQ PUSH2 JUMPI 1.1%, PUSH1 SHL SUB 1.0%.
+
+## Toolchain
+
+- The toolchain is Rattle at 3237c149 with toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels would need a check at run time; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.

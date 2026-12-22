@@ -14,7 +14,7 @@ A zero-dependency Base node and block builder in Rattle's Rust dialect. The aim 
 
 ## Resuming work
 
-Start every session by reading `docs/STATE.md`, a terse machine-oriented snapshot of what exists, what is in flight and the next steps. Update it before ending a session. Tokens are the scarce resource, time is not, so prefer deterministic tools (scripts in `tools/`, harnesses, gates) over repeated reasoning, and script anything done twice.
+Start every session by reading `docs/STATE.md`: what works, what does not and what is next. Change its lines when they stop being true. Measurements go in the design document of the part they belong to, not there. `docs/README.md` maps the documents. Tokens are the scarce resource, time is not, so prefer deterministic tools (scripts in `tools/`, harnesses, gates) over repeated reasoning, and script anything done twice.
 
 ## Verification before push
 

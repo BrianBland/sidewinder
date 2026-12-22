@@ -14,6 +14,22 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
   - oracle modes for testing, which read state from another node's RPC.
 
 ## Life of a block, following the chain
+```mermaid
+flowchart TD
+    gossip["Block from sequencer gossip (clnet)"] --> checked["Sequencer signature and block hash checked (payload)"]
+    checked --> recovered["Senders recovered, eight signatures at a time (node)"]
+    recovered --> picked["Block whose parent is our head is picked (follow)"]
+    peers["Execution-layer peers (elnet)"] -->|fill gaps| picked
+    picked --> executed["Transactions executed speculatively on N workers (sched, evm)"]
+    coil[("coil: state store")] -->|reads| executed
+    executed --> committed["Speculations committed in order, redone where a read changed (executor)"]
+    committed --> rooted["Changes folded into the state root (rootd)"]
+    rooted --> verdict{"Gas, receipts root, bloom, blob gas and state root equal the header?"}
+    verdict -->|yes| logged["Change set written to the store's log; pages follow at a checkpoint"]
+    verdict -->|no| stopped["The node stops"]
+    logged --> coil
+```
+
 1. `clnet` receives it on the gossip topic (discv5, noise, yamux, gossipsub), checks the sequencer's signature and the block hash (`payload`).
 2. `node::Recovery` threads recover the senders, eight signatures at a time.
 3. `follow` picks the candidate whose parent is our head. A gap is filled over devp2p (`elnet`: discv4, RLPx, eth/68 and 69), checked against the hash chain.

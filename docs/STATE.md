@@ -1,65 +1,98 @@
-# STATE
+# Status
 
-Progress snapshot for agents. Architecture and results only; machine, path and session details live in the private notes repo (`$SIDEWINDER_NOTES`, OPS.md). Overwrite sections as they change.
+What works, what does not and what is next, on 22 December 2026. Change a line here when it stops being true. Measurements are not kept here: [MEASURED.md](MEASURED.md) has the older ones and each design document has its own.
 
-## Exists
-- Repo rules: AGENTS.md. Toolchain pin `toolchain/RATTLE_COMMIT` + `toolchain/setup.sh`; `toolchain/rattle` symlink is gitignored.
-- `tools/gate.sh [crates...]`: hygiene checks, Rattle build+test over `tools/rattle_green.txt` (`SW_RATTLE_CRATES` overrides), rustc stand-in `tools/rustc_check.py` (`SW_RUSTC_DIR`; `SW_TARGET_CPU` for the release pass, default `native`; `SW_RUSTC_PASSES=release` leaves the debug pass out), which also type-checks the program in every `tools/*/driver.rs` (the node among them), `tools/fixtures/*.sh`.
-- docs: ARCHITECTURE, CONVENTIONS (incl. Performance bar), EVM, JIT, NET, NODE, PROOFS, STORE, BUILDER, SCHED, RATTLE_NOTES, RATTLE_PERF, UNPROVED.
-- Crates (all Rattle green):
-  - hashing: keccak, sha256, ripemd160, blake2f, hmac(+hkdf)
-  - numbers/codecs: u256, rlp, hex, json, snappy, fastlz, inflate, brotli, zstd, ssz, protobuf
-  - crypto: secp256k1, p256, bn254, bls12_381, kzg, modexp, aes, aesgcm, chacha20poly1305, x25519
-  - chain: types, chainspec, l1fee, payload, trie, evm, jit, forge (JIT runtime, unproved), precompiles, native, executor, eest, derive, l1rpc, safehead, stateroot
-  - storage: coil (unproved scope), import (mdbx -> coil bulk import), rootd (incremental state root), mdbx (read-only reth DB), staticfile
-  - net: enr, discv4, rlpx, ethwire, discv5, multiaddr, multistream, noise, yamux, gossipsub, identify, elnet, clnet
-  - rpc: http, jsonrpc, jwt, engine, rpc, rpcserver, front (request thread: publish/close protocol, transaction intake)
-  - system: sys (proved over `std::os::linux`), sysraw (unproved), uring (unproved)
-  - build/exec: builder, poolsim, sched, node, evmbench
+## Works
 
-## Verified
-- coil holds Base mainnet state at 72131931 from a one-pass import: 733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries; coil root 0x76c660a9...9262 == header root; spot checks clean.
-- coil overlay: `Store::open_overlay` over the read-only mainnet snapshot opens and serves reads and code (keccak-checked) with base files mode 0444.
-- node: 10,000 consecutive mainnet blocks 72131932..72141931 (317,810 txs, 47,166 Mgas) match peer headers on gasUsed/receiptsRoot/logsBloom/blobGasUsed + parent chain. State came from RPC, not coil; no state root yet.
-- sched: speculative parallel execution equals serial on 1887/1887 blocks, 61477/61477 txs at 1..31 workers; ~1.95x at 8 workers on a loaded host. Conflicts 99.9% contract state.
-- EEST state tests 58,542/58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517; replay 71988786..71990672 1887/1887 incl. natives.
-- Fuzzing (docs/FUZZING.md): 31 targets, about 27 million inputs, no open findings; six planted bugs of different kinds all found.
-- evm block-analysed interpreter: instr/gas 8.26 -> 5.55 (Rattle O3).
-- secp256k1 recover 1.8-1.95x faster (GLV, wNAF, Strauss, batch); x25519 ~OpenSSL; codecs 1.1-1.8x scalar.
-- net: clnet 31 min mainnet soak 9305/9305 blocks, 0 gaps; elnet 100k-block backfill in 83 s; Base Sepolia elnet 6000/6000, clnet 6355 consecutive.
-- Sync from genesis: Base mainnet blocks 0..2,700,000 fetched from public peers and executed from the genesis allocation, every receipts root and state root checked, resumed across restarts and a kill. Later blocks (and the Canyon and Ecotone transitions) are still being run.
-- L1 derivation in the node (`--l1`): safe and finalized heads agree with a reference node at the tip; blocks unwound and rebuilt from L1 come out with the same hashes; six kills during rewinds and rebuilds each resumed on the right chain.
-- rootd: matches full recompute in randomized tests; synthetic 4M accounts 10-25 ms/block, keccak-bound. Not mainnet-benchmarked.
-- builder/poolsim: 887 blocks rebuild to exact hash.
-- base-bench (local fork) base-mainnet-simulation: sidewinder sequencer + sidewinder validator, and sidewinder sequencer + base-reth-node validator, both pass (reth accepts every sidewinder-built block).
-- secp256k1 field: weakly reduced 4x64 limbs with ADX/BMI2 kernels, portable version for the proved build; both checked against the exact field, including inputs above the modulus. sha256: SHA-NI rounds, portable version for the proved build.
-- modexp: fixed-size Montgomery up to 384 bits, AVX-512 IFMA above that (52-bit digits, the quotient digit read straight from the lowest lane), portable version for the proved build. One division to enter Montgomery form; exponents of the power-of-two part are cut to its order. All paths checked against each other, a shift-and-subtract division and Python vectors.
-- bn254 and bls12_381 use word Montgomery arithmetic, 62-bit safegcd inverses and endomorphism subgroup tests. BN254 uses GLV with a common denominator for the odd multiples. Repeated bases can use a bounded per-thread table of affine multiples. BLS uses GLV/GLS for small subgroup MSMs, signed buckets and batched affine addition for large ones, homogeneous Miller steps and cyclotomic final powers. BLS mapping uses Jacobi divsteps and progenitor powers.
-- KZG moves the variable multiplication to G1 and evaluates two fixed G2 line tables generated from the ceremony points. The precompile still validates both compressed points and both scalars.
-- Native pairing paths use ADX/BMI2 and eight-lane radix-52 IFMA kernels generated by `tools/pairings/generate.py`. Long runs of BLS G2 doubles pack one point across the lanes. Small BN254 checks can reuse normalized Miller lines for repeated G2 points in a bounded thread-local table. See PROOFS.md for the bounds and the split between verified and native code.
+### Following the chain
+- The node follows Base mainnet at the tip (`--follow`). Blocks come from consensus-layer gossip and gaps are filled from execution-layer peers.
+- Every block is executed and its state root, receipts root, logs bloom, gas used and blob gas used are compared with the header. A difference stops the node.
+- It has done this since 19 December 2026, for more than 1.3 million blocks. It stopped twice on 20 December at a block it could not reproduce. The cause was one bug in the store, fixed in `9572774`, and the state was synced again from the snapshot.
+- State is persisted as the node runs and a restart resumes from it, also after a kill.
+- With `--l1` it reads L1 blocks and blobs, derives the chain from the batches, and tracks the safe and finalized heads. It follows sequencer and L1 reorgs and builds from L1 when gossip stops. The heads agreed with a reference node at the tip. Blocks unwound and rebuilt from L1 came out with the same hashes. Six kills during rewinds and rebuilds each resumed on the right chain.
 
-## Known gaps
-- End-to-end node: coil overlay + rootd, resumable. Synced 72131932..~72.42M (all roots verified), then follows the tip (--follow): CL gossip payloads -> header/body RLP (keccak block hash, clnet signer check) -> execute -> root -> commit; elnet fills gossip gaps optimistically (gossip proves existence). 20 min live: 6853 blocks, receive->commit p50 16 ms, p90 61 ms. With `--l1`: sequencer and L1 reorgs, and building from L1 when gossip stops (NODE.md).
-- coil: density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer. The checkpoint start fsyncs (code, direct-written pages) run on the writer thread before the journal; writes can be paced (STORE.md). Copy-on-write checkpoints and split-based growth are designed and staged (STORE.md). Checkpoints run in the background by default (`Config.checkpoint_background`; driver `--sync-checkpoints` restores the old path): the main thread syncs the WAL, copies dirty frames into aligned staging and snapshots meta (free list + pending at snapshot); a thread seals and writes images -> journal -> in-place -> meta over its own io_uring while commits continue. Frames re-dirtied in the window stay dirty (per-frame epoch); only pending frees older than the snapshot are released. Backpressure joins at min(2x dirty threshold, pool/2). A 65K-page checkpoint went from 1.75 s of commit stall to ~0 (2000 cold blocks: wall 22.6 -> 20.5 s).
-- rootd: 8-way AVX-512 keccak landed (rustc build); bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
-- secp256k1 recover not measured against libsecp256k1 since the new field; zstd behind reference.
-- Toolchain = rattle 3237c149 + toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels need runtime cpuid dispatch; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.
-- sched: builder speculation slower than serial (nonce-chain aborts).
+Details: [NODE.md](NODE.md).
 
-## Measured bottleneck (2000 cold mainnet blocks, 4 GB pool)
-exec 41 s: main thread blocked on synchronous page reads 27.8 s (EVM 21.9, rootd 5.8), ~110 us/read at QD1; user CPU ~15 s. Execution misses: slots 85% (35% of all are absent-slot reads), accounts 15%, code 0. Warm tip (16 GB pool): ~47 misses/block. Probe-then-execute with zero guesses: break-even (diverges).
+### Syncing
+- From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root and state root checked, across restarts and a kill. On 22 December 2026 the two runs stood at about block 3.8 million of Base mainnet and 5.6 million of Base Sepolia, and were still going.
 
-Parallel (`--parallel N`, sched::Parked + follow::CoilSource, 1000 cold blocks): exec phase 9.1 ms/block vs 13.6 sequential; 0 fallbacks, roots match. Mean reads in flight 1.93. Oracle (`--miss-profile`, per-tx misses on the sequential path): ideal cross-tx QD = sum(misses)/sum(worst tx) = 2.38; worst tx holds 37% of a block's misses. Cross-tx parallelism is near its IO ceiling; remaining stall is intra-tx dependent read chains. Probe rounds (zero-guess pre-execution) diverge and lose. Catch-up lookahead (`--lookahead K`: K persistent warm threads run sched::execute_block over sched::Warm for blocks head+1..head+K, sharing Parked cells; waiting cells survive clear(); a warmer goes inert once head reaches its block): parallel phase 9.1 -> 7.3 (K=4) -> 6.3 (K=8) -> 6.0 ms/block (K=16), mean in flight ~3; exec total 12.4 ms/block vs ~20 sequential; rootd+commit now equal to exec (6.4 ms/block, 3.8 of it read stalls). Worker CPU: per-execution bytecode analysis ~38% (no shared analyzed-code cache yet). Handoff cost (replay 1887 blocks, 8 workers, in-memory always-ready source via `SW_REPLAY_SERVED=1`): direct execute_block 5.66 s; served through Parked 8.49 s with condvar handoff, 7.27 s with spin-then-park (workers spin on a per-shard fill generation, fills notify only counted sleepers, server spins on a post counter before sleeping). Remaining ~0.85 ms/block is the single serving thread; next step is a Sync resident-page read path in coil so workers read hits directly and only misses queue.
+### Execution
+- The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass interpreted and with every block of code compiled at its first visit.
+- Speculative parallel execution (`--parallel N`) gives the same result as serial execution on 1,887 captured mainnet blocks (61,477 transactions) with 1 to 31 workers.
+- Contracts that have become warm are decoded once and run on a second interpreter engine: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
+- Serial execution with prewarm is the flag default (`--parallel 0`).
+- Runahead (`--runahead 1`, off by default): a copy of the machine runs on past a cold read and posts the reads it reaches.
+- The JIT (`--jit N`) compiles hot contract code to x86-64. `./sidewinder run` turns it on at 64 visits; `tools/node/run.py` leaves it off unless asked. Loops without memory or host operations keep their values in registers.
+- Base's built-in contracts (`native`) and the precompiles are our own code.
+
+Details: [EVM.md](EVM.md), [SCHED.md](SCHED.md), [JIT.md](JIT.md).
+
+### Building blocks
+- The Engine API works as a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) and as a validator (`newPayload`).
+- 887 mainnet blocks rebuild to the exact hash.
+- In a simulated mainnet workload a base-reth-node validator accepted every block the sidewinder sequencer built, and so did a sidewinder validator. The harness adapter for that run is not in this repository.
+
+Details: [BUILDER.md](BUILDER.md).
+
+### Store and state root
+- `coil` holds the state: one disk read for a cold lookup, an overlay over a read-only snapshot, a write-ahead log, and checkpoints that run in the background while commits continue.
+- Filters per contract answer reads of absent slots without touching the disk (`--sieve-mb`).
+- A scrub thread re-reads stored pages and checks them against the trie.
+- `rootd` keeps the state root incrementally, on several lanes. It matches a full recompute in randomized tests and the header's root at every block followed.
+- A clean shutdown saves what the next start needs to skip its scans and to warm the hot pages.
+
+Details: [STORE.md](STORE.md).
+
+### Networking
+- Consensus layer (`clnet`): discv5, noise, yamux, gossipsub. Execution layer (`elnet`): discv4, RLPx, eth/68 and 69.
+- Both run against Base mainnet and Base Sepolia.
+
+Details: [NET.md](NET.md).
+
+### Cryptography and codecs
+- All of it is in this repository: keccak, sha256, ripemd160, blake2f, secp256k1, P-256, BN254, BLS12-381, KZG, modexp, x25519, AES-GCM, ChaCha20-Poly1305, RLP, SSZ, JSON, snappy, brotli, zstd, inflate, FastLZ.
+- `secp256k1`, `sha256`, `keccak`, `modexp`, `u256`, `bn254` and `bls12_381` each have a portable version, which is the proved one, and a faster one for processors with ADX, SHA-NI or AVX-512. The two are tested against each other.
+- `tools/pairings/generate.py` generates the native pairing arithmetic. [PROOFS.md](PROOFS.md) gives its bounds.
+- The native BN254 code keeps bounded per-thread tables for bases and G2 points that repeat. Long runs of BLS G2 doublings pack one point across the eight lanes.
+
+### Checks
+- `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
+- 71 of 78 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 32 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+
+## Does not work yet
+
+### The node
+- JSON-RPC is served only in Engine API mode. No `eth_getLogs`, `eth_getProof`, historical state or websockets.
+- Sync from genesis has not reached the tip of either network. From genesis only Base Sepolia has crossed the Canyon transition (block 2,106,456), and neither run has reached Ecotone.
+- Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
+- L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
+- No metrics endpoint, no packaged binary. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
+- Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
+
+### Execution and building
+- The builder's speculation is slower than serial execution where one sender's transactions follow each other.
+- The JIT keeps nothing between runs. Loops through memory operations still pass their values through the stack.
+- The streaming state root is not wired into the executor's commit of each transaction.
+
+### Store
+- `coil` takes two to three times the disk space of its design target.
+- Segments grow by doubling, synchronously. There is one writer.
+- Copy-on-write checkpoints and growth by splitting are designed, not finished ([STORE.md](STORE.md)).
+
+### Proofs and toolchain
+- The node that runs is built by rustc. A Rattle build of the node does not exist.
+- Seven crates are not proved. No functional property is proved anywhere.
+- `toolchain/rattle-isa.patch` adds 19 AVX-512 instructions to Rattle's assembly model. Their agreement with the processor rests on differential tests: the refinement proof was not extended to them.
+- No proved assembly kernel is in the tree. The fast paths are rustc-only.
+- zstd decompression is not tuned.
 
 ## Next
-1. Break intra-tx read chains: (a) done: lookahead; next: per-key wake instead of shard notify_all, warm during rootd window; (b) done for the serial validator/follower path: parallel prewarm with miss-driven prefetch rounds, delta-composed value prediction and a precompile memo (NODE.md); next: feed predicted values into sched speculation and prewarm at tx ingest for the builder; (c) learned access prediction per (to, selector)/code hash with mapping-slot templates from KECCAK preimage logging. Prereqs: Sync analyzed-code cache (per-worker clones), persistent worker pool, cache absent slots.
-2. rootd: apply prefetches every dirty storage/account prefix range, plus exec-read hints (coil Store::record_touches -> RootState::hint prefetches the frontier slots exec touched, during exec). Lanes on a persistent pool (rootdN threads): storage tries and first-nibble account subtrees fold and propagate in parallel from a borrowed coil StoreRead view (memo misses scanned by the lanes themselves); the owner gathers, joins tops and applies writes. Hot frontier slots memoized. Root-only replay bench (rootd_driver replay over captured changesets): apply p50 2.05 ms serial -> 0.68 ms (8 lanes + hints + account lanes), p99 ~2.8 ms. Live tip: root p50 0.90 / p99 5.5 ms. Skewed-trie splitting done: a hot storage trie is cut at top-nibble group boundaries across lanes and joined. Streaming root (rootd::stream): `RootState::feed` takes each committed tx's changes during exec, hints their paths and (with `Config::stream_fold`) folds only cells holding dirty keys; `apply` on an open stream finishes with a digest check against the block changeset (reconcile on mismatch), `abandon` returns to the prior root; trie counts stay exact across folds. Bottom cells hash incrementally (per-leaf cached leaf node and owned subtree, keyed by hang depth), with leaf/branch jobs and the frontier climb batched by level across all tries of a pack. Bench (16 blocks per shape, rootd_driver bench, keccak counted in the timed window): spread apply cold 20.9 -> 11.6 ms p50, resident 14.6 -> 6.2 ms, keccak per changed slot 42 -> 26 cold, 31 -> 9.4 resident; deep resident 12.7 -> 7.2 ms. Split into 64 feeds, last feed -> root: spread resident p50 0.34-0.40 ms (p99 0.42-2.2 ms across runs), deep resident p99 0.29-0.60 ms, accounts resident p99 0.15 ms; cold 0.6-1.3 ms p99 with 15-62 page reads, except a deep run with 4-5 ms p90/p99 blocks. Replay (700 blocks, 8 lanes + hints): apply p50 0.73 -> 0.50 ms, p99 2.29 -> 1.75 ms; with 8 feeds per block the residual is p50 0.18 ms, p99 0.66 ms. Next: wire feed into the executor's per-tx commit path (no hook today); fold on a lane concurrently with exec (needs a store view usable during exec); per-fold fixed cost (about 0.25 ms resident, half of it the account trie) bounds how fine feeds can be.
-3. Restart state (done): clean shutdown runs a final checkpoint, then writes `<overlay>.cover` (coverage bitmap tagged with checkpoint seq; open skips the FIEMAP/SEEK scan) and `<overlay>.sieve` (all sieve filters, 8 lanes, per-filter wide_sum, header last). Both are consumed on load; the sieve image is restored only when the post-replay store lsn and head hash equal the saved ones, so a crash or rewind can never reuse filters that miss later inserts. Warm manifest `<persist>.warm` (<= 256K resident pages) prefetches the hot set while rootd loads.
-4. Miss rounds (sched, `--patience N` < u32::MAX; `--patience-alternate 1` = even blocks on, odd off): main marks a cell deferred when the source returns Pending; a running worker that hits a deferred cell reads a placeholder instead of parking. At the end of such a run its writes are published as ESTIMATE entries under a unique speculative round, it waits for every key it wanted at once (Parked fills them in one IO burst), and reruns; after MISS_ROUNDS=4 the next run blocks. Converts intra-tx dependent misses into rounds of parallel IO. r4 700 blocks: exec 7.6-8.0 s -> 6.1-6.4 s, aborts -30%, fallbacks 0. H lines: rounds, io_max (slowest page read), rq_main/rq_all (run-queue delay, from schedstat).
-5. KECCAK256 cache (evm kcache): global seqlocked table (64K entries, two places per key, atomics) for 32- and 64-byte inputs (mapping and array slot keys); window bench +10% single-thread with one rep.
-6. Tip A/B harness: `--parallel-toggle-s` (G tag pw) alternates parallel and sequential execution; H tag ck marks blocks overlapping a background checkpoint.
-7. coil sieve (crates/coil/src/sieve.rs): per-contract split-block Bloom filters (12 bits/key, 8 salted lanes in a 256-bit block, indexed straight from keccak slot-key bytes) answer absent-slot reads with no IO. Built incrementally from idle-time scans (Store::sieve_step; Pool::read_run copies resident frames and preads the rest without inserting into the pool), candidates = contracts with the most slot reads needing IO, every EXTENT slot insert feeds live and in-progress filters, any locator leaving EXTENT drops the filter, extent resize restarts the scan. Cold miss mix (2000 blocks): zero slots 36% of keys needing IO; top contracts' extents are multi-GB, so filters complete at the tip, not in catch-up benches. Driver: --sieve-mb, --sieve-step, --sieve-toggle-s (A/B of answering, G-line tag sv). Live A/B: once filters are built, misses 48 -> 15 per block, zero-slot misses 18 -> 3, exec 7-8.5 -> 5.3-5.5 ms; always on now.
-8. Envelope prefetch at block arrival (senders, to, access lists); absent-slot filter for hot contracts.
-9. JIT (JIT.md) exists, off by default. Loops without memory or host operations keep their values in registers. Next: loops through memory, counters kept between runs, compile ahead of need.
-10. Dynamic op mix of the window (docs/JIT.md): 130.7M ops for 2.34 Ggas (~4 ns/op); top pairs PUSH2 JUMPI 4.9%, PUSH1 PUSH1 2.9%, PUSH2 JUMP 2.4%, POP POP 2.1%, ISZERO PUSH2 1.8%, PUSH1 SHL 1.7%; top triples ISZERO PUSH2 JUMPI 1.8%, PUSH1 PUSH1 SHL 1.3%, EQ PUSH2 JUMPI 1.1%, PUSH1 SHL SUB 1.0%.
-11. Runahead (sched + evm, `--runahead 1`; `--runahead-alternate 1` = even blocks; off by default): a copy of the machine runs on past a cold read and posts the reads it reaches (EVM.md, SCHED.md). Replaces miss rounds while on. r4 300 blocks, per-block medians of 6 interleaved runs, blocks with 100+ misses: exec p50 8.0 -> 5.0 ms, p90 23.5 -> 15.9, p99 76 -> 32 (miss rounds: 6.3 / 24.0 / 45); longest tx run 1.8x shorter in total. About 88% of posted reads are used. What is left in the longest txs: a third of their time is not read stalls; of the stalled time, about a third waits on reads already posted, a third follows a skipped call (account or code not loaded, or unknown address), 15% is reads the copy did not reach before the blocked read landed. With contract code read asynchronously too (STORE.md, `poke_code`), 300 cold blocks, medians of 4 runs: exec p50 7.7 -> 3.6 ms, p90 23.7 -> 9.5, p99 82 -> 22.5 against neither; 2.6x in total, longest tx 3.0x (runahead alone 1.7x, async code alone 1.15x). Next: keep running after the read lands; predict an account's code hash so the copy can enter the call. H lines: ra, ra_runs, ra_posted, ra_used, ra_cold, ra_cold_used, ra_work, pt, lwait and lstops = how long and how often that longest attempt waited for a read; pre, spec, keep, seal = the parallel path's phases (serial prefix, speculation, committing speculations, block end) (`--block-lines 1` prints them in replay). Replay check: `SW_REPLAY_AHEAD=1` (random read delays). EEST check: `tools/eest/run.py --haze N` starts a copy at every cold read and hides the awaited value and a seeded quarter of the others.
+1. Reads that depend on each other inside one transaction: wake waiters per key, warm during the state-root window, feed predicted values into speculation, prewarm at transaction intake for the builder.
+2. Runahead: keep running after the awaited read lands, and predict an account's code hash so the copy can enter the call.
+3. State root: feed each transaction's changes to `rootd` as it commits, and fold on a lane while execution continues.
+4. Store: copy-on-write checkpoints and growth by splitting.
+5. JIT: loops through memory, counters kept between runs, compiling ahead of need.
+6. Sync from genesis to the tip.
+7. Proofs: the exit plans in [UNPROVED.md](UNPROVED.md).
