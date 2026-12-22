@@ -82,7 +82,7 @@ pub trait StateReader {
 
 pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode>>) {
     for (code_hash, code) in codes.iter() {
-        if code.analyzed() && base.image(code_hash).is_none() {
+        if (code.analyzed() || code.delegation_target().is_some()) && base.image(code_hash).is_none() {
             base.publish(code_hash, code.freeze());
         }
     }

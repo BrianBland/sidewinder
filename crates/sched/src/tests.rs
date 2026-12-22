@@ -2115,10 +2115,10 @@ fn what_the_transactions_name_is_read_while_the_first_one_still_waits_for_its_se
     stage.senders.push(stage.senders[1]);
     let mut awaited: Vec<Vec<u8>> = stage.senders[2..4].iter().map(account_key).collect();
     awaited.extend([plain, proxy, target, one, other].iter().map(account_key));
-    for code in [&plain_code, &pointer(&target), &target_code, &pointer(&other), &pointer(&one)] {
-        awaited.push(code_key(&keccak::keccak256(code)));
-    }
     awaited.push(slot_key(&target, &U256::from_u64(6)));
+    let decoded = awaited.clone();
+    let codes = [&plain_code, &pointer(&target), &target_code, &pointer(&other), &pointer(&one)].map(|code| code_key(&keccak::keccak256(code)));
+    awaited.extend(codes.iter().cloned());
     let serial = serial_output(&stage);
     for seed in 1..20 {
         let parked = Parked::new();
@@ -2128,6 +2128,14 @@ fn what_the_transactions_name_is_read_while_the_first_one_still_waits_for_its_se
         let output = play_ahead(&stage, &parked, &source, 1);
         assert_eq!(output.receipts_root, serial.receipts_root);
         assert!(source.into_inner().release.is_some(), "seed {seed}");
+        parked.clear();
+        let source = RefCell::new(JitterSource::new(&stage.state, 100 + seed));
+        source.borrow_mut().held = Some((account_key(&stage.senders[1]), decoded.clone()));
+        let output = play_ahead(&stage, &parked, &source, 1);
+        assert_eq!(output.receipts_root, serial.receipts_root);
+        let source = source.into_inner();
+        assert!(source.release.is_some(), "seed {seed} with every contract decoded");
+        assert!(codes.iter().all(|code| !source.asked.contains(code)));
     }
 }
 
