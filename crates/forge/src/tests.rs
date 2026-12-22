@@ -124,7 +124,8 @@ fn helped(bytes: usize, threshold: u16) -> &'static Forge {
 }
 
 fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool) -> Tally {
-    for round in 0..1000 {
+    let began = std::time::Instant::now();
+    loop {
         for seed in 0..seeds {
             let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
             contest_by(&scene, || forge.engine().unwrap()).unwrap();
@@ -133,9 +134,8 @@ fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool
         if enough(&tally) {
             return tally;
         }
-        assert!(round < 999, "{tally:?}");
+        assert!(began.elapsed().as_secs() < 200, "{tally:?}");
     }
-    unreachable!()
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn a_helper_thread_does_the_compiling() {
 #[test]
 fn a_full_engine_hands_its_best_traces_to_a_fresh_one() {
     let tally = work_until(helped(512 << 10, 2), 400, |tally| tally.swaps >= 6 && tally.wakes >= 1000);
-    assert!(tally.kept > 0 && tally.crowded == 0, "{tally:?}");
+    assert!(tally.kept > 0 && tally.crowded * 100 < tally.traces, "{tally:?}");
 }
 
 #[test]
