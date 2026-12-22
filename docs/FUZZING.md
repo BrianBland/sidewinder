@@ -17,7 +17,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 ## How it works
 - `engine.rs`: the loop. rustc's `sancov-module` pass with 8-bit counters marks edges; the wrapper leaves the engine itself out. Mutations: bits, bytes, arithmetic, interesting numbers, splices, target words, RLP-aware edits that keep lengths right (`Shape::Rlp`), and `resize_field`, which changes a piece and the length byte before it together.
 - Every target returns a digest of what it computed. `--compare` runs the corpus in a `target-cpu=native` build and in a plain x86-64 build and compares digests, so the AVX-512 paths are checked against the portable ones.
-- Limits per input: peak heap and CPU time (`Target`). A small message that costs 64 MB or 200 ms is a finding, because peers can send it.
+- Limits per input: peak heap and CPU time (`Target`). A small message that costs 64 MB or 200 ms is a finding, because peers can send it. A slow input is timed three times and the shortest counts.
 
 ## Targets
 | group | targets | what must hold |
@@ -25,6 +25,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | execution-layer peers | `rlp` `ethwire` `rlpx-peer` `rlpx-auth` `backfill` `discv4` `enr` | decode, encode back to the same bytes, no panic, bounded memory; `backfill` drives the real scheduler with invented replies |
 | consensus-layer peers | `discv5` `discv5-header` `discv5-message` `addresses` `libp2p-open` `yamux` `gossip-rpc` `gossip-block` `snappy` | as above; `discv5-header` masks a clear header so mutations reach the parser behind the cipher |
 | clients | `http` `rpc-body` `json` `jwt` | as above |
+| your L1 node | `l1-reply` | as above; blocks, receipts, blobs and transactions of every type, starting from real replies |
 | chain data | `transaction` `header` `compression` `derive-frames` `derive-batch` | as above |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
 | interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
