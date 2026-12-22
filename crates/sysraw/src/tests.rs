@@ -238,6 +238,8 @@ fn a_thread_can_shorten_its_own_scheduler_slice_and_restore_the_default() {
     thread::set_sched_slice(tid, 200_000).unwrap();
     assert_eq!(thread::sched_slice(tid).unwrap(), 200_000);
     thread::set_sched_slice(tid, 0).unwrap();
+    thread::set_nice(tid, 7).unwrap();
+    assert_eq!((thread::nice(tid).unwrap(), thread::sched_policy(tid).unwrap()), (7, 0));
     assert_eq!(thread::sched_slice(tid).unwrap(), default);
 }
 

@@ -225,6 +225,16 @@ def arguments():
     parser.add_argument("--engine-reseal-ms", type=int, default=0)
     parser.add_argument("--engine-reseal-txs", type=int, default=1)
     parser.add_argument("--engine-reseal-budget-us", type=int, default=3000)
+    parser.add_argument("--rpc-listen", default="")
+    parser.add_argument("--rpc-workers", type=int, default=4)
+    parser.add_argument("--rpc-history", type=int, default=65536)
+    parser.add_argument("--rpc-history-mb", type=int, default=1024)
+    parser.add_argument("--rpc-sequencer", default="")
+    parser.add_argument("--rpc-cors", default="")
+    parser.add_argument("--rpc-max-body-mb", type=int, default=5)
+    parser.add_argument("--rpc-max-response-mb", type=int, default=16)
+    parser.add_argument("--rpc-max-batch", type=int, default=100)
+    parser.add_argument("--rpc-idle-timeout", type=int, default=30)
     parser.add_argument("--graceful", action="store_true")
     parser.add_argument("--network", default="base-mainnet", choices=sorted(NETWORKS))
     return parser
@@ -351,6 +361,21 @@ def plan(args, driver):
         command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm), "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget), "--shadow-prespeculate", str(args.shadow_prespeculate), "--shadow-warm-root", str(args.shadow_warm_root), "--shadow-gas-limit", str(args.shadow_gas_limit), "--shadow-late", str(args.shadow_late)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
+    if args.rpc_listen:
+        command.extend([
+            "--rpc-listen", args.rpc_listen,
+            "--rpc-workers", str(args.rpc_workers),
+            "--rpc-history", str(args.rpc_history),
+            "--rpc-history-mb", str(args.rpc_history_mb),
+            "--rpc-max-body-mb", str(args.rpc_max_body_mb),
+            "--rpc-max-response-mb", str(args.rpc_max_response_mb),
+            "--rpc-max-batch", str(args.rpc_max_batch),
+            "--rpc-idle-timeout", str(args.rpc_idle_timeout),
+        ])
+        if args.rpc_sequencer:
+            command.extend(["--rpc-sequencer", args.rpc_sequencer])
+        if args.rpc_cors:
+            command.extend(["--rpc-cors", args.rpc_cors])
     if args.engine_port:
         command.extend(["--engine-port", str(args.engine_port), "--engine-jwt", os.path.expanduser(args.engine_jwt),
                         "--engine-parent", header_rlp(header).hex(), "--shadow-parallel", str(args.shadow_parallel),

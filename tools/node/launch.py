@@ -29,6 +29,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --network base-mainnet|base-sepolia   which chain (default base-mainnet)
             --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
+            --rpc-listen 8545                  answer JSON-RPC on this machine (docs/RPC.md)
             --raw                              print the node's own machine-readable lines instead of a status line
             --no-check                         skip the preflight
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here

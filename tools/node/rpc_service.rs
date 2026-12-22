@@ -1,0 +1,879 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use evm::{AccountInfo, Address, B256};
+use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
+use json::Writer;
+use keyed::HashMap;
+use node::ExecHeader;
+use rpc::{BlockTag, Call, Chunk, Desk, Reply, Request, Scope, Submitted};
+use u256::U256;
+
+use crate::history::{self, Found, History, Marks, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
+
+const CLIENT_VERSION: &[u8] = b"sidewinder";
+const SUGGESTED_TIP: u64 = 1_000_000;
+const MOST_LOG_BLOCKS: u64 = 10_000;
+const MOST_LOGS: usize = 10_000;
+const MOST_CALL_GAS: u64 = 50_000_000;
+const MOST_QUEUED: usize = 1024;
+const MOST_FORWARDS: usize = 64;
+const MOST_BEHIND: usize = 2048;
+const MOST_MEMORY: usize = 256 << 20;
+const FORWARDERS: usize = 2;
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+const FORWARD_LIMIT: Duration = Duration::from_secs(12);
+const FORWARD_LIMITS: http::Limits = http::Limits { max_head_bytes: 16 * 1024, max_headers: 64, max_body_bytes: 64 * 1024 };
+const WORKER_CODE_CACHE_BYTES: usize = 64 << 20;
+const HASHES_KEPT: usize = 1100;
+const HASHES_SEEN: u64 = 256;
+const FRESH_VIEWS: usize = 8;
+const UPDATER_NICE: i32 = 5;
+const SERVING_NICE: i32 = 10;
+
+#[derive(Clone, Copy)]
+pub struct SyncState {
+    pub starting: u64,
+    pub current: u64,
+    pub highest: u64,
+}
+
+pub struct CommittedBlock {
+    pub lsn: u64,
+    pub number: u64,
+    pub hash: B256,
+    pub header: ExecHeader,
+    pub header_rlp: Vec<u8>,
+    pub body_rlp: Vec<u8>,
+    pub receipts: Vec<Receipt>,
+    pub senders: Option<Vec<Address>>,
+    pub changes: BlockChanges,
+    pub safe: Option<u64>,
+    pub finalized: Option<u64>,
+    pub syncing: Option<SyncState>,
+}
+
+pub struct Rewind {
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+    pub number: u64,
+    pub hash: B256,
+    pub header: ExecHeader,
+    pub undone: UndoneChanges,
+    pub hashes: HashMap<u64, B256>,
+    pub safe: Option<u64>,
+    pub finalized: Option<u64>,
+}
+
+enum Update {
+    Block(Box<CommittedBlock>),
+    Skipped(u64, B256),
+    Rewind(Box<Rewind>),
+    Meta { safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState> },
+    Checkpoint(coil::CheckpointEvent),
+    Shutdown,
+}
+
+pub struct InitialBlock {
+    pub number: u64,
+    pub hash: B256,
+    pub header: Option<ExecHeader>,
+    pub header_rlp: Option<Vec<u8>>,
+    pub hashes: HashMap<u64, B256>,
+}
+
+#[derive(Clone)]
+pub struct RpcConfig {
+    pub listen_ip: [u8; 4],
+    pub listen_port: u16,
+    pub workers: usize,
+    pub history_blocks: usize,
+    pub history_bytes: usize,
+    pub max_connections: usize,
+    pub sequencer_url: String,
+    pub cors: rpc::Cors,
+    pub max_body_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_batch_calls: usize,
+    pub idle_timeout_secs: u64,
+}
+
+fn read<T: ?Sized>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write<T: ?Sized>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn hold<T: ?Sized>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn refuse<T>(code: i32, message: &str) -> Result<T, Refusal> {
+    Err(Refusal { code, message: String::from(message) })
+}
+
+struct Sequencer {
+    address: String,
+    path: String,
+}
+
+impl Sequencer {
+    fn parse(url: &str) -> Result<Sequencer, String> {
+        let rest = url.strip_prefix("http://").ok_or_else(|| format!("--rpc-sequencer {}: only http:// URLs are supported", url))?;
+        let (host, path) = match rest.find('/') {
+            Some(at) => rest.split_at(at),
+            None => (rest, "/"),
+        };
+        if host.is_empty() || rest.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+            return Err(format!("--rpc-sequencer {}: not a valid URL", url));
+        }
+        let address = if host.contains(':') { host.to_string() } else { format!("{}:80", host) };
+        Ok(Sequencer { address, path: path.to_string() })
+    }
+
+    fn forward(&self, raw: &[u8], deadline: Instant) -> Result<B256, Refusal> {
+        match self.exchange(raw, deadline) {
+            Ok(Ok(hash)) => Ok(hash),
+            Ok(Err(refusal)) => Err(refusal),
+            Err(reason) => Err(Refusal { code: SERVER_ERROR, message: format!("sequencer {}", reason) }),
+        }
+    }
+
+    fn exchange(&self, raw: &[u8], deadline: Instant) -> Result<Result<B256, Refusal>, String> {
+        use std::io::{Read, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        let left = || Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero()).ok_or_else(|| String::from("timed out"));
+        let mut body = Writer::new();
+        jsonrpc::begin_request(&mut body, 1, b"eth_sendRawTransaction");
+        body.begin_array();
+        body.hex_bytes(raw);
+        body.end_array();
+        jsonrpc::end_request(&mut body);
+        let mut request = Vec::new();
+        let headers: [(&[u8], &[u8]); 2] = [(b"Content-Type", b"application/json"), (b"Connection", b"close")];
+        http::write_request(&mut request, b"POST", self.path.as_bytes(), self.address.as_bytes(), &headers, body.as_slice());
+        let address = self.address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or_else(|| String::from("address not found"))?;
+        let mut stream = TcpStream::connect_timeout(&address, left()?.min(CONNECT_LIMIT)).map_err(|_| String::from("not reachable"))?;
+        let mut rest = request.as_slice();
+        while !rest.is_empty() {
+            let _ = stream.set_write_timeout(Some(left()?));
+            let sent = stream.write(rest).map_err(|_| String::from("connection failed"))?;
+            rest = &rest[sent..];
+        }
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let _ = stream.set_read_timeout(Some(left()?));
+            let got = stream.read(&mut chunk).map_err(|_| String::from("did not answer"))?;
+            if got == 0 {
+                return Err(String::from("closed the connection early"));
+            }
+            data.extend_from_slice(&chunk[..got]);
+            let Some(response) = http::parse_response(data.as_slice(), &FORWARD_LIMITS).map_err(|_| String::from("sent a malformed response"))? else { continue };
+            let answer = response.body.of(data.as_slice());
+            let document = json::Document::parse_with_max_depth(answer, 64).map_err(|_| format!("answered with HTTP status {}", response.status))?;
+            let parsed = jsonrpc::parse_response(document.root()).ok_or_else(|| format!("answered with HTTP status {}", response.status))?;
+            return match parsed.outcome {
+                jsonrpc::Outcome::Result(value) => {
+                    let text = value.raw().strip_prefix(b"\"0x").and_then(|text| text.strip_suffix(b"\"")).unwrap_or_default();
+                    let hash = hex::decode_into_array::<32>(text).map_err(|_| String::from("did not answer with a transaction hash"))?;
+                    Ok(Ok(hash))
+                }
+                jsonrpc::Outcome::Error { code, message } => {
+                    let mut text = Vec::new();
+                    if !message.unescape_into(&mut text) {
+                        text = b"transaction refused".to_vec();
+                    }
+                    Ok(Err(Refusal { code: i32::try_from(code).unwrap_or(SERVER_ERROR), message: String::from_utf8_lossy(text.as_slice()).into_owned() }))
+                }
+            };
+        }
+    }
+}
+
+pub fn parse_listen(spec: &str) -> ([u8; 4], u16) {
+    let trimmed = spec.trim();
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return ([127, 0, 0, 1], port);
+    }
+    let (host, port_text) = trimmed.rsplit_once(':').expect("rpc-listen must be [ADDR]:PORT");
+    let port: u16 = port_text.parse().expect("rpc-listen port");
+    if host.is_empty() || host == "localhost" {
+        return ([127, 0, 0, 1], port);
+    }
+    let parts: Vec<u8> = host.split('.').map(|part| part.parse().expect("rpc-listen ipv4")).collect();
+    assert_eq!(parts.len(), 4, "rpc-listen must be IPv4");
+    ([parts[0], parts[1], parts[2], parts[3]], port)
+}
+
+struct Hashes {
+    first: u64,
+    list: Vec<B256>,
+}
+
+#[derive(Clone)]
+struct Published {
+    number: u64,
+    hash: B256,
+    header: Option<Arc<ExecHeader>>,
+    safe: Option<u64>,
+    finalized: Option<u64>,
+    syncing: Option<SyncState>,
+    state: View,
+    hashes: Arc<Hashes>,
+}
+
+struct Shared {
+    chain: &'static chainspec::ChainConfig,
+    reader: TailReader,
+    published: RwLock<Arc<Published>>,
+    history: RwLock<History>,
+    sequencer: Option<Sequencer>,
+    most_bytes: usize,
+}
+
+impl Shared {
+    fn published(&self) -> Arc<Published> {
+        Arc::clone(&read(&self.published))
+    }
+
+    fn checkpoint(&self) -> Arc<coil::CheckpointState> {
+        Arc::clone(read(&self.published).state.checkpoint())
+    }
+
+    fn account(&self, view: &Published, address: &Address) -> Result<Option<AccountInfo>, Fault> {
+        self.reader.account(&view.state, address, &|| self.checkpoint())
+    }
+
+    fn slot(&self, view: &Published, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
+        self.reader.slot(&view.state, address, slot, &|| self.checkpoint())
+    }
+}
+
+struct Backing<'a> {
+    shared: &'a Shared,
+    view: &'a Published,
+    fault: Option<Fault>,
+}
+
+impl<'a> Backing<'a> {
+    fn keep<T>(&mut self, found: Result<T, Fault>, otherwise: T) -> T {
+        found.unwrap_or_else(|fault| {
+            self.fault = self.fault.or(Some(fault));
+            otherwise
+        })
+    }
+}
+
+impl<'a> node::Backing for Backing<'a> {
+    fn account(&mut self, address: &Address) -> Option<AccountInfo> {
+        let found = self.shared.account(self.view, address);
+        self.keep(found, None)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        let found = self.shared.slot(self.view, address, &slot.to_be_bytes());
+        self.keep(found, U256::ZERO)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Vec<u8> {
+        let found = self.shared.reader.code(&self.view.state, code_hash);
+        self.keep(found, Vec::new())
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        let hashes = &self.view.hashes;
+        number.checked_sub(hashes.first).and_then(|at| hashes.list.get(at as usize)).copied().unwrap_or([0u8; 32])
+    }
+}
+
+fn rejection(error: executor::TxError) -> &'static [u8] {
+    match error {
+        executor::TxError::InsufficientFunds => b"insufficient funds for gas * price + value",
+        executor::TxError::IntrinsicGasAboveLimit => b"intrinsic gas too low",
+        executor::TxError::InitcodeTooLarge => b"max initcode size exceeded",
+        executor::TxError::NonceOverflow => b"nonce has max value",
+        _ => b"call rejected",
+    }
+}
+
+enum Answer {
+    Plain(Reply<'static>),
+    Data(Vec<u8>),
+    Reverted(Vec<u8>),
+    Json(Vec<u8>),
+    Refused(Refusal),
+}
+
+impl Answer {
+    fn reply(&self) -> Reply<'_> {
+        match self {
+            Answer::Plain(reply) => *reply,
+            Answer::Data(bytes) => Reply::Data(bytes.as_slice()),
+            Answer::Reverted(bytes) => Reply::Reverted(bytes.as_slice()),
+            Answer::Json(bytes) => Reply::Json(bytes.as_slice()),
+            Answer::Refused(refusal) => Reply::Error { code: refusal.code, message: refusal.message.as_bytes() },
+        }
+    }
+}
+
+enum Trouble {
+    Fault(Fault),
+    Refusal(Refusal),
+}
+
+impl From<Fault> for Trouble {
+    fn from(fault: Fault) -> Trouble {
+        Trouble::Fault(fault)
+    }
+}
+
+impl From<Refusal> for Trouble {
+    fn from(refusal: Refusal) -> Trouble {
+        Trouble::Refusal(refusal)
+    }
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    codes: node::CodeCache,
+}
+
+impl Worker {
+    fn new(shared: Arc<Shared>) -> Worker {
+        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES) }
+    }
+
+    fn state_at(&self, view: &Published, tag: BlockTag) -> Result<(), Refusal> {
+        let number = match tag {
+            BlockTag::Latest | BlockTag::Pending => Some(view.number),
+            BlockTag::Number(number) => Some(number),
+            BlockTag::Hash(hash) if hash == view.hash => Some(view.number),
+            BlockTag::Hash(hash) => Some(0).filter(|_| read(&self.shared.history).knows(&hash)),
+            BlockTag::Earliest => Some(0),
+            BlockTag::Safe => view.safe,
+            BlockTag::Finalized => view.finalized,
+        };
+        match number {
+            Some(number) if number == view.number => {}
+            Some(number) if number > view.number => return refuse(NOT_FOUND, "block not found"),
+            Some(_) => return refuse(SERVER_ERROR, "state is only kept for the head block"),
+            None => return refuse(NOT_FOUND, "block not found"),
+        }
+        if !view.state.is_whole() {
+            return refuse(SERVER_ERROR, "state is catching up, try again");
+        }
+        Ok(())
+    }
+
+    fn simulate(&mut self, view: &Published, call: &rpc::CallRequest, tag: BlockTag, estimate: bool) -> Result<Answer, Trouble> {
+        self.state_at(view, tag)?;
+        let Some(head) = view.header.as_ref() else { return Ok(refuse(SERVER_ERROR, "the head block is not loaded yet")?) };
+        let basefee = head.base_fee;
+        let gas_price = match (call.gas_price, call.max_fee_per_gas) {
+            (Some(price), _) => U256::from_be_bytes(&price),
+            (None, Some(cap)) => {
+                let cap = U256::from_be_bytes(&cap);
+                let tip = call.max_priority_fee_per_gas.map(|tip| U256::from_be_bytes(&tip)).unwrap_or(U256::ZERO);
+                let offered = basefee.add(tip);
+                if cap.lt(offered) { cap } else { offered }
+            }
+            (None, None) => U256::ZERO,
+        };
+        let simulation = executor::Simulation {
+            from: call.from.unwrap_or([0u8; 20]),
+            to: call.to,
+            value: U256::from_be_bytes(&call.value),
+            input: call.input.clone(),
+            gas_price,
+        };
+        let block = evm::BlockEnv {
+            number: head.number,
+            coinbase: head.coinbase,
+            timestamp: head.timestamp,
+            gas_limit: head.gas_limit,
+            basefee,
+            prevrandao: head.prevrandao,
+            blob_basefee: U256::ONE,
+        };
+        let natives = native::BaseNatives::for_chain(self.shared.chain, head.timestamp);
+        let cache = std::mem::replace(&mut self.codes, node::CodeCache::new(0));
+        let overlay = node::Overlay::with_cache(Backing { shared: &self.shared, view, fault: None }, cache);
+        let mut simulator = match executor::Simulator::new(self.shared.chain, overlay, &natives, block) {
+            Ok(simulator) => simulator.without_memo(),
+            Err(_) => return Ok(refuse(SERVER_ERROR, "unsupported fork")?),
+        };
+        let most = simulator.gas_cap().min(MOST_CALL_GAS);
+        let gas = call.gas.map_or(most, |gas| gas.min(most));
+        let answer = if estimate {
+            match simulator.estimate(&simulation, Some(gas)) {
+                Ok(executor::Estimate::Gas(gas)) => Answer::Plain(Reply::Quantity(gas)),
+                Ok(executor::Estimate::Revert(output)) => Answer::Reverted(output),
+                Ok(executor::Estimate::Halt { limit, .. }) => Answer::Refused(Refusal { code: SERVER_ERROR, message: format!("gas required exceeds allowance ({})", limit) }),
+                Err(error) => Answer::Plain(Reply::Error { code: SERVER_ERROR, message: rejection(error) }),
+            }
+        } else {
+            match simulator.run(&simulation, gas) {
+                Ok(executor::Simulated::Success { output, .. }) => Answer::Data(output),
+                Ok(executor::Simulated::Revert { output, .. }) => Answer::Reverted(output),
+                Ok(executor::Simulated::Halt { reason: evm::HaltReason::OutOfGas }) => Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"out of gas" }),
+                Ok(executor::Simulated::Halt { reason }) => Answer::Refused(Refusal { code: SERVER_ERROR, message: format!("execution halted: {:?}", reason) }),
+                Err(error) => Answer::Plain(Reply::Error { code: SERVER_ERROR, message: rejection(error) }),
+            }
+        };
+        let mut overlay = simulator.into_db();
+        let fault = overlay.backing_mut().fault;
+        let cache = overlay.take_cache();
+        match fault {
+            Some(fault) => Err(Trouble::Fault(fault)),
+            None => {
+                self.codes = cache;
+                Ok(answer)
+            }
+        }
+    }
+
+    fn account(&self, view: &Published, address: &Address, tag: BlockTag) -> Result<Option<AccountInfo>, Trouble> {
+        self.state_at(view, tag)?;
+        Ok(self.shared.account(view, address)?)
+    }
+
+    fn forward(&self, raw: &[u8], deadline: Instant) -> Result<Answer, Trouble> {
+        let Some(sequencer) = self.shared.sequencer.as_ref() else { return Ok(refuse(SERVER_ERROR, "no sequencer is configured")?) };
+        match types::decode(raw) {
+            Ok(tx) if !tx.is_deposit() => Ok(Answer::Plain(Reply::TransactionHash(sequencer.forward(raw, deadline)?))),
+            _ => Ok(refuse(SERVER_ERROR, "invalid transaction")?),
+        }
+    }
+
+    fn answer(&mut self, request: &Request, deadline: Instant) -> Answer {
+        for _ in 0..FRESH_VIEWS {
+            let view = self.shared.published();
+            match self.attempt(&view, request, deadline) {
+                Ok(answer) => return answer,
+                Err(Trouble::Refusal(refusal)) => return Answer::Refused(refusal),
+                Err(Trouble::Fault(Fault::Stale)) => continue,
+                Err(Trouble::Fault(Fault::Failed)) => return Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+            }
+        }
+        Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state is moving, try again" })
+    }
+
+    fn attempt(&mut self, view: &Published, request: &Request, deadline: Instant) -> Result<Answer, Trouble> {
+        let marks = Marks { head: view.number, safe: view.safe, finalized: view.finalized };
+        let gathered = read(&self.shared.history).gather(request, &marks, MOST_LOG_BLOCKS);
+        if let Some(gathered) = gathered {
+            return Ok(match history::render(self.shared.chain, request, gathered?, MOST_LOGS, self.shared.most_bytes)? {
+                Found::Nothing => Answer::Plain(Reply::Null),
+                Found::Count(count) => Answer::Plain(Reply::Quantity(count)),
+                Found::Json(json) => Answer::Json(json),
+            });
+        }
+        Ok(match request {
+            Request::ClientVersion => Answer::Plain(Reply::ClientVersion(CLIENT_VERSION)),
+            Request::ChainId => Answer::Plain(Reply::ChainId(self.shared.chain.chain_id)),
+            Request::NetVersion => Answer::Json(format!("\"{}\"", self.shared.chain.chain_id).into_bytes()),
+            Request::BlockNumber => Answer::Plain(Reply::BlockNumber(view.number)),
+            Request::MaxPriorityFeePerGas => Answer::Plain(Reply::Quantity(SUGGESTED_TIP)),
+            Request::GasPrice => match view.header.as_ref() {
+                Some(head) => Answer::Plain(Reply::Word(head.base_fee.add(U256::from_u64(SUGGESTED_TIP)).to_be_bytes())),
+                None => refuse(SERVER_ERROR, "the head block is not loaded yet")?,
+            },
+            Request::Syncing => match view.syncing {
+                None => Answer::Plain(Reply::Flag(false)),
+                Some(state) => {
+                    let mut out = Writer::new();
+                    out.begin_object();
+                    for (key, value) in [(&b"startingBlock"[..], state.starting), (b"currentBlock", state.current), (b"highestBlock", state.highest)] {
+                        out.key(key);
+                        out.quantity_u64(value);
+                    }
+                    out.end_object();
+                    Answer::Json(out.into_bytes())
+                }
+            },
+            Request::Balance { address, tag } => Answer::Plain(Reply::Word(self.account(view, address, *tag)?.map_or([0u8; 32], |info| info.balance.to_be_bytes()))),
+            Request::TransactionCount { address, tag } => Answer::Plain(Reply::Quantity(self.account(view, address, *tag)?.map_or(0, |info| info.nonce))),
+            Request::Code { address, tag } => match self.account(view, address, *tag)? {
+                Some(info) => Answer::Data(self.shared.reader.code(&view.state, &info.code_hash)?),
+                None => Answer::Data(Vec::new()),
+            },
+            Request::StorageAt { address, slot, tag } => {
+                self.state_at(view, *tag)?;
+                Answer::Data(self.shared.slot(view, address, slot)?.to_be_bytes().to_vec())
+            }
+            Request::Call { request, tag } => self.simulate(view, request, *tag, false)?,
+            Request::EstimateGas { request, tag } => self.simulate(view, request, *tag, true)?,
+            Request::SendRawTransaction(raw) => self.forward(raw.as_slice(), deadline)?,
+            _ => Answer::Plain(Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) }),
+        })
+    }
+
+    fn work(&mut self, item: WorkItem) -> Vec<u8> {
+        let deadline = item.arrived + FORWARD_LIMIT;
+        let most = self.shared.most_bytes;
+        let mut replies: Vec<Vec<u8>> = Vec::with_capacity(item.calls.len());
+        let mut total: usize = 0;
+        for call in item.calls {
+            let reply = match call {
+                Call::Settled(bytes) => bytes,
+                Call::Open { id, silent, request } => {
+                    let too_large = Reply::Error { code: LIMIT_EXCEEDED, message: b"response too large" };
+                    let reply = if total > most { Vec::new() } else { rpc::render_reply(id.as_slice(), silent, &self.answer(&request, deadline).reply()) };
+                    total = total.saturating_add(reply.len());
+                    if total > most { rpc::render_reply(id.as_slice(), silent, &too_large) } else { reply }
+                }
+            };
+            replies.push(reply);
+        }
+        let mut out = Vec::new();
+        rpc::join_replies(item.batch, replies.as_slice(), &mut out);
+        out
+    }
+}
+
+struct WorkItem {
+    client: u64,
+    batch: bool,
+    calls: Vec<Call>,
+    arrived: Instant,
+}
+
+struct WorkQueue {
+    items: Mutex<VecDeque<WorkItem>>,
+    wake: Condvar,
+    stopped: AtomicBool,
+    most: usize,
+}
+
+impl WorkQueue {
+    fn new(most: usize) -> Arc<WorkQueue> {
+        Arc::new(WorkQueue { items: Mutex::new(VecDeque::new()), wake: Condvar::new(), stopped: AtomicBool::new(false), most })
+    }
+
+    fn offer(&self, item: WorkItem) -> Result<(), WorkItem> {
+        let mut items = hold(&self.items);
+        if items.len() >= self.most {
+            return Err(item);
+        }
+        items.push_back(item);
+        drop(items);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn next(&self) -> Option<WorkItem> {
+        let mut items = hold(&self.items);
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(item) = items.pop_front() {
+                return Some(item);
+            }
+            items = self.wake.wait(items).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn stop(&self) {
+        let items = hold(&self.items);
+        self.stopped.store(true, Ordering::Release);
+        drop(items);
+        self.wake.notify_all();
+    }
+}
+
+struct CompletedQueue {
+    items: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    bell: front::Bell,
+}
+
+struct RpcDesk {
+    queue: Arc<WorkQueue>,
+    forwards: Option<Arc<WorkQueue>>,
+    completed: Arc<CompletedQueue>,
+    max_batch_calls: usize,
+}
+
+fn settled(batch: bool, calls: Vec<Call>) -> Submitted {
+    let busy = Reply::Error { code: LIMIT_EXCEEDED, message: b"server busy" };
+    let replies: Vec<Vec<u8>> = calls
+        .into_iter()
+        .map(|call| match call {
+            Call::Settled(bytes) => bytes,
+            Call::Open { id, silent, .. } => rpc::render_reply(id.as_slice(), silent, &busy),
+        })
+        .collect();
+    let mut out = Vec::new();
+    rpc::join_replies(batch, replies.as_slice(), &mut out);
+    Submitted::Now(vec![Chunk::Owned(out)])
+}
+
+impl Desk for RpcDesk {
+    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted {
+        let decoded = rpc::decode_body_with_limit(scope, body, self.max_batch_calls);
+        if decoded.calls.iter().all(|call| matches!(call, Call::Settled(_))) {
+            return settled(decoded.batch, decoded.calls);
+        }
+        let sends = decoded.calls.iter().any(|call| matches!(call, Call::Open { request: Request::SendRawTransaction(_), .. }));
+        let queue = self.forwards.as_ref().filter(|_| sends).unwrap_or(&self.queue);
+        match queue.offer(WorkItem { client, batch: decoded.batch, calls: decoded.calls, arrived: Instant::now() }) {
+            Ok(()) => Submitted::Later,
+            Err(item) => settled(item.batch, item.calls),
+        }
+    }
+
+    fn settle(&mut self) -> Option<(u64, Vec<Chunk>)> {
+        hold(&self.completed.items).pop_front().map(|(client, body)| (client, vec![Chunk::Owned(body)]))
+    }
+
+    fn work(&mut self) -> bool {
+        self.completed.bell.quiet();
+        !hold(&self.completed.items).is_empty()
+    }
+
+    fn bell(&self) -> Option<i32> {
+        Some(self.completed.bell.fd())
+    }
+}
+
+fn run_worker(shared: Arc<Shared>, queue: Arc<WorkQueue>, completed: Arc<CompletedQueue>) {
+    let _ = sysraw::thread::set_nice(0, SERVING_NICE);
+    let mut worker = Worker::new(shared);
+    while let Some(item) = queue.next() {
+        let client = item.client;
+        let body = worker.work(item);
+        hold(&completed.items).push_back((client, body));
+        completed.bell.ring();
+    }
+}
+
+struct Updater {
+    shared: Arc<Shared>,
+    tail: Tail,
+    hashes: BTreeMap<u64, B256>,
+    behind: Arc<AtomicUsize>,
+}
+
+fn seen_hashes(hashes: &BTreeMap<u64, B256>, head: u64) -> Arc<Hashes> {
+    let mut list: Vec<B256> = Vec::with_capacity(HASHES_SEEN as usize);
+    let mut first = head + 1;
+    while let Some(hash) = first.checked_sub(1).filter(|_| list.len() < HASHES_SEEN as usize).and_then(|below| hashes.get(&below)) {
+        list.push(*hash);
+        first -= 1;
+    }
+    list.reverse();
+    Arc::new(Hashes { first, list })
+}
+
+impl Updater {
+    fn change(&self, edit: impl FnOnce(&mut Published)) {
+        let mut next = (*self.shared.published()).clone();
+        next.state = self.tail.view();
+        edit(&mut next);
+        let next = Arc::new(next);
+        let old = std::mem::replace(&mut *write(&self.shared.published), next);
+        drop(old);
+    }
+
+    fn block(&mut self, block: CommittedBlock) {
+        let views = node::transactions_of(block.body_rlp.as_slice()).unwrap_or_default();
+        let mut tx_hashes = vec![[0u8; 32]; views.len()];
+        keccak::keccak256_many(views.as_slice(), tx_hashes.as_mut_slice());
+        let transactions: Vec<Vec<u8>> = views.into_iter().map(|raw| raw.to_vec()).collect();
+        self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
+        self.hashes.insert(block.number, block.hash);
+        while self.hashes.len() > HASHES_KEPT {
+            self.hashes.pop_first();
+        }
+        let hashes = seen_hashes(&self.hashes, block.number);
+        write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
+        self.change(|next| {
+            (next.number, next.hash, next.header) = (block.number, block.hash, Some(Arc::new(block.header)));
+            (next.safe, next.finalized, next.syncing) = (block.safe, block.finalized, block.syncing);
+            next.hashes = hashes;
+        });
+    }
+
+    fn rewind(&mut self, rewind: Rewind) {
+        self.tail.push(rewind.first_lsn, Layer::of_rewind(rewind.last_lsn, rewind.undone));
+        self.hashes = rewind.hashes.into_iter().filter(|(number, _)| *number <= rewind.number).collect();
+        self.hashes.insert(rewind.number, rewind.hash);
+        let hashes = seen_hashes(&self.hashes, rewind.number);
+        self.change(|next| {
+            (next.number, next.hash, next.header) = (rewind.number, rewind.hash, Some(Arc::new(rewind.header)));
+            (next.safe, next.finalized) = (rewind.safe, rewind.finalized);
+            next.hashes = hashes;
+        });
+        write(&self.shared.history).truncate_from(rewind.number + 1);
+    }
+
+    fn run(mut self, updates: Receiver<Update>, stopping: Arc<AtomicBool>) {
+        let _ = sysraw::thread::set_nice(0, UPDATER_NICE);
+        while let Ok(update) = updates.recv() {
+            if stopping.load(Ordering::Acquire) {
+                return;
+            }
+            match update {
+                Update::Block(block) => {
+                    self.block(*block);
+                    self.behind.fetch_sub(1, Ordering::AcqRel);
+                }
+                Update::Skipped(number, hash) => {
+                    self.hashes.insert(number, hash);
+                }
+                Update::Rewind(rewind) => self.rewind(*rewind),
+                Update::Meta { safe, finalized, syncing } => self.change(|next| (next.safe, next.finalized, next.syncing) = (safe, finalized, syncing)),
+                Update::Checkpoint(coil::CheckpointEvent::Starting(state)) => {
+                    if self.shared.reader.advance_code(state.code_len) {
+                        self.tail.rebase(state);
+                        self.change(|_| {});
+                    }
+                }
+                Update::Checkpoint(coil::CheckpointEvent::Finished { lsn }) => {
+                    self.tail.settle(lsn);
+                    self.change(|_| {});
+                }
+                Update::Shutdown => return,
+            }
+        }
+    }
+}
+
+pub struct RpcService {
+    updates: Sender<Update>,
+    behind: Arc<AtomicUsize>,
+    port: u16,
+    queues: Vec<Arc<WorkQueue>>,
+    stopping: Arc<AtomicBool>,
+    completed: Arc<CompletedQueue>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, String> {
+    std::thread::Builder::new().name(name).spawn(body).map_err(|error| format!("rpc thread {}", error))
+}
+
+impl RpcService {
+    pub fn start(store: &mut coil::Store, chain: &'static chainspec::ChainConfig, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
+        let sequencer = if config.sequencer_url.is_empty() { None } else { Some(Sequencer::parse(config.sequencer_url.as_str())?) };
+        store.checkpoint().map_err(|error| format!("rpc checkpoint {:?}", error))?;
+        let (snapshot, checkpoint) = store.snapshot().map_err(|error| format!("rpc snapshot {:?}", error))?;
+        let tail = Tail::new(checkpoint);
+        let mut history = History::new(config.history_blocks.max(1), config.history_bytes);
+        if let Some(header) = initial.header_rlp {
+            history.insert(initial.number, initial.hash, header, Vec::new(), Vec::new(), Vec::new(), None);
+        }
+        let mut hashes: BTreeMap<u64, B256> = initial.hashes.into_iter().collect();
+        hashes.insert(initial.number, initial.hash);
+        let published = Published {
+            number: initial.number,
+            hash: initial.hash,
+            header: initial.header.map(Arc::new),
+            safe: None,
+            finalized: None,
+            syncing: None,
+            state: tail.view(),
+            hashes: seen_hashes(&hashes, initial.number),
+        };
+        let forwards = sequencer.is_some();
+        let shared = Arc::new(Shared {
+            chain,
+            reader: TailReader::new(snapshot),
+            published: RwLock::new(Arc::new(published)),
+            history: RwLock::new(history),
+            sequencer,
+            most_bytes: config.max_response_bytes,
+        });
+
+        let mut server = rpcserver::Server::new(config.max_connections);
+        server.set_memory_limit(MOST_MEMORY.max(config.max_response_bytes.saturating_mul(4)));
+        let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: config.max_body_bytes, ..rpc::PUBLIC_LIMITS });
+        policy.cors = config.cors;
+        let endpoint = server.listen(config.listen_ip, config.listen_port, policy).map_err(|errno| format!("rpc listen errno {}", errno.0))?;
+        server.set_patience(endpoint, config.idle_timeout_secs.saturating_mul(1000));
+        let port = server.port(endpoint).unwrap_or(config.listen_port);
+
+        let bell = front::Bell::new().map_err(|errno| format!("rpc bell errno {}", errno.0))?;
+        let completed = Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell });
+        let stopping = Arc::new(AtomicBool::new(false));
+        let behind = Arc::new(AtomicUsize::new(0));
+        let (updates, inbox) = mpsc::channel::<Update>();
+        let mut threads: Vec<JoinHandle<()>> = Vec::new();
+
+        let updater = Updater { shared: Arc::clone(&shared), tail, hashes, behind: Arc::clone(&behind) };
+        let updater_stopping = Arc::clone(&stopping);
+        threads.push(spawn(String::from("rpc-updater"), move || updater.run(inbox, updater_stopping))?);
+
+        let queue = WorkQueue::new(MOST_QUEUED);
+        for index in 0..config.workers.max(1) {
+            let (shared, queue, completed) = (Arc::clone(&shared), Arc::clone(&queue), Arc::clone(&completed));
+            threads.push(spawn(format!("rpc-worker-{}", index), move || run_worker(shared, queue, completed))?);
+        }
+        let mut queues = vec![Arc::clone(&queue)];
+        let forwards = if forwards { Some(WorkQueue::new(MOST_FORWARDS)) } else { None };
+        if let Some(forwards) = &forwards {
+            queues.push(Arc::clone(forwards));
+            for index in 0..FORWARDERS {
+                let (shared, queue, completed) = (Arc::clone(&shared), Arc::clone(forwards), Arc::clone(&completed));
+                spawn(format!("rpc-forward-{}", index), move || run_worker(shared, queue, completed))?;
+            }
+        }
+
+        let mut desk = RpcDesk { queue, forwards, completed: Arc::clone(&completed), max_batch_calls: config.max_batch_calls.max(1) };
+        let io_stopping = Arc::clone(&stopping);
+        threads.push(spawn(String::from("rpc-io"), move || {
+            let _ = sysraw::thread::set_nice(0, SERVING_NICE);
+            while !io_stopping.load(Ordering::Acquire) {
+                let _ = server.poll_desk(&mut desk, 200);
+            }
+            server.shutdown();
+        })?);
+
+        let hook = updates.clone();
+        store.set_checkpoint_hook(Some(Arc::new(move |event| {
+            let _ = hook.send(Update::Checkpoint(event));
+        })));
+        Ok(RpcService { updates, behind, port, queues, stopping, completed, threads })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn commit_block(&self, block: CommittedBlock) {
+        let update = if self.behind.load(Ordering::Acquire) >= MOST_BEHIND {
+            Update::Skipped(block.number, block.hash)
+        } else {
+            self.behind.fetch_add(1, Ordering::AcqRel);
+            Update::Block(Box::new(block))
+        };
+        let _ = self.updates.send(update);
+    }
+
+    pub fn rewind(&self, rewind: Rewind) {
+        let _ = self.updates.send(Update::Rewind(Box::new(rewind)));
+    }
+
+    pub fn update_meta(&self, safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState>) {
+        let _ = self.updates.send(Update::Meta { safe, finalized, syncing });
+    }
+
+    pub fn shutdown(self) {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.updates.send(Update::Shutdown);
+        self.completed.bell.ring();
+        for queue in self.queues.iter() {
+            queue.stop();
+        }
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}

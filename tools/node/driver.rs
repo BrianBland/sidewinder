@@ -5,6 +5,7 @@ mod engine;
 mod history;
 mod keeper;
 mod l1;
+mod rpc_service;
 
 use std::collections::BTreeMap;
 use keyed::HashMap;
@@ -1008,7 +1009,7 @@ fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String
 
 const REWIND_STEP: u64 = 256;
 
-fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256) -> Result<(), String> {
+fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256, mut undone: Option<&mut follow::tail::UndoneChanges>) -> Result<(), String> {
     let (head, kept) = (run.store.head().number, run.store.unwindable_blocks() as u64);
     if head.saturating_sub(target) > kept {
         return Err(format!("the chain leaves ours at {} and we are at {}, but only {} blocks can be undone: start again from an older snapshot", target + 1, head, kept));
@@ -1019,6 +1020,9 @@ fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256) -> Result
         let head = run.store.head().number;
         let next = target.max(head.saturating_sub(REWIND_STEP));
         run.store.undo_changes((head - next) as usize, &mut changes).map_err(|error| format!("coil undo {:?}", error))?;
+        if let Some(undone) = undone.as_mut() {
+            undone.add(&changes);
+        }
         let found = run.roots.apply(&mut run.store, &mut changes, next).map_err(|error| format!("rootd undo {:?}", error));
         if found.is_err() || (next == target && found != Ok(*root)) {
             run.roots_dirty = true;
@@ -1713,7 +1717,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     line
 }
 
-fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
+fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
     run.block_work = [0u64; 6];
@@ -1868,10 +1872,11 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         }
     };
     if !report.verified() {
-        return Ok(report);
+        return Ok((report, None));
     }
     coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered, None)?;
-    Ok(report)
+    let changes = if want_changes { Some(follow::tail::BlockChanges::new(diff)) } else { None };
+    Ok((report, changes))
 }
 
 fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
@@ -2028,12 +2033,30 @@ fn stray_block(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper
     }
 }
 
-fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut keeper::Keeper, net: &mut Node, pending: &mut BTreeMap<u64, Vec<Item>>, recovery: &mut node::Recovery, parent: &mut B256, previous: &mut Option<ExecHeader>, next_number: &mut u64, idle: bool, workers: usize) -> Result<(), String> {
+fn rewind_served(run: &mut CoilRun, keeper: &mut keeper::Keeper, number: u64, hash: &B256, header: &ExecHeader, rpc: Option<&rpc_service::RpcService>) -> Result<(), String> {
+    keeper.recall(run, number);
+    let first_lsn = run.store.lsn() + 1;
+    let mut undone = rpc.map(|_| follow::tail::UndoneChanges::new());
+    rewind_to(run, number, hash, &header.state_root, undone.as_mut())?;
+    keeper.rewound(number);
+    if let (Some(svc), Some(undone)) = (rpc, undone) {
+        let (safe, finalized) = keeper.proven();
+        svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: run.store.lsn(), number, hash: *hash, header: header.clone(), undone, hashes: run.hashes.clone(), safe, finalized });
+    }
+    Ok(())
+}
+
+const SYNCED_WITHIN: u64 = 50;
+
+fn sync_state(starting: u64, current: u64, peers: u64) -> Option<rpc_service::SyncState> {
+    if peers > current + SYNCED_WITHIN { Some(rpc_service::SyncState { starting, current, highest: peers }) } else { None }
+}
+
+fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut keeper::Keeper, net: &mut Node, pending: &mut BTreeMap<u64, Vec<Item>>, recovery: &mut node::Recovery, parent: &mut B256, previous: &mut Option<ExecHeader>, next_number: &mut u64, idle: bool, workers: usize, rpc: Option<&rpc_service::RpcService>, anchor_number: u64, far_tip: u64) -> Result<(), String> {
+    let marks = keeper.proven();
     keeper.listen();
     if let Some(switch) = keeper.arrived(net, run) {
-        keeper.recall(run, switch.target);
-        rewind_to(run, switch.target, &switch.hash, &switch.header.state_root)?;
-        keeper.rewound(switch.target);
+        rewind_served(run, keeper, switch.target, &switch.hash, &switch.header, rpc)?;
         (*parent, *next_number, *previous) = (switch.hash, switch.target + 1, Some(switch.header));
         for item in switch.items {
             recovery.submit(sender_key(&item.hash), item.body.as_slice());
@@ -2043,9 +2066,7 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
     if let Some((build, step)) = keeper.due(parent) {
         let header = node::parse_header(step.header.as_slice()).ok_or("safe header undecodable")?;
         if step.hash != *parent {
-            keeper.recall(run, step.number);
-            rewind_to(run, step.number, &step.hash, &header.state_root)?;
-            keeper.rewound(step.number);
+            rewind_served(run, keeper, step.number, &step.hash, &header, rpc)?;
             (*parent, *next_number, *previous) = (step.hash, step.number + 1, Some(header));
         }
         match derived_block(run, chain, &step, &build.attributes, workers)? {
@@ -2059,10 +2080,419 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
             }
         }
     }
+    if let Some(svc) = rpc.filter(|_| keeper.proven() != marks) {
+        let (safe, finalized) = keeper.proven();
+        svc.update_meta(safe, finalized, sync_state(anchor_number, next_number.saturating_sub(1), net.peer_latest().max(far_tip)));
+    }
     if idle && net.is_done() {
         keeper.look_back(net, run, *next_number - 1, *parent);
     }
     Ok(())
+}
+
+fn rlp_encode_header(header: &ExecHeader, transactions_root: &B256) -> Vec<u8> {
+    let mut out = Vec::with_capacity(600);
+    let mark = rlp::begin_list(&mut out);
+    rlp::encode_bytes(&mut out, header.parent_hash.as_slice());
+    rlp::encode_bytes(&mut out, &[0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a, 0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47]);
+    rlp::encode_bytes(&mut out, header.coinbase.as_slice());
+    rlp::encode_bytes(&mut out, header.state_root.as_slice());
+    rlp::encode_bytes(&mut out, transactions_root.as_slice());
+    rlp::encode_bytes(&mut out, header.receipts_root.as_slice());
+    rlp::encode_bytes(&mut out, header.logs_bloom.as_slice());
+    rlp::encode_u64(&mut out, 0);
+    rlp::encode_u64(&mut out, header.number);
+    rlp::encode_u64(&mut out, header.gas_limit);
+    rlp::encode_u64(&mut out, header.gas_used);
+    rlp::encode_u64(&mut out, header.timestamp);
+    rlp::encode_bytes(&mut out, header.extra_data.as_slice());
+    rlp::encode_bytes(&mut out, header.prevrandao.as_slice());
+    rlp::encode_bytes(&mut out, &[0u8; 8]);
+    rlp::encode_be_trimmed(&mut out, header.base_fee.to_be_bytes().as_slice());
+    if let Some(root) = header.withdrawals_root {
+        rlp::encode_bytes(&mut out, root.as_slice());
+        rlp::encode_u64(&mut out, header.blob_gas_used.unwrap_or(0));
+        rlp::encode_u64(&mut out, 0);
+        rlp::encode_bytes(&mut out, header.parent_beacon_block_root.unwrap_or([0u8; 32]).as_slice());
+    }
+    rlp::end_list(&mut out, mark);
+    out
+}
+
+fn rlp_encode_body(transactions: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let outer = rlp::begin_list(&mut out);
+    let txs = rlp::begin_list(&mut out);
+    for raw in transactions {
+        if !raw.is_empty() && raw[0] >= 0xc0 {
+            out.extend_from_slice(raw.as_slice());
+        } else {
+            rlp::encode_bytes(&mut out, raw.as_slice());
+        }
+    }
+    rlp::end_list(&mut out, txs);
+    let ommers = rlp::begin_list(&mut out);
+    rlp::end_list(&mut out, ommers);
+    let withdrawals = rlp::begin_list(&mut out);
+    rlp::end_list(&mut out, withdrawals);
+    rlp::end_list(&mut out, outer);
+    out
+}
+
+#[derive(Default)]
+struct ReplayDrill {
+    wait_ms: u64,
+    linger_ms: u64,
+    pace_ms: u64,
+    rewind_every: usize,
+    rewind_depth: usize,
+    state_file: String,
+    headers_file: String,
+}
+
+fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, serving: Option<rpc_service::RpcConfig>, drill: &ReplayDrill) {
+    use std::io::BufRead;
+    let chain = chainspec::chain_config_by_id(8453).expect("base chain");
+    let file = std::fs::File::open(path).expect("replay chain file");
+    let reader = std::io::BufReader::new(file);
+    struct ReplayBlock {
+        number: u64,
+        timestamp: u64,
+        gas_limit: u64,
+        base_fee: U256,
+        coinbase: Address,
+        prevrandao: B256,
+        parent_hash: B256,
+        parent_beacon: Option<B256>,
+        txs: Vec<Vec<u8>>,
+        senders: Vec<Address>,
+    }
+    let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
+    let mut blocks: Vec<ReplayBlock> = Vec::new();
+    let mut init_accounts: HashMap<Address, Option<coil::AccountValue>> = HashMap::default();
+    let mut init_slots: HashMap<(Address, [u8; 32]), U256> = HashMap::default();
+    let mut init_hashes: HashMap<u64, B256> = HashMap::default();
+    let mut used_codes: keyed::HashSet<usize> = keyed::HashSet::default();
+    let mut loading_done = false;
+    for line in reader.lines() {
+        let line = line.expect("line");
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.is_empty() {
+            continue;
+        }
+        match fields[0] {
+            "code" => {
+                let bytes = unhex(fields[1]);
+                let hash = keccak::keccak256(bytes.as_slice());
+                codes.push((hash, bytes));
+            }
+            "block" => {
+                if limit > 0 && blocks.len() >= limit {
+                    loading_done = true;
+                    break;
+                }
+                let coinbase_bytes = unhex(fields[5]);
+                let mut coinbase = [0u8; 20];
+                coinbase.copy_from_slice(&coinbase_bytes);
+                let parent_beacon = if fields[8] == "-" { None } else { Some(unhex32(fields[8])) };
+                blocks.push(ReplayBlock {
+                    number: fields[1].parse().expect("number"),
+                    timestamp: fields[2].parse().expect("timestamp"),
+                    gas_limit: fields[3].parse().expect("gas_limit"),
+                    base_fee: U256::from_be_bytes(&unhex32(fields[4])),
+                    coinbase,
+                    prevrandao: unhex32(fields[6]),
+                    parent_hash: unhex32(fields[7]),
+                    parent_beacon,
+                    txs: Vec::new(),
+                    senders: Vec::new(),
+                });
+            }
+            "tx" => {
+                if let Some(block) = blocks.last_mut() {
+                    block.txs.push(unhex(fields[1]));
+                }
+            }
+            "absent" => {
+                let mut addr = [0u8; 20];
+                addr.copy_from_slice(&unhex(fields[1]));
+                init_accounts.entry(addr).or_insert(None);
+            }
+            "account" => {
+                let mut addr = [0u8; 20];
+                addr.copy_from_slice(&unhex(fields[1]));
+                if !init_accounts.contains_key(&addr) {
+                    let code_hash = match fields[4].strip_prefix('@') {
+                        Some(index) => {
+                            let idx: usize = index.parse().expect("code index");
+                            used_codes.insert(idx);
+                            codes[idx].0
+                        }
+                        None => KECCAK_EMPTY,
+                    };
+                    init_accounts.insert(addr, Some(coil::AccountValue {
+                        balance: U256::from_be_bytes(&unhex32(fields[2])),
+                        nonce: fields[3].parse().expect("nonce"),
+                        code_hash,
+                        storage_root: coil::EMPTY_STORAGE_ROOT,
+                    }));
+                }
+            }
+            "storage" => {
+                let mut addr = [0u8; 20];
+                addr.copy_from_slice(&unhex(fields[1]));
+                let slot = unhex32(fields[2]);
+                init_slots.entry((addr, slot)).or_insert_with(|| U256::from_be_bytes(&unhex32(fields[3])));
+            }
+            "blockhash" => {
+                let num: u64 = fields[1].parse().expect("blockhash num");
+                init_hashes.entry(num).or_insert_with(|| unhex32(fields[2]));
+            }
+            _ => {}
+        }
+    }
+    let _ = loading_done;
+    assert!(!blocks.is_empty(), "empty replay chain");
+    for block in blocks.iter_mut() {
+        let views: Vec<&[u8]> = block.txs.iter().map(|raw| raw.as_slice()).collect();
+        block.senders = executor::recover_senders(views.as_slice()).into_iter().map(|s| s.unwrap_or([0u8; 20])).collect();
+    }
+    let dir = if datadir.is_empty() { "/tmp/sw-replay-rpc" } else { datadir };
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).expect("replay datadir");
+    let store_prefix = format!("{}/coil", dir);
+    let mut cfg = coil::Config::new();
+    cfg.pool_pages = 1 << 16;
+    cfg.checkpoint_background = true;
+    cfg.checkpoint_blocks = 64;
+    cfg.backing = sysraw::PageBacking::Transparent;
+    let mut store = coil::Store::create(store_prefix.as_bytes(), cfg).expect("replay store");
+    let mut changes = coil::ChangeSet::new();
+    for idx in used_codes.iter() {
+        let (hash, bytes) = &codes[*idx];
+        changes.add_code(hash, bytes.as_slice());
+    }
+    for (addr, acct) in init_accounts.iter() {
+        if let Some(value) = acct {
+            changes.set_account(addr, value);
+        }
+    }
+    for ((addr, slot), value) in init_slots.iter() {
+        if !value.is_zero() && matches!(init_accounts.get(addr), Some(Some(_))) {
+            changes.set_slot(addr, slot, *value);
+        }
+    }
+    let anchor_number = blocks[0].number - 1;
+    let anchor_hash = blocks[0].parent_hash;
+    let mut root_cfg = rootd::Config::new();
+    root_cfg.arena_bytes = 256 << 20;
+    root_cfg.backing = sysraw::PageBacking::Transparent;
+    let mut roots = rootd::RootState::empty(root_cfg).expect("replay roots");
+    let init_root = roots.apply(&mut store, &mut changes, anchor_number).expect("init root");
+    store.commit(&coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0u8; 32] }, &mut changes).expect("init commit");
+    store.checkpoint().expect("init checkpoint");
+    init_hashes.insert(anchor_number, anchor_hash);
+
+    let rpc_svc = if let Some(serving) = serving {
+        let init_header = ExecHeader {
+            parent_hash: [0u8; 32],
+            coinbase: blocks[0].coinbase,
+            state_root: init_root,
+            receipts_root: [0u8; 32],
+            logs_bloom: [0u8; 256],
+            number: anchor_number,
+            gas_limit: blocks[0].gas_limit,
+            gas_used: 0,
+            timestamp: blocks[0].timestamp.saturating_sub(1),
+            prevrandao: blocks[0].prevrandao,
+            base_fee: blocks[0].base_fee,
+            blob_gas_used: Some(0),
+            parent_beacon_block_root: blocks[0].parent_beacon,
+            extra_data: Vec::new(),
+            withdrawals_root: Some(coil::EMPTY_STORAGE_ROOT),
+        };
+        let init_rlp = rlp_encode_header(&init_header, &coil::EMPTY_STORAGE_ROOT);
+        let initial = rpc_service::InitialBlock { number: anchor_number, hash: anchor_hash, header: Some(init_header), header_rlp: Some(init_rlp), hashes: init_hashes.clone() };
+        let svc = rpc_service::RpcService::start(&mut store, chain, initial, serving).expect("replay rpc");
+        println!("I\trpc\tport\t{}", svc.port());
+        Some(svc)
+    } else {
+        None
+    };
+
+    if drill.wait_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(drill.wait_ms));
+    }
+
+    let parked = std::sync::Arc::new(sched::Parked::new());
+    let crew = sched::Crew::new(std::sync::Arc::clone(&parked));
+    let mut code_cache = node::CodeCache::new(128 << 20);
+    let mut hashes = init_hashes;
+    let mut total_exec_ns = 0u64;
+    let mut total_root_ns = 0u64;
+    let mut total_commit_ns = 0u64;
+    let mut total_publish_ns = 0u64;
+    let mut total_gas = 0u64;
+    let mut total_txs = 0u64;
+    let mut mixed_receipts = 0u64;
+    let mut real_headers: HashMap<u64, Vec<u8>> = HashMap::default();
+    if !drill.headers_file.is_empty() {
+        for line in std::fs::read_to_string(&drill.headers_file).expect("replay headers").lines() {
+            let (number, header) = line.split_once(' ').expect("number and header");
+            real_headers.insert(number.parse().expect("header number"), unhex(header));
+        }
+    }
+    let transactions_roots: Vec<B256> = blocks.iter().map(|block| types::ordered_trie_root(&block.txs.iter().map(|raw| raw.as_slice()).collect::<Vec<&[u8]>>())).collect();
+    let wall_began = now_ns();
+    let mut heads: Vec<(B256, ExecHeader)> = Vec::new();
+    let mut at = 0usize;
+    let mut until_rewind = drill.rewind_every;
+    while at < blocks.len() {
+        if drill.rewind_every > 0 && until_rewind == 0 && at > drill.rewind_depth {
+            until_rewind = drill.rewind_every + drill.rewind_depth;
+            let target = at - drill.rewind_depth - 1;
+            let first_lsn = store.lsn() + 1;
+            store.undo_changes(drill.rewind_depth, &mut changes).expect("replay undo");
+            let mut undone = follow::tail::UndoneChanges::new();
+            undone.add(&changes);
+            roots.apply(&mut store, &mut changes, blocks[target].number).expect("replay undo root");
+            for _ in 0..drill.rewind_depth {
+                store.unwind().expect("replay unwind");
+            }
+            hashes.retain(|number, _| *number <= blocks[target].number);
+            heads.truncate(target + 1);
+            let (hash, header) = &heads[target];
+            if let Some(svc) = rpc_svc.as_ref() {
+                svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: store.lsn(), number: blocks[target].number, hash: *hash, header: header.clone(), undone, hashes: hashes.clone(), safe: None, finalized: None });
+            }
+            at = target + 1;
+        }
+        until_rewind = until_rewind.saturating_sub(1);
+        if drill.pace_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(drill.pace_ms));
+        }
+        let block = &blocks[at];
+        at += 1;
+        let natives = natives_for(chain, block.timestamp);
+        let body_rlp = rlp_encode_body(block.txs.as_slice());
+        let tx_views: Vec<&[u8]> = block.txs.iter().map(|raw| raw.as_slice()).collect();
+        let exec_header = ExecHeader {
+            parent_hash: block.parent_hash,
+            coinbase: block.coinbase,
+            state_root: [0u8; 32],
+            receipts_root: [0u8; 32],
+            logs_bloom: [0u8; 256],
+            number: block.number,
+            gas_limit: block.gas_limit,
+            gas_used: 0,
+            timestamp: block.timestamp,
+            prevrandao: block.prevrandao,
+            base_fee: block.base_fee,
+            blob_gas_used: Some(0),
+            parent_beacon_block_root: block.parent_beacon,
+            extra_data: Vec::new(),
+            withdrawals_root: Some(coil::EMPTY_STORAGE_ROOT),
+        };
+        let t0 = now_ns();
+        let (output_gas, output_receipts_root, output_bloom, output_blob_gas, receipts, diff) = if parallel > 0 {
+            parked.wake();
+            parked.clear();
+            let source = std::cell::RefCell::new(follow::CoilSource::new(&mut store, &hashes));
+            let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, body_rlp.as_slice(), Some(block.senders.as_slice()), parallel, 0).expect("parallel exec");
+            source.into_inner().finish();
+            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::Receipt::from_summary).collect();
+            (report.gas_used, report.computed_receipts_root, [0u8; 256], Some(0), receipts, diff)
+        } else {
+            let input = node::block_input(&exec_header, tx_views.as_slice(), Some(block.senders.as_slice()));
+            let cache = std::mem::replace(&mut code_cache, node::CodeCache::new(0));
+            let overlay = Overlay::with_cache(follow::CoilBacking::new(&mut store, &hashes), cache);
+            let (output, mut overlay) = executor::execute_block(chain, overlay, &natives, &input).expect("serial exec");
+            code_cache = overlay.take_cache();
+            let receipts: Vec<history::Receipt> = output.receipts.iter().map(history::Receipt::from_executed).collect();
+            (output.gas_used, output.receipts_root, output.logs_bloom, output.blob_gas_used, receipts, output.state)
+        };
+        let t1 = now_ns();
+        follow::changes_from_diff(&diff, &mut changes);
+        let state_root = roots.apply(&mut store, &mut changes, block.number).expect("replay root");
+        let t2 = now_ns();
+        let mut final_header = exec_header;
+        final_header.gas_used = output_gas;
+        final_header.receipts_root = output_receipts_root;
+        final_header.logs_bloom = output_bloom;
+        final_header.blob_gas_used = output_blob_gas;
+        final_header.state_root = state_root;
+        let header_rlp = match real_headers.get(&block.number) {
+            Some(header) => header.clone(),
+            None => rlp_encode_header(&final_header, &transactions_roots[at - 1]),
+        };
+        let block_hash = blocks.get(at).map_or_else(|| keccak::keccak256(header_rlp.as_slice()), |next| next.parent_hash);
+        store.commit(&coil::BlockInfo { number: block.number, hash: block_hash, parent_hash: block.parent_hash }, &mut changes).expect("replay commit");
+        let _ = store.checkpoint_copy(2048);
+        hashes.insert(block.number, block_hash);
+        if drill.rewind_every > 0 {
+            heads.push((block_hash, final_header.clone()));
+        }
+        let t3 = now_ns();
+        if let Some(svc) = rpc_svc.as_ref() {
+            svc.commit_block(rpc_service::CommittedBlock {
+                lsn: store.lsn(),
+                number: block.number,
+                hash: block_hash,
+                header: final_header,
+                header_rlp,
+                body_rlp,
+                receipts,
+                senders: Some(block.senders.clone()),
+                changes: follow::tail::BlockChanges::new(diff),
+                safe: None,
+                finalized: None,
+                syncing: None,
+            });
+        }
+        let t4 = now_ns();
+        total_exec_ns += t1 - t0;
+        total_root_ns += t2 - t1;
+        total_commit_ns += t3 - t2;
+        total_publish_ns += t4 - t3;
+        total_gas += output_gas;
+        total_txs += block.txs.len() as u64;
+        mixed_receipts = mixed_receipts.rotate_left(7) ^ u64::from_le_bytes(output_receipts_root[0..8].try_into().unwrap());
+    }
+    let wall_ns = now_ns() - wall_began;
+    println!(
+        "F\treplay\tblocks={}\ttxs={}\tgas={}\twall_ms={:.1}\texec_ms={:.1}\troot_ms={:.1}\tcommit_ms={:.1}\tpub_ms={:.2}\tblocks_per_s={:.1}\tmgas_per_s={:.1}\treceipts={:016x}",
+        blocks.len(),
+        total_txs,
+        total_gas,
+        wall_ns as f64 / 1e6,
+        total_exec_ns as f64 / 1e6,
+        total_root_ns as f64 / 1e6,
+        total_commit_ns as f64 / 1e6,
+        total_publish_ns as f64 / 1e6,
+        blocks.len() as f64 * 1e9 / wall_ns as f64,
+        total_gas as f64 * 1e3 / wall_ns as f64,
+        mixed_receipts
+    );
+    if !drill.state_file.is_empty() {
+        let mut out = String::new();
+        for address in init_accounts.keys() {
+            let value = store.account(address).expect("replay account");
+            let (balance, nonce, code_hash) = value.map_or((U256::ZERO, 0, KECCAK_EMPTY), |value| (value.balance, value.nonce, value.code_hash));
+            out.push_str(&format!("account 0x{} 0x{} {} 0x{}\n", hex(address), hex(&balance.to_be_bytes()), nonce, hex(&code_hash)));
+        }
+        for (address, slot) in init_slots.keys() {
+            let value = store.storage(address, slot).expect("replay slot");
+            out.push_str(&format!("slot 0x{} 0x{} 0x{}\n", hex(address), hex(slot), hex(&value.to_be_bytes())));
+        }
+        std::fs::write(&drill.state_file, out).expect("replay state file");
+        println!("I\treplay\tstate_written");
+    }
+    if drill.linger_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(drill.linger_ms));
+    }
+    if let Some(svc) = rpc_svc {
+        svc.shutdown();
+    }
 }
 
 fn main() {
@@ -2136,6 +2566,18 @@ fn main() {
     let mut shadow_late: u8 = 0;
     let mut engine_port: u16 = 0;
     let mut http_port: u16 = 0;
+    let mut rpc_listen = String::new();
+    let mut rpc_workers: usize = 4;
+    let mut rpc_history: usize = 65_536;
+    let mut rpc_sequencer = String::new();
+    let mut rpc_cors = String::new();
+    let mut rpc_max_body_mb: usize = 5;
+    let mut rpc_max_response_mb: usize = 16;
+    let mut rpc_max_batch: usize = rpc::PUBLIC_MAX_BATCH_CALLS;
+    let mut rpc_history_mb: usize = 1024;
+    let mut rpc_idle_timeout: u64 = 30;
+    let mut replay_chain_path = String::new();
+    let mut drill = ReplayDrill::default();
     let mut genesis_path = String::new();
     let mut datadir = String::new();
     let mut block_time: u64 = 2;
@@ -2241,6 +2683,24 @@ fn main() {
             "--shadow-late" => shadow_late = value().parse().expect("shadow late"),
             "--engine-port" => engine_port = value().parse().expect("engine port"),
             "--http-port" => http_port = value().parse().expect("http port"),
+            "--rpc-listen" => rpc_listen = value(),
+            "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
+            "--rpc-history" => rpc_history = value().parse().expect("rpc history"),
+            "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
+            "--rpc-sequencer" => rpc_sequencer = value(),
+            "--rpc-cors" => rpc_cors = value(),
+            "--rpc-max-body-mb" => rpc_max_body_mb = value().parse().expect("rpc max body mb"),
+            "--rpc-max-response-mb" => rpc_max_response_mb = value().parse().expect("rpc max response mb"),
+            "--rpc-max-batch" => rpc_max_batch = value().parse().expect("rpc max batch"),
+            "--rpc-idle-timeout" => rpc_idle_timeout = value().parse().expect("rpc idle timeout"),
+            "--replay-chain" => replay_chain_path = value(),
+            "--replay-wait-ms" => drill.wait_ms = value().parse().expect("replay wait ms"),
+            "--replay-linger-ms" => drill.linger_ms = value().parse().expect("replay linger ms"),
+            "--replay-pace-ms" => drill.pace_ms = value().parse().expect("replay pace ms"),
+            "--replay-rewind-every" => drill.rewind_every = value().parse().expect("replay rewind every"),
+            "--replay-rewind-depth" => drill.rewind_depth = value().parse().expect("replay rewind depth"),
+            "--replay-headers" => drill.headers_file = value(),
+            "--replay-state" => drill.state_file = value(),
             "--genesis" => genesis_path = value(),
             "--datadir" => datadir = value(),
             "--block-time" => block_time = value().parse().expect("block time"),
@@ -2277,6 +2737,29 @@ fn main() {
     let mut stopped: Option<u32> = None;
     if follow && undo_blocks == 0 {
         undo_blocks = 1 << 14;
+    }
+    let serving = if rpc_listen.is_empty() {
+        None
+    } else {
+        let (listen_ip, listen_port) = rpc_service::parse_listen(&rpc_listen);
+        Some(rpc_service::RpcConfig {
+            listen_ip,
+            listen_port,
+            workers: rpc_workers,
+            history_blocks: rpc_history,
+            history_bytes: rpc_history_mb << 20,
+            max_connections: rpcserver::DEFAULT_MAX_CONNECTIONS,
+            sequencer_url: rpc_sequencer,
+            cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *"),
+            max_body_bytes: rpc_max_body_mb.max(1) << 20,
+            max_response_bytes: rpc_max_response_mb.max(1) << 20,
+            max_batch_calls: rpc_max_batch,
+            idle_timeout_secs: rpc_idle_timeout,
+        })
+    };
+    if !replay_chain_path.is_empty() {
+        run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
+        return;
     }
     let started_from = if genesis_path.is_empty() {
         None
@@ -2475,6 +2958,21 @@ fn main() {
         println!("F\tengine\tdone");
         return;
     }
+    let rpc_svc = serving.map(|serving| {
+        let run = coil_run.as_mut().expect("--rpc-listen needs --coil or --genesis");
+        let header_rlp = started_from.as_ref().filter(|_| anchor_number == 0).map(|start| start.header.clone());
+        let initial = rpc_service::InitialBlock {
+            number: anchor_number,
+            hash: anchor_hash,
+            header: header_rlp.as_deref().and_then(node::parse_header),
+            header_rlp,
+            hashes: run.hashes.clone(),
+        };
+        let ip = serving.listen_ip;
+        let svc = rpc_service::RpcService::start(&mut run.store, chain, initial, serving).expect("rpc service");
+        println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
+        svc
+    });
     let mut net = Node::new(config).expect("node");
     for text in &bootnodes {
         if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
@@ -2711,7 +3209,7 @@ fn main() {
         if follow && last != 0 {
             if let Some(run) = coil_run.as_mut() {
                 let idle = next_number > backfill_end && pending.is_empty() && next_number + FAR_GOSSIP > far_tip.max(net.peer_latest());
-                if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel) {
+                if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel, rpc_svc.as_ref(), anchor_number, far_tip) {
                     halted = Some(reason);
                 }
                 if head_stamp.0 >= next_number {
@@ -2878,8 +3376,8 @@ fn main() {
             let began = now_ns();
             recover_wait_nanos += began - waited;
             let outcome = match coil_run.as_mut() {
-                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()) {
-                    Ok(report) => Ok((report, state.take().unwrap())),
+                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()) {
+                    Ok((report, changes)) => Ok((report, state.take().unwrap(), changes)),
                     Err(reason) => {
                         let spent = now_ns() - began;
                         writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, reason).unwrap();
@@ -2887,11 +3385,14 @@ fn main() {
                         break;
                     }
                 },
-                None => node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()),
+                None => match node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()) {
+                    Ok((report, next_state)) => Ok((report, next_state, None)),
+                    Err(failure) => Err(failure),
+                },
             };
             let spent = now_ns() - began;
             match outcome {
-                Ok((report, next_state)) => {
+                Ok((report, next_state, changes)) => {
                     state = Some(next_state);
                     executed += 1;
                     exec_nanos += spent;
@@ -2927,6 +3428,24 @@ fn main() {
                         next_number += 1;
                         if follow {
                             keeper.executed(&block);
+                        }
+                        if let (Some(svc), Some(run), Some(changes)) = (rpc_svc.as_ref(), coil_run.as_ref(), changes) {
+                            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::Receipt::from_summary).collect();
+                            let (safe, finalized) = keeper.proven();
+                            svc.commit_block(rpc_service::CommittedBlock {
+                                lsn: run.store.lsn(),
+                                number: block.number,
+                                hash: block.hash,
+                                header: header.clone(),
+                                header_rlp: block.header,
+                                body_rlp: block.body,
+                                receipts,
+                                senders,
+                                changes,
+                                safe,
+                                finalized,
+                                syncing: sync_state(anchor_number, block.number, net.peer_latest().max(far_tip)),
+                            });
                         }
                         head_stamp = (block.number, header.timestamp);
                         if first_stamp.is_none() {
@@ -3119,6 +3638,9 @@ fn main() {
     }
     if !cl_book_path.is_empty() {
         book_save(&cl_book_path, &cl_book);
+    }
+    if let Some(svc) = rpc_svc {
+        svc.shutdown();
     }
     net.shutdown();
     if halted.is_some() {

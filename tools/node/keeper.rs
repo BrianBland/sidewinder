@@ -56,6 +56,7 @@ pub struct Keeper {
     moved_at: u64,
     turns: u64,
     pub safe: u64,
+    confirmed: bool,
     pub finalized: u64,
     pub l1_seen: u64,
     pub switches: u64,
@@ -66,7 +67,7 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn new(chain: &'static chainspec::ChainConfig, source: Option<Source>) -> Keeper {
-        Keeper { chain, trail: Trail::new(TRAIL), fetch: None, refused: [0; 32], floor: 0, source, watch: None, watch_from: 0, wanted: None, moved_at: now_ns(), turns: 0, safe: 0, finalized: 0, l1_seen: 0, switches: 0, rebuilt: 0, built_at: 0, strays: 0 }
+        Keeper { chain, trail: Trail::new(TRAIL), fetch: None, refused: [0; 32], floor: 0, source, watch: None, watch_from: 0, wanted: None, moved_at: now_ns(), turns: 0, safe: 0, confirmed: false, finalized: 0, l1_seen: 0, switches: 0, rebuilt: 0, built_at: 0, strays: 0 }
     }
 
     pub fn head(&self) -> Option<&Step> {
@@ -75,6 +76,10 @@ impl Keeper {
 
     pub fn only_l1(&self) -> bool {
         self.source.as_ref().is_some_and(|source| source.only)
+    }
+
+    pub fn proven(&self) -> (Option<u64>, Option<u64>) {
+        (Some(self.safe).filter(|_| self.confirmed), Some(self.finalized).filter(|number| *number > 0))
     }
 
     pub fn weighing(&self) -> bool {
@@ -237,6 +242,7 @@ impl Keeper {
         let doubt = l1::Doubt { every: source.doubt_every, above: self.lowest(run, head) };
         let safe = head.saturating_sub(PROVEN_BACK).max(from);
         self.safe = safe;
+        self.confirmed = false;
         self.floor = safe;
         self.turns = 0;
         println!("I\tl1_start\tassumed_safe\t{}\thead\t{}", safe, head);
@@ -252,12 +258,14 @@ impl Keeper {
             match verdict {
                 Verdict::Safe(block, l1) => {
                     self.safe = block.number;
+                    self.confirmed = true;
                     self.floor = self.floor.max(block.number);
                     self.l1_seen = l1;
                 }
                 Verdict::Reset(block) => {
                     println!("R\tl1\tsafe\t{}\tback_to\t{}", self.safe, block.number);
                     self.safe = block.number;
+                    self.confirmed = true;
                     self.floor = block.number;
                     self.wanted = None;
                 }
