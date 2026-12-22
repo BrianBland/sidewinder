@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: rustc build and unit tests, x86-64-v3
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SW_TARGET_CPU: x86-64-v3
+      SW_RUSTC_PASSES: release
+      SW_RUSTC_DIR: ${{ github.workspace }}/target/rustc
+      SW_NODE_DIR: ${{ github.workspace }}/target/node
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: tracked files are clean
+        run: |
+          if git ls-files | grep -E "(__pycache__|\.pyc$|Cargo\.(toml|lock)$)"; then echo "generated files are tracked"; exit 1; fi
+          if git ls-files -- fixtures/large | grep .; then echo "fixtures/large is local data"; exit 1; fi
+          if git grep --cached -nE "std::collections::(\{[^}]*)?Hash(Map|Set)" -- "*.rs" ":!crates/keyed"; then echo "use keyed::HashMap and keyed::HashSet"; exit 1; fi
+          if git grep --cached -nI -e "/home/[a-z]" -- . ":!tools/gate.sh" ":!.github"; then echo "absolute home paths in tracked files"; exit 1; fi
+      - name: toolchain and machine
+        run: |
+          rustc --version
+          cargo --version
+          python3 --version
+          ./sidewinder check || true
+      - name: launcher tests
+        run: |
+          python3 -I tools/node/launch_test.py
+          python3 -I tools/node/preflight_test.py
+          python3 -I tools/node/status_test.py
+      - name: unit tests of every crate and a type check of every tool
+        run: python3 -I tools/rustc_check.py
+      - name: build the node
+        run: ./sidewinder build
