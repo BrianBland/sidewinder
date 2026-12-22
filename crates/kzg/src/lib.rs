@@ -1,3 +1,5 @@
+mod blob;
+mod ceremony;
 pub mod constants;
 
 #[cfg(test)]
@@ -20,6 +22,8 @@ use crate::constants::{
     POINT_EVALUATION_GAS, POINT_EVALUATION_INPUT_BYTES, POINT_EVALUATION_RETURN,
     TRUSTED_SETUP_TAU_G2, VERSIONED_HASH_VERSION_KZG,
 };
+
+pub use crate::blob::{BlobClaim, Committer, BYTES_PER_BLOB};
 
 pub const POINT_EVALUATION_ADDRESS: u8 = 0x0a;
 

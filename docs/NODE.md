@@ -7,7 +7,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - The driver is a rustc stand-in (`tools/node`, target-cpu=native); Rattle `rattle_binary` not done.
 - Execution: speculative parallel (`--parallel N`, sched; use this to follow mainnet) or serial with prewarm (the flag default, `--parallel 0`; it wins only on chains of dependent transactions, where speculation keeps aborting). Engine API (sequencer and validator) and public JSON-RPC including `eth_call`/`eth_estimateGas` (`executor::Simulator`, reth-compatible estimation).
 - Sync from genesis: blocks 0 onward over public peers with every state root checked; docs/STATE.md says how far it has been run.
-- Not done: reorg handling beyond parent choice among pending candidates.
+- Follows L1 as well (`--l1`): safe and finalized heads, sequencer and L1 reorgs, building from L1 when gossip stops.
 
 ## Crate `node` (proved, Rust dialect)
 - `header::parse_header(raw) -> Option<ExecHeader>`: header RLP fields needed for execution and checks (parent, coinbase, stateRoot, receiptsRoot, bloom, number, gasLimit, gasUsed, timestamp, mixHash, baseFee, blobGasUsed, parentBeaconBlockRoot).
@@ -31,11 +31,25 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 - Analyzed bytecode is cached across blocks by code hash (`node::CodeCache`, two generations, 512 MB budget).
 - Output lines (tab separated): `I` info, `E number txs gas exec_ms status`, `G number txs exec_ms receive_to_commit_ms slot_to_commit_ms` (gossip blocks), `P` progress every 5 s, `C` clnet counters every 5 s, `T`/`W` mismatch triage, `H` per-block phases (exec, root, commit, misses, rounds, io, `ck` checkpoint phase, `crec` / `capply` log record and page apply inside the commit, `relaid` accounts whose moved storage still waits for its check), `F` final counters (incl. `F prewarm`: rounds, runs, chained re-runs, misses, fetched, memo hits). Execution halts at the first mismatch or error.
 
+## Following without trusting the sequencer (`--l1 URL --l1-beacon URL`)
+- `l1rpc` (crate) reads an L1 execution node (`eth_getBlockByNumber`, `eth_getBlockReceipts`) and a beacon node (blob sidecars) and rebuilds what they claim: the header must hash to the block hash, the transactions and receipts must give the header's roots. A lying execution node is caught unless it invents a whole chain (L1 consensus itself is not checked). Every blob is checked against its KZG commitment, and the commitment against the versioned hash in the transaction (`kzg::Committer`: all blobs of an L1 block in one multiplication over the 4,096 ceremony points), so the beacon node is not trusted either.
+- `derive` turns the batches into payload attributes. `safehead::Follower` compares each with our block at that height: equal advances the safe head; different, or missing, asks for a block built from those attributes. It keeps a mark per L1 block, so an L1 reorg takes back exactly the blocks the lost L1 blocks proved, and finality follows the L1 block that carried the batch.
+- `tools/node/l1.rs` runs all of this on its own thread (`l1`). `tools/node/keeper.rs` is the main loop's side: the trail of recent blocks, requests for older ones, and the decision to go back.
+- Start: once caught up, the node fetches the last 10,800 headers below its head by hash and assumes the block 9,000 below the head is safe (30 minutes at 200 ms). The first batch that extends that chain confirms the assumption, because a batch names its parent's hash. Nothing is persisted: a restart repeats this, about two minutes.
+- A block L1 contradicts: go back to its parent (`rewind_to`, root checked), build the block from the attributes with the normal builder, execute and check it like any other. If a batch's transactions cannot run, the block is built from its deposits alone (Holocene rule).
+- No gossip for 10 s while L1 has more blocks: the node builds them from L1. `--l1-only 1` does this always and opens no gossip connections.
+- Sequencer reorgs: when signed blocks stop extending our head, the node fetches their ancestors by hash, finds the last shared block and switches, never below the safe head or a block L1 made us build. `coil` keeps 16,384 blocks of undo in follow mode.
+- Lines: `S number hash l1 finalized behind` whenever L1 has nothing new, `R` for every change of course, `I l1_start`.
+- Drills: `--l1-doubt N` treats every Nth safe block as wrong, so it is unwound and rebuilt, and must come out with the same hash; `--stray-every N` commits four blocks of our own making at every Nth height and must find the way back to the real chain.
+- `tools/safehead/run.py` checks derivation alone against blocks fetched from peers, without any state.
+- Going back survives a crash at any point (`rewind_to`): `coil::Store::undo_changes` reads what the undone blocks changed without touching the store, `rootd` applies that, and if the persisted frontier was newer it is written again at the older block, all before the store unwinds. So the store is never behind the persisted frontier, and a start unwinds the store to it as after any crash. 256 blocks at a time. `--rewind-crash 1|2` kills the process before or halfway through the store's part.
+
 ## Commands
 ```
 python3 -I tools/node/run.py --genesis base.json --datadir D --until 10000000 --parallel 4 --quiet
 python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --anchor 72131931 --count 2000 --pool-gb 4 --quiet
 python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --persist R/rootd --count 1000000 --duration 3600 --pool-gb 16 --quiet --follow
+python3 -I tools/node/run.py --coil SNAP/coil --overlay R/coil --roots ROOTD/state --persist R/rootd --count 1000000 --duration 3600 --pool-gb 16 --quiet --follow --l1 http://127.0.0.1:8545 --l1-beacon http://127.0.0.1:5052
 python3 -I tools/node/run.py --build-only
 python3 -I crates/node/vectors/gen.py
 ```

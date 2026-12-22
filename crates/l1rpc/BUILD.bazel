@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "l1rpc",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/derive",
+        "//crates/hex",
+        "//crates/json",
+        "//crates/rlp",
+        "//crates/types",
+    ],
+)
+
+rattle_test(
+    name = "l1rpc_test",
+    size = "small",
+    crate = ":l1rpc",
+)

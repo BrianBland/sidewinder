@@ -3301,6 +3301,49 @@ fn unwound_changes_restore_every_key_the_block_touched() {
 }
 
 #[test]
+fn changes_that_undo_several_blocks_can_be_read_without_unwinding() {
+    let prefix = prefix(1003);
+    remove_files(prefix.as_slice());
+    let universe = universe(17, 150);
+    let mut rng = Rng(909);
+    let mut model = empty_model();
+    let mut snapshots: Vec<Model> = vec![model.clone()];
+    let mut changes = ChangeSet::new();
+    let mut config = small_config();
+    config.undo_blocks = 8;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    for number in 1..13u64 {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 15);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        snapshots.push(model.clone());
+    }
+    for blocks in 0..9usize {
+        store.undo_changes(blocks, &mut changes).unwrap();
+        changes.seal();
+        let mut undone = snapshots[12].clone();
+        for change in changes.accounts.iter() {
+            match change.value {
+                Some(value) => undone.accounts.insert(change.key, value),
+                None => undone.accounts.remove(&change.key),
+            };
+        }
+        for change in changes.slots.iter() {
+            if change.value.is_zero() {
+                undone.slots.remove(&(change.account_key, change.slot_key));
+            } else {
+                undone.slots.insert((change.account_key, change.slot_key), change.value);
+            }
+        }
+        assert!(undone.accounts == snapshots[12 - blocks].accounts, "{} blocks", blocks);
+        assert!(undone.slots == snapshots[12 - blocks].slots, "{} blocks", blocks);
+    }
+    assert_eq!(store.undo_changes(9, &mut changes), Err(Error::NothingToUnwind));
+    assert_eq!(store.head(), block_info(12));
+    check(&mut store, &snapshots[12], &universe, &mut rng);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn records_built_from_hot_values_unwind_to_the_committed_slots() {
     let prefix = prefix(97);
     remove_files(prefix.as_slice());

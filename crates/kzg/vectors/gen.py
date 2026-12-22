@@ -1,7 +1,8 @@
 """Oracle and constant generator for crates/kzg (EIP-4844 point evaluation precompile, 0x0a).
 
 Run: python3 -I crates/kzg/vectors/gen.py [--check-rpc URL ...]
-Writes src/constants.rs ([tau]G2 in Montgomery form, the return value) and src/vectors.rs.
+Writes src/constants.rs ([tau]G2 in Montgomery form, the return value), src/ceremony.rs (the 4096
+Lagrange G1 points of the same file, compressed, in the order of a blob's elements) and src/vectors.rs.
 It loads the pure-Python BLS12-381 of crates/bls12_381/vectors/gen.py by path.
 With --check-rpc each precompile vector is sent as eth_call to 0x0a on the endpoint and the
 node answer must equal the expected one. Recorded run 2026-12-18: all vectors matched
@@ -310,6 +311,41 @@ def emit_vectors(cases):
     return "\n".join(out) + "\n"
 
 
+def blob_order(index):
+    return int(format(index, "012b")[::-1], 2)
+
+
+def emit_ceremony():
+    lines = read_trusted_setup().split()[2:]
+    points = [lines[blob_order(index)] for index in range(FIELD_ELEMENTS_PER_BLOB)]
+    total = None
+    for text in points:
+        total = bls.ec_add(F1, total, g1_decompress(bytes.fromhex(text)))
+    assert total == bls.G1_GENERATOR
+    out = []
+    for part in range(4):
+        out.append("pub static POINTS_%d: [[u64; 6]; 1024] = [" % part)
+        for text in points[part * 1024 : part * 1024 + 1024]:
+            out.append("    [%s]," % ", ".join("0x" + text[at : at + 16] for at in range(0, 96, 16)))
+        out.append("];")
+    return "\n".join(out) + "\n"
+
+
+def emit_polynomial():
+    monomials = read_trusted_setup().split()[2 + FIELD_ELEMENTS_PER_BLOB + 65 :]
+    coefficients = [int.from_bytes(hashlib.sha512(b"kzg blob %d" % index).digest(), "big") % R for index in range(8)]
+    commitment = None
+    for coefficient, text in zip(coefficients, monomials):
+        commitment = bls.ec_add(F1, commitment, bls.ec_mul(F1, coefficient, g1_decompress(bytes.fromhex(text))))
+    root = pow(7, (R - 1) // FIELD_ELEMENTS_PER_BLOB, R)
+    out = ["pub const POLYNOMIAL: [[u8; 32]; 8] = ["]
+    out += ["    %s," % rs_array(coefficient.to_bytes(32, "big")) for coefficient in coefficients]
+    out.append("];")
+    out.append("pub const POLYNOMIAL_COMMITMENT: [u8; 48] = %s;" % rs_array(g1_compress(commitment)))
+    out.append("pub const ROOT_OF_UNITY: [u8; 32] = %s;" % rs_array(root.to_bytes(32, "big")))
+    return "\n".join(out) + "\n"
+
+
 def check_rpc(url, cases):
     for index, data in enumerate(cases):
         if bls.rpc_call(url, 0x0A, data) != precompile(data):
@@ -322,7 +358,9 @@ def main():
     with open(os.path.join(HERE, "..", "src", "constants.rs"), "w") as f:
         f.write(emit_constants())
     with open(os.path.join(HERE, "..", "src", "vectors.rs"), "w") as f:
-        f.write(emit_vectors(cases))
+        f.write(emit_vectors(cases) + emit_polynomial())
+    with open(os.path.join(HERE, "..", "src", "ceremony.rs"), "w") as f:
+        f.write(emit_ceremony())
     arguments = sys.argv[1:]
     while arguments:
         if arguments[0] == "--check-rpc":

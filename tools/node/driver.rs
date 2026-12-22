@@ -1,5 +1,7 @@
 mod engine;
 mod history;
+mod keeper;
+mod l1;
 
 use std::collections::BTreeMap;
 use keyed::HashMap;
@@ -300,6 +302,7 @@ impl Backing for Rpc {
     }
 }
 
+#[derive(Clone)]
 struct Item {
     number: u64,
     hash: B256,
@@ -310,9 +313,14 @@ struct Item {
     transaction_count: usize,
     received_ms: u64,
     slot_ms: u64,
+    vouched: bool,
 }
 
-fn take_next(pending: &mut BTreeMap<u64, Vec<Item>>, next_number: u64, parent: &B256) -> Result<Option<Item>, usize> {
+fn sender_key(hash: &B256) -> u64 {
+    u64::from_le_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]])
+}
+
+fn take_next(pending: &mut BTreeMap<u64, Vec<Item>>, next_number: u64, parent: &B256) -> Result<Option<Item>, Vec<Item>> {
     while let Some((&number, _)) = pending.iter().next() {
         if number >= next_number {
             break;
@@ -323,10 +331,9 @@ fn take_next(pending: &mut BTreeMap<u64, Vec<Item>>, next_number: u64, parent: &
         Some(candidates) => candidates,
         None => return Ok(None),
     };
-    let count = candidates.len();
     match candidates.iter().position(|item| item.parent_hash == *parent) {
         Some(at) => Ok(Some(candidates.swap_remove(at))),
-        None => Err(count),
+        None => Err(candidates),
     }
 }
 
@@ -338,6 +345,7 @@ struct CoilRun {
     persist: String,
     persist_every: u64,
     last_persist: u64,
+    rewind_crash: u32,
     persist_nanos: u64,
     persists: u64,
     persisted_pages: u64,
@@ -528,8 +536,11 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     GenesisStart { chain, header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
     let mut config = coil::Config::new();
+    if undo_blocks > 0 {
+        config.undo_blocks = undo_blocks;
+    }
     config.checkpoint_pace = pace;
     config.pool_pages = pool_gb << 18;
     config.checkpoint_background = background;
@@ -614,6 +625,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         hashes: HashMap::default(),
         stamps: HashMap::default(),
         persist: persist.to_string(),
+        rewind_crash: 0,
         persist_every: 512,
         last_persist: block,
         persist_nanos: 0,
@@ -732,7 +744,7 @@ fn persist_join(run: &mut CoilRun) {
 }
 
 fn coil_persist(run: &mut CoilRun, background: bool) {
-    if run.roots_dirty || run.roots.block() != run.store.head().number {
+    if run.roots_dirty || run.roots.block() > run.store.head().number {
         persist_join(run);
         eprintln!("I\tpersist_skipped\troots_block={}\tcoil_head={}\tdirty={}", run.roots.block(), run.store.head().number, run.roots_dirty as u8);
         return;
@@ -957,10 +969,11 @@ fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String
         return Err(format!("coil unwound 0x{} expected 0x{}", hex(&info.hash), hex(hash)));
     }
     match run.roots.apply(&mut run.store, &mut changes, info.number - 1) {
-        Ok(root) if root == *want => {}
         Ok(root) => {
-            run.roots_dirty = true;
-            return Err(format!("rootd unwind to {} gave 0x{} want 0x{}", info.number - 1, hex(&root), hex(want)));
+            if root != *want {
+                run.roots_dirty = true;
+                return Err(format!("rootd unwind to {} gave 0x{} want 0x{}", info.number - 1, hex(&root), hex(want)));
+            }
         }
         Err(error) => {
             run.roots_dirty = true;
@@ -971,6 +984,111 @@ fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String
     run.stamps.remove(&info.number);
     run.last_persist = 0;
     Ok(())
+}
+
+const REWIND_STEP: u64 = 256;
+
+fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256) -> Result<(), String> {
+    let (head, kept) = (run.store.head().number, run.store.unwindable_blocks() as u64);
+    if head.saturating_sub(target) > kept {
+        return Err(format!("the chain leaves ours at {} and we are at {}, but only {} blocks can be undone: start again from an older snapshot", target + 1, head, kept));
+    }
+    relaid_settle(run)?;
+    let mut changes = coil::ChangeSet::new();
+    while run.store.head().number > target {
+        let head = run.store.head().number;
+        let next = target.max(head.saturating_sub(REWIND_STEP));
+        run.store.undo_changes((head - next) as usize, &mut changes).map_err(|error| format!("coil undo {:?}", error))?;
+        let found = run.roots.apply(&mut run.store, &mut changes, next).map_err(|error| format!("rootd undo {:?}", error));
+        if found.is_err() || (next == target && found != Ok(*root)) {
+            run.roots_dirty = true;
+            return Err(format!("rootd went back to {} and gave {:?}, wanted 0x{}", next, found.map(|found| hex(&found)), hex(root)));
+        }
+        if run.last_persist > next {
+            coil_persist(run, false);
+            run.last_persist = next;
+        }
+        while run.store.head().number > next {
+            if run.rewind_crash == 1 || (run.rewind_crash == 2 && run.store.head().number - next == (head - next + 1) / 2) {
+                eprintln!("I\tdrill\tdying at {} on the way from {} to {}", run.store.head().number, head, next);
+                std::process::abort();
+            }
+            run.store.unwind().map_err(|error| format!("coil unwind {:?}", error))?;
+        }
+        run.hashes.retain(|number, _| *number <= next);
+        run.stamps.retain(|number, _| *number <= next);
+    }
+    let head = run.store.head();
+    if head.number != target || head.hash != *hash {
+        return Err(format!("went back to {} 0x{}, wanted {} 0x{}", head.number, hex(&head.hash), target, hex(hash)));
+    }
+    run.warm_sent = target;
+    run.warm_head.store(target, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+enum Derived {
+    Block(Item),
+    Refused(String),
+}
+
+fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &safehead::Step, attributes: &derive::PayloadAttributes, workers: usize) -> Result<Derived, String> {
+    let header = node::parse_header(parent.header.as_slice()).ok_or("parent header undecodable")?;
+    let natives = native::BaseNatives::for_chain(chain, attributes.timestamp);
+    let parent_header = builder::ParentHeader {
+        hash: parent.hash,
+        number: header.number,
+        timestamp: header.timestamp,
+        gas_limit: header.gas_limit,
+        gas_used: header.gas_used,
+        base_fee: Some(header.base_fee.low_u64()),
+        blob_gas_used: header.blob_gas_used,
+        extra_data: header.extra_data.as_slice(),
+    };
+    let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let defaults = chain.base_fee_params(attributes.timestamp);
+    let (denominator, elasticity) = match attributes.eip1559_params {
+        Some(params) if params != [0u8; 8] => (word(&params[0..4]), word(&params[4..8])),
+        _ => (defaults.max_change_denominator as u32, defaults.elasticity_multiplier as u32),
+    };
+    let transactions: Vec<&[u8]> = attributes.transactions.iter().map(|raw| raw.as_slice()).collect();
+    let wanted = builder::PayloadAttributes {
+        timestamp: attributes.timestamp,
+        prev_randao: attributes.prev_randao,
+        fee_recipient: attributes.suggested_fee_recipient,
+        gas_limit: attributes.gas_limit,
+        eip1559_denominator: denominator,
+        eip1559_elasticity: elasticity,
+        min_base_fee: attributes.min_base_fee.unwrap_or(0),
+        parent_beacon_block_root: attributes.parent_beacon_block_root,
+        sequencer_transactions: transactions.as_slice(),
+        no_tx_pool: true,
+    };
+    let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+    let (outcome, _) = shadow_run(run, chain, &natives, &builder::NoClock, &parent_header, &wanted, &mut builder::Pool::new(), &settings, workers, 100, ShadowMode::Speculate, &ShadowStash::new(), 0, 0)?;
+    let built = match outcome {
+        builder::Outcome::Sealed(built) => built,
+        builder::Outcome::Failed(builder::BuildError::SequencerTransaction { index, error }) => return Ok(Derived::Refused(format!("transaction {} {:?}", index, error))),
+        builder::Outcome::Failed(builder::BuildError::SequencerVetoed { index, reason }) => return Ok(Derived::Refused(format!("transaction {} {}", index, reason.name()))),
+        builder::Outcome::Failed(error) => return Err(format!("derived block {:?}", error)),
+        builder::Outcome::Vetoed { reason, .. } => return Err(format!("derived block vetoed {}", reason.name())),
+    };
+    let mut sealed = built.header;
+    (sealed.state_root, sealed.withdrawals_root, _) = seal_roots(run, &built.state, sealed.number)?;
+    let mut raw = Vec::new();
+    sealed.header().encode(&mut raw);
+    Ok(Derived::Block(Item {
+        number: sealed.number,
+        hash: keccak::keccak256(raw.as_slice()),
+        parent_hash: parent.hash,
+        header: raw,
+        body: engine::block_body(transactions.as_slice()),
+        receipts: Vec::new(),
+        transaction_count: transactions.len(),
+        received_ms: 0,
+        slot_ms: 0,
+        vouched: true,
+    }))
 }
 
 fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u8; 32]) -> Result<(), String> {
@@ -1860,6 +1978,73 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
     }
 }
 
+fn stray_block(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &keeper::Keeper, real: &Item, workers: usize) -> Result<Option<Item>, String> {
+    let (Some(step), Some(header), Some(list)) = (keeper.head(), node::parse_header(&real.header), node::transactions_of(&real.body)) else { return Ok(None) };
+    let transactions: Vec<Vec<u8>> = list.iter().filter(|raw| raw.first() == Some(&types::DEPOSIT_TX_TYPE)).map(|raw| raw.to_vec()).collect();
+    let params = chainspec::decode_jovian_extra_data(header.extra_data.as_slice()).map_err(|_| "extra data")?;
+    let mut fees = [0u8; 8];
+    fees[..4].copy_from_slice(&params.denominator.to_be_bytes());
+    fees[4..].copy_from_slice(&params.elasticity.to_be_bytes());
+    let attributes = derive::PayloadAttributes {
+        timestamp: header.timestamp,
+        timestamp_millis_part: 0,
+        prev_randao: header.prevrandao,
+        suggested_fee_recipient: header.coinbase,
+        parent_beacon_block_root: header.parent_beacon_block_root,
+        withdrawals: true,
+        transactions,
+        no_tx_pool: true,
+        gas_limit: header.gas_limit,
+        eip1559_params: Some(fees),
+        min_base_fee: params.min_base_fee,
+        l1_origin_number: 0,
+        l1_origin_hash: [0; 32],
+        sequence_number: 0,
+        system_config: derive::SystemConfig::genesis(chain),
+    };
+    match derived_block(run, chain, step, &attributes, workers)? {
+        Derived::Block(item) if item.hash != real.hash => Ok(Some(item)),
+        _ => Ok(None),
+    }
+}
+
+fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut keeper::Keeper, net: &mut Node, pending: &mut BTreeMap<u64, Vec<Item>>, recovery: &mut node::Recovery, parent: &mut B256, previous: &mut Option<ExecHeader>, next_number: &mut u64, idle: bool, workers: usize) -> Result<(), String> {
+    keeper.listen();
+    if let Some(switch) = keeper.arrived(net, run) {
+        keeper.recall(run, switch.target);
+        rewind_to(run, switch.target, &switch.hash, &switch.header.state_root)?;
+        keeper.rewound(switch.target);
+        (*parent, *next_number, *previous) = (switch.hash, switch.target + 1, Some(switch.header));
+        for item in switch.items {
+            recovery.submit(sender_key(&item.hash), item.body.as_slice());
+            pending.entry(item.number).or_insert_with(Vec::new).push(Item { vouched: true, ..item });
+        }
+    }
+    if let Some((build, step)) = keeper.due(parent) {
+        let header = node::parse_header(step.header.as_slice()).ok_or("safe header undecodable")?;
+        if step.hash != *parent {
+            keeper.recall(run, step.number);
+            rewind_to(run, step.number, &step.hash, &header.state_root)?;
+            keeper.rewound(step.number);
+            (*parent, *next_number, *previous) = (step.hash, step.number + 1, Some(header));
+        }
+        match derived_block(run, chain, &step, &build.attributes, workers)? {
+            Derived::Block(item) => {
+                keeper.built(item.number);
+                pending.insert(item.number, vec![item]);
+            }
+            Derived::Refused(reason) => {
+                println!("R\tl1\trefused\t{}\t{}", step.number + 1, reason);
+                keeper.refused();
+            }
+        }
+    }
+    if idle && net.is_done() {
+        keeper.look_back(net, run, *next_number - 1, *parent);
+    }
+    Ok(())
+}
+
 fn main() {
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
@@ -1891,6 +2076,13 @@ fn main() {
     let mut persist_pace_mb_s: u64 = 0;
     let mut persist_pace_alternate = false;
     let mut follow = false;
+    let mut l1_url = String::new();
+    let mut l1_beacon = String::new();
+    let mut l1_only = false;
+    let mut l1_doubt: u64 = 0;
+    let mut stray_every: u64 = 0;
+    let mut rewind_crash: u32 = 0;
+    let mut undo_blocks: usize = 0;
     let mut cl_peers: Vec<String> = Vec::new();
     let mut cl_book_path = String::new();
     let mut probe_rounds: u32 = 0;
@@ -1976,6 +2168,13 @@ fn main() {
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
+            "--l1" => l1_url = value(),
+            "--l1-beacon" => l1_beacon = value(),
+            "--l1-only" => l1_only = value() == "1",
+            "--l1-doubt" => l1_doubt = value().parse().expect("l1 doubt"),
+            "--rewind-crash" => rewind_crash = value().parse().expect("rewind crash"),
+            "--stray-every" => stray_every = value().parse().expect("stray every"),
+            "--undo-blocks" => undo_blocks = value().parse().expect("undo blocks"),
             "--cl-peer" => cl_peers.push(value()),
             "--cl-book" => cl_book_path = value(),
             "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
@@ -2045,6 +2244,9 @@ fn main() {
             other => panic!("unknown argument {}", other),
         }
     }
+    if follow && undo_blocks == 0 {
+        undo_blocks = 1 << 14;
+    }
     let started_from = if genesis_path.is_empty() {
         None
     } else {
@@ -2086,7 +2288,7 @@ fn main() {
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth });
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_gb, arena_gb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -2156,6 +2358,7 @@ fn main() {
         }
         run.stamps.insert(anchor_number, config.head_timestamp);
         run.hashes.insert(anchor_number, anchor_hash);
+        run.rewind_crash = rewind_crash;
         Some(run)
     };
     if engine_port > 0 {
@@ -2242,7 +2445,8 @@ fn main() {
     let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
     let mut cl_conn_peer: keyed::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = keyed::HashMap::default();
     let mut cl_book_saved_at: u64 = 0;
-    let mut reactor = if follow {
+    let mut keeper = keeper::Keeper::new(chain, if l1_url.is_empty() { None } else { Some(keeper::Source { execution: l1_url, beacon: l1_beacon, only: l1_only, doubt_every: l1_doubt }) });
+    let mut reactor = if follow && !keeper.only_l1() {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");
         let mut cl = clnet::Node::new(clnet::Config::base_mainnet(), &seed).expect("clnet node");
@@ -2263,6 +2467,7 @@ fn main() {
         None
     };
     let mut backfill_end: u64 = 0;
+    let mut backfill_vouched = false;
     let mut gap_requested_at: u64 = 0;
     let mut first_stamp: Option<(u64, u64)> = None;
     let mut cl_agents: keyed::HashMap<u64, String> = keyed::HashMap::default();
@@ -2327,7 +2532,7 @@ fn main() {
                 }
             }
         }
-        net.poll(if pending.is_empty() && sieved == 0 { if trickling { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
+        net.poll(if pending.is_empty() && sieved == 0 { if trickling || keeper.building() { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).expect("poll");
         if let Some(reactor) = reactor.as_mut() {
             reactor.run_once(0);
             for event in reactor.take_events() {
@@ -2355,7 +2560,7 @@ fn main() {
                         continue;
                     }
                     if let Some(block) = follow::block_from_envelope(gossip.version, gossip.envelope.as_slice()) {
-                        recovery.submit(block.number, block.body.as_slice());
+                        recovery.submit(sender_key(&block.hash), block.body.as_slice());
                         let slot_ms = gossip.timestamp * 1000 + gossip.millis_part.map(|part| part as u64).unwrap_or(0);
                         pending.entry(block.number).or_insert_with(Vec::new).push(Item {
                             number: block.number,
@@ -2367,6 +2572,7 @@ fn main() {
                             transaction_count: gossip.transaction_count,
                             received_ms: gossip.received_wall_ms,
                             slot_ms,
+                            vouched: true,
                         });
                     } else {
                         gossip_unusable += 1;
@@ -2403,7 +2609,8 @@ fn main() {
             };
             if settled {
                 last = if tip - anchor_number > count { anchor_number + count } else { tip };
-                if last - anchor_number > LONG_GAP {
+                if last == anchor_number {
+                } else if last - anchor_number > LONG_GAP {
                     net.start_onward(anchor_hash, anchor_number + 1, last);
                 } else {
                     net.start_backfill(anchor_number + 1, last, None);
@@ -2419,13 +2626,11 @@ fn main() {
         net.set_emit_ceiling(next_number + if pending_bytes > PENDING_BYTES { 0 } else { fetch_ahead });
         for block in net.take_blocks() {
             fetched += 1;
-            pending_bytes += block.body.len() + block.receipts.len();
-            recovery.submit(block.number, block.body.as_slice());
             let parent_hash = match node::parse_header(block.header.as_slice()) {
                 Some(header) => header.parent_hash,
                 None => [0u8; 32],
             };
-            pending.entry(block.number).or_insert_with(Vec::new).push(Item {
+            let item = Item {
                 number: block.number,
                 hash: block.hash,
                 parent_hash,
@@ -2435,10 +2640,33 @@ fn main() {
                 transaction_count: block.transaction_count,
                 received_ms: 0,
                 slot_ms: 0,
-            });
+                vouched: backfill_vouched,
+            };
+            if keeper.takes(item.number) {
+                keeper.take(item);
+                continue;
+            }
+            pending_bytes += item.body.len() + item.receipts.len();
+            recovery.submit(sender_key(&item.hash), item.body.as_slice());
+            pending.entry(item.number).or_insert_with(Vec::new).push(item);
         }
-        if follow && last != 0 && now - gap_requested_at > 2_000_000_000 && (next_number > backfill_end || net.is_done()) {
+        if follow && last != 0 {
+            if let Some(run) = coil_run.as_mut() {
+                let idle = next_number > backfill_end && pending.is_empty();
+                if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel) {
+                    halted = Some(reason);
+                }
+                if head_stamp.0 >= next_number {
+                    first_stamp = None;
+                    head_stamp = (next_number - 1, previous.as_ref().map_or(0, |header| header.timestamp));
+                    backfill_end = next_number - 1;
+                    gap_requested_at = 0;
+                }
+            }
+        }
+        if follow && !keeper.only_l1() && !keeper.weighing() && last != 0 && now - gap_requested_at > 2_000_000_000 && (next_number > backfill_end || net.is_done() || now - gap_requested_at > 30_000_000_000) {
             let first = pending.keys().next().copied();
+            let bound = pending.values().next().and_then(|items| items.iter().find(|item| item.vouched)).map(|item| item.parent_hash);
             let peer_latest = net.peer_latest();
             let elapsed_estimate = match first_stamp {
                 Some((number, timestamp)) if head_stamp.1 >= timestamp + 60 => {
@@ -2456,22 +2684,30 @@ fn main() {
             let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted == elapsed_estimate && wanted > peer_latest);
             let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
             if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
+                keeper.drop_older();
+                backfill_vouched = false;
                 if gap_end - next_number > LONG_GAP {
                     net.start_onward(parent, next_number, gap_end);
                 } else {
-                    net.start_backfill_known(next_number, gap_end, None, if proven { gap_end } else { 0 });
+                    let anchor = bound.filter(|_| first == Some(gap_end + 1));
+                    backfill_vouched = anchor.is_some();
+                    net.start_backfill_known(next_number, gap_end, anchor, if proven { gap_end } else { 0 });
                 }
                 backfill_end = gap_end;
                 gap_requested_at = now;
                 writeln!(lock, "I	gap	{}..{}", next_number, gap_end).unwrap();
             }
         }
+        if keeper.only_l1() && last >= next_number && !keeper.weighing() && now - gap_requested_at > 2_000_000_000 && net.is_done() && !pending.contains_key(&next_number) {
+            net.start_backfill(next_number, last, None);
+            gap_requested_at = now;
+        }
         if last != 0 && fetch_done_at.is_none() && fetched == last - anchor_number {
             fetch_done_at = Some(now);
             writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000).unwrap();
         }
         let slice_started = now_ns();
-        while halted.is_none() && now_ns() - slice_started < 30_000_000 {
+        while halted.is_none() && !keeper.weighing() && now_ns() - slice_started < 30_000_000 {
             if shadow_pool > 0 && coil_run.is_some() && last != 0 {
                 let mut need = next_number + shadow_pool as u64;
                 if need > last {
@@ -2485,14 +2721,32 @@ fn main() {
                     break;
                 }
             }
+            if stray_every != 0 && next_number / 4 % (stray_every / 4) == 0 && keeper.strays < next_number {
+                if let (Some(run), Some(real)) = (coil_run.as_mut(), pending.get(&next_number).and_then(|items| items.first()).cloned()) {
+                    match stray_block(run, chain, &keeper, &real, parallel) {
+                        Ok(Some(stray)) => {
+                            pending.insert(next_number, vec![stray]);
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            halted = Some(reason);
+                            break;
+                        }
+                    }
+                    keeper.strays = next_number;
+                }
+            }
             let block = match take_next(&mut pending, next_number, &parent) {
                 Ok(Some(block)) => block,
                 Ok(None) => break,
-                Err(count) => {
+                Err(candidates) => {
+                    let rival = candidates.iter().find(|item| item.vouched || stray_every != 0).map(|item| item.parent_hash);
                     if !follow {
                         halted = Some(format!("{} does not extend {} 0x{}", next_number, next_number - 1, hex(&parent)));
+                    } else if rival.is_some_and(|rival| coil_run.as_ref().is_some_and(|run| keeper.weigh(&mut net, run, next_number - 1, rival))) {
+                        pending.insert(next_number, candidates);
                     } else {
-                        writeln!(lock, "I	dropped	{}	candidates	{}", next_number, count).unwrap();
+                        writeln!(lock, "I	dropped	{}	candidates	{}", next_number, candidates.len()).unwrap();
                     }
                     break;
                 }
@@ -2518,14 +2772,14 @@ fn main() {
                         if ahead > run.warm_sent {
                             let found = match pending.get(&ahead) {
                                 Some(items) if !items.is_empty() => match node::parse_header(items[0].header.as_slice()) {
-                                    Some(parsed) => Some((parsed, items[0].body.clone())),
+                                    Some(parsed) => Some((parsed, items[0].body.clone(), sender_key(&items[0].hash))),
                                     None => None,
                                 },
                                 _ => None,
                             };
                             match found {
-                                Some((parsed, body)) => {
-                                    let _ = jobs.send(WarmJob { number: ahead, header: parsed, body, senders: recovery.peek(ahead) });
+                                Some((parsed, body, key)) => {
+                                    let _ = jobs.send(WarmJob { number: ahead, header: parsed, body, senders: recovery.peek(key) });
                                     run.warm_sent = ahead;
                                 }
                                 None => break,
@@ -2541,11 +2795,11 @@ fn main() {
             };
             if shadow_pool >= 0 {
                 if let (Some(run), Some(prior)) = (coil_run.as_mut(), previous.as_ref()) {
-                    let mut bodies: Vec<(&[u8], Option<Vec<Address>>)> = vec![(block.body.as_slice(), recovery.peek(block.number))];
+                    let mut bodies: Vec<(&[u8], Option<Vec<Address>>)> = vec![(block.body.as_slice(), recovery.peek(sender_key(&block.hash)))];
                     let mut ahead = block.number + 1;
                     while ahead <= block.number + shadow_pool as u64 {
                         match pending.get(&ahead) {
-                            Some(items) if !items.is_empty() => bodies.push((items[0].body.as_slice(), recovery.peek(ahead))),
+                            Some(items) if !items.is_empty() => bodies.push((items[0].body.as_slice(), recovery.peek(sender_key(&items[0].hash)))),
                             _ => break,
                         }
                         ahead += 1;
@@ -2561,7 +2815,7 @@ fn main() {
                     }
                 }
             }
-            let senders = if parallel_now { recovery.take_ready(block.number) } else { recovery.take(block.number) };
+            let senders = if parallel_now { recovery.take_ready(sender_key(&block.hash)) } else { recovery.take(sender_key(&block.hash)) };
             let began = now_ns();
             recover_wait_nanos += began - waited;
             let outcome = match coil_run.as_mut() {
@@ -2612,6 +2866,9 @@ fn main() {
                         parent = block.hash;
                         previous = Some(header.clone());
                         next_number += 1;
+                        if follow {
+                            keeper.executed(&block);
+                        }
                         head_stamp = (block.number, header.timestamp);
                         if first_stamp.is_none() {
                             first_stamp = Some(head_stamp);

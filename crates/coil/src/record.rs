@@ -1,4 +1,5 @@
-use crate::codec::{checksum, get_u32, get_u64, put_u32, put_u64, push_u32, push_u64};
+use crate::changes::ChangeSet;
+use crate::codec::{checksum, decode_account, decode_word, get_u32, get_u64, key32, put_u32, put_u64, push_u32, push_u64};
 
 pub const RECORD_MAGIC: u32 = 0x4c41_5743;
 pub const RECORD_HEADER: usize = 32;
@@ -213,5 +214,29 @@ pub fn invert(record: &[u8], out: &mut Vec<u8>) -> Option<()> {
         return None;
     }
     set_counts(out, 0, sections);
+    Some(())
+}
+
+pub fn collect(record: &[u8], changes: &mut ChangeSet) -> Option<()> {
+    let mut reader = body(record);
+    for _ in 0..section_count(record) {
+        let key = key32(reader.take(32)?);
+        let flags = reader.u8()?;
+        if flags & FLAG_OLD != 0 {
+            reader.short()?;
+        }
+        let new = if flags & FLAG_NEW != 0 { Some(reader.short()?) } else { None };
+        if flags & FLAG_ACCOUNT != 0 {
+            match new {
+                Some(bytes) => changes.set_account_hashed(&key, &decode_account(bytes)?.0),
+                None => changes.delete_account_hashed(&key),
+            }
+        }
+        for _ in 0..reader.u32()? {
+            let slot = key32(reader.take(32)?);
+            reader.short()?;
+            changes.set_slot_hashed(&key, &slot, decode_word(reader.short()?)?);
+        }
+    }
     Some(())
 }

@@ -3,13 +3,13 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 74 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 76 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
 - It runs in one of four ways:
   - sync: fetch blocks from execution-layer peers and execute them, from a state snapshot or from genesis (`--genesis`);
-  - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip;
+  - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip; with `--l1` it also reads L1, derives the chain from the batches there, and knows by itself which blocks are safe and finalized (docs/NODE.md);
   - Engine API (`--engine-port`): a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) or a validator (`newPayload`) driven by a consensus client, with JSON-RPC on the same process;
   - oracle modes for testing, which read state from another node's RPC.
 
@@ -35,6 +35,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 | `front` | Engine API and JSON-RPC intake |
 | `tiller` | touches the page pool's memory after start, then ends |
 | checkpoint | seals and writes pages while commits continue |
+| `l1` | with `--l1`: reads L1 blocks and blobs, checks them, derives payload attributes |
 | `scrub` | re-reads stored pages and checks them against the trie |
 
 ## Crates by layer
@@ -44,7 +45,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 | numbers, hashing | `u256`, `keyed` (hash for in-memory maps), `keccak`, `sha256`, `ripemd160`, `blake2f`, `hmac` |
 | curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
-| chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `derive` (L1 data to L2 blocks) |
+| chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
 | execution | `evm`, `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
 | state | `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
@@ -61,14 +62,15 @@ What stands behind the claim that blocks are executed correctly, strongest first
 2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full, and run in the gate when the fixtures are present (`tools/eest`).
 3. The speculative and runahead paths are compared with plain serial execution on captured mainnet blocks (`tools/replay`), with random read delays.
 4. The engine paths are compared with a second node's answers over captured payloads, including reorgs (`tools/engine`).
-5. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
-6. Unit tests with vectors generated from reference implementations.
-7. Memory-safety proofs for 68 of the 74 crates (docs/PROOFS.md).
+5. Following with `--l1`, every block the sequencer signed is compared with what L1 says it must be, and drills force the node to unwind and rebuild blocks from L1 and to find its way back from blocks of its own making (docs/NODE.md).
+6. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
+7. Unit tests with vectors generated from reference implementations.
+8. Memory-safety proofs for 70 of the 76 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Every commit on main has passed it.
 
 ## Not there yet
-- L1 derivation is a library only (`derive`): the node does not read L1, so it cannot tell which blocks are safe or finalized by itself.
-- No reorg handling beyond choosing among competing candidates while following; the Engine API path handles reorgs.
+- L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
+- Without `--l1`, following handles no reorgs beyond choosing among competing candidates.
 - No RPC while following from gossip; no `eth_getLogs`, `eth_getProof`, historical state or websockets.
 - No JIT (docs/JIT.md is a design), no metrics endpoint, no packaged binary.
 - One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.

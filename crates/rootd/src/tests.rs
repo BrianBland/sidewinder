@@ -106,7 +106,7 @@ fn store_config() -> coil::Config {
     config.small_bits = 0;
     config.hot_account_sets = 16;
     config.hot_slot_sets = 16;
-    config.undo_blocks = 4;
+    config.undo_blocks = 16;
     config.wal_segment_bytes = 1 << 20;
     config.checkpoint_dirty_pages = 2048;
     config.checkpoint_blocks = 5;
@@ -957,6 +957,39 @@ fn persisted_frontier_resumes_after_crashes() {
     harness.state.persist_interrupted(saved.as_slice(), 3).unwrap();
     harness.state = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(harness.state.root() == persisted_root);
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn frontier_steps_back_over_blocks_the_store_still_holds() {
+    let mut harness = Harness::new(86, 0x0bac_0001, 1, 2);
+    let saved = prefix(87);
+    remove_files(saved.as_slice());
+    harness.block(900, 0, 0, 0, 120, 0);
+    let mut past: Vec<([u8; 32], BTreeMap<[u8; 32], AccountValue>, BTreeMap<([u8; 32], [u8; 32]), U256>)> = Vec::new();
+    for depth in [1usize, 2, 5, 11, 3, 8] {
+        past.clear();
+        for round in 0..12u64 {
+            past.push((harness.state.root(), harness.model.accounts.clone(), harness.model.slots.clone()));
+            harness.block(10, 12, 9, 40, 12 * (round % 3), 9 * (round % 2));
+        }
+        let mut changes = ChangeSet::new();
+        let (root, accounts, slots) = past.swap_remove(12 - depth);
+        let target = harness.block - depth as u64;
+        harness.store.undo_changes(depth, &mut changes).unwrap();
+        assert!(harness.state.apply(&mut harness.store, &mut changes, target).unwrap() == root, "{} blocks back", depth);
+        harness.state.persist(saved.as_slice()).unwrap();
+        assert!(harness.store.head().number == target + depth as u64);
+        while harness.store.head().number > target {
+            harness.store.unwind().unwrap();
+        }
+        harness.state = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(harness.state.block() == target && harness.state.root() == root);
+        harness.model = Model { accounts, slots };
+        harness.block = target;
+        harness.rebuild_matches();
+    }
     remove_files(saved.as_slice());
     harness.finish();
 }

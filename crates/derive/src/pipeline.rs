@@ -98,6 +98,13 @@ pub struct Pipeline<'a> {
     attributes_last_in_span: bool,
 }
 
+fn lacks_ancestor(cfg: &ChainConfig, span: &SpanBatch, next_timestamp: u64, l2_chain: &[L2BlockRef]) -> bool {
+    if span.batches.is_empty() || span.starting_timestamp() >= next_timestamp || span.final_timestamp() < next_timestamp {
+        return false;
+    }
+    l2_chain.is_empty() || l2_block_timestamp(cfg, l2_chain[0].number) >= span.starting_timestamp()
+}
+
 impl<'a> Pipeline<'a> {
     pub fn new(cfg: &'a ChainConfig, blob_schedule: L1BlobSchedule) -> Pipeline<'a> {
         Pipeline {
@@ -385,7 +392,12 @@ impl<'a> Pipeline<'a> {
                             self.flush_batch_stream();
                             return Err(StepError::NotEnoughData);
                         }
-                        _ => return Err(StepError::NotEnoughData),
+                        _ => {
+                            if lacks_ancestor(self.cfg, &span, next_timestamp, l2_chain) {
+                                return Err(StepError::MissingL2Block);
+                            }
+                            return Err(StepError::NotEnoughData);
+                        }
                     }
                 }
             }

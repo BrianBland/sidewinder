@@ -2698,33 +2698,28 @@ impl Store {
     pub fn unwind_changes(&mut self, changes: &mut ChangeSet) -> Result<BlockInfo, Error> {
         let info = self.unwind()?;
         changes.clear();
-        let mut reader = record::body(self.record.as_slice());
-        let mut section = 0u32;
-        while section < record::section_count(self.record.as_slice()) {
-            let key = key32(need(reader.take(32), CORRUPT_RECORD)?);
-            let flags = need(reader.u8(), CORRUPT_RECORD)?;
-            if flags & FLAG_OLD != 0 {
-                need(reader.short(), CORRUPT_RECORD)?;
-            }
-            let new = if flags & FLAG_NEW != 0 { Some(need(reader.short(), CORRUPT_RECORD)?) } else { None };
-            if flags & FLAG_ACCOUNT != 0 {
-                match new {
-                    Some(bytes) => changes.set_account_hashed(&key, &need(decode_account(bytes), CORRUPT_RECORD)?.0),
-                    None => changes.delete_account_hashed(&key),
-                }
-            }
-            let slots = need(reader.u32(), CORRUPT_RECORD)?;
-            let mut slot = 0u32;
-            while slot < slots {
-                let slot_key = key32(need(reader.take(32), CORRUPT_RECORD)?);
-                need(reader.short(), CORRUPT_RECORD)?;
-                let value = need(decode_word(need(reader.short(), CORRUPT_RECORD)?), CORRUPT_RECORD)?;
-                changes.set_slot_hashed(&key, &slot_key, value);
-                slot += 1;
-            }
-            section += 1;
-        }
+        need(record::collect(self.record.as_slice(), changes), CORRUPT_RECORD)?;
         Ok(info)
+    }
+
+    pub fn undo_changes(&mut self, blocks: usize, changes: &mut ChangeSet) -> Result<(), Error> {
+        self.live()?;
+        changes.clear();
+        if blocks > self.undo_len {
+            return Err(Error::NothingToUnwind);
+        }
+        let mut original: Vec<u8> = Vec::new();
+        let mut inverted: Vec<u8> = Vec::new();
+        for back in 1..blocks + 1 {
+            let entry = self.undo[(self.undo_head + self.undo_len - back) % self.undo.len()];
+            if !self.wal.read(entry.seq, entry.offset, &mut original)? || record::kind(original.as_slice()) != KIND_APPLY {
+                return Err(Error::Corrupt(CORRUPT_WAL));
+            }
+            need(record::invert(original.as_slice(), &mut inverted), CORRUPT_WAL)?;
+            record::finish(&mut inverted, KIND_UNWIND, 0);
+            need(record::collect(inverted.as_slice(), changes), CORRUPT_WAL)?;
+        }
+        Ok(())
     }
 
     pub fn sync(&mut self) -> Result<(), Error> {

@@ -5,6 +5,7 @@ A zero-dependency Base node and block builder, written in [Rattle](https://githu
 Status:
 - Follows Base mainnet at the tip from its own state store (coil) and incremental state-root engine (rootd). Every block is executed and its state root, receipts root, bloom and gas are checked against the header.
 - Syncs from public peers, from a state snapshot or from the genesis block. The genesis path has been run over the first 2.7 million blocks, not yet to the tip.
+- Reads L1 itself (`--l1`): derives the chain from the batches posted there, knows which blocks are safe and finalized without a consensus client, and keeps building from L1 when the sequencer goes quiet.
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (newPayload). base-bench's base-mainnet-simulation workload passes end to end, both sidewinder to sidewinder and with base-reth-node validating sidewinder-built blocks.
 - Executes a block's transactions speculatively on several cores and commits them in order. A run that meets a cold read continues past it to find the next ones.
 - JSON-RPC: eth_call, eth_estimateGas and the usual eth_* reads.

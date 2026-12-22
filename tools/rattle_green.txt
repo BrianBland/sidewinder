@@ -38,6 +38,7 @@ keccak
 keyed
 kzg
 l1fee
+l1rpc
 mdbx
 modexp
 multiaddr
@@ -56,6 +57,7 @@ rlpx
 rootd
 rpc
 rpcserver
+safehead
 sched
 secp256k1
 sha256

@@ -13,7 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
-DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles"]
+DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
 
 
 def deps_of(name):
@@ -155,6 +155,13 @@ def main():
     parser.add_argument("--persist-pace-mb-s", type=int, default=0)
     parser.add_argument("--persist-pace-alternate", type=int, default=0)
     parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--l1", default="")
+    parser.add_argument("--l1-beacon", default="")
+    parser.add_argument("--l1-only", type=int, default=0)
+    parser.add_argument("--l1-doubt", type=int, default=0)
+    parser.add_argument("--undo-blocks", type=int, default=0)
+    parser.add_argument("--stray-every", type=int, default=0)
+    parser.add_argument("--rewind-crash", type=int, default=0)
     parser.add_argument("--cl-peer", action="append", default=[])
     parser.add_argument("--cl-book", default="")
     parser.add_argument("--probe-rounds", type=int, default=0)
@@ -265,6 +272,14 @@ def main():
         command.append("--quiet")
     if args.follow:
         command.append("--follow")
+    if args.l1:
+        command.extend(["--l1", args.l1, "--l1-beacon", args.l1_beacon, "--l1-only", str(args.l1_only), "--l1-doubt", str(args.l1_doubt)])
+    if args.stray_every:
+        command.extend(["--stray-every", str(args.stray_every)])
+    if args.rewind_crash:
+        command.extend(["--rewind-crash", str(args.rewind_crash)])
+    if args.undo_blocks:
+        command.extend(["--undo-blocks", str(args.undo_blocks)])
     for peer in args.cl_peer:
         command.extend(["--cl-peer", peer])
     if args.cl_book:

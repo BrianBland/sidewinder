@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "safehead",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/derive",
+        "//crates/rlp",
+        "//crates/types",
+    ],
+)
+
+rattle_test(
+    name = "safehead_test",
+    size = "medium",
+    crate = ":safehead",
+)
