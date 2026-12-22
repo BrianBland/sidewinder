@@ -3,6 +3,7 @@ pub enum Status {
     Ready,
     Executing,
     Executed,
+    Settled,
     Aborting,
     Suspended,
 }
@@ -61,6 +62,10 @@ impl Scheduler {
         self.incarnation[tx as usize]
     }
 
+    pub fn settle(&mut self, tx: u32) {
+        self.status[tx as usize] = Status::Settled;
+    }
+
     pub fn active(&self) -> u32 {
         self.active
     }
@@ -95,7 +100,7 @@ impl Scheduler {
     }
 
     pub fn add_dependency(&mut self, tx: u32, blocker: u32) -> bool {
-        if blocker >= tx || self.status[blocker as usize] == Status::Executed {
+        if blocker >= tx || matches!(self.status[blocker as usize], Status::Executed | Status::Settled) {
             return false;
         }
         self.status[tx as usize] = Status::Suspended;

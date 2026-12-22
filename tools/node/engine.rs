@@ -290,7 +290,7 @@ impl<'a, D: evm::Database, M: evm::NativeSet, S: sched::Source> builder::Specula
         let mut server = sched::Server { parked: self.crew.base(), source: self.source };
         let deadline = if self.budget_ns == 0 { 0 } else { crate::now_ns() + self.budget_ns };
         self.crew.base().set_cutoff(deadline);
-        let (speculations, report) = self.crew.speculate(executor.context(), sched::OwnedNatives { natives: self.natives }, self.overlay, &[], &bodies, Some(senders), Vec::new(), deadline, self.workers, &mut server);
+        let (speculations, report) = self.crew.speculate(executor.context(), sched::OwnedNatives { natives: self.natives }, self.overlay, &[], &bodies, Some(senders), Vec::new(), deadline, self.workers, &mut server, None);
         self.crew.base().set_cutoff(0);
         stats.workers = report.workers;
         stats.executions = report.executions;

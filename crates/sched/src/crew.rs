@@ -16,6 +16,7 @@ use crate::engine::work;
 use crate::engine::Board;
 use crate::engine::Report;
 use crate::engine::Serve;
+use crate::engine::Settler;
 use crate::engine::Shared;
 use crate::shared::locked;
 use crate::state::Lanes;
@@ -167,6 +168,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         deadline: u64,
         workers: usize,
         serve: &mut V,
+        settler: Option<&mut dyn Settler>,
     ) -> (Vec<Option<Speculation>>, Report) {
         let count = bodies.len();
         let mut report = Report::empty();
@@ -196,7 +198,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             desk.epoch += 1;
         }
         self.inner.start.notify_all();
-        serve.serve(threads as u32);
+        report.settled = round.board.serve(serve, threads as u32, settler);
         {
             let mut desk = locked(&self.inner.desk);
             desk.round = None;

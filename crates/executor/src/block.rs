@@ -322,17 +322,16 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         capture_writes(&self.journal, codes, None)
     }
 
-    pub fn commit(&mut self, speculation: Speculation) -> bool {
-        let Speculation { sender: _, result, fees, type_byte, gas_limit, reads, writes, credits, guards, deltas, codes, stamp } = speculation;
-        if !stamp.admits(&self.context) {
+    pub fn holds(&mut self, speculation: &Speculation) -> bool {
+        if !speculation.stamp.admits(&self.context) {
             return false;
         }
-        let outcome = match result {
+        let outcome = match &speculation.result {
             Ok(outcome) => outcome,
             Err(_) => return false,
         };
         let block_gas = self.context.block.gas_limit;
-        if gas_limit > block_gas - self.gas_used {
+        if speculation.gas_limit > block_gas - self.gas_used {
             return false;
         }
         if self.context.fork.has(Feature::DaFootprint)
@@ -340,10 +339,23 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         {
             return false;
         }
-        if !reads_hold(&mut self.journal, &reads) || !guards_hold(&mut self.journal, guards.as_slice()) {
+        let holds = reads_hold(&mut self.journal, &speculation.reads) && guards_hold(&mut self.journal, speculation.guards.as_slice());
+        if !holds {
             self.journal.end_tx();
-            return false;
         }
+        holds
+    }
+
+    pub fn commit(&mut self, speculation: Speculation) -> bool {
+        self.holds(&speculation) && self.apply(speculation)
+    }
+
+    pub fn apply(&mut self, speculation: Speculation) -> bool {
+        let Speculation { result, fees, type_byte, writes, credits, deltas, codes, .. } = speculation;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(_) => return false,
+        };
         apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
         apply_deltas(&mut self.journal, deltas.as_slice());
         for (address, amount) in credits.iter() {

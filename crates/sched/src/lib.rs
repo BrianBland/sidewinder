@@ -16,7 +16,7 @@ mod vectors;
 
 pub use block::{execute_block, execute_block_crewed, execute_block_served, serial_prefix};
 pub use crew::Crew;
-pub use engine::{speculate_all, speculate_served, Report, Serve, Unserved};
+pub use engine::{speculate_all, speculate_served, Report, Serve, Settler, Unserved};
 pub use park::{AheadStats, Fetch, ParkStats, Parked, Server, Settled, Source, Warm};
 pub use memory::{compose, AccountView, Location, Shard, SlotView};
 pub use scheduler::{Scheduler, Status, Task};

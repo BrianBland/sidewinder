@@ -372,7 +372,7 @@ fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
             });
             worker += 1;
         }
-        parked.serve(&source, workers as u32);
+        parked.serve(&source, workers as u32, &mut || {});
     });
     let mut seen = 0usize;
     for list in results.iter() {

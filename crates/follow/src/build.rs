@@ -67,6 +67,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Copy + Send +
             deadline,
             self.workers,
             &mut server,
+            None,
         );
         self.crew.base().set_cutoff(0);
         stats.workers = report.workers;

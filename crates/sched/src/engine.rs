@@ -5,10 +5,13 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 
 use evm::Address;
+use evm::Database;
 use evm::Machine;
+use evm::NativeSet;
 use evm::B256;
 use executor::AccountWrite;
 use executor::BlockContext;
+use executor::BlockExecutor;
 use executor::Speculation;
 
 use crate::memory::Location;
@@ -43,6 +46,7 @@ pub struct Report {
     pub longest_wait_nanos: u64,
     pub longest_stops: u32,
     pub phase_nanos: [u64; 4],
+    pub settled: u32,
     pub conflicts: Vec<Conflict>,
 }
 
@@ -65,6 +69,7 @@ impl Report {
             longest_wait_nanos: 0,
             longest_stops: 0,
             phase_nanos: [0u64; 4],
+            settled: 0,
             conflicts: Vec::new(),
         }
     }
@@ -97,6 +102,7 @@ pub(crate) struct Board {
     suspensions: AtomicU32,
     retries: AtomicU32,
     rounds: AtomicU32,
+    landed: AtomicU32,
     exec_nanos: AtomicU64,
     longest: Mutex<(u64, u64, u32)>,
     conflicts: Mutex<Vec<Conflict>>,
@@ -270,6 +276,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             let mut scheduler = locked(&shared.board.scheduler);
             scheduler.finish_execution(tx, wrote_new_location || early_fresh)
         };
+        let _ = shared.board.landed.fetch_add(1, Ordering::Release);
         shared.board.wake.notify_all();
         return (next, view);
     }
@@ -385,19 +392,39 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
     senders: Option<&[Address]>,
     workers: usize,
 ) -> (Vec<Option<Speculation>>, Report) {
-    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), 0, workers, None)
+    speculate_served::<S, L, Unserved>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), 0, workers, None, None)
 }
 
 pub trait Serve {
-    fn serve(&mut self, workers: u32);
+    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut());
     fn probe(&mut self, on: bool);
     fn missed(&mut self) -> u64;
+}
+
+pub trait Settler {
+    fn holds(&mut self, speculation: &Speculation) -> bool;
+    fn apply(&mut self, speculation: Speculation);
+}
+
+impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
+    fn holds(&mut self, speculation: &Speculation) -> bool {
+        BlockExecutor::holds(self, speculation)
+    }
+
+    fn apply(&mut self, speculation: Speculation) {
+        let _ = BlockExecutor::apply(self, speculation);
+    }
+}
+
+struct Cursor {
+    next: u32,
+    seen: Option<u32>,
 }
 
 pub struct Unserved;
 
 impl Serve for Unserved {
-    fn serve(&mut self, _workers: u32) {}
+    fn serve(&mut self, _workers: u32, _idle: &mut dyn FnMut()) {}
 
     fn probe(&mut self, _on: bool) {}
 
@@ -418,6 +445,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     deadline: u64,
     workers: usize,
     serve: Option<&mut V>,
+    settler: Option<&mut dyn Settler>,
 ) -> (Vec<Option<Speculation>>, Report) {
     let count = transactions.len();
     let mut report = Report::empty();
@@ -435,6 +463,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     report.workers = threads as u32;
     if let Some(serve) = serve {
         let shared_ref = &shared;
+        let board_ref = &board;
         std::thread::scope(|scope| {
             let mut spawned: usize = 0;
             while spawned < threads {
@@ -444,7 +473,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
                 });
                 spawned += 1;
             }
-            serve.serve(threads as u32);
+            report.settled = board_ref.serve(serve, threads as u32, settler);
         });
     } else if threads == 1 {
         work(&shared);
@@ -522,11 +551,46 @@ impl Board {
             suspensions: AtomicU32::new(0),
             retries: AtomicU32::new(0),
             rounds: AtomicU32::new(0),
+            landed: AtomicU32::new(0),
             exec_nanos: AtomicU64::new(0),
             longest: Mutex::new((0, 0, 0)),
             conflicts: Mutex::new(Vec::new()),
             deadline,
         }
+    }
+
+    pub(crate) fn serve<V: Serve>(&self, serve: &mut V, workers: u32, settler: Option<&mut dyn Settler>) -> u32 {
+        let mut cursor = Cursor { next: 0, seen: None };
+        match settler {
+            Some(settler) => serve.serve(workers, &mut || self.settle_next(&mut cursor, settler)),
+            None => serve.serve(workers, &mut || {}),
+        }
+        cursor.next
+    }
+
+    fn settle_next(&self, cursor: &mut Cursor, settler: &mut dyn Settler) {
+        let landed = self.landed.load(Ordering::Acquire);
+        if cursor.seen == Some(landed) || cursor.next as usize >= self.slots.len() {
+            return;
+        }
+        let tx = cursor.next;
+        let mut slot = locked(&self.slots[tx as usize]);
+        let executed = locked(&self.scheduler).status(tx) == crate::scheduler::Status::Executed;
+        let holds = match &slot.speculation {
+            Some(speculation) => executed && !slot.tainted && settler.holds(speculation),
+            None => false,
+        };
+        if !holds {
+            cursor.seen = Some(landed);
+            return;
+        }
+        locked(&self.scheduler).settle(tx);
+        let speculation = std::mem::replace(&mut slot.speculation, None);
+        drop(slot);
+        if let Some(speculation) = speculation {
+            settler.apply(speculation);
+        }
+        cursor.next += 1;
     }
 
     pub(crate) fn harvest(&self, report: &mut Report, speculations: &mut Vec<Option<Speculation>>) {

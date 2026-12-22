@@ -670,6 +670,7 @@ fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_
     let mut hastened: u64 = 0;
     let mut fallbacks: u32 = 0;
     let mut rounds: u32 = 0;
+    let mut settled: u32 = 0;
     for vector in BLOCKS.iter() {
         let raws = raw_transactions(vector);
         let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
@@ -695,7 +696,9 @@ fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_
         hastened += parked.hastened();
         fallbacks += report.fallbacks;
         rounds += report.rounds;
+        settled += report.settled;
     }
+    assert!(settled > 0);
     assert!(hastened > 0);
     assert!(rounds > 0);
     assert_eq!(fallbacks, 0);
@@ -1947,7 +1950,7 @@ fn known_speculations_stand_in_for_execution_and_later_transactions_read_through
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
     let batch = |known: Vec<Option<executor::Speculation>>| {
-        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 0, 4, None)
+        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 0, 4, None, None)
     };
     let (full, _) = batch(Vec::new());
     assert_eq!(commit_credit_block(&block, &input, full.clone()), vec![true; 10]);
@@ -1976,7 +1979,7 @@ fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
     let batch = |known: Vec<Option<executor::Speculation>>, deadline: u64| {
-        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, deadline, 4, None)
+        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, deadline, 4, None, None)
     };
     let (full, _) = batch(Vec::new(), 0);
     let (halted, report) = batch(full[..5].to_vec(), 1);

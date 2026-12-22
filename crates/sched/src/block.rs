@@ -18,6 +18,7 @@ use crate::crew::Crew;
 use crate::engine::speculate_served;
 use crate::engine::Report;
 use crate::engine::Serve;
+use crate::engine::Settler;
 use crate::engine::Unserved;
 use crate::park::Parked;
 use crate::park::Server;
@@ -63,9 +64,9 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
 ) -> Result<(BlockOutput, Report), BlockError> {
-    run(config, base, natives, block, 0, |context, overlay, codes, rest, senders, _| {
+    run(config, base, natives, block, 0, |context, overlay, codes, rest, senders, _, _| {
         let (speculations, report) =
-            speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None);
+            speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None, None);
         (speculations, report, 0)
     })
 }
@@ -82,10 +83,10 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
 ) -> Result<(BlockOutput, Report), BlockError> {
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
-    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing| {
+    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         server.probe(probing);
         let (speculations, report) =
-            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server));
+            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server), if probing { None } else { Some(settler) });
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);
@@ -108,7 +109,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;
-    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing| {
+    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         if bodies.is_none() {
             bodies = Some(Arc::new(rest.iter().map(|body| body.to_vec()).collect()));
         }
@@ -118,7 +119,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
         };
         server.probe(probing);
         let (speculations, report) =
-            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server);
+            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server, if probing { None } else { Some(settler) });
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);
@@ -136,7 +137,7 @@ fn run<C: StateReader, N: NativeSet, F>(
     mut step: F,
 ) -> Result<(BlockOutput, Report), BlockError>
 where
-    F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool) -> (Vec<Option<Speculation>>, Report, u64),
+    F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool, &mut dyn Settler) -> (Vec<Option<Speculation>>, Report, u64),
 {
     let began = sys::time::monotonic_nanos();
     let l1_info = l1_info_of(block.transactions);
@@ -172,12 +173,13 @@ where
     }
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
+    let context = executor.context().clone();
     let mut round: u32 = 0;
     let prepared = sys::time::monotonic_nanos();
     let (speculations, mut report) = loop {
         let probing = round < probe_rounds;
         let (speculations, mut report, missed) = step(
-            executor.context(),
+            &context,
             overlay.as_slice(),
             codes.as_slice(),
             rest.as_slice(),
@@ -186,6 +188,7 @@ where
                 None => None,
             },
             probing,
+            &mut executor,
         );
         if !probing || missed == 0 {
             report.probes = round;
@@ -194,8 +197,8 @@ where
         round += 1;
     };
     let speculated = sys::time::monotonic_nanos();
-    let mut position: usize = 0;
-    let mut pending = speculations.into_iter();
+    let mut position = report.settled as usize;
+    let mut pending = speculations.into_iter().skip(position);
     while position < rest.len() {
         let speculation = match pending.next() {
             Some(speculation) => speculation,

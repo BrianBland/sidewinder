@@ -798,7 +798,7 @@ impl Parked {
         }
     }
 
-    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32) {
+    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut()) {
         let drain = self.probing.load(Ordering::Acquire);
         let mut waiting: Vec<Key> = Vec::new();
         let mut fresh: Vec<Key> = Vec::new();
@@ -838,6 +838,7 @@ impl Parked {
                 waiting.append(&mut fresh);
                 break;
             }
+            idle();
             let mut source = source.borrow_mut();
             let mut index: usize = 0;
             if landed {
@@ -1101,8 +1102,8 @@ pub struct Server<'a, S> {
 }
 
 impl<'a, S: Source> Serve for Server<'a, S> {
-    fn serve(&mut self, workers: u32) {
-        self.parked.serve(self.source, workers);
+    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut()) {
+        self.parked.serve(self.source, workers, idle);
     }
 
     fn probe(&mut self, on: bool) {
