@@ -3,6 +3,8 @@ use std::ffi::{c_int, c_long};
 unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
     fn __errno_location() -> *mut c_int;
+    #[link_name = "clock_gettime"]
+    fn mapped_clock(clock: c_int, timespec: *mut [i64; 2]) -> c_int;
 }
 
 fn answer(result: c_long) -> isize {
@@ -128,7 +130,12 @@ pub fn gettid() -> isize {
 }
 
 pub fn clock_gettime(clock: u32, timespec: &mut [u8]) -> isize {
-    answer(unsafe { syscall(228, int(clock), start_mut(timespec)) })
+    let mut time = [0i64; 2];
+    let result = unsafe { mapped_clock(clock as c_int, &mut time) };
+    for (bytes, part) in timespec.chunks_exact_mut(8).zip(time) {
+        bytes.copy_from_slice(&part.to_ne_bytes());
+    }
+    answer(result as c_long)
 }
 
 pub fn openat(directory: u32, path: &[u8], flags: u32, mode: u32) -> isize {
