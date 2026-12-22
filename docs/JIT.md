@@ -82,7 +82,7 @@ Block gas is charged at block entry exactly as in the interpreter, and blocks en
 ### Why it is believed to be right
 The interpreter is the reference; results, gas, refunds, logs, storage, read sets and noted block fields must be the same.
 - `crates/forge/src/weave.rs` generates programs with loops, branches, jump tables, internal calls, contracts calling each other and themselves, memory at awkward offsets and words at the edges of limbs. Each runs at five gas limits, including one short of enough. Dedicated loops rotate words, cross limb and counter bounds, nest, and expose intermediate gas and side exits. The unit suite also sweeps every gas limit through completion for generated loops. The unit tests run a few thousand in the gate, `tools/fuzz` target `compiled` runs them from mutated input.
-- The state tests pass with every block compiled at its first visit (`tools/eest/run.py --jit 1`), and mainnet blocks replay identically, serial and speculative (`SW_REPLAY_JIT=1 tools/replay/replay.py`).
+- The state tests pass with every block compiled at its first visit (`tools/eest/run.py --jit 1`) and on both decoded engines with every contract warm from its first call (`--cfg eager`, `tools/fixtures/eest.sh`), and mainnet blocks replay identically, serial and speculative (`SW_REPLAY_JIT=1 tools/replay/replay.py`).
 - In the node, every block is still checked against its header.
 
 ### Not done

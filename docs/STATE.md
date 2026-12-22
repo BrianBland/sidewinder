@@ -18,7 +18,7 @@ Details: [NODE.md](NODE.md).
 - From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root and state root checked, across restarts and a kill. On 22 December 2026 the two runs stood at about block 3.8 million of Base mainnet and 5.6 million of Base Sepolia, and were still going.
 
 ### Execution
-- The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass interpreted and with every block of code compiled at its first visit.
+- The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
 - Speculative parallel execution (`--parallel N`) gives the same result as serial execution on 1,887 captured mainnet blocks (61,477 transactions) with 1 to 31 workers.
 - Contracts that have become warm are decoded once and run on a second interpreter engine: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
 - Serial execution with prewarm is the flag default (`--parallel 0`).

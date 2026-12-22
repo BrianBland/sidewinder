@@ -17,6 +17,7 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 - Notice: Copyright (c) 2025 Base.
 - What is here:
   - Constants read out of its source by the generators: chain configuration, activation times, fee parameters, predeploy addresses (`crates/chainspec`, `crates/l1fee`, `crates/ethwire/src/forkid.rs`).
+  - Genesis files of Base mainnet and Base Sepolia (`crates/common/genesis-json/res/base.json` and `sepolia_base.json`, unchanged, compressed as `fixtures/*/genesis.json.gz`) and execution-layer bootnodes (`fixtures/*/bootnodes.txt`).
   - Consensus-layer bootnode records (`crates/clnet/src/bootnodes.rs`, and the test vectors of `crates/enr` and `crates/discv5`).
   - ABI signatures of Base's built-in contracts (`crates/native/src/sigs.rs`, written by `crates/native/vectors/gen_sigs.py`).
   - Deployment bytecode of the network upgrade deposits (`crates/derive/src/upgrade_code.rs`). See also [OP Stack contracts](#op-stack-contracts).

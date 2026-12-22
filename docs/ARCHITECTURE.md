@@ -76,7 +76,7 @@ flowchart TD
 ## Correctness
 What stands behind the claim that blocks are executed correctly, strongest first:
 1. Every block followed or synced must reproduce its header: state root, receipts root, bloom and gas. A difference stops the node.
-2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full, interpreted and compiled, and run in the gate when the fixtures are present (`tools/eest`).
+2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague and Osaka) pass in full on the plain interpreter, on both engines for warm code and compiled, and run in the gate when the fixtures are present (`tools/fixtures/eest.sh`).
 3. The speculative and runahead paths are compared with plain serial execution on captured mainnet blocks (`tools/replay`), with random read delays.
 4. The engine paths are compared with a second node's answers over captured payloads, including reorgs (`tools/engine`).
 5. Following with `--l1`, every block the sequencer signed is compared with what L1 says it must be, and drills force the node to unwind and rebuild blocks from L1 and to find its way back from blocks of its own making (docs/NODE.md).

@@ -22,7 +22,10 @@ use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
 use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec, Bytecode};
 
 const STACK_MASK: usize = 1023;
+#[cfg(not(eager))]
 const WARM_CALLS: u32 = 32;
+#[cfg(eager)]
+const WARM_CALLS: u32 = 1;
 const WARM_BACK_JUMPS: u32 = 512;
 
 macro_rules! charge {
