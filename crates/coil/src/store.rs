@@ -1,4 +1,5 @@
 use crate::alloc::Allocator;
+use crate::approach::{GROUP, Place, approach};
 use crate::changes::ChangeSet;
 use crate::code::{CodeStore, IndexUpdate};
 use crate::codec::{
@@ -1850,12 +1851,65 @@ impl Store {
 
     pub fn prefetch_changes(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
         changes.seal();
-        for change in changes.accounts.iter() {
-            self.prefetch_account(&change.key)?;
+        self.hot.approach_slots(changes.slots.as_slice());
+        let accounts = changes.accounts.as_slice();
+        let mut places = [Place::Away; GROUP];
+        let mut wants: Vec<(Segment, [u8; 32])> = Vec::with_capacity(GROUP);
+        let mut askers: Vec<Pending> = Vec::with_capacity(GROUP);
+        let mut locators: Vec<Option<Locator>> = Vec::with_capacity(accounts.len());
+        for group in accounts.chunks(GROUP) {
+            wants.clear();
+            wants.extend(group.iter().map(|change| (self.accounts, change.key)));
+            approach(&self.pool, wants.as_slice(), &mut places);
+            for (change, place) in group.iter().zip(places.iter()) {
+                locators.push(match place {
+                    Place::Found(frame, index) => Some(need(decode_account(page::value_at(self.pool.page(*frame), *index)), CORRUPT_SEGMENT)?.1),
+                    Place::Absent => Some(Locator::none()),
+                    Place::Away => {
+                        self.prefetch_account(&change.key)?;
+                        None
+                    }
+                });
+            }
         }
+        wants.clear();
+        let mut at = 0usize;
+        let mut asked = [0u8; 32];
         for change in changes.slots.iter() {
-            self.prefetch_slot(&change.account_key, &change.slot_key)?;
+            while at < accounts.len() && compare(accounts[at].key.as_slice(), change.account_key.as_slice()) < 0 {
+                at += 1;
+            }
+            let locator = if at < accounts.len() && accounts[at].key == change.account_key { locators[at] } else { None };
+            let (segment, key) = match locator {
+                None => {
+                    self.prefetch_slot(&change.account_key, &change.slot_key)?;
+                    continue;
+                }
+                Some(Locator { kind: LOCATOR_EXTENT, bits, base, .. }) => (Segment { base, bits, kind: page::KIND_SLOT }, change.slot_key),
+                Some(Locator { kind: LOCATOR_SMALL, .. }) if asked != change.account_key => {
+                    asked = change.account_key;
+                    (self.small, change.account_key)
+                }
+                Some(_) => continue,
+            };
+            wants.push((segment, key));
+            askers.push(Pending { account_key: change.account_key, slot_key: change.slot_key, slot: true, tries: 0 });
+            if wants.len() == GROUP {
+                self.ask(&mut wants, &mut askers, &mut places)?;
+            }
         }
+        self.ask(&mut wants, &mut askers, &mut places)
+    }
+
+    fn ask(&mut self, wants: &mut Vec<(Segment, [u8; 32])>, askers: &mut Vec<Pending>, places: &mut [Place; GROUP]) -> Result<(), Error> {
+        approach(&self.pool, wants.as_slice(), places);
+        for (asker, place) in askers.iter().zip(places.iter()) {
+            if *place == Place::Away {
+                self.enqueue(*asker)?;
+            }
+        }
+        wants.clear();
+        askers.clear();
         Ok(())
     }
 

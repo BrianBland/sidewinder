@@ -98,6 +98,13 @@ pub fn push_u64(out: &mut Vec<u8>, value: u64) {
 pub fn compare(left: &[u8], right: &[u8]) -> i32 {
     let shared = if left.len() < right.len() { left.len() } else { right.len() };
     let mut i = 0;
+    while shared - i >= 8 {
+        let (from, to) = (get_u64(left, i).swap_bytes(), get_u64(right, i).swap_bytes());
+        if from != to {
+            return if from < to { -1 } else { 1 };
+        }
+        i += 8;
+    }
     while i < shared {
         if left[i] != right[i] {
             return if left[i] < right[i] { -1 } else { 1 };

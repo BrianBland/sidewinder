@@ -100,6 +100,10 @@ fn entry_at(page: &[u8], index: usize) -> usize {
     get_u16(page, HEADER + 2 * index) as usize
 }
 
+pub fn entry_start(page: &[u8], index: usize) -> usize {
+    entry_at(page, index)
+}
+
 pub fn key_at(page: &[u8], index: usize) -> &[u8] {
     let at = entry_at(page, index);
     &page[at..at + key_len(page)]

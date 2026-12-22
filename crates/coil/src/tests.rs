@@ -2588,6 +2588,117 @@ fn a_commit_finds_every_page_it_changes_once_they_were_asked_for() {
 }
 
 #[test]
+fn overlapped_searches_find_what_a_single_search_finds() {
+    use crate::approach::{GROUP, Place, approach};
+    use crate::segment::{Probe, Spill, probe, put};
+    let path = prefix(1012);
+    remove_files(path.as_slice());
+    let name = crate::io::path(path.as_slice(), b".pages".as_slice());
+    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    let mut pool = crate::pool::Pool::new(fd, 512, 8, PageBacking::Base, false).unwrap();
+    let mut alloc = crate::alloc::Allocator::new();
+    let _ = alloc.alloc(0);
+    let mut rng = Rng(1012);
+    let segment = Segment { base: alloc.alloc(3), bits: 3, kind: crate::page::KIND_SLOT };
+    for bucket in 0..6u64 {
+        let frame = pool.create(segment.base + bucket).unwrap();
+        crate::page::init(pool.raw_mut(frame), segment.kind, segment.skip(), segment.base + bucket);
+    }
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    let mut spill = Spill::new();
+    for index in 0..420u64 {
+        let mut key = rng.bytes32();
+        key[0] = if index < 260 { (rng.below(5) * 32) as u8 } else { rng.below(64) as u8 };
+        if index % 3 == 0 && !keys.is_empty() {
+            let last = keys[keys.len() - 1];
+            key[..31].copy_from_slice(&last[..31]);
+        }
+        put(&mut pool, &mut alloc, &mut spill, &segment, &key, &key[..(index % 33) as usize], 1).unwrap();
+        keys.push(key);
+    }
+    let mut seen = [0usize; 3];
+    let mut wants: Vec<(Segment, [u8; 32])> = Vec::new();
+    for round in 0..600u64 {
+        wants.clear();
+        for _ in 0..1 + rng.below(GROUP as u64) {
+            let mut key = keys[rng.below(keys.len() as u64) as usize];
+            if rng.below(3) == 0 {
+                key[rng.below(32) as usize] ^= 1 << rng.below(8);
+            }
+            wants.push((segment, key));
+        }
+        let mut places = [Place::Found(usize::MAX, round as usize); GROUP];
+        approach(&pool, wants.as_slice(), &mut places);
+        for ((_, key), place) in wants.iter().zip(places.iter()) {
+            let first = pool.standing(segment.page_of(key));
+            match (*place, probe(&mut pool, &segment, key).unwrap()) {
+                (Place::Found(frame, index), Probe::Found(there, at)) => {
+                    assert_eq!((frame, index), (there, at));
+                    seen[0] += 1;
+                }
+                (Place::Absent, Probe::Absent) => seen[1] += 1,
+                (Place::Away, Probe::Need(_)) => assert!(first.is_none()),
+                (Place::Away, _) => {
+                    assert!(first.map(|frame| crate::page::next(pool.page(frame)) != 0).unwrap());
+                    seen[2] += 1;
+                }
+                _ => panic!("the searches disagree"),
+            }
+        }
+    }
+    assert!(seen.iter().all(|count| *count > 50), "{seen:?}");
+    drop(pool);
+    let _ = sys::file::close(fd);
+    remove_files(path.as_slice());
+}
+
+#[test]
+fn sealing_sorts_by_whole_keys_and_keeps_the_last_of_equal_ones() {
+    let mut rng = Rng(77);
+    let heads: Vec<[u8; 32]> = (0..5).map(|_| rng.bytes32()).collect();
+    let mut key = |rng: &mut Rng| {
+        let mut key = heads[rng.below(5) as usize];
+        key[8 + rng.below(24) as usize] ^= rng.below(3) as u8;
+        key
+    };
+    let mut changes = ChangeSet::new();
+    for round in 0..4u64 {
+        changes.clear();
+        let mut accounts: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut slots: BTreeMap<([u8; 32], [u8; 32]), U256> = BTreeMap::new();
+        for nonce in 0..300 + round {
+            let mut value = AccountValue::empty();
+            value.nonce = nonce;
+            let account = key(&mut rng);
+            changes.set_account_hashed(&account, &value);
+            accounts.insert(account, nonce);
+            let (owner, slot) = (key(&mut rng), key(&mut rng));
+            changes.set_slot_hashed(&owner, &slot, U256([nonce, 0, 0, 0]));
+            slots.insert((owner, slot), U256([nonce, 0, 0, 0]));
+        }
+        changes.seal();
+        assert!(changes.accounts.iter().map(|change| (change.key, change.value.unwrap().nonce)).eq(accounts.into_iter()));
+        assert!(changes.slots.iter().map(|change| ((change.account_key, change.slot_key), change.value)).eq(slots.into_iter()));
+    }
+}
+
+#[test]
+fn keys_compare_like_their_bytes_wherever_they_first_differ() {
+    let mut rng = Rng(78);
+    for _ in 0..4000 {
+        let left = rng.bytes32();
+        let mut right = left;
+        if rng.below(4) > 0 {
+            right[rng.below(32) as usize] ^= 1 << rng.below(8);
+            right[rng.below(32) as usize] ^= 1 << rng.below(8);
+        }
+        let (from, to) = (rng.below(33) as usize, rng.below(33) as usize);
+        let expected = left[..from].cmp(&right[..to]) as i32;
+        assert_eq!(crate::codec::compare(&left[..from], &right[..to]), expected);
+    }
+}
+
+#[test]
 fn prefetched_ranges_scan_without_blocking_misses() {
     let prefix = prefix(932);
     remove_files(prefix.as_slice());

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use keyed::Keyed;
 use u256::U256;
 
+use crate::approach::{GROUP, touch};
+use crate::changes::SlotChange;
 use crate::codec::{AccountValue, Locator, get_u64, key32, put_u64, wide_sum};
 use crate::io::{Error, io, path, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR};
@@ -146,6 +148,21 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
             file.write_chunk(&mut chunk)?;
         }
         Ok(count)
+    }
+
+    fn call(&self, hash: u64) {
+        touch(&self.heads[self.set_of(hash)]);
+    }
+
+    fn usher(&self, hash: u64) {
+        let set = self.set_of(hash);
+        let head = &self.heads[set];
+        let same = zero_bytes(head.tags ^ (tag_of(hash) as u64).wrapping_mul(LOW));
+        if same != 0 && head.generation == self.generation {
+            let entry = &self.entries[set * WAYS + (same.trailing_zeros() / 8) as usize];
+            touch(&entry.0);
+            touch(&entry.1);
+        }
     }
 
     fn get(&self, hash: u64, key: &K) -> Option<V> {
@@ -352,6 +369,19 @@ impl HotCache {
     pub fn put_account(&mut self, address: &[u8; 20], account: HotAccount) {
         let hash = self.account_hash(address);
         self.accounts.put(hash, address, account);
+    }
+
+    pub fn approach_slots(&self, changes: &[SlotChange]) {
+        let mut hashes = [0u64; GROUP];
+        for group in changes.chunks(GROUP) {
+            for (hash, change) in hashes.iter_mut().zip(group.iter()) {
+                *hash = self.slot_hash(&change.address, &change.slot);
+                self.slots.call(*hash);
+            }
+            for hash in hashes[..group.len()].iter() {
+                self.slots.usher(*hash);
+            }
+        }
     }
 
     pub fn slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Option<U256> {

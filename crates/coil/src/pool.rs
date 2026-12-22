@@ -1,5 +1,6 @@
 use crate::codec::{PAGE_SIZE, get_u64};
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
+use crate::approach::touch;
 use crate::page;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -896,6 +897,28 @@ impl Pool {
             Some(frame) if self.flags(frame) & VALID != 0 => Some(frame),
             _ => None,
         }
+    }
+
+    pub fn call(&self, page: u64) {
+        touch(&self.index.table[self.index.home(page)]);
+    }
+
+    pub fn usher(&self, page: u64) {
+        let frame = self.slot_at(self.index.home(page));
+        if frame == NO_FRAME {
+            return;
+        }
+        let frame = frame as usize;
+        touch(&self.index.page_of[frame]);
+        touch(&self.index.state[frame]);
+        let bytes = self.page(frame);
+        touch(&bytes[0]);
+        touch(&bytes[64]);
+        touch(&bytes[128]);
+    }
+
+    pub fn standing(&self, page: u64) -> Option<usize> {
+        self.valid_frame(page)
     }
 
     pub fn read_run(&mut self, first: u64, count: usize, out: &mut [u8]) -> Result<bool, Error> {

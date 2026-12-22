@@ -35,6 +35,8 @@ pub struct ChangeSet {
     sealed: bool,
     unhashed_accounts: Vec<usize>,
     unhashed_slots: Vec<usize>,
+    spare_accounts: Vec<AccountChange>,
+    spare_slots: Vec<SlotChange>,
 }
 
 fn ordering(order: i32) -> Ordering {
@@ -45,6 +47,30 @@ fn ordering(order: i32) -> Ordering {
     } else {
         Ordering::Equal
     }
+}
+
+fn head(key: &[u8; 32]) -> u64 {
+    u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]])
+}
+
+fn gather<T: Copy>(from: &[T], to: &mut Vec<T>, order: impl Iterator<Item = u32>, compared: impl Fn(&T, &T) -> i32) -> bool {
+    to.clear();
+    for index in order {
+        let change = &from[index as usize];
+        match to.last_mut() {
+            Some(last) => match compared(last, change) {
+                0 => *last = *change,
+                order if order > 0 => return false,
+                _ => to.push(*change),
+            },
+            None => to.push(*change),
+        }
+    }
+    true
+}
+
+fn account_order(left: &AccountChange, right: &AccountChange) -> i32 {
+    compare(left.key.as_slice(), right.key.as_slice())
 }
 
 fn slot_order(left: &SlotChange, right: &SlotChange) -> i32 {
@@ -65,6 +91,8 @@ impl ChangeSet {
             sealed: true,
             unhashed_accounts: Vec::new(),
             unhashed_slots: Vec::new(),
+            spare_accounts: Vec::new(),
+            spare_slots: Vec::new(),
         }
     }
 
@@ -127,11 +155,13 @@ impl ChangeSet {
             index = 0;
             while index < slots {
                 let change = &self.slots[self.unhashed_slots[index]];
-                inputs.push(change.address.as_slice());
+                if index == 0 || self.slots[self.unhashed_slots[index - 1]].address != change.address {
+                    inputs.push(change.address.as_slice());
+                }
                 inputs.push(change.slot.as_slice());
                 index += 1;
             }
-            keccak::keccak256_many(inputs.as_slice(), digests.as_mut_slice());
+            keccak::keccak256_many(inputs.as_slice(), &mut digests[..inputs.len()]);
         }
         let mut index = 0usize;
         while index < accounts {
@@ -139,10 +169,17 @@ impl ChangeSet {
             index += 1;
         }
         index = 0;
+        let mut at = accounts;
+        let mut owner = ([0u8; 20], [0u8; 32]);
         while index < slots {
             let change = &mut self.slots[self.unhashed_slots[index]];
-            change.account_key = digests[accounts + 2 * index];
-            change.slot_key = digests[accounts + 2 * index + 1];
+            if index == 0 || owner.0 != change.address {
+                owner = (change.address, digests[at]);
+                at += 1;
+            }
+            change.account_key = owner.1;
+            change.slot_key = digests[at];
+            at += 1;
             index += 1;
         }
         self.unhashed_accounts.clear();
@@ -272,32 +309,20 @@ impl ChangeSet {
             return;
         }
         self.hash_keys();
-        self.accounts.sort_by(|left, right| ordering(compare(left.key.as_slice(), right.key.as_slice())));
-        let mut kept = 0usize;
-        let mut index = 0usize;
-        while index < self.accounts.len() {
-            if kept > 0 && self.accounts[kept - 1].key == self.accounts[index].key {
-                self.accounts[kept - 1] = self.accounts[index];
-            } else {
-                self.accounts[kept] = self.accounts[index];
-                kept += 1;
-            }
-            index += 1;
+        let accounts = &self.accounts;
+        let mut order: Vec<(u64, u32)> = accounts.iter().enumerate().map(|(index, change)| (head(&change.key), index as u32)).collect();
+        order.sort_unstable();
+        while !gather(accounts, &mut self.spare_accounts, order.iter().map(|entry| entry.1), account_order) {
+            order.sort_unstable_by(|left, right| ordering(account_order(&accounts[left.1 as usize], &accounts[right.1 as usize])).then(left.1.cmp(&right.1)));
         }
-        self.accounts.truncate(kept);
-        self.slots.sort_by(|left, right| ordering(slot_order(left, right)));
-        kept = 0;
-        index = 0;
-        while index < self.slots.len() {
-            if kept > 0 && slot_order(&self.slots[kept - 1], &self.slots[index]) == 0 {
-                self.slots[kept - 1] = self.slots[index];
-            } else {
-                self.slots[kept] = self.slots[index];
-                kept += 1;
-            }
-            index += 1;
+        std::mem::swap(&mut self.accounts, &mut self.spare_accounts);
+        let slots = &self.slots;
+        let mut order: Vec<(u64, u64, u32)> = slots.iter().enumerate().map(|(index, change)| (head(&change.account_key), head(&change.slot_key), index as u32)).collect();
+        order.sort_unstable();
+        while !gather(slots, &mut self.spare_slots, order.iter().map(|entry| entry.2), slot_order) {
+            order.sort_unstable_by(|left, right| ordering(slot_order(&slots[left.2 as usize], &slots[right.2 as usize])).then(left.2.cmp(&right.2)));
         }
-        self.slots.truncate(kept);
+        std::mem::swap(&mut self.slots, &mut self.spare_slots);
         self.sealed = true;
     }
 }
