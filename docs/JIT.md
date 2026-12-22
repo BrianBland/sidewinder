@@ -31,7 +31,7 @@ Files: `crates/evm/src/analysis.rs`, `interpreter.rs`, `types.rs` (`Bytecode::an
 | `forge` | the runtime: code memory, counters, the jump into compiled code, host functions called from it | no (UNPROVED.md) |
 | `evm::Desk` | what a host function may do with the running frame (storage, memory growth, hashing, logs), in safe code | yes |
 
-`NativeSet::{COMPILES, ready, fly}` is the interface the interpreter sees. `forge::Compiled { inner, engine }` wraps any set of native contracts and adds the JIT to it.
+`NativeSet::{COMPILES, ready, fly}` is the interface the interpreter sees. `forge::Compiled { inner, engine }` wraps any set of native contracts and adds the JIT to it. `ready` returns the contract's handle and `fly` is given that same handle. The slot in the shared code image can be written by another thread between the two calls, so it is read once. If `fly` still declines, the interpreter charges for the block itself.
 
 ### Unit of compilation: a trace
 - A trace starts at a cell and follows the code: falls through, takes a static JUMP by inlining the target, and at a JUMPI continues along the side that has been visited more. It ends at a jump whose target is not known, at an operation left to the interpreter, at a block it already contains, or at a size limit.

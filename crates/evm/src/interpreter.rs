@@ -385,33 +385,33 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
         blocks,
         clz: spec.eip7939_clz,
     };
+    let mut handle: u32 = 0;
     let mut flying: u32 = 0;
     let mut resuming: u32 = 0;
     let mut opening = true;
     loop {
         if N::COMPILES && resuming != 0 {
-            if natives.ready(&script, resuming) {
-                flying = resuming;
-            }
+            handle = natives.ready(&script, resuming);
+            flying = resuming;
             resuming = 0;
         }
+        let owing = opening;
         if opening {
             opening = false;
             if compiled {
                 if let Some(rank) = blocks.rank(pc) {
-                    if natives.ready(&script, rank + 1) {
-                        flying = rank + 1;
-                    }
+                    handle = natives.ready(&script, rank + 1);
+                    flying = rank + 1;
                 }
             }
-            if flying == 0 {
+            if handle == 0 {
                 enter_at!(gas, sp, pc, blocks);
             }
         }
-        if N::COMPILES && flying != 0 {
-            let flight = Flight { handle: script.handle.load(Ordering::Relaxed), cell: flying, sp, stack: &mut *stack };
+        if N::COMPILES && handle != 0 {
+            let flight = Flight { handle, cell: flying, sp, stack: &mut *stack };
             let mut desk = Desk { journal: &mut *journal, frame: &mut *frame, memory: &mut *memory, return_data, env, gas, out: U256::ZERO };
-            flying = 0;
+            handle = 0;
             if let Some(landing) = natives.fly(flight, &mut desk) {
                 pc = landing.pc;
                 sp = landing.sp;
@@ -427,6 +427,8 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                     Touch::BadJump => return Step::Halt(HaltReason::InvalidJump),
                     Touch::Broke => return Step::Halt(HaltReason::OutOfGas),
                 }
+            } else if owing {
+                enter_at!(gas, sp, pc, blocks);
             }
         }
         let op = code[pc];

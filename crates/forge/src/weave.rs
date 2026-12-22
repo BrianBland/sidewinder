@@ -611,7 +611,7 @@ pub fn program<C: Choice>(source: &mut C) -> Vec<u8> {
 
 const CALLER: Address = [0x11; 20];
 
-fn world(programs: &[Vec<u8>]) -> InMemoryDb {
+pub fn world(programs: &[Vec<u8>]) -> InMemoryDb {
     let mut db = InMemoryDb::new();
     db.set_account(&CALLER, U256::from_u64(1 << 40), 1);
     for (index, code) in programs.iter().enumerate() {
@@ -644,13 +644,13 @@ fn same_logs(left: &[Log], right: &[Log]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.address == b.address && a.topics() == b.topics() && a.data == b.data)
 }
 
-struct Seen {
-    text: String,
-    logs: Vec<Log>,
-    left: u64,
+pub struct Seen {
+    pub text: String,
+    pub logs: Vec<Log>,
+    pub left: u64,
 }
 
-fn perform<D: Database, N: NativeSet>(db: D, natives: &N, spec: Spec, input: &[u8], gas_limit: u64) -> (Seen, D) {
+pub fn perform<D: Database, N: NativeSet>(db: D, natives: &N, spec: Spec, input: &[u8], gas_limit: u64) -> (Seen, D) {
     let mut machine = Machine::new(spec);
     let mut journal = Journal::new(db);
     let message = Message { caller: CALLER, to: Some([0xc0; 20]), value: U256::from_u64(5), input, gas_limit };

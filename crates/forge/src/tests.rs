@@ -1,5 +1,14 @@
-use crate::weave::{agree, contest, Dice, Scene};
-use crate::Engine;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Barrier;
+
+use evm::{
+    Address, Bytecode, Database, Desk, Env, Flight, FrozenCode, InMemoryDb, Journal, Landing, NativeCall, NativeSet, NoNatives,
+    PrecompileResult, Script, Spec, B256,
+};
+
+use crate::weave::{agree, contest, perform, scene, world, Dice, Scene};
+use crate::{Compiled, Engine};
 
 fn engine(threshold: u16) -> &'static Engine {
     Box::leak(Box::new(Engine::new(192 << 20, threshold).unwrap()))
@@ -92,4 +101,81 @@ fn code_memory_goes_only_to_contracts_that_get_hot() {
         agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), hot);
     }
     assert!(hot.tally().furnished > 0 && hot.tally().used > fresh);
+}
+
+struct Forgetful(Compiled<NoNatives>);
+
+impl NativeSet for Forgetful {
+    const COMPILES: bool = true;
+
+    fn ready(&self, script: &Script, cell: u32) -> u32 {
+        let ready = self.0.ready(script, cell);
+        script.handle.store(0, Ordering::Relaxed);
+        ready
+    }
+
+    fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
+        self.0.fly(flight, desk)
+    }
+
+    fn contains(&self, address: &Address) -> bool {
+        self.0.contains(address)
+    }
+
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> PrecompileResult {
+        self.0.run(journal, env, spec, call, input)
+    }
+}
+
+#[test]
+fn losing_a_handle_between_check_and_entry_changes_nothing() {
+    let natives = Forgetful(Compiled { inner: NoNatives, engine: Some(engine(1)) });
+    for seed in 0..200u64 {
+        let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
+        for limit in scene.limits.iter() {
+            let plain = perform(world(&scene.programs), &NoNatives, scene.spec, &scene.input, *limit).0;
+            let fast = perform(world(&scene.programs), &natives, scene.spec, &scene.input, *limit).0;
+            assert_eq!(plain.text, fast.text, "seed {seed}");
+        }
+    }
+}
+
+fn frozen(db: &InMemoryDb) -> Vec<(B256, FrozenCode)> {
+    db.codes.iter().map(|(hash, code)| (*hash, Bytecode::new(code.bytes()).freeze())).collect()
+}
+
+#[test]
+fn threads_meeting_a_code_object_for_the_first_time_agree() {
+    const LANES: usize = 6;
+    let natives = Compiled { inner: NoNatives, engine: Some(engine(2)) };
+    let scenes: Vec<Scene> = (0..24u64).map(|seed| scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)))).collect();
+    let expected: Vec<String> = scenes
+        .iter()
+        .map(|scene| perform(world(&scene.programs), &NoNatives, scene.spec, &scene.input, scene.limits[0]).0.text)
+        .collect();
+    let shared: Vec<Vec<(B256, FrozenCode)>> = (0..2400).map(|round| frozen(&world(&scenes[round % scenes.len()].programs))).collect();
+    let gate = Barrier::new(LANES);
+    let wrong: usize = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..LANES)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut wrong = 0;
+                    for (round, codes) in shared.iter().enumerate() {
+                        let at = round % scenes.len();
+                        let scene = &scenes[at];
+                        let mut db = world(&scene.programs);
+                        for (hash, code) in codes {
+                            db.codes.insert(*hash, Rc::new(Bytecode::thaw(code)));
+                        }
+                        gate.wait();
+                        let seen = perform(db, &natives, scene.spec, &scene.input, scene.limits[0]).0;
+                        wrong += (seen.text != expected[at]) as usize;
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        lanes.into_iter().map(|lane| lane.join().unwrap()).sum()
+    });
+    assert_eq!(wrong, 0);
 }

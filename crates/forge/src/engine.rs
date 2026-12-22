@@ -240,27 +240,34 @@ impl Engine {
     }
 
     #[inline]
-    pub fn ready(&self, script: &Script, cell: u32) -> bool {
+    pub fn ready(&self, script: &Script, cell: u32) -> u32 {
         let mut handle = script.handle.load(Ordering::Relaxed);
         if handle == 0 {
             handle = self.register(script);
+            if handle == 0 {
+                return 0;
+            }
             script.handle.store(handle, Ordering::Relaxed);
         }
         let contract = match self.contract(handle) {
             Some(contract) => contract,
-            None => return false,
+            None => return 0,
         };
         let cells = contract.cells.load(Ordering::Acquire);
         if cells != 0 && self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss {
-            return true;
+            return handle;
         }
         let heat = &contract.heat[cell as usize];
         let seen = heat.load(Ordering::Relaxed);
         if seen == u16::MAX {
-            return false;
+            return 0;
         }
         heat.store(seen + 1, Ordering::Relaxed);
-        seen + 1 >= self.threshold && self.build(handle, contract, cell)
+        if seen + 1 >= self.threshold && self.build(handle, contract, cell) {
+            handle
+        } else {
+            0
+        }
     }
 
     fn start_of(contract: &Contract, made: &[u32], cell: u32) -> Option<usize> {

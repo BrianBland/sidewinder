@@ -117,7 +117,7 @@ impl<'a, N: NativeSet> NativeSet for SharedLane<'a, N> {
     const COMPILES: bool = N::COMPILES;
 
     #[inline]
-    fn ready(&self, script: &Script, cell: u32) -> bool {
+    fn ready(&self, script: &Script, cell: u32) -> u32 {
         self.natives.ready(script, cell)
     }
 
@@ -182,7 +182,7 @@ impl<N: NativeSet> NativeSet for OwnedNatives<N> {
     const COMPILES: bool = N::COMPILES;
 
     #[inline]
-    fn ready(&self, script: &Script, cell: u32) -> bool {
+    fn ready(&self, script: &Script, cell: u32) -> u32 {
         self.natives.ready(script, cell)
     }
 

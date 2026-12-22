@@ -42,8 +42,8 @@ pub struct NativeCall {
 
 pub trait NativeSet {
     const COMPILES: bool = false;
-    fn ready(&self, _script: &Script, _cell: u32) -> bool {
-        false
+    fn ready(&self, _script: &Script, _cell: u32) -> u32 {
+        0
     }
     fn fly<D: Database>(&self, _flight: Flight, _desk: &mut Desk<D>) -> Option<Landing> {
         None

@@ -32,10 +32,10 @@ impl<N: NativeSet> NativeSet for Compiled<N> {
     const COMPILES: bool = true;
 
     #[inline]
-    fn ready(&self, script: &Script, cell: u32) -> bool {
+    fn ready(&self, script: &Script, cell: u32) -> u32 {
         match self.engine {
             Some(engine) => engine.ready(script, cell),
-            None => false,
+            None => 0,
         }
     }
 
