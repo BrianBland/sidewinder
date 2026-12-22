@@ -16,7 +16,7 @@ use coil::{AccountValue, ChangeSet, Frontier, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
-use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
+use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::PageBacking;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
 use u256::U256;
@@ -73,6 +73,24 @@ fn open_file(prefix: &[u8], suffix: &[u8], flags: i64) -> Result<i32, Error> {
     os(sys::file::openat(AT_FDCWD, name.as_slice(), flags | O_CLOEXEC, 0o644))
 }
 
+fn open_existing(prefix: &[u8], suffix: &[u8]) -> Result<Option<i32>, Error> {
+    match open_file(prefix, suffix, O_RDONLY) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Error::Store(coil::Error::Io(ENOENT))) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn exists(prefix: &[u8], suffix: &[u8]) -> Result<bool, Error> {
+    match open_existing(prefix, suffix)? {
+        Some(fd) => {
+            let _ = sys::file::close(fd);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 fn replace_file(prefix: &[u8], suffix: &[u8], data: &[u8]) -> Result<(), Error> {
     let fd = open_file(prefix, suffix, O_RDWR | O_CREAT)?;
     let mut result = os(sys::file::ftruncate(fd, 0));
@@ -87,9 +105,9 @@ fn replace_file(prefix: &[u8], suffix: &[u8], data: &[u8]) -> Result<(), Error> 
 }
 
 fn read_file(prefix: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    let fd = match open_file(prefix, suffix, O_RDONLY) {
-        Ok(fd) => fd,
-        Err(_) => return Ok(None),
+    let fd = match open_existing(prefix, suffix)? {
+        Some(fd) => fd,
+        None => return Ok(None),
     };
     let len = match sysraw::file::size(fd) {
         Ok(len) => len as usize,
@@ -2124,14 +2142,7 @@ impl RootState {
 
     fn persist_image(&mut self, prefix: &[u8]) -> Result<PersistJob, Error> {
         RootState::redo_journal(prefix)?;
-        let has_state = match open_file(prefix, b".fstate".as_slice(), O_RDONLY) {
-            Ok(fd) => {
-                let _ = sys::file::close(fd);
-                true
-            }
-            Err(_) => false,
-        };
-        if !has_state {
+        if !exists(prefix, b".fstate".as_slice())? {
             let frontier_sum = self.core.frontier.seal_all();
             let fd = open_file(prefix, b".fpages".as_slice(), O_RDWR | O_CREAT)?;
             let mut result = os(sys::file::ftruncate(fd, 0));
@@ -2144,8 +2155,15 @@ impl RootState {
             let _ = sys::file::close(fd);
             result?;
             let side = self.sidecar(Some(frontier_sum));
-            replace_file(prefix, b".fstate".as_slice(), side.as_slice())?;
-            return Ok(PersistJob { prefix: prefix.to_vec(), image: Vec::new(), pages: self.core.frontier.pages_in_use() });
+            let mut image = Vec::new();
+            image.resize(JOURNAL_HEADER, 0u8);
+            image.extend_from_slice(side.as_slice());
+            put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
+            put_u64(image.as_mut_slice(), 8, self.block);
+            put_u64(image.as_mut_slice(), 24, side.len() as u64);
+            let sum = journal_sum(&image[0..JOURNAL_HEADER], &[], side.as_slice(), 0);
+            put_u64(image.as_mut_slice(), 32, sum);
+            return Ok(PersistJob { prefix: prefix.to_vec(), image, pages: self.core.frontier.pages_in_use() });
         }
         let pages = self.core.frontier.take_touched();
         let page = coil::frontier::PAGE;
@@ -2207,21 +2225,15 @@ impl RootState {
         self.core.frontier.pages_in_use()
     }
 
-    pub fn has_persisted(prefix: &[u8]) -> bool {
-        match open_file(prefix, b".fstate".as_slice(), O_RDONLY) {
-            Ok(fd) => {
-                let _ = sys::file::close(fd);
-                true
-            }
-            Err(_) => false,
-        }
+    pub fn has_persisted(prefix: &[u8]) -> Result<bool, Error> {
+        RootState::redo_journal(prefix)?;
+        exists(prefix, b".fstate".as_slice())
     }
 
     pub fn persisted_block(prefix: &[u8]) -> Result<Option<u64>, Error> {
-        if !RootState::has_persisted(prefix) {
+        if !RootState::has_persisted(prefix)? {
             return Ok(None);
         }
-        RootState::redo_journal(prefix)?;
         match read_file(prefix, b".fstate".as_slice())? {
             Some(bytes) if bytes.len() >= SIDECAR_FIXED && get_u64(bytes.as_slice(), 0) == SIDECAR2_MAGIC => {
                 Ok(Some(get_u64(bytes.as_slice(), 8)))

@@ -586,7 +586,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
     root_config.root_lanes = root_lanes;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
-    let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes());
+    let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes()).expect("rootd persisted state");
     let manifest: Vec<u64> = if persist.is_empty() {
         Vec::new()
     } else {

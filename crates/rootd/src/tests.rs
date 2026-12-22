@@ -995,6 +995,38 @@ fn frontier_steps_back_over_blocks_the_store_still_holds() {
 }
 
 #[test]
+fn a_first_persist_cut_short_leaves_nothing_or_all_of_it() {
+    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
+    harness.block(4000, 0, 0, 0, 60, 0);
+    let saved = prefix(91);
+    remove_files(saved.as_slice());
+    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+    drop(job);
+    let mut twin = Harness::new(92, 0x51de_0900, 1, 1);
+    twin.block(4000, 0, 0, 0, 60, 0);
+    twin.state.persist_interrupted(saved.as_slice(), 3).unwrap();
+    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+    twin.finish();
+    harness.state.persist_interrupted(saved.as_slice(), 1).unwrap();
+    let torn = path(saved.as_slice(), b".fstate".as_slice());
+    let fd = sys::file::openat(AT_FDCWD, torn.as_slice(), O_RDWR | sys::numbers::O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    sys::file::pwrite(fd, &[7u8; 100], 0).unwrap();
+    sys::file::close(fd).unwrap();
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.state.block())));
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == harness.state.root());
+    remove_files(saved.as_slice());
+    assert!(RootState::has_persisted([saved.as_slice(), b"/no-directory".as_slice()].concat().as_slice()) == Ok(false));
+    let blocker = path(saved.as_slice(), b"".as_slice());
+    let fd = sys::file::openat(AT_FDCWD, blocker.as_slice(), O_RDWR | sys::numbers::O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    sys::file::close(fd).unwrap();
+    assert!(RootState::has_persisted([saved.as_slice(), b"/under-a-file".as_slice()].concat().as_slice()).is_err());
+    sys::file::unlinkat(AT_FDCWD, blocker.as_slice(), 0).unwrap();
+    harness.finish();
+}
+
+#[test]
 fn torn_journal_resumes_at_the_previous_persist() {
     let mut harness = Harness::new(74, 0x51de_0740, 1, 1);
     let saved = prefix(75);
