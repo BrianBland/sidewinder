@@ -1991,6 +1991,11 @@ impl<'r> Engine<'r> {
 
     pub fn background(&mut self) {
         self.finish_deferred();
+        if self.open.is_none() && self.run.relaid.waiting() > 0 {
+            if let Err(reason) = crate::relaid_step(self.run, crate::RELAID_IDLE_SLOTS) {
+                println!("E\trelaid\t{}", reason);
+            }
+        }
     }
 }
 

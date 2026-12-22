@@ -15,7 +15,7 @@ use crate::io::{
 use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
-use crate::segment::{self, ExtentWriter, Probe, Segment, Spill};
+use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
 use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
@@ -30,6 +30,8 @@ pub const DEMOTE_SLOTS: u64 = 16;
 pub const EXTENT_GROW_SLOTS: u64 = 64;
 pub const EXTENT_SHRINK_SLOTS: u64 = 12;
 pub const EXTENT_TARGET_SLOTS: u64 = 40;
+const POOLED_BITS: u8 = 12;
+const POOLED_SHARE: u64 = 64;
 pub const GLOBAL_GROW_BYTES: u64 = 2600;
 pub const GLOBAL_TARGET_BYTES: u64 = 1500;
 pub const MAX_BITS: u8 = 40;
@@ -1846,6 +1848,17 @@ impl Store {
         self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
     }
 
+    pub fn prefetch_changes(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
+        changes.seal();
+        for change in changes.accounts.iter() {
+            self.prefetch_account(&change.key)?;
+        }
+        for change in changes.slots.iter() {
+            self.prefetch_slot(&change.account_key, &change.slot_key)?;
+        }
+        Ok(())
+    }
+
     fn range_pages(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Error> {
         let target = match account_key {
             None => self.accounts,
@@ -2181,6 +2194,57 @@ impl Store {
         Ok(())
     }
 
+    fn pooled(&self, bits: u8) -> bool {
+        bits <= POOLED_BITS && (1u64 << bits) * POOLED_SHARE <= self.pool.frames() as u64
+    }
+
+    fn lay(&mut self, bits: u8, lsn: u64) -> Result<Segment, Error> {
+        let mut at = 0usize;
+        if self.pooled(bits) {
+            let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, bits, lsn);
+            while at < self.merged.len() {
+                let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
+                builder.push(&mut self.pool, &mut self.alloc, &key32(key), value)?;
+                at = next;
+            }
+            return builder.finish(&mut self.pool);
+        }
+        let scratch = unsafe { self.scratch.as_mut_slice() };
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, bits, lsn, scratch.len());
+        while at < self.merged.len() {
+            let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
+            if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
+                self.absorb(&writer)?;
+                return Err(error);
+            }
+            at = next;
+        }
+        let finished = writer.finish(scratch);
+        self.absorb(&writer)?;
+        let extent = finished?;
+        self.pool.stats.direct_writes += writer.written_pages;
+        self.pool.stats.overflow_pages += writer.overflow_pages;
+        self.pages_unsynced = true;
+        Ok(extent)
+    }
+
+    fn relay(&mut self, old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
+        if !self.pooled(bits) {
+            return Ok(self.rebuild(old, bits, lsn)?.0);
+        }
+        self.merged.clear();
+        self.overflow.clear();
+        let merged = &mut self.merged;
+        segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
+            blob_push(merged, key.as_slice(), value);
+            true
+        })?;
+        let fresh = self.lay(bits, lsn)?;
+        self.pool.stats.rebuilds += 1;
+        self.release(old)?;
+        Ok(fresh)
+    }
+
     fn rebuild(&mut self, old: Segment, bits: u8, lsn: u64) -> Result<(Segment, u64), Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), old.kind, bits, lsn, scratch.len());
@@ -2282,7 +2346,7 @@ impl Store {
             if count > EXTENT_GROW_SLOTS * buckets || (extent.bits > 0 && count < EXTENT_SHRINK_SLOTS * buckets) {
                 let bits = ideal_bits(count);
                 if bits != extent.bits {
-                    extent = self.rebuild(extent, bits, lsn)?.0;
+                    extent = self.relay(extent, bits, lsn)?;
                 }
             }
             return Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count });
@@ -2308,24 +2372,7 @@ impl Store {
             self.small_store(account_key, lsn)?;
             return Ok(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 });
         }
-        let scratch = unsafe { self.scratch.as_mut_slice() };
-        let bits = ideal_bits(count as u64);
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, bits, lsn, scratch.len());
-        let mut at = 0usize;
-        while at < self.merged.len() {
-            let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
-            if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
-                self.absorb(&writer)?;
-                return Err(error);
-            }
-            at = next;
-        }
-        let finished = writer.finish(scratch);
-        self.absorb(&writer)?;
-        let extent = finished?;
-        self.pool.stats.direct_writes += writer.written_pages;
-        self.pool.stats.overflow_pages += writer.overflow_pages;
-        self.pages_unsynced = true;
+        let extent = self.lay(ideal_bits(count as u64), lsn)?;
         if locator.kind == LOCATOR_SMALL {
             self.small_drop(account_key, lsn)?;
         }
@@ -2480,12 +2527,19 @@ impl Store {
 
     fn commit_inner(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
         self.settle_late();
+        while self.pending.len() > 0 {
+            self.prefetch_poll(true)?;
+        }
+        let began = sys::time::monotonic_nanos();
         let expanded = self.build_record(block, changes, out)?;
         let lsn = self.lsn + 1;
         record::finish(out, KIND_APPLY, lsn);
         self.poisoned = true;
         let (seq, offset) = self.append(out.as_slice())?;
+        let recorded = sys::time::monotonic_nanos();
         self.apply_record(out.as_slice(), lsn)?;
+        self.pool.stats.record_nanos += recorded - began;
+        self.pool.stats.apply_nanos += sys::time::monotonic_nanos() - recorded;
         self.adopt(out.as_slice());
         self.undo_push(UndoEntry { seq, offset });
         let mut plain = !expanded;

@@ -2432,6 +2432,162 @@ fn relaid_lists_exactly_the_accounts_whose_storage_layout_changed() {
 }
 
 #[test]
+fn storage_that_outgrows_its_place_moves_without_waiting_for_the_disk() {
+    let path = prefix(1010);
+    remove_files(path.as_slice());
+    let mut rng = Rng(1010);
+    let mut config = small_config();
+    config.pool_pages = 2048;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    store.checkpoint().unwrap();
+    let empty = store.allocated_pages();
+    let address = rng.bytes32();
+    let value = random_account(&mut rng, true);
+    let mut model: BTreeMap<[u8; 32], U256> = BTreeMap::new();
+    let mut changes = ChangeSet::new();
+    let mut number = 0u64;
+    let mut moved = 0u64;
+    let mut overflowed = 0u64;
+    while number < 90 {
+        number += 1;
+        changes.clear();
+        changes.set_account_hashed(&address, &value);
+        if number <= 45 {
+            for index in 0..36u64 {
+                let mut slot = rng.bytes32();
+                if index % 2 == 0 {
+                    slot[0] = 0;
+                }
+                let word = U256([rng.next(), rng.next(), rng.next(), rng.next() | 1]);
+                changes.set_slot_hashed(&address, &slot, word);
+                model.insert(slot, word);
+            }
+        } else {
+            let gone: Vec<[u8; 32]> = model.keys().copied().filter(|_| rng.next() % 45 < 4).collect();
+            for slot in gone.iter() {
+                changes.set_slot_hashed(&address, slot, U256::ZERO);
+                model.remove(slot);
+            }
+        }
+        let before = store.stats();
+        store.commit(&block_info(number), &mut changes).unwrap();
+        let mut found = Vec::new();
+        store
+            .scan_storage(&address, &[0u8; 32], None, |slot, word| {
+                found.push((*slot, word));
+                true
+            })
+            .unwrap();
+        let after = store.stats();
+        assert_eq!(after.direct_writes, before.direct_writes);
+        assert!(after.page_reads <= before.page_reads + 1);
+        assert!(found.iter().map(|(slot, word)| (slot, word)).eq(model.iter()));
+        moved += after.rebuilds - before.rebuilds;
+        overflowed += after.overflow_pages - before.overflow_pages;
+        if number % 10 == 0 {
+            if number % 20 == 0 {
+                store.checkpoint().unwrap();
+            }
+            drop(store);
+            let mut config = small_config();
+            config.pool_pages = 2048;
+            store = Store::open(path.as_slice(), config).unwrap();
+            for (slot, word) in model.iter() {
+                assert_eq!(store.storage_hashed(&address, slot).unwrap(), *word);
+            }
+            store.scan_storage(&address, &[0u8; 32], None, |_, _| true).unwrap();
+        }
+    }
+    assert!(moved > 5 && overflowed > 10, "{moved} {overflowed}");
+    changes.clear();
+    changes.set_account_hashed(&address, &value);
+    for slot in model.keys() {
+        changes.set_slot_hashed(&address, slot, U256::ZERO);
+    }
+    store.commit(&block_info(91), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.allocated_pages(), empty);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
+fn an_extent_whose_last_buckets_are_empty_answers_for_them() {
+    let path = prefix(1013);
+    remove_files(path.as_slice());
+    let mut rng = Rng(1013);
+    let mut config = small_config();
+    config.pool_pages = 2048;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    let address = rng.bytes32();
+    let value = random_account(&mut rng, true);
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&address, &value);
+    for _ in 0..300 {
+        let mut slot = rng.bytes32();
+        slot[0] &= 0x1f;
+        changes.set_slot_hashed(&address, &slot, U256::ONE);
+    }
+    let written = store.stats().direct_writes;
+    store.commit(&block_info(1), &mut changes).unwrap();
+    assert_eq!(store.stats().direct_writes, written);
+    let last = [0xffu8; 32];
+    assert_eq!(store.storage_hashed(&address, &last).unwrap(), U256::ZERO);
+    changes.clear();
+    changes.set_account_hashed(&address, &value);
+    changes.set_slot_hashed(&address, &last, U256::ONE);
+    store.commit(&block_info(2), &mut changes).unwrap();
+    assert_eq!(store.storage_hashed(&address, &last).unwrap(), U256::ONE);
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
+fn a_commit_finds_every_page_it_changes_once_they_were_asked_for() {
+    let path = prefix(1011);
+    remove_files(path.as_slice());
+    let mut rng = Rng(1011);
+    let mut config = small_config();
+    config.account_bits = 6;
+    config.pool_pages = 512;
+    let mut store = Store::create(path.as_slice(), config).unwrap();
+    let value = random_account(&mut rng, true);
+    let accounts: Vec<[u8; 32]> = (0..60).map(|_| rng.bytes32()).collect();
+    let mut changes = ChangeSet::new();
+    for (index, account) in accounts.iter().enumerate() {
+        changes.set_account_hashed(account, &value);
+        for _ in 0..if index % 6 == 0 { 150 } else { 5 } {
+            changes.set_slot_hashed(account, &rng.bytes32(), U256::ONE);
+        }
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    for (number, warm) in [(2, false), (3, true)] {
+        let mut store = Store::open(path.as_slice(), config).unwrap();
+        changes.clear();
+        for account in accounts.iter().take(13) {
+            changes.set_slot_hashed(account, &rng.bytes32(), U256::ONE);
+        }
+        for account in accounts.iter().take(13).chain(accounts.iter().skip(40)) {
+            if warm {
+                store.account_hashed(account).unwrap();
+            }
+            changes.set_account_hashed(account, &random_account(&mut rng, true));
+        }
+        store.prefetch_changes(&mut changes).unwrap();
+        while store.prefetch_poll(true).unwrap() > 0 {}
+        let before = store.stats();
+        assert!(before.page_reads > 3);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        let after = store.stats();
+        assert_eq!((after.page_misses, after.page_waits), (before.page_misses, before.page_waits));
+        store.checkpoint().unwrap();
+    }
+    remove_files(path.as_slice());
+}
+
+#[test]
 fn prefetched_ranges_scan_without_blocking_misses() {
     let prefix = prefix(932);
     remove_files(prefix.as_slice());

@@ -474,6 +474,7 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     let mut model = Model { accounts: BTreeMap::new() };
     let mut seed = 0x7e1a1du64;
     let mut relaid_total = 0usize;
+    let mut check = crate::RelaidCheck::new();
     let mut number = 1u64;
     while number <= 160 {
         let mut accounts = Vec::new();
@@ -511,9 +512,16 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         let (relaid, _) = store.take_relaid();
         relaid_total += relaid.len();
         assert!(matches!(crate::verify_storage_roots(&mut store, relaid.as_slice()), Ok(Ok(_))));
+        check.add(relaid.as_slice());
+        assert!(matches!(check.step(&mut store, 5), Ok(None)));
         number += 1;
     }
     assert!(relaid_total > 12);
+    assert!(check.waiting() > 0 && check.accounts > 0);
+    while check.waiting() > 0 {
+        assert!(matches!(check.step(&mut store, 7), Ok(None)));
+    }
+    assert_eq!(check.accounts, relaid_total as u64);
     let all: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
     let mut slots = 0u64;
     for (_, (_, storage)) in model.accounts.iter() {
@@ -535,6 +543,16 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         }
         _ => panic!("corrupted storage verified"),
     }
+    check.add(&[key]);
+    let mut steps = 0u64;
+    let mismatch = loop {
+        steps += 1;
+        if let Some(mismatch) = check.step(&mut store, 1).unwrap() {
+            break mismatch;
+        }
+    };
+    assert!(mismatch.stored == roots_of(&model, &victim) && mismatch.computed != mismatch.stored);
+    assert!(steps >= mismatch.slots && check.waiting() == 0);
     drop(store);
     remove_files(prefix.as_slice());
 }

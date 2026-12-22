@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use coil::{Error, Store, EMPTY_STORAGE_ROOT};
 use trie::HashBuilder;
 use u256::U256;
@@ -40,6 +42,91 @@ pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key
         return Err(Error::Corrupt(0x5c));
     }
     Ok((if slots == 0 { EMPTY_STORAGE_ROOT } else { builder.root() }, slots))
+}
+
+pub struct RelaidCheck {
+    due: VecDeque<[u8; 32]>,
+    builder: HashBuilder,
+    leaf: Vec<u8>,
+    begun: Option<(u64, [u8; 32], u64)>,
+    pub accounts: u64,
+    pub slots: u64,
+}
+
+impl RelaidCheck {
+    pub fn new() -> RelaidCheck {
+        RelaidCheck { due: VecDeque::new(), builder: HashBuilder::new(), leaf: Vec::with_capacity(34), begun: None, accounts: 0, slots: 0 }
+    }
+
+    pub fn add(&mut self, keys: &[[u8; 32]]) {
+        self.due.extend(keys.iter().copied());
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.due.len()
+    }
+
+    pub fn step(&mut self, store: &mut Store, limit: u64) -> Result<Option<StorageMismatch>, Error> {
+        let mut left = limit;
+        while left > 0 {
+            let key = match self.due.front() {
+                Some(key) => *key,
+                None => return Ok(None),
+            };
+            let lsn = store.lsn();
+            let (from, before) = match self.begun {
+                Some((seen, from, before)) if seen == lsn => (from, before),
+                _ => {
+                    self.builder.reset();
+                    ([0u8; 32], 0)
+                }
+            };
+            let (builder, leaf) = (&mut self.builder, &mut self.leaf);
+            let mut slots = before;
+            let mut resume: Option<[u8; 32]> = None;
+            let mut failed = false;
+            let scanned = store.scan_storage(&key, &from, None, |slot, value| {
+                if left == 0 {
+                    resume = Some(*slot);
+                    return false;
+                }
+                left -= 1;
+                if value.is_zero() {
+                    return true;
+                }
+                slot_leaf(leaf, &value);
+                failed = builder.add_leaf(slot.as_slice(), leaf.as_slice()).is_err();
+                slots += 1;
+                !failed
+            });
+            self.begun = None;
+            match scanned {
+                Ok(()) if failed => return Err(Error::Corrupt(0x5c)),
+                Ok(()) => {}
+                Err(Error::PoolFull) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            if let Some(next) = resume {
+                self.begun = Some((lsn, next, slots));
+                return Ok(None);
+            }
+            left = left.saturating_sub(1);
+            let computed = if slots == 0 { EMPTY_STORAGE_ROOT } else { self.builder.root() };
+            let stored = match store.account_hashed(&key) {
+                Ok(Some(value)) => value.storage_root,
+                Ok(None) => EMPTY_STORAGE_ROOT,
+                Err(Error::PoolFull) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            self.due.pop_front();
+            self.accounts += 1;
+            self.slots += slots;
+            if computed != stored {
+                return Ok(Some(StorageMismatch { account_key: key, stored, computed, slots }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub fn verify_storage_roots(store: &mut Store, keys: &[[u8; 32]]) -> Result<Result<u64, StorageMismatch>, Error> {

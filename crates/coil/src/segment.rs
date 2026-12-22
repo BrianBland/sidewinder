@@ -358,6 +358,60 @@ pub fn scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
     Ok(true)
 }
 
+pub struct ExtentBuilder {
+    segment: Segment,
+    lsn: u64,
+    opened: u64,
+    frame: usize,
+}
+
+impl ExtentBuilder {
+    pub fn begin(allocator: &mut Allocator, kind: u8, bits: u8, lsn: u64) -> ExtentBuilder {
+        ExtentBuilder { segment: Segment { base: allocator.alloc(bits), bits, kind }, lsn, opened: 0, frame: 0 }
+    }
+
+    fn open(&mut self, pool: &mut Pool, id: u64) -> Result<(), Error> {
+        self.frame = pool.create(id)?;
+        let bytes = pool.raw_mut(self.frame);
+        page::init(bytes, self.segment.kind, self.segment.skip(), id);
+        page::set_lsn(bytes, self.lsn);
+        Ok(())
+    }
+
+    pub fn push(&mut self, pool: &mut Pool, allocator: &mut Allocator, key: &[u8; 32], value: &[u8]) -> Result<(), Error> {
+        let bucket = self.segment.bucket(key);
+        if bucket + 1 < self.opened {
+            return Err(Error::Corrupt(CORRUPT_SEGMENT));
+        }
+        while self.opened <= bucket {
+            self.open(pool, self.segment.base + self.opened)?;
+            self.opened += 1;
+        }
+        let suffix = &key[self.segment.skip()..32];
+        let bytes = pool.raw_mut(self.frame);
+        let position = page::count(bytes);
+        if page::insert(bytes, position, suffix, value) {
+            return Ok(());
+        }
+        let fresh = allocator.alloc(0);
+        page::set_next(bytes, fresh);
+        pool.stats.overflow_pages += 1;
+        self.open(pool, fresh)?;
+        if !page::insert(pool.raw_mut(self.frame), 0, suffix, value) {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, pool: &mut Pool) -> Result<Segment, Error> {
+        while self.opened < self.segment.buckets() {
+            self.open(pool, self.segment.base + self.opened)?;
+            self.opened += 1;
+        }
+        Ok(self.segment)
+    }
+}
+
 pub struct ExtentWriter {
     segment: Segment,
     fd: i32,

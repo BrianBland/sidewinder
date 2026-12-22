@@ -29,4 +29,4 @@ pub use probe::ProbeBacking;
 pub use reseal::{diff_with, reseal_changes, retreat_changes};
 pub use scrub::{ScrubFinding, Scrubber};
 pub use warmth::{root_touches, Touch, Warmth};
-pub use verify::{storage_root_of, verify_storage_roots, StorageMismatch};
+pub use verify::{storage_root_of, verify_storage_roots, RelaidCheck, StorageMismatch};
