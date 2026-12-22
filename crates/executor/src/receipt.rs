@@ -53,20 +53,3 @@ impl ExecutedReceipt {
     }
 }
 
-pub fn receipts_root(receipts: &[ExecutedReceipt]) -> [u8; 32] {
-    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(receipts.len());
-    let mut index: usize = 0;
-    while index < receipts.len() {
-        let mut out: Vec<u8> = Vec::new();
-        receipts[index].encode_for_root(&mut out);
-        encoded.push(out);
-        index += 1;
-    }
-    let mut items: Vec<&[u8]> = Vec::with_capacity(encoded.len());
-    index = 0;
-    while index < encoded.len() {
-        items.push(encoded[index].as_slice());
-        index += 1;
-    }
-    types::ordered_trie_root(items.as_slice())
-}

@@ -11,7 +11,7 @@ sched::speculate_all (N workers, Block-STM)    -> Vec<Option<Speculation>>, Repo
 commit loop, tx order:
   BlockExecutor::commit(speculation)            validate reads by value against the serial journal, apply writes, credit fees
   else BlockExecutor::execute(raw)              serial fallback, always correct
-finish()                                        receipts root, StateDiff from the serial journal
+finish()                                        receipts root over leaves hashed at each commit, StateDiff from the serial journal
 ```
 The serial journal is the only authority for the output. `commit` accepts a speculation only if every value it read equals the committed state, so a scheduler bug costs time, not correctness.
 

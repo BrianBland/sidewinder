@@ -13,10 +13,10 @@ use evm::TxEnv;
 use evm::B256;
 use l1fee::L1BlockInfo;
 use precompiles::BasePrecompiles;
+use types::OrderedRoot;
 use u256::U256;
 
 use crate::receipt::bloom_of;
-use crate::receipt::receipts_root;
 use crate::receipt::ExecutedReceipt;
 use crate::transaction::evm_spec_for;
 use crate::speculative::apply_deltas;
@@ -63,6 +63,7 @@ pub struct BlockInput<'a> {
 
 pub struct BlockOutput {
     pub receipts: Vec<ExecutedReceipt>,
+    pub receipts_trie: OrderedRoot,
     pub gas_used: u64,
     pub blob_gas_used: Option<u64>,
     pub logs_bloom: [u8; 256],
@@ -111,6 +112,8 @@ pub struct BlockExecutor<'a, D, N> {
     machine: Machine,
     journal: Journal<D>,
     receipts: Vec<ExecutedReceipt>,
+    receipts_trie: OrderedRoot,
+    encoded: Vec<u8>,
     gas_used: u64,
     da_footprint_used: u64,
     logs_bloom: [u8; 256],
@@ -135,6 +138,7 @@ pub fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockI
 
 pub struct Progress {
     pub receipts: Vec<ExecutedReceipt>,
+    pub receipts_trie: OrderedRoot,
     pub gas_used: u64,
     pub da_footprint_used: u64,
     pub logs_bloom: [u8; 256],
@@ -181,6 +185,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             machine: Machine::new(spec),
             journal: Journal::new(db),
             receipts: progress.receipts,
+            receipts_trie: progress.receipts_trie,
+            encoded: Vec::new(),
             gas_used: progress.gas_used,
             da_footprint_used: progress.da_footprint_used,
             logs_bloom: progress.logs_bloom,
@@ -189,7 +195,13 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
 
     pub fn finish_delta(mut self) -> (StateDiff, Progress, D) {
         let state = self.journal.finalize();
-        let progress = Progress { receipts: self.receipts, gas_used: self.gas_used, da_footprint_used: self.da_footprint_used, logs_bloom: self.logs_bloom };
+        let progress = Progress {
+            receipts: self.receipts,
+            receipts_trie: self.receipts_trie,
+            gas_used: self.gas_used,
+            da_footprint_used: self.da_footprint_used,
+            logs_bloom: self.logs_bloom,
+        };
         (state, progress, self.journal.into_db())
     }
 
@@ -209,6 +221,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             machine: Machine::new(spec),
             journal: Journal::new(db),
             receipts: Vec::new(),
+            receipts_trie: OrderedRoot::new(),
+            encoded: Vec::new(),
             gas_used: 0,
             da_footprint_used: 0,
             logs_bloom: [0u8; 256],
@@ -294,7 +308,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         }
         let bloom = bloom_of(outcome.logs.as_slice());
         types::bloom_union(&mut self.logs_bloom, &bloom);
-        self.receipts.push(ExecutedReceipt {
+        let receipt = ExecutedReceipt {
             type_byte,
             success: outcome.success,
             gas_used: outcome.gas_used,
@@ -303,7 +317,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             bloom,
             deposit_nonce: outcome.deposit_nonce,
             deposit_receipt_version: outcome.deposit_receipt_version,
-        });
+        };
+        self.encoded.clear();
+        receipt.encode_for_root(&mut self.encoded);
+        self.receipts_trie.push(self.encoded.as_slice());
+        self.receipts.push(receipt);
     }
 
     pub fn context(&self) -> &BlockContext {
@@ -380,34 +398,19 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         } else {
             None
         };
-        let receipts = &self.receipts;
-        let journal = &mut self.journal;
-        let (root, state) = if receipts.len() >= PARALLEL_RECEIPTS_ROOT {
-            std::thread::scope(|scope| {
-                let hashing = scope.spawn(move || receipts_root(receipts.as_slice()));
-                let state = journal.finalize();
-                let root = match hashing.join() {
-                    Ok(root) => root,
-                    Err(_) => receipts_root(receipts.as_slice()),
-                };
-                (root, state)
-            })
-        } else {
-            (receipts_root(receipts.as_slice()), journal.finalize())
-        };
+        let state = self.journal.finalize();
         let output = BlockOutput {
+            receipts_root: self.receipts_trie.root(),
             receipts: self.receipts,
+            receipts_trie: self.receipts_trie,
             gas_used: self.gas_used,
             blob_gas_used,
             logs_bloom: self.logs_bloom,
-            receipts_root: root,
             state,
         };
         (output, self.journal.into_db())
     }
 }
-
-const PARALLEL_RECEIPTS_ROOT: usize = 256;
 
 pub fn execute_block<D: Database, N: NativeSet>(
     config: &ChainConfig,

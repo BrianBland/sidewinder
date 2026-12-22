@@ -230,6 +230,8 @@ pub struct BuiltBlock {
     pub sequencer_count: usize,
     pub included: Vec<u32>,
     pub receipts: Vec<ExecutedReceipt>,
+    pub receipts_trie: types::OrderedRoot,
+    pub transactions_trie: types::OrderedRoot,
     pub state: StateDiff,
 }
 
@@ -351,7 +353,6 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
     stats.considered = counters.considered;
 }
 
-const PARALLEL_TRANSACTIONS_ROOT: usize = 256;
 
 struct FillParams<'c> {
     context: &'c ScanContext,
@@ -374,6 +375,7 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
     stats: &mut BuildStats,
     uncompressed: &mut u64,
     included: &mut Vec<u32>,
+    transactions_trie: &mut types::OrderedRoot,
     speculations: &mut Vec<Option<Speculation>>,
     speculation_of: &[u32],
 ) -> Option<(u32, RejectReason)> {
@@ -478,6 +480,7 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
         }
         *uncompressed += raw_len;
         included.push(id);
+        transactions_trie.push(pool.raw(id));
         pool.expected[chain] = pool.candidate(id).nonce + 1;
         pool.cursor[chain] += 1;
         pool.schedule(chain, params.context, counters);
@@ -603,6 +606,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         Err(error) => return failed(None, BuildError::Executor(error), stats),
     };
     let mut uncompressed: u64 = 0;
+    let mut transactions_trie = types::OrderedRoot::new();
     let mut sequencer_failure: Option<BuildError> = None;
     let mut index: usize = 0;
     while index < attributes.sequencer_transactions.len() {
@@ -623,6 +627,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
             None => {}
         }
         uncompressed += raw.len() as u64;
+        transactions_trie.push(raw);
         if use_pool {
             match types::decode(raw) {
                 Ok(tx) => {
@@ -707,7 +712,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         max_uncompressed_block_size: settings.max_uncompressed_block_size,
         covered: inclusion == Inclusion::Covered && use_pool,
     };
-    let vetoed = fill(&mut block_executor, gate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, speculation_of.as_slice());
+    let vetoed = fill(&mut block_executor, gate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut transactions_trie, &mut speculations, speculation_of.as_slice());
     loop {
         let head = match pool.pop_head(by_tip) {
             Some(head) => head,
@@ -742,20 +747,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         total_bytes += raw.len();
         index += 1;
     }
-    let listed = items.as_slice();
-    let ((output, db), early_root) = if vetoed.is_none() && listed.len() >= PARALLEL_TRANSACTIONS_ROOT {
-        std::thread::scope(|scope| {
-            let hashing = scope.spawn(move || types::ordered_trie_root(listed));
-            let finished = block_executor.finish();
-            let root = match hashing.join() {
-                Ok(root) => root,
-                Err(_) => types::ordered_trie_root(listed),
-            };
-            (finished, Some(root))
-        })
-    } else {
-        (block_executor.finish(), None)
-    };
+    let (output, db) = block_executor.finish();
     let finished = clock.nanos();
     stats.stages.seal_finish = finished - seal_started;
     match vetoed {
@@ -765,10 +757,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         None => {}
     }
     let root_started = clock.nanos();
-    let transactions_root = match early_root {
-        Some(root) => root,
-        None => types::ordered_trie_root(items.as_slice()),
-    };
+    let transactions_root = transactions_trie.root();
     stats.stages.seal_transactions_root = clock.nanos() - root_started;
     let mut transaction_bytes: Vec<u8> = Vec::with_capacity(total_bytes);
     let mut transaction_spans: Vec<(usize, usize)> = Vec::with_capacity(total);
@@ -814,6 +803,8 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         sequencer_count,
         included,
         receipts: output.receipts,
+        receipts_trie: output.receipts_trie,
+        transactions_trie,
         state: output.state,
     };
     stats.stages.seal = clock.nanos() - seal_started;
@@ -827,8 +818,7 @@ pub struct Continuation {
     pub sequencer_count: usize,
     pub fees: FeeTotals,
     progress: Option<executor::Progress>,
-    transactions_root: types::OrderedRoot,
-    receipts_root: types::OrderedRoot,
+    transactions_trie: types::OrderedRoot,
 }
 
 pub enum Extension {
@@ -852,6 +842,8 @@ fn add_fees(total: &mut FeeTotals, more: &FeeTotals) {
 impl Continuation {
     pub fn start(built: &mut BuiltBlock, fees: FeeTotals) -> Continuation {
         let receipts = std::mem::take(&mut built.receipts);
+        let receipts_trie = std::mem::replace(&mut built.receipts_trie, types::OrderedRoot::new());
+        let transactions_trie = std::mem::replace(&mut built.transactions_trie, types::OrderedRoot::new());
         let gas_used = built.header.gas_used;
         let da_footprint_used = match built.header.blob_gas_used {
             Some(used) => used,
@@ -863,9 +855,8 @@ impl Continuation {
             transaction_spans: built.transaction_spans.clone(),
             sequencer_count: built.sequencer_count,
             fees,
-            progress: Some(executor::Progress { receipts, gas_used, da_footprint_used, logs_bloom: built.header.logs_bloom }),
-            transactions_root: types::OrderedRoot::new(),
-            receipts_root: types::OrderedRoot::new(),
+            progress: Some(executor::Progress { receipts, receipts_trie, gas_used, da_footprint_used, logs_bloom: built.header.logs_bloom }),
+            transactions_trie,
         }
     }
 
@@ -878,25 +869,6 @@ impl Continuation {
 
     pub fn transaction_count(&self) -> usize {
         self.transaction_spans.len()
-    }
-
-    fn seal_roots(&mut self, receipts: &[ExecutedReceipt]) {
-        let mut index = self.transactions_root.len();
-        while index < self.transaction_spans.len() {
-            let (at, len) = self.transaction_spans[index];
-            self.transactions_root.push(&self.transaction_bytes[at..at + len]);
-            index += 1;
-        }
-        index = self.receipts_root.len();
-        let mut encoded: Vec<u8> = Vec::new();
-        while index < receipts.len() {
-            encoded.clear();
-            receipts[index].encode_for_root(&mut encoded);
-            self.receipts_root.push(encoded.as_slice());
-            index += 1;
-        }
-        self.header.transactions_root = self.transactions_root.root();
-        self.header.receipts_root = self.receipts_root.root();
     }
 }
 
@@ -1016,7 +988,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
     let mut uncompressed = continuation.transaction_bytes.len() as u64;
     let mut included: Vec<u32> = Vec::new();
     let gas_before = block_executor.gas_used();
-    let _ = fill(&mut block_executor, &OpenGate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, speculation_of.as_slice());
+    let _ = fill(&mut block_executor, &OpenGate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut continuation.transactions_trie, &mut speculations, speculation_of.as_slice());
     absorb(&mut stats, &counters);
     stats.included = included.len() as u32;
     stats.pool_gas_used = block_executor.gas_used() - gas_before;
@@ -1030,7 +1002,8 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
         continuation.transaction_bytes.extend_from_slice(raw);
         index += 1;
     }
-    continuation.seal_roots(progress.receipts.as_slice());
+    continuation.header.transactions_root = continuation.transactions_trie.root();
+    continuation.header.receipts_root = progress.receipts_trie.root();
     continuation.header.gas_used = progress.gas_used;
     continuation.header.logs_bloom = progress.logs_bloom;
     continuation.header.blob_gas_used = if fork.has(Feature::DaFootprint) {

@@ -15,7 +15,7 @@ pool  ──► [plan] candidate order: tip/gas desc, nonce chains, conflict cla
           [warm] prefetch every candidate's sender, to, access list, predicted slots (io_uring batch) into hot cache
           [exec] speculative lanes on N cores over MV memory; commit in plan order; value-based validation (Journal read set)
           [root] per-commit dirty keys streamed to hash thread: coil frontier arena + sparse trie, level batches through keccak x8
-          [seal] header, receipts root (HashBuilder), bloom, block hash
+          [seal] header, transactions and receipts roots (leaves hashed since inclusion), bloom, block hash
 ```
 - Invariants: commit order == plan order; a lane result is valid iff every (key, value) in its read set equals committed state at its commit point; invalid -> re-execute on committed state (serial fallback always correct).
 - Candidate scan must be O(candidates) with no allocation per rejected candidate; rejection cache keyed by tx hash.
@@ -94,7 +94,7 @@ Next: root work during the commit loop (speculated write sets are known before t
 
 At ten times today's gas limit the build fits the 150 ms seal offset with margin. Per tx at 400M: commit about 9.5 us, late tx about 53 us, seal about 4 us (transactions and receipts roots, serial), root about 6 us.
 
-At 400M, seal_finish (receipts root) was the largest seal term; receipts and transactions roots now overlap finish and finalize, and trie roots hash leaves and each branch level in keccak lanes.
+At 400M, seal_finish (receipts root) was the largest seal term; both roots are now `types::OrderedRoot`: the executor appends each receipt and the fill loop each transaction as it is included, and every eighth item hashes eight leaves in keccak lanes. A key that ends where its branch begins has a leaf that does not depend on its neighbours, so its hash is final at once; that is every item but index 0 and the odd last one of a group. The seal hashes those and the branch levels, again in lanes, on one thread.
 
 ## Engine API mode (`tools/node`, `--engine-port P`)
 The driver serves the OP engine API on 127.0.0.1:P with JWT auth (`--engine-jwt FILE`), over coil + rootd at the anchor, instead of following peers. `--engine-parent HEX` carries the anchor header RLP (run.py encodes it; the driver checks it hashes to the anchor).
@@ -134,7 +134,7 @@ Trickled arrivals (K = 8, so about 8 idle passes per block), 200 blocks: 200/200
 A reseal now costs the delta, not the block so far:
 - Pool: the kept pool remembers how far it was scanned (`Pool::reopen`). A reseal resumes only the chains that changed: chains with new candidates, chains deferred last time and chains with a head left in the heap. Each resumed chain gets its cursor back by binary search on the sender's current nonce (`Pool::resume_chain`). Untouched senders are not rescanned.
 - Execution: `builder::extend_with` resumes the executor on the previous seal and speculates only the newly planned transactions. The crew's version-0 overlay is the engine's cumulative state of the earlier seals, kept per account and updated with each delta. A speculation therefore reads through every earlier seal, and commit validation re-reads against the executor.
-- Roots: transactions and receipts roots grow incrementally (`types::OrderedRoot`). rootd gets a change set built from the cumulative state, restricted to the account-trie buckets (prefix at the account trie's current depth) that the delta touches, with every cumulative slot of each included account. rootd rescans a bucket or a storage trie from coil on a memo miss, and coil still holds the parent. Applying only the delta on top of an earlier seal would drop the earlier seal's writes in that bucket; on mainnet replay that gave a wrong state root once a hot contract's storage trie was rescanned. With the bucket rule, every range rootd may scan has all its deviations from coil in the change set. If the account trie's depth changes during the apply, the reseal falls back to revert plus whole apply (`reseal_whole` in the log).
+- Roots: the transactions and receipts tries (`types::OrderedRoot`) of a seal carry over to the next one, so only new items are encoded and hashed as leaves; branch levels are hashed again at every seal. rootd gets a change set built from the cumulative state, restricted to the account-trie buckets (prefix at the account trie's current depth) that the delta touches, with every cumulative slot of each included account. rootd rescans a bucket or a storage trie from coil on a memo miss, and coil still holds the parent. Applying only the delta on top of an earlier seal would drop the earlier seal's writes in that bucket; on mainnet replay that gave a wrong state root once a hot contract's storage trie was rescanned. With the bucket rule, every range rootd may scan has all its deviations from coil in the change set. If the account trie's depth changes during the apply, the reseal falls back to revert plus whole apply (`reseal_whole` in the log).
 - Rendering: the SSZ and JSON envelope are built lazily, when getPayload asks or when the slot is idle, never per reseal. Import merges the per-seal change sets, the later entry winning.
 
 Covered inclusion (`--engine-inclusion covered`, default `exact`; needs `--shadow-parallel` > 0):
