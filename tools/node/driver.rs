@@ -2072,7 +2072,7 @@ fn main() {
     sys::file::fill_random(&mut seed).expect("random");
     let mut config = Config::base_mainnet(&secret, &seed);
     config.udp_port = Some(0);
-    let mut rpc_address = "127.0.0.1:18545".to_string();
+    let mut rpc_address = String::new();
     let mut tag = "latest".to_string();
     let mut count: u64 = 2000;
     let mut until: u64 = 0;

@@ -9,10 +9,10 @@ import urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
-default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewinder-node"))
-default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
-default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
-default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
+default_work = os.environ.get("SW_NODE_DIR", "/tmp/sw-node")
+default_rpc = os.environ.get("SW_BASE_RPC", "")
+default_chains = os.environ.get("SW_BASE_CHAINS", "")
+default_compose = os.environ.get("SW_BASE_COMPOSE", "")
 NETWORKS = {"base-mainnet": ("const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"), "base-sepolia": ("const SEPOLIA: ChainConfig", "const DEVNET: ChainConfig")}
 DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
 
@@ -102,6 +102,8 @@ JOURNAL_MAGIC = 0x4c4e524a44544f52
 
 
 def call(rpc, method, params):
+    if not rpc:
+        sys.exit("node: this start reads a Base node as an oracle; pass --rpc or set SW_BASE_RPC")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     request = urllib.request.Request(rpc, body, {"content-type": "application/json"})
     with urllib.request.urlopen(request, timeout=60) as response:
@@ -270,7 +272,7 @@ def plan(args, driver):
         header = call(args.rpc, "eth_getBlockByNumber", [hex(anchor), False])
     else:
         header = {"hash": resume[1], "timestamp": hex(resume[2]), "stateRoot": "(persisted)"}
-    host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1")
+    host = args.rpc.split("//", 1)[1].replace("localhost", "127.0.0.1") if args.rpc else ""
     command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
                "--anchor-timestamp", str(int(header["timestamp"], 16)), "--count", str(args.count),
                "--duration-ms", str(args.duration * 1000), "--recover-threads", str(args.recover_threads)]
