@@ -26,6 +26,8 @@ pub trait Database {
 }
 ```
 
+The trait also has default no-op methods for runahead (`stalls`, `landed`, `glimpse_*`, `foreseen`); see below.
+
 `Bytecode` holds the raw code padded with 33 zero bytes, the original length, and a lazily built `JumpTable` (a bitset of valid JUMPDESTs). Bytecode is shared by code hash across txs and blocks.
 
 `Journal` owns `HashMap<Address, Account>` with `Account { info, original_info, status flags (loaded/created/selfdestructed/touched/cold), storage: HashMap<U256, Slot { original, present, is_cold }> }`, transient storage, logs, the access-list warmth sets and an undo log of `JournalEntry` values with checkpoints. A revert pops entries back to the checkpoint. The journal records every `Database` read in a read set: (address, field) and (address, slot) with the value seen. That read set is the substrate for speculative parallel validation: validation compares values, not versions.
@@ -35,6 +37,16 @@ pub trait Database {
 - Static gas and both stack bounds are checked once per basic block from `Bytecode::analysis` (cached per code hash object). Gas-observing ops (GAS, SSTORE, CALL and CREATE families) end their block, so gas is exact wherever it is observable. The same table is the JUMPDEST map.
 - CALL/CREATE: an explicit frame stack in a `Vec<Frame>` with no native recursion. Depth limit is 1024. The 63/64 rule, value-transfer stipend, cold/warm costs (EIP-2929), EIP-7702 delegation resolution (code `0xef0100 || address`), EIP-3860 initcode limits, EIP-170 code size, EIP-3541 `0xEF` prefix rejection, EIP-6780 SELFDESTRUCT, EIP-1153 transient storage, EIP-5656 MCOPY, EIP-7939 CLZ (Osaka), EIP-2200/3529 SSTORE.
 - Output: `ExecResult { status: Success|Revert|Halt(reason), gas_used, gas_refund, output, logs }` at the tx level. The halt reason inside a block may be an earlier one than a per-op interpreter would report; all exceptional halts are equivalent.
+
+## Runahead (`runahead.rs`, `shade.rs`, `branch.rs`)
+- When an SLOAD, SSTORE, BALANCE, EXTCODE* or CALL-family op needs a slot or account the journal does not hold, the interpreter asks `Database::stalls`. The default answer is `false` and compiles away. If a database answers `true`, a copy of the machine runs on from the blocked op until `Database::landed` says the read arrived, the transaction ends, or its work limit is spent. The copy is then dropped and the real run does its read.
+- The copy (`Ghost`) has its own stack, memory, return data, frames, state overlay and undo log. It sees the journal only through `Past`, which holds shared references, so it cannot write the journal, the read set or the logs. Its only effect is the `glimpse_*` calls, which a database may use to start reads.
+- Nobody pays gas for what a copy does, so its work is bounded. A copy has 20,000 units: one per op, plus units for bytes hashed, copied, analysed or grown, for journal entries undone, for precompile gas and for each `glimpse`. It asks `landed` every 32 units. One op may cost at most 2,048. A larger hash, a larger initcode or a precompile above 6,000 gas gives an unknown value; a larger copy, memory growth or revert ends the copy. No copy starts with more than 256 KB of memory.
+- Every stack word, memory byte, storage value and transient value carries an unknown bit. Arithmetic propagates it, except that AND and MUL with a known zero are known. KECCAK over an unknown byte is unknown. An unknown offset or length is used as guessed and does not taint the data. An unknown slot key or address is never read.
+- JUMPI on an unknown condition: if one side runs straight into REVERT or INVALID, take the other; else ask a table of saturating counters keyed by pc and a sampled hash of the code (a collision can only cause a wrong guess); else fall through. The same jump guessed 64 times in one frame flips. A frame that guessed and then fails returns an unknown success flag and keeps its writes.
+- A call to an unknown address, to an account or code not yet loaded, or to a native is skipped with an unknown result. Creates run. Precompiles run when their input is known.
+- Gas is exact while everything is known, because the copy charges the same basic blocks. The tests use this: with every value known, each copy must end with the status, gas and output of the real run.
+- After a transaction has stalled once, its real run continues in a second instance of `run` (`LEARN = true`) that records JUMPI outcomes for the table. The first instance has no recording code.
 
 ## Executor (OP/Base specifics)
 - Deposit (0x7E): no signature, mint to `from` first (persists even on failure), no nonce check, gas purchased at price 0 and not refunded (Regolith+), the system tx flag is unused after Regolith, and a failed deposit consumes its full gas limit and still increments the nonce. Receipt carries the deposit nonce and version.

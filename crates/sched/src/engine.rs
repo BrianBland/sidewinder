@@ -173,7 +173,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         }
         slot.sender
     };
-    let patience = shared.base.patience();
+    let patience = if shared.base.ahead() { u32::MAX } else { shared.base.patience() };
     let cap = if patience == u32::MAX { 0 } else { patience.min(MAX_MISS_ROUNDS) };
     let waits = shared.base.waits();
     let mut rounds: u32 = 0;

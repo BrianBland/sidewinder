@@ -12,8 +12,8 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn run_one(test: &StateTest, post: &PostEntry, explain: bool) -> (bool, String) {
-    let outcome = run_post(test, post);
+fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64) -> (bool, String) {
+    let outcome = run_post(test, post, haze);
     let mut detail = String::new();
     match &outcome.result {
         Ok(receipt) => {
@@ -45,6 +45,7 @@ fn run_one(test: &StateTest, post: &PostEntry, explain: bool) -> (bool, String) 
 
 fn main() {
     let mut explain = false;
+    let mut haze: u64 = 0;
     let mut only: Option<String> = None;
     let mut fork_filter: Option<ForkName> = None;
     let mut files: Vec<String> = Vec::new();
@@ -52,6 +53,8 @@ fn main() {
     while let Some(arg) = args.next() {
         if arg == "--explain" {
             explain = true;
+        } else if arg == "--haze" {
+            haze = args.next().and_then(|seed| seed.parse().ok()).unwrap();
         } else if arg == "--only" {
             only = args.next();
         } else if arg == "--fork" {
@@ -103,7 +106,7 @@ fn main() {
                         continue;
                     }
                 }
-                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(test, post, explain)));
+                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(test, post, explain, haze)));
                 let (passed, detail) = match attempt {
                     Ok(found) => found,
                     Err(payload) => {

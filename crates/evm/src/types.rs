@@ -15,6 +15,7 @@ pub const KECCAK_EMPTY: B256 = [
 
 pub const CODE_PADDING: usize = 33;
 pub const DELEGATION_LEN: usize = 23;
+const IDENTITY_SAMPLES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AccountInfo {
@@ -43,6 +44,43 @@ pub trait Database {
     fn storage(&mut self, address: &Address, slot: &U256) -> U256;
     fn block_hash(&mut self, number: u64) -> B256;
     fn has_storage(&mut self, address: &Address) -> bool;
+    fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool {
+        false
+    }
+    fn landed(&mut self) -> bool {
+        true
+    }
+    fn glimpse_account(&mut self, _address: &Address) -> Glimpse {
+        Glimpse::Pending
+    }
+    fn glimpse_slot(&mut self, _address: &Address, _slot: &U256) -> Option<U256> {
+        None
+    }
+    fn glimpse_code(&mut self, _code_hash: &B256) -> Option<Rc<Bytecode>> {
+        None
+    }
+    fn foreseen(&mut self, _vision: &Vision) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glimpse {
+    Pending,
+    Known { info: Option<AccountInfo>, balance_unknown: bool },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Vision {
+    pub work: u32,
+    pub guesses: u32,
+    pub skips: u32,
+    pub ending: Option<VisionEnd>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VisionEnd {
+    pub success: bool,
+    pub gas_left: u64,
+    pub output: Vec<u8>,
 }
 
 pub struct Bytecode {
@@ -50,6 +88,7 @@ pub struct Bytecode {
     len: usize,
     analysis: OnceCell<Analysis>,
     analysis_clz: OnceCell<Analysis>,
+    identity: OnceCell<u64>,
 }
 
 pub struct FrozenCode {
@@ -57,6 +96,7 @@ pub struct FrozenCode {
     len: usize,
     analysis: Option<Analysis>,
     analysis_clz: Option<Analysis>,
+    identity: Option<u64>,
 }
 
 impl FrozenCode {
@@ -83,11 +123,17 @@ impl Bytecode {
             len: self.len,
             analysis: self.analysis.get().cloned(),
             analysis_clz: self.analysis_clz.get().cloned(),
+            identity: self.identity.get().copied(),
         }
     }
 
     pub fn thaw(image: &FrozenCode) -> Bytecode {
+        let identity = OnceCell::new();
+        if let Some(known) = image.identity {
+            let _ = identity.set(known);
+        }
         Bytecode {
+            identity,
             padded: image.padded.clone(),
             len: image.len,
             analysis: thawed(&image.analysis),
@@ -104,7 +150,7 @@ impl Bytecode {
         let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
         padded.extend_from_slice(code);
         padded.resize(len + CODE_PADDING, 0u8);
-        Bytecode { padded, len, analysis: OnceCell::new(), analysis_clz: OnceCell::new() }
+        Bytecode { padded, len, analysis: OnceCell::new(), analysis_clz: OnceCell::new(), identity: OnceCell::new() }
     }
 
     pub fn empty() -> Bytecode {
@@ -130,6 +176,22 @@ impl Bytecode {
     pub(crate) fn analysis(&self, table: &[OpInfo; 256], clz: bool) -> &Analysis {
         let cell = if clz { &self.analysis_clz } else { &self.analysis };
         cell.get_or_init(|| analyze(self.padded.as_slice(), self.len, table))
+    }
+
+    pub(crate) fn identity(&self) -> u64 {
+        *self.identity.get_or_init(|| {
+            let mut mixed = (self.len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let stride = (self.len / IDENTITY_SAMPLES).max(8);
+            let mut at: usize = 0;
+            while at < self.len {
+                let window = &self.padded[at..at + 8];
+                let word = u64::from_le_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]]);
+                mixed = (mixed ^ word).wrapping_mul(0xd6e8_feb8_6659_fd93);
+                mixed ^= mixed >> 32;
+                at += stride;
+            }
+            mixed
+        })
     }
 
     pub fn delegation_target(&self) -> Option<Address> {

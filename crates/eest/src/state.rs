@@ -1,8 +1,9 @@
-use keyed::HashMap;
+use keyed::{HashMap, Keyed};
+use std::hash::BuildHasher;
 use std::rc::Rc;
 use u256::U256;
 
-use evm::{AccountInfo, Address, Bytecode, Database, StateDiff, B256, KECCAK_EMPTY};
+use evm::{AccountInfo, Address, Bytecode, Database, Glimpse, StateDiff, B256, KECCAK_EMPTY};
 
 use crate::fixture::AccountState;
 
@@ -18,6 +19,8 @@ pub struct MemoryState {
     pub accounts: Vec<StateAccount>,
     pub index: HashMap<Address, u32>,
     pub codes: HashMap<B256, Rc<Bytecode>>,
+    pub haze: u64,
+    awaited: Option<(Address, Option<[u64; 4]>)>,
     empty_code: Rc<Bytecode>,
 }
 
@@ -47,6 +50,8 @@ impl MemoryState {
             accounts: Vec::new(),
             index: HashMap::default(),
             codes: HashMap::default(),
+            haze: 0,
+            awaited: None,
             empty_code: Rc::new(Bytecode::empty()),
         }
     }
@@ -69,6 +74,11 @@ impl MemoryState {
             index += 1;
         }
         state
+    }
+
+    fn hidden(&self, address: &Address, slot: Option<&U256>) -> bool {
+        let read = (*address, slot.map(|slot| slot.0));
+        self.awaited == Some(read) || Keyed::from_seed(self.haze, 0).hash_one(read) % 4 == 0
     }
 
     pub fn insert_code(&mut self, code: &[u8]) -> B256 {
@@ -204,6 +214,33 @@ impl Database for MemoryState {
 
     fn block_hash(&mut self, number: u64) -> B256 {
         decimal_block_hash(number)
+    }
+
+    fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {
+        self.awaited = Some((*address, slot.map(|slot| slot.0)));
+        self.haze != 0
+    }
+
+    fn landed(&mut self) -> bool {
+        false
+    }
+
+    fn glimpse_account(&mut self, address: &Address) -> Glimpse {
+        if self.hidden(address, None) {
+            return Glimpse::Pending;
+        }
+        Glimpse::Known { info: self.basic(address), balance_unknown: false }
+    }
+
+    fn glimpse_slot(&mut self, address: &Address, slot: &U256) -> Option<U256> {
+        if self.hidden(address, Some(slot)) {
+            return None;
+        }
+        Some(self.storage(address, slot))
+    }
+
+    fn glimpse_code(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>> {
+        Some(self.code_by_hash(code_hash))
     }
 
     fn has_storage(&mut self, address: &Address) -> bool {

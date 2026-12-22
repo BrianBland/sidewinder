@@ -48,6 +48,13 @@ Block-STM: `execution_index`, `validation_index`, `active`, per-tx `Status { Rea
 - Taint: a lane that reports taint, or any read the base could not answer, drops the speculation, and the commit loop executes that tx serially. Lock order: tx slot, then shard or scheduler.
 - `StateReader { account, storage, code, block_hash }` returns `None` for state the base does not hold. `ReaderDb` adapts it to `evm::Database` for the serial journal. `SharedNatives` shares one `NativeSet` across lanes.
 
+## Runahead (`park.rs`, `shared.rs`; driver `--runahead 1`, `--runahead-alternate 1` = even blocks)
+- `Parked::set_ahead(true)` makes a `View` answer `stalls` for a read that needs the base state and is not in a cell. The key is posted, the worker spins briefly for a resident answer, and only a read that went to IO starts a copy (see EVM.md, Runahead).
+- The copy reads multi-version memory and cells without blocking. A location whose latest entry is an estimate is unknown; its base read is still posted if no write shadows it. An absent key is reserved, posted as a hint, and unknown once the source defers it.
+- Hints use a separate queue, served after the reads that workers wait on. Pending hints are polled at most 16 per loop, so many hints cannot slow the reads workers wait on. A real read of a hinted key claims it and posts it as an ordinary read; the hint is then no longer polled. Hints nobody claimed are dropped at the end of the block, and their cells are released. A block may have 2,048 unclaimed hints; after that a copy posts nothing until a real read claims one, so a transaction that steers copies into reads it never makes cannot flood the device.
+- Runahead touches no `missing` count, `hits`, read set or published entry. While it is on, patience and miss rounds are off.
+- `Parked::ahead_stats`: copies started, work units, guesses, hints posted and used, and the same two counts for hints that needed IO.
+
 ## Builder (`builder::build_with`, `builder::Parallel`)
 - After the pool heads are scheduled, `Pool::plan` dry-runs the pop order (nonce chains advance as if every candidate were included; no rejection-cache or counter side effects) until the sum of gas limits passes `budget_percent` of the remaining block gas.
 - The plan is speculated as one ordered list over the post-sequencer overlay. The selection loop is unchanged except that it tries `commit(speculation)` before `execute`. Order, limits, gates and rejections are the serial builder's, so the built block is the serial builder's block.

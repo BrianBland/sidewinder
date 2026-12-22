@@ -4,6 +4,7 @@ use keyed::HashSet;
 
 use crate::execute_block;
 use crate::execute_block_served;
+use crate::park::HINT_CREDIT;
 use crate::Fetch;
 use crate::Parked;
 use crate::Source;
@@ -1298,7 +1299,7 @@ fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
     assert_eq!(report.aborts, 0);
 }
 
-fn chase(patience: u32, waits: u32) -> crate::Report {
+fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
     let vector = &BLOCKS[0];
     let deposit = raw_transactions(vector).remove(0);
     let mut state = shared_state(vector);
@@ -1351,6 +1352,7 @@ fn chase(patience: u32, waits: u32) -> crate::Report {
     let parked = Parked::new();
     parked.set_patience(patience);
     parked.set_waits(waits);
+    parked.set_ahead(ahead);
     let source = RefCell::new(SlowSource {
         inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
     });
@@ -1369,18 +1371,444 @@ fn chase(patience: u32, waits: u32) -> crate::Report {
 
 #[test]
 fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_finishes_there() {
-    let report = chase(4, 0);
+    let report = chase(4, 0, false);
     assert_eq!(report.rounds, 4);
     assert_eq!(report.executions, 5);
 }
 
 #[test]
 fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
-    let report = chase(4, 100);
+    let report = chase(4, 100, false);
     assert_eq!(report.rounds, 0);
     assert_eq!(report.executions, 1);
-    let late = chase(4, 3);
+    let late = chase(4, 3, false);
     assert!(late.rounds > 0 && late.rounds <= 4);
+}
+
+#[test]
+fn a_pointer_chase_with_a_copy_running_ahead_executes_once_and_ignores_patience() {
+    let report = chase(4, 0, true);
+    assert_eq!(report.rounds, 0);
+    assert_eq!(report.executions, 1);
+}
+
+#[test]
+fn reads_nobody_uses_spend_a_block_s_credit_and_used_ones_return_it() {
+    let parked = Parked::new();
+    let address: Address = [0xe5; 20];
+    let post = |from: u64, count: u64| {
+        for slot in from..from + count {
+            assert_eq!(parked.glimpse_storage(&address, &U256::from_u64(slot)), None);
+        }
+        parked.ahead_stats().posted
+    };
+    let credit = HINT_CREDIT as u64;
+    assert_eq!(post(0, credit + 500), credit);
+    for slot in 0..10 {
+        parked.put_slot(&address, &U256::from_u64(slot), U256::ONE);
+        assert_eq!(StateReader::storage(&parked, &address, &U256::from_u64(slot)), Some(U256::ONE));
+    }
+    assert_eq!(post(10_000, 100), credit + 10);
+    parked.clear();
+    assert_eq!(post(20_000, 100), credit + 110);
+}
+
+struct JitterSource<'a> {
+    state: &'a VectorState,
+    seed: u64,
+    clock: u64,
+    due: HashMap<Vec<u8>, u64>,
+    asked: Vec<Vec<u8>>,
+    held: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+    release: Option<Vec<Vec<u8>>>,
+    stuck: HashSet<Vec<u8>>,
+    watched: Option<Streak>,
+}
+
+struct Streak {
+    key: Vec<u8>,
+    first: u64,
+    last: u64,
+    length: u64,
+}
+
+impl Streak {
+    fn new(key: Vec<u8>) -> Streak {
+        Streak { key, first: 0, last: 0, length: 0 }
+    }
+
+    fn poll(&mut self, clock: u64) -> bool {
+        if self.length == 0 {
+            self.first = clock;
+        }
+        if self.length > 0 && clock == self.last + 1 {
+            self.length += 1;
+        } else if self.length == 0 || clock != self.last {
+            self.length = 1;
+        }
+        self.last = clock;
+        self.length >= 40 || clock > self.first + 200_000
+    }
+}
+
+fn account_key(address: &Address) -> Vec<u8> {
+    let mut key = vec![0u8];
+    key.extend_from_slice(address);
+    key
+}
+
+fn slot_key(address: &Address, slot: &U256) -> Vec<u8> {
+    let mut key = vec![1u8];
+    key.extend_from_slice(address);
+    key.extend_from_slice(&slot.to_be_bytes());
+    key
+}
+
+impl<'a> JitterSource<'a> {
+    fn new(state: &'a VectorState, seed: u64) -> JitterSource<'a> {
+        JitterSource { state, seed, clock: 0, due: HashMap::default(), asked: Vec::new(), held: None, release: None, stuck: HashSet::default(), watched: None }
+    }
+
+    fn roll(&mut self) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed >> 11
+    }
+
+    fn arrived(&mut self, key: Vec<u8>) -> bool {
+        let due = match self.due.get(&key) {
+            Some(due) => *due,
+            None => {
+                let roll = self.roll();
+                let due = if roll % 4 == 0 { 0 } else { self.clock + 1 + roll / 4 % 30 };
+                self.asked.push(key.clone());
+                self.due.insert(key.clone(), due);
+                due
+            }
+        };
+        if let Some((held, awaited)) = &self.held {
+            if *held == key && self.clock < 40_000 {
+                if !awaited.iter().all(|other| self.asked.contains(other)) {
+                    return false;
+                }
+                if self.release.is_none() {
+                    self.release = Some(self.asked.clone());
+                }
+            }
+        }
+        if self.stuck.contains(&key) {
+            return false;
+        }
+        if let Some(watched) = &mut self.watched {
+            if watched.key == key {
+                return watched.poll(self.clock);
+            }
+        }
+        due <= self.clock
+    }
+}
+
+impl<'a> Source for JitterSource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        if self.arrived(account_key(address)) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        if self.arrived(slot_key(address, slot)) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.state.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.state.block_hash(number)
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        self.clock += 1;
+        let nap = self.roll() % 50;
+        std::thread::sleep(std::time::Duration::from_micros(nap));
+        true
+    }
+}
+
+#[test]
+fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_and_state() {
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    let mut seed: u64 = 1;
+    while seed <= 3 {
+        for vector in BLOCKS.iter() {
+            for workers in [1usize, 4, 16] {
+                let raws = raw_transactions(vector);
+                let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+                let input = block_input(vector, transactions.as_slice());
+                let state = shared_state(vector);
+                let natives = NoNatives;
+                let lanes = SharedNatives { natives: &natives };
+                let source = RefCell::new(JitterSource::new(&state, seed * 7919 + workers as u64));
+                parked.clear();
+                let (output, report) =
+                    match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, 0) {
+                        Ok(done) => done,
+                        Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+                    };
+                assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
+                assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+                let mut db = prestate(vector);
+                db.apply(&output.state);
+                assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+                assert_eq!(report.fallbacks, 0);
+                assert_eq!(report.tainted, 0);
+                assert_eq!(report.rounds, 0);
+            }
+        }
+        seed += 1;
+    }
+    let ahead = parked.ahead_stats();
+    assert!(ahead.runs > 100 && ahead.used > 100, "{ahead:?}");
+    assert!(ahead.used <= ahead.posted && ahead.cold_used <= ahead.cold_posted, "{ahead:?}");
+}
+
+struct Stage {
+    state: VectorState,
+    db: InMemoryDb,
+    raws: Vec<Vec<u8>>,
+    senders: Vec<Address>,
+}
+
+fn stage(contracts: &[(Address, Vec<u8>, Vec<(u64, u64)>)], calls: &[Address]) -> Stage {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let mut db = prestate(vector);
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    for (address, code, storage) in contracts.iter() {
+        let code_hash = db.set_code(address, code.as_slice());
+        db.set_account(address, U256::from_u64(5000), 1);
+        state.codes.insert(code_hash, code.clone());
+        state.accounts.insert(*address, Some(AccountInfo { balance: U256::from_u64(5000), nonce: 1, code_hash }));
+        for (slot, value) in storage.iter() {
+            state.storage.insert((*address, U256::from_u64(*slot).0), U256::from_u64(*value));
+            db.set_storage(address, U256::from_u64(*slot), U256::from_u64(*value));
+        }
+    }
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let mut raws: Vec<Vec<u8>> = vec![deposit];
+    let mut senders: Vec<Address> = vec![first];
+    for (index, to) in calls.iter().enumerate() {
+        let sender: Address = [0x61 + index as u8; 20];
+        state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+        db.set_account(&sender, ether, 0);
+        raws.push(call_tx(0, max_fee, to, U256::from_u64(3), 400_000, &[]));
+        senders.push(sender);
+    }
+    Stage { state, db, raws, senders }
+}
+
+fn serial_output(stage: &Stage) -> BlockOutput {
+    let vector = &BLOCKS[0];
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Some(stage.senders.as_slice());
+    let l1_info = match types::decode(transactions[0]) {
+        Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
+        Err(_) => None,
+    };
+    let natives = NoNatives;
+    let mut serial =
+        match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&stage.state), &natives, &input, l1_info) {
+            Ok(executor) => executor,
+            Err(_) => panic!("unsupported fork"),
+        };
+    let mut position: usize = 0;
+    while position < transactions.len() {
+        assert_eq!(serial.execute(transactions[position], Some(&stage.senders[position])), Ok(()));
+        position += 1;
+    }
+    serial.finish().0
+}
+
+fn play_ahead(stage: &Stage, parked: &Parked, source: &RefCell<JitterSource<'_>>, workers: usize) -> BlockOutput {
+    let vector = &BLOCKS[0];
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Some(stage.senders.as_slice());
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    match execute_block_served(&chainspec::BASE_MAINNET, parked, source, &natives, &lanes, &input, workers, 0) {
+        Ok((output, report)) => {
+            assert_eq!(report.fallbacks, 0);
+            assert_eq!(report.tainted, 0);
+            output
+        }
+        Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
+    }
+}
+
+#[test]
+fn reads_that_do_not_need_the_missing_value_are_posted_before_it_lands() {
+    let reader: Address = [0xe2; 20];
+    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x54, 0x50];
+    for slot in 1..=5u8 {
+        code.extend_from_slice(&[0x60, slot, 0x54, 0x50]);
+    }
+    code.push(0x00);
+    let storage: Vec<(u64, u64)> = vec![(0, 77), (77, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
+    let stage = stage(&[(reader, code, storage)], &[reader]);
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    let source = RefCell::new(JitterSource::new(&stage.state, 99));
+    let slot = |number: u64| slot_key(&reader, &U256::from_u64(number));
+    source.borrow_mut().held = Some((slot(0), (1..=5).map(slot).collect()));
+    let output = play_ahead(&stage, &parked, &source, 2);
+    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
+    let source = source.into_inner();
+    let before = match &source.release {
+        Some(before) => before,
+        None => panic!("the held read landed without the others being asked for"),
+    };
+    assert!(before.contains(&slot(0)));
+    assert!(!before.contains(&slot(77)));
+    assert!(source.asked.contains(&slot(77)));
+}
+
+#[test]
+fn a_wrong_guess_leaves_no_write_log_or_value_behind() {
+    let judge: Address = [0xe3; 20];
+    let helper: Address = [0xe4; 20];
+    let mut wasted: u64 = 0;
+    for salt in 1..=24u8 {
+        let mut wrong: Vec<u8> = Vec::new();
+        wrong.extend_from_slice(&[0x60, 0xde, 0x60, 10, 0x55]);
+        wrong.extend_from_slice(&[0x60, 0xad, 0x5f, 0x5d]);
+        wrong.extend_from_slice(&[0x60, 0x20, 0x5f, 0xa0]);
+        wrong.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 9, 0x73]);
+        wrong.extend_from_slice(&helper);
+        wrong.extend_from_slice(&[0x61, 0xff, 0xff, 0xf1, 0x50]);
+        wrong.extend_from_slice(&[0x60, 20, 0x54, 0x60, 0x40, 0x52, 0x00]);
+        let mut code: Vec<u8> = vec![0x60, salt, 0x50, 0x5f, 0x54, 0x60, 0, 0x57];
+        code.extend_from_slice(wrong.as_slice());
+        let target = code.len() as u8;
+        code[6] = target;
+        code.push(0x5b);
+        code.extend_from_slice(&[0x60, 10, 0x54, 0x5f, 0x5c, 0x01, 0x60, 0x40, 0x51, 0x01, 0x47, 0x01, 0x60, 11, 0x55]);
+        code.extend_from_slice(&[0x60, 0x20, 0x60, 0x40, 0xa0]);
+        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73]);
+        code.extend_from_slice(&helper);
+        code.extend_from_slice(&[0x5a, 0xf1, 0x60, 12, 0x55, 0x00]);
+        let helped: Vec<u8> = vec![0x60, 30, 0x54, 0x60, 1, 0x01, 0x60, 30, 0x55, 0x00];
+        let storage: Vec<(u64, u64)> = vec![(0, 1), (10, 4), (11, 0), (12, 0), (20, 6)];
+        let stage = stage(&[(judge, code, storage), (helper, helped, vec![(30, 8)])], &[judge, helper, judge]);
+        let parked = Parked::new();
+        parked.set_ahead(true);
+        let source = RefCell::new(JitterSource::new(&stage.state, 1000 + salt as u64));
+        source.borrow_mut().held = Some((slot_key(&judge, &U256::ZERO), vec![slot_key(&judge, &U256::from_u64(20))]));
+        let output = play_ahead(&stage, &parked, &source, 2);
+        let expected = serial_output(&stage);
+        assert_eq!(output.receipts_root, expected.receipts_root);
+        assert_eq!(output.gas_used, expected.gas_used);
+        let mut db = stage.db;
+        db.apply(&output.state);
+        assert_eq!(db.storage_value(&judge, U256::from_u64(10)), U256::from_u64(4));
+        assert_eq!(db.storage_value(&judge, U256::from_u64(12)), U256::ONE);
+        assert_eq!(db.storage_value(&helper, U256::from_u64(30)), U256::from_u64(11));
+        for read in output.receipts.iter() {
+            assert!(read.logs.len() <= 1);
+        }
+        assert!(source.borrow().release.is_some(), "the copy never took the wrong side");
+        wasted += parked.ahead_stats().posted - parked.ahead_stats().used;
+    }
+    assert!(wasted >= 24, "{wasted}");
+}
+
+fn forked(wrong: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x61, 0, 0, 0x57];
+    code.extend_from_slice(wrong);
+    code.push(0x00);
+    let target = code.len();
+    code[3] = (target >> 8) as u8;
+    code[4] = target as u8;
+    code.push(0x5b);
+    code.extend_from_slice(right);
+    code.push(0x00);
+    code
+}
+
+#[test]
+fn a_read_a_copy_abandoned_in_one_block_still_lands_in_the_next() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let judge: Address = [0xe5; 20];
+        let code = forked(&[0x60, 20, 0x54, 0x60, 21, 0x55], &[]);
+        let parked = Parked::new();
+        parked.set_ahead(true);
+        let slot = |number: u64| slot_key(&judge, &U256::from_u64(number));
+        let first = stage(&[(judge, code.clone(), vec![(0, 1), (20, 6), (21, 0)])], &[judge]);
+        let source = RefCell::new(JitterSource::new(&first.state, 5));
+        source.borrow_mut().held = Some((slot(0), vec![slot(20)]));
+        source.borrow_mut().stuck.insert(slot(20));
+        let output = play_ahead(&first, &parked, &source, 2);
+        assert_eq!(output.receipts_root, serial_output(&first).receipts_root);
+        assert!(source.borrow().release.is_some());
+        parked.clear();
+        let second = stage(&[(judge, code, vec![(0, 0), (20, 6), (21, 0)])], &[judge]);
+        let source = RefCell::new(JitterSource::new(&second.state, 6));
+        let output = play_ahead(&second, &parked, &source, 2);
+        assert_eq!(output.receipts_root, serial_output(&second).receipts_root);
+        let mut db = second.db;
+        db.apply(&output.state);
+        done.send(db.storage_value(&judge, U256::from_u64(21))).unwrap();
+    });
+    assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(60)), Ok(U256::from_u64(6)));
+}
+
+fn longest_streak(judge: Address, read: &[u8], right: &[u8], calls: &[Address], watched: Vec<u8>) -> u64 {
+    let mut wrong: Vec<u8> = Vec::new();
+    for number in 100..250u8 {
+        wrong.extend_from_slice(&[0x60, number, 0x54, 0x50]);
+    }
+    wrong.extend_from_slice(read);
+    let code = forked(wrong.as_slice(), right);
+    let stage = stage(&[(judge, code, vec![(0, 1), (1, 9), (2, 0)])], calls);
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    let slot = |number: u64| slot_key(&judge, &U256::from_u64(number));
+    let mut jitter = JitterSource::new(&stage.state, 7);
+    jitter.held = Some((slot(0), vec![watched.clone()]));
+    jitter.stuck.extend((100..250).map(slot));
+    jitter.watched = Some(Streak::new(watched));
+    let source = RefCell::new(jitter);
+    let output = play_ahead(&stage, &parked, &source, 1);
+    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
+    let source = source.into_inner();
+    assert!((100..250).all(|number| source.asked.contains(&slot(number))));
+    source.watched.unwrap().length
+}
+
+#[test]
+fn a_hinted_slot_is_polled_every_round_once_the_transaction_waits_on_it() {
+    let judge: Address = [0xe6; 20];
+    let watched = slot_key(&judge, &U256::ONE);
+    let length = longest_streak(judge, &[0x60, 1, 0x54, 0x50], &[0x60, 1, 0x54, 0x60, 2, 0x55], &[judge], watched);
+    assert!(length >= 40, "{length}");
+}
+
+#[test]
+fn a_hinted_sender_is_polled_every_round_once_its_transaction_waits_on_it() {
+    let judge: Address = [0xe7; 20];
+    let sender: Address = [0x62; 20];
+    let mut read: Vec<u8> = vec![0x73];
+    read.extend_from_slice(&sender);
+    read.extend_from_slice(&[0x31, 0x50]);
+    let length = longest_streak(judge, read.as_slice(), &[], &[judge, judge], account_key(&sender));
+    assert!(length >= 40, "{length}");
 }
 
 fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {

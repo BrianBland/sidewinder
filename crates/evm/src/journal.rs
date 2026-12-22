@@ -237,6 +237,117 @@ pub struct Journal<D> {
     env_reads: u8,
 }
 
+pub(crate) struct Past<'a> {
+    index: &'a HashMap<Address, u32>,
+    accounts: &'a [Account],
+    transient: &'a HashMap<(Address, [u64; 4]), U256>,
+    undo: &'a [Undo],
+    tx: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PastSlot {
+    pub present: U256,
+    pub original: U256,
+    pub warm: bool,
+}
+
+pub(crate) enum Undone {
+    Slot { address: Address, key: U256, value: U256 },
+    SlotWarmth { address: Address, key: U256 },
+    Transient { address: Address, key: [u64; 4], value: U256 },
+    Balance { address: Address, value: U256 },
+    Nonce { address: Address, value: u64 },
+    Code { address: Address, hash: B256, code: Option<Rc<Bytecode>> },
+    AccountWarmth { address: Address },
+}
+
+impl<'a> Past<'a> {
+    pub(crate) fn account(&self, address: &Address) -> Option<&'a Account> {
+        match self.index.get(address) {
+            Some(position) => Some(&self.accounts[*position as usize]),
+            None => None,
+        }
+    }
+
+    pub(crate) fn account_warm(&self, account: &Account) -> bool {
+        account.warm_tx == self.tx
+    }
+
+    pub(crate) fn slot(&self, address: &Address, key: U256) -> Option<PastSlot> {
+        let account = match self.account(address) {
+            Some(account) => account,
+            None => return None,
+        };
+        match account.slot_index.get(&key.0) {
+            Some(position) => {
+                let slot = &account.slots[*position as usize];
+                let warm = slot.accessed_tx == self.tx as u32;
+                Some(PastSlot { present: slot.present, original: if warm { slot.original } else { slot.present }, warm })
+            }
+            None => {
+                if account.storage_cleared {
+                    Some(PastSlot { present: U256::ZERO, original: U256::ZERO, warm: false })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn transient(&self, address: &Address, key: U256) -> U256 {
+        match self.transient.get(&(*address, key.0)) {
+            Some(value) => *value,
+            None => U256::ZERO,
+        }
+    }
+
+    pub(crate) fn written_since(&self, checkpoint: Checkpoint) -> usize {
+        self.undo.len() - checkpoint.undo_len
+    }
+
+    pub(crate) fn undone(&self, checkpoint: Checkpoint) -> Vec<Undone> {
+        let mut out: Vec<Undone> = Vec::new();
+        let mut index = self.undo.len();
+        while index > checkpoint.undo_len {
+            index -= 1;
+            match &self.undo[index] {
+                Undo::Storage { account, slot, previous, .. } => out.push(Undone::Slot {
+                    address: self.accounts[*account].address,
+                    key: self.accounts[*account].slots[*slot].key,
+                    value: *previous,
+                }),
+                Undo::SlotWarmed { account, slot } => out.push(Undone::SlotWarmth {
+                    address: self.accounts[*account].address,
+                    key: self.accounts[*account].slots[*slot].key,
+                }),
+                Undo::Transient { address, key, previous } => {
+                    out.push(Undone::Transient { address: *address, key: *key, value: *previous })
+                }
+                Undo::Balance { account, previous } => {
+                    out.push(Undone::Balance { address: self.accounts[*account].address, value: *previous })
+                }
+                Undo::Nonce { account, previous } => {
+                    out.push(Undone::Nonce { address: self.accounts[*account].address, value: *previous })
+                }
+                Undo::Code { account, previous_hash, previous_code } => out.push(Undone::Code {
+                    address: self.accounts[*account].address,
+                    hash: *previous_hash,
+                    code: match previous_code {
+                        Some(code) => Some(Rc::clone(code)),
+                        None => None,
+                    },
+                }),
+                Undo::AccountWarmed { account } => {
+                    out.push(Undone::AccountWarmth { address: self.accounts[*account].address })
+                }
+                Undo::Touched { .. } | Undo::Created { .. } | Undo::Destroyed { .. } => {}
+            }
+        }
+        out
+    }
+}
+
 pub const ENV_NUMBER: u8 = 1;
 pub const ENV_COINBASE: u8 = 2;
 pub const ENV_TIMESTAMP: u8 = 4;
@@ -276,17 +387,33 @@ impl<D: Database> Journal<D> {
         self.db
     }
 
-    pub fn load_account(&mut self, address: &Address) -> usize {
-        let found: Option<u32> = match self.index.get(address) {
-            Some(position) => Some(*position),
-            None => None,
+    pub(crate) fn past(&mut self) -> (&mut D, Past<'_>) {
+        let past = Past {
+            index: &self.index,
+            accounts: self.accounts.as_slice(),
+            transient: &self.transient,
+            undo: self.undo.as_slice(),
+            tx: self.tx,
         };
-        match found {
-            Some(position) => {
-                return position as usize;
-            }
-            None => {}
+        (&mut self.db, past)
+    }
+
+    #[inline]
+    pub fn held_account(&self, address: &Address) -> Option<usize> {
+        match self.index.get(address) {
+            Some(position) => Some(*position as usize),
+            None => None,
         }
+    }
+
+    pub fn load_account(&mut self, address: &Address) -> usize {
+        match self.held_account(address) {
+            Some(position) => position,
+            None => self.fetch_account(address),
+        }
+    }
+
+    pub fn fetch_account(&mut self, address: &Address) -> usize {
         let db_info = self.db.basic(address);
         let info = match db_info {
             Some(loaded) => loaded,
@@ -387,12 +514,17 @@ impl<D: Database> Journal<D> {
 
     pub fn warm_address(&mut self, address: &Address) -> (usize, bool) {
         let account = self.load_account(address);
+        (account, self.warm_account(account))
+    }
+
+    #[inline]
+    pub fn warm_account(&mut self, account: usize) -> bool {
         let cold = self.accounts[account].warm_tx != self.tx;
         if cold {
             self.accounts[account].warm_tx = self.tx;
             self.undo.push(Undo::AccountWarmed { account });
         }
-        (account, cold)
+        cold
     }
 
     pub fn warm_slot(&mut self, address: &Address, key: U256) {
@@ -575,17 +707,30 @@ impl<D: Database> Journal<D> {
         self.set_nonce(account, 1);
     }
 
-    fn slot_position(&mut self, account: usize, key: U256) -> usize {
-        let found: Option<u32> = match self.accounts[account].slot_index.get(&key.0) {
-            Some(position) => Some(*position),
+    #[inline]
+    pub fn held_slot(&self, account: usize, key: U256) -> Option<usize> {
+        match self.accounts[account].slot_index.get(&key.0) {
+            Some(position) => Some(*position as usize),
             None => None,
-        };
-        match found {
-            Some(position) => {
-                return position as usize;
-            }
-            None => {}
         }
+    }
+
+    fn slot_position(&mut self, account: usize, key: U256) -> usize {
+        match self.held_slot(account, key) {
+            Some(position) => position,
+            None => self.fetch_slot(account, key),
+        }
+    }
+
+    pub fn slot_stalls(&mut self, account: usize, key: U256) -> bool {
+        if self.accounts[account].storage_cleared {
+            return false;
+        }
+        let address = self.accounts[account].address;
+        self.db.stalls(&address, Some(&key))
+    }
+
+    pub fn fetch_slot(&mut self, account: usize, key: U256) -> usize {
         let value = if self.accounts[account].storage_cleared {
             U256::ZERO
         } else {
@@ -620,6 +765,11 @@ impl<D: Database> Journal<D> {
 
     pub fn sload(&mut self, account: usize, key: U256) -> (U256, bool) {
         let slot = self.slot_position(account, key);
+        self.sload_at(account, slot)
+    }
+
+    #[inline]
+    pub fn sload_at(&mut self, account: usize, slot: usize) -> (U256, bool) {
         let cold = self.warm_slot_at(account, slot);
         if self.tracing {
             self.observe_slot(account, slot);
@@ -661,6 +811,11 @@ impl<D: Database> Journal<D> {
 
     pub fn sstore(&mut self, account: usize, key: U256, value: U256) -> SstoreState {
         let slot = self.slot_position(account, key);
+        self.sstore_at(account, slot, value)
+    }
+
+    #[inline]
+    pub fn sstore_at(&mut self, account: usize, slot: usize, value: U256) -> SstoreState {
         if self.tracing {
             return self.store_concrete(account, slot, value);
         }

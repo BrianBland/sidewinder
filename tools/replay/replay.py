@@ -332,6 +332,8 @@ def parse_output(text):
             result["parallel"].update(serial_ns=int(fields[1]), parallel_ns=int(fields[2]), repeat=int(fields[3]))
         elif kind == "sched":
             result["parallel"].update(zip(SCHED_FIELDS, (int(field) for field in fields[1:])))
+        elif kind == "ahead":
+            result["parallel"]["ahead"] = [int(field) for field in fields[1:]]
         elif kind == "conflict":
             result["conflicts"].append((fields[1], fields[2], int(fields[3])))
         elif kind in ("gas_used", "blob_gas_used", "receipts_root", "logs_bloom"):
@@ -683,6 +685,9 @@ def parallel_summary(workers, measurements):
                      sums["transactions"], runs, sums["executions"] / scheduled, sums["validations"] / scheduled,
                      sums["aborts"] / scheduled, sums["suspensions"] / scheduled, sums["retries"] / scheduled,
                      sums["tainted"] / scheduled, sums["fallbacks"] / scheduled))
+    if "ahead" in measurements[0]:
+        ahead = [sum(row["ahead"][at] for row in measurements) for at in range(4)]
+        lines.append("  runahead: copies %d, guesses %d, reads posted %d, posted reads used %d" % tuple(ahead))
     places = {}
     classes = {}
     for row in measurements:

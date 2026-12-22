@@ -174,6 +174,9 @@ def main():
     parser.add_argument("--patience-toggle-s", type=int, default=0)
     parser.add_argument("--patience-alternate", type=int, default=0)
     parser.add_argument("--patience-waits", type=int, default=0)
+    parser.add_argument("--runahead", type=int, default=0)
+    parser.add_argument("--runahead-alternate", type=int, default=0)
+    parser.add_argument("--block-lines", type=int, default=0)
     parser.add_argument("--miss-trace", default="")
     parser.add_argument("--parallel-alternate", type=int, default=0)
     parser.add_argument("--slice-us", type=int, default=0)
@@ -258,6 +261,10 @@ def main():
         command.extend(["--parallel", str(args.parallel)])
     if args.patience:
         command.extend(["--patience", str(args.patience), "--patience-toggle-s", str(args.patience_toggle_s), "--patience-alternate", str(args.patience_alternate), "--patience-waits", str(args.patience_waits)])
+    if args.runahead:
+        command.extend(["--runahead", str(args.runahead), "--runahead-alternate", str(args.runahead_alternate)])
+    if args.block_lines:
+        command.extend(["--block-lines", str(args.block_lines)])
     if args.parallel_alternate:
         command.extend(["--parallel-alternate", str(args.parallel_alternate)])
     if args.slice_us:

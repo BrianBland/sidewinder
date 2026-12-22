@@ -1,7 +1,7 @@
 use crate::vectors::*;
 use crate::{
-    apply_authorization, authorization_digest, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Env,
-    ExitStatus, IdentityOnly, InMemoryDb, Journal, Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
+    apply_authorization, authorization_digest, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Database,
+    Env, ExitStatus, FrameResult, IdentityOnly, InMemoryDb, Journal, Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
     FIELD_CODE, KECCAK_EMPTY,
 };
 use u256::U256;
@@ -39,7 +39,7 @@ fn same(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
-fn vector_env(mode: u8) -> Env {
+pub fn vector_env(mode: u8) -> Env {
     let gas_price = if mode == MODE_CALL { ENV_CALL_GAS_PRICE } else { ENV_SIM_GAS_PRICE };
     Env {
         chain_id: ENV_CHAIN_ID,
@@ -56,10 +56,10 @@ fn vector_env(mode: u8) -> Env {
     }
 }
 
-type AccountVector = ([u8; 20], [u64; 4], u64, &'static str, &'static [([u64; 4], [u64; 4])]);
-type LogVector = ([u8; 20], &'static [[u8; 32]], &'static str);
-type AccessVector = ([u8; 20], &'static [[u64; 4]]);
-type CallVector = (
+pub type AccountVector = ([u8; 20], [u64; 4], u64, &'static str, &'static [([u64; 4], [u64; 4])]);
+pub type LogVector = ([u8; 20], &'static [[u8; 32]], &'static str);
+pub type AccessVector = ([u8; 20], &'static [[u64; 4]]);
+pub type CallVector = (
     bool,
     [u8; 20],
     [u64; 4],
@@ -71,9 +71,9 @@ type CallVector = (
     &'static [LogVector],
     &'static [AccessVector],
 );
-type CaseVector = (&'static str, u8, &'static [AccountVector], &'static [CallVector]);
+pub type CaseVector = (&'static str, u8, &'static [AccountVector], &'static [CallVector]);
 
-fn vector_db(accounts: &[AccountVector]) -> InMemoryDb {
+pub fn vector_db(accounts: &[AccountVector]) -> InMemoryDb {
     let mut db = InMemoryDb::new();
     let mut index: usize = 0;
     while index < accounts.len() {
@@ -133,13 +133,13 @@ fn settled_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -
     used
 }
 
-fn run_call(
+pub fn run_call<D: Database>(
     machine: &mut Machine,
-    journal: &mut Journal<InMemoryDb>,
+    journal: &mut Journal<D>,
     env: &Env,
     mode: u8,
     call: &CallVector,
-) -> bool {
+) -> (bool, FrameResult) {
     let spec = *machine.spec();
     let precompiles = stub_precompiles(&spec);
     let natives = NoNatives;
@@ -210,7 +210,7 @@ fn run_call(
             }
         }
     }
-    matches
+    (matches, result)
 }
 
 fn run_case_shared_journal(case: &CaseVector, spec: &Spec) -> bool {
@@ -220,7 +220,7 @@ fn run_case_shared_journal(case: &CaseVector, spec: &Spec) -> bool {
     let mut matches = true;
     let mut index: usize = 0;
     while index < case.3.len() {
-        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]) {
+        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]).0 {
             matches = false;
         }
         journal.end_tx();
@@ -237,7 +237,7 @@ fn run_case_committed_diffs(case: &CaseVector, spec: &Spec) -> bool {
     let mut index: usize = 0;
     while index < case.3.len() {
         let mut journal = Journal::new(db);
-        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]) {
+        if !run_call(&mut machine, &mut journal, &env, case.1, &case.3[index]).0 {
             matches = false;
         }
         let diff = journal.finalize();
@@ -427,7 +427,7 @@ fn read_set_records_first_observation_of_database_values() {
     let env = vector_env(case.1);
     let mut machine = Machine::new(Spec::base_current());
     let mut journal = Journal::new(vector_db(case.2));
-    assert!(run_call(&mut machine, &mut journal, &env, case.1, &case.3[0]));
+    assert!(run_call(&mut machine, &mut journal, &env, case.1, &case.3[0]).0);
     let reference = vector_db(case.2);
     let reads = journal.take_read_set();
     let mut storage_reads_of_target: usize = 0;

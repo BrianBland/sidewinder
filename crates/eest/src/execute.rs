@@ -596,8 +596,9 @@ pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> R
     })
 }
 
-pub fn run_post(test: &StateTest, post: &PostEntry) -> PostOutcome {
+pub fn run_post(test: &StateTest, post: &PostEntry, haze: u64) -> PostOutcome {
     let mut state = MemoryState::from_accounts(test.pre.as_slice());
+    state.haze = haze;
     let result = execute(&mut state, test, post);
     let root = state_root(&state);
     let logs = match &result {

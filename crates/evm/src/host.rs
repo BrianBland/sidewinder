@@ -66,6 +66,7 @@ pub enum Step {
     Halt(HaltReason),
     Call(CallRequest),
     Create(CreateRequest),
+    Resume,
 }
 
 pub fn copy_padded(memory: &mut Vec<u8>, dest: usize, len: usize, source: &[u8], source_offset: U256) {
@@ -115,10 +116,20 @@ pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(
     natives: &N,
     address: &Address,
 ) -> (usize, u64) {
-    let (account, cold) = journal.warm_address(address);
-    if cold && !precompiles.contains(address) && !natives.prewarmed(address) {
-        (account, COLD_ACCOUNT_ACCESS)
+    let account = journal.load_account(address);
+    (account, access_held(journal, precompiles, natives, account, address))
+}
+
+pub fn access_held<D: Database, P: PrecompileSet, N: NativeSet>(
+    journal: &mut Journal<D>,
+    precompiles: &P,
+    natives: &N,
+    account: usize,
+    address: &Address,
+) -> u64 {
+    if journal.warm_account(account) && !precompiles.contains(address) && !natives.prewarmed(address) {
+        COLD_ACCOUNT_ACCESS
     } else {
-        (account, WARM_ACCESS)
+        WARM_ACCESS
     }
 }

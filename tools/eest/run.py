@@ -122,6 +122,7 @@ def main():
     parser.add_argument("--fork", default="")
     parser.add_argument("--only", default="")
     parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--haze", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--depth", type=int, default=3)
     args = parser.parse_args()
@@ -136,6 +137,8 @@ def main():
     extra = []
     if args.explain:
         extra.append("--explain")
+    if args.haze:
+        extra += ["--haze", str(args.haze)]
     if args.fork:
         extra += ["--fork", args.fork]
     if args.only:

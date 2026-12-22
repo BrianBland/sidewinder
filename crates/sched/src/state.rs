@@ -14,6 +14,7 @@ use evm::NativeResult;
 use evm::NativeSet;
 use evm::PrecompileResult;
 use evm::Spec;
+use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
 use u256::U256;
@@ -43,6 +44,25 @@ pub trait StateReader {
         None
     }
     fn publish(&self, _code_hash: &B256, _image: FrozenCode) {}
+    fn ahead(&self) -> bool {
+        false
+    }
+    fn stalls(&self, _address: &Address, _slot: Option<&U256>) -> Option<u64> {
+        None
+    }
+    fn landed(&self, _address: &Address, _slot: Option<&U256>, _ticket: &mut u64) -> bool {
+        true
+    }
+    fn glimpse_account(&self, _address: &Address) -> Option<Option<AccountInfo>> {
+        None
+    }
+    fn glimpse_storage(&self, _address: &Address, _slot: &U256) -> Option<U256> {
+        None
+    }
+    fn glimpse_code(&self, _code_hash: &B256) -> Option<Vec<u8>> {
+        None
+    }
+    fn foreseen(&self, _vision: &Vision) {}
 }
 
 pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode>>) {

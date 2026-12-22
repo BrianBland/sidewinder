@@ -1,5 +1,6 @@
 mod analysis;
 mod auth;
+mod branch;
 mod db;
 mod gas;
 mod host;
@@ -9,8 +10,12 @@ mod kcache;
 mod machine;
 mod opcode;
 mod precompile;
+mod runahead;
+mod shade;
 mod types;
 
+#[cfg(test)]
+mod runahead_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -28,6 +33,6 @@ pub use precompile::{
     IdentityOnly, NativeCall, NativeResult, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
 };
 pub use types::{
-    address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork, FrozenCode,
-    HaltReason, Log, Spec, TxEnv, B256, KECCAK_EMPTY,
+    address_to_word, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork, FrozenCode, Glimpse,
+    HaltReason, Log, Spec, TxEnv, Vision, VisionEnd, B256, KECCAK_EMPTY,
 };

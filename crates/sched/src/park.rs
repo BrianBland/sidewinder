@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use keyed::HashMap;
 use keyed::HashSet;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -12,6 +14,7 @@ use std::sync::Mutex;
 use evm::AccountInfo;
 use evm::Address;
 use evm::FrozenCode;
+use evm::Vision;
 use evm::B256;
 use u256::U256;
 
@@ -23,6 +26,9 @@ use crate::state::StateReader;
 const PARK_SHARDS: usize = 64;
 const WORKER_SPIN: u32 = 1 << 12;
 const SERVE_SPIN: u32 = 1 << 12;
+const AHEAD_SPIN: u32 = 1 << 9;
+pub(crate) const HINT_CREDIT: i64 = 2048;
+const HINT_SWEEP: usize = 16;
 
 pub enum Fetch<T> {
     Ready(T),
@@ -59,6 +65,7 @@ struct Cells {
     codes: HashMap<B256, Option<Option<Vec<u8>>>>,
     hashes: HashMap<u64, Option<Option<B256>>>,
     deferred: HashSet<Key>,
+    hinted: HashMap<Key, bool>,
     waiters: u32,
 }
 
@@ -70,7 +77,7 @@ enum Look {
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), waiters: 0 }
+        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), hinted: HashMap::default(), waiters: 0 }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -134,7 +141,26 @@ impl Cells {
         }
     }
 
+    fn forget(&mut self, key: &Key) {
+        self.deferred.remove(key);
+        match key {
+            Key::Account(address) => {
+                self.accounts.remove(address);
+            }
+            Key::Slot(address, slot) => {
+                self.slots.remove(&(*address, *slot));
+            }
+            Key::Code(hash) => {
+                self.codes.remove(hash);
+            }
+            Key::Hash(number) => {
+                self.hashes.remove(number);
+            }
+        }
+    }
+
     fn clear(&mut self) {
+        self.hinted.clear();
         self.accounts.retain(|_, cell| cell.is_none());
         self.slots.retain(|_, cell| cell.is_none());
         self.codes.retain(|_, cell| cell.is_none());
@@ -178,6 +204,7 @@ impl Images {
 
 struct Queue {
     keys: Vec<Key>,
+    hints: Vec<Key>,
     left: u32,
     asleep: bool,
 }
@@ -202,6 +229,47 @@ pub struct Parked {
     thaws: AtomicU64,
     park_nanos: AtomicU64,
     cutoff: AtomicU64,
+    ahead: AtomicBool,
+    ahead_runs: AtomicU64,
+    ahead_work: AtomicU64,
+    ahead_guesses: AtomicU64,
+    ahead_ended: AtomicU64,
+    hint_credit: AtomicI64,
+    hints_posted: AtomicU64,
+    hints_used: AtomicU64,
+    cold_hints_posted: AtomicU64,
+    cold_hints_used: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AheadStats {
+    pub runs: u64,
+    pub work: u64,
+    pub guesses: u64,
+    pub ended: u64,
+    pub posted: u64,
+    pub used: u64,
+    pub cold_posted: u64,
+    pub cold_used: u64,
+}
+
+impl AheadStats {
+    pub fn none() -> AheadStats {
+        AheadStats { runs: 0, work: 0, guesses: 0, ended: 0, posted: 0, used: 0, cold_posted: 0, cold_used: 0 }
+    }
+
+    pub fn since(&self, before: &AheadStats) -> AheadStats {
+        AheadStats {
+            runs: self.runs - before.runs,
+            work: self.work - before.work,
+            guesses: self.guesses - before.guesses,
+            ended: self.ended - before.ended,
+            posted: self.posted - before.posted,
+            used: self.used - before.used,
+            cold_posted: self.cold_posted - before.cold_posted,
+            cold_used: self.cold_used - before.cold_used,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,6 +288,13 @@ fn shard_of_key(key: &Key) -> usize {
         Key::Slot(address, slot) => (shard_of(address) ^ (slot[0] as usize)) % PARK_SHARDS,
         Key::Code(hash) => (hash[0] as usize) % PARK_SHARDS,
         Key::Hash(number) => (*number as usize) % PARK_SHARDS,
+    }
+}
+
+fn state_key(address: &Address, slot: Option<&U256>) -> Key {
+    match slot {
+        Some(slot) => Key::Slot(*address, slot.0),
+        None => Key::Account(*address),
     }
 }
 
@@ -254,7 +329,7 @@ impl Parked {
             shards,
             filled,
             fills,
-            queue: Mutex::new(Queue { keys: Vec::new(), left: 0, asleep: false }),
+            queue: Mutex::new(Queue { keys: Vec::new(), hints: Vec::new(), left: 0, asleep: false }),
             ring: Condvar::new(),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
@@ -270,6 +345,16 @@ impl Parked {
             thaws: AtomicU64::new(0),
             park_nanos: AtomicU64::new(0),
             cutoff: AtomicU64::new(0),
+            ahead: AtomicBool::new(false),
+            ahead_runs: AtomicU64::new(0),
+            ahead_work: AtomicU64::new(0),
+            ahead_guesses: AtomicU64::new(0),
+            ahead_ended: AtomicU64::new(0),
+            hint_credit: AtomicI64::new(HINT_CREDIT),
+            hints_posted: AtomicU64::new(0),
+            hints_used: AtomicU64::new(0),
+            cold_hints_posted: AtomicU64::new(0),
+            cold_hints_used: AtomicU64::new(0),
         }
     }
 
@@ -284,12 +369,144 @@ impl Parked {
         }
     }
 
+    pub fn ahead_stats(&self) -> AheadStats {
+        AheadStats {
+            runs: self.ahead_runs.load(Ordering::Relaxed),
+            work: self.ahead_work.load(Ordering::Relaxed),
+            guesses: self.ahead_guesses.load(Ordering::Relaxed),
+            ended: self.ahead_ended.load(Ordering::Relaxed),
+            posted: self.hints_posted.load(Ordering::Relaxed),
+            used: self.hints_used.load(Ordering::Relaxed),
+            cold_posted: self.cold_hints_posted.load(Ordering::Relaxed),
+            cold_used: self.cold_hints_used.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_ahead(&self, on: bool) {
+        self.ahead.store(on, Ordering::Release);
+    }
+
+    fn claim(&self, cells: &mut Cells, key: &Key) -> bool {
+        if cells.hinted.len() == 0 {
+            return false;
+        }
+        match cells.hinted.remove(key) {
+            Some(cold) => {
+                self.hints_used.fetch_add(1, Ordering::Relaxed);
+                self.hint_credit.fetch_add(1, Ordering::Relaxed);
+                if cold {
+                    self.cold_hints_used.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn stall(&self, key: Key) -> Option<u64> {
+        if self.probing.load(Ordering::Acquire) || self.left_until_cutoff() == Some(0) {
+            return None;
+        }
+        let shard = shard_of_key(&key);
+        let mut cells = locked(&self.shards[shard]);
+        match cells.look(&key) {
+            Look::Found(_) => return None,
+            Look::Waiting => {
+                if self.claim(&mut cells, &key) {
+                    self.post(key);
+                }
+            }
+            Look::Absent => {
+                cells.reserve(&key);
+                self.post(key);
+            }
+        }
+        self.settle(&key, shard, cells)
+    }
+
+    fn settle(&self, key: &Key, shard: usize, cells: std::sync::MutexGuard<'_, Cells>) -> Option<u64> {
+        let mut seen = self.fills[shard].load(Ordering::Acquire);
+        if cells.deferred.contains(key) {
+            return Some(seen);
+        }
+        drop(cells);
+        let mut spins: u32 = 0;
+        while spins < AHEAD_SPIN {
+            let now = self.fills[shard].load(Ordering::Acquire);
+            if now != seen {
+                seen = now;
+                let cells = locked(&self.shards[shard]);
+                match cells.look(key) {
+                    Look::Found(_) => return None,
+                    _ => {}
+                }
+                if cells.deferred.contains(key) {
+                    return Some(seen);
+                }
+            }
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        Some(seen)
+    }
+
+    fn arrived(&self, key: &Key, ticket: &mut u64) -> bool {
+        let shard = shard_of_key(key);
+        let now = self.fills[shard].load(Ordering::Acquire);
+        if now == *ticket {
+            return false;
+        }
+        *ticket = now;
+        match locked(&self.shards[shard]).look(key) {
+            Look::Waiting => false,
+            _ => true,
+        }
+    }
+
+    fn glimpse(&self, key: Key) -> Option<Value> {
+        let shard = shard_of_key(&key);
+        let mut cells = locked(&self.shards[shard]);
+        match cells.look(&key) {
+            Look::Found(value) => return Some(value),
+            Look::Waiting => {}
+            Look::Absent => {
+                if self.hint_credit.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                    self.hint_credit.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                cells.reserve(&key);
+                cells.hinted.insert(key, false);
+                self.hints_posted.fetch_add(1, Ordering::Relaxed);
+                self.hint(key);
+            }
+        }
+        match self.settle(&key, shard, cells) {
+            Some(_) => None,
+            None => self.peek(&key),
+        }
+    }
+
+    fn unclaimed(&self, key: &Key) -> bool {
+        locked(&self.shards[shard_of_key(key)]).hinted.contains_key(key)
+    }
+
+    fn abandon(&self, key: &Key) {
+        let mut cells = locked(&self.shards[shard_of_key(key)]);
+        if cells.hinted.remove(key).is_some() {
+            match cells.look(key) {
+                Look::Waiting => cells.forget(key),
+                _ => {}
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let mut index: usize = 0;
         while index < PARK_SHARDS {
             locked(&self.shards[index]).clear();
             index += 1;
         }
+        self.hint_credit.store(HINT_CREDIT, Ordering::Relaxed);
     }
 
     pub fn put_account(&self, address: &Address, value: Option<AccountInfo>) {
@@ -392,9 +609,14 @@ impl Parked {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
+        let claimed = self.claim(&mut cells, &key);
         match cells.look(&key) {
             Look::Found(value) => return Some(value),
-            Look::Waiting => {}
+            Look::Waiting => {
+                if claimed {
+                    self.post(key);
+                }
+            }
             Look::Absent => {
                 cells.reserve(&key);
                 self.post(key);
@@ -483,6 +705,15 @@ impl Parked {
         let sleepers = {
             let mut cells = locked(&self.shards[shard]);
             cells.deferred.insert(*key);
+            match cells.hinted.get_mut(key) {
+                Some(cold) => {
+                    if !*cold {
+                        *cold = true;
+                        self.cold_hints_posted.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => {}
+            }
             self.fills[shard].fetch_add(1, Ordering::Release);
             cells.waiters
         };
@@ -500,6 +731,15 @@ impl Parked {
         }
     }
 
+    fn hint(&self, key: Key) {
+        let mut queue = locked(&self.queue);
+        queue.hints.push(key);
+        self.posted.fetch_add(1, Ordering::Release);
+        if queue.asleep {
+            self.ring.notify_one();
+        }
+    }
+
     fn peek(&self, key: &Key) -> Option<Value> {
         match locked(&self.shards[shard_of_key(key)]).look(key) {
             Look::Found(value) => Some(value),
@@ -511,7 +751,10 @@ impl Parked {
         let shard = shard_of_key(key);
         let sleepers = {
             let mut cells = locked(&self.shards[shard]);
-            cells.fill(value, key);
+            match cells.look(key) {
+                Look::Found(_) => {}
+                _ => cells.fill(value, key),
+            }
             self.fills[shard].fetch_add(1, Ordering::Release);
             cells.waiters
         };
@@ -524,9 +767,12 @@ impl Parked {
         let drain = self.probing.load(Ordering::Acquire);
         let mut waiting: Vec<Key> = Vec::new();
         let mut fresh: Vec<Key> = Vec::new();
+        let mut hints: Vec<Key> = Vec::new();
+        let mut hopeful: VecDeque<Key> = VecDeque::new();
+        let mut unswept: usize = 0;
         let mut landed = false;
         loop {
-            if waiting.len() == 0 {
+            if waiting.len() == 0 && hopeful.len() == 0 {
                 let seen = self.posted.load(Ordering::Acquire);
                 let mut spins: u32 = 0;
                 while spins < SERVE_SPIN && self.posted.load(Ordering::Acquire) == seen {
@@ -536,7 +782,12 @@ impl Parked {
             }
             let gone = {
                 let mut queue = locked(&self.queue);
-                while queue.keys.len() == 0 && queue.left < workers && waiting.len() == 0 {
+                while queue.keys.len() == 0
+                    && queue.hints.len() == 0
+                    && queue.left < workers
+                    && waiting.len() == 0
+                    && hopeful.len() == 0
+                {
                     queue.asleep = true;
                     queue = match self.ring.wait(queue) {
                         Ok(guard) => guard,
@@ -545,6 +796,7 @@ impl Parked {
                     queue.asleep = false;
                 }
                 fresh.append(&mut queue.keys);
+                hints.append(&mut queue.hints);
                 queue.left >= workers
             };
             if gone && (!drain || (waiting.len() == 0 && fresh.len() == 0)) {
@@ -576,10 +828,45 @@ impl Parked {
                 index += 1;
             }
             fresh.clear();
+            for key in hints.iter() {
+                if !self.unclaimed(key) {
+                    continue;
+                }
+                match fetch(&mut *source, key) {
+                    Fetch::Ready(value) => self.fill(key, value),
+                    Fetch::Pending => {
+                        self.defer(key);
+                        hopeful.push_back(*key);
+                    }
+                }
+            }
+            hints.clear();
+            if landed {
+                unswept = hopeful.len();
+            }
+            let mut swept: usize = 0;
+            while swept < HINT_SWEEP && unswept > 0 {
+                match hopeful.pop_front() {
+                    Some(key) if !self.unclaimed(&key) => {}
+                    Some(key) => match fetch(&mut *source, &key) {
+                        Fetch::Ready(value) => self.fill(&key, value),
+                        Fetch::Pending => hopeful.push_back(key),
+                    },
+                    None => {}
+                }
+                unswept -= 1;
+                swept += 1;
+            }
             landed = false;
-            if waiting.len() > 0 {
+            if waiting.len() > 0 || hopeful.len() > 0 {
                 landed = source.progress(false);
             }
+        }
+        for key in hints.iter() {
+            self.abandon(key);
+        }
+        for key in hopeful.iter() {
+            self.abandon(key);
         }
         let mut queue = locked(&self.queue);
         queue.keys.append(&mut waiting);
@@ -643,6 +930,48 @@ impl StateReader for Parked {
         match self.get_within(Key::Slot(*address, slot.0), None, patience) {
             Some(Value::Slot(value)) => value,
             _ => None,
+        }
+    }
+
+    fn ahead(&self) -> bool {
+        self.ahead.load(Ordering::Acquire) && !self.probing.load(Ordering::Acquire)
+    }
+
+    fn stalls(&self, address: &Address, slot: Option<&U256>) -> Option<u64> {
+        self.stall(state_key(address, slot))
+    }
+
+    fn landed(&self, address: &Address, slot: Option<&U256>, ticket: &mut u64) -> bool {
+        self.arrived(&state_key(address, slot), ticket)
+    }
+
+    fn glimpse_account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.glimpse(Key::Account(*address)) {
+            Some(Value::Account(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn glimpse_storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        match self.glimpse(Key::Slot(*address, slot.0)) {
+            Some(Value::Slot(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn glimpse_code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        match self.glimpse(Key::Code(*code_hash)) {
+            Some(Value::Code(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn foreseen(&self, vision: &Vision) {
+        self.ahead_runs.fetch_add(1, Ordering::Relaxed);
+        self.ahead_work.fetch_add(vision.work as u64, Ordering::Relaxed);
+        self.ahead_guesses.fetch_add(vision.guesses as u64, Ordering::Relaxed);
+        if vision.ending.is_some() {
+            self.ahead_ended.fetch_add(1, Ordering::Relaxed);
         }
     }
 

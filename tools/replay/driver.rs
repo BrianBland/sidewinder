@@ -309,6 +309,60 @@ impl<'a> sched::Source for ReadySource<'a> {
     }
 }
 
+struct LateSource<'a> {
+    inner: ReadySource<'a>,
+    due: HashMap<(Address, Option<[u64; 4]>), u64>,
+    clock: u64,
+    seed: u64,
+}
+
+impl<'a> LateSource<'a> {
+    fn roll(&mut self) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed >> 11
+    }
+
+    fn arrived(&mut self, key: (Address, Option<[u64; 4]>)) -> bool {
+        if let Some(due) = self.due.get(&key) {
+            return *due <= self.clock;
+        }
+        let roll = self.roll();
+        let due = if roll % 8 == 0 { 0 } else { self.clock + 1 + roll / 8 % 12 };
+        self.due.insert(key, due);
+        due <= self.clock
+    }
+}
+
+impl<'a> sched::Source for LateSource<'a> {
+    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
+        if self.arrived((*address, None)) { self.inner.account(address) } else { sched::Fetch::Pending }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
+        if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Fetch::Pending }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        self.clock += 1;
+        let nap = 5 + self.roll() % 20;
+        let began = std::time::Instant::now();
+        while began.elapsed().as_micros() < nap as u128 {
+            std::hint::spin_loop();
+        }
+        true
+    }
+}
+
 struct PlainNatives {
     inner: native::BaseNatives,
 }
@@ -465,16 +519,27 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut totals = [0u64; 9];
     let mut conflicts: Vec<sched::Conflict> = Vec::new();
     let served = std::env::var("SW_REPLAY_SERVED").map(|value| value == "1").unwrap_or(false);
-    for _ in 0..repeat {
+    let ahead = std::env::var("SW_REPLAY_AHEAD").map(|value| value == "1").unwrap_or(false);
+    let mut foreseen = [0u64; 4];
+    for round in 0..repeat {
         let parked = sched::Parked::new();
+        parked.set_ahead(ahead);
         let source = RefCell::new(ReadySource { state: &state });
         let started = std::time::Instant::now();
-        let done = if served {
+        let done = if ahead {
+            let seed = (input.number << 8 | round as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let late = RefCell::new(LateSource { inner: ReadySource { state: &state }, due: HashMap::default(), clock: 0, seed });
+            sched::execute_block_served(config, &parked, &late, &natives, &lanes, &input, workers, 0)
+        } else if served {
             sched::execute_block_served(config, &parked, &source, &natives, &lanes, &input, workers, 0)
         } else {
             sched::execute_block(config, &state, &natives, &lanes, &input, workers)
         };
         let elapsed = started.elapsed().as_nanos();
+        let stats = parked.ahead_stats();
+        for (total, count) in foreseen.iter_mut().zip([stats.runs, stats.guesses, stats.posted, stats.used]) {
+            *total += count;
+        }
         match done {
             Ok((output, report)) => {
                 parallel_ns = parallel_ns.min(elapsed);
@@ -512,6 +577,9 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6], totals[7], totals[8]
     )
     .unwrap();
+    if ahead {
+        writeln!(out, "ahead {} {} {} {}", foreseen[0], foreseen[1], foreseen[2], foreseen[3]).unwrap();
+    }
     for conflict in conflicts.iter() {
         match conflict.slot {
             Some(slot) => writeln!(out, "conflict {} {} 0", hex(&conflict.address), word_hex(slot)).unwrap(),

@@ -9,7 +9,9 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::Bytecode;
 use evm::Database;
+use evm::Glimpse;
 use evm::ReadSet;
+use evm::Vision;
 use evm::B256;
 use evm::FIELD_ALL;
 use evm::FIELD_BALANCE;
@@ -139,6 +141,50 @@ impl Memory {
                 None => SlotResolution { value: view.delta, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: true },
             },
         }
+    }
+
+    fn needs_base(&self, address: &Address, key: &U256, tx: u32) -> bool {
+        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
+        locked(&self.shards[shard_of(address)]).slot(address, key, tx, check_cleared).value.is_none()
+    }
+
+    fn glimpse_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> Glimpse {
+        let view = {
+            let shard = locked(&self.shards[shard_of(address)]);
+            shard.account(address, tx)
+        };
+        let known = match base.glimpse_account(address) {
+            Some(known) => known,
+            None => return Glimpse::Pending,
+        };
+        match view {
+            Some(view) => {
+                if (view.estimates & FIELD_CODE) != 0 {
+                    return Glimpse::Pending;
+                }
+                Glimpse::Known { info: compose(known, &view), balance_unknown: (view.estimates & FIELD_BALANCE) != 0 }
+            }
+            None => Glimpse::Known { info: known, balance_unknown: false },
+        }
+    }
+
+    fn glimpse_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> Option<U256> {
+        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
+        let view = {
+            let shard = locked(&self.shards[shard_of(address)]);
+            shard.slot(address, key, tx, check_cleared)
+        };
+        let value = match view.value {
+            Some(value) => value,
+            None => match base.glimpse_storage(address, key) {
+                Some(value) => value.add(view.delta),
+                None => return None,
+            },
+        };
+        if view.blocker.is_some() {
+            return None;
+        }
+        Some(value)
     }
 
     pub fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
@@ -320,6 +366,9 @@ pub struct View<'a, S> {
     pub patience: u32,
     pub hits: Vec<Hit>,
     wanted: Vec<(Address, Option<U256>)>,
+    ahead: bool,
+    blocked: Option<(Address, Option<U256>)>,
+    ticket: u64,
 }
 
 impl<'a, S: StateReader> View<'a, S> {
@@ -334,6 +383,9 @@ impl<'a, S: StateReader> View<'a, S> {
             patience: u32::MAX,
             hits: Vec::new(),
             wanted: Vec::new(),
+            ahead: false,
+            blocked: None,
+            ticket: 0,
         }
     }
 
@@ -347,6 +399,7 @@ impl<'a, S: StateReader> View<'a, S> {
         self.patience = self.base.patience();
         self.hits.clear();
         self.wanted.clear();
+        self.ahead = self.base.ahead();
     }
 
     pub fn wanted(&self) -> usize {
@@ -463,5 +516,62 @@ impl<'a, S: StateReader> Database for View<'a, S> {
 
     fn has_storage(&mut self, _address: &Address) -> bool {
         false
+    }
+
+    fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {
+        if !self.ahead {
+            return false;
+        }
+        if let Some(key) = slot {
+            if !self.memory.needs_base(address, key, self.tx) {
+                return false;
+            }
+        }
+        match self.base.stalls(address, slot) {
+            Some(ticket) => {
+                self.ticket = ticket;
+                self.blocked = Some((*address, slot.copied()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn landed(&mut self) -> bool {
+        match &self.blocked {
+            Some((address, slot)) => self.base.landed(address, slot.as_ref(), &mut self.ticket),
+            None => true,
+        }
+    }
+
+    fn glimpse_account(&mut self, address: &Address) -> Glimpse {
+        self.memory.glimpse_account(self.base, address, self.tx)
+    }
+
+    fn glimpse_slot(&mut self, address: &Address, slot: &U256) -> Option<U256> {
+        self.memory.glimpse_slot(self.base, address, slot, self.tx)
+    }
+
+    fn glimpse_code(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>> {
+        match self.codes.get(code_hash) {
+            Some(code) => return Some(Rc::clone(code)),
+            None => {}
+        }
+        let code = match self.base.image(code_hash) {
+            Some(image) => Rc::new(Bytecode::thaw(&image)),
+            None => match self.memory.code(code_hash) {
+                Some(bytes) => Rc::new(Bytecode::new(bytes.as_slice())),
+                None => match self.base.glimpse_code(code_hash) {
+                    Some(bytes) => Rc::new(Bytecode::new(bytes.as_slice())),
+                    None => return None,
+                },
+            },
+        };
+        self.codes.insert(*code_hash, Rc::clone(&code));
+        Some(code)
+    }
+
+    fn foreseen(&mut self, vision: &Vision) {
+        self.base.foreseen(vision);
     }
 }

@@ -362,6 +362,11 @@ struct CoilRun {
     patience_toggle_s: u64,
     patience_alternate: bool,
     patience_on: bool,
+    runahead: bool,
+    runahead_alternate: bool,
+    runahead_on: bool,
+    block_ahead: sched::AheadStats,
+    block_lines: bool,
     slice_nanos: u64,
     slice_alternate: bool,
     slice_on: bool,
@@ -609,6 +614,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         patience_toggle_s: 0,
         patience_alternate: false,
         patience_on: false,
+        runahead: false,
+        runahead_alternate: false,
+        runahead_on: false,
+        block_ahead: sched::AheadStats::none(),
+        block_lines: false,
         slice_nanos: 0,
         slice_alternate: false,
         slice_on: false,
@@ -1238,6 +1248,8 @@ fn print_run_stats(run: &CoilRun) {
         };
         println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
     }
+    let ahead = run.parked.ahead_stats();
+    println!("F\trunahead\truns={} work={} guesses={} ended={} posted={} used={} cold_posted={} cold_used={}", ahead.runs, ahead.work, ahead.guesses, ahead.ended, ahead.posted, ahead.used, ahead.cold_posted, ahead.cold_used);
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes);
@@ -1498,6 +1510,19 @@ fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &na
     Ok(())
 }
 
+fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
+    let ms = |nanos: u64| nanos as f64 / 1e6;
+    let ticks = coil::pool::ticks().wrapping_sub(run.tick_origin.0) as f64;
+    let nanos = (sys::time::monotonic_nanos() - run.tick_origin.1).max(1) as f64;
+    let (device, lag) = run.store.take_read_max_ticks();
+    let io_max = device as f64 * nanos / ticks / 1e6;
+    let io_lag = lag as f64 * nanos / ticks / 1e6;
+    let delays = run_delays();
+    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 });
+    run.run_delays = delays;
+    line
+}
+
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &native::BaseNatives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<BlockReport, String> {
     let entered = now_ns();
     run.phase = [0u64; 6];
@@ -1525,6 +1550,10 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.parked.set_patience(if on { run.patience } else { 0 });
         }
         run.patience_on = on;
+    }
+    if run.runahead {
+        run.runahead_on = !run.runahead_alternate || header.number % 2 == 0;
+        run.parked.set_ahead(run.runahead_on);
     }
     if run.slice_nanos > 0 {
         let on = !run.slice_alternate || (header.number / 2) % 2 == 0;
@@ -1592,6 +1621,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.parked.wake();
             run.parked.clear();
             let parked_before = run.parked.stats().park_nanos;
+            let ahead_before = run.parked.ahead_stats();
             let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
             if run.root_hints {
                 source = source.with_hints(&mut run.roots);
@@ -1627,6 +1657,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nativ
             run.par_blocks += 1;
             run.par_phases = stats.phase_nanos;
             run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before];
+            run.block_ahead = run.parked.ahead_stats().since(&ahead_before);
             run.block_work[1] = stats.executions as u64;
             run.block_work[2] = stats.aborts as u64;
             run.par_executions += stats.executions as u64;
@@ -1833,6 +1864,9 @@ fn main() {
     let mut slice_alternate = false;
     let mut patience_toggle_s: u64 = 0;
     let mut patience_alternate = false;
+    let mut runahead = false;
+    let mut runahead_alternate = false;
+    let mut block_lines = false;
     let mut checkpoint_pages: usize = 0;
     let mut keepalive_toggle_s: u64 = 0;
     let mut args = std::env::args().skip(1);
@@ -1874,6 +1908,9 @@ fn main() {
             "--patience" => patience = value().parse().expect("patience"),
             "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
             "--patience-alternate" => patience_alternate = value() == "1",
+            "--runahead" => runahead = value() == "1",
+            "--runahead-alternate" => runahead_alternate = value() == "1",
+            "--block-lines" => block_lines = value() == "1",
             "--patience-waits" => patience_waits = value().parse().expect("patience waits"),
             "--parallel-alternate" => parallel_alternate = value().parse().expect("parallel alternate"),
             "--slice-us" => slice_us = value().parse().expect("slice us"),
@@ -1988,6 +2025,9 @@ fn main() {
         run.patience = patience;
         run.patience_toggle_s = patience_toggle_s;
         run.patience_alternate = patience_alternate;
+        run.runahead = runahead;
+        run.runahead_alternate = runahead_alternate;
+        run.block_lines = block_lines;
         run.slice_nanos = slice_us * 1000;
         run.slice_alternate = slice_alternate;
         run.patience_on = patience > 0 && patience_toggle_s == 0;
@@ -2431,6 +2471,11 @@ fn main() {
                         if first_stamp.is_none() {
                             first_stamp = Some(head_stamp);
                         }
+                        if block.received_ms == 0 {
+                            if let Some(run) = coil_run.as_mut().filter(|run| run.block_lines) {
+                                writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64)).unwrap();
+                            }
+                        }
                         if block.received_ms != 0 {
                             let wall = clnet::reactor::clock().wall_ms;
                             gossip_executed += 1;
@@ -2442,15 +2487,7 @@ fn main() {
                             };
                             writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag).unwrap();
                             if let Some(run) = coil_run.as_mut() {
-                                let ms = |nanos: u64| nanos as f64 / 1e6;
-                                let ticks = coil::pool::ticks().wrapping_sub(run.tick_origin.0) as f64;
-                                let nanos = (sys::time::monotonic_nanos() - run.tick_origin.1).max(1) as f64;
-                                let (device, lag) = run.store.take_read_max_ticks();
-                                let io_max = device as f64 * nanos / ticks / 1e6;
-                                let io_lag = lag as f64 * nanos / ticks / 1e6;
-                                let delays = run_delays();
-                                writeln!(lock, "H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}", block.number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], block.transaction_count, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel).unwrap();
-                                run.run_delays = delays;
+                                writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64)).unwrap();
                             }
                         }
                     } else {

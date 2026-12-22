@@ -2,18 +2,20 @@ use std::rc::Rc;
 use u256::U256;
 
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
+use crate::branch::observe;
 use crate::gas::{
     memory_cost, sstore_cost, sstore_refund, word_count, CALL_STIPEND, CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD,
     COPY_WORD, EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, MEMORY_LIMIT, NEW_ACCOUNT, SSTORE_SENTRY,
     WARM_ACCESS,
 };
 use crate::host::{
-    access_account, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT,
+    access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT,
 };
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
-use crate::types::{address_to_word, word_to_address, Database, Env, HaltReason, Log, Spec};
+use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
+use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec};
 
 const STACK_MASK: usize = 1023;
 
@@ -129,6 +131,44 @@ macro_rules! leave {
     }};
 }
 
+macro_rules! ahead {
+    ($frame:ident, $pc:ident, $sp:expr, $gas:expr, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident) => {
+        run_ahead(
+            Stall {
+                frame: $frame,
+                pc: $pc.wrapping_sub(1),
+                sp: $sp,
+                gas: $gas,
+                stack: $stack,
+                memory: $memory.as_slice(),
+                return_data: $return_data,
+            },
+            $journal,
+            Rules { env: $env, spec: $spec, table: $table, precompiles: $precompiles, natives: $natives },
+            $backdrop,
+        )
+    };
+}
+
+macro_rules! reach {
+    ($frame:ident, $pc:ident, $sp:expr, $gas:ident, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident, $address:expr, $owed:expr) => {{
+        let address: &Address = $address;
+        let mut stalled = false;
+        let account = match $journal.held_account(address) {
+            Some(account) => account,
+            None => {
+                if $journal.db.stalls(address, None) {
+                    let owed: u64 = $owed;
+                    ahead!($frame, $pc, $sp, $gas.saturating_sub(owed), $stack, $memory, $return_data, $journal, $env, $spec, $table, $precompiles, $natives, $backdrop);
+                    stalled = !LEARN;
+                }
+                $journal.fetch_account(address)
+            }
+        };
+        (account, access_held($journal, $precompiles, $natives, account, address), stalled)
+    }};
+}
+
 #[inline]
 fn peek(stack: &[U256; 1024], sp: usize, depth: usize) -> U256 {
     stack[sp.wrapping_sub(depth) & STACK_MASK]
@@ -156,7 +196,7 @@ fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<
 }
 
 #[inline]
-fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)> {
+pub(crate) fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)> {
     if len.is_zero() {
         return Some((base, 0, gas));
     }
@@ -180,7 +220,7 @@ fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len:
 }
 
 #[inline]
-fn memory_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)> {
+pub(crate) fn memory_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)> {
     if !offset.fits_u64() {
         return None;
     }
@@ -206,11 +246,11 @@ fn load_be(code: &[u8], at: usize) -> u64 {
 }
 
 #[inline]
-fn push_small(code: &[u8], at: usize, count: usize) -> U256 {
+pub(crate) fn push_small(code: &[u8], at: usize, count: usize) -> U256 {
     U256([load_be(code, at) >> (((8 - count) * 8) as u32), 0, 0, 0])
 }
 
-fn push_wide(code: &[u8], at: usize, count: usize) -> U256 {
+pub(crate) fn push_wide(code: &[u8], at: usize, count: usize) -> U256 {
     let end = at + count;
     let full = count / 8;
     let partial = count % 8;
@@ -226,7 +266,7 @@ fn push_wide(code: &[u8], at: usize, count: usize) -> U256 {
     U256(limbs)
 }
 
-fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize, index: U256) -> U256 {
+pub(crate) fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize, index: U256) -> U256 {
     if !index.fits_u64() || index.low_u64() >= (input_len as u64) {
         return U256::ZERO;
     }
@@ -241,7 +281,7 @@ fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize, index: U2
     U256::from_be_bytes(&word)
 }
 
-pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     frame: &mut Frame,
     stack: &mut [U256; 1024],
     memory: &mut Vec<u8>,
@@ -252,6 +292,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
     table: &[OpInfo; 256],
     precompiles: &P,
     natives: &N,
+    backdrop: &mut Backdrop,
 ) -> Step {
     let code_handle = Rc::clone(&frame.code);
     let code: &[u8] = code_handle.padded();
@@ -326,9 +367,12 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
             0x30 => push!(stack, sp, address_to_word(&frame.address)),
             0x31 => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost) = access_account(journal, precompiles, natives, &address);
+                let (account, cost, stalled) = reach!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
                 charge!(gas, cost);
                 poke(stack, sp, 1, journal.balance(account));
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
+                }
             }
             0x32 => push!(stack, sp, address_to_word(&env.tx.origin)),
             0x33 => push!(stack, sp, address_to_word(&frame.caller)),
@@ -356,21 +400,27 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
             0x3a => push!(stack, sp, env.tx.gas_price),
             0x3b => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost) = access_account(journal, precompiles, natives, &address);
+                let (account, cost, stalled) = reach!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
                 charge!(gas, cost);
                 let target_code = journal.code(account);
                 poke(stack, sp, 1, U256::from_u64(target_code.len() as u64));
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
+                }
             }
             0x3c => {
                 let address = word_to_address(peek(stack, sp, 1));
                 let source_offset = peek(stack, sp, 3);
-                let (account, cost) = access_account(journal, precompiles, natives, &address);
+                let (account, cost, stalled) = reach!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
                 charge!(gas, cost);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 2), peek(stack, sp, 4));
                 charge!(gas, COPY_WORD * word_count(len as u64));
                 let target_code = journal.code(account);
                 copy_padded(memory, start, len, target_code.bytes(), source_offset);
                 sp = sp.wrapping_sub(4);
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
+                }
             }
             0x3d => push!(stack, sp, U256::from_u64(return_data.len() as u64)),
             0x3e => {
@@ -390,13 +440,16 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
             }
             0x3f => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost) = access_account(journal, precompiles, natives, &address);
+                let (account, cost, stalled) = reach!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
                 charge!(gas, cost);
                 if journal.is_empty(account) {
                     poke(stack, sp, 1, U256::ZERO);
                 } else {
                     let code_hash = journal.code_hash(account);
                     poke(stack, sp, 1, U256::from_be_bytes(&code_hash));
+                }
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
                 }
             }
             0x40 => {
@@ -470,9 +523,23 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
             }
             0x54 => {
                 let key = peek(stack, sp, 1);
-                let (value, cold) = journal.sload(frame.account, key);
+                let mut stalled = false;
+                let slot = match journal.held_slot(frame.account, key) {
+                    Some(slot) => slot,
+                    None => {
+                        if journal.slot_stalls(frame.account, key) {
+                            ahead!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
+                            stalled = !LEARN;
+                        }
+                        journal.fetch_slot(frame.account, key)
+                    }
+                };
+                let (value, cold) = journal.sload_at(frame.account, slot);
                 charge!(gas, if cold { COLD_SLOAD } else { WARM_ACCESS });
                 poke(stack, sp, 1, value);
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
+                }
             }
             0x55 => {
                 if frame.is_static {
@@ -483,10 +550,24 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let key = peek(stack, sp, 1);
                 let value = peek(stack, sp, 2);
-                let state = journal.sstore(frame.account, key, value);
+                let mut stalled = false;
+                let slot = match journal.held_slot(frame.account, key) {
+                    Some(slot) => slot,
+                    None => {
+                        if journal.slot_stalls(frame.account, key) {
+                            ahead!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
+                            stalled = !LEARN;
+                        }
+                        journal.fetch_slot(frame.account, key)
+                    }
+                };
+                let state = journal.sstore_at(frame.account, slot, value);
                 charge!(gas, sstore_cost(&state, value));
                 frame.refund += sstore_refund(&state, value);
                 sp = sp.wrapping_sub(2);
+                if stalled {
+                    leave!(frame, pc, sp, gas, Step::Resume);
+                }
                 enter_at!(gas, sp, pc, blocks);
             }
             0x56 => {
@@ -498,6 +579,9 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 let target = peek(stack, sp, 1);
                 let condition = peek(stack, sp, 2);
                 sp = sp.wrapping_sub(2);
+                if LEARN {
+                    observe(code_handle.identity(), pc.wrapping_sub(1), !condition.is_zero());
+                }
                 if condition.is_zero() {
                     enter_at!(gas, sp, pc, blocks);
                 } else {
@@ -628,13 +712,14 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let (input_start, input_len) = region!(gas, memory, memory_base, input_offset, input_size);
                 let (output_start, output_len) = region!(gas, memory, memory_base, output_offset, output_size);
-                let (account, mut cost) = access_account(journal, precompiles, natives, &target);
+                let entry = top.wrapping_add(if has_value { 3 } else { 2 });
+                let (account, mut cost, _) = reach!(frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &target, 0);
                 let mut code_address = target;
                 if spec.eip7702_delegation {
                     let target_code = journal.code(account);
                     match target_code.delegation_target() {
                         Some(delegate) => {
-                            let (_, delegate_cost) = access_account(journal, precompiles, natives, &delegate);
+                            let (_, delegate_cost, _) = reach!(frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &delegate, cost - WARM_ACCESS);
                             cost += delegate_cost;
                             code_address = delegate;
                         }

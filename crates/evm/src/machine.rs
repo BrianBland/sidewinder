@@ -7,6 +7,7 @@ use crate::interpreter::run;
 use crate::journal::{Checkpoint, Journal};
 use crate::opcode::{build_table, OpInfo};
 use crate::precompile::{NativeCall, NativeSet, PrecompileResult, PrecompileSet, PrecompileStatus};
+use crate::runahead::{Backdrop, Ghost};
 use crate::types::{address_to_word, Address, Bytecode, Database, Env, ExitStatus, HaltReason, Spec, B256};
 
 pub struct Message<'a> {
@@ -54,6 +55,7 @@ pub struct Machine {
     memory: Vec<u8>,
     return_data: Vec<u8>,
     frames: Vec<Frame>,
+    ghost: Ghost,
 }
 
 pub fn create_address(sender: &Address, nonce: u64) -> Address {
@@ -148,6 +150,7 @@ impl Machine {
             memory: Vec::new(),
             return_data: Vec::new(),
             frames: Vec::new(),
+            ghost: Ghost::new(),
         }
     }
 
@@ -395,7 +398,7 @@ impl Machine {
             Step::Call(_) => {
                 return self.abort(journal, frame, HaltReason::InvalidOpcode);
             }
-            Step::Create(_) => {
+            Step::Create(_) | Step::Resume => {
                 return self.abort(journal, frame, HaltReason::InvalidOpcode);
             }
         }
@@ -572,27 +575,52 @@ impl Machine {
                 return self.result(journal, outcome);
             }
         };
+        let mut learning = false;
         loop {
             let base = current.stack_base;
             if self.stack.len() < base + STACK_LIMIT {
                 self.stack.resize(base + STACK_LIMIT, U256::ZERO);
             }
-            let step = match self.stack[base..base + STACK_LIMIT].first_chunk_mut::<1024>() {
-                Some(stack) => run(
-                    &mut current,
-                    stack,
-                    &mut self.memory,
-                    self.return_data.as_slice(),
-                    journal,
-                    env,
-                    &self.spec,
-                    &self.table,
-                    precompiles,
-                    natives,
-                ),
+            let (below, window) = self.stack.split_at_mut(base);
+            let mut backdrop =
+                Backdrop { parents: self.frames.as_slice(), below, ghost: &mut self.ghost, stalled: learning };
+            let step = match window[0..STACK_LIMIT].first_chunk_mut::<1024>() {
+                Some(stack) => {
+                    if learning {
+                        run::<D, P, N, true>(
+                            &mut current,
+                            stack,
+                            &mut self.memory,
+                            self.return_data.as_slice(),
+                            journal,
+                            env,
+                            &self.spec,
+                            &self.table,
+                            precompiles,
+                            natives,
+                            &mut backdrop,
+                        )
+                    } else {
+                        run::<D, P, N, false>(
+                            &mut current,
+                            stack,
+                            &mut self.memory,
+                            self.return_data.as_slice(),
+                            journal,
+                            env,
+                            &self.spec,
+                            &self.table,
+                            precompiles,
+                            natives,
+                            &mut backdrop,
+                        )
+                    }
+                }
                 None => Step::Halt(HaltReason::StackOverflow),
             };
+            learning = backdrop.stalled;
             match step {
+                Step::Resume => {}
                 Step::Call(request) => {
                     let parent = parent_of(&current);
                     match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
