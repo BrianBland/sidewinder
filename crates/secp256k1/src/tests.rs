@@ -7,7 +7,7 @@ use crate::ecrecover_precompile;
 use crate::fast::ecmult as fast_ecmult;
 use crate::fast::Ge;
 use crate::field::Fe;
-use crate::field5::Fe5;
+use crate::field4::Fe4;
 use crate::recover_many;
 use crate::group::ecmult;
 use crate::group::ecmult_const;
@@ -475,40 +475,40 @@ fn compressed_shared_points_match_oracle() {
     }
 }
 
-fn field5(text: &str) -> Fe5 {
+fn loose(text: &str) -> Fe4 {
     let bytes: [u8; 32] = fixed(text);
-    match Fe5::from_be_bytes(&bytes) {
+    match Fe4::from_be_bytes(&bytes) {
         Some(value) => value,
         None => panic!(),
     }
 }
 
-fn field5_is(value: &Fe5, text: &str) -> bool {
+fn loose_is(value: &Fe4, text: &str) -> bool {
     same(&value.to_be_bytes(), &decode(text))
 }
 
 #[test]
-fn lazy_field_arithmetic_matches_oracle() {
+fn loose_field_arithmetic_matches_oracle() {
     let mut index = 0;
     while index < FIELD_CASES.len() {
         let (a_text, b_text, sum, difference, product, inverse, root) = FIELD_CASES[index];
-        let a = field5(a_text);
-        let b = field5(b_text);
-        assert!(field5_is(&a.add(&b), sum));
-        assert!(field5_is(&a.add(&b.negate(1)), difference));
-        assert!(field5_is(&a.add(&b.negate(1)).normalize_weak(), difference));
-        assert!(field5_is(&a.mul(&b), product));
-        assert!(field5_is(&b.mul(&a), product));
-        assert!(field5_is(&a.inv_var(), inverse));
-        assert!(field5_is(&a.add(&b).half().mul_small(2), sum));
-        assert!(a.add(&b).negate(2).add(&field5(sum)).normalizes_to_zero());
+        let a = loose(a_text);
+        let b = loose(b_text);
+        assert!(loose_is(&a.add(&b), sum));
+        assert!(loose_is(&a.sub(&b), difference));
+        assert!(loose_is(&a.add(&b.neg()), difference));
+        assert!(loose_is(&a.mul(&b), product));
+        assert!(loose_is(&b.mul(&a), product));
+        assert!(loose_is(&a.inv_var(), inverse));
+        assert!(loose_is(&a.add(&b).half().twice(), sum));
+        assert!(a.add(&b).sub(&loose(sum)).is_zero());
         if same(a_text.as_bytes(), b_text.as_bytes()) {
-            assert!(field5_is(&a.sqr(), product));
+            assert!(loose_is(&a.sqr(), product));
         }
         match a.sqrt() {
             Some(value) => {
                 assert!(root.len() != 0);
-                assert!(field5_is(&value, root) || field5_is(&value.negate(1), root));
+                assert!(loose_is(&value, root) || loose_is(&value.neg(), root));
             }
             None => assert!(root.len() == 0),
         }
@@ -571,17 +571,18 @@ fn lazy_field_matches_reduced_field_at_high_magnitude() {
                 continue;
             }
         };
-        let a5 = Fe5::from_limbs4(&a.0);
-        let b5 = Fe5::from_limbs4(&b.0);
-        let lazy_a = a5.mul_small(3).add(&b5.negate(1)).add(&a5).add(&b5);
-        let lazy_b = b5.negate(1).mul_small(3).add(&a5).add(&a5);
-        let exact_a = a.double().double();
-        let exact_b = a.double().sub(&b.double().add(&b));
-        assert!(same(&lazy_a.to_be_bytes(), &exact_a.to_be_bytes()));
-        assert!(same(&lazy_a.mul(&lazy_b).to_be_bytes(), &exact_a.mul(&exact_b).to_be_bytes()));
-        assert!(same(&lazy_b.sqr().to_be_bytes(), &exact_b.sqr().to_be_bytes()));
-        assert!(same(&lazy_a.sqr().add(&lazy_b).half().to_be_bytes(), &exact_a.sqr().add(&exact_b).mul(&Fe::from_word(2).inv()).to_be_bytes()));
-        assert!(lazy_a.add(&lazy_b.negate(8)).normalizes_to_zero() == exact_a.equals(&exact_b));
+        let la = Fe4(a.0);
+        let lb = Fe4(b.0);
+        let left = la.twice().add(&la).sub(&lb).add(&la).add(&lb);
+        let right = la.twice().sub(&lb.twice().add(&lb));
+        let exact_left = a.double().double();
+        let exact_right = a.double().sub(&b.double().add(&b));
+        assert!(same(&left.to_be_bytes(), &exact_left.to_be_bytes()));
+        assert!(same(&left.mul(&right).to_be_bytes(), &exact_left.mul(&exact_right).to_be_bytes()));
+        assert!(same(&right.sqr().to_be_bytes(), &exact_right.sqr().to_be_bytes()));
+        assert!(same(&right.sqr_times(3).to_be_bytes(), &exact_right.sqr().sqr().sqr().to_be_bytes()));
+        assert!(same(&left.sqr().add(&right).half().to_be_bytes(), &exact_left.sqr().add(&exact_right).mul(&Fe::from_word(2).inv()).to_be_bytes()));
+        assert!(left.sub(&right).is_zero() == exact_left.equals(&exact_right));
         round += 1;
     }
 }
@@ -594,8 +595,8 @@ fn fast_double_multiplication_matches_oracle() {
         let na = scalar(na_text);
         let ng = scalar(ng_text);
         let a = point(a_text);
-        let a5 = Ge::from_limbs4(&a.x.0, &a.y.0);
-        let result = match fast_ecmult(&na, &a5, &ng).to_ge_var() {
+        let base = Ge::from_limbs4(&a.x.0, &a.y.0);
+        let result = match fast_ecmult(&na, &base, &ng).to_ge_var() {
             Some(value) => Some(value.to_bytes()),
             None => None,
         };
@@ -682,5 +683,36 @@ fn fast_recovery_matches_reference_path_on_random_inputs() {
             None => assert!(many[index].is_none()),
         }
         index += 1;
+    }
+}
+
+#[test]
+fn arithmetic_above_the_modulus_agrees_with_the_exact_field() {
+    let edges: [u64; 7] = [0, 1, 0x1000003d0, 0x1000003d1, 0xfffffffefffffc2e, 0xfffffffefffffc2f, u64::MAX];
+    let mut values: Vec<[u64; 4]> = Vec::new();
+    let mut low = 0;
+    while low < 7 {
+        values.push([edges[low], u64::MAX, u64::MAX, u64::MAX]);
+        values.push([edges[low], 0, 0, 0]);
+        values.push([u64::MAX, edges[low], u64::MAX, u64::MAX]);
+        values.push([edges[low], u64::MAX, u64::MAX, u64::MAX >> 1]);
+        low += 1;
+    }
+    let mut i = 0;
+    while i < values.len() {
+        let mut j = 0;
+        while j < values.len() {
+            let (a, b) = (Fe4(values[i]), Fe4(values[j]));
+            let (x, y) = (Fe(a.normalize().0), Fe(b.normalize().0));
+            assert!(same(&a.add(&b).to_be_bytes(), &x.add(&y).to_be_bytes()));
+            assert!(same(&a.sub(&b).to_be_bytes(), &x.sub(&y).to_be_bytes()));
+            assert!(same(&a.mul(&b).to_be_bytes(), &x.mul(&y).to_be_bytes()));
+            j += 1;
+        }
+        let (a, x) = (Fe4(values[i]), Fe(Fe4(values[i]).normalize().0));
+        assert!(same(&a.sqr().to_be_bytes(), &x.sqr().to_be_bytes()));
+        assert!(same(&a.half().twice().to_be_bytes(), &x.to_be_bytes()));
+        assert!(same(&a.sqr_times(2).to_be_bytes(), &x.sqr().sqr().to_be_bytes()));
+        i += 1;
     }
 }

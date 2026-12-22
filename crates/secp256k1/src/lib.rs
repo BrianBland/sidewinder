@@ -1,13 +1,19 @@
 mod consts;
 mod fast;
 mod field;
-mod field5;
+mod field4;
 mod g_table;
 mod group;
 #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
 mod ifma;
 #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
 mod ifma_kernels;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+#[path = "kernel_adx.rs"]
+mod kernel;
+#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2")))]
+#[path = "kernel_plain.rs"]
+mod kernel;
 mod limbs;
 mod modinv;
 mod nonce;
@@ -25,7 +31,7 @@ use consts::ORDER_N;
 use fast::Ge;
 use fast::Gej;
 use field::Fe;
-use field5::Fe5;
+use field4::Fe4;
 use group::Affine;
 use keccak::keccak256_64;
 use limbs::add4;
@@ -195,7 +201,7 @@ pub fn ecrecover_precompile(input: &[u8]) -> Option<[u8; 32]> {
 fn recover_chunk(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     let size = items.len();
     let one = Scalar([1, 0, 0, 0]);
-    let mut prepared = [Prepared { point: Ge { x: Fe5::one(), y: Fe5::one() }, r: one, s: one, z: one }; RECOVER_BATCH_CHUNK];
+    let mut prepared = [Prepared { point: Ge { x: Fe4::ONE, y: Fe4::ONE }, r: one, s: one, z: one }; RECOVER_BATCH_CHUNK];
     let mut live = [false; RECOVER_BATCH_CHUNK];
     let mut scalar_prefix = [one; RECOVER_BATCH_CHUNK];
     let mut running = one;
@@ -215,8 +221,8 @@ fn recover_chunk(items: &[RecoverInput], out: &mut [Option<[u8; 20]>]) {
     }
     let mut inverse = running.inv_var();
     let mut points = [Gej::infinity(); RECOVER_BATCH_CHUNK];
-    let mut field_prefix = [Fe5::one(); RECOVER_BATCH_CHUNK];
-    let mut field_running = Fe5::one();
+    let mut field_prefix = [Fe4::ONE; RECOVER_BATCH_CHUNK];
+    let mut field_running = Fe4::ONE;
     i = size;
     while i > 0 {
         i -= 1;

@@ -1,5 +1,5 @@
 use crate::consts::FIELD_P;
-use crate::field5::Fe5;
+use crate::field4::Fe4;
 use crate::ifma;
 use crate::ifma::Job;
 use crate::ifma::Outcome;
@@ -160,7 +160,7 @@ fn wide_batches_of_every_size_match_per_signature_recovery() {
 }
 
 fn reduced(limbs: &[u64; 4]) -> [u64; 4] {
-    Fe5::from_limbs4(limbs).normalize().to_limbs4()
+    Fe4(*limbs).normalize().0
 }
 
 #[test]
@@ -195,20 +195,20 @@ fn lane_field_arithmetic_agrees_with_the_scalar_field_on_canonical_and_unreduced
         let inverse = ifma::unlanes2(&ifma::canon2(&ifma::invert2(&fa)));
         let root = ifma::unlanes2(&ifma::canon2(&ifma::sqrt2(&fa)));
         for lane in 0..LANES {
-            let x = Fe5::from_limbs4(&a[lane]);
-            let y = Fe5::from_limbs4(&b[lane]);
-            assert_eq!(product[lane], x.mul(&y).normalize().to_limbs4());
-            assert_eq!(square[lane], x.sqr().normalize().to_limbs4());
+            let x = Fe4(a[lane]);
+            let y = Fe4(b[lane]);
+            assert_eq!(product[lane], x.mul(&y).normalize().0);
+            assert_eq!(square[lane], x.sqr().normalize().0);
             assert_eq!(same[lane], reduced(&a[lane]));
-            assert_eq!(inverse[lane], x.normalize().inv_var().normalize().to_limbs4());
+            assert_eq!(inverse[lane], x.normalize().inv_var().normalize().0);
             match x.sqrt() {
                 Some(r) => {
-                    let r = r.normalize().to_limbs4();
-                    let negated = Fe5::from_limbs4(&r).negate(1).normalize().to_limbs4();
+                    let r = r.normalize().0;
+                    let negated = Fe4(r).neg().normalize().0;
                     assert!(root[lane] == r || root[lane] == negated);
                 }
                 None => {
-                    let back = Fe5::from_limbs4(&root[lane]).sqr().normalize().to_limbs4();
+                    let back = Fe4(root[lane]).sqr().normalize().0;
                     assert_ne!(back, reduced(&a[lane]));
                 }
             }

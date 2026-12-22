@@ -25,20 +25,21 @@ Progress snapshot for agents. Architecture and results only; machine, path and s
 - EEST state tests 58,542/58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517; replay 71988786..71990672 1887/1887 incl. natives.
 - Fuzzing (docs/FUZZING.md): 31 targets, about 27 million inputs, no open findings; six planted bugs of different kinds all found.
 - evm block-analysed interpreter: instr/gas 8.26 -> 5.55 (Rattle O3).
-- secp256k1 recover 1.8-1.95x faster (5x52, GLV, wNAF, Strauss, batch); x25519 ~OpenSSL; codecs 1.1-1.8x scalar.
+- secp256k1 recover 1.8-1.95x faster (GLV, wNAF, Strauss, batch); x25519 ~OpenSSL; codecs 1.1-1.8x scalar.
 - net: clnet 31 min mainnet soak 9305/9305 blocks, 0 gaps; elnet 100k-block backfill in 83 s; Base Sepolia elnet 6000/6000, clnet 6355 consecutive.
 - Sync from genesis: Base mainnet blocks 0..2,700,000 fetched from public peers and executed from the genesis allocation, every receipts root and state root checked, resumed across restarts and a kill. Later blocks (and the Canyon and Ecotone transitions) are still being run.
 - L1 derivation in the node (`--l1`): safe and finalized heads agree with a reference node at the tip; blocks unwound and rebuilt from L1 come out with the same hashes; six kills during rewinds and rebuilds each resumed on the right chain.
 - rootd: matches full recompute in randomized tests; synthetic 4M accounts 10-25 ms/block, keccak-bound. Not mainnet-benchmarked.
 - builder/poolsim: 887 blocks rebuild to exact hash.
 - base-bench (local fork) base-mainnet-simulation: sidewinder sequencer + sidewinder validator, and sidewinder sequencer + base-reth-node validator, both pass (reth accepts every sidewinder-built block).
+- secp256k1 field: weakly reduced 4x64 limbs with ADX/BMI2 kernels, portable version for the proved build; both checked against the exact field, including inputs above the modulus. sha256: SHA-NI rounds, portable version for the proved build.
 - bls12_381: inversion by 62-bit signed safegcd, Legendre symbol by Jacobi divsteps, square roots via one progenitor exponentiation with the SSWU branch chosen by Legendre; differential tests against Fermat/Euler forms.
 
 ## Known gaps
 - End-to-end node: coil overlay + rootd, resumable. Synced 72131932..~72.42M (all roots verified), then follows the tip (--follow): CL gossip payloads -> header/body RLP (keccak block hash, clnet signer check) -> execute -> root -> commit; elnet fills gossip gaps optimistically (gossip proves existence). 20 min live: 6853 blocks, receive->commit p50 16 ms, p90 61 ms. With `--l1`: sequencer and L1 reorgs, and building from L1 when gossip stops (NODE.md).
 - coil: density 2-3x over design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer. The checkpoint start fsyncs (code, direct-written pages) run on the writer thread before the journal; writes can be paced (STORE.md). Copy-on-write checkpoints and split-based growth are designed and staged (STORE.md). Checkpoints run in the background by default (`Config.checkpoint_background`; driver `--sync-checkpoints` restores the old path): the main thread syncs the WAL, copies dirty frames into aligned staging and snapshots meta (free list + pending at snapshot); a thread seals and writes images -> journal -> in-place -> meta over its own io_uring while commits continue. Frames re-dirtied in the window stay dirty (per-frame epoch); only pending frees older than the snapshot are released. Backpressure joins at min(2x dirty threshold, pool/2). A 65K-page checkpoint went from 1.75 s of commit stall to ~0 (2000 cold blocks: wall 22.6 -> 20.5 s).
 - rootd: 8-way AVX-512 keccak landed (rustc build); bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
-- secp256k1 recover still behind libsecp256k1; zstd behind reference.
+- secp256k1 recover not measured against libsecp256k1 since the new field; zstd behind reference.
 - Toolchain = rattle 3237c149 + toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels need runtime cpuid dispatch; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.
 - sched: builder speculation slower than serial (nonce-chain aborts).
 
