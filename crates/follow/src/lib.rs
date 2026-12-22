@@ -7,8 +7,11 @@ pub mod prewarm;
 pub mod probe;
 pub mod reseal;
 pub mod scrub;
+pub mod tail;
 pub mod verify;
 
+#[cfg(test)]
+mod tail_tests;
 #[cfg(test)]
 mod tests;
 mod warmth;
@@ -28,5 +31,6 @@ pub use prewarm::{prewarm, prewarm_store, CodeMirror, Prewarmed, Warming};
 pub use probe::ProbeBacking;
 pub use reseal::{diff_with, reseal_changes, retreat_changes};
 pub use scrub::{ScrubFinding, Scrubber};
+pub use tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 pub use warmth::{root_touches, Touch, Warmth};
 pub use verify::{storage_root_of, verify_storage_roots, RelaidCheck, StorageMismatch};
