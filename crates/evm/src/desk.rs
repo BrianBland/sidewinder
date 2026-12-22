@@ -114,7 +114,8 @@ impl<'a, D: Database> Desk<'a, D> {
         let account = self.frame.account;
         let slot = match self.journal.held_slot(account, key) {
             Some(slot) => slot,
-            None => return Served::Refused,
+            None if self.journal.slot_stalls(account, key) => return Served::Refused,
+            None => self.journal.fetch_slot(account, key),
         };
         let (value, cold) = self.journal.sload_at(account, slot);
         charge!(self, if cold { COLD_SLOAD } else { WARM_ACCESS });
@@ -133,7 +134,8 @@ impl<'a, D: Database> Desk<'a, D> {
         let account = self.frame.account;
         let slot = match self.journal.held_slot(account, key) {
             Some(slot) => slot,
-            None => return Served::Refused,
+            None if self.journal.slot_stalls(account, key) => return Served::Refused,
+            None => self.journal.fetch_slot(account, key),
         };
         let state = self.journal.sstore_at(account, slot, value);
         charge!(self, sstore_cost(&state, value));

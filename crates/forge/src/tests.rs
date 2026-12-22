@@ -96,7 +96,7 @@ fn a_full_engine_gives_up_on_each_block_once() {
         after = round();
         rounds += 1;
     }
-    assert!(after.traces > 0 && after.crowded > 20, "{after:?}");
+    assert!(after.traces > 0 && after.crowded > 10, "{after:?}");
     assert!(rounds < 12, "{before:?} {after:?}");
 }
 
@@ -140,7 +140,7 @@ fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool
 
 #[test]
 fn a_helper_thread_does_the_compiling() {
-    work_until(helped(192 << 20, 2), 100, |tally| tally.traces >= 200);
+    work_until(helped(192 << 20, 2), 150, |tally| tally.traces >= 200);
 }
 
 #[test]

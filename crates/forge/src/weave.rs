@@ -794,7 +794,12 @@ pub struct Scene {
 pub fn scene<C: Choice>(source: &mut C) -> Scene {
     let count = 1 + source.pick(PEERS) as usize;
     let programs: Vec<Vec<u8>> = (0..count).map(|_| program(source)).collect();
-    let spec = if source.pick(4) == 0 { Spec::prague() } else { Spec::osaka() };
+    let spec = match source.pick(8) {
+        0 | 1 => Spec::prague(),
+        2 => Spec::shanghai(),
+        3 => Spec::merge(),
+        _ => Spec::osaka(),
+    };
     let input: Vec<u8> = (0..source.pick(100)).map(|_| source.pick(256) as u8).collect();
     let most = 60_000 + source.pick(200_000) as u64;
     let shares = [1 << 16, source.pick(1 << 16), source.pick(1 << 16), source.pick(1 << 16)];

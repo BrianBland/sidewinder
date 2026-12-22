@@ -112,6 +112,7 @@ struct Elder {
     padded: Vec<u8>,
     analysis: Analysis,
     program: OnceLock<Program>,
+    native: AtomicU64,
 }
 
 pub struct Bytecode {
@@ -242,7 +243,8 @@ impl Bytecode {
         match fork {
             Fork::Osaka => Some(&self.image.native_clz),
             Fork::Prague | Fork::Cancun => Some(&self.image.native),
-            Fork::Shanghai | Fork::Merge => None,
+            Fork::Shanghai => Some(&self.image.shanghai.get()?.native),
+            Fork::Merge => Some(&self.image.merge.get()?.native),
         }
     }
 
@@ -251,7 +253,7 @@ impl Bytecode {
         let elder = cell.get_or_init(|| {
             let padded = without_unknown(self.image.padded.as_slice(), self.image.len, table);
             let analysis = analyze(padded.as_slice(), self.image.len, table);
-            Box::new(Elder { padded, analysis, program: OnceLock::new() })
+            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
         });
         (elder.padded.as_slice(), &elder.analysis)
     }
@@ -261,7 +263,7 @@ impl Bytecode {
         let elder = cell.get_or_init(|| {
             let padded = without_unknown(self.image.padded.as_slice(), self.image.len, table);
             let analysis = analyze(padded.as_slice(), self.image.len, table);
-            Box::new(Elder { padded, analysis, program: OnceLock::new() })
+            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
         });
         let prog = elder.program.get_or_init(|| compile(elder.padded.as_slice(), self.image.len, table, &elder.analysis));
         (elder.padded.as_slice(), &elder.analysis, prog)
