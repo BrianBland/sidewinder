@@ -875,6 +875,10 @@ fn merge_blob(old: &[u8], changes: &mut SlotIter, out: &mut Vec<u8>) -> Option<u
     Some(count)
 }
 
+fn roomy(count: u64) -> u64 {
+    count + count / 8 + 64
+}
+
 fn ideal_bits(count: u64) -> u8 {
     let mut bits = 0u8;
     while bits < MAX_BITS && count > EXTENT_TARGET_SLOTS << bits {
@@ -2291,10 +2295,10 @@ impl Store {
         Ok(extent)
     }
 
-    fn relay(&mut self, account_key: &[u8; 32], old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
+    fn relay(&mut self, account_key: &[u8; 32], count: u64, old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
         let mut sower: Option<Sower> = None;
         if self.sieve.wants(account_key) {
-            let filter = Filter::with_capacity(EXTENT_GROW_SLOTS << bits);
+            let filter = Filter::with_capacity(roomy(count));
             if self.sieve.fits(account_key, filter.bytes()) {
                 sower = Some(Sower::new(filter));
             }
@@ -2427,7 +2431,7 @@ impl Store {
             if count > EXTENT_GROW_SLOTS * buckets || (extent.bits > 0 && count < EXTENT_SHRINK_SLOTS * buckets) {
                 let bits = ideal_bits(count);
                 if bits != extent.bits {
-                    extent = self.relay(account_key, extent, bits, lsn)?;
+                    extent = self.relay(account_key, count, extent, bits, lsn)?;
                 }
             }
             return Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count });
@@ -3197,7 +3201,7 @@ impl Store {
                 self.sieve.forget(&account);
                 continue;
             }
-            let filter = Filter::with_capacity(locator.count + locator.count / 2 + 64);
+            let filter = Filter::with_capacity(roomy(locator.count));
             if !self.sieve.fits(&account, filter.bytes()) {
                 self.sieve.forget(&account);
                 continue;
