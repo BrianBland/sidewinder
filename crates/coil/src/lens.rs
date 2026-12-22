@@ -5,7 +5,7 @@ use crate::codec::{AccountValue, Locator};
 use crate::hot::{HotAccount, HotCache};
 use crate::pool::Index;
 use crate::segment::Segment;
-use crate::sieve::{Filters, rules_out};
+use crate::sieve::{ACCOUNTS, Filters, rules_out};
 use crate::view::StoreRead;
 use u256::U256;
 
@@ -82,10 +82,14 @@ impl Lens {
             return Glance::Held(account.value);
         }
         let key = keccak::keccak256_20(address);
-        let (value, locator) = match self.reader().account(&key) {
-            Ok(Some((value, locator))) => (Some(value), locator),
-            Ok(None) => (None, Locator::none()),
-            Err(_) => return Glance::Away,
+        let (value, locator) = if self.rules_out(&ACCOUNTS, &key) {
+            (None, Locator::none())
+        } else {
+            match self.reader().account(&key) {
+                Ok(Some((value, locator))) => (Some(value), locator),
+                Ok(None) => (None, Locator::none()),
+                Err(_) => return Glance::Away,
+            }
         };
         self.note(stripe, Find::Account { address: *address, account: HotAccount { key, value, locator: Some(locator) } });
         Glance::Held(value)

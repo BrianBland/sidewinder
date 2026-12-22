@@ -17,7 +17,7 @@ use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
-use crate::sieve::{Build, Filter, Sieve, SieveImage, SieveStats, Sower};
+use crate::sieve::{ACCOUNTS, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use uring::layout::IORING_FSYNC_DATASYNC;
@@ -31,6 +31,7 @@ pub const DEMOTE_SLOTS: u64 = 16;
 pub const EXTENT_GROW_SLOTS: u64 = 64;
 pub const EXTENT_SHRINK_SLOTS: u64 = 12;
 pub const EXTENT_TARGET_SLOTS: u64 = 40;
+const ACCOUNT_LEAST_BYTES: u64 = 48;
 const POOLED_BITS: u8 = 12;
 const POOLED_SHARE: u64 = 64;
 pub const GLOBAL_GROW_BYTES: u64 = 2600;
@@ -1424,13 +1425,26 @@ impl Store {
             Some((value, locator)) => (Some(value), locator),
             None => (None, Locator::none()),
         };
-        let account = HotAccount { key: *key, value, locator: Some(locator) };
+        self.keep_account(address, HotAccount { key: *key, value, locator: Some(locator) });
+        Ok(value)
+    }
+
+    fn keep_account(&mut self, address: &[u8; 20], account: HotAccount) {
         if self.lent.is_some() {
             self.late.push(Find::Account { address: *address, account });
         } else {
             self.hot.put_account(address, account);
         }
-        Ok(value)
+    }
+
+    fn warm_sieve(&mut self, account_key: &[u8; 32]) {
+        let sieved = match &self.lent {
+            Some(lens) => lens.filters.contains_key(account_key),
+            None => false,
+        };
+        if !sieved {
+            self.sieve.warm(account_key);
+        }
     }
 
     fn located(&self, address: &[u8; 20]) -> ([u8; 32], Option<Locator>) {
@@ -1770,9 +1784,14 @@ impl Store {
         if let Some(touches) = self.touches.as_mut() {
             touches.push((key, None));
         }
+        if self.ruled_out(&ACCOUNTS, &key) {
+            self.keep_account(address, HotAccount { key, value: None, locator: Some(Locator::none()) });
+            return Ok(Some(None));
+        }
         let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
         match self.needed_page(&item, None)? {
             Some(page) => {
+                self.warm_sieve(&ACCOUNTS);
                 self.defer(item, page, follow)?;
                 Ok(None)
             }
@@ -1800,13 +1819,7 @@ impl Store {
         let item = Pending { account_key, slot_key, slot: true, tries: 0 };
         match self.needed_page(&item, locator)? {
             Some(page) => {
-                let sieved = match &self.lent {
-                    Some(lens) => lens.filters.contains_key(&account_key),
-                    None => false,
-                };
-                if !sieved {
-                    self.sieve.warm(&account_key);
-                }
+                self.warm_sieve(&account_key);
                 self.defer(item, page, follow)?;
                 Ok(None)
             }
@@ -2296,13 +2309,7 @@ impl Store {
     }
 
     fn relay(&mut self, account_key: &[u8; 32], count: u64, old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
-        let mut sower: Option<Sower> = None;
-        if self.sieve.wants(account_key) {
-            let filter = Filter::with_capacity(roomy(count));
-            if self.sieve.fits(account_key, filter.bytes()) {
-                sower = Some(Sower::new(filter));
-            }
-        }
+        let mut sower = self.sower(account_key, count);
         let fresh = if self.pooled(bits) {
             self.merged.clear();
             self.overflow.clear();
@@ -2523,7 +2530,28 @@ impl Store {
         let result =
             segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &accounts, &key, &encoded[0..len], lsn)?;
         self.account_bytes = self.account_bytes + result.added as u64 - result.removed as u64;
+        self.sieve.insert(&ACCOUNTS, &key, !result.existed);
         Ok(())
+    }
+
+    fn sieved_locator(&mut self, account: &[u8; 32]) -> Result<(Locator, u8), Error> {
+        if *account == ACCOUNTS {
+            let count = self.account_bytes / ACCOUNT_LEAST_BYTES;
+            return Ok((Locator { kind: LOCATOR_EXTENT, bits: self.accounts.bits, base: self.accounts.base, count }, self.accounts.kind));
+        }
+        let locator = match self.read_account(account)? {
+            Some((_, locator)) => locator,
+            None => Locator::none(),
+        };
+        Ok((locator, page::KIND_SLOT))
+    }
+
+    fn sower(&self, account: &[u8; 32], count: u64) -> Option<Sower> {
+        if !self.sieve.wants(account) {
+            return None;
+        }
+        let filter = Filter::with_capacity(roomy(count));
+        if self.sieve.fits(account, filter.bytes()) { Some(Sower::new(filter)) } else { None }
     }
 
     fn maintain(&mut self, lsn: u64) -> Result<(), Error> {
@@ -2532,7 +2560,11 @@ impl Store {
             while bits < MAX_BITS && self.account_bytes > GLOBAL_TARGET_BYTES << bits {
                 bits += 1;
             }
-            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn, &mut None)?;
+            let mut sower = self.sower(&ACCOUNTS, self.account_bytes / ACCOUNT_LEAST_BYTES);
+            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn, &mut sower)?;
+            if let Some(sower) = sower {
+                self.sieve.replace(&ACCOUNTS, sower.finish());
+            }
             self.relaid_segments += 1;
             self.accounts = fresh;
             self.account_bytes = bytes;
@@ -3103,10 +3135,7 @@ impl Store {
             Some(build) => build.account,
             None => return Ok(0),
         };
-        let locator = match self.read_account(&account)? {
-            Some((_, locator)) => locator,
-            None => Locator::none(),
-        };
+        let (locator, kind) = self.sieved_locator(&account)?;
         if locator.kind != LOCATOR_EXTENT {
             self.sieve.building = None;
             self.sieve.forget(&account);
@@ -3125,7 +3154,7 @@ impl Store {
             build.overflow.clear();
             self.sieve.stats.restarts += 1;
         }
-        let segment = Segment { base: build.base, bits: build.bits, kind: page::KIND_SLOT };
+        let segment = Segment { base: build.base, bits: build.bits, kind };
         let buckets = segment.buckets();
         let mut sower = Sower::new(build.filter);
         let mut done = 0usize;
@@ -3149,7 +3178,7 @@ impl Store {
             let mut index = 0usize;
             while index < count {
                 let bytes = &scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
-                if page::kind(bytes) != page::KIND_SLOT || page::skip(bytes) != segment.skip() {
+                if page::kind(bytes) != kind || page::skip(bytes) != segment.skip() {
                     self.sieve.forget(&account);
                     return Ok(done);
                 }
@@ -3193,10 +3222,7 @@ impl Store {
                 Some(account) => account,
                 None => return Ok(false),
             };
-            let locator = match self.read_account(&account)? {
-                Some((_, locator)) => locator,
-                None => Locator::none(),
-            };
+            let (locator, _) = self.sieved_locator(&account)?;
             if locator.kind != LOCATOR_EXTENT {
                 self.sieve.forget(&account);
                 continue;

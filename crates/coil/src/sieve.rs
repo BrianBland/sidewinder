@@ -3,6 +3,7 @@ use crate::io::{Error, io, path, read_full, write_all};
 use keyed::HashMap;
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
+pub const ACCOUNTS: [u8; 32] = [0xff; 32];
 const SALTS: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31];
 const BITS_PER_KEY: u64 = 12;
 const HEAT_LIMIT: usize = 1 << 16;

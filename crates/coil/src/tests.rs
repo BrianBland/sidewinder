@@ -1599,6 +1599,73 @@ fn a_filter_full_of_deleted_slots_is_built_anew() {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn absent_accounts_are_answered_without_reading_until_they_exist() {
+    let prefix = prefix(979);
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(979);
+    let mut config = small_config();
+    config.pool_pages = 8192;
+    config.hot_account_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let address = |index: u64| {
+        let mut address = [0x77u8; 20];
+        address[..8].copy_from_slice(&index.to_be_bytes());
+        address
+    };
+    let mut model: BTreeMap<u64, AccountValue> = BTreeMap::new();
+    let mut commit = |store: &mut Store, number: u64, from: u64, to: u64, dead: u64, model: &mut BTreeMap<u64, AccountValue>| {
+        let mut changes = ChangeSet::new();
+        for index in from..to {
+            let account = random_account(&mut rng, false);
+            changes.set_account(&address(index), &account);
+            model.insert(index, account);
+        }
+        for index in from.saturating_sub(dead)..from {
+            if model.remove(&index).is_some() {
+                changes.delete_account(&address(index));
+            }
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        store.checkpoint().unwrap();
+    };
+    commit(&mut store, 1, 0, 3000, 0, &mut model);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut probe = 1 << 20;
+    while store.poke_account(&address(probe)).unwrap().is_some() {
+        probe += 1;
+    }
+    store.prefetch_poll(true).unwrap();
+    while store.sieve_stats().built == 0 {
+        store.sieve_step(1).unwrap();
+    }
+    for number in 2..40u64 {
+        commit(&mut store, number, number * 1500, (number + 1) * 1500, number * 7, &mut model);
+        store.sieve_step(1).unwrap();
+        let answered = store.sieve_stats().answered;
+        for index in (number * 1500 - 600)..(number * 1500 + 2400) {
+            assert_eq!(store.account(&address(index)).unwrap(), model.get(&index).copied(), "{}", index);
+        }
+        for index in (1 << 30)..(1 << 30) + 200 {
+            assert_eq!(store.poke_account(&address(index)).unwrap(), Some(None));
+        }
+        assert!(store.sieve_stats().answered > answered);
+        let lens = store.lend().unwrap();
+        for index in (number * 1500 - 600)..(number * 1500 + 2400) {
+            if let crate::Glance::Held(found) = lens.account(0, &address(index)) {
+                assert_eq!(found, model.get(&index).copied(), "{}", index);
+            }
+        }
+        drop(lens);
+        store.recall().unwrap();
+    }
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
     let mut changes = ChangeSet::new();
     let mut made = 0usize;
