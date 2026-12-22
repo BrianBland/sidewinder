@@ -67,7 +67,9 @@ An append-only file holds code. The code-hash-to-offset map lives in RAM: `Direc
 Deviations from the design above:
 - checkpoint is atomic + no-steal: dirty pages reach home only inside a checkpoint via the double-write journal; page file always equals a checkpoint; replay exactly-once by store LSN. All pages dirtied between checkpoints must fit the pool (else `PoolFull`, store poisoned until reopen).
 - small tries: per-account blobs in a second prefix-bucketed segment keyed by keccak(address), no slab locator.
-- segment doubling synchronous (shadow rewrite) inside commit.
+- segment doubling happens inside commit (shadow rewrite). An extent of at most 4,096 pages (and at most 1/64 of the pool) is laid out in pool frames (`segment::ExtentBuilder`) and reaches the disk with the next checkpoint; a larger one is written directly.
+- `Store::prefetch_changes` runs before the state root is worked out: it looks up every account and slot of the change set and starts a read for each page that is not resident, so the commit finds its pages. Lookups run 16 at a time (`approach.rs`): each step prefetches the next cache line of the whole group.
+- A storage trie that moved is checked against rootd's storage root in idle time (`follow::RelaidCheck`, 512 slots per step) and at the latest before the next persist, not inside the commit.
 - account records hold full 32-byte code hash.
 - reverse diffs = WAL records with pre-images, segments retained for last N blocks; unwind appends an inverse record.
 - account delete expands to explicit slot deletes; destroy+recreate in one block not expressible (`InvalidChange`).
