@@ -21,11 +21,14 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const READS_PER_WAKE: usize = 16;
+const SLOWEST_BYTES_PER_SECOND: u64 = 64 * 1024;
+const SETTLED_NANOS: u64 = 200_000_000;
 
 struct Endpoint {
     fd: i32,
     port: u16,
     policy: Policy,
+    patience_nanos: u64,
 }
 
 struct Slot {
@@ -34,12 +37,52 @@ struct Slot {
     connection: Connection,
     peer_closed: bool,
     failed: bool,
+    stage: Stage,
+    served: u64,
+    since_nanos: u64,
+    moved: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Receiving,
+    Working,
+    Sending,
+}
+
+impl Slot {
+    fn stage_now(&self) -> Stage {
+        if self.connection.pending().len() > 0 {
+            Stage::Sending
+        } else if self.connection.awaiting() {
+            Stage::Working
+        } else if self.connection.buffered() > 0 {
+            Stage::Receiving
+        } else {
+            Stage::Idle
+        }
+    }
+
+    fn overdue(&mut self, now: u64, allowance: u64) -> bool {
+        let stage = self.stage_now();
+        if stage != self.stage || self.connection.served() != self.served {
+            self.stage = stage;
+            self.served = self.connection.served();
+            self.since_nanos = now;
+            self.moved = 0;
+            return false;
+        }
+        let earned = self.moved.saturating_mul(1_000_000_000 / SLOWEST_BYTES_PER_SECOND);
+        allowance > 0 && stage != Stage::Working && now.saturating_sub(self.since_nanos) >= allowance.saturating_add(earned)
+    }
 }
 
 pub struct Server {
     endpoints: Vec<Endpoint>,
     slots: Vec<Slot>,
     max_connections: usize,
+    memory_limit: usize,
     scratch: Vec<u8>,
     admitted: u64,
 }
@@ -52,6 +95,10 @@ fn now_seconds() -> u64 {
     sys::time::realtime_nanos() / 1_000_000_000
 }
 
+fn now_mono() -> u64 {
+    sys::time::monotonic_nanos()
+}
+
 impl Server {
     pub fn new(max_connections: usize) -> Server {
         let mut scratch: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
@@ -60,7 +107,22 @@ impl Server {
             scratch.push(0);
             index += 1;
         }
-        Server { endpoints: Vec::new(), slots: Vec::new(), max_connections, scratch, admitted: 0 }
+        Server {
+            endpoints: Vec::new(),
+            slots: Vec::new(),
+            max_connections,
+            memory_limit: 0,
+            scratch,
+            admitted: 0,
+        }
+    }
+
+    pub fn set_patience(&mut self, endpoint: usize, millis: u64) {
+        self.endpoints[endpoint].patience_nanos = millis.saturating_mul(1_000_000);
+    }
+
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.memory_limit = bytes;
     }
 
     pub fn listen(&mut self, ip: [u8; 4], port: u16, policy: Policy) -> Result<usize, Errno> {
@@ -90,7 +152,7 @@ impl Server {
             Some(bound_port) => bound_port,
             None => port,
         };
-        self.endpoints.push(Endpoint { fd, port: bound_port, policy });
+        self.endpoints.push(Endpoint { fd, port: bound_port, policy, patience_nanos: 0 });
         Ok(self.endpoints.len() - 1)
     }
 
@@ -105,6 +167,40 @@ impl Server {
         self.slots.len()
     }
 
+    fn make_room(&mut self, endpoint: usize) -> bool {
+        if self.endpoints[endpoint].patience_nanos == 0 {
+            return false;
+        }
+        let now = now_mono();
+        let mut longest: u64 = 0;
+        let mut found: Option<usize> = None;
+        let mut open: usize = 0;
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            let slot = &self.slots[index];
+            if !slot.failed {
+                open += 1;
+                let stage = slot.stage_now();
+                let silent = now.saturating_sub(slot.since_nanos);
+                if slot.endpoint == endpoint && stage == slot.stage && stage != Stage::Working && stage != Stage::Sending && silent >= SETTLED_NANOS && silent > longest {
+                    longest = silent;
+                    found = Some(index);
+                }
+            }
+            index += 1;
+        }
+        if open < self.max_connections {
+            return true;
+        }
+        match found {
+            Some(index) => {
+                self.slots[index].failed = true;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn accept_ready(&mut self, endpoint: usize) {
         loop {
             let mut peer = [0u8; SOCKADDR_IN_SIZE];
@@ -112,13 +208,23 @@ impl Server {
                 Ok((fd, _)) => fd,
                 Err(_) => return,
             };
-            if self.slots.len() >= self.max_connections {
+            if self.slots.len() >= self.max_connections && !self.make_room(endpoint) {
                 let _ = sys::file::close(fd);
                 continue;
             }
             let _ = sys::net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
             self.admitted += 1;
-            self.slots.push(Slot { fd, endpoint, connection: Connection::numbered(self.admitted), peer_closed: false, failed: false });
+            self.slots.push(Slot {
+                fd,
+                endpoint,
+                connection: Connection::numbered(self.admitted),
+                peer_closed: false,
+                failed: false,
+                stage: Stage::Idle,
+                served: 0,
+                since_nanos: now_mono(),
+                moved: 0,
+            });
         }
     }
 
@@ -138,6 +244,7 @@ impl Server {
                 self.slots[index].peer_closed = true;
                 return;
             }
+            self.slots[index].moved += count as u64;
             let policy = self.endpoints[self.slots[index].endpoint].policy;
             self.slots[index].connection.receive_for(desk, &policy, now, &self.scratch[0..count]);
             if count < self.scratch.len() || !self.slots[index].connection.reads() {
@@ -154,7 +261,10 @@ impl Server {
                 return;
             }
             match os::send(self.slots[index].fd, self.slots[index].connection.pending()) {
-                Ok(count) => self.slots[index].connection.advance(count),
+                Ok(count) => {
+                    self.slots[index].moved += count as u64;
+                    self.slots[index].connection.advance(count);
+                }
                 Err(errno) => {
                     if !would_block(errno) {
                         self.slots[index].failed = true;
@@ -175,6 +285,40 @@ impl Server {
             if !self.slots[index].connection.resume(desk, &policy, now) {
                 return;
             }
+        }
+    }
+
+    fn evict(&mut self) {
+        let now = now_mono();
+        let mut held: usize = 0;
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            let patience = self.endpoints[self.slots[index].endpoint].patience_nanos;
+            if self.slots[index].overdue(now, patience) {
+                self.slots[index].failed = true;
+            }
+            if !self.slots[index].failed {
+                held += self.slots[index].connection.held_bytes();
+            }
+            index += 1;
+        }
+        while self.memory_limit > 0 && held > self.memory_limit {
+            let mut largest: usize = 0;
+            let mut found: Option<usize> = None;
+            index = 0;
+            while index < self.slots.len() {
+                let bytes = self.slots[index].connection.held_bytes();
+                if !self.slots[index].failed && bytes > largest {
+                    largest = bytes;
+                    found = Some(index);
+                }
+                index += 1;
+            }
+            match found {
+                Some(index) => self.slots[index].failed = true,
+                None => return,
+            }
+            held -= largest;
         }
     }
 
@@ -291,10 +435,11 @@ impl Server {
             worked = true;
             self.settle(desk);
         }
+        self.evict();
+        self.reap();
         if ready == 0 && !worked {
             return Ok(0);
         }
-        self.reap();
         Ok(ready)
     }
 

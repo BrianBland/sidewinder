@@ -122,8 +122,8 @@ fn two_ports_serve_over_loopback_with_auth_only_on_the_engine_port() {
     sys::file::fill_random(&mut secret).unwrap();
     let mut server = Server::new(8);
     let mut handler = Fixed { calls: 0 };
-    let engine_policy = Policy { scope: Scope::Engine, secret: Some(secret), limits: http::DEFAULT_LIMITS };
-    let public_policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let engine_policy = Policy::engine(Some(secret), http::DEFAULT_LIMITS);
+    let public_policy = Policy::public(http::DEFAULT_LIMITS);
     let engine = server.listen([127, 0, 0, 1], 0, engine_policy).unwrap();
     let public = server.listen([127, 0, 0, 1], 0, public_policy).unwrap();
     let engine_port = server.port(engine).unwrap();
@@ -187,7 +187,7 @@ fn two_ports_serve_over_loopback_with_auth_only_on_the_engine_port() {
 fn connection_cap_closes_extra_clients() {
     let mut server = Server::new(1);
     let mut handler = Fixed { calls: 0 };
-    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
     let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
     let port = server.port(endpoint).unwrap();
     let first = connect(port);
@@ -241,7 +241,7 @@ impl rpc::Desk for Later {
 #[test]
 fn a_client_that_keeps_sending_is_held_back_until_its_answer_is_out() {
     let mut server = Server::new(4);
-    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
     let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
     let port = server.port(endpoint).unwrap();
     let client = connect(port);
@@ -305,7 +305,7 @@ impl rpc::Desk for Relay {
 #[test]
 fn requests_queued_behind_an_answer_are_worked_on_in_the_same_poll() {
     let mut server = Server::new(4);
-    let policy = Policy { scope: Scope::Public, secret: None, limits: http::DEFAULT_LIMITS };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
     let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
     let client = connect(server.port(endpoint).unwrap());
     let mut desk = Relay { line: Vec::new(), answered: Vec::new() };
@@ -326,5 +326,128 @@ fn requests_queued_behind_an_answer_are_worked_on_in_the_same_poll() {
     }
     assert!(answers == 5 && desk.line.is_empty());
     sys::file::close(client).unwrap();
+    server.shutdown();
+}
+
+fn poll_for<H: Handler>(server: &mut Server, handler: &mut H, millis: u64) {
+    let until = sys::time::monotonic_nanos() + millis * 1_000_000;
+    while sys::time::monotonic_nanos() < until {
+        server.poll_once(handler, 5).unwrap();
+    }
+}
+
+fn answered(server: &mut Server, handler: &mut Fixed, client: i32) -> bool {
+    let mut request: Vec<u8> = Vec::new();
+    post(&mut request, b"eth_chainId", 9, None);
+    if sys::net::send(client, request.as_slice(), 0) != Ok(request.len()) {
+        return false;
+    }
+    poll_for(server, handler, 20);
+    let mut buffer = [0u8; 1024];
+    match sys::file::read(client, &mut buffer) {
+        Ok(count) if count > 0 => http::parse_response(&buffer[0..count], &http::DEFAULT_LIMITS).unwrap().unwrap().status == 200,
+        _ => false,
+    }
+}
+
+#[test]
+fn clients_that_stall_or_drip_are_closed_and_busy_ones_stay() {
+    let mut server = Server::new(8);
+    let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(rpc::PUBLIC_LIMITS)).unwrap();
+    server.set_patience(endpoint, 200);
+    let port = server.port(endpoint).unwrap();
+    let mut handler = Fixed { calls: 0 };
+    let silent = connect(port);
+    let dripping = connect(port);
+    let busy = connect(port);
+    poll_for(&mut server, &mut handler, 20);
+    assert!(server.connection_count() == 3);
+    let mut rounds: usize = 0;
+    while rounds < 12 {
+        let _ = sys::net::send(dripping, b"P", 0);
+        assert!(answered(&mut server, &mut handler, busy));
+        rounds += 1;
+    }
+    assert!(server.connection_count() == 1);
+    assert!(answered(&mut server, &mut handler, busy));
+    for client in [silent, dripping, busy] {
+        let _ = sys::file::close(client);
+    }
+    server.shutdown();
+}
+
+#[test]
+fn an_endpoint_without_patience_keeps_silent_clients() {
+    let mut server = Server::new(8);
+    let patient = server.listen([127, 0, 0, 1], 0, Policy::engine(None, http::DEFAULT_LIMITS)).unwrap();
+    let strict = server.listen([127, 0, 0, 1], 0, Policy::public(rpc::PUBLIC_LIMITS)).unwrap();
+    server.set_patience(strict, 30);
+    let mut handler = Fixed { calls: 0 };
+    let kept = connect(server.port(patient).unwrap());
+    let closed = connect(server.port(strict).unwrap());
+    poll_for(&mut server, &mut handler, 10);
+    assert!(server.connection_count() == 2);
+    poll_for(&mut server, &mut handler, 100);
+    assert!(server.connection_count() == 1);
+    assert!(answered(&mut server, &mut handler, kept));
+    let _ = sys::file::close(kept);
+    let _ = sys::file::close(closed);
+    server.shutdown();
+}
+
+#[test]
+fn the_largest_holder_is_closed_when_memory_runs_out() {
+    let mut server = Server::new(8);
+    server.set_memory_limit(300_000);
+    let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(rpc::PUBLIC_LIMITS)).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let mut handler = Fixed { calls: 0 };
+    let small = connect(port);
+    let large = connect(port);
+    for (client, bytes) in [(small, 100_000usize), (large, 250_000)] {
+        let mut partial = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+        partial.resize(partial.len() + bytes, b' ');
+        let mut sent: usize = 0;
+        while sent < partial.len() {
+            if let Ok(count) = sys::net::send(client, &partial[sent..], 0) {
+                sent += count;
+            }
+            server.poll_once(&mut handler, 1).unwrap();
+        }
+    }
+    poll_for(&mut server, &mut handler, 20);
+    assert!(server.connection_count() == 1);
+    let mut buffer = [0u8; 16];
+    assert!(matches!(sys::file::read(large, &mut buffer), Ok(0)) || matches!(sys::file::read(large, &mut buffer), Err(errno) if errno.0 != 11));
+    let _ = sys::file::close(small);
+    let _ = sys::file::close(large);
+    server.shutdown();
+}
+
+#[test]
+fn a_full_server_gives_the_place_of_its_longest_silent_client_to_a_new_one() {
+    let mut server = Server::new(3);
+    let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(rpc::PUBLIC_LIMITS)).unwrap();
+    server.set_patience(endpoint, 60_000);
+    let port = server.port(endpoint).unwrap();
+    let mut handler = Fixed { calls: 0 };
+    let first = connect(port);
+    poll_for(&mut server, &mut handler, 60);
+    let second = connect(port);
+    let third = connect(port);
+    let early = connect(port);
+    poll_for(&mut server, &mut handler, 20);
+    assert!(server.connection_count() == 3 && !answered(&mut server, &mut handler, early));
+    poll_for(&mut server, &mut handler, 250);
+    let late = connect(port);
+    poll_for(&mut server, &mut handler, 20);
+    assert!(server.connection_count() == 3);
+    assert!(!answered(&mut server, &mut handler, first));
+    for client in [second, third, late] {
+        assert!(answered(&mut server, &mut handler, client));
+    }
+    for client in [first, second, third, early, late] {
+        let _ = sys::file::close(client);
+    }
     server.shutdown();
 }
