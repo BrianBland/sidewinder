@@ -13,6 +13,7 @@ default_work = os.environ.get("SW_NODE_DIR", os.path.expanduser("~/work/sidewind
 default_rpc = os.environ.get("SW_BASE_RPC", "http://localhost:18545")
 default_chains = os.environ.get("SW_BASE_CHAINS", os.path.expanduser("~/eth/base/base/crates/common/chains/src/config.rs"))
 default_compose = os.environ.get("SW_BASE_COMPOSE", os.path.expanduser("~/eth/base/docker-compose.yml"))
+NETWORKS = {"base-mainnet": ("const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"), "base-sepolia": ("const SEPOLIA: ChainConfig", "const DEVNET: ChainConfig")}
 DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
 
 
@@ -90,7 +91,7 @@ def build(work):
     env = dict(os.environ)
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = ("-C target-cpu=native -A warnings " + os.environ.get("SW_NODE_RUSTFLAGS", "")).strip()
+    env["RUSTFLAGS"] = ("-C target-cpu=%s -A warnings " % os.environ.get("SW_TARGET_CPU", "native") + os.environ.get("SW_NODE_RUSTFLAGS", "")).strip()
     r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
     if r.returncode != 0:
         sys.exit("node: driver build failed")
@@ -113,7 +114,8 @@ def call(rpc, method, params):
 def enodes(path, start, end):
     if not os.path.exists(path):
         return []
-    text = open(path).read()
+    with open(path) as handle:
+        text = handle.read()
     if start:
         text = text[text.find(start):text.find(end)]
     return re.findall(r"enode://[0-9a-f]{128}@[0-9.]+:[0-9]+", text)
@@ -130,7 +132,7 @@ def persisted_block(prefix):
     return words(".fstate", 2)[1]
 
 
-def main():
+def arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", default=default_work)
     parser.add_argument("--rpc", default=default_rpc)
@@ -221,11 +223,18 @@ def main():
     parser.add_argument("--engine-reseal-ms", type=int, default=0)
     parser.add_argument("--engine-reseal-txs", type=int, default=1)
     parser.add_argument("--engine-reseal-budget-us", type=int, default=3000)
-    args = parser.parse_args()
-    driver = os.path.expanduser(args.driver) or build(args.work)
-    if args.build_only:
-        print(driver)
-        return
+    parser.add_argument("--graceful", action="store_true")
+    parser.add_argument("--network", default="base-mainnet", choices=sorted(NETWORKS))
+    return parser
+
+
+def bootnodes(network):
+    if os.path.exists(default_chains):
+        return enodes(default_chains, NETWORKS[network][0], NETWORKS[network][1])
+    return enodes(os.path.join(root, "fixtures", network, "bootnodes.txt"), "", "")
+
+
+def plan(args, driver):
     resume = None
     if args.genesis:
         if args.coil or not args.datadir:
@@ -272,6 +281,8 @@ def main():
         command += ["--until", str(args.until)]
     if args.quiet:
         command.append("--quiet")
+    if args.graceful:
+        command.append("--graceful")
     if args.follow:
         command.append("--follow")
     if args.l1:
@@ -356,15 +367,25 @@ def main():
                     os.path.expanduser(args.roots), "--hashes", hashes, "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb)]
         if persist:
             command += ["--persist", persist, "--persist-every", str(args.persist_every), "--persist-pace-mb-s", str(args.persist_pace_mb_s), "--persist-pace-alternate", str(args.persist_pace_alternate)]
-    for enode in enodes(default_chains, "const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"):
+    for enode in bootnodes(args.network):
         command += ["--bootnode", enode]
     for enode in enodes(default_compose, "", ""):
         command += ["--peer", enode]
+    if args.wrap:
+        command = args.wrap.split() + command
+    return command, anchor, header
+
+
+def main():
+    args = arguments().parse_args()
+    driver = os.path.expanduser(args.driver) or build(args.work)
+    if args.build_only:
+        print(driver)
+        return
+    command, anchor, header = plan(args, driver)
     print("anchor %d %s state %s" % (anchor, header["hash"], header["stateRoot"]))
     sys.stdout.flush()
     log = open(args.log, "w") if args.log else None
-    if args.wrap:
-        command = args.wrap.split() + command
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     for line in process.stdout:
         if log is not None:

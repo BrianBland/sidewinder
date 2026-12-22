@@ -4,6 +4,7 @@ use crate::errno::Errno;
 use sys::file;
 use crate::memory::{self, HugeArena, Mapping, PAGE_2M, PAGE_4K, PageBacking};
 use crate::numbers::*;
+use crate::signal;
 use crate::thread;
 use sys::time;
 
@@ -238,4 +239,17 @@ fn a_thread_can_shorten_its_own_scheduler_slice_and_restore_the_default() {
     assert_eq!(thread::sched_slice(tid).unwrap(), 200_000);
     thread::set_sched_slice(tid, 0).unwrap();
     assert_eq!(thread::sched_slice(tid).unwrap(), default);
+}
+
+#[test]
+fn a_blocked_signal_waits_to_be_taken_once() {
+    let watched = [signal::SIGUSR1, signal::SIGTERM];
+    signal::block(&watched).unwrap();
+    assert!(signal::take(&watched).unwrap().is_none());
+    signal::send_to_thread(thread::gettid(), signal::SIGUSR1).unwrap();
+    assert!(signal::take(&[signal::SIGTERM]).unwrap().is_none());
+    assert!(signal::take(&watched).unwrap() == Some(signal::SIGUSR1));
+    assert!(signal::take(&watched).unwrap().is_none());
+    assert!(fails_with(signal::block(&[0]), EINVAL));
+    assert!(fails_with(signal::take(&[65]), EINVAL));
 }

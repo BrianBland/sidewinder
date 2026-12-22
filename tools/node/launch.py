@@ -1,0 +1,394 @@
+import argparse
+import ctypes
+import fcntl
+import gzip
+import hashlib
+import os
+import platform
+import resource
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.path.dirname(os.path.dirname(here))
+
+GENESIS_SHA256 = {
+    "base-mainnet": "3f4917647eee22e360cfba6bf04ee881019047391e0b3f2dc41a1ccaf89d606e",
+    "base-sepolia": "32013d869d58f2a7c67c6e355c813584c13ff84d3021e582205e09d74bb8b741",
+}
+FOREVER_SECONDS = 315_360_000
+FOREVER_BLOCKS = 1 << 40
+LOG_LIMIT = 256 << 20
+USAGE = """usage: ./sidewinder <command> [flags]
+
+  run     build the node and start it
+            --datadir DIR                      sync from the genesis block over public peers, then follow the chain
+            --network base-mainnet|base-sepolia   which chain (default base-mainnet)
+            --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
+            --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
+            every flag of tools/node/run.py is accepted and overrides the defaults chosen here
+  build   build the node and print the path of the binary
+
+docs/NODE.md has the details."""
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def read(path, mode="r"):
+    with open(path, mode) as handle:
+        return handle.read()
+
+
+def write(path, data, mode="w"):
+    with open(path, mode) as handle:
+        handle.write(data)
+
+
+def cgroup_limit():
+    best = None
+    try:
+        lines = read("/proc/self/cgroup").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[0] == "0":
+            base, name = "/sys/fs/cgroup", "memory.max"
+        elif "memory" in parts[1].split(","):
+            base, name = "/sys/fs/cgroup/memory", "memory.limit_in_bytes"
+        else:
+            continue
+        path = parts[2].strip("/")
+        while True:
+            try:
+                text = read(os.path.join(base, path, name)).strip()
+                if text.isdigit() and (best is None or int(text) < best):
+                    best = int(text)
+            except OSError:
+                pass
+            if not path:
+                break
+            path = os.path.dirname(path)
+    return best
+
+
+def total_memory():
+    total = 0
+    for line in read("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            total = int(line.split()[1]) * 1024
+    limit = cgroup_limit()
+    if limit is not None and 0 < limit < total:
+        return limit, True
+    return total, False
+
+
+def core_count():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+CODE_CACHE_MB = 512
+
+
+def sizing(cores, memory_bytes):
+    megabytes = memory_bytes >> 20
+    budget = megabytes // 2
+    sizes = {
+        "pool_gb": clamp(megabytes // 4096, 1, 16),
+        "value_mb": clamp(megabytes // 16, 64, 2048),
+        "sieve_mb": clamp(megabytes // 16, 0, 4096),
+        "jit_mb": clamp(megabytes // 32, 64, 512),
+    }
+
+    def total():
+        return sizes["pool_gb"] * 1024 + sizes["value_mb"] + sizes["sieve_mb"] + sizes["jit_mb"] + CODE_CACHE_MB
+
+    for name, floor in (("sieve_mb", 0), ("value_mb", 64), ("jit_mb", 64)):
+        while total() > budget and sizes[name] > floor:
+            sizes[name] = max(floor, sizes[name] // 2)
+    while total() > budget and sizes["pool_gb"] > 1:
+        sizes["pool_gb"] -= 1
+    sizes["cache_mb"] = total()
+    sizes["fits"] = total() <= budget
+    sizes["arena_gb"] = clamp(megabytes * 3 // 4 // 1024, 2, 48)
+    sizes["parallel"] = clamp(cores // 4, 2, 8)
+    sizes["recover_threads"] = clamp(cores // 8, 1, 4)
+    sizes["lookahead"] = clamp(cores, 4, 32)
+    sizes["root_lanes"] = clamp(cores // 2, 1, 8)
+    return sizes
+
+
+def default_flags(sizes):
+    return [
+        "--quiet", "--graceful",
+        "--count", str(FOREVER_BLOCKS), "--duration", str(FOREVER_SECONDS),
+        "--parallel", str(sizes["parallel"]), "--recover-threads", str(sizes["recover_threads"]),
+        "--lookahead", str(sizes["lookahead"]), "--root-lanes", str(sizes["root_lanes"]),
+        "--patience", "32", "--patience-waits", "4", "--runahead", "1",
+        "--pool-gb", str(sizes["pool_gb"]), "--arena-gb", str(sizes["arena_gb"]),
+        "--value-mb", str(sizes["value_mb"]), "--sieve-mb", str(sizes["sieve_mb"]),
+        "--jit", "64", "--jit-mb", str(sizes["jit_mb"]),
+        "--checkpoint-pace-mb-s", "32", "--checkpoint-depth", "4", "--persist-pace-mb-s", "32",
+    ]
+
+
+def genesis_file(network, datadir):
+    wanted = GENESIS_SHA256[network]
+    path = os.path.join(datadir, "genesis.json")
+    if os.path.exists(path) and hashlib.sha256(read(path, "rb")).hexdigest() == wanted:
+        return path
+    packed = os.path.join(root, "fixtures", network, "genesis.json.gz")
+    try:
+        with gzip.open(packed) as handle:
+            data = handle.read()
+    except (OSError, EOFError) as error:
+        sys.exit("sidewinder: cannot read the genesis file %s: %s" % (packed, error))
+    found = hashlib.sha256(data).hexdigest()
+    if found != wanted:
+        sys.exit("sidewinder: %s is not the %s genesis: sha256 %s, expected %s. Restore it with git checkout." % (packed, network, found, wanted))
+    write(path + ".tmp", data, "wb")
+    os.rename(path + ".tmp", path)
+    return path
+
+
+def claim_network(network, datadir):
+    path = os.path.join(datadir, "network")
+    if os.path.exists(path):
+        found = read(path).strip()
+        if found != network:
+            sys.exit("sidewinder: %s holds %s, not %s. Use another --datadir or pass --network %s." % (datadir, found, network, found))
+    else:
+        write(path, network + "\n")
+
+
+def lock(datadir):
+    handle = open(os.path.join(datadir, "LOCK"), "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.seek(0)
+        owner = handle.read().strip() or "unknown"
+        handle.close()
+        sys.exit("sidewinder: another node is using %s (pid %s). Stop it first." % (datadir, owner))
+    handle.truncate(0)
+    handle.write("%d\n" % os.getpid())
+    handle.flush()
+    return handle
+
+
+def machine():
+    memory, bounded = total_memory()
+    cores = core_count()
+    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory)}
+
+
+def raise_open_files():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+    if soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError):
+            pass
+
+
+class Log:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.handle = open(path, "a")
+        self.tail = []
+
+    def write(self, line):
+        with self.lock:
+            self.handle.write(line)
+            self.tail.append(line)
+            del self.tail[:-12]
+            if self.handle.tell() > LOG_LIMIT:
+                self.handle.close()
+                os.replace(self.path, self.path + ".1")
+                self.handle = open(self.path, "a")
+
+    def flush(self):
+        with self.lock:
+            self.handle.flush()
+
+    def close(self):
+        with self.lock:
+            self.handle.close()
+
+
+def die_with_parent():
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    except (OSError, AttributeError):
+        pass
+
+
+class Raw:
+    def aside(self, line):
+        pass
+
+    def stopping(self, out):
+        pass
+
+    def show(self, line, pid, out):
+        if not line.startswith("E\t") or not line.rstrip("\n").endswith("\tok"):
+            out.write(line)
+            out.flush()
+
+    def ended(self, code, interrupts, log, out):
+        return 0 if code == 0 else 1
+
+
+def supervise(command, log, view, out=sys.stdout):
+    signals = []
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", preexec_fn=die_with_parent)
+
+    def drain():
+        for line in process.stderr:
+            log.write(line)
+            view.aside(line)
+
+    def on_signal(number, frame):
+        signals.append(number)
+        try:
+            if len(signals) == 1:
+                view.stopping(out)
+                process.send_signal(signal.SIGTERM)
+            else:
+                process.kill()
+        except OSError:
+            pass
+
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    log.write("START\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(command)))
+    while True:
+        try:
+            line = process.stdout.readline()
+        except InterruptedError:
+            continue
+        if not line:
+            break
+        log.write(line)
+        view.show(line, process.pid, out)
+    code = process.wait()
+    drainer.join(5)
+    process.stdout.close()
+    process.stderr.close()
+    log.write("END\t%s\tcode=%d\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), code))
+    log.flush()
+    return view.ended(code, len(signals), log, out)
+
+
+def refuse_platform():
+    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
+        sys.exit("sidewinder: %s on %s: sidewinder runs on x86-64 Linux only. Its store uses io_uring and its JIT emits x86-64 code; use an x86-64 Linux machine or virtual machine." % (platform.machine() or "unknown", sys.platform))
+
+
+def run_parser():
+    parser = argparse.ArgumentParser(prog="sidewinder run", allow_abbrev=False, add_help=False)
+    parser.add_argument("--datadir", default="")
+    parser.add_argument("--network", default="base-mainnet", choices=sorted(GENESIS_SHA256))
+    parser.add_argument("--coil", default="")
+    parser.add_argument("--overlay", default="")
+    parser.add_argument("--roots", default="")
+    parser.add_argument("--persist", default="")
+    parser.add_argument("--genesis", default="")
+    parser.add_argument("--work", default=os.environ.get("SW_NODE_DIR", os.path.join(root, "target", "node")))
+    parser.add_argument("--driver", default="")
+    parser.add_argument("--log", default="")
+    parser.add_argument("--target-cpu", default=os.environ.get("SW_TARGET_CPU", "native"))
+    parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("-h", "--help", action="store_true")
+    return parser
+
+
+def build(run, work, target_cpu):
+    os.environ["SW_TARGET_CPU"] = target_cpu
+    fresh = not os.path.exists(os.path.join(work, "build", "target", "release", "node_driver"))
+    sys.stdout.write("building the node with cargo for target-cpu=%s%s\n" % (target_cpu, " (the first build takes a few minutes)" if fresh else ""))
+    sys.stdout.flush()
+    os.makedirs(work, exist_ok=True)
+    return run.build(work)
+
+
+def plan_run(argv, run):
+    own, rest = run_parser().parse_known_args(argv)
+    if own.help:
+        print(USAGE)
+        sys.exit(0)
+    snapshot = bool(own.coil)
+    if snapshot and not (own.overlay and own.roots):
+        sys.exit("sidewinder: --coil needs --overlay and --roots (docs/NODE.md, Snapshots)")
+    if not snapshot and not own.datadir and not own.build_only:
+        sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
+    flags = default_flags(machine()["sizes"])
+    if "--until" not in rest:
+        flags.append("--follow")
+    flags += ["--network", own.network, "--work", own.work]
+    if snapshot:
+        home = os.path.dirname(os.path.abspath(os.path.expanduser(own.overlay)))
+        persist = own.persist or os.path.join(home, "rootd")
+        flags += ["--coil", own.coil, "--overlay", own.overlay, "--roots", own.roots, "--persist", persist, "--cl-book", os.path.join(home, "clbook")]
+    else:
+        home = os.path.abspath(os.path.expanduser(own.datadir or "."))
+        flags += ["--datadir", home, "--cl-book", os.path.join(home, "clbook")]
+        if own.persist:
+            flags += ["--persist", own.persist]
+    args = run.arguments().parse_args(flags + rest)
+    return own, args, home, snapshot
+
+
+def command_run(argv):
+    refuse_platform()
+    sys.path.insert(0, here)
+    import run
+    own, args, home, snapshot = plan_run(argv, run)
+    if own.build_only:
+        print(build(run, own.work, own.target_cpu))
+        return 0
+    os.makedirs(home, exist_ok=True)
+    held = lock(home)
+    claim_network(own.network, home)
+    if not snapshot:
+        args.genesis = own.genesis or genesis_file(own.network, home)
+    driver = os.path.expanduser(own.driver) or build(run, own.work, own.target_cpu)
+    raise_open_files()
+    try:
+        command, anchor, header = run.plan(args, driver)
+    except OSError as error:
+        sys.exit("sidewinder: cannot reach %s (%s). A snapshot's first start asks a Base RPC for the hash of its block; pass one with --rpc URL." % (args.rpc, error))
+    log = Log(own.log or os.path.join(home, "sidewinder.log"))
+    sys.stdout.write("starting %s in %s. Everything the node prints goes to %s\n" % (own.network, home, log.path))
+    sys.stdout.flush()
+    code = supervise(command, log, Raw(), sys.stdout)
+    log.close()
+    held.close()
+    return code
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    name, rest = argv[0], argv[1:]
+    if name == "run":
+        return command_run(rest)
+    if name == "build":
+        return command_run(["--build-only"] + rest)
+    sys.stderr.write("sidewinder: unknown command %s\n\n%s\n" % (name, USAGE))
+    return 2

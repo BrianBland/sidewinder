@@ -65,6 +65,8 @@ fn report_engine() {
 
 const WARM_PAGES: usize = 1 << 23;
 const LONG_GAP: u64 = 8192;
+const FAR_GOSSIP: u64 = 4096;
+const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
 const PENDING_BYTES: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
 
@@ -2157,6 +2159,7 @@ fn main() {
     let mut block_lines = false;
     let mut checkpoint_pages: usize = 0;
     let mut keepalive_toggle_s: u64 = 0;
+    let mut graceful = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("missing value");
@@ -2172,6 +2175,7 @@ fn main() {
             "--peer" => peers.push(value()),
             "--duration-ms" => duration_ms = value().parse().expect("duration"),
             "--quiet" => quiet = true,
+            "--graceful" => graceful = true,
             "--coil" => coil_snapshot = value(),
             "--overlay" => coil_overlay = value(),
             "--roots" => coil_roots = value(),
@@ -2263,6 +2267,11 @@ fn main() {
             other => panic!("unknown argument {}", other),
         }
     }
+    if graceful {
+        sysraw::signal::block(&STOP_SIGNALS).expect("signal mask");
+    }
+    let stop_signal = || if graceful { sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") } else { None };
+    let mut stopped: Option<u32> = None;
     if follow && undo_blocks == 0 {
         undo_blocks = 1 << 14;
     }
@@ -2420,6 +2429,10 @@ fn main() {
         let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone(), outbox, inbox.asked());
         let began = now_ns();
         while now_ns() - began < duration_ms * 1_000_000 && !serving.unsound() {
+            if let Some(signal) = stop_signal() {
+                println!("I\tstopping\tsignal={}", signal);
+                break;
+            }
             inbox.wait(if engine_warm { serving.poll_timeout() } else { 2 });
             let mut ready = 0;
             while let Some(job) = inbox.next() {
@@ -2510,6 +2523,7 @@ fn main() {
     let mut cl_agents: keyed::HashMap<u64, String> = keyed::HashMap::default();
     let mut head_stamp: (u64, u64) = (0, 0);
     let mut gossip_received = 0u64;
+    let mut far_tip = 0u64;
     let mut gossip_unusable = 0u64;
     let mut gossip_executed = 0u64;
     let mut gossip_lags: Vec<u64> = Vec::new();
@@ -2594,6 +2608,10 @@ fn main() {
                         entry.1 += 1;
                     }
                     if gossip.number < next_number {
+                        continue;
+                    }
+                    if gossip.number >= next_number + FAR_GOSSIP {
+                        far_tip = far_tip.max(gossip.number);
                         continue;
                     }
                     if let Some(block) = follow::block_from_envelope(gossip.version, gossip.envelope.as_slice()) {
@@ -2689,7 +2707,7 @@ fn main() {
         }
         if follow && last != 0 {
             if let Some(run) = coil_run.as_mut() {
-                let idle = next_number > backfill_end && pending.is_empty();
+                let idle = next_number > backfill_end && pending.is_empty() && next_number + FAR_GOSSIP > far_tip.max(net.peer_latest());
                 if let Err(reason) = mind(run, chain, &mut keeper, &mut net, &mut pending, &mut recovery, &mut parent, &mut previous, &mut next_number, idle, parallel) {
                     halted = Some(reason);
                 }
@@ -2709,16 +2727,17 @@ fn main() {
                 Some((number, timestamp)) if head_stamp.1 >= timestamp + 60 => {
                     let wall = clnet::reactor::clock().wall_ms / 1000;
                     let settled = wall.saturating_sub(head_stamp.1 + 2);
-                    head_stamp.0 + settled * (head_stamp.0 - number) / (head_stamp.1 - timestamp)
+                    let estimate = head_stamp.0 + settled * (head_stamp.0 - number) / (head_stamp.1 - timestamp);
+                    if estimate > next_number + LONG_GAP { 0 } else { estimate }
                 }
                 _ => 0,
             };
             let wanted = match first {
                 Some(first) if first > next_number => first - 1,
                 Some(_) => 0,
-                None => if elapsed_estimate > peer_latest { elapsed_estimate } else { peer_latest },
+                None => elapsed_estimate.max(peer_latest).max(far_tip),
             };
-            let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted == elapsed_estimate && wanted > peer_latest);
+            let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted > peer_latest && (wanted == elapsed_estimate || wanted == far_tip));
             let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
             if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
                 keeper.drop_older();
@@ -2990,6 +3009,13 @@ fn main() {
         if (now - started) / 1_000_000 >= duration_ms {
             break;
         }
+        stopped = stop_signal();
+        if stopped.is_some() {
+            break;
+        }
+    }
+    if let Some(signal) = stopped {
+        println!("I\tstopping\tsignal={}", signal);
     }
     if let Some(run) = coil_run.as_mut() {
         if let Err(reason) = relaid_settle(run) {

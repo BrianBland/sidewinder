@@ -4,6 +4,7 @@ pub mod ioring;
 pub mod memory;
 pub mod numbers;
 pub mod raw;
+pub mod signal;
 pub mod thread;
 
 #[cfg(test)]
