@@ -880,3 +880,148 @@ fn prewarm_store_fetches_what_a_cold_pool_missed_until_every_read_is_hot() {
     drop(store);
     remove_files(prefix.as_slice());
 }
+
+fn varied(draw: &mut u64, bound: u64) -> u64 {
+    *draw += 1;
+    mixed(*draw) % bound
+}
+
+fn seal_delta(draw: &mut u64) -> StateDiff {
+    let mut chosen: BTreeMap<u64, AccountDiff> = BTreeMap::new();
+    for _ in 0..1 + varied(draw, 4) {
+        let index = varied(draw, 120);
+        let mut address = [0u8; 20];
+        address[0..8].copy_from_slice(&mixed(index).to_le_bytes());
+        let mut slots: BTreeMap<u64, u64> = BTreeMap::new();
+        for _ in 0..varied(draw, 5) {
+            slots.insert(varied(draw, 24), varied(draw, 7));
+        }
+        let slots: Vec<(u64, u64)> = slots.into_iter().collect();
+        chosen.insert(index, account(address, varied(draw, 50), 1 + varied(draw, 1 << 30), evm::KECCAK_EMPTY, slots.as_slice()));
+    }
+    StateDiff { accounts: chosen.into_values().collect(), destroyed: Vec::new(), code: Vec::new() }
+}
+
+#[test]
+fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
+    let prefix = prefix(9);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut config = root_config();
+    config.memo_leaves = 8;
+    let mut roots = RootState::build(&mut store, config, 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let mut draw = 0u64;
+    let mut retreats = 0u32;
+    for number in 1..=40u64 {
+        let first = seal_delta(&mut draw);
+        let mut sealed = Model { accounts: model.accounts.clone() };
+        sealed.apply(&first);
+        let mut changes = ChangeSet::new();
+        changes_from_diff(&first, &mut changes).unwrap();
+        assert!(roots.apply(&mut store, &mut changes, number).unwrap() == sealed.root());
+        let mut state = builder::Cumulative::new(first);
+        for _ in 0..12 {
+            let before = Model { accounts: sealed.accounts.clone() };
+            let delta = seal_delta(&mut draw);
+            sealed.apply(&delta);
+            assert!(state.absorb(delta));
+            let depth = roots.account_trie().depth;
+            let mut changes = crate::reseal_changes(&mut state, depth);
+            assert!(roots.apply(&mut store, &mut changes, number).unwrap() == sealed.root());
+            if varied(&mut draw, 3) == 0 && roots.account_trie().depth == depth {
+                let (mut changes, _) = crate::retreat_changes(&mut state, depth, &mut store).unwrap();
+                assert!(roots.apply(&mut store, &mut changes, number).unwrap() == before.root());
+                sealed = before;
+                retreats += 1;
+            }
+        }
+        let mut whole = ChangeSet::new();
+        changes_from_diff(state.diff(), &mut whole).unwrap();
+        let root = sealed.root();
+        assert!(commit_block(&mut store, &mut roots, &mut whole, &block(number), &root).unwrap() == root);
+        model = sealed;
+    }
+    assert!(retreats > 100);
+    assert!(roots.stats().memo_misses > 1000);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
+    let prefix = prefix(10);
+    remove_files(prefix.as_slice());
+    let mut spacious = store_config();
+    spacious.account_bits = 5;
+    let mut store = Store::create(prefix.as_slice(), spacious).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut funded = coil::AccountValue::empty();
+    let mut at = 0u64;
+    while at < 4000 {
+        let mut address: Address = [0u8; 20];
+        address[0..8].copy_from_slice(&mixed(at).to_be_bytes());
+        funded.balance = U256::from_u64(at + 1);
+        changes.set_account(&address, &funded);
+        at += 1;
+    }
+    let contract: Address = [0xc3; 20];
+    funded.nonce = 1;
+    changes.set_account(&contract, &funded);
+    at = 0;
+    while at < 8000 {
+        changes.set_slot(&contract, &U256::from_u64(at).to_be_bytes(), U256::from_u64(at + 7));
+        at += 1;
+    }
+    store.commit(&block(1), &mut changes).unwrap();
+    let mut config = root_config();
+    config.memo_leaves = 8;
+    config.eager_storage = false;
+    let mut roots = RootState::build(&mut store, config, 1).unwrap();
+    assert!(roots.account_trie().depth > 0);
+    assert!(roots.storage_trie(&keccak::keccak256(&contract)).is_none());
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), spacious).unwrap();
+
+    let mut touched: Vec<Address> = Vec::new();
+    at = 0;
+    while at < 5 {
+        let mut address: Address = [0u8; 20];
+        address[0..8].copy_from_slice(&mixed(at * 700).to_be_bytes());
+        touched.push(address);
+        at += 1;
+    }
+    touched.push(contract);
+    let mut changes = ChangeSet::new();
+    let mut touches: Vec<crate::Touch> = Vec::new();
+    for address in touched.iter() {
+        funded.nonce += 1;
+        changes.set_account(address, &funded);
+        touches.push((keccak::keccak256(address), None));
+    }
+    at = 0;
+    while at < 6 {
+        let slot = U256::from_u64(at * 300).to_be_bytes();
+        changes.set_slot(&contract, &slot, U256::from_u64(at + 5000));
+        touches.push((keccak::keccak256(&contract), Some(keccak::keccak256(&slot))));
+        at += 1;
+    }
+    let mut warmth = crate::Warmth::new();
+    assert!(!warmth.warm(&mut store, &roots, touches.as_slice()));
+    let mut rounds = 0;
+    while !warmth.warm(&mut store, &roots, touches.as_slice()) {
+        let landed = store.reads_completed();
+        while store.reads_completed() == landed && store.reads_inflight() > 0 {
+            store.prefetch_poll(true).unwrap();
+        }
+        rounds += 1;
+        assert!(rounds < 1000);
+    }
+    let before = store.reads_completed();
+    assert!(store.reads_inflight() == 0);
+    roots.apply(&mut store, &mut changes, 2).unwrap();
+    assert!(store.reads_completed() == before);
+    drop(store);
+    remove_files(prefix.as_slice());
+}

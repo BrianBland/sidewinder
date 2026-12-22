@@ -825,6 +825,7 @@ struct Reseal {
     appended: Vec<usize>,
     deferred: Vec<u32>,
     stale: Vec<u32>,
+    unfinished: Vec<u32>,
     committed: u32,
 }
 
@@ -842,7 +843,7 @@ fn first_seal(fixture: &Fixture, users: &[usize]) -> Reseal {
     let continuation = builder::Continuation::start(&mut first, fees);
     let mut layered = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
     layered.apply(&first.state);
-    Reseal { layered: Some(layered), continuation, pool, first: first.state, deltas: Vec::new(), appended: Vec::new(), deferred: Vec::new(), stale: Vec::new(), committed: 0 }
+    Reseal { layered: Some(layered), continuation, pool, first: first.state, deltas: Vec::new(), appended: Vec::new(), deferred: Vec::new(), stale: Vec::new(), unfinished: Vec::new(), committed: 0 }
 }
 
 fn reseal_with<P: builder::Speculator<DiffDb, SimProbe>>(fixture: &Fixture, reseal: &mut Reseal, users: &[usize], speculator: &P, inclusion: builder::Inclusion) {
@@ -867,6 +868,7 @@ fn reseal_with<P: builder::Speculator<DiffDb, SimProbe>>(fixture: &Fixture, rese
             reseal.appended.push(appended);
             reseal.deferred.push(result.stats.deferred);
             reseal.stale.push(result.stats.speculation.stale);
+            reseal.unfinished.push(result.stats.speculation.unfinished);
             reseal.committed += result.stats.speculation.committed;
         }
         builder::Extension::Failed(error) => panic!("extend failed {:?}", error),
@@ -1010,4 +1012,23 @@ fn covered_reseal_defers_stale_speculations_instead_of_executing_them() {
     assert_eq!(reseal.deferred[1], 0);
     assert_eq!(reseal.appended[0] + reseal.appended[1], users - gap);
     assert_each_once(&fixture, &reseal);
+}
+
+#[test]
+fn covered_reseals_tell_an_invalid_transaction_from_an_unfinished_one() {
+    let fixture = fixture();
+    let pair = adjacent_pair(&fixture);
+    let window = WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses));
+    let shared = window.shared();
+    let isolated = Isolated { inner: builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 1, budget_percent: 1000 } };
+    let withholding = Withholding { inner: builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 1, budget_percent: 1000 }, every: 1 };
+    let first: Vec<usize> = (0..pair).collect();
+    let mut reseal = first_seal(&fixture, first.as_slice());
+    reseal_with(&fixture, &mut reseal, &[pair, pair + 1], &isolated, builder::Inclusion::Covered);
+    reseal_with(&fixture, &mut reseal, &[], &withholding, builder::Inclusion::Covered);
+    reseal_with(&fixture, &mut reseal, &[], &isolated, builder::Inclusion::Exact);
+    assert_eq!(reseal.appended, vec![1, 0, 1]);
+    assert_eq!(reseal.deferred, vec![1, 1, 0]);
+    assert_eq!(reseal.stale, vec![1, 0, 1]);
+    assert_eq!(reseal.unfinished, vec![0, 1, 0]);
 }

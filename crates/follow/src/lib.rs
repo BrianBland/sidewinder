@@ -5,11 +5,13 @@ pub mod gossip;
 pub mod parallel;
 pub mod prewarm;
 pub mod probe;
+pub mod reseal;
 pub mod scrub;
 pub mod verify;
 
 #[cfg(test)]
 mod tests;
+mod warmth;
 
 pub use backing::CoilBacking;
 pub use build::CrewSpeculator;
@@ -23,5 +25,7 @@ pub use parallel::CoilSource;
 pub use parallel::MISS_SLOT_ZERO;
 pub use prewarm::{prewarm, prewarm_store, CodeMirror, Prewarmed, Warming};
 pub use probe::ProbeBacking;
+pub use reseal::{diff_with, reseal_changes, retreat_changes};
 pub use scrub::{ScrubFinding, Scrubber};
+pub use warmth::{root_touches, Touch, Warmth};
 pub use verify::{storage_root_of, verify_storage_roots, StorageMismatch};

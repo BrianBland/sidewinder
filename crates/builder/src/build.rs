@@ -47,6 +47,7 @@ pub struct SpeculationStats {
     pub tainted: u32,
     pub committed: u32,
     pub stale: u32,
+    pub unfinished: u32,
 }
 
 impl SpeculationStats {
@@ -60,6 +61,7 @@ impl SpeculationStats {
             tainted: 0,
             committed: 0,
             stale: 0,
+            unfinished: 0,
         }
     }
 }
@@ -425,6 +427,7 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
             let position = speculation_of[id as usize] as usize;
             if position < speculations.len() {
                 speculation = std::mem::replace(&mut speculations[position], None);
+                stats.speculation.unfinished += speculation.is_none() as u32;
             }
         }
         gate.begin();
@@ -933,6 +936,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
         index += 1;
     }
     pool.mark_scanned();
+    stats.stages.plan = clock.nanos() - started;
     let block = BlockInput {
         number: parent.number + 1,
         timestamp: attributes.timestamp,

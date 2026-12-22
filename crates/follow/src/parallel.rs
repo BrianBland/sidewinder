@@ -72,6 +72,10 @@ impl<'a> CoilSource<'a> {
         self.store.record_touches(false);
     }
 
+    pub fn warm_roots(&mut self, roots: &rootd::RootState, warmth: &mut crate::Warmth, touches: &[crate::Touch]) -> bool {
+        warmth.warm(self.store, roots, touches)
+    }
+
     fn hint(&mut self, most: usize) {
         if let Some(roots) = self.roots.as_mut() {
             self.store.take_touches(&mut self.touched);
