@@ -109,42 +109,49 @@ fn base_mainnet_fork_ids_match_base_chainspec_and_zlib() {
 }
 
 #[test]
-fn ethereum_mainnet_fork_ids_match_go_ethereum_creation_vectors() {
-    let schedule = Schedule {
-        genesis_hash: unhex32(MAINNET_GENESIS),
-        genesis_timestamp: 0,
-        block_forks: MAINNET_BLOCK_FORKS,
-        time_forks: MAINNET_TIME_FORKS,
-    };
+fn fork_ids_match_the_eip_cases_and_the_python_oracle() {
+    let mut published = 0;
     let mut index = 0;
-    while index < MAINNET_FORK_IDS.len() {
-        let (head, time, hash, next) = MAINNET_FORK_IDS[index];
-        assert!(forkid::fork_id(&schedule, head, time) == ForkId { hash: hash.to_be_bytes(), next: next });
+    while index < FORK_IDS.len() {
+        let (which, head, time, hash, next, from_an_eip) = FORK_IDS[index];
+        let (genesis, genesis_timestamp, block_forks, time_forks) = FORK_SCHEDULES[which];
+        let schedule = Schedule { genesis_hash: unhex32(genesis), genesis_timestamp: genesis_timestamp, block_forks: block_forks, time_forks: time_forks };
+        let expected = ForkId { hash: hash.to_be_bytes(), next: next };
+        assert!(forkid::fork_id(&schedule, head, time) == expected);
+        assert!(forkid::validate(&schedule, head, time, &expected).is_ok());
+        if from_an_eip {
+            published += 1;
+        }
         index += 1;
     }
+    assert!(published >= 50);
 }
 
 #[test]
-fn fork_id_validation_matches_go_ethereum_vectors() {
-    let genesis = unhex32(MAINNET_GENESIS);
+fn fork_id_validation_matches_the_eip_cases_and_the_python_oracle() {
+    let mut published = 0;
+    let mut rejected = 0;
     let mut index = 0;
-    while index < MAINNET_VALIDATION.len() {
-        let (legacy, head, time, hash, next, verdict) = MAINNET_VALIDATION[index];
-        let empty: &[u64] = &[];
-        let schedule = Schedule {
-            genesis_hash: genesis,
-            genesis_timestamp: 0,
-            block_forks: MAINNET_BLOCK_FORKS,
-            time_forks: if legacy { empty } else { MAINNET_TIME_FORKS },
-        };
-        let found = match forkid::validate(&schedule, head, time, &ForkId { hash: hash.to_be_bytes(), next: next }) {
-            Ok(_) => "Compatible",
-            Err(Reject::RemoteStale) => "RemoteStale",
-            Err(Reject::LocalIncompatibleOrStale) => "LocalIncompatibleOrStale",
+    while index < FORK_VALIDATION.len() {
+        let (which, head, time, hash, next, verdict, from_an_eip) = FORK_VALIDATION[index];
+        let (genesis, genesis_timestamp, block_forks, time_forks) = FORK_SCHEDULES[which];
+        let schedule = Schedule { genesis_hash: unhex32(genesis), genesis_timestamp: genesis_timestamp, block_forks: block_forks, time_forks: time_forks };
+        let found: u8 = match forkid::validate(&schedule, head, time, &ForkId { hash: hash.to_be_bytes(), next: next }) {
+            Ok(_) => 0,
+            Err(Reject::RemoteStale) => 1,
+            Err(Reject::LocalIncompatibleOrStale) => 2,
         };
         assert!(found == verdict);
+        if from_an_eip {
+            published += 1;
+        }
+        if verdict != 0 {
+            rejected += 1;
+        }
         index += 1;
     }
+    assert!(published == 31);
+    assert!(rejected >= 150);
 }
 
 #[test]

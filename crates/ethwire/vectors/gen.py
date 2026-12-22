@@ -11,13 +11,16 @@ FIXTURE = os.path.join(REPO, "fixtures", "large", "b71990000.jsonl")
 sys.path.insert(0, os.path.join(CRATES, "enr", "vectors"))
 sys.path.insert(0, HERE)
 
-import geth_forkid
+import eip_forkid
 import oracle
 
 SOURCES = {
     "base_fork_ids": "base/base crates/execution/chainspec/src/spec.rs test base_mainnet_forkids at 9b2ddd64",
     "base_fork_times": "base/base crates/common/chains/src/config.rs const MAINNET at 9b2ddd64, Delta excluded per spec.rs",
-    "fork_id_rule": "base/reth crates/chainspec/src/spec.rs ChainSpec::fork_id at 2b20e42",
+    "fork_id_rule": "EIP-2124 and EIP-6122 (eip_forkid.SOURCES); fork_id and verdict below are written from their text. "
+    "Which forks count on Base was first read in base/reth crates/chainspec/src/spec.rs ChainSpec::fork_id at 2b20e42",
+    "fork_next_clock": "EIP-6122 leaves open whether FORK_NEXT is a block number or a time; like deployed nodes, a value above "
+    "the timestamp of Ethereum's genesis block (1438269973) is also read as a time",
     "eth69": "https://eips.ethereum.org/EIPS/eip-7642",
     "base_receipt69": "base/base crates/common/consensus/src/receipts/receipt.rs rlp_encode_fields_without_bloom",
 }
@@ -51,8 +54,22 @@ BASE_EXPECTED = [
 ]
 
 MAINNET_GENESIS = "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
-MAINNET_BLOCKS = [1150000, 1920000, 2463000, 2675000, 4370000, 7280000, 9069000, 9200000, 12244000, 12965000, 13773000, 15050000]
+PETERSBURG_BLOCKS = [1150000, 1920000, 2463000, 2675000, 4370000, 7280000, 7280000]
+MAINNET_BLOCKS = PETERSBURG_BLOCKS + [9069000, 9200000, 12244000, 12965000, 13773000, 15050000]
 MAINNET_TIMES = [1681338455, 1710338135, 1746612311, 1764798551, 1765290071, 1767747671]
+NEXT_IS_A_TIME_ABOVE = 1438269973
+SCHEDULES = [
+    ("petersburg", MAINNET_GENESIS, 0, PETERSBURG_BLOCKS, []),
+    ("withdrawals", MAINNET_GENESIS, 0, MAINNET_BLOCKS + [18000000], [1668000000]),
+    ("homestead_then_time", MAINNET_GENESIS, 0, [1150000], [1668000000]),
+    ("mainnet", MAINNET_GENESIS, 0, MAINNET_BLOCKS, MAINNET_TIMES),
+    ("base", BASE_GENESIS, BASE_GENESIS_TIME, [], BASE_TIMES),
+]
+PETERSBURG, WITHDRAWALS, HOMESTEAD_THEN_TIME, MAINNET, BASE = range(5)
+VALIDATION_SAMPLES_PER_RULE = 12
+BLOCK_ERA_TIME = 1500000000
+VERDICTS = ["Compatible", "RemoteStale", "LocalIncompatibleOrStale"]
+RULES = ["1a by number", "1a by time", "1a time on a block schedule", "1b", "2", "2 stale", "3", "4"]
 
 rng = random.Random(0xE7468)
 
@@ -75,6 +92,79 @@ def fork_id(genesis, genesis_time, blocks, times, head_number, head_time):
         checksum = zlib.crc32(fork.to_bytes(8, "big"), checksum)
         last = fork
     return checksum, 0
+
+
+def forks_of(genesis_time, blocks, times):
+    found = []
+    for fork in blocks:
+        if fork != 0 and (fork, False) not in found:
+            found.append((fork, False))
+    for fork in times:
+        if fork > genesis_time and (fork, True) not in found and (fork, False) not in found:
+            found.append((fork, True))
+    return found
+
+
+def verdict(genesis, genesis_time, blocks, times, head_number, head_time, remote_hash, remote_next):
+    forks = forks_of(genesis_time, blocks, times)
+    states = [zlib.crc32(bytes.fromhex(genesis))]
+    for fork, by_time in forks:
+        states.append(zlib.crc32(fork.to_bytes(8, "big"), states[-1]))
+    passed = 0
+    while passed < len(forks) and (head_time if forks[passed][1] else head_number) >= forks[passed][0]:
+        passed += 1
+    if remote_hash not in states:
+        return "LocalIncompatibleOrStale", "4"
+    remote_passed = states.index(remote_hash)
+    if remote_passed > passed:
+        return "Compatible", "3"
+    if remote_passed < passed:
+        if forks[remote_passed][0] == remote_next:
+            return "Compatible", "2"
+        return "RemoteStale", "2 stale"
+    if remote_next == 0:
+        return "Compatible", "1b"
+    on_times = forks[passed][1] if passed < len(forks) else any(by_time for _, by_time in forks)
+    if on_times:
+        if head_time >= remote_next:
+            return "LocalIncompatibleOrStale", "1a by time"
+    elif head_number >= remote_next:
+        return "LocalIncompatibleOrStale", "1a by number"
+    elif remote_next > NEXT_IS_A_TIME_ABOVE and head_time >= remote_next:
+        return "LocalIncompatibleOrStale", "1a time on a block schedule"
+    return "Compatible", "1b"
+
+
+def heads_of(genesis_time, blocks, times):
+    forks = forks_of(genesis_time, blocks, times)
+    last_block = max([fork for fork, by_time in forks if not by_time] + [0])
+    heads = [(0, genesis_time)]
+    for fork, by_time in forks:
+        for value in (fork - 1, fork, fork + 1):
+            if by_time:
+                heads.append((last_block + 5000000, value))
+            else:
+                heads.append((value, genesis_time))
+                heads.append((value, BLOCK_ERA_TIME))
+    heads.append((last_block + 60000000, 2**40))
+    return heads
+
+
+def validation_grid(which):
+    name, genesis, genesis_time, blocks, times = SCHEDULES[which]
+    forks = forks_of(genesis_time, blocks, times)
+    states = [zlib.crc32(bytes.fromhex(genesis))]
+    for fork, by_time in forks:
+        states.append(zlib.crc32(fork.to_bytes(8, "big"), states[-1]))
+    foreign = [0x12345678, zlib.crc32(bytes(32)), zlib.crc32(bytes.fromhex(genesis)[::-1])]
+    rows = []
+    for head_number, head_time in heads_of(genesis_time, blocks, times):
+        for position, state in enumerate(states + foreign):
+            following = forks[position][0] if position < len(forks) else 0
+            for remote_next in sorted(set([0, following, following + 1, head_number, head_number + 1, head_time, head_time + 1, 88888888, 2**64 - 1])):
+                found, rule = verdict(genesis, genesis_time, blocks, times, head_number, head_time, state, remote_next)
+                rows.append((which, head_number, head_time, state, remote_next, found, rule))
+    return rows
 
 
 def h(value):
@@ -179,18 +269,69 @@ def main():
     out.append("pub const BASE_FORK_TIMES: &[u64] = &[%s];\n" % ", ".join(str(t) for t in BASE_TIMES))
     out.append(oracle.rust_str("BASE_GENESIS", BASE_GENESIS))
 
-    for head, time, checksum, upcoming in geth_forkid.CREATION:
-        assert fork_id(MAINNET_GENESIS, 0, MAINNET_BLOCKS, MAINNET_TIMES, head, time) == (checksum, upcoming), head
-    out.append(oracle.rust_str("MAINNET_GENESIS", MAINNET_GENESIS))
-    out.append("pub const MAINNET_BLOCK_FORKS: &[u64] = &[%s];\n" % ", ".join(str(b) for b in MAINNET_BLOCKS))
-    out.append("pub const MAINNET_TIME_FORKS: &[u64] = &[%s];\n" % ", ".join(str(t) for t in MAINNET_TIMES))
-    rows = "".join("    (%d, %d, 0x%08x, %d),\n" % row for row in geth_forkid.CREATION)
-    out.append("pub const MAINNET_FORK_IDS: &[(u64, u64, u32, u64)] = &[\n%s];\n" % rows)
-    rows = "".join(
-        '    (%s, %d, %d, 0x%08x, %d, "%s"),\n' % ("true" if legacy else "false", head, time, checksum, upcoming, verdict)
-        for legacy, head, time, checksum, upcoming, verdict in geth_forkid.VALIDATION
+    def identity(which, head_number, head_time):
+        name, genesis, genesis_time, blocks, times = SCHEDULES[which]
+        return fork_id(genesis, genesis_time, blocks, times, head_number, head_time)
+
+    def judged(which, head_number, head_time, remote_hash, remote_next):
+        name, genesis, genesis_time, blocks, times = SCHEDULES[which]
+        return verdict(genesis, genesis_time, blocks, times, head_number, head_time, remote_hash, remote_next)
+
+    published = []
+    for which, table in ((PETERSBURG, eip_forkid.EIP2124_CREATION), (WITHDRAWALS, eip_forkid.EIP6122_CREATION)):
+        for head, time, checksum, upcoming in table:
+            assert identity(which, head, time) == (checksum, upcoming), (which, head, time)
+            published.append((which, head, time))
+    homestead, fictional, checksum = eip_forkid.EIP6122_EXAMPLE
+    assert SCHEDULES[HOMESTEAD_THEN_TIME][3:] == ([homestead], [fictional])
+    assert identity(HOMESTEAD_THEN_TIME, homestead, fictional) == (checksum, 0)
+    published.append((HOMESTEAD_THEN_TIME, homestead, fictional))
+    assert [time for time, checksum in eip_forkid.EIP7607_MAINNET] == MAINNET_TIMES[3:]
+    for time, checksum in eip_forkid.EIP7607_MAINNET:
+        assert identity(MAINNET, 30000000, time)[0] == checksum, time
+        published.append((MAINNET, 30000000, time))
+    for timestamp, checksum, upcoming in BASE_EXPECTED:
+        published.append((BASE, timestamp // 2, timestamp))
+    rows = []
+    for which in range(len(SCHEDULES)):
+        name, genesis, genesis_time, blocks, times = SCHEDULES[which]
+        heads = heads_of(genesis_time, blocks, times) + [(head, time) for cited, head, time in published if cited == which]
+        if which == MAINNET:
+            heads += [(30000000, time) for time in MAINNET_TIMES]
+        for head, time in sorted(set(heads)):
+            checksum, upcoming = identity(which, head, time)
+            cited = "true" if (which, head, time) in published else "false"
+            rows.append("    (%d, %d, %d, 0x%08x, %d, %s),\n" % (which, head, time, checksum, upcoming, cited))
+    assert sum(row.endswith("true),\n") for row in rows) == len(set(published))
+    out.append(
+        "pub const FORK_SCHEDULES: &[(&str, u64, &[u64], &[u64])] = &[\n%s];\n"
+        % "".join(
+            '    ("%s", %d, &[%s], &[%s]),\n' % (genesis, genesis_time, ", ".join(str(b) for b in blocks), ", ".join(str(t) for t in times))
+            for name, genesis, genesis_time, blocks, times in SCHEDULES
+        )
     )
-    out.append("pub const MAINNET_VALIDATION: &[(bool, u64, u64, u32, u64, &str)] = &[\n%s];\n" % rows)
+    out.append("pub const FORK_IDS: &[(usize, u64, u64, u32, u64, bool)] = &[\n%s];\n" % "".join(rows))
+
+    cases = []
+    for which, table in ((PETERSBURG, eip_forkid.EIP2124_VALIDATION), (WITHDRAWALS, eip_forkid.EIP6122_VALIDATION)):
+        for head, time, checksum, upcoming, expected in table:
+            assert judged(which, head, time, checksum, upcoming)[0] == expected, (which, head, time, checksum, upcoming)
+            cases.append((which, head, time, checksum, upcoming, expected, True))
+    sampler = random.Random(0x2124)
+    rules = {}
+    for which in range(len(SCHEDULES)):
+        grid = validation_grid(which)
+        for rule in RULES:
+            matching = [row for row in grid if row[6] == rule]
+            chosen = sampler.sample(matching, min(len(matching), VALIDATION_SAMPLES_PER_RULE))
+            cases.extend(row[:6] + (False,) for row in chosen)
+            rules[rule] = rules.get(rule, 0) + len(chosen)
+    assert sorted(rules) == sorted(RULES) and min(rules.values()) >= 2 * VALIDATION_SAMPLES_PER_RULE, rules
+    rows = "".join(
+        "    (%d, %d, %d, 0x%08x, %d, %d, %s),\n" % (which, head, time, checksum, upcoming, VERDICTS.index(found), "true" if cited else "false")
+        for which, head, time, checksum, upcoming, found, cited in cases
+    )
+    out.append("pub const FORK_VALIDATION: &[(usize, u64, u64, u32, u64, u8, bool)] = &[\n%s];\n" % rows)
 
     numbers = [0, 1, 127, 128, 255, 256, 8453, 2**32, 2**64 - 1]
     rows = []

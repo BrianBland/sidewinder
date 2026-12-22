@@ -131,63 +131,55 @@ pub fn fork_id<'a>(schedule: &Schedule<'a>, head_number: u64, head_timestamp: u6
     }
 }
 
+fn next_has_passed(by_time: bool, head_number: u64, head_timestamp: u64, next: u64) -> bool {
+    if by_time {
+        return head_timestamp >= next;
+    }
+    head_number >= next || (next > LEGACY_TIMESTAMP_THRESHOLD && head_timestamp >= next)
+}
+
 pub fn validate<'a>(schedule: &Schedule<'a>, head_number: u64, head_timestamp: u64, remote: &ForkId) -> Result<(), Reject> {
-    let mut forks: Vec<u64> = Vec::new();
-    let mut sums: Vec<[u8; 4]> = Vec::new();
-    let mut block_fork_count: usize = 0;
-    let mut checksum = crc32(&schedule.genesis_hash);
-    sums.push(checksum.to_be_bytes());
     let mut walk = Walk::new(schedule);
+    let mut state = crc32(&schedule.genesis_hash);
+    let mut behind_us = true;
+    let mut any_by_time = false;
     loop {
-        match walk.next() {
-            Some(step) => {
-                checksum = crc32_append(checksum, &step.fork.to_be_bytes());
-                sums.push(checksum.to_be_bytes());
-                forks.push(step.fork);
-                if !step.by_time {
-                    block_fork_count += 1;
+        let step = walk.next();
+        let passed = match &step {
+            Some(step) => behind_us && (if step.by_time { head_timestamp } else { head_number }) >= step.fork,
+            None => false,
+        };
+        if state.to_be_bytes() == remote.hash {
+            if passed {
+                let fork = match &step {
+                    Some(step) => step.fork,
+                    None => 0,
+                };
+                if fork == remote.next {
+                    return Ok(());
                 }
+                return Err(Reject::RemoteStale);
             }
-            None => break,
-        }
-    }
-    let has_time_forks = forks.len() > block_fork_count;
-    forks.push(0xffff_ffff_ffff_ffff);
-    if !has_time_forks {
-        block_fork_count += 1;
-    }
-    let mut index: usize = 0;
-    while index < forks.len() {
-        let head = if index >= block_fork_count { head_timestamp } else { head_number };
-        if head >= forks[index] {
-            index += 1;
-            continue;
-        }
-        if sums[index] == remote.hash {
-            let announced_passed = head >= remote.next || (remote.next > LEGACY_TIMESTAMP_THRESHOLD && head_timestamp >= remote.next);
-            if remote.next > 0 && announced_passed {
+            if !behind_us {
+                return Ok(());
+            }
+            let by_time = match &step {
+                Some(step) => step.by_time,
+                None => any_by_time,
+            };
+            if remote.next != 0 && next_has_passed(by_time, head_number, head_timestamp, remote.next) {
                 return Err(Reject::LocalIncompatibleOrStale);
             }
             return Ok(());
         }
-        let mut earlier: usize = 0;
-        while earlier < index {
-            if sums[earlier] == remote.hash {
-                if forks[earlier] != remote.next {
-                    return Err(Reject::RemoteStale);
-                }
-                return Ok(());
-            }
-            earlier += 1;
+        let step = match step {
+            Some(step) => step,
+            None => return Err(Reject::LocalIncompatibleOrStale),
+        };
+        if !passed {
+            behind_us = false;
         }
-        let mut later = index + 1;
-        while later < sums.len() {
-            if sums[later] == remote.hash {
-                return Ok(());
-            }
-            later += 1;
-        }
-        return Err(Reject::LocalIncompatibleOrStale);
+        any_by_time = any_by_time || step.by_time;
+        state = crc32_append(state, &step.fork.to_be_bytes());
     }
-    Ok(())
 }
