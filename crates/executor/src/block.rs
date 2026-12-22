@@ -1,7 +1,10 @@
+use std::rc::Rc;
+
 use chainspec::ChainConfig;
 use chainspec::Feature;
 use evm::Address;
 use evm::BlockEnv;
+use evm::Bytecode;
 use evm::Database;
 use evm::Env;
 use evm::Journal;
@@ -16,6 +19,9 @@ use precompiles::BasePrecompiles;
 use types::OrderedRoot;
 use u256::U256;
 
+use crate::deployer::CREATE2_DEPLOYER_ADDRESS;
+use crate::deployer::CREATE2_DEPLOYER_CODE;
+use crate::deployer::CREATE2_DEPLOYER_CODE_HASH;
 use crate::receipt::bloom_of;
 use crate::receipt::ExecutedReceipt;
 use crate::transaction::evm_spec_for;
@@ -103,6 +109,13 @@ fn system_call<D: Database, N: NativeSet>(
     };
     let _ = machine.transact(journal, &env, &context.precompiles, natives, &message);
     let _ = journal.take_logs();
+    journal.end_tx();
+}
+
+fn deploy_create2_deployer<D: Database>(journal: &mut Journal<D>) {
+    let account = journal.load_account(&CREATE2_DEPLOYER_ADDRESS);
+    journal.touch(account);
+    journal.set_code(account, CREATE2_DEPLOYER_CODE_HASH, Rc::new(Bytecode::new(CREATE2_DEPLOYER_CODE.as_slice())));
     journal.end_tx();
 }
 
@@ -227,6 +240,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             da_footprint_used: 0,
             logs_bloom: [0u8; 256],
         };
+        if block.timestamp == config.canyon_timestamp && block.number != 0 {
+            deploy_create2_deployer(&mut executor.journal);
+        }
         if fork.has(Feature::HistoryStorage) && block.number != 0 {
             system_call(
                 &mut executor.machine,

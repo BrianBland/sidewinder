@@ -1,7 +1,7 @@
 # EVM and execution design
 
 ## Scope order
-1. **Current rules first.** Base mainnet now runs Denim: EVM spec Osaka plus Base Cobalt/Denim precompile and native rules. Snapshot import plus tip-following only needs the current rules. Older forks come later, for EEST coverage of their deltas and for historical replay. `Spec` carries flags so forks are data, not code paths.
+1. **Current rules first.** Base mainnet now runs Denim: EVM spec Osaka plus Base Cobalt/Denim precompile and native rules. Snapshot import plus tip-following only needs the current rules. `Spec` carries flags so forks are data, not code paths: `Fork::{Merge, Shanghai, Cancun, Prague, Osaka}` cover every rule set Base has had since genesis (Merge = Bedrock/Regolith, Shanghai = Canyon, Cancun = Ecotone through Holocene). Bytecode for Merge and Shanghai is analysed from a copy with opcodes unknown to that fork blanked out, so the interpreter loop has no fork checks. The CREATE2 deployer Canyon installs by fiat is `executor::deployer`.
 2. Everest (0x79 Base tx, EIP-8430) is unscheduled. Keep a hook in the tx-type dispatch.
 
 ## Crates

@@ -480,7 +480,14 @@ impl Node {
     }
 
     pub fn start_backfill_known(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>, known_latest: u64) {
-        let mut scheduler = Scheduler::new(first, last, anchor, self.config.sched);
+        self.start(Scheduler::new(first, last, anchor, self.config.sched), known_latest);
+    }
+
+    pub fn start_onward(&mut self, parent: [u8; 32], first: u64, last: u64) {
+        self.start(Scheduler::onward(parent, first, last, self.config.sched), 0);
+    }
+
+    fn start(&mut self, mut scheduler: Scheduler, known_latest: u64) {
         let mut index: usize = 0;
         while index < self.peers.len() {
             if self.peers[index].ready && self.peers[index].dead.is_none() {

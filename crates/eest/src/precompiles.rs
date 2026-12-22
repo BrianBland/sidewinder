@@ -45,11 +45,14 @@ impl L1Precompiles {
     }
 
     fn has_index(&self, index: u16) -> bool {
-        if index >= 1 && index <= 0x0a {
+        if index >= 1 && index <= 0x09 {
             return true;
         }
+        if index == 0x0a {
+            return self.fork.from(ForkName::Cancun);
+        }
         if index >= 0x0b && index <= 0x11 {
-            return self.fork != ForkName::Cancun;
+            return self.fork.from(ForkName::Prague);
         }
         if index == P256_INDEX {
             return self.fork == ForkName::Osaka;

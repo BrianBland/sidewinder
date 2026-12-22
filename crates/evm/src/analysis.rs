@@ -6,6 +6,7 @@ pub const REQUIRED_SHIFT: u32 = 40;
 pub const GROWTH_SHIFT: u32 = 51;
 pub const HEIGHT_MASK: u64 = 0x7ff;
 const HEIGHT_CAP: i64 = 1025;
+const INVALID: u8 = 0xfe;
 
 #[derive(Clone)]
 pub struct Analysis {
@@ -37,6 +38,23 @@ pub fn ends_block(op: u8) -> bool {
         0x00 | 0x55 | 0x56 | 0x57 | 0x5a | 0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xfa | 0xfd | 0xff => true,
         _ => false,
     }
+}
+
+pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(padded.len());
+    out.extend_from_slice(padded);
+    let mut pc: usize = 0;
+    while pc < len {
+        let op = padded[pc];
+        if !table[op as usize].valid {
+            out[pc] = INVALID;
+        }
+        pc += 1;
+        if op >= 0x60 && op <= 0x7f {
+            pc += (op - 0x5f) as usize;
+        }
+    }
+    out
 }
 
 pub fn analyze(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Analysis {

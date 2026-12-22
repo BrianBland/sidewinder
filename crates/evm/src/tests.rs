@@ -1,7 +1,7 @@
 use crate::vectors::*;
 use crate::{
     apply_authorization, authorization_digest, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Database,
-    Env, ExitStatus, FrameResult, IdentityOnly, InMemoryDb, Journal, Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
+    Env, ExitStatus, Fork, FrameResult, IdentityOnly, InMemoryDb, Journal, Machine, Message, NoNatives, RecoverAuthority, Spec, TxEnv, B256,
     FIELD_CODE, KECCAK_EMPTY,
 };
 use u256::U256;
@@ -472,21 +472,21 @@ fn thawed_code_keeps_bytes_and_every_analysis_entry() {
     let cancun = crate::opcode::build_table(&Spec::cancun());
     let osaka = crate::opcode::build_table(&Spec::osaka());
     assert!(!original.analyzed());
-    let plain = original.analysis(&cancun, false);
+    let plain = original.script(&cancun, Fork::Cancun).1;
     let image = original.freeze();
     let thawed = crate::Bytecode::thaw(&image);
     assert!(thawed.analyzed());
     assert!(same(thawed.bytes(), code.as_slice()));
     assert_eq!(thawed.padded().len(), original.padded().len());
-    let thawed_plain = thawed.analysis(&cancun, false);
+    let thawed_plain = thawed.script(&cancun, Fork::Cancun).1;
     let mut pc: usize = 0;
     while pc < code.len() + 8 {
         assert_eq!(thawed_plain.lookup(pc), plain.lookup(pc));
         pc += 1;
     }
-    let clz = original.analysis(&osaka, true);
+    let clz = original.script(&osaka, Fork::Osaka).1;
     let both = crate::Bytecode::thaw(&original.freeze());
-    let thawed_clz = both.analysis(&cancun, true);
+    let thawed_clz = both.script(&cancun, Fork::Osaka).1;
     pc = 0;
     while pc < code.len() + 8 {
         assert_eq!(thawed_clz.lookup(pc), clz.lookup(pc));
@@ -696,4 +696,56 @@ fn traced_storage_symbols_keep_every_sstore_comparison_and_final_value_for_admit
     }
     assert_eq!(failures, Vec::new());
     assert!(checked > 60, "checked {}", checked);
+}
+
+const OLD_CONTRACT: Address = [0x11; 20];
+const OLD_HEIR: Address = [0x22; 20];
+
+fn run_on(spec: Spec, code: &[u8]) -> (FrameResult, crate::StateDiff) {
+    let mut db = InMemoryDb::new();
+    db.set_account(&ENV_CALLER, U256::from_u64(1_000_000), 0);
+    db.set_account(&OLD_CONTRACT, U256::from_u64(9), 1);
+    let _ = db.set_code(&OLD_CONTRACT, code);
+    db.set_storage(&OLD_CONTRACT, U256::ONE, U256::from_u64(5));
+    let mut machine = Machine::new(spec);
+    let mut journal = Journal::new(db);
+    let precompiles = stub_precompiles(&spec);
+    let message = Message { caller: ENV_CALLER, to: Some(OLD_CONTRACT), value: U256::ZERO, input: &[], gas_limit: 200_000 };
+    let result = machine.transact(&mut journal, &vector_env(MODE_SIM), &precompiles, &NoNatives, &message);
+    let diff = journal.finalize();
+    (result, diff)
+}
+
+#[test]
+fn opcodes_stop_old_forks_only_where_they_execute() {
+    let shown = [0x61, 0x5f, 0x5e, 0x50, 0x60, 0x0b, 0x60, 0x00, 0x60, 0x00, 0x39, 0x60, 0x0b, 0x60, 0x00, 0xf3];
+    let mut run = 0usize;
+    for spec in [Spec::merge(), Spec::shanghai(), Spec::cancun()] {
+        let (result, _) = run_on(spec, shown.as_slice());
+        assert_eq!(result.status, ExitStatus::Success);
+        assert!(result.output.as_slice() == &shown[0..0x0b]);
+        for (op, first) in [(0x5fu8, Fork::Shanghai), (0x4a, Fork::Cancun), (0x5e, Fork::Cancun), (0x5c, Fork::Cancun)] {
+            let code = [0x60, 0x00, 0x60, 0x00, 0x60, 0x00, op, 0x00];
+            let (result, _) = run_on(spec, code.as_slice());
+            let known = spec.fork == Fork::Cancun || spec.fork == first;
+            assert_eq!(result.status == ExitStatus::Success, known, "{:?} {:02x}", spec.fork, op);
+            run += 1;
+        }
+    }
+    assert_eq!(run, 12);
+}
+
+#[test]
+fn selfdestruct_removes_an_old_contract_before_cancun() {
+    let mut code: Vec<u8> = Vec::new();
+    code.push(0x73);
+    code.extend_from_slice(OLD_HEIR.as_slice());
+    code.push(0xff);
+    for (spec, removed) in [(Spec::merge(), true), (Spec::shanghai(), true), (Spec::cancun(), false)] {
+        let (result, diff) = run_on(spec, code.as_slice());
+        assert_eq!(result.status, ExitStatus::Success);
+        assert_eq!(diff.destroyed.contains(&OLD_CONTRACT), removed);
+        let heir = diff.accounts.iter().find(|account| account.address == OLD_HEIR);
+        assert!(heir.is_some_and(|account| account.info.balance == U256::from_u64(9)));
+    }
 }

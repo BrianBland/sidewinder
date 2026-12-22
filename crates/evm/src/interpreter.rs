@@ -295,8 +295,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     backdrop: &mut Backdrop,
 ) -> Step {
     let code_handle = Rc::clone(&frame.code);
-    let code: &[u8] = code_handle.padded();
-    let blocks = code_handle.analysis(table, spec.eip7939_clz);
+    let (code, blocks) = code_handle.script(table, spec.fork);
     let memory_base = frame.memory_base;
     let mut pc = frame.pc;
     let mut sp = frame.sp;
@@ -684,7 +683,8 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 }
                 let (start, len) = region!(gas, memory, memory_base, offset, size);
                 let words = word_count(len as u64);
-                let word_cost = if op == 0xf5 { INITCODE_WORD + KECCAK_WORD } else { INITCODE_WORD };
+                let metered = if spec.eip3860_initcode { INITCODE_WORD } else { 0 };
+                let word_cost = if op == 0xf5 { metered + KECCAK_WORD } else { metered };
                 charge!(gas, word_cost * words);
                 let gas_limit = gas - gas / 64;
                 gas -= gas_limit;
@@ -794,7 +794,7 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                     cost += NEW_ACCOUNT;
                 }
                 charge!(gas, cost);
-                journal.selfdestruct(frame.account, target);
+                journal.selfdestruct(frame.account, target, !spec.eip6780_selfdestruct);
                 leave!(frame, pc, sp, gas, Step::Stop);
             }
             _ => {

@@ -175,6 +175,8 @@ impl RecoverAuthority for Secp256k1Recoverer {
 
 pub fn spec_for(fork: ForkName) -> Spec {
     match fork {
+        ForkName::Paris => Spec::merge(),
+        ForkName::Shanghai => Spec::shanghai(),
         ForkName::Cancun => Spec::cancun(),
         ForkName::Prague => Spec::prague(),
         ForkName::Osaka => Spec::osaka(),
@@ -183,7 +185,7 @@ pub fn spec_for(fork: ForkName) -> Spec {
 
 fn default_schedule(fork: ForkName) -> BlobSchedule {
     match fork {
-        ForkName::Cancun => BlobSchedule { target: 3, max: 6, base_fee_update_fraction: 3338477 },
+        ForkName::Paris | ForkName::Shanghai | ForkName::Cancun => BlobSchedule { target: 3, max: 6, base_fee_update_fraction: 3338477 },
         ForkName::Prague => BlobSchedule { target: 6, max: 9, base_fee_update_fraction: 5007716 },
         ForkName::Osaka => BlobSchedule { target: 6, max: 9, base_fee_update_fraction: 5007716 },
     }
@@ -337,7 +339,7 @@ pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> R
     };
     let authorization_count: u64 = match &template.authorizations {
         Some(list) => {
-            if fork == ForkName::Cancun {
+            if !fork.from(ForkName::Prague) {
                 return Err(Rejection::TypeNotSupported);
             }
             if is_create {
@@ -409,6 +411,9 @@ pub fn execute(state: &mut MemoryState, test: &StateTest, post: &PostEntry) -> R
     let mut max_blob_cost = U256::ZERO;
     match &template.blob_hashes {
         Some(hashes) => {
+            if !fork.from(ForkName::Cancun) {
+                return Err(Rejection::TypeNotSupported);
+            }
             if is_create {
                 return Err(Rejection::BlobCreate);
             }

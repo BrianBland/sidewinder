@@ -983,14 +983,14 @@ impl<D: Database> Journal<D> {
         std::mem::replace(&mut self.logs, Vec::new())
     }
 
-    pub fn selfdestruct(&mut self, account: usize, beneficiary: usize) {
+    pub fn selfdestruct(&mut self, account: usize, beneficiary: usize, always: bool) {
         let balance = self.balance(account);
         self.touch(beneficiary);
         if account != beneficiary {
             self.set_balance(account, U256::ZERO);
             self.credit(beneficiary, balance);
         }
-        if self.accounts[account].created_tx == self.tx {
+        if always || self.accounts[account].created_tx == self.tx {
             self.set_balance(account, U256::ZERO);
             if !self.accounts[account].destroyed {
                 self.accounts[account].destroyed = true;

@@ -272,6 +272,71 @@ fn backfill_falls_back_to_eth68() {
 }
 
 #[test]
+fn onward_backfill_links_to_our_head_and_forgets_what_it_handed_out() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server(15));
+    let mut settings = config(16);
+    settings.sched.header_batch = 2;
+    settings.sched.body_batch = 1;
+    settings.sched.receipt_batch = 1;
+    settings.sched.window = 2;
+    let mut client = Node::new(settings).unwrap();
+    connect(&mut client, &servers[0]);
+    let first = chain::parse_header(unhex(BLOCKS[0].header).as_slice()).unwrap();
+    client.start_onward(first.parent_hash, first_number(), last_number());
+    let mut seen = seen();
+    run_until_done(&mut client, &mut servers, &mut seen);
+    assert_blocks_match(&seen.blocks);
+    assert!(seen.faults.len() == 0);
+}
+
+#[test]
+fn onward_backfill_refuses_a_chain_that_does_not_start_at_our_head() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server(17));
+    let mut client = Node::new(config(18)).unwrap();
+    connect(&mut client, &servers[0]);
+    client.start_onward([7; 32], first_number(), last_number());
+    let mut seen = seen();
+    run_until_faults(&mut client, &mut servers, &mut seen, 1);
+    assert!(seen.faults[0] == Fault::HeaderLink);
+    assert!(seen.blocks.len() == 0);
+}
+
+#[test]
+fn old_deposit_receipts_carry_a_nonce_the_root_leaves_out() {
+    let receipt = types::Receipt { type_byte: 0x7e, success: true, cumulative_gas_used: 46913, logs: &[], deposit_nonce: Some(5), deposit_receipt_version: None };
+    let mut leaf: Vec<u8> = Vec::new();
+    receipt.encode_for_root(&mut leaf);
+    let mut info = chain::parse_header(unhex(BLOCKS[0].header).as_slice()).unwrap();
+    info.receipts_root = types::ordered_trie_root(&[leaf.as_slice()]);
+    let wire = |trailing: &[u64]| {
+        let mut list: Vec<u8> = Vec::new();
+        let block = rlp::begin_list(&mut list);
+        let fields = rlp::begin_list(&mut list);
+        rlp::encode_u64(&mut list, 0x7e);
+        rlp::encode_u64(&mut list, 1);
+        rlp::encode_u64(&mut list, 46913);
+        let logs = rlp::begin_list(&mut list);
+        rlp::end_list(&mut list, logs);
+        let mut index: usize = 0;
+        while index < trailing.len() {
+            rlp::encode_u64(&mut list, trailing[index]);
+            index += 1;
+        }
+        rlp::end_list(&mut list, fields);
+        rlp::end_list(&mut list, block);
+        list
+    };
+    let checked = |bytes: &[u8], version: u64| chain::validate_receipts(&info, &rlp::decode_exact(bytes).unwrap(), version);
+    let noted = checked(wire(&[5]).as_slice(), message::ETH69).unwrap();
+    assert!(noted.compact == wire(&[5]));
+    assert!(checked(noted.legacy.as_slice(), message::ETH68).unwrap().compact == wire(&[5]));
+    assert!(checked(wire(&[]).as_slice(), message::ETH69).is_ok());
+    assert!(checked(wire(&[5, 1]).as_slice(), message::ETH69).err() == Some(Fault::ReceiptsRoot));
+}
+
+#[test]
 fn incompatible_fork_id_is_rejected_without_adoption() {
     let mut other = server_config(5);
     other.time_forks[0] += 1;

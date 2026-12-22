@@ -47,6 +47,8 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 const WARM_PAGES: usize = 1 << 23;
+const LONG_GAP: u64 = 8192;
+const PENDING_BYTES: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -466,6 +468,14 @@ struct GenesisStart {
     hashes: String,
 }
 
+fn persisted_head(persist: &str) -> Option<(u64, B256, u64)> {
+    let number = rootd::RootState::persisted_block(persist.as_bytes()).expect("persisted rootd state")?;
+    let text = std::fs::read_to_string(format!("{}.hashes", persist)).expect("persisted hashes");
+    let line = text.lines().find(|line| line.split(' ').next() == Some(number.to_string().as_str())).expect("persisted block is missing from the hashes file");
+    let mut parts = line.split(' ').skip(1);
+    Some((number, unhex32(parts.next().expect("hash")), parts.next().expect("timestamp").parse().expect("timestamp")))
+}
+
 fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let text = std::fs::read(path).expect("genesis file");
     let genesis = genesis::decode(text.as_slice()).expect("genesis json");
@@ -504,9 +514,18 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
         std::fs::write(&hashes, format!("0 {} {}\n", hex(&hash), genesis.timestamp)).expect("hashes file");
         println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(&hash), hex(&root), genesis.accounts.len());
     }
-    let mut config = genesis.config;
-    config.block_time = block_time;
-    GenesisStart { chain: Box::leak(Box::new(config)), header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
+    let chain = match chainspec::chain_config_by_id(genesis.config.chain_id) {
+        Some(known) => {
+            assert_eq!(hash, known.genesis_l2_hash, "the genesis file does not hash to this chain's genesis block");
+            known
+        }
+        None => {
+            let mut config = genesis.config;
+            config.block_time = block_time;
+            Box::leak(Box::new(config))
+        }
+    };
+    GenesisStart { chain, header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
 fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb: usize, arena_gb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace) -> CoilRun {
@@ -1851,6 +1870,7 @@ fn main() {
     let mut rpc_address = "127.0.0.1:18545".to_string();
     let mut tag = "latest".to_string();
     let mut count: u64 = 2000;
+    let mut until: u64 = 0;
     let mut bootnodes: Vec<String> = Vec::new();
     let mut peers: Vec<String> = Vec::new();
     let mut duration_ms: u64 = 600_000;
@@ -1938,6 +1958,7 @@ fn main() {
             "--anchor-hash" => config.head_hash = unhex32(&value()),
             "--anchor-timestamp" => config.head_timestamp = value().parse().expect("anchor timestamp"),
             "--count" => count = value().parse().expect("count"),
+            "--until" => until = value().parse().expect("until"),
             "--bootnode" => bootnodes.push(value()),
             "--peer" => peers.push(value()),
             "--duration-ms" => duration_ms = value().parse().expect("duration"),
@@ -2037,10 +2058,24 @@ fn main() {
         config.head_number = 0;
         config.head_hash = start.hash;
         config.head_timestamp = start.timestamp;
+        if engine_port == 0 {
+            if persist.is_empty() {
+                persist = format!("{}/head", datadir);
+            }
+            if let Some((number, hash, timestamp)) = persisted_head(&persist) {
+                config.head_number = number;
+                config.head_hash = hash;
+                config.head_timestamp = timestamp;
+                coil_hashes = format!("{}.hashes", persist);
+            }
+        }
         Some(start)
     };
     let anchor_number = config.head_number;
     let anchor_hash = config.head_hash;
+    if until != 0 {
+        count = until.saturating_sub(anchor_number);
+    }
     let chain = match &started_from {
         Some(start) => start.chain,
         None => chainspec::chain_config_by_id(8453).expect("chain"),
@@ -2203,6 +2238,7 @@ fn main() {
     let mut first_ready_at: Option<u64> = None;
     let mut last: u64 = 0;
     let mut pending: BTreeMap<u64, Vec<Item>> = BTreeMap::new();
+    let mut pending_bytes: usize = 0;
     let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
     let mut cl_conn_peer: keyed::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = keyed::HashMap::default();
     let mut cl_book_saved_at: u64 = 0;
@@ -2367,15 +2403,23 @@ fn main() {
             };
             if settled {
                 last = if tip - anchor_number > count { anchor_number + count } else { tip };
-                net.start_backfill(anchor_number + 1, last, None);
+                if last - anchor_number > LONG_GAP {
+                    net.start_onward(anchor_hash, anchor_number + 1, last);
+                } else {
+                    net.start_backfill(anchor_number + 1, last, None);
+                }
                 backfill_end = last;
                 backfill_started_at = now;
                 writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", anchor_number + 1, last, tip, ready, (now - started) / 1_000_000).unwrap();
             }
         }
-        net.set_emit_ceiling(next_number + fetch_ahead);
+        if pending.is_empty() {
+            pending_bytes = 0;
+        }
+        net.set_emit_ceiling(next_number + if pending_bytes > PENDING_BYTES { 0 } else { fetch_ahead });
         for block in net.take_blocks() {
             fetched += 1;
+            pending_bytes += block.body.len() + block.receipts.len();
             recovery.submit(block.number, block.body.as_slice());
             let parent_hash = match node::parse_header(block.header.as_slice()) {
                 Some(header) => header.parent_hash,
@@ -2412,7 +2456,11 @@ fn main() {
             let proven = (first.is_some() && wanted != 0) || (first.is_none() && wanted == elapsed_estimate && wanted > peer_latest);
             let gap_end = if proven || wanted <= peer_latest { wanted } else { peer_latest };
             if gap_end >= next_number && (gap_end > backfill_end || net.is_done()) {
-                net.start_backfill_known(next_number, gap_end, None, if proven { gap_end } else { 0 });
+                if gap_end - next_number > LONG_GAP {
+                    net.start_onward(parent, next_number, gap_end);
+                } else {
+                    net.start_backfill_known(next_number, gap_end, None, if proven { gap_end } else { 0 });
+                }
                 backfill_end = gap_end;
                 gap_requested_at = now;
                 writeln!(lock, "I	gap	{}..{}", next_number, gap_end).unwrap();
@@ -2449,6 +2497,7 @@ fn main() {
                     break;
                 }
             };
+            pending_bytes = pending_bytes.saturating_sub(block.body.len() + block.receipts.len());
             let header = match node::parse_header(block.header.as_slice()) {
                 Some(header) => header,
                 None => {

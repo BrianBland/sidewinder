@@ -97,7 +97,7 @@ fn main() {
                     continue;
                 }
             };
-            let mut ordinals = [0usize; 3];
+            let mut ordinals = [0usize; eest::FORKS];
             for post in &test.posts {
                 let ordinal = ordinals[post.fork.ordinal()];
                 ordinals[post.fork.ordinal()] += 1;

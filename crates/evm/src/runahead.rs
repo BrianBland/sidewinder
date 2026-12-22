@@ -844,8 +844,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
     vision: &mut Vision,
 ) -> Turn {
     let code_handle = Rc::clone(&level.code);
-    let code: &[u8] = code_handle.padded();
-    let blocks = code_handle.analysis(rules.table, rules.spec.eip7939_clz);
+    let (code, blocks) = code_handle.script(rules.table, rules.spec.fork);
     let env = rules.env;
     let mut pc = level.pc;
     let mut sp = level.sp;
@@ -1255,7 +1254,8 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     fail!(level, gas);
                 }
                 let (start, len) = region!(level, gas, memory, scene, offset, size, unsure);
-                let word_cost = if op == 0xf5 { INITCODE_WORD + KECCAK_WORD } else { INITCODE_WORD };
+                let metered = if rules.spec.eip3860_initcode { INITCODE_WORD } else { 0 };
+                let word_cost = if op == 0xf5 { metered + KECCAK_WORD } else { metered };
                 charge!(level, gas, word_cost * word_count(len as u64));
                 if vague || !scene.labour(len / 2) || shade.covers(start, len) {
                     vision.skips += 1;

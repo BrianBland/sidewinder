@@ -13,7 +13,7 @@ mod vectors;
 pub use execute::{blob_base_fee, execute, run_post, spec_for, PostOutcome, Receipt, Rejection};
 pub use explain::explain_state;
 pub use fixture::{
-    decode_fixture_file, AccessEntry, AccountState, AuthEntry, BlobSchedule, DecodedTest, FixtureEnv, ForkName,
+    decode_fixture_file, AccessEntry, AccountState, AuthEntry, BlobSchedule, DecodedTest, FixtureEnv, ForkName, FORKS,
     PostEntry, StateTest, TxTemplate,
 };
 pub use precompiles::L1Precompiles;

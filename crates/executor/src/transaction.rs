@@ -122,8 +122,8 @@ pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>> {
 
 pub fn evm_spec_for(fork: Fork) -> Option<Spec> {
     let mut spec = match fork.evm_spec() {
-        EvmSpec::Merge => return None,
-        EvmSpec::Shanghai => return None,
+        EvmSpec::Merge => Spec::merge(),
+        EvmSpec::Shanghai => Spec::shanghai(),
         EvmSpec::Cancun => Spec::cancun(),
         EvmSpec::Prague => Spec::prague(),
         EvmSpec::Osaka => Spec::osaka(),
@@ -256,14 +256,22 @@ fn env_for(context: &BlockContext, origin: &Address, gas_price: U256) -> Env {
     }
 }
 
-fn failed_deposit(gas_limit: u64, nonce: u64) -> TxOutcome {
+fn receipt_version(fork: Fork) -> Option<u64> {
+    if fork.has(Feature::DepositReceiptVersion) {
+        Some(DEPOSIT_RECEIPT_VERSION)
+    } else {
+        None
+    }
+}
+
+fn failed_deposit(gas_limit: u64, nonce: u64, version: Option<u64>) -> TxOutcome {
     TxOutcome {
         success: false,
         gas_used: gas_limit,
         da_footprint: 0,
         logs: Vec::new(),
         deposit_nonce: Some(nonce),
-        deposit_receipt_version: Some(DEPOSIT_RECEIPT_VERSION),
+        deposit_receipt_version: version,
         created_address: None,
         output: Vec::new(),
     }
@@ -343,7 +351,7 @@ fn execute_deposit<D: Database, N: NativeSet>(
         journal.set_nonce(account, nonce + 1);
         journal.add_balance(account, mint);
         journal.end_tx();
-        return failed_deposit(tx.gas_limit, nonce);
+        return failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork));
     }
     let logs = journal.take_logs();
     journal.end_tx();
@@ -353,7 +361,7 @@ fn execute_deposit<D: Database, N: NativeSet>(
         da_footprint: 0,
         logs,
         deposit_nonce: Some(nonce),
-        deposit_receipt_version: Some(DEPOSIT_RECEIPT_VERSION),
+        deposit_receipt_version: receipt_version(context.fork),
         created_address,
         output,
     }

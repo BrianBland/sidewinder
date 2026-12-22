@@ -110,7 +110,10 @@ pub fn intrinsic_gas(
     let tokens = zero_bytes + nonzero_bytes * 4;
     let mut standard = TX_BASE + tokens * TX_TOKEN;
     if is_create {
-        standard += TX_CREATE + word_count(input.len() as u64) * INITCODE_WORD;
+        standard += TX_CREATE;
+        if spec.eip3860_initcode {
+            standard += word_count(input.len() as u64) * INITCODE_WORD;
+        }
     }
     standard += access_list_addresses * TX_ACCESS_LIST_ADDRESS;
     standard += access_list_slots * TX_ACCESS_LIST_SLOT;

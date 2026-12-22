@@ -72,5 +72,7 @@ Latency is receipt wall time minus (header timestamp x 1000 + BaseTime millis); 
 - Inbound: needs a forwarded TCP port; untested on a reachable host.
 - Start-up window: with 2-4 peers in the first minutes a mesh of 1 can lose blocks; the node must fill gaps over elnet.
 - Sepolia CL: few candidates and all capped at 30, so the first peer can take minutes.
+- elnet: two ways to fetch a range. `start_backfill(first, last, anchor)` holds one slot per block and walks headers back from a known hash. `start_onward(parent, first, last)` is for ranges of any length: headers link forward from our own head, slots exist only for a window ahead of the block being handed out, and the window shrinks when more than 512 MB waits. A forward range is only as good as the peers' headers until it reaches a block the sequencer signed; every block is still executed and its state root checked. If a peer invents a header chain, honest peers are dropped for not linking to it, and there is no recovery from that yet.
+- elnet: a deposit receipt from before Canyon carries its nonce on the wire but not in the receipts root (`chain::put_bloomed_receipt`).
 - elnet: backfill only; no tip-follow (eth/69 BlockRangeUpdate is not consumed), no per-peer throughput ranking beyond timeout plus 3 failures.
 - Full peers are redialed every 45 s, which is about 3 dials/s against 160 candidates; add jitter and slow down once at 8+ peers.

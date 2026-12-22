@@ -1,4 +1,5 @@
 mod block;
+mod deployer;
 mod receipt;
 mod simulate;
 mod speculative;
@@ -15,6 +16,7 @@ pub use block::{
     execute_block, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
+pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
 pub use receipt::{bloom_of, ExecutedReceipt};
 pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use speculative::{

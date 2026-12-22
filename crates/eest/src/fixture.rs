@@ -5,22 +5,34 @@ use json::{Document, Kind, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ForkName {
+    Paris,
+    Shanghai,
     Cancun,
     Prague,
     Osaka,
 }
 
+pub const FORKS: usize = 5;
+
 impl ForkName {
+    pub fn from(&self, first: ForkName) -> bool {
+        self.ordinal() >= first.ordinal()
+    }
+
     pub fn ordinal(&self) -> usize {
         match self {
-            ForkName::Cancun => 0,
-            ForkName::Prague => 1,
-            ForkName::Osaka => 2,
+            ForkName::Paris => 0,
+            ForkName::Shanghai => 1,
+            ForkName::Cancun => 2,
+            ForkName::Prague => 3,
+            ForkName::Osaka => 4,
         }
     }
 
     pub fn label(&self) -> &'static str {
         match self {
+            ForkName::Paris => "Paris",
+            ForkName::Shanghai => "Shanghai",
             ForkName::Cancun => "Cancun",
             ForkName::Prague => "Prague",
             ForkName::Osaka => "Osaka",
@@ -28,6 +40,12 @@ impl ForkName {
     }
 
     pub fn from_label(label: &[u8]) -> Option<ForkName> {
+        if same_bytes(label, b"Paris") {
+            return Some(ForkName::Paris);
+        }
+        if same_bytes(label, b"Shanghai") {
+            return Some(ForkName::Shanghai);
+        }
         if same_bytes(label, b"Cancun") {
             return Some(ForkName::Cancun);
         }
@@ -114,7 +132,7 @@ pub struct StateTest {
     pub transaction: TxTemplate,
     pub posts: Vec<PostEntry>,
     pub chain_id: u64,
-    pub blob_schedules: [Option<BlobSchedule>; 3],
+    pub blob_schedules: [Option<BlobSchedule>; FORKS],
 }
 
 pub struct DecodedTest {
@@ -757,7 +775,7 @@ fn decode_test(value: &Value) -> Result<StateTest, &'static str> {
         None => return Err("missing post"),
     }
     let mut chain_id: u64 = 1;
-    let mut blob_schedules: [Option<BlobSchedule>; 3] = [None, None, None];
+    let mut blob_schedules: [Option<BlobSchedule>; FORKS] = [None; FORKS];
     match value.get(b"config") {
         Some(config) => {
             match config.get(b"chainid") {

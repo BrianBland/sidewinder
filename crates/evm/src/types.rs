@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 use u256::U256;
 
-use crate::analysis::{analyze, Analysis};
+use crate::analysis::{analyze, without_unknown, Analysis};
 use crate::opcode::OpInfo;
 
 pub type Address = [u8; 20];
@@ -88,7 +88,14 @@ pub struct Bytecode {
     len: usize,
     analysis: OnceCell<Analysis>,
     analysis_clz: OnceCell<Analysis>,
+    merge: OnceCell<Box<Elder>>,
+    shanghai: OnceCell<Box<Elder>>,
     identity: OnceCell<u64>,
+}
+
+struct Elder {
+    padded: Vec<u8>,
+    analysis: Analysis,
 }
 
 pub struct FrozenCode {
@@ -142,6 +149,8 @@ impl Bytecode {
             len: image.len,
             analysis: thawed(&image.analysis),
             analysis_clz: thawed(&image.analysis_clz),
+            merge: OnceCell::new(),
+            shanghai: OnceCell::new(),
         }
     }
 
@@ -154,7 +163,15 @@ impl Bytecode {
         let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
         padded.extend_from_slice(code);
         padded.resize(len + CODE_PADDING, 0u8);
-        Bytecode { padded, len, analysis: OnceCell::new(), analysis_clz: OnceCell::new(), identity: OnceCell::new() }
+        Bytecode {
+            padded,
+            len,
+            analysis: OnceCell::new(),
+            analysis_clz: OnceCell::new(),
+            merge: OnceCell::new(),
+            shanghai: OnceCell::new(),
+            identity: OnceCell::new(),
+        }
     }
 
     pub fn empty() -> Bytecode {
@@ -177,9 +194,24 @@ impl Bytecode {
         &self.padded[0..self.len]
     }
 
-    pub(crate) fn analysis(&self, table: &[OpInfo; 256], clz: bool) -> &Analysis {
-        let cell = if clz { &self.analysis_clz } else { &self.analysis };
-        cell.get_or_init(|| analyze(self.padded.as_slice(), self.len, table))
+    pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
+        let cell = match fork {
+            Fork::Osaka => &self.analysis_clz,
+            Fork::Prague | Fork::Cancun => &self.analysis,
+            Fork::Shanghai => return self.elder(&self.shanghai, table),
+            Fork::Merge => return self.elder(&self.merge, table),
+        };
+        (self.padded.as_slice(), cell.get_or_init(|| analyze(self.padded.as_slice(), self.len, table)))
+    }
+
+    #[cold]
+    fn elder<'a>(&'a self, cell: &'a OnceCell<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis) {
+        let elder = cell.get_or_init(|| {
+            let padded = without_unknown(self.padded.as_slice(), self.len, table);
+            let analysis = analyze(padded.as_slice(), self.len, table);
+            Box::new(Elder { padded, analysis })
+        });
+        (elder.padded.as_slice(), &elder.analysis)
     }
 
     pub(crate) fn identity(&self) -> u64 {
@@ -214,6 +246,8 @@ pub fn delegation_of(code: &[u8]) -> Option<Address> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fork {
+    Merge,
+    Shanghai,
     Cancun,
     Prague,
     Osaka,
@@ -222,6 +256,9 @@ pub enum Fork {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Spec {
     pub fork: Fork,
+    pub eip3651_warm_coinbase: bool,
+    pub eip3860_initcode: bool,
+    pub eip6780_selfdestruct: bool,
     pub eip7702_delegation: bool,
     pub eip7623_calldata_floor: bool,
     pub eip7939_clz: bool,
@@ -232,9 +269,28 @@ pub struct Spec {
 }
 
 impl Spec {
+    pub fn merge() -> Spec {
+        let mut spec = Spec::shanghai();
+        spec.fork = Fork::Merge;
+        spec.eip3651_warm_coinbase = false;
+        spec.eip3860_initcode = false;
+        spec.max_initcode_size = usize::MAX;
+        spec
+    }
+
+    pub fn shanghai() -> Spec {
+        let mut spec = Spec::cancun();
+        spec.fork = Fork::Shanghai;
+        spec.eip6780_selfdestruct = false;
+        spec
+    }
+
     pub fn cancun() -> Spec {
         Spec {
             fork: Fork::Cancun,
+            eip3651_warm_coinbase: true,
+            eip3860_initcode: true,
+            eip6780_selfdestruct: true,
             eip7702_delegation: false,
             eip7623_calldata_floor: false,
             eip7939_clz: false,

@@ -512,7 +512,9 @@ impl Machine {
         self.frames.clear();
         self.memory.extend_from_slice(message.input);
         let (caller_account, _) = journal.warm_address(&message.caller);
-        let _ = journal.warm_address(&env.block.coinbase);
+        if self.spec.eip3651_warm_coinbase {
+            let _ = journal.warm_address(&env.block.coinbase);
+        }
         let parent = Parent {
             address: message.caller,
             account: caller_account,

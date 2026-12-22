@@ -2217,6 +2217,19 @@ impl RootState {
         }
     }
 
+    pub fn persisted_block(prefix: &[u8]) -> Result<Option<u64>, Error> {
+        if !RootState::has_persisted(prefix) {
+            return Ok(None);
+        }
+        RootState::redo_journal(prefix)?;
+        match read_file(prefix, b".fstate".as_slice())? {
+            Some(bytes) if bytes.len() >= SIDECAR_FIXED && get_u64(bytes.as_slice(), 0) == SIDECAR2_MAGIC => {
+                Ok(Some(get_u64(bytes.as_slice(), 8)))
+            }
+            _ => Err(Error::Corrupt),
+        }
+    }
+
     pub fn resume(prefix: &[u8], config: Config) -> Result<RootState, Error> {
         RootState::redo_journal(prefix)?;
         let bytes = match read_file(prefix, b".fstate".as_slice())? {

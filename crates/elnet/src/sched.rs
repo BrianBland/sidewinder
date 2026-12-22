@@ -20,6 +20,7 @@ pub struct SchedConfig {
     pub request_timeout_ms: u64,
     pub inflight_per_peer: usize,
     pub window: u64,
+    pub buffer_bytes: usize,
     pub max_failures: u32,
     pub backoff_ms: u64,
 }
@@ -33,6 +34,7 @@ impl SchedConfig {
             request_timeout_ms: 8000,
             inflight_per_peer: 4,
             window: 8192,
+            buffer_bytes: 512 << 20,
             max_failures: 3,
             backoff_ms: 500,
         }
@@ -107,7 +109,10 @@ struct PeerState {
 pub struct Scheduler {
     config: SchedConfig,
     first_number: u64,
+    goal: u64,
+    parent: Option<[u8; 32]>,
     anchor: Option<[u8; 32]>,
+    buffered: usize,
     slots: Vec<Slot>,
     batches: Vec<Batch>,
     requests: Vec<Request>,
@@ -133,6 +138,28 @@ fn empty_info() -> HeaderInfo {
     }
 }
 
+fn empty_slot() -> Slot {
+    Slot {
+        info: empty_info(),
+        header: Vec::new(),
+        body: Vec::new(),
+        receipts: Vec::new(),
+        transaction_count: 0,
+        have_header: false,
+        verified: false,
+        have: [false; 3],
+        busy: [false; 3],
+    }
+}
+
+fn header_step(config: &SchedConfig) -> usize {
+    let step = config.header_batch as usize;
+    if step == 0 || step > message::MAX_HEADERS_PER_REQUEST as usize {
+        return message::MAX_HEADERS_PER_REQUEST as usize;
+    }
+    step
+}
+
 fn copy_of(bytes: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     out.extend_from_slice(bytes);
@@ -141,40 +168,15 @@ fn copy_of(bytes: &[u8]) -> Vec<u8> {
 
 impl Scheduler {
     pub fn new(first: u64, last: u64, anchor: Option<[u8; 32]>, config: SchedConfig) -> Scheduler {
-        let total: usize = if last >= first { (last - first + 1) as usize } else { 0 };
-        let mut slots: Vec<Slot> = Vec::with_capacity(total);
-        let mut index: usize = 0;
-        while index < total {
-            slots.push(Slot {
-                info: empty_info(),
-                header: Vec::new(),
-                body: Vec::new(),
-                receipts: Vec::new(),
-                transaction_count: 0,
-                have_header: false,
-                verified: false,
-                have: [false; 3],
-                busy: [false; 3],
-            });
-            index += 1;
-        }
-        let mut step = config.header_batch as usize;
-        if step == 0 || step > message::MAX_HEADERS_PER_REQUEST as usize {
-            step = message::MAX_HEADERS_PER_REQUEST as usize;
-        }
-        let mut batches: Vec<Batch> = Vec::new();
-        let mut at: usize = 0;
-        while at < total {
-            let count = if total - at < step { total - at } else { step };
-            batches.push(Batch { first: at, count: count, state: BATCH_IDLE, supplier: 0 });
-            at += count;
-        }
-        Scheduler {
+        let mut scheduler = Scheduler {
             config: config,
             first_number: first,
+            goal: last,
+            parent: None,
             anchor: anchor,
-            slots: slots,
-            batches: batches,
+            buffered: 0,
+            slots: Vec::new(),
+            batches: Vec::new(),
             requests: Vec::new(),
             peers: Vec::new(),
             emit_index: 0,
@@ -193,7 +195,68 @@ impl Scheduler {
                 emitted: 0,
                 emitted_bytes: 0,
             },
+        };
+        scheduler.extend(usize::MAX);
+        scheduler
+    }
+
+    pub fn onward(parent: [u8; 32], first: u64, last: u64, config: SchedConfig) -> Scheduler {
+        let mut scheduler = Scheduler::new(first, first.saturating_sub(1), None, config);
+        scheduler.goal = last;
+        scheduler.parent = Some(parent);
+        scheduler.slide();
+        scheduler
+    }
+
+    fn extend(&mut self, limit: usize) {
+        let step = header_step(&self.config);
+        loop {
+            let first = self.slots.len();
+            let next = self.first_number + first as u64;
+            if first >= limit || next > self.goal {
+                return;
+            }
+            let left = self.goal - next;
+            let count = if left < step as u64 { left as usize + 1 } else { step };
+            let mut index: usize = 0;
+            while index < count {
+                self.slots.push(empty_slot());
+                index += 1;
+            }
+            self.batches.push(Batch { first: first, count: count, state: BATCH_IDLE, supplier: 0 });
         }
+    }
+
+    fn slide(&mut self) {
+        if self.parent.is_none() {
+            return;
+        }
+        let step = header_step(&self.config);
+        let passed = self.emit_index / step;
+        if passed >= 4 && passed <= self.batches.len() {
+            let shift = passed * step;
+            self.parent = Some(self.slots[shift - 1].info.hash);
+            self.slots.drain(0..shift);
+            self.batches.drain(0..passed);
+            let mut index: usize = 0;
+            while index < self.batches.len() {
+                self.batches[index].first -= shift;
+                index += 1;
+            }
+            index = 0;
+            while index < self.requests.len() {
+                self.requests[index].first -= shift;
+                index += 1;
+            }
+            index = 0;
+            while index < self.floor.len() {
+                self.floor[index] = self.floor[index].saturating_sub(shift);
+                index += 1;
+            }
+            self.first_number += shift as u64;
+            self.emit_index -= shift;
+        }
+        self.extend(self.emit_index + self.config.window as usize + 4 * step);
     }
 
     pub fn stats(&self) -> SchedStats {
@@ -201,15 +264,22 @@ impl Scheduler {
     }
 
     pub fn is_done(&self) -> bool {
-        self.emit_index >= self.slots.len()
+        self.first_number + self.emit_index as u64 > self.goal
     }
 
     pub fn total(&self) -> usize {
-        self.slots.len()
+        self.stats.emitted as usize + (self.goal + 1 - self.first_number) as usize - self.emit_index
     }
 
     pub fn emitted(&self) -> usize {
-        self.emit_index
+        self.stats.emitted as usize
+    }
+
+    fn window_end(&self) -> usize {
+        let window = self.config.window as usize;
+        let reach = if self.buffered > self.config.buffer_bytes { window / 32 } else { window };
+        let end = self.emit_index + reach;
+        if end > self.slots.len() { self.slots.len() } else { end }
     }
 
     pub fn verified_headers(&self) -> usize {
@@ -338,10 +408,7 @@ impl Scheduler {
     }
 
     fn advance_floor(&mut self, kind: usize) {
-        let mut end = self.emit_index + self.config.window as usize;
-        if end > self.slots.len() {
-            end = self.slots.len();
-        }
+        let end = self.window_end();
         let mut index = if self.floor[kind] > self.emit_index { self.floor[kind] } else { self.emit_index };
         while index < end && (self.slots[index].have[kind] || self.slots[index].busy[kind]) {
             index += 1;
@@ -350,10 +417,7 @@ impl Scheduler {
     }
 
     fn find_run(&self, peer: usize, kind: usize, limit: usize) -> Option<(usize, usize)> {
-        let mut end = self.emit_index + self.config.window as usize;
-        if end > self.slots.len() {
-            end = self.slots.len();
-        }
+        let end = self.window_end();
         let mut index = if self.floor[kind] > self.emit_index { self.floor[kind] } else { self.emit_index };
         while index < end {
             let slot = &self.slots[index];
@@ -411,9 +475,11 @@ impl Scheduler {
 
     fn pick(&mut self, peer: usize, now: u64, out: &mut Vec<Command>) -> bool {
         if !self.peers[peer].disabled[KIND_HEADERS] {
-            let mut index = self.batches.len();
-            while index > 0 {
-                index -= 1;
+            let total = self.batches.len();
+            let mut step: usize = 0;
+            while step < total {
+                let index = if self.parent.is_some() { step } else { total - 1 - step };
+                step += 1;
                 let first = self.batches[index].first;
                 let count = self.batches[index].count;
                 if self.batches[index].state == BATCH_IDLE && self.has_block(peer, first) && self.has_block(peer, first + count - 1) {
@@ -507,7 +573,34 @@ impl Scheduler {
         self.batches[batch].state = BATCH_VERIFIED;
     }
 
+    fn link_onward(&mut self, parent: [u8; 32], out: &mut Vec<Command>) {
+        let mut expected = parent;
+        let mut batch: usize = 0;
+        while batch < self.batches.len() {
+            let first = self.batches[batch].first;
+            if self.batches[batch].state == BATCH_HELD {
+                if self.slots[first].info.parent_hash == expected {
+                    self.accept_batch(batch);
+                } else {
+                    self.reject_batch(batch, Fault::HeaderLink, out);
+                }
+            }
+            if self.batches[batch].state != BATCH_VERIFIED {
+                return;
+            }
+            expected = self.slots[first + self.batches[batch].count - 1].info.hash;
+            batch += 1;
+        }
+    }
+
     fn link(&mut self, out: &mut Vec<Command>) {
+        match self.parent {
+            Some(parent) => {
+                self.link_onward(parent, out);
+                return;
+            }
+            None => {}
+        }
         let mut batch = self.batches.len();
         while batch > 0 {
             batch -= 1;
@@ -582,6 +675,7 @@ impl Scheduler {
             slot.receipts = encodings.compact;
         }
         slot.have[kind] = true;
+        self.buffered += if kind == KIND_BODIES { slot.body.len() } else { slot.receipts.len() };
         Ok(())
     }
 
@@ -645,11 +739,13 @@ impl Scheduler {
                 receipts: core::mem::replace(&mut slot.receipts, Vec::new()),
                 transaction_count: slot.transaction_count,
             };
+            self.buffered -= block.body.len() + block.receipts.len();
             self.stats.emitted += 1;
             self.stats.emitted_bytes += (block.header.len() + block.body.len() + block.receipts.len()) as u64;
             self.blocks.push(block);
             self.emit_index += 1;
         }
+        self.slide();
     }
 
     pub fn on_response(&mut self, peer_id: u64, code: u64, data: &[u8], now: u64, out: &mut Vec<Command>) {

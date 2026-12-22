@@ -194,13 +194,13 @@ fn logs_bloom<'a>(logs: &Rlp<'a>) -> Result<[u8; 256], Fault> {
     }
 }
 
-fn put_consensus_receipt<'a>(receipt: &ethwire::message::Receipt<'a>, bloom: &[u8], out: &mut Vec<u8>) {
-    let mut payload: Vec<u8> = Vec::with_capacity(300 + receipt.logs.raw().len() + receipt.trailing.len());
+fn put_bloomed_receipt<'a>(receipt: &ethwire::message::Receipt<'a>, bloom: &[u8], trailing: &[u8], out: &mut Vec<u8>) {
+    let mut payload: Vec<u8> = Vec::with_capacity(300 + receipt.logs.raw().len() + trailing.len());
     rlp::encode_bytes(&mut payload, receipt.status_or_state);
     rlp::encode_u64(&mut payload, receipt.cumulative_gas_used);
     rlp::encode_bytes(&mut payload, bloom);
     payload.extend_from_slice(receipt.logs.raw());
-    payload.extend_from_slice(receipt.trailing);
+    payload.extend_from_slice(trailing);
     if receipt.tx_type != 0 {
         out.push(receipt.tx_type);
     }
@@ -234,6 +234,7 @@ pub fn encode_receipts<'a>(block: &Rlp<'a>, version: u64) -> Result<ReceiptEncod
     let mut consensus: Vec<u8> = Vec::with_capacity(block.raw().len() * 2);
     let mut ends: Vec<usize> = Vec::new();
     let mut compact_payload: Vec<u8> = Vec::with_capacity(block.raw().len());
+    let mut legacy_payload: Vec<u8> = Vec::with_capacity(block.raw().len() * 2);
     loop {
         let receipt = match cursor.next() {
             None => break,
@@ -241,22 +242,29 @@ pub fn encode_receipts<'a>(block: &Rlp<'a>, version: u64) -> Result<ReceiptEncod
             Some(Ok(receipt)) => receipt,
         };
         let computed = logs_bloom(&receipt.logs)?;
-        match receipt.bloom {
-            Some(bloom) => put_consensus_receipt(&receipt, bloom, &mut consensus),
-            None => put_consensus_receipt(&receipt, computed.as_slice(), &mut consensus),
+        let bloom = match receipt.bloom {
+            Some(bloom) => bloom,
+            None => computed.as_slice(),
+        };
+        let start = consensus.len();
+        if receipt.deposit_receipt_version().is_some() || receipt.trailing.len() == 0 {
+            put_bloomed_receipt(&receipt, bloom, receipt.trailing, &mut consensus);
+            ethwire::message::put_transaction(&mut legacy_payload, &consensus[start..]);
+        } else {
+            put_bloomed_receipt(&receipt, bloom, &[], &mut consensus);
+            let mut noted: Vec<u8> = Vec::with_capacity(consensus.len() - start + receipt.trailing.len());
+            put_bloomed_receipt(&receipt, bloom, receipt.trailing, &mut noted);
+            ethwire::message::put_transaction(&mut legacy_payload, noted.as_slice());
         }
         ends.push(consensus.len());
         put_compact_receipt(&receipt, &mut compact_payload);
     }
     let all = consensus.as_slice();
     let mut items: Vec<&[u8]> = Vec::with_capacity(ends.len());
-    let mut legacy_payload: Vec<u8> = Vec::with_capacity(all.len() + ends.len() * 4);
     let mut start: usize = 0;
     let mut index: usize = 0;
     while index < ends.len() {
-        let encoded = &all[start..ends[index]];
-        items.push(encoded);
-        ethwire::message::put_transaction(&mut legacy_payload, encoded);
+        items.push(&all[start..ends[index]]);
         start = ends[index];
         index += 1;
     }

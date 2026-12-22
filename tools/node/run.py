@@ -136,8 +136,12 @@ def main():
     parser.add_argument("--rpc", default=default_rpc)
     parser.add_argument("--anchor", type=int, default=0)
     parser.add_argument("--count", type=int, default=2000)
+    parser.add_argument("--until", type=int, default=0)
+    parser.add_argument("--driver", default="")
     parser.add_argument("--duration", type=int, default=600)
     parser.add_argument("--log", default="")
+    parser.add_argument("--genesis", default="")
+    parser.add_argument("--datadir", default="")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--coil", default="")
@@ -209,12 +213,17 @@ def main():
     parser.add_argument("--engine-reseal-txs", type=int, default=1)
     parser.add_argument("--engine-reseal-budget-us", type=int, default=3000)
     args = parser.parse_args()
-    driver = build(args.work)
+    driver = os.path.expanduser(args.driver) or build(args.work)
     if args.build_only:
         print(driver)
         return
     resume = None
-    if args.coil:
+    if args.genesis:
+        if args.coil or not args.datadir:
+            sys.exit("--genesis takes --datadir and no --coil")
+        resume = (0, "0x" + "0" * 64, 0)
+        anchor = 0
+    elif args.coil:
         if not args.overlay or not args.roots:
             sys.exit("--coil needs --overlay and --roots")
         persist = os.path.expanduser(args.persist)
@@ -247,6 +256,11 @@ def main():
     command = [driver, "--rpc", host, "--anchor-number", str(anchor), "--anchor-hash", header["hash"],
                "--anchor-timestamp", str(int(header["timestamp"], 16)), "--count", str(args.count),
                "--duration-ms", str(args.duration * 1000), "--recover-threads", str(args.recover_threads)]
+    if args.genesis:
+        command += ["--genesis", os.path.expanduser(args.genesis), "--datadir", os.path.expanduser(args.datadir),
+                    "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb), "--persist-every", str(args.persist_every)]
+    if args.until:
+        command += ["--until", str(args.until)]
     if args.quiet:
         command.append("--quiet")
     if args.follow:
@@ -342,7 +356,7 @@ def main():
             sys.stdout.write(line)
             sys.stdout.flush()
     process.wait()
-    if not args.coil:
+    if not args.coil and not args.genesis:
         after = {stage["name"]: int(stage["block"], 16) for stage in call(args.rpc, "eth_syncing", [])["stages"]}
         print("oracle execution stage after run: %d (%s)" % (after["Execution"], "stable" if after["Execution"] == anchor else "MOVED"))
     sys.exit(process.returncode)

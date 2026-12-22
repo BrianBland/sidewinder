@@ -372,3 +372,83 @@ fn rejected_transaction_leaves_incremental_execution_unchanged() {
     db.apply(&output.state);
     assert_eq!(post_state_mismatches(vector, &db), 0);
 }
+
+fn bare_block_at(timestamp: u64, number: u64) -> BlockInput<'static> {
+    BlockInput {
+        number,
+        timestamp,
+        gas_limit: 30_000_000,
+        base_fee: U256::from_u64(50),
+        coinbase: chainspec::SEQUENCER_FEE_VAULT,
+        prevrandao: [7u8; 32],
+        parent_hash: [1u8; 32],
+        parent_beacon_block_root: None,
+        transactions: &[],
+        senders: None,
+    }
+}
+
+#[test]
+fn canyon_deploys_the_create2_deployer_once() {
+    let canyon = chainspec::BASE_MAINNET.canyon_timestamp;
+    assert_eq!(keccak::keccak256(crate::CREATE2_DEPLOYER_CODE.as_slice()), crate::CREATE2_DEPLOYER_CODE_HASH);
+    for (timestamp, deployed) in [(canyon - 2, false), (canyon, true), (canyon + 2, false)] {
+        let output = match execute_block(&chainspec::BASE_MAINNET, InMemoryDb::new(), &NoNatives, &bare_block_at(timestamp, 9_101_527)) {
+            Ok((output, _)) => output,
+            Err(_) => panic!("an empty block was refused"),
+        };
+        assert_eq!(output.state.accounts.len(), deployed as usize);
+        if deployed {
+            let account = &output.state.accounts[0];
+            assert_eq!(account.address, crate::CREATE2_DEPLOYER_ADDRESS);
+            assert_eq!(account.info.code_hash, crate::CREATE2_DEPLOYER_CODE_HASH);
+            assert_eq!(account.info.nonce, 0);
+            assert!(output.state.code.len() == 1 && output.state.code[0].1.bytes() == crate::CREATE2_DEPLOYER_CODE.as_slice());
+        }
+    }
+}
+
+#[test]
+fn deposit_receipts_carry_a_version_from_canyon_on() {
+    let mut body: Vec<u8> = Vec::new();
+    let list = rlp_list(&[&[3u8; 32], &[0x55; 20], &[0x66; 20], &[], &[], &[0x01, 0x86, 0xa0], &[], &[]]);
+    body.push(0x7e);
+    body.extend_from_slice(list.as_slice());
+    let canyon = chainspec::BASE_MAINNET.canyon_timestamp;
+    let mut roots: Vec<B256> = Vec::new();
+    for (timestamp, version) in [(canyon - 2, None), (canyon + 2, Some(1u64))] {
+        let transactions = [body.as_slice()];
+        let mut block = bare_block_at(timestamp, 9_101_520);
+        block.transactions = &transactions;
+        let output = match execute_block(&chainspec::BASE_MAINNET, InMemoryDb::new(), &NoNatives, &block) {
+            Ok((output, _)) => output,
+            Err(error) => panic!("deposit refused {:?}", error),
+        };
+        assert!(output.receipts[0].success);
+        assert_eq!(output.receipts[0].deposit_nonce, Some(0));
+        assert_eq!(output.receipts[0].deposit_receipt_version, version);
+        roots.push(output.receipts_root);
+    }
+    assert!(roots[0] != roots[1]);
+}
+
+fn rlp_list(fields: &[&[u8]]) -> Vec<u8> {
+    let mut payload: Vec<u8> = Vec::new();
+    for field in fields {
+        if field.len() == 1 && field[0] < 0x80 {
+            payload.push(field[0]);
+        } else {
+            payload.push(0x80 + field.len() as u8);
+            payload.extend_from_slice(field);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if payload.len() > 55 {
+        out.push(0xf8);
+        out.push(payload.len() as u8);
+    } else {
+        out.push(0xc0 + payload.len() as u8);
+    }
+    out.extend_from_slice(payload.as_slice());
+    out
+}

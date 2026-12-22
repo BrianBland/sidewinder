@@ -5,7 +5,7 @@ use u256::U256;
 #[test]
 fn embedded_fixture_posts_match_expected_roots() {
     let mut posts: usize = 0;
-    let mut forks = [0usize; 3];
+    let mut forks = [0usize; crate::FORKS];
     let mut rejections: usize = 0;
     let mut index: usize = 0;
     while index < FIXTURES.len() {

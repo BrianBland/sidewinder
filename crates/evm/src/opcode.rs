@@ -1,3 +1,4 @@
+use crate::types::Fork;
 use crate::types::Spec;
 
 #[derive(Clone, Copy)]
@@ -14,6 +15,7 @@ fn set(table: &mut [OpInfo; 256], op: usize, gas: u16, pops: u8, pushes: u8) {
 
 pub fn build_table(spec: &Spec) -> [OpInfo; 256] {
     let mut table = [OpInfo { gas: 0, pops: 0, pushes: 0, valid: false }; 256];
+    let cancun = spec.fork != Fork::Merge && spec.fork != Fork::Shanghai;
     set(&mut table, 0x00, 0, 0, 0);
     set(&mut table, 0x01, 3, 2, 1);
     set(&mut table, 0x02, 5, 2, 1);
@@ -69,8 +71,10 @@ pub fn build_table(spec: &Spec) -> [OpInfo; 256] {
     set(&mut table, 0x46, 2, 0, 1);
     set(&mut table, 0x47, 5, 0, 1);
     set(&mut table, 0x48, 2, 0, 1);
-    set(&mut table, 0x49, 3, 1, 1);
-    set(&mut table, 0x4a, 2, 0, 1);
+    if cancun {
+        set(&mut table, 0x49, 3, 1, 1);
+        set(&mut table, 0x4a, 2, 0, 1);
+    }
     set(&mut table, 0x50, 2, 1, 0);
     set(&mut table, 0x51, 3, 1, 1);
     set(&mut table, 0x52, 3, 2, 0);
@@ -83,10 +87,14 @@ pub fn build_table(spec: &Spec) -> [OpInfo; 256] {
     set(&mut table, 0x59, 2, 0, 1);
     set(&mut table, 0x5a, 2, 0, 1);
     set(&mut table, 0x5b, 1, 0, 0);
-    set(&mut table, 0x5c, 100, 1, 1);
-    set(&mut table, 0x5d, 100, 2, 0);
-    set(&mut table, 0x5e, 3, 3, 0);
-    set(&mut table, 0x5f, 2, 0, 1);
+    if cancun {
+        set(&mut table, 0x5c, 100, 1, 1);
+        set(&mut table, 0x5d, 100, 2, 0);
+        set(&mut table, 0x5e, 3, 3, 0);
+    }
+    if spec.fork != Fork::Merge {
+        set(&mut table, 0x5f, 2, 0, 1);
+    }
     let mut index: usize = 0;
     while index < 32 {
         set(&mut table, 0x60 + index, 3, 0, 1);
