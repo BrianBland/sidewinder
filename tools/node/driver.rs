@@ -59,7 +59,7 @@ fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
 fn report_engine() {
     if let Some(engine) = ENGINE.get() {
         let tally = engine.tally();
-        eprintln!("J\tcontracts={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}", tally.contracts, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000);
+        eprintln!("J\tcontracts={}\tfurnished={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}", tally.contracts, tally.furnished, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000);
     }
 }
 

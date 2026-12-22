@@ -58,15 +58,38 @@ fn a_product_by_zero_divided_by_zero_is_zero() {
 
 #[test]
 fn a_full_engine_gives_up_on_each_block_once() {
-    let engine: &'static Engine = Box::leak(Box::new(Engine::new(256 << 10, 1).unwrap()));
-    for seed in 0..400u64 {
-        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+    let engine: &'static Engine = Box::leak(Box::new(Engine::new(256 << 10, 12).unwrap()));
+    let round = || {
+        for seed in 0..120u64 {
+            agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+        }
+        engine.tally()
+    };
+    let mut before = round();
+    let mut after = round();
+    let mut rounds = 0;
+    while (after.traces, after.crowded) != (before.traces, before.crowded) && rounds < 12 {
+        before = after;
+        after = round();
+        rounds += 1;
     }
-    let settled = engine.tally();
-    assert!(settled.traces > 0 && settled.crowded > 0);
-    for seed in 0..400u64 {
-        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+    assert!(after.traces > 0 && after.crowded > 20, "{after:?}");
+    assert!(rounds < 12, "{before:?} {after:?}");
+}
+
+#[test]
+fn code_memory_goes_only_to_contracts_that_get_hot() {
+    let cold = engine(u16::MAX);
+    let fresh = cold.tally().used;
+    for seed in 0..50u64 {
+        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), cold);
     }
-    let after = engine.tally();
-    assert_eq!((after.traces, after.crowded), (settled.traces, settled.crowded));
+    let after = cold.tally();
+    assert!(after.contracts > 0);
+    assert_eq!((after.furnished, after.used), (0, fresh));
+    let hot = engine(1);
+    for seed in 0..50u64 {
+        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), hot);
+    }
+    assert!(hot.tally().furnished > 0 && hot.tally().used > fresh);
 }

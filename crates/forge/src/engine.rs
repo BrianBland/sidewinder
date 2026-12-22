@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use std::mem::{offset_of, MaybeUninit};
@@ -17,6 +17,7 @@ type Helper = u64;
 
 const CONTRACTS: usize = 1 << 16;
 const MOST_BLOCKS: usize = 60_000;
+const MOST_JOINTS: usize = 512;
 const REFUSED: u32 = u32::MAX;
 const MOST_FOLLOWED: usize = 48;
 
@@ -78,8 +79,7 @@ struct Contract {
     len: usize,
     blocks: Analysis,
     clz: bool,
-    cells: usize,
-    ranks: usize,
+    cells: AtomicUsize,
     heat: Vec<AtomicU16>,
     room: u32,
 }
@@ -87,6 +87,7 @@ struct Contract {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Tally {
     pub contracts: usize,
+    pub furnished: usize,
     pub traces: usize,
     pub bytes: usize,
     pub refused: usize,
@@ -184,13 +185,39 @@ impl Engine {
             }
         }
         let blocks = script.blocks.count();
-        let room = (script.len / 4 + 8).min(4096) as u32;
-        let cells = blocks + 1 + room as usize;
-        let ranks = script.len + 1;
-        let need = cells * 8 + round(ranks * 2, 64);
-        let at = round(shop.used, 64);
-        if shop.full || at + need > self.arena.len() || self.count.load(Ordering::Relaxed) as usize >= CONTRACTS {
+        if shop.full || self.count.load(Ordering::Relaxed) as usize >= CONTRACTS {
             return REFUSED;
+        }
+        let room = (script.len / 32 + 8).min(MOST_JOINTS);
+        let mut heat: Vec<AtomicU16> = Vec::new();
+        heat.resize_with(blocks + 1 + room, || AtomicU16::new(0));
+        let slot = self.count.fetch_add(1, Ordering::Relaxed);
+        let _ = self.contracts[slot as usize].set(Contract {
+            code: script.code.to_vec(),
+            len: script.len,
+            blocks: script.blocks.clone(),
+            clz: script.clz,
+            cells: AtomicUsize::new(0),
+            heat,
+            room: room as u32,
+        });
+        shop.known.entry(key).or_default().push(slot + 1);
+        shop.made.push(Vec::new());
+        shop.tally.contracts += 1;
+        slot + 1
+    }
+
+    fn furnish(&self, shop: &mut Shop, contract: &Contract) -> Option<usize> {
+        let held = contract.cells.load(Ordering::Relaxed);
+        if held != 0 {
+            return Some(held);
+        }
+        let cells = contract.heat.len();
+        let at = round(shop.used, 64);
+        let need = cells * 8 + (contract.len + 1) * 2;
+        if at + need > self.arena.len() {
+            shop.full = true;
+            return None;
         }
         shop.used = at + need;
         let mut index: usize = 0;
@@ -199,32 +226,17 @@ impl Engine {
             self.arena.cell(at + index * 8).store(stub, Ordering::Relaxed);
             index += 1;
         }
-        let ranks_at = at + cells * 8;
-        let mut table: Vec<u8> = Vec::with_capacity(ranks * 2);
+        let mut table: Vec<u8> = Vec::with_capacity((contract.len + 1) * 2);
         let mut pc: usize = 0;
-        while pc < ranks {
-            let rank = if script.blocks.is_jump_target(pc) { script.blocks.rank(pc).map(|rank| rank + 1).unwrap_or(0) } else { 0 };
+        while pc <= contract.len {
+            let rank = if contract.blocks.is_jump_target(pc) { contract.blocks.rank(pc).map(|rank| rank + 1).unwrap_or(0) } else { 0 };
             table.extend_from_slice(&(rank as u16).to_le_bytes());
             pc += 1;
         }
-        self.arena.write(ranks_at, table.as_slice());
-        let mut heat: Vec<AtomicU16> = Vec::new();
-        heat.resize_with(cells, || AtomicU16::new(0));
-        let slot = self.count.fetch_add(1, Ordering::Relaxed);
-        let _ = self.contracts[slot as usize].set(Contract {
-            code: script.code.to_vec(),
-            len: script.len,
-            blocks: script.blocks.clone(),
-            clz: script.clz,
-            cells: at,
-            ranks: ranks_at,
-            heat,
-            room,
-        });
-        shop.known.entry(key).or_default().push(slot + 1);
-        shop.made.push(Vec::new());
-        shop.tally.contracts += 1;
-        slot + 1
+        self.arena.write(at + cells * 8, table.as_slice());
+        contract.cells.store(at, Ordering::Release);
+        shop.tally.furnished += 1;
+        Some(at)
     }
 
     #[inline]
@@ -238,7 +250,8 @@ impl Engine {
             Some(contract) => contract,
             None => return false,
         };
-        if self.arena.cell(contract.cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss {
+        let cells = contract.cells.load(Ordering::Acquire);
+        if cells != 0 && self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss {
             return true;
         }
         let heat = &contract.heat[cell as usize];
@@ -270,6 +283,10 @@ impl Engine {
             return false;
         }
         let began = std::time::Instant::now();
+        let cells = match self.furnish(&mut shop, contract) {
+            Some(cells) => cells,
+            None => return false,
+        };
         let heat: Vec<u16> = contract.heat.iter().map(|heat| heat.load(Ordering::Relaxed)).collect();
         let mut joints = Joints {
             first: contract.blocks.count() as u32 + 1,
@@ -282,7 +299,7 @@ impl Engine {
         while at < queue.len() {
             let cell = queue[at];
             at += 1;
-            let slot = self.arena.cell(contract.cells + cell as usize * 8);
+            let slot = self.arena.cell(cells + cell as usize * 8);
             if slot.load(Ordering::Relaxed) != self.stubs.miss || shop.full {
                 continue;
             }
@@ -298,8 +315,8 @@ impl Engine {
                 clz: contract.clz,
                 heat: heat.as_slice(),
                 stubs: self.stubs,
-                cells: self.arena.address(contract.cells),
-                ranks: self.arena.address(contract.ranks),
+                cells: self.arena.address(cells),
+                ranks: self.arena.address(cells + contract.heat.len() * 8),
                 origin: self.arena.address(origin),
                 facts: FACTS,
             };
@@ -328,7 +345,7 @@ impl Engine {
         }
         shop.made[handle as usize - 1] = joints.made;
         shop.tally.nanos += began.elapsed().as_nanos() as usize;
-        self.arena.cell(contract.cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss
+        self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss
     }
 
     #[cfg(feature = "rattle")]
@@ -339,7 +356,11 @@ impl Engine {
     #[cfg(not(feature = "rattle"))]
     pub fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
         let contract = self.contract(flight.handle)?;
-        let entry = self.arena.cell(contract.cells + flight.cell as usize * 8).load(Ordering::Acquire);
+        let cells = contract.cells.load(Ordering::Acquire);
+        if cells == 0 {
+            return None;
+        }
+        let entry = self.arena.cell(cells + flight.cell as usize * 8).load(Ordering::Acquire);
         if entry == self.stubs.miss {
             return None;
         }
