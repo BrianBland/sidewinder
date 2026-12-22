@@ -12,14 +12,14 @@ use crate::gas::{
     WARM_ACCESS,
 };
 use crate::host::{
-    access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT,
+    access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
 };
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::engine::run_program;
 use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
-use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec};
+use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec, Bytecode};
 
 const STACK_MASK: usize = 1023;
 const WARM_CALLS: u32 = 32;
@@ -360,26 +360,30 @@ pub(crate) fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize
     U256::from_be_bytes(&word)
 }
 
-pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
-    frame: &mut Frame,
-    stack: &mut [U256; 1024],
-    memory: &mut Vec<u8>,
-    return_data: &[u8],
-    journal: &mut Journal<D>,
-    env: &Env,
-    spec: &Spec,
-    table: &[OpInfo; 256],
-    precompiles: &P,
-    natives: &N,
-    backdrop: &mut Backdrop,
-) -> Step {
-    run_inner::<D, P, N, LEARN, true>(frame, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
+#[cfg(all(test, not(feature = "rattle")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Choice {
+    Natural,
+    Plain,
+    Engine,
 }
 
-#[cfg(test)]
-pub(crate) fn run_plain<D: Database, P: PrecompileSet, N: NativeSet>(
+#[cfg(all(test, not(feature = "rattle")))]
+thread_local! {
+    pub(crate) static CHOICE: std::cell::Cell<Choice> = const { std::cell::Cell::new(Choice::Natural) };
+}
+
+fn warm(code: &Bytecode) -> bool {
+    #[cfg(all(test, not(feature = "rattle")))]
+    if CHOICE.get() == Choice::Engine {
+        return true;
+    }
+    code.touch() >= WARM_CALLS
+}
+
+pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     frame: &mut Frame,
-    stack: &mut [U256; 1024],
+    room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
     return_data: &[u8],
     journal: &mut Journal<D>,
@@ -390,12 +394,16 @@ pub(crate) fn run_plain<D: Database, P: PrecompileSet, N: NativeSet>(
     natives: &N,
     backdrop: &mut Backdrop,
 ) -> Step {
-    run_inner::<D, P, N, false, false>(frame, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
+    #[cfg(all(test, not(feature = "rattle")))]
+    if CHOICE.get() == Choice::Plain {
+        return run_inner::<D, P, N, LEARN, false>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
+    }
+    run_inner::<D, P, N, LEARN, true>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
 }
 
 fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
     frame: &mut Frame,
-    stack: &mut [U256; 1024],
+    room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
     return_data: &[u8],
     journal: &mut Journal<D>,
@@ -417,7 +425,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
             if let Some((prog_blocks, prog)) = code_handle.program_if_ready(spec.fork) {
                 return run_program(
                     frame,
-                    stack,
+                    room,
                     memory,
                     return_data,
                     journal,
@@ -433,11 +441,11 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                     (prog.block_ips[rank as usize] as usize) - 1,
                 );
             }
-            if code_handle.touch() >= WARM_CALLS {
+            if warm(&code_handle) {
                 let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
                 return run_program(
                     frame,
-                    stack,
+                    room,
                     memory,
                     return_data,
                     journal,
@@ -455,6 +463,10 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
             }
         }
     }
+    let stack = match room[1..].first_chunk_mut::<STACK_LIMIT>() {
+        Some(stack) => stack,
+        None => return Step::Stop,
+    };
     let memory_base = frame.memory_base;
     let mut pc = frame.pc;
     let mut sp = frame.sp;
@@ -802,7 +814,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                                     let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
                                     return run_program(
                                         frame,
-                                        stack,
+                                        room,
                                         memory,
                                         return_data,
                                         journal,
@@ -847,7 +859,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                                         let (_, prog_blocks, prog) = code_handle.program(table, spec.fork);
                                         return run_program(
                                             frame,
-                                            stack,
+                                            room,
                                             memory,
                                             return_data,
                                             journal,

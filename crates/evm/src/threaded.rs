@@ -17,7 +17,7 @@ use crate::gas::{
 };
 use crate::host::{
     access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step,
-    STACK_LIMIT,
+    STACK_LIMIT, STACK_ROOM,
 };
 use crate::interpreter::{memory_region, memory_word};
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
@@ -244,9 +244,8 @@ unsafe fn depth(sp: *mut U256, stack_base: *mut U256) -> usize {
 }
 
 #[inline(always)]
-unsafe fn sync_mem(ctx: *mut Ctx) {
+unsafe fn sync_mem(ctx: *mut Ctx, memory: &mut Vec<u8>) {
     unsafe {
-        let memory = &mut *(*ctx).memory;
         let base = (*ctx).memory_base;
         let len = memory.len() - base;
         (*ctx).mem_ptr = memory.as_mut_ptr().add(base);
@@ -357,14 +356,14 @@ unsafe extern "C" fn helper_keccak_slow(ctx: *mut Ctx, gas: u64, off_v: __m256i,
                 return _mm256_setzero_si256();
             }
         };
-        sync_mem(ctx);
+        sync_mem(ctx, memory);
         let cost = KECCAK_WORD * word_count(len as u64);
         if left < cost {
             (*ctx).host_gas = u64::MAX;
             return _mm256_setzero_si256();
         }
         (*ctx).host_gas = left - cost;
-        let digest = crate::kcache::keccak_cached(&(&*(*ctx).memory)[start..start + len]);
+        let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
         from_be_bytes(&digest)
     }
 }
@@ -392,8 +391,8 @@ unsafe extern "C" fn helper_grow_word(ctx: *mut Ctx, gas: u64, off_v: __m256i) -
         match memory_word(memory, (*ctx).memory_base, gas, to_u256(off_v)) {
             Some((start, left)) => {
                 (*ctx).host_gas = left;
-                sync_mem(ctx);
-                memory.as_mut_ptr().add(start)
+                sync_mem(ctx, memory);
+                (*ctx).mem_ptr.add(start - (*ctx).memory_base)
             }
             None => core::ptr::null_mut(),
         }
@@ -408,8 +407,8 @@ unsafe extern "C" fn helper_grow_word_u64(ctx: *mut Ctx, gas: u64, offset: u64) 
         match memory_word(memory, (*ctx).memory_base, gas, U256::from_u64(offset)) {
             Some((start, left)) => {
                 (*ctx).host_gas = left;
-                sync_mem(ctx);
-                memory.as_mut_ptr().add(start)
+                sync_mem(ctx, memory);
+                (*ctx).mem_ptr.add(start - (*ctx).memory_base)
             }
             None => core::ptr::null_mut(),
         }
@@ -426,7 +425,7 @@ unsafe extern "C" fn helper_grow_region(ctx: *mut Ctx, gas: u64, off_v: __m256i,
                 (*ctx).tmp_start = start;
                 (*ctx).tmp_len = size;
                 (*ctx).host_gas = left;
-                sync_mem(ctx);
+                sync_mem(ctx, memory);
                 true
             }
             None => false,
@@ -442,8 +441,8 @@ unsafe extern "C" fn helper_mstore8_slow(ctx: *mut Ctx, gas: u64, off_v: __m256i
         match memory_region(memory, (*ctx).memory_base, gas, to_u256(off_v), U256::ONE) {
             Some((start, _, left)) => {
                 (*ctx).host_gas = left;
-                sync_mem(ctx);
-                (&mut *(*ctx).memory)[start] = val;
+                memory[start] = val;
+                sync_mem(ctx, memory);
                 true
             }
             None => false,
@@ -464,7 +463,7 @@ unsafe extern "C" fn helper_mcopy(ctx: *mut Ctx, gas: u64, dest_v: __m256i, src_
             Some(r) => r,
             None => return false,
         };
-        sync_mem(ctx);
+        sync_mem(ctx, memory);
         if !len.is_zero() {
             let count = len.low_u64() as usize;
             let cost = COPY_WORD * word_count(count as u64);
@@ -474,7 +473,7 @@ unsafe extern "C" fn helper_mcopy(ctx: *mut Ctx, gas: u64, dest_v: __m256i, src_
             left -= cost;
             let from = (*ctx).memory_base + (source.low_u64() as usize);
             let to = (*ctx).memory_base + (dest.low_u64() as usize);
-            (&mut *(*ctx).memory).as_mut_slice().copy_within(from..from + count, to);
+            memory.copy_within(from..from + count, to);
         }
         (*ctx).host_gas = left;
         true
@@ -490,13 +489,13 @@ unsafe extern "C" fn helper_calldatacopy(ctx: *mut Ctx, gas: u64, dest_v: __m256
             Some(r) => r,
             None => return false,
         };
-        sync_mem(ctx);
+        sync_mem(ctx, memory);
         let cost = COPY_WORD * word_count(size as u64);
         if left < cost {
             return false;
         }
         left -= cost;
-        copy_padded_within(&mut *(*ctx).memory, start, size, (*ctx).input_offset, (*ctx).input_len, to_u256(src_v));
+        copy_padded_within(memory, start, size, (*ctx).input_offset, (*ctx).input_len, to_u256(src_v));
         (*ctx).host_gas = left;
         true
     }
@@ -511,14 +510,14 @@ unsafe extern "C" fn helper_codecopy(ctx: *mut Ctx, gas: u64, dest_v: __m256i, s
             Some(r) => r,
             None => return false,
         };
-        sync_mem(ctx);
+        sync_mem(ctx, memory);
         let cost = COPY_WORD * word_count(size as u64);
         if left < cost {
             return false;
         }
         left -= cost;
         let code = core::slice::from_raw_parts((*ctx).code_bytes_ptr, (*ctx).code_bytes_len);
-        copy_padded(&mut *(*ctx).memory, start, size, code, to_u256(src_v));
+        copy_padded(memory, start, size, code, to_u256(src_v));
         (*ctx).host_gas = left;
         true
     }
@@ -539,14 +538,14 @@ unsafe extern "C" fn helper_returndatacopy(ctx: *mut Ctx, gas: u64, dest_v: __m2
             Some(r) => r,
             None => return 1,
         };
-        sync_mem(ctx);
+        sync_mem(ctx, memory);
         let cost = COPY_WORD * word_count(size as u64);
         if left < cost {
             return 1;
         }
         left -= cost;
         let rdata = core::slice::from_raw_parts((*ctx).return_data_ptr, (*ctx).return_data_len);
-        copy_padded(&mut *(*ctx).memory, start, size, rdata, src);
+        copy_padded(memory, start, size, rdata, src);
         (*ctx).host_gas = left;
         0
     }
@@ -2340,8 +2339,8 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
     unsafe {
         let h = &mut *(data as *mut HostState<'_, '_, D, P, N>);
         let stack = &mut *h.stack;
-        let stack_base = stack.as_mut_ptr();
-        let mut sp = (sp_ptr as usize - stack_base as usize) >> 5;
+        let entry_sp = (sp_ptr as usize - h.stack as usize) >> 5;
+        let mut sp = entry_sp;
         let frame = &mut *h.frame;
         let memory_base = frame.memory_base;
         let memory = &mut *h.memory;
@@ -2386,7 +2385,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                 match memory_region(memory, memory_base, gas, $offset, $len) {
                     Some((start, len, left)) => {
                         gas = left;
-                        sync_mem(ctx);
+                        sync_mem(ctx, memory);
                         (start, len)
                     }
                     None => bail!(Step::Halt(HaltReason::OutOfGas)),
@@ -2722,7 +2721,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
             _ => bail!(Step::Halt(HaltReason::InvalidOpcode)),
         }
 
-        (*ctx).host_sp = stack_base.add(sp);
+        (*ctx).host_sp = sp_ptr.add(sp).sub(entry_sp);
         (*ctx).host_gas = gas;
         true
     }
@@ -2909,7 +2908,7 @@ pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
 
 pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
-    stack: &mut [U256; 1024],
+    room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
     return_data: &[u8],
     journal: &mut Journal<D>,
@@ -2928,11 +2927,11 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     let mem_len = memory.len() - memory_base;
     let initial_sp = frame.sp;
     let initial_gas = frame.gas;
-    let stack_base = stack.as_mut_ptr();
     let input_offset = frame.input_offset;
     let input_len = frame.input_len;
     let frame_ptr = frame as *mut Frame;
-    let stack_ptr = stack as *mut [U256; 1024];
+    let stack_base = unsafe { room.as_mut_ptr().add(1) };
+    let stack_ptr = stack_base.cast::<[U256; STACK_LIMIT]>();
     let memory_ptr = memory as *mut Vec<u8>;
     let mut host_state = HostState {
         frame: frame_ptr,

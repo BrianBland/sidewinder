@@ -7,6 +7,7 @@ use crate::precompile::{NativeSet, PrecompileSet};
 use crate::types::{Address, Bytecode, Database, HaltReason};
 
 pub const STACK_LIMIT: usize = 1024;
+pub const STACK_ROOM: usize = STACK_LIMIT + 1;
 pub const CALL_DEPTH_LIMIT: usize = 1024;
 
 pub struct Frame {

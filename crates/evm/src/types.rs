@@ -100,6 +100,14 @@ struct Image {
     native_clz: AtomicU64,
 }
 
+impl Image {
+    fn program_bytes(&self) -> usize {
+        let elders = [&self.merge, &self.shanghai].into_iter().filter_map(|elder| elder.get()).map(|elder| &elder.program);
+        let programs = [&self.program, &self.program_clz].into_iter().chain(elders);
+        programs.filter_map(|program| program.get()).map(|program| program.heap_bytes()).sum()
+    }
+}
+
 struct Elder {
     padded: Vec<u8>,
     analysis: Analysis,
@@ -116,7 +124,7 @@ pub struct FrozenCode {
 
 impl FrozenCode {
     pub fn bytes(&self) -> usize {
-        self.image.padded.len() * 2
+        self.image.padded.len() * 2 + self.image.program_bytes()
     }
 
     pub fn delegation_target(&self) -> Option<Address> {
@@ -139,17 +147,6 @@ impl Bytecode {
 
     pub fn decoded(&self) -> bool {
         self.image.program.get().is_some() || self.image.program_clz.get().is_some()
-    }
-
-    pub fn program_bytes(&self) -> usize {
-        let mut total: usize = 0;
-        if let Some(p) = self.image.program.get() {
-            total += p.heap_bytes();
-        }
-        if let Some(p) = self.image.program_clz.get() {
-            total += p.heap_bytes();
-        }
-        total
     }
 
     pub fn new(code: &[u8]) -> Bytecode {

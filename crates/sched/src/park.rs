@@ -230,9 +230,14 @@ impl Cells {
     }
 }
 
+struct Charged {
+    code: Arc<FrozenCode>,
+    bytes: usize,
+}
+
 struct Images {
-    young: HashMap<B256, Arc<FrozenCode>>,
-    old: HashMap<B256, Arc<FrozenCode>>,
+    young: HashMap<B256, Charged>,
+    old: HashMap<B256, Charged>,
     young_bytes: usize,
     budget: usize,
 }
@@ -240,30 +245,42 @@ struct Images {
 impl Images {
     fn peek(&self, code_hash: &B256) -> Option<&Arc<FrozenCode>> {
         match self.young.get(code_hash) {
-            Some(image) => Some(image),
-            None => self.old.get(code_hash),
+            Some(image) => Some(&image.code),
+            None => self.old.get(code_hash).map(|image| &image.code),
         }
     }
 
     fn get(&mut self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
-        match self.young.get(code_hash) {
-            Some(image) => return Some(Arc::clone(image)),
-            None => {}
-        }
-        let promoted = match self.old.remove(code_hash) {
-            Some(image) => image,
-            None => return None,
+        let code = match self.young.get_mut(code_hash) {
+            Some(image) => {
+                let bytes = image.code.bytes();
+                self.young_bytes = self.young_bytes - image.bytes + bytes;
+                image.bytes = bytes;
+                Arc::clone(&image.code)
+            }
+            None => {
+                let promoted = self.old.remove(code_hash)?.code;
+                self.put(code_hash, Arc::clone(&promoted));
+                return Some(promoted);
+            }
         };
-        self.put(code_hash, Arc::clone(&promoted));
-        Some(promoted)
+        self.age();
+        Some(code)
     }
 
-    fn put(&mut self, code_hash: &B256, image: Arc<FrozenCode>) {
+    fn put(&mut self, code_hash: &B256, code: Arc<FrozenCode>) {
         if self.budget == 0 {
             return;
         }
-        self.young_bytes += image.bytes();
-        self.young.insert(*code_hash, image);
+        let bytes = code.bytes();
+        self.young_bytes += bytes;
+        if let Some(replaced) = self.young.insert(*code_hash, Charged { code, bytes }) {
+            self.young_bytes -= replaced.bytes;
+        }
+        self.age();
+    }
+
+    fn age(&mut self) {
         if self.young_bytes > self.budget / 2 {
             self.old = std::mem::replace(&mut self.young, HashMap::default());
             self.young_bytes = 0;

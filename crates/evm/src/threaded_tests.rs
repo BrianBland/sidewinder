@@ -1,7 +1,8 @@
 use super::{handler_for, op_invalid};
 use crate::opcode::build_table;
 use crate::program::{RawInst, OP_HALT_INVALID_JUMP};
-use crate::tests::run_engine_once;
+use crate::contest::{run_case, single};
+use crate::interpreter::Choice;
 use crate::types::{Bytecode, HaltReason, Spec};
 use crate::ExitStatus;
 
@@ -137,8 +138,8 @@ fn every_handler_hands_over_without_growing_the_stack() {
             let narrow = std::thread::Builder::new().stack_size(256 << 10);
             let run = narrow.spawn_scoped(scope, move || {
                 for code in share {
-                    let end = run_engine_once(spec, code, &[7; 64], 20_000_000, 2);
-                    assert_eq!(end.status, ExitStatus::Halt(HaltReason::OutOfGas), "{code:02x?}");
+                    let end = run_case(&single(spec, code.clone(), 20_000_000), Choice::Engine, 0);
+                    assert_eq!(end.status, format!("{:?}", ExitStatus::Halt(HaltReason::OutOfGas)), "{code:02x?}");
                 }
             });
             assert!(run.is_ok());

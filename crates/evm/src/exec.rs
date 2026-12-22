@@ -7,7 +7,7 @@ use crate::gas::{
 };
 use crate::host::{
     access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step,
-    STACK_LIMIT,
+    STACK_LIMIT, STACK_ROOM,
 };
 use crate::interpreter::{calldata_word, memory_region, memory_word};
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
@@ -262,7 +262,7 @@ fn steps(program: &Program) -> &[RawInst] {
 
 pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
-    stack: &mut [U256; 1024],
+    room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
     return_data: &[u8],
     journal: &mut Journal<D>,
@@ -277,6 +277,10 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
     code_bytes: &[u8],
     start_ip: usize,
 ) -> Step {
+    let stack = match room[1..].first_chunk_mut::<STACK_LIMIT>() {
+        Some(stack) => stack,
+        None => return Step::Stop,
+    };
     let insts = steps(program);
     let pool = program.pool.as_slice();
     let divisors = program.divisors.as_slice();

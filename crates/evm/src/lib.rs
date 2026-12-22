@@ -51,6 +51,8 @@ use exec as engine;
 ))]
 use threaded as engine;
 
+#[cfg(all(test, not(feature = "rattle")))]
+mod contest;
 #[cfg(test)]
 mod runahead_tests;
 #[cfg(test)]
