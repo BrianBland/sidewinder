@@ -1,3 +1,6 @@
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod fixed;
+
 use crate::constants::{CURVE_B, FP_ONE, GLV_BETA, GLV_U, GLV_V, GLV_U_SCALED, GLV_V_SCALED};
 use crate::fp::{
     fp_add, fp_double, fp_half, fp_eq, fp_from_be_bytes, fp_inv, fp_is_zero, fp_mul, fp_neg, fp_square,
@@ -235,6 +238,10 @@ pub fn g1_mul(point: &G1Affine, scalar_be: &[u8; 32]) -> G1Jacobian {
     }
     let (a, b) = split_scalar(scalar_be);
     let digits = [signed_window(a.unsigned_abs()), signed_window(b.unsigned_abs())];
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    if let Some(product) = fixed::multiply(point, &digits, [a < 0, b < 0]) {
+        return product;
+    }
     let (mut odd, common_z) = odd_multiples(point);
     let mut image = odd;
     let mut i = 0;

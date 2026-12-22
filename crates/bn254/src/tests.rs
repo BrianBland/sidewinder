@@ -337,3 +337,35 @@ fn prepared_lines_follow_both_inputs() {
     }
     assert!(checked.len() > 8);
 }
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn repeated_bases_keep_distinct_scalars_and_signs() {
+    use crate::g1::{g1_decode, g1_encode};
+    let mut samples = 0;
+    for &(_, bytes, expected, status) in MUL_CASES {
+        if status != STATUS_OK || bytes.len() < 96 {
+            continue;
+        }
+        let mut p = g1_decode(&bytes[..64]).unwrap();
+        if p.infinity {
+            continue;
+        }
+        let mut input = [0u8; 96];
+        input[..64].copy_from_slice(&bytes[..64]);
+        for _ in 0..8 {
+            ecmul(&input).unwrap();
+        }
+        assert!(point_result_matches(ecmul(bytes), expected, status));
+        p.y = fp_neg(&p.y);
+        input[..64].copy_from_slice(&g1_encode(&p));
+        input[64..].copy_from_slice(&bytes[64..96]);
+        for _ in 0..9 {
+            let mut negative = g1_decode(&ecmul(&input).unwrap()).unwrap();
+            negative.y = fp_neg(&negative.y);
+            assert_eq!(g1_encode(&negative), expected);
+        }
+        samples += 1;
+    }
+    assert!(samples >= 6);
+}
