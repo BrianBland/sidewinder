@@ -1853,6 +1853,10 @@ fn main() {
     let mut engine_jwt = String::new();
     let mut engine_parent = String::new();
     let mut engine_warm = true;
+    let mut engine_inclusion = builder::Inclusion::Exact;
+    let mut engine_reseal_ms: u64 = 0;
+    let mut engine_reseal_txs: u64 = 1;
+    let mut engine_reseal_budget_us: u64 = 3000;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -1940,6 +1944,10 @@ fn main() {
             "--engine-jwt" => engine_jwt = value(),
             "--engine-parent" => engine_parent = value(),
             "--engine-warm" => engine_warm = value() == "1",
+            "--engine-inclusion" => engine_inclusion = if value() == "covered" { builder::Inclusion::Covered } else { builder::Inclusion::Exact },
+            "--engine-reseal-ms" => engine_reseal_ms = value().parse().expect("engine reseal ms"),
+            "--engine-reseal-txs" => engine_reseal_txs = value().parse().expect("engine reseal txs"),
+            "--engine-reseal-budget-us" => engine_reseal_budget_us = value().parse().expect("engine reseal budget"),
             "--shadow-order" => {
                 shadow_order = match value().as_str() {
                     "insertion" => builder::PlanOrder::Insertion,
@@ -2070,16 +2078,17 @@ fn main() {
             server.listen([127, 0, 0, 1], http_port, rpc::Policy { scope: rpc::Scope::Public, secret: None, limits: http::DEFAULT_LIMITS }).expect("http listen");
             println!("I\thttp\tlistening={}", http_port);
         }
-        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order };
+        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
         let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone());
         let began = now_ns();
         while now_ns() - began < duration_ms * 1_000_000 {
-            let ready = server.poll_once(&mut serving, 2).expect("engine poll");
+            let timeout = if engine_warm { serving.poll_timeout() } else { 2 };
+            let ready = server.poll_once(&mut serving, timeout).expect("engine poll");
             serving.background();
-            if !engine_warm || ready > 0 {
+            if !engine_warm {
                 continue;
             }
-            if let Err(error) = serving.idle() {
+            if let Err(error) = serving.idle(ready) {
                 println!("E\twarm_error\t{}", error);
             }
         }

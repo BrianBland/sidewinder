@@ -17,6 +17,7 @@ use u256::U256;
 use crate::arrival::arrival_ms;
 use crate::arrival::visible_until_ms;
 use crate::arrival::ArrivalModel;
+use crate::probe::ProbeLanes;
 use crate::probe::SimProbe;
 use crate::sim::attributes_of;
 use crate::sim::fill_pool;
@@ -757,4 +758,256 @@ fn extending_a_sealed_block_matches_building_it_whole() {
         assert_eq!(layered.storage(address, slot), expected);
         assert_eq!(absorbed.storage(address, slot), expected);
     }
+}
+
+struct Withholding<P> {
+    inner: P,
+    every: usize,
+}
+
+impl<D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder::Speculator<D, N> for Withholding<P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(
+        &self,
+        executor: &executor::BlockExecutor<'_, D, N>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        stats: &mut builder::SpeculationStats,
+    ) -> Vec<Option<executor::Speculation>> {
+        let mut speculations = self.inner.speculate(executor, transactions, senders, stats);
+        let mut index: usize = 0;
+        while index < speculations.len() {
+            if index % self.every == self.every - 1 {
+                speculations[index] = None;
+            }
+            index += 1;
+        }
+        speculations
+    }
+}
+
+struct Isolated<P> {
+    inner: P,
+}
+
+impl<D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder::Speculator<D, N> for Isolated<P> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        self.inner.budget(gas_remaining)
+    }
+
+    fn speculate(
+        &self,
+        executor: &executor::BlockExecutor<'_, D, N>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        stats: &mut builder::SpeculationStats,
+    ) -> Vec<Option<executor::Speculation>> {
+        let mut speculations: Vec<Option<executor::Speculation>> = Vec::with_capacity(transactions.len());
+        let mut index: usize = 0;
+        while index < transactions.len() {
+            let mut one = self.inner.speculate(executor, &transactions[index..index + 1], &senders[index..index + 1], stats);
+            speculations.push(one.pop().unwrap_or(None));
+            index += 1;
+        }
+        speculations
+    }
+}
+
+struct Reseal {
+    layered: Option<DiffDb>,
+    continuation: builder::Continuation,
+    pool: Pool,
+    first: evm::StateDiff,
+    deltas: Vec<evm::StateDiff>,
+    appended: Vec<usize>,
+    deferred: Vec<u32>,
+    stale: Vec<u32>,
+    committed: u32,
+}
+
+fn first_seal(fixture: &Fixture, users: &[usize]) -> Reseal {
+    let mut pool = Pool::new();
+    for user in users.iter() {
+        let _ = insert_user(fixture, &mut pool, *user, *user as u64);
+    }
+    let outcome = run(fixture, &[], &mut pool, &replay_settings());
+    let fees = outcome.result.stats.fees;
+    let mut first = match outcome.result.outcome {
+        Outcome::Sealed(built) => built,
+        _ => panic!("first part did not seal"),
+    };
+    let continuation = builder::Continuation::start(&mut first, fees);
+    let mut layered = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
+    layered.apply(&first.state);
+    Reseal { layered: Some(layered), continuation, pool, first: first.state, deltas: Vec::new(), appended: Vec::new(), deferred: Vec::new(), stale: Vec::new(), committed: 0 }
+}
+
+fn reseal_with<P: builder::Speculator<DiffDb, SimProbe>>(fixture: &Fixture, reseal: &mut Reseal, users: &[usize], speculator: &P, inclusion: builder::Inclusion) {
+    for user in users.iter() {
+        let _ = insert_user(fixture, &mut reseal.pool, *user, *user as u64);
+    }
+    let slices = slices_of(fixture);
+    let block = block_of(&vectors::ANCHOR, fixture.extra_data.as_slice(), slices.as_slice(), fixture.senders.as_slice());
+    let none: Vec<&[u8]> = Vec::new();
+    let parent_block = block_of(&vectors::PARENT, fixture.parent_extra_data.as_slice(), none.as_slice(), &[]);
+    let parent = parent_of(&parent_block);
+    let attributes = attributes_of(&block).unwrap();
+    let config = chainspec::chain_config(chainspec::Chain::BaseMainnet).unwrap();
+    let probe = SimProbe::new(Rc::clone(&fixture.misses));
+    let layered = reseal.layered.take().unwrap();
+    let result = builder::extend_with(config, layered, &probe, &NoClock, &parent, &attributes, &mut reseal.continuation, &mut reseal.pool, &replay_settings(), speculator, inclusion);
+    let mut layered = result.db.unwrap();
+    match result.outcome {
+        builder::Extension::Extended { state, appended } => {
+            layered.apply(&state);
+            reseal.deltas.push(state);
+            reseal.appended.push(appended);
+            reseal.deferred.push(result.stats.deferred);
+            reseal.stale.push(result.stats.speculation.stale);
+            reseal.committed += result.stats.speculation.committed;
+        }
+        builder::Extension::Failed(error) => panic!("extend failed {:?}", error),
+    }
+    reseal.layered = Some(layered);
+}
+
+fn assert_whole(fixture: &Fixture, reseal: Reseal) {
+    let users = user_count();
+    let mut whole_pool = user_pool(fixture, 0, users);
+    let whole_outcome = run(fixture, &[], &mut whole_pool, &replay_settings());
+    let whole = sealed(&whole_outcome);
+    let slices = slices_of(fixture);
+    let block = block_of(&vectors::ANCHOR, fixture.extra_data.as_slice(), slices.as_slice(), fixture.senders.as_slice());
+    let continuation = &reseal.continuation;
+    assert!(continuation.transaction_bytes == whole.transaction_bytes);
+    assert!(continuation.transaction_spans == whole.transaction_spans);
+    assert!(continuation.header.transactions_root == block.transactions_root);
+    assert!(continuation.header.receipts_root == block.receipts_root);
+    assert!(continuation.header.gas_used == block.gas_used);
+    assert!(continuation.header.blob_gas_used == block.blob_gas_used);
+    assert!(continuation.header.logs_bloom == whole.header.logs_bloom);
+    assert!(continuation.fees.priority == U256::from_u128(vectors::ACTUAL_PRIORITY_FEES));
+    assert!(continuation.fees.base == U256::from_u128(vectors::ACTUAL_BASE_FEES));
+    assert!(continuation.fees.l1 == U256::from_u128(vectors::ACTUAL_L1_FEES));
+    let mut addresses: Vec<Address> = Vec::new();
+    let mut slots: Vec<(Address, U256)> = Vec::new();
+    touched(&whole.state, &mut addresses, &mut slots);
+    touched(&reseal.first, &mut addresses, &mut slots);
+    for delta in reseal.deltas.iter() {
+        touched(delta, &mut addresses, &mut slots);
+    }
+    let mut reference = DiffDb::new(WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses)));
+    reference.apply(&whole.state);
+    let mut layered = reseal.layered.unwrap();
+    use evm::Database;
+    for address in addresses.iter() {
+        assert_eq!(layered.basic(address), reference.basic(address), "account {:?}", address);
+    }
+    for (address, slot) in slots.iter() {
+        assert_eq!(layered.storage(address, slot), reference.storage(address, slot));
+    }
+}
+
+fn assert_each_once(fixture: &Fixture, reseal: &Reseal) {
+    let users = user_count();
+    let mut seen: keyed::HashSet<Vec<u8>> = keyed::HashSet::default();
+    let mut index: usize = 0;
+    while index < reseal.continuation.transaction_spans.len() {
+        let (at, len) = reseal.continuation.transaction_spans[index];
+        assert!(seen.insert(reseal.continuation.transaction_bytes[at..at + len].to_vec()));
+        index += 1;
+    }
+    let mut user: usize = 0;
+    while user < users {
+        let raw = &fixture.transactions[vectors::SEQUENCER_COUNT + user];
+        assert!(seen.contains(raw), "user transaction {} missing", user);
+        user += 1;
+    }
+}
+
+fn adjacent_pair(fixture: &Fixture) -> usize {
+    let mut index: usize = 1;
+    while index + 2 < user_count() {
+        let at = vectors::SEQUENCER_COUNT + index;
+        if fixture.senders[at] == fixture.senders[at + 1] {
+            return index;
+        }
+        index += 1;
+    }
+    panic!("fixture has no adjacent same-sender pair");
+}
+
+#[test]
+fn resealing_one_kept_pool_with_speculation_matches_building_it_whole() {
+    let fixture = fixture();
+    let users = user_count();
+    let gap = adjacent_pair(&fixture);
+    let window = WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses));
+    let shared = window.shared();
+    let speculator = builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 4, budget_percent: 1000 };
+    let mut first: Vec<usize> = (0..gap).collect();
+    first.push(gap + 1);
+    let mut reseal = first_seal(&fixture, first.as_slice());
+    let middle = gap + (users - gap) / 2;
+    let mut later: Vec<usize> = vec![gap];
+    later.extend(gap + 2..middle);
+    reseal_with(&fixture, &mut reseal, later.as_slice(), &speculator, builder::Inclusion::Exact);
+    reseal_with(&fixture, &mut reseal, &[], &speculator, builder::Inclusion::Exact);
+    let rest: Vec<usize> = (middle..users).collect();
+    reseal_with(&fixture, &mut reseal, rest.as_slice(), &speculator, builder::Inclusion::Covered);
+    assert_eq!(reseal.appended, vec![middle - gap, 0, users - middle]);
+    assert_eq!(reseal.deferred, vec![0, 0, 0]);
+    assert!(reseal.committed > 0);
+    assert_whole(&fixture, reseal);
+}
+
+#[test]
+fn covered_reseal_defers_what_speculation_missed_and_takes_it_next() {
+    let fixture = fixture();
+    let users = user_count();
+    let window = WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses));
+    let shared = window.shared();
+    let speculator = builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 4, budget_percent: 1000 };
+    let withholding = Withholding { inner: builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 4, budget_percent: 1000 }, every: 5 };
+    let cut = users / 3;
+    let first: Vec<usize> = (0..cut).collect();
+    let mut reseal = first_seal(&fixture, first.as_slice());
+    let rest: Vec<usize> = (cut..users).collect();
+    reseal_with(&fixture, &mut reseal, rest.as_slice(), &withholding, builder::Inclusion::Covered);
+    let deferred = reseal.deferred[0] as usize;
+    assert!(deferred > 0);
+    assert!(reseal.appended[0] + deferred <= users - cut);
+    assert!(reseal.appended[0] > 0);
+    reseal_with(&fixture, &mut reseal, &[], &builder::NoSpeculation, builder::Inclusion::Covered);
+    assert_eq!(reseal.appended[1], 0);
+    assert_eq!(reseal.deferred[1] as usize, deferred);
+    reseal_with(&fixture, &mut reseal, &[], &speculator, builder::Inclusion::Exact);
+    assert_eq!(reseal.deferred[2], 0);
+    assert_eq!(reseal.appended[0] + reseal.appended[2], users - cut);
+    assert_each_once(&fixture, &reseal);
+}
+
+#[test]
+fn covered_reseal_defers_stale_speculations_instead_of_executing_them() {
+    let fixture = fixture();
+    let users = user_count();
+    let gap = adjacent_pair(&fixture);
+    let window = WindowDb::merge(vectors::ANCHOR.0, &[&fixture.prestate], &fixture.codes, Rc::clone(&fixture.misses));
+    let shared = window.shared();
+    let speculator = builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 4, budget_percent: 1000 };
+    let isolated = Isolated { inner: builder::Parallel { base: &*shared, lanes: &ProbeLanes, workers: 4, budget_percent: 1000 } };
+    let first: Vec<usize> = (0..gap).collect();
+    let mut reseal = first_seal(&fixture, first.as_slice());
+    let rest: Vec<usize> = (gap..users).collect();
+    reseal_with(&fixture, &mut reseal, rest.as_slice(), &isolated, builder::Inclusion::Covered);
+    assert!(reseal.stale[0] > 0);
+    assert!(reseal.deferred[0] >= reseal.stale[0]);
+    assert!(reseal.appended[0] < users - gap);
+    reseal_with(&fixture, &mut reseal, &[], &speculator, builder::Inclusion::Exact);
+    assert_eq!(reseal.deferred[1], 0);
+    assert_eq!(reseal.appended[0] + reseal.appended[1], users - gap);
+    assert_each_once(&fixture, &reseal);
 }

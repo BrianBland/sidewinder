@@ -70,6 +70,10 @@ pub struct Pool {
     pub(crate) cursor: Vec<u32>,
     pub(crate) expected: Vec<u64>,
     pub(crate) heap: Vec<Head>,
+    pub(crate) deferred: Vec<u32>,
+    scanned: usize,
+    marks: Vec<u32>,
+    epoch: u32,
 }
 
 pub fn effective_tip(candidate: &Candidate, base_fee: U256) -> Option<U256> {
@@ -110,6 +114,10 @@ impl Pool {
             cursor: Vec::new(),
             expected: Vec::new(),
             heap: Vec::new(),
+            deferred: Vec::new(),
+            scanned: 0,
+            marks: Vec::new(),
+            epoch: 0,
         }
     }
 
@@ -230,12 +238,87 @@ impl Pool {
         self.cursor.clear();
         self.expected.clear();
         self.heap.clear();
+        self.deferred.clear();
         let mut index: usize = 0;
         while index < self.chains.len() {
             self.cursor.push(0);
             self.expected.push(0);
             index += 1;
         }
+    }
+
+    pub(crate) fn mark_scanned(&mut self) {
+        self.scanned = self.candidates.len();
+    }
+
+    pub fn unscanned(&self) -> usize {
+        self.candidates.len() - self.scanned
+    }
+
+    pub fn deferred_chains(&self) -> usize {
+        self.deferred.len()
+    }
+
+    fn touch(&mut self, chain: u32, touched: &mut Vec<u32>) {
+        if self.marks[chain as usize] != self.epoch {
+            self.marks[chain as usize] = self.epoch;
+            touched.push(chain);
+        }
+    }
+
+    pub(crate) fn reopen(&mut self) -> Vec<u32> {
+        while self.cursor.len() < self.chains.len() {
+            self.cursor.push(0);
+            self.expected.push(0);
+        }
+        while self.marks.len() < self.chains.len() {
+            self.marks.push(0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            let mut index: usize = 0;
+            while index < self.marks.len() {
+                self.marks[index] = 0;
+                index += 1;
+            }
+            self.epoch = 1;
+        }
+        let mut touched: Vec<u32> = Vec::new();
+        let mut index = self.scanned;
+        while index < self.candidates.len() {
+            let chain = self.candidates[index].chain;
+            self.touch(chain, &mut touched);
+            index += 1;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        index = 0;
+        while index < deferred.len() {
+            self.touch(deferred[index], &mut touched);
+            index += 1;
+        }
+        let heads = std::mem::take(&mut self.heap);
+        index = 0;
+        while index < heads.len() {
+            self.touch(heads[index].chain, &mut touched);
+            index += 1;
+        }
+        touched
+    }
+
+    pub(crate) fn resume_chain(&mut self, chain: usize, nonce: u64) {
+        self.expected[chain] = nonce;
+        let members = &self.chains[chain].members;
+        let mut low: usize = 0;
+        let mut high: usize = members.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.candidates[members[middle] as usize].nonce < nonce {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.cursor[chain] = low as u32;
     }
 
     pub(crate) fn head_of(&self, chain: usize) -> Option<u32> {

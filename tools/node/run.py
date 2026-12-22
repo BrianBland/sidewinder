@@ -202,6 +202,10 @@ def main():
     parser.add_argument("--engine-port", type=int, default=0)
     parser.add_argument("--engine-jwt", default="")
     parser.add_argument("--engine-warm", type=int, default=1)
+    parser.add_argument("--engine-inclusion", default="exact", choices=["exact", "covered"])
+    parser.add_argument("--engine-reseal-ms", type=int, default=0)
+    parser.add_argument("--engine-reseal-txs", type=int, default=1)
+    parser.add_argument("--engine-reseal-budget-us", type=int, default=3000)
     args = parser.parse_args()
     driver = build(args.work)
     if args.build_only:
@@ -303,7 +307,9 @@ def main():
     if args.engine_port:
         command.extend(["--engine-port", str(args.engine_port), "--engine-jwt", os.path.expanduser(args.engine_jwt),
                         "--engine-parent", header_rlp(header).hex(), "--shadow-parallel", str(args.shadow_parallel),
-                        "--shadow-budget", str(args.shadow_budget), "--shadow-order", args.shadow_order, "--engine-warm", str(args.engine_warm)])
+                        "--shadow-budget", str(args.shadow_budget), "--shadow-order", args.shadow_order, "--engine-warm", str(args.engine_warm),
+                        "--engine-inclusion", args.engine_inclusion, "--engine-reseal-ms", str(args.engine_reseal_ms),
+                        "--engine-reseal-txs", str(args.engine_reseal_txs), "--engine-reseal-budget-us", str(args.engine_reseal_budget_us)])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

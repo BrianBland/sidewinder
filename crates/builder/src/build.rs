@@ -159,6 +159,12 @@ pub enum PlanOrder {
     Insertion,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inclusion {
+    Exact,
+    Covered,
+}
+
 #[derive(Clone, Copy)]
 pub struct BuildSettings {
     pub order: PlanOrder,
@@ -193,6 +199,7 @@ pub struct BuildStats {
     pub executed: u32,
     pub included: u32,
     pub unreached: u32,
+    pub deferred: u32,
     pub pool_gas_used: u64,
     pub stages: StageNanos,
     pub fees: FeeTotals,
@@ -292,6 +299,7 @@ fn empty_stats() -> BuildStats {
         executed: 0,
         included: 0,
         unreached: 0,
+        deferred: 0,
         pool_gas_used: 0,
         stages: StageNanos {
             pre: 0,
@@ -354,6 +362,7 @@ struct FillParams<'c> {
     fork: chainspec::Fork,
     base_fee: U256,
     max_uncompressed_block_size: Option<u64>,
+    covered: bool,
 }
 
 fn fill<D: Database, N: NativeSet, G: CommitGate>(
@@ -429,6 +438,11 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
             }
             None => false,
         };
+        if !committed && params.covered {
+            pool.deferred.push(head.chain);
+            stats.deferred += 1;
+            continue;
+        }
         if !committed {
             gate.begin();
             match block_executor.execute(pool.raw(id), Some(&sender)) {
@@ -488,6 +502,22 @@ pub fn build<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock>(
 
 pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock, P: Speculator<D, N>>(
     config: &ChainConfig,
+    db: D,
+    natives: &N,
+    gate: &G,
+    roots: &mut R,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+    speculator: &P,
+) -> BuildResult<D> {
+    build_inclusion(config, db, natives, gate, roots, clock, parent, attributes, pool, settings, speculator, Inclusion::Exact)
+}
+
+pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Clock, P: Speculator<D, N>>(
+    config: &ChainConfig,
     mut db: D,
     natives: &N,
     gate: &G,
@@ -498,6 +528,7 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
     pool: &mut Pool,
     settings: &BuildSettings,
     speculator: &P,
+    inclusion: Inclusion,
 ) -> BuildResult<D> {
     let mut stats = empty_stats();
     let fork = config.fork_at(attributes.timestamp);
@@ -674,6 +705,7 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
         fork,
         base_fee: base_fee_word,
         max_uncompressed_block_size: settings.max_uncompressed_block_size,
+        covered: inclusion == Inclusion::Covered && use_pool,
     };
     let vetoed = fill(&mut block_executor, gate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, speculation_of.as_slice());
     loop {
@@ -686,6 +718,7 @@ pub fn build_with<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C: Cloc
         counters.considered += visible - 1;
         counters.not_visible += hidden;
     }
+    pool.mark_scanned();
     absorb(&mut stats, &counters);
     stats.included = included.len() as u32;
     stats.pool_gas_used = block_executor.gas_used() - sequencer_gas_used;
@@ -869,6 +902,20 @@ impl Continuation {
 
 pub fn extend<D: Database, N: NativeSet, C: Clock>(
     config: &ChainConfig,
+    db: D,
+    natives: &N,
+    clock: &C,
+    parent: &ParentHeader,
+    attributes: &PayloadAttributes,
+    continuation: &mut Continuation,
+    pool: &mut Pool,
+    settings: &BuildSettings,
+) -> ExtendResult<D> {
+    extend_with(config, db, natives, clock, parent, attributes, continuation, pool, settings, &NoSpeculation, Inclusion::Exact)
+}
+
+pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
+    config: &ChainConfig,
     mut db: D,
     natives: &N,
     clock: &C,
@@ -877,6 +924,8 @@ pub fn extend<D: Database, N: NativeSet, C: Clock>(
     continuation: &mut Continuation,
     pool: &mut Pool,
     settings: &BuildSettings,
+    speculator: &P,
+    inclusion: Inclusion,
 ) -> ExtendResult<D> {
     let mut stats = empty_stats();
     let fork = config.fork_at(attributes.timestamp);
@@ -898,21 +947,20 @@ pub fn extend<D: Database, N: NativeSet, C: Clock>(
         by_tip: settings.order == PlanOrder::TipDescending,
     };
     let mut counters = ScanCounters { rejected: [0u32; REJECT_REASON_COUNT], not_visible: 0, considered: 0 };
-    pool.reset_scan();
-    let mut chain: usize = 0;
-    while chain < pool.chain_count() {
+    let touched = pool.reopen();
+    let mut index: usize = 0;
+    while index < touched.len() {
+        let chain = touched[index] as usize;
         let sender = pool.chain(chain).sender;
-        pool.expected[chain] = match db.basic(&sender) {
+        let nonce = match db.basic(&sender) {
             Some(info) => info.nonce,
             None => 0,
         };
-        chain += 1;
-    }
-    chain = 0;
-    while chain < pool.chain_count() {
+        pool.resume_chain(chain, nonce);
         pool.schedule(chain, &context, &mut counters);
-        chain += 1;
+        index += 1;
     }
+    pool.mark_scanned();
     let block = BlockInput {
         number: parent.number + 1,
         timestamp: attributes.timestamp,
@@ -933,6 +981,27 @@ pub fn extend<D: Database, N: NativeSet, C: Clock>(
         Some(cap) if cap < attributes.gas_limit => cap,
         _ => attributes.gas_limit,
     };
+    let mut speculations: Vec<Option<Speculation>> = Vec::new();
+    let mut speculation_of: Vec<u32> = Vec::new();
+    let budget = speculator.budget(gas_limit.saturating_sub(block_executor.gas_used()));
+    if budget != 0 {
+        let plan = pool.plan(&context, budget);
+        if plan.len() != 0 {
+            let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
+            let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
+            speculation_of.resize(pool.len(), 0xffff_ffff);
+            let mut at: usize = 0;
+            while at < plan.len() {
+                raws.push(pool.raw(plan[at]));
+                senders.push(pool.candidate(plan[at]).sender);
+                speculation_of[plan[at] as usize] = at as u32;
+                at += 1;
+            }
+            stats.speculation.planned = plan.len() as u32;
+            speculations = speculator.speculate(&block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
+        }
+        stats.stages.speculate = clock.nanos() - started;
+    }
     let params = FillParams {
         context: &context,
         l1_info: &l1_info,
@@ -942,19 +1011,19 @@ pub fn extend<D: Database, N: NativeSet, C: Clock>(
         fork,
         base_fee: base_fee_word,
         max_uncompressed_block_size: settings.max_uncompressed_block_size,
+        covered: inclusion == Inclusion::Covered,
     };
     let mut uncompressed = continuation.transaction_bytes.len() as u64;
     let mut included: Vec<u32> = Vec::new();
-    let mut speculations: Vec<Option<Speculation>> = Vec::new();
     let gas_before = block_executor.gas_used();
-    let _ = fill(&mut block_executor, &OpenGate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, &[]);
+    let _ = fill(&mut block_executor, &OpenGate, pool, &params, &mut counters, &mut stats, &mut uncompressed, &mut included, &mut speculations, speculation_of.as_slice());
     absorb(&mut stats, &counters);
     stats.included = included.len() as u32;
     stats.pool_gas_used = block_executor.gas_used() - gas_before;
     let executed = clock.nanos();
     stats.stages.exec = executed - started;
     let (state, progress, db) = block_executor.finish_delta();
-    let mut index: usize = 0;
+    index = 0;
     while index < included.len() {
         let raw = pool.raw(included[index]);
         continuation.transaction_spans.push((continuation.transaction_bytes.len(), raw.len()));

@@ -299,6 +299,10 @@ def main():
             print("%d\t%s\ttxs\t%d\tsend_ms\t%.3f\tbuild_ms\t%.3f\tget_ms\t%.3f\tnew_ms\t%.3f\thead_ms\t%.3f\tnew\t%s\thead\t%s" % (
                 int(block["number"], 16), "same" if match else "differ", len(block["raw"]), send_ms, fcu_ms, get_ms, new_ms, head_ms,
                 status["status"], landed["payloadStatus"]["status"]), flush=True)
+            if not match:
+                fields = ["stateRoot", "receiptsRoot", "logsBloom", "gasUsed", "transactionsRoot", "extraData", "baseFeePerGas", "blobGasUsed", "withdrawalsRoot"]
+                order = [index for index, raw in enumerate(payload["transactions"]) if index >= len(block["raw"]) or raw != block["raw"][index]]
+                print("differ_fields\t" + "\t".join(name for name in fields if name in block and payload.get(name) != block[name]) + "\ttx_positions\t" + ",".join(str(index) for index in order[:10]), flush=True)
             if not match or status["status"] != "VALID":
                 sys.exit("block %d: built %s, mainnet %s, newPayload %s" % (int(block["number"], 16), payload["blockHash"], block["hash"], status))
             if args.reorg_every and position % args.reorg_every == args.reorg_every - 1:

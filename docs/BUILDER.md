@@ -128,3 +128,65 @@ Sequencer mode (`drive.py --pool --gap-ms G [--trickle K] [--reorg-every R] [--o
 Prewarm passes took 20-50 ms for 90-190 pending txs (off the critical path). With reuse, every kept speculation committed (timestamp readers included, once the guess followed the Denim schedule rather than head + 2 s) and the build's execution stage fell from 1.67 to 0.81 ms p50 (8.3 to 3.9 ms p99). An idle pass that runs past the gap (cold reads, up to ~200 ms while the disk is busy) delays the forkchoiceUpdated behind it; the p99 of the last row is those passes.
 
 Trickled arrivals (K = 8, so about 8 idle passes per block), 200 blocks: 200/200 exact, 1190 idle passes carried 14634 kept speculations forward and executed 4652 times for 4301 txs; idle pass p50 2.5 ms; forkchoiceUpdated p50 1.7 ms with build execution 0.46 ms p50; 7 of 4301 kept speculations failed at commit while the guess copied the head's deposit; with the advanced deposits, 0 of 2129. Sending a block's txs (one batched request) took 0.85 ms p50. Open slot (`--open-slot`, the sequencer's order: forkchoiceUpdated with attributes right after the previous head, the block's txs trickled over the next G ms, then getPayload), K = 8, G = 150, 200 blocks, 200/200 exact: getPayload, now the critical path, p50 0.32-0.36 / p90 0.5-1.3 / p99 5.6-23.5 ms across runs; forkchoiceUpdated 0.42 ms p50; 1190 reseals, p50 2.0-2.5 ms. The same blocks with the build inside forkchoiceUpdated: 1.6 + 0.2 ms p50, about 20 ms p99. Bounding the reseals (reseal only once a 4 ms idle pass covered every pending tx) made getPayload worse (p99 61 ms): uncovered cold txs fell to getPayload itself. With the read cutoff, idle passes over 20 ms fell from 91 of 1221 to 4 of 1536 (pass p99 52.7 to 11.5 ms) while the disk served another node's catch-up; the forkchoiceUpdated tail did not move (p99 37-46 ms across runs either way): it is the build executing the 1-5 late transactions against cold state, each cold read several ms on the contended disk.
+
+### Delta reseal, covered inclusion, fixed-deadline harness
+
+A reseal now costs the delta, not the block so far:
+- Pool: the kept pool remembers how far it was scanned (`Pool::reopen`). A reseal resumes only the chains that changed: chains with new candidates, chains deferred last time and chains with a head left in the heap. Each resumed chain gets its cursor back by binary search on the sender's current nonce (`Pool::resume_chain`). Untouched senders are not rescanned.
+- Execution: `builder::extend_with` resumes the executor on the previous seal and speculates only the newly planned transactions. The crew's version-0 overlay is the engine's cumulative state of the earlier seals, kept per account and updated with each delta. A speculation therefore reads through every earlier seal, and commit validation re-reads against the executor.
+- Roots: transactions and receipts roots grow incrementally (`types::OrderedRoot`). rootd gets a change set built from the cumulative state, restricted to the account-trie buckets (prefix at the account trie's current depth) that the delta touches, with every cumulative slot of each included account. rootd rescans a bucket or a storage trie from coil on a memo miss, and coil still holds the parent. Applying only the delta on top of an earlier seal would drop the earlier seal's writes in that bucket; on mainnet replay that gave a wrong state root once a hot contract's storage trie was rescanned. With the bucket rule, every range rootd may scan has all its deviations from coil in the change set. If the account trie's depth changes during the apply, the reseal falls back to revert plus whole apply (`reseal_whole` in the log).
+- Rendering: the SSZ and JSON envelope are built lazily, when getPayload asks or when the slot is idle, never per reseal. Import merges the per-seal change sets, the later entry winning.
+
+Covered inclusion (`--engine-inclusion covered`, default `exact`; needs `--shadow-parallel` > 0):
+- getPayload never executes. It returns the newest complete seal.
+- A reseal commits only speculations. A transaction without a speculation, or whose speculation fails validation, defers its chain to the next reseal; it is never executed on the critical path. Deferred chains are retried with exponential backoff (1 ms × 2^min(fruitless, 4)) while nothing new arrives.
+- Each reseal's crew run is bounded by `--engine-reseal-budget-us` (default 3000). Reseals are scheduled after `--engine-reseal-txs` arrivals (default 1) or `--engine-reseal-ms` after the first unsealed arrival (default 0, immediately).
+- Mandatory (sequencer) transactions are always in the first seal.
+
+`tools/engine/deadline.py` drives the engine at fixed slot boundaries:
+- Per slot it sends forkchoiceUpdated with attributes at slot start.
+- Pool transactions go on an absolute arrival schedule from N sender threads, never blocked by replies (`--arrival uniform|bursty|tail|chunks`).
+- getPayload is called at slot start + `--deadline-ms` whatever is in flight, then the payload is imported.
+- Per transaction it records the arrival offset, the block that included it and the inclusion delay. Per block it records getPayload latency, overrun past the deadline, reseal count and cost, and next-slot backlog.
+- `--save-payloads FILE` writes every envelope and the forkchoice state after it, one JSON per line. `--replay-payloads FILE` plays only newPayload and forkchoiceUpdated, in order, against a fresh engine at the same anchor, and reports per-block newPayload latency and status. `--gas-limit` and `--pool-blocks` raise the gas limit and feed each slot from several mainnet blocks.
+
+Measured, 300 slots of 200 ms, deadline 150 ms, transactions of one mainnet block per slot spread over 200 ms, 8 workers, first 20 slots dropped. "Early" means sent ≥ 10 ms before the deadline; "early in block" is the fraction of those included in their own slot.
+
+| arrivals | build | getPayload p50 / p99 / p99.9 (ms) | overruns > 1 / 5 / 20 ms | early in block |
+|---|---|---|---|---|
+| uniform | before | 0.82 / 142 / 174 | 131 / 40 / 17 | 99.0% |
+| uniform | exact | 0.45 / 77 / 100 | 75 / 36 / 12 | 98.6% |
+| uniform | covered | 0.34 / 14.7 / 32.7 | 53 / 9 / 2 | 95.3% |
+| bursty | before | 0.55 / 74 / 316 | 76 / 55 / 19 | 99.2% |
+| bursty | exact | 0.49 / 78 / 877 | 54 / 29 / 13 | 98.8% |
+| bursty | covered | 0.49 / 11.4 / 17.7 | 48 / 9 / 1 | 98.7% |
+| last 5 ms | before | 23.7 / 411 / 1155 | 280 / 274 / 163 | - |
+| last 5 ms | exact | 2.56 / 46.7 / 160 | 228 / 81 / 10 | - |
+| last 5 ms | covered | 2.39 / 27.1 / 89 | 232 / 49 / 5 | - |
+
+In the last-5-ms case "before" executes every arrival inside getPayload (one reseal of the whole burst); exact and covered include 68% and 60% of the burst in its own block and roll the rest to the next one. Replaying 300 exact and 300 covered payloads on a fresh engine: all VALID (independent re-execution and roots).
+
+The covered tail is not getPayload work (render and lookup take under 0.05 ms). It is a getPayload that arrives while a reseal is running on the same thread. Reseals take 0.6 ms p50 but reach 20-40 ms when speculation or the rootd apply waits on cold storage reads, and the crew budget only stops new executions; a read in progress completes. Holding reseals for a learned window before the expected getPayload (p95 reseal cost) did not remove that tail and cost early inclusion, so it was dropped. Getting under 2 ms at p99 needs the reseal off the request thread (getPayload served from the last published seal while a reseal runs) or reseals split at their I/O waits.
+
+Reseal cost against block size (`--arrival chunks --chunk 100 --pool-blocks 100`, 2 s slots so every chunk gets its own reseal; median of reseals that appended 80-130 transactions; total / root ms):
+
+| gas limit | included before the reseal | before | after |
+|---|---|---|---|
+| 1G | ~100 | 45.7 / 2.8 | 25.5 / 2.7 |
+| 1G | ~2500+ | 51.6 / 17.6 | 25.0 / 6.3 |
+| 400M | ~100 | - | 30.5 / 3.0 |
+| 400M | ~2500+ | - | 24.8 / 5.9 |
+
+Before, the 400M slots resealed in merged steps of up to 700 transactions (each reseal slower than a chunk interval), so there is no +100 sample. At 40M the block fills at about 400 transactions. Execution of the 100 new transactions (cold reads) dominates both columns. The part that grows with the block is the root: about 2.3× from 100 to 2500 included after, against 6× before. It grows with the cumulative storage of hot contracts the delta touches again. Replaying the eight 400M payloads (370M gas mean) on a fresh engine: 8/8 VALID.
+
+Warm state, isolating the reseal overhead: `tools/bench/trickle.py` over a captured devnet workload, about 2850 transactions per block in batches of 100, with a second engine validating every payload (all VALID). Median reseal of +100 transactions (ms):
+
+| included before the reseal | before | after, exact | after, covered |
+|---|---|---|---|
+| 0-500 | 0.89 | 1.29 | 1.40 |
+| 1000-1500 | 1.38 | 1.64 | 1.70 |
+| 2500+ | 1.58 | 1.56 | 1.80 |
+
+Before grows 1.8× with the block, after 1.2× (exact) and 1.3× (covered). On warm, small state the crew costs more than it saves for small blocks; on mainnet state with cold reads it halves the reseal (table above).
+
+Attribute timestamps: once Denim sub-second blocks are active, consecutive blocks can share a second. forkchoiceUpdated therefore accepts attributes whose timestamp equals the head's, as long as it is the Denim schedule's timestamp for the next block; before Denim it must be greater than the head's.
