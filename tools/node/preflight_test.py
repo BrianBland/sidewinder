@@ -32,7 +32,7 @@ class Preflight(unittest.TestCase):
         finally:
             shutil.rmtree(directory)
         names = [name for _, name, _ in lines]
-        self.assertEqual(names, ["platform", "cpu", "kernel", "io_uring", "open files", "memlock", "memory", "disk", "rust", "clock"])
+        self.assertEqual(names, ["platform", "cpu", "kernel", "io_uring", "open files", "memlock", "memory", "disk", "binary", "rust", "clock"])
         for level, name, text in lines:
             self.assertIn(level, (preflight.OK, preflight.WARN, preflight.FAIL))
             self.assertNotIn("\n", text)

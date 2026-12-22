@@ -93,7 +93,7 @@ def existing(path):
 OK, WARN, FAIL = "ok", "warn", "FAIL"
 
 
-def preflight(datadir, network, machine):
+def preflight(datadir, network, machine, binary=None):
     lines = []
 
     def say(level, name, text):
@@ -165,13 +165,21 @@ def preflight(datadir, network, machine):
             say(WARN, "disk", "%.0f GB free in %s: enough to begin, not for all of Base mainnet. Its state at block 72 million takes 1.4 TB in our store; plan for 2 TB of NVMe." % (free, place))
         else:
             say(OK, "disk", "%.0f GB free in %s, direct I/O works" % (free, place))
-    cargo, rustc = tool_version("cargo"), tool_version("rustc")
-    if cargo is None or rustc is None:
-        say(FAIL, "rust", "cargo and rustc not found. Install Rust %d.%d or newer: https://rustup.rs" % MIN_RUST)
-    elif version_of(rustc) < MIN_RUST:
-        say(FAIL, "rust", "%s is too old for edition 2024. Run: rustup update stable" % rustc)
+    binary = binary or {"source": True, "target_cpu": "native"}
+    if "refusal" in binary:
+        say(FAIL, "binary", binary["refusal"][0].upper() + binary["refusal"][1:] + ".")
+    elif "path" in binary:
+        say(OK, "binary", "packed %s build of commit %s: %s. Rust is not needed." % (binary["level"], binary["commit"], binary["why"]))
+        say(OK, "glibc", "%s here, the binary needs %s or newer" % (binary["glibc"], binary["needs"]))
     else:
-        say(OK, "rust", rustc)
+        say(OK, "binary", "built on this machine with cargo for target-cpu=%s" % binary.get("target_cpu", "native"))
+        cargo, rustc = tool_version("cargo"), tool_version("rustc")
+        if cargo is None or rustc is None:
+            say(FAIL, "rust", "cargo and rustc not found. Install Rust %d.%d or newer: https://rustup.rs" % MIN_RUST)
+        elif version_of(rustc) < MIN_RUST:
+            say(FAIL, "rust", "%s is too old for edition 2024. Run: rustup update stable" % rustc)
+        else:
+            say(OK, "rust", rustc)
     drift = clock_unsynchronised()
     if drift is None:
         say(WARN, "clock", "cannot ask the kernel whether the clock is synchronised. Make sure NTP runs: the node judges how far the tip is by wall time.")

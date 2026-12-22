@@ -24,7 +24,7 @@ FOREVER_BLOCKS = 1 << 40
 LOG_LIMIT = 256 << 20
 USAGE = """usage: ./sidewinder <command> [flags]
 
-  run     build the node and start it
+  run     start the node: a packed release runs its own binary, a source checkout builds one with cargo first
             --datadir DIR                      sync from the genesis block over public peers, then follow the chain
             --network base-mainnet|base-sepolia   which chain (default base-mainnet)
             --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
@@ -32,13 +32,14 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --rpc-listen 8545                  answer JSON-RPC on this machine (docs/RPC.md)
             --raw                              print the node's own machine-readable lines instead of a status line
             --no-check                         skip the preflight
+            --build                            build from source even where a packed binary lies beside this file
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
-  check   look at this machine and say what would stop the node    [--datadir DIR]
-  build   build the node and print the path of the binary
+  check   look at this machine and say what would stop the node, and which binary would run    [--datadir DIR]
+  build   build the node from source and print the path of the binary
   import    turn the state in a reth database into a snapshot     (./sidewinder import --help)
   frontier  build the state-root frontier of a snapshot           (./sidewinder frontier --help)
 
-docs/QUICKSTART.md is the short story, docs/NODE.md has the details."""
+QUICKSTART.md is the short story (under docs/ in a source checkout); docs/NODE.md has the details."""
 
 
 def clamp(value, low, high):
@@ -322,6 +323,7 @@ def run_parser():
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--no-check", action="store_true")
     parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--build", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     return parser
 
@@ -333,6 +335,17 @@ def build(run, work, target_cpu):
     sys.stdout.flush()
     os.makedirs(work, exist_ok=True)
     return run.build(work)
+
+
+def binary_choice(wants_build, target_cpu):
+    import packed
+    import preflight
+    release = packed.manifest(root)
+    if release is None or wants_build:
+        if not packed.has_sources(root):
+            return {"refusal": "this is a packed release without the sources, so there is nothing to build; %s" % packed.SOURCE_HINT}
+        return {"source": True, "target_cpu": target_cpu}
+    return packed.choose(root, release, preflight.cpu_flags(), packed.libc_version())
 
 
 def plan_run(argv, run):
@@ -367,19 +380,28 @@ def command_run(argv):
     sys.path.insert(0, here)
     import run
     own, args, home, snapshot = plan_run(argv, run)
+    choice = {"given": os.path.expanduser(own.driver)} if own.driver else binary_choice(own.build or own.build_only, own.target_cpu)
     if own.build_only:
+        if "refusal" in choice:
+            sys.exit("sidewinder: " + choice["refusal"])
         print(build(run, own.work, own.target_cpu))
         return 0
     if not own.no_check:
         import preflight
-        if not preflight.report(preflight.preflight(home, own.network, machine())):
+        if not preflight.report(preflight.preflight(home, own.network, machine(), choice)):
             sys.exit("sidewinder: not starting. Fix the lines marked FAIL, or pass --no-check to try anyway.")
+    if "refusal" in choice:
+        sys.exit("sidewinder: " + choice["refusal"])
     os.makedirs(home, exist_ok=True)
     held = lock(home)
     claim_network(own.network, home)
     if not snapshot:
         args.genesis = own.genesis or genesis_file(own.network, home)
-    driver = os.path.expanduser(own.driver) or build(run, own.work, own.target_cpu)
+    if "path" in choice:
+        driver = choice["path"]
+        sys.stdout.write("using the packed %s binary of commit %s (%s)\n" % (choice["level"], choice["commit"], choice["why"]))
+    else:
+        driver = choice.get("given") or build(run, own.work, own.target_cpu)
     raise_open_files()
     try:
         command, anchor, header = run.plan(args, driver)
@@ -404,12 +426,18 @@ def command_check(argv):
     parser = argparse.ArgumentParser(prog="sidewinder check", allow_abbrev=False)
     parser.add_argument("--datadir", default=".")
     parser.add_argument("--network", default="base-mainnet", choices=sorted(GENESIS_SHA256))
+    parser.add_argument("--build", action="store_true")
+    parser.add_argument("--target-cpu", default=os.environ.get("SW_TARGET_CPU", "native"))
     args = parser.parse_args(argv)
-    return 0 if preflight.report(preflight.preflight(os.path.expanduser(args.datadir), args.network, machine())) else 1
+    choice = binary_choice(args.build, args.target_cpu)
+    return 0 if preflight.report(preflight.preflight(os.path.expanduser(args.datadir), args.network, machine(), choice)) else 1
 
 
 def command_tool(script, argv):
     refuse_platform()
+    if not os.path.exists(os.path.join(root, "tools", *script)):
+        import packed
+        sys.exit("sidewinder: import and frontier are built from source and this packed release holds only the node; %s" % packed.SOURCE_HINT)
     return subprocess.call([sys.executable, "-I", os.path.join(root, "tools", *script)] + argv)
 
 
