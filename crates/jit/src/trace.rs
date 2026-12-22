@@ -91,6 +91,7 @@ struct Builder<'a> {
     start: usize,
     starts_block: bool,
     loop_top: usize,
+    until: usize,
     header: Option<Header>,
     counters: Vec<(i32, Word)>,
     closed: bool,
@@ -205,6 +206,17 @@ fn aside(code: &mut Code, helper: usize, size: u64, broke: Option<u64>) -> usize
 pub fn compile(plan: &Plan, joints: &mut Joints, start: usize) -> Option<Trace> {
     let mut first = Builder::new(plan, joints, start, None);
     let ops = first.build()?;
+    if let Some(top) = first.loop_header() {
+        let mut lead = Builder::new(plan, joints, start, None);
+        lead.until = top;
+        if let Some(ops) = lead.build() {
+            let follow = lead.block_cell(top);
+            let body = lead.finish(ops);
+            return Some(Trace { bytes: link(body.hot, body.cold, plan.origin), follow: body.follow.into_iter().chain(follow).collect(), ops: body.ops });
+        }
+        first = Builder::new(plan, joints, start, None);
+        first.build()?;
+    }
     let header = if first.closed { Header::layout(&first.pool, first.counters.as_slice()) } else { None };
     let ordinary = first.finish(ops);
     if let Some(header) = header {
@@ -239,6 +251,7 @@ impl<'a> Builder<'a> {
             start,
             starts_block: plan.blocks.rank(start).is_some(),
             loop_top: 0,
+            until: usize::MAX,
             header,
             counters: Vec::new(),
             closed: false,
@@ -254,6 +267,11 @@ impl<'a> Builder<'a> {
 
     fn finish(self, ops: usize) -> Body {
         Body { hot: self.pool.code, cold: self.cold, follow: self.follow, ops }
+    }
+
+    fn loop_header(&self) -> Option<usize> {
+        let top = self.opened.iter().min_by_key(|opened| (opened.height, opened.pc))?;
+        if self.closed && top.pc != self.start { Some(top.pc) } else { None }
     }
 
     fn close_loop(&mut self) {
@@ -325,7 +343,7 @@ impl<'a> Builder<'a> {
         let mut unrolled = false;
         loop {
             if !inside && self.plan.blocks.rank(pc).is_some() {
-                if ops >= MOST_OPS || self.pool.code.len() > MOST_CODE || self.pool.limbs.len() > MOST_LIMBS {
+                if pc == self.until || ops >= MOST_OPS || self.pool.code.len() > MOST_CODE || self.pool.limbs.len() > MOST_LIMBS {
                     self.leave_to(pc);
                     break;
                 }

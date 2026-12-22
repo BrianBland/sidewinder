@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Barrier;
@@ -7,6 +8,9 @@ use evm::{
     PrecompileResult, Script, Spec, B256,
 };
 
+use jit::{Joints, Plan};
+
+use crate::engine::FACTS;
 use crate::weave::{agree, contest, contest_by, perform, scene, world, Dice, Scene};
 use crate::{Compiled, Engine, Forge, Tally};
 
@@ -77,7 +81,7 @@ fn a_product_by_zero_divided_by_zero_is_zero() {
 
 #[test]
 fn a_full_engine_gives_up_on_each_block_once() {
-    let engine: &'static Engine = Box::leak(Box::new(Engine::new(256 << 10, 12).unwrap()));
+    let engine: &'static Engine = Box::leak(Box::new(Engine::new(192 << 10, 12).unwrap()));
     let round = || {
         for seed in 0..120u64 {
             agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
@@ -291,4 +295,52 @@ fn threads_meeting_a_code_object_for_the_first_time_agree() {
         lanes.into_iter().map(|lane| lane.join().unwrap()).sum()
     });
     assert_eq!(wrong, 0);
+}
+
+struct Blueprint(RefCell<Vec<(Vec<u32>, usize)>>);
+
+impl NativeSet for Blueprint {
+    const COMPILES: bool = true;
+
+    fn ready(&self, script: &Script, _cell: u32) -> u32 {
+        let first = script.blocks.count() as u32 + 1;
+        let heat = vec![100; first as usize + 8];
+        let (_, stubs) = jit::stubs(1 << 20);
+        *self.0.borrow_mut() = (0..script.blocks.count() as u32).map(|block| {
+            let plan = Plan {
+                code: script.code,
+                len: script.len,
+                blocks: script.blocks,
+                clz: script.clz,
+                heat: heat.as_slice(),
+                stubs,
+                cells: 1 << 21,
+                doors: 1 << 22,
+                origin: 1 << 23,
+                facts: FACTS,
+            };
+            let trace = jit::compile(&plan, &mut Joints { first, room: 8, made: Vec::new() }, script.blocks.start_of(block).unwrap()).unwrap();
+            (trace.follow, trace.ops)
+        }).collect();
+        0
+    }
+
+    fn contains(&self, _address: &Address) -> bool {
+        false
+    }
+
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> PrecompileResult {
+        NoNatives.run(journal, env, spec, call, input)
+    }
+}
+
+#[test]
+fn a_trace_that_starts_inside_a_loop_leaves_it_to_the_trace_of_the_loop_header() {
+    let countdown = [0x60, 9, 0x5b, 0x80, 0x15, 0x60, 0x0f, 0x57, 0x60, 1, 0x90, 0x03, 0x60, 2, 0x56, 0x5b, 0x00];
+    let blueprint = Blueprint(RefCell::new(Vec::new()));
+    perform(world(&[countdown.to_vec()]), &blueprint, Spec::osaka(), &[], 100_000);
+    let traces = blueprint.0.take();
+    let (header, body) = (&traces[1], &traces[2]);
+    assert_eq!((header.0.as_slice(), header.1), (&[][..], 9));
+    assert_eq!((body.0.as_slice(), body.1), (&[2][..], 5));
 }

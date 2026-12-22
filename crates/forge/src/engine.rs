@@ -61,7 +61,7 @@ pub struct Context {
     spills: [u64; SPILL_COUNT],
 }
 
-const FACTS: Facts = Facts {
+pub(crate) const FACTS: Facts = Facts {
     address: offset_of!(Frame, address) as i32,
     caller: offset_of!(Frame, caller) as i32,
     value: offset_of!(Frame, value) as i32,
