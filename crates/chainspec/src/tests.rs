@@ -684,3 +684,24 @@ fn denim_activation_scaling_matches_mainnet_transition() {
     assert!(found);
     assert!(crate::denim_scaled_denominator(0xffff_ffff) == 0xffff_ffff);
 }
+
+#[test]
+fn execution_forks_after_genesis_match_the_mainnet_fork_id_schedule() {
+    let expected: [u64; 11] = [
+        1_704_992_401,
+        1_710_374_401,
+        1_720_627_201,
+        1_726_070_401,
+        1_736_445_601,
+        1_746_806_401,
+        1_764_691_201,
+        1_779_991_200,
+        1_782_410_400,
+        1_790_791_200,
+        1_793_901_600,
+    ];
+    let config = &crate::BASE_MAINNET;
+    let found = config.time_forks_after(config.genesis_l2_time);
+    assert!(found.as_slice() == expected.as_slice());
+    assert!(config.time_forks_after(1_782_410_400).len() == 2);
+}

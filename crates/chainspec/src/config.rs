@@ -4,6 +4,7 @@ use crate::fork::EvmSpec;
 use crate::fork::Feature;
 use crate::fork::Fork;
 
+#[derive(Clone)]
 pub struct ChainConfig {
     pub chain: Chain,
     pub chain_id: u64,
@@ -237,7 +238,40 @@ fn reached(activation: Option<u64>, timestamp: u64) -> bool {
     }
 }
 
+const EXECUTION_FORKS: [Fork; 12] = [
+    Fork::Regolith,
+    Fork::Canyon,
+    Fork::Ecotone,
+    Fork::Fjord,
+    Fork::Granite,
+    Fork::Holocene,
+    Fork::Isthmus,
+    Fork::Jovian,
+    Fork::Azul,
+    Fork::Beryl,
+    Fork::Cobalt,
+    Fork::Denim,
+];
+
 impl ChainConfig {
+    pub fn time_forks_after(&self, genesis: u64) -> Vec<u64> {
+        let mut times: Vec<u64> = Vec::new();
+        let mut index: usize = 0;
+        while index < EXECUTION_FORKS.len() {
+            match self.activation(EXECUTION_FORKS[index]) {
+                Some(time) => {
+                    let fresh = times.len() == 0 || times[times.len() - 1] < time;
+                    if time > genesis && time != u64::MAX && fresh {
+                        times.push(time);
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        times
+    }
+
     pub fn activation(&self, fork: Fork) -> Option<u64> {
         match fork {
             Fork::Bedrock => None,

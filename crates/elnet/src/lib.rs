@@ -1,7 +1,9 @@
+pub mod ballot;
 pub mod chain;
 pub mod conn;
 pub mod node;
 pub mod sched;
+pub mod spine;
 pub mod store;
 
 #[cfg(test)]
@@ -9,6 +11,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use ballot::Outcome;
 pub use chain::Fault;
 pub use chain::HeaderInfo;
 pub use node::Config;

@@ -486,3 +486,268 @@ fn emission_stops_at_the_consumer_ceiling_and_resumes_when_raised() {
     seen.blocks.extend(client.take_blocks());
     assert_blocks_match(&seen.blocks);
 }
+
+fn invented(from: usize) -> Vec<StoredBlock> {
+    let mut blocks: Vec<StoredBlock> = Vec::new();
+    let mut index: usize = 0;
+    while index < BLOCKS.len() {
+        let mut block = stored(index);
+        if index > from {
+            block.header[4..36].copy_from_slice(&blocks[index - 1].hash);
+        }
+        if index >= from {
+            block.header[100] ^= 0x01;
+            block.hash = keccak::keccak256(block.header.as_slice());
+        }
+        assert!(chain::parse_header(block.header.as_slice()).unwrap().number == BLOCKS[index].number);
+        blocks.push(block);
+        index += 1;
+    }
+    blocks
+}
+
+fn server_at(tag: u8, range: u8, mut blocks: Vec<StoredBlock>) -> Node {
+    let mut settings = server_config(tag);
+    settings.bind_ip = [127, range, 0, 1];
+    let mut node = Node::new(settings).unwrap();
+    while blocks.len() > 0 {
+        node.store_mut().insert(blocks.remove(0));
+    }
+    node
+}
+
+fn connect_at(client: &mut Node, server: &Node, range: u8) {
+    let key = *server.public_key();
+    assert!(client.add_peer(&key, [127, range, 0, 1], server.tcp_port()));
+}
+
+fn honest() -> Vec<StoredBlock> {
+    let mut blocks: Vec<StoredBlock> = Vec::new();
+    let mut index: usize = 0;
+    while index < BLOCKS.len() {
+        blocks.push(stored(index));
+        index += 1;
+    }
+    blocks
+}
+
+fn parent_of(index: usize) -> [u8; 32] {
+    chain::parse_header(unhex(BLOCKS[index].header).as_slice()).unwrap().parent_hash
+}
+
+#[test]
+fn a_walk_from_a_known_hash_refuses_the_invented_chain_and_marks_the_real_one() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(20, 2, invented(3)));
+    servers.push(server_at(21, 1, honest()));
+    let mut settings = config(22);
+    settings.sched.header_batch = 4;
+    let mut client = Node::new(settings).unwrap();
+    connect_at(&mut client, &servers[0], 2);
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    client.start_walk(first_number(), last_number(), last_hash());
+    run_until_faults(&mut client, &mut servers, &mut seen, 1);
+    assert!(seen.faults[0] == Fault::AnchorMismatch);
+    assert!(client.walked_parent().is_none());
+    connect_at(&mut client, &servers[1], 1);
+    let start = now();
+    while client.walked_parent().is_none() {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(client.walked_parent() == Some(parent_of(0)));
+    assert!(!client.start_walked([9u8; 32], first_number(), last_number()));
+    assert!(client.start_walked(parent_of(0), first_number(), last_number()));
+    run_until_done(&mut client, &mut servers, &mut seen);
+    assert_blocks_match(&seen.blocks);
+    assert!(client.range_of_supplier(seen.blocks[0].supplier) == Some([127, 1]));
+}
+
+#[test]
+fn marks_catch_a_peer_that_changes_its_story_after_the_walk() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(23, 1, honest()));
+    let mut settings = config(24);
+    settings.sched.header_batch = 4;
+    let mut client = Node::new(settings).unwrap();
+    connect_at(&mut client, &servers[0], 1);
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    client.start_walk(first_number(), last_number(), last_hash());
+    let start = now();
+    while client.walked_parent().is_none() {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    let mut lies = invented(0);
+    while lies.len() > 0 {
+        servers[0].store_mut().insert(lies.remove(0));
+    }
+    assert!(client.start_walked(parent_of(0), first_number(), last_number()));
+    run_until_faults(&mut client, &mut servers, &mut seen, 1);
+    assert!(seen.faults[0] == Fault::AnchorMismatch);
+    assert!(seen.blocks.len() == 0);
+}
+
+#[test]
+fn a_banned_supplier_is_dropped_and_not_dialed_again() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(25, 1, invented(0)));
+    let mut settings = config(26);
+    settings.retry_ms = 10;
+    let mut client = Node::new(settings).unwrap();
+    connect_at(&mut client, &servers[0], 1);
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    client.start_backfill(first_number(), last_number(), None);
+    run_until_done(&mut client, &mut servers, &mut seen);
+    seen.blocks.extend(client.take_blocks());
+    assert!(client.ban(seen.blocks[0].supplier));
+    assert!(!client.ban(987_654));
+    let start = now();
+    while now() - start < 400 {
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(seen.reasons.len() == 1 && seen.reasons[0] == DropReason::Banned);
+    assert!(seen.ready == 1 && client.stats().dials == 1);
+}
+
+#[test]
+fn a_peer_that_was_away_for_long_is_dialed_when_it_returns() {
+    let placeholder = server_at(27, 1, honest());
+    let port = placeholder.tcp_port();
+    let key = *placeholder.public_key();
+    let mut placeholder = placeholder;
+    placeholder.shutdown();
+    let mut settings = config(28);
+    settings.retry_ms = 5;
+    let mut client = Node::new(settings).unwrap();
+    assert!(client.add_peer(&key, [127, 1, 0, 1], port));
+    let mut servers: Vec<Node> = Vec::new();
+    let mut seen = seen();
+    let start = now();
+    while client.stats().dial_failures < 8 {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    let mut settings = server_config(27);
+    settings.bind_ip = [127, 1, 0, 1];
+    settings.tcp_port = Some(port);
+    servers.push(Node::new(settings).unwrap());
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+}
+
+#[test]
+fn one_boastful_range_does_not_set_the_tip() {
+    let mut servers: Vec<Node> = Vec::new();
+    let mut boastful = server_config(29);
+    boastful.bind_ip = [127, 2, 0, 1];
+    boastful.head_number = u64::MAX - 1;
+    servers.push(Node::new(boastful).unwrap());
+    let mut boastful = server_config(30);
+    boastful.bind_ip = [127, 2, 0, 2];
+    boastful.head_number = u64::MAX - 1;
+    servers.push(Node::new(boastful).unwrap());
+    servers.push(server_at(31, 1, honest()));
+    let mut client = Node::new(config(32)).unwrap();
+    connect_at(&mut client, &servers[0], 2);
+    let key = *servers[1].public_key();
+    assert!(client.add_peer(&key, [127, 2, 0, 2], servers[1].tcp_port()));
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 2);
+    assert!(client.peer_latest() == u64::MAX - 1);
+    connect_at(&mut client, &servers[2], 1);
+    run_until_ready(&mut client, &mut servers, &mut seen, 3);
+    assert!(client.peer_latest() == last_number());
+    client.start_vote(last_number() + 1000);
+    let start = now();
+    while client.stats().ready > 1 {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(client.vote().is_none());
+    assert!(client.peer_latest() == last_number());
+}
+
+#[test]
+fn a_vote_counts_address_ranges_and_not_peers() {
+    let mut servers: Vec<Node> = Vec::new();
+    let mut client = Node::new(config(40)).unwrap();
+    let mut index: u8 = 0;
+    while index < 5 {
+        let lies = index < 3;
+        let mut settings = server_config(41 + index);
+        settings.bind_ip = if lies { [127, 9, 0, index + 1] } else { [127, index, 0, 1] };
+        let mut node = Node::new(settings).unwrap();
+        let mut blocks = if lies { invented(5) } else { honest() };
+        while blocks.len() > 0 {
+            node.store_mut().insert(blocks.remove(0));
+        }
+        let key = *node.public_key();
+        assert!(client.add_peer(&key, if lies { [127, 9, 0, index + 1] } else { [127, index, 0, 1] }, node.tcp_port()));
+        servers.push(node);
+        index += 1;
+    }
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 5);
+    client.start_vote(last_number());
+    assert!(client.vote_open());
+    let start = now();
+    while client.vote_open() {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    let outcome = client.vote().unwrap();
+    assert!(outcome.hash == last_hash());
+    assert!(outcome.ranges == 2 && outcome.voters == 3);
+    client.start_backfill(first_number(), last_number(), Some(outcome.hash));
+    run_until_done(&mut client, &mut servers, &mut seen);
+    assert_blocks_match(&seen.blocks);
+    assert!(client.stats().ready == 5);
+}
+
+#[test]
+fn a_peer_on_another_chain_is_banned_only_when_the_anchor_is_certain() {
+    let mut certain = 0;
+    while certain < 2 {
+        let mut servers: Vec<Node> = Vec::new();
+        servers.push(server_at(60, 1, invented(5)));
+        let mut client = Node::new(config(61)).unwrap();
+        let key = *servers[0].public_key();
+        assert!(client.add_peer(&key, [127, 1, 0, 1], servers[0].tcp_port()));
+        let mut seen = seen();
+        run_until_ready(&mut client, &mut servers, &mut seen, 1);
+        client.set_anchor_certain(certain == 1);
+        client.start_backfill(first_number(), last_number(), Some(last_hash()));
+        let start = now();
+        while client.stats().ready > 0 {
+            assert!(now() - start < DEADLINE_MS);
+            step(&mut client, &mut servers, &mut seen);
+        }
+        assert!(client.stats().bans == certain);
+        if certain == 0 {
+            run_until_ready(&mut client, &mut servers, &mut seen, 2);
+        }
+        certain += 1;
+    }
+}
+
+#[test]
+fn a_flood_of_records_leaves_room_for_other_ranges() {
+    let mut client = Node::new(config(50)).unwrap();
+    let mut count: u32 = 0;
+    while count < 20_000 {
+        let mut key = [7u8; 64];
+        key[0..4].copy_from_slice(&count.to_be_bytes());
+        let wide = count >= 10_000;
+        let ip = if wide { [(count >> 8) as u8 | 1, count as u8, 3, 4] } else { [66, 66, (count >> 8) as u8, count as u8] };
+        client.offer(&key, ip, 30303);
+        if count == 9_999 {
+            assert!(client.stats().candidates == 64);
+        }
+        count += 1;
+    }
+    assert!(client.stats().candidates <= 4096);
+    assert!(client.add_peer(&[8u8; 64], [127, 0, 0, 1], 9));
+}

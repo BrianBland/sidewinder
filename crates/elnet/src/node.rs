@@ -1,3 +1,5 @@
+use crate::ballot::Ballot;
+use crate::ballot::Outcome;
 use crate::chain::Fault;
 use crate::conn;
 use crate::conn::Conn;
@@ -9,6 +11,7 @@ use crate::sched::Command;
 use crate::sched::SchedConfig;
 use crate::sched::SchedStats;
 use crate::sched::Scheduler;
+use crate::spine::Spine;
 use crate::store;
 use crate::store::Store;
 use discv5::entropy::Entropy;
@@ -26,7 +29,18 @@ use sys::numbers::*;
 
 const READ_CHUNK_BYTES: usize = 65536;
 const MAX_READ_PER_POLL: usize = 4 * 1024 * 1024;
-const MAX_CANDIDATE_ATTEMPTS: u32 = 3;
+const MAX_BACKOFF_STEPS: u32 = 16;
+const FIXED_BACKOFF_STEPS: u32 = 3;
+const SOCKET_RETRY_MS: u64 = 1000;
+const USELESS_MS: u64 = 600_000;
+const APART_MS: u64 = 2_000;
+const MAX_BANS: usize = 4096;
+const MAX_SUPPLIERS: usize = 1024;
+const MAX_CANDIDATES: usize = 4096;
+const MAX_CANDIDATES_PER_RANGE: usize = 64;
+const MAX_CRAWL_SEEN: usize = 16384;
+const MAX_CRAWL_QUEUE: usize = 4096;
+const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const CRAWL_INTERVAL_MS: u64 = 100;
 const CRAWL_QUERIES_PER_ROUND: usize = 8;
 const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
@@ -43,6 +57,8 @@ pub enum DropReason {
     WrongNetwork,
     WrongGenesis,
     BadStatus,
+    Banned,
+    Apart,
     Shutdown,
 }
 
@@ -84,6 +100,7 @@ pub struct Stats {
     pub datagrams_out: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    pub bans: usize,
 }
 
 pub struct Config {
@@ -105,6 +122,8 @@ pub struct Config {
     pub client_id: Vec<u8>,
     pub target_peers: usize,
     pub max_peers: usize,
+    pub max_peers_per_range: usize,
+    pub ban_ms: u64,
     pub max_dials: usize,
     pub dial_timeout_ms: u64,
     pub handshake_timeout_ms: u64,
@@ -143,6 +162,8 @@ impl Config {
             client_id: client_id,
             target_peers: 16,
             max_peers: 25,
+            max_peers_per_range: 4,
+            ban_ms: 3_600_000,
             max_dials: 16,
             dial_timeout_ms: 4000,
             handshake_timeout_ms: 10000,
@@ -206,6 +227,19 @@ struct Candidate {
     next_try: u64,
     attempts: u32,
     active: bool,
+    fixed: bool,
+}
+
+struct Ban {
+    public_key: [u8; 64],
+    ip: [u8; 4],
+    until: u64,
+}
+
+struct Supplier {
+    id: u64,
+    public_key: [u8; 64],
+    ip: [u8; 4],
 }
 
 pub struct Node {
@@ -228,6 +262,14 @@ pub struct Node {
     candidates: Vec<Candidate>,
     next_peer_id: u64,
     scheduler: Option<Scheduler>,
+    spine: Option<Spine>,
+    ballot: Option<Ballot>,
+    next_request_id: u64,
+    certain: bool,
+    dissenters: Vec<u64>,
+    bans: Vec<Ban>,
+    suppliers: Vec<Supplier>,
+    socket_wait: u64,
     ceiling: u64,
     store: Store,
     events: Vec<Event>,
@@ -406,6 +448,14 @@ impl Node {
             candidates: Vec::new(),
             next_peer_id: 1,
             scheduler: None,
+            spine: None,
+            ballot: None,
+            next_request_id: 1,
+            certain: true,
+            dissenters: Vec::new(),
+            bans: Vec::new(),
+            suppliers: Vec::new(),
+            socket_wait: 0,
             ceiling: u64::MAX,
             store: Store::new(),
             events: Vec::new(),
@@ -423,6 +473,7 @@ impl Node {
                 datagrams_out: 0,
                 bytes_in: 0,
                 bytes_out: 0,
+                bans: 0,
             },
             closed_bytes_in: 0,
             closed_bytes_out: 0,
@@ -461,6 +512,59 @@ impl Node {
     }
 
     pub fn add_peer(&mut self, public_key: &[u8; 64], ip: [u8; 4], port: u16) -> bool {
+        self.add_candidate(public_key, ip, port, true)
+    }
+
+    fn banned(&self, public_key: &[u8; 64], ip: [u8; 4], now: u64) -> bool {
+        let mut index: usize = 0;
+        while index < self.bans.len() {
+            let ban = &self.bans[index];
+            if ban.until > now && (ban.public_key == *public_key || (ban.ip == ip && ip[0] != 127)) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn room_for(&self, ip: [u8; 4]) -> Option<usize> {
+        let mut same_range: usize = 0;
+        let mut worst: Option<usize> = None;
+        let mut worst_in_range: Option<usize> = None;
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            let candidate = &self.candidates[index];
+            let near = range_of(candidate.ip) == range_of(ip);
+            if near {
+                same_range += 1;
+            }
+            if !candidate.fixed && !candidate.active && candidate.attempts > 0 {
+                if self.worse(index, worst) {
+                    worst = Some(index);
+                }
+                if near && self.worse(index, worst_in_range) {
+                    worst_in_range = Some(index);
+                }
+            }
+            index += 1;
+        }
+        if same_range >= MAX_CANDIDATES_PER_RANGE {
+            return worst_in_range;
+        }
+        if self.candidates.len() < MAX_CANDIDATES {
+            return Some(self.candidates.len());
+        }
+        worst
+    }
+
+    fn worse(&self, index: usize, than: Option<usize>) -> bool {
+        match than {
+            Some(other) => self.candidates[index].attempts > self.candidates[other].attempts,
+            None => true,
+        }
+    }
+
+    fn add_candidate(&mut self, public_key: &[u8; 64], ip: [u8; 4], port: u16, fixed: bool) -> bool {
         if *public_key == self.public_key || port == 0 {
             return false;
         }
@@ -471,8 +575,245 @@ impl Node {
             }
             index += 1;
         }
-        self.candidates.push(Candidate { public_key: *public_key, ip: ip, port: port, next_try: 0, attempts: 0, active: false });
+        let candidate = Candidate { public_key: *public_key, ip: ip, port: port, next_try: 0, attempts: 0, active: false, fixed: fixed };
+        if fixed {
+            self.candidates.push(candidate);
+            return true;
+        }
+        if self.banned(public_key, ip, now_ms()) {
+            return false;
+        }
+        match self.room_for(ip) {
+            Some(slot) => {
+                if slot == self.candidates.len() {
+                    self.candidates.push(candidate);
+                } else {
+                    self.candidates[slot] = candidate;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn offer(&mut self, public_key: &[u8; 64], ip: [u8; 4], port: u16) -> bool {
+        self.add_candidate(public_key, ip, port, false)
+    }
+
+    pub fn range_of_supplier(&self, peer: u64) -> Option<[u8; 2]> {
+        let mut index: usize = 0;
+        while index < self.suppliers.len() {
+            if self.suppliers[index].id == peer {
+                return Some(range_of(self.suppliers[index].ip));
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn ban(&mut self, peer: u64) -> bool {
+        let now = now_ms();
+        let mut index: usize = 0;
+        while index < self.suppliers.len() && self.suppliers[index].id != peer {
+            index += 1;
+        }
+        if index == self.suppliers.len() {
+            return false;
+        }
+        let public_key = self.suppliers[index].public_key;
+        let ip = self.suppliers[index].ip;
+        if self.bans.len() >= MAX_BANS {
+            self.bans.remove(0);
+        }
+        self.bans.push(Ban { public_key: public_key, ip: ip, until: now + self.config.ban_ms });
+        index = 0;
+        while index < self.candidates.len() {
+            if self.candidates[index].public_key == public_key {
+                self.candidates[index].next_try = now + self.config.ban_ms;
+            }
+            index += 1;
+        }
+        match self.peer_index(peer) {
+            Some(position) => {
+                if self.peers[position].dead.is_none() {
+                    self.peers[position].conn.send_disconnect(p2p::DISCONNECT_PROTOCOL_BREACH);
+                    self.peers[position].dead = Some(DropReason::Banned);
+                }
+            }
+            None => {}
+        }
         true
+    }
+
+    fn remember_supplier(&mut self, index: usize) {
+        if self.suppliers.len() >= MAX_SUPPLIERS {
+            self.suppliers.remove(0);
+        }
+        let conn = &self.peers[index].conn;
+        self.suppliers.push(Supplier { id: conn.id, public_key: conn.remote_key, ip: conn.ip });
+    }
+
+    pub fn set_anchor_certain(&mut self, certain: bool) {
+        self.certain = certain;
+    }
+
+    fn hear_dissent(&mut self, anchor: Option<[u8; 32]>) {
+        self.dissenters = match (&self.ballot, anchor) {
+            (Some(ballot), Some(anchor)) => ballot.against(&anchor),
+            _ => Vec::new(),
+        };
+    }
+
+    fn dissents(&self, peer: u64) -> bool {
+        let mut index: usize = 0;
+        while index < self.dissenters.len() {
+            if self.dissenters[index] == peer {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    pub fn start_walk(&mut self, first: u64, last: u64, anchor: [u8; 32]) {
+        self.hear_dissent(Some(anchor));
+        let mut spine = Spine::new(first, last, anchor, self.next_request_id, self.config.sched);
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].ready && self.peers[index].dead.is_none() && !self.dissents(self.peers[index].conn.id) {
+                let (earliest, latest) = remote_range(&self.peers[index].remote);
+                spine.add_peer(self.peers[index].conn.id, earliest, latest);
+            }
+            index += 1;
+        }
+        self.abandon();
+        self.spine = Some(spine);
+    }
+
+    pub fn walk_left(&self) -> Option<usize> {
+        match &self.spine {
+            Some(spine) => Some(spine.left()),
+            None => None,
+        }
+    }
+
+    pub fn walked_parent(&self) -> Option<[u8; 32]> {
+        match &self.spine {
+            Some(spine) => {
+                if spine.is_done() {
+                    Some(spine.floor_parent())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub fn start_walked(&mut self, parent: [u8; 32], first: u64, last: u64) -> bool {
+        let marks = match (&self.spine, self.walked_parent()) {
+            (Some(spine), Some(found)) => {
+                if found != parent {
+                    return false;
+                }
+                spine.marks()
+            }
+            _ => return false,
+        };
+        self.start(Scheduler::marked(parent, first, last, marks, self.config.sched), 0);
+        true
+    }
+
+    pub fn start_vote(&mut self, number: u64) {
+        self.abandon();
+        self.ballot = Some(Ballot::new(number, now_ms(), self.next_request_id));
+        self.canvass();
+    }
+
+    fn canvass(&mut self) {
+        let mut commands: Vec<Command> = Vec::new();
+        match &mut self.ballot {
+            Some(ballot) => {
+                let mut index: usize = 0;
+                while index < self.peers.len() {
+                    if self.peers[index].ready && self.peers[index].dead.is_none() {
+                        ballot.ask(self.peers[index].conn.id, range_of(self.peers[index].conn.ip), &mut commands);
+                    }
+                    index += 1;
+                }
+                self.next_request_id = ballot.next_id();
+            }
+            None => return,
+        }
+        self.apply(commands);
+    }
+
+    fn count_votes(&mut self, now: u64) {
+        let silent = match &mut self.ballot {
+            Some(ballot) => {
+                if !ballot.closed(now) {
+                    return;
+                }
+                ballot.take_silent()
+            }
+            None => return,
+        };
+        let number = match &self.ballot {
+            Some(ballot) => ballot.number(),
+            None => return,
+        };
+        let mut index: usize = 0;
+        while index < silent.len() {
+            match self.peer_index(silent[index]) {
+                Some(position) => {
+                    let (_, latest) = remote_range(&self.peers[position].remote);
+                    if latest != 0xffff_ffff_ffff_ffff && latest >= number && self.peers[position].dead.is_none() {
+                        self.peers[position].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+                        self.peers[position].dead = Some(DropReason::Useless);
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+    }
+
+    pub fn vote_open(&self) -> bool {
+        match &self.ballot {
+            Some(ballot) => !ballot.closed(now_ms()),
+            None => false,
+        }
+    }
+
+    pub fn vote(&self) -> Option<Outcome> {
+        match &self.ballot {
+            Some(ballot) => {
+                if ballot.closed(now_ms()) {
+                    ballot.outcome()
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub fn abandon(&mut self) {
+        match &self.scheduler {
+            Some(scheduler) => self.next_request_id = scheduler.next_id(),
+            None => {}
+        }
+        match &self.spine {
+            Some(spine) => {
+                if spine.next_id() > self.next_request_id {
+                    self.next_request_id = spine.next_id();
+                }
+            }
+            None => {}
+        }
+        self.scheduler = None;
+        self.spine = None;
+        self.ballot = None;
     }
 
     pub fn start_backfill(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>) {
@@ -480,20 +821,24 @@ impl Node {
     }
 
     pub fn start_backfill_known(&mut self, first: u64, last: u64, anchor: Option<[u8; 32]>, known_latest: u64) {
+        self.hear_dissent(anchor);
         self.start(Scheduler::new(first, last, anchor, self.config.sched), known_latest);
     }
 
     pub fn start_onward(&mut self, parent: [u8; 32], first: u64, last: u64) {
+        self.dissenters = Vec::new();
         self.start(Scheduler::onward(parent, first, last, self.config.sched), 0);
     }
 
     fn start(&mut self, mut scheduler: Scheduler, known_latest: u64) {
+        self.abandon();
+        scheduler.number_requests_from(self.next_request_id);
         let mut index: usize = 0;
         while index < self.peers.len() {
-            if self.peers[index].ready && self.peers[index].dead.is_none() {
+            if self.peers[index].ready && self.peers[index].dead.is_none() && !self.dissents(self.peers[index].conn.id) {
                 let (earliest, advertised) = remote_range(&self.peers[index].remote);
                 let latest = if known_latest > advertised && advertised != 0xffff_ffff_ffff_ffff { known_latest } else { advertised };
-                scheduler.add_peer(self.peers[index].conn.id, self.peers[index].conn.eth_version, earliest, latest);
+                scheduler.add_peer_raised(self.peers[index].conn.id, self.peers[index].conn.eth_version, earliest, advertised, latest);
             }
             index += 1;
         }
@@ -509,21 +854,30 @@ impl Node {
     }
 
     pub fn peer_latest(&self) -> u64 {
-        let mut best = 0u64;
+        let mut ranges: Vec<([u8; 2], u64)> = Vec::new();
         let mut index: usize = 0;
         while index < self.peers.len() {
             if self.peers[index].ready && self.peers[index].dead.is_none() {
                 let (_, latest) = remote_range(&self.peers[index].remote);
-                if latest != 0xffff_ffff_ffff_ffff && latest > best {
-                    best = latest;
+                if latest != 0xffff_ffff_ffff_ffff {
+                    let range = range_of(self.peers[index].conn.ip);
+                    let mut at: usize = 0;
+                    while at < ranges.len() && ranges[at].0 != range {
+                        at += 1;
+                    }
+                    if at == ranges.len() {
+                        ranges.push((range, latest));
+                    } else if latest > ranges[at].1 {
+                        ranges[at].1 = latest;
+                    }
                 }
             }
             index += 1;
         }
-        best
+        tip_of(ranges.as_slice())
     }
 
-        pub fn is_done(&self) -> bool {
+    pub fn is_done(&self) -> bool {
         match &self.scheduler {
             Some(scheduler) => scheduler.is_done(),
             None => true,
@@ -559,6 +913,7 @@ impl Node {
         let mut stats = self.stats;
         stats.peers = self.peers.len();
         stats.candidates = self.candidates.len();
+        stats.bans = self.bans.len();
         stats.bytes_in = self.closed_bytes_in;
         stats.bytes_out = self.closed_bytes_out;
         let mut index: usize = 0;
@@ -643,7 +998,7 @@ impl Node {
             None => return,
         };
         let key = *record.public_key();
-        if self.add_peer(&key, ip, port) {
+        if self.add_candidate(&key, ip, port, false) {
             self.stats.discovered += 1;
             self.events.push(Event::Discovered { public_key: key, ip: ip, port: port, fork_id: enr_fork_id(record) });
         }
@@ -739,7 +1094,10 @@ impl Node {
                         known = self.crawl_seen[position] == id;
                         position += 1;
                     }
-                    if !known {
+                    if !known && self.crawl_queue.len() < MAX_CRAWL_QUEUE {
+                        if self.crawl_seen.len() >= MAX_CRAWL_SEEN {
+                            self.crawl_seen.drain(0..MAX_CRAWL_SEEN / 2);
+                        }
                         self.crawl_seen.push(id);
                         self.crawl_queue.push(found[index].clone());
                     }
@@ -802,7 +1160,22 @@ impl Node {
         });
     }
 
+    fn crowded(&self, ip: [u8; 4]) -> bool {
+        let mut same: usize = 0;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].dead.is_none() && range_of(self.peers[index].conn.ip) == range_of(ip) {
+                same += 1;
+            }
+            index += 1;
+        }
+        same >= self.config.max_peers_per_range
+    }
+
     fn dial(&mut self, now: u64) {
+        if now < self.socket_wait {
+            return;
+        }
         let mut index: usize = 0;
         while index < self.candidates.len() {
             if self.ready_count() >= self.config.target_peers
@@ -812,10 +1185,13 @@ impl Node {
                 return;
             }
             let ready = !self.candidates[index].active
-                && self.candidates[index].attempts < MAX_CANDIDATE_ATTEMPTS
-                && now >= self.candidates[index].next_try;
+                && now >= self.candidates[index].next_try
+                && (self.candidates[index].fixed || !self.crowded(self.candidates[index].ip));
             if ready {
-                self.candidates[index].attempts += 1;
+                let most = if self.candidates[index].fixed { FIXED_BACKOFF_STEPS } else { MAX_BACKOFF_STEPS };
+                if self.candidates[index].attempts < most {
+                    self.candidates[index].attempts += 1;
+                }
                 self.candidates[index].next_try = now + self.config.retry_ms * self.candidates[index].attempts as u64;
                 self.stats.dials += 1;
                 match sys::net::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) {
@@ -842,6 +1218,10 @@ impl Node {
                     }
                     Err(_) => {
                         self.stats.dial_failures += 1;
+                        self.candidates[index].attempts -= 1;
+                        self.candidates[index].next_try = now;
+                        self.socket_wait = now + SOCKET_RETRY_MS;
+                        return;
                     }
                 }
             }
@@ -918,11 +1298,16 @@ impl Node {
             Some(candidate) => self.candidates[candidate].attempts = 0,
             None => {}
         }
+        self.remember_supplier(index);
         let id = self.peers[index].conn.id;
         let version = self.peers[index].conn.eth_version;
         let (earliest, latest) = remote_range(&self.peers[index].remote);
         match &mut self.scheduler {
             Some(scheduler) => scheduler.add_peer(id, version, earliest, latest),
+            None => {}
+        }
+        match &mut self.spine {
+            Some(spine) => spine.add_peer(id, earliest, latest),
             None => {}
         }
         self.events.push(Event::Ready { peer: id });
@@ -1040,15 +1425,31 @@ impl Node {
                         Some(scheduler) => scheduler.update_range(id, update.earliest_block, update.latest_block),
                         None => {}
                     }
+                    match &mut self.spine {
+                        Some(spine) => spine.update_range(id, update.earliest_block, update.latest_block),
+                        None => {}
+                    }
                 }
                 Err(_) => {}
             }
         } else if code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES || code == message::RECEIPTS {
             let id = self.peers[index].conn.id;
             let mut commands: Vec<Command> = Vec::new();
-            match &mut self.scheduler {
-                Some(scheduler) => scheduler.on_response(id, code, data, now, &mut commands),
-                None => {}
+            let mut taken = match &mut self.spine {
+                Some(spine) => spine.on_response(id, code, data, now, &mut commands),
+                None => false,
+            };
+            if !taken {
+                taken = match &mut self.ballot {
+                    Some(ballot) => ballot.on_response(id, code, data),
+                    None => false,
+                };
+            }
+            if !taken {
+                match &mut self.scheduler {
+                    Some(scheduler) => scheduler.on_response(id, code, data, now, &mut commands),
+                    None => {}
+                }
             }
             self.apply(commands);
         }
@@ -1075,11 +1476,34 @@ impl Node {
                     }
                     None => {}
                 },
+                Command::Drop { peer, fault: Some(Fault::HeaderLink) } | Command::Drop { peer, fault: Some(Fault::AnchorMismatch) } => {
+                    let fault = match &commands[index] {
+                        Command::Drop { fault: Some(fault), .. } => *fault,
+                        _ => Fault::HeaderLink,
+                    };
+                    let reason = if self.certain { DropReason::Fault(fault) } else { DropReason::Apart };
+                    if self.certain {
+                        self.ban(*peer);
+                    }
+                    match self.peer_index(*peer) {
+                        Some(position) => {
+                            if self.peers[position].dead.is_none() {
+                                self.peers[position].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+                                self.peers[position].dead = Some(reason);
+                            }
+                            if self.peers[position].dead == Some(DropReason::Banned) {
+                                self.peers[position].dead = Some(reason);
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 Command::Drop { peer, fault } => match self.peer_index(*peer) {
                     Some(position) => {
                         if self.peers[position].dead.is_none() {
                             let (reason, code) = match fault {
                                 Some(fault) => (DropReason::Fault(*fault), p2p::DISCONNECT_PROTOCOL_BREACH),
+                                None if !self.certain => (DropReason::Apart, p2p::DISCONNECT_USELESS_PEER),
                                 None => (DropReason::Useless, p2p::DISCONNECT_USELESS_PEER),
                             };
                             self.peers[position].conn.send_disconnect(code);
@@ -1227,6 +1651,9 @@ impl Node {
         let mut index: usize = 0;
         while index < self.peers.len() {
             let fd = self.peers[index].conn.fd;
+            if self.peers[index].conn.pending_output().len() > MAX_OUTPUT_BYTES && self.peers[index].dead.is_none() {
+                self.peers[index].dead = Some(DropReason::Useless);
+            }
             while self.peers[index].conn.has_output() && self.peers[index].conn.state != conn::STATE_CONNECTING {
                 match sys::net::send(fd, self.peers[index].conn.pending_output(), MSG_DONTWAIT | MSG_NOSIGNAL) {
                     Ok(count) => {
@@ -1265,12 +1692,23 @@ impl Node {
                 Some(scheduler) => scheduler.remove_peer(peer.conn.id),
                 None => {}
             }
+            match &mut self.spine {
+                Some(spine) => spine.remove_peer(peer.conn.id),
+                None => {}
+            }
             match peer.candidate {
                 Some(candidate) => {
                     self.candidates[candidate].active = false;
                     match reason {
-                        DropReason::Fault(_) | DropReason::Useless | DropReason::WrongGenesis | DropReason::WrongNetwork => {
-                            self.candidates[candidate].attempts = MAX_CANDIDATE_ATTEMPTS;
+                        DropReason::Banned => {}
+                        DropReason::Apart => {
+                            self.candidates[candidate].next_try = now + APART_MS;
+                        }
+                        DropReason::Fault(_) | DropReason::WrongGenesis | DropReason::WrongNetwork => {
+                            self.candidates[candidate].next_try = now + USELESS_MS;
+                        }
+                        DropReason::Useless => {
+                            self.candidates[candidate].next_try = now + if self.candidates[candidate].fixed { self.config.retry_ms } else { USELESS_MS };
                         }
                         _ => {
                             if peer.ready {
@@ -1342,12 +1780,40 @@ impl Node {
             Some(scheduler) => scheduler.poll(now, &mut commands),
             None => {}
         }
+        match &mut self.spine {
+            Some(spine) => spine.poll(now, &mut commands),
+            None => {}
+        }
         self.apply(commands);
+        self.canvass();
+        self.count_votes(now);
         self.flush();
         self.sweep(now);
         self.dial(now);
         Ok(())
     }
+}
+
+pub fn range_of(ip: [u8; 4]) -> [u8; 2] {
+    [ip[0], ip[1]]
+}
+
+fn tip_of(ranges: &[([u8; 2], u64)]) -> u64 {
+    let mut latest: Vec<u64> = Vec::with_capacity(ranges.len());
+    let mut index: usize = 0;
+    while index < ranges.len() {
+        let mut slot: usize = 0;
+        while slot < latest.len() && latest[slot] >= ranges[index].1 {
+            slot += 1;
+        }
+        latest.insert(slot, ranges[index].1);
+        index += 1;
+    }
+    if latest.len() == 0 {
+        return 0;
+    }
+    let doubted = 1 + latest.len() / 8;
+    if doubted < latest.len() { latest[doubted] } else { latest[latest.len() - 1] }
 }
 
 fn remote_range(remote: &Option<Status>) -> (u64, u64) {

@@ -48,6 +48,7 @@ pub struct Block {
     pub body: Vec<u8>,
     pub receipts: Vec<u8>,
     pub transaction_count: usize,
+    pub supplier: u64,
 }
 
 pub enum Command {
@@ -73,6 +74,7 @@ struct Slot {
     body: Vec<u8>,
     receipts: Vec<u8>,
     transaction_count: usize,
+    supplier: u64,
     have_header: bool,
     verified: bool,
     have: [bool; 3],
@@ -100,6 +102,7 @@ struct PeerState {
     version: u64,
     earliest: u64,
     latest: u64,
+    claimed: u64,
     inflight: usize,
     failures: [u32; 3],
     disabled: [bool; 3],
@@ -111,6 +114,8 @@ pub struct Scheduler {
     first_number: u64,
     goal: u64,
     parent: Option<[u8; 32]>,
+    marks: Vec<[u8; 32]>,
+    marked_from: u64,
     anchor: Option<[u8; 32]>,
     buffered: usize,
     slots: Vec<Slot>,
@@ -145,6 +150,7 @@ fn empty_slot() -> Slot {
         body: Vec::new(),
         receipts: Vec::new(),
         transaction_count: 0,
+        supplier: 0,
         have_header: false,
         verified: false,
         have: [false; 3],
@@ -152,7 +158,7 @@ fn empty_slot() -> Slot {
     }
 }
 
-fn header_step(config: &SchedConfig) -> usize {
+pub fn header_step(config: &SchedConfig) -> usize {
     let step = config.header_batch as usize;
     if step == 0 || step > message::MAX_HEADERS_PER_REQUEST as usize {
         return message::MAX_HEADERS_PER_REQUEST as usize;
@@ -173,6 +179,8 @@ impl Scheduler {
             first_number: first,
             goal: last,
             parent: None,
+            marks: Vec::new(),
+            marked_from: first,
             anchor: anchor,
             buffered: 0,
             slots: Vec::new(),
@@ -206,6 +214,26 @@ impl Scheduler {
         scheduler.parent = Some(parent);
         scheduler.slide();
         scheduler
+    }
+
+    pub fn marked(parent: [u8; 32], first: u64, last: u64, marks: Vec<[u8; 32]>, config: SchedConfig) -> Scheduler {
+        let mut scheduler = Scheduler::onward(parent, first, last, config);
+        scheduler.marks = marks;
+        scheduler
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn number_requests_from(&mut self, id: u64) {
+        self.next_id = id;
+    }
+
+    fn mark_of(&self, batch: usize) -> Option<[u8; 32]> {
+        let step = header_step(&self.config) as u64;
+        let index = ((self.first_number - self.marked_from + self.batches[batch].first as u64) / step) as usize;
+        if index < self.marks.len() { Some(self.marks[index]) } else { None }
     }
 
     fn extend(&mut self, limit: usize) {
@@ -318,6 +346,10 @@ impl Scheduler {
     }
 
     pub fn add_peer(&mut self, id: u64, version: u64, earliest: u64, latest: u64) {
+        self.add_peer_raised(id, version, earliest, latest, latest);
+    }
+
+    pub fn add_peer_raised(&mut self, id: u64, version: u64, earliest: u64, claimed: u64, latest: u64) {
         if self.peer_index(id).is_some() {
             return;
         }
@@ -326,6 +358,7 @@ impl Scheduler {
             version: version,
             earliest: earliest,
             latest: latest,
+            claimed: claimed,
             inflight: 0,
             failures: [0; 3],
             disabled: [false; 3],
@@ -338,6 +371,7 @@ impl Scheduler {
             Some(index) => {
                 self.peers[index].earliest = earliest;
                 self.peers[index].latest = latest;
+                self.peers[index].claimed = latest;
             }
             None => {}
         }
@@ -390,14 +424,19 @@ impl Scheduler {
         }
     }
 
-    fn soft_failure(&mut self, peer: usize, kind: usize, now: u64, out: &mut Vec<Command>) {
+    fn soft_failure(&mut self, peer: usize, request: &Request, now: u64, out: &mut Vec<Command>) {
+        let kind = request.kind;
+        let last = self.first_number + (request.first + request.count) as u64 - 1;
         let state = &mut self.peers[peer];
-        state.failures[kind] += 1;
         state.backoff_until = now + self.config.backoff_ms;
+        if last > state.claimed {
+            return;
+        }
+        state.failures[kind] += 1;
         if state.failures[kind] >= self.config.max_failures {
             state.disabled[kind] = true;
         }
-        if state.disabled[0] && state.disabled[1] && state.disabled[2] {
+        if state.disabled[KIND_HEADERS] || (state.disabled[KIND_BODIES] && state.disabled[KIND_RECEIPTS]) {
             out.push(Command::Drop { peer: state.id, fault: None });
         }
     }
@@ -524,7 +563,7 @@ impl Scheduler {
                 match self.peer_index(request.peer) {
                     Some(peer) => {
                         self.peers[peer].inflight -= 1;
-                        self.soft_failure(peer, request.kind, now, out);
+                        self.soft_failure(peer, &request, now, out);
                     }
                     None => {}
                 }
@@ -565,12 +604,34 @@ impl Scheduler {
     fn accept_batch(&mut self, batch: usize) {
         let first = self.batches[batch].first;
         let count = self.batches[batch].count;
+        let supplier = self.batches[batch].supplier;
         let mut index = first;
         while index < first + count {
+            self.slots[index].supplier = supplier;
             self.slots[index].verified = true;
             index += 1;
         }
         self.batches[batch].state = BATCH_VERIFIED;
+    }
+
+    fn link_marked(&mut self, out: &mut Vec<Command>) {
+        let mut batch: usize = 0;
+        while batch < self.batches.len() {
+            if self.batches[batch].state == BATCH_HELD {
+                let last = self.batches[batch].first + self.batches[batch].count - 1;
+                match self.mark_of(batch) {
+                    Some(mark) => {
+                        if self.slots[last].info.hash == mark {
+                            self.accept_batch(batch);
+                        } else {
+                            self.reject_batch(batch, Fault::AnchorMismatch, out);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            batch += 1;
+        }
     }
 
     fn link_onward(&mut self, parent: [u8; 32], out: &mut Vec<Command>) {
@@ -596,6 +657,7 @@ impl Scheduler {
     fn link(&mut self, out: &mut Vec<Command>) {
         match self.parent {
             Some(parent) => {
+                self.link_marked(out);
                 self.link_onward(parent, out);
                 return;
             }
@@ -738,6 +800,7 @@ impl Scheduler {
                 body: core::mem::replace(&mut slot.body, Vec::new()),
                 receipts: core::mem::replace(&mut slot.receipts, Vec::new()),
                 transaction_count: slot.transaction_count,
+                supplier: slot.supplier,
             };
             self.buffered -= block.body.len() + block.receipts.len();
             self.stats.emitted += 1;
@@ -817,7 +880,7 @@ impl Scheduler {
             None => {
                 if accepted == 0 {
                     self.stats.empty[kind] += 1;
-                    self.soft_failure(peer, kind, now, out);
+                    self.soft_failure(peer, &request, now, out);
                 } else {
                     self.peers[peer].failures[kind] = 0;
                 }
