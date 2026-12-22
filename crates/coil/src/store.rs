@@ -255,6 +255,7 @@ struct Background {
 struct Snapshot {
     wal_prefix: Vec<u8>,
     wal_seq: u64,
+    wal_tail: wal::Tail,
     images: i32,
     journal: i32,
     pages: i32,
@@ -335,10 +336,12 @@ fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
 pub struct WalHandle {
     prefix: Vec<u8>,
     seq: u64,
+    tail: wal::Tail,
 }
 
 impl WalHandle {
     pub fn sync(&self) -> Result<(), Error> {
+        self.tail.wait()?;
         let mut seq = self.seq;
         loop {
             match wal::open_segment(self.prefix.as_slice(), seq)? {
@@ -390,6 +393,7 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     if snapshot.sync_pages {
         io(sys::file::fsync(snapshot.pages))?;
     }
+    snapshot.wal_tail.wait()?;
     if let Some(fd) = wal::open_segment(snapshot.wal_prefix.as_slice(), snapshot.wal_seq)? {
         let synced = io(sys::file::fsync(fd));
         let _ = sys::file::close(fd);
@@ -2399,7 +2403,7 @@ impl Store {
     }
 
     pub fn sync(&mut self) -> Result<(), Error> {
-        self.pool.sync_file(self.wal.fd())?;
+        self.pool.sync_file(self.wal.written_fd()?)?;
         self.pool.stats.wal_syncs += 1;
         self.durable = (self.wal.seq(), self.wal.offset());
         Ok(())
@@ -2606,6 +2610,7 @@ impl Store {
         let snapshot = Snapshot {
             wal_prefix: self.prefix.clone(),
             wal_seq: durable.0,
+            wal_tail: self.wal.tail(),
             images: self.files.images,
             journal: self.files.journal,
             pages: self.files.pages,
@@ -2683,7 +2688,7 @@ impl Store {
         self.pool.stats.wal_syncs += 1;
         let mut stale = self.wal_first;
         while stale < job.keep {
-            wal::remove_segment(self.prefix.as_slice(), stale);
+            self.wal.remove(stale);
             stale += 1;
         }
         self.wal_first = job.keep;
@@ -2692,7 +2697,7 @@ impl Store {
     }
 
     pub fn wal_handle(&self) -> WalHandle {
-        WalHandle { prefix: self.prefix.clone(), seq: self.wal.seq() }
+        WalHandle { prefix: self.prefix.clone(), seq: self.wal.seq(), tail: self.wal.tail() }
     }
 
     pub fn sieve_answering(&mut self, on: bool) {
@@ -2954,7 +2959,7 @@ impl Store {
         self.blocks_since_checkpoint = 0;
         let mut stale = self.wal_first;
         while stale < keep {
-            wal::remove_segment(self.prefix.as_slice(), stale);
+            self.wal.remove(stale);
             stale += 1;
         }
         self.wal_first = keep;

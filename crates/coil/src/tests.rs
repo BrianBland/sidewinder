@@ -7,6 +7,7 @@ use crate::frontier::{Frontier, TAG_HASH};
 use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
+use crate::record;
 use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
 use crate::view::Miss;
 use crate::wal;
@@ -3225,6 +3226,70 @@ fn a_cached_storage_location_follows_growth_wipes_and_unwinds() {
     sieve_check(&mut store, &address, &model, 64);
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+fn log_record(rng: &mut Rng, lsn: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    record::begin(&mut bytes, lsn, &rng.bytes32(), &rng.bytes32());
+    for _ in 0..rng.below(600) {
+        bytes.extend_from_slice(rng.next().to_le_bytes().as_slice());
+    }
+    record::finish(&mut bytes, record::KIND_APPLY, lsn);
+    bytes
+}
+
+#[test]
+fn queued_log_records_reach_the_disk_in_order_across_segments() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x7a11);
+    let mut wal = wal::Wal::create(prefix.as_slice(), 1, 20_000).unwrap();
+    let mut placed = Vec::new();
+    for lsn in 1..=400u64 {
+        let bytes = log_record(&mut rng, lsn);
+        let (seq, offset) = wal.append(bytes.as_slice()).unwrap();
+        placed.push((seq, offset, bytes));
+        if lsn % 97 == 0 {
+            let tail = wal.tail();
+            std::thread::spawn(move || tail.wait()).join().unwrap().unwrap();
+            let (seq, offset, bytes) = &placed[placed.len() - 1];
+            let fd = wal::open_segment(prefix.as_slice(), *seq).unwrap().unwrap();
+            let mut out = Vec::new();
+            assert!(wal::read_record(fd, *offset, &mut out).unwrap());
+            assert_eq!(&out, bytes);
+            sys::file::close(fd).unwrap();
+        }
+    }
+    assert!(wal.seq() > 20);
+    let mut out = Vec::new();
+    for (seq, offset, bytes) in placed.iter() {
+        assert!(wal.read(*seq, *offset, &mut out).unwrap());
+        assert_eq!(&out, bytes);
+    }
+    wal.remove(1);
+    drop(wal);
+    assert!(wal::open_segment(prefix.as_slice(), 1).unwrap().is_none());
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_failed_log_write_is_reported_to_everyone_who_depends_on_it() {
+    let mut directory = fresh_prefix();
+    directory.extend_from_slice(b".gone".as_slice());
+    let path = std::path::PathBuf::from(String::from_utf8(directory.clone()).unwrap());
+    std::fs::create_dir_all(&path).unwrap();
+    let mut prefix = directory.clone();
+    prefix.extend_from_slice(b"/coil".as_slice());
+    let mut rng = Rng(0x7a12);
+    let mut wal = wal::Wal::create(prefix.as_slice(), 1, 64).unwrap();
+    wal.append(log_record(&mut rng, 1).as_slice()).unwrap();
+    wal.tail().wait().unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
+    wal.append(log_record(&mut rng, 2).as_slice()).unwrap();
+    let missing = Err(Error::Io(sys::numbers::ENOENT));
+    assert_eq!(wal.tail().wait(), missing);
+    assert_eq!(wal.written_fd().map(|_| ()), missing);
+    assert_eq!(wal.append(log_record(&mut rng, 3).as_slice()).map(|_| ()), missing);
 }
 
 #[test]
