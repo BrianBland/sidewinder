@@ -6,7 +6,6 @@ use core::arch::x86_64::*;
 
 const N: usize = 5;
 const P: [i64; N] = [154029749239111, 2558044347618242, 423691504025962, 2817616741948264, 53207371014449];
-const BIAS: [i64; N] = [0, 0, 0, 0, 0];
 const INVERSE: i64 = 571208714576777;
 const FACTOR: Fp = Fp([4995064286699906228, 5298775549335407016, 9631264589208289610, 2240050767903289935]);
 const MASK: i64 = (1 << 52) - 1;
@@ -83,8 +82,19 @@ impl Wide {
     fn normalize(mut self) -> Self {
         unsafe {
             let mut carry = _mm512_setzero_si512();
+            let high = _mm512_srai_epi64::<27>(self.0[N-1]);
+            let scaled = _mm512_mul_epi32(high, _mm512_set1_epi64(693391));
+            let q = _mm512_sub_epi64(_mm512_set1_epi64(2), _mm512_srai_epi64::<38>(scaled));
             for i in 0..N {
-                let word = _mm512_add_epi64(self.0[i], _mm512_set1_epi64(BIAS[i]));
+                #[cfg(target_feature = "avx512dq")]
+                let adjust = _mm512_mullo_epi64(q, _mm512_set1_epi64(P[i]));
+                #[cfg(not(target_feature = "avx512dq"))]
+                let adjust = {
+                    let lo = _mm512_mul_epi32(q, _mm512_set1_epi64(P[i] & 0x7fffffff));
+                    let hi = _mm512_mul_epi32(q, _mm512_set1_epi64(P[i] >> 31));
+                    _mm512_add_epi64(lo, _mm512_slli_epi64::<31>(hi))
+                };
+                let word = _mm512_add_epi64(self.0[i], adjust);
                 let total = _mm512_add_epi64(word, carry);
                 carry = _mm512_srai_epi64::<52>(total);
                 self.0[i] = _mm512_and_si512(total, _mm512_set1_epi64(MASK));
@@ -98,22 +108,12 @@ impl Wide {
     fn combine(self, b: Self, subtract: bool) -> Self {
         unsafe {
             let mut out = self;
-            let mut carry = _mm512_setzero_si512();
             for i in 0..N {
-                let difference = if subtract {
+                out.0[i] = if subtract {
                     _mm512_sub_epi64(self.0[i], b.0[i])
                 } else {
-                    let sum = _mm512_add_epi64(self.0[i], b.0[i]);
-                    _mm512_sub_epi64(sum, _mm512_set1_epi64(2 * P[i]))
+                    _mm512_add_epi64(self.0[i], b.0[i])
                 };
-                let word = _mm512_add_epi64(difference, carry);
-                out.0[i] = _mm512_and_si512(word, _mm512_set1_epi64(MASK));
-                carry = _mm512_srai_epi64::<52>(word);
-            }
-            out.0[N-1] = _mm512_add_epi64(out.0[N-1], _mm512_slli_epi64::<52>(carry));
-            for i in 0..N {
-                let correction = _mm512_and_si512(carry, _mm512_set1_epi64(2 * P[i]));
-                out.0[i] = _mm512_add_epi64(out.0[i], correction);
             }
             out
         }
@@ -389,6 +389,9 @@ pub fn cyclotomic_run(value: &crate::fp12::Fp12, count: u32) -> crate::fp12::Fp1
     let one = Wide::pack([FP_ONE; 8]);
     for i in 0..count {
         z = z.cyclotomic();
+        if N == 5 && i + 1 < count {
+            z = Quad(z.0.normalize(), z.1.normalize());
+        }
         if N == 8 && i % 3 == 2 && i + 1 < count {
             let (x, y) = z.0.pair(one, z.1, one);
             z = Quad(x, y);

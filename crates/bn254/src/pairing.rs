@@ -178,7 +178,7 @@ pub fn pairing_product_is_one(pairs: &mut [MillerPair]) -> bool {
         return pairs.len() == 0;
     }
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
-    if pairs.len() >= 3 {
+    if pairs.len() >= 2 {
         return fp12_is_one(&final_exponentiation(&crate::lanes::miller(pairs)));
     }
     let f = multi_miller_loop(pairs);

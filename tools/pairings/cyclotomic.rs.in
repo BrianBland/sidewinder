@@ -45,6 +45,9 @@ pub fn cyclotomic_run(value: &crate::fp12::Fp12, count: u32) -> crate::fp12::Fp1
     let one = Wide::pack([FP_ONE; 8]);
     for i in 0..count {
         z = z.cyclotomic();
+        if N == 5 && i + 1 < count {
+            z = Quad(z.0.normalize(), z.1.normalize());
+        }
         if N == 8 && i % 3 == 2 && i + 1 < count {
             let (x, y) = z.0.pair(one, z.1, one);
             z = Quad(x, y);

@@ -256,7 +256,7 @@ fn independent_lanes_and_montgomery_bounds() {
     twice[0] += 1;
     let mut edge = Wide::transpose([Fp(twice); 8]);
     let mut expected = Wide::transpose([high; 8]).unpack()[0];
-    for _ in 0..1 {
+    for _ in 0..9 {
         edge = edge.twice();
         expected = fp_add(&expected, &expected);
     }

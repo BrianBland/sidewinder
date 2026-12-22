@@ -1,3 +1,4 @@
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,12 +57,39 @@ def digits(value, n, width):
     return [value >> (i * width) & ((1 << width) - 1) for i in range(n)]
 
 
+def reciprocal(p):
+    return ((1 << (65 + 208)) + p // 2) // p
+
+
 def check_bounds(p, n, bias):
     radix = 1 << (52 * n)
     assert (4*n + 2) * 2**52 < 2**64
     if not bias:
-        assert 4*p < radix
-        assert 8 * 2**52 < 2**63
+        quad = 3
+        xi = 10
+        point = 2 * 13 * quad
+        sextic = (1 + 3 * xi, 3 + xi, 4)
+        sparse = (1 + xi, 3, 2)
+        def shift(v):
+            return (xi * v[2], v[0], v[1])
+        square = [2 * x + y for x, y in zip(sextic, shift(sextic))]
+        line = [1 + y for y in shift(sparse)]
+        cross = [2 * x + 1 for x in sparse]
+        square_input = 4 * quad * max(max(line) + max(shift(cross)), max(line) + max(cross))
+        sparse_input = 2 * quad * sum(square[:2] + [2 * x for x in sextic[:2]])
+        cyclotomic = 3 * xi * (2 + xi) * quad + 2 * 4
+        loose = max(point, square_input, sparse_input, cyclotomic, 2 * 512)
+        assert n == 5 and loose == 1482
+        limit = Fraction(6, 5)
+        assert p + (4*p)**2 // radix < limit * p
+        assert (loose * limit + 6) * 2**52 < 2**63
+        top = Fraction(p, 2**208)
+        high = loose * limit * top
+        scale = reciprocal(p)
+        assert high / 2**27 < 2**31 and scale < 2**31
+        assert (high / 2**27 + 1) * scale < 2**63
+        error = (loose + 2**27) / top + (high + 2**27) * abs(Fraction(scale, 2**65) - 1/top)
+        assert error < Fraction(1, 100)
         return
     quad = 3
     point = 9 * quad
@@ -90,23 +118,21 @@ def vector(name, p):
     factor = digits(radix % p, words, 64)
     bias = 0 if bn else 1024
     check_bounds(p, n, bias)
-    combine = """            let mut carry = _mm512_setzero_si512();
+    normalize = """            let high = _mm512_srai_epi64::<27>(self.0[N-1]);
+            let scaled = _mm512_mul_epi32(high, _mm512_set1_epi64(@RECIPROCAL@));
+            let q = _mm512_sub_epi64(_mm512_set1_epi64(2), _mm512_srai_epi64::<38>(scaled));
             for i in 0..N {
-                let difference = if subtract {
-                    _mm512_sub_epi64(self.0[i], b.0[i])
-                } else {
-                    let sum = _mm512_add_epi64(self.0[i], b.0[i]);
-                    _mm512_sub_epi64(sum, _mm512_set1_epi64(2 * P[i]))
+                #[cfg(target_feature = "avx512dq")]
+                let adjust = _mm512_mullo_epi64(q, _mm512_set1_epi64(P[i]));
+                #[cfg(not(target_feature = "avx512dq"))]
+                let adjust = {
+                    let lo = _mm512_mul_epi32(q, _mm512_set1_epi64(P[i] & 0x7fffffff));
+                    let hi = _mm512_mul_epi32(q, _mm512_set1_epi64(P[i] >> 31));
+                    _mm512_add_epi64(lo, _mm512_slli_epi64::<31>(hi))
                 };
-                let word = _mm512_add_epi64(difference, carry);
-                out.0[i] = _mm512_and_si512(word, _mm512_set1_epi64(MASK));
-                carry = _mm512_srai_epi64::<52>(word);
-            }
-            out.0[N-1] = _mm512_add_epi64(out.0[N-1], _mm512_slli_epi64::<52>(carry));
-            for i in 0..N {
-                let correction = _mm512_and_si512(carry, _mm512_set1_epi64(2 * P[i]));
-                out.0[i] = _mm512_add_epi64(out.0[i], correction);
-            }""" if bn else """            for i in 0..N {
+                let word = _mm512_add_epi64(self.0[i], adjust);""" if bn else """            for i in 0..N {
+                let word = _mm512_add_epi64(self.0[i], _mm512_set1_epi64(BIAS[i]));"""
+    combine = """            for i in 0..N {
                 out.0[i] = if subtract {
                     _mm512_sub_epi64(self.0[i], b.0[i])
                 } else {
@@ -115,9 +141,9 @@ def vector(name, p):
             }"""
     xi = """        let nine = self.twice().twice().twice().add(self);
         Self(nine.0.sub(self.1), nine.1.add(self.0))""" if bn else """        Self(self.0.sub(self.1), self.0.add(self.1))"""
-    values = dict(MODULE="fp6" if bn else "fp12", XI=xi, N=n, P=digits(p, n, 52), BIAS=digits(bias*p, n, 52), WORDS=words,
+    values = dict(MODULE="fp6" if bn else "fp12", XI=xi, N=n, P=digits(p, n, 52), BIAS="" if bn else f"const BIAS: [i64; N] = {digits(bias*p, n, 52)};\n", WORDS=words,
                   INV=(-pow(p, -1, 1 << 52)) % (1 << 52), FIELD="0" if bn else "limbs",
-                  FACTOR=f"Fp({factor})" if bn else f"Fp {{ limbs: {factor} }}", COMBINE=combine)
+                  FACTOR=f"Fp({factor})" if bn else f"Fp {{ limbs: {factor} }}", COMBINE=combine, NORMALIZE=normalize, RECIPROCAL=reciprocal(p))
     template = Path(__file__).with_name("ifma.rs.in").read_text()
     for key, value in values.items():
         template = template.replace(f"@{key}@", str(value))

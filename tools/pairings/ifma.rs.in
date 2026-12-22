@@ -6,8 +6,7 @@ use core::arch::x86_64::*;
 
 const N: usize = @N@;
 const P: [i64; N] = @P@;
-const BIAS: [i64; N] = @BIAS@;
-const INVERSE: i64 = @INV@;
+@BIAS@const INVERSE: i64 = @INV@;
 const FACTOR: Fp = @FACTOR@;
 const MASK: i64 = (1 << 52) - 1;
 
@@ -83,8 +82,7 @@ impl Wide {
     fn normalize(mut self) -> Self {
         unsafe {
             let mut carry = _mm512_setzero_si512();
-            for i in 0..N {
-                let word = _mm512_add_epi64(self.0[i], _mm512_set1_epi64(BIAS[i]));
+@NORMALIZE@
                 let total = _mm512_add_epi64(word, carry);
                 carry = _mm512_srai_epi64::<52>(total);
                 self.0[i] = _mm512_and_si512(total, _mm512_set1_epi64(MASK));

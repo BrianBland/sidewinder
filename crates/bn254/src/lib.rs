@@ -136,7 +136,7 @@ pub fn ecpairing_with_rules(input: &[u8], rules: Rules) -> Result<[u8; 32], Erro
     let mut pairs: Vec<MillerPair> = Vec::with_capacity(count);
     let mut index = 0;
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
-    while count - index >= 3 {
+    while count - index >= 2 {
         let lanes = (count - index).min(8);
         let start = index * ECPAIRING_PAIR_LEN;
         if !batch::decode(&input[start..start + lanes * ECPAIRING_PAIR_LEN], &mut pairs) {
