@@ -124,7 +124,11 @@ pub fn fp_neg(a: &Fp) -> Fp {
 pub fn fp_mul(a: &Fp, b: &Fp) -> Fp {
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
     {
-        reduce_once(crate::adx::product(&a.0, &b.0))
+        let product = crate::adx::product(&a.0, &b.0);
+        if product[3] < FP_MODULUS[3] {
+            return Fp(product);
+        }
+        reduce_once(product)
     }
     #[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2")))]
     {

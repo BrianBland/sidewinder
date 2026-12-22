@@ -1194,6 +1194,8 @@ def emit_constants():
     w("use crate::fp2::Fp2;")
     w("")
     w("pub const FP_MODULUS: [u64; 6] = %s;" % rs_limbs(P))
+    assert 9 * P < 1 << 384
+    w("pub const FP_TWICE_MODULUS: [u64; 6] = %s;" % rs_limbs(2 * P))
     w("pub const FP_MODULUS_BE: [u8; 48] = %s;" % rs_array(P.to_bytes(48, "big")))
     w("pub const FP_NEGATIVE_INVERSE: u64 = 0x%016x;" % (-pow(P, -1, 1 << 64) % (1 << 64)))
     w("pub const FP_ONE: Fp = %s;" % rs_fp(1))

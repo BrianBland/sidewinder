@@ -84,6 +84,11 @@ pub fn fp_double(a: &Fp) -> Fp {
 
 #[inline(always)]
 pub fn fp_sub(a: &Fp, b: &Fp) -> Fp {
+    sub_mod(a, b, &FP_MODULUS)
+}
+
+#[inline(always)]
+pub(crate) fn sub_mod(a: &Fp, b: &Fp, modulus: &[u64; 6]) -> Fp {
     let mut out = [0u64; 6];
     let mut borrow = false;
     let mut i = 0;
@@ -97,7 +102,7 @@ pub fn fp_sub(a: &Fp, b: &Fp) -> Fp {
     let mut carry = false;
     i = 0;
     while i < 6 {
-        let (word, next) = out[i].carrying_add(FP_MODULUS[i] & mask, carry);
+        let (word, next) = out[i].carrying_add(modulus[i] & mask, carry);
         out[i] = word;
         carry = next;
         i += 1;
@@ -165,13 +170,17 @@ fn portable_product(a: &Fp, b: &Fp) -> Fp {
 }
 
 #[inline(never)]
-fn pow_product(a: &Fp, b: &Fp) -> Fp {
+pub(crate) fn fp_mul_loose(a: &Fp, b: &Fp) -> Fp {
     product_loose(a, b)
 }
 
 #[inline(never)]
 pub fn fp_mul(a: &Fp, b: &Fp) -> Fp {
-    reduce_once(product_loose(a, b).limbs)
+    let product = product_loose(a, b);
+    if product.limbs[5] < FP_MODULUS[5] {
+        return product;
+    }
+    reduce_once(product.limbs)
 }
 
 #[cfg(test)]
@@ -203,10 +212,10 @@ pub fn fp_pow(a: &Fp, exponent: &[u64; 6]) -> Fp {
 
 pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
     let mut odd = [*a; 16];
-    let squared = pow_product(a, a);
+    let squared = fp_mul_loose(a, a);
     let mut index: usize = 1;
     while index < 16 {
-        odd[index] = pow_product(&odd[index - 1], &squared);
+        odd[index] = fp_mul_loose(&odd[index - 1], &squared);
         index += 1;
     }
     let mut result = FP_ONE;
@@ -215,7 +224,7 @@ pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
     while bit >= 0 {
         if (exponent[(bit / 64) as usize] >> (bit % 64)) & 1 == 0 {
             if started {
-                result = pow_product(&result, &result);
+                result = fp_mul_loose(&result, &result);
             }
             bit -= 1;
             continue;
@@ -229,11 +238,11 @@ pub fn fp_pow_window(a: &Fp, exponent: &[u64; 6]) -> Fp {
         while at >= low {
             window = (window << 1) | ((exponent[(at / 64) as usize] >> (at % 64)) & 1) as usize;
             if started {
-                result = pow_product(&result, &result);
+                result = fp_mul_loose(&result, &result);
             }
             at -= 1;
         }
-        result = if started { pow_product(&result, &odd[window >> 1]) } else { odd[window >> 1] };
+        result = if started { fp_mul_loose(&result, &odd[window >> 1]) } else { odd[window >> 1] };
         started = true;
         bit = low - 1;
     }

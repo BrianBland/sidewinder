@@ -55,8 +55,8 @@ pub fn fp2_mul(a: &Fp2, b: &Fp2) -> Fp2 {
 pub fn fp2_square(a: &Fp2) -> Fp2 {
     let sum = fp_add_loose(&a.c0, &a.c1);
     let difference = fp_sub(&a.c0, &a.c1);
-    let product = fp_mul(&a.c0, &a.c1);
-    Fp2 { c0: fp_mul(&sum, &difference), c1: fp_double(&product) }
+    let doubled = fp_add_loose(&a.c0, &a.c0);
+    Fp2 { c0: fp_mul(&sum, &difference), c1: fp_mul(&doubled, &a.c1) }
 }
 
 pub fn fp2_mul_fp(a: &Fp2, b: &Fp) -> Fp2 {

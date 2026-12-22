@@ -642,3 +642,43 @@ fn subgroup_windows_match_buckets_through_the_crossover() {
         i += 1;
     }
 }
+
+#[test]
+fn seed_runs_match_binary_doubling() {
+    let mut p = g1_from_affine(&G1_GENERATOR);
+    let mut q = g2_from_affine(&G2_GENERATOR);
+    let mut i = 0;
+    while i < 7 {
+        let mut a = p;
+        let mut b = q;
+        let mut count = 0;
+        while count < 63 {
+            count += 1;
+            a = crate::g1::g1_double(&a);
+            b = crate::g2::g2_double(&b);
+            if count == 5 || count == 6 || count == 16 || count == 32 || count == 63 {
+                assert!(g1_eq(&a, &g1_mul_u64(&p, 1u64 << count)));
+                assert!(g2_eq(&b, &g2_mul_u64(&q, 1u64 << count)));
+            }
+        }
+        p = g1_add(&p, &a);
+        q = crate::g2::g2_add(&q, &b);
+        if i == 5 {
+            p = G1_INFINITY;
+            q = G2_INFINITY;
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn loose_square_at_triple_the_modulus() {
+    use crate::fp::{fp_add_loose, fp_mul_loose, reduce_once};
+    let mut high = crate::constants::FP_MODULUS;
+    high[0] -= 1;
+    let a = Fp { limbs: high };
+    let triple = fp_add_loose(&fp_add_loose(&a, &a), &a);
+    let canonical = fp_add(&fp_add(&a, &a), &a);
+    let product = fp_mul_loose(&triple, &triple);
+    assert!(fp_eq(&reduce_once(product.limbs), &fp_square(&canonical)));
+}

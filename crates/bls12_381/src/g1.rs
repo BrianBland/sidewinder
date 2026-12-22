@@ -1,9 +1,9 @@
 use crate::constants::{
-    FP_ONE, G1_B, G1_COFACTOR_EFFECTIVE, G1_ENDOMORPHISM_BETA, G1_GENERATOR_X, G1_GENERATOR_Y,
+    FP_ONE, FP_TWICE_MODULUS, G1_B, G1_COFACTOR_EFFECTIVE, G1_ENDOMORPHISM_BETA, G1_GENERATOR_X, G1_GENERATOR_Y,
     SEED_MAGNITUDE,
 };
 use crate::fp::{
-    fp_add, fp_double, fp_half, fp_eq, fp_from_be_bytes, fp_inv, fp_is_lexicographically_largest,
+    fp_add, fp_add_loose, fp_mul_loose, reduce_once, sub_mod, fp_double, fp_half, fp_eq, fp_from_be_bytes, fp_inv, fp_is_lexicographically_largest,
     fp_is_zero, fp_mul, fp_neg, fp_sqrt, fp_square, fp_sub, Fp, FP_ZERO,
 };
 use crate::scalar::{booth, msm_window_width, scalar_is_zero, seed_digits, signed_window, MSM_BUCKET_THRESHOLD};
@@ -175,6 +175,19 @@ pub fn g1_eq(left: &G1Projective, right: &G1Projective) -> bool {
     fp_eq(&u1, &u2) && fp_eq(&s1, &s2)
 }
 
+fn double_loose(p: &G1Projective) -> G1Projective {
+    let a = fp_mul_loose(&p.x, &p.x);
+    let b = fp_mul_loose(&p.y, &p.y);
+    let c = fp_mul_loose(&b, &b);
+    let d = fp_mul(&p.x, &b);
+    let e = fp_add_loose(&fp_half(&a), &a);
+    let x = sub_mod(&fp_mul_loose(&e, &e), &fp_add_loose(&d, &d), &FP_TWICE_MODULUS);
+    let delta = sub_mod(&d, &x, &FP_TWICE_MODULUS);
+    let y = sub_mod(&fp_mul_loose(&e, &delta), &c, &FP_TWICE_MODULUS);
+    let z = fp_mul_loose(&p.y, &p.z);
+    G1Projective { x, y, z }
+}
+
 pub fn g1_mul_u64(point: &G1Projective, scalar: u64) -> G1Projective {
     if scalar == 0 {
         return G1_INFINITY;
@@ -183,8 +196,14 @@ pub fn g1_mul_u64(point: &G1Projective, scalar: u64) -> G1Projective {
     let mut bit: u32 = 63 - scalar.leading_zeros();
     while bit > 0 {
         bit -= 1;
-        result = g1_double(&result);
-        if (scalar >> bit) & 1 == 1 {
+        result = double_loose(&result);
+        let add = (scalar >> bit) & 1 == 1;
+        if add || bit == 0 {
+            result.x = reduce_once(result.x.limbs);
+            result.y = reduce_once(result.y.limbs);
+            result.z = reduce_once(result.z.limbs);
+        }
+        if add {
             result = g1_add(&result, point);
         }
     }
