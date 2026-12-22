@@ -104,6 +104,12 @@ def check_bounds(p, n, bias):
         loose = max(loose, 6 * z)
         z = 3 * (4 * quad) + 2 * z
         loose = max(loose, 2 * z)
+    packed_x = 2 + 8 * 2
+    packed_y = 2 + 8 * 2
+    packed_z = 2 * 2
+    packed_d = 4 * 2
+    packed_e = 3 * 2
+    loose = max(loose, 2 * max(packed_x, packed_y, packed_z, packed_e), packed_d + packed_x)
     assert loose < bias
     assert (loose + 2) * 2**52 < 2**63
     high = 2 * bias * p

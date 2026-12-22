@@ -179,8 +179,20 @@ pub fn g2_mul_u64(point: &G2Projective, scalar: u64) -> G2Projective {
     let mut result = *point;
     let mut bit: u32 = 63 - scalar.leading_zeros();
     while bit > 0 {
+        let mut start = bit;
         bit -= 1;
-        result = g2_double(&result);
+        while bit > 0 && (scalar >> bit) & 1 == 0 {
+            bit -= 1;
+        }
+        #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+        if start - bit >= 6 {
+            result = crate::packed::doubles(&result, start - bit);
+            start = bit;
+        }
+        while start > bit {
+            result = g2_double(&result);
+            start -= 1;
+        }
         if (scalar >> bit) & 1 == 1 {
             result = g2_add(&result, point);
         }

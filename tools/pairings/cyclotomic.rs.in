@@ -1,10 +1,10 @@
 
 impl Wide {
-    fn select(self, other: Self, mask: u8) -> Self {
+    pub(crate) fn select(self, other: Self, mask: u8) -> Self {
         Self(core::array::from_fn(|i| unsafe { _mm512_mask_blend_epi64(mask, self.0[i], other.0[i]) }))
     }
 
-    fn reorder(self, indices: [i64; 8]) -> Self {
+    pub(crate) fn reorder(self, indices: [i64; 8]) -> Self {
         unsafe {
             let order = core::mem::transmute::<[i64; 8], __m512i>(indices);
             Self(self.0.map(|v| _mm512_permutexvar_epi64(order, v)))
