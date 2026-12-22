@@ -1,0 +1,69 @@
+# Quickstart
+
+One command builds the node and runs it. This page says what you need, what you will see, and where the tested ground ends.
+
+## What you need
+- An x86-64 machine running Linux. Not ARM, not macOS. Kernel 5.15 or newer; it was developed on a current kernel and older ones are untried.
+- Rust 1.85 or newer with cargo (https://rustup.rs), Python 3 (3.9 or newer), git. Nothing else is downloaded or installed: the node has no dependencies.
+- A local disk with ext4 or xfs for the data, 20 GB free to begin. An SSD, better NVMe.
+- 8 GB of memory to begin.
+- An internet connection that allows outgoing TCP and UDP. No port has to be opened.
+
+The CPU decides the speed, not whether it runs: the build uses what the CPU has. With AVX-512 (IFMA and VBMI) every fast path is used; with AVX2 only, slower portable code stands in; a CPU without BMI2 runs without the JIT (that case is covered by tests, not by such a machine).
+
+## The command
+```
+git clone https://github.com/BrianBland/sidewinder.git
+cd sidewinder
+./sidewinder check --network base-sepolia --datadir ~/sidewinder-data
+./sidewinder run --network base-sepolia --datadir ~/sidewinder-data
+```
+`check` looks at the machine and prints one line per thing it needs: `ok`, `warn` or `FAIL`, with what to do about it. `run` does the same check first and does not start while a `FAIL` stands.
+
+`run` then builds the node with cargo (a few minutes the first time, seconds after that), writes the genesis block of the chain into the data directory, finds peers on the public network and starts at block 1. Every block is executed and its state root, receipts and gas are compared with the block's header before the next one. Nothing is trusted but the genesis file in this repository, whose hash the node checks.
+
+Base Sepolia is the network to start with. For Base mainnet leave `--network` out or say `--network base-mainnet`, and use a different data directory: a directory belongs to one network.
+
+## What you will see
+First the check, then one line about the build, then every five seconds a line like this:
+```
+14:08:43  block 31,744  73,902,957 behind  3,947 blocks/s  198 Mgas/s  peers 16+0  memory 2.6 GB
+```
+Height, how far the highest block any peer has named is ahead, speed since the last line, peers (those that serve blocks, plus those that gossip new ones), and the memory the node holds. Everything the node itself prints goes to `sidewinder.log` in the data directory; `--raw` shows those lines on the terminal instead.
+
+- First minutes: peers answer within seconds. The early blocks of both chains are nearly empty and go by at thousands per second.
+- First hours: the blocks fill up and the rate falls with them. On the machine this was written on, Base Sepolia ran at about a thousand blocks per second around block 5 million; Base mainnet was down to a few dozen blocks per second before block 4 million, where its blocks are already heavy.
+- After that: not known. **Nobody has yet run a sync from genesis to the tip of either chain.** What has been seen is the first 5.6 million blocks of Base Sepolia (of 75 million) and the first 3.8 million of Base mainnet (of 74 million). At those rates Sepolia is a matter of days at best, and mainnet from genesis is not practical; for mainnet the way is a snapshot (below).
+- At the tip the node is meant to go on by itself: blocks arrive by gossip, and the line reads `at the tip` instead of `behind`. That is how the authors' node runs, which was started from a snapshot and caught up to the tip from there. It has not been watched at the end of a sync from genesis, because none has got there.
+
+Memory and disk grow with the chain's state. With 8 GB, the first 400,000 blocks of mainnet took 2.6 GB of memory and under 1 GB of disk. Mainnet's state today is another matter: 1.5 TB of disk and 64 GB of memory; `check` warns when the machine is short of that.
+
+## Stopping and starting again
+- Ctrl-C once: the node finishes the block it is on, writes its state and says `stopped cleanly at block N`. A second Ctrl-C kills it at once.
+- The same `run` command continues where it stopped.
+- If the node is killed or the machine loses power, the same command still continues: it goes back to the last state it wrote (about a hundred blocks when this was tried) and says which block that is.
+- Only one node can use a data directory; a second one is told so and stops.
+
+## Updating
+```
+git pull
+./sidewinder run --network base-sepolia --datadir ~/sidewinder-data
+```
+`run` rebuilds what changed. The format of the data directory is not frozen yet: after an update an old directory may have to be deleted and synced again.
+
+## Following from L1, starting from a snapshot
+- `--l1 URL --l1-beacon URL` (Base mainnet only) makes the node read Ethereum L1 itself, so that it knows which blocks are safe and finalized. It needs an L1 execution RPC and a beacon API. [NODE.md](NODE.md) describes it; it was not tried through this command, only through the flags underneath it.
+- If you have a reth database of Base, for example the snapshot Base publishes, the state can be imported from it instead of executing the whole chain: `./sidewinder import`, `./sidewinder frontier`, then `./sidewinder run --coil ... --overlay ... --roots ...`. The steps, and what they cost in disk and time, are in [NODE.md](NODE.md) under Snapshots.
+- Every flag of the node passes through `run` and wins over the defaults it chose from your machine; `./sidewinder run --help` lists the ones that matter and NODE.md the rest.
+
+## When it does not work
+- `FAIL io_uring`: the kernel or the container forbids it. On the host: `sysctl kernel.io_uring_disabled=0`. In Docker: `--security-opt seccomp=unconfined`. The store cannot work without io_uring.
+- `FAIL disk ... direct I/O`: the file system of the data directory refuses direct I/O. Put it on ext4 or xfs on a local disk.
+- `FAIL rust`: `rustup update stable`.
+- The build fails with a sentence about x86-64 Linux: that is the platform limit above.
+- No peers after a minute (`peers 0+0`): most likely outgoing UDP or TCP is blocked.
+- `killed before the state was written`: something killed the node, most often the kernel for lack of memory (`dmesg` says so). Start again; it continues from the last state on disk.
+- `STOPPED by the node itself`, with the reason after it. If the reason is a mismatch, the node executed a block and got a different result than the block's header; it does not go on past such a block. That is a bug in sidewinder: please report it with the last lines of `sidewinder.log`.
+- Anything else: `sidewinder.log` in the data directory has every line the node printed, and the terminal shows the last ones when it stops.
+
+This is experimental software, days old, and it has run on one machine in its authors' hands. It has followed Base mainnet since 19 December 2026. On 20 December it stopped twice at a block it could not reproduce, because of a bug in its store that is now fixed. [STATE.md](STATE.md) says what works and what does not.

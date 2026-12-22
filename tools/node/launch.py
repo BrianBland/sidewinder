@@ -37,7 +37,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
   import    turn the state in a reth database into a snapshot     (./sidewinder import --help)
   frontier  build the state-root frontier of a snapshot           (./sidewinder frontier --help)
 
-docs/NODE.md has the details."""
+docs/QUICKSTART.md is the short story, docs/NODE.md has the details."""
 
 
 def clamp(value, low, high):
