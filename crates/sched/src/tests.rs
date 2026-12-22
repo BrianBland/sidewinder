@@ -794,6 +794,23 @@ fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -
 }
 
 fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8]) -> Vec<u8> {
+    dynamic_fee_tx(nonce, max_fee, to, value, gas, data, &[])
+}
+
+fn listed_call_tx(nonce: u64, max_fee: U256, to: &Address, listed: &Address, slot: &U256) -> Vec<u8> {
+    let mut slots: Vec<u8> = Vec::new();
+    rlp::encode_bytes(&mut slots, &slot.to_be_bytes());
+    let mut entry: Vec<u8> = Vec::new();
+    rlp::encode_bytes(&mut entry, listed);
+    rlp::encode_list_header(&mut entry, slots.len());
+    entry.extend_from_slice(&slots);
+    let mut list: Vec<u8> = Vec::new();
+    rlp::encode_list_header(&mut list, entry.len());
+    list.extend_from_slice(&entry);
+    dynamic_fee_tx(nonce, max_fee, to, U256::ZERO, 400_000, &[], &list)
+}
+
+fn dynamic_fee_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8], list: &[u8]) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     rlp::encode_u64(&mut body, chainspec::BASE_MAINNET.chain_id);
     rlp::encode_u64(&mut body, nonce);
@@ -803,7 +820,8 @@ fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data:
     rlp::encode_bytes(&mut body, to);
     rlp::encode_be_trimmed(&mut body, &value.to_be_bytes());
     rlp::encode_bytes(&mut body, data);
-    rlp::encode_list_header(&mut body, 0);
+    rlp::encode_list_header(&mut body, list.len());
+    body.extend_from_slice(list);
     rlp::encode_u64(&mut body, 0);
     rlp::encode_u64(&mut body, 1);
     rlp::encode_u64(&mut body, 1);
@@ -2075,6 +2093,45 @@ fn the_code_of_a_contract_a_copy_could_not_enter_is_read_before_the_blocked_read
 }
 
 #[test]
+fn what_the_transactions_name_is_read_while_the_first_one_still_waits_for_its_sender() {
+    let (plain, proxy, target, one, other): (Address, Address, Address, Address, Address) =
+        ([0xd1; 20], [0xd2; 20], [0xd3; 20], [0xd4; 20], [0xd5; 20]);
+    let pointer = |to: &Address| {
+        let mut code = vec![0xef, 0x01, 0x00];
+        code.extend_from_slice(to);
+        code
+    };
+    let (plain_code, target_code) = (vec![0x60, 1, 0x50, 0x00], vec![0x60, 2, 0x50, 0x00]);
+    let contracts = [
+        (plain, plain_code.clone(), vec![]),
+        (proxy, pointer(&target), vec![]),
+        (target, target_code.clone(), vec![(6, 1)]),
+        (one, pointer(&other), vec![]),
+        (other, pointer(&one), vec![]),
+    ];
+    let mut stage = stage(&contracts, &[plain, proxy, one]);
+    let listed = listed_call_tx(1, word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee)), &plain, &target, &U256::from_u64(6));
+    stage.raws.push(listed);
+    stage.senders.push(stage.senders[1]);
+    let mut awaited: Vec<Vec<u8>> = stage.senders[2..4].iter().map(account_key).collect();
+    awaited.extend([plain, proxy, target, one, other].iter().map(account_key));
+    for code in [&plain_code, &pointer(&target), &target_code, &pointer(&other), &pointer(&one)] {
+        awaited.push(code_key(&keccak::keccak256(code)));
+    }
+    awaited.push(slot_key(&target, &U256::from_u64(6)));
+    let serial = serial_output(&stage);
+    for seed in 1..20 {
+        let parked = Parked::new();
+        parked.set_ahead(true);
+        let source = RefCell::new(JitterSource::new(&stage.state, seed));
+        source.borrow_mut().held = Some((account_key(&stage.senders[1]), awaited.clone()));
+        let output = play_ahead(&stage, &parked, &source, 1);
+        assert_eq!(output.receipts_root, serial.receipts_root);
+        assert!(source.into_inner().release.is_some(), "seed {seed}");
+    }
+}
+
+#[test]
 fn a_wrong_guess_leaves_no_write_log_or_value_behind() {
     let judge: Address = [0xe3; 20];
     let helper: Address = [0xe4; 20];
@@ -2176,7 +2233,9 @@ fn longest_streak(judge: Address, read: &[u8], right: &[u8], calls: &[Address], 
     parked.set_ahead(true);
     let slot = |number: u64| slot_key(&judge, &U256::from_u64(number));
     let mut jitter = JitterSource::new(&stage.state, 7);
-    jitter.held = Some((slot(0), vec![watched.clone()]));
+    let mut awaited: Vec<Vec<u8>> = (100..250).map(slot).collect();
+    awaited.push(watched.clone());
+    jitter.held = Some((slot(0), awaited));
     jitter.stuck.extend((100..250).map(slot));
     jitter.watched = Some(Streak::new(watched));
     let source = RefCell::new(jitter);

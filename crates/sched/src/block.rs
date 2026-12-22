@@ -81,6 +81,7 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     workers: usize,
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
+    parked.expect(source, block.transactions, block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
@@ -106,6 +107,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
     let parked = crew.base();
+    parked.expect(source, block.transactions, block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;

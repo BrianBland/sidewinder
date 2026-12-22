@@ -30,6 +30,7 @@ const WORKER_SPIN: u32 = 1 << 12;
 const SERVE_SPIN: u32 = 1 << 12;
 const AHEAD_SPIN: u32 = 1 << 9;
 pub(crate) const HINT_CREDIT: i64 = 2048;
+const FOLLOW_LIMIT: u32 = 4;
 const HINT_SLICE: usize = 4;
 
 pub enum Fetch<T> {
@@ -237,8 +238,11 @@ struct Images {
 }
 
 impl Images {
-    fn holds(&self, code_hash: &B256) -> bool {
-        self.young.contains_key(code_hash) || self.old.contains_key(code_hash)
+    fn peek(&self, code_hash: &B256) -> Option<&Arc<FrozenCode>> {
+        match self.young.get(code_hash) {
+            Some(image) => Some(image),
+            None => self.old.get(code_hash),
+        }
     }
 
     fn get(&mut self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
@@ -590,19 +594,32 @@ impl Parked {
         self.foretell(&value);
     }
 
-    fn foretell(&self, value: &Value) {
-        let code_hash = match value {
-            Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => Some(info.code_hash),
-            _ => None,
-        };
-        if let Some(code_hash) = code_hash {
-            if locked(&self.images).holds(&code_hash) {
-                return;
+    fn follow_up(&self, value: &Value) -> Option<Key> {
+        match value {
+            Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => {
+                match locked(&self.images).peek(&info.code_hash) {
+                    Some(image) => image.delegation_target().map(Key::Account),
+                    None => Some(Key::Code(info.code_hash)),
+                }
             }
-            let key = Key::Code(code_hash);
+            Value::Code(Some(code)) => evm::delegation_of(code.as_slice()).map(Key::Account),
+            _ => None,
+        }
+    }
+
+    fn foretell(&self, value: &Value) {
+        let mut next = self.follow_up(value);
+        let mut hops: u32 = 0;
+        while let Some(key) = next {
+            next = None;
+            hops += 1;
             let shard = shard_of_key(&key);
             let mut cells = locked(&self.shards[shard]);
-            match cells.resolve(shard, &key) {
+            match cells.look(&key) {
+                Look::Absent => {}
+                _ => return,
+            }
+            match cells.consult(shard, &key) {
                 Look::Absent => {
                     let _ = self.suggest(&mut cells, key);
                 }
@@ -611,7 +628,75 @@ impl Parked {
                         self.chill(&mut cells, &key);
                     }
                 }
-                _ => {}
+                Look::Found(value) => {
+                    drop(cells);
+                    if hops < FOLLOW_LIMIT {
+                        next = self.follow_up(&value);
+                    }
+                }
+                Look::Waiting => {}
+            }
+        }
+    }
+
+    pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Option<&[Address]>) {
+        if !self.ahead() {
+            return;
+        }
+        let mut source = source.borrow_mut();
+        let mut index: usize = 0;
+        while index < transactions.len() {
+            match senders {
+                Some(senders) => self.request(&mut *source, Key::Account(senders[index])),
+                None => {}
+            }
+            match types::decode(transactions[index]) {
+                Ok(tx) => {
+                    match tx.to {
+                        Some(to) => self.request(&mut *source, Key::Account(to)),
+                        None => {}
+                    }
+                    let mut listed = tx.access_list();
+                    while let Some(entry) = listed.next() {
+                        self.request(&mut *source, Key::Account(entry.address));
+                        let mut slot: usize = 0;
+                        while slot < entry.storage_key_count() {
+                            self.request(&mut *source, Key::Slot(entry.address, U256::from_be_bytes(&entry.storage_key(slot)).0));
+                            slot += 1;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            index += 1;
+        }
+        let _ = source.progress(false);
+    }
+
+    fn request<S: Source>(&self, source: &mut S, key: Key) {
+        let mut next = Some(key);
+        let mut hops: u32 = 0;
+        while let Some(key) = next {
+            next = None;
+            hops += 1;
+            let shard = shard_of_key(&key);
+            match locked(&self.shards[shard]).look(&key) {
+                Look::Absent => {}
+                _ => return,
+            }
+            match fetch(source, &key) {
+                Fetch::Ready(value) => {
+                    if hops < FOLLOW_LIMIT {
+                        next = self.follow_up(&value);
+                    }
+                    self.fill(&key, value);
+                }
+                Fetch::Pending(_) => {
+                    let mut cells = locked(&self.shards[shard]);
+                    if self.suggest(&mut cells, key) {
+                        self.chill(&mut cells, &key);
+                    }
+                }
             }
         }
     }

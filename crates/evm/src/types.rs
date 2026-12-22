@@ -103,6 +103,10 @@ impl FrozenCode {
     pub fn bytes(&self) -> usize {
         self.padded.len() * 2
     }
+
+    pub fn delegation_target(&self) -> Option<Address> {
+        delegation_of(&self.padded[0..self.len])
+    }
 }
 
 fn thawed(analysis: &Option<Analysis>) -> OnceCell<Analysis> {
@@ -195,20 +199,17 @@ impl Bytecode {
     }
 
     pub fn delegation_target(&self) -> Option<Address> {
-        if self.len != DELEGATION_LEN {
-            return None;
-        }
-        if self.padded[0] != 0xef || self.padded[1] != 0x01 || self.padded[2] != 0x00 {
-            return None;
-        }
-        let mut target = [0u8; 20];
-        let mut index: usize = 0;
-        while index < 20 {
-            target[index] = self.padded[3 + index];
-            index += 1;
-        }
-        Some(target)
+        delegation_of(&self.padded[0..self.len])
     }
+}
+
+pub fn delegation_of(code: &[u8]) -> Option<Address> {
+    if code.len() != DELEGATION_LEN || code[0] != 0xef || code[1] != 0x01 || code[2] != 0x00 {
+        return None;
+    }
+    let mut target = [0u8; 20];
+    target.copy_from_slice(&code[3..DELEGATION_LEN]);
+    Some(target)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
