@@ -19,6 +19,17 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use u256::U256;
 
+pub struct Wait {
+    pub patience: u32,
+    pub nanos: u64,
+}
+
+impl Wait {
+    pub fn patient() -> Wait {
+        Wait { patience: u32::MAX, nanos: 0 }
+    }
+}
+
 pub trait StateReader {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>>;
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256>;
@@ -34,11 +45,14 @@ pub trait StateReader {
     fn probing(&self) -> bool {
         false
     }
-    fn account_within(&self, address: &Address, _patience: &mut u32) -> Option<Option<AccountInfo>> {
+    fn account_within(&self, address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
         self.account(address)
     }
-    fn storage_within(&self, address: &Address, slot: &U256, _patience: &mut u32) -> Option<U256> {
+    fn storage_within(&self, address: &Address, slot: &U256, _wait: &mut Wait) -> Option<U256> {
         self.storage(address, slot)
+    }
+    fn code_within(&self, code_hash: &B256, _wait: &mut Wait) -> Option<Vec<u8>> {
+        self.code(code_hash)
     }
     fn image(&self, _code_hash: &B256) -> Option<Arc<FrozenCode>> {
         None
@@ -210,6 +224,7 @@ pub fn load_code<S: StateReader>(
     cache: &mut HashMap<B256, Rc<Bytecode>>,
     empty: &Rc<Bytecode>,
     code_hash: &B256,
+    wait: &mut Wait,
 ) -> Option<Rc<Bytecode>> {
     if *code_hash == KECCAK_EMPTY {
         return Some(Rc::clone(empty));
@@ -230,7 +245,7 @@ pub fn load_code<S: StateReader>(
         }
         None => {}
     }
-    match base.code(code_hash) {
+    match base.code_within(code_hash, wait) {
         Some(bytes) => {
             let code = Rc::new(Bytecode::new(bytes.as_slice()));
             cache.insert(*code_hash, Rc::clone(&code));
@@ -252,7 +267,7 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
     }
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        match load_code(self.base, &mut self.codes, &self.empty, code_hash) {
+        match load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut Wait::patient()) {
             Some(code) => code,
             None => {
                 self.missing += 1;

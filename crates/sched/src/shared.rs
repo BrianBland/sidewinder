@@ -30,6 +30,7 @@ use crate::memory::Location;
 use crate::memory::Shard;
 use crate::state::load_code;
 use crate::state::StateReader;
+use crate::state::Wait;
 
 pub const SHARD_COUNT: usize = 64;
 
@@ -97,12 +98,12 @@ impl Memory {
         Memory { shards, cleared: AtomicU32::new(0), codes: Mutex::new(Vec::new()) }
     }
 
-    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, patience: &mut u32) -> AccountResolution {
+    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, wait: &mut Wait) -> AccountResolution {
         let view = {
             let shard = locked(&self.shards[shard_of(address)]);
             shard.account(address, tx)
         };
-        let (known, missing) = match base.account_within(address, patience) {
+        let (known, missing) = match base.account_within(address, wait) {
             Some(found) => (found, false),
             None => (None, true),
         };
@@ -123,7 +124,7 @@ impl Memory {
         }
     }
 
-    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, patience: &mut u32) -> SlotResolution {
+    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, wait: &mut Wait) -> SlotResolution {
         let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
         let view = {
             let shard = locked(&self.shards[shard_of(address)]);
@@ -131,7 +132,7 @@ impl Memory {
         };
         match view.value {
             Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false },
-            None => match base.storage_within(address, key, patience) {
+            None => match base.storage_within(address, key, wait) {
                 Some(value) => SlotResolution {
                     value: value.add(view.delta),
                     blocker: view.blocker,
@@ -273,7 +274,7 @@ impl Memory {
     }
 
     pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check {
-        let mut unbounded = u32::MAX;
+        let mut unbounded = Wait::patient();
         let mut index: usize = 0;
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
@@ -363,7 +364,8 @@ pub struct View<'a, S> {
     codes: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
     pub missing: u32,
-    pub patience: u32,
+    pub wait: Wait,
+    stalled: u64,
     pub hits: Vec<Hit>,
     wanted: Vec<(Address, Option<U256>)>,
     ahead: bool,
@@ -380,7 +382,8 @@ impl<'a, S: StateReader> View<'a, S> {
             codes: HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
             missing: 0,
-            patience: u32::MAX,
+            wait: Wait::patient(),
+            stalled: 0,
             hits: Vec::new(),
             wanted: Vec::new(),
             ahead: false,
@@ -396,10 +399,18 @@ impl<'a, S: StateReader> View<'a, S> {
     pub fn begin(&mut self, tx: u32) {
         self.tx = tx;
         self.missing = 0;
-        self.patience = self.base.patience();
+        self.wait = Wait { patience: self.base.patience(), nanos: 0 };
+        self.stalled = 0;
         self.hits.clear();
         self.wanted.clear();
         self.ahead = self.base.ahead();
+    }
+
+    fn end_stall(&mut self) {
+        if self.stalled != 0 {
+            self.wait.nanos += sys::time::monotonic_nanos() - self.stalled;
+            self.stalled = 0;
+        }
     }
 
     pub fn wanted(&self) -> usize {
@@ -451,7 +462,8 @@ impl<'a, S: StateReader> View<'a, S> {
 
 impl<'a, S: StateReader> Database for View<'a, S> {
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
-        let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.patience);
+        self.end_stall();
+        let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.wait);
         if resolved.missing {
             self.missing += 1;
             self.wanted.push((*address, None));
@@ -468,7 +480,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        match load_code(self.base, &mut self.codes, &self.empty, code_hash) {
+        match load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut self.wait) {
             Some(code) => return code,
             None => {}
         }
@@ -486,7 +498,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
-        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.patience);
+        self.end_stall();
+        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.wait);
         if resolved.missing {
             self.missing += 1;
             self.wanted.push((*address, Some(*slot)));
@@ -530,6 +543,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         match self.base.stalls(address, slot) {
             Some(ticket) => {
                 self.ticket = ticket;
+                self.stalled = sys::time::monotonic_nanos();
                 self.blocked = Some((*address, slot.copied()));
                 true
             }

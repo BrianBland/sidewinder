@@ -23,6 +23,7 @@ use crate::engine::Serve;
 use crate::shared::locked;
 use crate::shared::shard_of;
 use crate::state::StateReader;
+use crate::state::Wait;
 
 const PARK_SHARDS: usize = 64;
 const WORKER_SPIN: u32 = 1 << 12;
@@ -634,11 +635,10 @@ impl Parked {
     }
 
     fn get_until(&self, key: Key, stale: Option<(&AtomicU64, u64)>) -> Option<Value> {
-        let mut unbounded = u32::MAX;
-        self.get_within(key, stale, &mut unbounded)
+        self.get_within(key, stale, &mut Wait::patient())
     }
 
-    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, patience: &mut u32) -> Option<Value> {
+    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
@@ -663,15 +663,17 @@ impl Parked {
             return None;
         }
         let mut counted = false;
-        if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
+        if cells.deferred.contains(&key) && self.hasten(&mut wait.patience, &mut counted) {
             return None;
         }
         self.parks.fetch_add(1, Ordering::Relaxed);
         let seen = self.fills[shard].load(Ordering::Acquire);
         drop(cells);
         let began = sys::time::monotonic_nanos();
-        let out = self.wait_parked(key, shard, stale, patience, counted, seen);
-        self.park_nanos.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
+        let out = self.wait_parked(key, shard, stale, &mut wait.patience, counted, seen);
+        let spent = sys::time::monotonic_nanos() - began;
+        wait.nanos += spent;
+        self.park_nanos.fetch_add(spent, Ordering::Relaxed);
         out
     }
 
@@ -952,15 +954,25 @@ impl StateReader for Parked {
         self.probing.load(Ordering::Acquire)
     }
 
-    fn account_within(&self, address: &Address, patience: &mut u32) -> Option<Option<AccountInfo>> {
-        match self.get_within(Key::Account(*address), None, patience) {
+    fn code_within(&self, code_hash: &B256, wait: &mut Wait) -> Option<Vec<u8>> {
+        let mut whole = Wait::patient();
+        let found = self.get_within(Key::Code(*code_hash), None, &mut whole);
+        wait.nanos += whole.nanos;
+        match found {
+            Some(Value::Code(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn account_within(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>> {
+        match self.get_within(Key::Account(*address), None, wait) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn storage_within(&self, address: &Address, slot: &U256, patience: &mut u32) -> Option<U256> {
-        match self.get_within(Key::Slot(*address, slot.0), None, patience) {
+    fn storage_within(&self, address: &Address, slot: &U256, wait: &mut Wait) -> Option<U256> {
+        match self.get_within(Key::Slot(*address, slot.0), None, wait) {
             Some(Value::Slot(value)) => value,
             _ => None,
         }

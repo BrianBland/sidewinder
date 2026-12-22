@@ -1386,6 +1386,16 @@ fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
 }
 
 #[test]
+fn the_longest_attempt_reports_the_part_of_its_time_spent_waiting() {
+    for ahead in [false, true] {
+        let report = chase(4, 100, ahead);
+        assert_eq!(report.executions, 1);
+        assert!(report.longest_wait_nanos > 0);
+        assert!(report.longest_wait_nanos <= report.longest_nanos);
+    }
+}
+
+#[test]
 fn a_pointer_chase_with_a_copy_running_ahead_executes_once_and_ignores_patience() {
     let report = chase(4, 0, true);
     assert_eq!(report.rounds, 0);
