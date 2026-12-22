@@ -205,6 +205,15 @@ def closure(names):
     return sorted(seen)
 
 
+def settle(path, text):
+    if os.path.exists(path) and open(path).read() == text:
+        return
+    temporary = "%s.%d" % (path, os.getpid())
+    with open(temporary, "w") as out:
+        out.write(text)
+    os.replace(temporary, path)
+
+
 def build_driver():
     members = closure(["executor", "native", "sched"])
     os.makedirs(WORK, exist_ok=True)
@@ -215,7 +224,7 @@ def build_driver():
                  'path = "%s"' % (os.environ["SW_EVM_SRC"] if name == "evm" and "SW_EVM_SRC" in os.environ else os.path.join(CRATES, name, "src", "lib.rs")), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
-        open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+        settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")
     directory = os.path.join(WORK, "replay_driver")
     os.makedirs(directory, exist_ok=True)
     lines = ["[package]", 'name = "replay_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
@@ -223,11 +232,11 @@ def build_driver():
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
               for dep in ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native", "sched"]]
-    open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",
                  "[profile.release]", "overflow-checks = true", ""]
-    open(os.path.join(WORK, "Cargo.toml"), "w").write("\n".join(workspace))
+    settle(os.path.join(WORK, "Cargo.toml"), "\n".join(workspace))
     env = dict(os.environ)
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
