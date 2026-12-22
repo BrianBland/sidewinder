@@ -61,7 +61,7 @@ mod tests;
 mod vectors;
 
 pub use analysis::{Analysis, GAS_MASK as BLOCK_GAS_MASK, GROWTH_SHIFT as BLOCK_GROWTH_SHIFT, HEIGHT_MASK as BLOCK_HEIGHT_MASK, REQUIRED_SHIFT as BLOCK_REQUIRED_SHIFT};
-pub use branch::dead_end;
+pub use branch::dead_end_reach;
 pub use auth::{apply_authorization, authorization_digest, AuthOutcome, Authorization, RecoverAuthority};
 pub use db::{DbAccount, InMemoryDb};
 pub use desk::{Desk, Served};

@@ -10,5 +10,4 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-pub use pool::Scratch;
-pub use trace::{compile, stubs, Joints, Plan, Stubs, Trace};
+pub use trace::{compile, stubs, Joints, Plan, Scratch, Stubs};

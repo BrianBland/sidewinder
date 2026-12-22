@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Barrier;
 
 use evm::{
@@ -81,7 +81,7 @@ fn a_product_by_zero_divided_by_zero_is_zero() {
 
 #[test]
 fn a_full_engine_gives_up_on_each_block_once() {
-    let engine: &'static Engine = Box::leak(Box::new(Engine::new(192 << 10, 12).unwrap()));
+    let engine: &'static Engine = Box::leak(Box::new(Engine::new(112 << 10, 12).unwrap()));
     let round = || {
         for seed in 0..120u64 {
             agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
@@ -145,7 +145,7 @@ fn a_helper_thread_does_the_compiling() {
 
 #[test]
 fn a_full_engine_hands_its_best_traces_to_a_fresh_one() {
-    let tally = work_until(helped(1 << 20, 2), 400, |tally| tally.swaps >= 6 && tally.wakes >= 1000);
+    let tally = work_until(helped(512 << 10, 2), 400, |tally| tally.swaps >= 6 && tally.wakes >= 1000);
     assert!(tally.kept > 0 && tally.crowded == 0, "{tally:?}");
 }
 
@@ -304,7 +304,8 @@ impl NativeSet for Blueprint {
 
     fn ready(&self, script: &Script, _cell: u32) -> u32 {
         let first = script.blocks.count() as u32 + 1;
-        let heat = vec![100; first as usize + 8];
+        let heat: Vec<AtomicU16> = (0..first + 8).map(|_| AtomicU16::new(100)).collect();
+        let mut scratch = Scratch::default();
         let (_, stubs) = jit::stubs(1 << 20);
         *self.0.borrow_mut() = (0..script.blocks.count() as u32).map(|block| {
             let plan = Plan {
@@ -313,14 +314,17 @@ impl NativeSet for Blueprint {
                 blocks: script.blocks,
                 clz: script.clz,
                 heat: heat.as_slice(),
+                counted: u16::MAX,
+                fates: &[],
                 stubs,
                 cells: 1 << 21,
                 doors: 1 << 22,
                 origin: 1 << 23,
                 facts: FACTS,
+                made: &|_| false,
             };
-            let trace = jit::compile(&plan, &mut Joints { first, room: 8, made: Vec::new() }, script.blocks.start_of(block).unwrap(), &mut Scratch::default()).unwrap();
-            (trace.follow, trace.ops)
+            let ops = jit::compile(&plan, &mut Joints { first, room: 8, made: Vec::new() }, script.blocks.start_of(block).unwrap(), &mut scratch).unwrap();
+            (scratch.follow.clone(), ops)
         }).collect();
         0
     }

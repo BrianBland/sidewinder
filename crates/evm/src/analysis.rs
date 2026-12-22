@@ -24,6 +24,11 @@ impl Analysis {
         self.starts.iter().zip(&self.ranks).map(|(starts, before)| (*starts, *before))
     }
 
+    #[inline(always)]
+    pub fn starts(&self, pc: usize) -> bool {
+        self.starts.get(pc >> 6).is_some_and(|word| (word >> (pc & 63)) & 1 != 0)
+    }
+
     #[inline]
     pub fn rank(&self, pc: usize) -> Option<u32> {
         let word = *self.starts.get(pc >> 6)?;

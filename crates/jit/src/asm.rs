@@ -55,10 +55,18 @@ pub struct Fixup {
     pub goal: Goal,
 }
 
-#[derive(Default)]
 pub struct Code {
-    pub bytes: Vec<u8>,
+    buffer: Box<[u8; ROOM + 16]>,
+    end: usize,
     pub fixups: Vec<Fixup>,
+}
+
+const ROOM: usize = 1 << 18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spot {
+    pub base: u8,
+    pub disp: i32,
 }
 
 impl At {
@@ -85,47 +93,79 @@ pub fn small(value: u64) -> bool {
 
 impl Code {
     pub fn new() -> Code {
-        Code::default()
+        Code { buffer: crate::pool::boxed(0), end: 0, fixups: Vec::new() }
     }
 
-    pub fn reuse(&mut self) -> Code {
-        let mut code = core::mem::take(self);
-        code.bytes.clear();
-        code.fixups.clear();
-        code
+    pub fn clear(&mut self) {
+        self.end = 0;
+        self.fixups.clear();
     }
 
+    pub fn burst(&self) -> bool {
+        self.end > ROOM
+    }
+
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.end
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buffer[..self.end.min(ROOM)]
     }
 
     fn byte(&mut self, value: u8) {
-        self.bytes.push(value);
+        self.put(value as u64, 1);
     }
 
     fn word(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.put(value as u64, 4);
     }
 
     fn goal(&mut self, goal: Goal) {
-        self.fixups.push(Fixup { at: self.bytes.len(), goal });
+        self.fixups.push(Fixup { at: self.end, goal });
         self.word(0);
     }
 
     pub fn patch(&mut self, at: usize, value: u32) {
-        let bytes = value.to_le_bytes();
-        let mut index: usize = 0;
-        while index < 4 {
-            self.bytes[at + index] = bytes[index];
-            index += 1;
-        }
+        self.buffer[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     #[inline(always)]
     fn put(&mut self, bits: u64, len: usize) {
-        let end = self.bytes.len() + len;
-        self.bytes.extend_from_slice(&bits.to_le_bytes());
-        self.bytes.truncate(end);
+        if let Some(room) = self.buffer[self.end & (ROOM - 1)..].first_chunk_mut::<8>() {
+            *room = bits.to_le_bytes();
+        }
+        self.end += len;
+    }
+
+    #[inline(always)]
+    fn with_spot(&mut self, op: u64, reg: u8, spot: Spot) {
+        let near = (spot.disp as i8 as i32 == spot.disp) as usize;
+        let rex = 0x48 | (reg >> 3) << 2 | spot.base >> 3;
+        let field = (0x80 >> near) | (reg & 7) << 3 | (spot.base & 7);
+        self.put(rex as u64 | op << 8 | (field as u64) << 16 | (spot.disp as u32 as u64) << 24, 7 - 3 * near);
+    }
+
+    #[inline(always)]
+    pub fn load_spot(&mut self, to: u8, spot: Spot) {
+        self.with_spot(0x8b, to, spot);
+    }
+
+    #[inline(always)]
+    pub fn store_spot(&mut self, spot: Spot, from: u8) {
+        self.with_spot(0x89, from, spot);
+    }
+
+    #[inline(always)]
+    pub fn alu_spot(&mut self, op: u8, to: u8, spot: Spot) {
+        self.with_spot(op as u64 * 8 + 3, to, spot);
+    }
+
+    #[inline(always)]
+    pub fn set_spot(&mut self, spot: Spot, value: i32) {
+        self.with_spot(0xc7, 0, spot);
+        self.put(value as u32 as u64, 4);
     }
 
     #[inline(always)]
@@ -172,6 +212,7 @@ impl Code {
         }
     }
 
+    #[inline(always)]
     pub fn mov(&mut self, to: u8, from: u8) {
         if to != from {
             self.with_reg(8, 0x8b, 1, to, from);
@@ -245,12 +286,12 @@ impl Code {
     }
 
     pub fn call(&mut self, goal: Goal) {
-        self.fixups.push(Fixup { at: self.bytes.len() + 1, goal });
+        self.fixups.push(Fixup { at: self.end + 1, goal });
         self.put(0xe8, 5);
     }
 
     pub fn raw(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.put(value, 8);
     }
 
     pub fn lea(&mut self, to: u8, at: At) {
@@ -276,7 +317,7 @@ impl Code {
 
     pub fn alu_set_wide(&mut self, op: u8, to: u8, value: u32) -> usize {
         self.with_reg(8, 0x81, 1, op, to);
-        let at = self.bytes.len();
+        let at = self.end;
         self.word(value);
         at
     }
@@ -399,12 +440,12 @@ impl Code {
     }
 
     pub fn branch(&mut self, condition: u8, goal: Goal) {
-        self.fixups.push(Fixup { at: self.bytes.len() + 2, goal });
+        self.fixups.push(Fixup { at: self.end + 2, goal });
         self.put(0x800f | (condition as u64) << 8, 6);
     }
 
     pub fn jump(&mut self, goal: Goal) {
-        self.fixups.push(Fixup { at: self.bytes.len() + 1, goal });
+        self.fixups.push(Fixup { at: self.end + 1, goal });
         self.put(0xe9, 5);
     }
 
@@ -438,14 +479,6 @@ impl Code {
         self.byte(0xc3);
     }
 
-    pub fn append(&mut self, other: Code) {
-        let shift = self.bytes.len();
-        self.bytes.extend_from_slice(other.bytes.as_slice());
-        for fixup in other.fixups {
-            self.fixups.push(Fixup { at: fixup.at + shift, goal: fixup.goal });
-        }
-    }
-
     pub fn aim(&mut self, jump: usize, goal: Goal) {
         for fixup in self.fixups.iter_mut() {
             if fixup.at == jump + 1 {
@@ -455,18 +488,19 @@ impl Code {
     }
 
     pub fn align(&mut self, to: usize) {
-        while self.bytes.len() % to != 0 {
+        while self.end % to != 0 {
             self.byte(0xcc);
         }
     }
 }
 
-pub fn link(hot: &Code, cold: &Code, origin: u64) -> Vec<u8> {
-    let split = hot.bytes.len().next_multiple_of(16);
-    let mut bytes: Vec<u8> = Vec::with_capacity(split + cold.bytes.len());
-    bytes.extend_from_slice(hot.bytes.as_slice());
-    bytes.resize(split, 0xcc);
-    bytes.extend_from_slice(cold.bytes.as_slice());
+pub fn link(hot: &Code, cold: &Code, origin: u64, bytes: &mut Vec<u8>) {
+    let start = bytes.len();
+    let split = hot.end.next_multiple_of(16);
+    bytes.reserve(split + cold.end);
+    bytes.extend_from_slice(hot.bytes());
+    bytes.resize(start + split, 0xcc);
+    bytes.extend_from_slice(cold.bytes());
     for (fixups, base) in [(&hot.fixups, 0usize), (&cold.fixups, split)] {
         for fixup in fixups.iter() {
             let at = base + fixup.at;
@@ -477,8 +511,7 @@ pub fn link(hot: &Code, cold: &Code, origin: u64) -> Vec<u8> {
                 Goal::Fixed(offset) => offset,
             };
             let distance = (target.wrapping_sub(next) as u32).to_le_bytes();
-            bytes[at..at + 4].copy_from_slice(distance.as_slice());
+            bytes[start + at..start + at + 4].copy_from_slice(distance.as_slice());
         }
     }
-    bytes
 }

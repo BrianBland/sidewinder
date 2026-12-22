@@ -2,7 +2,7 @@ use crate::asm::{
     small, At, ABOVE, ABOVE_EQUAL, ADC, ADD, AND, BELOW, BELOW_EQUAL, CMP, EQUAL, LESS, NOT_EQUAL, OR, R15, RAX, RDX, SAR, SBB, SHL, SHR,
     SUB, XOR,
 };
-use crate::pool::{width, Kind, Place, Pool, Word, ZERO};
+use crate::pool::{width, Id, Place, Pool, Word, ZERO};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carry {
@@ -253,7 +253,7 @@ impl Pool {
     }
 
     pub fn is_zero_word(&mut self, word: Word) -> Word {
-        if let Kind::Flag(condition) = self.limb(word[0]).kind {
+        if let Some(condition) = self.limb(word[0]).condition() {
             if self.limb(word[0]).refs == 1 {
                 self.flag = ZERO;
                 return self.raise(opposite(condition));
@@ -344,7 +344,7 @@ impl Pool {
         out
     }
 
-    fn funnel(&mut self, high: u32, low: u32, up: u32, high_last: bool, low_last: bool) -> u32 {
+    fn funnel(&mut self, high: Id, low: Id, up: u32, high_last: bool, low_last: bool) -> Id {
         let down = 64 - up;
         if let (Some(x), Some(y)) = (self.value(high), self.value(low)) {
             return self.constant((x << up) | (y >> down));
@@ -510,7 +510,7 @@ impl Pool {
         out
     }
 
-    fn times(&mut self, high: u8, low: u8, by: u32) {
+    fn times(&mut self, high: u8, low: u8, by: Id) {
         match self.place(by) {
             Place::Reg(reg) => self.code.mulx(high, low, reg),
             Place::At(at) => self.code.mulx_at(high, low, at),

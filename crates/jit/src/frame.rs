@@ -64,6 +64,7 @@ pub const HELP_BALANCE: usize = 23;
 pub const HELP_CODE_SIZE: usize = 24;
 pub const HELP_CODE_HASH: usize = 25;
 pub const HELP_LOG: usize = 26;
+pub const HELP_LOG_LAST: usize = 30;
 pub const HELP_INPUT_WORD: usize = 31;
 pub const HELP_GROW: usize = 32;
 pub const HELP_DIV_BY: usize = 33;

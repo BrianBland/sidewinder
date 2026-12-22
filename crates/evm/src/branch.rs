@@ -88,21 +88,51 @@ pub fn guess(code: u64, pc: usize, padded: &[u8], len: usize, target: usize, fal
 }
 
 pub fn dead_end(padded: &[u8], len: usize, start: usize) -> bool {
+    dead_end_reach(padded, len, start).is_some()
+}
+
+pub fn effect(op: u8) -> (u32, u32) {
+    match op {
+        0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d | 0x20 => (2, 1),
+        0x08 | 0x09 => (3, 1),
+        0x15 | 0x19 | 0x1e | 0x31 | 0x35 | 0x3b | 0x3f | 0x40 | 0x49 | 0x51 | 0x54 | 0x5c => (1, 1),
+        0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x48 | 0x4a | 0x58..=0x5a | 0x5f..=0x7f => (0, 1),
+        0x37 | 0x39 | 0x3e | 0x5e => (3, 0),
+        0x3c => (4, 0),
+        0x50 | 0x56 | 0xff => (1, 0),
+        0x52 | 0x53 | 0x55 | 0x57 | 0x5d | 0xf3 | 0xfd => (2, 0),
+        0x80..=0x8f => (op as u32 - 0x7f, op as u32 - 0x7e),
+        0x90..=0x9f => (op as u32 - 0x8e, op as u32 - 0x8e),
+        0xa0..=0xa4 => (op as u32 - 0x9e, 0),
+        0xf0 => (3, 1),
+        0xf1 | 0xf2 => (7, 1),
+        0xf4 | 0xfa => (6, 1),
+        0xf5 => (4, 1),
+        _ => (0, 0),
+    }
+}
+
+pub fn dead_end_reach(padded: &[u8], len: usize, start: usize) -> Option<u32> {
     let mut pc = start;
+    let mut below: u32 = 0;
+    let mut height: u32 = 0;
     let mut top: Option<usize> = None;
     let mut scanned: usize = 0;
     while scanned < SCAN_LIMIT && pc < len {
         scanned += 1;
         let op = padded[pc];
+        let (pops, pushes) = effect(op);
+        below += pops.saturating_sub(height);
+        height = height.saturating_sub(pops) + pushes;
         match op {
-            0xfd | 0xfe => return true,
-            0x00 | 0x55 | 0x57 | 0x5d | 0xf0..=0xf5 | 0xfa | 0xff => return false,
+            0xfd | 0xfe => return Some(below),
+            0x00 | 0x55 | 0x57 | 0x5d | 0xf0..=0xf5 | 0xfa | 0xff => return None,
             0x56 => match top {
                 Some(target) => {
                     pc = target;
                     top = None;
                 }
-                None => return false,
+                None => return None,
             },
             0x5b => pc += 1,
             0x60..=0x7f => {
@@ -116,7 +146,7 @@ pub fn dead_end(padded: &[u8], len: usize, start: usize) -> bool {
             }
         }
     }
-    false
+    None
 }
 
 fn small_push(padded: &[u8], at: usize, count: usize) -> Option<usize> {

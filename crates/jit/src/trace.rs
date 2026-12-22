@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+
 use evm::Analysis;
 
 use crate::arith::opposite;
@@ -7,9 +9,10 @@ use crate::asm::{
 };
 use crate::frame::*;
 use crate::loops::Header;
-use crate::pool::{Home, Kind, Place, Pool, Scratch, Word, POOL, ZERO};
+use crate::pool::{Id, Place, Pool, Word, POOL, ZERO};
 
 const MOST_OPS: usize = 600;
+const LEAST_OPS: usize = 1;
 const MOST_CODE: usize = 24 << 10;
 const MOST_LIMBS: usize = 6000;
 const REPEATS: usize = 12;
@@ -36,12 +39,11 @@ pub struct Joints {
 
 impl Joints {
     pub fn cell(&mut self, pc: usize) -> u32 {
-        let mut index: usize = 0;
-        while index < self.made.len() {
-            if self.made[index] == pc as u32 {
-                return self.first + index as u32;
+        for (at, some) in self.made.chunks(16).enumerate() {
+            if some.iter().fold(false, |hit, known| hit | (*known == pc as u32)) {
+                let place = some.iter().position(|known| *known == pc as u32).unwrap_or(0);
+                return self.first + (at * 16 + place) as u32;
             }
-            index += 1;
         }
         if self.made.len() as u32 >= self.room {
             return 0;
@@ -56,19 +58,15 @@ pub struct Plan<'a> {
     pub len: usize,
     pub blocks: &'a Analysis,
     pub clz: bool,
-    pub heat: &'a [u16],
+    pub heat: &'a [AtomicU16],
+    pub counted: u16,
+    pub fates: &'a [AtomicU8],
     pub stubs: Stubs,
     pub cells: u64,
     pub doors: u64,
     pub origin: u64,
     pub facts: Facts,
-}
-
-pub struct Trace {
-    pub bytes: Vec<u8>,
-    pub follow: Vec<u32>,
-    pub passed: Vec<u32>,
-    pub ops: usize,
+    pub made: &'a dyn Fn(u32) -> bool,
 }
 
 struct Opened {
@@ -77,33 +75,79 @@ struct Opened {
     shape: u64,
 }
 
-struct Body {
-    pool: Pool,
+struct Draft {
     cold: Code,
+    opened: Vec<Opened>,
     follow: Vec<u32>,
     passed: Vec<u32>,
-    ops: usize,
+}
+
+pub struct Scratch {
+    pool: Pool,
+    hot: Code,
+    drafts: [Draft; 2],
+    counters: Vec<(i32, Word)>,
+    pub bytes: Vec<u8>,
+    pub follow: Vec<u32>,
+    pub passed: Vec<u32>,
+}
+
+impl Default for Draft {
+    fn default() -> Draft {
+        Draft { cold: Code::new(), opened: Vec::new(), follow: Vec::new(), passed: Vec::new() }
+    }
+}
+
+impl Default for Scratch {
+    fn default() -> Scratch {
+        Scratch {
+            pool: Pool::new(),
+            hot: Code::new(),
+            drafts: [Draft::default(), Draft::default()],
+            counters: Vec::new(),
+            bytes: Vec::new(),
+            follow: Vec::new(),
+            passed: Vec::new(),
+        }
+    }
 }
 
 struct Builder<'a> {
     plan: &'a Plan<'a>,
     joints: &'a mut Joints,
-    pool: Pool,
-    cold: Code,
+    pool: &'a mut Pool,
+    cold: &'a mut Code,
     start: usize,
     starts_block: bool,
     loop_top: usize,
     until: usize,
     header: Option<Header>,
-    counters: Vec<(i32, Word)>,
+    counters: &'a mut Vec<(i32, Word)>,
     closed: bool,
     zero_test: Option<(Word, Word)>,
     nonzero: Option<Word>,
     lowest: i32,
     highest: i32,
-    opened: Vec<Opened>,
+    opened: &'a mut Vec<Opened>,
+    seen: u64,
     memory_known: u64,
-    follow: Vec<u32>,
+    follow: &'a mut Vec<u32>,
+    passed: &'a mut Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Never,
+    Halts,
+    Resumes,
+}
+
+fn refusal(helper: usize) -> Refusal {
+    match helper {
+        HELP_POWER | HELP_KECCAK | HELP_COPY_INPUT | HELP_COPY_CODE | HELP_COPY_MEMORY | HELP_LOAD_TRANSIENT | HELP_OWN_BALANCE => Refusal::Never,
+        HELP_COPY_OUTPUT | HELP_STORE_TRANSIENT | HELP_LOG..=HELP_LOG_LAST => Refusal::Halts,
+        _ => Refusal::Resumes,
+    }
 }
 
 enum Next {
@@ -152,8 +196,10 @@ pub fn stubs(origin: u64) -> (Vec<u8>, Stubs) {
     let grow_byte = origin + aside(&mut code, HELP_GROW, 1, Some(entries[4])) as u64;
     let input_word = origin + aside(&mut code, HELP_INPUT_WORD, 0, None) as u64;
     let fits = origin + aside(&mut code, HELP_FITS, 0, None) as u64;
+    let mut bytes = Vec::new();
+    link(&code, &Code::new(), origin, &mut bytes);
     (
-        link(&code, &Code::new(), origin),
+        bytes,
         Stubs {
             enter,
             op: entries[0],
@@ -205,53 +251,77 @@ fn aside(code: &mut Code, helper: usize, size: u64, broke: Option<u64>) -> usize
     entry
 }
 
-pub fn compile(plan: &Plan, joints: &mut Joints, start: usize, scratch: &mut Scratch) -> Option<Trace> {
-    let mut first = Builder::new(plan, joints, start, None, scratch);
+pub fn compile(plan: &Plan, joints: &mut Joints, start: usize, scratch: &mut Scratch) -> Option<usize> {
+    scratch.bytes.clear();
+    let mut first = Builder::new(plan, joints, start, None, scratch, 0);
     let ops = first.build()?;
     if let Some(top) = first.loop_header() {
-        first.finish(ops).retire(scratch);
-        let mut lead = Builder::new(plan, joints, start, None, scratch);
+        let mut lead = Builder::new(plan, joints, start, None, scratch, 0);
         lead.until = top;
         if let Some(ops) = lead.build() {
-            let follow = lead.block_cell(top);
-            let mut trace = lead.finish(ops).seal(plan.origin, scratch);
-            trace.follow.extend(follow);
-            return Some(trace);
+            lead.follow.extend(plan.block_cell(top));
+            scratch.link(plan.origin, 0);
+            return Some(ops);
         }
-        first = Builder::new(plan, joints, start, None, scratch);
+        first = Builder::new(plan, joints, start, None, scratch, 0);
         first.build()?;
     }
-    let header = if first.closed { Header::layout(&first.pool, first.counters.as_slice()) } else { None };
-    let ordinary = first.finish(ops);
+    let header = if first.closed { Header::layout(first.pool, first.counters.as_slice()) } else { None };
     if let Some(header) = header {
         let guarded = !header.narrow.is_empty();
-        let mut second = Builder::new(plan, joints, start, Some(header), scratch);
+        core::mem::swap(&mut scratch.pool.code, &mut scratch.hot);
+        let mut second = Builder::new(plan, joints, start, Some(header), scratch, 1);
         if let Some(ops) = second.build() {
             if second.closed {
-                let mut trace = second.finish(ops).seal(plan.origin, scratch);
+                scratch.link(plan.origin, 1);
                 if guarded {
-                    let fallback = link(&ordinary.pool.code, &ordinary.cold, plan.origin + trace.bytes.len() as u64);
-                    trace.bytes.extend_from_slice(fallback.as_slice());
+                    let origin = plan.origin + scratch.bytes.len() as u64;
+                    link(&scratch.hot, &scratch.drafts[0].cold, origin, &mut scratch.bytes);
                 }
-                return Some(trace);
+                return Some(ops);
             }
         }
+        core::mem::swap(&mut scratch.pool.code, &mut scratch.hot);
     }
-    Some(ordinary.seal(plan.origin, scratch))
+    scratch.link(plan.origin, 0);
+    Some(ops)
 }
 
-impl Body {
-    fn retire(self, scratch: &mut Scratch) {
-        scratch.cold = self.cold;
-        self.pool.retire(scratch);
+impl Scratch {
+    fn link(&mut self, origin: u64, draft: usize) {
+        let draft = &mut self.drafts[draft];
+        link(&self.pool.code, &draft.cold, origin, &mut self.bytes);
+        core::mem::swap(&mut self.follow, &mut draft.follow);
+        core::mem::swap(&mut self.passed, &mut draft.passed);
+    }
+}
+
+const ALIVE: u8 = 1;
+const DEAD: u8 = 2;
+
+impl Plan<'_> {
+    #[inline(always)]
+    fn lands(&self, value: u64) -> bool {
+        value < self.len as u64 && self.code[value as usize] == 0x5b && self.blocks.starts(value as usize)
     }
 
-    fn seal(self, origin: u64, scratch: &mut Scratch) -> Trace {
-        let bytes = link(&self.pool.code, &self.cold, origin);
-        let Body { pool, cold, follow, passed, ops } = self;
-        scratch.cold = cold;
-        pool.retire(scratch);
-        Trace { bytes, follow, passed, ops }
+    fn fate(&self, pc: usize) -> u8 {
+        let judge = || evm::dead_end_reach(self.code, self.len, pc).map_or(ALIVE, |reach| DEAD + reach.min((u8::MAX - DEAD) as u32) as u8);
+        match self.block_cell(pc).and_then(|cell| self.fates.get(cell as usize)) {
+            Some(known) => match known.load(Ordering::Relaxed) {
+                0 => {
+                    let fate = judge();
+                    known.store(fate, Ordering::Relaxed);
+                    fate
+                }
+                fate => fate,
+            },
+            None => judge(),
+        }
+    }
+
+    fn block_cell(&self, pc: usize) -> Option<u32> {
+        self.blocks.rank(pc).map(|rank| rank + 1)
     }
 }
 
@@ -260,32 +330,36 @@ fn base(disp: i32) -> At {
 }
 
 impl<'a> Builder<'a> {
-    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>, scratch: &mut Scratch) -> Builder<'a> {
+    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>, scratch: &'a mut Scratch, draft: usize) -> Builder<'a> {
+        let Draft { cold, opened, follow, passed } = &mut scratch.drafts[draft];
+        scratch.pool.clear();
+        cold.clear();
+        opened.clear();
+        follow.clear();
+        passed.clear();
+        scratch.counters.clear();
         Builder {
             plan,
             joints,
-            pool: Pool::new(scratch),
-            cold: scratch.cold.reuse(),
+            pool: &mut scratch.pool,
+            cold,
             start,
-            starts_block: plan.blocks.rank(start).is_some(),
+            starts_block: plan.blocks.starts(start),
             loop_top: 0,
             until: usize::MAX,
             header,
-            counters: Vec::new(),
+            counters: &mut scratch.counters,
             closed: false,
             zero_test: None,
             nonzero: None,
             lowest: 0,
             highest: 0,
-            opened: Vec::new(),
+            opened,
+            seen: 0,
             memory_known: 0,
-            follow: Vec::new(),
+            follow,
+            passed,
         }
-    }
-
-    fn finish(self, ops: usize) -> Body {
-        let passed = self.opened.iter().filter(|opened| opened.pc != self.start).filter_map(|opened| self.block_cell(opened.pc)).collect();
-        Body { pool: self.pool, cold: self.cold, follow: self.follow, passed, ops }
     }
 
     fn loop_header(&self) -> Option<usize> {
@@ -297,8 +371,8 @@ impl<'a> Builder<'a> {
         self.pool.settle();
         let fallback = self.cold.len();
         if let Some(header) = &self.header {
-            header.guard(&mut self.pool, Goal::Cold(fallback));
-            self.pool.transfer(None, header.floor, header.targets.as_slice());
+            header.guard(self.pool, Goal::Cold(fallback));
+            self.pool.arrange(header.floor, header.targets.as_slice());
             self.pool.code.jump(Goal::Hot(self.loop_top));
             if !header.narrow.is_empty() {
                 self.flush_cold();
@@ -313,7 +387,7 @@ impl<'a> Builder<'a> {
     }
 
     fn block_cell(&self, pc: usize) -> Option<u32> {
-        self.plan.blocks.rank(pc).map(|rank| rank + 1)
+        self.plan.block_cell(pc)
     }
 
     fn resume_cell(&mut self, pc: usize) -> u32 {
@@ -326,16 +400,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn valid_target(&self, word: Word) -> Option<usize> {
-        if self.pool.value(word[0])? >= self.plan.len as u64 {
-            return None;
-        }
-        let value = self.pool.word_value(word)?;
-        if value[1] | value[2] | value[3] != 0 || value[0] >= self.plan.len as u64 {
-            return None;
-        }
-        let pc = value[0] as usize;
-        if self.plan.blocks.is_jump_target(pc) { Some(pc) } else { None }
+    fn valid_target(&mut self, word: Word) -> Option<usize> {
+        let plan = self.plan;
+        self.pool.label(word, |value| plan.lands(value))
     }
 
     fn build(&mut self) -> Option<usize> {
@@ -354,8 +421,8 @@ impl<'a> Builder<'a> {
         }
         let guards = self.pool.code.fixups.len();
         if let Some(header) = &self.header {
-            header.guard(&mut self.pool, Goal::Cold(0));
-            header.enter(&mut self.pool);
+            header.guard(self.pool, Goal::Cold(0));
+            header.enter(self.pool);
         }
         let guarded = self.pool.code.fixups.len();
         self.loop_top = self.pool.code.len();
@@ -364,19 +431,20 @@ impl<'a> Builder<'a> {
         let mut inside = !self.starts_block;
         let mut unrolled = false;
         loop {
-            if !inside && self.plan.blocks.rank(pc).is_some() {
-                if pc == self.until || ops >= MOST_OPS || self.pool.code.len() > MOST_CODE || self.pool.limbs.len() > MOST_LIMBS {
+            if !inside && self.plan.blocks.starts(pc) {
+                if pc == self.until || self.enough(pc, ops) {
                     self.leave_to(pc);
                     break;
                 }
-                let shape = self.shape();
+                let plan = self.plan;
+                let shape = self.pool.shape(|value| plan.lands(value));
                 if self.revisits(pc, shape) {
                     self.closed = pc == self.start && self.starts_block && self.pool.height == 0;
                     if let Some(header) = &self.header {
                         if !self.closed || header.floor != self.pool.floor || header.floor < self.lowest {
                             return None;
                         }
-                        if !unrolled && ops <= 32 && self.pool.spilled == 0 && header.rotated(&mut self.pool) {
+                        if !unrolled && ops <= 32 && self.pool.spilled == 0 && header.rotated(self.pool) {
                             self.opened.clear();
                             self.closed = false;
                             unrolled = true;
@@ -397,7 +465,7 @@ impl<'a> Builder<'a> {
             }
             let next = self.step(pc);
             self.pool.release();
-            if self.pool.overflow {
+            if self.pool.overflow || self.pool.code.burst() || self.cold.burst() {
                 return None;
             }
             match next {
@@ -405,7 +473,7 @@ impl<'a> Builder<'a> {
                 Next::Done => break,
             }
         }
-        if self.pool.overflow {
+        if self.pool.overflow || self.pool.code.burst() || self.cold.burst() {
             return None;
         }
         let need = -self.lowest;
@@ -421,7 +489,17 @@ impl<'a> Builder<'a> {
         for index in guards..guarded {
             self.pool.code.fixups[index].goal = Goal::Cold(self.cold.len());
         }
+        for opened in self.opened.iter().filter(|opened| opened.pc != self.start) {
+            self.passed.extend(self.plan.block_cell(opened.pc));
+        }
         Some(ops)
+    }
+
+    fn enough(&self, pc: usize, ops: usize) -> bool {
+        ops >= MOST_OPS
+            || self.pool.code.len().max(self.cold.len()) > MOST_CODE
+            || self.pool.made > MOST_LIMBS
+            || (ops >= LEAST_OPS && self.block_cell(pc).is_some_and(self.plan.made))
     }
 
     fn open(&mut self, pc: usize, shape: u64) -> usize {
@@ -433,6 +511,7 @@ impl<'a> Builder<'a> {
         self.lowest = self.lowest.min(height - required);
         self.highest = self.highest.max(height + growth);
         self.opened.push(Opened { pc, height, shape });
+        self.seen |= 1 << (pc & 63);
         if gas > 0x7fff_ffff {
             self.pool.overflow = true;
         }
@@ -444,20 +523,6 @@ impl<'a> Builder<'a> {
         pc + (info >> 63) as usize
     }
 
-    fn shape(&self) -> u64 {
-        let mut mixed: u64 = 0;
-        let mut position = self.pool.floor;
-        while position < self.pool.height {
-            let word = self.pool.words[(position + crate::pool::BIAS) as usize];
-            if let Some(pc) = self.valid_target(word) {
-                mixed = (mixed ^ ((position as u64) << 32) ^ pc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                mixed ^= mixed >> 29;
-            }
-            position += 1;
-        }
-        mixed
-    }
-
     fn lift(code: &mut Code, height: i32) {
         if height != 0 {
             code.alu_set(ADD, RBP, height * 32);
@@ -465,9 +530,13 @@ impl<'a> Builder<'a> {
     }
 
     fn flush_cold(&mut self) {
+        self.flush_cold_top(i32::MAX / 2);
+    }
+
+    fn flush_cold_top(&mut self, keep: i32) {
         let height = self.pool.height;
-        self.pool.write_back(Some(&mut self.cold), i32::MAX / 2);
-        Builder::lift(&mut self.cold, height);
+        self.pool.write_back(Some(self.cold), keep);
+        Builder::lift(self.cold, height);
     }
 
     fn flush(&mut self) {
@@ -484,7 +553,7 @@ impl<'a> Builder<'a> {
         let target = match self.block_cell(pc) {
             Some(cell) => self.cell_at(cell),
             None => {
-                let code = if cold { &mut self.cold } else { &mut self.pool.code };
+                let code = if cold { &mut *self.cold } else { &mut self.pool.code };
                 code.set(RAX, pc as u64);
                 code.set(RCX, 0);
                 code.jump(Goal::Fixed(self.plan.stubs.op));
@@ -497,7 +566,7 @@ impl<'a> Builder<'a> {
         }
         let again = self.header.is_none() && pc == self.start && self.starts_block && self.pool.height == 0;
         let top = self.loop_top;
-        let code = if cold { &mut self.cold } else { &mut self.pool.code };
+        let code = if cold { &mut *self.cold } else { &mut self.pool.code };
         if again {
             code.jump(Goal::Hot(top));
         } else {
@@ -518,6 +587,9 @@ impl<'a> Builder<'a> {
         if pc == self.start && self.starts_block {
             return true;
         }
+        if self.seen >> (pc & 63) & 1 == 0 {
+            return false;
+        }
         let height = self.pool.height;
         let mut seen: usize = 0;
         for opened in self.opened.iter() {
@@ -533,7 +605,7 @@ impl<'a> Builder<'a> {
 
     fn heat(&self, pc: usize) -> u16 {
         match self.block_cell(pc) {
-            Some(cell) => self.plan.heat.get(cell as usize).copied().unwrap_or(0),
+            Some(cell) => self.plan.heat.get(cell as usize).map_or(0, |heat| heat.load(Ordering::Relaxed) & self.plan.counted),
             None => 0,
         }
     }
@@ -542,8 +614,7 @@ impl<'a> Builder<'a> {
         if to == self.start && self.pool.height == 0 {
             return true;
         }
-        let (code, len) = (self.plan.code, self.plan.len);
-        match (evm::dead_end(code, len, to), evm::dead_end(code, len, after)) {
+        match (self.plan.fate(to) >= DEAD, self.plan.fate(after) >= DEAD) {
             (true, false) => false,
             (false, true) => true,
             _ => to > after && self.heat(to) > self.heat(after),
@@ -578,7 +649,8 @@ impl<'a> Builder<'a> {
 
     fn step(&mut self, pc: usize) -> Next {
         let op = self.plan.code[pc];
-        let facts = self.plan.facts;
+        let plan = self.plan;
+        let facts = &plan.facts;
         match op {
             0x01 => {
                 if self.header.is_some() && matches!(self.plan.code[pc + 1], 0x90..=0x9f) && self.plan.code[pc + 2] == 0x50 {
@@ -587,7 +659,7 @@ impl<'a> Builder<'a> {
                     self.pool.drop_word(old);
                     self.adjust(false);
                     let sum = self.pool.pop();
-                    self.pool.words[(self.pool.height - depth + crate::pool::BIAS) as usize] = sum;
+                    self.pool.set_word(self.pool.height - depth, sum);
                     return Next::Go(pc + 3);
                 }
                 self.adjust(false);
@@ -781,7 +853,7 @@ impl<'a> Builder<'a> {
         if self.header.is_none() && self.counters.len() < 16 {
             let input = if !subtract && self.pool.bits_of(a) <= 31 { b } else { a };
             let step = if input == a { b } else { a };
-            if let Home::Slot(position, 0) = self.pool.limb(input[0]).home {
+            if let Some((position, 0)) = self.pool.limb(input[0]).home.place() {
                 if self.pool.bits_of(step) <= 31 {
                     self.counters.push((position, out));
                 }
@@ -793,7 +865,7 @@ impl<'a> Builder<'a> {
     fn binary(&mut self, action: impl Fn(&mut Pool, Word, Word) -> Word) {
         self.pool.settle();
         let (a, b) = (self.pool.peek(1), self.pool.peek(2));
-        let out = action(&mut self.pool, a, b);
+        let out = action(self.pool, a, b);
         self.replace(2, out);
     }
 
@@ -803,14 +875,14 @@ impl<'a> Builder<'a> {
         match self.pool.word_value(index) {
             Some(value) => {
                 let index = if value[1] | value[2] | value[3] != 0 { u64::MAX } else { value[0] };
-                let out = action(&mut self.pool, word, index);
+                let out = action(self.pool, word, index);
                 self.replace(2, out);
             }
             None => self.help(helper, 2),
         }
     }
 
-    fn push_low(&mut self, low: u32) {
+    fn push_low(&mut self, low: Id) {
         let word = [low, self.pool.zero(), self.pool.zero(), self.pool.zero()];
         self.pool.push(word);
     }
@@ -916,7 +988,7 @@ impl<'a> Builder<'a> {
     }
 
     fn cold_arguments(&mut self, words: &[Word]) {
-        core::mem::swap(&mut self.cold, &mut self.pool.code);
+        core::mem::swap(self.cold, &mut self.pool.code);
         let mut cell: i32 = 0;
         for word in words {
             for id in *word {
@@ -931,14 +1003,13 @@ impl<'a> Builder<'a> {
                 cell += 1;
             }
         }
-        core::mem::swap(&mut self.cold, &mut self.pool.code);
+        core::mem::swap(self.cold, &mut self.pool.code);
     }
 
     fn undo_product(&mut self, pc: usize, x: Word, y: Word) {
         let spare = self.pool.bits_of(x) + self.pool.bits_of(y) <= 256;
-        let upper: Vec<u32> = if spare { Vec::new() } else { [x[2], x[3], y[2], y[3]].to_vec() };
         let entry = self.cold.len();
-        let wide = self.pool.any_set(&upper);
+        let wide = !spare && self.pool.any_set(&[x[2], x[3], y[2], y[3]]);
         if wide {
             self.pool.code.branch(NOT_EQUAL, Goal::Cold(entry));
         }
@@ -1071,16 +1142,21 @@ impl<'a> Builder<'a> {
         self.pool.code.store(base(GAS), R12);
         self.invoke(helper);
         self.pool.code.test(RAX, RAX);
-        let falls = helper != HELP_STORE;
-        let next = if falls { self.resume_cell(pc + 1) } else { 0 };
-        let stub = self.cold.len();
-        self.pool.code.branch(NOT_EQUAL, Goal::Cold(stub));
-        self.cold.alu_set(CMP, RAX, BROKE as i32);
-        self.cold.branch(EQUAL, Goal::Fixed(self.plan.stubs.broke));
-        self.flush_cold();
-        self.cold.set(RAX, pc as u64);
-        self.cold.set(RCX, next as u64);
-        self.cold.jump(Goal::Fixed(self.plan.stubs.op));
+        let refusal = refusal(helper);
+        if refusal == Refusal::Never {
+            self.pool.code.branch(NOT_EQUAL, Goal::Fixed(self.plan.stubs.broke));
+        } else {
+            let resumes = refusal == Refusal::Resumes;
+            let next = if resumes && helper != HELP_STORE { self.resume_cell(pc + 1) } else { 0 };
+            let stub = self.cold.len();
+            self.pool.code.branch(NOT_EQUAL, Goal::Cold(stub));
+            self.cold.alu_set(CMP, RAX, BROKE as i32);
+            self.cold.branch(EQUAL, Goal::Fixed(self.plan.stubs.broke));
+            self.flush_cold_top(if resumes { i32::MAX / 2 } else { inputs as i32 });
+            self.cold.set(RAX, pc as u64);
+            self.cold.set(RCX, next as u64);
+            self.cold.jump(Goal::Fixed(self.plan.stubs.op));
+        }
         self.pool.code.load(R12, base(GAS));
         if memory {
             self.pool.code.load(R13, base(MEMORY));
@@ -1129,12 +1205,12 @@ impl<'a> Builder<'a> {
     fn detour(&mut self, condition: u8, stub: u64, prepare: impl Fn(&mut Code)) {
         let entry = self.cold.len();
         self.pool.code.branch(condition, Goal::Cold(entry));
-        prepare(&mut self.cold);
+        prepare(self.cold);
         self.cold.call(Goal::Fixed(stub));
         self.cold.jump(Goal::Hot(self.pool.code.len()));
     }
 
-    fn window(&mut self, low: u32) -> Option<At> {
+    fn window(&mut self, low: Id) -> Option<At> {
         let grow = self.plan.stubs.grow_word;
         match self.pool.value(low) {
             Some(offset) => {
@@ -1186,25 +1262,10 @@ impl<'a> Builder<'a> {
         for reg in regs.iter_mut() {
             *reg = self.pool.grab();
         }
-        let mut cold = Code::new();
-        core::mem::swap(&mut cold, &mut self.pool.code);
-        let mut limb: usize = 0;
-        while limb < 4 {
-            let at = base(ARGUMENTS + (limb as i32) * 8);
-            match self.pool.place(offset[limb]) {
-                Place::Reg(reg) => self.pool.code.store(at, reg),
-                _ => {
-                    self.pool.fetch(R15, offset[limb]);
-                    self.pool.code.store(at, R15);
-                }
-            }
-            limb += 1;
-        }
-        core::mem::swap(&mut cold, &mut self.pool.code);
         let entry = self.cold.len();
-        self.cold.append(cold);
+        self.cold_arguments(&[offset]);
         self.cold.call(Goal::Fixed(self.plan.stubs.input_word));
-        limb = 0;
+        let mut limb: usize = 0;
         while limb < 4 {
             self.cold.load(regs[limb], base(RESULT + (limb as i32) * 8));
             limb += 1;
@@ -1395,9 +1456,9 @@ impl<'a> Builder<'a> {
             return Next::Go(pc + 1);
         }
         let mut taken = NOT_EQUAL;
-        let limb = self.pool.limb(condition[0]);
-        match limb.kind {
-            Kind::Flag(flag) if limb.refs == 1 => {
+        let limb = *self.pool.limb(condition[0]);
+        match limb.condition() {
+            Some(flag) if limb.refs == 1 => {
                 taken = flag;
                 self.pool.flag = ZERO;
             }
@@ -1432,7 +1493,8 @@ impl<'a> Builder<'a> {
         }
         let stub = self.cold.len();
         self.pool.code.branch(taken, Goal::Cold(stub));
-        self.flush_cold();
+        let fate = self.plan.fate(unlikely);
+        self.flush_cold_top(if fate >= DEAD && fate != u8::MAX { (fate - DEAD) as i32 } else { i32::MAX / 2 });
         self.go(true, unlikely);
         Next::Go(likely)
     }

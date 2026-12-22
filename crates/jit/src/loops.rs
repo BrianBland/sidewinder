@@ -1,5 +1,5 @@
 use crate::asm::{Goal, ABOVE, NOT_EQUAL, R13, R14};
-use crate::pool::{home_at, Home, Place, Pool, Word, BIAS, POOL};
+use crate::pool::{Home, Place, Pool, Word, POOL};
 
 pub struct Header {
     pub floor: i32,
@@ -17,7 +17,7 @@ impl Header {
         let mut targets = Vec::new();
         let mut used: usize = 0;
         for position in floor..0 {
-            let word = pool.words[(position + BIAS) as usize];
+            let word = pool.word_at(position);
             if narrow.len() < 2 && counters.contains(&(position, word)) {
                 targets.push(Place::Reg(if narrow.is_empty() { R13 } else { R14 }));
                 targets.extend_from_slice(&[Place::Set(0); 3]);
@@ -25,12 +25,12 @@ impl Header {
                 continue;
             }
             for (index, id) in word.iter().enumerate() {
-                let home = Home::Slot(position, index as u8);
+                let home = Home::slot(position, index);
                 if used < POOL.len() && pool.limb(*id).home != home {
                     targets.push(Place::Reg(POOL[used]));
                     used += 1;
                 } else {
-                    targets.push(Place::At(home_at(home)));
+                    targets.push(Place::At(home.at()));
                 }
             }
         }
@@ -62,14 +62,10 @@ impl Header {
             let id = pool.peek(-position)[index % 4];
             match target {
                 Place::Reg(reg) => {
-                    pool.fetch(*reg, id);
-                    let limb = &mut pool.limbs[id as usize];
-                    limb.reg = *reg;
-                    limb.home = Home::None;
+                    pool.hold(id, *reg);
                     if self.narrow.contains(&position) {
-                        limb.bits = 31;
+                        pool.narrow_to(id, 31);
                     }
-                    pool.owner[*reg as usize] = id;
                 }
                 Place::Set(_) => pool.known_zero(id),
                 Place::At(_) => {}

@@ -181,7 +181,7 @@ fn encodings_match_gnu_as() {
         let mut code = Code::new();
         emit(name, &mut code);
         let mut found = String::new();
-        for byte in code.bytes.iter() {
+        for byte in code.bytes().iter() {
             for half in [byte >> 4, byte & 15] {
                 found.push(char::from(if half < 10 { b'0' + half } else { b'a' + half - 10 }));
             }

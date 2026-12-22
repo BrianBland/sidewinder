@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use u256::U256;
 
-use crate::branch::{dead_end, guess, observe, Guess};
+use crate::branch::{dead_end, dead_end_reach, effect, guess, observe, Guess};
 use crate::shade::Shade;
 use crate::tests::{run_call, vector_db, vector_env, CaseVector};
 use crate::vectors::{CANCUN_CASES, CASES, PRAGUE_CASES};
@@ -765,6 +765,25 @@ fn the_side_that_only_reverts_is_avoided() {
     assert_eq!(guess(14, 3, neither.padded(), neither.len(), 5, 4), Guess::Unseen);
     let circling = Bytecode::new(&[0x5b, 0x5f, 0x56]);
     assert!(!dead_end(circling.padded(), circling.len(), 0));
+}
+
+#[test]
+fn a_dead_end_reports_how_deep_it_reads() {
+    let table = crate::opcode::build_table(&crate::Spec::osaka());
+    for op in 0..=255u8 {
+        let info = table[op as usize];
+        if info.valid {
+            assert_eq!(effect(op), (info.pops as u32, info.pushes as u32), "{op:#x}");
+        }
+    }
+    let reach = |code: &[u8]| {
+        let code = Bytecode::new(code);
+        dead_end_reach(code.padded(), code.len(), 0)
+    };
+    assert_eq!(reach(&[0x5f, 0x5f, 0xfd]), Some(0));
+    assert_eq!(reach(&[0x5b, 0x01, 0x5f, 0x52, 0x5f, 0xfd]), Some(3));
+    assert_eq!(reach(&[0x82, 0x50, 0x60, 0x06, 0x56, 0x00, 0x5b, 0x90, 0x50, 0xfe]), Some(3));
+    assert_eq!(reach(&[0x5f, 0x5f, 0x55, 0x5f, 0x5f, 0xfd]), None);
 }
 
 #[test]

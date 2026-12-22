@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,7 @@ struct Contract {
     clz: bool,
     cells: AtomicUsize,
     heat: Vec<AtomicU16>,
+    fates: Vec<AtomicU8>,
     room: u32,
 }
 
@@ -112,6 +113,7 @@ impl Contract {
             clz: self.clz,
             cells: AtomicUsize::new(0),
             heat: self.heat.iter().map(|heat| AtomicU16::new(heat.load(Ordering::Relaxed) & COUNTED)).collect(),
+            fates: self.fates.iter().map(|fate| AtomicU8::new(fate.load(Ordering::Relaxed))).collect(),
             room: self.room,
         }
     }
@@ -316,6 +318,7 @@ impl Engine {
             clz: script.clz,
             cells: AtomicUsize::new(0),
             heat,
+            fates: (0..=blocks).map(|_| AtomicU8::new(0)).collect(),
             room: room as u32,
         })
     }
@@ -646,7 +649,7 @@ impl Engine {
             Some(cells) => cells,
             None => return false,
         };
-        let heat: Vec<u16> = contract.heat.iter().map(|heat| heat.load(Ordering::Relaxed) & COUNTED).collect();
+        let made = |cell: u32| self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss;
         if shop.made.len() < handle as usize {
             shop.made.resize_with(handle as usize, Vec::new);
         }
@@ -675,38 +678,41 @@ impl Engine {
                 len: contract.len,
                 blocks: &contract.blocks,
                 clz: contract.clz,
-                heat: heat.as_slice(),
+                heat: contract.heat.as_slice(),
+                counted: COUNTED,
+                fates: contract.fates.as_slice(),
                 stubs: self.stubs,
                 cells: self.arena.address(cells),
                 doors: self.arena.address(cells + contract.heat.len() * 8),
                 origin: self.arena.address(origin),
                 facts: FACTS,
+                made: &made,
             };
             match compile(&plan, &mut joints, start, &mut shop.scratch) {
-                Some(trace) => {
-                    if origin + trace.bytes.len() > self.arena.len() {
+                Some(ops) => {
+                    let bytes = shop.scratch.bytes.len();
+                    if origin + bytes > self.arena.len() {
                         shop.full = true;
                         continue;
                     }
                     self.arena.write(origin - DOOR, jump(self.arena.address(origin), self.stubs.miss).as_slice());
-                    self.arena.write(origin, trace.bytes.as_slice());
-                    shop.pieces.push(Piece { handle, cell, origin, bytes: trace.bytes.len(), ops: trace.ops, gap: 0.0, rested: 0 });
-                    shop.used = origin + trace.bytes.len();
+                    self.arena.write(origin, shop.scratch.bytes.as_slice());
+                    shop.pieces.push(Piece { handle, cell, origin, bytes, ops, gap: 0.0, rested: 0 });
+                    shop.used = origin + bytes;
                     shop.tally.traces += 1;
-                    shop.tally.bytes += trace.bytes.len();
+                    shop.tally.bytes += bytes;
                     slot.store(self.arena.address(origin), Ordering::Release);
-                    for passed in trace.passed {
-                        let heat = &contract.heat[passed as usize];
-                        let compiled = self.arena.cell(cells + passed as usize * 8).load(Ordering::Relaxed) != self.stubs.miss;
-                        if !compiled && heat.load(Ordering::Relaxed) != NEVER {
+                    for passed in shop.scratch.passed.iter() {
+                        let heat = &contract.heat[*passed as usize];
+                        if !made(*passed) && heat.load(Ordering::Relaxed) != NEVER {
                             heat.fetch_and(!ASKED, Ordering::Relaxed);
                         }
                     }
-                    for next in trace.follow.into_iter().filter(|_| onward) {
-                        let block = Engine::start_of(contract, joints.made.as_slice(), next).map(|pc| contract.blocks.holding(pc) as usize + 1);
-                        let warm = block.is_some_and(|block| heat[block] as u32 * 4 >= self.threshold as u32);
-                        if warm && queue.len() < MOST_FOLLOWED && !queue.contains(&next) {
-                            queue.push(next);
+                    for next in shop.scratch.follow.iter().filter(|_| onward) {
+                        let block = Engine::start_of(contract, joints.made.as_slice(), *next).map(|pc| contract.blocks.holding(pc) as usize + 1);
+                        let warm = block.is_some_and(|block| (contract.heat[block].load(Ordering::Relaxed) & COUNTED) as u32 * 4 >= self.threshold as u32);
+                        if warm && queue.len() < MOST_FOLLOWED && !queue.contains(next) {
+                            queue.push(*next);
                         }
                     }
                 }
