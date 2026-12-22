@@ -5,7 +5,7 @@ use crate::fp12::{
     fp12_frobenius_3, fp12_inv, fp12_is_one, fp12_mul, fp12_mul_by_line, fp12_square, Fp12,
     FP12_ONE,
 };
-use crate::fp2::{fp2_add, fp2_double, fp2_mul, fp2_mul_fp, fp2_neg, fp2_square, fp2_sub};
+use crate::fp2::{fp2_add, fp2_double, fp2_mul, fp2_mul_fp, fp2_neg, fp2_square, fp2_sub, Fp2};
 use crate::g1::G1Affine;
 use crate::g2::{g2_affine_neg, g2_affine_psi, g2_from_affine, G2Affine, G2Jacobian};
 
@@ -28,7 +28,13 @@ pub fn miller_pair(g1: &G1Affine, g2: &G2Affine) -> MillerPair {
     }
 }
 
-fn double_step(f: &Fp12, pair: &mut MillerPair) -> Fp12 {
+pub struct Line {
+    pub constant: Fp2,
+    pub x: Fp2,
+    pub intercept: Fp2,
+}
+
+pub fn double_line(pair: &mut MillerPair) -> Line {
     let t = pair.running;
     let a = fp2_square(&t.x);
     let b = fp2_square(&t.y);
@@ -42,13 +48,13 @@ fn double_step(f: &Fp12, pair: &mut MillerPair) -> Fp12 {
     let y3 = fp2_sub(&fp2_mul(&e, &fp2_sub(&d, &x3)), &eight_c);
     let z3 = fp2_double(&fp2_mul(&t.y, &t.z));
     pair.running = G2Jacobian { x: x3, y: y3, z: z3 };
-    let constant = fp2_mul_fp(&fp2_mul(&z3, &zz), &pair.g1_y);
-    let w1 = fp2_neg(&fp2_mul_fp(&fp2_mul(&e, &zz), &pair.g1_x));
-    let w3 = fp2_sub(&fp2_mul(&e, &t.x), &fp2_double(&b));
-    fp12_mul_by_line(f, &constant, &w1, &w3)
+    let constant = fp2_mul(&z3, &zz);
+    let x = fp2_neg(&fp2_mul(&e, &zz));
+    let intercept = fp2_sub(&fp2_mul(&e, &t.x), &fp2_double(&b));
+    Line { constant, x, intercept }
 }
 
-fn add_step(f: &Fp12, pair: &mut MillerPair, q: &G2Affine) -> Fp12 {
+pub fn add_line(pair: &mut MillerPair, q: &G2Affine) -> Line {
     let t = pair.running;
     let zz = fp2_square(&t.z);
     let h = fp2_sub(&fp2_mul(&q.x, &zz), &t.x);
@@ -60,10 +66,26 @@ fn add_step(f: &Fp12, pair: &mut MillerPair, q: &G2Affine) -> Fp12 {
     let y3 = fp2_sub(&fp2_mul(&r, &fp2_sub(&v, &x3)), &fp2_mul(&t.y, &hhh));
     let z3 = fp2_mul(&t.z, &h);
     pair.running = G2Jacobian { x: x3, y: y3, z: z3 };
-    let constant = fp2_mul_fp(&z3, &pair.g1_y);
-    let w1 = fp2_neg(&fp2_mul_fp(&r, &pair.g1_x));
-    let w3 = fp2_sub(&fp2_mul(&r, &q.x), &fp2_mul(&z3, &q.y));
-    fp12_mul_by_line(f, &constant, &w1, &w3)
+    let constant = z3;
+    let x = fp2_neg(&r);
+    let intercept = fp2_sub(&fp2_mul(&r, &q.x), &fp2_mul(&z3, &q.y));
+    Line { constant, x, intercept }
+}
+
+fn evaluate(f: &Fp12, pair: &MillerPair, line: &Line) -> Fp12 {
+    let constant = fp2_mul_fp(&line.constant, &pair.g1_y);
+    let w1 = fp2_mul_fp(&line.x, &pair.g1_x);
+    fp12_mul_by_line(f, &constant, &w1, &line.intercept)
+}
+
+fn double_step(f: &Fp12, pair: &mut MillerPair) -> Fp12 {
+    let line = double_line(pair);
+    evaluate(f, pair, &line)
+}
+
+fn add_step(f: &Fp12, pair: &mut MillerPair, q: &G2Affine) -> Fp12 {
+    let line = add_line(pair, q);
+    evaluate(f, pair, &line)
 }
 
 pub fn multi_miller_loop(pairs: &mut [MillerPair]) -> Fp12 {
@@ -152,8 +174,8 @@ pub fn final_exponentiation(f: &Fp12) -> Fp12 {
 }
 
 pub fn pairing_product_is_one(pairs: &mut [MillerPair]) -> bool {
-    if pairs.len() == 0 {
-        return true;
+    if pairs.len() <= 1 {
+        return pairs.len() == 0;
     }
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
     if pairs.len() >= 3 {

@@ -1,4 +1,6 @@
 #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod prepared;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
 mod lanes;
 #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
 mod ifma;
@@ -123,6 +125,14 @@ pub fn ecpairing_with_rules(input: &[u8], rules: Rules) -> Result<[u8; 32], Erro
         return Err(Error::InvalidLength);
     }
     let count = input.len() / ECPAIRING_PAIR_LEN;
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    if count > 0 && count <= 4 {
+        if let Some(valid) = prepared::check(input) {
+            let mut out = [0u8; 32];
+            out[31] = valid as u8;
+            return Ok(out);
+        }
+    }
     let mut pairs: Vec<MillerPair> = Vec::with_capacity(count);
     let mut index = 0;
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
@@ -150,6 +160,10 @@ pub fn ecpairing_with_rules(input: &[u8], rules: Rules) -> Result<[u8; 32], Erro
         index += 1;
     }
     let mut out = [0u8; 32];
+    #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+    if count > 0 && count <= 4 && count == pairs.len() {
+        prepared::remember(input, &pairs);
+    }
     if pairing_product_is_one(pairs.as_mut_slice()) {
         out[31] = 1;
     }

@@ -297,3 +297,43 @@ fn packed_seed_runs_match_full_squares() {
     }
     assert!(checked > 8);
 }
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+#[test]
+fn prepared_lines_follow_both_inputs() {
+    use crate::g1::{g1_decode, g1_encode};
+    use crate::g2::g2_decode;
+    let mut checked = Vec::new();
+    for &(_, input, _, status) in PAIRING_CASES {
+        if status != STATUS_OK {
+            continue;
+        }
+        for chunk in input.chunks_exact(192) {
+            let mut p = g1_decode(&chunk[..64]).unwrap();
+            let q = g2_decode(&chunk[64..]).unwrap();
+            if p.infinity || q.infinity || checked.iter().any(|key: &&[u8]| *key == &chunk[64..]) {
+                continue;
+            }
+            checked.push(&chunk[64..]);
+            let mut data = chunk.repeat(2);
+            assert_eq!(ecpairing(chunk).unwrap()[31], 0);
+            assert_eq!(crate::prepared::check(&data), Some(false));
+            p.y = fp_neg(&p.y);
+            data[192..256].copy_from_slice(&g1_encode(&p));
+            assert_eq!(crate::prepared::check(&data), Some(true));
+            assert_eq!(ecpairing(&data.repeat(2)).unwrap()[31], 1);
+            data[192..256].fill(0);
+            assert_eq!(ecpairing(&data).unwrap()[31], 0);
+            for byte in [64, 95, 96, 127, 128, 159, 160, 191] {
+                data[192 + byte] ^= 1;
+                let error = g2_decode(&data[256..]).err().unwrap();
+                assert_eq!(ecpairing(&data), Err(error));
+                data[192 + byte] ^= 1;
+            }
+            if checked.len() >= 12 {
+                return;
+            }
+        }
+    }
+    assert!(checked.len() > 8);
+}
