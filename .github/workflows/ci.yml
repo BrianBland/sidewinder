@@ -24,7 +24,9 @@ jobs:
       SW_NODE_DIR: ${{ github.workspace }}/target/node
       CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - name: tracked files are clean
         run: |
           if git ls-files | grep -E "(__pycache__|\.pyc$|Cargo\.(toml|lock)$)"; then echo "generated files are tracked"; exit 1; fi
@@ -42,6 +44,7 @@ jobs:
           python3 -I tools/node/launch_test.py
           python3 -I tools/node/preflight_test.py
           python3 -I tools/node/status_test.py
+          python3 -I tools/release/pack_test.py
       - name: unit tests of every crate and a type check of every tool
         run: python3 -I tools/rustc_check.py
       - name: build the node

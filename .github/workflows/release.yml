@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: pack, smoke test, publish as a pre-release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      SW_PACK_DIR: ${{ github.workspace }}/target/pack
+      RELEASE_DIR: ${{ github.workspace }}/target/release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: toolchain and machine
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc --version
+          cargo --version
+          python3 --version
+          getconf GNU_LIBC_VERSION
+      - name: launcher and packer tests
+        run: |
+          python3 -I tools/node/launch_test.py
+          python3 -I tools/node/preflight_test.py
+          python3 -I tools/node/status_test.py
+          python3 -I tools/release/pack_test.py
+      - name: build the binaries and pack them
+        run: |
+          mkdir -p "$RELEASE_DIR"
+          python3 -I tools/release/pack.py --out "$RELEASE_DIR" | tee "$RELEASE_DIR.txt"
+      - name: unpack elsewhere and run without Rust
+        run: python3 -I tools/release/smoke.py "$RELEASE_DIR"/sidewinder-*-linux-x86-64.tar.gz --seconds 60
+      - name: publish as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Built from commit $GITHUB_SHA by the release workflow. Experimental software: read QUICKSTART.md in the archive first."
+            echo
+            echo "Check the download with \`sha256sum -c SHA256SUMS\`, unpack it, then \`./sidewinder check\` and \`./sidewinder run\`. No Rust is needed."
+            echo
+            echo '```'
+            grep -v "^building" "$RELEASE_DIR.txt" | sed "s|$RELEASE_DIR/||"
+            echo '```'
+          } > "$RELEASE_DIR.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes-file "$RELEASE_DIR.md" "$RELEASE_DIR"/sidewinder-*-linux-x86-64.tar.gz "$RELEASE_DIR/SHA256SUMS"
