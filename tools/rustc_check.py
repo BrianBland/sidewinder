@@ -6,6 +6,7 @@ import sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 work = os.environ.get("SW_RUSTC_DIR", "/tmp/sw-rustc-gate")
 crates_dir = os.path.join(root, "crates")
+tools_dir = os.path.join(root, "tools")
 
 
 def deps_of(name):
@@ -19,6 +20,24 @@ def rust_crates():
         lib = os.path.join(crates_dir, name, "src", "lib.rs")
         if os.path.exists(lib) and os.path.exists(os.path.join(crates_dir, name, "BUILD.bazel")):
             out.append(name)
+    return out
+
+
+def write_tools(names):
+    out = []
+    for tool in sorted(os.listdir(tools_dir)):
+        driver = os.path.join(tools_dir, tool, "driver.rs")
+        if tool == "fuzz" or not os.path.exists(driver):
+            continue
+        name = f"tool_{tool}"
+        d = os.path.join(work, name)
+        os.makedirs(d, exist_ok=True)
+        lines = ["[package]", f'name = "{name}"', 'version = "0.0.0"', 'edition = "2024"', "",
+                 "[[bin]]", f'name = "{name}"', f'path = "{driver}"', "", "[dependencies]"]
+        lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in names]
+        lines += ["", "[lints.rust]", 'warnings = "allow"']
+        open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+        out.append(name)
     return out
 
 
@@ -46,6 +65,8 @@ def main():
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
         members.append(name)
+    tools = [] if sys.argv[1:] else write_tools(names)
+    members += tools
     ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members) + "]", "",
           "[profile.test]", "opt-level = 1", ""]
     open(os.path.join(work, "Cargo.toml"), "w").write("\n".join(ws))
@@ -53,6 +74,8 @@ def main():
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
     failed = []
+    if tools and subprocess.run(["cargo", "check", "-q", "--bins"], cwd=work, env=env).returncode != 0:
+        failed.append("tools")
     for name in selected:
         for mode in ([], ["--release"]):
             run_env = dict(env)
@@ -64,7 +87,7 @@ def main():
     if failed:
         print("rustc_check FAILED: " + ", ".join(failed))
         sys.exit(1)
-    print(f"rustc_check ok: {len(selected)} crates")
+    print(f"rustc_check ok: {len(selected)} crates, {len(tools)} tools")
 
 
 if __name__ == "__main__":
