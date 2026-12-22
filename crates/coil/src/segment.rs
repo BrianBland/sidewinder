@@ -30,6 +30,17 @@ impl Segment {
         head >> (64 - self.bits as u32)
     }
 
+    pub fn last_bucket(&self, end: Option<&[u8; 32]>) -> u64 {
+        let end = match end {
+            Some(end) => end,
+            None => return self.buckets() - 1,
+        };
+        let bucket = self.bucket(end);
+        let head = u64::from_be_bytes([end[0], end[1], end[2], end[3], end[4], end[5], end[6], end[7]]);
+        let aligned = head << self.bits as u32 == 0 && end[8..32].iter().all(|byte| *byte == 0);
+        if bucket > 0 && aligned { bucket - 1 } else { bucket }
+    }
+
     pub fn page_of(&self, key: &[u8; 32]) -> u64 {
         self.base + self.bucket(key)
     }
@@ -302,10 +313,7 @@ pub fn scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
     mut visit: F,
 ) -> Result<bool, Error> {
     let first = segment.bucket(start);
-    let last = match end {
-        Some(end) => segment.bucket(end),
-        None => segment.buckets() - 1,
-    };
+    let last = segment.last_bucket(end);
     let mut bucket = first;
     while bucket <= last {
         if bucket == first || bucket % READAHEAD == 0 {

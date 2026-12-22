@@ -21,6 +21,10 @@ use node::BlockReport;
 use node::ExecHeader;
 use u256::U256;
 
+fn scrub_on(run: &CoilRun, number: u64) -> bool {
+    run.scrub_pages > 0 && (run.scrub_alternate == 0 || (number / run.scrub_alternate) % 2 == 0)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -365,6 +369,7 @@ struct CoilRun {
     runahead: bool,
     runahead_alternate: bool,
     commit_split: [u64; 2],
+    lane_settle: u64,
     runahead_on: bool,
     block_ahead: sched::AheadStats,
     block_lines: bool,
@@ -420,6 +425,7 @@ struct CoilRun {
     relaid_segments: u64,
     scrubber: Option<follow::Scrubber>,
     scrub_pages: u64,
+    scrub_alternate: u64,
     scrub_cap: u64,
     scrub_window_ns: u64,
     committed_at: u64,
@@ -622,6 +628,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         runahead: false,
         runahead_alternate: false,
         commit_split: [0; 2],
+        lane_settle: 0,
         runahead_on: false,
         block_ahead: sched::AheadStats::none(),
         block_lines: false,
@@ -677,6 +684,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_gb:
         relaid_segments: 0,
         scrubber: None,
         scrub_pages: 0,
+        scrub_alternate: 0,
         scrub_cap: 0,
         scrub_window_ns: 0,
         committed_at: 0,
@@ -1524,7 +1532,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     let io_max = device as f64 * nanos / ticks / 1e6;
     let io_lag = lag as f64 * nanos / ticks / 1e6;
     let delays = run_delays();
-    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]));
+    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8);
     run.run_delays = delays;
     line
 }
@@ -1759,7 +1767,9 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &nati
             run.phase[1] = now_ns() - began;
             let stats = run.store.stats();
             let (waited, copied) = (stats.settle_nanos, stats.start_nanos);
-            run.phase[5] = waited - settled;
+            let lanes = run.roots.stats().settle_nanos;
+            run.phase[5] = waited - settled + lanes - run.lane_settle;
+            run.lane_settle = lanes;
             match run.store.commit(&info, &mut run.changes) {
                 Ok(_) => {
                     run.committed_at = now_ns();
@@ -1846,6 +1856,7 @@ fn main() {
     let mut value_mb: usize = 256;
     let mut sieve_step: usize = 16;
     let mut scrub_pages: u64 = 0;
+    let mut scrub_alternate: u64 = 0;
     let mut fetch_ahead: u64 = 16384;
     let mut shadow_pool: i64 = -1;
     let mut shadow_order = builder::PlanOrder::Insertion;
@@ -1939,6 +1950,7 @@ fn main() {
             "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
             "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
             "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
+            "--scrub-alternate" => scrub_alternate = value().parse().expect("scrub alternate"),
             "--fetch-ahead" => fetch_ahead = value().parse().expect("fetch ahead"),
             "--shadow-pool" => shadow_pool = value().parse().expect("shadow pool"),
             "--shadow-warm" => shadow_warm = value() == "1",
@@ -2017,6 +2029,7 @@ fn main() {
         if scrub_pages > 0 {
             run.scrubber = Some(follow::Scrubber::new());
             run.scrub_pages = scrub_pages;
+            run.scrub_alternate = scrub_alternate;
             run.scrub_cap = scrub_cap;
             run.scrub_window_ns = scrub_window_ms * 1_000_000;
             if !run.persist.is_empty() {
@@ -2190,7 +2203,7 @@ fn main() {
                 sieved = run.store.sieve_step(64).expect("sieve step");
                 if sieved == 0 && run.warm_at >= run.warm_rest.len() {
                     let (pages, cap) = (run.scrub_pages, run.scrub_cap);
-                    let window = now_ns().saturating_sub(run.committed_at) < run.scrub_window_ns;
+                    let window = now_ns().saturating_sub(run.committed_at) < run.scrub_window_ns && scrub_on(run, run.store.head().number);
                     if let Some(scrubber) = run.scrubber.as_mut() {
                         if window && !scrubber.busy(4) {
                             scrubber.step(&mut run.store, pages, cap).expect("scrub step");

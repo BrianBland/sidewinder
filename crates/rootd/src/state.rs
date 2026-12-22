@@ -1068,6 +1068,13 @@ fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8, spill: &mut Spill) -> R
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+struct Need {
+    account: Option<[u8; 32]>,
+    start: [u8; 32],
+    end: Option<[u8; 32]>,
+}
+
 pub struct RootState {
     pub(crate) config: Config,
     core: Core,
@@ -1567,7 +1574,11 @@ impl RootState {
         if work.len() > 1 {
             self.core.ensure_pool(lanes);
         }
-        self.settle_prefetches(store)?;
+        let mut needs: Vec<Need> = Vec::new();
+        for item in work.iter().flat_map(|task| task.items.iter()).filter(|item| item.scan) {
+            needs.push(Need { account: None, start: prefix_start(item.prefix, depth), end: prefix_end(item.prefix, depth) });
+        }
+        self.settle_ranges(store, needs)?;
         let outcome = {
             let batch = Batch::Accounts { reader: self.core.frontier.reader(state.id), depth, top: ACCOUNT_TOP, work: work.as_slice() };
             run_batch(&mut self.core.pool, &mut self.core.lane, store, &batch, work.len(), work.len())
@@ -1697,9 +1708,28 @@ impl RootState {
         joined
     }
 
-    fn settle_prefetches(&mut self, store: &mut Store) -> Result<(), Error> {
+    fn settle_ranges(&mut self, store: &mut Store, mut needs: Vec<Need>) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
-        while stored(store.prefetch_poll(true))? > 0 {}
+        let mut asked = false;
+        loop {
+            let mut index = 0usize;
+            while index < needs.len() {
+                let need = needs[index];
+                let account = need.account.as_ref();
+                if stored(store.range_resident(account, &need.start, need.end.as_ref(), PREFETCH_PAGES))? {
+                    needs.swap_remove(index);
+                    continue;
+                }
+                if !asked {
+                    let _ = store.prefetch_range(account, &need.start, need.end.as_ref(), PREFETCH_PAGES);
+                }
+                index += 1;
+            }
+            asked = true;
+            if needs.len() == 0 || stored(store.prefetch_poll(true))? == 0 {
+                break;
+            }
+        }
         self.core.stats.settle_nanos += sys::time::monotonic_nanos() - began;
         Ok(())
     }
@@ -1711,7 +1741,13 @@ impl RootState {
         if parts.len() > 1 {
             self.core.ensure_pool(lanes);
         }
-        self.settle_prefetches(store)?;
+        let mut needs: Vec<Need> = Vec::new();
+        for task in parts.iter() {
+            for item in task.items.iter().filter(|item| item.scan) {
+                needs.push(Need { account: Some(task.account), start: prefix_start(item.prefix, task.depth), end: prefix_end(item.prefix, task.depth) });
+            }
+        }
+        self.settle_ranges(store, needs)?;
         let packs = pack_storage(parts.as_slice(), lanes);
         let outcome = {
             let frontier = &self.core.frontier;

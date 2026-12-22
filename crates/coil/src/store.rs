@@ -1684,46 +1684,59 @@ impl Store {
         self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
     }
 
-    pub fn prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<u64, Error> {
+    fn range_pages(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Error> {
         let target = match account_key {
             None => self.accounts,
             Some(account_key) => {
                 let locator = match self.read_account(account_key)? {
                     Some((_, locator)) => locator,
-                    None => return Ok(0),
+                    None => return Ok((0, 0)),
                 };
                 if locator.kind == LOCATOR_SMALL {
                     let page = self.small.page_of(account_key);
-                    return match self.pool.prefetch(page) {
-                        Ok(()) => Ok(1),
-                        Err(Error::PoolFull) => Ok(0),
-                        Err(error) => Err(error),
-                    };
+                    return Ok((page, page + 1));
                 }
                 if locator.kind != LOCATOR_EXTENT {
-                    return Ok(0);
+                    return Ok((0, 0));
                 }
                 Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }
             }
         };
         let first = target.bucket(start);
-        let last = match end {
-            Some(end) => target.bucket(end),
-            None => target.buckets() - 1,
-        };
-        let mut bucket = first;
-        let mut issued = 0u64;
-        while bucket <= last && issued < limit {
-            match self.pool.prefetch(target.base + bucket) {
+        let last = target.last_bucket(end);
+        if last < first {
+            return Ok((0, 0));
+        }
+        Ok((target.base + first, target.base + first + (last - first + 1).min(limit)))
+    }
+
+    pub fn prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<u64, Error> {
+        let (first, past) = self.range_pages(account_key, start, end, limit)?;
+        let mut page = first;
+        while page < past {
+            match self.pool.prefetch(page) {
                 Ok(()) => {}
-                Err(Error::PoolFull) => return Ok(issued),
+                Err(Error::PoolFull) => break,
                 Err(error) => return Err(error),
             }
-            issued += 1;
-            bucket += 1;
+            page += 1;
         }
-        Ok(issued)
+        Ok(page - first)
     }
+
+    pub fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
+        let (first, past) = self.range_pages(account_key, start, end, limit)?;
+        let view = self.pool.view();
+        let mut page = first;
+        while page < past {
+            if view.page(page).is_none() {
+                return Ok(false);
+            }
+            page += 1;
+        }
+        Ok(true)
+    }
+
 
     pub fn reads_inflight(&self) -> u32 {
         self.pool.reads_inflight()

@@ -8,6 +8,7 @@ use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
 use crate::page;
 use crate::record;
+use crate::segment::Segment;
 use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
 use crate::view::Miss;
 use crate::wal;
@@ -3236,6 +3237,70 @@ fn log_record(rng: &mut Rng, lsn: u64) -> Vec<u8> {
     }
     record::finish(&mut bytes, record::KIND_APPLY, lsn);
     bytes
+}
+
+#[test]
+fn a_range_ending_at_a_page_boundary_leaves_the_next_page_alone() {
+    let mut rng = Rng(0xe4d);
+    for bits in 0..=20u8 {
+        let segment = Segment { base: 7, bits, kind: page::KIND_SLOT };
+        assert_eq!(segment.last_bucket(None), segment.buckets() - 1);
+        for round in 0..200u64 {
+            let mut end = rng.bytes32();
+            if round % 2 == 0 {
+                let kept = rng.below(24) as usize;
+                let head = u64::from_be_bytes([end[0], end[1], end[2], end[3], end[4], end[5], end[6], end[7]]);
+                let mask = if kept == 0 { 0 } else { u64::MAX << (64 - kept) };
+                end = ZERO;
+                end[0..8].copy_from_slice(&(head & mask).to_be_bytes());
+            }
+            let mut before = end;
+            let mut at = 32;
+            while at > 0 {
+                at -= 1;
+                let (byte, borrow) = before[at].overflowing_sub(1);
+                before[at] = byte;
+                if !borrow {
+                    break;
+                }
+            }
+            let want = if end == ZERO { 0 } else { segment.bucket(&before) };
+            assert_eq!(segment.last_bucket(Some(&end)), want, "{} {:?}", bits, end);
+        }
+    }
+}
+
+#[test]
+fn a_range_counts_as_resident_only_when_its_own_pages_are_loaded() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x4e51);
+    let address = [0x52u8; 20];
+    let key = keccak::keccak256_20(&address);
+    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    let writes: Vec<(u64, u64)> = (0..4_000u64).map(|index| (index, index + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    store.account(&address).unwrap();
+    let mut middle = ZERO;
+    middle[0] = 0x80;
+    let halves = [(ZERO, Some(middle)), (middle, None)];
+    for (start, end) in halves.iter() {
+        assert!(!store.range_resident(Some(&key), start, end.as_ref(), 1_000).unwrap());
+    }
+    let issued = store.prefetch_range(Some(&key), &ZERO, Some(&middle), 1_000).unwrap();
+    assert!(issued > 8);
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    assert!(store.range_resident(Some(&key), &ZERO, Some(&middle), 1_000).unwrap());
+    let before = store.stats().page_reads;
+    let mut seen = 0u64;
+    store.scan_storage(&key, &ZERO, Some(&middle), |_, _| { seen += 1; true }).unwrap();
+    assert!(seen > 1_000);
+    assert_eq!(store.stats().page_reads, before);
+    assert!(!store.range_resident(Some(&key), &middle, None, 1).unwrap());
+    remove_files(prefix.as_slice());
 }
 
 #[test]

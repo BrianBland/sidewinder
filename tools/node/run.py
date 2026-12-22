@@ -187,6 +187,7 @@ def main():
     parser.add_argument("--lookahead", type=int, default=0)
     parser.add_argument("--scrub-pages", type=int, default=0)
     parser.add_argument("--scrub-window-ms", type=int, default=60)
+    parser.add_argument("--scrub-alternate", type=int, default=0)
     parser.add_argument("--scrub-extent-cap", type=int, default=64)
     parser.add_argument("--fetch-ahead", type=int, default=16384)
     parser.add_argument("--shadow-pool", type=int, default=-1)
@@ -300,7 +301,7 @@ def main():
     if args.lookahead:
         command.extend(["--lookahead", str(args.lookahead)])
     if args.scrub_pages:
-        command.extend(["--scrub-pages", str(args.scrub_pages), "--scrub-window-ms", str(args.scrub_window_ms), "--scrub-extent-cap", str(args.scrub_extent_cap)])
+        command.extend(["--scrub-pages", str(args.scrub_pages), "--scrub-window-ms", str(args.scrub_window_ms), "--scrub-alternate", str(args.scrub_alternate), "--scrub-extent-cap", str(args.scrub_extent_cap)])
     command.extend(["--fetch-ahead", str(args.fetch_ahead)])
     if args.shadow_pool >= 0:
         command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm), "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget), "--shadow-prespeculate", str(args.shadow_prespeculate), "--shadow-warm-root", str(args.shadow_warm_root), "--shadow-gas-limit", str(args.shadow_gas_limit), "--shadow-late", str(args.shadow_late)])

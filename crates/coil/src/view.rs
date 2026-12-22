@@ -156,10 +156,7 @@ impl<'a> StoreRead<'a> {
 
     fn scan_segment<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Miss>>(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
         let first = segment.bucket(start);
-        let last = match end {
-            Some(end) => segment.bucket(end),
-            None => segment.buckets() - 1,
-        };
+        let last = segment.last_bucket(end);
         let mut bucket = first;
         while bucket <= last {
             let mut id = segment.base + bucket;
