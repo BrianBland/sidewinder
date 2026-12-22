@@ -41,3 +41,13 @@ mul, sqr, sqr_n, add_norm, sub_norm, mul_small, select/blend, table gather. Poin
 
 ## Trust
 IFMA mnemonics' model agreement rests on differential tests (refinement proof not extended); keep a scalar cross-check mode.
+
+## Single recovery on ADX/BMI2
+
+Single calls and scalar fallback lanes use the same GLV ladder and generator tables as the portable build. Generate the rustc field kernels with `python3 -I tools/ifma/adx.py > crates/secp256k1/src/kernel_adx.rs`. The fixture check regenerates both sets of kernels. Rattle continues to use `kernel_plain.rs`.
+
+Multiplication starts with one operand in four registers. Each row consumes one limb and reuses its register for the growing product. The carry and overflow flags accumulate the low and high halves independently. Squaring starts with three non-overlapping cross products at limb offsets 1, 3 and 5, adds the other three at offsets 2, 3 and 4, then doubles this sum while adding the diagonal. Repeated squaring keeps all four limbs in registers across the loop.
+
+For `B = 2^256` and `k = 2^32 + 977`, the first fold of a product is at most `(B - 1)(1 + k)`. Its high limb is at most `k`, so the second fold adds at most `k^2` into the low 128 bits. Only a carry from that addition needs propagation into the upper 128 bits. If propagation wraps, the final addition of `k` gives a value below `k^2 + k`. Addition and subtraction similarly skip propagation when the low limb absorbs the correction. These kernels are variable-time and used with public inputs.
+
+The native limb test compares weakly reduced outputs with the portable kernels, including carries, borrows, non-canonical inputs and square chains through 88 iterations. A separate differential run compared 10 million public-key recoveries with ADX and IFMA disabled in the reference build. All 5,158,424 keys and 4,841,576 rejections matched.

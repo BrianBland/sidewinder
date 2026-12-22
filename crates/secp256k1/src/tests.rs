@@ -716,3 +716,41 @@ fn arithmetic_above_the_modulus_agrees_with_the_exact_field() {
         i += 1;
     }
 }
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+#[path = "kernel_plain.rs"]
+mod plain;
+
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "adx", target_feature = "bmi2"))]
+#[test]
+fn adx_matches_portable_limbs_through_carry_chains() {
+    use crate::kernel;
+
+    let mut state = 0xe7037ed1a0b428db;
+    let mut values = Vec::new();
+    for mask in 0..16 {
+        for edge in [0, 1, crate::consts::FIELD_COMPLEMENT, crate::consts::FIELD_P[0], u64::MAX] {
+            let mut limbs = [edge; 4];
+            for i in 0..4 {
+                if mask & (1 << i) != 0 {
+                    limbs[i] = !edge;
+                }
+            }
+            values.push(limbs);
+        }
+    }
+    for _ in 0..64 {
+        values.push([step(&mut state), step(&mut state), step(&mut state), step(&mut state)]);
+    }
+    for a in &values {
+        for b in &values {
+            assert_eq!(kernel::add(a, b), plain::add(a, b));
+            assert_eq!(kernel::sub(a, b), plain::sub(a, b));
+            assert_eq!(kernel::mul(a, b), plain::mul(a, b));
+        }
+        assert_eq!(kernel::sqr(a), plain::sqr(a));
+        for count in [0, 1, 2, 3, 6, 11, 22, 23, 44, 88] {
+            assert_eq!(kernel::sqr_times(a, count), plain::sqr_times(a, count));
+        }
+    }
+}
