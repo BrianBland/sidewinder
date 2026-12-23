@@ -1,0 +1,664 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.crate.needs use
+    basefee-calc_next_block_base_fee-returns-goal,
+    basefee-encode_jovian_extra_data-returns-goal,
+    basefee-load_u32-returns-goal,
+    basefee-load_u64-returns-goal,
+    basefee-store_u32-returns-goal,
+    denim-base_time_source_hash_domain_preimage-loop-index-init-goal,
+    denim-base_time_source_hash_domain_preimage-loop-index-preserved-goal,
+    denim-base_time_source_hash_preimage-loop-index-init-goal,
+    denim-base_time_source_hash_preimage-loop-index-preserved-goal,
+    denim-decode_base_time_calldata-loop-index-preserved-goal,
+    denim-decode_base_time_calldata-returns-clause-canonical-goal,
+    denim-decode_base_time_calldata-returns-goal,
+    denim-decode_base_time_calldata-returns-then-calldata-ne0-goal,
+    denim-decode_base_time_calldata-returns-then-not-is_valid_timestamp_millis_part-goal,
+    denim-encode_base_time_calldata-returns-goal
+from Rattle.chainspec.specs use
+    BASE_TIME_SET_SEL, all_zero, be_bytes_u16, be_bytes_u32, be_bytes_u64, be_nat, be_nat_go,
+    eip1559_next_base_fee, encode_jovian_spec
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    same_elements, take_next, written_next
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    max, min, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    eq_of_test_bit-eq, test_bit-bit_or, test_bit-mul-two-pow, test_bit-mul-two-pow-add_of_le,
+    test_bit-mul-two-pow-add_of_lt, test_bit_of_lt-two-pow
+from native.List use
+    drop-drop, drop-set-add, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or,
+    length-replicate, lengths, replicate, set, take-add, take-append-drop, take-length,
+    take-replicate, take-set, take-set_of_le, take-suc
+from native.Nat use add-mod-mod, div-div-eq-div-mul, div-le_of_le-mul, mul-le-mul_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+
+bit_or_shifted : (k a b : ℕ) → b < 2 ^ k → bit_or (a * 2 ^ k) b ≡ a * 2 ^ k + b
+bit_or_shifted k a b b_lt = eq_of_test_bit-eq (bit_or (a * 2 ^ k) b) (a * 2 ^ k + b) (λ i.
+  let split : (i < k) ⊎ (k ≤ i) = omega in
+  elim split [
+    inl lt ↦ grind only (lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit-mul-two-pow-add_of_lt k a b i lt)
+  | inr ge ↦ grind only (ge, b_lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit_of_lt-two-pow k b i b_lt ge, test_bit-mul-two-pow-add_of_le k a b i b_lt ge)
+  ])
+
+take_4_drop : (xs : List ℕ) (at b0 b1 b2 b3 : ℕ)
+    → get_elem? xs at ≡ Some b0
+    → get_elem? xs (at + 1) ≡ Some b1
+    → get_elem? xs (at + 2) ≡ Some b2
+    → get_elem? xs (at + 3) ≡ Some b3
+    → take 4 (drop at xs) ≡ [ b0, b1, b2, b3 ]
+take_4_drop xs at b0 b1 b2 b3 h0 h1 h2 h3 =
+  let d0 : drop at xs ≡ b0 ∷ drop (at + 1) xs = drop_next xs at h0 in
+  let d1 : drop (at + 1) xs ≡ b1 ∷ drop (at + 2) xs =
+    drop_next xs (at + 1) h1 ∙ ap (λ n. b1 ∷ drop n xs) omega in
+  let d2 : drop (at + 2) xs ≡ b2 ∷ drop (at + 3) xs =
+    drop_next xs (at + 2) h2 ∙ ap (λ n. b2 ∷ drop n xs) omega in
+  let d3 : drop (at + 3) xs ≡ b3 ∷ drop (at + 4) xs =
+    drop_next xs (at + 3) h3 ∙ ap (λ n. b3 ∷ drop n xs) omega in
+  let all : drop at xs ≡ b0 ∷ b1 ∷ b2 ∷ b3 ∷ drop (at + 4) xs =
+    d0 ∙ ap (λ t. b0 ∷ t) (d1 ∙ ap (λ t. b1 ∷ t) (d2 ∙ ap (λ t. b2 ∷ t) d3)) in
+  ap (take 4) all
+
+be_nat_go-shift : (acc : ℕ) (ys : List ℕ) → be_nat_go acc ys ≡ acc * 256 ^ length ys + be_nat_go 0 ys
+be_nat_go-shift acc [] = omega
+be_nat_go-shift acc (y ∷ ys) =
+  let ih1 : be_nat_go (acc * 256 + y) ys ≡ (acc * 256 + y) * 256 ^ length ys + be_nat_go 0 ys =
+    be_nat_go-shift (acc * 256 + y) ys in
+  let ih2 : be_nat_go y ys ≡ y * 256 ^ length ys + be_nat_go 0 ys =
+    be_nat_go-shift y ys in
+  let step : (acc * 256 + y) * 256 ^ length ys ≡ acc * (256 * 256 ^ length ys) + y * 256 ^ length ys = omega in
+  let pow : 256 ^ suc (length ys) ≡ 256 * 256 ^ length ys = omega in
+  grind only (ih1, ih2, step, pow)
+
+be_nat_go-append : (acc : ℕ) (xs ys : List ℕ) → be_nat_go acc (xs ++ ys) ≡ be_nat_go (be_nat_go acc xs) ys
+be_nat_go-append acc [] ys = refl
+be_nat_go-append acc (x ∷ xs) ys = be_nat_go-append (acc * 256 + x) xs ys
+
+be_nat-append : (xs ys : List ℕ) → be_nat (xs ++ ys) ≡ be_nat xs * 256 ^ length ys + be_nat ys
+be_nat-append xs ys = be_nat_go-append 0 xs ys ∙ be_nat_go-shift (be_nat xs) ys
+
+pub basefee-load_u32-returns {𝓁} : basefee-load_u32-returns-goal {𝓁}
+basefee-load_u32-returns known =
+  let b0 = known.element-data.value in
+  let b1 = known.element-data-2.value in
+  let b2 = known.element-data-3.value in
+  let b3 = known.element-data-4.value in
+  let t4 : take 4 (drop known.args.at known.args.data.now) ≡ [ b0, b1, b2, b3 ] =
+    take_4_drop known.args.data.now known.args.at b0 b1 b2 b3
+      known.element-data.is known.element-data-2.is known.element-data-3.is known.element-data-4.is in
+  let m0 : (b0 * 2 ^ 24) % 2 ^ 32 ≡ b0 * 2 ^ 24 = omega only known.ranges-data.value in
+  let m1 : (b1 * 2 ^ 16) % 2 ^ 32 ≡ b1 * 2 ^ 16 = omega only known.ranges-data-2.value in
+  let m2 : (b2 * 2 ^ 8) % 2 ^ 32 ≡ b2 * 2 ^ 8 = omega only known.ranges-data-3.value in
+  let o1 : bit_or (b0 * 2 ^ 24) (b1 * 2 ^ 16) ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 =
+    bit_or_shifted 24 b0 (b1 * 2 ^ 16) (omega only known.ranges-data-2.value) in
+  let s12 : (b0 * 2 ^ 24 + b1 * 2 ^ 16) ≡ (b0 * 256 + b1) * 2 ^ 16 = omega in
+  let o2 : bit_or ((b0 * 256 + b1) * 2 ^ 16) (b2 * 2 ^ 8) ≡ (b0 * 256 + b1) * 2 ^ 16 + b2 * 2 ^ 8 =
+    bit_or_shifted 16 (b0 * 256 + b1) (b2 * 2 ^ 8) (omega only known.ranges-data-3.value) in
+  let s123 : ((b0 * 256 + b1) * 2 ^ 16 + b2 * 2 ^ 8) ≡ ((b0 * 256 + b1) * 256 + b2) * 2 ^ 8 = omega in
+  let o3 : bit_or (((b0 * 256 + b1) * 256 + b2) * 2 ^ 8) b3 ≡ ((b0 * 256 + b1) * 256 + b2) * 2 ^ 8 + b3 =
+    bit_or_shifted 8 ((b0 * 256 + b1) * 256 + b2) b3 known.ranges-data-4.value in
+  grind only (t4, m0, m1, m2, o1, s12, o2, s123, o3)
+
+pub basefee-load_u64-returns {𝓁} : basefee-load_u64-returns-goal {𝓁}
+basefee-load_u64-returns known =
+  let xs = known.args.data.now in
+  let at = known.args.at in
+  let hi = known.load_u32.result in
+  let lo = known.load_u32-2.result in
+  let mhi : (hi * 2 ^ 32) % 2 ^ 64 ≡ hi * 2 ^ 32 = omega only known.load_u32.range in
+  let comb : bit_or (hi * 2 ^ 32) lo ≡ hi * 2 ^ 32 + lo =
+    bit_or_shifted 32 hi lo known.load_u32-2.range in
+  let split : take 8 (drop at xs) ≡ take 4 (drop at xs) ++ take 4 (drop (at + 4) xs) =
+    take-add 4 4 (drop at xs) ∙ ap (λ t. take 4 (drop at xs) ++ take 4 t) (drop-drop 4 at xs) in
+  let len_lo : length (take 4 (drop (at + 4) xs)) ≡ 4 =
+    grind only (lengths, known.requires) in
+  let bapp : be_nat (take 4 (drop at xs) ++ take 4 (drop (at + 4) xs)) ≡
+      be_nat (take 4 (drop at xs)) * 256 ^ length (take 4 (drop (at + 4) xs)) + be_nat (take 4 (drop (at + 4) xs)) =
+    be_nat-append (take 4 (drop at xs)) (take 4 (drop (at + 4) xs)) in
+  grind only (mhi, comb, split, len_lo, bapp, known.load_u32.ensures.value, known.load_u32-2.ensures.value)
+
+set_4_eq : (xs : List ℕ) (at b0 b1 b2 b3 : ℕ) → at + 4 ≤ length xs
+    → set (set (set (set xs at b0) (at + 1) b1) (at + 2) b2) (at + 3) b3
+      ≡ take at xs ++ [ b0, b1, b2, b3 ] ++ drop (at + 4) xs
+set_4_eq xs at b0 b1 b2 b3 bound = same_elements _ _ (λ i.
+  let s1 = set xs at b0 in
+  let s2 = set s1 (at + 1) b1 in
+  let s3 = set s2 (at + 2) b2 in
+  let s4 = set s3 (at + 3) b3 in
+  let pref = take at xs ++ [ b0, b1, b2, b3 ] in
+  let c0 : (i < at) ⊎ (i ≡ at) ⊎ (i ≡ at + 1) ⊎ (i ≡ at + 2) ⊎ (i ≡ at + 3) ⊎ (at + 4 ≤ i) = omega in
+  let l0 : length (take at xs) ≡ at = grind only (lengths, bound) in
+  let l1 : length pref ≡ at + 4 = grind only (lengths, l0) in
+  elim c0 [
+    inl lt ↦
+      let lhs : get_elem? s4 i ≡ get_elem? xs i =
+        at_set_other s3 (at + 3) i b3 (omega only lt)
+        ∙ at_set_other s2 (at + 2) i b2 (omega only lt)
+        ∙ at_set_other s1 (at + 1) i b1 (omega only lt)
+        ∙ at_set_other xs at i b0 (omega only lt) in
+      let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ get_elem? xs i =
+        at_front pref (drop (at + 4) xs) i (omega only (lt, l1))
+        ∙ at_front (take at xs) [ b0, b1, b2, b3 ] i (omega only (lt, l0))
+        ∙ at_take xs at i lt in
+      lhs ∙ sym rhs
+  | inr r1 ↦ elim r1 [
+      inl e0 ↦
+        let lhs : get_elem? s4 i ≡ Some b0 =
+          at_set_other s3 (at + 3) i b3 (omega only e0)
+          ∙ at_set_other s2 (at + 2) i b2 (omega only e0)
+          ∙ at_set_other s1 (at + 1) i b1 (omega only e0)
+          ∙ ap (get_elem? s1) e0
+          ∙ at_set_same xs at b0 (omega only bound) in
+        let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ Some b0 =
+          at_front pref (drop (at + 4) xs) i (omega only (e0, l1))
+          ∙ at_back (take at xs) [ b0, b1, b2, b3 ] i 0 (omega only (e0, l0)) in
+        lhs ∙ sym rhs
+    | inr r2 ↦ elim r2 [
+        inl e1 ↦
+          let lhs : get_elem? s4 i ≡ Some b1 =
+            at_set_other s3 (at + 3) i b3 (omega only e1)
+            ∙ at_set_other s2 (at + 2) i b2 (omega only e1)
+            ∙ ap (get_elem? s2) e1
+            ∙ at_set_same s1 (at + 1) b1 (grind only (lengths, bound)) in
+          let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ Some b1 =
+            at_front pref (drop (at + 4) xs) i (omega only (e1, l1))
+            ∙ at_back (take at xs) [ b0, b1, b2, b3 ] i 1 (omega only (e1, l0)) in
+          lhs ∙ sym rhs
+      | inr r3 ↦ elim r3 [
+          inl e2 ↦
+            let lhs : get_elem? s4 i ≡ Some b2 =
+              at_set_other s3 (at + 3) i b3 (omega only e2)
+              ∙ ap (get_elem? s3) e2
+              ∙ at_set_same s2 (at + 2) b2 (grind only (lengths, bound)) in
+            let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ Some b2 =
+              at_front pref (drop (at + 4) xs) i (omega only (e2, l1))
+              ∙ at_back (take at xs) [ b0, b1, b2, b3 ] i 2 (omega only (e2, l0)) in
+            lhs ∙ sym rhs
+        | inr r4 ↦ elim r4 [
+            inl e3 ↦
+              let lhs : get_elem? s4 i ≡ Some b3 =
+                ap (get_elem? s4) e3
+                ∙ at_set_same s3 (at + 3) b3 (grind only (lengths, bound)) in
+              let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ Some b3 =
+                at_front pref (drop (at + 4) xs) i (omega only (e3, l1))
+                ∙ at_back (take at xs) [ b0, b1, b2, b3 ] i 3 (omega only (e3, l0)) in
+              lhs ∙ sym rhs
+          | inr ge ↦
+              let lhs : get_elem? s4 i ≡ get_elem? xs i =
+                at_set_other s3 (at + 3) i b3 (omega only ge)
+                ∙ at_set_other s2 (at + 2) i b2 (omega only ge)
+                ∙ at_set_other s1 (at + 1) i b1 (omega only ge)
+                ∙ at_set_other xs at i b0 (omega only ge) in
+              let d_eq : get_elem? (drop (at + 4) xs) (i - (at + 4)) ≡ get_elem? xs i =
+                let sp : (i < length xs) ⊎ (length xs ≤ i) = omega in
+                elim sp [
+                  inl inb ↦
+                    get_elem?-eq-get_or (drop (at + 4) xs) 0 (grind only (inb, ge, lengths))
+                    ∙ ap Some (grind only (ge, elements))
+                    ∙ sym (get_elem?-eq-get_or xs 0 inb)
+                | inr oob ↦
+                    get_elem?-eq-none (drop (at + 4) xs) (grind only (oob, ge, lengths))
+                    ∙ sym (get_elem?-eq-none xs oob)
+                ] in
+              let rhs : get_elem? (pref ++ drop (at + 4) xs) i ≡ get_elem? xs i =
+                at_back pref (drop (at + 4) xs) i (i - (at + 4)) (omega only (ge, l1)) ∙ d_eq in
+              lhs ∙ sym rhs
+          ]
+        ]
+      ]
+    ]
+  ])
+
+pub basefee-store_u32-returns {𝓁} : basefee-store_u32-returns-goal {𝓁}
+basefee-store_u32-returns known =
+  let step = set_4_eq known.args.out.old known.args.at
+    ((known.args.value / 2 ^ 24) % 2 ^ 8)
+    ((known.args.value / 2 ^ 16) % 2 ^ 8)
+    ((known.args.value / 2 ^ 8) % 2 ^ 8)
+    (known.args.value % 2 ^ 8)
+    known.requires in
+  known.end-out ∙ step
+
+jovian_assemble : (d e hi lo : ℕ) (s1 s2 s3 s4 : List ℕ)
+    → s1 ≡ take 1 (set (replicate 17 0) 0 1) ++ be_bytes_u32 d ++ drop 5 (set (replicate 17 0) 0 1)
+    → s2 ≡ take 5 s1 ++ be_bytes_u32 e ++ drop 9 s1
+    → s3 ≡ take 9 s2 ++ be_bytes_u32 hi ++ drop 13 s2
+    → s4 ≡ take 13 s3 ++ be_bytes_u32 lo ++ drop 17 s3
+    → s4 ≡ [ 1 ] ++ be_bytes_u32 d ++ be_bytes_u32 e ++ (be_bytes_u32 hi ++ be_bytes_u32 lo)
+unfolding replicate
+jovian_assemble d e hi lo s1 s2 s3 s4 h1 h2 h3 h4 =
+  let p1 : s1 ≡ [ 1 ] ++ be_bytes_u32 d ++ replicate 12 0 =
+    grind only (h1, elements, lengths, append_assoc, append-nil) in
+  let p2 : s2 ≡ [ 1 ] ++ be_bytes_u32 d ++ be_bytes_u32 e ++ replicate 8 0 =
+    grind only (h2, p1, elements, lengths, append_assoc, append-nil) in
+  let p3 : s3 ≡ [ 1 ] ++ be_bytes_u32 d ++ be_bytes_u32 e ++ be_bytes_u32 hi ++ replicate 4 0 =
+    grind only (h3, p2, elements, lengths, append_assoc, append-nil) in
+  grind only (h4, p3, elements, lengths, append_assoc, append-nil)
+
+pub basefee-encode_jovian_extra_data-returns {𝓁} : basefee-encode_jovian_extra_data-returns-goal {𝓁}
+basefee-encode_jovian_extra_data-returns known =
+  elim known.match-resolved_pair.branch [
+    inl way ↦
+      let hi_eq : (known.args.min_base_fee / 2 ^ 32) % 2 ^ 32 ≡ known.args.min_base_fee / 4294967296 =
+        omega only known.ranges.min_base_fee in
+      let body = jovian_assemble
+        way.in-Some.field-0.0
+        way.in-Some.field-0.1
+        (known.args.min_base_fee / 4294967296)
+        (known.args.min_base_fee % 4294967296)
+        way.borrow-store_u32.new
+        way.borrow-store_u32-in-Some.new
+        way.borrow-store_u32-in-Some-2.new
+        way.borrow-store_u32-in-Some-3.new
+        way.store_u32.ensures.value
+        way.store_u32-in-Some.ensures.value
+        (way.store_u32-in-Some-2.ensures.value ∙ ap (λ v. take 9 way.borrow-store_u32-in-Some.new ++ be_bytes_u32 v ++ drop 13 way.borrow-store_u32-in-Some.new) hi_eq)
+        way.store_u32-in-Some-3.ensures.value in
+      grind only (way.value-is, way.in-Some.is, known.resolved_pair.ensures.value, body, append_assoc)
+  | inr way ↦
+      grind only (way.value-is, way.in-None.is, known.resolved_pair.ensures.value)
+  ]
+
+pub basefee-calc_next_block_base_fee-returns {𝓁} : basefee-calc_next_block_base_fee-returns-goal {𝓁}
+basefee-calc_next_block_base_fee-returns known =
+  let gt = known.gas_target.result in
+  let bf = known.args.base_fee in
+  let gu = known.args.gas_used in
+  let denom = known.args.params.max_change_denominator in
+  let elast = known.args.params.elasticity_multiplier in
+  let d_eq : known.mul-divisor.result ≡ gt * denom = grind only (known.mul-divisor.ensures.value) in
+  elim known.if-gas_used-gas_target-2.branch [
+    inl way ↦
+      let num_eq : way.mul.result ≡ bf * (gu - gt) = grind only (way.mul.ensures.value) in
+      let ch_eq : way.div-change.result ≡ bf * (gu - gt) / gt / denom =
+        grind only (way.div-change.ensures.value, num_eq, d_eq, div-div-eq-div-mul (bf * (gu - gt)) gt denom) in
+      let wadd : way.wrapping_add.result ≡ (bf + way.if-change-lt1.step) % 2 ^ 64 =
+        grind only (way.wrapping_add.ensures.value) in
+      elim way.if-change-lt1.branch [
+        inl lt1 ↦
+          grind only (way.value-is, wadd, lt1.step-is, lt1.if-change-lt1.is, ch_eq,
+            way.if-gas_used-gas_target-2.is, known.if-elasticity-eq0.is, known.if-denominator-eq0.is,
+            known.gas_target.is, known.if-gas_target-eq0.is, known.if-gas_used-gas_target.is)
+      | inr ge1 ↦
+          let mstep : (bf + way.div-change.result % 2 ^ 64) % 2 ^ 64 ≡ (bf + way.div-change.result) % 2 ^ 64 =
+            add-mod-mod bf way.div-change.result (2 ^ 64) in
+          grind only (way.value-is, wadd, ge1.step-is, ge1.step.is, ge1.if-change-lt1.is, ch_eq, mstep,
+            way.if-gas_used-gas_target-2.is, known.if-elasticity-eq0.is, known.if-denominator-eq0.is,
+            known.gas_target.is, known.if-gas_target-eq0.is, known.if-gas_used-gas_target.is)
+      ]
+  | inr way ↦
+      let num_eq : way.mul-else-gas_used-gas_target.result ≡ bf * (gt - gu) =
+        grind only (way.mul-else-gas_used-gas_target.ensures.value) in
+      let ch_eq : way.div-change-else-gas_used-gas_target.result ≡ bf * (gt - gu) / gt / denom =
+        grind only (way.div-change-else-gas_used-gas_target.ensures.value, num_eq, d_eq,
+          div-div-eq-div-mul (bf * (gt - gu)) gt denom) in
+      let le1 : gt - gu ≤ gt * denom =
+        let h1 : gt - gu ≤ gt = omega in
+        let h2 : gt * 1 ≤ gt * denom = mul-le-mul_left gt (omega only known.if-denominator-eq0.is) in
+        omega only (h1, h2) in
+      let le2 : bf * (gt - gu) ≤ (gt * denom) * bf =
+        let h = mul-le-mul_left bf le1 in
+        omega only h in
+      let ch_le : way.div-change-else-gas_used-gas_target.result ≤ bf =
+        subst (λ x. x ≤ bf) (sym (grind only (way.div-change-else-gas_used-gas_target.ensures.value, num_eq, d_eq)))
+          (div-le_of_le-mul (gt * denom) le2) in
+      let ch_mod : way.div-change-else-gas_used-gas_target.result % 2 ^ 64 ≡ way.div-change-else-gas_used-gas_target.result =
+        omega only (ch_le, known.ranges.base_fee) in
+      let res_lt : (bf - way.div-change-else-gas_used-gas_target.result) % 2 ^ 64 ≡ bf - way.div-change-else-gas_used-gas_target.result =
+        omega only known.ranges.base_fee in
+      grind only (way.value-is, way.saturating_sub.ensures.value, ch_mod, res_lt, ch_eq,
+        way.if-gas_used-gas_target-2.is, known.if-elasticity-eq0.is, known.if-denominator-eq0.is,
+        known.gas_target.is, known.if-gas_target-eq0.is, known.if-gas_used-gas_target.is)
+  ]
+
+take_2_drop : (xs : List ℕ) (at b0 b1 : ℕ)
+    → get_elem? xs at ≡ Some b0
+    → get_elem? xs (at + 1) ≡ Some b1
+    → take 2 (drop at xs) ≡ [ b0, b1 ]
+take_2_drop xs at b0 b1 h0 h1 =
+  let d0 : drop at xs ≡ b0 ∷ drop (at + 1) xs = drop_next xs at h0 in
+  let d1 : drop (at + 1) xs ≡ b1 ∷ drop (at + 2) xs =
+    drop_next xs (at + 1) h1 ∙ ap (λ n. b1 ∷ drop n xs) omega in
+  ap (take 2) (d0 ∙ ap (λ t. b0 ∷ t) d1)
+
+all_zero-append : (xs ys : List ℕ) → all_zero (xs ++ ys) ≡ (all_zero xs && all_zero ys)
+all_zero-append [] ys = refl
+all_zero-append (x ∷ xs) ys =
+  let ih = all_zero-append xs ys in
+  grind only ih
+
+all_zero_false_at : (xs : List ℕ) (k v : ℕ) → get_elem? xs k ≡ Some v → ¬ (v ≡ 0) → all_zero xs ≡ false
+all_zero_false_at [] _ _ h _ = absurd (grind only h)
+all_zero_false_at (x ∷ xs) zero v h nz = grind only (h, nz)
+all_zero_false_at (x ∷ xs) (suc k) v h nz =
+  let ih = all_zero_false_at xs k v h nz in
+  grind only ih
+
+all_zero_eq_replicate : (xs : List ℕ) → all_zero xs ≡ true → xs ≡ replicate (length xs) 0
+unfolding replicate
+all_zero_eq_replicate [] _ = refl
+all_zero_eq_replicate (x ∷ xs) h =
+  let x0 : x ≡ 0 = grind only h in
+  let ih : xs ≡ replicate (length xs) 0 = all_zero_eq_replicate xs (grind only h) in
+  grind only (x0, ih)
+
+encode_bt_bytes : (b0 b1 b2 b3 hi lo : ℕ)
+    → set (set (set (set (set (set (replicate 36 0) 0 b0) 1 b1) 2 b2) 3 b3) 34 hi) 35 lo
+      ≡ [ b0, b1, b2, b3 ] ++ replicate 30 0 ++ [ hi, lo ]
+encode_bt_bytes b0 b1 b2 b3 hi lo = same_elements _ _ (λ i.
+  let s0 : List ℕ = replicate 36 0 in
+  let s1 = set s0 0 b0 in
+  let s2 = set s1 1 b1 in
+  let s3 = set s2 2 b2 in
+  let s4 = set s3 3 b3 in
+  let s5 = set s4 34 hi in
+  let s6 = set s5 35 lo in
+  let p30 : List ℕ = replicate 30 0 in
+  let mid = [ b0, b1, b2, b3 ] ++ p30 in
+  let rhs_l = mid ++ [ hi, lo ] in
+  let l30 : length p30 ≡ 30 = length-replicate 30 0 in
+  let lm : length mid ≡ 34 = grind only (lengths, l30) in
+  let c : (i ≡ 0) ⊎ (i ≡ 1) ⊎ (i ≡ 2) ⊎ (i ≡ 3) ⊎ ((4 ≤ i) × (i < 34)) ⊎ (i ≡ 34) ⊎ (i ≡ 35) ⊎ (36 ≤ i) = omega in
+  elim c [
+    inl e0 ↦
+      let lhs : get_elem? s6 i ≡ Some b0 =
+        at_set_other s5 35 i lo (omega only e0) ∙ at_set_other s4 34 i hi (omega only e0)
+        ∙ at_set_other s3 3 i b3 (omega only e0) ∙ at_set_other s2 2 i b2 (omega only e0)
+        ∙ at_set_other s1 1 i b1 (omega only e0) ∙ ap (get_elem? s1) e0 ∙ at_set_same s0 0 b0 (grind only lengths) in
+      let rhs : get_elem? rhs_l i ≡ Some b0 =
+        at_front mid [ hi, lo ] i (omega only (e0, lm)) ∙ at_front [ b0, b1, b2, b3 ] p30 i (omega only e0) ∙ ap (get_elem? [ b0, b1, b2, b3 ]) e0 in
+      lhs ∙ sym rhs
+  | inr r1 ↦ elim r1 [
+      inl e1 ↦
+        let lhs : get_elem? s6 i ≡ Some b1 =
+          at_set_other s5 35 i lo (omega only e1) ∙ at_set_other s4 34 i hi (omega only e1)
+          ∙ at_set_other s3 3 i b3 (omega only e1) ∙ at_set_other s2 2 i b2 (omega only e1)
+          ∙ ap (get_elem? s2) e1 ∙ at_set_same s1 1 b1 (grind only lengths) in
+        let rhs : get_elem? rhs_l i ≡ Some b1 =
+          at_front mid [ hi, lo ] i (omega only (e1, lm)) ∙ at_front [ b0, b1, b2, b3 ] p30 i (omega only e1) ∙ ap (get_elem? [ b0, b1, b2, b3 ]) e1 in
+        lhs ∙ sym rhs
+    | inr r2 ↦ elim r2 [
+        inl e2 ↦
+          let lhs : get_elem? s6 i ≡ Some b2 =
+            at_set_other s5 35 i lo (omega only e2) ∙ at_set_other s4 34 i hi (omega only e2)
+            ∙ at_set_other s3 3 i b3 (omega only e2) ∙ ap (get_elem? s3) e2 ∙ at_set_same s2 2 b2 (grind only lengths) in
+          let rhs : get_elem? rhs_l i ≡ Some b2 =
+            at_front mid [ hi, lo ] i (omega only (e2, lm)) ∙ at_front [ b0, b1, b2, b3 ] p30 i (omega only e2) ∙ ap (get_elem? [ b0, b1, b2, b3 ]) e2 in
+          lhs ∙ sym rhs
+      | inr r3 ↦ elim r3 [
+          inl e3 ↦
+            let lhs : get_elem? s6 i ≡ Some b3 =
+              at_set_other s5 35 i lo (omega only e3) ∙ at_set_other s4 34 i hi (omega only e3)
+              ∙ ap (get_elem? s4) e3 ∙ at_set_same s3 3 b3 (grind only lengths) in
+            let rhs : get_elem? rhs_l i ≡ Some b3 =
+              at_front mid [ hi, lo ] i (omega only (e3, lm)) ∙ at_front [ b0, b1, b2, b3 ] p30 i (omega only e3) ∙ ap (get_elem? [ b0, b1, b2, b3 ]) e3 in
+            lhs ∙ sym rhs
+        | inr r4 ↦ elim r4 [
+            inl pad ↦
+              let lhs : get_elem? s6 i ≡ Some 0 =
+                at_set_other s5 35 i lo (omega only pad) ∙ at_set_other s4 34 i hi (omega only pad)
+                ∙ at_set_other s3 3 i b3 (omega only pad) ∙ at_set_other s2 2 i b2 (omega only pad)
+                ∙ at_set_other s1 1 i b1 (omega only pad) ∙ at_set_other s0 0 i b0 (omega only pad)
+                ∙ get_elem?-eq-get_or s0 0 {n = i} (grind only (pad, lengths)) ∙ grind only (pad, elements) in
+              let rhs : get_elem? rhs_l i ≡ Some 0 =
+                at_front mid [ hi, lo ] i (omega only (pad, lm))
+                ∙ at_back [ b0, b1, b2, b3 ] p30 i (i - 4) (omega only pad)
+                ∙ get_elem?-eq-get_or p30 0 {n = i - 4} (omega only (pad, l30))
+                ∙ grind only (pad, elements) in
+              lhs ∙ sym rhs
+          | inr r5 ↦ elim r5 [
+              inl e34 ↦
+                let lhs : get_elem? s6 i ≡ Some hi =
+                  at_set_other s5 35 i lo (omega only e34) ∙ ap (get_elem? s5) e34 ∙ at_set_same s4 34 hi (grind only lengths) in
+                let rhs : get_elem? rhs_l i ≡ Some hi =
+                  at_back mid [ hi, lo ] i 0 (omega only (e34, lm)) in
+                lhs ∙ sym rhs
+            | inr r6 ↦ elim r6 [
+                inl e35 ↦
+                  let lhs : get_elem? s6 i ≡ Some lo =
+                    ap (get_elem? s6) e35 ∙ at_set_same s5 35 lo (grind only lengths) in
+                  let rhs : get_elem? rhs_l i ≡ Some lo =
+                    at_back mid [ hi, lo ] i 1 (omega only (e35, lm)) in
+                  lhs ∙ sym rhs
+              | inr ge ↦
+                  get_elem?-eq-none s6 (grind only (ge, lengths))
+                  ∙ sym (get_elem?-eq-none rhs_l (grind only (ge, lengths, l30)))
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ])
+
+pub denim-encode_base_time_calldata-returns {𝓁} : denim-encode_base_time_calldata-returns-goal {𝓁}
+denim-encode_base_time_calldata-returns known =
+  let m = known.args.timestamp_millis_part in
+  let body = encode_bt_bytes
+    known.element-value.value known.element-value-2.value known.element-value-3.value known.element-value-4.value
+    ((m / 2 ^ 8) % 2 ^ 8) (m % 2 ^ 8) in
+  grind only (body, known.element-value.is, known.element-value-2.is, known.element-value-3.is, known.element-value-4.is,
+    known.is_valid_timestamp_millis_part.ensures.value, known.if-not-is_valid_timestamp_millis_part.is)
+
+pub denim-decode_base_time_calldata-returns-then-calldata-ne0 {𝓁} : denim-decode_base_time_calldata-returns-then-calldata-ne0-goal {𝓁}
+denim-decode_base_time_calldata-returns-then-calldata-ne0 known =
+  let xs = known.args.calldata.now in
+  let idx = known.loop-index.index in
+  let v = known.element-calldata-5.value in
+  let t4 : take 4 xs ≡ BASE_TIME_SET_SEL =
+    let s = take_4_drop xs 0 known.element-calldata.value known.element-calldata-2.value known.element-calldata-3.value known.element-calldata-4.value
+      known.element-calldata.is known.element-calldata-2.is known.element-calldata-3.is known.element-calldata-4.is in
+    grind only (s, known.element-value.is, known.element-value-2.is, known.element-value-3.is, known.element-value-4.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR.is, known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-2.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-3.is) in
+  let g_pad : get_elem? (take 30 (drop 4 xs)) (idx - 4) ≡ Some v =
+    at_take (drop 4 xs) 30 (idx - 4) (omega only (known.loop-index.invariant.0, known.loop-index-test.is))
+      ∙ get_elem?-eq-get_or (drop 4 xs) 0 {n = idx - 4} (grind only (lengths, known.len-2.ensures.value, known.if-len-ne36.is, known.loop-index.invariant.0, known.loop-index-test.is))
+      ∙ ap Some (grind only (elements, known.loop-index.invariant.0))
+      ∙ sym (get_elem?-eq-get_or xs 0 {n = idx} (omega only (known.len-2.ensures.value, known.if-len-ne36.is, known.loop-index-test.is)))
+      ∙ known.element-calldata-5.is in
+  let az_f : all_zero (take 30 (drop 4 xs)) ≡ false =
+    all_zero_false_at (take 30 (drop 4 xs)) (idx - 4) v g_pad known.if-calldata-ne0.is in
+  grind only (t4, az_f, known.len-2.ensures.value, known.if-len-ne36.is)
+
+pub denim-decode_base_time_calldata-loop-index-preserved {𝓁} : denim-decode_base_time_calldata-loop-index-preserved-goal {𝓁}
+denim-decode_base_time_calldata-loop-index-preserved known =
+  let xs = known.args.calldata.now in
+  let idx = known.loop-index.index in
+  let k = idx - 4 in
+  let g_d : get_elem? (drop 4 xs) k ≡ Some known.element-calldata-5.value =
+    get_elem?-eq-get_or (drop 4 xs) 0 {n = k} (grind only (lengths, known.len-2.ensures.value, known.if-len-ne36.is, known.loop-index.invariant.0, known.loop-index-test.is))
+      ∙ ap Some (grind only (elements, known.loop-index.invariant.0))
+      ∙ sym (get_elem?-eq-get_or xs 0 {n = idx} (omega only (known.len-2.ensures.value, known.if-len-ne36.is, known.loop-index-test.is)))
+      ∙ known.element-calldata-5.is in
+  let step : take (k + 1) (drop 4 xs) ≡ take k (drop 4 xs) ++ [ known.element-calldata-5.value ] =
+    take_next (drop 4 xs) k g_d in
+  let az : all_zero (take (k + 1) (drop 4 xs)) ≡ true =
+    ap all_zero step ∙ all_zero-append (take k (drop 4 xs)) [ known.element-calldata-5.value ]
+      ∙ grind only (known.loop-index.invariant.2, known.if-calldata-ne0.is) in
+  (omega only (known.index.is, known.loop-index.invariant.0),
+   omega only (known.index.is, known.loop-index-test.is),
+   grind only (known.index.is, known.loop-index.invariant.0, az))
+
+pub denim-decode_base_time_calldata-returns-then-not-is_valid_timestamp_millis_part {𝓁} : denim-decode_base_time_calldata-returns-then-not-is_valid_timestamp_millis_part-goal {𝓁}
+denim-decode_base_time_calldata-returns-then-not-is_valid_timestamp_millis_part known =
+  let xs = known.args.calldata.now in
+  let t4 : take 4 xs ≡ BASE_TIME_SET_SEL =
+    let s = take_4_drop xs 0 known.element-calldata.value known.element-calldata-2.value known.element-calldata-3.value known.element-calldata-4.value
+      known.element-calldata.is known.element-calldata-2.is known.element-calldata-3.is known.element-calldata-4.is in
+    grind only (s, known.element-value.is, known.element-value-2.is, known.element-value-3.is, known.element-value-4.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR.is, known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-2.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-3.is) in
+  let idx_eq : known.loop-index.index ≡ 34 = omega only (known.loop-index.invariant.1, known.loop-index-test.is) in
+  let az_t : all_zero (take 30 (drop 4 xs)) ≡ true =
+    grind only (idx_eq, known.loop-index.invariant.2) in
+  let b0 = known.element-calldata-5.value in
+  let b1 = known.element-calldata-6.value in
+  let t2 : take 2 (drop 34 xs) ≡ [ b0, b1 ] =
+    take_2_drop xs 34 b0 b1 known.element-calldata-5.is known.element-calldata-6.is in
+  let m0 : (b0 * 2 ^ 8) % 2 ^ 16 ≡ b0 * 2 ^ 8 = omega only known.ranges-calldata-5.value in
+  let bor : bit_or (b0 * 2 ^ 8) b1 ≡ b0 * 256 + b1 =
+    bit_or_shifted 8 b0 b1 known.ranges-calldata-6.value ∙ omega in
+  let ms_eq : known.timestamp_millis_part.result ≡ be_nat (take 2 (drop 34 xs)) =
+    grind only (known.timestamp_millis_part.is, m0, bor, t2) in
+  grind only (t4, az_t, ms_eq, known.len-2.ensures.value, known.if-len-ne36.is,
+    known.is_valid_timestamp_millis_part.ensures.value, known.if-not-is_valid_timestamp_millis_part.is)
+
+pub denim-decode_base_time_calldata-returns {𝓁} : denim-decode_base_time_calldata-returns-goal {𝓁}
+denim-decode_base_time_calldata-returns known =
+  let xs = known.args.calldata.now in
+  let t4 : take 4 xs ≡ BASE_TIME_SET_SEL =
+    let s = take_4_drop xs 0 known.element-calldata.value known.element-calldata-2.value known.element-calldata-3.value known.element-calldata-4.value
+      known.element-calldata.is known.element-calldata-2.is known.element-calldata-3.is known.element-calldata-4.is in
+    grind only (s, known.element-value.is, known.element-value-2.is, known.element-value-3.is, known.element-value-4.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR.is, known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-2.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-3.is) in
+  let idx_eq : known.loop-index.index ≡ 34 = omega only (known.loop-index.invariant.1, known.loop-index-test.is) in
+  let az_t : all_zero (take 30 (drop 4 xs)) ≡ true =
+    grind only (idx_eq, known.loop-index.invariant.2) in
+  let b0 = known.element-calldata-5.value in
+  let b1 = known.element-calldata-6.value in
+  let t2 : take 2 (drop 34 xs) ≡ [ b0, b1 ] =
+    take_2_drop xs 34 b0 b1 known.element-calldata-5.is known.element-calldata-6.is in
+  let m0 : (b0 * 2 ^ 8) % 2 ^ 16 ≡ b0 * 2 ^ 8 = omega only known.ranges-calldata-5.value in
+  let bor : bit_or (b0 * 2 ^ 8) b1 ≡ b0 * 256 + b1 =
+    bit_or_shifted 8 b0 b1 known.ranges-calldata-6.value ∙ omega in
+  let ms_eq : known.timestamp_millis_part.result ≡ be_nat (take 2 (drop 34 xs)) =
+    grind only (known.timestamp_millis_part.is, m0, bor, t2) in
+  grind only (t4, az_t, ms_eq, known.len-2.ensures.value, known.if-len-ne36.is,
+    known.is_valid_timestamp_millis_part.ensures.value, known.if-not-is_valid_timestamp_millis_part.is)
+
+pub denim-decode_base_time_calldata-returns-clause-canonical {𝓁} : denim-decode_base_time_calldata-returns-clause-canonical-goal {𝓁}
+denim-decode_base_time_calldata-returns-clause-canonical known m ok_eq =
+  let xs = known.args.calldata.now in
+  let t4 : take 4 xs ≡ BASE_TIME_SET_SEL =
+    let s = take_4_drop xs 0 known.element-calldata.value known.element-calldata-2.value known.element-calldata-3.value known.element-calldata-4.value
+      known.element-calldata.is known.element-calldata-2.is known.element-calldata-3.is known.element-calldata-4.is in
+    grind only (s, known.element-value.is, known.element-value-2.is, known.element-value-3.is, known.element-value-4.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR.is, known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-2.is,
+      known.if-calldata-BASE_TIME_SET_SELECTOR-else-calldata-BASE_TIME_SET_SELECTOR-3.is) in
+  let idx_eq : known.loop-index.index ≡ 34 = omega only (known.loop-index.invariant.1, known.loop-index-test.is) in
+  let az_t : all_zero (take 30 (drop 4 xs)) ≡ true =
+    grind only (idx_eq, known.loop-index.invariant.2) in
+  let pad_eq : take 30 (drop 4 xs) ≡ replicate 30 0 =
+    all_zero_eq_replicate (take 30 (drop 4 xs)) az_t
+      ∙ ap (λ n. replicate n 0) (grind only (lengths, known.len-2.ensures.value, known.if-len-ne36.is)) in
+  let b0 = known.element-calldata-5.value in
+  let b1 = known.element-calldata-6.value in
+  let t2 : take 2 (drop 34 xs) ≡ [ b0, b1 ] =
+    take_2_drop xs 34 b0 b1 known.element-calldata-5.is known.element-calldata-6.is in
+  let m0 : (b0 * 2 ^ 8) % 2 ^ 16 ≡ b0 * 2 ^ 8 = omega only known.ranges-calldata-5.value in
+  let bor : bit_or (b0 * 2 ^ 8) b1 ≡ b0 * 256 + b1 =
+    bit_or_shifted 8 b0 b1 known.ranges-calldata-6.value ∙ omega in
+  let m_eq : m ≡ b0 * 256 + b1 = grind only (ok_eq, known.timestamp_millis_part.is, m0, bor) in
+  let tail_eq : be_bytes_u16 m ≡ take 2 (drop 34 xs) =
+    grind only (m_eq, t2, known.ranges-calldata-5.value, known.ranges-calldata-6.value) in
+  let l_rem : length (drop 34 xs) ≡ 2 = grind only (lengths, known.len-2.ensures.value, known.if-len-ne36.is) in
+  let split : xs ≡ take 4 xs ++ take 30 (drop 4 xs) ++ take 2 (drop 34 xs) =
+    sym (take-append-drop 4 xs)
+      ∙ ap (λ d. take 4 xs ++ d) (
+          sym (take-append-drop 30 (drop 4 xs))
+          ∙ ap (λ t. take 30 (drop 4 xs) ++ t) (
+              drop-drop 30 4 xs
+              ∙ sym (take-length (drop 34 xs))
+              ∙ ap (λ n. take n (drop 34 xs)) l_rem))
+      ∙ sym (append_assoc (take 4 xs) (take 30 (drop 4 xs)) (take 2 (drop 34 xs))) in
+  grind only (split, t4, pad_eq, tail_eq, ok_eq, known.is_valid_timestamp_millis_part.ensures.value, known.if-not-is_valid_timestamp_millis_part.is)
+
+be_u64_byte : (n idx : ℕ) → n < 2 ^ 64 → idx < 8
+    → (n / 2 ^ (56 - 8 * idx)) % 2 ^ 8 ≡ get_or (be_bytes_u64 n) idx 0
+be_u64_byte n idx n_lt h =
+  let c : (idx ≡ 0) ⊎ (idx ≡ 1) ⊎ (idx ≡ 2) ⊎ (idx ≡ 3) ⊎ (idx ≡ 4) ⊎ (idx ≡ 5) ⊎ (idx ≡ 6) ⊎ (idx ≡ 7) = omega only h in
+  elim c [
+    inl e0 ↦ grind only (e0, n_lt)
+  | inr r1 ↦ elim r1 [
+      inl e1 ↦ grind only (e1, n_lt)
+    | inr r2 ↦ elim r2 [
+        inl e2 ↦ grind only (e2, n_lt)
+      | inr r3 ↦ elim r3 [
+          inl e3 ↦ grind only (e3, n_lt)
+        | inr r4 ↦ elim r4 [
+            inl e4 ↦ grind only (e4, n_lt)
+          | inr r5 ↦ elim r5 [
+              inl e5 ↦ grind only (e5, n_lt)
+            | inr r6 ↦ elim r6 [
+                inl e6 ↦ grind only (e6, n_lt)
+              | inr e7 ↦ grind only (e7, n_lt)
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+pub denim-base_time_source_hash_preimage-loop-index-init {𝓁} : denim-base_time_source_hash_preimage-loop-index-init-goal {𝓁}
+denim-base_time_source_hash_preimage-loop-index-init known =
+  (omega, take-replicate 24 32 0, refl)
+
+pub denim-base_time_source_hash_preimage-loop-index-preserved {𝓁} : denim-base_time_source_hash_preimage-loop-index-preserved-goal {𝓁}
+denim-base_time_source_hash_preimage-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let pre = known.loop-index.preimage in
+  let n = known.args.block_number in
+  let bv = (n / 2 ^ (56 - 8 * idx)) % 2 ^ 8 in
+  let pre' = set pre (24 + idx) bv in
+  let p_head : take 24 pre' ≡ replicate 24 0 =
+    take-set_of_le 24 pre (24 + idx) bv omega ∙ known.loop-index.invariant.1 in
+  let p_drop : drop 24 pre' ≡ set (drop 24 pre) idx bv = drop-set-add 24 pre idx bv in
+  let lhs : take (idx + 1) (drop 24 pre') ≡ take idx (drop 24 pre) ++ [ bv ] =
+    ap (take (idx + 1)) p_drop
+      ∙ written_next (drop 24 pre) idx bv (grind only (lengths, known.ranges-loop-index.preimage-length, known.loop-index-test.is)) in
+  let idx_suc : idx + 1 ≡ suc idx = omega in
+  let rhs : take (idx + 1) (be_bytes_u64 n) ≡ take idx (be_bytes_u64 n) ++ [ get_or (be_bytes_u64 n) idx 0 ] =
+    ap (λ k. take k (be_bytes_u64 n)) idx_suc
+      ∙ take-suc (be_bytes_u64 n) idx 0 (grind only (lengths, known.loop-index-test.is)) in
+  let b_eq : bv ≡ get_or (be_bytes_u64 n) idx 0 = be_u64_byte n idx known.ranges.block_number known.loop-index-test.is in
+  (omega only (known.index.is, known.loop-index-test.is),
+   p_head,
+   grind only (known.index.is, lhs, rhs, b_eq, known.loop-index.invariant.2))
+
+pub denim-base_time_source_hash_domain_preimage-loop-index-init {𝓁} : denim-base_time_source_hash_domain_preimage-loop-index-init-goal {𝓁}
+denim-base_time_source_hash_domain_preimage-loop-index-init known =
+  let r32 : List ℕ = replicate 32 0 in
+  let l_s : length (set r32 31 3) ≡ 31 + 1 = grind only lengths in
+  let p32 : take 32 (set (replicate 64 0) 31 (3 % 2 ^ 8)) ≡ replicate 31 0 ++ [ 3 ] =
+    take-set 32 (replicate 64 0) 31 3
+      ∙ ap (λ l. set l 31 3) (take-replicate 32 64 0)
+      ∙ sym (take-length (set r32 31 3))
+      ∙ ap (λ n. take n (set r32 31 3)) l_s
+      ∙ written_next r32 31 3 (grind only lengths)
+      ∙ ap (λ l. l ++ [ 3 ]) (take-replicate 31 32 0) in
+  (omega, p32, refl)
+
+pub denim-base_time_source_hash_domain_preimage-loop-index-preserved {𝓁} : denim-base_time_source_hash_domain_preimage-loop-index-preserved-goal {𝓁}
+denim-base_time_source_hash_domain_preimage-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let pre = known.loop-index.preimage in
+  let h = known.args.deposit_id_hash.now in
+  let bv = known.element-deposit_id_hash.value in
+  let pre' = set pre (32 + idx) bv in
+  let p_head : take 32 pre' ≡ replicate 31 0 ++ [ 3 ] =
+    take-set_of_le 32 pre (32 + idx) bv omega ∙ known.loop-index.invariant.1 in
+  let p_drop : drop 32 pre' ≡ set (drop 32 pre) idx bv = drop-set-add 32 pre idx bv in
+  let lhs : take (idx + 1) (drop 32 pre') ≡ take idx (drop 32 pre) ++ [ bv ] =
+    ap (take (idx + 1)) p_drop
+      ∙ written_next (drop 32 pre) idx bv (grind only (lengths, known.ranges-loop-index.preimage-length, known.loop-index-test.is)) in
+  let rhs : take (idx + 1) h ≡ take idx h ++ [ bv ] =
+    take_next h idx known.element-deposit_id_hash.is in
+  (omega only (known.index.is, known.loop-index-test.is),
+   p_head,
+   grind only (known.index.is, lhs, rhs, known.loop-index.invariant.2))

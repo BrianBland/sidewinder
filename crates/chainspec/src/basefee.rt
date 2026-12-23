@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 use crate::config::ChainConfig;
 use crate::fork::Fork;
 
@@ -36,15 +38,26 @@ pub struct HeaderFields<'a> {
     pub extra_data: &'a [u8],
 }
 
-fn load_u32(data: &[u8], at: usize) -> u32 {
+#[total]
+fn load_u32(data: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length data.now }
+    ensures { result ≡ specs.be_nat (take 4 (drop at data.now)) }
+{
     ((data[at] as u32) << 24) | ((data[at + 1] as u32) << 16) | ((data[at + 2] as u32) << 8) | (data[at + 3] as u32)
 }
 
-fn load_u64(data: &[u8], at: usize) -> u64 {
+#[total]
+fn load_u64(data: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length data.now }
+    ensures { result ≡ specs.be_nat (take 8 (drop at data.now)) }
+{
     ((load_u32(data, at) as u64) << 32) | (load_u32(data, at + 4) as u64)
 }
 
-pub fn decode_holocene_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, ExtraDataError> {
+#[total]
+pub fn decode_holocene_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, ExtraDataError>
+    ensures { result ≡ specs.decode_holocene_spec extra_data.now }
+{
     if extra_data.len() != HOLOCENE_EXTRA_DATA_LEN {
         return Err(ExtraDataError::InvalidLength);
     }
@@ -58,7 +71,10 @@ pub fn decode_holocene_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, Ex
     })
 }
 
-pub fn decode_jovian_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, ExtraDataError> {
+#[total]
+pub fn decode_jovian_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, ExtraDataError>
+    ensures { result ≡ specs.decode_jovian_spec extra_data.now }
+{
     if extra_data.len() != JOVIAN_EXTRA_DATA_LEN {
         return Err(ExtraDataError::InvalidLength);
     }
@@ -72,7 +88,10 @@ pub fn decode_jovian_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, Extr
     })
 }
 
-pub fn decode_extra_data(extra_data: &[u8], fork: Fork) -> Result<Eip1559Params, ExtraDataError> {
+#[total]
+pub fn decode_extra_data(extra_data: &[u8], fork: Fork) -> Result<Eip1559Params, ExtraDataError>
+    ensures { result ≡ specs.decode_extra_data_spec extra_data.now fork }
+{
     if fork.is_at_least(Fork::Jovian) {
         decode_jovian_extra_data(extra_data)
     } else {
@@ -80,14 +99,21 @@ pub fn decode_extra_data(extra_data: &[u8], fork: Fork) -> Result<Eip1559Params,
     }
 }
 
-fn store_u32(out: &mut [u8], at: usize, value: u32) {
+#[total]
+fn store_u32(out: &mut [u8], at: usize, value: u32)
+    requires { at + 4 ≤ length out.old }
+    ensures { out.new ≡ take at out.old ++ specs.be_bytes_u32 value ++ drop (at + 4) out.old }
+{
     out[at] = (value >> 24) as u8;
     out[at + 1] = (value >> 16) as u8;
     out[at + 2] = (value >> 8) as u8;
     out[at + 3] = value as u8;
 }
 
-fn resolved_pair(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> Option<(u32, u32)> {
+#[total]
+fn resolved_pair(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> Option<(u32, u32)>
+    ensures { result ≡ specs.resolved_pair_spec denominator elasticity defaults }
+{
     if denominator == 0 && elasticity == 0 {
         if defaults.max_change_denominator > 0xffff_ffff || defaults.elasticity_multiplier > 0xffff_ffff {
             return None;
@@ -97,7 +123,10 @@ fn resolved_pair(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> 
     Some((denominator, elasticity))
 }
 
-pub fn encode_holocene_extra_data(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> Option<[u8; 9]> {
+#[total]
+pub fn encode_holocene_extra_data(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> Option<[u8; 9]>
+    ensures { result ≡ specs.encode_holocene_spec denominator elasticity defaults }
+{
     match resolved_pair(denominator, elasticity, defaults) {
         Some((resolved_denominator, resolved_elasticity)) => {
             let mut out = [0u8; 9];
@@ -110,12 +139,15 @@ pub fn encode_holocene_extra_data(denominator: u32, elasticity: u32, defaults: B
     }
 }
 
+#[total]
 pub fn encode_jovian_extra_data(
     denominator: u32,
     elasticity: u32,
     defaults: BaseFeeParams,
     min_base_fee: u64,
-) -> Option<[u8; 17]> {
+) -> Option<[u8; 17]>
+    ensures { result ≡ specs.encode_jovian_spec denominator elasticity defaults min_base_fee }
+{
     match resolved_pair(denominator, elasticity, defaults) {
         Some((resolved_denominator, resolved_elasticity)) => {
             let mut out = [0u8; 17];
@@ -130,7 +162,13 @@ pub fn encode_jovian_extra_data(
     }
 }
 
-pub fn calc_next_block_base_fee(gas_used: u64, gas_limit: u64, base_fee: u64, params: BaseFeeParams) -> u64 {
+#[total]
+pub fn calc_next_block_base_fee(gas_used: u64, gas_limit: u64, base_fee: u64, params: BaseFeeParams) -> u64
+    ensures {
+        result ≡ specs.eip1559_next_base_fee gas_used gas_limit base_fee
+            params.max_change_denominator params.elasticity_multiplier % 2 ^ 64
+    }
+{
     let elasticity = params.elasticity_multiplier;
     let denominator = params.max_change_denominator;
     if elasticity == 0 || denominator == 0 {
@@ -155,7 +193,10 @@ pub fn calc_next_block_base_fee(gas_used: u64, gas_limit: u64, base_fee: u64, pa
 }
 
 impl ChainConfig {
-    fn params_from_extra_data(&self, decoded: Eip1559Params, timestamp: u64) -> Option<BaseFeeParams> {
+    #[total]
+    fn params_from_extra_data(&self, decoded: Eip1559Params, timestamp: u64) -> Option<BaseFeeParams>
+        ensures { result ≡ specs.params_from_extra_spec self.now decoded timestamp }
+    {
         if decoded.elasticity == 0 && decoded.denominator == 0 {
             Some(self.base_fee_params(timestamp))
         } else if decoded.elasticity == 0 || decoded.denominator == 0 {
@@ -168,7 +209,14 @@ impl ChainConfig {
         }
     }
 
-    fn next_base_fee_jovian(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64> {
+    #[total]
+    fn next_base_fee_jovian(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.next_base_fee_jovian_spec self.now
+                parent.now.gas_limit parent.now.gas_used parent.now.base_fee_per_gas
+                parent.now.blob_gas_used parent.now.extra_data.now timestamp
+        }
+    {
         let decoded = match decode_jovian_extra_data(parent.extra_data) {
             Ok(decoded) => decoded,
             Err(_) => return None,
@@ -197,7 +245,14 @@ impl ChainConfig {
         Some(next)
     }
 
-    fn next_base_fee_holocene(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64> {
+    #[total]
+    fn next_base_fee_holocene(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.next_base_fee_holocene_spec self.now
+                parent.now.gas_limit parent.now.gas_used parent.now.base_fee_per_gas
+                parent.now.extra_data.now timestamp
+        }
+    {
         let decoded = match decode_holocene_extra_data(parent.extra_data) {
             Ok(decoded) => decoded,
             Err(_) => return None,
@@ -212,7 +267,15 @@ impl ChainConfig {
         }
     }
 
-    pub fn next_base_fee(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64> {
+    #[total]
+    pub fn next_base_fee(&self, parent: &HeaderFields, timestamp: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.next_base_fee_spec self.now
+                parent.now.timestamp parent.now.gas_limit parent.now.gas_used
+                parent.now.base_fee_per_gas parent.now.blob_gas_used
+                parent.now.extra_data.now timestamp
+        }
+    {
         if self.is_active(Fork::Jovian, parent.timestamp) {
             self.next_base_fee_jovian(parent, timestamp)
         } else if self.is_active(Fork::Holocene, parent.timestamp) {

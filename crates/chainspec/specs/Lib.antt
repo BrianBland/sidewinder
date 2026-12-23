@@ -1,0 +1,398 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.types use
+    Azul, Bedrock, Beryl, Canyon, Cobalt, Delta, Denim, Ecotone, Everest, Fjord, Granite, Holocene,
+    InvalidLength, InvalidVersion, Isthmus, Jovian, PectraBlobSchedule, Regolith,
+    ActualL1SignatureBytes, ActivationRegistry, ActivationRegistryRejectsValue, AssetPrecompile,
+    AssetPrecompileV2, AssetPrecompileV3, BaseFeeDenominator, BeaconRoots, BlobAwareL1Fees,
+    BlobDataSource, BlobHeader, BlobScheduleCorrection, BlsInputLimits, Bn254PairingInputLimit,
+    BrotliCompression, ChannelBankSizeExpansion, CompactAbiDecodeErrors, CompactFlashblockMetadata,
+    ConstantBlobBaseFee, Create2Deployer, DaAwareBaseFee, DaFootprint, DepositGasAccounting,
+    DepositNonce, DepositReceiptVersion, DepositsOnlyOnInvalidPayload, DynamicBaseFeeParameters,
+    DynamicStorageTailCleanup, EcotoneUpgradeTransactions, Eip7702, Eip8430, EmptyRequestsHash,
+    EngineApiV3, EngineApiV4, EngineApiV5, ExtendedSequencerDrift, FastLzL1Fees, FixedSequencerDrift,
+    FjordUpgradeTransactions, GasLimitBilling, GossipPayloadV2, GossipPayloadV3, GossipPayloadV4,
+    GraniteTransitionNoTxPool, HistoryStorage, HoloceneTransitionNoTxPool, IsthmusUpgradeTransactions,
+    JovianUpgradeTransactions, L2ToL1MessageRoot, LargeChannels, MinBaseFee, MonotonicBlockTimestamps,
+    NativeNonceManager, NonceManagerPrecompile, OneShotPayloadBuilding, OperatorFee, PolicyPrecompile,
+    PolicyPrecompileV2, PolicyPrecompileV3, ReadyChannelSelection, RepricedP256Precompile,
+    Rip7212Precompile, ScaledOperatorFees, ShortChannelTimeout, SingularBatchesOnly, SpanBatches,
+    StablecoinPrecompile, StablecoinPrecompileV2, StablecoinPrecompileV3, StatefulActivationAdmin,
+    StrictDerivationOrdering, SubsecondBlocks, TightBlsInputLimits, TightBn254PairingInputLimit,
+    TokenFactoryPrecompile, TokenPrecompiles, TransactionContextPrecompile, TransactionGasLimitCap,
+    TxBase, Withdrawals,
+    basefee-BaseFeeParams as BaseFeeParams,
+    basefee-Eip1559Params as Eip1559Params,
+    basefee-ExtraDataError as ExtraDataError,
+    config-ChainConfig as ChainConfig,
+    denim-BaseTimeCalldataError as BaseTimeCalldataError,
+    denim-DenimSchedule as DenimSchedule,
+    denim-DenimTimestampError as DenimTimestampError,
+    InvalidSelector,
+    InvalidTimestamp,
+    InvalidTimestampMillisPart,
+    MissingSelector,
+    NonZeroPadding,
+    fork-Feature as Feature,
+    fork-Fork as Fork
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    max, min, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
+from native.List use get_or, replicate
+
+abbrev pub be_nat_go : ℕ → List ℕ → ℕ
+be_nat_go acc [] = acc
+be_nat_go acc (b ∷ bs) = be_nat_go (acc * 256 + b) bs
+
+abbrev pub be_nat : List ℕ → ℕ
+be_nat bs = be_nat_go 0 bs
+
+abbrev pub be_bytes_u16 : ℕ → List ℕ
+be_bytes_u16 n = [ n / 256 % 256, n % 256 ]
+
+abbrev pub be_bytes_u32 : ℕ → List ℕ
+be_bytes_u32 n = [ n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, n % 256 ]
+
+abbrev pub be_bytes_u64 : ℕ → List ℕ
+be_bytes_u64 n = be_bytes_u32 (n / 4294967296) ++ be_bytes_u32 (n % 4294967296)
+
+abbrev pub fork_rank : Fork → ℕ
+fork_rank Bedrock = 0
+fork_rank Regolith = 1
+fork_rank Canyon = 2
+fork_rank Delta = 3
+fork_rank Ecotone = 4
+fork_rank Fjord = 5
+fork_rank Granite = 6
+fork_rank Holocene = 7
+fork_rank PectraBlobSchedule = 8
+fork_rank Isthmus = 9
+fork_rank Jovian = 10
+fork_rank Azul = 11
+fork_rank Beryl = 12
+fork_rank Cobalt = 13
+fork_rank Denim = 14
+fork_rank Everest = 15
+
+abbrev pub fork_is_at_least : Fork → Fork → Bool
+fork_is_at_least a b = leb (fork_rank b) (fork_rank a)
+
+abbrev pub feature_fork : Feature → Fork
+feature_fork MonotonicBlockTimestamps = Bedrock
+feature_fork DepositGasAccounting = Regolith
+feature_fork DepositNonce = Regolith
+feature_fork ActualL1SignatureBytes = Regolith
+feature_fork DepositReceiptVersion = Canyon
+feature_fork Create2Deployer = Canyon
+feature_fork Withdrawals = Canyon
+feature_fork BaseFeeDenominator = Canyon
+feature_fork ReadyChannelSelection = Canyon
+feature_fork GossipPayloadV2 = Canyon
+feature_fork SpanBatches = Delta
+feature_fork BlobAwareL1Fees = Ecotone
+feature_fork BlobHeader = Ecotone
+feature_fork BeaconRoots = Ecotone
+feature_fork ConstantBlobBaseFee = Ecotone
+feature_fork BlobDataSource = Ecotone
+feature_fork EngineApiV3 = Ecotone
+feature_fork EcotoneUpgradeTransactions = Ecotone
+feature_fork GossipPayloadV3 = Ecotone
+feature_fork FastLzL1Fees = Fjord
+feature_fork Rip7212Precompile = Fjord
+feature_fork FixedSequencerDrift = Fjord
+feature_fork LargeChannels = Fjord
+feature_fork BrotliCompression = Fjord
+feature_fork ChannelBankSizeExpansion = Fjord
+feature_fork FjordUpgradeTransactions = Fjord
+feature_fork Bn254PairingInputLimit = Granite
+feature_fork ShortChannelTimeout = Granite
+feature_fork GraniteTransitionNoTxPool = Granite
+feature_fork DynamicBaseFeeParameters = Holocene
+feature_fork StrictDerivationOrdering = Holocene
+feature_fork DepositsOnlyOnInvalidPayload = Holocene
+feature_fork HoloceneTransitionNoTxPool = Holocene
+feature_fork BlobScheduleCorrection = PectraBlobSchedule
+feature_fork OperatorFee = Isthmus
+feature_fork BlsInputLimits = Isthmus
+feature_fork Eip7702 = Isthmus
+feature_fork HistoryStorage = Isthmus
+feature_fork L2ToL1MessageRoot = Isthmus
+feature_fork EmptyRequestsHash = Isthmus
+feature_fork EngineApiV4 = Isthmus
+feature_fork IsthmusUpgradeTransactions = Isthmus
+feature_fork GossipPayloadV4 = Isthmus
+feature_fork ScaledOperatorFees = Jovian
+feature_fork DaFootprint = Jovian
+feature_fork DaAwareBaseFee = Jovian
+feature_fork TightBn254PairingInputLimit = Jovian
+feature_fork TightBlsInputLimits = Jovian
+feature_fork MinBaseFee = Jovian
+feature_fork JovianUpgradeTransactions = Jovian
+feature_fork RepricedP256Precompile = Azul
+feature_fork TransactionGasLimitCap = Azul
+feature_fork CompactFlashblockMetadata = Azul
+feature_fork EngineApiV5 = Azul
+feature_fork TokenPrecompiles = Beryl
+feature_fork ActivationRegistry = Beryl
+feature_fork AssetPrecompile = Beryl
+feature_fork StablecoinPrecompile = Beryl
+feature_fork PolicyPrecompile = Beryl
+feature_fork TokenFactoryPrecompile = Beryl
+feature_fork AssetPrecompileV2 = Cobalt
+feature_fork StablecoinPrecompileV2 = Cobalt
+feature_fork PolicyPrecompileV2 = Cobalt
+feature_fork DynamicStorageTailCleanup = Cobalt
+feature_fork CompactAbiDecodeErrors = Cobalt
+feature_fork ActivationRegistryRejectsValue = Cobalt
+feature_fork StatefulActivationAdmin = Cobalt
+feature_fork TransactionContextPrecompile = Cobalt
+feature_fork NonceManagerPrecompile = Cobalt
+feature_fork AssetPrecompileV3 = Denim
+feature_fork StablecoinPrecompileV3 = Denim
+feature_fork PolicyPrecompileV3 = Denim
+feature_fork SubsecondBlocks = Denim
+feature_fork ExtendedSequencerDrift = Denim
+feature_fork OneShotPayloadBuilding = Denim
+feature_fork SingularBatchesOnly = Denim
+feature_fork TxBase = Everest
+feature_fork Eip8430 = Everest
+feature_fork NativeNonceManager = Everest
+feature_fork GasLimitBilling = Everest
+
+abbrev pub fork_has : Fork → Feature → Bool
+fork_has f feat = fork_is_at_least f (feature_fork feat)
+
+abbrev pub reached_opt : Option ℕ → ℕ → Bool
+reached_opt None _ = false
+reached_opt (Some start) ts = leb start ts
+
+abbrev pub fork_activation : ChainConfig → Fork → Option ℕ
+fork_activation _ Bedrock = None
+fork_activation c Regolith = Some c.regolith_timestamp
+fork_activation c Canyon = Some c.canyon_timestamp
+fork_activation c Delta = Some c.delta_timestamp
+fork_activation c Ecotone = Some c.ecotone_timestamp
+fork_activation c Fjord = Some c.fjord_timestamp
+fork_activation c Granite = Some c.granite_timestamp
+fork_activation c Holocene = Some c.holocene_timestamp
+fork_activation c PectraBlobSchedule = c.pectra_blob_schedule_timestamp
+fork_activation c Isthmus = Some c.isthmus_timestamp
+fork_activation c Jovian = Some c.jovian_timestamp
+fork_activation c Azul = c.azul_timestamp
+fork_activation c Beryl = c.beryl_timestamp
+fork_activation c Cobalt = c.cobalt_timestamp
+fork_activation c Denim = c.denim_timestamp
+fork_activation c Everest = c.everest_timestamp
+
+abbrev pub fork_is_active : ChainConfig → Fork → ℕ → Bool
+fork_is_active _ Bedrock _ = true
+fork_is_active c f ts = reached_opt (fork_activation c f) ts
+
+abbrev pub default_base_fee_params : ChainConfig → ℕ → BaseFeeParams
+default_base_fee_params c ts =
+  cond (leb c.canyon_timestamp ts)
+    (record { max_change_denominator = c.eip1559_denominator_canyon; elasticity_multiplier = c.eip1559_elasticity })
+    (record { max_change_denominator = c.eip1559_denominator; elasticity_multiplier = c.eip1559_elasticity })
+
+abbrev pub eip1559_next_base_fee : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+eip1559_next_base_fee gas_used gas_limit base_fee denominator elasticity =
+  cond (eqb elasticity 0 || eqb denominator 0) base_fee
+    (let gas_target = gas_limit / elasticity in
+     cond (eqb gas_target 0 || eqb gas_used gas_target) base_fee
+       (cond (ltb gas_target gas_used)
+         (base_fee + max 1 (base_fee * (gas_used - gas_target) / gas_target / denominator))
+         (base_fee - base_fee * (gas_target - gas_used) / gas_target / denominator)))
+
+abbrev pub decode_holocene_spec : List ℕ → Result Eip1559Params ExtraDataError
+decode_holocene_spec bs =
+  cond (not (eqb (length bs) 9)) (Err InvalidLength)
+    (cond (not (eqb (get_or bs 0 0) 0)) (Err (InvalidVersion (get_or bs 0 0)))
+      (Ok (record {
+        elasticity = be_nat (take 4 (drop 5 bs));
+        denominator = be_nat (take 4 (drop 1 bs));
+        min_base_fee = None;
+      })))
+
+abbrev pub decode_jovian_spec : List ℕ → Result Eip1559Params ExtraDataError
+decode_jovian_spec bs =
+  cond (not (eqb (length bs) 17)) (Err InvalidLength)
+    (cond (not (eqb (get_or bs 0 0) 1)) (Err (InvalidVersion (get_or bs 0 0)))
+      (Ok (record {
+        elasticity = be_nat (take 4 (drop 5 bs));
+        denominator = be_nat (take 4 (drop 1 bs));
+        min_base_fee = Some (be_nat (take 8 (drop 9 bs)));
+      })))
+
+abbrev pub decode_extra_data_spec : List ℕ → Fork → Result Eip1559Params ExtraDataError
+decode_extra_data_spec bs fork =
+  cond (fork_is_at_least fork Jovian) (decode_jovian_spec bs) (decode_holocene_spec bs)
+
+abbrev pub resolved_pair_spec : ℕ → ℕ → BaseFeeParams → Option (ℕ × ℕ)
+resolved_pair_spec denom elast defaults =
+  cond (eqb denom 0 && eqb elast 0)
+    (cond (ltb 4294967295 defaults.max_change_denominator || ltb 4294967295 defaults.elasticity_multiplier)
+      None
+      (Some (defaults.max_change_denominator, defaults.elasticity_multiplier)))
+    (Some (denom, elast))
+
+abbrev pub encode_holocene_spec : ℕ → ℕ → BaseFeeParams → Option (List ℕ)
+encode_holocene_spec denom elast defaults =
+  elim (resolved_pair_spec denom elast defaults) [
+    None ↦ None
+  | Some p ↦ Some ([ 0 ] ++ be_bytes_u32 p.0 ++ be_bytes_u32 p.1)
+  ]
+
+abbrev pub encode_jovian_spec : ℕ → ℕ → BaseFeeParams → ℕ → Option (List ℕ)
+encode_jovian_spec denom elast defaults min_bf =
+  elim (resolved_pair_spec denom elast defaults) [
+    None ↦ None
+  | Some p ↦ Some ([ 1 ] ++ be_bytes_u32 p.0 ++ be_bytes_u32 p.1 ++ be_bytes_u64 min_bf)
+  ]
+
+abbrev pub params_from_extra_spec : ChainConfig → Eip1559Params → ℕ → Option BaseFeeParams
+params_from_extra_spec c decoded ts =
+  cond (eqb decoded.elasticity 0 && eqb decoded.denominator 0)
+    (Some (default_base_fee_params c ts))
+    (cond (eqb decoded.elasticity 0 || eqb decoded.denominator 0)
+      None
+      (Some (record { max_change_denominator = decoded.denominator; elasticity_multiplier = decoded.elasticity })))
+
+abbrev pub unwrap_or_zero : Option ℕ → ℕ
+unwrap_or_zero None = 0
+unwrap_or_zero (Some x) = x
+
+abbrev pub next_base_fee_jovian_spec : ChainConfig → ℕ → ℕ → Option ℕ → Option ℕ → List ℕ → ℕ → Option ℕ
+next_base_fee_jovian_spec c gas_limit gas_used base_fee blob_gas extra ts =
+  elim (decode_jovian_spec extra) [
+    Err _ ↦ None
+  | Ok decoded ↦
+    elim (params_from_extra_spec c decoded ts) [
+      None ↦ None
+    | Some params ↦
+      let floor = unwrap_or_zero decoded.min_base_fee in
+      let metered = max gas_used (unwrap_or_zero blob_gas) in
+      let parent_bf = unwrap_or_zero base_fee in
+      let next = eip1559_next_base_fee metered gas_limit parent_bf params.max_change_denominator params.elasticity_multiplier % 2 ^ 64 in
+      Some (max floor next)
+    ]
+  ]
+
+abbrev pub next_base_fee_holocene_spec : ChainConfig → ℕ → ℕ → Option ℕ → List ℕ → ℕ → Option ℕ
+next_base_fee_holocene_spec c gas_limit gas_used base_fee extra ts =
+  elim (decode_holocene_spec extra) [
+    Err _ ↦ None
+  | Ok decoded ↦
+    elim (params_from_extra_spec c decoded ts) [
+      None ↦ None
+    | Some params ↦
+      elim base_fee [
+        None ↦ Some 0
+      | Some fee ↦ Some (eip1559_next_base_fee gas_used gas_limit fee params.max_change_denominator params.elasticity_multiplier % 2 ^ 64)
+      ]
+    ]
+  ]
+
+abbrev pub next_base_fee_spec : ChainConfig → ℕ → ℕ → ℕ → Option ℕ → Option ℕ → List ℕ → ℕ → Option ℕ
+next_base_fee_spec c parent_ts gas_limit gas_used base_fee blob_gas extra ts =
+  cond (fork_is_active c Jovian parent_ts)
+    (next_base_fee_jovian_spec c gas_limit gas_used base_fee blob_gas extra ts)
+    (cond (fork_is_active c Holocene parent_ts)
+      (next_base_fee_holocene_spec c gas_limit gas_used base_fee extra ts)
+      (elim base_fee [
+        None ↦ None
+      | Some fee ↦
+        let params = default_base_fee_params c ts in
+        Some (eip1559_next_base_fee gas_used gas_limit fee params.max_change_denominator params.elasticity_multiplier % 2 ^ 64)
+      ]))
+
+abbrev pub sat64 : ℕ → ℕ
+sat64 n = min (2 ^ 64 - 1) n
+
+abbrev pub sat32 : ℕ → ℕ
+sat32 n = min (2 ^ 32 - 1) n
+
+abbrev pub ceil_div : ℕ → ℕ → ℕ
+ceil_div a b = cond (eqb b 0) 0 ((a + b - 1) / b)
+
+abbrev pub denim_activation_offset_spec : DenimSchedule → ℕ
+denim_activation_offset_spec s =
+  ceil_div (s.denim_activation_timestamp - s.genesis_timestamp) s.legacy_block_interval
+
+abbrev pub denim_activation_block_spec : DenimSchedule → ℕ
+denim_activation_block_spec s =
+  sat64 (s.genesis_block_number + denim_activation_offset_spec s)
+
+abbrev pub denim_is_subsecond_spec : DenimSchedule → ℕ → Bool
+denim_is_subsecond_spec s block_number =
+  leb (denim_activation_offset_spec s) (block_number - s.genesis_block_number)
+
+abbrev pub denim_millis_for_block_spec : DenimSchedule → ℕ → ℕ
+denim_millis_for_block_spec s block_number =
+  let blocks = block_number - s.genesis_block_number in
+  let offset = denim_activation_offset_spec s in
+  cond (ltb blocks offset)
+    (sat64 (sat64 (s.genesis_timestamp + sat64 (blocks * s.legacy_block_interval)) * 1000))
+    (sat64 (sat64 (sat64 (s.genesis_timestamp + sat64 (offset * s.legacy_block_interval)) * 1000)
+      + sat64 ((blocks - offset) * 200)))
+
+abbrev pub denim_timestamp_parts_spec : DenimSchedule → ℕ → ℕ × ℕ
+denim_timestamp_parts_spec s block_number =
+  let ms = denim_millis_for_block_spec s block_number in
+  (ms / 1000, ms % 1000)
+
+abbrev pub denim_validate_header_ts_spec : DenimSchedule → ℕ → ℕ → Result ⊤ DenimTimestampError
+denim_validate_header_ts_spec s block_number ts =
+  cond (eqb block_number s.genesis_block_number || not (denim_is_subsecond_spec s block_number))
+    (Ok tt)
+    (let expected = (denim_timestamp_parts_spec s block_number).0 in
+     cond (eqb ts expected)
+       (Ok tt)
+       (Err (InvalidTimestamp expected ts)))
+
+abbrev pub denim_validate_block_ts_spec : DenimSchedule → ℕ → ℕ → ℕ → Result ⊤ DenimTimestampError
+denim_validate_block_ts_spec s block_number ts ms_part =
+  cond (not (denim_is_subsecond_spec s block_number))
+    (Ok tt)
+    (let parts = denim_timestamp_parts_spec s block_number in
+     cond (not (eqb ts parts.0))
+       (Err (InvalidTimestamp parts.0 ts))
+       (cond (not (eqb ms_part parts.1))
+         (Err (InvalidTimestampMillisPart parts.1 ms_part))
+         (Ok tt)))
+
+abbrev pub valid_millis_part_spec : ℕ → Bool
+valid_millis_part_spec m = ltb m 1000 && eqb (m % 200) 0
+
+abbrev pub BASE_TIME_SET_SEL : List ℕ
+BASE_TIME_SET_SEL = [ 134, 189, 243, 148 ]
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes [] [] = true
+eq_bytes (x ∷ xs) (y ∷ ys) = eqb x y && eq_bytes xs ys
+eq_bytes _ _ = false
+
+abbrev pub all_zero : List ℕ → Bool
+all_zero [] = true
+all_zero (x ∷ xs) = eqb x 0 && all_zero xs
+
+abbrev pub encode_base_time_spec : ℕ → Option (List ℕ)
+encode_base_time_spec m =
+  cond (valid_millis_part_spec m)
+    (Some (BASE_TIME_SET_SEL ++ replicate 30 0 ++ be_bytes_u16 m))
+    None
+
+abbrev pub decode_base_time_spec : List ℕ → Result ℕ BaseTimeCalldataError
+decode_base_time_spec bs =
+  cond (ltb (length bs) 4) (Err MissingSelector)
+    (cond (not (eq_bytes (take 4 bs) BASE_TIME_SET_SEL)) (Err InvalidSelector)
+      (cond (not (eqb (length bs) 36)) (Err InvalidLength)
+        (cond (not (all_zero (take 30 (drop 4 bs)))) (Err NonZeroPadding)
+          (let m = be_nat (take 2 (drop 34 bs)) in
+           cond (valid_millis_part_spec m) (Ok m) (Err (InvalidTimestampMillisPart m))))))
+
+abbrev pub base_time_source_preimage_spec : ℕ → List ℕ
+base_time_source_preimage_spec block_number =
+  replicate 24 0 ++ be_bytes_u64 block_number
+
+abbrev pub base_time_domain_preimage_spec : List ℕ → List ℕ
+base_time_domain_preimage_spec deposit_id_hash =
+  replicate 31 0 ++ [ 3 ] ++ deposit_id_hash

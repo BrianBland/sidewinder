@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 use crate::basefee::BaseFeeParams;
 use crate::denim::DenimSchedule;
 use crate::fork::EvmSpec;
@@ -231,7 +233,10 @@ pub fn chain_config_by_id(chain_id: u64) -> Option<&'static ChainConfig> {
     None
 }
 
-fn reached(activation: Option<u64>, timestamp: u64) -> bool {
+#[total]
+fn reached(activation: Option<u64>, timestamp: u64) -> bool
+    ensures { result ≡ specs.reached_opt activation timestamp }
+{
     match activation {
         Some(start) => timestamp >= start,
         None => false,
@@ -272,7 +277,10 @@ impl ChainConfig {
         times
     }
 
-    pub fn activation(&self, fork: Fork) -> Option<u64> {
+    #[total]
+    pub fn activation(&self, fork: Fork) -> Option<u64>
+        ensures { result ≡ specs.fork_activation self.now fork }
+    {
         match fork {
             Fork::Bedrock => None,
             Fork::Regolith => Some(self.regolith_timestamp),
@@ -293,7 +301,10 @@ impl ChainConfig {
         }
     }
 
-    pub fn is_active(&self, fork: Fork, timestamp: u64) -> bool {
+    #[total]
+    pub fn is_active(&self, fork: Fork, timestamp: u64) -> bool
+        ensures { result ≡ specs.fork_is_active self.now fork timestamp }
+    {
         match fork {
             Fork::Bedrock => true,
             _ => reached(self.activation(fork), timestamp),
@@ -348,7 +359,10 @@ impl ChainConfig {
         self.is_activation_block(feature.fork(), timestamp, parent_timestamp)
     }
 
-    pub fn base_fee_params(&self, timestamp: u64) -> BaseFeeParams {
+    #[total]
+    pub fn base_fee_params(&self, timestamp: u64) -> BaseFeeParams
+        ensures { result ≡ specs.default_base_fee_params self.now timestamp }
+    {
         if timestamp >= self.canyon_timestamp {
             BaseFeeParams {
                 max_change_denominator: self.eip1559_denominator_canyon,

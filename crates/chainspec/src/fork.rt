@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fork {
     Bedrock,
@@ -42,7 +44,10 @@ impl EvmSpec {
 }
 
 impl Fork {
-    pub fn rank(self) -> u8 {
+    #[total]
+    pub fn rank(self) -> u8
+        ensures { result ≡ specs.fork_rank self }
+    {
         match self {
             Fork::Bedrock => 0,
             Fork::Regolith => 1,
@@ -85,7 +90,10 @@ impl Fork {
         }
     }
 
-    pub fn is_at_least(self, other: Fork) -> bool {
+    #[total]
+    pub fn is_at_least(self, other: Fork) -> bool
+        ensures { result ≡ specs.fork_is_at_least self other }
+    {
         self.rank() >= other.rank()
     }
 
@@ -118,7 +126,10 @@ impl Fork {
         }
     }
 
-    pub fn has(self, feature: Feature) -> bool {
+    #[total]
+    pub fn has(self, feature: Feature) -> bool
+        ensures { result ≡ specs.fork_has self feature }
+    {
         feature.fork().rank() <= self.rank()
     }
 }
@@ -210,7 +221,10 @@ pub enum Feature {
 pub const FEATURE_COUNT: usize = 80;
 
 impl Feature {
-    pub fn fork(self) -> Fork {
+    #[total]
+    pub fn fork(self) -> Fork
+        ensures { result ≡ specs.feature_fork self }
+    {
         match self {
             Feature::MonotonicBlockTimestamps => Fork::Bedrock,
             Feature::DepositGasAccounting => Fork::Regolith,

@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 pub const DENIM_BLOCK_INTERVAL_MILLIS: u64 = 200;
 pub const DENIM_GAS_PARAMETER_SCALING_FACTOR: u32 = 10;
 pub const DENIM_MAX_SEQUENCER_DRIFT: u64 = 21600;
@@ -31,7 +33,10 @@ pub enum BaseTimeCalldataError {
 }
 
 impl DenimSchedule {
-    pub fn activation_block_offset(&self) -> u64 {
+    #[total]
+    pub fn activation_block_offset(&self) -> u64
+        ensures { result ≡ specs.denim_activation_offset_spec self.now }
+    {
         let interval = self.legacy_block_interval;
         if interval == 0 {
             return 0;
@@ -45,15 +50,24 @@ impl DenimSchedule {
         }
     }
 
-    pub fn activation_block_number(&self) -> u64 {
+    #[total]
+    pub fn activation_block_number(&self) -> u64
+        ensures { result ≡ specs.denim_activation_block_spec self.now }
+    {
         self.genesis_block_number.saturating_add(self.activation_block_offset())
     }
 
-    pub fn is_subsecond_active_at_block(&self, block_number: u64) -> bool {
+    #[total]
+    pub fn is_subsecond_active_at_block(&self, block_number: u64) -> bool
+        ensures { result ≡ specs.denim_is_subsecond_spec self.now block_number }
+    {
         block_number.saturating_sub(self.genesis_block_number) >= self.activation_block_offset()
     }
 
-    pub fn millis_for_block(&self, block_number: u64) -> u64 {
+    #[total]
+    pub fn millis_for_block(&self, block_number: u64) -> u64
+        ensures { result ≡ specs.denim_millis_for_block_spec self.now block_number }
+    {
         let blocks_since_genesis = block_number.saturating_sub(self.genesis_block_number);
         let activation_offset = self.activation_block_offset();
         if blocks_since_genesis < activation_offset {
@@ -70,12 +84,18 @@ impl DenimSchedule {
             .saturating_add((blocks_since_genesis - activation_offset).saturating_mul(DENIM_BLOCK_INTERVAL_MILLIS))
     }
 
-    pub fn timestamp_parts_for_block(&self, block_number: u64) -> (u64, u16) {
+    #[total]
+    pub fn timestamp_parts_for_block(&self, block_number: u64) -> (u64, u16)
+        ensures { result ≡ specs.denim_timestamp_parts_spec self.now block_number }
+    {
         let millis = self.millis_for_block(block_number);
         (millis / 1000, (millis % 1000) as u16)
     }
 
-    pub fn validate_header_timestamp(&self, block_number: u64, timestamp: u64) -> Result<(), DenimTimestampError> {
+    #[total]
+    pub fn validate_header_timestamp(&self, block_number: u64, timestamp: u64) -> Result<(), DenimTimestampError>
+        ensures { result ≡ specs.denim_validate_header_ts_spec self.now block_number timestamp }
+    {
         if block_number == self.genesis_block_number {
             return Ok(());
         }
@@ -89,12 +109,15 @@ impl DenimSchedule {
         Ok(())
     }
 
+    #[total]
     pub fn validate_block_timestamp(
         &self,
         block_number: u64,
         timestamp: u64,
         timestamp_millis_part: u16,
-    ) -> Result<(), DenimTimestampError> {
+    ) -> Result<(), DenimTimestampError>
+        ensures { result ≡ specs.denim_validate_block_ts_spec self.now block_number timestamp timestamp_millis_part }
+    {
         if !self.is_subsecond_active_at_block(block_number) {
             return Ok(());
         }
@@ -112,11 +135,17 @@ impl DenimSchedule {
     }
 }
 
-pub fn is_valid_timestamp_millis_part(timestamp_millis_part: u16) -> bool {
+#[total]
+pub fn is_valid_timestamp_millis_part(timestamp_millis_part: u16) -> bool
+    ensures { result ≡ specs.valid_millis_part_spec timestamp_millis_part }
+{
     timestamp_millis_part < 1000 && (timestamp_millis_part as u64) % DENIM_BLOCK_INTERVAL_MILLIS == 0
 }
 
-pub fn encode_base_time_calldata(timestamp_millis_part: u16) -> Option<[u8; 36]> {
+#[total]
+pub fn encode_base_time_calldata(timestamp_millis_part: u16) -> Option<[u8; 36]>
+    ensures { result ≡ specs.encode_base_time_spec timestamp_millis_part }
+{
     if !is_valid_timestamp_millis_part(timestamp_millis_part) {
         return None;
     }
@@ -130,7 +159,11 @@ pub fn encode_base_time_calldata(timestamp_millis_part: u16) -> Option<[u8; 36]>
     Some(calldata)
 }
 
-pub fn decode_base_time_calldata(calldata: &[u8]) -> Result<u16, BaseTimeCalldataError> {
+#[total]
+pub fn decode_base_time_calldata(calldata: &[u8]) -> Result<u16, BaseTimeCalldataError>
+    ensures value { result ≡ specs.decode_base_time_spec calldata.now }
+    ensures canonical { (m : ℕ) → result ≡ Ok m → specs.encode_base_time_spec m ≡ Some calldata.now }
+{
     if calldata.len() < 4 {
         return Err(BaseTimeCalldataError::MissingSelector);
     }
@@ -158,7 +191,10 @@ pub fn decode_base_time_calldata(calldata: &[u8]) -> Result<u16, BaseTimeCalldat
     Ok(timestamp_millis_part)
 }
 
-pub fn base_time_source_hash_preimage(block_number: u64) -> [u8; 32] {
+#[total]
+pub fn base_time_source_hash_preimage(block_number: u64) -> [u8; 32]
+    ensures { result ≡ specs.base_time_source_preimage_spec block_number }
+{
     let mut preimage = [0u8; 32];
     let mut index = 0;
     while index < 8 {
@@ -168,7 +204,10 @@ pub fn base_time_source_hash_preimage(block_number: u64) -> [u8; 32] {
     preimage
 }
 
-pub fn base_time_source_hash_domain_preimage(deposit_id_hash: &[u8; 32]) -> [u8; 64] {
+#[total]
+pub fn base_time_source_hash_domain_preimage(deposit_id_hash: &[u8; 32]) -> [u8; 64]
+    ensures { result ≡ specs.base_time_domain_preimage_spec deposit_id_hash.now }
+{
     let mut preimage = [0u8; 64];
     preimage[31] = BASE_TIME_DEPOSIT_SOURCE_DOMAIN as u8;
     let mut index = 0;
@@ -179,10 +218,16 @@ pub fn base_time_source_hash_domain_preimage(deposit_id_hash: &[u8; 32]) -> [u8;
     preimage
 }
 
-pub fn denim_scaled_gas_limit(gas_limit: u64) -> u64 {
+#[total]
+pub fn denim_scaled_gas_limit(gas_limit: u64) -> u64
+    ensures { result ≡ gas_limit / 10 }
+{
     gas_limit / (DENIM_GAS_PARAMETER_SCALING_FACTOR as u64)
 }
 
-pub fn denim_scaled_denominator(denominator: u32) -> u32 {
+#[total]
+pub fn denim_scaled_denominator(denominator: u32) -> u32
+    ensures { result ≡ specs.sat32 (denominator * 10) }
+{
     denominator.saturating_mul(DENIM_GAS_PARAMETER_SCALING_FACTOR)
 }
