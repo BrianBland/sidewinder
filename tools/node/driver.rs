@@ -2281,6 +2281,7 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: Matc
         run.phase[3] = now_ns() - persist_began;
     }
     run.parked.clear();
+    run.roots.rest();
     run.phase[6] = (now_ns() - after).saturating_sub(run.phase[3]);
     Ok(matched.corrected)
 }

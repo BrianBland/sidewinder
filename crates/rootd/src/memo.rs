@@ -2,6 +2,8 @@ use crate::strip::ROW;
 use coil::AccountValue;
 use keyed::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use trie::NodeRef;
 use u256::U256;
 
@@ -112,6 +114,11 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
     }
 
     pub fn put(&mut self, key: K, leaves: Vec<Leaf<V>>) {
+        self.lay(key, leaves);
+        self.trim();
+    }
+
+    pub fn lay(&mut self, key: K, leaves: Vec<Leaf<V>>) {
         if self.budget == 0 || leaves.len() > self.budget / 4 {
             return;
         }
@@ -120,6 +127,9 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
         if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
             self.leaves -= old.len();
         }
+    }
+
+    pub fn trim(&mut self) {
         if self.leaves > self.budget {
             self.evict();
         }
@@ -141,8 +151,8 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
         }
     }
 
-    pub fn contains(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
+    pub fn held(&self, key: &K) -> Option<usize> {
+        self.entries.get(key).map(|entry| entry.0.len())
     }
 
     pub fn clear(&mut self) {
@@ -152,6 +162,66 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
 
     pub fn len(&self) -> usize {
         self.leaves
+    }
+}
+
+const SHELVES: usize = 16;
+
+pub struct Shelf<V: LeafValue> {
+    shards: Vec<Mutex<Memo<MemoKey, V>>>,
+    seen: Seen,
+    keeps: bool,
+}
+
+impl<V: LeafValue> Shelf<V> {
+    pub fn new(budget: usize) -> Shelf<V> {
+        Shelf { shards: (0..SHELVES).map(|_| Mutex::new(Memo::new(budget / SHELVES))).collect(), seen: Seen::new(), keeps: budget > 0 }
+    }
+
+    pub fn worth_keeping(&self, key: &MemoKey) -> bool {
+        self.keeps && self.seen.again(range_id(key))
+    }
+
+    fn shard(&self, key: &MemoKey) -> MutexGuard<'_, Memo<MemoKey, V>> {
+        let at = range_id(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        match self.shards[at as usize % SHELVES].lock() {
+            Ok(shard) => shard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub fn held(&self, key: &MemoKey) -> Option<usize> {
+        self.shard(key).held(key)
+    }
+
+    pub fn take(&self, key: &MemoKey) -> Option<Vec<Leaf<V>>> {
+        self.shard(key).take(key)
+    }
+
+    pub fn put(&self, key: MemoKey, leaves: Vec<Leaf<V>>) {
+        self.shard(&key).lay(key, leaves);
+    }
+
+    pub fn remove(&self, key: &MemoKey) {
+        self.shard(key).remove(key);
+    }
+
+    pub fn restore(&self, keys: impl Iterator<Item = MemoKey>, lent: impl Iterator<Item = (MemoKey, Vec<Leaf<V>>)>) {
+        for key in keys {
+            self.remove(&key);
+        }
+        for (key, leaves) in lent {
+            self.put(key, leaves);
+        }
+    }
+
+    pub fn trim(&self) {
+        for shard in self.shards.iter() {
+            match shard.lock() {
+                Ok(mut shard) => shard.trim(),
+                Err(poisoned) => poisoned.into_inner().trim(),
+            }
+        }
     }
 }
 
@@ -170,20 +240,22 @@ pub fn shared_nibbles(a: &[u8; 32], b: &[u8; 32]) -> usize {
 const SEEN_BITS: u32 = 16;
 
 pub struct Seen {
-    marks: Vec<u32>,
+    marks: Vec<AtomicU32>,
 }
 
 impl Seen {
     pub fn new() -> Seen {
-        Seen { marks: vec![0u32; 1 << SEEN_BITS] }
+        Seen { marks: (0..1usize << SEEN_BITS).map(|_| AtomicU32::new(0)).collect() }
     }
 
-    pub fn again(&mut self, id: u64) -> bool {
+    pub fn again(&self, id: u64) -> bool {
         let mixed = (id ^ (id >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mark = mixed as u32 | 1;
-        let slot = &mut self.marks[(mixed >> (64 - SEEN_BITS)) as usize];
-        let again = *slot == mark;
-        *slot = mark;
-        again
+        let slot = &self.marks[(mixed >> (64 - SEEN_BITS)) as usize];
+        if slot.load(Ordering::Relaxed) == mark {
+            return true;
+        }
+        slot.store(mark, Ordering::Relaxed);
+        false
     }
 }

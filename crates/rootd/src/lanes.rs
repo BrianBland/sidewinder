@@ -1,5 +1,5 @@
 use crate::cell::{CellHasher, CellRef};
-use crate::memo::{Leaf, LeafValue, MemoKey};
+use crate::memo::{Leaf, LeafValue, MemoKey, Shelf};
 use crate::strip::Strip;
 use crate::subtrie::{combine, prefix_end, prefix_of, prefix_start, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::changes::SlotChange;
@@ -357,14 +357,28 @@ pub fn merge_accounts(old: &[Leaf<AccountValue>], overlay: &mut [AccountOverlay]
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Ask,
+    Store,
+    Hand,
+}
+
 pub struct SlotWork<V: LeafValue> {
     pub prefix: usize,
     pub key: MemoKey,
     pub old: Vec<Leaf<V>>,
-    pub scan: bool,
+    pub source: Held,
+    pub weight: usize,
     pub keep: bool,
     pub low: usize,
     pub high: usize,
+}
+
+impl<V: LeafValue> SlotWork<V> {
+    pub fn ask(prefix: usize, key: MemoKey, weight: usize, low: usize, high: usize) -> SlotWork<V> {
+        SlotWork { prefix, key, old: Vec::new(), source: Held::Ask, weight: weight + high - low, keep: true, low, high }
+    }
 }
 
 pub struct TrieWork {
@@ -379,9 +393,22 @@ pub struct TrieWork {
 }
 
 pub struct AccountWork {
-    pub weight: usize,
-    pub overlay: Vec<AccountOverlay>,
+    pub first: usize,
+    pub last: usize,
     pub items: Vec<SlotWork<AccountValue>>,
+    pub early: Vec<SlotWork<AccountValue>>,
+    pub ready: Vec<Write>,
+}
+
+impl AccountWork {
+    pub fn put_off(&mut self, mut late: impl FnMut(&SlotWork<AccountValue>) -> bool) {
+        let (put, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early).into_iter().partition(|item| late(item));
+        self.early = kept;
+        if !put.is_empty() {
+            self.items.extend(put);
+            self.items.sort_unstable_by_key(|item| item.low);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -395,7 +422,8 @@ pub struct Write {
 pub struct TrieDone<V: LeafValue> {
     pub writes: Vec<Write>,
     pub ranges: [(usize, usize); MAX_DEPTH + 1],
-    pub fresh: Vec<Vec<Leaf<V>>>,
+    pub fresh: Vec<Option<Vec<Leaf<V>>>>,
+    pub lent: Lent<V>,
     pub before: u64,
     pub after: u64,
     pub hashed: u64,
@@ -404,6 +432,7 @@ pub struct TrieDone<V: LeafValue> {
     pub error: Option<trie::Error>,
     pub chained: bool,
     pub scanned: u64,
+    pub found: u64,
     pub miss: Option<Miss>,
     pub overlay: Vec<AccountOverlay>,
 }
@@ -414,6 +443,7 @@ impl<V: LeafValue> TrieDone<V> {
             writes: Vec::new(),
             ranges: [(0usize, 0usize); MAX_DEPTH + 1],
             fresh: Vec::new(),
+            lent: Vec::new(),
             before: 0,
             after: 0,
             hashed: 0,
@@ -422,9 +452,21 @@ impl<V: LeafValue> TrieDone<V> {
             error: None,
             chained: false,
             scanned: 0,
+            found: 0,
             miss: None,
             overlay: Vec::new(),
         }
+    }
+
+    pub fn absorb(&mut self, other: TrieDone<V>) {
+        self.lent.extend(other.lent);
+        self.before += other.before;
+        self.after += other.after;
+        self.hashed += other.hashed;
+        self.nodes += other.nodes;
+        self.cell_nodes += other.cell_nodes;
+        self.scanned += other.scanned;
+        self.found += other.found;
     }
 
     pub fn root_ref(&self) -> (u8, [u8; 32]) {
@@ -736,7 +778,30 @@ enum Laid {
     Range(usize),
 }
 
-pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreRead, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Vec<(usize, Done)> {
+pub type Lent<V> = Vec<(MemoKey, Vec<Leaf<V>>)>;
+
+fn borrow<'a, V: LeafValue>(shelf: &Shelf<V>, item: &'a SlotWork<V>, lent: &'a mut Lent<V>) -> Option<&'a [Leaf<V>]> {
+    match item.source {
+        Held::Hand => return Some(item.old.as_slice()),
+        Held::Store => return None,
+        Held::Ask => {}
+    }
+    lent.push((item.key, shelf.take(&item.key)?));
+    lent.last().map(|last| last.1.as_slice())
+}
+
+fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut TrieDone<V>) {
+    if done.miss.is_some() || done.chained || done.error.is_some() {
+        return;
+    }
+    for (item, fresh) in items.iter().zip(std::mem::take(&mut done.fresh)) {
+        if let Some(fresh) = fresh {
+            shelf.put(item.key, fresh);
+        }
+    }
+}
+
+pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreRead, shelf: &Shelf<U256>, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Vec<(usize, Done)> {
     let count = high - low;
     let mut dones: Vec<TrieDone<U256>> = Vec::with_capacity(count);
     let mut cells: Vec<Vec<Leaf<U256>>> = Vec::new();
@@ -747,25 +812,29 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
         let mut done = TrieDone::new();
         for item in job.items.iter() {
             let changes = &slots[item.low..item.high];
-            let (before, after) = if item.scan {
-                laid.push((task, item, Laid::Range(lane.slots.ranges())));
-                match lay_storage(&mut lane.slots, reads, &job.account, item.prefix, job.depth, changes) {
-                    Ok((before, after)) => {
-                        done.scanned += before;
-                        (before, after)
-                    }
-                    Err(miss) => {
-                        done.miss = Some(miss);
-                        break;
+            let (before, after) = match borrow(shelf, item, &mut done.lent) {
+                Some(old) => {
+                    let fresh = merge_storage(old, changes, 0, changes.len());
+                    let sizes = (old.len() as u64, fresh.len() as u64);
+                    laid.push((task, item, Laid::Cell(cells.len())));
+                    cells.push(fresh);
+                    depths.push(job.depth);
+                    done.found += !old.is_empty() as u64;
+                    sizes
+                }
+                None => {
+                    laid.push((task, item, Laid::Range(lane.slots.ranges())));
+                    match lay_storage(&mut lane.slots, reads, &job.account, item.prefix, job.depth, changes) {
+                        Ok((before, after)) => {
+                            done.scanned += before;
+                            (before, after)
+                        }
+                        Err(miss) => {
+                            done.miss = Some(miss);
+                            break;
+                        }
                     }
                 }
-            } else {
-                let fresh = merge_storage(item.old.as_slice(), changes, 0, changes.len());
-                let sizes = (item.old.len() as u64, fresh.len() as u64);
-                laid.push((task, item, Laid::Cell(cells.len())));
-                cells.push(fresh);
-                depths.push(job.depth);
-                sizes
             };
             done.before += before;
             done.after += after;
@@ -783,8 +852,11 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
             continue;
         }
         let (cell, fresh) = match place {
-            Laid::Cell(at) => (lane.refs[at], std::mem::take(&mut cells[at])),
-            Laid::Range(at) => (lane.slots.root(at), if item.keep { lane.slots.leaves(at) } else { Vec::new() }),
+            Laid::Cell(at) => (lane.refs[at], Some(std::mem::take(&mut cells[at]))),
+            Laid::Range(at) => {
+                let keep = if item.source == Held::Ask { shelf.worth_keeping(&item.key) } else { item.keep };
+                (lane.slots.root(at), if keep { Some(lane.slots.leaves(at)) } else { None })
+            }
         };
         let (tag, bytes) = ref_entry(&cell.node, cell.branch);
         writes[owner].push(Write { level: work[low + owner].depth, index: item.prefix, tag, bytes });
@@ -811,6 +883,9 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
     }
     climb_all(lane, climbs.as_mut_slice());
     finish_climbs(climbs, dones.as_mut_slice(), live.as_slice());
+    for (done, job) in dones.iter_mut().zip(work[low..high].iter()).filter(|(_, job)| job.depth > 0) {
+        settle(shelf, job.items.as_slice(), done);
+    }
     let mut out = Vec::with_capacity(count);
     for (task, done) in dones.into_iter().enumerate() {
         out.push((low + task, Done::Storage(done)));
@@ -818,37 +893,37 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
     out
 }
 
-pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, depth: usize, top: usize, work: &AccountWork) -> TrieDone<AccountValue> {
-    let mut done = TrieDone::new();
-    let mut overlay = work.overlay.clone();
+fn hash_accounts(lane: &mut Lane, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, overlay: &mut [AccountOverlay], items: &[SlotWork<AccountValue>], done: &mut TrieDone<AccountValue>) {
     let mut cells: Vec<Vec<Leaf<AccountValue>>> = Vec::new();
-    let mut laid: Vec<Laid> = Vec::with_capacity(work.items.len());
+    let mut laid: Vec<Laid> = Vec::with_capacity(items.len());
     lane.accounts.clear();
-    for item in work.items.iter() {
-        let (before, after) = if item.scan {
-            laid.push(Laid::Range(lane.accounts.ranges()));
-            match lay_accounts(&mut lane.accounts, reads, item.prefix, depth, &mut overlay[item.low..item.high]) {
-                Ok((before, after)) => {
-                    done.scanned += before;
-                    (before, after)
-                }
-                Err(miss) => {
-                    done.miss = Some(miss);
-                    done.overlay = overlay;
-                    return done;
+    for item in items.iter() {
+        let (before, after) = match borrow(shelf, item, &mut done.lent) {
+            Some(old) => {
+                let fresh = merge_accounts(old, overlay, item.low, item.high);
+                let sizes = (old.len() as u64, fresh.len() as u64);
+                laid.push(Laid::Cell(cells.len()));
+                cells.push(fresh);
+                done.found += !old.is_empty() as u64;
+                sizes
+            }
+            None => {
+                laid.push(Laid::Range(lane.accounts.ranges()));
+                match lay_accounts(&mut lane.accounts, reads, item.prefix, depth, &mut overlay[item.low..item.high]) {
+                    Ok((before, after)) => {
+                        done.scanned += before;
+                        (before, after)
+                    }
+                    Err(miss) => {
+                        done.miss = Some(miss);
+                        return;
+                    }
                 }
             }
-        } else {
-            let fresh = merge_accounts(item.old.as_slice(), overlay.as_mut_slice(), item.low, item.high);
-            let sizes = (item.old.len() as u64, fresh.len() as u64);
-            laid.push(Laid::Cell(cells.len()));
-            cells.push(fresh);
-            sizes
         };
         done.before += before;
         done.after += after;
     }
-    done.overlay = overlay;
     let leaves_before = lane.leaves_hashed();
     let nodes_before = lane.nodes_hashed();
     let depths = vec![depth; cells.len()];
@@ -856,24 +931,52 @@ pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, depth:
     lane.accounts.hash();
     done.hashed += lane.leaves_hashed() - leaves_before;
     done.cell_nodes += lane.nodes_hashed() - nodes_before;
-    let mut writes: Vec<Write> = Vec::with_capacity(laid.len());
-    for (item, place) in work.items.iter().zip(laid.into_iter()) {
+    for (item, place) in items.iter().zip(laid.into_iter()) {
         let (cell, fresh) = match place {
-            Laid::Cell(at) => (lane.refs[at], std::mem::take(&mut cells[at])),
-            Laid::Range(at) => (lane.accounts.root(at), if item.keep { lane.accounts.leaves(at) } else { Vec::new() }),
+            Laid::Cell(at) => (lane.refs[at], Some(std::mem::take(&mut cells[at]))),
+            Laid::Range(at) => (lane.accounts.root(at), if shelf.worth_keeping(&item.key) { Some(lane.accounts.leaves(at)) } else { None }),
         };
         let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        writes.push(Write { level: depth, index: item.prefix, tag, bytes });
+        done.writes.push(Write { level: depth, index: item.prefix, tag, bytes });
         done.fresh.push(fresh);
     }
-    let mut climbs = vec![Climb::cells(Some(reader), depth, top, writes)];
+}
+
+fn climb_accounts(lane: &mut Lane, reader: TrieRead, depth: usize, top: usize, mut done: TrieDone<AccountValue>) -> TrieDone<AccountValue> {
+    let mut climbs = vec![Climb::cells(Some(reader), depth, top, std::mem::take(&mut done.writes))];
     climb_all(lane, climbs.as_mut_slice());
     let mut dones = vec![done];
     finish_climbs(climbs, dones.as_mut_slice(), &[0usize]);
-    match dones.pop() {
-        Some(done) => done,
-        None => TrieDone::new(),
+    dones.pop().unwrap_or_else(TrieDone::new)
+}
+
+pub fn run_early(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, top: usize, overlay: &[AccountOverlay], work: &AccountWork) -> TrieDone<AccountValue> {
+    let mut done = TrieDone::new();
+    let mut overlay = overlay[work.first..work.last].to_vec();
+    hash_accounts(lane, reads, shelf, depth, overlay.as_mut_slice(), work.early.as_slice(), &mut done);
+    done.overlay = overlay;
+    if work.items.is_empty() && done.miss.is_none() {
+        done = climb_accounts(lane, reader, depth, top, done);
     }
+    settle(shelf, work.early.as_slice(), &mut done);
+    done
+}
+
+pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, top: usize, overlay: &[AccountOverlay], work: &AccountWork) -> TrieDone<AccountValue> {
+    let mut done = TrieDone::new();
+    let mut overlay = overlay[work.first..work.last].to_vec();
+    hash_accounts(lane, reads, shelf, depth, overlay.as_mut_slice(), work.items.as_slice(), &mut done);
+    done.overlay = overlay;
+    if done.miss.is_some() {
+        return done;
+    }
+    if !work.ready.is_empty() {
+        done.writes.extend_from_slice(work.ready.as_slice());
+        done.writes.sort_unstable_by_key(|write| write.index);
+    }
+    let mut done = climb_accounts(lane, reader, depth, top, done);
+    settle(shelf, work.items.as_slice(), &mut done);
+    done
 }
 
 pub fn join_tops<V: LeafValue>(lane: &mut Lane, reader: TrieRead, parts: &[TrieDone<V>], depth: usize, top: usize) -> TrieDone<V> {
@@ -1035,9 +1138,20 @@ pub fn run_split(lane: &mut Lane, reader: &TrieRead, reads: &StoreRead, owner: O
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Beside<'a> {
+    pub reader: TrieRead<'a>,
+    pub shelf: &'a Shelf<AccountValue>,
+    pub depth: usize,
+    pub top: usize,
+    pub overlay: &'a [AccountOverlay],
+    pub work: &'a [AccountWork],
+    pub turn: &'a [usize],
+}
+
 pub enum Batch<'a> {
-    Storage { readers: &'a [Option<TrieRead<'a>>], slots: &'a [SlotChange], work: &'a [TrieWork], packs: &'a [(usize, usize)] },
-    Accounts { reader: TrieRead<'a>, depth: usize, top: usize, work: &'a [AccountWork] },
+    Storage { readers: &'a [Option<TrieRead<'a>>], shelf: &'a Shelf<U256>, slots: &'a [SlotChange], work: &'a [TrieWork], packs: &'a [(usize, usize)], beside: Option<Beside<'a>> },
+    Accounts { reader: TrieRead<'a>, shelf: &'a Shelf<AccountValue>, depth: usize, top: usize, overlay: &'a [AccountOverlay], work: &'a [AccountWork], late: &'a [usize] },
     Split { reader: TrieRead<'a>, owner: Option<&'a [u8; 32]>, depth: usize, chunks: &'a [(usize, usize)] },
 }
 
@@ -1049,19 +1163,23 @@ pub enum Done {
 
 fn run_one(lane: &mut Lane, reads: &StoreRead, batch: &Batch, at: usize, out: &mut Vec<(usize, Done)>) {
     match batch {
-        Batch::Storage { readers, slots, work, packs } => {
-            let (low, high) = packs[at];
-            out.extend(run_storage(lane, readers, reads, slots, work, low, high));
-        }
-        Batch::Accounts { reader, depth, top, work } => out.push((at, Done::Accounts(run_accounts(lane, *reader, reads, *depth, *top, &work[at])))),
+        Batch::Storage { readers, shelf, slots, work, packs, beside } => match (packs.get(at), beside) {
+            (Some((low, high)), _) => out.extend(run_storage(lane, readers, reads, shelf, slots, work, *low, *high)),
+            (None, Some(side)) => {
+                let task = side.turn[at - packs.len()];
+                out.push((work.len() + task, Done::Accounts(run_early(lane, side.reader, reads, side.shelf, side.depth, side.top, side.overlay, &side.work[task]))));
+            }
+            (None, None) => {}
+        },
+        Batch::Accounts { reader, shelf, depth, top, overlay, work, late } => out.push((late[at], Done::Accounts(run_accounts(lane, *reader, reads, shelf, *depth, *top, overlay, &work[late[at]])))),
         Batch::Split { reader, owner, depth, chunks } => out.push((at, Done::Split(run_split(lane, reader, reads, *owner, *depth, chunks[at].0, chunks[at].1)))),
     }
 }
 
 fn batch_len(batch: &Batch) -> usize {
     match batch {
-        Batch::Storage { packs, .. } => packs.len(),
-        Batch::Accounts { work, .. } => work.len(),
+        Batch::Storage { packs, beside, .. } => packs.len() + beside.map_or(0, |side| side.turn.len()),
+        Batch::Accounts { late, .. } => late.len(),
         Batch::Split { chunks, .. } => chunks.len(),
     }
 }
