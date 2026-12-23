@@ -465,6 +465,7 @@ struct CoilRun {
     par_blocks: u64,
     par_executions: u64,
     par_phases: [u64; 4],
+    stride_phases: [u64; 4],
     par_fallbacks: u64,
     par_rounds: u64,
     block_rounds: u64,
@@ -857,6 +858,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         par_blocks: 0,
         par_executions: 0,
         par_phases: [0u64; 4],
+        stride_phases: [0u64; 4],
         par_fallbacks: 0,
         par_rounds: 0,
         block_rounds: 0,
@@ -1722,7 +1724,7 @@ fn print_run_stats(run: &CoilRun) {
     let mp = &run.profile;
     println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
     let ps = run.parked.stats();
-    println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds);
+    println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={} gather_ms={} speculate_ms={} settle_ms={} seal_ms={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds, run.stride_phases[0] / 1_000_000, run.stride_phases[1] / 1_000_000, run.stride_phases[2] / 1_000_000, run.stride_phases[3] / 1_000_000);
     let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, u8), &u64)> = run.conflicts.iter().collect();
     tally.sort_by(|left, right| right.1.cmp(left.1));
     let names = ["read", "rmw", "guard", "tainted"];

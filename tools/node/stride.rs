@@ -223,6 +223,7 @@ fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> 
 }
 
 fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], transactions: &[Vec<&[u8]>], prepare: &mut impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<(BlockReport, StateDiff)>, Stop> {
+    let entered = now_ns();
     let mut senders = Vec::new();
     let mut natives = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
@@ -303,7 +304,10 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     }
     stats.rounds = 1;
     stats.fallbacks = reruns;
-    stats.phase_nanos = [0, work - began, settled - work, now_ns() - settled];
+    stats.phase_nanos = [began - entered, work - began, settled - work, now_ns() - settled];
+    for (total, nanos) in run.stride_phases.iter_mut().zip(stats.phase_nanos) {
+        *total += nanos;
+    }
     report_parallel(run, stats, inputs[0].header.number, results.len() as u64, began, parked_before, ahead_before);
     Ok(results)
 }
