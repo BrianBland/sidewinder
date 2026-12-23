@@ -17,7 +17,7 @@ Details: [NODE.md](NODE.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
-- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. On 23 December 2026 the two runs stood at about block 9.8 million of Base mainnet and 14.4 million of Base Sepolia, and were still going.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. On 23 December 2026 the two runs stood at about block 12.6 million of Base mainnet and 17.6 million of Base Sepolia, and were still going.
 
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
@@ -70,7 +70,7 @@ Details: [NET.md](NET.md).
 
 ### The node
 - JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), but `eth_getProof` for the head block only. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
-- Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon, Ecotone, Fjord and Granite transitions (blocks 2,106,456, 6,383,256, 10,615,056 and 13,855,056), not yet Holocene (block 18,432,456). Base mainnet has crossed Canyon (block 9,101,527), not yet Ecotone (block 11,792,527).
+- Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon, Ecotone, Fjord and Granite transitions (blocks 2,106,456, 6,383,256, 10,615,056 and 13,855,056), not yet Holocene (block 18,432,456). Base mainnet has crossed Canyon and Ecotone (blocks 9,101,527 and 11,792,527), not yet Fjord (block 16,918,927).
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
