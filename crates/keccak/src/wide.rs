@@ -1,10 +1,16 @@
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "bmi2"))]
 mod avx512 {
     #![allow(unsafe_op_in_unsafe_fn)]
 
-    use core::arch::x86_64::{__m512i, _mm512_add_epi64, _mm512_i64gather_epi64, _mm512_loadu_si512, _mm512_rol_epi64, _mm512_set1_epi64, _mm512_storeu_si512, _mm512_ternarylogic_epi64, _mm512_xor_si512};
+    use core::arch::x86_64::{
+        __m256i, __m512i, _bzhi_u64, _mm256_setzero_si256, _mm256_storeu_si256, _mm512_add_epi64, _mm512_castsi512_si256,
+        _mm512_extracti64x4_epi64, _mm512_i64gather_epi64, _mm512_loadu_si512, _mm512_mask_set1_epi8, _mm512_mask_xor_epi64,
+        _mm512_maskz_loadu_epi64, _mm512_maskz_loadu_epi8, _mm512_permutex2var_epi64, _mm512_rol_epi64, _mm512_set1_epi64,
+        _mm512_setr_epi64, _mm512_setzero_si512, _mm512_shuffle_i64x2, _mm512_ternarylogic_epi64, _mm512_unpackhi_epi64,
+        _mm512_unpacklo_epi64, _mm512_xor_si512,
+    };
 
-    use crate::{load_lane, DOMAIN_BYTE, FINAL_BIT, FINAL_LANE, RATE, RATE_LANES, ROUND_CONSTANTS};
+    use crate::{DOMAIN_BYTE, FINAL_BIT, FINAL_LANE, RATE, RATE_LANES, ROUND_CONSTANTS};
 
     pub const WAYS: usize = 8;
 
@@ -94,17 +100,74 @@ mod avx512 {
         }
     }
 
-    fn final_block(data: &[u8], at: usize, block: &mut [u64; RATE_LANES * WAYS], way: usize) {
-        let mut bytes = [0u8; RATE];
-        let tail = data.len() - at;
-        bytes[0..tail].copy_from_slice(&data[at..data.len()]);
-        bytes[tail] ^= DOMAIN_BYTE;
-        let mut lane = 0;
-        while lane < RATE_LANES {
-            block[lane * WAYS + way] = load_lane(bytes.as_slice(), lane * 8);
-            lane += 1;
+    #[inline(always)]
+    unsafe fn whole_block(data: *const u8) -> [__m512i; 3] {
+        [_mm512_loadu_si512(data.cast()), _mm512_loadu_si512(data.add(64).cast()), _mm512_maskz_loadu_epi64(1, data.add(128).cast())]
+    }
+
+    #[inline(always)]
+    unsafe fn final_part(data: *const u8, len: usize, from: usize) -> __m512i {
+        let held = _mm512_maskz_loadu_epi8(_bzhi_u64(u64::MAX, len.saturating_sub(from) as u32), data.wrapping_add(from).cast());
+        let mark = 1u64.checked_shl(len.wrapping_sub(from) as u32).unwrap_or(0);
+        _mm512_mask_set1_epi8(held, mark, DOMAIN_BYTE as i8)
+    }
+
+    #[inline(always)]
+    unsafe fn final_block(data: *const u8, len: usize) -> [__m512i; 3] {
+        [final_part(data, len, 0), final_part(data, len, 64), final_part(data, len, 128)]
+    }
+
+    #[inline(always)]
+    unsafe fn transposed(rows: &[__m512i; WAYS]) -> [__m512i; WAYS] {
+        let even = [
+            _mm512_unpacklo_epi64(rows[0], rows[1]),
+            _mm512_unpacklo_epi64(rows[2], rows[3]),
+            _mm512_unpacklo_epi64(rows[4], rows[5]),
+            _mm512_unpacklo_epi64(rows[6], rows[7]),
+        ];
+        let odd = [
+            _mm512_unpackhi_epi64(rows[0], rows[1]),
+            _mm512_unpackhi_epi64(rows[2], rows[3]),
+            _mm512_unpackhi_epi64(rows[4], rows[5]),
+            _mm512_unpackhi_epi64(rows[6], rows[7]),
+        ];
+        let [c0, c2, c4, c6] = spread(&even);
+        let [c1, c3, c5, c7] = spread(&odd);
+        [c0, c1, c2, c3, c4, c5, c6, c7]
+    }
+
+    #[inline(always)]
+    unsafe fn spread(pairs: &[__m512i; 4]) -> [__m512i; 4] {
+        let a = _mm512_shuffle_i64x2::<0x88>(pairs[0], pairs[1]);
+        let b = _mm512_shuffle_i64x2::<0x88>(pairs[2], pairs[3]);
+        let c = _mm512_shuffle_i64x2::<0xdd>(pairs[0], pairs[1]);
+        let d = _mm512_shuffle_i64x2::<0xdd>(pairs[2], pairs[3]);
+        [
+            _mm512_shuffle_i64x2::<0x88>(a, b),
+            _mm512_shuffle_i64x2::<0x88>(c, d),
+            _mm512_shuffle_i64x2::<0xdd>(a, b),
+            _mm512_shuffle_i64x2::<0xdd>(c, d),
+        ]
+    }
+
+    #[inline(always)]
+    unsafe fn digests(state: &[__m512i; 25]) -> [__m256i; WAYS] {
+        let near = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let far = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let mut out = [_mm256_setzero_si256(); WAYS];
+        let sides = [
+            (_mm512_unpacklo_epi64(state[0], state[1]), _mm512_unpacklo_epi64(state[2], state[3])),
+            (_mm512_unpackhi_epi64(state[0], state[1]), _mm512_unpackhi_epi64(state[2], state[3])),
+        ];
+        for (side, (low, high)) in sides.into_iter().enumerate() {
+            let first = _mm512_permutex2var_epi64(low, near, high);
+            let second = _mm512_permutex2var_epi64(low, far, high);
+            out[side] = _mm512_castsi512_si256(first);
+            out[side + 2] = _mm512_extracti64x4_epi64::<1>(first);
+            out[side + 4] = _mm512_castsi512_si256(second);
+            out[side + 6] = _mm512_extracti64x4_epi64::<1>(second);
         }
-        block[FINAL_LANE * WAYS + way] ^= FINAL_BIT;
+        out
     }
 
     pub fn hash(inputs: &[&[u8]; WAYS], out: &mut [[u8; 32]; WAYS]) {
@@ -129,8 +192,6 @@ mod avx512 {
             offsets[way] = (inputs[way].as_ptr() as usize).wrapping_sub(base as usize) as i64;
             way += 1;
         }
-        let mut block = [0u64; RATE_LANES * WAYS];
-        let mut digest = [0u64; 4 * WAYS];
         unsafe {
             let mut state: [__m512i; 25] = core::mem::zeroed();
             let mut cursor = _mm512_loadu_si512(offsets.as_ptr() as *const __m512i);
@@ -148,47 +209,35 @@ mod avx512 {
             }
             while step < most {
                 let at = step * RATE;
+                let mut parts = [[_mm512_setzero_si512(); WAYS]; 3];
+                let mut last = 0u8;
                 way = 0;
                 while way < WAYS {
-                    let data = inputs[way];
-                    if step + 1 < blocks[way] {
-                        let mut lane = 0;
-                        while lane < RATE_LANES {
-                            block[lane * WAYS + way] = load_lane(data, at + lane * 8);
-                            lane += 1;
-                        }
-                    } else if step + 1 == blocks[way] {
-                        final_block(data, at, &mut block, way);
-                    } else {
-                        let mut lane = 0;
-                        while lane < RATE_LANES {
-                            block[lane * WAYS + way] = 0;
-                            lane += 1;
+                    if step < blocks[way] {
+                        let data = inputs[way].as_ptr().add(at);
+                        let block = if step + 1 < blocks[way] {
+                            whole_block(data)
+                        } else {
+                            last |= 1 << way;
+                            final_block(data, inputs[way].len() - at)
+                        };
+                        for (part, rows) in block.into_iter().zip(&mut parts) {
+                            rows[way] = part;
                         }
                     }
                     way += 1;
                 }
-                let mut lane = 0;
-                while lane < RATE_LANES {
-                    state[lane] = _mm512_xor_si512(state[lane], _mm512_loadu_si512(block.as_ptr().add(lane * WAYS) as *const __m512i));
-                    lane += 1;
+                let [low, middle, high] = &parts;
+                for (lane, words) in transposed(low).into_iter().chain(transposed(middle)).enumerate() {
+                    state[lane] = _mm512_xor_si512(state[lane], words);
                 }
+                let ends = transposed(high)[0];
+                state[FINAL_LANE] = _mm512_xor_si512(state[FINAL_LANE], _mm512_mask_xor_epi64(ends, last, ends, _mm512_set1_epi64(FINAL_BIT as i64)));
                 permute(&mut state);
-                let mut lane = 0;
-                while lane < 4 {
-                    _mm512_storeu_si512(digest.as_mut_ptr().add(lane * WAYS) as *mut __m512i, state[lane]);
-                    lane += 1;
-                }
-                way = 0;
-                while way < WAYS {
+                for (way, digest) in digests(&state).into_iter().enumerate() {
                     if step + 1 == blocks[way] {
-                        let mut lane = 0;
-                        while lane < 4 {
-                            out[way][lane * 8..lane * 8 + 8].copy_from_slice(&digest[lane * WAYS + way].to_le_bytes());
-                            lane += 1;
-                        }
+                        _mm256_storeu_si256(out[way].as_mut_ptr().cast(), digest);
                     }
-                    way += 1;
                 }
                 step += 1;
             }
@@ -196,13 +245,13 @@ mod avx512 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "bmi2"))]
 pub use avx512::{hash, WAYS};
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "bmi2")))]
 pub const WAYS: usize = 1;
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "bmi2")))]
 pub fn hash(inputs: &[&[u8]; WAYS], out: &mut [[u8; 32]; WAYS]) {
     out[0] = crate::keccak256(inputs[0]);
 }
