@@ -916,10 +916,11 @@ fn start_warmers(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, thre
                 Some(transactions) => transactions,
                 None => continue,
             };
-            let input = node::block_input(&job.header, transactions.as_slice(), job.senders.as_deref());
+            let Some(senders) = job.senders.or_else(|| executor::recover_senders(transactions.as_slice()).into_iter().collect()) else { continue };
+            let input = node::block_input(&job.header, transactions.as_slice(), Some(senders.as_slice()));
             let natives = natives_for(chain, job.header.timestamp);
             let lanes = sched::SharedNatives { natives: &natives };
-            let warm = sched::Warm::new(&parked, &head, job.number);
+            let warm = sched::Warm::new(&parked, &head, job.number, transactions.as_slice(), senders.as_slice());
             let _ = sched::execute_block(chain, &warm, &natives, &lanes, &input, workers);
         });
         spawned += 1;

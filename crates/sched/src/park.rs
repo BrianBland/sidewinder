@@ -1289,15 +1289,39 @@ impl StateReader for Parked {
     }
 }
 
+const AMPLE: U256 = U256([0, 0, 1, 0]);
+
 pub struct Warm<'a> {
     parked: &'a Parked,
     head: &'a AtomicU64,
     number: u64,
+    fronts: HashMap<Address, u64>,
 }
 
 impl<'a> Warm<'a> {
-    pub fn new(parked: &'a Parked, head: &'a AtomicU64, number: u64) -> Warm<'a> {
-        Warm { parked, head, number }
+    pub fn new(parked: &'a Parked, head: &'a AtomicU64, number: u64, transactions: &[&[u8]], senders: &[Address]) -> Warm<'a> {
+        let mut fronts: HashMap<Address, u64> = HashMap::default();
+        for (raw, sender) in transactions.iter().zip(senders.iter()) {
+            match types::decode(raw) {
+                Ok(tx) if !tx.is_deposit() => {
+                    fronts.entry(*sender).or_insert(tx.nonce);
+                }
+                _ => {}
+            }
+        }
+        Warm { parked, head, number, fronts }
+    }
+
+    fn able(&self, address: &Address, held: Option<AccountInfo>) -> Option<AccountInfo> {
+        match self.fronts.get(address) {
+            Some(nonce) => {
+                let mut info = held.unwrap_or(AccountInfo::empty());
+                info.nonce = *nonce;
+                info.balance = if info.balance.lt(AMPLE) { AMPLE } else { info.balance };
+                Some(info)
+            }
+            None => held,
+        }
     }
 
     fn get(&self, key: Key) -> Option<Value> {
@@ -1311,7 +1335,7 @@ impl<'a> Warm<'a> {
 impl<'a> StateReader for Warm<'a> {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         match self.get(Key::Account(*address)) {
-            Some(Value::Account(value)) => value,
+            Some(Value::Account(Some(held))) => Some(self.able(address, held)),
             _ => None,
         }
     }

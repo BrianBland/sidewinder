@@ -566,11 +566,11 @@ fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale(
         let replay_ref = &replay_input;
         let warmers = [
             scope.spawn(move || {
-                let warm = crate::Warm::new(parked_ref, head_ref, 1);
+                let warm = crate::Warm::new(parked_ref, head_ref, 1, &[], &[]);
                 let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, replay_ref, 4);
             }),
             scope.spawn(move || {
-                let warm = crate::Warm::new(parked_ref, head_ref, 1);
+                let warm = crate::Warm::new(parked_ref, head_ref, 1, &[], &[]);
                 let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
             }),
         ];
@@ -593,7 +593,7 @@ fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale(
         parked.clear();
         let parks_before = parked.stats().parks;
         let stranded = scope.spawn(move || {
-            let warm = crate::Warm::new(parked_ref, head_ref, 2);
+            let warm = crate::Warm::new(parked_ref, head_ref, 2, &[], &[]);
             let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
         });
         while parked.stats().parks == parks_before {
@@ -605,6 +605,47 @@ fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale(
         assert!(stranded.join().is_ok());
     });
     assert!(parked.stats().reads > 0);
+}
+
+#[test]
+fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    for vector in BLOCKS {
+        let raws = raw_transactions(vector);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
+        let mut input = block_input(vector, transactions.as_slice());
+        input.senders = Some(senders.as_slice());
+        let state = shared_state(vector);
+        let mut behind = shared_state(vector);
+        for (raw, sender) in transactions.iter().zip(senders.iter()) {
+            if raw[0] != types::DEPOSIT_TX_TYPE {
+                let empty = behind.accounts.get(sender).and_then(|held| *held).map(|held| AccountInfo { balance: U256::ZERO, nonce: 0, ..held });
+                behind.accounts.insert(*sender, empty);
+            }
+        }
+        let read = |state: &VectorState, fronts: &[Address]| {
+            let source = RefCell::new(LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+            let parked = Parked::new();
+            let head = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                let (parked, head, input) = (&parked, &head, &input);
+                let (natives, lanes) = (&natives, &lanes);
+                scope.spawn(move || {
+                    let warm = crate::Warm::new(parked, head, 1, input.transactions, fronts);
+                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, 4);
+                    parked.leave();
+                });
+                parked.serve(&source, 1, &mut || {});
+            });
+            source.into_inner().landed
+        };
+        let known = read(&state, &[]);
+        let foreseen = read(&behind, senders.as_slice());
+        assert!(known.len() > transactions.len());
+        assert!(known.iter().all(|key| foreseen.contains(key)));
+    }
 }
 
 #[test]
