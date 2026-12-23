@@ -1,0 +1,143 @@
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use all_bytes, byte_count, frame, header, no_leading_zero, scalar, string
+from Rattle.rlp.specs.Lemmas.Digits use byte_count-high, byte_count-most, length-scalar, scalar_back
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ◌&&◌, ◌++◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop_left, get_or, length-append, length-take_of_le, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub header-some : (base size : ℕ) → 0 < length (header base size)
+header-some base size = grind
+
+abbrev pub base : Bool → ℕ
+base l = cond l 192 128
+
+abbrev pub is_single : List ℕ → Bool
+is_single x = eqb (length x) 1 && ltb (get_or x 0 0) 128
+
+pub record Short (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) : Type 0 where
+  pub code : c ≡ base l + length p
+  pub few : length p < 56
+  pub follows : t ≡ p ++ rest
+  pub plural : (l ≡ true) ⊎ (is_single p ≡ false)
+
+pub record Long (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) : Type 0 where
+  pub code : c ≡ base l + 55 + length (scalar (length p))
+  pub many : 56 ≤ length p
+  pub follows : t ≡ scalar (length p) ++ (p ++ rest)
+
+pub record Single (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) : Type 0 where
+  pub code : c < 128
+  pub kind : l ≡ false
+  pub alone : p ≡ [ c ]
+  pub follows : t ≡ rest
+
+abbrev pub Reads : (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) → Type 0
+Reads c t l p rest = Single c t l p rest ⊎ (Short c t l p rest ⊎ Long c t l p rest)
+
+pub head-same : {x y : ℕ} {s t : List ℕ} → x ∷ s ≡ y ∷ t → x ≡ y
+head-same same = ap (λ it. get_or it 0 0) same
+
+pub tail-same : {x y : ℕ} {s t : List ℕ} → x ∷ s ≡ y ∷ t → s ≡ t
+tail-same same = ap (λ it. drop 1 it) same
+
+pub header-reads : (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) → (l ≡ true) ⊎ (is_single p ≡ false)
+    → c ∷ t ≡ (header (base l) (length p) ++ p) ++ rest → Reads c t l p rest
+header-reads c t l p rest plural same = elim (split (length p)) [
+    inl few ↦ inr (inl (record {
+      code = head-same (same ∙ ap (λ it. (it ++ p) ++ rest) (short few));
+      few = few;
+      follows = tail-same (same ∙ ap (λ it. (it ++ p) ++ rest) (short few));
+      plural = plural;
+    }))
+  | inr many ↦ inr (inr (record {
+      code = head-same (same ∙ ap (λ it. (it ++ p) ++ rest) (long many));
+      many = many;
+      follows = tail-same (same ∙ ap (λ it. (it ++ p) ++ rest) (long many))
+          ∙ append_assoc (scalar (length p)) p rest;
+    }))
+]
+  where
+    split : (n : ℕ) → (n < 56) ⊎ (56 ≤ n)
+    split n = omega
+    short : length p < 56 → header (base l) (length p) ≡ [ base l + length p ]
+    short few = grind
+    long : 56 ≤ length p → header (base l) (length p)
+        ≡ (base l + 55 + length (scalar (length p))) ∷ scalar (length p)
+    long many = grind
+
+single-is : (p : List ℕ) → is_single p ≡ true → (x : ℕ) × (p ≡ [ x ]) × (x < 128)
+single-is [] same = absurd grind
+single-is (x ∷ []) same = (x, refl, grind)
+single-is (x ∷ (y ∷ p)) same = absurd grind
+
+string-frame : (p rest s : List ℕ) (b : Bool) → is_single p ≡ b → s ≡ string p ++ rest
+    → ((b ≡ true) × (s ≡ p ++ rest)) ⊎ ((b ≡ false) × (s ≡ (header 128 (length p) ++ p) ++ rest))
+string-frame p rest s true is same = inl (refl, same ∙ ap (λ it. cond it p (header 128 (length p) ++ p) ++ rest) is)
+string-frame p rest s false is same = inr (refl, same ∙ ap (λ it. cond it p (header 128 (length p) ++ p) ++ rest) is)
+
+pub reads : (c : ℕ) (t : List ℕ) (l : Bool) (p rest : List ℕ) → c ∷ t ≡ frame l p ++ rest → Reads c t l p rest
+reads c t true p rest same = header-reads c t true p rest (inl refl) same
+reads c t false p rest same = elim (string-frame p rest (c ∷ t) (is_single p) refl same) [
+    inl (is, whole) ↦ one (single-is p is) whole
+  | inr (is, whole) ↦ header-reads c t false p rest (inr is) whole
+]
+  where
+    one : (x : ℕ) × (p ≡ [ x ]) × (x < 128) → c ∷ t ≡ p ++ rest → Reads c t false p rest
+    one (x, is, small) whole =
+        let joined : c ∷ t ≡ x ∷ rest = whole ∙ ap (λ it. it ++ rest) is in
+        inl (record {
+          code = subst (λ k. k < 128) (sym (head-same joined)) small;
+          kind = refl;
+          alone = is ∙ ap (λ k. [ k ]) (sym (head-same joined));
+          follows = tail-same joined;
+        })
+
+string-some : (p : List ℕ) (b : Bool) → is_single p ≡ b → 0 < length (cond b p (header 128 (length p) ++ p))
+string-some p true is = let one : (x : ℕ) × (p ≡ [ x ]) × (x < 128) = single-is p is in
+    subst (λ it. 0 < length it) (sym one.1) omega
+string-some p false _ = omega (length-append (header 128 (length p)) p, header-some 128 (length p))
+
+pub frame-some : (l : Bool) (p : List ℕ) → 0 < length (frame l p)
+frame-some true p = omega (length-append (header 192 (length p)) p, header-some 192 (length p))
+frame-some false p = string-some p (is_single p) refl
+
+pub nothing-reads : (l : Bool) (p rest : List ℕ) → [] ≡ frame l p ++ rest → ⊥
+nothing-reads l p rest same = absurd (omega (frame-some l p, length-append (frame l p) rest, ap length same))
+
+pub size-count : (n : ℕ) → 56 ≤ n → n < 2 ^ 64 → (1 ≤ length (scalar n)) × (length (scalar n) ≤ 8)
+size-count n many small = by_count (byte_count n) refl
+  where
+    by_count : (c : ℕ) → byte_count n ≡ c → (1 ≤ length (scalar n)) × (length (scalar n) ≤ 8)
+    by_count zero same = absurd (omega (byte_count-high n, ap (λ c. 2 ^ (8 * c)) same))
+    by_count (suc c) same = (omega (length-scalar n, same), omega (length-scalar n, byte_count-most n 8 small))
+
+pub frame-single : (c : ℕ) → c < 128 → frame false [ c ] ≡ [ c ]
+frame-single c small = grind
+
+pub frame-short : (l : Bool) (p : List ℕ) → length p < 56 → (l ≡ true) ⊎ (is_single p ≡ false)
+    → frame l p ≡ (base l + length p) ∷ p
+frame-short true p few _ = grind
+frame-short false p few (inl it) = absurd grind
+frame-short false p few (inr it) = ap (λ b. cond b p (header 128 (length p) ++ p)) it ∙ grind
+
+pub frame-long : (l : Bool) (p digits : List ℕ) → all_bytes digits → no_leading_zero digits
+    → of_big_endian digits ≡ length p → 56 ≤ length p
+    → frame l p ≡ (base l + 55 + length digits) ∷ (digits ++ p)
+frame-long l p digits each some value many =
+    let is : scalar (length p) ≡ digits = ap scalar (sym value) ∙ scalar_back digits each some in
+    shape l p many ∙ ap (λ it. (base l + 55 + length it) ∷ (it ++ p)) is
+  where
+    plain : (n p : List ℕ) (b size : ℕ) → 56 ≤ size
+        → cond (ltb size 56) [ b + size ] ((b + 55 + length n) ∷ n) ++ p ≡ (b + 55 + length n) ∷ (n ++ p)
+    plain n p b size many = grind
+    not_one : (p : List ℕ) → 56 ≤ length p → is_single p ≡ false
+    not_one p many = grind
+    shape : (l : Bool) (p : List ℕ) → 56 ≤ length p
+        → frame l p ≡ (base l + 55 + length (scalar (length p))) ∷ (scalar (length p) ++ p)
+    shape true p many = plain (scalar (length p)) p 192 (length p) many
+    shape false p many = ap (λ b. cond b p (header 128 (length p) ++ p)) (not_one p many)
+        ∙ plain (scalar (length p)) p 128 (length p) many

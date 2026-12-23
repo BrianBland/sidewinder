@@ -1,7 +1,7 @@
 from Prim.Native.Nat use log2, suc, zero
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
+    Bool, List, [], cond, drop, eqb, false, length, ltb, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_or
 
 pub mod Lemmas
@@ -72,3 +72,38 @@ abbrev mutual
   pub AllFit : Items → Type 0
   AllFit nil = ⊤
   AllFit (cons x xs) = Fits x × AllFit xs
+
+pub record Framed : Type 0 where
+  pub list : Bool
+  pub payload : List ℕ
+
+abbrev pub encoded : Framed → List ℕ
+encoded it = frame it.list it.payload
+
+pub record Reading : Type 0 where
+  pub payload : List ℕ
+  pub at : ℕ
+
+pub record Heads (input : List ℕ) (at : ℕ) (is_list : Bool) (offset size : ℕ) : Type 0 where
+  pub after : at ≤ offset
+  pub inside : offset + size ≤ length input
+  pub begins : drop at input ≡ frame is_list (take size (drop offset input)) ++ drop (offset + size) input
+  pub ends : offset + size ≡ at + length (frame is_list (take size (drop offset input)))
+
+abbrev pub NoFrameAt : List ℕ → ℕ → Type 0
+NoFrameAt input at = (is_list : Bool) (payload rest : List ℕ) → drop at input ≡ frame is_list payload ++ rest → ⊥
+
+pub record IsFrameAt (input : List ℕ) (at : ℕ) (item : Framed) (end : ℕ) : Type 0 where
+  pub begins : drop at input ≡ encoded item ++ drop end input
+  pub ends : end ≡ at + length (encoded item)
+  pub inside : end ≤ length input
+
+abbrev pub all_encoded : List Framed → List ℕ
+all_encoded [] = []
+all_encoded (x ∷ rest) = encoded x ++ all_encoded rest
+
+abbrev pub IsScalar : Framed → ℕ → Type 0
+IsScalar it n = (it.list ≡ false) × (it.payload ≡ scalar n)
+
+abbrev pub IsString : Framed → List ℕ → Type 0
+IsString it x = (it.list ≡ false) × (it.payload ≡ x)

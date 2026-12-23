@@ -1,0 +1,84 @@
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use Framed, IsScalar, all_bytes, byte_count, no_leading_zero, scalar
+from Rattle.rlp.specs.Lemmas.Digits use below, byte_count-most, digits_back, length-scalar, scalar_back, scalar_is, top-below
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-small, scalar-zero
+from Rattle.rlp.specs.Lemmas.Lists use taken_next, written
+from Rattle.rlp.specs.Lemmas.Unique use scalar-same
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use two-pow-pos, two-pow-le-two-pow
+from native.List use get_elem?, length-append, length-replicate, length-set, replicate, set, take-replicate, take_of_length-le
+from native.Nat use div-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Option use some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub first-nonzero : (p : List ℕ) (x : ℕ) → get_elem? p 0 ≡ some x → x ≢ 0 → no_leading_zero p
+first-nonzero [] _ _ _ = tt
+first-nonzero (y ∷ _) x here nonzero = λ none. nonzero (sym (some_inj.0 here) ∙ none)
+
+pub empty-scalar : (p : List ℕ) → length p ≡ 0 → p ≡ scalar 0
+empty-scalar [] _ = sym scalar-zero
+empty-scalar (_ ∷ _) size = absurd omega
+
+pub zero-only : (p : List ℕ) (n : ℕ) → length p ≡ 0 → p ≡ scalar n → n ≡ 0
+zero-only p n size same = scalar-same n 0 (sym same ∙ empty-scalar p size)
+
+pub no-zero-first : (p : List ℕ) (n : ℕ) → get_elem? p 0 ≡ some 0 → p ≡ scalar n → ⊥
+no-zero-first [] n here _ = absurd grind
+no-zero-first (y ∷ p) n here same =
+    subst no_leading_zero (sym same) (scalar_is n).shortest (some_inj.0 here)
+
+pub not-wide : (p : List ℕ) (n k : ℕ) → k < length p → n < 2 ^ (8 * k) → p ≡ scalar n → ⊥
+not-wide p n k more small same = omega (more, ap length same, length-scalar n, byte_count-most n k small)
+
+pub value-only : (p : List ℕ) (n : ℕ) → p ≡ scalar n → of_big_endian p ≡ n
+value-only p n same = ap of_big_endian same ∙ (scalar_is n).value
+
+pub padded-big_endian : (pad k n : ℕ) → n < 2 ^ (8 * k) → big_endian (pad + k) n ≡ replicate pad 0 ++ big_endian k n
+unfolding replicate
+padded-big_endian zero k n _ = ap (λ it. big_endian it n) omega
+padded-big_endian (suc pad) k n small =
+    let next : suc pad + k ≡ suc (pad + k) = omega in
+    let none : n / 2 ^ (8 * (pad + k)) ≡ 0
+          = div-eq_of_lt (omega (small, two-pow-le-two-pow (8 * k) (8 * (pad + k)) omega)) in
+    ap (λ it. big_endian it n) next
+    ∙ (ap (λ q. q % 256 ∷ big_endian (pad + k) n) none ∙ ap (λ it. 0 ∷ it) (padded-big_endian pad k n small))
+
+pub word-value : (p : List ℕ) (width pad : ℕ) → all_bytes p → pad + length p ≡ width
+    → replicate pad 0 ++ p ≡ big_endian width (of_big_endian p)
+word-value p width pad each size =
+    ap (λ it. replicate pad 0 ++ it) (sym (digits_back p each))
+    ∙ (sym (padded-big_endian pad (length p) (of_big_endian p) (below p each))
+    ∙ ap (λ k. big_endian k (of_big_endian p)) size)
+
+pub record Copying (p : List ℕ) (pad i width : ℕ) (word : List ℕ) : Type 0 where
+  pub size : length word ≡ width
+  pub front : take (pad + i) word ≡ replicate pad 0 ++ take i p
+
+pub copying-init : (p : List ℕ) (pad width : ℕ) → pad ≤ width → Copying p pad 0 width (replicate width 0)
+copying-init p pad width inside = record {
+  size = length-replicate width 0;
+  front = take-replicate (pad + 0) width 0 ∙ (ap (λ k. replicate k 0) omega ∙ sym (append-nil (replicate pad 0)));
+}
+
+pub copying-next : (p : List ℕ) (pad i width x : ℕ) (word : List ℕ) → pad + i < width → get_elem? p i ≡ some x
+    → Copying p pad i width word → Copying p pad (i + 1) width (set word (pad + i) x)
+copying-next p pad i width x word inside here now =
+    let next : pad + (i + 1) ≡ suc (pad + i) = omega in
+    let step : suc i ≡ i + 1 = omega in
+    record {
+      size = length-set word (pad + i) x ∙ now.size;
+      front = ap (λ k. take k (set word (pad + i) x)) next
+          ∙ (written word (pad + i) x (omega (inside, now.size))
+          ∙ (ap (λ it. it ++ [ x ]) now.front
+          ∙ (append_assoc (replicate pad 0) (take i p) [ x ]
+          ∙ ap (λ it. replicate pad 0 ++ it) (sym (taken_next p i here) ∙ ap (λ k. take k p) step))));
+    }
+
+pub copying-done : (p : List ℕ) (pad i width : ℕ) (word : List ℕ) → i ≡ length p → pad + length p ≡ width
+    → Copying p pad i width word → word ≡ replicate pad 0 ++ p
+copying-done p pad i width word all size now =
+    sym (take_of_length-le word (omega (now.size, all, size)))
+    ∙ (now.front ∙ ap (λ it. replicate pad 0 ++ it) (take_of_length-le p (omega all)))

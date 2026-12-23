@@ -1,0 +1,86 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from native.List use replicate
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.rlp.crate.given use
+    decode-decode_header-given, decode-impl-Rlp-a-as_address-given, decode-impl-Rlp-a-as_hash-given,
+    decode-impl-Rlp-a-as_u256_bytes-given, decode-impl-Rlp-a-as_u64-given, decode-impl-Rlp-a-item_count-given,
+    encode-encode_u64-given, encode-end_list-given, encode-leading_zero_count-given,
+    encode-push_length_prefix-given
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs.Lemmas.Lists use Filling
+from Rattle.rlp.specs.Lemmas.Reading use Counted
+from Rattle.rlp.specs.Lemmas.Scalars use Copying
+from Rattle.rlp.specs use header, scalar, trimmed
+from RattleGenerated.Prelude use drop, length, take, true, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+abbrev pub encode-push_length_prefix {𝓁} : encode-push_length_prefix-given {𝓁, _}
+encode-push_length_prefix = record {
+  loop-i = λ now. (now.i ≤ 8)
+      × (now.out.old ++ drop now.i now.be
+          ≡ now.args.out.old ++ header now.args.short_base now.args.payload_len);
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub encode-encode_u64 {𝓁} : encode-encode_u64-given {𝓁, _}
+encode-encode_u64 = record {
+  loop-i = λ now. (now.i ≤ 8)
+      × (now.out.old ++ drop now.i now.be
+          ≡ now.args.out.old ++ (128 + length (scalar now.args.value)) ∷ scalar now.args.value);
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub encode-leading_zero_count {𝓁} : encode-leading_zero_count-given {𝓁, _}
+encode-leading_zero_count = record {
+  loop-start = λ now. (now.start ≤ length now.bytes.now)
+      × (trimmed (drop now.start now.bytes.now) ≡ trimmed now.bytes.now);
+  loop-start-measure = λ now. length now.bytes - now.start;
+}
+
+abbrev pub encode-end_list {𝓁} : encode-end_list-given {𝓁, _}
+encode-end_list = record {
+  loop-pad = λ now. (now.pad ≤ now.header_len) × (now.out.old ≡ now.args.out.old ++ replicate now.pad 0);
+  loop-pad-measure = λ now. now.header_len - now.pad;
+  loop-i = λ now. (now.i ≤ now.count)
+      × Filling now.args.out.old (scalar now.payload_len) now.start (247 + now.count) now.i now.bytes.old;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub decode-decode_header {𝓁} : decode-decode_header-given {𝓁, _}
+decode-decode_header = record {
+  loop-i = λ now. (now.i ≤ now.length_bytes)
+      × (now.value ≡ of_big_endian (take now.i (drop now.after_first now.input.now)));
+  loop-i-measure = λ now. now.length_bytes - now.i;
+}
+
+abbrev pub decode-impl-Rlp-a-item_count {𝓁} : decode-impl-Rlp-a-item_count-given {𝓁, _}
+decode-impl-Rlp-a-item_count = record {
+  loop-cursor = λ now. (now.self.now.list ≡ true) × (now.cursor.payload ≡ now.self.now.payload)
+      × Counted now.cursor.payload now.cursor.at now.count;
+  loop-cursor-measure = λ now. length now.cursor.payload - now.cursor.at;
+}
+
+abbrev pub decode-impl-Rlp-a-as_u64 {𝓁} : decode-impl-Rlp-a-as_u64-given {𝓁, _}
+decode-impl-Rlp-a-as_u64 = record {
+  loop-i = λ now. (now.i ≤ now.len) × (now.value ≡ of_big_endian (take now.i now.bytes.now));
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub decode-impl-Rlp-a-as_u256_bytes {𝓁} : decode-impl-Rlp-a-as_u256_bytes-given {𝓁, _}
+decode-impl-Rlp-a-as_u256_bytes = record {
+  loop-i = λ now. (now.i ≤ now.len) × Copying now.bytes.now now.shift now.i 32 now.word;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub decode-impl-Rlp-a-as_address {𝓁} : decode-impl-Rlp-a-as_address-given {𝓁, _}
+decode-impl-Rlp-a-as_address = record {
+  loop-i = λ now. (now.i ≤ 20) × Copying now.bytes.now 0 now.i 20 now.address;
+  loop-i-measure = λ now. 20 - now.i;
+}
+
+abbrev pub decode-impl-Rlp-a-as_hash {𝓁} : decode-impl-Rlp-a-as_hash-given {𝓁, _}
+decode-impl-Rlp-a-as_hash = record {
+  loop-i = λ now. (now.i ≤ 32) × Copying now.bytes.now 0 now.i 32 now.hash;
+  loop-i-measure = λ now. 32 - now.i;
+}

@@ -1,0 +1,80 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use
+    Framed, IsBigEndian, IsFrameAt, NoFrameAt, all_bytes, all_encoded, byte_count, encoded, frame, scalar
+from Rattle.rlp.specs.Lemmas.Digits use byte_count-high, byte_count-most, big_endian-low, length-scalar, scalar_is
+from Rattle.rlp.specs.Lemmas.Decoding use fits-inside
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop-drop, drop_of_length-le, length-append, length-drop, take-add, take_left, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub same-frame : (input : List ℕ) (at end : ℕ) (item other : Framed) (rest : List ℕ) → length input < 2 ^ 64
+    → IsFrameAt input at item end → drop at input ≡ encoded other ++ rest
+    → (item ≡ other) × (drop end input ≡ rest)
+same-frame input at end item other rest small it same =
+    let short : length (drop at input) < 2 ^ 64 = omega (length-drop at input, small) in
+    let parts : (item.list ≡ other.list) × (item.payload ≡ other.payload) × (drop end input ≡ rest)
+          = frame-unique item.list other.list item.payload other.payload (drop end input) rest
+              (fits-inside item.list (drop at input) item.payload (drop end input) (2 ^ 64) short it.begins)
+              (fits-inside other.list (drop at input) other.payload rest (2 ^ 64) short same)
+              (sym it.begins ∙ same) in
+    (ap (λ l. record { list = l; payload = item.payload }) parts.0
+        ∙ ap (λ p. record { list = other.list; payload = p }) parts.1, parts.2)
+
+pub record Counted (payload : List ℕ) (at count : ℕ) : Type 0 where
+  pub inside : at ≤ length payload
+  pub few : count ≤ at
+  pub done : (parts : List Framed) × (take at payload ≡ all_encoded parts) × (length parts ≡ count)
+  pub left : (parts : List Framed) → payload ≡ all_encoded parts
+      → (more : List Framed) × (drop at payload ≡ all_encoded more)
+
+pub counted-init : (payload : List ℕ) → Counted payload 0 0
+counted-init payload = record {
+  inside = omega;
+  few = omega;
+  done = ([], refl, refl);
+  left = λ parts same. (parts, same);
+}
+
+pub all_encoded-end : (parts : List Framed) (x : Framed) → all_encoded (parts ++ [ x ]) ≡ all_encoded parts ++ encoded x
+all_encoded-end [] x = append-nil (encoded x)
+all_encoded-end (y ∷ rest) x =
+    ap (λ it. encoded y ++ it) (all_encoded-end rest x) ∙ sym (append_assoc (encoded y) (all_encoded rest) (encoded x))
+
+pub counted-next : (payload : List ℕ) (at end count : ℕ) (item : Framed) → length payload < 2 ^ 64
+    → at < length payload → IsFrameAt payload at item end → Counted payload at count → Counted payload end (count + 1)
+counted-next payload at end count item small more it now = record {
+  inside = it.inside;
+  few = omega (now.few, it.ends, frame-some item.list item.payload);
+  done = (now.done.0 ++ [ item ],
+      ap (λ k. take k payload) it.ends
+      ∙ (take-add at (length (encoded item)) payload
+      ∙ (ap (λ s. s ++ take (length (encoded item)) (drop at payload)) now.done.1
+      ∙ (ap (λ s. all_encoded now.done.0 ++ take (length (encoded item)) s) it.begins
+      ∙ (ap (λ s. all_encoded now.done.0 ++ s) (take_left (encoded item) (drop end payload))
+      ∙ sym (all_encoded-end now.done.0 item))))),
+      length-append now.done.0 [ item ] ∙ ap (λ k. k + 1) now.done.2);
+  left = λ parts same. step (now.left parts same);
+}
+  where
+    step : ((left : List Framed) × (drop at payload ≡ all_encoded left))
+        → (left : List Framed) × (drop end payload ≡ all_encoded left)
+    step ([], same) = absurd (omega (ap length same, length-drop at payload, more))
+    step (x ∷ left, same) = (left, (same-frame payload at end item x (all_encoded left) small it same).1)
+
+pub counted-done : (payload : List ℕ) (at count : ℕ) → length payload ≤ at → Counted payload at count
+    → (parts : List Framed) × (payload ≡ all_encoded parts) × (length parts ≡ count)
+counted-done payload at count end now =
+    (now.done.0, sym (take_of_length-le payload end) ∙ now.done.1, now.done.2)
+
+pub counted-refused : (payload : List ℕ) (at count : ℕ) → at < length payload → NoFrameAt payload at
+    → Counted payload at count → (parts : List Framed) → payload ≡ all_encoded parts → ⊥
+counted-refused payload at count more never now parts same = step (now.left parts same)
+  where
+    step : ((left : List Framed) × (drop at payload ≡ all_encoded left)) → ⊥
+    step ([], same) = omega (ap length same, length-drop at payload, more)
+    step (x ∷ left, same) = never x.list x.payload (all_encoded left) same

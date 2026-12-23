@@ -1,0 +1,116 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use
+    AllFit, Fits, Item, Items, bytes, cons, frame, joined, list, nil, rlp, scalar
+from Rattle.rlp.specs.Lemmas.Digits use scalar_is
+from Rattle.rlp.specs.Lemmas.Frames use
+    Long, Reads, Short, Single, base, frame-some, head-same, is_single, reads, size-count, tail-same
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use drop_left, length-append, take_left
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub cut : (s t a b : List ℕ) → length s ≡ length t → s ++ a ≡ t ++ b → (s ≡ t) × (a ≡ b)
+cut s t a b size same = (
+    sym (take_left s a) ∙ (ap (take (length s)) same ∙ (ap (λ k. take k (t ++ b)) size ∙ take_left t b)),
+    sym (drop_left s a) ∙ (ap (drop (length s)) same ∙ (ap (λ k. drop k (t ++ b)) size ∙ drop_left t b)))
+
+pub scalar-same : (n m : ℕ) → scalar n ≡ scalar m → n ≡ m
+scalar-same n m same = sym (scalar_is n).value ∙ (ap of_big_endian same ∙ (scalar_is m).value)
+
+short-long : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → length q < 2 ^ 64
+    → Short c t l p a → Long c t m q b → ⊥
+short-long c t true true p q a b fits x y = omega (x.code, x.few, y.code, size-count (length q) y.many fits)
+short-long c t true false p q a b fits x y = omega (x.code, x.few, y.code, size-count (length q) y.many fits)
+short-long c t false true p q a b fits x y = omega (x.code, x.few, y.code, size-count (length q) y.many fits)
+short-long c t false false p q a b fits x y = omega (x.code, x.few, y.code, size-count (length q) y.many fits)
+
+single-short : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → Single c t l p a → Short c t m q b → ⊥
+single-short c t l true p q a b x y = omega (x.code, y.code)
+single-short c t l false p q a b x y = omega (x.code, y.code)
+
+single-long : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → Single c t l p a → Long c t m q b → ⊥
+single-long c t l true p q a b x y = omega (x.code, y.code)
+single-long c t l false p q a b x y = omega (x.code, y.code)
+
+short-short : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → Short c t l p a → Short c t m q b
+    → (l ≡ m) × (length p ≡ length q)
+short-short c t true true p q a b x y = (refl, omega (x.code, y.code))
+short-short c t false false p q a b x y = (refl, omega (x.code, y.code))
+short-short c t true false p q a b x y = absurd (omega (x.code, y.code, y.few))
+short-short c t false true p q a b x y = absurd (omega (x.code, y.code, x.few))
+
+long-long : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → length p < 2 ^ 64 → length q < 2 ^ 64
+    → Long c t l p a → Long c t m q b → (l ≡ m) × (length (scalar (length p)) ≡ length (scalar (length q)))
+long-long c t true true p q a b _ _ x y = (refl, omega (x.code, y.code))
+long-long c t false false p q a b _ _ x y = (refl, omega (x.code, y.code))
+long-long c t true false p q a b _ small x y = absurd (omega (x.code, y.code, size-count (length q) y.many small))
+long-long c t false true p q a b small _ x y = absurd (omega (x.code, y.code, size-count (length p) x.many small))
+
+pub same-reads : (c : ℕ) (t : List ℕ) (l m : Bool) (p q a b : List ℕ) → length p < 2 ^ 64 → length q < 2 ^ 64
+    → Reads c t l p a → Reads c t m q b → (l ≡ m) × (p ≡ q) × (a ≡ b)
+same-reads c t l m p q a b _ _ (inl x) (inl y) =
+    (x.kind ∙ sym y.kind, x.alone ∙ sym y.alone, sym x.follows ∙ y.follows)
+same-reads c t l m p q a b _ _ (inl x) (inr (inl y)) = absurd (single-short c t l m p q a b x y)
+same-reads c t l m p q a b _ _ (inl x) (inr (inr y)) = absurd (single-long c t l m p q a b x y)
+same-reads c t l m p q a b _ _ (inr (inl x)) (inl y) = absurd (single-short c t m l q p b a y x)
+same-reads c t l m p q a b _ _ (inr (inr x)) (inl y) = absurd (single-long c t m l q p b a y x)
+same-reads c t l m p q a b _ small (inr (inl x)) (inr (inr y)) = absurd (short-long c t l m p q a b small x y)
+same-reads c t l m p q a b small _ (inr (inr x)) (inr (inl y)) = absurd (short-long c t m l q p b a small y x)
+same-reads c t l m p q a b _ _ (inr (inl x)) (inr (inl y)) =
+    let kind : (l ≡ m) × (length p ≡ length q) = short-short c t l m p q a b x y in
+    let rest : (p ≡ q) × (a ≡ b) = cut p q a b kind.1 (sym x.follows ∙ y.follows) in
+    (kind.0, rest.0, rest.1)
+same-reads c t l m p q a b small other (inr (inr x)) (inr (inr y)) =
+    let kind : (l ≡ m) × (length (scalar (length p)) ≡ length (scalar (length q)))
+          = long-long c t l m p q a b small other x y in
+    let digits : (scalar (length p) ≡ scalar (length q)) × (p ++ a ≡ q ++ b)
+          = cut (scalar (length p)) (scalar (length q)) (p ++ a) (q ++ b) kind.1 (sym x.follows ∙ y.follows) in
+    let rest : (p ≡ q) × (a ≡ b) = cut p q a b (scalar-same (length p) (length q) digits.0) digits.1 in
+    (kind.0, rest.0, rest.1)
+
+pub frame-unique : (l m : Bool) (p q a b : List ℕ) → length p < 2 ^ 64 → length q < 2 ^ 64
+    → frame l p ++ a ≡ frame m q ++ b → (l ≡ m) × (p ≡ q) × (a ≡ b)
+frame-unique l m p q a b small other same = by_start (frame l p ++ a) refl
+  where
+    by_start : (s : List ℕ) → s ≡ frame l p ++ a → (l ≡ m) × (p ≡ q) × (a ≡ b)
+    by_start [] is = absurd (omega (frame-some l p, length-append (frame l p) a, ap length is))
+    by_start (c ∷ t) is =
+        same-reads c t l m p q a b small other (reads c t l p a is) (reads c t m q b (is ∙ same))
+
+false-ne-true : false ≡ true → ⊥
+false-ne-true same = absurd grind
+
+true-ne-false : true ≡ false → ⊥
+true-ne-false same = absurd grind
+
+pub rlp-some : (t : Item) → 0 < length (rlp t)
+rlp-some (bytes x) = frame-some false x
+rlp-some (list xs) = frame-some true (joined xs)
+
+pub joined-some : (x : Item) (xs : Items) → joined (cons x xs) ≡ [] → ⊥
+joined-some x xs same = omega (rlp-some x, length-append (rlp x) (joined xs), ap length same)
+
+mutual
+  pub rlp-unique : (s t : Item) (a b : List ℕ) → Fits s → Fits t → rlp s ++ a ≡ rlp t ++ b → (s ≡ t) × (a ≡ b)
+  rlp-unique (bytes x) (bytes y) a b fits other same =
+      let parts : (false ≡ false) × (x ≡ y) × (a ≡ b) = frame-unique false false x y a b fits.1 other.1 same in
+      (ap bytes parts.1, parts.2)
+  rlp-unique (list xs) (list ys) a b fits other same =
+      let parts : (true ≡ true) × (joined xs ≡ joined ys) × (a ≡ b)
+            = frame-unique true true (joined xs) (joined ys) a b fits.1 other.1 same in
+      (ap list (joined-unique xs ys fits.0 other.0 parts.1), parts.2)
+  rlp-unique (bytes x) (list ys) a b fits other same =
+      absurd (false-ne-true (frame-unique false true x (joined ys) a b fits.1 other.1 same).0)
+  rlp-unique (list xs) (bytes y) a b fits other same =
+      absurd (true-ne-false (frame-unique true false (joined xs) y a b fits.1 other.1 same).0)
+
+  pub joined-unique : (xs ys : Items) → AllFit xs → AllFit ys → joined xs ≡ joined ys → xs ≡ ys
+  joined-unique nil nil _ _ _ = refl
+  joined-unique nil (cons y ys) _ _ same = absurd (joined-some y ys (sym same))
+  joined-unique (cons x xs) nil _ _ same = absurd (joined-some x xs same)
+  joined-unique (cons x xs) (cons y ys) fits other same =
+      let parts : (x ≡ y) × (joined xs ≡ joined ys)
+            = rlp-unique x y (joined xs) (joined ys) fits.0 other.0 same in
+      ap (λ it. cons it xs) parts.0 ∙ ap (cons y) (joined-unique xs ys fits.1 other.1 parts.1)

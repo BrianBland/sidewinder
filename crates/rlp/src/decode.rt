@@ -1,3 +1,9 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
+
+use std::marker::Model;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     InputTooShort,
@@ -22,12 +28,20 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn end(&self) -> usize {
+    pub fn end(&self) -> usize
+        ensures { result ≡ self.now.payload_offset + self.now.payload_len }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.now.payload_offset + self.now.payload_len }
+    {
         self.payload_offset + self.payload_len
     }
 }
 
-pub fn decode_header(input: &[u8], at: usize) -> Result<Header, Error> {
+#[total]
+pub fn decode_header(input: &[u8], at: usize) -> Result<Header, Error>
+    ensures sound { (h : types.decode-Header) → result ≡ Ok h → specs.Heads input.now at h.list h.payload_offset h.payload_len }
+    ensures refuses { (e : types.decode-Error) → result ≡ Err e → specs.NoFrameAt input.now at }
+{
     let total = input.len();
     if at >= total {
         return Err(Error::InputTooShort);
@@ -83,9 +97,19 @@ pub struct Rlp<'a> {
     list: bool,
     raw: &'a [u8],
     payload: &'a [u8],
+    ghost canonical: { raw.now ≡ specs.frame list payload.now },
 }
 
-pub fn decode_prefix<'a>(input: &'a [u8], at: usize) -> Result<(Rlp<'a>, usize), Error> {
+impl<'a> Model for Rlp<'a> {
+    ghost Value = { specs.Framed };
+    ghost Rlp = { λ list raw payload. record { list = list; payload = payload.now } };
+}
+
+#[total]
+pub fn decode_prefix<'a>(input: &'a [u8], at: usize) -> Result<(Rlp<'a>, usize), Error>
+    ensures sound { (item : specs.Framed) (end : ℕ) → result ≡ Ok (item, end) → specs.IsFrameAt input.now at item end }
+    ensures refuses { (e : types.decode-Error) → result ≡ Err e → specs.NoFrameAt input.now at }
+{
     let header = decode_header(input, at)?;
     let end = header.end();
     let item = Rlp {
@@ -96,7 +120,11 @@ pub fn decode_prefix<'a>(input: &'a [u8], at: usize) -> Result<(Rlp<'a>, usize),
     Ok((item, end))
 }
 
-pub fn decode_exact<'a>(input: &'a [u8]) -> Result<Rlp<'a>, Error> {
+#[total]
+pub fn decode_exact<'a>(input: &'a [u8]) -> Result<Rlp<'a>, Error>
+    ensures sound { (item : specs.Framed) → result ≡ Ok item → input.now ≡ specs.encoded item }
+    ensures complete { (item : specs.Framed) → input.now ≡ specs.encoded item → result ≡ Ok item }
+{
     let (item, end) = decode_prefix(input, 0)?;
     if end != input.len() {
         return Err(Error::TrailingBytes);
@@ -105,26 +133,44 @@ pub fn decode_exact<'a>(input: &'a [u8]) -> Result<Rlp<'a>, Error> {
 }
 
 impl<'a> Rlp<'a> {
-    pub fn is_list(&self) -> bool {
+    #[total]
+    pub fn is_list(&self) -> bool
+        ensures { result ≡ self.now.list }
+    {
         self.list
     }
 
-    pub fn raw(&self) -> &'a [u8] {
+    #[total]
+    pub fn raw(&self) -> &'a [u8]
+        ensures { result.now ≡ specs.encoded self.now }
+    {
         self.raw
     }
 
-    pub fn payload(&self) -> &'a [u8] {
+    #[total]
+    pub fn payload(&self) -> &'a [u8]
+        ensures { result.now ≡ self.now.payload }
+    {
         self.payload
     }
 
-    pub fn items(&self) -> Result<ListCursor<'a>, Error> {
+    #[total]
+    pub fn items(&self) -> Result<ListCursor<'a>, Error>
+        ensures opens { self.now.list ≡ true → result ≡ Ok (record { payload = self.now.payload; at = 0 }) }
+        ensures refuses { self.now.list ≡ false → result ≡ Err types.decode-Error.ExpectedList }
+        ensures fits { self.now.list ≡ true → 2 * length self.now.payload < 2 ^ usize_bits }
+    {
         if !self.list {
             return Err(Error::ExpectedList);
         }
         Ok(ListCursor { payload: self.payload, at: 0 })
     }
 
-    pub fn item_count(&self) -> Result<usize, Error> {
+    #[total]
+    pub fn item_count(&self) -> Result<usize, Error>
+        ensures sound { (n : ℕ) → result ≡ Ok n → (self.now.list ≡ true) × (parts : List specs.Framed) × (self.now.payload ≡ specs.all_encoded parts) × (length parts ≡ n) }
+        ensures refuses { (e : types.decode-Error) → result ≡ Err e → self.now.list ≡ true → (parts : List specs.Framed) → self.now.payload ≡ specs.all_encoded parts → ⊥ }
+    {
         let mut cursor = self.items()?;
         let mut count: usize = 0;
         loop {
@@ -142,14 +188,22 @@ impl<'a> Rlp<'a> {
         }
     }
 
-    pub fn as_bytes(&self) -> Result<&'a [u8], Error> {
+    #[total]
+    pub fn as_bytes(&self) -> Result<&'a [u8], Error>
+        ensures sound { (bytes : _) → result ≡ Ok bytes → specs.IsString self.now bytes.now }
+        ensures refuses { (e : types.decode-Error) → result ≡ Err e → self.now.list ≡ true }
+    {
         if self.list {
             return Err(Error::ExpectedString);
         }
         Ok(self.payload)
     }
 
-    pub fn as_u64(&self) -> Result<u64, Error> {
+    #[total]
+    pub fn as_u64(&self) -> Result<u64, Error>
+        ensures sound { (n : ℕ) → result ≡ Ok n → specs.IsScalar self.now n }
+        ensures complete { (n : ℕ) → n < 2 ^ 64 → specs.IsScalar self.now n → result ≡ Ok n }
+    {
         let bytes = self.as_bytes()?;
         let len = bytes.len();
         if len == 0 {
@@ -170,7 +224,11 @@ impl<'a> Rlp<'a> {
         Ok(value)
     }
 
-    pub fn as_u256_bytes(&self) -> Result<[u8; 32], Error> {
+    #[total]
+    pub fn as_u256_bytes(&self) -> Result<[u8; 32], Error>
+        ensures sound { (word : List ℕ) → result ≡ Ok word → (n : ℕ) × (n < 2 ^ 256) × (word ≡ big_endian 32 n) × specs.IsScalar self.now n }
+        ensures complete { (n : ℕ) → n < 2 ^ 256 → specs.IsScalar self.now n → result ≡ Ok (big_endian 32 n) }
+    {
         let bytes = self.as_bytes()?;
         let len = bytes.len();
         let mut word = [0u8; 32];
@@ -192,7 +250,11 @@ impl<'a> Rlp<'a> {
         Ok(word)
     }
 
-    pub fn as_address(&self) -> Result<[u8; 20], Error> {
+    #[total]
+    pub fn as_address(&self) -> Result<[u8; 20], Error>
+        ensures sound { (it : List ℕ) → result ≡ Ok it → specs.IsString self.now it × (length it ≡ 20) }
+        ensures complete { (it : List ℕ) → length it ≡ 20 → specs.IsString self.now it → result ≡ Ok it }
+    {
         let bytes = self.as_bytes()?;
         if bytes.len() != 20 {
             return Err(Error::WrongLength);
@@ -206,7 +268,11 @@ impl<'a> Rlp<'a> {
         Ok(address)
     }
 
-    pub fn as_hash(&self) -> Result<[u8; 32], Error> {
+    #[total]
+    pub fn as_hash(&self) -> Result<[u8; 32], Error>
+        ensures sound { (it : List ℕ) → result ≡ Ok it → specs.IsString self.now it × (length it ≡ 32) }
+        ensures complete { (it : List ℕ) → length it ≡ 32 → specs.IsString self.now it → result ≡ Ok it }
+    {
         let bytes = self.as_bytes()?;
         if bytes.len() != 32 {
             return Err(Error::WrongLength);
@@ -220,7 +286,11 @@ impl<'a> Rlp<'a> {
         Ok(hash)
     }
 
-    pub fn as_bool(&self) -> Result<bool, Error> {
+    #[total]
+    pub fn as_bool(&self) -> Result<bool, Error>
+        ensures sound { (b : Bool) → result ≡ Ok b → specs.IsScalar self.now (cond b 1 0) }
+        ensures complete { (b : Bool) → specs.IsScalar self.now (cond b 1 0) → result ≡ Ok b }
+    {
         let bytes = self.as_bytes()?;
         if bytes.len() == 0 {
             return Ok(false);
@@ -237,16 +307,33 @@ pub struct ListCursor<'a> {
     at: usize,
 }
 
+impl<'a> Model for ListCursor<'a> {
+    ghost Value = { specs.Reading };
+    ghost ListCursor = { λ payload at. record { payload = payload.now; at = at } };
+}
+
 impl<'a> ListCursor<'a> {
-    pub fn is_done(&self) -> bool {
+    #[total]
+    pub fn is_done(&self) -> bool
+        ensures { result ≡ leb (length self.now.payload) self.now.at }
+    {
         self.at >= self.payload.len()
     }
 
-    pub fn position(&self) -> usize {
+    #[total]
+    pub fn position(&self) -> usize
+        ensures { result ≡ self.now.at }
+    {
         self.at
     }
 
-    pub fn next(&mut self) -> Option<Result<Rlp<'a>, Error>> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<Rlp<'a>, Error>>
+        ensures keeps { self.new.payload ≡ self.old.payload }
+        ensures ends { result ≡ None → (length self.old.payload ≤ self.old.at) × (self.new.at ≡ self.old.at) }
+        ensures yields { (item : specs.Framed) → result ≡ Some (Ok item) → (self.old.at < length self.old.payload) × specs.IsFrameAt self.old.payload self.old.at item self.new.at }
+        ensures refuses { (e : types.decode-Error) → result ≡ Some (Err e) → (self.old.at < length self.old.payload) × (self.new.at ≡ length self.old.payload) × specs.NoFrameAt self.old.payload self.old.at }
+    {
         if self.at >= self.payload.len() {
             return None;
         }

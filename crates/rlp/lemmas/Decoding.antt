@@ -1,0 +1,183 @@
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use Heads, NoFrameAt, all_bytes, byte_count, frame, header, no_leading_zero, scalar, string
+from Rattle.rlp.specs.Lemmas.Digits use below, scalar_is
+from Rattle.rlp.specs.Lemmas.Frames use
+    Long, Reads, Short, Single, base, frame-long, frame-short, frame-single, frame-some, is_single, nothing-reads,
+    reads, size-count
+from Rattle.rlp.specs.Lemmas.Unique use cut
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use mul-two-pow-bit_or, two-pow-le-two-pow
+from native.List use
+    drop-drop, drop_of_length-le, get_elem?, get_or, length-append, length-drop, length-take_of_le, take-append-drop, take_left
+from native.Nat use mod-eq_of_lt, pow-add
+from std.List use append_assoc
+from std.Option use some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub heads : (input : List ℕ) (at offset size : ℕ) (l : Bool) (prefix : List ℕ)
+    → drop at input ≡ prefix ++ drop offset input → offset ≡ at + length prefix → offset + size ≤ length input
+    → frame l (take size (drop offset input)) ≡ prefix ++ take size (drop offset input)
+    → Heads input at l offset size
+heads input at offset size l prefix starts place inside is = record {
+  after = omega place;
+  inside = inside;
+  begins = starts ∙ (ap (λ it. prefix ++ it) (sym (take-append-drop size (drop offset input)))
+      ∙ (sym (append_assoc prefix (take size (drop offset input)) (drop size (drop offset input)))
+      ∙ (ap (λ it. it ++ drop size (drop offset input)) (sym is)
+      ∙ ap (λ it. frame l (take size (drop offset input)) ++ it) (drop-drop size offset input))));
+  ends = omega (ap length is, length-append prefix (take size (drop offset input)), place,
+      length-take_of_le size (drop offset input) (omega (length-drop offset input, inside)));
+}
+
+pub single-heads : (input : List ℕ) (at c : ℕ) → drop at input ≡ c ∷ drop (at + 1) input → at < length input → c < 128
+    → Heads input at false at 1
+single-heads input at c starts inside small =
+    heads input at at 1 false [] refl omega (omega inside)
+        (ap (λ it. frame false (take 1 it)) starts ∙ (frame-single c small ∙ ap (take 1) (sym starts)))
+
+pub short-heads : (input : List ℕ) (at c n : ℕ) (l : Bool) → drop at input ≡ c ∷ drop (at + 1) input
+    → at + 1 + n ≤ length input → c ≡ base l + n → n < 56
+    → (l ≡ true) ⊎ (is_single (take n (drop (at + 1) input)) ≡ false) → Heads input at l (at + 1) n
+short-heads input at c n l starts inside code few plural =
+    let size : length (take n (drop (at + 1) input)) ≡ n
+          = length-take_of_le n (drop (at + 1) input) (omega (length-drop (at + 1) input, inside)) in
+    heads input at (at + 1) n l [ c ] starts refl inside
+        (frame-short l (take n (drop (at + 1) input)) (omega (size, few)) plural
+        ∙ ap (λ k. k ∷ take n (drop (at + 1) input)) (omega (size, code)))
+
+pub long-heads : (input : List ℕ) (at c n k : ℕ) (l : Bool) → drop at input ≡ c ∷ drop (at + 1) input
+    → at + 1 + k + n ≤ length input → c ≡ base l + 55 + k → 56 ≤ n
+    → all_bytes (take k (drop (at + 1) input)) → no_leading_zero (take k (drop (at + 1) input))
+    → of_big_endian (take k (drop (at + 1) input)) ≡ n → Heads input at l (at + 1 + k) n
+long-heads input at c n k l starts inside code many each nonzero value =
+    let t : List ℕ = drop (at + 1) input in
+    let width : length (take k t) ≡ k = length-take_of_le k t (omega (length-drop (at + 1) input, inside)) in
+    let size : length (take n (drop (at + 1 + k) input)) ≡ n
+          = length-take_of_le n (drop (at + 1 + k) input) (omega (length-drop (at + 1 + k) input, inside)) in
+    heads input at (at + 1 + k) n l (c ∷ take k t)
+        (starts ∙ ap (λ it. c ∷ it) (sym (take-append-drop k t) ∙ ap (λ it. take k t ++ it) (drop-drop k (at + 1) input)))
+        (omega width) inside
+        (frame-long l (take n (drop (at + 1 + k) input)) (take k t) each nonzero (value ∙ sym size) (omega (size, many))
+        ∙ ap (λ it. it ∷ (take k t ++ take n (drop (at + 1 + k) input))) (omega (width, code)))
+
+pub payload-inside : (l : Bool) (p : List ℕ) → length p ≤ length (frame l p)
+payload-inside true p = omega (length-append (header 192 (length p)) p)
+payload-inside false p = by_kind (is_single p)
+  where
+    by_kind : (b : Bool) → length p ≤ length (cond b p (header 128 (length p) ++ p))
+    by_kind true = omega
+    by_kind false = omega (length-append (header 128 (length p)) p)
+
+pub fits-inside : (l : Bool) (s p rest : List ℕ) (bound : ℕ) → length s < bound → s ≡ frame l p ++ rest → length p < bound
+fits-inside l s p rest bound small same =
+    omega (small, ap length same, length-append (frame l p) rest, payload-inside l p)
+
+pub refuse-end : (input : List ℕ) (at : ℕ) → length input ≤ at → NoFrameAt input at
+refuse-end input at done l p rest same = nothing-reads l p rest (sym (drop_of_length-le input done) ∙ same)
+
+pub refuse : (input : List ℕ) (at c : ℕ) → drop at input ≡ c ∷ drop (at + 1) input → length input < 2 ^ 64
+    → ((l : Bool) (p rest : List ℕ) → length p ≤ length input → Reads c (drop (at + 1) input) l p rest → ⊥)
+    → NoFrameAt input at
+refuse input at c starts small never l p rest same =
+    let whole : drop at input ≡ frame l p ++ rest = same in
+    never l p rest
+        (omega (ap length whole, length-append (frame l p) rest, payload-inside l p, length-drop at input))
+        (reads c (drop (at + 1) input) l p rest (sym starts ∙ whole))
+
+pub short-only : (c n : ℕ) (t : List ℕ) (m : Bool) → c ≡ base m + n → n < 56 → 128 ≤ c
+    → (l : Bool) (p rest : List ℕ) → length p < 2 ^ 64 → Reads c t l p rest
+    → (l ≡ m) × (length p ≡ n) × (t ≡ p ++ rest) × ((l ≡ true) ⊎ (is_single p ≡ false))
+short-only c n t m code few high l p rest _ (inl x) = absurd (omega (x.code, high))
+short-only c n t true code few high true p rest _ (inr (inl x)) = (refl, omega (x.code, code), x.follows, x.plural)
+short-only c n t false code few high false p rest _ (inr (inl x)) = (refl, omega (x.code, code), x.follows, x.plural)
+short-only c n t true code few high false p rest _ (inr (inl x)) = absurd (omega (x.code, code, x.few))
+short-only c n t false code few high true p rest _ (inr (inl x)) = absurd (omega (x.code, code, few))
+short-only c n t true code few high true p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, few, size-count (length p) x.many small))
+short-only c n t false code few high false p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, few, size-count (length p) x.many small))
+short-only c n t true code few high false p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, few, size-count (length p) x.many small))
+short-only c n t false code few high true p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, few, size-count (length p) x.many small))
+
+pub refuse-short : (c n : ℕ) (t : List ℕ) (m : Bool) → c ≡ base m + n → n < 56 → 128 ≤ c → length t < n
+    → (l : Bool) (p rest : List ℕ) → length p < 2 ^ 64 → Reads c t l p rest → ⊥
+refuse-short c n t m code few high more l p rest small it =
+    let only : (l ≡ m) × (length p ≡ n) × (t ≡ p ++ rest) × ((l ≡ true) ⊎ (is_single p ≡ false))
+          = short-only c n t m code few high l p rest small it in
+    omega (only.1, ap length only.2, length-append p rest, more)
+
+pub refuse-tiny : (c x : ℕ) (t : List ℕ) → c ≡ 129 → get_elem? t 0 ≡ some x → x < 128
+    → (l : Bool) (p rest : List ℕ) → length p < 2 ^ 64 → Reads c t l p rest → ⊥
+refuse-tiny c x t code first tiny l p rest small it =
+    let only : (l ≡ false) × (length p ≡ 1) × (t ≡ p ++ rest) × ((l ≡ true) ⊎ (is_single p ≡ false))
+          = short-only c 1 t false code omega (omega code) l p rest small it in
+    alone p only.1 (subst (λ it. get_elem? it 0 ≡ some x) only.2 first) (kind only.0 only.3)
+  where
+    kind : l ≡ false → (l ≡ true) ⊎ (is_single p ≡ false) → is_single p ≡ false
+    kind is (inl other) = absurd (grind (is, other))
+    kind _ (inr it) = it
+    alone : (p : List ℕ) → length p ≡ 1 → get_elem? (p ++ rest) 0 ≡ some x → is_single p ≡ false → ⊥
+    alone [] size _ _ = omega size
+    alone (y ∷ []) _ here plural = absurd (grind (here, plural, tiny))
+    alone (y ∷ (z ∷ p)) size _ _ = omega size
+
+pub record LongOnly (k : ℕ) (t : List ℕ) (m l : Bool) (p rest : List ℕ) : Type 0 where
+  pub kind : l ≡ m
+  pub width : length (scalar (length p)) ≡ k
+  pub follows : t ≡ scalar (length p) ++ (p ++ rest)
+  pub many : 56 ≤ length p
+
+pub long-only : (c k : ℕ) (t : List ℕ) (m : Bool) → c ≡ base m + 55 + k → 1 ≤ k → k ≤ 8
+    → (l : Bool) (p rest : List ℕ) → length p < 2 ^ 64 → Reads c t l p rest → LongOnly k t m l p rest
+long-only c k t true code positive most l p rest _ (inl x) = absurd (omega (x.code, code))
+long-only c k t false code positive most l p rest _ (inl x) = absurd (omega (x.code, code))
+long-only c k t true code positive most true p rest _ (inr (inl x)) = absurd (omega (x.code, code, x.few))
+long-only c k t false code positive most false p rest _ (inr (inl x)) = absurd (omega (x.code, code, x.few))
+long-only c k t true code positive most false p rest _ (inr (inl x)) = absurd (omega (x.code, code, x.few))
+long-only c k t false code positive most true p rest _ (inr (inl x)) = absurd (omega (x.code, code, x.few))
+long-only c k t true code positive most true p rest _ (inr (inr x)) =
+    record { kind = refl; width = omega (x.code, code); follows = x.follows; many = x.many }
+long-only c k t false code positive most false p rest _ (inr (inr x)) =
+    record { kind = refl; width = omega (x.code, code); follows = x.follows; many = x.many }
+long-only c k t true code positive most false p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, size-count (length p) x.many small))
+long-only c k t false code positive most true p rest small (inr (inr x)) =
+    absurd (omega (x.code, code, size-count (length p) x.many small))
+
+pub long-digits : (k : ℕ) (t : List ℕ) (m l : Bool) (p rest : List ℕ) → LongOnly k t m l p rest
+    → (take k t ≡ scalar (length p)) × (of_big_endian (take k t) ≡ length p) × (k + length p ≤ length t)
+long-digits k t m l p rest it =
+    let digits : take k t ≡ scalar (length p)
+          = ap (take k) it.follows ∙ (ap (λ n. take n (scalar (length p) ++ (p ++ rest))) (sym it.width)
+              ∙ take_left (scalar (length p)) (p ++ rest)) in
+    (digits, ap of_big_endian digits ∙ (scalar_is (length p)).value,
+    omega (ap length it.follows, length-append (scalar (length p)) (p ++ rest), length-append p rest, it.width))
+
+pub refuse-zero : (k : ℕ) (t : List ℕ) (m l : Bool) (p rest : List ℕ) → LongOnly k t m l p rest → 1 ≤ k
+    → get_elem? t 0 ≡ some 0 → ⊥
+refuse-zero k t m l p rest it positive first =
+    by_digits (scalar (length p)) it.width (scalar_is (length p)).shortest
+        (subst (λ it. get_elem? it 0 ≡ some 0) it.follows first)
+  where
+    by_digits : (digits : List ℕ) → length digits ≡ k → no_leading_zero digits
+        → get_elem? (digits ++ (p ++ rest)) 0 ≡ some 0 → ⊥
+    by_digits [] size _ _ = omega (size, positive)
+    by_digits (y ∷ digits) _ nonzero here = nonzero (some_inj.0 here)
+
+pub of-next : (digits : List ℕ) (x : ℕ) → of_big_endian (digits ++ [ x ]) ≡ of_big_endian digits * 256 + x
+of-next [] x = omega
+of-next (y ∷ rest) x = rw (length-append rest [ x ], of-next rest x) (
+    let more : 256 ^ (length rest + 1) ≡ 256 * 256 ^ length rest = pow-add 256 (length rest) 1 ∙ omega in
+    rw more grind)
+
+pub push-digit : (digits : List ℕ) (x : ℕ) → all_bytes digits → length digits < 8 → x < 256
+    → bit_or (of_big_endian digits * 2 ^ 8 % 2 ^ 64) x ≡ of_big_endian (digits ++ [ x ])
+push-digit digits x each few small =
+    let bound : of_big_endian digits < 2 ^ 56
+          = omega (below digits each, two-pow-le-two-pow (8 * length digits) 56 (omega few)) in
+    ap (λ n. bit_or n x) (mod-eq_of_lt (omega bound))
+    ∙ (mul-two-pow-bit_or 8 (of_big_endian digits) x small ∙ sym (of-next digits x))

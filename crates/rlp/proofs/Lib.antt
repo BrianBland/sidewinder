@@ -1,0 +1,588 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from RattleGenerated.Prelude use
+    List, Ok, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.rlp.specs.Lemmas.Encoding use
+    count-most, header-many, header-one, length-header, long-sequence, scalar-digits, scalar-most, scalar-tail, scalar-zero, short-sequence, string-scalar_large, string-scalar_small
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, Picks, end_index, first_index
+from Rattle.rlp.specs.Lemmas.Answers use Code, bad-length, between-is, bytes-drop, coded, cut-short, each_byte, first-of, found-long, found-short, framed-at, push-next, raw-frame, same-copied, scalar-found, whole-refused, whole-same, word-found, zero-digit
+from Rattle.rlp.specs.Lemmas.Digits use below
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Reading use Counted, counted-done, counted-next, counted-refused
+from Rattle.rlp.specs.Lemmas.Scalars use Copying, copying-init, copying-next, empty-scalar, no-zero-first, not-wide, value-only, word-value, zero-only
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.Bits use two-pow-le-two-pow
+from native.Nat use mod-eq_of_lt, zero-add
+from Rattle.rlp.crate.needs use
+    decode-decode_header-returns-then-payload_len-available-clause-refuses-goal,
+    decode-decode_header-returns-then-kind_offset-le55-clause-sound-goal,
+    decode-decode_header-returns-then-input-eq0-clause-refuses-goal,
+    decode-decode_header-loop-i-preserved-goal,
+    decode-decode_header-returns-then-value-lt56-clause-refuses-goal,
+    decode-decode_header-returns-then-payload_len-sub-clause-refuses-goal,
+    decode-decode_header-returns-clause-sound-goal,
+    decode-decode_prefix-invariant_of-item-goal,
+    decode-decode_prefix-returns-clause-sound-goal,
+    decode-decode_exact-returns-in_err-item-clause-complete-goal,
+    decode-decode_exact-returns-then-end-len-clause-complete-goal,
+    decode-decode_exact-returns-clause-complete-goal,
+    decode-impl-Rlp-a-item_count-returns-in-None-clause-sound-goal,
+    decode-impl-Rlp-a-item_count-returns-in-Err-clause-refuses-goal,
+    decode-impl-Rlp-a-item_count-add-count-allowed-goal,
+    decode-impl-Rlp-a-item_count-loop-cursor-preserved-goal,
+    decode-impl-Rlp-a-item_count-loop-cursor-smaller-goal,
+    decode-impl-Rlp-a-as_u64-returns-then-bytes-eq0-clause-complete-goal,
+    decode-impl-Rlp-a-as_u64-loop-i-preserved-goal,
+    decode-impl-Rlp-a-as_u64-returns-clause-sound-goal,
+    decode-impl-Rlp-a-as_u64-returns-clause-complete-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-sound-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-complete-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-then-bytes-eq0-clause-complete-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-then-len-gt32-clause-complete-goal,
+    decode-impl-Rlp-a-as_u256_bytes-loop-i-init-goal,
+    decode-impl-Rlp-a-as_u256_bytes-loop-i-preserved-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-clause-sound-goal,
+    decode-impl-Rlp-a-as_u256_bytes-returns-clause-complete-goal,
+    decode-impl-Rlp-a-as_address-loop-i-preserved-goal,
+    decode-impl-Rlp-a-as_address-returns-clause-sound-goal,
+    decode-impl-Rlp-a-as_address-returns-clause-complete-goal,
+    decode-impl-Rlp-a-as_hash-loop-i-preserved-goal,
+    decode-impl-Rlp-a-as_hash-returns-clause-sound-goal,
+    decode-impl-Rlp-a-as_hash-returns-clause-complete-goal,
+    encode-end_list-loop-pad-preserved-goal,
+    encode-end_list-returns-then-payload_len-lt56-goal,
+    encode-end_list-loop-i-init-goal,
+    encode-end_list-loop-i-preserved-goal,
+    encode-end_list-returns-goal
+from Rattle.rlp.specs.Lemmas.Lists use
+    Filling, at_dropped, copied, filling-done, filling-init, filling-next, length-moved, moved, moved-back, moved-front,
+    short-done
+from Rattle.rlp.specs use
+    Framed, Heads, IsFrameAt, IsScalar, IsString, NoFrameAt, all_bytes, all_encoded, byte_count, frame, header, scalar, sequence
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from native.List use drop_of_length-le, get_elem?, length-drop, replicate, replicate-append-replicate, set, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, drop_next, drop_of_length-le,
+    count-most, length-header, scalar-tail, scalar-zero, string-scalar_large, string-scalar_small)
+
+pub widest : (size : PointerSize) → 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] ≤ 2 ^ 64
+widest bits32 = omega
+widest bits64 = omega
+
+pub wide : (target : Target) {n : ℕ} → n < address_space target → n < 2 ^ 64
+wide target small = omega (small, widest target.pointer_size)
+
+pub picked : (a b len : ℕ) (P : ℕ → ℕ → Type 0)
+    → Picks (λ it. it ≡ Included a) (λ it. it ≡ Excluded b) len P → P a b
+picked a b len P (first, last, starts, ends, _, _, holds) =
+    subst (λ it. P a (end_index len it)) ends (subst (λ it. P (first_index it) (end_index len last)) starts holds)
+
+pub encode-end_list-loop-pad-preserved {𝓁} : encode-end_list-loop-pad-preserved-goal {𝓁}
+unfolding replicate
+encode-end_list-loop-pad-preserved known = (
+    omega (known.pad.is, known.loop-pad-test.is),
+    known.push.ensures.value ∙ (ap (λ it. it ++ [ 0 ]) known.loop-pad.invariant.1
+        ∙ (append_assoc known.args.out.old (replicate known.loop-pad.pad 0) [ 0 ]
+        ∙ ap (λ it. known.args.out.old ++ it)
+            (replicate-append-replicate known.loop-pad.pad 1 0
+            ∙ ap (λ k. replicate k 0) (sym known.pad.is)))))
+
+pub encode-end_list-returns-then-payload_len-lt56 {𝓁} : encode-end_list-returns-then-payload_len-lt56-goal {𝓁}
+encode-end_list-returns-then-payload_len-lt56 known =
+    let m : ℕ = known.fields_of-marker.payload_start in
+    let old : List ℕ = known.args.out.old in
+    let n : ℕ = known.payload_len.result in
+    let h : ℕ = known.encoded_len_list_header-header_len.result in
+    let end : known.len-payload_end.result ≡ length old = known.len-payload_end.ensures.value in
+    let inside : m ≤ length old = omega (known.sub-payload_len.passed, end) in
+    let all : n ≡ length old - m = known.payload_len.is ∙ ap (λ k. k - m) end in
+    let after : known.borrow-copy_within.new ≡ moved old m h n inside all
+          = copied old known.loop-pad.out known.as_mut_slice-bytes.result.old known.borrow-copy_within.new m h
+              known.loop-pad.pad known.len-payload_end.result n known.loop-pad.invariant.1
+              (omega (known.loop-pad.invariant.0, known.loop-pad-test.is)) known.as_mut_slice-bytes.ensures.before
+              inside end all (picked m known.len-payload_end.result
+                  (length known.as_mut_slice-bytes.result.old)
+                  (λ start end. (m + h + (end - start) ≤ length known.as_mut_slice-bytes.result.old)
+                      × (known.borrow-copy_within.new ≡ take (m + h) known.as_mut_slice-bytes.result.old
+                          ++ (take (end - start) (drop start known.as_mut_slice-bytes.result.old)
+                              ++ drop (m + h + (end - start)) known.as_mut_slice-bytes.result.old)))
+                  known.copy_within.ensures.value) in
+    let front : take m known.borrow-copy_within.new ≡ take m old
+          = ap (take m) after ∙ moved-front old m h n inside all in
+    let back : drop (m + h) known.borrow-copy_within.new ≡ drop m old
+          = ap (drop (m + h)) after ∙ moved-back old m h n inside all in
+    let size : length known.borrow-copy_within.new ≡ length old + h
+          = ap length after ∙ length-moved old m h n inside all in
+    let one : h ≡ 1 = known.encoded_len_list_header-header_len.ensures.value
+          ∙ header-one 192 n known.if-payload_len-lt56.is in
+    let code : 192 + n % 2 ^ 8 ≡ 192 + n = omega known.if-payload_len-lt56.is in
+    known.as_mut_slice-bytes.ensures.after ∙ (known.end-bytes
+        ∙ (short-done old [] m (192 + n % 2 ^ 8) known.borrow-copy_within.new (omega (size, inside, one)) front
+            (ap (λ k. drop (m + k) known.borrow-copy_within.new) (sym one) ∙ back)
+        ∙ (ap (λ k. take m old ++ (k ∷ drop m old)) code
+        ∙ (ap (λ it. take m old ++ it)
+            (short-sequence n (drop m old) (all ∙ sym (length-drop m old)) known.if-payload_len-lt56.is)
+        ∙ ap (λ k. take k old ++ sequence (drop k old)) (sym known.fields_of-marker.is)))))
+
+pub encode-end_list-loop-i-init {𝓁} : encode-end_list-loop-i-init-goal {𝓁}
+encode-end_list-loop-i-init known =
+    let m : ℕ = known.fields_of-marker.payload_start in
+    let old : List ℕ = known.args.out.old in
+    let n : ℕ = known.payload_len.result in
+    let h : ℕ = known.encoded_len_list_header-header_len.result in
+    let end : known.len-payload_end.result ≡ length old = known.len-payload_end.ensures.value in
+    let inside : m ≤ length old = omega (known.sub-payload_len.passed, end) in
+    let all : n ≡ length old - m = known.payload_len.is ∙ ap (λ k. k - m) end in
+    let after : known.borrow-copy_within.new ≡ moved old m h n inside all
+          = copied old known.loop-pad.out known.as_mut_slice-bytes.result.old known.borrow-copy_within.new m h
+              known.loop-pad.pad known.len-payload_end.result n known.loop-pad.invariant.1
+              (omega (known.loop-pad.invariant.0, known.loop-pad-test.is)) known.as_mut_slice-bytes.ensures.before
+              inside end all (picked m known.len-payload_end.result
+                  (length known.as_mut_slice-bytes.result.old)
+                  (λ start end. (m + h + (end - start) ≤ length known.as_mut_slice-bytes.result.old)
+                      × (known.borrow-copy_within.new ≡ take (m + h) known.as_mut_slice-bytes.result.old
+                          ++ (take (end - start) (drop start known.as_mut_slice-bytes.result.old)
+                              ++ drop (m + h + (end - start)) known.as_mut_slice-bytes.result.old)))
+                  known.copy_within.ensures.value) in
+    let front : take m known.borrow-copy_within.new ≡ take m old
+          = ap (take m) after ∙ moved-front old m h n inside all in
+    let back : drop (m + h) known.borrow-copy_within.new ≡ drop m old
+          = ap (drop (m + h)) after ∙ moved-back old m h n inside all in
+    let size : length known.borrow-copy_within.new ≡ length old + h
+          = ap length after ∙ length-moved old m h n inside all in
+    let digits : h ≡ 1 + length (scalar n) = known.encoded_len_list_header-header_len.ensures.value
+          ∙ header-many 192 n known.if-payload_len-lt56.is in
+    let most : h ≤ 9 = omega (digits, scalar-most n (wide known.target known.payload_len.range)) in
+    let code : 247 + known.count.result % 2 ^ 8 ≡ 247 + known.count.result = omega (known.count.is, most) in
+    let place : m + h ≡ m + 1 + length (scalar n) = omega digits in
+    (omega, subst (λ top. Filling old (scalar n) m (247 + known.count.result) 0 (set known.borrow-copy_within.new m top))
+        (sym code)
+        (filling-init old (scalar n) m (247 + known.count.result) known.borrow-copy_within.new front
+            (ap (λ k. drop k known.borrow-copy_within.new) (sym place) ∙ back) (omega (size, inside, place))))
+
+pub encode-end_list-loop-i-preserved {𝓁} : encode-end_list-loop-i-preserved-goal {𝓁}
+encode-end_list-loop-i-preserved known =
+    let n : ℕ = known.payload_len.result in
+    let digits : known.count.result ≡ length (scalar n)
+          = omega (known.count.is, known.encoded_len_list_header-header_len.ensures.value,
+              header-many 192 n known.if-payload_len-lt56.is) in
+    let tail : drop (8 - known.count.result) known.to_be_bytes-be.result ≡ scalar n
+          = scalar-digits n known.count.result known.to_be_bytes-be.result digits
+              known.to_be_bytes-be.ensures.value (wide known.target known.payload_len.range) in
+    (omega (known.i.is, known.loop-i-test.is),
+    subst (λ k. Filling known.args.out.old (scalar n) known.fields_of-marker.payload_start
+            (247 + known.count.result) k
+            (set known.loop-i.bytes (known.fields_of-marker.payload_start + 1 + known.loop-i.i) known.element-be.value))
+        (sym known.i.is)
+        (filling-next known.args.out.old (scalar n) known.fields_of-marker.payload_start
+            (247 + known.count.result) known.loop-i.i known.element-be.value known.loop-i.bytes
+            (omega (digits, known.loop-i-test.is))
+            (subst (λ it. get_elem? it known.loop-i.i ≡ Some known.element-be.value) tail
+                (at_dropped known.to_be_bytes-be.result (8 - known.count.result) known.loop-i.i known.element-be.is))
+            known.loop-i.invariant.1))
+
+pub encode-end_list-returns {𝓁} : encode-end_list-returns-goal {𝓁}
+encode-end_list-returns known =
+    let m : ℕ = known.fields_of-marker.payload_start in
+    let old : List ℕ = known.args.out.old in
+    let n : ℕ = known.payload_len.result in
+    let all : n ≡ length old - m
+          = known.payload_len.is ∙ ap (λ k. k - m) known.len-payload_end.ensures.value in
+    let digits : known.count.result ≡ length (scalar n)
+          = omega (known.count.is, known.encoded_len_list_header-header_len.ensures.value,
+              header-many 192 n known.if-payload_len-lt56.is) in
+    known.as_mut_slice-bytes.ensures.after ∙ (known.end-bytes
+        ∙ (filling-done old (scalar n) m (247 + known.count.result) known.loop-i.i known.loop-i.bytes
+            (omega (digits, known.loop-i-test.is, known.loop-i.invariant.0)) known.loop-i.invariant.1
+        ∙ (ap (λ k. take m old ++ ((247 + k) ∷ (scalar n ++ drop m old))) digits
+        ∙ (ap (λ it. take m old ++ it)
+            (long-sequence n (drop m old) (all ∙ sym (length-drop m old)) known.if-payload_len-lt56.is)
+        ∙ ap (λ k. take k old ++ sequence (drop k old)) (sym known.fields_of-marker.is)))))
+
+pub decode-decode_header-returns-then-payload_len-available-clause-refuses {𝓁} : decode-decode_header-returns-then-payload_len-available-clause-refuses-goal {𝓁}
+decode-decode_header-returns-then-payload_len-available-clause-refuses known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.payload_len.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.payload_len.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) (known.payload_len.is ∙ known.kind_offset.is)
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    λ _ _. cut-short known.args.input.now known.args.at known.after_first.result known.element-input.value known.payload_len.result known.list.result it
+        (omega (known.payload_len.is, known.if-kind_offset-le55.is))
+        (omega (known.if-payload_len-available.is, known.len-total.ensures.value, known.available.is, it.inside))
+
+pub decode-decode_header-returns-then-kind_offset-le55-clause-sound {𝓁} : decode-decode_header-returns-then-kind_offset-le55-clause-sound-goal {𝓁}
+decode-decode_header-returns-then-kind_offset-le55-clause-sound known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.payload_len.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.payload_len.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) (known.payload_len.is ∙ known.kind_offset.is)
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    let found : Heads known.args.input.now known.args.at known.list.result known.after_first.result known.payload_len.result
+          = found-short known.args.input.now known.args.at known.after_first.result known.element-input.value known.payload_len.result known.list.result it
+              (omega (known.payload_len.is, known.if-kind_offset-le55.is))
+              (omega (known.if-payload_len-available.is, known.len-total.ensures.value, known.available.is, it.inside))
+              (elim known.not-then-not-list.branch [
+                  inl way ↦ inl way.if-not-list.is
+                | inr (inl way) ↦ inr (inl way.if-payload_len-eq1.is)
+                | inr (inr way) ↦ inr (inr (way.element-input-2.value, way.element-input-2.is, way.if-input-lt128.is))
+              ]) in
+    λ _ same. grind only (found, same)
+
+pub decode-decode_header-returns-then-input-eq0-clause-refuses {𝓁} : decode-decode_header-returns-then-input-eq0-clause-refuses-goal {𝓁}
+decode-decode_header-returns-then-input-eq0-clause-refuses known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.kind_offset.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) known.kind_offset.is
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    λ _ _. zero-digit known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.length_bytes.result known.list.result it
+        (omega (known.length_bytes.is, known.sub.passed)) (omega (known.length_bytes.is, known.if-kind_offset-le55.is)) (omega (known.length_bytes.is, it.most))
+        (subst (λ x. get_elem? (drop known.after_first.result known.args.input.now) 0 ≡ Some x) known.if-input-eq0.is (first-of known.args.input.now known.after_first.result known.element-input-2.is))
+
+pub decode-decode_header-loop-i-preserved {𝓁} : decode-decode_header-loop-i-preserved-goal {𝓁}
+decode-decode_header-loop-i-preserved known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.kind_offset.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) known.kind_offset.is
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    (omega (known.i.is, known.loop-i-test.is),
+    push-next (drop known.after_first.result known.args.input.now) known.loop-i.i known.i.result
+        known.element-input-3.value known.loop-i.value
+        (bytes-drop known.after_first.result known.args.input.now (each_byte known.args.input.now known.ranges.input-items))
+        (omega (known.length_bytes.is, it.most, known.loop-i-test.is)) known.i.is
+        (at_dropped known.args.input.now known.after_first.result known.loop-i.i known.element-input-3.is)
+        known.ranges-input-2.value known.loop-i.invariant.1)
+
+pub decode-decode_header-returns-then-value-lt56-clause-refuses {𝓁} : decode-decode_header-returns-then-value-lt56-clause-refuses-goal {𝓁}
+decode-decode_header-returns-then-value-lt56-clause-refuses known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.kind_offset.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) known.kind_offset.is
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    let read : known.loop-i.value ≡ of_big_endian (take known.length_bytes.result (drop known.after_first.result known.args.input.now))
+          = known.loop-i.invariant.1 ∙ ap (λ k. of_big_endian (take k (drop known.after_first.result known.args.input.now)))
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is)) in
+    λ _ _. bad-length known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.length_bytes.result known.loop-i.value known.list.result it
+        (omega (known.length_bytes.is, known.sub.passed)) (omega (known.length_bytes.is, known.if-kind_offset-le55.is)) (omega (known.length_bytes.is, it.most))
+        read (inl known.if-value-lt56.is)
+
+pub decode-decode_header-returns-then-payload_len-sub-clause-refuses {𝓁} : decode-decode_header-returns-then-payload_len-sub-clause-refuses-goal {𝓁}
+decode-decode_header-returns-then-payload_len-sub-clause-refuses known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.kind_offset.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) known.kind_offset.is
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    let read : known.loop-i.value ≡ of_big_endian (take known.length_bytes.result (drop known.after_first.result known.args.input.now))
+          = known.loop-i.invariant.1 ∙ ap (λ k. of_big_endian (take k (drop known.after_first.result known.args.input.now)))
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is)) in
+    let same : known.payload_len.result ≡ known.loop-i.value
+          = known.payload_len.is ∙ mod-eq_of_lt (omega (known.wide_words.address_space, known.ranges-loop-i.value)) in
+    λ _ _. bad-length known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.length_bytes.result known.loop-i.value known.list.result it
+        (omega (known.length_bytes.is, known.sub.passed)) (omega (known.length_bytes.is, known.if-kind_offset-le55.is)) (omega (known.length_bytes.is, it.most))
+        read (inr (omega (same, known.if-payload_len-sub.is, known.payload_offset.is, known.sub-2.passed,
+            known.len-total.ensures.value)))
+
+pub decode-decode_header-returns-clause-sound {𝓁} : decode-decode_header-returns-clause-sound-goal {𝓁}
+decode-decode_header-returns-clause-sound known =
+    let it : Code known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.list.result
+          = coded known.args.input.now known.args.at known.after_first.result known.element-input.value
+              known.if-list.short_base known.kind_offset.result known.list.result
+              (drop_next known.args.input.now known.args.at known.element-input.is) known.after_first.is
+              (omega (wide known.target known.ranges.input-length)) known.if-first-lt128.is known.ranges-first.first
+              known.list.is (elim known.if-list.branch [ inl way ↦ inl (way.if-list.is, way.short_base-is) | inr way ↦ inr (way.if-list.is, way.short_base-is) ]) known.kind_offset.is
+              (omega (known.sub-available.passed, known.len-total.ensures.value)) in
+    let read : known.loop-i.value ≡ of_big_endian (take known.length_bytes.result (drop known.after_first.result known.args.input.now))
+          = known.loop-i.invariant.1 ∙ ap (λ k. of_big_endian (take k (drop known.after_first.result known.args.input.now)))
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is)) in
+    let same : known.payload_len.result ≡ known.loop-i.value
+          = known.payload_len.is ∙ mod-eq_of_lt (omega (known.wide_words.address_space, known.ranges-loop-i.value)) in
+    let found : Heads known.args.input.now known.args.at known.list.result known.payload_offset.result known.payload_len.result
+          = subst (λ n. Heads known.args.input.now known.args.at known.list.result known.payload_offset.result n) (sym same)
+              (subst (λ o. Heads known.args.input.now known.args.at known.list.result o known.loop-i.value)
+                  (sym known.payload_offset.is)
+                  (found-long known.args.input.now known.args.at known.after_first.result known.element-input.value known.kind_offset.result known.length_bytes.result known.loop-i.value known.element-input-2.value known.list.result it
+                      (omega (known.length_bytes.is, known.sub.passed)) (omega (known.length_bytes.is, known.if-kind_offset-le55.is))
+                      (each_byte known.args.input.now known.ranges.input-items)
+                      (first-of known.args.input.now known.after_first.result known.element-input-2.is)
+                      known.if-input-eq0.is read known.if-value-lt56.is
+                      (omega (same, known.if-payload_len-sub.is, known.payload_offset.is, known.sub-2.passed,
+                          known.len-total.ensures.value)))) in
+    λ _ same. grind only (found, same)
+
+pub decode-decode_prefix-invariant_of-item {𝓁} : decode-decode_prefix-invariant_of-item-goal {𝓁}
+decode-decode_prefix-invariant_of-item known =
+    let payload : known.checked_subslice-2.result.now
+            ≡ take (known.end-end.result - known.in_ok-header.field-0.payload_offset) (drop known.in_ok-header.field-0.payload_offset known.args.input.now)
+          = known.checked_subslice-2.ensures.picks
+              ∙ between-is known.args.input.now known.in_ok-header.field-0.payload_offset known.end-end.result in
+    let found : Heads known.args.input.now known.args.at known.in_ok-header.field-0.list known.in_ok-header.field-0.payload_offset known.in_ok-header.field-0.payload_len
+          = known.decode_header-header.ensures.sound known.in_ok-header.field-0 known.in_ok-header.is in
+    record { canonical = known.checked_subslice.ensures.picks
+    ∙ (between-is known.args.input.now known.args.at known.end-end.result
+    ∙ (raw-frame known.args.input.now known.args.at known.in_ok-header.field-0.payload_offset known.in_ok-header.field-0.payload_len known.end-end.result known.in_ok-header.field-0.list
+        found known.end-end.ensures.value
+    ∙ ap (frame known.in_ok-header.field-0.list) (sym payload))) }
+
+pub decode-decode_prefix-returns-clause-sound {𝓁} : decode-decode_prefix-returns-clause-sound-goal {𝓁}
+decode-decode_prefix-returns-clause-sound known =
+    let payload : known.checked_subslice-2.result.now
+            ≡ take (known.end-end.result - known.in_ok-header.field-0.payload_offset) (drop known.in_ok-header.field-0.payload_offset known.args.input.now)
+          = known.checked_subslice-2.ensures.picks
+              ∙ between-is known.args.input.now known.in_ok-header.field-0.payload_offset known.end-end.result in
+    let found : IsFrameAt known.args.input.now known.args.at
+            (record { list = known.in_ok-header.field-0.list; payload = known.checked_subslice-2.result.now }) known.end-end.result
+          = subst (λ p. IsFrameAt known.args.input.now known.args.at (record { list = known.in_ok-header.field-0.list; payload = p }) known.end-end.result)
+              (sym payload)
+              (framed-at known.args.input.now known.args.at known.in_ok-header.field-0.payload_offset known.in_ok-header.field-0.payload_len known.end-end.result known.in_ok-header.field-0.list
+                  (known.decode_header-header.ensures.sound known.in_ok-header.field-0 known.in_ok-header.is) known.end-end.ensures.value) in
+    λ _ _ same. grind only (found, same)
+
+pub decode-decode_exact-returns-in_err-item-clause-complete {𝓁} : decode-decode_exact-returns-in_err-item-clause-complete-goal {𝓁}
+decode-decode_exact-returns-in_err-item-clause-complete known =
+    λ item same. absurd (whole-refused known.args.input.now item
+        (known.decode_prefix-item.ensures.refuses known.in_err-item.field-0 known.in_err-item.is) same)
+
+pub decode-decode_exact-returns-then-end-len-clause-complete {𝓁} : decode-decode_exact-returns-then-end-len-clause-complete-goal {𝓁}
+decode-decode_exact-returns-then-end-len-clause-complete known =
+    λ item same. absurd (known.if-end-len.is ((whole-same known.args.input.now known.in_ok-item.field-0.1 known.in_ok-item.field-0.0 item (omega (wide known.target known.ranges.input-length))
+        (known.decode_prefix-item.ensures.sound known.in_ok-item.field-0.0 known.in_ok-item.field-0.1 known.in_ok-item.is) same).1
+        ∙ sym known.len.ensures.value))
+
+pub decode-decode_exact-returns-clause-complete {𝓁} : decode-decode_exact-returns-clause-complete-goal {𝓁}
+decode-decode_exact-returns-clause-complete known =
+    λ item same. ap Ok (whole-same known.args.input.now known.in_ok-item.field-0.1 known.in_ok-item.field-0.0 item (omega (wide known.target known.ranges.input-length))
+        (known.decode_prefix-item.ensures.sound known.in_ok-item.field-0.0 known.in_ok-item.field-0.1 known.in_ok-item.is) same).0
+
+pub decode-impl-Rlp-a-item_count-returns-in-None-clause-sound {𝓁} : decode-impl-Rlp-a-item_count-returns-in-None-clause-sound-goal {𝓁}
+decode-impl-Rlp-a-item_count-returns-in-None-clause-sound known =
+    let done : (parts : List Framed) × (known.loop-cursor.cursor.payload ≡ all_encoded parts) × (length parts ≡ known.loop-cursor.count)
+          = counted-done known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.loop-cursor.count (known.next.ensures.ends known.in-None.is).0 known.loop-cursor.invariant.2 in
+    λ n same. (known.loop-cursor.invariant.0, done.0, sym known.loop-cursor.invariant.1 ∙ done.1, done.2 ∙ grind only same)
+
+pub decode-impl-Rlp-a-item_count-returns-in-Err-clause-refuses {𝓁} : decode-impl-Rlp-a-item_count-returns-in-Err-clause-refuses-goal {𝓁}
+decode-impl-Rlp-a-item_count-returns-in-Err-clause-refuses known =
+    let refused : (known.loop-cursor.cursor.at < length known.loop-cursor.cursor.payload) × (known.borrow-next.new.at ≡ length known.loop-cursor.cursor.payload) × NoFrameAt known.loop-cursor.cursor.payload known.loop-cursor.cursor.at
+          = known.next.ensures.refuses known.in-Err.field-0 (known.in-Some.is ∙ ap Some known.in-Err.is) in
+    λ _ _ _ parts same. counted-refused known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.loop-cursor.count refused.0 refused.2 known.loop-cursor.invariant.2 parts (known.loop-cursor.invariant.1 ∙ same)
+
+pub decode-impl-Rlp-a-item_count-add-count-allowed {𝓁} : decode-impl-Rlp-a-item_count-add-count-allowed-goal {𝓁}
+decode-impl-Rlp-a-item_count-add-count-allowed known =
+    let yields : (known.loop-cursor.cursor.at < length known.loop-cursor.cursor.payload) × IsFrameAt known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.in-Ok.field-0 known.borrow-next.new.at
+          = known.next.ensures.yields known.in-Ok.field-0 (known.in-Some.is ∙ ap Some known.in-Ok.is) in
+    let opened : known.args.self.now.list ≡ true = known.loop-cursor.invariant.0 in
+    let fits : 2 * length known.loop-cursor.cursor.payload < address_space known.target
+          = subst (λ p. 2 * length p < address_space known.target) (sym known.loop-cursor.invariant.1)
+              (omega (known.items-cursor.ensures.fits opened, known.target-width)) in
+    λ over. absurd (omega (over, fits, yields.0, known.loop-cursor.invariant.2.few))
+
+pub decode-impl-Rlp-a-item_count-loop-cursor-preserved {𝓁} : decode-impl-Rlp-a-item_count-loop-cursor-preserved-goal {𝓁}
+decode-impl-Rlp-a-item_count-loop-cursor-preserved known =
+    let yields : (known.loop-cursor.cursor.at < length known.loop-cursor.cursor.payload) × IsFrameAt known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.in-Ok.field-0 known.borrow-next.new.at
+          = known.next.ensures.yields known.in-Ok.field-0 (known.in-Some.is ∙ ap Some known.in-Ok.is) in
+    let opened : known.args.self.now.list ≡ true = known.loop-cursor.invariant.0 in
+    let fits : 2 * length known.loop-cursor.cursor.payload < address_space known.target
+          = subst (λ p. 2 * length p < address_space known.target) (sym known.loop-cursor.invariant.1)
+              (omega (known.items-cursor.ensures.fits opened, known.target-width)) in
+    let kept : known.borrow-next.new.payload ≡ known.loop-cursor.cursor.payload = known.next.ensures.keeps in
+    (known.loop-cursor.invariant.0, kept ∙ known.loop-cursor.invariant.1,
+    subst (λ p. Counted p known.borrow-next.new.at known.count.result) (sym kept)
+        (subst (Counted known.loop-cursor.cursor.payload known.borrow-next.new.at) (sym known.count.is)
+            (counted-next known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.borrow-next.new.at known.loop-cursor.count known.in-Ok.field-0
+                (omega (wide known.target fits)) yields.0 yields.1 known.loop-cursor.invariant.2)))
+
+pub decode-impl-Rlp-a-item_count-loop-cursor-smaller {𝓁} : decode-impl-Rlp-a-item_count-loop-cursor-smaller-goal {𝓁}
+decode-impl-Rlp-a-item_count-loop-cursor-smaller known =
+    let yields : (known.loop-cursor.cursor.at < length known.loop-cursor.cursor.payload) × IsFrameAt known.loop-cursor.cursor.payload known.loop-cursor.cursor.at known.in-Ok.field-0 known.borrow-next.new.at
+          = known.next.ensures.yields known.in-Ok.field-0 (known.in-Some.is ∙ ap Some known.in-Ok.is) in
+    let kept : length known.borrow-next.new.payload ≡ length known.loop-cursor.cursor.payload = ap length known.next.ensures.keeps in
+    omega (kept, yields.0, yields.1.ends, frame-some known.in-Ok.field-0.list known.in-Ok.field-0.payload)
+
+pub decode-impl-Rlp-a-as_u64-returns-then-bytes-eq0-clause-complete {𝓁} : decode-impl-Rlp-a-as_u64-returns-then-bytes-eq0-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_u64-returns-then-bytes-eq0-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    λ n _ is. absurd (no-zero-first known.in_ok-bytes.field-0.now n (known.element-bytes.is ∙ ap Some known.if-bytes-eq0.is) (sym read.1 ∙ is.1))
+
+pub decode-impl-Rlp-a-as_u64-loop-i-preserved {𝓁} : decode-impl-Rlp-a-as_u64-loop-i-preserved-goal {𝓁}
+decode-impl-Rlp-a-as_u64-loop-i-preserved known =
+    (omega (known.i.is, known.loop-i-test.is),
+    push-next known.in_ok-bytes.field-0.now known.loop-i.i known.i.result known.element-bytes-2.value known.loop-i.value
+        (each_byte known.in_ok-bytes.field-0.now known.ranges-value-field-0.value-items)
+        (omega (known.if-len-gt8.is, known.loop-i-test.is)) known.i.is known.element-bytes-2.is
+        known.ranges-bytes-2.value known.loop-i.invariant.1)
+
+pub decode-impl-Rlp-a-as_u64-returns-clause-sound {𝓁} : decode-impl-Rlp-a-as_u64-returns-clause-sound-goal {𝓁}
+decode-impl-Rlp-a-as_u64-returns-clause-sound known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let value : known.loop-i.value ≡ of_big_endian known.in_ok-bytes.field-0.now
+          = known.loop-i.invariant.1 ∙ ap of_big_endian (take_of_length-le known.in_ok-bytes.field-0.now
+              (omega (known.loop-i-test.is, known.len-len.ensures.value))) in
+    let found : IsScalar known.args.self.now known.loop-i.value
+          = scalar-found known.args.self.now known.in_ok-bytes.field-0.now known.element-bytes.value known.loop-i.value read
+              (each_byte known.in_ok-bytes.field-0.now known.ranges-value-field-0.value-items)
+              known.element-bytes.is known.if-bytes-eq0.is value in
+    λ _ same. grind only (found, same)
+
+pub decode-impl-Rlp-a-as_u64-returns-clause-complete {𝓁} : decode-impl-Rlp-a-as_u64-returns-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_u64-returns-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let value : known.loop-i.value ≡ of_big_endian known.in_ok-bytes.field-0.now
+          = known.loop-i.invariant.1 ∙ ap of_big_endian (take_of_length-le known.in_ok-bytes.field-0.now
+              (omega (known.loop-i-test.is, known.len-len.ensures.value))) in
+    λ n _ is. ap Ok (value ∙ value-only known.in_ok-bytes.field-0.now n (sym read.1 ∙ is.1))
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-sound {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-sound-goal {𝓁}
+unfolding replicate
+decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-sound known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let none : length known.in_ok-bytes.field-0.now ≡ 0 = sym known.len-len.ensures.value ∙ known.if-len-eq0.is in
+    let word : replicate 32 0 ≡ big_endian 32 0 = word-value [] 32 32 tt refl in
+    λ it same. (0, omega, grind only same ∙ word, (read.0, read.1 ∙ empty-scalar known.in_ok-bytes.field-0.now none))
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-complete {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-complete-goal {𝓁}
+unfolding replicate
+decode-impl-Rlp-a-as_u256_bytes-returns-then-len-eq0-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let none : length known.in_ok-bytes.field-0.now ≡ 0 = sym known.len-len.ensures.value ∙ known.if-len-eq0.is in
+    let word : replicate 32 0 ≡ big_endian 32 0 = word-value [] 32 32 tt refl in
+    λ n _ is. ap Ok (word ∙ ap (big_endian 32) (sym (zero-only known.in_ok-bytes.field-0.now n none (sym read.1 ∙ is.1))))
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-then-bytes-eq0-clause-complete {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-then-bytes-eq0-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-returns-then-bytes-eq0-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    λ n _ is. absurd (no-zero-first known.in_ok-bytes.field-0.now n (known.element-bytes.is ∙ ap Some known.if-bytes-eq0.is) (sym read.1 ∙ is.1))
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-then-len-gt32-clause-complete {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-then-len-gt32-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-returns-then-len-gt32-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    λ n small is. absurd (not-wide known.in_ok-bytes.field-0.now n 32 (omega (known.if-len-gt32.is, known.len-len.ensures.value)) small (sym read.1 ∙ is.1))
+
+pub decode-impl-Rlp-a-as_u256_bytes-loop-i-init {𝓁} : decode-impl-Rlp-a-as_u256_bytes-loop-i-init-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-loop-i-init known =
+    (omega, copying-init known.in_ok-bytes.field-0.now known.shift.result 32 (omega known.shift.is))
+
+pub decode-impl-Rlp-a-as_u256_bytes-loop-i-preserved {𝓁} : decode-impl-Rlp-a-as_u256_bytes-loop-i-preserved-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-loop-i-preserved known =
+    (omega (known.i.is, known.loop-i-test.is),
+    subst (λ k. Copying known.in_ok-bytes.field-0.now known.shift.result k 32
+            (set known.loop-i.word (known.shift.result + known.loop-i.i) known.element-bytes-2.value)) (sym known.i.is)
+        (copying-next known.in_ok-bytes.field-0.now known.shift.result known.loop-i.i 32 known.element-bytes-2.value known.loop-i.word
+            (omega (known.shift.is, known.sub-shift.passed, known.loop-i-test.is)) known.element-bytes-2.is
+            known.loop-i.invariant.1))
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-clause-sound {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-clause-sound-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-returns-clause-sound known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let word : known.loop-i.word ≡ big_endian 32 (of_big_endian known.in_ok-bytes.field-0.now)
+          = word-found known.in_ok-bytes.field-0.now known.loop-i.word known.shift.result known.loop-i.i
+              (each_byte known.in_ok-bytes.field-0.now known.ranges-value-field-0.value-items)
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, known.len-len.ensures.value))
+              (omega (known.shift.is, known.sub-shift.passed, known.len-len.ensures.value)) known.loop-i.invariant.1 in
+    let each : all_bytes known.in_ok-bytes.field-0.now = each_byte known.in_ok-bytes.field-0.now known.ranges-value-field-0.value-items in
+    let small : of_big_endian known.in_ok-bytes.field-0.now < 2 ^ 256
+          = omega (below known.in_ok-bytes.field-0.now each, two-pow-le-two-pow (8 * length known.in_ok-bytes.field-0.now) 256
+              (omega (known.if-len-gt32.is, known.len-len.ensures.value))) in
+    λ it same. (of_big_endian known.in_ok-bytes.field-0.now, small, grind only same ∙ word,
+        scalar-found known.args.self.now known.in_ok-bytes.field-0.now known.element-bytes.value (of_big_endian known.in_ok-bytes.field-0.now) read each
+            known.element-bytes.is known.if-bytes-eq0.is refl)
+
+pub decode-impl-Rlp-a-as_u256_bytes-returns-clause-complete {𝓁} : decode-impl-Rlp-a-as_u256_bytes-returns-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_u256_bytes-returns-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let word : known.loop-i.word ≡ big_endian 32 (of_big_endian known.in_ok-bytes.field-0.now)
+          = word-found known.in_ok-bytes.field-0.now known.loop-i.word known.shift.result known.loop-i.i
+              (each_byte known.in_ok-bytes.field-0.now known.ranges-value-field-0.value-items)
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, known.len-len.ensures.value))
+              (omega (known.shift.is, known.sub-shift.passed, known.len-len.ensures.value)) known.loop-i.invariant.1 in
+    λ n _ is. ap Ok (word ∙ ap (big_endian 32) (value-only known.in_ok-bytes.field-0.now n (sym read.1 ∙ is.1)))
+
+pub decode-impl-Rlp-a-as_address-loop-i-preserved {𝓁} : decode-impl-Rlp-a-as_address-loop-i-preserved-goal {𝓁}
+decode-impl-Rlp-a-as_address-loop-i-preserved known =
+    (omega (known.i.is, known.loop-i-test.is),
+    subst (λ k. Copying known.in_ok-bytes.field-0.now 0 k 20 (set known.loop-i.address known.loop-i.i known.element-bytes.value)) (sym known.i.is)
+        (subst (λ at. Copying known.in_ok-bytes.field-0.now 0 (known.loop-i.i + 1) 20 (set known.loop-i.address at known.element-bytes.value))
+            (zero-add known.loop-i.i)
+            (copying-next known.in_ok-bytes.field-0.now 0 known.loop-i.i 20 known.element-bytes.value known.loop-i.address
+                (omega known.loop-i-test.is) known.element-bytes.is known.loop-i.invariant.1)))
+
+pub decode-impl-Rlp-a-as_address-returns-clause-sound {𝓁} : decode-impl-Rlp-a-as_address-returns-clause-sound-goal {𝓁}
+decode-impl-Rlp-a-as_address-returns-clause-sound known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let size : length known.in_ok-bytes.field-0.now ≡ 20 = sym known.len.ensures.value ∙ known.if-len-ne20.is in
+    let copy : known.loop-i.address ≡ known.in_ok-bytes.field-0.now
+          = same-copied known.in_ok-bytes.field-0.now known.loop-i.address known.loop-i.i 20
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, size)) size known.loop-i.invariant.1 in
+    let found : IsString known.args.self.now known.loop-i.address × (length known.loop-i.address ≡ 20)
+          = ((read.0, read.1 ∙ sym copy), ap length copy ∙ size) in
+    λ _ same. grind only (found, same)
+
+pub decode-impl-Rlp-a-as_address-returns-clause-complete {𝓁} : decode-impl-Rlp-a-as_address-returns-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_address-returns-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let size : length known.in_ok-bytes.field-0.now ≡ 20 = sym known.len.ensures.value ∙ known.if-len-ne20.is in
+    let copy : known.loop-i.address ≡ known.in_ok-bytes.field-0.now
+          = same-copied known.in_ok-bytes.field-0.now known.loop-i.address known.loop-i.i 20
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, size)) size known.loop-i.invariant.1 in
+    λ it _ is. ap Ok (copy ∙ (sym read.1 ∙ is.1))
+
+pub decode-impl-Rlp-a-as_hash-loop-i-preserved {𝓁} : decode-impl-Rlp-a-as_hash-loop-i-preserved-goal {𝓁}
+decode-impl-Rlp-a-as_hash-loop-i-preserved known =
+    (omega (known.i.is, known.loop-i-test.is),
+    subst (λ k. Copying known.in_ok-bytes.field-0.now 0 k 32 (set known.loop-i.hash known.loop-i.i known.element-bytes.value)) (sym known.i.is)
+        (subst (λ at. Copying known.in_ok-bytes.field-0.now 0 (known.loop-i.i + 1) 32 (set known.loop-i.hash at known.element-bytes.value))
+            (zero-add known.loop-i.i)
+            (copying-next known.in_ok-bytes.field-0.now 0 known.loop-i.i 32 known.element-bytes.value known.loop-i.hash
+                (omega known.loop-i-test.is) known.element-bytes.is known.loop-i.invariant.1)))
+
+pub decode-impl-Rlp-a-as_hash-returns-clause-sound {𝓁} : decode-impl-Rlp-a-as_hash-returns-clause-sound-goal {𝓁}
+decode-impl-Rlp-a-as_hash-returns-clause-sound known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let size : length known.in_ok-bytes.field-0.now ≡ 32 = sym known.len.ensures.value ∙ known.if-len-ne32.is in
+    let copy : known.loop-i.hash ≡ known.in_ok-bytes.field-0.now
+          = same-copied known.in_ok-bytes.field-0.now known.loop-i.hash known.loop-i.i 32
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, size)) size known.loop-i.invariant.1 in
+    let found : IsString known.args.self.now known.loop-i.hash × (length known.loop-i.hash ≡ 32)
+          = ((read.0, read.1 ∙ sym copy), ap length copy ∙ size) in
+    λ _ same. grind only (found, same)
+
+pub decode-impl-Rlp-a-as_hash-returns-clause-complete {𝓁} : decode-impl-Rlp-a-as_hash-returns-clause-complete-goal {𝓁}
+decode-impl-Rlp-a-as_hash-returns-clause-complete known =
+    let read : (known.args.self.now.list ≡ false) × (known.args.self.now.payload ≡ known.in_ok-bytes.field-0.now)
+          = known.as_bytes-bytes.ensures.sound known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let size : length known.in_ok-bytes.field-0.now ≡ 32 = sym known.len.ensures.value ∙ known.if-len-ne32.is in
+    let copy : known.loop-i.hash ≡ known.in_ok-bytes.field-0.now
+          = same-copied known.in_ok-bytes.field-0.now known.loop-i.hash known.loop-i.i 32
+              (omega (known.loop-i.invariant.0, known.loop-i-test.is, size)) size known.loop-i.invariant.1 in
+    λ it _ is. ap Ok (copy ∙ (sym read.1 ∙ is.1))

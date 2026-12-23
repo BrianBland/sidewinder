@@ -1,1 +1,9 @@
+pub mod Answers
+pub mod Decoding
 pub mod Digits
+pub mod Encoding
+pub mod Frames
+pub mod Lists
+pub mod Reading
+pub mod Scalars
+pub mod Unique

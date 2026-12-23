@@ -1,0 +1,129 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], drop, length, min, refl, take, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use
+    drop-append_of_le, drop-set_of_lt, drop_left, drop_of_length-le, get_elem?, length-append, length-drop, length-replicate,
+    length-set, length-take_of_le, set-eq-take-append-cons-drop, replicate, set, take-append-drop, take-append_of_le,
+    take-take, take_left, take_of_length-le
+from std.List use append-nil, append_assoc
+from native.Nat use suc-add, zero-add
+from std.Option use none-ne-some, some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ (old : List ℕ) (m h n : ℕ) (inside : m ≤ length old) (all : n ≡ length old - m) where
+  abbrev pub padded : List ℕ
+  padded = old ++ replicate h 0
+
+  abbrev pub moved : List ℕ
+  moved = take (m + h) padded ++ (take n (drop m padded) ++ drop (m + h + n) padded)
+
+  length-padded : length padded ≡ length old + h
+  length-padded = length-append old (replicate h 0) ∙ ap (λ k. length old + k) (length-replicate h 0)
+
+  payload : take n (drop m padded) ≡ drop m old
+  payload = rw (drop-append_of_le m old (replicate h 0) inside) (
+      rw (all ∙ sym (length-drop m old)) (take_left (drop m old) (replicate h 0)))
+
+  nothing : drop (m + h + n) padded ≡ []
+  nothing = drop_of_length-le padded (omega (length-padded, inside, all))
+
+  pub moved_is : moved ≡ take (m + h) padded ++ drop m old
+  moved_is = rw (payload, nothing, append-nil) refl
+
+  front : length (take (m + h) padded) ≡ m + h
+  front = length-take_of_le (m + h) padded (omega (length-padded, inside))
+
+  pub moved-front : take m moved ≡ take m old
+  moved-front = rw moved_is (
+      take-append_of_le m (take (m + h) padded) (drop m old) (omega front)
+      ∙ (take-take m (m + h) padded ∙ (ap (λ k. take k padded) least ∙ take-append_of_le m old (replicate h 0) inside)))
+    where
+      least : min m (m + h) ≡ m
+      least = grind
+
+  pub moved-back : drop (m + h) moved ≡ drop m old
+  moved-back = rw moved_is (
+      let cut : drop (length (take (m + h) padded)) (take (m + h) padded ++ drop m old) ≡ drop m old
+            = drop_left (take (m + h) padded) (drop m old) in
+      subst (λ k. drop k (take (m + h) padded ++ drop m old) ≡ drop m old) front cut)
+
+  pub length-moved : length moved ≡ length old + h
+  length-moved = rw moved_is (
+      omega (length-append (take (m + h) padded) (drop m old), front, length-drop m old, inside))
+
+pub copied : (old out before after : List ℕ) (m h pad e n : ℕ)
+    → out ≡ old ++ replicate pad 0 → pad ≡ h → before ≡ out → (inside : m ≤ length old) → e ≡ length old
+    → (all : n ≡ length old - m)
+    → (m + h + (e - m) ≤ length before)
+        × (after ≡ take (m + h) before ++ (take (e - m) (drop m before) ++ drop (m + h + (e - m)) before))
+    → after ≡ moved old m h n inside all
+copied old out before after m h pad e n grown full same inside end all (_, is) =
+    let start : before ≡ old ++ replicate h 0 = same ∙ (grown ∙ ap (λ k. old ++ replicate k 0) full) in
+    let count : e - m ≡ n = ap (λ k. k - m) end ∙ sym all in
+    is ∙ (ap (λ it. take (m + h) it ++ (take (e - m) (drop m it) ++ drop (m + h + (e - m)) it)) start
+        ∙ ap (λ k. take (m + h) (old ++ replicate h 0) ++ (take k (drop m (old ++ replicate h 0))
+            ++ drop (m + h + k) (old ++ replicate h 0))) count)
+
+pub written : (bytes : List ℕ) (i x : ℕ) → i < length bytes → take (suc i) (set bytes i x) ≡ take i bytes ++ [ x ]
+written [] i x inside = absurd omega
+written (_ ∷ _) zero _ _ = refl
+written (y ∷ rest) (suc i) x inside = ap (λ it. y ∷ it) (written rest i x (omega inside))
+
+pub at_dropped : (bytes : List ℕ) (n i : ℕ) {x : ℕ} → get_elem? bytes (n + i) ≡ some x → get_elem? (drop n bytes) i ≡ some x
+at_dropped bytes zero i {x} here = subst (λ k. get_elem? bytes k ≡ some x) (zero-add i) here
+at_dropped [] (suc n) i here = here
+at_dropped (y ∷ rest) (suc n) i {x} here =
+    at_dropped rest n i (subst (λ k. get_elem? (y ∷ rest) k ≡ some x) (suc-add n i) here)
+
+pub taken_next : (bytes : List ℕ) (i : ℕ) {x : ℕ} → get_elem? bytes i ≡ some x → take (suc i) bytes ≡ take i bytes ++ [ x ]
+taken_next [] i here = absurd (none-ne-some _ here)
+taken_next (y ∷ rest) zero here = ap (λ it. [ it ]) (some_inj.0 here)
+taken_next (y ∷ rest) (suc i) here = ap (λ it. y ∷ it) (taken_next rest i here)
+
+pub record Filling (old digits : List ℕ) (m top i : ℕ) (bytes : List ℕ) : Type 0 where
+  pub front : take (m + 1 + i) bytes ≡ take m old ++ (top ∷ take i digits)
+  pub back : drop (m + 1 + length digits) bytes ≡ drop m old
+  pub size : m + 1 + length digits ≤ length bytes
+
+mod _ (old digits : List ℕ) (m top : ℕ) where
+  pub filling-init : (bytes : List ℕ) → take m bytes ≡ take m old → drop (m + 1 + length digits) bytes ≡ drop m old
+      → m + 1 + length digits ≤ length bytes → Filling old digits m top 0 (set bytes m top)
+  filling-init bytes front back size = record {
+    front = let next : suc m ≡ m + 1 + 0 = omega in
+        subst (λ k. take k (set bytes m top) ≡ take m old ++ [ top ]) next
+        (written bytes m top (omega size) ∙ ap (λ it. it ++ [ top ]) front);
+    back = drop-set_of_lt (m + 1 + length digits) bytes m top omega ∙ back;
+    size = omega (size, length-set bytes m top);
+  }
+
+  pub filling-next : (i x : ℕ) (bytes : List ℕ) → i < length digits → get_elem? digits i ≡ some x
+      → Filling old digits m top i bytes → Filling old digits m top (i + 1) (set bytes (m + 1 + i) x)
+  filling-next i x bytes more here now = record {
+    front = let next : suc (m + 1 + i) ≡ m + 1 + (i + 1) = omega in
+        let step : suc i ≡ i + 1 = omega in
+        subst (λ k. take k (set bytes (m + 1 + i) x) ≡ take m old ++ (top ∷ take (i + 1) digits)) next
+        (written bytes (m + 1 + i) x (omega (now.size, more))
+        ∙ (ap (λ it. it ++ [ x ]) now.front
+        ∙ (append_assoc (take m old) (top ∷ take i digits) [ x ]
+        ∙ ap (λ it. take m old ++ (top ∷ it))
+            (sym (taken_next digits i here) ∙ ap (λ k. take k digits) step))));
+    back = drop-set_of_lt (m + 1 + length digits) bytes (m + 1 + i) x (omega more) ∙ now.back;
+    size = omega (now.size, length-set bytes (m + 1 + i) x);
+  }
+
+  pub filling-done : (i : ℕ) (bytes : List ℕ) → i ≡ length digits → Filling old digits m top i bytes
+      → bytes ≡ take m old ++ ((top ∷ digits) ++ drop m old)
+  filling-done i bytes done now =
+      sym (take-append-drop (m + 1 + i) bytes)
+      ∙ (ap (λ it. it ++ drop (m + 1 + i) bytes) now.front
+      ∙ (ap (λ it. (take m old ++ (top ∷ take i digits)) ++ it)
+            (ap (λ k. drop (m + 1 + k) bytes) done ∙ now.back)
+      ∙ (ap (λ it. (take m old ++ (top ∷ it)) ++ drop m old) (take_of_length-le digits (omega done))
+      ∙ append_assoc (take m old) (top ∷ digits) (drop m old))))
+
+  pub short-done : (bytes : List ℕ) → m < length bytes → take m bytes ≡ take m old → drop (m + 1) bytes ≡ drop m old
+      → set bytes m top ≡ take m old ++ (top ∷ drop m old)
+  short-done bytes inside front back =
+      let next : suc m ≡ m + 1 = omega in
+      set-eq-take-append-cons-drop bytes m top inside
+      ∙ (ap (λ it. it ++ (top ∷ drop (suc m) bytes)) front
+      ∙ ap (λ it. take m old ++ (top ∷ it)) (ap (λ k. drop k bytes) next ∙ back))
