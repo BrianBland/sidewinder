@@ -131,7 +131,7 @@ def sizing(cores, memory_bytes):
     sizes["arena_gb"] = clamp(megabytes * 3 // 4 // 1024, 2, 48)
     sizes["parallel"] = clamp(cores // 4, 2, 8)
     sizes["recover_threads"] = clamp(cores // 8, 1, 4)
-    sizes["lookahead"] = clamp(cores, 4, 32)
+    sizes["lookahead"] = clamp(min(cores, megabytes // 1024), 4, 32)
     sizes["root_lanes"] = clamp(cores // 2, 1, 8)
     return sizes
 

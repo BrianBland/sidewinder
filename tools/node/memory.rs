@@ -2,6 +2,7 @@ const MB: u64 = 1 << 20;
 const LEAF_BYTES: u64 = 112;
 const LEAST_ARENA: u64 = 64 * MB;
 const REST: u64 = 512 * MB;
+const EACH_BLOCK_AHEAD: u64 = 48 * MB;
 
 pub struct Wants {
     pub pool: u64,
@@ -14,6 +15,7 @@ pub struct Wants {
     pub memo_leaves: u64,
     pub waiting: u64,
     pub rpc: u64,
+    pub blocks_ahead: u64,
     pub may_use: u64,
 }
 
@@ -48,7 +50,7 @@ pub fn check(wants: &Wants) -> Result<String, String> {
         ("code", wants.code, "code cache"),
         ("waiting_blocks", wants.waiting, "waiting blocks"),
         ("rpc", wants.rpc, "--rpc-history-mb"),
-        ("rest", REST, "rest"),
+        ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD), "rest"),
     ];
     let total = parts.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
     let have = if wants.may_use == 0 { available() } else { wants.may_use };

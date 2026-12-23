@@ -3081,6 +3081,7 @@ fn main() {
             memo_leaves: memo_leaves as u64,
             waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
             rpc: serving.as_ref().filter(|_| engine_port == 0).map_or(0, rpc_service::most_memory),
+            blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             may_use: memory_mb << 20,
         };
         match memory::check(&wants) {

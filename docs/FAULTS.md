@@ -34,7 +34,7 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 - The word on why it stopped is written past the lock of standard output, which another thread may hold for ever.
 
 ## Memory
-`I memory_mb` at the start lists the budget; the node refuses to start when the sum exceeds the machine's memory or its control group's limit (`--memory-mb` overrides).
+`I memory_mb` at the start lists the budget; the node refuses to start when the sum exceeds the machine's memory or its control group's limit (`--memory-mb` overrides). `rest` is everything without a flag of its own: 512 MB, and 48 MB for each block of `--lookahead`, whose threads execute ahead of the head. That comes from measured syncs, where it reached 2 GB. `trie` is what the state-root engine holds today; during a sync from genesis it grows, so a later start can ask for more than the first one.
 
 | what grows | who feeds it | bound |
 |---|---|---|
