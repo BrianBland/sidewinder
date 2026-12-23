@@ -1994,6 +1994,32 @@ impl<'a> Source for LendingSource<'a> {
 }
 
 #[test]
+fn a_reader_releases_the_lens_between_blocks_and_bypasses_cells_on_hits() {
+    let parked = Parked::new();
+    let mut wait = crate::state::Wait::patient();
+    let address = [0; 20];
+    let slot = U256::ZERO;
+    let state = shared_state(&BLOCKS[0]);
+    for nonce in [1, 2] {
+        let mut changed = shared_state(&BLOCKS[0]);
+        let info = AccountInfo { nonce, ..AccountInfo::empty() };
+        let value = U256::from_u64(nonce);
+        changed.accounts.insert(address, Some(info));
+        changed.storage.insert((address, slot.0), value);
+        let lens = Arc::new(PartialLens { state: changed, salt: 1, answers: AtomicU64::new(0) });
+        let source = RefCell::new(LendingSource { inner: JitterSource::new(&state, nonce), lens, lent: false, loans: 0, hunger: 0 });
+        parked.clear();
+        parked.serve(&source, 0, &mut |_| {
+            assert_eq!(parked.account_within(&address, &mut wait), Some(Some(info)));
+            assert_eq!(parked.storage_within(&address, &slot, &mut wait), Some(value));
+            false
+        });
+        assert_eq!(parked.stats().reads, 0);
+        assert_eq!(source.borrow().lens.answers.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
 fn workers_reading_through_a_lens_leave_mainnet_blocks_at_node_receipts_and_state() {
     let mut answers = 0u64;
     let mut loans = 0u64;

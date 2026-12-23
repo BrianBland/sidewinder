@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::Weak;
 
 use evm::AccountInfo;
 use evm::Address;
@@ -30,6 +31,7 @@ use crate::state::StateReader;
 use crate::state::Wait;
 
 const PARK_SHARDS: usize = 64;
+const LOAN_STRIPES: usize = 8;
 const WORKER_SPIN: u32 = 1 << 12;
 const ASK_AGAIN_NANOS: u64 = 1_000_000_000;
 const SERVE_SPIN: u32 = 1 << 12;
@@ -54,6 +56,25 @@ pub enum Sight<T> {
 pub trait Lens: Send + Sync {
     fn account(&self, stripe: usize, address: &Address) -> Sight<Option<AccountInfo>>;
     fn storage(&self, stripe: usize, address: &Address, slot: &U256) -> Sight<U256>;
+}
+
+#[repr(align(64))]
+pub(crate) struct Loan {
+    lens: Arc<dyn Lens>,
+}
+
+fn read_lens(lens: &dyn Lens, shard: usize, key: &Key) -> Option<Value> {
+    match key {
+        Key::Account(address) => match lens.account(shard, address) {
+            Sight::Held(value) => Some(Value::Account(Some(value))),
+            Sight::Away => None,
+        },
+        Key::Slot(address, slot) => match lens.storage(shard, address, &U256(*slot)) {
+            Sight::Held(value) => Some(Value::Slot(Some(value))),
+            Sight::Away => None,
+        },
+        _ => None,
+    }
 }
 
 pub trait Source {
@@ -159,17 +180,10 @@ impl Cells {
             Some(lens) => lens,
             None => return Look::Absent,
         };
-        let value = match key {
-            Key::Account(address) => match lens.account(shard, address) {
-                Sight::Held(value) => Value::Account(Some(value)),
-                Sight::Away => return Look::Away,
-            },
-            Key::Slot(address, slot) => match lens.storage(shard, address, &U256(*slot)) {
-                Sight::Held(value) => Value::Slot(Some(value)),
-                Sight::Away => return Look::Away,
-            },
-            Key::Code(_) => return Look::Away,
-            Key::Hash(_) => return Look::Absent,
+        let value = match read_lens(&**lens, shard, key) {
+            Some(value) => value,
+            None if matches!(key, Key::Hash(_)) => return Look::Absent,
+            None => return Look::Away,
         };
         self.fill(value.clone(), key);
         Look::Found(value)
@@ -313,6 +327,9 @@ struct Queue {
 }
 
 pub struct Parked {
+    loans: Mutex<Vec<Arc<Loan>>>,
+    lending: AtomicBool,
+    reader: AtomicU32,
     shards: Vec<Mutex<Cells>>,
     filled: Vec<Condvar>,
     fills: Vec<AtomicU64>,
@@ -437,6 +454,9 @@ impl Parked {
             index += 1;
         }
         Parked {
+            loans: Mutex::new(Vec::new()),
+            lending: AtomicBool::new(false),
+            reader: AtomicU32::new(0),
             shards,
             filled,
             fills,
@@ -883,7 +903,34 @@ impl Parked {
         None
     }
 
+    fn resident(&self, key: &Key, wait: &mut Wait) -> Option<Value> {
+        if !self.lending.load(Ordering::Acquire) {
+            return None;
+        }
+        let shard = shard_of_key(key);
+        if let Some(loan) = wait.loan.as_ref().and_then(Weak::upgrade) {
+            return read_lens(&*loan.lens, shard, key);
+        }
+        let loans = locked(&self.loans);
+        if loans.is_empty() {
+            return None;
+        }
+        let index = self.reader.fetch_add(1, Ordering::Relaxed) as usize % loans.len();
+        let loan = Arc::clone(&loans[index]);
+        drop(loans);
+        wait.loan = Some(Arc::downgrade(&loan));
+        read_lens(&*loan.lens, shard, key)
+    }
+
     fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
+        if stale.is_none() && matches!(key, Key::Account(_) | Key::Slot(_, _)) {
+            if let Some(value) = self.resident(&key, wait) {
+                return Some(value);
+            }
+        }
+        if wait.checking {
+            return self.peek(&key);
+        }
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
         match self.ask(&mut cells, shard, key) {
@@ -1179,10 +1226,27 @@ impl Parked {
             for shard in self.shards.iter() {
                 locked(shard).lens = Some(Arc::clone(&lens));
             }
+            let mut loans = locked(&self.loans);
+            while loans.len() < LOAN_STRIPES {
+                loans.push(Arc::new(Loan { lens: Arc::clone(&lens) }));
+            }
+            self.lending.store(true, Ordering::Release);
         }
     }
 
     fn recall<S: Source>(&self, source: &mut S) {
+        if self.lending.swap(false, Ordering::AcqRel) {
+            let mut loans = locked(&self.loans);
+            while let Some(mut loan) = loans.pop() {
+                loop {
+                    match Arc::try_unwrap(loan) {
+                        Ok(_) => break,
+                        Err(active) => loan = active,
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        }
         for shard in self.shards.iter() {
             locked(shard).lens = None;
         }
@@ -1298,6 +1362,20 @@ impl StateReader for Parked {
 
     fn ahead(&self) -> bool {
         self.ahead.load(Ordering::Acquire) && !self.probing.load(Ordering::Acquire)
+    }
+
+    fn resident_account(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>> {
+        match self.resident(&Key::Account(*address), wait) {
+            Some(Value::Account(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn resident_storage(&self, address: &Address, key: &U256, wait: &mut Wait) -> Option<U256> {
+        match self.resident(&Key::Slot(*address, key.0), wait) {
+            Some(Value::Slot(value)) => value,
+            _ => None,
+        }
     }
 
     fn stalls(&self, address: &Address, slot: Option<&U256>) -> Option<u64> {

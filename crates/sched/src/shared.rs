@@ -443,16 +443,17 @@ impl Memory {
     }
 
     pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check {
-        let mut unbounded = Wait::patient();
+        let mut check = Wait::patient();
+        check.checking = true;
         let mut index: usize = 0;
         while index < reads.accounts.len() {
             let read = &reads.accounts[index];
-            let now = self.resolve_account(base, &read.address, tx, &mut unbounded);
+            let now = self.resolve_account(base, &read.address, tx, &mut check);
             let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false, tainted: false };
             if (now.estimates & estimated(read.fields)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
-            if !only_blockers && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
+            if !only_blockers && !now.missing && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
                 let mut conflict = conflict;
                 conflict.fields = changed_fields(&read.info, &now.info, read.fields);
                 return Check::Fails(conflict);
@@ -462,25 +463,25 @@ impl Memory {
         index = 0;
         while index < reads.storage.len() {
             let read = &reads.storage[index];
-            let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut unbounded);
+            let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut check);
             let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false, tainted: false };
             match now.blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
             }
-            if !only_blockers && now.value != read.value {
+            if !only_blockers && !now.missing && now.value != read.value {
                 return Check::Fails(conflict);
             }
             index += 1;
         }
         for guard in guards.iter() {
-            let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut unbounded);
+            let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut check);
             let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true, tainted: false };
             match now.absolute_blocker {
                 Some(blocker) => return Check::Blocked(blocker, conflict),
                 None => {}
             }
-            if !only_blockers && !guard.predicate.holds_for(now.value) {
+            if !only_blockers && !now.missing && !guard.predicate.holds_for(now.value) {
                 return Check::Fails(conflict);
             }
         }
@@ -629,7 +630,9 @@ impl<'a, S: StateReader> View<'a, S> {
     pub fn begin(&mut self, tx: u32) {
         self.tx = tx;
         self.missing = 0;
-        self.wait = Wait { patience: self.base.patience(), nanos: 0, stops: 0 };
+        self.wait.patience = self.base.patience();
+        self.wait.nanos = 0;
+        self.wait.stops = 0;
         self.stalled = 0;
         self.hits.clear();
         self.wanted.clear();
@@ -789,6 +792,20 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         if let Some(key) = slot {
             if !self.memory.needs_base(address, key, self.tx) {
                 return false;
+            }
+        }
+        match slot {
+            Some(key) => {
+                if let Some(value) = self.base.resident_storage(address, key, &mut self.wait) {
+                    self.ground.slots.borrow_mut().insert((*address, key.0), value);
+                    return false;
+                }
+            }
+            None => {
+                if let Some(value) = self.base.resident_account(address, &mut self.wait) {
+                    self.ground.accounts.borrow_mut().insert(*address, value);
+                    return false;
+                }
             }
         }
         match self.base.stalls(address, slot) {

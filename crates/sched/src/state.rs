@@ -24,6 +24,8 @@ use evm::KECCAK_EMPTY;
 use u256::U256;
 
 pub struct Wait {
+    pub(crate) checking: bool,
+    pub(crate) loan: Option<std::sync::Weak<crate::park::Loan>>,
     pub patience: u32,
     pub nanos: u64,
     pub stops: u32,
@@ -31,7 +33,7 @@ pub struct Wait {
 
 impl Wait {
     pub fn patient() -> Wait {
-        Wait { patience: u32::MAX, nanos: 0, stops: 0 }
+        Wait { checking: false, loan: None, patience: u32::MAX, nanos: 0, stops: 0 }
     }
 }
 
@@ -69,6 +71,12 @@ pub trait StateReader {
     fn publish(&self, _code_hash: &B256, _image: FrozenCode) {}
     fn ahead(&self) -> bool {
         false
+    }
+    fn resident_account(&self, _address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
+        None
+    }
+    fn resident_storage(&self, _address: &Address, _key: &U256, _wait: &mut Wait) -> Option<U256> {
+        None
     }
     fn stalls(&self, _address: &Address, _slot: Option<&U256>) -> Option<u64> {
         None
