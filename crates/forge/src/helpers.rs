@@ -14,6 +14,16 @@ unsafe fn argument(context: *mut Context, index: usize) -> U256 {
     }
 }
 
+#[inline(always)]
+unsafe fn answer(context: *mut Context, out: &U256) {
+    unsafe {
+        let limbs = (&raw mut (*context).result).cast::<u64>();
+        for (index, limb) in out.0.iter().enumerate() {
+            limbs.add(index).write_volatile(*limb);
+        }
+    }
+}
+
 macro_rules! plain {
     ($name:ident, |$a:ident, $b:ident, $c:ident| $value:expr) => {
         unsafe extern "C" fn $name(context: *mut Context, _: u64, _: u64) -> u64 {
@@ -72,7 +82,7 @@ macro_rules! served {
                 $desk.gas = (*context).gas;
                 let outcome = $action;
                 (*context).gas = $desk.gas;
-                (*context).result = $desk.out;
+                answer(context, &$desk.out);
                 if $moves {
                     (*context).look($desk);
                 }

@@ -68,7 +68,7 @@ impl<'a, D: Database> Desk<'a, D> {
     pub fn keccak(&mut self, offset: U256, len: U256) -> Served {
         let (start, len) = region!(self, offset, len);
         charge!(self, KECCAK_WORD * word_count(len as u64));
-        self.out = U256::from_be_bytes(&crate::kcache::keccak_cached(&self.memory[start..start + len]));
+        self.out = crate::kcache::keccak_cached(&self.memory[start..start + len]);
         Served::Done
     }
 

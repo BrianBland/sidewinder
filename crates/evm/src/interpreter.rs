@@ -591,7 +591,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 2));
                 charge!(gas, KECCAK_WORD * word_count(len as u64));
                 let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
-                poke(stack, sp, 2, U256::from_be_bytes(&digest));
+                poke(stack, sp, 2, digest);
                 sp = sp.wrapping_sub(1);
             }
             0x30 => push!(stack, sp, address_to_word(&frame.address)),

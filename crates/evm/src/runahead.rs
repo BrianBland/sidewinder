@@ -921,7 +921,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     put!(stack, marks, sp, 2, U256::ZERO, true);
                 } else {
                     let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
-                    put!(stack, marks, sp, 2, U256::from_be_bytes(&digest), false);
+                    put!(stack, marks, sp, 2, digest, false);
                 }
                 sp = sp.wrapping_sub(1);
             }

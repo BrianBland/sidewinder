@@ -37,6 +37,7 @@ pub fn word_count(len: u64) -> u64 {
     (len + 31) / 32
 }
 
+#[inline(always)]
 pub fn sstore_cost(state: &SstoreState, value: U256) -> u64 {
     let base = if value == state.present {
         WARM_ACCESS
@@ -56,6 +57,7 @@ pub fn sstore_cost(state: &SstoreState, value: U256) -> u64 {
     }
 }
 
+#[inline(always)]
 pub fn sstore_refund(state: &SstoreState, value: U256) -> i64 {
     if value == state.present {
         return 0;

@@ -17,8 +17,16 @@ mod vectors;
 pub use div::Divisor;
 pub use modular::Modulus;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct U256(pub [u64; 4]);
+
+impl PartialEq for U256 {
+    #[inline(always)]
+    fn eq(&self, other: &U256) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct U512(pub [u64; 8]);

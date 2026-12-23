@@ -340,8 +340,7 @@ unsafe extern "C" fn helper_mod_const(div: *const Divisor, a: __m256i) -> __m256
 unsafe extern "C" fn helper_keccak(ptr: *const u8, len: usize) -> __m256i {
     unsafe {
         let slice = if len == 0 { &[][..] } else { core::slice::from_raw_parts(ptr, len) };
-        let digest = crate::kcache::keccak_cached(slice);
-        from_be_bytes(&digest)
+        from_u256(crate::kcache::keccak_cached(slice))
     }
 }
 
@@ -363,8 +362,7 @@ unsafe extern "C" fn helper_keccak_slow(ctx: *mut Ctx, gas: u64, off_v: __m256i,
             return _mm256_setzero_si256();
         }
         (*ctx).host_gas = left - cost;
-        let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
-        from_be_bytes(&digest)
+        from_u256(crate::kcache::keccak_cached(&memory[start..start + len]))
     }
 }
 

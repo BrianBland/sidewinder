@@ -1,6 +1,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
+use u256::U256;
+
 const SETS: usize = 1 << 16;
 
 #[repr(align(128))]
@@ -33,28 +35,28 @@ fn place(words: &[u64; 8]) -> usize {
 }
 
 #[inline(always)]
-fn look(entry: &Entry, words: &[u64; 8], len: u64) -> Option<[u8; 32]> {
+fn look(entry: &Entry, words: &[u64; 8], len: u64) -> Option<U256> {
     let turn = entry.turn.load(Ordering::Acquire);
-    let mut differing = (turn & 1) | (entry.len.load(Ordering::Relaxed) ^ len);
-    let mut index = 0usize;
-    while index < 8 {
-        differing |= entry.input[index].load(Ordering::Relaxed) ^ words[index];
-        index += 1;
+    if turn & 1 != 0 || entry.len.load(Ordering::Relaxed) != len {
+        return None;
     }
-    let mut out = [0u8; 32];
-    for (bytes, limb) in out.as_chunks_mut::<8>().0.iter_mut().zip(&entry.digest) {
-        *bytes = limb.load(Ordering::Relaxed).to_le_bytes();
+    for (limb, word) in entry.input.iter().zip(words) {
+        if limb.load(Ordering::Relaxed) != *word {
+            return None;
+        }
     }
+    let [low, second, third, high] = &entry.digest;
+    let out = U256([low.load(Ordering::Relaxed), second.load(Ordering::Relaxed), third.load(Ordering::Relaxed), high.load(Ordering::Relaxed)]);
     fence(Ordering::Acquire);
-    if differing == 0 && entry.turn.load(Ordering::Relaxed) == turn { Some(out) } else { None }
+    if entry.turn.load(Ordering::Relaxed) == turn { Some(out) } else { None }
 }
 
 #[cold]
-fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> [u8; 32] {
+fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> U256 {
     if let Some(digest) = look(far, words, len) {
         return digest;
     }
-    let out = keccak::keccak256(input);
+    let out = U256::from_be_bytes(&keccak::keccak256(input));
     let entry = if near.turn.load(Ordering::Relaxed) <= far.turn.load(Ordering::Relaxed) { near } else { far };
     let turn = entry.turn.load(Ordering::Relaxed);
     if turn & 1 == 0 && entry.turn.compare_exchange(turn, turn + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -62,8 +64,8 @@ fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> 
         for (limb, word) in entry.input.iter().zip(words) {
             limb.store(*word, Ordering::Relaxed);
         }
-        for (limb, bytes) in entry.digest.iter().zip(out.as_chunks::<8>().0) {
-            limb.store(u64::from_le_bytes(*bytes), Ordering::Relaxed);
+        for (limb, word) in entry.digest.iter().zip(out.0) {
+            limb.store(word, Ordering::Relaxed);
         }
         entry.len.store(len, Ordering::Relaxed);
         entry.turn.store(turn + 2, Ordering::Release);
@@ -72,7 +74,7 @@ fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> 
 }
 
 #[inline(always)]
-fn remembered<const N: usize>(input: &[u8; N]) -> [u8; 32] {
+fn remembered<const N: usize>(input: &[u8; N]) -> U256 {
     let mut words = [0u64; 8];
     for (word, bytes) in words.iter_mut().zip(input.as_chunks::<8>().0) {
         *word = u64::from_le_bytes(*bytes);
@@ -86,7 +88,7 @@ fn remembered<const N: usize>(input: &[u8; N]) -> [u8; 32] {
 }
 
 #[inline]
-pub fn keccak_cached(input: &[u8]) -> [u8; 32] {
+pub fn keccak_cached(input: &[u8]) -> U256 {
     if cfg!(not(no_keccak_memo)) {
         if input.len() == 64 {
             if let Some(pair) = input.first_chunk::<64>() {
@@ -99,5 +101,5 @@ pub fn keccak_cached(input: &[u8]) -> [u8; 32] {
             }
         }
     }
-    keccak::keccak256(input)
+    U256::from_be_bytes(&keccak::keccak256(input))
 }
