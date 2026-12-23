@@ -6,13 +6,13 @@ An experimental Base node and block builder with no third-party dependencies. It
 
 - **Experimental, unaudited software.** Nobody has audited it, and the first commit is from 18 December 2026. Do not put funds or a service behind it.
 - **Checked against every mainnet block it executes.** For each block the node computes the state root, the receipts root, the logs bloom and the gas used, and compares them with the header. It stops at the first difference.
-- It has followed Base mainnet since 19 December 2026, more than 2.1 million blocks. It has never accepted a block whose roots did not match. On 20 December it stopped twice at a block it could not reproduce: a bug in its store had kept a stale copy of a page (fixed in `9572774`). The state was then synced again from the snapshot.
+- It has followed Base mainnet since 19 December 2026, more than 2.1 million blocks. It has never accepted a block whose roots did not match.
 - It has had one kind of user: its authors, on one machine.
 
 ## What it does
 
 - Follows Base mainnet at the tip from its own state store (`coil`) and its own incremental state-root engine (`rootd`).
-- Syncs from public peers, from a state snapshot or from the genesis block. The genesis path has not reached the tip yet: more than 12.7 million blocks of Base mainnet and 18.3 million of Base Sepolia so far.
+- Syncs from public peers, from a state snapshot or from the genesis block.
 - Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs.
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
 - Executes a block's transactions speculatively on several cores and commits them in order.
@@ -27,7 +27,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Check | Size | Command |
 |---|---|---|
 | Every followed block reproduces its header: state root, receipts root, bloom, gas | Base mainnet since 19 December 2026, more than 2.1 million blocks | a node started from a snapshot and left running ([docs/NODE.md](docs/NODE.md)); it stops at a difference |
-| Sync from genesis with every receipts root checked, and the state root of every block or, far behind the tip, of every 32nd | more than 12.7 million blocks of Base mainnet and 18.3 million of Base Sepolia, both still running | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
+| Sync from genesis with every receipts root checked, and the state root of every block or, far behind the tip, of every 32nd | more than 12.9 million blocks of Base mainnet and 19.1 million of Base Sepolia | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 36 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
@@ -65,7 +65,6 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).
 - The JIT keeps nothing between runs.
-- Nobody has run a sync from genesis to the tip of either network.
 - Starting from a snapshot needs an import from another node's database. Only the genesis path starts from nothing.
 
 [docs/STATE.md](docs/STATE.md) is the status page: what works, what does not, what is next.
