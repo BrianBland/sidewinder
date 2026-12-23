@@ -10,9 +10,6 @@ import subprocess
 import sys
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import clauses
-
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
@@ -118,6 +115,8 @@ def put(path, data):
 
 
 def build(work, extra=()):
+    sys.path.insert(0, os.path.dirname(here))
+    import clauses
     env = toolchain()
     build_dir = os.path.join(work, "build")
     members = closure(DIRECT)
