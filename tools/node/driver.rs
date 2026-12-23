@@ -2881,11 +2881,21 @@ fn main() {
     if !metrics_listen.is_empty() {
         metrics::serve(&metrics_listen).expect("metrics");
     }
+    if jit > 0 {
+        match forge::Forge::new(jit_mb << 20, jit) {
+            Some(forge) => {
+                assert!(FORGE.set(forge).is_ok());
+                let _ = std::thread::Builder::new().name("jit".to_string()).spawn(|| FORGE.wait().work()).expect("jit thread");
+            }
+            None => eprintln!("I\tjit\tunavailable"),
+        }
+    }
     if !replay_chain_path.is_empty() {
         assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
         std::fs::create_dir_all(&datadir).expect("datadir");
         claim(&[&datadir]);
         run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
+        report_engine();
         return;
     }
     let mut claimed: Vec<&str> = Vec::new();
@@ -2956,15 +2966,6 @@ fn main() {
         config.genesis_hash = identity.genesis_hash;
         config.genesis_timestamp = identity.genesis_timestamp;
         config.time_forks = identity.time_forks;
-    }
-    if jit > 0 {
-        match forge::Forge::new(jit_mb << 20, jit) {
-            Some(forge) => {
-                assert!(FORGE.set(forge).is_ok());
-                let _ = std::thread::Builder::new().name("jit".to_string()).spawn(|| FORGE.wait().work()).expect("jit thread");
-            }
-            None => eprintln!("I\tjit\tunavailable"),
-        }
     }
     let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::default(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
