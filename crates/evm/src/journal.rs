@@ -983,15 +983,11 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn tstore(&mut self, address: &Address, key: U256, value: U256) {
-        let position = match self.transient.get(&(*address, key.0)) {
-            Some(position) => *position,
-            None => {
-                let position = self.fleeting.len() as u32;
-                self.fleeting.push(Fleeting { address: *address, key: key.0, present: U256::ZERO });
-                self.transient.insert((*address, key.0), position);
-                position
-            }
-        };
+        let next = self.fleeting.len() as u32;
+        let position = *self.transient.entry((*address, key.0)).or_insert(next);
+        if position == next {
+            self.fleeting.push(Fleeting { address: *address, key: key.0, present: U256::ZERO });
+        }
         let held = &mut self.fleeting[position as usize].present;
         if *held != value {
             self.undo.push(Undo::Transient { position, previous: *held });

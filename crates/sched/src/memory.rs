@@ -176,6 +176,7 @@ impl Shard {
         Some(view)
     }
 
+    #[inline(always)]
     pub fn slot(&self, address: &Address, key: &U256, tx: u32, check_cleared: bool) -> SlotView {
         let cleared = if check_cleared {
             match self.accounts.get(address) {
@@ -229,99 +230,43 @@ impl Shard {
         }
     }
 
-    fn ensure(&mut self, address: &Address) {
-        if !self.accounts.contains_key(address) {
-            self.accounts.insert(*address, new_cell());
-        }
-    }
-
     pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>) -> bool {
         let mut fresh = false;
         let address = write.address;
-        let any_field = write.cleared
-            || match write.balance {
-                Some(_) => true,
-                None => false,
+        if write.cleared || write.balance.is_some() || write.nonce.is_some() || write.code.is_some() {
+            let cell = self.accounts.entry(address).or_insert_with(new_cell);
+            if let Some(balance) = write.balance {
+                fresh |= cell.balance.put(tx, round, balance);
+                locations.push(Location::Balance(address));
             }
-            || match write.nonce {
-                Some(_) => true,
-                None => false,
+            if let Some(nonce) = write.nonce {
+                fresh |= cell.nonce.put(tx, round, U256::from_u64(nonce));
+                locations.push(Location::Nonce(address));
             }
-            || match write.code {
-                Some(_) => true,
-                None => false,
-            };
-        if any_field {
-            self.ensure(&address);
-            match self.accounts.get_mut(&address) {
-                Some(cell) => {
-                    match write.balance {
-                        Some(balance) => {
-                            fresh |= cell.balance.put(tx, round, balance);
-                            locations.push(Location::Balance(address));
-                        }
-                        None => {}
-                    }
-                    match write.nonce {
-                        Some(nonce) => {
-                            fresh |= cell.nonce.put(tx, round, U256::from_u64(nonce));
-                            locations.push(Location::Nonce(address));
-                        }
-                        None => {}
-                    }
-                    match write.code {
-                        Some(code) => {
-                            fresh |= cell.code.put(tx, round, U256::from_be_bytes(&code));
-                            locations.push(Location::Code(address));
-                        }
-                        None => {}
-                    }
-                    if write.cleared {
-                        fresh |= cell.cleared.put(tx, round, U256::ZERO);
-                        locations.push(Location::Cleared(address));
-                    }
-                }
-                None => {}
+            if let Some(code) = &write.code {
+                fresh |= cell.code.put(tx, round, U256::from_be_bytes(code));
+                locations.push(Location::Code(address));
+            }
+            if write.cleared {
+                fresh |= cell.cleared.put(tx, round, U256::ZERO);
+                locations.push(Location::Cleared(address));
             }
         }
-        let mut index: usize = 0;
-        while index < write.storage.len() {
-            let (key, value) = write.storage[index];
-            let composite = (address, key.0);
-            if !self.slots.contains_key(&composite) {
-                self.slots.insert(composite, Versions::new());
-            }
-            match self.slots.get_mut(&composite) {
-                Some(versions) => {
-                    fresh |= versions.put(tx, round, value);
-                }
-                None => {}
-            }
-            locations.push(Location::Slot(address, key));
-            index += 1;
+        for (key, value) in write.storage.iter() {
+            fresh |= self.slots.entry((address, key.0)).or_insert_with(Versions::new).put(tx, round, *value);
+            locations.push(Location::Slot(address, *key));
         }
         fresh
     }
 
     pub fn delta(&mut self, tx: u32, round: u32, delta: &SlotDelta, locations: &mut Vec<Location>) -> bool {
-        let composite = (delta.address, delta.key.0);
-        if !self.slots.contains_key(&composite) {
-            self.slots.insert(composite, Versions::new());
-        }
         locations.push(Location::Slot(delta.address, delta.key));
-        match self.slots.get_mut(&composite) {
-            Some(versions) => versions.put_delta(tx, round, delta.delta),
-            None => false,
-        }
+        self.slots.entry((delta.address, delta.key.0)).or_insert_with(Versions::new).put_delta(tx, round, delta.delta)
     }
 
     pub fn credit(&mut self, tx: u32, round: u32, address: &Address, amount: U256, locations: &mut Vec<Location>) -> bool {
-        self.ensure(address);
         locations.push(Location::Credit(*address));
-        match self.accounts.get_mut(address) {
-            Some(cell) => cell.credit.put(tx, round, amount),
-            None => false,
-        }
+        self.accounts.entry(*address).or_insert_with(new_cell).credit.put(tx, round, amount)
     }
 
     fn versions(&mut self, location: &Location) -> Option<&mut Versions> {
