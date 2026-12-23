@@ -31,4 +31,4 @@ pub use crate::io::{Error, Stats};
 pub use crate::lens::{Glance, Lens};
 pub use crate::lull::{Lull, Reading};
 pub use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot};
-pub use crate::store::{BlockInfo, Config, Pace, Store, WalHandle};
+pub use crate::store::{checkpoint_bytes, BlockInfo, Config, Pace, Store, WalHandle};

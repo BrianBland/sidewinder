@@ -166,6 +166,11 @@ impl Drop for Pool {
 const RUN_PAGES: usize = 257;
 const RUN_BRIDGE: usize = 32;
 
+pub fn staging_bytes(pages: usize) -> usize {
+    let bytes = (pages + 1) * PAGE_SIZE;
+    bytes + bytes / 4
+}
+
 pub struct Pool {
     index: Arc<Index>,
     tiller: Option<Tiller>,
@@ -490,9 +495,9 @@ impl Pool {
             ids.push(self.held(*frame as usize));
             self.raise(*frame as usize, FROZEN);
         }
-        let need = (frames.len() + 1) * PAGE_SIZE;
-        if staging.len() < need {
-            staging = vec![0u8; need];
+        if staging.len() < (frames.len() + 1) * PAGE_SIZE {
+            drop(staging);
+            staging = vec![0u8; staging_bytes(frames.len())];
         }
         let base = (PAGE_SIZE - (staging.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
         self.freeze = Freeze { staging, base, frames: frames.clone(), ids: ids.clone(), next: 0, left: frames.len() };

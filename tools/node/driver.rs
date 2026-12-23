@@ -3161,6 +3161,7 @@ fn main() {
         let size_of = |name: String| std::fs::metadata(name).map_or(0, |file| file.len());
         let wants = memory::Wants {
             pool: (pool_mb as u64) << 20,
+            checkpoint: coil::checkpoint_bytes(pool_mb << 20, checkpoint_pages) as u64,
             arena: (arena_mb as u64) << 20,
             roots_on_disk: (size_of(format!("{}.fpages", persist)) + size_of(format!("{}.fjournal", persist))).max(size_of(format!("{}.frontier", coil_roots))),
             values: (value_mb as u64) << 20,

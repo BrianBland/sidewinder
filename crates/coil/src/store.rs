@@ -55,6 +55,8 @@ const JOURNAL_FIXED: usize = 48;
 const ZERO_KEY: [u8; 32] = [0u8; 32];
 const SPARE_FRAMES: usize = 2048;
 const LEAST_SPARES: usize = 16;
+const DIRTY_PAGES: usize = 1 << 16;
+const CHECKPOINTS_AHEAD: usize = 4;
 
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -79,6 +81,16 @@ pub struct Config {
     pub sieve_heat: u32,
 }
 
+fn most_dirty(frames: usize, threshold: usize) -> usize {
+    let half = frames / 2;
+    if threshold == 0 { half } else { (threshold * CHECKPOINTS_AHEAD).min(half) }
+}
+
+pub fn checkpoint_bytes(pool_bytes: usize, threshold: usize) -> usize {
+    let threshold = if threshold == 0 { DIRTY_PAGES } else { threshold };
+    crate::pool::staging_bytes(most_dirty(pool_bytes / PAGE_SIZE, threshold))
+}
+
 impl Config {
     pub fn new() -> Config {
         Config {
@@ -94,7 +106,7 @@ impl Config {
             undo_blocks: 2048,
             wal_segment_bytes: 256 << 20,
             sync_every_block: false,
-            checkpoint_dirty_pages: 1 << 16,
+            checkpoint_dirty_pages: DIRTY_PAGES,
             checkpoint_blocks: 0,
             checkpoint_background: false,
             background_fault: FAULT_NONE,
@@ -3504,9 +3516,7 @@ impl Store {
     }
 
     fn dirty_ceiling(&self) -> usize {
-        let most = self.pool.frames() / 2;
-        let threshold = self.config.checkpoint_dirty_pages;
-        if threshold == 0 { most } else { (threshold * 2).min(most) }
+        most_dirty(self.pool.frames(), self.config.checkpoint_dirty_pages)
     }
 
     pub fn lull(&self) -> std::sync::Arc<Lull> {

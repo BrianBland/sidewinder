@@ -3751,6 +3751,38 @@ fn a_checkpoint_beside_a_pace(rate: u64, stride: bool) {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn blocks_go_on_beside_a_slow_checkpoint_until_four_of_them_wait() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.checkpoint_dirty_pages = 32;
+    config.checkpoint_background = true;
+    config.checkpoint_pace = Pace { bytes_per_second: 4 << 10, depth: 1 };
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let universe = universe(47, 4000);
+    let mut rng = Rng(23);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut number = 1u64;
+    let mut most = 0usize;
+    while store.stats().background_checkpoints == 0 {
+        assert_eq!(store.stats().checkpoint_join_nanos, 0);
+        most = most.max(store.dirty_pages());
+        build_block(&mut rng, &mut model, &universe, &mut changes, 4);
+        store.commit(&block_info(number), &mut changes).unwrap();
+        number += 1;
+    }
+    assert!((96..128).contains(&most), "{}", most);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.head(), block_info(number - 1));
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn file_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
     let name = crate::io::path(prefix, suffix);
     std::fs::read(std::str::from_utf8(&name[..name.len() - 1]).unwrap()).unwrap()

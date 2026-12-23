@@ -39,6 +39,7 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 | what grows | who feeds it | bound |
 |---|---|---|
 | pages, trie arena, values, filters, code, compiled code | chain | options, in the budget |
+| the copy a checkpoint is written from | chain | 1.25 times the dirty pages the store allows (STORE.md), at most 1.3 GB, in the budget |
 | blocks waiting to run | peers, signer | 512 MB fetched and 512 MB heard, 4 per height |
 | headers of a gap | peers | 200 million blocks at most, under 100 bytes per batch of headers while walking, a window of slots while fetching |
 | execution-layer peers | discovery | 4,096 candidates, 64 per /16; 4 connections per /16 (static peers excepted); 16,384 crawled, 4,096 queued |

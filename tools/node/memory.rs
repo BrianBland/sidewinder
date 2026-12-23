@@ -6,6 +6,7 @@ const EACH_BLOCK_AHEAD: u64 = 48 * MB;
 
 pub struct Wants {
     pub pool: u64,
+    pub checkpoint: u64,
     pub arena: u64,
     pub roots_on_disk: u64,
     pub values: u64,
@@ -46,6 +47,7 @@ pub struct Plan {
 pub fn check(wants: &Wants) -> Result<Plan, String> {
     let others = [
         ("pool", wants.pool, "--pool-gb"),
+        ("checkpoint", wants.checkpoint, "--checkpoint-pages"),
         ("values", wants.values, "--value-mb"),
         ("filters", wants.sieve, "--sieve-mb"),
         ("jit", wants.jit, "--jit-mb"),
