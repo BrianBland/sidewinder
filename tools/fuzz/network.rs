@@ -326,8 +326,7 @@ pub fn backfill(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let Some((kind, data)) = input.split_first() else { return 0 };
     let mut sched = elnet::Scheduler::new(1, 40, None, elnet::SchedConfig::new());
-    let version = 68 + (*kind as u64 & 1);
-    sched.add_peer(1, version, 0, 1000);
+    sched.add_peer(1, 0, 1000);
     let mut commands = Vec::new();
     sched.poll(0, &mut commands);
     let code = match kind >> 1 & 3 {
@@ -364,12 +363,9 @@ pub fn backfill(input: &[u8]) -> u64 {
     if let Ok(item) = rlp::decode_exact(data) {
         digest.text(&elnet::chain::validate_body(&header, &item));
         for version in [68, 69] {
-            match elnet::chain::validate_receipts(&header, &item, version) {
-                Ok(_) => digest.word(1),
-                Err(fault) => digest.text(&fault),
-            }
             if let Ok(encoded) = elnet::chain::encode_receipts(&item, version) {
                 digest.word(encoded.count as u64);
+                digest.bytes(&encoded.root);
             }
         }
     }

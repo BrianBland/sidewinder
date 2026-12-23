@@ -43,7 +43,7 @@ impl Shelf {
     }
 
     fn count(&mut self, item: &Item, arriving: bool) {
-        let size = item.header.len() + item.body.len() + item.receipts.len();
+        let size = item.header.len() + item.body.len();
         let total = if item.received_ms == 0 { &mut self.fetched_bytes } else { &mut self.heard_bytes };
         *total = if arriving { *total + size } else { *total - size };
     }

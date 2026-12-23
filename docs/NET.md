@@ -11,7 +11,7 @@ Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp
 | CL streams | `/meshsub/1.1.0` (fallback 1.0.0), `/ipfs/id/1.0.0` (dial + serve), `/ipfs/ping/1.0.0` (serve) | IDONTWANT decoded and ignored, never sent |
 | CL gossip | topic `/optimism/<chain>/3/blocks` (V4 envelope), snappy, op-stack message id, StrictNoSign | signature recovered against the unsafe block signer per block |
 | EL discovery | discv5 with protocol id `basev0`, fork id under ENR key `opel` | bootnodes UDP 9200 |
-| EL wire | RLPx, eth/68 + eth/69: Status, GetBlockHeaders, GetBlockBodies, GetReceipts | backfill only |
+| EL wire | RLPx, eth/68 + eth/69: Status, GetBlockHeaders, GetBlockBodies; answers GetReceipts but does not ask for receipts | backfill only |
 
 Not implemented: `/opstack/req/payload_by_number/<chain>/0` (see below), identify push, outbound ping, inbound reachability (NAT), elnet tip-follow, IDONTWANT send.
 
@@ -33,7 +33,7 @@ Source of the Sepolia signer, bootnodes and fork times: base/base `crates/common
 
 - gossipsub (`gossipsub::Config::OP_STACK`, equal to base/base `default_config_builder`): D 8, Dlo 6, Dhi 12, Dout 2, Dlazy 6, gossip factor 25 %, heartbeat 500 ms, history 12/3, seen TTL 120 s, prune backoff 60 s, max transmit 10 MiB, penalty threshold 10.
 - clnet dialing: target 30, max 40, 8 concurrent dials, dial timeout 8 s, handshake timeout 15 s, redial backoff 120 s doubling to 1 h, `full_redial_ms` 45 s flat when a peer accepts then sends yamux GoAway(normal) within `stable_connection_ms` (30 s), random lookup every 2 s below target (60 s at target).
-- elnet: target 16 peers, max 25, 16 dials, status wait 1.5 s, ping 15 s, retry 20 s x attempts; scheduler: 64 bodies / 64 receipts per request, 4 in flight per peer, 8 s request timeout, 3 failures then drop the peer, window 8192.
+- elnet: target 16 peers, max 25, 16 dials, status wait 1.5 s, ping 15 s, retry 20 s x attempts; scheduler: 64 bodies per request, 4 in flight per peer, 8 s request timeout, 3 failures then drop the peer, window 8192.
 
 ## Why CL peers are scarce
 

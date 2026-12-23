@@ -855,7 +855,7 @@ impl Node {
             if self.peers[index].ready && self.peers[index].dead.is_none() && !self.dissents(self.peers[index].conn.id) {
                 let (earliest, advertised) = remote_range(&self.peers[index].remote);
                 let latest = if known_latest > advertised && advertised != 0xffff_ffff_ffff_ffff { known_latest } else { advertised };
-                scheduler.add_peer_raised(self.peers[index].conn.id, self.peers[index].conn.eth_version, earliest, advertised, latest);
+                scheduler.add_peer_raised(self.peers[index].conn.id, earliest, advertised, latest);
             }
             index += 1;
         }
@@ -1317,10 +1317,9 @@ impl Node {
         }
         self.remember_supplier(index);
         let id = self.peers[index].conn.id;
-        let version = self.peers[index].conn.eth_version;
         let (earliest, latest) = remote_range(&self.peers[index].remote);
         match &mut self.scheduler {
-            Some(scheduler) => scheduler.add_peer(id, version, earliest, latest),
+            Some(scheduler) => scheduler.add_peer(id, earliest, latest),
             None => {}
         }
         match &mut self.spine {
@@ -1449,7 +1448,7 @@ impl Node {
                 }
                 Err(_) => {}
             }
-        } else if code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES || code == message::RECEIPTS {
+        } else if code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES {
             let id = self.peers[index].conn.id;
             let mut commands: Vec<Command> = Vec::new();
             let mut taken = match &mut self.spine {

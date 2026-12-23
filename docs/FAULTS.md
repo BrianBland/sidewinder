@@ -75,6 +75,6 @@ Builds the node, makes a chain of its own from an invented genesis, serves it fr
 - A hostile signer key can stop the node: a signed block that fails is taken as our own fault.
 - The first block after a start is checked against its parent's hash and time, not its base fee.
 - A power cut is played by cutting files back to their last sync. Pages overwritten in place and not yet synced are not rolled back; the store's own fuzzer (`tools/coilfuzz`) covers torn pages.
-- Bodies and receipts of an unproven range are still downloaded and executed before the vote can be proved wrong.
+- Bodies of an unproven range are still downloaded and executed before the vote can be proved wrong.
 - A page of the store that rots on disk is found by the scrubber or by its checksum, and then the node stops; it does not repair itself.
 - `EIO` on a log sync stops the node; what the disk really holds is known only at the next start.

@@ -167,7 +167,6 @@ fn assert_blocks_match(blocks: &Vec<Block>) {
         assert!(blocks[index].hash == hash_of(BLOCKS[index].hash));
         assert!(blocks[index].header == unhex(BLOCKS[index].header));
         assert!(blocks[index].body == unhex(BLOCKS[index].body));
-        assert!(blocks[index].receipts == unhex(BLOCKS[index].receipts));
         index += 1;
     }
 }
@@ -194,11 +193,11 @@ fn vectors_pass_validation_against_rpc_hashes() {
         let body = unhex(BLOCKS[index].body);
         let count = chain::validate_body(&info, &rlp::decode_exact(body.as_slice()).unwrap()).unwrap();
         let receipts = unhex(BLOCKS[index].receipts);
-        let encodings = chain::validate_receipts(&info, &rlp::decode_exact(receipts.as_slice()).unwrap(), message::ETH69).unwrap();
-        assert!(encodings.count == count);
+        let encodings = chain::encode_receipts(&rlp::decode_exact(receipts.as_slice()).unwrap(), message::ETH69).unwrap();
+        assert!(encodings.count == count && encodings.root == info.receipts_root);
         assert!(encodings.compact == receipts);
-        let legacy = chain::validate_receipts(&info, &rlp::decode_exact(encodings.legacy.as_slice()).unwrap(), message::ETH68).unwrap();
-        assert!(legacy.compact == receipts);
+        let legacy = chain::encode_receipts(&rlp::decode_exact(encodings.legacy.as_slice()).unwrap(), message::ETH68).unwrap();
+        assert!(legacy.compact == receipts && legacy.root == info.receipts_root);
         index += 1;
     }
 }
@@ -209,18 +208,11 @@ fn tampered_payloads_fail_validation() {
     let info = chain::parse_header(header.as_slice()).unwrap();
     let next = chain::parse_header(unhex(BLOCKS[1].header).as_slice()).unwrap();
     let body = unhex(BLOCKS[0].body);
-    let receipts = unhex(BLOCKS[0].receipts);
     let mut bad_body = unhex(BLOCKS[0].body);
     let middle = bad_body.len() / 2;
     bad_body[middle] ^= 0x01;
     assert!(chain::validate_body(&info, &rlp::decode_exact(bad_body.as_slice()).unwrap()).is_err());
     assert!(chain::validate_body(&next, &rlp::decode_exact(body.as_slice()).unwrap()) == Err(Fault::TransactionsRoot));
-    let mut bad_receipts = unhex(BLOCKS[0].receipts);
-    flip_last_byte(&mut bad_receipts);
-    assert!(chain::validate_receipts(&info, &rlp::decode_exact(bad_receipts.as_slice()).unwrap(), message::ETH69).is_err());
-    assert!(
-        chain::validate_receipts(&next, &rlp::decode_exact(receipts.as_slice()).unwrap(), message::ETH69).err() == Some(Fault::ReceiptsRoot)
-    );
     let mut bad_header = unhex(BLOCKS[0].header);
     flip_last_byte(&mut bad_header);
     assert!(chain::parse_header(bad_header.as_slice()).unwrap().hash != info.hash);
@@ -261,7 +253,6 @@ fn backfill_falls_back_to_eth68() {
     let mut settings = config(4);
     settings.sched.header_batch = 5;
     settings.sched.body_batch = 3;
-    settings.sched.receipt_batch = 2;
     let mut client = Node::new(settings).unwrap();
     connect(&mut client, &servers[0]);
     client.start_backfill(first_number(), last_number(), None);
@@ -278,7 +269,6 @@ fn onward_backfill_links_to_our_head_and_forgets_what_it_handed_out() {
     let mut settings = config(16);
     settings.sched.header_batch = 2;
     settings.sched.body_batch = 1;
-    settings.sched.receipt_batch = 1;
     settings.sched.window = 2;
     let mut client = Node::new(settings).unwrap();
     connect(&mut client, &servers[0]);
@@ -308,8 +298,7 @@ fn old_deposit_receipts_carry_a_nonce_the_root_leaves_out() {
     let receipt = types::Receipt { type_byte: 0x7e, success: true, cumulative_gas_used: 46913, logs: &[], deposit_nonce: Some(5), deposit_receipt_version: None };
     let mut leaf: Vec<u8> = Vec::new();
     receipt.encode_for_root(&mut leaf);
-    let mut info = chain::parse_header(unhex(BLOCKS[0].header).as_slice()).unwrap();
-    info.receipts_root = types::ordered_trie_root(&[leaf.as_slice()]);
+    let root = types::ordered_trie_root(&[leaf.as_slice()]);
     let wire = |trailing: &[u64]| {
         let mut list: Vec<u8> = Vec::new();
         let block = rlp::begin_list(&mut list);
@@ -328,12 +317,13 @@ fn old_deposit_receipts_carry_a_nonce_the_root_leaves_out() {
         rlp::end_list(&mut list, block);
         list
     };
-    let checked = |bytes: &[u8], version: u64| chain::validate_receipts(&info, &rlp::decode_exact(bytes).unwrap(), version);
-    let noted = checked(wire(&[5]).as_slice(), message::ETH69).unwrap();
-    assert!(noted.compact == wire(&[5]));
-    assert!(checked(noted.legacy.as_slice(), message::ETH68).unwrap().compact == wire(&[5]));
-    assert!(checked(wire(&[]).as_slice(), message::ETH69).is_ok());
-    assert!(checked(wire(&[5, 1]).as_slice(), message::ETH69).err() == Some(Fault::ReceiptsRoot));
+    let checked = |bytes: &[u8], version: u64| chain::encode_receipts(&rlp::decode_exact(bytes).unwrap(), version).unwrap();
+    let noted = checked(wire(&[5]).as_slice(), message::ETH69);
+    assert!(noted.compact == wire(&[5]) && noted.root == root);
+    let legacy = checked(noted.legacy.as_slice(), message::ETH68);
+    assert!(legacy.compact == wire(&[5]) && legacy.root == root);
+    assert!(checked(wire(&[]).as_slice(), message::ETH69).root == root);
+    assert!(checked(wire(&[5, 1]).as_slice(), message::ETH69).root != root);
 }
 
 #[test]
@@ -363,10 +353,6 @@ fn tampered_peers_are_dropped_and_range_completes() {
     let middle = block.body.len() / 2;
     block.body[middle] ^= 0x01;
     bad_body.store_mut().insert(block);
-    let mut bad_receipt = server(8);
-    let mut block = stored(6);
-    flip_last_byte(&mut block.receipts);
-    bad_receipt.store_mut().insert(block);
     let mut bad_header = server(9);
     let mut block = stored(9);
     flip_last_byte(&mut block.header);
@@ -374,13 +360,12 @@ fn tampered_peers_are_dropped_and_range_completes() {
     let honest = server(10);
     let mut servers: Vec<Node> = Vec::new();
     servers.push(bad_body);
-    servers.push(bad_receipt);
     servers.push(bad_header);
     servers.push(honest);
     let mut client = Node::new(config(11)).unwrap();
     client.start_backfill(first_number(), last_number(), Some(last_hash()));
     let mut seen = seen();
-    connect(&mut client, &servers[2]);
+    connect(&mut client, &servers[1]);
     run_until_faults(&mut client, &mut servers, &mut seen, 1);
     assert!(seen.faults[0] == Fault::HeaderLink);
     assert!(client.verified_headers() == 0);
@@ -388,15 +373,11 @@ fn tampered_peers_are_dropped_and_range_completes() {
     run_until_faults(&mut client, &mut servers, &mut seen, 2);
     assert!(seen.faults[1] == Fault::TransactionsRoot || seen.faults[1] == Fault::Malformed);
     assert!(!client.is_done());
-    connect(&mut client, &servers[1]);
-    run_until_faults(&mut client, &mut servers, &mut seen, 3);
-    assert!(seen.faults[2] == Fault::ReceiptsRoot || seen.faults[2] == Fault::Malformed);
-    assert!(!client.is_done());
     assert!(seen.blocks.len() == 4);
-    connect(&mut client, &servers[3]);
+    connect(&mut client, &servers[2]);
     run_until_done(&mut client, &mut servers, &mut seen);
     assert_blocks_match(&seen.blocks);
-    assert!(seen.faults.len() == 3);
+    assert!(seen.faults.len() == 2);
 }
 
 #[test]
@@ -429,7 +410,6 @@ fn range_completes_with_silent_and_incomplete_peers() {
     let mut settings = config(17);
     settings.sched.header_batch = 4;
     settings.sched.body_batch = 2;
-    settings.sched.receipt_batch = 2;
     settings.sched.inflight_per_peer = 1;
     let mut client = Node::new(settings).unwrap();
     connect(&mut client, &servers[0]);
@@ -442,8 +422,8 @@ fn range_completes_with_silent_and_incomplete_peers() {
     run_until_done(&mut client, &mut servers, &mut seen);
     assert_blocks_match(&seen.blocks);
     let stats = client.sched_stats().unwrap();
-    assert!(stats.timeouts[0] + stats.timeouts[1] + stats.timeouts[2] > 0);
-    assert!(stats.empty[0] + stats.empty[1] + stats.empty[2] > 0);
+    assert!(stats.timeouts[0] + stats.timeouts[1] > 0);
+    assert!(stats.empty[0] + stats.empty[1] > 0);
     assert!(seen.faults.len() == 0);
     assert!(silent.tcp_port() != 0);
 }
@@ -468,7 +448,6 @@ fn emission_stops_at_the_consumer_ceiling_and_resumes_when_raised() {
     servers.push(server(9));
     let mut settings = config(10);
     settings.sched.body_batch = 1;
-    settings.sched.receipt_batch = 1;
     let mut client = Node::new(settings).unwrap();
     client.set_emit_ceiling(first_number() + 1);
     connect(&mut client, &servers[0]);

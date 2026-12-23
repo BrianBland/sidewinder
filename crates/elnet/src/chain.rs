@@ -9,7 +9,6 @@ pub enum Fault {
     TransactionsRoot,
     OmmersHash,
     Withdrawals,
-    ReceiptsRoot,
     TooManyItems,
     UnknownRequest,
 }
@@ -276,12 +275,4 @@ pub fn encode_receipts<'a>(block: &Rlp<'a>, version: u64) -> Result<ReceiptEncod
     rlp::encode_list_header(&mut legacy, legacy_payload.len());
     legacy.extend_from_slice(legacy_payload.as_slice());
     Ok(ReceiptEncodings { count: ends.len(), root: root, compact: compact, legacy: legacy })
-}
-
-pub fn validate_receipts<'a>(header: &HeaderInfo, block: &Rlp<'a>, version: u64) -> Result<ReceiptEncodings, Fault> {
-    let encodings = encode_receipts(block, version)?;
-    if encodings.root != header.receipts_root {
-        return Err(Fault::ReceiptsRoot);
-    }
-    Ok(encodings)
 }

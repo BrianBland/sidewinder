@@ -5,7 +5,7 @@ use ethwire::message;
 
 pub const KIND_HEADERS: usize = 0;
 pub const KIND_BODIES: usize = 1;
-pub const KIND_RECEIPTS: usize = 2;
+const KINDS: usize = 2;
 
 const BATCH_IDLE: u8 = 0;
 const BATCH_BUSY: u8 = 1;
@@ -16,7 +16,6 @@ const BATCH_VERIFIED: u8 = 3;
 pub struct SchedConfig {
     pub header_batch: u64,
     pub body_batch: usize,
-    pub receipt_batch: usize,
     pub request_timeout_ms: u64,
     pub inflight_per_peer: usize,
     pub window: u64,
@@ -30,7 +29,6 @@ impl SchedConfig {
         SchedConfig {
             header_batch: message::MAX_HEADERS_PER_REQUEST,
             body_batch: 64,
-            receipt_batch: 64,
             request_timeout_ms: 8000,
             inflight_per_peer: 4,
             window: 8192,
@@ -46,7 +44,6 @@ pub struct Block {
     pub hash: [u8; 32],
     pub header: Vec<u8>,
     pub body: Vec<u8>,
-    pub receipts: Vec<u8>,
     pub transaction_count: usize,
     pub supplier: u64,
 }
@@ -58,11 +55,11 @@ pub enum Command {
 
 #[derive(Clone, Copy)]
 pub struct SchedStats {
-    pub requests: [u64; 3],
-    pub delivered: [u64; 3],
-    pub timeouts: [u64; 3],
-    pub empty: [u64; 3],
-    pub invalid: [u64; 3],
+    pub requests: [u64; KINDS],
+    pub delivered: [u64; KINDS],
+    pub timeouts: [u64; KINDS],
+    pub empty: [u64; KINDS],
+    pub invalid: [u64; KINDS],
     pub late: u64,
     pub emitted: u64,
     pub emitted_bytes: u64,
@@ -72,13 +69,12 @@ struct Slot {
     info: HeaderInfo,
     header: Vec<u8>,
     body: Vec<u8>,
-    receipts: Vec<u8>,
     transaction_count: usize,
     supplier: u64,
     have_header: bool,
     verified: bool,
-    have: [bool; 3],
-    busy: [bool; 3],
+    have: [bool; KINDS],
+    busy: [bool; KINDS],
 }
 
 struct Batch {
@@ -99,13 +95,12 @@ struct Request {
 
 struct PeerState {
     id: u64,
-    version: u64,
     earliest: u64,
     latest: u64,
     claimed: u64,
     inflight: usize,
-    failures: [u32; 3],
-    disabled: [bool; 3],
+    failures: [u32; KINDS],
+    disabled: [bool; KINDS],
     backoff_until: u64,
 }
 
@@ -123,7 +118,7 @@ pub struct Scheduler {
     requests: Vec<Request>,
     peers: Vec<PeerState>,
     emit_index: usize,
-    floor: [usize; 3],
+    floor: [usize; KINDS],
     ceiling: u64,
     next_id: u64,
     rotor: usize,
@@ -148,13 +143,12 @@ fn empty_slot() -> Slot {
         info: empty_info(),
         header: Vec::new(),
         body: Vec::new(),
-        receipts: Vec::new(),
         transaction_count: 0,
         supplier: 0,
         have_header: false,
         verified: false,
-        have: [false; 3],
-        busy: [false; 3],
+        have: [false; KINDS],
+        busy: [false; KINDS],
     }
 }
 
@@ -188,17 +182,17 @@ impl Scheduler {
             requests: Vec::new(),
             peers: Vec::new(),
             emit_index: 0,
-            floor: [0; 3],
+            floor: [0; KINDS],
             ceiling: u64::MAX,
             next_id: 1,
             rotor: 0,
             blocks: Vec::new(),
             stats: SchedStats {
-                requests: [0; 3],
-                delivered: [0; 3],
-                timeouts: [0; 3],
-                empty: [0; 3],
-                invalid: [0; 3],
+                requests: [0; KINDS],
+                delivered: [0; KINDS],
+                timeouts: [0; KINDS],
+                empty: [0; KINDS],
+                invalid: [0; KINDS],
                 late: 0,
                 emitted: 0,
                 emitted_bytes: 0,
@@ -345,23 +339,22 @@ impl Scheduler {
         None
     }
 
-    pub fn add_peer(&mut self, id: u64, version: u64, earliest: u64, latest: u64) {
-        self.add_peer_raised(id, version, earliest, latest, latest);
+    pub fn add_peer(&mut self, id: u64, earliest: u64, latest: u64) {
+        self.add_peer_raised(id, earliest, latest, latest);
     }
 
-    pub fn add_peer_raised(&mut self, id: u64, version: u64, earliest: u64, claimed: u64, latest: u64) {
+    pub fn add_peer_raised(&mut self, id: u64, earliest: u64, claimed: u64, latest: u64) {
         if self.peer_index(id).is_some() {
             return;
         }
         self.peers.push(PeerState {
             id: id,
-            version: version,
             earliest: earliest,
             latest: latest,
             claimed: claimed,
             inflight: 0,
-            failures: [0; 3],
-            disabled: [false; 3],
+            failures: [0; KINDS],
+            disabled: [false; KINDS],
             backoff_until: 0,
         });
     }
@@ -436,7 +429,7 @@ impl Scheduler {
         if state.failures[kind] >= self.config.max_failures {
             state.disabled[kind] = true;
         }
-        if state.disabled[KIND_HEADERS] || (state.disabled[KIND_BODIES] && state.disabled[KIND_RECEIPTS]) {
+        if state.disabled[kind] {
             out.push(Command::Drop { peer: state.id, fault: None });
         }
     }
@@ -504,7 +497,7 @@ impl Scheduler {
                 index += 1;
             }
             message::encode_hash_request(id, hashes.as_slice(), &mut payload);
-            if kind == KIND_BODIES { message::GET_BLOCK_BODIES } else { message::GET_RECEIPTS }
+            message::GET_BLOCK_BODIES
         };
         self.requests.push(Request { id: id, peer: self.peers[peer].id, kind: kind, first: first, count: count, sent_at: now });
         self.peers[peer].inflight += 1;
@@ -528,28 +521,15 @@ impl Scheduler {
             }
         }
         self.advance_floor(KIND_BODIES);
-        self.advance_floor(KIND_RECEIPTS);
-        let bodies = if self.peers[peer].disabled[KIND_BODIES] { None } else { self.find_run(peer, KIND_BODIES, self.config.body_batch) };
-        let receipts =
-            if self.peers[peer].disabled[KIND_RECEIPTS] { None } else { self.find_run(peer, KIND_RECEIPTS, self.config.receipt_batch) };
-        match (bodies, receipts) {
-            (Some((body_first, body_count)), Some((receipt_first, receipt_count))) => {
-                if receipt_first < body_first {
-                    self.issue(peer, KIND_RECEIPTS, receipt_first, receipt_count, now, out);
-                } else {
-                    self.issue(peer, KIND_BODIES, body_first, body_count, now, out);
-                }
-                true
-            }
-            (Some((first, count)), None) => {
+        if self.peers[peer].disabled[KIND_BODIES] {
+            return false;
+        }
+        match self.find_run(peer, KIND_BODIES, self.config.body_batch) {
+            Some((first, count)) => {
                 self.issue(peer, KIND_BODIES, first, count, now, out);
                 true
             }
-            (None, Some((first, count))) => {
-                self.issue(peer, KIND_RECEIPTS, first, count, now, out);
-                true
-            }
-            (None, None) => false,
+            None => false,
         }
     }
 
@@ -726,22 +706,17 @@ impl Scheduler {
         Ok(infos.len())
     }
 
-    fn try_payload<'a>(&mut self, index: usize, kind: usize, version: u64, item: &rlp::Rlp<'a>) -> Result<(), Fault> {
+    fn try_body<'a>(&mut self, index: usize, item: &rlp::Rlp<'a>) -> Result<(), Fault> {
         let slot = &mut self.slots[index];
-        if kind == KIND_BODIES {
-            let count = chain::validate_body(&slot.info, item)?;
-            slot.body = copy_of(item.raw());
-            slot.transaction_count = count;
-        } else {
-            let encodings = chain::validate_receipts(&slot.info, item, version)?;
-            slot.receipts = encodings.compact;
-        }
-        slot.have[kind] = true;
-        self.buffered += if kind == KIND_BODIES { slot.body.len() } else { slot.receipts.len() };
+        let count = chain::validate_body(&slot.info, item)?;
+        slot.body = copy_of(item.raw());
+        slot.transaction_count = count;
+        slot.have[KIND_BODIES] = true;
+        self.buffered += slot.body.len();
         Ok(())
     }
 
-    fn on_payloads<'a>(&mut self, request: &Request, version: u64, mut items: message::ItemCursor<'a>) -> (usize, Option<Fault>) {
+    fn on_bodies<'a>(&mut self, request: &Request, mut items: message::ItemCursor<'a>) -> (usize, Option<Fault>) {
         let end = request.first + request.count;
         let mut accepted: usize = 0;
         let mut next = request.first;
@@ -758,7 +733,7 @@ impl Scheduler {
             let mut first_fault: Option<Fault> = None;
             let mut placed = false;
             while candidate < end {
-                match self.try_payload(candidate, request.kind, version, &item) {
+                match self.try_body(candidate, &item) {
                     Ok(()) => {
                         placed = true;
                         break;
@@ -790,7 +765,7 @@ impl Scheduler {
                 break;
             }
             let slot = &mut self.slots[self.emit_index];
-            if !(slot.verified && slot.have[KIND_BODIES] && slot.have[KIND_RECEIPTS]) {
+            if !(slot.verified && slot.have[KIND_BODIES]) {
                 break;
             }
             let block = Block {
@@ -798,13 +773,12 @@ impl Scheduler {
                 hash: slot.info.hash,
                 header: core::mem::replace(&mut slot.header, Vec::new()),
                 body: core::mem::replace(&mut slot.body, Vec::new()),
-                receipts: core::mem::replace(&mut slot.receipts, Vec::new()),
                 transaction_count: slot.transaction_count,
                 supplier: slot.supplier,
             };
-            self.buffered -= block.body.len() + block.receipts.len();
+            self.buffered -= block.body.len();
             self.stats.emitted += 1;
-            self.stats.emitted_bytes += (block.header.len() + block.body.len() + block.receipts.len()) as u64;
+            self.stats.emitted_bytes += (block.header.len() + block.body.len()) as u64;
             self.blocks.push(block);
             self.emit_index += 1;
         }
@@ -816,8 +790,6 @@ impl Scheduler {
             KIND_HEADERS
         } else if code == message::BLOCK_BODIES {
             KIND_BODIES
-        } else if code == message::RECEIPTS {
-            KIND_RECEIPTS
         } else {
             return;
         };
@@ -854,14 +826,13 @@ impl Scheduler {
             }
         };
         self.peers[peer].inflight -= 1;
-        let version = self.peers[peer].version;
         let (accepted, fault) = if kind == KIND_HEADERS {
             match self.on_headers(&request, response.items) {
                 Ok(count) => (count, None),
                 Err(fault) => (0, Some(fault)),
             }
         } else {
-            self.on_payloads(&request, version, response.items)
+            self.on_bodies(&request, response.items)
         };
         if kind == KIND_HEADERS && accepted > 0 {
             let batch = self.batch_of(request.first);

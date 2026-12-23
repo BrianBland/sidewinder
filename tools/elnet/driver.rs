@@ -134,7 +134,6 @@ fn main() {
             "--max-peers" => config.max_peers = value().parse().expect("max"),
             "--inflight" => config.sched.inflight_per_peer = value().parse().expect("inflight"),
             "--body-batch" => config.sched.body_batch = value().parse().expect("batch"),
-            "--receipt-batch" => config.sched.receipt_batch = value().parse().expect("batch"),
             "--timeout-ms" => config.sched.request_timeout_ms = value().parse().expect("timeout"),
             "--duration-ms" => duration_ms = value().parse().expect("duration"),
             "--discover-only-ms" => discover_only_ms = value().parse().expect("duration"),
@@ -251,7 +250,7 @@ fn main() {
             }
             blocks += 1;
             transactions += block.transaction_count as u64;
-            let size = block.header.len() + block.body.len() + block.receipts.len();
+            let size = block.header.len() + block.body.len();
             payload_bytes += size as u64;
             writeln!(lock, "B\t{}\t{}\t{}\t{}", block.number, hex(&block.hash), block.transaction_count, size).unwrap();
         }
@@ -331,11 +330,11 @@ fn main() {
     }
     match node.sched_stats() {
         Some(s) => {
-            println!("F\trequests\theaders={} bodies={} receipts={}", s.requests[0], s.requests[1], s.requests[2]);
-            println!("F\tdelivered\theaders={} bodies={} receipts={}", s.delivered[0], s.delivered[1], s.delivered[2]);
-            println!("F\ttimeouts\theaders={} bodies={} receipts={}", s.timeouts[0], s.timeouts[1], s.timeouts[2]);
-            println!("F\tempty\theaders={} bodies={} receipts={}", s.empty[0], s.empty[1], s.empty[2]);
-            println!("F\tinvalid\theaders={} bodies={} receipts={}", s.invalid[0], s.invalid[1], s.invalid[2]);
+            println!("F\trequests\theaders={} bodies={}", s.requests[0], s.requests[1]);
+            println!("F\tdelivered\theaders={} bodies={}", s.delivered[0], s.delivered[1]);
+            println!("F\ttimeouts\theaders={} bodies={}", s.timeouts[0], s.timeouts[1]);
+            println!("F\tempty\theaders={} bodies={}", s.empty[0], s.empty[1]);
+            println!("F\tinvalid\theaders={} bodies={}", s.invalid[0], s.invalid[1]);
             println!("F\tlate\t{}", s.late);
         }
         None => {}

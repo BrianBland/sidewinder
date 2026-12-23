@@ -356,7 +356,6 @@ struct Item {
     parent_hash: B256,
     header: Vec<u8>,
     body: Vec<u8>,
-    receipts: Vec<u8>,
     transaction_count: usize,
     received_ms: u64,
     slot_ms: u64,
@@ -1412,7 +1411,6 @@ fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &saf
         parent_hash: parent.hash,
         header: raw,
         body: engine::block_body(transactions.as_slice()),
-        receipts: Vec::new(),
         transaction_count: transactions.len(),
         received_ms: 0,
         slot_ms: 0,
@@ -3855,7 +3853,6 @@ fn main() {
                             parent_hash: block.parent_hash,
                             header: block.header,
                             body: block.body,
-                            receipts: Vec::new(),
                             transaction_count: gossip.transaction_count,
                             received_ms: gossip.received_wall_ms,
                             slot_ms,
@@ -3906,7 +3903,6 @@ fn main() {
                 parent_hash,
                 header: block.header,
                 body: block.body,
-                receipts: block.receipts,
                 transaction_count: block.transaction_count,
                 received_ms: 0,
                 slot_ms: 0,
@@ -4204,7 +4200,6 @@ fn main() {
                         for (index, receipt) in report.receipts.iter().enumerate() {
                             writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count).unwrap();
                         }
-                        writeln!(lock, "W\treceipts\t{}", hex(block.receipts.as_slice())).unwrap();
                         writeln!(lock, "W\tbody\t{}", hex(block.body.as_slice())).unwrap();
                     }
                     if report.verified() {
