@@ -46,7 +46,7 @@ pub fn receipt_from_executed(receipt: &executor::ExecutedReceipt) -> Receipt {
 pub struct Entry {
     hash: B256,
     header: Vec<u8>,
-    transactions: Vec<Vec<u8>>,
+    transactions: types::Bundle,
     receipts: Vec<Receipt>,
     tx_hashes: Vec<B256>,
     senders: OnceLock<Vec<Address>>,
@@ -65,7 +65,7 @@ impl Entry {
         Entry {
             hash: block.hash,
             header: block.header,
-            transactions: block.transactions,
+            transactions: types::Bundle::gather(block.transactions.iter().map(|raw| raw.as_slice())),
             receipts: block.receipts,
             tx_hashes: block.tx_hashes,
             senders: known,
@@ -84,7 +84,7 @@ impl Entry {
             hash: &self.hash,
             header: self.header.as_slice(),
             timestamp_millis: self.timestamp_millis,
-            transactions: self.transactions.as_slice(),
+            transactions: self.views(),
             tx_hashes: self.tx_hashes.as_slice(),
             senders: self.senders(),
             receipts: self.receipts.as_slice(),
@@ -174,7 +174,7 @@ impl Entry {
     }
 
     fn weight(&self) -> usize {
-        let transactions: usize = self.transactions.iter().map(|raw| raw.len() + TRANSACTION_OVERHEAD).sum();
+        let transactions = self.transactions.weight() + self.transactions.len() * TRANSACTION_OVERHEAD;
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + LOG_OVERHEAD).sum();
         ENTRY_OVERHEAD + self.header.len() + transactions + logs
     }
@@ -184,7 +184,7 @@ impl Entry {
     }
 
     fn views(&self) -> Vec<&[u8]> {
-        self.transactions.iter().map(|raw| raw.as_slice()).collect()
+        self.transactions.iter().collect()
     }
 
     fn senders(&self) -> &[Address] {
@@ -205,7 +205,7 @@ impl Entry {
     fn write_transaction(&self, header: &types::Header, index: usize, out: &mut Writer) {
         let placement = self.placement(header, index);
         let facts = self.receipts.get(index).and_then(|receipt| receipt.deposit_nonce.map(|nonce| rpc::DepositFacts { nonce, receipt_version: receipt.deposit_receipt_version }));
-        rpc::write_transaction(out, self.transactions[index].as_slice(), &self.senders()[index], Some(&placement), facts.as_ref());
+        rpc::write_transaction(out, self.transactions.raw(index), &self.senders()[index], Some(&placement), facts.as_ref());
     }
 
     fn render_block(&self, full: bool, out: &mut Writer) {
@@ -228,13 +228,12 @@ impl Entry {
     }
 
     fn l1_info(&self) -> Option<l1fee::L1BlockInfo> {
-        let first = self.transactions.first()?;
-        let tx = types::decode(first.as_slice()).ok()?;
+        let tx = types::decode(self.transactions.iter().next()?).ok()?;
         l1fee::parse_l1_info(tx.input()).ok()
     }
 
     fn write_receipt(&self, chain: &chainspec::ChainConfig, header: &types::Header, info: Option<&l1fee::L1BlockInfo>, index: usize, first_log_index: usize, out: &mut Writer) -> bool {
-        let raw = self.transactions[index].as_slice();
+        let raw = self.transactions.raw(index);
         let Ok(tx) = types::decode(raw) else { return false };
         let receipt = &self.receipts[index];
         let sender = self.senders()[index];
@@ -351,7 +350,7 @@ impl History {
         self.tickets
     }
 
-    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>) -> Inserted {
+    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: types::Bundle, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>) -> Inserted {
         let removed = self.truncate_from(number);
         self.tickets += 1;
         let ticket = self.tickets;
@@ -365,7 +364,7 @@ impl History {
             Err(_) => return Inserted { removed, added: None, ticket },
         };
         entry.whole = entry.transactions.len() == entry.tx_hashes.len() && entry.transactions.len() == entry.receipts.len() && rootless == entry.transactions.is_empty();
-        entry.timestamp_millis = rpc::timestamp_millis(timestamp, &entry.transactions.iter().take(2).map(|raw| raw.as_slice()).collect::<Vec<&[u8]>>());
+        entry.timestamp_millis = rpc::timestamp_millis(timestamp, &entry.transactions.iter().take(2).collect::<Vec<&[u8]>>());
         for (index, tx_hash) in entry.tx_hashes.iter().enumerate() {
             self.located.insert(*tx_hash, (number, index as u32));
         }
@@ -809,10 +808,10 @@ fn render_fee_history(chain: &chainspec::ChainConfig, blocks: &[Held], req: &rpc
             let mut tips: Vec<(u128, u64)> = Vec::with_capacity(entry.transactions.len());
             for (tx_idx, raw) in entry.transactions.iter().enumerate() {
                 let gas_used = entry.receipts.get(tx_idx).map(|r| r.gas_used).unwrap_or(0);
-                let tip = match types::decode(raw.as_slice()) {
+                let tip = match types::decode(raw) {
                     Ok(tx) if tx.tx_type == types::TxType::Deposit => 0u128,
                     Ok(tx) => {
-                        let effective = rpc::effective_gas_price(raw.as_slice(), base_fee_u64).unwrap_or(u256::U256::ZERO);
+                        let effective = rpc::effective_gas_price(raw, base_fee_u64).unwrap_or(u256::U256::ZERO);
                         if effective.lt(base_fee) { 0u128 } else { effective.sub(base_fee).low_u128() }
                     }
                     Err(_) => 0u128,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use engine::EnvelopeVersion;
+use executor::Roll;
 use keyed::HashMap;
 use payload::Version;
 use rpc::Call;
@@ -46,7 +47,7 @@ struct Address {
 
 enum Step {
     Slice { slice: Arc<Slice>, owners: Vec<Address>, helped: bool },
-    Call { to: Address, request: Request<'static> },
+    Call { to: Address, request: Request<'static>, roll: Option<Arc<Roll>> },
 }
 
 struct Waiter {
@@ -242,14 +243,25 @@ impl<I: Intake> Front<I> {
         }
     }
 
-    fn forward(&mut self, to: Address, request: Request<'static>) {
+    fn roll_of(&self, request: &Request) -> Option<Arc<Roll>> {
+        let submitted = match request {
+            Request::NewPayload(submitted) => submitted,
+            _ => return None,
+        };
+        let payload = submitted.payload().ok()?;
+        let roll = Arc::new(Roll::new(types::Bundle::new(submitted.ssz.clone(), payload.transaction_ranges()), payload.gas_used()));
+        self.helpers.sign(&roll);
+        Some(roll)
+    }
+
+    fn forward(&mut self, to: Address, request: Request<'static>, roll: Option<Arc<Roll>>) {
         if self.halted {
             let body = refusal(&to, SERVER_ERROR, b"engine stopped");
             self.complete(to.client, to.part, body);
             return;
         }
         self.asked.insert((to.client, to.part), to.clone());
-        self.ends.call(Job::Call { client: to.client, part: to.part, id: to.id, silent: to.silent, request });
+        self.ends.call(Job::Call { client: to.client, part: to.part, id: to.id, silent: to.silent, request, roll });
     }
 
     fn hand_over(&mut self, slice: &Slice, owners: Vec<Address>) {
@@ -261,9 +273,9 @@ impl<I: Intake> Front<I> {
         for to in owners {
             let body = match &admitted[index] {
                 Ok(_) if self.halted => refusal(&to, SERVER_ERROR, b"engine stopped"),
-                Ok(sender) => {
-                    self.known.remember(slice.hashes[index], *sender);
-                    self.ends.jobs.push(Job::Transaction { raw: slice.raws[index].clone(), hash: slice.hashes[index], sender: *sender });
+                Ok(admitted) => {
+                    self.known.remember(slice.hashes[index], admitted.ticket.sender);
+                    self.ends.jobs.push(Job::Transaction { raw: slice.raws[index].clone(), admitted: *admitted });
                     whole(rpc::render_reply(to.id.as_slice(), to.silent, &Reply::TransactionHash(slice.hashes[index])))
                 }
                 Err(message) => refusal(&to, SERVER_ERROR, message.as_bytes()),
@@ -292,7 +304,7 @@ impl<I: Intake> Front<I> {
             }
             match self.line.pop_front() {
                 Some(Step::Slice { slice, owners, helped: _ }) => self.hand_over(&slice, owners),
-                Some(Step::Call { to, request }) => self.forward(to, request),
+                Some(Step::Call { to, request, roll }) => self.forward(to, request, roll),
                 None => return,
             }
         }
@@ -382,7 +394,8 @@ impl<I: Intake> Desk for Front<I> {
                                     if !raws.is_empty() {
                                         self.enlist(std::mem::take(&mut raws), std::mem::take(&mut owners));
                                     }
-                                    self.line.push_back(Step::Call { to, request });
+                                    let roll = self.roll_of(&request);
+                                    self.line.push_back(Step::Call { to, request, roll });
                                 }
                             }
                         }

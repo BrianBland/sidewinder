@@ -244,7 +244,7 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
         match crate::Tariff::new(&info, fork) {
             Some(tariff) => {
                 let expected = if footprint == NO_FOOTPRINT { 0 } else { footprint };
-                assert_eq!(tariff.toll(raw), crate::Toll { l1: fee, da_footprint: expected });
+                assert_eq!(tariff.toll(crate::fastlz_size(raw)), crate::Toll { l1: fee, da_footprint: expected });
                 tolls += 1;
             }
             None => assert!(!fork.is_at_least(Fork::Fjord)),

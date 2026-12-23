@@ -31,6 +31,10 @@ pub fn bloom_of(logs: &[Log]) -> [u8; 256] {
 
 const NO_LOGS: [u8; 256] = [0u8; 256];
 
+pub fn receipts_root(trie: &types::OrderedRoot, receipts: &[ExecutedReceipt]) -> evm::B256 {
+    trie.root_with(|index, out| receipts[index].encode_for_root(out))
+}
+
 impl ExecutedReceipt {
     pub fn logs_bloom(&self) -> &[u8; 256] {
         match &self.bloom {

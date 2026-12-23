@@ -9,6 +9,8 @@ use evm::B256;
 use executor::BlockExecutor;
 use executor::BlockInput;
 use executor::ExecutedReceipt;
+use executor::Prepared;
+use executor::Senders;
 use executor::Speculation;
 use executor::TxError;
 use executor::TX_GAS_LIMIT_CAP;
@@ -454,7 +456,7 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
         }
         if !committed {
             gate.begin();
-            match block_executor.execute(pool.raw(id), Some(&sender)) {
+            match block_executor.execute_prepared(pool.raw(id), Some(&sender), Some(&Prepared::sized(fastlz_size))) {
                 Ok(()) => {}
                 Err(error) => {
                     pool.reject_head(chain, reason_for(error), params.context, counters);
@@ -606,7 +608,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         parent_hash: parent.hash,
         parent_beacon_block_root: attributes.parent_beacon_block_root,
         transactions: attributes.sequencer_transactions,
-        senders: None,
+        senders: Senders::Unknown,
     };
     let mut block_executor = match BlockExecutor::new(config, db, natives, &block, l1_info) {
         Ok(block_executor) => block_executor,
@@ -951,7 +953,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
         parent_hash: parent.hash,
         parent_beacon_block_root: attributes.parent_beacon_block_root,
         transactions: attributes.sequencer_transactions,
-        senders: None,
+        senders: Senders::Unknown,
     };
     let mut block_executor = match BlockExecutor::resume(config, db, natives, &block, l1_info, progress) {
         Ok(block_executor) => block_executor,
@@ -1014,7 +1016,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
         index += 1;
     }
     continuation.header.transactions_root = continuation.transactions_trie.root();
-    continuation.header.receipts_root = progress.receipts_trie.root();
+    continuation.header.receipts_root = executor::receipts_root(&progress.receipts_trie, progress.receipts.as_slice());
     continuation.header.gas_used = progress.gas_used;
     continuation.header.logs_bloom = progress.logs_bloom;
     continuation.header.blob_gas_used = if fork.has(Feature::DaFootprint) {

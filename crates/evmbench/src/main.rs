@@ -18,6 +18,7 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use executor::BlockExecutor;
 use executor::BlockInput;
+use executor::Senders;
 use u256::U256;
 
 struct BenchDb {
@@ -417,7 +418,7 @@ fn run_block(block: &mut BlockCase, codes: &Rc<HashMap<B256, Rc<Bytecode>>>, emp
             parent_hash: block.parent_hash,
             parent_beacon_block_root: block.beacon,
             transactions: raws.as_slice(),
-            senders: None,
+            senders: Senders::Unknown,
         };
         let config = match chainspec::chain_config_by_id(block.chain_id) {
             Some(config) => config,

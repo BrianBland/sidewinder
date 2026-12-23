@@ -151,5 +151,4 @@ The fourth row was as slow as serial execution before climbing slots were foreto
 2. Persistent pinned worker pool, NUMA-local.
 3. MV memory layout: per-location version arrays in a `HugeArena`, cache-line aligned, locations pre-hashed once with `keyed`, batched AVX-512 compares for read-set validation. Not started. Measure shard-lock and HashMap cost on a quiet host first.
 4. The speculation budget is static (sum of gas limits); at 200%, 45% of included txs were not planned.
-5. Sender recovery runs inside the workers; move it to ingest.
-7. Re-measure everything on an idle host, with 100% fill in particular.
+5. Re-measure everything on an idle host, with 100% fill in particular.

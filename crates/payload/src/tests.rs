@@ -103,6 +103,8 @@ fn mainnet_payloads_reproduce_node_block_hash() {
         let last = payload.transaction(case.transaction_count - 1).unwrap();
         assert_eq!(keccak::keccak256(last), array::<32>(case.last_transaction_hash));
         assert_eq!(payload.transactions_root(), array::<32>(case.transactions_root));
+        let transactions: Vec<&[u8]> = (0..payload.transaction_count()).filter_map(|index| payload.transaction(index)).collect();
+        assert_eq!(payload.transactions_root_over(types::ordered_leaves(transactions.as_slice()).as_slice()), array::<32>(case.transactions_root));
         let header = payload.to_header(beacon_root).unwrap();
         assert_eq!(header.withdrawals_root, optional_word(case.withdrawals_root));
         assert_eq!(header.requests_hash, optional_word(case.requests_hash));

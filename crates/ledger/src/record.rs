@@ -33,7 +33,7 @@ pub struct Draft<'a> {
     pub hash: &'a B256,
     pub header: &'a [u8],
     pub timestamp_millis: Option<u64>,
-    pub transactions: &'a [Vec<u8>],
+    pub transactions: Vec<&'a [u8]>,
     pub tx_hashes: &'a [B256],
     pub senders: &'a [Address],
     pub receipts: &'a [Receipt],
@@ -102,7 +102,7 @@ fn receipts_size(receipts: &[Receipt]) -> usize {
 impl<'a> Draft<'a> {
     pub fn size(&self) -> usize {
         let mut bodies = 0;
-        for raw in self.transactions {
+        for raw in self.transactions.iter() {
             bodies += 4 + raw.len();
         }
         RECORD + 32 + self.header.len() + 52 * self.transactions.len() + receipts_size(self.receipts) + bodies
@@ -177,9 +177,9 @@ pub fn append_block(out: &mut Vec<u8>, seed: u64, draft: &Draft) -> Extent {
         out.extend_from_slice(sender.as_slice());
     }
     let bodies_at = out.len();
-    for raw in draft.transactions {
+    for raw in draft.transactions.iter() {
         push_u32(out, raw.len() as u32);
-        out.extend_from_slice(raw.as_slice());
+        out.extend_from_slice(raw);
     }
     let len = out.len() - at;
     let bodies_len = out.len() - bodies_at;

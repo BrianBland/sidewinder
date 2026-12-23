@@ -305,6 +305,18 @@ impl<'a> Payload<'a> {
         self.transactions.get(index)
     }
 
+    pub fn transaction_ranges(&self) -> Vec<(usize, usize)> {
+        let base = match ssz::offset(self.raw, TRANSACTIONS_OFFSET_AT) {
+            Ok(base) => base,
+            Err(_) => return Vec::new(),
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.transactions.len());
+        while let Some(span) = self.transactions.span(ranges.len()) {
+            ranges.push((base + span.offset, base + span.end()));
+        }
+        ranges
+    }
+
     pub fn has_withdrawals(&self) -> bool {
         self.version.has_withdrawals()
     }
@@ -361,6 +373,12 @@ impl<'a> Payload<'a> {
         let mut items: Vec<&[u8]> = Vec::with_capacity(self.transactions.len());
         self.transactions.collect(&mut items);
         types::ordered_trie_root(items.as_slice())
+    }
+
+    pub fn transactions_root_over(&self, leaves: &[[u8; 32]]) -> [u8; 32] {
+        let mut items: Vec<&[u8]> = Vec::with_capacity(self.transactions.len());
+        self.transactions.collect(&mut items);
+        types::ordered_trie_root_over(items.as_slice(), leaves)
     }
 
     pub fn withdrawals_trie_root(&self) -> Option<[u8; 32]> {
@@ -518,12 +536,26 @@ pub fn encode_payload(
     transactions: &[&[u8]],
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
+    encode_written_payload(version, header, block_hash, transactions.len(), out, |index, out| {
+        out.extend_from_slice(transactions[index]);
+        Ok(())
+    })
+}
+
+pub fn encode_written_payload<E: From<Error>>(
+    version: Version,
+    header: &Header,
+    block_hash: &[u8; 32],
+    count: usize,
+    out: &mut Vec<u8>,
+    write: impl FnMut(usize, &mut Vec<u8>) -> Result<(), E>,
+) -> Result<(), E> {
     let base_fee = match header.base_fee {
         Some(base_fee) => base_fee,
-        None => return Err(Error::MissingBaseFee),
+        None => return Err(Error::MissingBaseFee.into()),
     };
     if header.extra_data.len() > BASE_LIMITS.max_extra_data_bytes {
-        return Err(Error::ExtraDataTooLong);
+        return Err(Error::ExtraDataTooLong.into());
     }
     if header.withdrawals_root.is_some() != version.has_withdrawals()
         || header.blob_gas_used.is_some() != version.has_blob_gas()
@@ -531,7 +563,7 @@ pub fn encode_payload(
         || header.parent_beacon_block_root.is_some() != version.has_parent_beacon_block_root()
         || header.requests_hash.is_some() != version.has_requests_hash()
     {
-        return Err(Error::HeaderShapeMismatch);
+        return Err(Error::HeaderShapeMismatch.into());
     }
     let fixed_len = version.fixed_len();
     let extra_data_at = fixed_len;
@@ -561,22 +593,22 @@ pub fn encode_payload(
                 ssz::put_uint64(out, used);
                 ssz::put_uint64(out, excess);
             }
-            _ => return Err(Error::MissingBlobGas),
+            _ => return Err(Error::MissingBlobGas.into()),
         }
     }
     if version.has_withdrawals_root() {
         match header.withdrawals_root {
             Some(root) => out.extend_from_slice(root.as_slice()),
-            None => return Err(Error::MissingWithdrawalsRoot),
+            None => return Err(Error::MissingWithdrawalsRoot.into()),
         }
     }
     out.extend_from_slice(header.extra_data);
-    ssz_error(ssz::put_variable_list(out, transactions))?;
+    ssz::put_variable_list(out, count, write)?;
+    let withdrawals_at = out.len() - start;
+    if withdrawals_at > 0xffff_ffff {
+        return Err(Error::Ssz(ssz::Error::TooLong).into());
+    }
     if version.has_withdrawals() {
-        let withdrawals_at = out.len() - start;
-        if withdrawals_at > 0xffff_ffff {
-            return Err(Error::Ssz(ssz::Error::TooLong));
-        }
         let encoded = (withdrawals_at as u32).to_le_bytes();
         let mut index: usize = 0;
         while index < 4 {

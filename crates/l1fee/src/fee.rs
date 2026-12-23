@@ -37,8 +37,12 @@ pub fn tx_estimated_size_fjord_from_fastlz_size(fastlz_size: u32) -> u64 {
     }
 }
 
+pub fn fastlz_size(raw_tx: &[u8]) -> u32 {
+    fastlz::flz_compress_len(raw_tx)
+}
+
 pub fn tx_estimated_size_fjord(raw_tx: &[u8]) -> u64 {
-    tx_estimated_size_fjord_from_fastlz_size(fastlz::flz_compress_len(raw_tx))
+    tx_estimated_size_fjord_from_fastlz_size(fastlz_size(raw_tx))
 }
 
 fn calldata_tokens(raw_tx: &[u8], fork: Fork) -> u64 {
@@ -217,8 +221,7 @@ impl Tariff {
         Some(Tariff { scaled, footprint_scalar: if fork.has(Feature::DaFootprint) { info.da_footprint_gas_scalar } else { 0 } })
     }
 
-    pub fn toll(&self, raw_tx: &[u8]) -> Toll {
-        let size = fastlz::flz_compress_len(raw_tx);
+    pub fn toll(&self, size: u32) -> Toll {
         let l1 = tx_estimated_size_fjord_from_fastlz_size(size) as u128 * self.scaled / TRILLION as u128;
         Toll { l1, da_footprint: da_footprint_from_fastlz_size(size, self.footprint_scalar) }
     }

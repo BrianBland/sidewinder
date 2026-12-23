@@ -1629,7 +1629,7 @@ impl Updater {
         let views = node::transactions_of(block.body_rlp.as_slice()).unwrap_or_default();
         let mut tx_hashes = vec![[0u8; 32]; views.len()];
         keccak::keccak256_many(views.as_slice(), tx_hashes.as_mut_slice());
-        let transactions: Vec<Vec<u8>> = views.into_iter().map(|raw| raw.to_vec()).collect();
+        let transactions = types::Bundle::gather(views);
         self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
         if let Some(past) = &self.shared.past {
             past.add(&block.record, block.number, &block.hash);
@@ -1786,7 +1786,7 @@ impl RpcService {
             head = head.or(stored.as_ref().and_then(|header| node::parse_header(header.as_slice())));
         }
         if let Some(header) = initial.header_rlp.filter(|_| stored.is_none()) {
-            let Inserted { added, ticket, .. } = history.insert(initial.number, initial.hash, header, Vec::new(), Vec::new(), Vec::new(), None);
+            let Inserted { added, ticket, .. } = history.insert(initial.number, initial.hash, header, types::Bundle::default(), Vec::new(), Vec::new(), None);
             if let (Some((archive, _)), Some(entry)) = (&shelves, added) {
                 archive.keep(ticket, entry);
             }
@@ -2030,10 +2030,10 @@ pub mod tests {
         let hash = keccak::keccak256(header.as_slice());
         let mut history = History::new(8, 256 << 20);
         let (txs, tx_hashes, receipts) = if log_count == 0 {
-            (Vec::new(), Vec::new(), Vec::new())
+            (types::Bundle::default(), Vec::new(), Vec::new())
         } else {
             (
-                vec![vec![0x02, 0xc0]],
+                types::Bundle::gather([[0x02u8, 0xc0].as_slice()]),
                 vec![[0x33; 32]],
                 vec![Receipt {
                     type_byte: 2,

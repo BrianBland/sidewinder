@@ -1,13 +1,13 @@
 use chainspec::ChainConfig;
-use evm::Address;
 use evm::NativeSet;
 use executor::BlockExecutor;
 use executor::BlockInput;
+use executor::Senders;
 
 use crate::header::ExecHeader;
 use crate::state::Backing;
 use crate::state::Overlay;
-use crate::sync::transactions_of;
+use crate::sync::Body;
 
 pub struct ProbeReport {
     pub executed: usize,
@@ -19,18 +19,17 @@ pub fn probe_block<B: Backing, N: NativeSet>(
     state: Overlay<B>,
     natives: &N,
     header: &ExecHeader,
-    body: &[u8],
-    senders: Option<&[Address]>,
+    body: Body,
+    senders: Senders,
 ) -> (ProbeReport, Option<Overlay<B>>) {
     let mut report = ProbeReport { executed: 0, failed: 0 };
-    let transactions = match transactions_of(body) {
+    let transactions = match body.transactions() {
         Some(transactions) => transactions,
         None => return (report, Some(state)),
     };
-    let senders = match senders {
-        Some(senders) if senders.len() == transactions.len() => senders,
-        _ => return (report, Some(state)),
-    };
+    if !senders.covers(transactions.len()) {
+        return (report, Some(state));
+    }
     let input = BlockInput {
         number: header.number,
         timestamp: header.timestamp,
@@ -40,17 +39,17 @@ pub fn probe_block<B: Backing, N: NativeSet>(
         prevrandao: header.prevrandao,
         parent_hash: header.parent_hash,
         parent_beacon_block_root: header.parent_beacon_block_root,
-        transactions: transactions.as_slice(),
-        senders: Some(senders),
+        transactions: &transactions,
+        senders,
     };
-    let l1_info = executor::l1_info_from_first_transaction(transactions.as_slice());
+    let l1_info = executor::l1_info_from_first_transaction(&transactions);
     let mut executor = match BlockExecutor::new(config, state, natives, &input, l1_info) {
         Ok(executor) => executor,
         Err(_) => return (report, None),
     };
     let mut index = 0usize;
     while index < transactions.len() {
-        match executor.execute(transactions[index], Some(&senders[index])) {
+        match executor.execute(transactions[index], senders.get(index).as_ref()) {
             Ok(()) => report.executed += 1,
             Err(_) => report.failed += 1,
         }

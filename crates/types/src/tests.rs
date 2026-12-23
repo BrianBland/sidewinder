@@ -760,6 +760,64 @@ fn appended_ordered_roots_track_full_recomputation() {
 }
 
 #[test]
+fn leaves_hashed_ahead_leave_the_same_ordered_root() {
+    for count in [0usize, 1, 2, 3, 4, 15, 16, 17, 127, 128, 129, 200, 256, 257, 1000, 4500] {
+        for shape in 0..3usize {
+            let storage: Vec<Vec<u8>> = (0..count).map(|index| pattern_item(index * 13 + shape, [1 + index % 90, 112, 1 + (index * 7) % 700][shape])).collect();
+            let items: Vec<&[u8]> = storage.iter().map(|item| item.as_slice()).collect();
+            let mut leaves: Vec<[u8; 32]> = Vec::new();
+            for slice in items.chunks(64) {
+                leaves.extend_from_slice(crate::ordered_leaves(slice).as_slice());
+            }
+            assert_eq!(leaves.len(), count);
+            assert_eq!(crate::ordered_trie_root_over(items.as_slice(), leaves.as_slice()), crate::ordered_trie_root(items.as_slice()), "{} items of shape {}", count, shape);
+        }
+    }
+}
+
+#[test]
+fn a_root_needs_the_values_behind_at_most_two_hashed_leaves() {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    for count in (0usize..300).chain([511, 512, 513, 1025, 4097, 5000]) {
+        let mut root = crate::OrderedRoot::new();
+        let mut storage: Vec<Vec<u8>> = Vec::new();
+        for index in 0..count {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let item = pattern_item(index * 13, 32 + (state >> 9) as usize % 300);
+            if state % 3 == 0 {
+                root.push(item.as_slice());
+            } else {
+                root.push_hashed(crate::ordered_leaves(&[item.as_slice()])[0]);
+            }
+            storage.push(item);
+        }
+        let items: Vec<&[u8]> = storage.iter().map(|item| item.as_slice()).collect();
+        let asked = std::cell::Cell::new(0usize);
+        let found = root.root_with(|index, out| {
+            asked.set(asked.get() + 1);
+            out.extend_from_slice(items[index]);
+        });
+        assert_eq!(found, crate::ordered_trie_root(items.as_slice()), "{} items", count);
+        assert!(asked.get() <= 3 && (count < 4 || asked.get() <= 2), "{} of {}", asked.get(), count);
+    }
+}
+
+#[test]
+fn a_transfer_receipt_is_a_receipt_without_logs() {
+    for type_byte in [0u8, 1, 2, 4] {
+        for shift in 0..50 {
+            let receipt = crate::Receipt { type_byte, success: true, cumulative_gas_used: 21_000u64 << shift, logs: &[], deposit_nonce: None, deposit_receipt_version: None };
+            let (mut whole, mut short) = (Vec::new(), Vec::new());
+            receipt.encode_for_root(&mut whole);
+            crate::encode_transfer_receipt(type_byte, receipt.cumulative_gas_used, &mut short);
+            assert_eq!(whole, short);
+        }
+    }
+}
+
+#[test]
 fn keyed_trie_roots_match_reference() {
     let mut c: usize = 0;
     while c < KEYED_TRIE.len() {

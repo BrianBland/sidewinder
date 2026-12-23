@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use executor::Roll;
 use sys::Errno;
 
 use crate::bell::Bell;
@@ -10,13 +11,14 @@ use crate::feed::feed;
 use crate::feed::Node;
 use crate::feed::Reader;
 use crate::feed::Writer;
+use crate::recovery::Admitted;
 use crate::track::Alarm;
 use crate::track::Publisher;
 use crate::track::Track;
 
 pub enum Job {
-    Transaction { raw: Vec<u8>, hash: [u8; 32], sender: [u8; 20] },
-    Call { client: u64, part: usize, id: Vec<u8>, silent: bool, request: rpc::Request<'static> },
+    Transaction { raw: Vec<u8>, admitted: Admitted },
+    Call { client: u64, part: usize, id: Vec<u8>, silent: bool, request: rpc::Request<'static>, roll: Option<Arc<Roll>> },
     Served { id: [u8; 8], track: Arc<Track>, count: u32, transactions: usize, arrived: u64, claimed: u64, rendered: u64 },
 }
 

@@ -23,6 +23,7 @@ pub use link::Job;
 pub use link::Note;
 pub use link::Outbox;
 pub use recovery::Admission;
+pub use recovery::Admitted;
 pub use recovery::Intake;
 pub use seal::render;
 pub use seal::Seal;

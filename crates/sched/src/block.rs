@@ -12,6 +12,7 @@ use executor::BlockExecutor;
 use executor::BlockInput;
 use executor::BlockOutput;
 use executor::Changes;
+use executor::Senders;
 use executor::Speculation;
 use l1fee::L1BlockInfo;
 
@@ -59,17 +60,21 @@ fn recipient(raw: &[u8]) -> Option<Address> {
 }
 
 fn busy_end(block: &BlockInput) -> usize {
-    if block.senders.is_none() {
-        return block.transactions.len();
+    match block.senders {
+        Senders::Unknown => block.transactions.len(),
+        Senders::Arriving(roll) => roll.busy_end(),
+        Senders::Known(_) => block.transactions.iter().rposition(|raw| !is_transfer(raw)).map_or(0, |last| last + 1),
     }
-    block.transactions.iter().rposition(|raw| !is_transfer(raw)).map_or(0, |last| last + 1)
 }
 
-fn scout<C: StateReader>(serial: &C, transactions: &[&[u8]], senders: &[Address], from: usize, to: usize) -> bool {
+fn scout<C: StateReader>(serial: &C, block: &BlockInput, from: usize, to: usize) -> bool {
     let mut away = false;
     for index in from..to {
-        away |= serial.hint(&senders[index]);
-        if let Some(to) = recipient(transactions[index]) {
+        if let Some(sender) = block.senders.get(index) {
+            away |= serial.hint(&sender);
+        }
+        let known = block.senders.prepared(index).and_then(|prepared| prepared.transfer);
+        if let Some(to) = known.map_or_else(|| recipient(block.transactions[index]), |transfer| Some(transfer.to)) {
             away |= serial.hint(&to);
         }
     }
@@ -347,28 +352,20 @@ where
     let prefix = serial_prefix(block.transactions);
     let mut index: usize = 0;
     while index < prefix {
-        let known_sender = match block.senders {
-            Some(senders) => Some(&senders[index]),
-            None => None,
-        };
-        match executor.execute(block.transactions[index], known_sender) {
+        match executor.execute(block.transactions[index], block.senders.get(index).as_ref()) {
             Ok(()) => {}
             Err(error) => return Err(BlockError { transaction_index: index, error }),
         }
         index += 1;
     }
     let mut rest: Vec<&[u8]> = Vec::with_capacity(total - prefix);
-    let mut rest_senders: Vec<Address> = Vec::new();
     index = prefix;
     while index < total {
         rest.push(block.transactions[index]);
-        match block.senders {
-            Some(senders) => rest_senders.push(senders[index]),
-            None => {}
-        }
         index += 1;
     }
     let busy = busy_end(block).max(prefix) - prefix;
+    let busy_senders: Option<Vec<Address>> = (prefix..prefix + busy).map(|index| block.senders.get(index)).collect();
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
     let context = executor.context().clone();
@@ -381,10 +378,7 @@ where
             overlay.as_slice(),
             codes.as_slice(),
             &rest[..busy],
-            match block.senders {
-                Some(_) => Some(&rest_senders[..busy]),
-                None => None,
-            },
+            busy_senders.as_deref(),
             probing,
             &mut executor,
         );
@@ -401,17 +395,14 @@ where
     while position < rest.len() {
         if position >= busy && position + SCOUT_WINDOW > scouted && scouted < rest.len() {
             let end = rest.len().min(scouted + if scouted == busy { 2 * SCOUT_WINDOW } else { SCOUT_WINDOW });
-            let away = scout(serial, rest.as_slice(), rest_senders.as_slice(), scouted, end);
+            let away = scout(serial, block, prefix + scouted, prefix + end);
             scouted = if away { end } else { end + SCOUT_PAUSE };
         }
         let speculation = match pending.next() {
             Some(speculation) => speculation,
             None => None,
         };
-        let mut sender: Option<Address> = match block.senders {
-            Some(_) => Some(rest_senders[position]),
-            None => None,
-        };
+        let mut sender = block.senders.get(prefix + position);
         let committed = match speculation {
             Some(speculation) => {
                 match speculation.sender {
@@ -430,11 +421,7 @@ where
             } else {
                 report.led += 1;
             }
-            let known_sender = match &sender {
-                Some(sender) => Some(sender),
-                None => None,
-            };
-            match executor.execute(rest[position], known_sender) {
+            match executor.execute_prepared(rest[position], sender.as_ref(), block.senders.prepared(prefix + position)) {
                 Ok(()) => {}
                 Err(error) => return Err(BlockError { transaction_index: prefix + position, error }),
             }

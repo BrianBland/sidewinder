@@ -17,6 +17,7 @@ pub use gossip::BASE_MAINNET_UNSAFE_BLOCK_SIGNER;
 pub use gossip::MAX_GOSSIP_SIZE;
 pub use gossip::SIGNATURE_BYTES;
 pub use payload::encode_payload;
+pub use payload::encode_written_payload;
 pub use payload::Limits;
 pub use payload::Payload;
 pub use payload::Version;

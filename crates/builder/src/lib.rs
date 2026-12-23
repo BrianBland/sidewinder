@@ -22,7 +22,7 @@ pub use build::{
 };
 pub use cumulative::{ChangeSink, Cumulative, Dropped};
 pub use parallel::Parallel;
-pub use pool::{effective_tip, Candidate, Chain, Pool, PoolError};
+pub use pool::{effective_tip, Candidate, Chain, Pool, PoolError, Ticket};
 pub use rejection::{RejectReason, RejectionCache, REJECT_REASON_COUNT};
 pub use retry::{Attempt, Retry};
 pub use seal::{BuiltHeader, NoRoots, RootHook, SealRoots, EMPTY_OMMERS_HASH, EMPTY_REQUESTS_HASH};

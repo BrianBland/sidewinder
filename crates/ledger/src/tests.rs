@@ -96,7 +96,7 @@ fn draft_of(block: &Block) -> Draft<'_> {
         hash: &block.hash,
         header: block.header.as_slice(),
         timestamp_millis: block.timestamp_millis,
-        transactions: block.transactions.as_slice(),
+        transactions: block.transactions.iter().map(|raw| raw.as_slice()).collect(),
         tx_hashes: block.tx_hashes.as_slice(),
         senders: block.senders.as_slice(),
         receipts: block.receipts.as_slice(),

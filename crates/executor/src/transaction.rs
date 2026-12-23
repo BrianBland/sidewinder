@@ -387,6 +387,7 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
         block_gas_remaining,
         block_da_footprint_remaining,
         false,
+        None,
     ) {
         Ok((outcome, _)) => Ok(outcome),
         Err(error) => Err(error),
@@ -410,6 +411,7 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     block_gas_remaining: u64,
     block_da_footprint_remaining: u64,
     defer_fee_credits: bool,
+    known_size: Option<u32>,
 ) -> Result<(TxOutcome, Option<FeeCredits>), TxError> {
     if tx.gas_limit > block_gas_remaining {
         return Err(TxError::GasLimitAboveBlockRemainder);
@@ -470,9 +472,10 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         Some(info) => info,
         None => return Err(TxError::MissingL1Info),
     };
+    let size = if context.fork.has(Feature::FastLzL1Fees) { Some(known_size.unwrap_or_else(|| l1fee::fastlz_size(tx.raw))) } else { None };
     let mut da_footprint: u64 = 0;
-    if context.fork.has(Feature::DaFootprint) {
-        da_footprint = l1fee::da_footprint(tx.raw, info.da_footprint_gas_scalar);
+    if let (true, Some(size)) = (context.fork.has(Feature::DaFootprint), size) {
+        da_footprint = l1fee::da_footprint_from_fastlz_size(size, info.da_footprint_gas_scalar);
         if da_footprint > block_da_footprint_remaining {
             return Err(TxError::DaFootprintAboveBlockRemainder);
         }
@@ -492,7 +495,10 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
             None => return Err(TxError::SenderHasCode),
         }
     }
-    let l1_cost = U256::from_be_bytes(&l1fee::l1_data_fee(info, tx.raw, context.fork));
+    let l1_cost = U256::from_be_bytes(&match size {
+        Some(size) => l1fee::l1_data_fee_from_fastlz_size(info, tx.raw, size),
+        None => l1fee::l1_data_fee(info, tx.raw, context.fork),
+    });
     let operator_charge = if context.fork.has(Feature::OperatorFee) {
         U256::from_u128(l1fee::operator_fee_charge(info, tx.raw, tx.gas_limit, context.fork))
     } else {

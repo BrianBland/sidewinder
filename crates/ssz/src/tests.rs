@@ -137,7 +137,7 @@ fn variable_lists_decode_and_reencode() {
         }
         assert_eq!(list.get(items.len()), None);
         let mut again: Vec<u8> = Vec::new();
-        crate::put_variable_list(&mut again, items.as_slice()).unwrap();
+        crate::put_variable_list(&mut again, items.len(), |index, out| -> Result<(), ()> { out.extend_from_slice(items[index]); Ok(()) }).unwrap();
         assert_eq!(again, encoded);
     }
 }

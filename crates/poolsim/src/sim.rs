@@ -17,6 +17,7 @@ use evm::Address;
 use evm::StateDiff;
 use evm::B256;
 use executor::BlockInput;
+use executor::Senders;
 use u256::U256;
 
 use crate::arrival::arrival_ms;
@@ -253,7 +254,7 @@ pub fn reexecute(
         parent_hash: header.parent_hash,
         parent_beacon_block_root: header.parent_beacon_block_root,
         transactions: transactions.as_slice(),
-        senders: None,
+        senders: Senders::Unknown,
     };
     let (output, db) = match executor::execute_block(config, db, probe, &input) {
         Ok(done) => done,

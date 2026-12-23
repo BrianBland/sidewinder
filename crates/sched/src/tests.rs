@@ -28,6 +28,7 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use executor::BlockInput;
 use executor::BlockOutput;
+use executor::Senders;
 use u256::U256;
 
 fn hex_digit(byte: u8) -> u8 {
@@ -254,7 +255,7 @@ pub(crate) fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]
         parent_hash: hash(vector.parent_hash),
         parent_beacon_block_root: Some(hash(vector.parent_beacon_block_root)),
         transactions,
-        senders: None,
+        senders: Senders::Unknown,
     }
 }
 
@@ -616,7 +617,7 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
         let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
         let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
         let mut input = block_input(vector, transactions.as_slice());
-        input.senders = Some(senders.as_slice());
+        input.senders = Senders::Known(senders.as_slice());
         let state = shared_state(vector);
         let mut behind = shared_state(vector);
         for (raw, sender) in transactions.iter().zip(senders.iter()) {
@@ -1092,7 +1093,7 @@ fn transfers_to_one_recipient_commute_as_credits_and_match_serial_execution() {
     let block = credit_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let mut serial = credit_executor(&block, &input, &natives);
@@ -1126,7 +1127,7 @@ fn credits_speculated_against_the_same_base_commit_in_order_unless_the_recipient
     let block = credit_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let mut executor = credit_executor(&block, &input, &natives);
@@ -1305,7 +1306,7 @@ fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_exe
     let block = ledger_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = Ledger;
     let lanes = SharedNatives { natives: &natives };
     let mut serial = ledger_executor(&block, &input, &natives);
@@ -1343,7 +1344,7 @@ fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_bala
     let block = ledger_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = Ledger;
     let lanes = SharedNatives { natives: &natives };
     let mut executor = ledger_executor(&block, &input, &natives);
@@ -1575,7 +1576,7 @@ fn a_senders_transactions_run_side_by_side() {
     state.accounts.insert([0x9f; 20], None);
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
-    input.senders = Some(senders.as_slice());
+    input.senders = Senders::Known(senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let (serial, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, 1) {
@@ -1595,7 +1596,7 @@ fn a_senders_transactions_run_side_by_side() {
     senders.push(chained);
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
     input = block_input(vector, transactions.as_slice());
-    input.senders = Some(senders.as_slice());
+    input.senders = Senders::Known(senders.as_slice());
     for workers in [1, 4] {
         let error = execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers).err().map(|error| (error.transaction_index, error.error));
         assert_eq!(error, Some((10, executor::TxError::NonceMismatch)));
@@ -1638,7 +1639,7 @@ fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
     let senders: Vec<Address> = vec![first, sender];
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
-    input.senders = Some(senders.as_slice());
+    input.senders = Senders::Known(senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let mut serial =
@@ -2285,7 +2286,7 @@ fn serial_output(stage: &Stage) -> BlockOutput {
     let vector = &BLOCKS[0];
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
-    input.senders = Some(stage.senders.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
     let l1_info = match types::decode(transactions[0]) {
         Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
         Err(_) => None,
@@ -2308,7 +2309,7 @@ fn play_ahead(stage: &Stage, parked: &Parked, source: &RefCell<JitterSource<'_>>
     let vector = &BLOCKS[0];
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
-    input.senders = Some(stage.senders.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     match execute_block_served(&chainspec::BASE_MAINNET, parked, source, &natives, &lanes, &input, workers, 0) {
@@ -2576,7 +2577,7 @@ fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {
         vec![deposit, call_tx(0, max_fee, &clock, U256::ZERO, 100000, &[]), transfer_tx(0, max_fee, &sink, U256::from_u64(1), 21000)];
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
-    input.senders = Some(&senders);
+    input.senders = Senders::Known(&senders);
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let l1_info = match types::decode(transactions[0]) {
@@ -2637,7 +2638,7 @@ fn known_speculations_stand_in_for_execution_and_later_transactions_read_through
     let block = credit_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
@@ -2666,7 +2667,7 @@ fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations
     let block = credit_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
@@ -2714,7 +2715,7 @@ fn a_reader_that_expires_during_the_batch_stops_new_executions() {
     let block = credit_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(block.senders.as_slice());
+    input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
     let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
@@ -2932,7 +2933,7 @@ fn played_in<L: crate::Lanes + Clone + Send + Sync + 'static>(
     crew.base().clear();
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Some(stage.senders.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
     let source = RefCell::new(JitterSource::new(&stage.state, seed));
     crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, workers, 0)
         .map_err(|error| (error.transaction_index, error.error))
@@ -3220,7 +3221,7 @@ fn a_block_that_ends_in_transfers_reads_their_accounts_ahead_and_ends_as_in_orde
         let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
         let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
         let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-        input.senders = Some(stage.senders.as_slice());
+        input.senders = Senders::Known(stage.senders.as_slice());
         let source = RefCell::new(LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
         let (output, report) = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &thread_lanes(), &input, 4, 0).map_err(|error| error.transaction_index).unwrap();
         assert_eq!(output.receipts_root, expected.receipts_root);

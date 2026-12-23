@@ -19,6 +19,7 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use executor::BlockExecutor;
 use executor::BlockInput;
+use executor::Senders;
 use u256::U256;
 
 enum Miss {
@@ -485,7 +486,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         parent_hash: hash(&header[6]),
         parent_beacon_block_root: if header[7] == "-" { None } else { Some(hash(&header[7])) },
         transactions: &transactions,
-        senders: senders.as_deref(),
+        senders: Senders::of(senders.as_deref()),
     };
     let chain_id: u64 = header[8].parse().unwrap();
     let config = chainspec::chain_config_by_id(chain_id).unwrap();
@@ -499,6 +500,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut serial_ns = u128::MAX;
     let mut serial_text = String::new();
+    let mut gas_used: u64 = 0;
     for _ in 0..repeat {
         let started = std::time::Instant::now();
         let done = serial_reference(config, &state, &natives, &input);
@@ -511,6 +513,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
                 }
                 serial_ns = serial_ns.min(elapsed);
                 serial_text = render(&output);
+                gas_used = output.gas_used;
             }
             Err(error) => {
                 writeln!(out, "error {}", error).unwrap();
@@ -529,16 +532,21 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         let parked = sched::Parked::new();
         parked.set_ahead(ahead);
         let source = RefCell::new(ReadySource { state: &state });
+        let roll = executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), gas_used);
+        let input = BlockInput { senders: Senders::Arriving(&roll), ..input };
         let started = std::time::Instant::now();
-        let done = if ahead {
-            let seed = (input.number << 8 | round as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-            let late = RefCell::new(LateSource { inner: ReadySource { state: &state }, due: HashMap::default(), clock: 0, seed });
-            sched::execute_block_served(config, &parked, &late, &natives, &lanes, &input, workers, 0)
-        } else if served {
-            sched::execute_block_served(config, &parked, &source, &natives, &lanes, &input, workers, 0)
-        } else {
-            sched::execute_block(config, &state, &natives, &lanes, &input, workers)
-        };
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| roll.work());
+            if ahead {
+                let seed = (input.number << 8 | round as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let late = RefCell::new(LateSource { inner: ReadySource { state: &state }, due: HashMap::default(), clock: 0, seed });
+                sched::execute_block_served(config, &parked, &late, &natives, &lanes, &input, workers, 0)
+            } else if served {
+                sched::execute_block_served(config, &parked, &source, &natives, &lanes, &input, workers, 0)
+            } else {
+                sched::execute_block(config, &state, &natives, &lanes, &input, workers)
+            }
+        });
         let elapsed = started.elapsed().as_nanos();
         let stats = parked.ahead_stats();
         for (total, count) in foreseen.iter_mut().zip([stats.runs, stats.guesses, stats.posted, stats.used]) {
@@ -654,7 +662,7 @@ fn main() {
         parent_hash: hash(&header[6]),
         parent_beacon_block_root: if header[7] == "-" { None } else { Some(hash(&header[7])) },
         transactions: &transactions,
-        senders: None,
+        senders: Senders::Unknown,
     };
     let chain_id: u64 = header[8].parse().unwrap();
     let config = chainspec::chain_config_by_id(chain_id).unwrap();

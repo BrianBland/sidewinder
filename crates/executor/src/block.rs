@@ -38,6 +38,9 @@ use crate::speculative::Changes;
 use crate::speculative::Speculation;
 use crate::transaction::credit_fees;
 use crate::transaction::execute_with_fees;
+use crate::receipt::receipts_root;
+use crate::roll::Prepared;
+use crate::roll::Senders;
 use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
@@ -68,7 +71,7 @@ pub struct BlockInput<'a> {
     pub parent_hash: B256,
     pub parent_beacon_block_root: Option<B256>,
     pub transactions: &'a [&'a [u8]],
-    pub senders: Option<&'a [Address]>,
+    pub senders: Senders<'a>,
 }
 
 pub struct BlockOutput {
@@ -303,15 +306,19 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError> {
-        if known_sender.is_some_and(|sender| self.ferry(raw, sender, None)) {
+        self.execute_prepared(raw, known_sender, None)
+    }
+
+    pub fn execute_prepared(&mut self, raw: &[u8], known_sender: Option<&Address>, prepared: Option<&Prepared>) -> Result<(), TxError> {
+        if known_sender.is_some_and(|sender| self.ferry(raw, sender, prepared, None)) {
             return Ok(());
         }
-        self.perform(raw, known_sender, None)
+        self.perform(raw, known_sender, prepared.map(|prepared| prepared.size), None)
     }
 
     pub fn execute_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError> {
         let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
-        if known_sender.is_some_and(|sender| self.ferry(raw, sender, Some(&mut changes))) {
+        if known_sender.is_some_and(|sender| self.ferry(raw, sender, None, Some(&mut changes))) {
             return Ok(changes);
         }
         self.perform_trailed(raw, known_sender)
@@ -321,12 +328,12 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
         self.settle();
         self.journal.set_trailing(true);
-        let done = self.perform(raw, known_sender, Some(&mut changes));
+        let done = self.perform(raw, known_sender, None, Some(&mut changes));
         self.journal.set_trailing(false);
         done.map(|_| changes)
     }
 
-    pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, changes: Option<&mut Changes>) -> Result<(), TxError> {
+    pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, known_size: Option<u32>, changes: Option<&mut Changes>) -> Result<(), TxError> {
         self.settle();
         let tx = match types::decode(raw) {
             Ok(tx) => tx,
@@ -350,6 +357,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             gas_limit - self.gas_used,
             gas_limit.saturating_sub(self.da_footprint_used),
             changes.is_some(),
+            known_size,
         ) {
             Ok(done) => done,
             Err(error) => return Err(error),
@@ -369,10 +377,10 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.lane.settle(&mut self.journal, &self.context);
     }
 
-    fn ferry(&mut self, raw: &[u8], sender: &Address, changes: Option<&mut Changes>) -> bool {
+    fn ferry(&mut self, raw: &[u8], sender: &Address, prepared: Option<&Prepared>, changes: Option<&mut Changes>) -> bool {
         let gas_limit = self.context.block.gas_limit;
         let (gas_left, da_left) = (gas_limit - self.gas_used, gas_limit.saturating_sub(self.da_footprint_used));
-        let Some(ferried) = self.lane.ferry(&mut self.journal, &self.context, self.natives, gas_left, da_left, raw, sender) else {
+        let Some(ferried) = self.lane.ferry(&mut self.journal, &self.context, self.natives, gas_left, da_left, raw, sender, prepared) else {
             return false;
         };
         if let Some(changes) = changes {
@@ -380,7 +388,15 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         }
         self.gas_used += TRANSFER_GAS;
         self.da_footprint_used = self.da_footprint_used.saturating_add(ferried.da_footprint);
-        self.file(ExecutedReceipt {
+        match prepared.and_then(|prepared| prepared.leaf) {
+            Some((gas_used, leaf)) if gas_used == self.gas_used => self.receipts_trie.push_hashed(leaf),
+            _ => {
+                self.encoded.clear();
+                types::encode_transfer_receipt(ferried.type_byte, self.gas_used, &mut self.encoded);
+                self.receipts_trie.push(self.encoded.as_slice());
+            }
+        }
+        self.receipts.push(ExecutedReceipt {
             type_byte: ferried.type_byte,
             success: true,
             gas_used: TRANSFER_GAS,
@@ -505,7 +521,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         };
         let state = self.journal.finalize();
         let output = BlockOutput {
-            receipts_root: self.receipts_trie.root(),
+            receipts_root: receipts_root(&self.receipts_trie, self.receipts.as_slice()),
             receipts: self.receipts,
             receipts_trie: self.receipts_trie,
             gas_used: self.gas_used,
@@ -529,19 +545,16 @@ pub fn execute_block<D: Database, N: NativeSet>(
         Err(error) => return Err(BlockError { transaction_index: 0, error }),
     };
     let recovered = match block.senders {
-        Some(_) => Vec::new(),
-        None => recover_senders(block.transactions),
+        Senders::Unknown => recover_senders(block.transactions),
+        _ => Vec::new(),
     };
     let mut index: usize = 0;
     while index < block.transactions.len() {
         let known_sender = match block.senders {
-            Some(senders) => Some(&senders[index]),
-            None => match &recovered[index] {
-                Some(sender) => Some(sender),
-                None => None,
-            },
+            Senders::Unknown => recovered[index],
+            senders => senders.get(index),
         };
-        match executor.execute(block.transactions[index], known_sender) {
+        match executor.execute_prepared(block.transactions[index], known_sender.as_ref(), block.senders.prepared(index)) {
             Ok(()) => {}
             Err(error) => return Err(BlockError { transaction_index: index, error }),
         }

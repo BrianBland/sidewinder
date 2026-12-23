@@ -1,3 +1,4 @@
+mod bundle;
 mod deps;
 mod error;
 mod header;
@@ -7,6 +8,7 @@ mod transaction;
 mod transfer;
 mod trie;
 
+pub use bundle::Bundle;
 pub use deps::U256;
 pub use error::Error;
 pub use header::decode_header;
@@ -19,6 +21,7 @@ pub use receipt::bloom_bits;
 pub use receipt::bloom_has;
 pub use receipt::bloom_union;
 pub use receipt::encode_log;
+pub use receipt::encode_transfer_receipt;
 pub use receipt::logs_bloom;
 pub use receipt::Log;
 pub use receipt::Receipt;
@@ -40,6 +43,8 @@ pub use transaction::DEPOSIT_TX_TYPE;
 pub use transfer::transfer_of;
 pub use transfer::Transfer;
 pub use trie::ordered_trie_root;
+pub use trie::ordered_leaves;
+pub use trie::ordered_trie_root_over;
 pub use trie::OrderedRoot;
 pub use trie::sorted_trie_root;
 

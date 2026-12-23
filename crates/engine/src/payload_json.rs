@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::attributes::write_withdrawal;
 use crate::error::Error;
 use crate::field;
@@ -66,7 +68,10 @@ pub fn decode_execution_payload(value: Value, version: Version, ssz: &mut Vec<u8
         bloom[index] = logs_bloom[index];
         index += 1;
     }
-    let transactions = ByteList::decode(field::member(value, b"transactions")?)?;
+    let transactions = field::member(value, b"transactions")?;
+    if transactions.kind() != Kind::Array {
+        return Err(Error::ExpectedArray);
+    }
     field::empty_array(field::member(value, b"withdrawals")?, Error::WithdrawalsNotEmpty)?;
     let withdrawals_root = if version.has_withdrawals_root() {
         field::fixed::<32>(field::member(value, b"withdrawalsRoot")?)?
@@ -99,15 +104,16 @@ pub fn decode_execution_payload(value: Value, version: Version, ssz: &mut Vec<u8
         parent_beacon_block_root: Some([0u8; 32]),
         requests_hash,
     };
-    let mut items: Vec<&[u8]> = Vec::with_capacity(transactions.len());
-    transactions.collect(&mut items);
     let start = ssz.len();
-    match payload::encode_payload(version, &header, &block_hash, items.as_slice(), ssz) {
-        Ok(()) => {}
-        Err(error) => {
-            ssz.truncate(start);
-            return Err(Error::Payload(error));
-        }
+    ssz.reserve(value.raw().len() / 2);
+    let mut cursor = transactions.iter_array();
+    let written = payload::encode_written_payload(version, &header, &block_hash, transactions.len(), ssz, |_, out| match cursor.next() {
+        Some(transaction) => field::data_into(transaction, out),
+        None => Err(Error::ExpectedArray),
+    });
+    if let Err(error) = written {
+        ssz.truncate(start);
+        return Err(error);
     }
     match Payload::decode(version, &ssz[start..]) {
         Ok(_) => Ok(()),
@@ -196,7 +202,7 @@ pub fn write_execution_payload(writer: &mut Writer, payload: &Payload) {
 
 pub struct NewPayloadRequest {
     pub version: Version,
-    pub ssz: Vec<u8>,
+    pub ssz: Arc<Vec<u8>>,
     pub parent_beacon_block_root: [u8; 32],
 }
 
@@ -221,7 +227,7 @@ pub fn decode_new_payload(params: Value, version: Version) -> Result<NewPayloadR
     if version.has_requests_hash() {
         field::empty_array(field::element(params, 3)?, Error::ExecutionRequestsNotEmpty)?;
     }
-    Ok(NewPayloadRequest { version, ssz, parent_beacon_block_root })
+    Ok(NewPayloadRequest { version, ssz: Arc::new(ssz), parent_beacon_block_root })
 }
 
 pub fn write_new_payload_params(writer: &mut Writer, payload: &Payload, parent_beacon_block_root: &[u8; 32]) {

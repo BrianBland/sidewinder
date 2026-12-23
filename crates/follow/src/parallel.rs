@@ -11,6 +11,7 @@ use evm::Address;
 use evm::NativeSet;
 use evm::StateDiff;
 use evm::B256;
+use executor::Senders;
 use node::BlockReport;
 use node::ExecHeader;
 use node::Failure;
@@ -253,16 +254,16 @@ pub fn execute_parallel<S: Source, N: NativeSet + Clone + Send + Sync + 'static>
     source: &RefCell<S>,
     natives: &N,
     header: &ExecHeader,
-    body: &[u8],
-    senders: Option<&[Address]>,
+    body: node::Body,
+    senders: Senders,
     workers: usize,
     probe_rounds: u32,
 ) -> Result<(BlockReport, StateDiff, sched::Report), Failure> {
-    let transactions = match node::transactions_of(body) {
+    let transactions = match body.transactions() {
         Some(transactions) => transactions,
         None => return Err(Failure::Body),
     };
-    let input = node::block_input(header, transactions.as_slice(), senders);
+    let input = node::block_input(header, &transactions, senders);
     let lanes = OwnedNatives { natives: natives.clone() };
     let (output, report) = match sched::execute_block_crewed(config, crew, source, natives, &lanes, &input, workers, probe_rounds) {
         Ok(done) => done,

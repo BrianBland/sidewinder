@@ -18,3 +18,9 @@ pub enum Error {
     BlobsBundleNotEmpty,
     Payload(payload::Error),
 }
+
+impl From<payload::Error> for Error {
+    fn from(error: payload::Error) -> Error {
+        Error::Payload(error)
+    }
+}

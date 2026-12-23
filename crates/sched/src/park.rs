@@ -18,6 +18,7 @@ use evm::FrozenCode;
 use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::Senders;
 use u256::U256;
 
 use crate::climbers::Climbers;
@@ -668,16 +669,15 @@ impl Parked {
         }
     }
 
-    pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Option<&[Address]>) {
+    pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Senders) {
         if !self.ahead() {
             return;
         }
         let mut source = source.borrow_mut();
         let mut index: usize = 0;
         while index < transactions.len() {
-            match senders {
-                Some(senders) => self.request(&mut *source, Key::Account(senders[index])),
-                None => {}
+            if let Some(sender) = senders.get(index) {
+                self.request(&mut *source, Key::Account(sender));
             }
             match types::decode(transactions[index]) {
                 Ok(tx) => {

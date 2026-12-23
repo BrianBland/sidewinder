@@ -153,7 +153,7 @@ impl<T: Source> Source for Reads<'_, T> {
     }
 }
 
-pub fn serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>, layer: &Layer) -> Result<(BlockReport, StateDiff), Stop> {
+pub fn serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders, layer: &Layer) -> Result<(BlockReport, StateDiff), Stop> {
     let unread = std::cell::Cell::new(None);
     let base = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
     let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
@@ -214,7 +214,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
         let senders = prepare(run, at, header.number, &hash);
         let natives = natives_for(chain, header.timestamp);
         entered = now_ns();
-        let (report, diff) = coil_execute(run, chain, &natives, &header, body, senders.as_deref(), Some(&layer))?;
+        let (report, diff) = coil_execute(run, chain, &natives, &header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?;
         if !report.verified() {
             return Err(Stop::Block(format!("verification mismatch at {}", header.number)));
         }
@@ -245,7 +245,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
     let diff = layer.finish();
     let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
-    coil_commit(run, chain, &natives, &last.header, &last.hash, &[], None, &diff, false, entered, None, earlier)?;
+    coil_commit(run, chain, &natives, &last.header, &last.hash, node::Body::Listed(&[]), Senders::Unknown, &diff, false, entered, None, earlier)?;
     last.elapsed = now_ns() - entered;
     Ok(checked)
 }
@@ -291,7 +291,7 @@ impl Replay {
             if count == 0 {
                 let (hash, header, body, senders) = &batch[0];
                 let natives = natives_for(chain, header.timestamp);
-                let (report, _) = coil_block(&mut self.run, chain, &natives, header, hash, body, Some(senders), false).unwrap_or_else(|error| panic!("{}", error.reason()));
+                let (report, _) = coil_block(&mut self.run, chain, &natives, header, hash, node::Body::Encoded(body), Senders::Known(senders), false).unwrap_or_else(|error| panic!("{}", error.reason()));
                 assert!(report.verified());
                 at += 1;
             } else {

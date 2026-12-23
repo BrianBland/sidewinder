@@ -47,7 +47,6 @@ const HISTORY_BLOCKS: usize = 1 << 16;
 const HISTORY_BYTES: usize = 1 << 30;
 const MOST_LOG_BLOCKS: u64 = 1_000;
 const MOST_LOGS: usize = 10_000;
-const RECOVER_SPLIT: usize = 16;
 const WARM_INTERVAL_NS: u64 = 10_000_000;
 const HOLD_AFTER_CLOSE_NS: u64 = 20_000_000;
 const SPIN_READS_NS: u64 = 300_000;
@@ -435,14 +434,22 @@ fn seal_of(header: &builder::BuiltHeader, hash: B256, block_value: [u8; 32], res
     }
 }
 
-fn admission(raw: &[u8], known: Option<Address>) -> Result<Address, String> {
-    let mut probe = builder::Pool::new();
-    let inserted = match known {
-        Some(sender) => probe.insert_recovered(raw, &sender, 0),
-        None => probe.insert(raw, 0),
+fn admission(raw: &[u8], hash: &B256, sender: Option<Address>) -> front::Admission {
+    let vetted = match sender {
+        Some(sender) => builder::Ticket::of(raw, hash, &sender),
+        None => Err(match types::decode(raw) {
+            Ok(tx) if tx.is_deposit() || tx.tx_type == types::TxType::Eip4844 => builder::PoolError::UnsupportedType,
+            Ok(_) => builder::PoolError::InvalidSignature,
+            Err(_) => builder::PoolError::Malformed,
+        }),
     };
-    match inserted {
-        Ok(id) => Ok(probe.candidate(id).sender),
+    match vetted {
+        Ok(ticket) => {
+            let target = types::decode(raw).ok().and_then(|tx| tx.to);
+            let mut keys = [[0u8; 32]; 2];
+            keccak::keccak256_many(&[ticket.sender.as_slice(), target.unwrap_or_default().as_slice()], &mut keys);
+            Ok(front::Admitted { ticket, sender_key: keys[0], target_key: target.map(|_| keys[1]) })
+        }
         Err(error) => Err(format!("rejected {:?}", error)),
     }
 }
@@ -450,19 +457,10 @@ fn admission(raw: &[u8], known: Option<Address>) -> Result<Address, String> {
 pub struct Recoverer;
 
 impl front::Intake for Recoverer {
-    fn admit(&self, raws: &[&[u8]], known: &[Option<Address>]) -> Vec<front::Admission> {
+    fn admit(&self, raws: &[&[u8]], hashes: &[B256], known: &[Option<Address>]) -> Vec<front::Admission> {
         let unknown: Vec<&[u8]> = raws.iter().zip(known.iter()).filter(|(_, sender)| sender.is_none()).map(|(raw, _)| *raw).collect();
         let mut recovered = executor::recover_senders(unknown.as_slice()).into_iter();
-        raws.iter()
-            .zip(known.iter())
-            .map(|(raw, sender)| {
-                let sender = match sender {
-                    Some(sender) => Some(*sender),
-                    None => recovered.next().flatten(),
-                };
-                admission(raw, sender)
-            })
-            .collect()
+        raws.iter().zip(hashes.iter()).zip(known.iter()).map(|((raw, hash), sender)| admission(raw, hash, sender.or_else(|| recovered.next().flatten()))).collect()
     }
 }
 
@@ -533,13 +531,12 @@ struct Block {
     header: ExecHeader,
     header_rlp: Vec<u8>,
     hash: B256,
-    transactions: Vec<Vec<u8>>,
+    transactions: types::Bundle,
 }
 
 struct Pending {
     raw: Vec<u8>,
-    hash: B256,
-    sender: Address,
+    ticket: builder::Ticket,
     arrival: u64,
     height: u64,
 }
@@ -585,35 +582,19 @@ pub struct Engine<'r> {
     pending_hashes: keyed::HashSet<B256>,
     layer: Option<node::Overlay<Detached>>,
     warm_started: u64,
+    roll: Option<std::sync::Arc<executor::Roll>>,
 }
 
-fn recover_and_hash(raws: &[&[u8]]) -> (Vec<Option<Address>>, Vec<B256>) {
-    let mut hashes: Vec<B256> = vec![[0u8; 32]; raws.len()];
-    keccak::keccak256_many(raws, hashes.as_mut_slice());
-    (executor::recover_senders(raws), hashes)
-}
-
-pub fn recover_parallel(raws: &[&[u8]]) -> (Vec<Option<Address>>, Vec<B256>) {
-    let threads = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
-    let lanes = (raws.len() / RECOVER_SPLIT).clamp(1, threads);
-    if lanes == 1 {
-        return recover_and_hash(raws);
-    }
-    let per = raws.len().div_ceil(lanes);
+fn roll_over(transactions: &types::Bundle, gas_used: u64) -> executor::Roll {
+    let roll = executor::Roll::new(transactions.clone(), gas_used);
+    let threads = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(roll.slices());
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(lanes);
-        for chunk in raws.chunks(per) {
-            handles.push(scope.spawn(move || recover_and_hash(chunk)));
+        for _ in 1..threads {
+            scope.spawn(|| roll.work());
         }
-        let mut senders: Vec<Option<Address>> = Vec::with_capacity(raws.len());
-        let mut hashes: Vec<B256> = Vec::with_capacity(raws.len());
-        for handle in handles {
-            let (chunk_senders, chunk_hashes) = handle.join().expect("recovery thread");
-            senders.extend(chunk_senders);
-            hashes.extend(chunk_hashes);
-        }
-        (senders, hashes)
-    })
+        roll.work();
+    });
+    roll
 }
 
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
@@ -636,22 +617,14 @@ pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
     body
 }
 
-fn decode_block(payload: &Payload, header: &types::Header) -> Result<Block, String> {
+fn decode_block(submitted: &engine::NewPayloadRequest, payload: &Payload, header: &types::Header) -> Result<Block, String> {
     let mut raw: Vec<u8> = Vec::new();
     header.encode(&mut raw);
     let parsed = match node::parse_header(raw.as_slice()) {
         Some(parsed) => parsed,
         None => return Err("header parse".to_string()),
     };
-    let mut transactions: Vec<Vec<u8>> = Vec::with_capacity(payload.transaction_count());
-    let mut index: usize = 0;
-    while index < payload.transaction_count() {
-        match payload.transaction(index) {
-            Some(raw) => transactions.push(raw.to_vec()),
-            None => return Err("payload transaction".to_string()),
-        }
-        index += 1;
-    }
+    let transactions = types::Bundle::new(submitted.ssz.clone(), payload.transaction_ranges());
     Ok(Block { header: parsed, header_rlp: raw, hash: payload.block_hash(), transactions })
 }
 
@@ -756,7 +729,7 @@ impl<'r> Engine<'r> {
         run.parked.set_ahead(run.runahead);
         let base = (head_hash, head.clone());
         let mut history = crate::history::History::new(HISTORY_BLOCKS, HISTORY_BYTES);
-        history.insert(head.number, head_hash, head_rlp, Vec::new(), Vec::new(), Vec::new(), None);
+        history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None);
         Engine {
             run,
             chain,
@@ -788,6 +761,7 @@ impl<'r> Engine<'r> {
             pending_hashes: keyed::HashSet::default(),
             layer: None,
             warm_started: 0,
+            roll: None,
         }
     }
 
@@ -834,11 +808,11 @@ impl<'r> Engine<'r> {
         let mut held: Vec<u64> = Vec::new();
         if !build_attributes.no_tx_pool {
             for entry in self.pending.iter() {
-                if covered && !resident(&mut self.run.store, &entry.sender) {
+                if covered && !resident(&mut self.run.store, &entry.ticket.sender) {
                     held.push(entry.arrival);
                     continue;
                 }
-                let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
+                let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
             }
         }
         self.stash.hits.set(0);
@@ -923,11 +897,11 @@ impl<'r> Engine<'r> {
     }
 
     fn import(&mut self, block: Block) -> Result<(), String> {
-        self.admit(block)?;
+        self.admit(block, None)?;
         self.land()
     }
 
-    fn admit(&mut self, block: Block) -> Result<(), String> {
+    fn admit(&mut self, block: Block, roll: Option<std::sync::Arc<executor::Roll>>) -> Result<(), String> {
         let started = crate::now_ns();
         let matched = match &self.sealed {
             Some(sealed) => sealed.hash == block.hash,
@@ -945,11 +919,16 @@ impl<'r> Engine<'r> {
             }
         }
         let landing = match (reused, self.sealed.take()) {
-            (Some(state), Some(sealed)) => Landing { block, checked: Checked::Built(state, sealed), tx_hashes: Vec::new(), receipts, started, admitted: 0, chosen: false, recover_nanos: 0 },
+            (Some(state), Some(sealed)) => {
+                if let Some(roll) = &roll {
+                    roll.dismiss();
+                }
+                Landing { block, checked: Checked::Built(state, sealed), tx_hashes: Vec::new(), receipts, started, admitted: 0, chosen: false, recover_nanos: 0 }
+            }
             (_, sealed) => {
                 self.sealed = sealed;
                 self.unseal()?;
-                self.execute(block, started)?
+                self.execute(block, started, roll)?
             }
         };
         self.head = landing.block.header.clone();
@@ -959,29 +938,22 @@ impl<'r> Engine<'r> {
         Ok(())
     }
 
-    fn execute(&mut self, block: Block, started: u64) -> Result<Landing, String> {
+    fn execute(&mut self, block: Block, started: u64, roll: Option<std::sync::Arc<executor::Roll>>) -> Result<Landing, String> {
         let natives = crate::natives_for(self.chain, block.header.timestamp);
-        let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
-        let recover_began = crate::now_ns();
-        let (recovered, tx_hashes) = recover_parallel(raws.as_slice());
-        let recover_nanos = crate::now_ns() - recover_began;
-        let mut senders: Vec<Address> = Vec::with_capacity(recovered.len());
-        for sender in recovered.iter() {
-            match sender {
-                Some(sender) => senders.push(*sender),
-                None => break,
-            }
-        }
-        let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
-        let body = block_body(raws.as_slice());
+        let roll = match roll {
+            Some(roll) => roll,
+            None => std::sync::Arc::new(roll_over(&block.transactions, block.header.gas_used)),
+        };
+        let raws: Vec<&[u8]> = block.transactions.iter().collect();
         let _reading = self.run.store.read_undisturbed();
-        let (report, checked) = crate::coil_check(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known).map_err(crate::Stop::reason)?;
+        let (report, checked) = crate::coil_check(self.run, self.chain, &natives, &block.header, &block.hash, node::Body::Listed(raws.as_slice()), executor::Senders::Arriving(&roll)).map_err(crate::Stop::reason)?;
         let matched = match checked {
             Some((_, matched)) => matched,
             None => return Err("block did not verify".to_string()),
         };
         let receipts = report.receipts.into_iter().map(crate::history::receipt_from_summary).collect();
-        Ok(Landing { block, checked: Checked::Executed(matched), tx_hashes, receipts, started, admitted: 0, chosen: false, recover_nanos })
+        let tx_hashes = (0..roll.len()).map(|index| roll.hash(index)).collect();
+        Ok(Landing { block, checked: Checked::Executed(matched), tx_hashes, receipts, started, admitted: 0, chosen: false, recover_nanos: roll.waited() })
     }
 
     fn land(&mut self) -> Result<(), String> {
@@ -994,7 +966,7 @@ impl<'r> Engine<'r> {
             Checked::Built(state, sealed) => {
                 let natives = crate::natives_for(self.chain, block.header.timestamp);
                 let sealed = Some((sealed.prior, sealed.root, sealed.places));
-                ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed, &[]))
+                ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, node::Body::Listed(&[]), executor::Senders::Unknown, state.diff(), false, landing, sealed, &[]))
             }
             Checked::Executed(matched) => ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[])),
         };
@@ -1005,27 +977,27 @@ impl<'r> Engine<'r> {
         let committed = crate::now_ns();
         let guess = if self.guessed.is_empty() {
             "none"
-        } else if block.transactions.len() >= self.guessed.len() && self.guessed.iter().zip(block.transactions.iter()).all(|(guessed, real)| guessed == real) {
+        } else if block.transactions.len() >= self.guessed.len() && self.guessed.iter().zip(block.transactions.iter()).all(|(guessed, real)| guessed.as_slice() == real) {
             "exact"
         } else {
             "differs"
         };
         self.guessed.clear();
         if tx_hashes.len() != block.transactions.len() {
-            let raws: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
+            let raws: Vec<&[u8]> = block.transactions.iter().collect();
             tx_hashes = vec![[0u8; 32]; raws.len()];
             keccak::keccak256_many(raws.as_slice(), tx_hashes.as_mut_slice());
         }
         let included: keyed::HashSet<B256> = tx_hashes.iter().copied().collect();
         self.system.clear();
-        if let Some(first) = block.transactions.first() {
+        if let Some(first) = block.transactions.iter().next() {
             self.system.extend_from_slice(first);
         }
         let number = block.header.number;
-        self.pending.retain(|entry| !included.contains(&entry.hash) && entry.height + PENDING_BLOCKS > number);
+        self.pending.retain(|entry| !included.contains(&entry.ticket.hash) && entry.height + PENDING_BLOCKS > number);
         self.pending_hashes.clear();
         for entry in self.pending.iter() {
-            self.pending_hashes.insert(entry.hash);
+            self.pending_hashes.insert(entry.ticket.hash);
         }
         self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
         self.forget_payloads();
@@ -1100,7 +1072,7 @@ impl<'r> Engine<'r> {
             return Err(error);
         }
         self.system = match self.canon.last() {
-            Some(parent) => parent.transactions.first().cloned().unwrap_or_default(),
+            Some(parent) => parent.transactions.iter().next().unwrap_or_default().to_vec(),
             None => Vec::new(),
         };
         self.history.get_mut().unwrap().truncate_from(block.header.number);
@@ -1111,7 +1083,7 @@ impl<'r> Engine<'r> {
         println!("E\tunwind\t{}\t0x{}", block.header.number, crate::hex(&block.hash));
         for raw in block.transactions.iter() {
             if !raw.is_empty() && raw[0] != types::DEPOSIT_TX_TYPE {
-                let _ = self.ingest(raw.as_slice());
+                let _ = self.ingest(raw);
             }
         }
         self.side.insert(block.hash, block);
@@ -1350,11 +1322,11 @@ impl<'r> Engine<'r> {
             if entry.arrival <= since && waiting.binary_search(&entry.arrival).is_err() {
                 continue;
             }
-            if inclusion == builder::Inclusion::Covered && !resident(&mut self.run.store, &entry.sender) {
+            if inclusion == builder::Inclusion::Covered && !resident(&mut self.run.store, &entry.ticket.sender) {
                 held.push(entry.arrival);
                 continue;
             }
-            if pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival).is_ok() {
+            if pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival).is_ok() {
                 fresh += 1;
             }
         }
@@ -1692,7 +1664,7 @@ impl<'r> Engine<'r> {
         let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
         let mut pool = builder::Pool::new();
         for entry in self.pending.iter() {
-            let _ = pool.insert_recovered(entry.raw.as_slice(), &entry.sender, entry.arrival);
+            let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
         }
         let natives = crate::natives_for(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
@@ -1782,7 +1754,7 @@ impl<'r> Engine<'r> {
     fn pending_nonce(&self, address: &[u8; 20], floor: u64) -> u64 {
         let mut next = floor;
         loop {
-            let found = self.pending.iter().any(|entry| entry.sender == *address && types::decode(entry.raw.as_slice()).map(|tx| tx.nonce == next).unwrap_or(false));
+            let found = self.pending.iter().any(|entry| entry.ticket.sender == *address && entry.ticket.nonce == next);
             if !found {
                 return next;
             }
@@ -1939,24 +1911,23 @@ impl<'r> Engine<'r> {
         if self.pending_hashes.contains(&hash) {
             return Ok(hash);
         }
-        let sender = admission(raw, None)?;
-        self.accept(raw, hash, sender);
+        let admitted = front::Intake::admit(&Recoverer, &[raw], &[hash], &[None]).remove(0)?;
+        self.accept(raw, &admitted);
         Ok(hash)
     }
 
-    fn accept(&mut self, raw: &[u8], hash: B256, sender: Address) {
-        if !self.pending_hashes.insert(hash) {
+    fn accept(&mut self, raw: &[u8], admitted: &front::Admitted) {
+        if !self.pending_hashes.insert(admitted.ticket.hash) {
             return;
         }
         if let Some(open) = self.open.as_mut() {
             open.retry.arrived(crate::now_ns(), self.arrivals);
         }
         self.arrivals += 1;
-        let target = types::decode(raw).ok().and_then(|tx| tx.to);
-        for address in std::iter::once(sender).chain(target) {
-            self.warmth.warm(&mut self.run.store, &self.run.roots, &[(keccak::keccak256(&address), None)]);
+        for key in std::iter::once(admitted.sender_key).chain(admitted.target_key) {
+            self.warmth.warm(&mut self.run.store, &self.run.roots, &[(key, None)]);
         }
-        self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
+        self.pending.push(Pending { raw: raw.to_vec(), ticket: admitted.ticket, arrival: self.arrivals, height: self.head.number });
         crate::metrics::pooled(self.pending.len());
     }
 
@@ -1990,9 +1961,11 @@ impl<'r> Engine<'r> {
 
     pub fn take(&mut self, job: &front::Job) {
         match job {
-            front::Job::Transaction { raw, hash, sender } => self.accept(raw.as_slice(), *hash, *sender),
-            front::Job::Call { client, part, id, silent, request } => {
+            front::Job::Transaction { raw, admitted } => self.accept(raw.as_slice(), admitted),
+            front::Job::Call { client, part, id, silent, request, roll } => {
+                self.roll.clone_from(roll);
                 let body = rpc::render_reply(id.as_slice(), *silent, &self.handle(request));
+                self.roll = None;
                 self.outbox.answer(*client, *part, body);
             }
             front::Job::Served { id, track, count, transactions, arrived, claimed, rendered } => {
@@ -2218,13 +2191,17 @@ impl<'r> Handler for Engine<'r> {
             | Request::UninstallFilter(_) => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
+                let roll = self.roll.take();
                 let payload = match submitted.payload() {
                     Ok(payload) => payload,
                     Err(_) => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"undecodable payload"))),
                 };
                 let hash = payload.block_hash();
                 let known = self.payloads.values().find(|built| built.hash == hash && built.holds(&payload)).map(|built| built.header.transactions_root);
-                let transactions_root = known.unwrap_or_else(|| payload.transactions_root());
+                let transactions_root = known.unwrap_or_else(|| match &roll {
+                    Some(roll) => payload.transactions_root_over(roll.leaves().as_slice()),
+                    None => payload.transactions_root(),
+                });
                 let header = match payload.to_header_with_transactions_root(Some(submitted.parent_beacon_block_root), transactions_root) {
                     Ok(header) if header.hash() == hash => header,
                     _ => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"block hash mismatch"))),
@@ -2236,7 +2213,7 @@ impl<'r> Handler for Engine<'r> {
                     return Reply::PayloadStatus(status(Status::Accepted, None, None));
                 }
                 self.side.remove(&hash);
-                let block = match decode_block(&payload, &header) {
+                let block = match decode_block(submitted, &payload, &header) {
                     Ok(block) => block,
                     Err(error) => {
                         self.error = error.into_bytes();
@@ -2253,7 +2230,7 @@ impl<'r> Handler for Engine<'r> {
                     }
                     return Reply::PayloadStatus(status(Status::Syncing, None, None));
                 }
-                match self.admit(block) {
+                match self.admit(block, roll) {
                     Ok(()) => Reply::PayloadStatus(status(Status::Valid, Some(hash), None)),
                     Err(error) => {
                         println!("E\timport_error\t{}\t{}", payload.block_number(), error);

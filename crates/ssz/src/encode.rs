@@ -21,20 +21,14 @@ pub fn put_uint256_be(out: &mut Vec<u8>, big_endian: &[u8; 32]) {
     }
 }
 
-pub fn put_variable_list(out: &mut Vec<u8>, items: &[&[u8]]) -> Result<(), Error> {
-    let mut at = items.len() * OFFSET_BYTES;
+pub fn put_variable_list<E>(out: &mut Vec<u8>, count: usize, mut write: impl FnMut(usize, &mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+    let table = out.len();
+    out.resize(table + count * OFFSET_BYTES, 0);
     let mut index: usize = 0;
-    while index < items.len() {
-        put_offset(out, at)?;
-        at += items[index].len();
-        index += 1;
-    }
-    if at > 0xffff_ffff {
-        return Err(Error::TooLong);
-    }
-    index = 0;
-    while index < items.len() {
-        out.extend_from_slice(items[index]);
+    while index < count {
+        let at = ((out.len() - table) as u32).to_le_bytes();
+        out[table + index * OFFSET_BYTES..table + (index + 1) * OFFSET_BYTES].copy_from_slice(&at);
+        write(index, out)?;
         index += 1;
     }
     Ok(())

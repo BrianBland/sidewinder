@@ -388,6 +388,46 @@ pub fn ordered_trie_root(items: &[&[u8]]) -> [u8; 32] {
     ordered_with(items, &[])
 }
 
+pub fn ordered_trie_root_over(items: &[&[u8]], leaves: &[[u8; 32]]) -> [u8; 32] {
+    ordered_with(items, leaves)
+}
+
+fn push_pathless_leaf(out: &mut Vec<u8>, value: &[u8]) {
+    deps::put_list_header(out, 1 + deps::bytes_len(value));
+    out.push(EMPTY_LEAF_PATH);
+    deps::put_bytes(out, value);
+}
+
+pub fn ordered_leaves(values: &[&[u8]]) -> Vec<[u8; 32]> {
+    let mut total: usize = 0;
+    let mut index: usize = 0;
+    while index < values.len() {
+        total += values[index].len() + 16;
+        index += 1;
+    }
+    let mut nodes: Vec<u8> = Vec::with_capacity(total);
+    let mut ends: Vec<usize> = Vec::with_capacity(values.len());
+    index = 0;
+    while index < values.len() {
+        push_pathless_leaf(&mut nodes, values[index]);
+        ends.push(nodes.len());
+        index += 1;
+    }
+    let all = nodes.as_slice();
+    let mut inputs: Vec<&[u8]> = Vec::with_capacity(values.len());
+    let mut start: usize = 0;
+    index = 0;
+    while index < ends.len() {
+        inputs.push(&all[start..ends[index]]);
+        start = ends[index];
+        index += 1;
+    }
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(values.len());
+    hashes.resize(values.len(), [0u8; 32]);
+    deps::keccak256_many(inputs.as_slice(), hashes.as_mut_slice());
+    hashes
+}
+
 fn ordered_with(items: &[&[u8]], hashes: &[[u8; 32]]) -> [u8; 32] {
     let count = items.len();
     let mut order: Vec<usize> = Vec::with_capacity(count);
@@ -433,6 +473,20 @@ const LANES: usize = 8;
 
 const EMPTY_LEAF_PATH: u8 = 0x20;
 
+const UNSEEN: [u8; 32] = [0u8; 32];
+
+const NO_NODE: (usize, usize, usize) = (usize::MAX, 0, 0);
+
+pub(crate) fn has_path(index: usize, count: usize) -> bool {
+    if count < BATCHED_LEAVES {
+        return true;
+    }
+    if index == 0 {
+        return count <= 128;
+    }
+    index + 1 == count && index % 16 == 0
+}
+
 pub struct OrderedRoot {
     nodes: Vec<u8>,
     spans: Vec<(usize, usize, usize)>,
@@ -449,29 +503,54 @@ impl OrderedRoot {
     }
 
     pub fn push(&mut self, value: &[u8]) {
-        let mut payload: Vec<u8> = Vec::with_capacity(value.len() + 10);
-        payload.push(EMPTY_LEAF_PATH);
-        deps::put_bytes(&mut payload, value);
         let start = self.nodes.len();
-        deps::put_list(&mut self.nodes, payload.as_slice());
+        push_pathless_leaf(&mut self.nodes, value);
         let end = self.nodes.len();
         self.spans.push((start, end - value.len(), end));
-        if self.spans.len() - self.hashes.len() < LANES {
-            return;
+        if self.spans.len() - self.hashes.len() == LANES {
+            self.hash_nodes();
         }
-        let mut hashes = [[0u8; 32]; LANES];
-        let mut inputs: Vec<&[u8]> = Vec::with_capacity(LANES);
-        for (start, _, end) in self.spans[self.hashes.len()..].iter() {
-            inputs.push(&self.nodes[*start..*end]);
+    }
+
+    pub fn push_hashed(&mut self, leaf: [u8; 32]) {
+        if self.spans.len() > self.hashes.len() {
+            self.hash_nodes();
         }
-        deps::keccak256_many(inputs.as_slice(), hashes.as_mut_slice());
-        self.hashes.extend_from_slice(hashes.as_slice());
+        self.spans.push(NO_NODE);
+        self.hashes.push(leaf);
+    }
+
+    fn hash_nodes(&mut self) {
+        let first = self.hashes.len();
+        let count = self.spans.len() - first;
+        let mut inputs: [&[u8]; LANES] = [&[]; LANES];
+        for (input, (start, _, end)) in inputs.iter_mut().zip(self.spans[first..].iter()) {
+            *input = &self.nodes[*start..*end];
+        }
+        self.hashes.resize(first + count, [0u8; 32]);
+        deps::keccak256_many(&inputs[..count], &mut self.hashes[first..]);
     }
 
     pub fn root(&self) -> [u8; 32] {
-        let mut items: Vec<&[u8]> = Vec::with_capacity(self.spans.len());
-        for (_, value, end) in self.spans.iter() {
-            items.push(&self.nodes[*value..*end]);
+        self.root_with(|_, _| {})
+    }
+
+    pub fn root_with(&self, write: impl Fn(usize, &mut Vec<u8>)) -> [u8; 32] {
+        let count = self.spans.len();
+        let mut written: Vec<(usize, Vec<u8>)> = Vec::new();
+        for index in 0..count {
+            if self.spans[index].0 == NO_NODE.0 && has_path(index, count) {
+                let mut value: Vec<u8> = Vec::new();
+                write(index, &mut value);
+                written.push((index, value));
+            }
+        }
+        let mut items: Vec<&[u8]> = Vec::with_capacity(count);
+        for (start, value, end) in self.spans.iter() {
+            items.push(if *start == NO_NODE.0 { UNSEEN.as_slice() } else { &self.nodes[*value..*end] });
+        }
+        for (index, value) in written.iter() {
+            items[*index] = value.as_slice();
         }
         ordered_with(items.as_slice(), self.hashes.as_slice())
     }

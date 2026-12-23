@@ -1,10 +1,12 @@
+use std::borrow::Cow;
+
 use chainspec::ChainConfig;
-use evm::Address;
 use evm::NativeSet;
 use evm::StateDiff;
 use executor::BlockError;
 use executor::BlockInput;
 use executor::BlockOutput;
+use executor::Senders;
 
 use crate::header::ExecHeader;
 use crate::state::Backing;
@@ -47,6 +49,21 @@ impl BlockReport {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    Encoded(&'a [u8]),
+    Listed(&'a [&'a [u8]]),
+}
+
+impl<'a> Body<'a> {
+    pub fn transactions(self) -> Option<Cow<'a, [&'a [u8]]>> {
+        match self {
+            Body::Encoded(body) => transactions_of(body).map(Cow::Owned),
+            Body::Listed(transactions) => Some(Cow::Borrowed(transactions)),
+        }
+    }
+}
+
 pub fn transactions_of<'a>(body: &'a [u8]) -> Option<Vec<&'a [u8]>> {
     let item = match rlp::decode_exact(body) {
         Ok(item) => item,
@@ -74,8 +91,8 @@ pub fn process_block<B: Backing, N: NativeSet>(
     natives: &N,
     header: &ExecHeader,
     block_hash: &[u8; 32],
-    body: &[u8],
-    senders: Option<&[Address]>,
+    body: Body,
+    senders: Senders,
 ) -> Result<(BlockReport, Overlay<B>), Failure> {
     let (report, diff, mut state) = execute(config, state, natives, header, body, senders)?;
     if report.verified() {
@@ -85,7 +102,7 @@ pub fn process_block<B: Backing, N: NativeSet>(
     Ok((report, state))
 }
 
-pub fn block_input<'a>(header: &ExecHeader, transactions: &'a [&'a [u8]], senders: Option<&'a [Address]>) -> BlockInput<'a> {
+pub fn block_input<'a>(header: &ExecHeader, transactions: &'a [&'a [u8]], senders: Senders<'a>) -> BlockInput<'a> {
     BlockInput {
         number: header.number,
         timestamp: header.timestamp,
@@ -96,10 +113,7 @@ pub fn block_input<'a>(header: &ExecHeader, transactions: &'a [&'a [u8]], sender
         parent_hash: header.parent_hash,
         parent_beacon_block_root: header.parent_beacon_block_root,
         transactions,
-        senders: match senders {
-            Some(senders) if senders.len() == transactions.len() => Some(senders),
-            _ => None,
-        },
+        senders: if senders.covers(transactions.len()) { senders } else { Senders::Unknown },
     }
 }
 
@@ -138,14 +152,14 @@ pub fn execute<B: Backing, N: NativeSet>(
     state: Overlay<B>,
     natives: &N,
     header: &ExecHeader,
-    body: &[u8],
-    senders: Option<&[Address]>,
+    body: Body,
+    senders: Senders,
 ) -> Result<(BlockReport, StateDiff, Overlay<B>), Failure> {
-    let transactions = match transactions_of(body) {
+    let transactions = match body.transactions() {
         Some(transactions) => transactions,
         None => return Err(Failure::Body),
     };
-    let input = block_input(header, transactions.as_slice(), senders);
+    let input = block_input(header, &transactions, senders);
     let (output, state) = match executor::execute_block(config, state, natives, &input) {
         Ok(done) => done,
         Err(error) => return Err(Failure::Execution(error)),

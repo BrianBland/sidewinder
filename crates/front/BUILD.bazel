@@ -4,7 +4,9 @@ rattle_library(
     name = "front",
     deps = [
         "@rattle//library/std",
+        "//crates/builder",
         "//crates/engine",
+        "//crates/executor",
         "//crates/hex",
         "//crates/http",
         "//crates/json",

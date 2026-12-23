@@ -47,7 +47,7 @@ flowchart TD
 | main | networking poll loop, block commit, builder, store writes, disk ring |
 | `crew*` | speculative execution workers (`sched`) |
 | `rootd*` | trie folding lanes |
-| `recover*` | sender recovery |
+| `recover*` | sender recovery; behind the Engine API also transaction hashes, sizes and trie leaves (`executor::Roll`) |
 | `front` | Engine API and JSON-RPC intake |
 | `jit` | with `--jit N`: compiles hot contract code off the block thread |
 | `tiller` | touches the page pool's memory after start, then ends |

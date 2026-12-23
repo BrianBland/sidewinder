@@ -39,6 +39,7 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::Senders;
 use node::Backing;
 use node::Failure;
 use node::Overlay;
@@ -1009,7 +1010,7 @@ fn start_warmers(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, thre
                 None => continue,
             };
             let Some(senders) = job.senders.or_else(|| executor::recover_senders(transactions.as_slice()).into_iter().collect()) else { continue };
-            let input = node::block_input(&job.header, transactions.as_slice(), Some(senders.as_slice()));
+            let input = node::block_input(&job.header, transactions.as_slice(), Senders::Known(senders.as_slice()));
             let natives = natives_for(chain, job.header.timestamp);
             let lanes = sched::SharedNatives { natives: &natives };
             let mut warm = sched::Warm::new(&parked, &head, job.number, transactions.as_slice(), senders.as_slice());
@@ -1036,13 +1037,13 @@ fn miss_count(backing: &follow::CoilBacking) -> u64 {
     backing.misses[0] + backing.misses[1] + backing.misses[2] + backing.misses[3] + backing.misses[4]
 }
 
-fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chainspec::ChainConfig, state: Overlay<follow::CoilBacking<'a>>, natives: &N, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff, Overlay<follow::CoilBacking<'a>>), Failure> {
-    let transactions = match node::transactions_of(body) {
+fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chainspec::ChainConfig, state: Overlay<follow::CoilBacking<'a>>, natives: &N, header: &ExecHeader, body: node::Body, senders: Senders) -> Result<(BlockReport, evm::StateDiff, Overlay<follow::CoilBacking<'a>>), Failure> {
+    let transactions = match body.transactions() {
         Some(transactions) => transactions,
         None => return Err(Failure::Body),
     };
-    let input = node::block_input(header, transactions.as_slice(), senders);
-    let l1_info = executor::l1_info_from_first_transaction(transactions.as_slice());
+    let input = node::block_input(header, &transactions, senders);
+    let l1_info = executor::l1_info_from_first_transaction(&transactions);
     let mut block = match executor::BlockExecutor::new(chain, state, natives, &input, l1_info) {
         Ok(block) => block,
         Err(error) => return Err(Failure::Execution(executor::BlockError { transaction_index: 0, error })),
@@ -1055,18 +1056,15 @@ fn miss_profiled<'a, N: evm::NativeSet>(profile: &mut MissProfile, chain: &chain
     let mut index = 0usize;
     while index < transactions.len() {
         let before = miss_count(block.base().backing());
-        let known = match input.senders {
-            Some(senders) => Some(&senders[index]),
-            None => None,
-        };
-        if let Err(error) = block.execute(transactions[index], known) {
+        let known = input.senders.get(index);
+        if let Err(error) = block.execute(transactions[index], known.as_ref()) {
             return Err(Failure::Execution(executor::BlockError { transaction_index: index, error }));
         }
         per_tx.push(miss_count(block.base().backing()) - before);
         if let Some(out) = profile.trace.as_mut() {
             let reads = block.base_mut().backing_mut().trace.replace(Vec::new()).unwrap_or_default();
             let (from, to, data) = match types::decode(transactions[index]) {
-                Ok(tx) => (known.copied().unwrap_or(tx.from), tx.to, tx.input().to_vec()),
+                Ok(tx) => (known.unwrap_or(tx.from), tx.to, tx.input().to_vec()),
                 Err(_) => ([0u8; 20], None, Vec::new()),
             };
             let mut line = format!("X\t{}\t{}\t{}\t{}\t{}\t", header.number, index, hex(&from), to.map(|to| hex(&to)).unwrap_or_default(), hex(data.as_slice()));
@@ -1104,7 +1102,7 @@ fn wrong(reason: String) -> Stop {
     Stop::Block(reason)
 }
 
-fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, evm::StateDiff), Stop> {
+fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders) -> Result<(BlockReport, evm::StateDiff), Stop> {
         let unread = std::cell::Cell::new(None);
         let backing = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
         let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(0));
@@ -1868,16 +1866,16 @@ const RELAID_CEILING: usize = 256;
 
 const PREWARM_MIN_TXS: usize = 4;
 
-fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: &[Address]) -> Result<(), String> {
+fn prewarm_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: &[Address]) -> Result<(), String> {
     let began = now_ns();
-    let transactions = match node::transactions_of(body) {
+    let transactions = match body.transactions() {
         Some(transactions) => transactions,
         None => return Ok(()),
     };
     if transactions.len() != senders.len() || transactions.len() < PREWARM_MIN_TXS {
         return Ok(());
     }
-    let warming = follow::prewarm_store(&mut run.store, chain, &run.mirror, &run.hashes, natives, header, transactions.as_slice(), senders, run.prewarm, run.prewarm_rounds).map_err(|error| format!("prewarm {:?}", error))?;
+    let warming = follow::prewarm_store(&mut run.store, chain, &run.mirror, &run.hashes, natives, header, &transactions, senders, run.prewarm, run.prewarm_rounds).map_err(|error| format!("prewarm {:?}", error))?;
     run.prewarm_stats[0] += 1;
     run.prewarm_stats[1] += warming.runs;
     run.prewarm_stats[2] += warming.misses;
@@ -1905,7 +1903,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     line
 }
 
-fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>, layer: Option<&stride::Layer>) -> Result<(BlockReport, evm::StateDiff), Stop> {
+fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders, layer: Option<&stride::Layer>) -> Result<(BlockReport, evm::StateDiff), Stop> {
     let entered = now_ns();
     run.phase = [0u64; 7];
     run.block_work = [0u64; 7];
@@ -1957,11 +1955,11 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
     }
     let (report, diff) = {
         if layer.is_none() && run.parallel == 0 && run.prewarm > 0 {
-            if let Some(senders) = senders {
+            if let Senders::Known(senders) = senders {
                 prewarm_block(run, chain, natives, header, body, senders)?;
             }
         }
-        if layer.is_none() && run.parallel == 0 && run.probe_rounds > 0 && senders.is_some() {
+        if layer.is_none() && run.parallel == 0 && run.probe_rounds > 0 && !matches!(senders, Senders::Unknown) {
             let probe_began = now_ns();
             let mut round = 0u32;
             while round < run.probe_rounds {
@@ -2073,7 +2071,7 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
     Ok((report, diff))
 }
 
-fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), Stop> {
+fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), Stop> {
     let _reading = run.store.read_undisturbed();
     let (report, checked) = coil_check(run, chain, natives, header, hash, body, senders)?;
     let (diff, matched) = match checked {
@@ -2085,7 +2083,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     Ok((report, changes))
 }
 
-fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, Option<(evm::StateDiff, Matched)>), Stop> {
+fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders) -> Result<(BlockReport, Option<(evm::StateDiff, Matched)>), Stop> {
     let entered = now_ns();
     let (report, diff) = coil_execute(run, chain, natives, header, body, senders, None)?;
     if !report.verified() {
@@ -2116,12 +2114,12 @@ struct Matched {
     prebuilt: bool,
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
     let matched = coil_match(run, chain, natives, header, hash, body, senders, diff, parallel_used, entered, sealed, earlier)?;
     coil_store(run, header, hash, matched, earlier)
 }
 
-fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
+fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
     let prebuilt = sealed.is_some();
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
@@ -2709,12 +2707,12 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             parked.wake();
             parked.clear();
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut store, &hashes));
-            let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, body_rlp.as_slice(), Some(block.senders.as_slice()), parallel, 0).expect("parallel exec");
+            let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, node::Body::Encoded(body_rlp.as_slice()), Senders::Known(block.senders.as_slice()), parallel, 0).expect("parallel exec");
             source.into_inner().finish();
             let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::receipt_from_summary).collect();
             (report.gas_used, report.computed_receipts_root, [0u8; 256], Some(0), receipts, diff)
         } else {
-            let input = node::block_input(&exec_header, tx_views.as_slice(), Some(block.senders.as_slice()));
+            let input = node::block_input(&exec_header, tx_views.as_slice(), Senders::Known(block.senders.as_slice()));
             let cache = std::mem::replace(&mut code_cache, node::CodeCache::new(0));
             let overlay = Overlay::with_cache(follow::CoilBacking::new(&mut store, &hashes), cache);
             let (output, mut overlay) = executor::execute_block(chain, overlay, &natives, &input).expect("serial exec");
@@ -3341,7 +3339,7 @@ fn main() {
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
         let parked = std::sync::Arc::clone(&run.parked);
         let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
-        let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 4).clamp(1, 8)).unwrap_or(1);
+        let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 2).clamp(1, 32)).unwrap_or(1);
         let desk = front::Front::new(ends, engine::Recoverer, recoverers);
         let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
         let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone(), outbox, inbox.asked());
@@ -3901,7 +3899,7 @@ fn main() {
             if let Some(svc) = rpc_svc.as_ref() {
                 svc.block_running(true);
             }
-            let committed = coil_run.as_mut().map(|run| coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()));
+            let committed = coil_run.as_mut().map(|run| coil_block(run, chain, &natives, &header, &block.hash, node::Body::Encoded(block.body.as_slice()), Senders::of(senders.as_deref()), rpc_svc.is_some()));
             if let Some(svc) = rpc_svc.as_ref() {
                 svc.block_running(false);
             }
@@ -3916,7 +3914,7 @@ fn main() {
                         halt::stop(&format!("block {} {}", block.number, reason));
                     }
                 },
-                None => match node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref()) {
+                None => match node::process_block(chain, state.take().unwrap(), &natives, &header, &block.hash, node::Body::Encoded(block.body.as_slice()), Senders::of(senders.as_deref())) {
                     Ok((report, next_state)) => Ok((report, next_state, None)),
                     Err(failure) => Err(failure),
                 },

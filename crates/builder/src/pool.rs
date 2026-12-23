@@ -1,4 +1,5 @@
 use keyed::HashMap;
+use std::collections::hash_map::Entry;
 
 use evm::Address;
 use evm::B256;
@@ -31,6 +32,42 @@ pub struct Candidate {
     pub fastlz_size: u32,
     pub arrival: u64,
     pub chain: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket {
+    pub hash: B256,
+    pub sender: Address,
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub max_fee: U256,
+    pub max_priority_fee: U256,
+    pub fee_market: bool,
+    pub chain_id: Option<u64>,
+    pub fastlz_size: u32,
+}
+
+impl Ticket {
+    pub fn of(raw: &[u8], hash: &B256, sender: &Address) -> Result<Ticket, PoolError> {
+        let tx = match types::decode(raw) {
+            Ok(tx) => tx,
+            Err(_) => return Err(PoolError::Malformed),
+        };
+        if tx.is_deposit() || tx.tx_type == TxType::Eip4844 {
+            return Err(PoolError::UnsupportedType);
+        }
+        Ok(Ticket {
+            hash: *hash,
+            sender: *sender,
+            nonce: tx.nonce,
+            gas_limit: tx.gas_limit,
+            max_fee: tx.max_fee_per_gas,
+            max_priority_fee: tx.max_priority_fee_per_gas,
+            fee_market: tx.uses_fee_market(),
+            chain_id: tx.chain_id,
+            fastlz_size: fastlz::flz_compress_len(raw),
+        })
+    }
 }
 
 pub struct Chain {
@@ -180,53 +217,40 @@ impl Pool {
     }
 
     pub fn insert_recovered(&mut self, raw: &[u8], sender: &Address, arrival: u64) -> Result<u32, PoolError> {
-        let tx = match types::decode(raw) {
-            Ok(tx) => tx,
-            Err(_) => return Err(PoolError::Malformed),
-        };
-        if tx.is_deposit() || tx.tx_type == TxType::Eip4844 {
-            return Err(PoolError::UnsupportedType);
-        }
-        let hash = keccak::keccak256(raw);
-        if self.by_hash.contains_key(&hash) {
-            return Err(PoolError::Duplicate);
-        }
+        self.insert_vetted(raw, &Ticket::of(raw, &keccak::keccak256(raw), sender)?, arrival)
+    }
+
+    pub fn insert_vetted(&mut self, raw: &[u8], ticket: &Ticket, arrival: u64) -> Result<u32, PoolError> {
         let id = self.candidates.len() as u32;
-        let chain = match self.chain_of.get(sender) {
-            Some(index) => *index,
-            None => {
-                let index = self.chains.len() as u32;
-                self.chains.push(Chain { sender: *sender, members: Vec::new() });
-                self.chain_of.insert(*sender, index);
-                index
-            }
+        match self.by_hash.entry(ticket.hash) {
+            Entry::Occupied(_) => return Err(PoolError::Duplicate),
+            Entry::Vacant(place) => place.insert(id),
         };
-        let raw_at = self.arena.len();
-        let mut index: usize = 0;
-        while index < raw.len() {
-            self.arena.push(raw[index]);
-            index += 1;
+        let chain = *self.chain_of.entry(ticket.sender).or_insert(self.chains.len() as u32);
+        if chain as usize == self.chains.len() {
+            self.chains.push(Chain { sender: ticket.sender, members: Vec::new() });
         }
+        let raw_at = self.arena.len();
+        self.arena.extend_from_slice(raw);
         self.candidates.push(Candidate {
             raw_at,
             raw_len: raw.len(),
-            hash,
-            sender: *sender,
-            nonce: tx.nonce,
-            gas_limit: tx.gas_limit,
-            max_fee: tx.max_fee_per_gas,
-            max_priority_fee: tx.max_priority_fee_per_gas,
-            fee_market: tx.uses_fee_market(),
-            chain_id: tx.chain_id,
-            fastlz_size: fastlz::flz_compress_len(raw),
+            hash: ticket.hash,
+            sender: ticket.sender,
+            nonce: ticket.nonce,
+            gas_limit: ticket.gas_limit,
+            max_fee: ticket.max_fee,
+            max_priority_fee: ticket.max_priority_fee,
+            fee_market: ticket.fee_market,
+            chain_id: ticket.chain_id,
+            fastlz_size: ticket.fastlz_size,
             arrival,
             chain,
         });
-        self.by_hash.insert(hash, id);
         let members = &mut self.chains[chain as usize].members;
         members.push(id);
         let mut at = members.len() - 1;
-        while at > 0 && self.candidates[members[at - 1] as usize].nonce > tx.nonce {
+        while at > 0 && self.candidates[members[at - 1] as usize].nonce > ticket.nonce {
             members[at] = members[at - 1];
             at -= 1;
         }

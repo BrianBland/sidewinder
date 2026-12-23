@@ -458,7 +458,7 @@ pub fn speculate<D: Database, N: NativeSet>(
     let mut journal = Journal::new(db);
     journal.set_tracing(true);
     let block_gas = context.block.gas_limit;
-    let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true);
+    let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true, None);
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let mut fees: Option<FeeCredits> = None;
     let mut writes: Vec<AccountWrite> = Vec::new();

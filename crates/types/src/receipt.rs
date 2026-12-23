@@ -113,6 +113,20 @@ pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>) {
     deps::put_list(out, payload.as_slice());
 }
 
+const NO_LOGS: usize = 256;
+
+pub fn encode_transfer_receipt(type_byte: u8, cumulative_gas_used: u64, out: &mut Vec<u8>) {
+    if type_byte != 0 {
+        out.push(type_byte);
+    }
+    deps::put_list_header(out, 1 + deps::u64_len(cumulative_gas_used) + 3 + NO_LOGS + 1);
+    out.push(1);
+    deps::put_u64(out, cumulative_gas_used);
+    out.extend_from_slice(&[0xb9, 1, 0]);
+    out.extend_from_slice(&[0u8; NO_LOGS]);
+    out.push(0xc0);
+}
+
 impl<'a> Receipt<'a> {
     pub fn bloom(&self) -> [u8; 256] {
         logs_bloom(self.logs)

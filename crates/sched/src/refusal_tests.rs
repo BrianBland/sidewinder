@@ -7,6 +7,7 @@ use evm::KECCAK_EMPTY;
 use executor::BlockError;
 use executor::BlockInput;
 use executor::BlockOutput;
+use executor::Senders;
 use executor::TxError;
 use u256::U256;
 
@@ -138,7 +139,7 @@ fn blocks_with_invalid_transactions_are_refused_at_the_same_place_however_they_w
         let block = wild_block(seed);
         let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
         let mut input = block_input(&BLOCKS[1], transactions.as_slice());
-        input.senders = Some(block.senders.as_slice());
+        input.senders = Senders::Known(block.senders.as_slice());
         input.gas_limit = block.gas_limit;
         let config = &chainspec::BASE_MAINNET;
         let serial = outcome(executor::execute_block(config, ReaderDb::new(&block.state), &natives, &input).map(|(output, _)| output));

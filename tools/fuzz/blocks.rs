@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use evm::{AccountInfo, Address, B256, KECCAK_EMPTY};
-use executor::{BlockInput, BlockOutput};
+use executor::{BlockInput, BlockOutput, Senders};
 use fuzz_engine::Digest;
 use keyed::HashMap;
 use u256::U256;
@@ -212,7 +212,7 @@ impl Scene {
             parent_hash: [7; 32],
             parent_beacon_block_root: Some([8; 32]),
             transactions,
-            senders: Some(&self.senders),
+            senders: Senders::Known(&self.senders),
         }
     }
 

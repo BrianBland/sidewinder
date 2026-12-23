@@ -8,6 +8,7 @@ use evm::KECCAK_EMPTY;
 use l1fee::Tariff;
 use u256::U256;
 
+use crate::roll::Prepared;
 use crate::simulate::TRANSFER_GAS;
 use crate::speculative::AccountWrite;
 use crate::speculative::Changes;
@@ -88,8 +89,12 @@ impl Lane {
         da_left: u64,
         raw: &[u8],
         sender: &Address,
+        prepared: Option<&Prepared>,
     ) -> Option<Ferried> {
-        let tx = types::transfer_of(raw)?;
+        let tx = match prepared.and_then(|prepared| prepared.transfer) {
+            Some(transfer) => transfer,
+            None => types::transfer_of(raw)?,
+        };
         let fare = (*self.fare.get_or_insert_with(|| fare_of(context)))?;
         let priced = tx.max_fee < PRICE_LIMIT && tx.max_tip <= tx.max_fee && tx.max_fee >= fare.base_fee;
         if tx.gas_limit != TRANSFER_GAS || gas_left < TRANSFER_GAS || !priced || tx.value == 0 || tx.to == *sender || self.trips == 1 << 24 {
@@ -98,7 +103,7 @@ impl Lane {
         if tx.chain_id.is_some_and(|id| id != context.chain_id) || context.precompiles.contains(&tx.to) || natives.contains(&tx.to) {
             return None;
         }
-        let toll = fare.tariff.toll(raw);
+        let toll = fare.tariff.toll(prepared.map_or_else(|| l1fee::fastlz_size(raw), |prepared| prepared.size));
         if toll.da_footprint > da_left {
             return None;
         }

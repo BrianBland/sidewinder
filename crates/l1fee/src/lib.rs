@@ -21,6 +21,7 @@ pub use crate::fee::PRE_REGOLITH_SIGNATURE_BYTES;
 pub use crate::fee::STANDARD_TOKEN_COST;
 pub use crate::fee::da_footprint;
 pub use crate::fee::da_footprint_from_fastlz_size;
+pub use crate::fee::fastlz_size;
 pub use crate::fee::data_gas;
 pub use crate::fee::data_gas_from_fastlz_size;
 pub use crate::fee::is_fee_exempt;

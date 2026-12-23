@@ -50,6 +50,14 @@ pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     rlp::encode_bytes(out, bytes);
 }
 
+pub fn bytes_len(bytes: &[u8]) -> usize {
+    rlp::encoded_len_bytes(bytes)
+}
+
+pub fn u64_len(value: u64) -> usize {
+    rlp::encoded_len_u64(value)
+}
+
 pub fn put_u64(out: &mut Vec<u8>, value: u64) {
     rlp::encode_u64(out, value);
 }

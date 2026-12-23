@@ -6,6 +6,7 @@ use crate::vectors::CODES;
 use crate::vectors::NO_CODE;
 use crate::BlockExecutor;
 use crate::BlockInput;
+use crate::Senders;
 use crate::BlockOutput;
 use crate::TxError;
 use evm::Address;
@@ -239,7 +240,7 @@ fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]) -> BlockI
         parent_hash: hash(vector.parent_hash),
         parent_beacon_block_root: Some(hash(vector.parent_beacon_block_root)),
         transactions,
-        senders: None,
+        senders: Senders::Unknown,
     }
 }
 
@@ -384,7 +385,7 @@ fn bare_block_at(timestamp: u64, number: u64) -> BlockInput<'static> {
         parent_hash: [1u8; 32],
         parent_beacon_block_root: None,
         transactions: &[],
-        senders: None,
+        senders: Senders::Unknown,
     }
 }
 
@@ -595,8 +596,11 @@ fn transfers_in_the_short_lane_end_as_in_the_general_path() {
                     _ => panic!("one path refused what the other took"),
                 }
             } else {
-                let ours = quick.execute(&raw, Some(&sender));
-                assert_eq!(ours, plain.perform(&raw, Some(&sender), None));
+                let foreseen = quick.gas_used() + if dice.below(5) == 0 { 20_000 } else { 21_000 };
+                let roll = crate::Roll::new(types::Bundle::gather([raw.as_slice()]), foreseen);
+                let prepared = if dice.below(4) == 0 { None } else { Some(roll.prepared(0)) };
+                let ours = quick.execute_prepared(&raw, Some(&sender), prepared);
+                assert_eq!(ours, plain.perform(&raw, Some(&sender), None, None));
                 *nonces.get_mut(&sender).unwrap() += ours.is_ok() as u64;
                 refused += ours.is_err() as usize;
             }
@@ -618,4 +622,82 @@ fn transfers_in_the_short_lane_end_as_in_the_general_path() {
         assert_eq!(ours.state.destroyed, theirs.state.destroyed);
     }
     assert!(short > 1500 && refused > 200, "{} {}", short, refused);
+}
+
+#[test]
+fn a_roll_foresees_the_receipts_of_the_transfers_that_end_a_block() {
+    let mut dice = Dice(0x5eed_0f_0a_11);
+    for count in [0usize, 1, 5, 64, 65, 130, 400] {
+        for busy in [0, count / 3, count.saturating_sub(1), count] {
+            let mut raws: Vec<Vec<u8>> = Vec::new();
+            let mut kinds: Vec<u8> = Vec::new();
+            for index in 0..count {
+                let kind = dice.below(3) as u8;
+                let gas = if index + 1 == busy { 21_001 } else { 21_000 };
+                raws.push(body_of(&Sent { kind, chain: 8453, nonce: index as u64, tip: 1, cap: 1 << 20, gas, to: [7; 20], value: 5, data: false }));
+                kinds.push(kind);
+            }
+            let gas_used = 1_000_000 + 21_000 * count as u64;
+            let roll = crate::Roll::new(types::Bundle::gather(raws.iter().map(|raw| raw.as_slice())), gas_used);
+            assert_eq!(roll.busy_end(), busy);
+            for index in 0..count {
+                let cumulative = 1_000_000 + 21_000 * (index as u64 + 1);
+                let mut receipt: Vec<u8> = Vec::new();
+                types::encode_transfer_receipt(kinds[index], cumulative, &mut receipt);
+                let foreseen = (index >= busy).then(|| (cumulative, types::ordered_leaves(&[receipt.as_slice()])[0]));
+                assert_eq!(roll.prepared(index).leaf, foreseen, "{} of {}", index, count);
+            }
+        }
+    }
+}
+
+#[test]
+fn senders_that_arrive_during_the_block_leave_the_same_block() {
+    for vector in BLOCKS {
+        for (spoiled, helpers) in [(None, 0), (None, 1), (None, 3), (Some(vector.senders.len() - 1), 2)] {
+            let mut raws = raw_transactions(vector);
+            if let Some(at) = spoiled {
+                let last = raws[at].len() - 1;
+                raws[at][last - 20] ^= 0x40;
+            }
+            let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut bytes: Vec<u8> = vec![0xaa; 5];
+            for raw in raws.iter() {
+                ranges.push((bytes.len(), bytes.len() + raw.len()));
+                bytes.extend_from_slice(raw);
+            }
+            let roll = crate::Roll::new(types::Bundle::new(std::sync::Arc::new(bytes), ranges), vector.gas_used);
+            let whole = crate::execute_block(&chainspec::BASE_MAINNET, prestate(vector), &NoNatives, &block_input(vector, &transactions));
+            let arriving = std::thread::scope(|scope| {
+                for _ in 0..helpers {
+                    scope.spawn(|| roll.work());
+                }
+                assert_eq!(types::ordered_trie_root_over(transactions.as_slice(), roll.leaves().as_slice()), types::ordered_trie_root(transactions.as_slice()));
+                let mut input = block_input(vector, &transactions);
+                input.senders = Senders::Arriving(&roll);
+                crate::execute_block(&chainspec::BASE_MAINNET, prestate(vector), &NoNatives, &input)
+            });
+            match (whole, arriving) {
+                (Ok((whole, _)), Ok((arriving, _))) => {
+                    assert!(spoiled.is_none());
+                    assert_eq!((whole.receipts_root, whole.gas_used), (arriving.receipts_root, arriving.gas_used));
+                    assert_eq!(whole.gas_used, vector.gas_used);
+                    let written = |output: &BlockOutput| -> Vec<(Address, U256, u64, Vec<(U256, U256)>)> { output.state.accounts.iter().map(|account| (account.address, account.info.balance, account.info.nonce, account.storage.clone())).collect() };
+                    assert!(written(&whole) == written(&arriving));
+                }
+                (Err(whole), Err(arriving)) => {
+                    assert_eq!((whole.transaction_index, whole.error), (arriving.transaction_index, arriving.error));
+                    assert_eq!(Some(whole.transaction_index), spoiled);
+                }
+                _ => panic!("one of the two refused the block"),
+            }
+            for (index, raw) in raws.iter().enumerate() {
+                assert_eq!(roll.hash(index), keccak::keccak256(raw));
+                if spoiled != Some(index) {
+                    assert_eq!(roll.sender(index), Some(address(vector.senders[index])));
+                }
+            }
+        }
+    }
 }
