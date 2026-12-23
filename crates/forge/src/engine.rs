@@ -731,7 +731,7 @@ impl Engine {
         self.arena.cell(cells + cell as usize * 8).load(Ordering::Relaxed) != self.stubs.miss
     }
 
-    #[cfg(all(test, not(feature = "rattle")))]
+    #[cfg(test)]
     pub fn rest_all(&self) {
         let mut shop = self.shop.lock().unwrap();
         for _ in 0..GROUPS {

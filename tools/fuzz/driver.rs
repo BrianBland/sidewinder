@@ -7,7 +7,7 @@ mod l1_vectors;
 mod network;
 mod serve;
 
-use forge::{Compiled, Engine};
+use forge::{Compiled, Engine, Lent};
 use fuzz_engine::{Meter, Shape, Target};
 
 #[global_allocator]

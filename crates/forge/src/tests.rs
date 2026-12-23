@@ -12,7 +12,7 @@ use jit::{Joints, Plan, Scratch};
 
 use crate::engine::FACTS;
 use crate::weave::{agree, contest, contest_by, perform, scene, world, Dice, Scene};
-use crate::{Compiled, Engine, Forge, Tally};
+use crate::{Compiled, Engine, Forge, Lent, Tally};
 
 fn engine(threshold: u16) -> &'static Engine {
     Box::leak(Box::new(Engine::new(192 << 20, threshold).unwrap()))
@@ -246,7 +246,7 @@ impl NativeSet for Forgetful {
 
 #[test]
 fn losing_a_handle_between_check_and_entry_changes_nothing() {
-    let natives = Forgetful(Compiled { inner: NoNatives, engine: Some(engine(1)) });
+    let natives = Forgetful(Compiled { inner: NoNatives, engine: Some(Lent(engine(1))) });
     for seed in 0..200u64 {
         let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
         for limit in scene.limits.iter() {
@@ -264,7 +264,7 @@ fn frozen(db: &InMemoryDb) -> Vec<(B256, FrozenCode)> {
 #[test]
 fn threads_meeting_a_code_object_for_the_first_time_agree() {
     const LANES: usize = 6;
-    let natives = Compiled { inner: NoNatives, engine: Some(engine(2)) };
+    let natives = Compiled { inner: NoNatives, engine: Some(Lent(engine(2))) };
     let scenes: Vec<Scene> = (0..24u64).map(|seed| scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)))).collect();
     let expected: Vec<String> = scenes
         .iter()

@@ -5,18 +5,10 @@ mod helpers;
 mod probe;
 mod swap;
 
-#[cfg(all(test, not(feature = "rattle")))]
+#[cfg(test)]
 mod tests;
-#[cfg(all(test, not(feature = "rattle")))]
+#[cfg(test)]
 mod weave;
-
-#[cfg(all(test, feature = "rattle"))]
-mod absent {
-    #[test]
-    fn the_engine_is_unavailable() {
-        assert!(crate::Engine::new(1 << 20, 1).is_none());
-    }
-}
 
 pub use engine::{Engine, Tally};
 pub use swap::Forge;
@@ -28,7 +20,19 @@ use evm::{
 };
 
 #[derive(Clone, Copy)]
-pub struct Compiled<N, E = &'static Engine> {
+pub struct Lent<'a>(pub &'a Engine);
+
+impl Deref for Lent<'_> {
+    type Target = Engine;
+
+    #[inline]
+    fn deref(&self) -> &Engine {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Compiled<N, E = Lent<'static>> {
     pub inner: N,
     pub engine: Option<E>,
 }

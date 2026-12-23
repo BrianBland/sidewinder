@@ -3,7 +3,7 @@ use std::ops::Deref;
 use evm::{Address, BlockEnv, Database, Env, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NativeSet, NoNatives, Spec, TxEnv};
 use u256::U256;
 
-use crate::{Compiled, Engine};
+use crate::{Compiled, Engine, Lent};
 
 pub trait Choice {
     fn pick(&mut self, below: u32) -> u32;
@@ -822,7 +822,7 @@ pub fn loop_limits<C: Choice>(source: &mut C) -> Scene {
 }
 
 pub fn contest(scene: &Scene, engine: &Engine) -> Result<u64, String> {
-    contest_by(scene, || engine)
+    contest_by(scene, || Lent(engine))
 }
 
 pub fn contest_by<E: Deref<Target = Engine>>(scene: &Scene, engine: impl Fn() -> E) -> Result<u64, String> {
