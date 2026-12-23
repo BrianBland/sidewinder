@@ -261,6 +261,7 @@ macro_rules! place {
     };
 }
 
+#[inline(never)]
 fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<u64> {
     let current = (memory.len() - base) as u64;
     let new_words = (end + 31) / 32;
@@ -272,7 +273,7 @@ fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<
     Some(gas - cost)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)> {
     if len.is_zero() {
         return Some((base, 0, gas));
