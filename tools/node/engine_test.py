@@ -1,8 +1,11 @@
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import random
+import re
 import shutil
 import signal
 import socket
@@ -11,7 +14,6 @@ import sys
 import tempfile
 import time
 import unittest
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ws_test import node_binary, rlp_bytes, rlp_list, rlp_uint
@@ -19,10 +21,12 @@ from ws_test import node_binary, rlp_bytes, rlp_list, rlp_uint
 SECRET = bytes(range(32))
 ZERO = "0x" + "00" * 32
 KEEPER = "cc" * 20
+LOGGER = "dd" * 20
 SENDER = "10" * 20
 INFO_SENDER = "deaddeaddeaddeaddeaddeaddeaddeaddead0001"
 INFO_TARGET = "4200000000000000000000000000000000000015"
 KEEPS_WORD_AT_WORD = "602035" + "5f35" + "55" + "43" + "6080" + "55"
+LOGS_AND_READS = "36604014601c575f35545f5243602052600143034060405260605ff35b5f35602035805f5281554360205fa200"
 
 
 def deposit(source, sender, to, mint, data):
@@ -42,17 +46,25 @@ def keep(slot, value):
     return deposit(hashlib.sha256(data).digest(), SENDER, KEEPER, 1000, data)
 
 
-def write_genesis(path):
+def record(slot, value, tag=0):
+    data = slot.to_bytes(32, "big") + value.to_bytes(32, "big")
+    return deposit(hashlib.sha256(b"log" + tag.to_bytes(8, "big") + data).digest(), SENDER, LOGGER, 500, data)
+
+
+def write_genesis(path, chain_id=13371337, timestamp=1_750_000_000):
     forks = ["homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "muirGlacier", "berlin", "london", "arrowGlacier", "grayGlacier", "mergeNetsplit", "bedrock"]
     times = ["shanghai", "cancun", "prague", "regolith", "canyon", "ecotone", "fjord", "granite", "holocene", "isthmus", "jovian"]
-    config = {"chainId": 13371337, "terminalTotalDifficulty": 1, "depositContractAddress": "0x" + "00" * 20}
+    config = {"chainId": chain_id, "terminalTotalDifficulty": 1, "depositContractAddress": "0x" + "00" * 20}
     config.update({fork + "Block": 0 for fork in forks})
     config.update({fork + "Time": 0 for fork in times})
     config["optimism"] = {"eip1559Elasticity": 1, "eip1559Denominator": 50, "eip1559DenominatorCanyon": 50}
     genesis = {
-        "config": config, "nonce": "0x0", "timestamp": hex(1_750_000_000), "extraData": "0x0100000032000000010000000000000000",
+        "config": config, "nonce": "0x0", "timestamp": hex(timestamp), "extraData": "0x0100000032000000010000000000000000",
         "gasLimit": hex(60_000_000), "difficulty": "0x0", "mixHash": ZERO, "coinbase": "0x4200000000000000000000000000000000000011",
-        "alloc": {KEEPER: {"balance": "0x0", "code": "0x" + KEEPS_WORD_AT_WORD}},
+        "alloc": {
+            KEEPER: {"balance": "0x0", "code": "0x" + KEEPS_WORD_AT_WORD},
+            LOGGER: {"balance": "0x0", "code": "0x" + LOGS_AND_READS},
+        },
         "number": "0x0", "gasUsed": "0x0", "parentHash": ZERO, "baseFeePerGas": "0x1", "excessBlobGas": "0x0", "blobGasUsed": "0x0",
     }
     with open(path, "w") as out:
@@ -66,25 +78,30 @@ def free_port():
 
 
 class Node:
-    def __init__(self, binary, directory, name, extra=()):
-        self.binary, self.directory, self.name, self.extra = binary, directory, name, list(extra)
+    def __init__(self, binary, directory, name, extra=(), genesis="genesis.json"):
+        self.binary, self.directory, self.name, self.extra, self.genesis = binary, directory, name, list(extra), genesis
+        self.mark = 0
+        self.links = {}
         self.start()
 
+    def command(self, engine_port, http_port, genesis=None, extra=None):
+        return [
+            self.binary, "--genesis", os.path.join(self.directory, genesis or self.genesis), "--datadir", os.path.join(self.directory, self.name),
+            "--block-time", "2", "--engine-port", str(engine_port), "--http-port", str(http_port), "--engine-jwt", os.path.join(self.directory, "jwt"),
+            "--pool-mb", "64", "--arena-gb", "1", "--duration-ms", "600000",
+        ] + (self.extra if extra is None else list(extra))
+
     def start(self):
+        self.close_links()
         self.engine, self.http = free_port(), free_port()
         self.log_path = os.path.join(self.directory, self.name + ".log")
         self.log = open(self.log_path, "a")
-        mark = os.path.getsize(self.log_path)
-        self.process = subprocess.Popen([
-            self.binary, "--genesis", os.path.join(self.directory, "genesis.json"), "--datadir", os.path.join(self.directory, self.name),
-            "--block-time", "2", "--engine-port", str(self.engine), "--http-port", str(self.http), "--engine-jwt", os.path.join(self.directory, "jwt"),
-            "--pool-mb", "64", "--arena-gb", "1", "--duration-ms", "600000",
-        ] + self.extra, stdout=self.log, stderr=subprocess.STDOUT)
+        self.mark = os.path.getsize(self.log_path)
+        self.process = subprocess.Popen(self.command(self.engine, self.http), stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 60
+        text = ""
         while time.time() < deadline:
-            with open(self.log_path) as log:
-                log.seek(mark)
-                text = log.read()
+            text = self.since_start()
             if "engine\tlistening=%d" % self.engine in text:
                 return
             if self.process.poll() is not None:
@@ -93,11 +110,33 @@ class Node:
         self.stop()
         raise RuntimeError("%s did not start:\n%s" % (self.name, text))
 
+    def close_links(self):
+        for link in self.links.values():
+            link.close()
+        self.links.clear()
+
+    def since_start(self):
+        with open(self.log_path, errors="replace") as log:
+            log.seek(self.mark)
+            return log.read()
+
     def stop(self, how=signal.SIGTERM):
+        self.close_links()
         if self.process.poll() is None:
             self.process.send_signal(how)
             self.process.wait(timeout=60)
         self.log.close()
+
+    def wait_log(self, pattern, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = re.search(pattern, self.since_start(), re.M)
+            if found:
+                return found
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.02)
+        raise AssertionError("no %r in %s log:\n%s" % (pattern, self.name, self.since_start()[-2000:]))
 
     def token(self):
         text = lambda data: base64.urlsafe_b64encode(data).rstrip(b"=")
@@ -105,12 +144,27 @@ class Node:
         return (signed + b"." + text(hmac.new(SECRET, signed, hashlib.sha256).digest())).decode()
 
     def post(self, port, body):
+        payload = json.dumps(body).encode()
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.token()}
-        with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/" % port, data=json.dumps(body).encode(), headers=headers), timeout=30) as reply:
-            return json.loads(reply.read())
+        for attempt in range(2):
+            link = self.links.get(port)
+            if link is None:
+                link = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                self.links[port] = link
+            try:
+                link.request("POST", "/", payload, headers)
+                return json.loads(link.getresponse().read())
+            except (http.client.HTTPException, OSError):
+                link.close()
+                self.links.pop(port, None)
+                if attempt == 1:
+                    raise
 
-    def call(self, method, *params):
-        reply = self.post(self.engine, {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)})
+    def raw_call(self, method, *params, public=False):
+        return self.post(self.http if public else self.engine, {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)})
+
+    def call(self, method, *params, public=False):
+        reply = self.raw_call(method, *params, public=public)
         if "error" in reply:
             raise RuntimeError("%s: %s" % (method, reply["error"]))
         return reply["result"]
@@ -121,8 +175,8 @@ class Node:
     def forkchoice(self, head, attributes=None, settled=ZERO):
         return self.call("engine_forkchoiceUpdatedV3", {"headBlockHash": head, "safeBlockHash": settled, "finalizedBlockHash": settled}, attributes)
 
-    def slot(self, slot):
-        return int(self.call("eth_getStorageAt", "0x" + KEEPER, hex(slot), "latest"), 16)
+    def slot(self, slot, contract=KEEPER, tag="latest"):
+        return int(self.call("eth_getStorageAt", "0x" + contract, hex(slot), tag), 16)
 
     def head(self):
         return self.call("eth_getBlockByNumber", "latest", False)
@@ -152,29 +206,83 @@ class EngineEndToEnd(unittest.TestCase):
         self.nodes.append(node)
         return node
 
-    def build(self, parent, timestamp, number, words):
-        attributes = {
+    def attributes(self, timestamp, number, words, logged=()):
+        txs = [l1_info(number)] + [keep(*word) for word in words] + [record(slot, value, number * 100 + at) for at, (slot, value) in enumerate(logged)]
+        return {
             "timestamp": hex(timestamp), "prevRandao": ZERO, "suggestedFeeRecipient": "0x4200000000000000000000000000000000000011",
-            "withdrawals": [], "parentBeaconBlockRoot": ZERO, "transactions": [l1_info(number)] + [keep(*word) for word in words],
+            "withdrawals": [], "parentBeaconBlockRoot": ZERO, "transactions": txs,
             "noTxPool": True, "gasLimit": hex(60_000_000), "eip1559Params": "0x0000003200000001", "minBaseFee": "0x0",
         }
-        answer = self.builder.forkchoice(parent, attributes)
+
+    def build_on(self, node, parent, timestamp, number, words, logged=(), commit=True):
+        attributes = self.attributes(timestamp, number, words, logged)
+        answer = node.forkchoice(parent, attributes)
         self.assertEqual(answer["payloadStatus"]["status"], "VALID")
-        envelope = self.builder.call("engine_getPayloadV4", answer["payloadId"])
-        self.assertEqual(len(envelope["executionPayload"]["transactions"]), 1 + len(words))
-        self.assertEqual(self.builder.new_payload(envelope), "VALID")
+        envelope = node.call("engine_getPayloadV4", answer["payloadId"])
+        self.assertEqual(len(envelope["executionPayload"]["transactions"]), 1 + len(words) + len(logged))
+        if commit:
+            self.assertEqual(node.new_payload(envelope), "VALID")
         return envelope
 
-    def chain(self, count, start=1):
+    def build(self, parent, timestamp, number, words, logged=()):
+        return self.build_on(self.builder, parent, timestamp, number, words, logged)
+
+    def chain(self, count, start=1, with_logs=False):
         out, parent, timestamp = [], self.genesis["hash"], int(self.genesis["timestamp"], 16)
         for number in range(1, count + 1):
-            envelope = self.build(parent, timestamp + 2 * number, number, [(number % 5, start + number), (100 + number, 7)])
+            logged = [(number % 4, number * 17 + start)] if with_logs else ()
+            envelope = self.build(parent, timestamp + 2 * number, number, [(number % 5, start + number), (100 + number, 7)], logged)
             out.append(envelope)
             parent = envelope["executionPayload"]["blockHash"]
         return out
 
     def hash(self, envelope):
         return envelope["executionPayload"]["blockHash"]
+
+    def compare_rpc(self, node, oracle, upto, allow_history_holes=False, check_past_state=True):
+        self.assertEqual(node.call("eth_blockNumber"), hex(upto))
+        self.assertEqual(node.call("eth_blockNumber", public=True), hex(upto))
+        self.assertEqual(node.head(), oracle.head())
+        held_blocks = []
+        for number in range(0, upto + 1):
+            tag = hex(number)
+            for full in (False, True):
+                got = node.raw_call("eth_getBlockByNumber", tag, full, public=(number % 2 == 0))
+                want = oracle.raw_call("eth_getBlockByNumber", tag, full)
+                if allow_history_holes and got.get("error", {}).get("code") == 4444:
+                    continue
+                self.assertEqual(got, want, ("block", number, full))
+            receipts = node.raw_call("eth_getBlockReceipts", tag)
+            want_receipts = oracle.raw_call("eth_getBlockReceipts", tag)
+            if allow_history_holes and receipts.get("error", {}).get("code") == 4444:
+                continue
+            self.assertEqual(receipts, want_receipts, ("receipts", number))
+            held_blocks.append(number)
+            block = want_receipts["result"]
+            if block:
+                tx_hash = block[-1]["transactionHash"]
+                self.assertEqual(node.call("eth_getTransactionReceipt", tx_hash), oracle.call("eth_getTransactionReceipt", tx_hash))
+                self.assertEqual(node.call("eth_getTransactionByHash", tx_hash), oracle.call("eth_getTransactionByHash", tx_hash))
+                block_hash = block[-1]["blockHash"]
+                self.assertEqual(node.call("eth_getBlockByHash", block_hash, False), oracle.call("eth_getBlockByHash", block_hash, False))
+        if not allow_history_holes:
+            self.assertEqual(held_blocks, list(range(0, upto + 1)))
+        if held_blocks and len(held_blocks) == upto + 1 and upto >= 2:
+            self.assertEqual(node.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}), oracle.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}))
+            self.assertEqual(node.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]), oracle.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]))
+        tags = ["latest"] + ([hex(n) for n in held_blocks] if check_past_state else [])
+        for tag in tags:
+            for contract in (KEEPER, LOGGER):
+                self.assertEqual(node.call("eth_getBalance", "0x" + contract, tag), oracle.call("eth_getBalance", "0x" + contract, tag), (contract, tag))
+                self.assertEqual(node.call("eth_getTransactionCount", "0x" + contract, tag), oracle.call("eth_getTransactionCount", "0x" + contract, tag), (contract, tag))
+                self.assertEqual(node.call("eth_getCode", "0x" + contract, tag), oracle.call("eth_getCode", "0x" + contract, tag), (contract, tag))
+            for slot in (0, 1, 2, 3, 4, 0x80):
+                self.assertEqual(node.call("eth_getStorageAt", "0x" + KEEPER, hex(slot), tag), oracle.call("eth_getStorageAt", "0x" + KEEPER, hex(slot), tag), ("keeper", slot, tag))
+            for slot in (0, 1, 2, 3):
+                self.assertEqual(node.call("eth_getStorageAt", "0x" + LOGGER, hex(slot), tag), oracle.call("eth_getStorageAt", "0x" + LOGGER, hex(slot), tag), ("logger", slot, tag))
+                call = {"to": "0x" + LOGGER, "data": "0x" + slot.to_bytes(32, "big").hex()}
+                self.assertEqual(node.call("eth_call", call, tag), oracle.call("eth_call", call, tag), ("call", slot, tag))
+                self.assertEqual(node.call("eth_estimateGas", call, tag), oracle.call("eth_estimateGas", call, tag), ("estimate", slot, tag))
 
     def test_every_call_after_the_answer_sees_the_block(self):
         validators = [self.node("serial"), self.node("parallel", "--parallel", "4", "--jit", "1", "--jit-mb", "64")]
@@ -213,10 +321,216 @@ class EngineEndToEnd(unittest.TestCase):
         for upto in range(1, 9):
             for envelope in blocks[int(validator.head()["number"], 16):upto]:
                 self.assertEqual(validator.new_payload(envelope), "VALID")
-            validator.stop(signal.SIGKILL if upto % 2 == 1 else signal.SIGTERM)
+            clean = upto % 2 == 0
+            validator.stop(signal.SIGTERM if clean else signal.SIGKILL)
             validator.start()
             head = validator.head()
-            self.assertEqual(head["hash"], hashes[int(head["number"], 16)])
+            number = int(head["number"], 16)
+            self.assertEqual(head["hash"], hashes[number])
+            if clean:
+                self.assertEqual(number, upto)
+
+    def test_clean_stop_resumes_head_history_and_older_state(self):
+        blocks = self.chain(16, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator")
+        for envelope in blocks[:10]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.assertEqual(validator.forkchoice(hashes[10], settled=hashes[8])["payloadStatus"]["status"], "VALID")
+        validator.stop(signal.SIGTERM)
+        self.assertIn("F\tengine\tdone", validator.since_start())
+        validator.start()
+        self.assertIn("resumed\ttrue\tunwound\t0", validator.since_start())
+        self.assertEqual(int(validator.head()["number"], 16), 10)
+        self.assertEqual(validator.head()["hash"], hashes[10])
+        self.assertEqual(validator.forkchoice(hashes[10], settled=hashes[8])["payloadStatus"]["status"], "VALID")
+        self.assertEqual(validator.new_payload(blocks[9]), "VALID")
+        self.assertEqual(validator.new_payload(blocks[4]), "VALID")
+        timestamp = int(self.genesis["timestamp"], 16)
+        built = self.build_on(validator, hashes[10], timestamp + 22, 11, [(11 % 5, 12), (111, 7)], [(11 % 4, 11 * 17 + 1)], commit=False)
+        self.assertEqual(built["executionPayload"]["blockHash"], hashes[11])
+        self.assertEqual(built["executionPayload"]["stateRoot"], blocks[10]["executionPayload"]["stateRoot"])
+        self.assertEqual(built["executionPayload"]["receiptsRoot"], blocks[10]["executionPayload"]["receiptsRoot"])
+        for envelope in blocks[10:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 16)
+
+    def test_clean_stop_resumes_without_disk_history(self):
+        blocks = self.chain(12, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--rpc-history-gb", "0", "--state-history-gb", "0")
+        for envelope in blocks[:8]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        validator.stop(signal.SIGTERM)
+        validator.start()
+        self.assertEqual(int(validator.head()["number"], 16), 8)
+        self.assertEqual(validator.head()["hash"], hashes[8])
+        for envelope in blocks[8:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.assertEqual(validator.head()["hash"], hashes[12])
+        self.assertEqual(validator.slot(12 % 5), 13)
+        self.assertEqual(validator.slot(0x80), 12)
+        self.assertEqual(validator.slot(12 % 4, LOGGER), 12 * 17 + 1)
+
+    def test_killed_at_any_moment(self):
+        blocks = self.chain(32, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--persist-every", "4")
+        dice = random.Random(6)
+        persisted = 0
+        resumed_nonzero = False
+        unwound_seen = False
+        for target in (7, 13, 21, 27):
+            current = int(validator.head()["number"], 16)
+            for envelope in blocks[current:target]:
+                self.assertEqual(validator.new_payload(envelope), "VALID")
+                if dice.random() < 0.35:
+                    time.sleep(0.03)
+            if target == 13:
+                validator.wait_log(r"I\tpersist_done\tblock=(?:8|12)\b")
+            done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
+            if done:
+                persisted = max(persisted, max(done))
+            validator.stop(signal.SIGKILL)
+            validator.start()
+            head = validator.head()
+            number = int(head["number"], 16)
+            self.assertEqual(head["hash"], hashes[number])
+            self.assertGreaterEqual(number, persisted)
+            resumed_nonzero = resumed_nonzero or number > 0
+            opened = re.search(r"I\tcoil\thead\t(\d+)\troots_block\t(\d+)\tresumed\t(\w+)\tunwound\t(\d+)", validator.since_start())
+            self.assertIsNotNone(opened)
+            self.assertEqual(int(opened.group(1)), number)
+            self.assertEqual(int(opened.group(2)), number)
+            unwound_seen = unwound_seen or int(opened.group(4)) > 0
+            self.assertEqual(validator.forkchoice(hashes[number])["payloadStatus"]["status"], "VALID")
+        self.assertTrue(resumed_nonzero)
+        self.assertTrue(unwound_seen)
+        current = int(validator.head()["number"], 16)
+        for envelope in blocks[current:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 32, allow_history_holes=True)
+
+    def test_killed_during_build(self):
+        blocks = self.chain(16, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--persist-every", "4")
+        for envelope in blocks[:8]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        timestamp = int(self.genesis["timestamp"], 16)
+        for wait_for_seal in (False, True):
+            current = int(validator.head()["number"], 16)
+            for envelope in blocks[current:10]:
+                self.assertEqual(validator.new_payload(envelope), "VALID")
+            attributes = self.attributes(timestamp + 22, 11, [(11 % 5, 12), (111, 7)], [(11 % 4, 11 * 17 + 1)])
+            answer = validator.forkchoice(hashes[10], attributes)
+            self.assertEqual(answer["payloadStatus"]["status"], "VALID")
+            if wait_for_seal:
+                validator.wait_log(r"E\tbuild\t11\t")
+            validator.stop(signal.SIGKILL)
+            validator.start()
+            head = validator.head()
+            number = int(head["number"], 16)
+            self.assertEqual(number, 8)
+            self.assertEqual(head["hash"], hashes[8])
+        for envelope in blocks[8:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 16, allow_history_holes=True)
+
+    def test_killed_between_new_payload_and_commit(self):
+        blocks = self.chain(16, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--persist-every", "4")
+        for envelope in blocks[:8]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        for upto in (9, 10, 11, 12):
+            current = int(validator.head()["number"], 16)
+            for envelope in blocks[current:upto]:
+                self.assertEqual(validator.new_payload(envelope), "VALID")
+            validator.stop(signal.SIGKILL)
+            validator.start()
+            head = validator.head()
+            number = int(head["number"], 16)
+            self.assertEqual(head["hash"], hashes[number])
+            self.assertGreaterEqual(number, 8)
+            self.assertLessEqual(number, upto)
+        current = int(validator.head()["number"], 16)
+        for envelope in blocks[current:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 16, allow_history_holes=True)
+
+    def test_killed_during_checkpoint(self):
+        blocks = self.chain(24, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--checkpoint-pages", "1", "--checkpoint-pace-mb-s", "1", "--persist-every", "4")
+        persisted = 0
+        for target in (6, 12, 18):
+            current = int(validator.head()["number"], 16)
+            for envelope in blocks[current:target]:
+                self.assertEqual(validator.new_payload(envelope), "VALID")
+            if target == 12:
+                validator.wait_log(r"I\tpersist_done\tblock=(?:8|12)\b")
+            done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
+            if done:
+                persisted = max(persisted, max(done))
+            validator.stop(signal.SIGKILL)
+            validator.start()
+            head = validator.head()
+            number = int(head["number"], 16)
+            self.assertEqual(head["hash"], hashes[number])
+            self.assertGreaterEqual(number, persisted)
+        self.assertGreater(persisted, 0)
+        current = int(validator.head()["number"], 16)
+        for envelope in blocks[current:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 24, allow_history_holes=True)
+
+    def test_reorg_past_persisted_block_then_kill_and_restart(self):
+        blocks = self.chain(8, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--persist-every", "2")
+        for envelope in blocks:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        parent = blocks[5]["executionPayload"]
+        self.assertEqual(self.builder.forkchoice(parent["blockHash"])["payloadStatus"]["status"], "VALID")
+        sibling7 = self.build(parent["blockHash"], int(parent["timestamp"], 16) + 4, 77, [(3, 999)], [(1, 888)])
+        sibling8 = self.build(self.hash(sibling7), int(parent["timestamp"], 16) + 6, 78, [(2, 777)], [(2, 666)])
+        self.assertEqual(validator.new_payload(sibling7), "ACCEPTED")
+        self.assertEqual(validator.forkchoice(self.hash(sibling7))["payloadStatus"]["status"], "VALID")
+        validator.stop(signal.SIGKILL)
+        validator.start()
+        head = validator.head()
+        number = int(head["number"], 16)
+        self.assertIn(number, (6, 7))
+        self.assertEqual(head["hash"], hashes[6] if number == 6 else self.hash(sibling7))
+        if number == 6:
+            self.assertEqual(validator.new_payload(sibling7), "VALID")
+        self.assertEqual(validator.new_payload(sibling8), "VALID")
+        self.assertEqual(validator.head()["hash"], self.hash(sibling8))
+        self.compare_rpc(validator, self.builder, 8, allow_history_holes=True)
+
+    def test_wrong_chain_or_genesis_is_refused(self):
+        blocks = self.chain(4, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator")
+        for envelope in blocks:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        validator.stop(signal.SIGTERM)
+        write_genesis(os.path.join(self.directory, "other_genesis.json"), chain_id=13371337, timestamp=1_750_000_123)
+        write_genesis(os.path.join(self.directory, "other_chain.json"), chain_id=13371338, timestamp=1_750_000_000)
+        for bad, phrase in (("other_genesis.json", "belongs to genesis"), ("other_chain.json", "belongs to chain")):
+            run = subprocess.run(validator.command(free_port(), free_port(), genesis=bad), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("E\tstopped\t", run.stdout)
+            self.assertIn(phrase, run.stdout)
+            self.assertNotIn("panicked", run.stdout)
+        validator.start()
+        self.assertEqual(int(validator.head()["number"], 16), 4)
+        self.assertEqual(validator.head()["hash"], hashes[4])
+        self.compare_rpc(validator, self.builder, 4)
 
 
 if __name__ == "__main__":

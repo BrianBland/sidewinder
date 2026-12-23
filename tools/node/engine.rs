@@ -40,11 +40,38 @@ fn rejection(error: executor::TxError) -> &'static [u8] {
         _ => b"call rejected",
     }
 }
+
+fn run_simulation<B: node::Backing>(chain: &chainspec::ChainConfig, overlay: node::Overlay<B>, natives: &crate::Natives, block: evm::BlockEnv, simulation: &executor::Simulation, call_gas: Option<u64>, estimate: bool) -> Result<(Answer, node::Overlay<B>), Reply<'static>> {
+    let mut simulator = match executor::Simulator::new(chain, overlay, natives, block) {
+        Ok(simulator) => simulator,
+        Err(_) => return Err(Reply::Error { code: SERVER_ERROR, message: b"unsupported fork" }),
+    };
+    let answer = if estimate {
+        match simulator.estimate(simulation, call_gas) {
+            Ok(executor::Estimate::Gas(gas)) => Answer::Gas(gas),
+            Ok(executor::Estimate::Revert(output)) => Answer::Reverted(output),
+            Ok(executor::Estimate::Halt { reason: _, limit }) => Answer::Failed(format!("gas required exceeds allowance ({})", limit)),
+            Err(error) => Answer::Rejected(error),
+        }
+    } else {
+        let cap = simulator.gas_cap();
+        let gas = match call_gas {
+            Some(gas) if gas < cap => gas,
+            _ => cap,
+        };
+        match simulator.run(simulation, gas) {
+            Ok(executor::Simulated::Success { gas_used: _, refund: _, output }) => Answer::Output(output),
+            Ok(executor::Simulated::Revert { gas_used: _, output }) => Answer::Reverted(output),
+            Ok(executor::Simulated::Halt { reason: evm::HaltReason::OutOfGas }) => Answer::Failed(String::from("out of gas")),
+            Ok(executor::Simulated::Halt { reason }) => Answer::Failed(format!("execution halted: {:?}", reason)),
+            Err(error) => Answer::Rejected(error),
+        }
+    };
+    Ok((answer, simulator.into_db()))
+}
 const REORG_DEPTH: usize = 64;
 const IDLE_BUDGET_NS: u64 = 4_000_000;
 const SUGGESTED_TIP: u64 = 1_000_000;
-const HISTORY_BLOCKS: usize = 1 << 16;
-const HISTORY_BYTES: usize = 1 << 30;
 const MOST_LOG_BLOCKS: u64 = 1_000;
 const MOST_LOGS: usize = 10_000;
 const WARM_INTERVAL_NS: u64 = 10_000_000;
@@ -551,6 +578,131 @@ pub struct Settings {
     pub reseal_budget_us: u64,
 }
 
+pub struct Storage {
+    pub archive: Option<std::sync::Arc<crate::archive::Archive>>,
+    pub head_on_disk: bool,
+    pub past: Option<std::sync::Arc<crate::past::Past>>,
+    pub history_blocks: usize,
+    pub history_bytes: usize,
+}
+
+struct Moment {
+    number: u64,
+    hash: B256,
+    chart: std::sync::Arc<annals::Chart>,
+}
+
+struct PastBacking<'a> {
+    store: &'a mut coil::Store,
+    hashes: &'a HashMap<u64, B256>,
+    history: &'a std::sync::RwLock<crate::history::History>,
+    disk: Option<&'a ledger::Ledger>,
+    marks: crate::history::Marks,
+    moment: &'a Moment,
+    header: &'a ExecHeader,
+    scratch: Vec<u8>,
+    failure: Option<i32>,
+}
+
+impl<'a> node::Backing for PastBacking<'a> {
+    fn account(&mut self, address: &Address) -> Option<evm::AccountInfo> {
+        let key = keccak::keccak256_20(address);
+        match self.moment.chart.find(&annals::ACCOUNTS, &key, self.moment.number, &mut self.scratch) {
+            Ok(Some(bytes)) => match crate::past::account_in(&bytes) {
+                Some(info) => return info,
+                None => {
+                    self.failure = Some(SERVER_ERROR);
+                    return None;
+                }
+            },
+            Ok(None) => {}
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                return None;
+            }
+        }
+        match self.store.account(address) {
+            Ok(Some(value)) => Some(evm::AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash }),
+            Ok(None) => None,
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                None
+            }
+        }
+    }
+
+    fn storage(&mut self, address: &Address, slot: &u256::U256) -> u256::U256 {
+        let key = slot.to_be_bytes();
+        let trie = keccak::keccak256_20(address);
+        let path = keccak::keccak256_32(&key);
+        match self.moment.chart.find(&trie, &path, self.moment.number, &mut self.scratch) {
+            Ok(Some(bytes)) => match crate::past::word_in(&bytes) {
+                Some(word) => return word,
+                None => {
+                    self.failure = Some(SERVER_ERROR);
+                    return u256::U256::ZERO;
+                }
+            },
+            Ok(None) => {}
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                return u256::U256::ZERO;
+            }
+        }
+        match self.store.storage(address, &key) {
+            Ok(value) => value,
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                u256::U256::ZERO
+            }
+        }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Vec<u8> {
+        if *code_hash == evm::KECCAK_EMPTY {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match self.store.code(code_hash, &mut out) {
+            Ok(true) => out,
+            _ => {
+                self.failure = Some(SERVER_ERROR);
+                Vec::new()
+            }
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        if self.header.number == number + 1 {
+            return self.header.parent_hash;
+        }
+        match self.moment.chart.hash_of(number) {
+            Ok(Some(hash)) => return hash,
+            Ok(None) => {}
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                return [0u8; 32];
+            }
+        }
+        if let Some(hash) = self.hashes.get(&number) {
+            return *hash;
+        }
+        let marks = crate::history::Marks { head: self.marks.head, safe: self.marks.safe, finalized: self.marks.finalized };
+        let chronicle = crate::history::Chronicle { history: self.history, disk: self.disk, marks };
+        match chronicle.hash_of(number) {
+            Ok(Some(hash)) => hash,
+            Ok(None) => {
+                self.failure = Some(crate::history::PRUNED);
+                [0u8; 32]
+            }
+            Err(_) => {
+                self.failure = Some(SERVER_ERROR);
+                [0u8; 32]
+            }
+        }
+    }
+}
+
 pub struct Engine<'r> {
     run: &'r mut CoilRun,
     chain: &'static chainspec::ChainConfig,
@@ -572,6 +724,8 @@ pub struct Engine<'r> {
     guessed: Vec<Vec<u8>>,
     open: Option<Open>,
     history: std::sync::RwLock<crate::history::History>,
+    archive: Option<std::sync::Arc<crate::archive::Archive>>,
+    past: Option<std::sync::Arc<crate::past::Past>>,
     deferred: Option<([u8; 8], engine::PayloadAttributes, Option<front::Publisher>)>,
     outbox: front::Outbox,
     asked: std::sync::Arc<front::Asked>,
@@ -726,11 +880,21 @@ fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: B
 }
 
 impl<'r> Engine<'r> {
-    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
+    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, storage: Storage, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
         run.parked.set_ahead(run.runahead);
         let base = (head_hash, head.clone());
-        let mut history = crate::history::History::new(HISTORY_BLOCKS, HISTORY_BYTES);
-        history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None);
+        let mut history = crate::history::History::new(storage.history_blocks.max(1), storage.history_bytes);
+        if let Some(archive) = &storage.archive {
+            history.above_disk(std::sync::Arc::clone(&archive.settled), head.number);
+        }
+        if !storage.head_on_disk {
+            let inserted = history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None);
+            if let (Some(archive), Some(entry)) = (&storage.archive, inserted.added) {
+                if entry.is_whole() {
+                    archive.keep(inserted.ticket, entry);
+                }
+            }
+        }
         Engine {
             run,
             chain,
@@ -751,6 +915,8 @@ impl<'r> Engine<'r> {
             guessed: Vec::new(),
             open: None,
             history: std::sync::RwLock::new(history),
+            archive: storage.archive,
+            past: storage.past,
             deferred: None,
             landing: None,
             outbox,
@@ -974,6 +1140,7 @@ impl<'r> Engine<'r> {
             None => return Ok(()),
         };
         let landing = crate::now_ns();
+        self.run.headers.insert(block.header.number, block.header_rlp.clone());
         let (mode, stored) = match checked {
             Checked::Built(state, sealed) => {
                 let natives = crate::natives_for(self.chain, block.header.timestamp);
@@ -983,10 +1150,19 @@ impl<'r> Engine<'r> {
             Checked::Executed(matched) => ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[])),
         };
         if let Err(error) = stored {
+            self.run.headers.remove(&block.header.number);
             self.run.roots_dirty = true;
             return Err(error.reason());
         }
         let committed = crate::now_ns();
+        let number = block.header.number;
+        if let Some(past) = &self.past {
+            past.add(self.run.store.last_record(), number, &block.hash);
+        }
+        let keep_from = number.saturating_sub(REORG_DEPTH as u64 + 4);
+        let saved = self.run.saved_whole;
+        let persisting = self.run.persist_block;
+        self.run.headers.retain(|at, _| *at >= keep_from || *at == saved || *at == persisting);
         let guess = if self.guessed.is_empty() {
             "none"
         } else if block.transactions.len() >= self.guessed.len() && self.guessed.iter().zip(block.transactions.iter()).all(|(guessed, real)| guessed.as_slice() == real) {
@@ -1005,7 +1181,6 @@ impl<'r> Engine<'r> {
         if let Some(first) = block.transactions.iter().next() {
             self.system.extend_from_slice(first);
         }
-        let number = block.header.number;
         let waiting = self.pending.len();
         self.pending.retain(|entry| !included.contains(&entry.ticket.hash) && entry.height + PENDING_BLOCKS > number);
         if self.pending.len() != waiting {
@@ -1015,7 +1190,13 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.ticket.hash);
         }
-        self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
+        let inserted = self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
+        if let Some(archive) = &self.archive {
+            match inserted.added {
+                Some(entry) => archive.keep(inserted.ticket, entry),
+                None => archive.miss(inserted.ticket, number),
+            }
+        }
         self.forget_payloads();
         crate::metrics::pooled(self.pending.len());
         if let Some(tally) = crate::FORGE.get().and_then(forge::Forge::engine).and_then(|engine| engine.tally_if_free()) {
@@ -1073,6 +1254,28 @@ impl<'r> Engine<'r> {
         self.base.0 == *hash || self.canon.iter().any(|block| block.hash == *hash)
     }
 
+    fn known_canonical(&self, number: u64, hash: &B256) -> bool {
+        if number > self.head.number {
+            return false;
+        }
+        if self.run.hashes.get(&number) == Some(hash) {
+            return true;
+        }
+        self.disk().and_then(|disk| disk.by_number(number).ok().flatten()).is_some_and(|place| place.hash == *hash)
+    }
+
+    fn disk(&self) -> Option<&ledger::Ledger> {
+        self.archive.as_deref().and_then(crate::archive::Archive::disk)
+    }
+
+    fn marks(&self) -> crate::history::Marks {
+        crate::history::Marks { head: self.head.number, safe: Some(self.head.number), finalized: Some(self.head.number) }
+    }
+
+    fn chronicle(&self) -> crate::history::Chronicle<'_> {
+        crate::history::Chronicle { history: &self.history, disk: self.disk(), marks: self.marks() }
+    }
+
     fn unwind_head(&mut self) -> Result<(), String> {
         self.unseal()?;
         let block = match self.canon.pop() {
@@ -1086,6 +1289,9 @@ impl<'r> Engine<'r> {
         if let Err(error) = crate::coil_unwind(self.run, &block.hash, &parent.state_root) {
             self.canon.push(block);
             return Err(error);
+        }
+        if let Some(past) = &self.past {
+            past.rewind(parent.number, &parent_hash);
         }
         self.system = match self.canon.last() {
             Some(parent) => parent.transactions.iter().next().unwrap_or_default().to_vec(),
@@ -1726,26 +1932,52 @@ impl<'r> Engine<'r> {
         Ok((whole, warm_stats.speculation.executions.max(stopped as u32)))
     }
 
-    fn at_head(&self, tag: rpc::BlockTag) -> Result<(), Reply<'static>> {
-        let known = match tag {
+    fn moment(&self, tag: rpc::BlockTag) -> Result<Option<Moment>, (i32, String)> {
+        let now = match tag {
+            rpc::BlockTag::Latest | rpc::BlockTag::Pending => true,
             rpc::BlockTag::Number(number) => number == self.head.number,
             rpc::BlockTag::Hash(hash) => hash == self.head_hash,
-            rpc::BlockTag::Earliest => false,
-            _ => true,
+            _ => false,
         };
-        if known {
-            return Ok(());
+        if now {
+            return Ok(None);
         }
-        Err(Reply::Error { code: SERVER_ERROR, message: b"state is only kept for the head block" })
+        let number = self.chronicle().number(tag).map_err(|refusal| (refusal.code, refusal.message))?;
+        let Some(number) = number.filter(|number| *number <= self.head.number) else {
+            return Err((crate::history::NOT_FOUND, String::from("block not found")));
+        };
+        if number == self.head.number {
+            return Ok(None);
+        }
+        let Some(past) = self.past.as_ref() else {
+            return Err((SERVER_ERROR, String::from("state is only kept for the head block")));
+        };
+        let chart = past.chart();
+        if !chart.has(number) {
+            return Err((crate::history::PRUNED, String::from("pruned history unavailable")));
+        }
+        match chart.hash_of(number) {
+            Ok(Some(hash)) => match tag {
+                rpc::BlockTag::Hash(asked) if asked != hash => Err((crate::history::NOT_FOUND, String::from("block not found"))),
+                _ => Ok(Some(Moment { number, hash, chart })),
+            },
+            _ => Err((SERVER_ERROR, String::from("state read failed"))),
+        }
+    }
+
+    fn fail<'a>(&'a mut self, error: (i32, String)) -> Reply<'a> {
+        self.error = error.1.into_bytes();
+        Reply::Error { code: error.0, message: self.error.as_slice() }
     }
 
     fn recall<'a>(&'a mut self, request: &Request) -> Reply<'a> {
-        let marks = crate::history::Marks { head: self.head.number, safe: Some(self.head.number), finalized: Some(self.head.number) };
-        let gathered = match (crate::history::Chronicle { history: &self.history, disk: None, marks }).gather(request, MOST_LOG_BLOCKS) {
+        let disk = self.disk();
+        let marks = self.marks();
+        let gathered = match (crate::history::Chronicle { history: &self.history, disk, marks }).gather(request, MOST_LOG_BLOCKS) {
             Some(gathered) => gathered,
             None => return Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
         };
-        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES, &mut crate::history::Pages { disk: None, rest: &mut || {} })) {
+        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES, &mut crate::history::Pages { disk, rest: &mut || {} })) {
             Ok(crate::history::Found::Nothing) => Reply::Null,
             Ok(crate::history::Found::Count(count)) => Reply::Quantity(count),
             Ok(crate::history::Found::Json(json)) => {
@@ -1759,8 +1991,41 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn account(&mut self, address: &[u8; 20]) -> Result<Option<coil::AccountValue>, Reply<'static>> {
+    fn account_at(&mut self, address: &[u8; 20], moment: Option<&Moment>) -> Result<Option<coil::AccountValue>, Reply<'static>> {
+        if let Some(moment) = moment {
+            let key = keccak::keccak256_20(address);
+            let mut scratch = Vec::new();
+            match moment.chart.find(&annals::ACCOUNTS, &key, moment.number, &mut scratch) {
+                Ok(Some(bytes)) => match crate::past::account_in(&bytes) {
+                    Some(Some(info)) => return Ok(Some(coil::AccountValue { nonce: info.nonce, balance: info.balance, code_hash: info.code_hash, storage_root: coil::EMPTY_STORAGE_ROOT })),
+                    Some(None) => return Ok(None),
+                    None => return Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+                },
+                Ok(None) => {}
+                Err(_) => return Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+            }
+        }
         match self.run.store.account(address) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+        }
+    }
+
+    fn storage_at(&mut self, address: &[u8; 20], slot: &[u8; 32], moment: Option<&Moment>) -> Result<u256::U256, Reply<'static>> {
+        if let Some(moment) = moment {
+            let trie = keccak::keccak256_20(address);
+            let path = keccak::keccak256_32(slot);
+            let mut scratch = Vec::new();
+            match moment.chart.find(&trie, &path, moment.number, &mut scratch) {
+                Ok(Some(bytes)) => match crate::past::word_in(&bytes) {
+                    Some(word) => return Ok(word),
+                    None => return Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+                },
+                Ok(None) => {}
+                Err(_) => return Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
+            }
+        }
+        match self.run.store.storage(address, slot) {
             Ok(value) => Ok(value),
             Err(_) => Err(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
         }
@@ -1778,10 +2043,21 @@ impl<'r> Engine<'r> {
     }
 
     fn simulate<'a>(&'a mut self, call: &rpc::CallRequest, tag: rpc::BlockTag, estimate: bool) -> Reply<'a> {
-        if let Err(reply) = self.at_head(tag) {
-            return reply;
-        }
-        let basefee = self.head.base_fee;
+        let moment = match self.moment(tag) {
+            Ok(moment) => moment,
+            Err(error) => return self.fail(error),
+        };
+        let past_header = match &moment {
+            None => None,
+            Some(moment) => match self.chronicle().header_of(moment.number) {
+                Ok(Some((hash, header))) if hash == moment.hash => Some(header),
+                Ok(Some(_)) => return Reply::Error { code: SERVER_ERROR, message: b"state read failed" },
+                Ok(None) => return Reply::Error { code: crate::history::PRUNED, message: b"pruned history unavailable" },
+                Err(refusal) => return self.fail((refusal.code, refusal.message)),
+            },
+        };
+        let head = past_header.as_ref().unwrap_or(&self.head);
+        let basefee = head.base_fee;
         let gas_price = match (call.gas_price, call.max_fee_per_gas) {
             (Some(price), _) => u256::U256::from_be_bytes(&price),
             (None, Some(cap)) => {
@@ -1800,46 +2076,47 @@ impl<'r> Engine<'r> {
             gas_price,
         };
         let block = evm::BlockEnv {
-            number: self.head.number,
-            coinbase: self.head.coinbase,
-            timestamp: self.head.timestamp,
-            gas_limit: self.head.gas_limit,
+            number: head.number,
+            coinbase: head.coinbase,
+            timestamp: head.timestamp,
+            gas_limit: head.gas_limit,
             basefee,
-            prevrandao: self.head.prevrandao,
+            prevrandao: head.prevrandao,
             blob_basefee: u256::U256::ONE,
         };
-        let natives = crate::natives_for(self.chain, self.head.timestamp);
+        let natives = crate::natives_for(self.chain, head.timestamp);
         let cache = std::mem::replace(&mut self.run.codes, node::CodeCache::new(0));
-        let overlay = node::Overlay::with_cache(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes), cache);
-        let mut simulator = match executor::Simulator::new(self.chain, overlay, &natives, block) {
-            Ok(simulator) => simulator,
-            Err(_) => return Reply::Error { code: SERVER_ERROR, message: b"unsupported fork" },
-        };
-        let answer = if estimate {
-            match simulator.estimate(&simulation, call.gas) {
-                Ok(executor::Estimate::Gas(gas)) => Answer::Gas(gas),
-                Ok(executor::Estimate::Revert(output)) => Answer::Reverted(output),
-                Ok(executor::Estimate::Halt { reason: _, limit }) => Answer::Failed(format!("gas required exceeds allowance ({})", limit)),
-                Err(error) => Answer::Rejected(error),
+        let (answer, failure) = match (&moment, &past_header) {
+            (Some(moment), Some(header)) => {
+                let disk = self.archive.as_deref().and_then(crate::archive::Archive::disk);
+                let marks = crate::history::Marks { head: self.head.number, safe: Some(self.head.number), finalized: Some(self.head.number) };
+                let backing = PastBacking { store: &mut self.run.store, hashes: &self.run.hashes, history: &self.history, disk, marks, moment, header, scratch: Vec::new(), failure: None };
+                let overlay = node::Overlay::with_cache(backing, cache);
+                match run_simulation(self.chain, overlay, &natives, block, &simulation, call.gas, estimate) {
+                    Ok((answer, mut overlay)) => {
+                        self.run.codes = overlay.take_cache();
+                        (answer, overlay.backing_mut().failure.take())
+                    }
+                    Err(reply) => return reply,
+                }
             }
-        } else {
-            let cap = simulator.gas_cap();
-            let gas = match call.gas {
-                Some(gas) if gas < cap => gas,
-                _ => cap,
+            _ => {
+                let overlay = node::Overlay::with_cache(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes), cache);
+                match run_simulation(self.chain, overlay, &natives, block, &simulation, call.gas, estimate) {
+                    Ok((answer, mut overlay)) => {
+                        self.run.codes = overlay.take_cache();
+                        (answer, overlay.backing_mut().failure.take().map(|_| SERVER_ERROR))
+                    }
+                    Err(reply) => return reply,
+                }
+            }
+        };
+        if let Some(code) = failure {
+            return if code == crate::history::PRUNED {
+                Reply::Error { code, message: b"pruned history unavailable" }
+            } else {
+                Reply::Error { code: SERVER_ERROR, message: b"state read failed" }
             };
-            match simulator.run(&simulation, gas) {
-                Ok(executor::Simulated::Success { gas_used: _, refund: _, output }) => Answer::Output(output),
-                Ok(executor::Simulated::Revert { gas_used: _, output }) => Answer::Reverted(output),
-                Ok(executor::Simulated::Halt { reason: evm::HaltReason::OutOfGas }) => Answer::Failed(String::from("out of gas")),
-                Ok(executor::Simulated::Halt { reason }) => Answer::Failed(format!("execution halted: {:?}", reason)),
-                Err(error) => Answer::Rejected(error),
-            }
-        };
-        let mut overlay = simulator.into_db();
-        self.run.codes = overlay.take_cache();
-        if overlay.backing_mut().failure.take().is_some() {
-            return Reply::Error { code: SERVER_ERROR, message: b"state read failed" };
         }
         match answer {
             Answer::Gas(gas) => Reply::Quantity(gas),
@@ -1864,19 +2141,21 @@ impl<'r> Engine<'r> {
             Request::Call { request, tag } => self.simulate(request, *tag, false),
             Request::EstimateGas { request, tag } => self.simulate(request, *tag, true),
             Request::Balance { address, tag } => {
-                if let Err(reply) = self.at_head(*tag) {
-                    return reply;
-                }
-                match self.account(address) {
+                let moment = match self.moment(*tag) {
+                    Ok(moment) => moment,
+                    Err(error) => return self.fail(error),
+                };
+                match self.account_at(address, moment.as_ref()) {
                     Ok(value) => Reply::Word(value.map(|account| account.balance.to_be_bytes()).unwrap_or([0u8; 32])),
                     Err(reply) => reply,
                 }
             }
             Request::TransactionCount { address, tag } => {
-                if let Err(reply) = self.at_head(*tag) {
-                    return reply;
-                }
-                let nonce = match self.account(address) {
+                let moment = match self.moment(*tag) {
+                    Ok(moment) => moment,
+                    Err(error) => return self.fail(error),
+                };
+                let nonce = match self.account_at(address, moment.as_ref()) {
                     Ok(value) => value.map(|account| account.nonce).unwrap_or(0),
                     Err(reply) => return reply,
                 };
@@ -1884,10 +2163,11 @@ impl<'r> Engine<'r> {
                 Reply::Word(u256::U256::from_u64(count).to_be_bytes())
             }
             Request::Code { address, tag } => {
-                if let Err(reply) = self.at_head(*tag) {
-                    return reply;
-                }
-                let code_hash = match self.account(address) {
+                let moment = match self.moment(*tag) {
+                    Ok(moment) => moment,
+                    Err(error) => return self.fail(error),
+                };
+                let code_hash = match self.account_at(address, moment.as_ref()) {
                     Ok(Some(account)) => account.code_hash,
                     Ok(None) => return Reply::Data(&[]),
                     Err(reply) => return reply,
@@ -1902,12 +2182,13 @@ impl<'r> Engine<'r> {
                 Reply::Data(self.error.as_slice())
             }
             Request::StorageAt { address, slot, tag } => {
-                if let Err(reply) = self.at_head(*tag) {
-                    return reply;
-                }
-                match self.run.store.storage(address, slot) {
+                let moment = match self.moment(*tag) {
+                    Ok(moment) => moment,
+                    Err(error) => return self.fail(error),
+                };
+                match self.storage_at(address, slot, moment.as_ref()) {
                     Ok(value) => Reply::Word(value.to_be_bytes()),
-                    Err(_) => Reply::Error { code: SERVER_ERROR, message: b"state read failed" },
+                    Err(reply) => reply,
                 }
             }
             Request::GasPrice => Reply::Word(self.head.base_fee.add(u256::U256::from_u64(SUGGESTED_TIP)).to_be_bytes()),
@@ -2037,6 +2318,7 @@ impl<'r> Engine<'r> {
             return;
         }
         self.finish_deferred();
+        crate::persist_step(self.run);
         if self.open.is_none() && self.run.relaid.waiting() > 0 {
             if let Err(reason) = crate::relaid_step(self.run, crate::RELAID_IDLE_SLOTS) {
                 println!("E\trelaid\t{}", reason);
@@ -2224,7 +2506,7 @@ impl<'r> Handler for Engine<'r> {
                     Ok(header) if header.hash() == hash => header,
                     _ => return Reply::PayloadStatus(status(Status::Invalid, None, Some(b"block hash mismatch"))),
                 };
-                if self.canonical(&hash) {
+                if self.canonical(&hash) || self.known_canonical(header.number, &hash) {
                     return Reply::PayloadStatus(status(Status::Valid, Some(hash), None));
                 }
                 if payload.parent_hash() != self.head_hash && self.side.contains_key(&hash) {

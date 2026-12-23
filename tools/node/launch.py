@@ -234,7 +234,7 @@ def machine(rpc=False):
 
 
 def serves(argv):
-    return any(word.split("=", 1)[0] == "--rpc-listen" for word in argv)
+    return any(word.split("=", 1)[0] in ("--rpc-listen", "--engine-port") for word in argv)
 
 
 def raise_open_files():
@@ -406,7 +406,7 @@ def plan_run(argv, run):
     if not snapshot and not own.datadir and not own.build_only:
         sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
     flags = default_flags(machine(serves(rest))["sizes"])
-    if "--until" not in rest:
+    if "--until" not in rest and "--engine-port" not in rest:
         flags.append("--follow")
     flags += ["--network", own.network, "--work", own.work]
     if snapshot:

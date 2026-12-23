@@ -303,6 +303,7 @@ def arguments():
     parser.add_argument("--memory-mb", type=int, default=0)
     parser.add_argument("--unsafe-signer", default="")
     parser.add_argument("--engine-port", type=int, default=0)
+    parser.add_argument("--http-port", type=int, default=0)
     parser.add_argument("--engine-jwt", default="")
     parser.add_argument("--engine-warm", type=int, default=1)
     parser.add_argument("--engine-inclusion", default="exact", choices=["exact", "covered"])
@@ -376,6 +377,8 @@ def plan(args, driver):
     if args.genesis:
         command += ["--genesis", os.path.expanduser(args.genesis), "--datadir", os.path.expanduser(args.datadir),
                     "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb), "--persist-every", str(args.persist_every)]
+        if args.persist:
+            command += ["--persist", os.path.expanduser(args.persist)]
     if args.stride is not None:
         command += ["--stride", str(args.stride)]
     if args.until:
@@ -475,10 +478,16 @@ def plan(args, driver):
             command.extend(["--rpc-cors", args.rpc_cors])
     if args.engine_port:
         command.extend(["--engine-port", str(args.engine_port), "--engine-jwt", os.path.expanduser(args.engine_jwt),
-                        "--engine-parent", header_rlp(header).hex(), "--shadow-parallel", str(args.shadow_parallel),
-                        "--shadow-budget", str(args.shadow_budget), "--shadow-order", args.shadow_order, "--engine-warm", str(args.engine_warm),
+                        "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget),
+                        "--shadow-order", args.shadow_order, "--engine-warm", str(args.engine_warm),
                         "--engine-inclusion", args.engine_inclusion, "--engine-reseal-ms", str(args.engine_reseal_ms),
-                        "--engine-reseal-txs", str(args.engine_reseal_txs), "--engine-reseal-budget-us", str(args.engine_reseal_budget_us)])
+                        "--engine-reseal-txs", str(args.engine_reseal_txs), "--engine-reseal-budget-us", str(args.engine_reseal_budget_us),
+                        "--rpc-history", str(args.rpc_history), "--rpc-history-mb", str(args.rpc_history_mb),
+                        "--rpc-history-gb", str(args.rpc_history_gb), "--state-history-gb", str(args.state_history_gb)])
+        if args.http_port:
+            command.extend(["--http-port", str(args.http_port)])
+        if resume is None:
+            command.extend(["--engine-parent", header_rlp(header).hex()])
     if args.coil:
         os.makedirs(os.path.dirname(os.path.abspath(args.overlay)), exist_ok=True)
         hashes = persist + ".hashes" if resume is not None else os.path.join(args.work, "hashes-%d.txt" % anchor)

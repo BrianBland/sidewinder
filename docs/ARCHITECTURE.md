@@ -90,8 +90,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 ## Not there yet
 - L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
-- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), but `eth_getProof` for the head block only. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT; the driver has a listener without authentication (`--http-port`) that `tools/node/run.py` does not pass on.
-- In Engine API mode the node does not resume: each start begins at its anchor, or at genesis, and the consensus client has to send the blocks again. Following the chain resumes.
+- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), but `eth_getProof` for the head block only. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT, and without authentication on `--http-port` if one is given.
 - The JIT keeps nothing between runs.
 - No packaged binary.
 - One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.

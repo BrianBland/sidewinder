@@ -32,6 +32,7 @@ Details: [EVM.md](EVM.md), [SCHED.md](SCHED.md), [JIT.md](JIT.md).
 
 ### Building blocks
 - The Engine API works as a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) and as a validator (`newPayload`).
+- In Engine API mode a restart goes on where the node stopped, with its history and older state. After a kill the node stands at its last save (one every `--persist-every` blocks, 512 unless given) and the consensus client sends the later blocks again.
 - 887 mainnet blocks rebuild to the exact hash.
 - In a simulated mainnet workload a base-reth-node validator accepted every block the sidewinder sequencer built, and so did a sidewinder validator. The harness adapter for that run is not in this repository.
 

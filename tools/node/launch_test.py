@@ -266,13 +266,19 @@ class Flags(unittest.TestCase):
         kept = (run.default_chains, run.default_compose)
         run.default_chains = run.default_compose = os.path.join(directory, "absent")
         try:
-            for extra in ([], ["--l1", "http://a", "--l1-beacon", "http://b"], ["--network", "base-sepolia", "--until", "5"], ["--metrics", "0.0.0.0:9100", "--rpc-listen", "8545"]):
+            for extra in ([], ["--l1", "http://a", "--l1-beacon", "http://b"], ["--network", "base-sepolia", "--until", "5"], ["--metrics", "0.0.0.0:9100", "--rpc-listen", "8545"], ["--engine-port", "8551", "--http-port", "8545", "--engine-jwt", os.path.join(directory, "jwt")]):
                 own, args, home, snapshot = self.plan(["--datadir", directory] + extra)
                 args.genesis = os.path.join(directory, "genesis.json")
                 command, anchor, header = run.plan(args, "node_driver")
                 given = [word for word in command[1:] if word.startswith("--")]
                 self.assertIn("--graceful", given)
                 self.assertEqual([word for word in given if word not in known], [])
+                if "--engine-port" in extra:
+                    self.assertNotIn("--follow", given)
+                    self.assertNotIn("--engine-parent", given)
+                    self.assertIn("--rpc-history-gb", given)
+                    self.assertIn("--state-history-gb", given)
+                    self.assertIn("--http-port", given)
                 nodes = [command[at + 1] for at, word in enumerate(command) if word == "--bootnode"]
                 self.assertEqual(nodes, run.enodes(os.path.join(launch.root, "fixtures", own.network, "bootnodes.txt"), "", ""))
                 self.assertNotIn("--peer", given)

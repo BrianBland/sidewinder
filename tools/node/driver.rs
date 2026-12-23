@@ -372,6 +372,8 @@ struct CoilRun {
     roots: rootd::RootState,
     hashes: HashMap<u64, B256>,
     stamps: HashMap<u64, u64>,
+    headers: HashMap<u64, Vec<u8>>,
+    engine: bool,
     persist: String,
     persist_every: u64,
     last_persist: u64,
@@ -521,11 +523,41 @@ struct GenesisStart {
 }
 
 fn persisted_head(persist: &str) -> Option<(u64, B256, u64)> {
-    let number = rootd::RootState::persisted_block(persist.as_bytes()).expect("persisted rootd state")?;
+    let number = rootd::RootState::persisted_block(persist.as_bytes()).unwrap_or_else(|error| halt::stop(&format!("persisted state {} cannot be read: {:?}", persist, error)))?;
     let text = std::fs::read_to_string(format!("{}.hashes", persist)).unwrap_or_else(|error| halt::stop(&format!("{}.hashes, which names the saved blocks, cannot be read: {}", persist, error)));
-    let line = text.lines().find(|line| line.split(' ').next() == Some(number.to_string().as_str())).expect("persisted block is missing from the hashes file");
+    let line = text.lines().find(|line| line.split(' ').next() == Some(number.to_string().as_str())).unwrap_or_else(|| halt::stop(&format!("persisted block {} is missing from {}.hashes", number, persist)));
     let mut parts = line.split(' ').skip(1);
-    Some((number, unhex32(parts.next().expect("hash")), parts.next().expect("timestamp").parse().expect("timestamp")))
+    let hash = parts.next().unwrap_or_else(|| halt::stop(&format!("persisted block {} in {}.hashes has no hash", number, persist)));
+    let stamp = parts.next().and_then(|value| value.parse().ok()).unwrap_or_else(|| halt::stop(&format!("persisted block {} in {}.hashes has no timestamp", number, persist)));
+    Some((number, unhex32(hash), stamp))
+}
+
+fn persisted_header(persist: &str, number: u64, hash: &B256) -> Option<Vec<u8>> {
+    let text = std::fs::read_to_string(format!("{}.head", persist)).ok()?;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(at) = parts.next().and_then(|word| word.parse::<u64>().ok()) else { continue };
+        if at != number {
+            continue;
+        }
+        let Some(encoded) = parts.next() else { continue };
+        let raw = unhex(encoded);
+        if keccak::keccak256(raw.as_slice()) == *hash {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let staging = format!("{}.tmp", path);
+    {
+        let mut file = std::fs::File::create(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&staging, path)?;
+    sync_directory(path)
 }
 
 fn clear_unfinished(datadir: &str) {
@@ -533,7 +565,7 @@ fn clear_unfinished(datadir: &str) {
     if names.iter().any(|name| name.starts_with("head.")) {
         halt::stop(&format!("{} holds blocks but its genesis file \"hashes\" is missing", datadir));
     }
-    for name in names.iter().filter(|name| ["base.", "live.", "roots."].iter().any(|kind| name.starts_with(kind)) || *name == "roots" || *name == "hashes.tmp") {
+    for name in names.iter().filter(|name| ["base.", "live.", "roots."].iter().any(|kind| name.starts_with(kind)) || *name == "roots" || *name == "hashes.tmp" || *name == "chain_id" || *name == "chain_id.tmp") {
         println!("I\tgenesis\tunfinished\t{}\tremoved", name);
         std::fs::remove_file(format!("{}/{}", datadir, name)).expect("unfinished genesis file");
     }
@@ -580,6 +612,7 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let overlay = format!("{}/live", datadir);
     let roots = format!("{}/roots", datadir);
     let hashes = format!("{}/hashes", datadir);
+    let chain_file = format!("{}/chain_id", datadir);
     if !std::path::Path::new(&hashes).exists() {
         clear_unfinished(datadir);
         let mut config = coil::Config::new();
@@ -607,10 +640,25 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
         store.checkpoint().expect("genesis checkpoint");
         roots_state.save(roots.as_bytes()).expect("genesis rootd save");
         drop(store);
-        let staging = format!("{}.tmp", hashes);
-        let written = std::fs::File::create(&staging).and_then(|mut file| file.write_all(format!("0 {} {}\n", hex(&hash), genesis.timestamp).as_bytes()).and_then(|()| file.sync_all()));
-        written.and_then(|()| sync_directory(&hashes)).and_then(|()| std::fs::rename(&staging, &hashes)).and_then(|()| sync_directory(&hashes)).expect("hashes file");
+        write_atomic(&chain_file, format!("{}\n", genesis.config.chain_id).as_bytes()).expect("chain_id file");
+        write_atomic(&hashes, format!("0 {} {}\n", hex(&hash), genesis.timestamp).as_bytes()).expect("hashes file");
         println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(&hash), hex(&root), genesis.accounts.len());
+    } else {
+        let saved = std::fs::read_to_string(&hashes).unwrap_or_else(|error| halt::stop(&format!("{} cannot be read: {}", hashes, error)));
+        let found = saved.lines().find(|line| line.split_whitespace().next() == Some("0")).and_then(|line| line.split_whitespace().nth(1)).map(unhex32);
+        match found {
+            Some(existing) if existing == hash => {}
+            Some(existing) => halt::stop(&format!("{} belongs to genesis 0x{}, not 0x{}", datadir, hex(&existing), hex(&hash))),
+            None => halt::stop(&format!("{} has no genesis line", hashes)),
+        }
+        if std::path::Path::new(&chain_file).exists() {
+            let saved_chain = std::fs::read_to_string(&chain_file).ok().and_then(|text| text.trim().parse::<u64>().ok());
+            match saved_chain {
+                Some(existing) if existing == genesis.config.chain_id => {}
+                Some(existing) => halt::stop(&format!("{} belongs to chain {}, not {}", datadir, existing, genesis.config.chain_id)),
+                None => halt::stop(&format!("{} cannot be parsed", chain_file)),
+            }
+        }
     }
     let chain = match chainspec::chain_config_by_id(genesis.config.chain_id) {
         Some(known) => {
@@ -642,7 +690,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     config.backing = sysraw::PageBacking::Transparent;
     config.till = true;
     let started = now_ns();
-    let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).expect("coil overlay");
+    let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).unwrap_or_else(|error| halt::stop(&format!("coil overlay cannot be opened: {:?}", error)));
     store.record_relaid(true);
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
@@ -691,9 +739,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tcover={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.cover_loaded() as u8);
     let loaded = now_ns();
     let head = store.head().number;
-    assert!(head >= roots.block(), "coil head {} is behind rootd {}", head, roots.block());
+    if head < roots.block() {
+        halt::stop(&format!("coil head {} is behind rootd {}", head, roots.block()));
+    }
     while store.head().number > roots.block() {
-        store.unwind().expect("coil unwind to rootd block");
+        store.unwind().unwrap_or_else(|error| halt::stop(&format!("coil unwind to rootd block {}: {:?}", roots.block(), error)));
     }
     println!(
         "I	coil	head	{}	roots_block	{}	resumed	{}	unwound	{}	open_ms	{}	roots_ms	{}",
@@ -714,6 +764,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         roots,
         hashes: HashMap::default(),
         stamps: HashMap::default(),
+        headers: HashMap::default(),
+        engine: false,
         persist: persist.to_string(),
         rewind_crash: 0,
         persist_every: 512,
@@ -880,7 +932,7 @@ const PERSIST_NANOS: u64 = 60_000_000_000;
 
 fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
     let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(2);
-    number - run.last_persist >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= PERSIST_NANOS || undone_by >= run.store.undo_ring() as u64)
+    number.saturating_sub(run.last_persist) >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= PERSIST_NANOS || undone_by >= run.store.undo_ring() as u64)
 }
 
 fn coil_persist(run: &mut CoilRun, background: bool) {
@@ -895,26 +947,34 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     }
     persist_join(run);
     let began = now_ns();
+    let block = run.roots.block();
     let mut numbers: Vec<u64> = run.hashes.keys().copied().collect();
     numbers.sort();
     let mut text = String::new();
     for number in numbers {
         text.push_str(&format!("{} 0x{} {}\n", number, hex(&run.hashes[&number]), run.stamps.get(&number).copied().unwrap_or(0)));
     }
+    let mut head_text = String::new();
+    for number in [run.saved_whole, block] {
+        if number == block && block == run.saved_whole && !head_text.is_empty() {
+            continue;
+        }
+        if let Some(raw) = run.headers.get(&number) {
+            head_text.push_str(&format!("{} {}\n", number, hex(raw.as_slice())));
+        }
+    }
     let name = format!("{}.hashes", run.persist);
+    let head_name = format!("{}.head", run.persist);
     let text_done = now_ns();
     let wal = run.store.wal_handle();
     let synced = now_ns();
     let safe_on_disk = move || -> Result<(), String> {
         wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
-        let temporary = format!("{}.tmp", name);
-        {
-            let mut file = std::fs::File::create(&temporary).map_err(|error| format!("hashes file {}", error))?;
-            file.write_all(text.as_bytes()).map_err(|error| format!("{}", error))?;
-            file.sync_all().map_err(|error| format!("{}", error))?;
+        write_atomic(&name, text.as_bytes()).map_err(|error| format!("hashes file {}", error))?;
+        if !head_text.is_empty() {
+            write_atomic(&head_name, head_text.as_bytes()).map_err(|error| format!("head file {}", error))?;
         }
-        std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
-        sync_directory(&name).map_err(|error| format!("{}", error))
+        Ok(())
     };
     let mut job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
     run.persist_split[0] += text_done - began;
@@ -924,7 +984,6 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(run.far_behind));
     run.persist_hurry = hurry.clone();
     let lull = run.store.lull();
-    let block = run.roots.block();
     run.persist_begin_longest = run.persist_begin_longest.max(now_ns() - began);
     eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_us={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000, rate >> 20);
     run.last_persist = run.roots.block();
@@ -956,6 +1015,60 @@ fn persist_step(run: &mut CoilRun) {
         let took = now_ns() - began;
         run.persist_step_nanos += took;
         run.persist_step_longest = run.persist_step_longest.max(took);
+    }
+    if run.persist_thread.as_ref().is_some_and(|handle| handle.is_finished()) {
+        persist_join(run);
+    }
+}
+
+fn coil_finish(run: &mut CoilRun) {
+    print_run_stats(run);
+    let stats = run.store.stats();
+    println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
+    run.store.checkpoint_settle().expect("coil checkpoint settle");
+    let final_began = now_ns();
+    run.store.checkpoint().expect("coil final checkpoint");
+    run.store.checkpoint_settle().expect("coil checkpoint settle");
+    println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
+    run.store.sync().expect("coil sync");
+    let cover_began = now_ns();
+    let cover = run.store.save_cover().expect("coil cover");
+    println!("F\tcover_saved\t{}\tms={}", cover as u8, (now_ns() - cover_began) / 1_000_000);
+    let sieve_began = now_ns();
+    let sieve_saved = run.store.save_sieve().expect("coil sieve save");
+    println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
+    let values_began = now_ns();
+    let values = run.store.save_values().expect("coil values save");
+    println!("F\tvalues_saved\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - values_began) / 1_000_000);
+    if let Some(scrubber) = run.scrubber.as_mut() {
+        let findings = scrubber.drain();
+        scrub_confirm(run, findings);
+        if let Some(scrubber) = run.scrubber.as_ref() {
+            let t = scrubber.totals;
+            println!("F\tscrub\tsteps={} pages={} accounts={} storage_accounts={} slots={} big={} big_done={} unstable={} orphans={} passes={}", scrubber.steps, t.pages, t.accounts, t.storage_accounts, t.slots, t.big_started, t.big_done, t.unstable, t.orphans, run.store.scrub_passes());
+        }
+        if !run.persist.is_empty() {
+            let (next, passes) = run.store.scrub_cursor();
+            let mut bytes = next.to_vec();
+            bytes.extend_from_slice(&passes.to_le_bytes());
+            let staging = format!("{}.scrub.tmp", run.persist);
+            if std::fs::write(&staging, bytes).is_ok() {
+                let _ = std::fs::rename(&staging, format!("{}.scrub", run.persist));
+            }
+        }
+    }
+    if !run.persist.is_empty() {
+        let mut pages = run.store.warm_pages();
+        pages.truncate(WARM_PAGES);
+        let mut bytes = Vec::with_capacity(pages.len() * 8);
+        for page in pages.iter() {
+            bytes.extend_from_slice(&page.to_le_bytes());
+        }
+        let staging = format!("{}.warm.tmp", run.persist);
+        if std::fs::write(&staging, bytes).is_ok() {
+            let _ = std::fs::rename(&staging, format!("{}.warm", run.persist));
+        }
+        println!("F\twarm_saved\tpages={}", pages.len());
     }
 }
 
@@ -1155,30 +1268,44 @@ fn diff_lines(diff: &evm::StateDiff) -> Vec<String> {
 }
 
 fn coil_unwind(run: &mut CoilRun, hash: &B256, want: &B256) -> Result<(), String> {
-    let mut changes = coil::ChangeSet::new();
-    let info = match run.store.unwind_changes(&mut changes) {
-        Ok(info) => info,
-        Err(error) => return Err(format!("coil unwind {:?}", error)),
-    };
-    if info.hash != *hash {
+    let head = run.store.head();
+    if head.hash != *hash || head.number == 0 {
         run.roots_dirty = true;
-        return Err(format!("coil unwound 0x{} expected 0x{}", hex(&info.hash), hex(hash)));
+        return Err(format!("coil head 0x{} expected 0x{}", hex(&head.hash), hex(hash)));
     }
-    match run.roots.apply(&mut run.store, &mut changes, info.number - 1) {
+    let target = head.number - 1;
+    let mut changes = coil::ChangeSet::new();
+    run.store.undo_changes(1, &mut changes).map_err(|error| format!("coil undo {:?}", error))?;
+    match run.roots.apply(&mut run.store, &mut changes, target) {
+        Ok(root) if root == *want => {}
         Ok(root) => {
-            if root != *want {
-                run.roots_dirty = true;
-                return Err(format!("rootd unwind to {} gave 0x{} want 0x{}", info.number - 1, hex(&root), hex(want)));
-            }
+            run.roots_dirty = true;
+            return Err(format!("rootd unwind to {} gave 0x{} want 0x{}", target, hex(&root), hex(want)));
         }
         Err(error) => {
             run.roots_dirty = true;
             return Err(format!("rootd unwind {:?}", error));
         }
     }
+    if run.last_persist > target || run.saved_whole > target || run.persist_block > target {
+        coil_persist(run, false);
+        run.last_persist = target;
+    }
+    let info = match run.store.unwind() {
+        Ok(info) => info,
+        Err(error) => {
+            run.roots_dirty = true;
+            return Err(format!("coil unwind {:?}", error));
+        }
+    };
+    if info.hash != *hash {
+        run.roots_dirty = true;
+        return Err(format!("coil unwound 0x{} expected 0x{}", hex(&info.hash), hex(hash)));
+    }
     run.hashes.remove(&info.number);
     run.stamps.remove(&info.number);
-    run.last_persist = 0;
+    run.headers.remove(&info.number);
+    run.last_persist = run.last_persist.min(target);
     Ok(())
 }
 
@@ -2281,7 +2408,7 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: Matc
     run.sieve_nanos += now_ns() - sieve_began;
     coil_grow(run, header.timestamp).map_err(Stop::Node)?;
     persist_step(run);
-    if persist_due(run, header.number, earlier.is_empty() && !run.far_behind) {
+    if persist_due(run, header.number, earlier.is_empty() && (!run.far_behind || run.engine)) {
         relaid_settle(run)?;
         let persist_began = now_ns();
         coil_persist(run, true);
@@ -3195,20 +3322,18 @@ fn main() {
         config.genesis_hash = start.hash;
         config.genesis_timestamp = start.timestamp;
         config.time_forks = start.chain.time_forks_after(start.timestamp);
-        if engine_port == 0 {
-            if persist.is_empty() {
-                persist = format!("{}/head", datadir);
-            }
-            if let Some((number, hash, timestamp)) = persisted_head(&persist) {
-                config.head_number = number;
-                config.head_hash = hash;
-                config.head_timestamp = timestamp;
-                coil_hashes = format!("{}.hashes", persist);
-            }
+        if persist.is_empty() {
+            persist = format!("{}/head", datadir);
+        }
+        if let Some((number, hash, timestamp)) = persisted_head(&persist) {
+            config.head_number = number;
+            config.head_hash = hash;
+            config.head_timestamp = timestamp;
+            coil_hashes = format!("{}.hashes", persist);
         }
         Some(start)
     };
-    if genesis_path.is_empty() && engine_port == 0 && !persist.is_empty() && !coil_snapshot.is_empty() {
+    if genesis_path.is_empty() && !persist.is_empty() && !coil_snapshot.is_empty() {
         if let Some((number, hash, timestamp)) = persisted_head(&persist) {
             if number != config.head_number {
                 println!("I\tanchor\tgiven\t{}\tsaved\t{}\tgoing on from the saved one", config.head_number, number);
@@ -3216,6 +3341,7 @@ fn main() {
             config.head_number = number;
             config.head_hash = hash;
             config.head_timestamp = timestamp;
+            coil_hashes = format!("{}.hashes", persist);
         }
     }
     let anchor_number = config.head_number;
@@ -3239,10 +3365,16 @@ fn main() {
     let rpc = Rpc { address: rpc_address, stream: None, tag, codes: HashMap::default(), calls: 0, nanos: 0 };
     let mut state = Some(Overlay::new(rpc));
     state.as_mut().unwrap().set_block_hash(anchor_number, &anchor_hash);
+    let engine_home = if !datadir.is_empty() { Some(datadir.as_str()) } else if persist.is_empty() { None } else { Some(directory_of(&persist)) };
     let mut coil_run = if coil_snapshot.is_empty() {
         None
     } else {
         let size_of = |name: String| std::fs::metadata(name).map_or(0, |file| file.len());
+        let engine_rpc = if engine_port > 0 && engine_home.is_some() {
+            archive::most_memory(rpc_history_gb << 30) + past::most_memory(state_history_gb << 30)
+        } else {
+            0
+        };
         let wants = memory::Wants {
             pool: (pool_mb as u64) << 20,
             checkpoint: coil::checkpoint_bytes(pool_mb << 20, checkpoint_pages) as u64,
@@ -3254,7 +3386,7 @@ fn main() {
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
             memo_leaves: memo_leaves as u64,
             waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
-            rpc: serving.as_ref().filter(|_| engine_port == 0).map_or(0, rpc_service::most_memory),
+            rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             may_use: memory_mb << 20,
         };
@@ -3318,12 +3450,21 @@ fn main() {
         if !miss_trace.is_empty() {
             run.profile.trace = Some(std::io::BufWriter::new(std::fs::File::create(&miss_trace).expect("miss trace file")));
         }
-        assert_eq!(run.store.head().number, anchor_number, "coil head is not the anchor");
-        assert_eq!(run.store.head().hash, anchor_hash, "coil head hash is not the anchor hash");
-        assert_eq!(run.roots.block(), anchor_number, "rootd snapshot is not at the anchor");
+        if run.store.head().number != anchor_number {
+            halt::stop(&format!("coil head {} is not the anchor {}", run.store.head().number, anchor_number));
+        }
+        if run.store.head().hash != anchor_hash {
+            halt::stop(&format!("coil head 0x{} is not the anchor 0x{}", hex(&run.store.head().hash), hex(&anchor_hash)));
+        }
+        if run.roots.block() != anchor_number {
+            halt::stop(&format!("rootd snapshot {} is not at the anchor {}", run.roots.block(), anchor_number));
+        }
         for line in std::fs::read_to_string(&coil_hashes).expect("hashes file").lines() {
             let mut parts = line.split_whitespace();
             let number: u64 = parts.next().expect("number").parse().expect("number");
+            if number > anchor_number {
+                continue;
+            }
             run.hashes.insert(number, unhex32(parts.next().expect("hash")));
             if let Some(stamp) = parts.next() {
                 run.stamps.insert(number, stamp.parse().expect("timestamp"));
@@ -3338,9 +3479,72 @@ fn main() {
     };
     if engine_port > 0 {
         let run = coil_run.as_mut().expect("engine mode needs --coil");
-        let raw = unhex(&engine_parent);
-        assert_eq!(keccak::keccak256(&raw), anchor_hash, "engine parent header does not hash to the anchor");
-        let head = node::parse_header(&raw).expect("engine parent header");
+        run.engine = true;
+        let history_dir = beside(engine_home, "rpc-history");
+        let shelves = if history_dir.is_empty() || rpc_history_gb == 0 {
+            None
+        } else {
+            match archive::Archive::open(&history_dir, chain.chain_id, rpc_history_gb << 30, run.store.lull(), anchor_number, &run.hashes) {
+                Ok(opened) => Some(opened),
+                Err(reason) => {
+                    halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", history_dir, reason));
+                    None
+                }
+            }
+        };
+        let state_dir = beside(engine_home, "state-history");
+        let past_opened = if state_dir.is_empty() || state_history_gb == 0 {
+            None
+        } else {
+            match past::Past::open(&state_dir, chain.chain_id, state_history_gb << 30, state_flush_blocks.max(1), &mut run.store) {
+                Ok(opened) => Some(opened),
+                Err(reason) => {
+                    halt::say(&format!("E\tstate_history\t{} cannot be used, state is kept for the head block only: {}", state_dir, reason));
+                    None
+                }
+            }
+        };
+        let (archive, shelves) = shelves.map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
+        let (past, keeper) = past_opened.map_or((None, None), |(past, keeper)| (Some(past), Some(keeper)));
+        let from_archive = archive.as_ref().and_then(|archive| archive.header_of(anchor_number, &anchor_hash));
+        let raw = from_archive
+            .clone()
+            .or_else(|| if persist.is_empty() { None } else { persisted_header(&persist, anchor_number, &anchor_hash) })
+            .or_else(|| if engine_parent.is_empty() { None } else { Some(unhex(&engine_parent)).filter(|bytes| keccak::keccak256(bytes.as_slice()) == anchor_hash) })
+            .unwrap_or_else(|| halt::stop(&format!("engine head header for block {} 0x{} is not on disk", anchor_number, hex(&anchor_hash))));
+        let head = node::parse_header(&raw).unwrap_or_else(|| halt::stop("engine head header cannot be decoded"));
+        run.headers.insert(anchor_number, raw.clone());
+        let mut scribes: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        if let (Some(archive), Some(shelves)) = (archive.clone(), shelves) {
+            scribes.push(
+                std::thread::Builder::new()
+                    .name(String::from("rpc-history"))
+                    .spawn(move || {
+                        let failed = std::sync::Arc::clone(&archive);
+                        halt::survive(Box::new(move |reason| {
+                            halt::say(&format!("E\trpc_history\t{}: no more blocks are written until the next start", reason));
+                            failed.abandon();
+                        }));
+                        archive.run(shelves);
+                    })
+                    .expect("rpc-history thread"),
+            );
+        }
+        if let (Some(past), Some(keeper)) = (past.clone(), keeper) {
+            scribes.push(
+                std::thread::Builder::new()
+                    .name(String::from("state-history"))
+                    .spawn(move || {
+                        let failed = std::sync::Arc::clone(&past);
+                        halt::survive(Box::new(move |reason| {
+                            halt::say(&format!("E\tstate_history\t{}: older state is given up until the next start", reason));
+                            failed.abandon();
+                        }));
+                        past.run(keeper);
+                    })
+                    .expect("state-history thread"),
+            );
+        }
         let secret = jwt::parse_secret(std::fs::read(&engine_jwt).expect("engine jwt file").as_slice()).expect("engine jwt secret");
         let mut server = rpcserver::Server::new(16);
         server.listen([127, 0, 0, 1], engine_port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).expect("engine listen");
@@ -3351,12 +3555,13 @@ fn main() {
             println!("I\thttp\tlistening={}", http_port);
         }
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
+        let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
         let parked = std::sync::Arc::clone(&run.parked);
         let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
         let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 2).clamp(1, 32)).unwrap_or(1);
         let desk = front::Front::new(ends, engine::Recoverer, recoverers);
         let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
-        let mut serving = engine::Engine::new(run, chain, settings, head, anchor_hash, raw.clone(), outbox, inbox.asked());
+        let mut serving = engine::Engine::new(run, chain, settings, storage, head, anchor_hash, raw.clone(), outbox, inbox.asked());
         let began = now_ns();
         while now_ns() - began < duration_ms.saturating_mul(1_000_000) && !serving.unsound() && !halt::asked() {
             if let Some(signal) = stop_signal() {
@@ -3392,12 +3597,25 @@ fn main() {
             println!("E\tunseal_error\t{}", error);
         }
         drop(serving);
+        if let Some(archive) = archive.as_ref() {
+            archive.close();
+        }
+        if let Some(past) = past.as_ref() {
+            past.close();
+        }
+        for scribe in scribes {
+            let _ = scribe.join();
+        }
         let _ = attending.join();
         if lost {
             std::process::exit(1);
         }
-        if let Some(run) = coil_run.as_ref() {
-            print_run_stats(run);
+        if let Some(run) = coil_run.as_mut() {
+            if let Err(reason) = relaid_settle(run) {
+                halt::stop(&reason);
+            }
+            coil_persist(run, false);
+            coil_finish(run);
         }
         println!("F\tengine\tdone");
         return;
@@ -4133,54 +4351,7 @@ fn main() {
         println!("F\tsync_mgas_per_s\t{:.1}", gas as f64 * 1e3 / sync_nanos as f64);
     }
     if let Some(run) = coil_run.as_mut() {
-        print_run_stats(run);
-        let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
-        run.store.checkpoint_settle().expect("coil checkpoint settle");
-        let final_began = now_ns();
-        run.store.checkpoint().expect("coil final checkpoint");
-        run.store.checkpoint_settle().expect("coil checkpoint settle");
-        println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
-        run.store.sync().expect("coil sync");
-        let cover_began = now_ns();
-        let cover = run.store.save_cover().expect("coil cover");
-        println!("F\tcover_saved\t{}\tms={}", cover as u8, (now_ns() - cover_began) / 1_000_000);
-        let sieve_began = now_ns();
-        let sieve_saved = run.store.save_sieve().expect("coil sieve save");
-        println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
-        let values_began = now_ns();
-        let values = run.store.save_values().expect("coil values save");
-        println!("F\tvalues_saved\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - values_began) / 1_000_000);
-        if let Some(scrubber) = run.scrubber.as_mut() {
-            let findings = scrubber.drain();
-            scrub_confirm(run, findings);
-            if let Some(scrubber) = run.scrubber.as_ref() {
-                let t = scrubber.totals;
-                println!("F\tscrub\tsteps={} pages={} accounts={} storage_accounts={} slots={} big={} big_done={} unstable={} orphans={} passes={}", scrubber.steps, t.pages, t.accounts, t.storage_accounts, t.slots, t.big_started, t.big_done, t.unstable, t.orphans, run.store.scrub_passes());
-            }
-            if !run.persist.is_empty() {
-                let (next, passes) = run.store.scrub_cursor();
-                let mut bytes = next.to_vec();
-                bytes.extend_from_slice(&passes.to_le_bytes());
-                let staging = format!("{}.scrub.tmp", run.persist);
-                if std::fs::write(&staging, bytes).is_ok() {
-                    let _ = std::fs::rename(&staging, format!("{}.scrub", run.persist));
-                }
-            }
-        }
-        if !run.persist.is_empty() {
-            let mut pages = run.store.warm_pages();
-            pages.truncate(WARM_PAGES);
-            let mut bytes = Vec::with_capacity(pages.len() * 8);
-            for page in pages.iter() {
-                bytes.extend_from_slice(&page.to_le_bytes());
-            }
-            let staging = format!("{}.warm.tmp", run.persist);
-            if std::fs::write(&staging, bytes).is_ok() {
-                let _ = std::fs::rename(&staging, format!("{}.warm", run.persist));
-            }
-            println!("F\twarm_saved\tpages={}", pages.len());
-        }
+        coil_finish(run);
     }
     if let Some(overlay) = overlay.as_mut() {
         println!("F\tbacking_reads\taccounts={} storage={} code={}", overlay.backing_account_reads, overlay.backing_storage_reads, overlay.backing_code_reads);
