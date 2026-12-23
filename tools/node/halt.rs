@@ -45,6 +45,28 @@ pub fn explain(reason: &str) -> String {
     }
 }
 
+pub struct Console;
+
+pub struct Line(std::io::StdoutLock<'static>);
+
+impl Console {
+    pub fn lock(&self) -> Line {
+        Line(std::io::stdout().lock())
+    }
+}
+
+impl std::io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.write_all(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 pub fn say(line: &str) {
     use std::io::Write;
     use std::os::fd::FromRawFd;

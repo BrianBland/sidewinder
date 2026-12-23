@@ -4692,6 +4692,77 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
 }
 
 #[test]
+fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
+    let prefix = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let address = [0x34u8; 20];
+    let mut rng = Rng(0x5a80);
+    let mut model = BTreeMap::new();
+    let mut store = Store::create(&prefix, config).unwrap();
+    let writes: Vec<_> = (0..5000u64).map(|slot| (slot * 4, slot + 7)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, &writes, &mut model);
+    drop(store);
+    let ask = |store: &mut Store| {
+        let mut probe = 1u64;
+        while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+            probe += 2;
+        }
+        store.prefetch_poll(true).unwrap();
+    };
+    let mut store = Store::open(&prefix, config).unwrap();
+    ask(&mut store);
+    while store.sieve_stats().built == 0 {
+        store.sieve_step(7).unwrap();
+    }
+    let whole = store.sieve_stats().pages;
+    drop(store);
+    for by_worker in [false, true] {
+        let mut store = Store::open(&prefix, config).unwrap();
+        ask(&mut store);
+        if by_worker {
+            store.sieve_backfill().unwrap();
+        } else {
+            store.sieve_step(7).unwrap();
+        }
+        assert_eq!(store.save_sieve().unwrap(), 0);
+        let before = store.sieve_stats();
+        assert!(before.built == 0 && before.pages >= 7);
+        drop(store);
+        let name = crate::io::path(prefix.as_slice(), b".sieve");
+        let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap().to_string();
+        let saved = std::fs::read(&name).unwrap();
+        for at in [64 + 32, 64 + 39, 64 + 48, 64 + 48 + 16] {
+            let mut damaged = saved.clone();
+            damaged[at] ^= 0x01;
+            std::fs::write(&name, &damaged).unwrap();
+            assert!(crate::sieve::read_image(&prefix).unwrap().is_none());
+        }
+        std::fs::write(&name, &saved).unwrap();
+        let mut store = Store::open(&prefix, config).unwrap();
+        let image = crate::sieve::read_image(&prefix).unwrap().unwrap();
+        assert!(image.filters.is_empty());
+        assert!(image.begun.as_ref().is_some_and(|build| build.reached() > 0));
+        assert_eq!(store.restore_sieve(image), 0);
+        let mut steps = 0;
+        while store.sieve_stats().built == 0 {
+            store.sieve_step(7).unwrap();
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        let after = store.sieve_stats();
+        assert!(after.restarts == 0 && after.pages < whole && before.pages + after.pages >= whole);
+        sieve_check(&mut store, &address, &model, 21_000);
+        assert!(store.sieve_stats().answered > 14_000);
+        drop(store);
+    }
+    remove_files(&prefix);
+}
+
+#[test]
 fn whole_keys_and_words_read_like_their_bytes() {
     let mut rng = Rng(0x3a9e_0001);
     for skip in 0..6usize {

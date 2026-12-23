@@ -18,6 +18,8 @@ const IMAGE_MAGIC: u64 = 0x4547_414d_4945_5653;
 const IMAGE_FIXED: usize = 64;
 const IMAGE_ENTRY: usize = 48;
 const IMAGE_LANES: usize = 8;
+const IMAGE_BEGUN: usize = 24;
+const BEGUN: u64 = 1 << 63;
 
 pub struct Filter {
     words: Vec<u32>,
@@ -216,6 +218,12 @@ pub struct Build {
     pub bucket: u64,
     pub overflow: Vec<(u64, u64)>,
     pub filter: Filter,
+}
+
+impl Build {
+    pub fn reached(&self) -> u64 {
+        self.overflow.iter().fold(self.bucket, |least, (_, bucket)| least.min(*bucket))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -445,10 +453,20 @@ impl Sieve {
         true
     }
 
+    pub fn go_on(&mut self, build: Build) {
+        if self.building.is_none() && self.fits(&build.account, build.filter.bytes()) {
+            self.building = Some(build);
+        }
+    }
+
     pub fn save(&self, prefix: &[u8], lsn: u64, head: &[u8; 32]) -> Result<usize, Error> {
         let mut order: Vec<(&[u8; 32], &Filter)> = self.filters.iter().collect();
         order.sort_by(|left, right| right.1.bytes().cmp(&left.1.bytes()));
-        let body = IMAGE_FIXED + order.len() * IMAGE_ENTRY;
+        let mut body = IMAGE_FIXED + order.len() * IMAGE_ENTRY;
+        if let Some(build) = &self.building {
+            order.push((&build.account, &build.filter));
+            body += IMAGE_ENTRY + IMAGE_BEGUN;
+        }
         let mut offsets = Vec::with_capacity(order.len());
         let mut at = body as u64;
         for (_, filter) in order.iter() {
@@ -458,9 +476,9 @@ impl Sieve {
         let lanes = lane_split(order.iter().map(|(_, filter)| filter.bytes()).collect::<Vec<usize>>().as_slice());
         let name = path(prefix, b".sieve".as_slice());
         let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
-        let result = save_into(fd, &order, &offsets, &lanes, at, lsn, head);
+        let result = save_into(fd, &order, &offsets, &lanes, at, lsn, head, self.building.as_ref());
         let _ = sys::file::close(fd);
-        result.map(|()| order.len())
+        result.map(|()| self.filters.len())
     }
 
     pub fn snapshot(&self) -> SieveStats {
@@ -475,6 +493,7 @@ pub struct SieveImage {
     pub lsn: u64,
     pub head: [u8; 32],
     pub filters: Vec<([u8; 32], Filter)>,
+    pub begun: Option<Build>,
 }
 
 impl SieveImage {
@@ -501,7 +520,7 @@ fn lane_split(sizes: &[usize]) -> Vec<Vec<usize>> {
     lanes
 }
 
-fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[Vec<usize>], total: u64, lsn: u64, head: &[u8; 32]) -> Result<(), Error> {
+fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[Vec<usize>], total: u64, lsn: u64, head: &[u8; 32], begun: Option<&Build>) -> Result<(), Error> {
     io(sys::file::ftruncate(fd, 0))?;
     io(sys::file::ftruncate(fd, total))?;
     let mut sums = vec![0u64; order.len()];
@@ -538,6 +557,15 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
         entry[0..32].copy_from_slice(account.as_slice());
         put_u64(entry, 32, filter.blocks);
         put_u64(entry, 40, sums[index]);
+    }
+    if let Some(build) = begun {
+        let last = index_bytes.len() - IMAGE_ENTRY;
+        put_u64(&mut index_bytes[last..], 32, build.filter.blocks | BEGUN);
+        let mut trailer = [0u8; IMAGE_BEGUN];
+        put_u64(&mut trailer, 0, build.base);
+        put_u64(&mut trailer, 8, build.bits as u64);
+        put_u64(&mut trailer, 16, build.reached());
+        index_bytes.extend_from_slice(trailer.as_slice());
     }
     write_all(fd, index_bytes.as_slice(), IMAGE_FIXED as u64)?;
     io(sys::file::fsync(fd))?;
@@ -588,6 +616,14 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     if read_full(fd, index_bytes.as_mut_slice(), IMAGE_FIXED as u64)? != index_bytes.len() {
         return Ok(None);
     }
+    let listed = index_bytes.len();
+    let unfinished = listed > 0 && get_u64(&index_bytes[listed - IMAGE_ENTRY..], 32) & BEGUN != 0;
+    if unfinished {
+        index_bytes.resize(listed + IMAGE_BEGUN, 0);
+        if read_full(fd, &mut index_bytes[listed..], (IMAGE_FIXED + listed) as u64)? != IMAGE_BEGUN {
+            return Ok(None);
+        }
+    }
     if wide_sum(index_bytes.as_slice()) ^ wide_sum(&fixed[0..56]) != get_u64(&fixed, 56) {
         return Ok(None);
     }
@@ -596,10 +632,10 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     let mut sums = Vec::with_capacity(count as usize);
     let mut offsets = Vec::with_capacity(count as usize);
     let mut at = (IMAGE_FIXED + index_bytes.len()) as u64;
-    for entry in index_bytes.chunks_exact(IMAGE_ENTRY) {
+    for entry in index_bytes[..listed].chunks_exact(IMAGE_ENTRY) {
         let mut account = [0u8; 32];
         account.copy_from_slice(&entry[0..32]);
-        let blocks = get_u64(entry, 32);
+        let blocks = if unfinished && accounts.len() + 1 == count as usize { get_u64(entry, 32) & !BEGUN } else { get_u64(entry, 32) };
         if blocks == 0 || blocks > (1 << 40) {
             return Ok(None);
         }
@@ -658,5 +694,12 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
             None => return Ok(None),
         }
     }
-    Ok(Some(SieveImage { lsn: get_u64(&fixed, 8), head, filters }))
+    let mut begun = None;
+    if unfinished {
+        if let Some((account, filter)) = filters.pop() {
+            let trailer = &index_bytes[listed..];
+            begun = Some(Build { account, base: get_u64(trailer, 0), bits: get_u64(trailer, 8) as u8, bucket: get_u64(trailer, 16), overflow: Vec::new(), filter });
+        }
+    }
+    Ok(Some(SieveImage { lsn: get_u64(&fixed, 8), head, filters, begun }))
 }

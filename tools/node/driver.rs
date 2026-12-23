@@ -1,6 +1,18 @@
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("sidewinder runs on x86-64 Linux only: its store uses io_uring and its JIT emits x86-64 code");
 
+macro_rules! println {
+    ($($part:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut $crate::halt::Console.lock(), format_args!("{}\n", format_args!($($part)*)));
+    }};
+}
+
+macro_rules! eprintln {
+    ($($part:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr().lock(), format_args!("{}\n", format_args!($($part)*)));
+    }};
+}
+
 mod berth;
 mod engine;
 mod guide;
@@ -646,12 +658,12 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     });
     println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
     let (sieve_image, sieve_read_ms) = sieve_image;
-    let sieve_found = sieve_image.as_ref().map(|image| (image.filters.len(), image.bytes())).unwrap_or((0, 0));
+    let sieve_found = sieve_image.as_ref().map(|image| (image.filters.len(), image.bytes(), image.begun.as_ref().map_or(0, |build| build.reached()))).unwrap_or((0, 0, 0));
     let sieve_restored = match sieve_image {
         Some(image) => store.restore_sieve(image),
         None => 0,
     };
-    println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms);
+    println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}\tbegun_at={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms, sieve_found.2);
     let split = store.open_nanos();
     println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tcover={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.cover_loaded() as u8);
     let loaded = now_ns();
@@ -3256,7 +3268,7 @@ fn main() {
             net.add_peer(&key, address, port);
         }
     }
-    let out = std::io::stdout();
+    let out = halt::Console;
     let started = now_ns();
     let mut tip: u64 = 0;
     let mut statuses = 0u64;

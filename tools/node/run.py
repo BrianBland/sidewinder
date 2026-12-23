@@ -1,9 +1,11 @@
 import argparse
+import ctypes
 import gzip
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.request
@@ -469,7 +471,9 @@ def main():
     print("anchor %d %s state %s" % (anchor, header["hash"], header["stateRoot"]))
     sys.stdout.flush()
     log = open(args.log, "w") if args.log else None
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGTERM))
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda number, frame: process.send_signal(number))
     for line in process.stdout:
         if log is not None:
             log.write(line)

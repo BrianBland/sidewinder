@@ -3240,6 +3240,9 @@ impl Store {
         }
         self.whole()?;
         self.sync()?;
+        if self.sieve_reap().is_err() {
+            self.sieve.building = None;
+        }
         self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
@@ -3265,6 +3268,9 @@ impl Store {
                 restored += 1;
             }
         }
+        if let Some(build) = image.begun {
+            self.sieve.go_on(build);
+        }
         restored
     }
 
@@ -3280,6 +3286,20 @@ impl Store {
         self.sieve_advance(0, true)
     }
 
+    fn sieve_reap(&mut self) -> Result<usize, Error> {
+        let Some(job) = self.sieve_job.take() else { return Ok(0) };
+        let (mut build, pages) = job.join().map_err(|_| Error::Io(EIO))??;
+        self.sieve.stats.worker_pages += pages as u64;
+        self.sieve.stats.pages += pages as u64;
+        if let Some((_, inserts)) = self.sieve.pending.take() {
+            for key in &inserts {
+                build.filter.insert(key);
+            }
+            self.sieve.building = Some(build);
+        }
+        Ok(pages)
+    }
+
     fn sieve_advance(&mut self, max_pages: usize, backfill: bool) -> Result<usize, Error> {
         if self.sieve.budget == 0 || self.lent.is_some() {
             return Ok(0);
@@ -3290,19 +3310,12 @@ impl Store {
                 return Ok(0);
             }
         }
-        if let Some(job) = self.sieve_job.take() {
-            let (mut build, pages) = job.join().map_err(|_| Error::Io(EIO))??;
-            self.sieve.stats.worker_pages += pages as u64;
-            self.sieve.stats.pages += pages as u64;
-            let inserts = match self.sieve.pending.take() {
-                Some((_, inserts)) => inserts,
-                None => return Ok(pages),
-            };
-            for key in &inserts {
-                build.filter.insert(key);
+        if self.sieve_job.is_some() {
+            let cancelled = self.sieve.pending.is_none();
+            completed = self.sieve_reap()?;
+            if cancelled {
+                return Ok(completed);
             }
-            self.sieve.building = Some(build);
-            completed = pages;
         }
         if self.sieve.building.is_none() && !self.sieve_begin()? {
             return Ok(0);
