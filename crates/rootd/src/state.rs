@@ -156,8 +156,8 @@ pub struct Config {
 impl Config {
     pub fn new() -> Config {
         Config {
-            account_leaves: 32,
-            storage_leaves: 32,
+            account_leaves: 1,
+            storage_leaves: 8,
             arena_bytes: 1 << 30,
             backing: PageBacking::Transparent,
             account_hint: 0,
@@ -192,6 +192,9 @@ pub struct Stats {
     pub storage_lanes: u64,
     pub cell_nodes_hashed: u64,
     pub small_tries: u64,
+    pub refused: u64,
+    pub grow_nanos: u64,
+    pub grow_longest_nanos: u64,
 }
 
 impl Stats {
@@ -218,6 +221,9 @@ impl Stats {
             storage_lanes: 0,
             cell_nodes_hashed: 0,
             small_tries: 0,
+            refused: 0,
+            grow_nanos: 0,
+            grow_longest_nanos: 0,
         }
     }
 }
@@ -415,6 +421,18 @@ impl Core {
         };
         self.renew(id);
         Ok(id)
+    }
+
+    fn fits(&self, depth: usize) -> bool {
+        depth == 0 || self.free[depth].len() > 0 || self.frontier.room(depth)
+    }
+
+    fn reach(&self, wanted: usize, least: usize) -> usize {
+        let mut depth = wanted;
+        while depth > least && !self.fits(depth) {
+            depth -= 1;
+        }
+        depth
     }
 
     fn release(&mut self, state: TrieState) {
@@ -768,12 +786,23 @@ impl Core {
         }
     }
 
-    fn resize(&mut self, store: &mut Store, source: &mut Source, state: TrieState, target: usize) -> Result<TrieState, Error> {
+    fn resize(&mut self, store: &mut Store, source: &mut Source, state: TrieState, wanted: usize) -> Result<TrieState, Error> {
+        let target = if wanted > state.depth { self.reach(wanted, state.depth) } else { wanted };
+        if target == state.depth || !self.fits(target) {
+            self.stats.refused += 1;
+            return Ok(state);
+        }
         if target > state.depth {
+            let began = sys::time::monotonic_nanos();
             let id = self.alloc(target)?;
             let count = self.fill(store, source, id, target)?;
             self.propagate(store, source, id, target)?;
             self.release(state);
+            let took = sys::time::monotonic_nanos() - began;
+            self.stats.grow_nanos += took;
+            if took > self.stats.grow_longest_nanos {
+                self.stats.grow_longest_nanos = took;
+            }
             return Ok(TrieState { depth: target, id, count });
         }
         self.stats.collapses += 1;
@@ -789,20 +818,23 @@ impl Core {
 
     fn build_trie(&mut self, store: &mut Store, source: &mut Source, leaves: u64, hint: u64) -> Result<([u8; 32], TrieState), Error> {
         let floor = slot_floor(1, leaves);
-        let limit = if floor > UNLIMITED as u128 { UNLIMITED } else { floor as u64 };
+        let limit = if floor > UNLIMITED as u128 || !self.fits(1) { UNLIMITED } else { floor as u64 };
         let mut count = hint;
         if hint == 0 {
             let (root, seen, aborted) = self.whole(store, source, limit)?;
-            if !aborted && depth_for(seen, leaves) == 0 {
+            if !aborted && self.reach(depth_for(seen, leaves), 0) == 0 {
                 return Ok((root, TrieState { depth: 0, id: 0, count: seen }));
             }
             count = self.count_only(store, source)?;
         }
-        let mut depth = depth_for(count, leaves);
+        let mut depth = self.reach(depth_for(count, leaves), 0);
         if depth == 0 {
             let (root, seen, _) = self.whole(store, source, UNLIMITED)?;
-            depth = depth_for(seen, leaves);
+            depth = self.reach(depth_for(seen, leaves), 0);
             if depth == 0 {
+                if depth_for(seen, leaves) > 0 {
+                    self.stats.refused += 1;
+                }
                 return Ok((root, TrieState { depth: 0, id: 0, count: seen }));
             }
         }
@@ -1314,6 +1346,14 @@ impl RootState {
         let mut slot = 0usize;
         while slot < other.storage.capacity() {
             if let Some((key, state)) = other.storage.at(slot) {
+                if !self.core.fits(state.depth) {
+                    if let Some(old) = self.storage.remove(&key) {
+                        self.core.release(old);
+                    }
+                    self.core.stats.refused += 1;
+                    slot += 1;
+                    continue;
+                }
                 let id = self.core.alloc(state.depth)?;
                 let mut level = 0usize;
                 while level <= state.depth {
@@ -1378,6 +1418,10 @@ impl RootState {
 
     pub fn arena_used(&self) -> usize {
         self.core.frontier.used()
+    }
+
+    pub fn arena_limit(&self) -> usize {
+        self.core.frontier.capacity()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1906,7 +1950,11 @@ impl RootState {
                     Some(fresh) => fresh,
                     None => return Err(Error::Corrupt),
                 };
-                if depth_for(count, self.config.storage_leaves) == 0 {
+                let wanted = depth_for(count, self.config.storage_leaves);
+                if self.core.reach(wanted, 0) == 0 {
+                    if wanted > 0 {
+                        self.core.stats.refused += 1;
+                    }
                     let (tag, bytes) = done.root_ref();
                     let root = root_of_ref(tag, bytes.as_slice());
                     if keep {
@@ -2347,10 +2395,7 @@ impl RootState {
         if frontier.used() as u64 != get_u64(bytes, 104) || frontier.tries() as u64 != get_u64(bytes, 112) {
             return Err(Error::Corrupt);
         }
-        let mut loaded = config;
-        loaded.account_leaves = get_u64(bytes, 48);
-        loaded.storage_leaves = get_u64(bytes, 56);
-        let mut state = RootState::around(loaded, frontier);
+        let mut state = RootState::around(config, frontier);
         state.block = block;
         state.root.copy_from_slice(&bytes[16..48]);
         let tries = state.core.frontier.tries() as u64;

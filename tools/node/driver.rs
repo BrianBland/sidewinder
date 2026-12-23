@@ -633,8 +633,6 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     store.record_relaid(true);
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
-    root_config.account_leaves = 1;
-    root_config.storage_leaves = 8;
     root_config.arena_bytes = arena_mb << 20;
     root_config.memo_leaves = memo_leaves;
     root_config.root_lanes = root_lanes;
@@ -1571,7 +1569,7 @@ fn print_run_stats(run: &CoilRun) {
     println!("F\trunahead\truns={} work={} guesses={} ended={} posted={} used={} cold_posted={} cold_used={}", ahead.runs, ahead.work, ahead.guesses, ahead.ended, ahead.posted, ahead.used, ahead.cold_posted, ahead.cold_used);
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
-    println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes);
+    println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} tops_mb={} arena_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
     println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
     println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
@@ -3129,7 +3127,7 @@ fn main() {
         let wants = memory::Wants {
             pool: (pool_mb as u64) << 20,
             arena: (arena_mb as u64) << 20,
-            roots_on_disk: size_of(format!("{}.fpages", persist)).max(size_of(format!("{}.fpages", coil_roots))).max(size_of(coil_roots.clone())),
+            roots_on_disk: (size_of(format!("{}.fpages", persist)) + size_of(format!("{}.fjournal", persist))).max(size_of(format!("{}.frontier", coil_roots))),
             values: (value_mb as u64) << 20,
             sieve: (sieve_mb as u64) << 20,
             code: CODE_CACHE as u64,
@@ -3140,10 +3138,9 @@ fn main() {
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             may_use: memory_mb << 20,
         };
-        match memory::check(&wants) {
-            Ok(line) => println!("{}", line),
-            Err(reason) => halt::stop(&reason),
-        }
+        let plan = memory::check(&wants).unwrap_or_else(|reason| halt::stop(&reason));
+        println!("{}", plan.line);
+        let arena_mb = (plan.arena >> 20) as usize;
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);

@@ -118,6 +118,7 @@ def mount_of(place):
 
 
 OK, WARN, FAIL = "ok", "warn", "FAIL"
+TOPS_TODAY_GB = 20
 
 
 def preflight(datadir, network, machine, binary=None):
@@ -176,8 +177,8 @@ def preflight(datadir, network, machine, binary=None):
         say(FAIL, "memory", "%.1f GB%s: too little. 8 GB starts a sync, Base mainnet's state today needs 64 GB." % (gigabytes, source))
     elif not sizes["fits"]:
         say(WARN, "memory", "%.1f GB%s: the smallest caches (%d MB) take more than half of it. Expect swapping; 8 GB or more is better." % (gigabytes, source, sizes["cache_mb"]))
-    elif gigabytes < 48 and network == "base-mainnet":
-        say(WARN, "memory", "%.1f GB%s: enough to begin (caches %d MB), not for Base mainnet's state of today. At block 72 million the state-root frontier alone is 20 GB in memory; plan for 64 GB." % (gigabytes, source, sizes["cache_mb"]))
+    elif sizes["arena_gb"] < 2 * TOPS_TODAY_GB and network == "base-mainnet":
+        say(WARN, "memory", "%.1f GB%s: enough to begin (caches %d MB), with %d GB for the tops of the state trie. All of them take %d GB at block 72 million and need twice that to grow freely; with less the largest tries keep coarser tops and their state roots take longer. That it suffices for all of Base mainnet is computed, not tried. 64 GB holds everything." % (gigabytes, source, sizes["cache_mb"], sizes["arena_gb"], TOPS_TODAY_GB))
     else:
         say(OK, "memory", "%.1f GB%s, caches %d MB, %d execution workers on %d cores" % (gigabytes, source, sizes["cache_mb"], sizes["parallel"], machine["cores"]))
     if datadir:

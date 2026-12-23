@@ -42,6 +42,7 @@ Details: [BUILDER.md](BUILDER.md).
 - Filters answer reads of absent slots and absent accounts without touching the disk (`--sieve-mb`).
 - A scrub thread re-reads stored pages and checks them against the trie.
 - `rootd` keeps the state root incrementally, on several lanes. It matches a full recompute in randomized tests and the header's root at every block followed.
+- The tops of the large tries are held in memory, down to cells of 1 to 16 accounts and 8 to 128 storage slots, also in a store synced from genesis. Where memory is short the largest tries keep coarser tops instead of stopping the node. By the sizes of today's tops a machine with 32 GB has room for a sync of Base mainnet; no sync has reached the tip yet, on any machine.
 - A clean shutdown saves what the next start needs to skip its scans and to warm the hot pages.
 
 Details: [STORE.md](STORE.md).

@@ -38,11 +38,14 @@ pub fn available() -> u64 {
     }
 }
 
-pub fn check(wants: &Wants) -> Result<String, String> {
-    let arena = wants.arena.min((wants.roots_on_disk + wants.roots_on_disk / 4).max(LEAST_ARENA));
-    let parts = [
+pub struct Plan {
+    pub line: String,
+    pub arena: u64,
+}
+
+pub fn check(wants: &Wants) -> Result<Plan, String> {
+    let others = [
         ("pool", wants.pool, "--pool-gb"),
-        ("trie", arena, "--arena-gb"),
         ("values", wants.values, "--value-mb"),
         ("filters", wants.sieve, "--sieve-mb"),
         ("jit", wants.jit, "--jit-mb"),
@@ -52,13 +55,18 @@ pub fn check(wants: &Wants) -> Result<String, String> {
         ("rpc", wants.rpc, "--rpc-history-mb"),
         ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD), "rest"),
     ];
-    let total = parts.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
+    let spent = others.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
     let have = if wants.may_use == 0 { available() } else { wants.may_use };
-    let list: Vec<String> = parts.iter().map(|(name, bytes, _)| format!("{}={}", name, bytes / MB)).collect();
-    if total > have {
-        let mut order: Vec<&(&str, u64, &str)> = parts.iter().filter(|part| part.2.starts_with("--")).collect();
-        order.sort_by_key(|part| std::cmp::Reverse(part.1));
-        return Err(format!("the node may need {} MB of memory and this machine gives it {} MB ({}): lower {} or {}", total / MB, have / MB, list.join(" "), order[0].2, order[1].2));
+    let least = wants.roots_on_disk.max(LEAST_ARENA);
+    if wants.arena < least {
+        return Err(format!("the saved tops of the state trie take {} MB and --arena-gb allows {} MB: raise --arena-gb", least.div_ceil(MB), wants.arena / MB));
     }
-    Ok(format!("I\tmemory_mb\t{}\ttotal={}\tmachine={}", list.join("\t"), total / MB, have / MB))
+    let arena = wants.arena.min(have.saturating_sub(spent));
+    let list: Vec<String> = [("trie", arena.max(least), "")].iter().chain(others.iter()).map(|(name, bytes, _)| format!("{}={}", name, bytes / MB)).collect();
+    if arena < least {
+        let mut order: Vec<&(&str, u64, &str)> = others.iter().filter(|part| part.2.starts_with("--")).collect();
+        order.sort_by_key(|part| std::cmp::Reverse(part.1));
+        return Err(format!("the node may need {} MB of memory and this machine gives it {} MB ({}): lower {} or {}", spent.saturating_add(least) / MB, have / MB, list.join(" "), order[0].2, order[1].2));
+    }
+    Ok(Plan { line: format!("I\tmemory_mb\t{}\ttotal={}\tmachine={}", list.join("\t"), (spent + arena) / MB, have / MB), arena })
 }

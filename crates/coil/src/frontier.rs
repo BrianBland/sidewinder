@@ -121,6 +121,7 @@ impl Window {
 
 pub struct Frontier {
     arena: Arc<HugeArena>,
+    limit: usize,
     used: usize,
     tries: Vec<Layout>,
     touched: Vec<u64>,
@@ -166,7 +167,8 @@ impl Frontier {
         let arena = Arc::new(io(HugeArena::starting_at(capacity, backing))?);
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
-        Ok(Frontier { arena, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0 })
+        let limit = capacity.min(arena.len());
+        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0 })
     }
 
     pub fn populate(&self) -> Result<(), Error> {
@@ -174,7 +176,7 @@ impl Frontier {
     }
 
     pub fn capacity(&self) -> usize {
-        self.arena.len()
+        self.limit
     }
 
     pub fn used(&self) -> usize {
@@ -187,6 +189,10 @@ impl Frontier {
 
     pub fn bytes_for(depth: usize) -> usize {
         layout(depth, 0).end
+    }
+
+    pub fn room(&self, depth: usize) -> bool {
+        depth <= MAX_DEPTH && self.used <= self.limit && layout(depth, self.used).end - self.used <= (self.limit - self.used) / 2
     }
 
     pub fn create(&mut self, depth: usize) -> Result<u32, Error> {

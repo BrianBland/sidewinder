@@ -135,7 +135,9 @@ class Sizing(unittest.TestCase):
                 self.assertTrue(sizes["fits"], megabytes)
                 self.assertLessEqual(spent, megabytes // 2, (megabytes, sizes))
                 self.assertGreaterEqual(sizes["pool_gb"], 1)
-                self.assertLessEqual(sizes["arena_gb"] * 1024, megabytes)
+                if megabytes >= 16 << 10:
+                    self.assertLessEqual(spent + sizes["arena_gb"] * 1024 + sizes["rest_mb"], megabytes, (megabytes, sizes))
+                    self.assertTrue(sizes["arena_gb"] == 48 or spent + (sizes["arena_gb"] + 1) * 1024 + sizes["rest_mb"] > megabytes, (megabytes, sizes))
                 self.assertTrue(2 <= sizes["parallel"] <= 8 and sizes["parallel"] <= max(2, cores))
                 self.assertTrue(1 <= sizes["root_lanes"] <= 8)
 
@@ -150,9 +152,13 @@ class Sizing(unittest.TestCase):
         previous = launch.sizing(8, 4 << 30)
         for gigabytes in range(5, 200):
             sizes = launch.sizing(8, gigabytes << 30)
-            for name in ("pool_gb", "value_mb", "sieve_mb", "jit_mb", "arena_gb"):
+            for name in ("pool_gb", "value_mb", "sieve_mb", "jit_mb"):
                 self.assertGreaterEqual(sizes[name], previous[name], (gigabytes, name))
+            self.assertGreaterEqual(sizes["arena_gb"] + 1, previous["arena_gb"], gigabytes)
             previous = sizes
+
+    def test_the_tops_of_the_trie_get_what_the_caches_leave(self):
+        self.assertEqual([launch.sizing(32, gigabytes << 30)["arena_gb"] for gigabytes in (8, 16, 32, 48, 64, 125)], [1, 4, 13, 24, 35, 48])
 
 
 class Flags(unittest.TestCase):

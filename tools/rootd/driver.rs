@@ -131,8 +131,8 @@ fn open_store(prefix: &str, overlay: &str, pool_pages: usize) -> Store {
 
 fn root_config(args: &Args) -> Config {
     let mut config = Config::new();
-    config.account_leaves = args.number("account-leaves", 32);
-    config.storage_leaves = args.number("storage-leaves", 32);
+    config.account_leaves = args.number("account-leaves", 1);
+    config.storage_leaves = args.number("storage-leaves", 8);
     config.arena_bytes = (args.number("arena-gb", 16) as usize) << 30;
     config.backing = PageBacking::Transparent;
     config.account_hint = args.number("account-hint", 0);

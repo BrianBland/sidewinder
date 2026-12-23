@@ -106,6 +106,8 @@ def core_count():
 
 
 CODE_CACHE_MB = 512
+REST_MB = 512 + 704 + 1024 + 2048
+EACH_BLOCK_AHEAD_MB = 48
 
 
 def sizing(cores, memory_bytes):
@@ -128,10 +130,11 @@ def sizing(cores, memory_bytes):
         sizes["pool_gb"] -= 1
     sizes["cache_mb"] = total()
     sizes["fits"] = total() <= budget
-    sizes["arena_gb"] = clamp(megabytes * 3 // 4 // 1024, 2, 48)
     sizes["parallel"] = clamp(cores // 4, 2, 8)
     sizes["recover_threads"] = clamp(cores // 8, 1, 4)
     sizes["lookahead"] = clamp(min(cores, megabytes // 1024), 4, 32)
+    sizes["rest_mb"] = REST_MB + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
+    sizes["arena_gb"] = clamp((megabytes - sizes["cache_mb"] - sizes["rest_mb"]) // 1024, 1, 48)
     sizes["root_lanes"] = clamp(cores // 2, 1, 8)
     return sizes
 
