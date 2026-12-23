@@ -62,6 +62,8 @@ fn versioned(fork: Fork, v1: Feature, v2: Feature, v3: Feature) -> u8 {
     }
 }
 
+const RESIDENTS: [Address; 5] = [activation::ADDRESS, policy::ADDRESS, factory::ADDRESS, nonce::ADDRESS, txcontext::ADDRESS];
+
 impl BaseNatives {
     pub fn new(fork: Fork, activation_admin: Option<Address>) -> BaseNatives {
         BaseNatives { fork, activation_admin }
@@ -116,14 +118,11 @@ impl NativeHost for BaseNatives {
     }
 
     fn warm_addresses(&self) -> Vec<Address> {
-        let fixed = [activation::ADDRESS, policy::ADDRESS, factory::ADDRESS, nonce::ADDRESS, txcontext::ADDRESS];
         let mut out: Vec<Address> = Vec::new();
-        let mut index: usize = 0;
-        while index < fixed.len() {
-            if self.has_native(&fixed[index]) {
-                out.push(fixed[index]);
+        for address in RESIDENTS.iter() {
+            if self.has_native(address) {
+                out.push(*address);
             }
-            index += 1;
         }
         out
     }
@@ -189,15 +188,7 @@ impl NativeSet for BaseNatives {
     }
 
     fn prewarmed(&self, address: &Address) -> bool {
-        let warm = self.warm_addresses();
-        let mut index: usize = 0;
-        while index < warm.len() {
-            if warm[index] == *address {
-                return true;
-            }
-            index += 1;
-        }
-        false
+        RESIDENTS.contains(address) && self.has_native(address)
     }
 
     fn run_native<D: Database>(&self, journal: &mut Journal<D>, env: &Env, _spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
