@@ -52,6 +52,33 @@ class Preflight(unittest.TestCase):
         self.assertEqual(preflight.untrimmed("1 2 3 4 5 6 %d 8 9 10 11" % many, 1 << 30, 0), 0)
         self.assertEqual(preflight.untrimmed_drive("/proc"), 0)
 
+    def test_a_trim_is_looked_for_on_the_drives_below_an_array(self):
+        system = tempfile.mkdtemp(dir=os.environ.get("SW_TEST_DIR"))
+        many = 3 * preflight.MANY_WRITES // 512
+
+        def put(path, text):
+            os.makedirs(os.path.dirname(os.path.join(system, path)), exist_ok=True)
+            with open(os.path.join(system, path), "w") as file:
+                file.write(text)
+
+        def drive(name, trims):
+            put("block/%s/%sp1/stat" % (name, name), " ".join("%d" % {6: many, 11: trims}.get(at, 5) for at in range(17)))
+            put("block/%s/queue/discard_max_bytes" % name, "1073741824")
+            put("block/%s/queue/rotational" % name, "0")
+
+        try:
+            device = os.stat(system).st_dev
+            put("block/md0/stat", " ".join("%d" % {6: 2 * many, 11: 0}.get(at, 5) for at in range(17)))
+            for path, target in (("block/md0/slaves/ap1", "block/a/ap1"), ("block/md0/slaves/bp1", "block/b/bp1"), ("dev/block/%d:%d" % (os.major(device), os.minor(device)), "block/md0")):
+                os.makedirs(os.path.dirname(os.path.join(system, path)), exist_ok=True)
+                os.symlink(os.path.join(system, target), os.path.join(system, path))
+            for trims, expected in ((0, 6 * preflight.MANY_WRITES), (4, 0)):
+                drive("a", trims)
+                drive("b", trims)
+                self.assertEqual(preflight.untrimmed_drive(system, system), expected)
+        finally:
+            shutil.rmtree(system)
+
     def test_versions_are_read_from_the_usual_strings(self):
         self.assertEqual(preflight.version_of("rustc 1.84.1 (abc 2025-01-01)"), (1, 84))
         self.assertEqual(preflight.version_of("6.8.0-45-generic"), (6, 8))

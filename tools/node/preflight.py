@@ -99,13 +99,21 @@ def untrimmed(counters, largest_trim, rotational):
     return written if written >= MANY_WRITES and numbers[11] == 0 else 0
 
 
-def untrimmed_drive(place):
+def drives_below(node):
+    below = os.path.join(node, "slaves")
+    names = sorted(os.listdir(below)) if os.path.isdir(below) else []
+    return [drive for name in names for drive in drives_below(os.path.realpath(os.path.join(below, name)))] or [node]
+
+
+def untrimmed_drive(place, system="/sys"):
     try:
         device = os.stat(place).st_dev
-        node = os.path.realpath("/sys/dev/block/%d:%d" % (os.major(device), os.minor(device)))
-        whole = node if os.path.isdir(os.path.join(node, "queue")) else os.path.dirname(node)
-        queue = os.path.join(whole, "queue")
-        return untrimmed(read(os.path.join(node, "stat")), int(read(os.path.join(queue, "discard_max_bytes"))), int(read(os.path.join(queue, "rotational"))))
+        found = []
+        for node in drives_below(os.path.realpath(os.path.join(system, "dev", "block", "%d:%d" % (os.major(device), os.minor(device))))):
+            whole = node if os.path.isdir(os.path.join(node, "queue")) else os.path.dirname(node)
+            queue = os.path.join(whole, "queue")
+            found.append(untrimmed(read(os.path.join(node, "stat")), int(read(os.path.join(queue, "discard_max_bytes"))), int(read(os.path.join(queue, "rotational")))))
+        return sum(found) if all(found) else 0
     except (OSError, ValueError):
         return 0
 
