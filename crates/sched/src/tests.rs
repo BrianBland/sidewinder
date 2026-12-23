@@ -1431,6 +1431,37 @@ fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_bala
 }
 
 #[test]
+fn a_contract_exists_whatever_an_aborted_writer_does_to_its_balance() {
+    let mut state = VectorState::default();
+    let coin = AccountInfo { balance: U256::from_u64(9), nonce: 0, code_hash: [7; 32] };
+    let wallet = AccountInfo { code_hash: KECCAK_EMPTY, nonce: 3, ..coin };
+    let stranger = AccountInfo { nonce: 0, ..wallet };
+    for (tag, info, exists) in [(1u8, coin, true), (2, wallet, true), (3, stranger, false)] {
+        let address = [tag; 20];
+        state.accounts.insert(address, Some(info));
+        let memory = crate::shared::Memory::new();
+        let write = executor::AccountWrite { address, balance: Some(U256::ZERO), nonce: None, code: None, cleared: false, storage: Vec::new() };
+        let mut locations: Vec<crate::Location> = Vec::new();
+        let changed = memory.record(1, 0, &[write], &[], &[], &[], &mut locations);
+        let _ = memory.mark(1, &locations);
+        for (fields, floor, blocks) in [(evm::FIELD_LIVE, 0, !exists), (evm::FIELD_LIVE | evm::FIELD_CODE, 0, !exists), (evm::FIELD_LIVE, 1, true), (evm::FIELD_BALANCE, 0, true)] {
+            let read = evm::AccountRead { address, info: Some(info), fields, floor: U256::from_u64(floor), from_base: true };
+            let reads = evm::ReadSet { accounts: vec![read], storage: Vec::new() };
+            assert_eq!(matches!(memory.check(&state, &reads, &[], 2, true), crate::shared::Check::Blocked(1, _)), blocks, "{tag} {fields} {floor}");
+            let mut view = crate::shared::View::new(&memory, &state);
+            view.begin(2);
+            let _ = evm::Database::basic(&mut view, &address);
+            assert_eq!(view.blocker(&reads).is_some(), blocks, "{tag} {fields} {floor}");
+            let ledger = crate::ledger::Ledger::new(2);
+            ledger.finish(1, 0, &memory.reads_of(&reads, &[]), &[], &mut Vec::new());
+            let mut readers = Vec::new();
+            ledger.note(0, &changed, &mut readers);
+            assert_eq!(!readers.is_empty(), blocks, "{tag} {fields} {floor}");
+        }
+    }
+}
+
+#[test]
 fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_absolute_estimates_block() {
     let pool: Address = [0xe1; 20];
     let key = U256::from_u64(9);

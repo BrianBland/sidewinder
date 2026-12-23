@@ -13,6 +13,7 @@ use std::sync::RwLockReadGuard;
 use std::sync::RwLockWriteGuard;
 
 use evm::AccountInfo;
+use evm::AccountRead;
 use evm::Address;
 use evm::Bytecode;
 use evm::Database;
@@ -237,7 +238,7 @@ impl Memory {
     pub fn reads_of(&self, reads: &ReadSet, guards: &[SlotGuard]) -> Reads {
         let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len() + guards.len() + 3 * reads.accounts.len());
         for read in reads.accounts.iter() {
-            let fields = estimated(read.fields);
+            let fields = watched(read);
             let hash = self.hashes.hash_one(&read.address);
             keys.extend([FIELD_BALANCE, FIELD_NONCE, FIELD_CODE].iter().filter(|field| (fields & **field) != 0).map(|field| field_key(hash, *field)));
         }
@@ -450,7 +451,7 @@ impl Memory {
             let read = &reads.accounts[index];
             let now = self.resolve_account(base, &read.address, tx, &mut check);
             let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false, tainted: false };
-            if (now.estimates & estimated(read.fields)) != 0 {
+            if (now.estimates & blocking(read, &now.info)) != 0 {
                 return Check::Blocked(now.blocker, conflict);
             }
             if !only_blockers && !now.missing && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
@@ -511,12 +512,20 @@ fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields:
     }
 }
 
-fn estimated(fields: u8) -> u8 {
-    if (fields & FIELD_LIVE) != 0 {
-        fields | FIELD_ALL
-    } else {
-        fields
+fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8 {
+    match info {
+        Some(info) if read.floor.is_zero() && info.has_code() => FIELD_CODE,
+        Some(info) if read.floor.is_zero() && info.nonce != 0 => FIELD_NONCE,
+        _ => FIELD_ALL,
     }
+}
+
+fn watched(read: &AccountRead) -> u8 {
+    if (read.fields & FIELD_LIVE) != 0 { read.fields | witness(read, &read.info) } else { read.fields }
+}
+
+fn blocking(read: &AccountRead, info: &Option<AccountInfo>) -> u8 {
+    if (read.fields & FIELD_LIVE) != 0 && witness(read, info) == FIELD_ALL { FIELD_ALL } else { read.fields }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -688,7 +697,8 @@ impl<'a, S: StateReader> View<'a, S> {
             }
             let mut at: usize = 0;
             while at < reads.accounts.len() {
-                if reads.accounts[at].address == hit.address && (estimated(reads.accounts[at].fields) & hit.estimates) != 0 {
+                let read = &reads.accounts[at];
+                if read.address == hit.address && (blocking(read, &read.info) & hit.estimates) != 0 {
                     return Some(hit.blocker);
                 }
                 at += 1;
