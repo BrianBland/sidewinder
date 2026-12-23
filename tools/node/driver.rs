@@ -2280,6 +2280,7 @@ fn rlp_encode_body(transactions: &[Vec<u8>]) -> Vec<u8> {
 
 #[derive(Default)]
 struct ReplayDrill {
+    stride: usize,
     wait_ms: u64,
     linger_ms: u64,
     pace_ms: u64,
@@ -2432,6 +2433,14 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     store.commit(&coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0u8; 32] }, &mut changes).expect("init commit");
     store.checkpoint().expect("init checkpoint");
     init_hashes.insert(anchor_number, anchor_hash);
+    let mut check = if drill.stride > 0 {
+        assert!((2..=256).contains(&drill.stride) && drill.rewind_every == 0 && serving.is_none());
+        let anchor = coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0; 32] };
+        Some(stride::Replay::new(&dir, cfg, anchor, &mut changes, &roots, &init_hashes, parallel))
+    } else {
+        None
+    };
+    let mut recorded = Vec::new();
 
     let rpc_svc = if let Some(serving) = serving {
         let init_header = ExecHeader {
@@ -2537,7 +2546,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             svc.block_running(true);
         }
         let t0 = now_ns();
-        let (output_gas, output_receipts_root, output_bloom, output_blob_gas, receipts, diff) = if parallel > 0 {
+        let (output_gas, output_receipts_root, output_bloom, output_blob_gas, receipts, diff) = if parallel > 0 && check.is_none() {
             parked.wake();
             parked.clear();
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut store, &hashes));
@@ -2572,6 +2581,11 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         store.commit(&coil::BlockInfo { number: block.number, hash: block_hash, parent_hash: block.parent_hash }, &mut changes).expect("replay commit");
         let _ = store.checkpoint_copy(2048);
         hashes.insert(block.number, block_hash);
+        if let Some(check) = check.as_mut() {
+            check.record(&diff);
+            final_header.withdrawals_root = Some(store.account(&MESSAGE_PASSER).unwrap().map_or(coil::EMPTY_STORAGE_ROOT, |value| value.storage_root));
+            recorded.push((block_hash, final_header.clone(), body_rlp.clone(), block.senders.clone()));
+        }
         if drill.rewind_every > 0 {
             heads.push((block_hash, final_header.clone()));
         }
@@ -2618,6 +2632,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         total_gas as f64 * 1e3 / wall_ns as f64,
         mixed_receipts
     );
+    if let Some(mut check) = check {
+        check.check(chain, &recorded, drill.stride);
+        check.compare(&mut store, recorded.len());
+    }
     if !drill.state_file.is_empty() {
         let mut out = String::new();
         for address in init_accounts.keys() {
@@ -2879,6 +2897,7 @@ fn main() {
             "--replay-rewind-every" => drill.rewind_every = value().parse().expect("replay rewind every"),
             "--replay-rewind-depth" => drill.rewind_depth = value().parse().expect("replay rewind depth"),
             "--replay-headers" => drill.headers_file = value(),
+            "--replay-stride" => drill.stride = value().parse().expect("replay stride"),
             "--replay-state" => drill.state_file = value(),
             "--genesis" => genesis_path = value(),
             "--datadir" => datadir = value(),

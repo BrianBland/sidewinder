@@ -305,12 +305,16 @@ pub fn make(args: &[String]) {
         let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
         let natives = native::BaseNatives::for_chain(chain, timestamp);
         let result = builder::build(chain, state, &natives, &builder::OpenGate, &mut builder::NoRoots, &builder::NoClock, &parent_header, &wanted, &mut builder::Pool::new(), &settings);
-        let built = match result.outcome {
+        let mut built = match result.outcome {
             builder::Outcome::Sealed(built) => built,
             builder::Outcome::Failed(error) => panic!("block {} {:?}", at, error),
             builder::Outcome::Vetoed { .. } => panic!("vetoed"),
         };
         state = result.db.unwrap();
+        if spoil == Some(("credit", at)) {
+            let credit = built.state.accounts.iter_mut().find(|account| account.address[0..19] == [0x11; 19]).unwrap();
+            credit.info.balance.0[0] ^= 1;
+        }
         state.apply(&built.state);
         follow(&mut model, &built.state);
         let mut sealed = built.header;
@@ -319,6 +323,7 @@ pub fn make(args: &[String]) {
         if let Some((kind, from)) = spoil {
             if at >= from {
                 match kind {
+                    "credit" => {}
                     "root" => sealed.state_root = keccak::keccak256(&sealed.state_root),
                     "withdrawals" => sealed.withdrawals_root = keccak::keccak256(&sealed.withdrawals_root),
                     "gas" => sealed.gas_used += 1,

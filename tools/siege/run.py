@@ -158,6 +158,7 @@ class Siege:
         os.makedirs(self.dir)
         self.children = []
         self.logs = 0
+        self.marks = []
         self.peak = 0
         self.note = ""
         self.genesis = os.path.join(self.dir, "genesis.json")
@@ -208,7 +209,7 @@ class Siege:
             command += RPC
         for enode in enodes:
             command += ["--peer", enode]
-        return command
+        return command + self.marks
 
     def listening(self, voices, signer):
         command = []
@@ -268,7 +269,7 @@ def expect(condition, text):
 
 
 def reaches(siege, child, log, number, seconds):
-    found = siege.wait_for(log, block_line(number), seconds)
+    found = siege.wait_for(log, block_line(number) + r"|^I\tcoil\thead\t%d\t" % number, seconds)
     tail = "\n".join(open(log).read().splitlines()[-12:])
     expect(found, "block %d was not verified and nothing moved for %d s, exit %s\n%s" % (number, seconds, child.poll(), tail[-3000:]))
 
@@ -508,10 +509,51 @@ def clean_stop(log):
     expect("panicked" not in text, "it panicked:\n" + text[-1500:])
 
 
+def crash_chain(siege, blocks, strides=False, **spec):
+    chain, digest = siege.chain("chain", blocks, **spec)
+    if siege.options.strides or strides:
+        distant = blocks + 4096
+        _, tip = siege.chain("longer", distant, **spec)
+        siege.marks = ["--milestone", "%d:%s" % (blocks, digest), "--milestone", "%d:%s" % (distant, tip), "--until", str(blocks), "--stride", "32", "--parallel", "3"]
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (chain, blocks, blocks)])
+    return enodes, digest
+
+
+def stride_stop(siege):
+    blocks = KILLED - 3
+    enodes, digest = crash_chain(siege, blocks, strides=True)
+    child, log = siege.node(enodes, extra=["--graceful", "--stride", "23"])
+    reaches(siege, child, log, 65, 60)
+    child.terminate()
+    expect(siege.exit_of(child, log, 60) == 0, "the node did not stop in order")
+    text = open(log).read()
+    head = re.search(r"^F\thead\t(\d+)", text, re.M)
+    expect(head and 65 <= int(head[1]) < blocks and "I\tstopping" in text, "no graceful stop during backfill")
+    if not siege.askers:
+        expect(re.search(r"^F\tstrides\tcount=[1-9]", text, re.M), "no strides committed")
+    child, log = siege.node(enodes)
+    reaches(siege, child, log, blocks, 60)
+    expect(siege.exit_of(child, log, 60) == 0, "the node did not finish at --until")
+    head_is(log, blocks, digest)
+    opened = re.search(r"^I\tcoil\thead\t(\d+)\t.*unwound\t(\d+)", open(log).read(), re.M)
+    expect(opened and opened.groups() == (head[1], "0"), "restart lost the graceful stop")
+
+
+def wrong_credit(siege):
+    enodes, _ = crash_chain(siege, BLOCKS, strides=True, spoil="credit@500")
+    child, log = siege.node(enodes)
+    expect(siege.exit_of(child, log, 60) == 1, "accepted a wrong deposit credit")
+    text = open(log).read()
+    if not siege.askers:
+        retry = re.search(r"^I\tstride_retry\t(\d+)\.\.(\d+)\tSTATE ROOT MISMATCH", text, re.M)
+        expect(retry and int(retry[1]) <= 500 < int(retry[2]), "did not retry the stride containing the wrong credit")
+    expect(re.search(r"^E\t500\t.*REFUSED.*STATE ROOT MISMATCH", text, re.M), "did not identify the wrong block")
+    expect(re.search(r"^F\thead\t499\t", text, re.M), "did not stop at the last good block")
+
+
 def killed(siege, torn):
     dice = random.Random(siege.options.seed)
-    honest, digest = siege.chain("honest", KILLED)
-    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, KILLED, KILLED)])
+    enodes, digest = crash_chain(siege, KILLED)
     lives, tears, last = 0, 0, 0
     until = time.time() + 45
     while time.time() < until:
@@ -604,8 +646,7 @@ def failing_maps(siege):
 
 
 def power_cuts(siege, points):
-    honest, digest = siege.chain("honest", BLOCKS)
-    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    enodes, digest = crash_chain(siege, BLOCKS)
     cuts = lost = 0
     for call, after in points:
         label = "power cut before %s %d" % (call, after)
@@ -723,7 +764,7 @@ def claims_the_impossible(siege):
 
 
 CASES = [plain, follows, asked_while_following, rpc_port_taken, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
-         killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, two_on_one_directory, too_little_memory]
+         wrong_credit, stride_stop, killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, two_on_one_directory, too_little_memory]
 
 
 def main():
@@ -734,6 +775,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--sizes", type=lambda text: [int(size) for size in text.split(",")], default=[2, 280, 300, 340])
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--strides", action="store_true")
     parser.add_argument("--rpc", action="store_true")
     options = parser.parse_args()
     tools = build()

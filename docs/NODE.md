@@ -44,6 +44,15 @@ Only the main loop selects or changes the chain. It leaves the candidates on the
 
 One WAL record covers the stride, with the starting head as parent. The hashes file retains intermediate block hashes and timestamps. A restart unwinds whole records to the persisted frontier. Reorgs can rewind the single-block tail above the last committed stride. Strides are confined to trusted history outside the tip's undo window. RPC, change capture, shadow building, stray-block drills, miss profiling and per-block phase tracing keep single-block commits throughout. Metrics and progress count every accepted block, with root and commit time charged to the last block of a stride.
 
+Checks with the built driver and local fixture:
+
+```
+node_driver --replay-chain FILE --datadir DIR --count 0 --replay-stride 32 --parallel 8
+python3 -I tools/siege/run.py --strides wrong_credit stride_stop killed_often killed_with_torn_writes power_cut_at_first_start power_cut_while_running
+```
+
+Replay generates reference headers by serial execution and individual commits over the recorded state, then runs the same bodies from the same starting state in strides. It checks each receipt root, every computed stride root, and scans the final accounts, slots and code. Siege plants a wrong deposit credit and requires the single-block retry to stop at the offending block.
+
 ## One command (`./sidewinder`, `tools/node/launch.py`)
 [QUICKSTART.md](QUICKSTART.md) is the page for someone running it for the first time; this section is what the launcher does.
 - `./sidewinder run --datadir DIR [--network base-mainnet|base-sepolia]`: builds the driver under `target/node` (`--work`), unpacks `fixtures/<network>/genesis.json.gz` into DIR after checking its SHA-256 (the driver then checks that the genesis block hashes to the chain's), and runs genesis mode with `--follow`, no time or block limit, `--graceful`, and sizes taken from the machine (`launch.sizing`): `--parallel` cores/4 within 2..8, `--pool-gb` RAM/4 up to 16, `--value-mb`, `--sieve-mb`, `--jit 16 --jit-mb`. With the 512 MB code cache these never take more than half of RAM, and a cgroup limit counts as RAM. `--arena-gb` is three quarters of RAM up to 48: address space, used as the state grows. A flag on the command line overrides its default and every `run.py` flag passes through. `--until N` syncs to N and stops instead of following.

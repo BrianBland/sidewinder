@@ -253,6 +253,101 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
     Ok(checked)
 }
 
+pub struct Replay {
+    run: CoilRun,
+    codes: keyed::HashSet<B256>,
+    batches: usize,
+    blocks: usize,
+}
+
+impl Replay {
+    pub fn new(dir: &str, cfg: coil::Config, anchor: coil::BlockInfo, changes: &mut coil::ChangeSet, roots: &rootd::RootState, hashes: &HashMap<u64, B256>, parallel: usize) -> Replay {
+        let base = format!("{}/base", dir);
+        let overlay = format!("{}/stride", dir);
+        let mut store = coil::Store::create(base.as_bytes(), cfg).expect("stride base");
+        store.commit(&anchor, changes).expect("stride anchor");
+        store.checkpoint().expect("stride snapshot");
+        drop(store);
+        roots.save(base.as_bytes()).expect("stride roots");
+        let mut run = coil_open(&base, &overlay, &base, "", 256, 256, 0, true, 0, 16, 0, 65536, 2, coil::Pace { bytes_per_second: 0, depth: 1 }, 0);
+        run.hashes = hashes.clone();
+        run.parallel = parallel;
+        run.runahead = parallel > 0;
+        let codes = changes.codes.iter().map(|code| code.hash).collect();
+        Replay { run, codes, batches: 0, blocks: 0 }
+    }
+
+    pub fn record(&mut self, diff: &StateDiff) {
+        self.codes.extend(diff.code.iter().map(|(hash, _)| *hash));
+    }
+
+    pub fn check(&mut self, chain: &chainspec::ChainConfig, blocks: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)], width: usize) {
+        let mut at = 0;
+        while at < blocks.len() {
+            let batch = &blocks[at..blocks.len().min(at + width)];
+            let inputs = batch.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
+            let count = if batch.len() > 1 {
+                execute(&mut self.run, chain, inputs, |_, index, _, _| Some(batch[index].3.clone())).unwrap_or_else(|error| panic!("stride at {}: {}", batch[0].1.number, error.reason())).len()
+            } else {
+                0
+            };
+            if count == 0 {
+                let (hash, header, body, senders) = &batch[0];
+                let natives = natives_for(chain, header.timestamp);
+                let (report, _) = coil_block(&mut self.run, chain, &natives, header, hash, body, Some(senders), false).unwrap_or_else(|error| panic!("{}", error.reason()));
+                assert!(report.verified());
+                at += 1;
+            } else {
+                at += count;
+                self.batches += 1;
+                self.blocks += count;
+            }
+            assert_eq!(self.run.roots.root(), blocks[at - 1].1.state_root);
+            assert_eq!(self.run.store.head().hash, blocks[at - 1].0);
+        }
+    }
+
+    pub fn compare(mut self, reference: &mut coil::Store, total: usize) {
+        fn accounts(store: &mut coil::Store) -> std::collections::BTreeMap<B256, coil::AccountValue> {
+            let mut found = std::collections::BTreeMap::new();
+            store.scan_accounts(&[0; 32], None, |key, value| {
+                found.insert(*key, *value);
+                true
+            }).unwrap();
+            found
+        }
+        fn slots(store: &mut coil::Store, key: &B256) -> std::collections::BTreeMap<B256, U256> {
+            let mut found = std::collections::BTreeMap::new();
+            store.scan_storage(key, &[0; 32], None, |slot, value| {
+                found.insert(*slot, value);
+                true
+            }).unwrap();
+            found
+        }
+        let store = &mut self.run.store;
+        assert!(self.batches > 0);
+        let expected = accounts(reference);
+        let actual = accounts(store);
+        assert_eq!(actual.len(), expected.len());
+        let mut count = 0;
+        for (key, value) in &expected {
+            assert_eq!(actual.get(key), Some(value), "account {:?}", key);
+            let storage = slots(reference, key);
+            count += storage.len();
+            assert_eq!(slots(store, key), storage, "storage {:?}", key);
+        }
+        let (pending, own, shared) = store.code_layers();
+        assert_eq!(pending as u64 + own + shared, self.codes.len() as u64);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for hash in &self.codes {
+            assert!(reference.code(hash, &mut a).unwrap());
+            assert!(store.code(hash, &mut b).unwrap());
+            assert!(a == b, "code {:?}", hash);
+        }
+        println!("F\tstride_check\treceipts={} strides={} strided={} accounts={} slots={} codes={} equal", total, self.batches, self.blocks, actual.len(), count, self.codes.len());
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn recreation_hides_both_stored_and_uncommitted_slots() {
