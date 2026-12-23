@@ -31,7 +31,10 @@ jobs:
           persist-credentials: false
       - name: toolchain and machine
         run: |
-          rustup toolchain install stable --profile minimal
+          release=$(ls tools/node/profile | sed -n 's/^rustc-\(.*\)\.profdata\.gz$/\1/p' | sort -V | tail -1)
+          rustup toolchain install "$release" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN=$release
           rustc --version
           cargo --version
           python3 --version

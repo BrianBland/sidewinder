@@ -1,4 +1,6 @@
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -68,7 +70,32 @@ def header_rlp(header):
     return rlp_length(len(payload), 0xc0) + payload
 
 
-def build(work):
+def toolchain():
+    env = dict(os.environ)
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def release_of(env):
+    said = subprocess.run(["rustc", "--version"], env=env, stdout=subprocess.PIPE, text=True).stdout.split()
+    return said[1] if len(said) > 1 else ""
+
+
+def profile_for(release):
+    wanted = os.environ.get("SW_NODE_PROFILE", os.path.join(here, "profile", "rustc-%s.profdata.gz" % release))
+    return wanted if os.path.isfile(wanted) else ""
+
+
+def profiled_releases():
+    place = os.path.join(here, "profile")
+    names = os.listdir(place) if os.path.isdir(place) else []
+    found = [name[len("rustc-"):-len(".profdata.gz")] for name in names if name.startswith("rustc-") and name.endswith(".profdata.gz")]
+    return sorted(found, key=lambda release: [int(part) if part.isdigit() else 0 for part in release.split(".")])
+
+
+def build(work, extra=()):
+    env = toolchain()
     build_dir = os.path.join(work, "build")
     members = closure(DIRECT)
     for name in members:
@@ -86,12 +113,19 @@ def build(work):
     lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in DIRECT]
     open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
     ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members + ["node_driver"]) + "]", "",
-          "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'panic = "abort"', ""]
+          "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'lto = "fat"', 'panic = "abort"', ""]
     open(os.path.join(build_dir, "Cargo.toml"), "w").write("\n".join(ws))
-    env = dict(os.environ)
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = ("-C target-cpu=%s -A warnings " % os.environ.get("SW_TARGET_CPU", "native") + os.environ.get("SW_NODE_RUSTFLAGS", "")).strip()
+    flags = ["-Ctarget-cpu=%s" % os.environ.get("SW_TARGET_CPU", "native"), "-Awarnings"] + os.environ.get("SW_NODE_RUSTFLAGS", "").split()
+    profile = "" if extra else profile_for(release_of(env))
+    if profile:
+        with (gzip.open if profile.endswith(".gz") else open)(profile, "rb") as handle:
+            counts = handle.read()
+        plain = os.path.join(os.path.abspath(build_dir), "node-%s.profdata" % hashlib.sha256(counts).hexdigest()[:12])
+        with open(plain, "wb") as handle:
+            handle.write(counts)
+        flags.append("-Cprofile-use=" + plain)
+    flags += extra
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
     if r.returncode != 0:
         sys.exit("node: driver build failed")

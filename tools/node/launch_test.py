@@ -221,6 +221,32 @@ def tool(*path):
     return module
 
 
+class Profiles(unittest.TestCase):
+    def setUp(self):
+        self.place = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.place, "profile"))
+        self.kept, run.here = run.here, self.place
+
+    def tearDown(self):
+        run.here = self.kept
+        os.environ.pop("SW_NODE_PROFILE", None)
+        shutil.rmtree(self.place)
+
+    def test_a_profile_serves_only_the_rustc_release_it_is_named_after(self):
+        for release in ("1.99.1", "1.100.1"):
+            with gzip.open(os.path.join(self.place, "profile", "rustc-%s.profdata.gz" % release), "wb") as handle:
+                handle.write(b"counts")
+        self.assertEqual(run.profiled_releases(), ["1.99.1", "1.100.1"])
+        self.assertTrue(run.profile_for("1.100.1").endswith("rustc-1.100.1.profdata.gz"))
+        self.assertEqual(run.profile_for("1.100.0"), "")
+        os.environ["SW_NODE_PROFILE"] = "off"
+        self.assertEqual(run.profile_for("1.100.1"), "")
+
+    def test_without_profiles_nothing_is_offered(self):
+        os.rmdir(os.path.join(self.place, "profile"))
+        self.assertEqual(run.profiled_releases(), [])
+
+
 class RethStandIn(http.server.BaseHTTPRequestHandler):
     answers = {}
 

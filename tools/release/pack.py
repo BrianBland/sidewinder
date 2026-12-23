@@ -140,6 +140,9 @@ def main(argv):
     unknown = sorted(set(given) - set(packed.LEVELS))
     if unknown:
         sys.exit("pack: no such level %s; the levels are %s" % (", ".join(unknown), ", ".join(packed.LEVELS)))
+    import run
+    for release in run.profiled_releases()[-1:]:
+        os.environ.setdefault("RUSTUP_TOOLCHAIN", release)
     name, stamp = commit()
     if name.endswith("-dirty"):
         sys.stderr.write("pack: tracked files differ from the commit; the archive is named -dirty and is not a release\n")

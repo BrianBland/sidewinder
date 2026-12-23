@@ -332,6 +332,9 @@ def build(run, work, target_cpu):
     os.environ["SW_TARGET_CPU"] = target_cpu
     fresh = not os.path.exists(os.path.join(work, "build", "target", "release", "node_driver"))
     sys.stdout.write("building the node with cargo for target-cpu=%s%s\n" % (target_cpu, " (the first build takes a few minutes)" if fresh else ""))
+    release, known = run.release_of(run.toolchain()), run.profiled_releases()
+    if known and not run.profile_for(release):
+        sys.stdout.write("rustc %s has no profile here, so the node will be slower than with rustc %s (rustup toolchain install %s, then RUSTUP_TOOLCHAIN=%s ./sidewinder run ...)\n" % ((release,) + (known[-1],) * 3))
     sys.stdout.flush()
     os.makedirs(work, exist_ok=True)
     return run.build(work)
