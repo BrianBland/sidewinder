@@ -3,6 +3,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,7 +14,7 @@ concurrency:
 
 jobs:
   pack:
-    name: pack, smoke test, publish as a pre-release
+    name: pack, smoke test, publish a tag as a pre-release
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -52,6 +53,7 @@ jobs:
       - name: unpack elsewhere and run without Rust
         run: python3 -I tools/release/smoke.py "$RELEASE_DIR"/sidewinder-*-linux-x86-64.tar.gz --seconds 60
       - name: publish as a pre-release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
