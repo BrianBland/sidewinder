@@ -182,12 +182,13 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             threads = count;
         }
         report.workers = threads as u32;
+        let climbers = serve.climbers();
         let round = Arc::new(Round {
             context: context.clone(),
             base: self.base.clone(),
             lanes,
             bodies: bodies.clone(),
-            board: Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline),
+            board: Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| crate::purpose_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers),
             panicked: AtomicBool::new(false),
         });
         {

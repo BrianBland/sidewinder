@@ -8,10 +8,15 @@ use evm::FIELD_CODE;
 use evm::FIELD_NONCE;
 use executor::AccountWrite;
 use executor::SlotDelta;
+use executor::SlotWrite;
 use u256::U256;
 
+use crate::cast::Cast;
+use crate::climbers::Climb;
+use crate::climbers::Climber;
 use crate::credits::Credits;
 use crate::versions::Entry;
+use crate::versions::Landed;
 use crate::versions::Versions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,7 +259,7 @@ impl SlotShard {
     }
 
     #[inline(always)]
-    pub fn slot(&self, address: &Address, key: &U256, tx: u32, cleared: Option<Entry>) -> SlotView {
+    pub fn slot(&self, address: &Address, key: &U256, tx: u32, settled: u32, cast: &Cast, cleared: Option<Entry>) -> SlotView {
         let floor = match cleared {
             Some(clear) => clear.tx,
             None => 0,
@@ -264,6 +269,13 @@ impl SlotShard {
         let mut absolute_blocker: Option<u32> = None;
         match self.slots.get(&(*address, key.0)) {
             Some(versions) => {
+                if versions.climbs() {
+                    let (value, delta) = versions.foretell(tx, floor, settled, cast);
+                    if value.is_some() || cleared.is_none() {
+                        return SlotView { value, delta, blocker: None, absolute_blocker: None };
+                    }
+                    return SlotView { value: Some(delta), delta: U256::ZERO, blocker: None, absolute_blocker: None };
+                }
                 let mut position = versions.lower_bound(tx);
                 while position > 0 {
                     position -= 1;
@@ -299,8 +311,20 @@ impl SlotShard {
         }
     }
 
-    pub fn put(&mut self, tx: u32, round: u32, address: &Address, key: &U256, value: U256) -> bool {
-        self.slots.entry((*address, key.0)).or_insert_with(Versions::new).put(tx, round, value)
+    pub fn put(&mut self, tx: u32, round: u32, address: &Address, slot: &SlotWrite) -> Landed {
+        self.slots.entry((*address, slot.key.0)).or_insert_with(Versions::new).put_from(tx, round, slot.start, slot.value)
+    }
+
+    pub fn expect(&mut self, climber: &Climber) {
+        let _ = self.slots.entry((climber.address, climber.key.0)).or_insert_with(|| Versions::climbing(climber.steps.clone()));
+    }
+
+    pub fn climb(&self, address: &Address, key: &U256, cast: &Cast) -> Climb {
+        match self.slots.get(&(*address, key.0)) {
+            Some(versions) if !versions.climbs() => Climb::Over,
+            Some(versions) if versions.len() > 0 => Climb::Seen(versions.steps(cast)),
+            _ => Climb::Idle,
+        }
     }
 
     pub fn put_delta(&mut self, tx: u32, round: u32, delta: &SlotDelta) -> bool {

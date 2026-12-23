@@ -33,7 +33,7 @@ A deletion shadows the account and all its storage. Recreating the account retai
 
 ## MV memory (`versions.rs`, `memory.rs`, `shared.rs`)
 - Version index: 0 = overlay, tx position + 1 otherwise. A reader at version v sees entries with tx < v.
-- `Versions`: sorted `Vec<Entry { tx, round, estimate, value: U256 }>`, binary search, one per location.
+- `Versions`: sorted `Vec<Entry { tx, round, estimate, delta, value: U256, start }>`, binary search, one per location. `start` is the value a slot had when the transaction that wrote it began.
 - Locations: `Balance(a)`, `Credit(a)`, `Nonce(a)`, `Code(a)`, `Cleared(a)`, `Slot(a, key)`. Account fields live in one `AccountCell` per address (64 shards by address), slots in a map keyed by (address, key) (256 shards by a keyed hash of both, so the slots of one busy contract do not share a lock). Each shard is an `RwLock`; readers do not exclude each other. An account and its slots are recorded one after the other, not in one step: a reader that sees half of a write fails its validation, like any reader that came too early.
 - `Written`: a bitmap of 65,536 bits, set by a keyed hash before a location's first entry is recorded. A read of a location whose bit is clear takes no lock at all.
 - `Ground`: each worker keeps the pre-block accounts and slots it has read. They do not change during the block, so a repeated read, a validation or a second run asks no shared structure for them.
@@ -42,6 +42,10 @@ A deletion shadows the account and all its storage. Recreating the account retai
 - Account resolution composes fields over the base account; all fields empty after composition means absent.
 - A sender's nonce is foretold: before any worker starts, `Board::new` writes the nonce of each sender's next transaction as the `Nonce` entry of the one before it (`types::nonce_of` reads it from the encoded transaction). The sender's balance is a floor and a credit already, so transactions of one sender run side by side. The entry is replaced when its transaction executes, stays certain through aborts and early rounds, and the commit checks every read as always, so a foretelling that is wrong (an authorization that raises the nonce again) costs a serial execution. A transaction whose follower's nonce cannot be read, or whose sender is unknown, still holds its follower back.
 - New code is kept by hash in a side list; each worker builds its own `Rc<Bytecode>`.
+- A slot that grows by steady steps is foretold (a counter, an index, a total supply, the number of the next token). A transaction that runs again from another starting value and changes the slot by the same amount shows that the amount does not depend on the start: from then on the slot `climbs`. A reader of such a slot gets the last committed value plus the changes of the transactions between that and itself (at most 256), instead of the last value written:
+  - of one that has run, what it did, also when the run was aborted: the change of an aborted run is the best guess for the next one, so the reader does not wait;
+  - of one that has not run yet, what the last call of the same function did (`Cast`: contract and selector of each transaction, and which have run).
+- One transaction that changes the slot by a different amount from another start, or writes the same value from both, ends this for the block (`Trend`). The slots that climb and the steps of up to four functions each go on to the next block (`Climbers`, at most 256 slots, dropped after 64 blocks without a write), so there the first run already starts from the right values. The commit compares every read with the real value as always: a wrong forecast costs a run and never a result.
 - `record` replaces a tx's entries and reports whether any location is new; `sweep` drops entries of older rounds; `mark` turns a tx's entries into estimates.
 
 ## Scheduler (`scheduler.rs`, pure, one lock)
@@ -59,7 +63,7 @@ The thread that calls `execute_block_crewed` owns the serial journal and the sto
 2. If it does not hold, or an earlier run was suspended or is being repeated, the caller executes the transaction itself, directly on the serial journal. Its reads are in memory, because the earlier run asked for them. The journal keeps a trail of what the transaction changed (`Journal::set_trailing`, `trail_changes`), and the trail is published to multi-version memory for the workers. So a chain of conflicting transactions advances at the pace of serial execution, whatever the workers do.
 3. If no worker has started it, the caller runs it as a speculation over a reader that never blocks (`Glance`). A read that is not in memory is posted, and the transaction goes back to the workers.
 4. If a worker is on its first run, the caller waits: it cannot know that the reads are in memory.
-5. The workers rest while the caller is quicker alone (`solo.rs`). In a chain where each call needs what the one before wrote, every speculation is wasted, and the workers slow the caller down through the shared caches. The caller measures legs of four transactions: the time its own and the workers' accepted runs took, divided by the time that passed. This gain is smoothed (half old, half new), kept from block to block, and measured only once the workers have finished four runs, because the time they need to wake up says nothing. Below 1.25 `Scheduler::rest` hands out no more work and the caller runs the next 8 transactions alone. If that was quicker per gas than the leg before, the next rest is four times as long, up to 1,024; if not, the next one needs twice as many poor legs first. While alone, the caller keeps what its transactions changed to itself, and publishes it in one go when the workers wake (`Board::wake`), or not at all if the block is over. A rest also ends as soon as the caller cannot go on.
+5. The workers rest while the caller is quicker alone (`solo.rs`). In a chain where each call needs what the one before wrote, every speculation is wasted, and the workers slow the caller down through the shared caches. The caller measures legs of four transactions: the time its own and the workers' accepted runs took, divided by the time that passed. This gain is smoothed (half old, half new), kept from block to block, and measured only once the workers have finished four runs, because the time they need to wake up says nothing. Below 1.25 `Scheduler::rest` hands out no more work and the caller runs the next 8 transactions alone. If that was quicker per gas than the leg before, the next rest is four times as long, up to 1,024; if not, the next one needs twice as many poor legs first. While alone, the caller keeps what its transactions changed to itself, and publishes it in one go when the workers wake (`Board::wake`), or not at all if the block is over. A rest also ends as soon as the caller cannot go on. A slot newly found to climb gives the workers a fresh start (`Solo::learned`): what was measured before was measured without the forecast.
 
 2 and 3 are limited to transactions of at most 3M gas, and happen only while no read is outstanding, so IO is served in time. A larger one the caller runs itself only when nothing is left for the workers to do (`Scheduler::stalled`).
 
@@ -134,10 +138,13 @@ In memory, no IO, interpreter and rustc release build, best of 200 runs (transfe
 | block | serial | parallel |
 |---|---|---|
 | 19,000 transfers from 1,000 senders | 13,531 | 15,528 |
-| 100 calls of 20 us each, 100 senders | 1,842 | 317 |
-| the same calls, one sender | 1,842 | 338 |
-| 100 calls of 20 us that all add to one slot | 1,853 | 1,941 |
-| 100 calls of 5 us, each reading 130 slots that the call before chose | 481 | 783 |
+| 100 calls of 20 us each, 100 senders | 1,840 | 344 |
+| the same calls, one sender | 1,833 | 347 |
+| 100 calls of 20 us that all add to one slot | 1,843 | 328 |
+| 100 calls of 5 us, each reading 130 slots that the call before chose | 478 | 757 |
+| 100 calls of 90 us, each using 70 slots and 17 accounts that the call before chose | 9,247 | 1,756 |
+
+The fourth row was as slow as serial execution before climbing slots were foretold. In the fifth, a run on a worker takes 12 us instead of 5, because each of its reads goes through the shared memory, and the caller needs 7 us to check and apply it: the workers never win there, and the rest rule does not notice, because it counts the workers' time as if it were the caller's.
 
 ## Open
 1. Wake latency: spin-then-futex and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.

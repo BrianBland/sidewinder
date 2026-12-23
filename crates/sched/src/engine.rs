@@ -15,6 +15,9 @@ use executor::BlockExecutor;
 use executor::Changes;
 use executor::Speculation;
 
+use crate::cast::purpose_of;
+use crate::cast::Cast;
+use crate::climbers::Climbers;
 use crate::memory::Location;
 use crate::scheduler::Scheduler;
 use crate::scheduler::Task;
@@ -123,6 +126,7 @@ pub(crate) struct Board {
     landed: AtomicU32,
     exec_nanos: AtomicU64,
     longest: Mutex<(u64, u64, u32)>,
+    climbers: Mutex<Climbers>,
     conflicts: Mutex<Vec<Conflict>>,
     deadline: u64,
 }
@@ -318,6 +322,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             &mut locations,
         );
         shared.board.memory.sweep(version, incarnation, slot.locations.as_slice());
+        shared.board.memory.ran(version);
         slot.locations = locations;
         slot.sender = speculation.sender;
         slot.tainted = tainted;
@@ -352,7 +357,7 @@ fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
         }
         match conflict.slot {
             Some(slot) => {
-                return write.storage.iter().any(|(written, _)| *written == slot)
+                return write.storage.iter().any(|written| written.key == slot)
                     || speculation.deltas.iter().any(|delta| delta.address == conflict.address && delta.key == slot)
             }
             None => return write.balance.is_some() && (conflict.fields & !evm::FIELD_BALANCE & !evm::FIELD_CODE) == 0,
@@ -455,6 +460,10 @@ pub trait Serve {
         Habit::new()
     }
     fn keep_habit(&mut self, _habit: Habit) {}
+    fn climbers(&mut self) -> Climbers {
+        Climbers::new()
+    }
+    fn keep_climbers(&mut self, _climbers: Climbers) {}
 }
 
 pub enum Direct {
@@ -524,6 +533,7 @@ struct Cursor {
     kept: usize,
     stuck: bool,
     work: u64,
+    lessons: u32,
     solo: Solo,
     owed: Vec<(u32, u32, Changes)>,
 }
@@ -551,7 +561,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     known: Vec<Option<Speculation>>,
     deadline: u64,
     workers: usize,
-    serve: Option<&mut V>,
+    mut serve: Option<&mut V>,
     settler: Option<&mut dyn Settler>,
 ) -> (Vec<Option<Speculation>>, Report) {
     let count = transactions.len();
@@ -561,7 +571,8 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     if count == 0 {
         return (speculations, report);
     }
-    let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline);
+    let climbers = serve.as_mut().map_or(Climbers::new(), |serve| serve.climbers());
+    let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| purpose_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers);
     let shared = Shared { context, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
@@ -624,13 +635,17 @@ impl Board {
         overlay_codes: &[(B256, Vec<u8>)],
         senders: Option<&[Address]>,
         nonce_of: &dyn Fn(usize) -> Option<u64>,
+        purpose_of: &dyn Fn(usize) -> u64,
         keeps: &dyn Fn(usize) -> bool,
         count: usize,
         coinbase: &Address,
         known: Vec<Option<Speculation>>,
         deadline: u64,
+        climbers: Climbers,
     ) -> Board {
-        let memory = Memory::new();
+        let purposes = (0..count).map(|index| if keeps(index) { 0 } else { purpose_of(index) }).collect();
+        let memory = Memory::with(Cast::new(purposes));
+        memory.expect(&climbers);
         let mut ignored: Vec<Location> = Vec::new();
         let _ = memory.record(0, 0, overlay, overlay_codes, &[], &[], &mut ignored);
         let mut scheduler = Scheduler::new(count as u32);
@@ -672,6 +687,7 @@ impl Board {
                     speculation.deltas.as_slice(),
                     &mut slot.locations,
                 );
+                memory.ran(index as u32 + 1);
                 slot.sender = speculation.sender;
                 slot.speculation = Some(speculation);
                 scheduler.preset_executed(index as u32);
@@ -705,12 +721,13 @@ impl Board {
             exec_nanos: AtomicU64::new(0),
             longest: Mutex::new((0, 0, 0)),
             conflicts: Mutex::new(Vec::new()),
+            climbers: Mutex::new(climbers),
             deadline,
         }
     }
 
     pub(crate) fn serve<V: Serve>(&self, serve: &mut V, workers: u32, settler: Option<&mut dyn Settler>) -> u32 {
-        let mut cursor = Cursor { next: 0, seen: None, tried: None, kept: 0, stuck: false, work: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
+        let mut cursor = Cursor { next: 0, seen: None, tried: None, kept: 0, stuck: false, work: 0, lessons: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
         match settler {
             Some(settler) => {
                 cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
@@ -719,6 +736,9 @@ impl Board {
             }
             None => serve.serve(workers, &mut |_| false),
         }
+        let mut climbers = std::mem::replace(&mut *locked(&self.climbers), Climbers::new());
+        self.memory.renew(&mut climbers);
+        serve.keep_climbers(climbers);
         cursor.next
     }
 
@@ -736,6 +756,7 @@ impl Board {
                 let mut slot = locked(&self.slots[tx as usize]);
                 let _ = self.memory.record(tx + 1, incarnation, changes.writes.as_slice(), changes.codes.as_slice(), changes.credits.as_slice(), &[], &mut slot.locations);
             }
+            self.memory.settle(cursor.next);
         }
         locked(&self.scheduler).resume_after(first);
         self.wake.notify_all();
@@ -744,8 +765,16 @@ impl Board {
     fn settle_next(&self, cursor: &mut Cursor, settler: &mut dyn Settler, rested: bool) -> bool {
         let kept = self.kept.get(cursor.kept) == Some(&cursor.next);
         let moved = self.settle_one(cursor, settler, rested, kept);
+        if moved && !cursor.solo.on() {
+            self.memory.settle(cursor.next);
+        }
+        let lessons = self.memory.lessons();
         let turn = if !moved {
             if rested { cursor.solo.blocked() } else { Turn::Stay }
+        } else if lessons != cursor.lessons {
+            cursor.lessons = lessons;
+            cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
+            cursor.solo.learned(self.executions.load(Ordering::Relaxed))
         } else if kept {
             cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
             Turn::Stay
@@ -910,6 +939,7 @@ impl Board {
     }
 
     fn land(&self, tx: u32, fresh: bool, locations: Vec<Location>) {
+        self.memory.ran(tx + 1);
         locked(&self.slots[tx as usize]).locations = locations;
         locked(&self.scheduler).land(tx, fresh);
         self.led.fetch_add(1, Ordering::Relaxed);

@@ -20,6 +20,7 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use u256::U256;
 
+use crate::climbers::Climbers;
 use crate::engine::Serve;
 use crate::shared::locked;
 use crate::shared::shard_of;
@@ -308,6 +309,7 @@ pub struct Parked {
     ring: Condvar,
     resting: AtomicBool,
     habit: Mutex<Habit>,
+    climbers: Mutex<Climbers>,
     posted: AtomicU64,
     naps: AtomicU64,
     images: Mutex<Images>,
@@ -429,6 +431,7 @@ impl Parked {
             ring: Condvar::new(),
             resting: AtomicBool::new(false),
             habit: Mutex::new(Habit::new()),
+            climbers: Mutex::new(Climbers::new()),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
             images: Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: 512 << 20 }),
@@ -1468,6 +1471,14 @@ impl<'a, S: Source> Serve for Server<'a, S> {
 
     fn keep_habit(&mut self, habit: Habit) {
         *locked(&self.parked.habit) = habit;
+    }
+
+    fn climbers(&mut self) -> Climbers {
+        std::mem::replace(&mut *locked(&self.parked.climbers), Climbers::new())
+    }
+
+    fn keep_climbers(&mut self, climbers: Climbers) {
+        *locked(&self.parked.climbers) = climbers;
     }
 }
 

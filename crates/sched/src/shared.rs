@@ -38,6 +38,8 @@ use crate::memory::Location;
 use crate::memory::empty_slot;
 use crate::memory::AccountShard;
 use crate::memory::AccountView;
+use crate::cast::Cast;
+use crate::climbers::Climbers;
 use crate::memory::SlotShard;
 use crate::memory::SlotView;
 use crate::state::load_code;
@@ -121,6 +123,10 @@ pub struct Memory {
     written: Written,
     hashes: Keyed,
     cleared: AtomicU32,
+    settled: AtomicU32,
+    cast: Cast,
+    lessons: AtomicU32,
+    learned: Mutex<Vec<(Address, U256)>>,
     codes: Mutex<Vec<(B256, Vec<u8>)>>,
 }
 
@@ -140,14 +146,47 @@ fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 impl Memory {
     pub fn new() -> Memory {
+        Memory::with(Cast::new(Vec::new()))
+    }
+
+    pub fn with(cast: Cast) -> Memory {
         Memory {
             accounts: (0..SHARD_COUNT).map(|_| RwLock::new(AccountShard::new())).collect(),
             slots: (0..SLOT_SHARD_COUNT).map(|_| RwLock::new(SlotShard::new())).collect(),
             written: Written { words: (0..WRITTEN_WORDS).map(|_| AtomicU64::new(0)).collect() },
             hashes: Keyed::default(),
             cleared: AtomicU32::new(0),
+            settled: AtomicU32::new(0),
+            cast,
+            lessons: AtomicU32::new(0),
+            learned: Mutex::new(Vec::new()),
             codes: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn expect(&self, climbers: &Climbers) {
+        for climber in climbers.slots() {
+            self.slot_shard(&climber.address, &climber.key).expect(climber);
+        }
+    }
+
+    pub fn renew(&self, climbers: &mut Climbers) {
+        climbers.renew(locked(&self.learned).as_slice(), &|address, key| {
+            let hash = self.hashes.hash_one((address, &key.0));
+            shared(&self.slots[slot_shard_of(hash)]).climb(address, key, &self.cast)
+        });
+    }
+
+    pub fn ran(&self, tx: u32) {
+        self.cast.ran(tx);
+    }
+
+    pub fn settle(&self, tx: u32) {
+        self.settled.store(tx, Ordering::Release);
+    }
+
+    pub fn lessons(&self) -> u32 {
+        self.lessons.load(Ordering::Relaxed)
     }
 
     fn account_view(&self, address: &Address, tx: u32) -> Option<AccountView> {
@@ -163,7 +202,7 @@ impl Memory {
         if !self.written.has(hash) {
             return empty_slot(cleared);
         }
-        shared(&self.slots[slot_shard_of(hash)]).slot(address, key, tx, cleared)
+        shared(&self.slots[slot_shard_of(hash)]).slot(address, key, tx, self.settled.load(Ordering::Acquire), &self.cast, cleared)
     }
 
     fn slot_shard(&self, address: &Address, key: &U256) -> RwLockWriteGuard<'_, SlotShard> {
@@ -296,9 +335,14 @@ impl Memory {
             if write.cleared || write.balance.is_some() || write.nonce.is_some() || write.code.is_some() {
                 fresh |= self.account_shard(&write.address).record(tx, round, write, locations);
             }
-            for (key, value) in write.storage.iter() {
-                fresh |= self.slot_shard(&write.address, key).put(tx, round, &write.address, key, *value);
-                locations.push(Location::Slot(write.address, *key));
+            for slot in write.storage.iter() {
+                let landed = self.slot_shard(&write.address, &slot.key).put(tx, round, &write.address, slot);
+                fresh |= landed.fresh;
+                if landed.learned {
+                    locked(&self.learned).push((write.address, slot.key));
+                    let _ = self.lessons.fetch_add(1, Ordering::Relaxed);
+                }
+                locations.push(Location::Slot(write.address, slot.key));
             }
             index += 1;
         }

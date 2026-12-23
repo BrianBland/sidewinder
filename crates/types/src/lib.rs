@@ -25,6 +25,7 @@ pub use receipt::Receipt;
 pub use transaction::decode;
 pub use transaction::gas_limit_of;
 pub use transaction::nonce_of;
+pub use transaction::purpose_of;
 pub use transaction::tx_hash;
 pub use transaction::validate_canonical;
 pub use transaction::AccessListCursor;

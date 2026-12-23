@@ -123,6 +123,14 @@ impl Solo {
         Turn::Wake
     }
 
+    pub(crate) fn learned(&mut self, runs: u32) -> Turn {
+        self.habit = Habit::new();
+        self.poor = 0;
+        self.leg = Leg::EMPTY;
+        self.warm = Some(runs + LEG);
+        if self.until.take().is_some() { Turn::Wake } else { Turn::Stay }
+    }
+
     pub(crate) fn blocked(&mut self) -> Turn {
         if self.until.take().is_none() {
             return Turn::Stay;
@@ -216,6 +224,17 @@ mod tests {
             assert_eq!(pace.turns(20, 20, 60, 80), Vec::new());
         }
         assert_eq!(pace.turns(16, 100, 60, 80).len(), 1);
+    }
+
+    #[test]
+    fn a_slot_found_to_climb_gives_the_workers_another_chance() {
+        let mut pace = Pace::from(LONELY);
+        assert_eq!(pace.turns(8, 2_000, 1_000, 1_000), vec![(8, Turn::Rest)]);
+        assert_eq!(pace.solo.learned(pace.runs), Turn::Wake);
+        assert_eq!(pace.solo.habit(), Habit::new());
+        assert_eq!(pace.solo.learned(pace.runs), Turn::Stay);
+        assert_eq!(pace.turns(11, 2_000, 1_000, 1_000), vec![]);
+        assert_eq!(pace.turns(1, 2_000, 1_000, 1_000), vec![(20, Turn::Rest)]);
     }
 
     #[test]

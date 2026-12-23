@@ -1370,7 +1370,7 @@ fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_bala
     assert!(first.reads.storage.iter().all(|read| read.slot != pool_key));
     assert!(first.guards.iter().any(|guard| guard.key == pool_key));
     assert_eq!(first.deltas.iter().filter(|delta| delta.key == pool_key).count(), 1);
-    assert!(first.writes.iter().all(|write| write.storage.iter().all(|(key, _)| *key != pool_key)));
+    assert!(first.writes.iter().all(|write| write.storage.iter().all(|slot| slot.key != pool_key)));
     assert!(alone[8].deltas.len() == 0 && alone[8].reads.storage.iter().any(|read| read.slot == ledger_key(&block.senders[9])));
     let mut committed: Vec<bool> = Vec::new();
     for speculation in alone {
@@ -1433,7 +1433,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
         nonce: None,
         code: None,
         cleared: false,
-        storage: vec![(key, U256::from_u64(70))],
+        storage: vec![executor::SlotWrite { key, value: U256::from_u64(70), start: None }],
     };
     let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
     memory.mark(1, absolute.as_slice());
@@ -1452,6 +1452,96 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
         _ => 0,
     };
     assert_eq!(blocked_by_clear, 1);
+}
+
+#[test]
+fn a_slot_that_grows_by_the_same_step_from_any_start_is_foretold() {
+    let number = U256::from_u64;
+    let read = |runs: &[(u32, u64, u64)], tx: u32| {
+        let mut shard = crate::memory::SlotShard::new();
+        for (round, (tx, start, value)) in runs.iter().enumerate() {
+            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)) });
+            shard.mark(*tx, &[0x51; 20], &U256::ONE);
+        }
+        let view = shard.slot(&[0x51; 20], &U256::ONE, tx, 0, &crate::Cast::new(Vec::new()), None);
+        (view.value, view.delta, view.blocker)
+    };
+    let from_one_start = [(1, 10, 15), (2, 10, 15), (3, 10, 17)];
+    let with = |again: (u32, u64, u64)| [from_one_start.as_slice(), &[again]].concat();
+    assert_eq!(read(&from_one_start, 4), (Some(number(17)), U256::ZERO, Some(3)));
+    assert_eq!(read(&with((2, 15, 20)), 4), (None, number(17), None));
+    assert_eq!(read(&with((2, 15, 20)), 2), (None, number(5), None));
+    assert_eq!(read(&with((2, 15, 15)), 4), (Some(number(17)), U256::ZERO, Some(3)));
+    assert_eq!(read(&with((2, 15, 21)), 4), (Some(number(17)), U256::ZERO, Some(3)));
+    let doubted = [with((2, 15, 20)).as_slice(), &[(3, 20, 21)]].concat();
+    assert_eq!(read(&doubted, 4), (Some(number(21)), U256::ZERO, Some(3)));
+}
+
+#[test]
+fn a_slot_known_to_climb_is_foretold_from_the_first_run() {
+    let number = U256::from_u64;
+    let address: Address = [0x52; 20];
+    let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
+    let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
+        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)) };
+        let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
+        let mut locations = Vec::new();
+        memory.record(tx, round, &[write], &[], &[], &[], &mut locations)
+    };
+    let read = |memory: &crate::Memory, tx: u32| memory.resolve_slot(&empty, &address, &U256::ONE, tx, &mut crate::state::Wait::patient()).value;
+    let mut climbers = crate::Climbers::new();
+    let first = crate::Memory::new();
+    first.expect(&climbers);
+    let _ = (run(&first, 1, 0, 10, 15), run(&first, 2, 0, 10, 13));
+    assert_eq!((read(&first, 3), first.lessons()), (number(13), 0));
+    let _ = run(&first, 2, 1, 15, 18);
+    assert_eq!((read(&first, 3), first.lessons()), (number(8), 1));
+    first.settle(1);
+    assert_eq!(read(&first, 3), number(18));
+    first.renew(&mut climbers);
+    assert_eq!(climbers.slots().len(), 1);
+
+    let second = crate::Memory::new();
+    second.expect(&climbers);
+    let _ = (run(&second, 1, 0, 20, 25), run(&second, 2, 0, 20, 23));
+    assert_eq!((read(&second, 2), read(&second, 3), second.lessons()), (number(5), number(8), 0));
+    let _ = run(&second, 2, 1, 25, 29);
+    assert_eq!(read(&second, 3), number(29));
+    second.renew(&mut climbers);
+    assert_eq!(climbers.slots().len(), 0);
+}
+
+#[test]
+fn calls_that_have_not_run_yet_are_counted_by_what_their_function_did_before() {
+    let number = U256::from_u64;
+    let address: Address = [0x53; 20];
+    let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
+    let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
+        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)) };
+        let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
+        let _ = memory.record(tx, round, &[write], &[], &[], &[], &mut Vec::new());
+        memory.ran(tx);
+    };
+    let read = |memory: &crate::Memory, tx: u32| memory.resolve_slot(&empty, &address, &U256::ONE, tx, &mut crate::state::Wait::patient()).value;
+    let mut climbers = crate::Climbers::new();
+    let first = crate::Memory::with(crate::Cast::new(vec![7, 7, 9]));
+    for (tx, round, start, value) in [(1, 0, 10, 15), (2, 0, 10, 15), (2, 1, 15, 20), (3, 0, 20, 22)] {
+        run(&first, tx, round, start, value);
+    }
+    first.renew(&mut climbers);
+    assert_eq!(climbers.slots()[0].steps, vec![(9, number(2)), (7, number(5))]);
+
+    let second = crate::Memory::with(crate::Cast::new(vec![0, 7, 9, 7, 8, 7]));
+    second.expect(&climbers);
+    assert_eq!((read(&second, 2), read(&second, 3), read(&second, 6)), (number(0), number(5), number(12)));
+    second.ran(2);
+    assert_eq!(read(&second, 6), number(7));
+    run(&second, 3, 0, 0, 3);
+    assert_eq!(read(&second, 6), number(8));
+    second.settle(3);
+    assert_eq!(read(&second, 6), number(8));
+    run(&second, 4, 0, 3, 8);
+    assert_eq!((read(&second, 5), read(&second, 6), read(&second, 7)), (number(8), number(8), number(13)));
 }
 
 #[test]
@@ -2843,6 +2933,47 @@ fn played_in<L: crate::Lanes + Clone + Send + Sync + 'static>(
     let source = RefCell::new(JitterSource::new(&stage.state, seed));
     crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, workers, 0)
         .map_err(|error| (error.transaction_index, error.error))
+}
+
+#[test]
+fn a_block_ends_as_in_order_whether_the_forecast_of_a_slot_was_right_or_wrong() {
+    let meter: Address = [0xe9; 20];
+    let multiply_add_and_mark_the_old_value: Vec<u8> = vec![
+        0x5f, 0x54, 0x80, 0x5f, 0x35, 0x02, 0x60, 0x20, 0x35, 0x01, 0x5f, 0x55, 0x60, 0x20, 0x35, 0x90, 0x60, 0xff, 0x16, 0x61, 0x10, 0x00, 0x01, 0x55, 0x00,
+    ];
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    let mut slots: Vec<(u64, u64)> = (0..256).map(|slot| (0x1000 + slot, 0)).collect();
+    slots.push((0, 5));
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let mut dice: u64 = 0x2545f4914f6cdd1d;
+    let mut roll = move |bound: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % bound
+    };
+    let (mut foretold, mut refuted) = (0u32, 0u32);
+    for block in 0..100u64 {
+        let one_odd_call_in = [0, 0, 0, 16, 4][block as usize % 5];
+        let mut stage = stage(&[(meter, multiply_add_and_mark_the_old_value.clone(), slots.clone())], &[meter; 32]);
+        for raw in stage.raws.iter_mut().skip(1) {
+            let odd = one_odd_call_in > 0 && roll(one_odd_call_in) == 0;
+            let (factor, amount) = if odd { (roll(3), roll(9)) } else { (1, 7) };
+            let gas = if odd && roll(3) == 0 { 25_000 } else { 400_000 };
+            let data = [U256::from_u64(factor).to_be_bytes(), U256::from_u64(amount).to_be_bytes()].concat();
+            *raw = call_tx(0, max_fee, &meter, U256::ZERO, gas, data.as_slice());
+        }
+        let expected = serial_output(&stage);
+        let (output, report) = played(&crew, &stage, block, 4).unwrap();
+        assert_eq!(output.receipts_root, expected.receipts_root, "block {}", block);
+        assert_eq!(ordered(&output.state), ordered(&expected.state), "block {}", block);
+        if one_odd_call_in == 0 {
+            foretold += (report.executions == 32 && report.aborts == 0) as u32;
+        } else {
+            refuted += report.aborts;
+        }
+    }
+    assert!(foretold > 10 && refuted > 0, "{} {}", foretold, refuted);
 }
 
 #[test]

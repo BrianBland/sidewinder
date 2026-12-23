@@ -1,4 +1,6 @@
 mod block;
+mod cast;
+mod climbers;
 mod credits;
 mod crew;
 mod engine;
@@ -18,6 +20,8 @@ mod tests;
 mod vectors;
 
 pub use block::{execute_block, execute_block_crewed, execute_block_served, serial_prefix};
+pub use cast::{purpose_of, Cast};
+pub use climbers::{Climb, Climber, Climbers, Steps};
 pub use crew::Crew;
 pub use engine::{speculate_all, speculate_served, Report, Serve, Settler, Unserved};
 pub use park::{AheadStats, Fetch, Lens, ParkStats, Sight, Parked, Server, Settled, Source, Warm};
@@ -26,4 +30,4 @@ pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
 pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
-pub use versions::{Entry, Versions};
+pub use versions::{Entry, Landed, Versions};

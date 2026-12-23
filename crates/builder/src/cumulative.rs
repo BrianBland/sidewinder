@@ -4,6 +4,7 @@ use evm::Bytecode;
 use evm::StateDiff;
 use evm::B256;
 use executor::AccountWrite;
+use executor::SlotWrite;
 use keyed::HashMap;
 use keyed::HashSet;
 use u256::U256;
@@ -105,13 +106,13 @@ impl Cumulative {
                             Some(position) => {
                                 self.log.push(Undo::Value { at, position, value: self.diff.accounts[at].storage[position].1 });
                                 self.diff.accounts[at].storage[position].1 = value;
-                                self.writes[at].storage[position].1 = value;
+                                self.writes[at].storage[position].value = value;
                             }
                             None => {
                                 self.log.push(Undo::Added { at });
                                 self.slots[at].insert(slot.0, self.diff.accounts[at].storage.len());
                                 self.diff.accounts[at].storage.push((slot, value));
-                                self.writes[at].storage.push((slot, value));
+                                self.writes[at].storage.push(SlotWrite { key: slot, value, start: None });
                             }
                         }
                     }
@@ -130,7 +131,7 @@ impl Cumulative {
                         nonce: Some(account.info.nonce),
                         code: None,
                         cleared: false,
-                        storage: account.storage.clone(),
+                        storage: account.storage.iter().map(|(key, value)| SlotWrite { key: *key, value: *value, start: None }).collect(),
                     });
                     self.accounts.insert(account.address, at);
                     self.slots.push(index);
@@ -240,7 +241,7 @@ impl Cumulative {
                 }
                 Undo::Value { at, position, value } => {
                     self.diff.accounts[at].storage[position].1 = value;
-                    self.writes[at].storage[position].1 = value;
+                    self.writes[at].storage[position].value = value;
                 }
             }
         }

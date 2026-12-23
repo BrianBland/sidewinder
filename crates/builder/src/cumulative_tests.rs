@@ -118,7 +118,7 @@ fn overlay_of(state: &Cumulative) -> Model {
         .writes()
         .iter()
         .map(|write| {
-            let slots = write.storage.iter().map(|(slot, value)| (slot.to_be_bytes(), *value)).collect();
+            let slots = write.storage.iter().map(|slot| (slot.key.to_be_bytes(), slot.value)).collect();
             (write.address, (write.nonce.unwrap(), write.balance.unwrap().low_u64(), slots))
         })
         .collect()

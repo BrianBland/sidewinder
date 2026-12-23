@@ -102,8 +102,8 @@ pub fn root_touches(speculation: &Speculation) -> Vec<Touch> {
     for write in speculation.writes.iter() {
         let key = keccak::keccak256(&write.address);
         touches.push((key, None));
-        for (slot, _) in write.storage.iter() {
-            touches.push((key, Some(keccak::keccak256(&slot.to_be_bytes()))));
+        for slot in write.storage.iter() {
+            touches.push((key, Some(keccak::keccak256(&slot.key.to_be_bytes()))));
         }
     }
     for (address, _) in speculation.credits.iter() {

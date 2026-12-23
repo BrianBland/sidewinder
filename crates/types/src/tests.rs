@@ -292,6 +292,7 @@ fn check_transaction(case: &TxCase, base_fee: U256) {
     let raw = raw_bytes.as_slice();
     assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
     assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
+    assert_eq!(crate::purpose_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().and_then(|tx| purpose(&tx)) } else { None });
     let tx = match crate::decode(raw) {
         Ok(tx) => tx,
         Err(_) => {
@@ -557,6 +558,14 @@ fn receipts_roots_and_blooms_match_headers() {
     assert!(failed > 0);
 }
 
+fn purpose(tx: &crate::Transaction) -> Option<([u8; 20], [u8; 4])> {
+    let mut selector = [0u8; 4];
+    for (at, byte) in tx.input().iter().take(4).enumerate() {
+        selector[at] = *byte;
+    }
+    tx.to.map(|to| (to, selector))
+}
+
 #[test]
 fn synthetic_transactions_decode_and_hash() {
     let mut i: usize = 0;
@@ -566,6 +575,7 @@ fn synthetic_transactions_decode_and_hash() {
         let raw = raw_bytes.as_slice();
         assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
         assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
+    assert_eq!(crate::purpose_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().and_then(|tx| purpose(&tx)) } else { None });
         match crate::decode(raw) {
             Err(_) => {
                 assert!(false);

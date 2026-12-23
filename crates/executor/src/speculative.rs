@@ -33,13 +33,20 @@ use crate::transaction::TxError;
 use crate::transaction::TxOutcome;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SlotWrite {
+    pub key: U256,
+    pub value: U256,
+    pub start: Option<U256>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AccountWrite {
     pub address: Address,
     pub balance: Option<U256>,
     pub nonce: Option<u64>,
     pub code: Option<B256>,
     pub cleared: bool,
-    pub storage: Vec<(U256, U256)>,
+    pub storage: Vec<SlotWrite>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,11 +192,11 @@ pub fn capture_writes<D: Database>(
                 }
             }
         }
-        let mut storage: Vec<(U256, U256)> = Vec::new();
+        let mut storage: Vec<SlotWrite> = Vec::new();
         let mut at: usize = 0;
         while at < account.slots.len() {
             if account.slots[at].present != account.slots[at].db_value {
-                storage.push((account.slots[at].key, account.slots[at].present));
+                storage.push(SlotWrite { key: account.slots[at].key, value: account.slots[at].present, start: Some(account.slots[at].db_value) });
             }
             at += 1;
         }
@@ -237,11 +244,11 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
                 changes.codes.push((hash, bytecode.bytes().to_vec()));
             }
         }
-        let mut storage: Vec<(U256, U256)> = Vec::with_capacity(trailed.slots.len());
+        let mut storage: Vec<SlotWrite> = Vec::with_capacity(trailed.slots.len());
         for (slot, before) in trailed.slots.iter() {
             let slot = &account.slots[*slot as usize];
             if slot.present != *before {
-                storage.push((slot.key, slot.present));
+                storage.push(SlotWrite { key: slot.key, value: slot.present, start: Some(*before) });
             }
         }
         let cleared = trailed.renewed && account.storage_cleared;
@@ -282,7 +289,7 @@ pub fn fold_symbols<D: Database>(
         }
         for write in writes.iter_mut() {
             if write.address == symbol.address {
-                write.storage.retain(|(key, _)| *key != symbol.key);
+                write.storage.retain(|slot| slot.key != symbol.key);
             }
         }
         let delta = slot.present.sub(symbol.value);
@@ -383,7 +390,7 @@ pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrit
         }
         let mut at: usize = 0;
         while at < write.storage.len() {
-            let _ = journal.sstore(account, write.storage[at].0, write.storage[at].1);
+            let _ = journal.sstore(account, write.storage[at].key, write.storage[at].value);
             at += 1;
         }
         index += 1;

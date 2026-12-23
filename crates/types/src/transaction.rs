@@ -280,6 +280,22 @@ pub fn nonce_of(raw: &[u8]) -> Option<u64> {
 }
 
 pub fn gas_limit_of(raw: &[u8]) -> Option<u64> {
+    let (_, gas_limit) = after_gas_limit(raw)?;
+    Some(gas_limit)
+}
+
+pub fn purpose_of(raw: &[u8]) -> Option<([u8; 20], [u8; 4])> {
+    let (mut fields, _) = after_gas_limit(raw)?;
+    let to = fields.optional_address().ok()??;
+    fields.word().ok()?;
+    let input = fields.string().ok()?.of(raw);
+    let mut selector = [0u8; 4];
+    let known = input.len().min(4);
+    selector[..known].copy_from_slice(&input[..known]);
+    Some((to, selector))
+}
+
+fn after_gas_limit(raw: &[u8]) -> Option<(Reader<'_>, u64)> {
     let prices = match *raw.first()? {
         0xc0..=0xff | 1 => 1,
         2 | 4 => 2,
@@ -294,7 +310,8 @@ pub fn gas_limit_of(raw: &[u8]) -> Option<u64> {
     for _ in 0..prices {
         fields.word().ok()?;
     }
-    fields.u64().ok()
+    let gas_limit = fields.u64().ok()?;
+    Some((fields, gas_limit))
 }
 
 fn decode_legacy<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error> {
