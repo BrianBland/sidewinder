@@ -10,6 +10,7 @@ pub mod hot;
 pub mod io;
 pub mod lens;
 pub mod lull;
+pub mod merger;
 pub mod page;
 pub mod pool;
 pub mod record;

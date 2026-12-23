@@ -1,4 +1,4 @@
-use sysraw::numbers::{MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MEMFD_CREATE};
+use sysraw::numbers::{MADV_HUGEPAGE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MEMFD_CREATE};
 
 pub struct Arena {
     write: usize,
@@ -15,7 +15,12 @@ impl Arena {
         let run = unsafe { sysraw::memory::mmap(0, len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) };
         let _ = sysraw::errno::check(unsafe { sysraw::raw::syscall1(sysraw::numbers::SYS_CLOSE, fd as i64) });
         match (sized, write, run) {
-            (Ok(_), Ok(write), Ok(run)) => Some(Arena { write, run, len }),
+            (Ok(_), Ok(write), Ok(run)) => {
+                for side in [write, run] {
+                    let _ = unsafe { sysraw::memory::madvise(side, len, MADV_HUGEPAGE) };
+                }
+                Some(Arena { write, run, len })
+            }
             _ => None,
         }
     }

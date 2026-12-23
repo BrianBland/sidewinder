@@ -3198,6 +3198,32 @@ fn a_filter_over_the_budget_is_refused_once_until_room_is_made() {
 }
 
 #[test]
+fn a_frontier_is_written_while_its_pages_are_merged() {
+    let mut rng = Rng(9107);
+    let capacity = Frontier::bytes_for(5);
+    let mut frontier = Frontier::new(capacity, PageBacking::Transparent).unwrap();
+    let trie = frontier.create(5).unwrap();
+    let mut refs: BTreeMap<usize, [u8; 32]> = BTreeMap::new();
+    let mut write = |frontier: &mut Frontier, count: usize| {
+        for _ in 0..count {
+            let index = rng.below(1 << 20) as usize;
+            let bytes = rng.bytes32();
+            frontier.set(trie, 5, index, TAG_HASH, bytes.as_slice());
+            refs.insert(index, bytes);
+        }
+    };
+    write(&mut frontier, 20_000);
+    frontier.merge_pages(std::time::Duration::from_micros(50));
+    write(&mut frontier, 200_000);
+    frontier.await_merged();
+    let (merged, refused) = frontier.merged_pages();
+    assert_eq!(merged + refused, frontier.used() / sysraw::memory::PAGE_2M);
+    for (index, bytes) in refs.iter() {
+        assert_eq!(frontier.get(trie, 5, *index), (TAG_HASH, bytes.as_slice()));
+    }
+}
+
+#[test]
 fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
     let mut rng = Rng(4242);
     let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(4) + 12345;

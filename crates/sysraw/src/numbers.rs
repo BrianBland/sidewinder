@@ -81,6 +81,7 @@ pub const MADV_NOHUGEPAGE: i64 = 15;
 pub const MADV_DONTDUMP: i64 = 16;
 pub const MADV_POPULATE_READ: i64 = 22;
 pub const MADV_POPULATE_WRITE: i64 = 23;
+pub const MADV_COLLAPSE: i64 = 25;
 pub const FUTEX_WAIT: i64 = 0;
 pub const FUTEX_WAKE: i64 = 1;
 pub const FUTEX_PRIVATE_FLAG: i64 = 128;

@@ -218,4 +218,11 @@ impl HugeArena {
     pub fn populate(&self) -> Result<(), Errno> {
         self.mapping.advise(MADV_POPULATE_WRITE)
     }
+
+    pub fn collapse(&self, at: usize) -> Result<(), Errno> {
+        if at % PAGE_2M != 0 || at + PAGE_2M > self.mapping.len {
+            return Err(Errno(EINVAL));
+        }
+        unsafe { madvise(self.mapping.address + at, PAGE_2M, MADV_COLLAPSE) }
+    }
 }

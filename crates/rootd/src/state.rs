@@ -1729,6 +1729,14 @@ impl RootState {
         self.core.frontier.capacity()
     }
 
+    pub fn merge_pages(&mut self, breath: std::time::Duration) {
+        self.core.frontier.merge_pages(breath);
+    }
+
+    pub fn merged_pages(&self) -> (usize, usize) {
+        self.core.frontier.merged_pages()
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = self.core.stats;
         stats.growing = self.core.growths.len() as u64;

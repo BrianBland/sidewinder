@@ -179,6 +179,22 @@ fn huge_arena_fallback_tiers_report_what_they_are() {
 }
 
 #[test]
+fn collapsing_keeps_every_byte() {
+    let mut arena = HugeArena::starting_at(2 * PAGE_2M, PageBacking::Base).unwrap();
+    let head = arena.as_ptr() as usize % PAGE_2M;
+    let bytes = unsafe { arena.as_mut_slice() };
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = (index * 31 >> 7) as u8;
+    }
+    let merged = arena.collapse(0);
+    assert!(merged.is_err() || head == 0);
+    assert!(arena.collapse(PAGE_4K).is_err());
+    assert!(arena.collapse(arena.len()).is_err());
+    let bytes = unsafe { arena.as_slice() };
+    assert!(bytes.iter().enumerate().all(|(index, byte)| *byte == (index * 31 >> 7) as u8));
+}
+
+#[test]
 fn pinning_to_the_current_cpu_holds() {
     let mut saved = [0u64; 16];
     let written = thread::sched_getaffinity(0, &mut saved).unwrap();

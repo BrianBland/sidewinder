@@ -1,9 +1,11 @@
 use crate::codec::{checksum, get_u64, put_u64, wide_sum};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
+use crate::merger::Merger;
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
@@ -286,6 +288,7 @@ pub struct Frontier {
     slots: Vec<u64>,
     floor: usize,
     keeper: Option<Keeper>,
+    merger: Option<Merger>,
 }
 
 fn page_mix(index: usize) -> u64 {
@@ -331,11 +334,21 @@ impl Frontier {
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
         let limit = capacity.min(arena.len());
-        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new(), slots: Vec::new(), floor: 0, keeper: None })
+        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new(), slots: Vec::new(), floor: 0, keeper: None, merger: None })
     }
 
-    pub fn populate(&self) -> Result<(), Error> {
-        io(self.arena.populate())
+    pub fn merge_pages(&mut self, breath: Duration) {
+        self.merger = Merger::start(Arc::clone(&self.arena), self.used, breath);
+    }
+
+    pub fn merged_pages(&self) -> (usize, usize) {
+        self.merger.as_ref().map_or((0, 0), Merger::counts)
+    }
+
+    pub fn await_merged(&mut self) {
+        if let Some(merger) = self.merger.as_mut() {
+            merger.finish();
+        }
     }
 
     pub fn capacity(&self) -> usize {
