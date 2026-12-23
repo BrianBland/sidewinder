@@ -649,6 +649,46 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
 }
 
 #[test]
+fn a_warm_run_asks_again_for_a_value_cleared_before_it_woke() {
+    let reads = 3000;
+    let mut state = shared_state(&BLOCKS[0]);
+    state.storage.extend((0..reads).map(|slot| (([7; 20], U256::from_u64(slot).0), U256::ONE)));
+    let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+    let parked = Parked::new();
+    let head = AtomicU64::new(0);
+    let read = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let (parked, head, read) = (&parked, &head, &read);
+        scope.spawn(move || {
+            let warm = crate::Warm::new(parked, head, 1, &[], &[]);
+            for slot in 0..reads {
+                if warm.storage(&[7; 20], &U256::from_u64(slot)).is_some() {
+                    read.fetch_add(1, Ordering::Release);
+                }
+            }
+            head.store(1, Ordering::Release);
+        });
+        scope.spawn(move || {
+            while head.load(Ordering::Acquire) == 0 {
+                parked.leave();
+                std::thread::sleep(std::time::Duration::from_micros(20));
+            }
+            parked.leave();
+        });
+        let began = std::time::Instant::now();
+        while head.load(Ordering::Acquire) == 0 {
+            if began.elapsed().as_secs() > 20 {
+                head.store(1, Ordering::Release);
+                parked.wake();
+            }
+            parked.serve(&source, 1, &mut || {});
+            parked.clear();
+        }
+    });
+    assert_eq!(read.load(Ordering::Acquire), reads);
+}
+
+#[test]
 fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     let vector = &BLOCKS[0];
     let raws = raw_transactions(vector);

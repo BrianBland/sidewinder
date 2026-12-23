@@ -888,9 +888,13 @@ impl Parked {
             let now = self.fills[shard].load(Ordering::Acquire);
             if now != seen {
                 seen = now;
-                let cells = locked(&self.shards[shard]);
+                let mut cells = locked(&self.shards[shard]);
                 match cells.look(&key) {
                     Look::Found(value) => return Some(value),
+                    Look::Absent => {
+                        cells.reserve(&key);
+                        self.post(key);
+                    }
                     _ => {}
                 }
                 if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
@@ -908,6 +912,10 @@ impl Parked {
         loop {
             match cells.look(&key) {
                 Look::Found(value) => return Some(value),
+                Look::Absent => {
+                    cells.reserve(&key);
+                    self.post(key);
+                }
                 _ => {}
             }
             if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
