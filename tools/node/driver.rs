@@ -406,6 +406,7 @@ struct CoilRun {
     root_nanos: u64,
     miss_kinds: [u64; 6],
     exec_settle_mark: u64,
+    reads_repeated: u64,
     phase: [u64; 7],
     block_work: [u64; 7],
     block_time: [u64; 5],
@@ -747,6 +748,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         root_nanos: 0,
         miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
+        reads_repeated: 0,
         phase: [0u64; 7],
         block_work: [0u64; 7],
         block_time: [0u64; 5],
@@ -2045,6 +2047,11 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
             run.par_phases = stats.phase_nanos;
             run.block_settled = stats.settled;
             run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before, stats.longest_wait_nanos, stats.longest_stops as u64];
+            let repeated = run.parked.stats().repeats;
+            if repeated > run.reads_repeated {
+                println!("E\tread_repeated\tblock {}: {} reads had no answer after a second and were asked for again", header.number, repeated - run.reads_repeated);
+                run.reads_repeated = repeated;
+            }
             run.block_ahead = run.parked.ahead_stats().since(&ahead_before);
             run.block_work[1] = stats.executions as u64;
             run.block_work[2] = stats.aborts as u64;

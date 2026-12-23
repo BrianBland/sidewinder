@@ -2533,10 +2533,55 @@ fn what_a_block_of_deposits_asked_for_still_lands_in_the_next() {
             parked.clear();
             let source = RefCell::new(JitterSource::new(&calls.state, 100 + seed));
             assert_eq!(play_ahead(&calls, &parked, &source, 1).receipts_root, second.receipts_root);
+            assert_eq!(parked.stats().repeats, 0);
         }
         done.send(()).unwrap();
     });
     assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(20)), Ok(()));
+}
+
+struct Forgetful<'a> {
+    state: &'a VectorState,
+    asked: u32,
+}
+
+impl Source for Forgetful<'_> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.asked += 1;
+        if self.asked == 1 { Fetch::Pending(7) } else { Fetch::Ready(self.state.account(address)) }
+    }
+
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
+        Fetch::Ready(None)
+    }
+
+    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        Fetch::Ready(None)
+    }
+
+    fn block_hash(&mut self, _number: u64) -> Option<B256> {
+        None
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_reader_that_gets_no_answer_asks_again() {
+    let state = shared_state(&BLOCKS[0]);
+    let address = *state.accounts.keys().next().unwrap();
+    let parked = Parked::new();
+    let source = RefCell::new(Forgetful { state: &state, asked: 0 });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(StateReader::account(&parked, &address), state.account(&address));
+            parked.leave();
+        });
+        parked.serve(&source, 1, &mut |_| false);
+    });
+    assert!(source.borrow().asked >= 2 && parked.stats().repeats >= 1);
 }
 
 fn longest_streak(judge: Address, read: &[u8], right: &[u8], calls: &[Address], watched: Vec<u8>) -> u64 {

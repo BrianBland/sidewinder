@@ -31,6 +31,7 @@ use crate::state::Wait;
 
 const PARK_SHARDS: usize = 64;
 const WORKER_SPIN: u32 = 1 << 12;
+const ASK_AGAIN_NANOS: u64 = 1_000_000_000;
 const SERVE_SPIN: u32 = 1 << 12;
 const SETTLE_SPIN: u32 = 1 << 5;
 const SETTLE_SLICE: usize = 8;
@@ -322,6 +323,7 @@ pub struct Parked {
     climbers: Mutex<Climbers>,
     posted: AtomicU64,
     naps: AtomicU64,
+    repeats: AtomicU64,
     images: Mutex<Images>,
     reads: AtomicU64,
     parks: AtomicU64,
@@ -382,6 +384,7 @@ pub struct ParkStats {
     pub reads: u64,
     pub parks: u64,
     pub naps: u64,
+    pub repeats: u64,
     pub probes: u64,
     pub thaws: u64,
     pub park_nanos: u64,
@@ -444,6 +447,7 @@ impl Parked {
             climbers: Mutex::new(Climbers::new()),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
+            repeats: AtomicU64::new(0),
             images: Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: 512 << 20 }),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
@@ -474,6 +478,7 @@ impl Parked {
             reads: self.reads.load(Ordering::Relaxed),
             parks: self.parks.load(Ordering::Relaxed),
             naps: self.naps.load(Ordering::Relaxed),
+            repeats: self.repeats.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
             thaws: self.thaws.load(Ordering::Relaxed),
             park_nanos: self.park_nanos.load(Ordering::Relaxed),
@@ -959,17 +964,16 @@ impl Parked {
                 return None;
             }
             cells.waiters += 1;
-            cells = match left {
-                None => match self.filled[shard].wait(cells) {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                },
-                Some(nanos) => match self.filled[shard].wait_timeout(cells, std::time::Duration::from_nanos(nanos)) {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => poisoned.into_inner().0,
-                },
+            let (held, waited) = match self.filled[shard].wait_timeout(cells, std::time::Duration::from_nanos(left.unwrap_or(ASK_AGAIN_NANOS))) {
+                Ok(woken) => woken,
+                Err(poisoned) => poisoned.into_inner(),
             };
+            cells = held;
             cells.waiters -= 1;
+            if waited.timed_out() && left.is_none() && stale.is_none() && matches!(cells.look(&key), Look::Waiting) {
+                self.repeats.fetch_add(1, Ordering::Relaxed);
+                self.post(key);
+            }
         }
     }
 
