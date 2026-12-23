@@ -15,7 +15,7 @@ Details: [NODE.md](NODE.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
-- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root and state root checked, across restarts and a kill. On 22 December 2026 the two runs stood at about block 3.8 million of Base mainnet and 5.6 million of Base Sepolia, and were still going.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root and state root checked, across restarts and a kill. On 22 December 2026 the two runs stood at about block 4 million of Base mainnet and 7.4 million of Base Sepolia, and were still going.
 
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
@@ -65,10 +65,10 @@ Details: [NET.md](NET.md).
 
 ### The node
 - JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
-- Sync from genesis has not reached the tip of either network. From genesis only Base Sepolia has crossed the Canyon transition (block 2,106,456), and neither run has reached Ecotone.
+- Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
 - Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
-- No metrics endpoint, no packaged binary. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
+- No metrics endpoint. A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has not run on GitHub yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
 
 ### Execution and building
