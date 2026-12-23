@@ -73,12 +73,28 @@ fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> 
     out
 }
 
-#[inline(always)]
-fn remembered<const N: usize>(input: &[u8; N]) -> U256 {
+#[cfg(feature = "rattle")]
+fn words_of<const N: usize>(input: &[u8; N]) -> [u64; 8] {
     let mut words = [0u64; 8];
     for (word, bytes) in words.iter_mut().zip(input.as_chunks::<8>().0) {
         *word = u64::from_le_bytes(*bytes);
     }
+    words
+}
+
+#[cfg(not(feature = "rattle"))]
+#[inline(always)]
+fn words_of<const N: usize>(input: &[u8; N]) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    for (word, bytes) in words.iter_mut().zip(input.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(unsafe { bytes.as_ptr().cast::<[u8; 8]>().read_volatile() });
+    }
+    words
+}
+
+#[inline(always)]
+fn remembered<const N: usize>(input: &[u8; N]) -> U256 {
+    let words = words_of(input);
     let table = TABLE.get_or_init(fresh);
     let at = place(&words) & (SETS - 1);
     match look(&table[at], &words, N as u64) {
