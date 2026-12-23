@@ -27,4 +27,5 @@ pub use response::status_for_error;
 pub use response::write_response;
 pub use response::write_response_head;
 pub use response::write_response_head_with_headers;
+pub use response::write_upgrade_response;
 pub use response::Response;

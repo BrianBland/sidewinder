@@ -80,7 +80,7 @@ impl Slot {
 
     fn overdue(&mut self, now: u64, allowance: u64) -> bool {
         let stage = self.stage_now();
-        if stage != self.stage || self.connection.served() != self.served {
+        if stage != self.stage || (stage != Stage::Sending && self.connection.served() != self.served) {
             self.stage = stage;
             self.served = self.connection.served();
             self.since_nanos = now;
@@ -378,14 +378,16 @@ impl Server {
         }
     }
 
-    fn reap(&mut self) {
+    fn reap<D: Desk>(&mut self, desk: &mut D) {
         let mut kept: Vec<Slot> = Vec::with_capacity(self.slots.len());
         loop {
             match self.slots.pop() {
                 Some(slot) => {
                     let idle = slot.connection.pending().len() == 0 && !slot.connection.awaiting();
                     if slot.failed || slot.connection.finished() || (slot.peer_closed && idle) {
+                        let client = slot.connection.client();
                         let _ = sys::file::close(slot.fd);
+                        desk.closed(client);
                     } else {
                         kept.push(slot);
                     }
@@ -410,18 +412,44 @@ impl Server {
         loop {
             let (client, body) = match desk.settle() {
                 Some(settled) => settled,
+                None => break,
+            };
+            let mut index: usize = 0;
+            while index < self.slots.len() && self.slots[index].connection.client() != client {
+                index += 1;
+            }
+            if index == self.slots.len() || self.slots[index].failed {
+                continue;
+            }
+            let policy = self.endpoints[self.slots[index].endpoint].policy;
+            self.slots[index].connection.fulfil(desk, &policy, now, body);
+            self.flush(desk, index, now);
+        }
+        loop {
+            let (client, body) = match desk.push() {
+                Some(pushed) => pushed,
                 None => return,
             };
             let mut index: usize = 0;
             while index < self.slots.len() && self.slots[index].connection.client() != client {
                 index += 1;
             }
-            if index == self.slots.len() {
+            if index == self.slots.len() || self.slots[index].failed {
                 continue;
             }
+            if self.slots[index].connection.pending().len() > 0 {
+                self.write_ready(index);
+                if self.slots[index].failed {
+                    continue;
+                }
+            }
             let policy = self.endpoints[self.slots[index].endpoint].policy;
-            self.slots[index].connection.fulfil(desk, &policy, now, body);
-            self.flush(desk, index, now);
+            if !self.slots[index].connection.push_ws(&policy, body) {
+                self.slots[index].failed = true;
+                desk.slow_reader_dropped(client);
+            } else {
+                self.write_ready(index);
+            }
         }
     }
 
@@ -493,7 +521,7 @@ impl Server {
             self.settle(desk);
         }
         self.evict();
-        self.reap();
+        self.reap(desk);
         if ready == 0 && !worked {
             return Ok(0);
         }

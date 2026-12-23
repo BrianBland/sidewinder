@@ -1,6 +1,6 @@
 # RPC
 
-JSON-RPC over HTTP while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads), `tools/node/history.rs` (recent blocks), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rpc` (decoding and rendering), `crates/rpcserver` (connections).
+JSON-RPC over HTTP and WebSocket (RFC 6455) on the same port while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads, subscriptions and filters), `tools/node/history.rs` (recent blocks), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rpc` (decoding, rendering and WebSocket framing), `crates/rpcserver` (connections).
 
 ## Turning it on
 ```
@@ -17,7 +17,7 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `--rpc-history N` | 65536 | most blocks kept |
 | `--rpc-history-mb N` | 1024 | most memory for them, whichever limit comes first |
 | `--rpc-sequencer URL` | none | where `eth_sendRawTransaction` goes, `http://` only |
-| `--rpc-cors ORIGIN` | none | one allowed browser origin, or `*` |
+| `--rpc-cors ORIGIN` | none | one allowed browser origin, or `*` (also checked on WebSocket upgrades; without it a foreign `Origin` is refused) |
 | `--rpc-max-body-mb N` | 5 | largest request |
 | `--rpc-max-response-mb N` | 16 | largest response, a batch counted as one |
 | `--rpc-max-batch N` | 100 | most calls in a batch |
@@ -36,8 +36,10 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `eth_getLogs` | history, at most 10,000 blocks and 10,000 logs a query. Header blooms skip blocks |
 | `eth_feeHistory` | history, at most 1,024 blocks |
 | `eth_sendRawTransaction` | forwarded to the sequencer, whose answer or error is returned. There is no local pool |
+| `eth_subscribe` `eth_unsubscribe` | live pushes over WebSocket (`newHeads`, `logs` with address and topic filters). Reorgs push the new branch headers and removed logs with `"removed": true` |
+| `eth_newFilter` `eth_newBlockFilter` `eth_getFilterChanges` `eth_getFilterLogs` `eth_uninstallFilter` | bounded in-memory filters (1,024 at most), forgotten after 5 minutes without a poll |
 
-Not served: `eth_getProof` (the trie belongs to the block thread and a proof would have to stop it), subscriptions and WebSocket, filters (`eth_newFilter`), `debug_*`, `trace_*`.
+Not served: `eth_getProof` (the trie belongs to the block thread and a proof would have to stop it), `debug_*`, `trace_*`.
 
 The Engine API mode (driver flag `--http-port`) answers the same methods on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
 
@@ -74,6 +76,14 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - Serving threads run at nice 10, the updater at nice 5.
 - While a block executes and commits, a worker holds back its next call, because busy neighbours slow the block's cores and caches even when nothing is locked. The block thread only stores a flag; it never wakes anyone. A call waits 5 ms at most and then its worker has a turn of 0.5 ms, so requests are still answered, at a lower rate, while the node syncs without a pause.
 
+## WebSocket
+- Upgrades are accepted on any path of the `--rpc-listen` port while HTTP POST keeps working on the same port.
+- Supports text and binary frames, fragmentation, interleaved ping/pong, close handshake, client masking and UTF-8 validation; protocol violations close with RFC 6455 codes (`1002`, `1007`, `1009`). Existing body, batch, response, idle and connection limits apply to messages and batches.
+- `--rpc-cors` controls browser `Origin` headers on upgrade: requests without an `Origin` header are accepted, `*` allows any origin, a configured origin requires an exact match, and with no `--rpc-cors` a foreign `Origin` is refused with 403.
+- The private SHA-1 routine in `crates/rpc/src/ws.rs` exists solely to compute the RFC 6455 `Sec-WebSocket-Accept` header and must not be used for security.
+- The block thread does no per-subscriber work: it sends one block update to the updater, which shares one `Arc` entry with filters and the I/O thread. Without `--rpc-listen` there is no cost.
+- Each WebSocket connection has a bounded outbound push queue (4 MiB). When a slow reader overflows it, that connection is closed without affecting other clients or the block thread and `sidewinder_rpc_ws_slow_drops_total` is incremented. Active subscriptions are exposed in `sidewinder_rpc_ws_subscriptions`.
+
 ## Clients
 - 256 connections. At the limit a new one replaces the client that has been silent longest, or is closed if none has been silent for 200 ms. A client that does not read its answer counts as silent after 30 s.
 - A request has to arrive, and a response has to be taken, at 64 KiB/s or faster once the idle timeout has passed.
@@ -84,6 +94,7 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 ## Tests
 - `crates/follow/src/tail_tests.rs`: 600 random blocks with rewinds and paced background checkpoints, four readers compared with a model at every view.
 - `crates/coil`: snapshots stay exact while checkpoints overwrite the pages under them.
-- `crates/rpc`: responses captured from another Base node, receipts across the forks. `crates/rpcserver`: slow clients, many connections, memory limit.
-- Fuzzing: `rpc-body` and `http` (FUZZING.md).
+- `crates/rpc`: responses captured from another Base node, receipts across the forks, RFC 6455 vectors and adversarial frames. `crates/rpcserver`: slow clients, slow WebSocket readers, many connections, memory limit.
+- Fuzzing: `rpc-body`, `http` and `ws-frame` (FUZZING.md).
+- `tools/node/ws_test.py`: end-to-end Python (stdlib) WebSocket, subscription, reorg, filter, slow-reader and flood tests against the node driver.
 - `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.

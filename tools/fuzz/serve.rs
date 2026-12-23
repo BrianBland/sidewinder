@@ -23,6 +23,19 @@ pub const WORDS: &[&[u8]] = &[
     b"\"eth_getTransactionByBlockNumberAndIndex\"",
     b"\"eth_getTransactionByBlockHashAndIndex\"",
     b"\"eth_getBlockReceipts\"",
+    b"\"eth_subscribe\"",
+    b"\"eth_unsubscribe\"",
+    b"\"eth_newFilter\"",
+    b"\"eth_newBlockFilter\"",
+    b"\"eth_getFilterChanges\"",
+    b"\"eth_getFilterLogs\"",
+    b"\"eth_uninstallFilter\"",
+    b"\"newHeads\"",
+    b"\"logs\"",
+    b"Upgrade: websocket\r\n",
+    b"Connection: Upgrade\r\n",
+    b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    b"Sec-WebSocket-Version: 13\r\n",
     b"\"fromBlock\"",
     b"\"toBlock\"",
     b"\"blockHash\"",
@@ -153,6 +166,22 @@ impl rpc::Handler for Answers {
                 self.digest.text(block_ref);
                 rpc::Reply::Json(b"[]")
             }
+            rpc::Request::Subscribe(kind) => {
+                self.digest.text(kind);
+                rpc::Reply::Text(b"0x1")
+            }
+            rpc::Request::Unsubscribe(id)
+            | rpc::Request::GetFilterChanges(id)
+            | rpc::Request::GetFilterLogs(id)
+            | rpc::Request::UninstallFilter(id) => {
+                self.digest.bytes(id);
+                rpc::Reply::Flag(true)
+            }
+            rpc::Request::NewFilter(filter) => {
+                self.digest.text(filter);
+                rpc::Reply::Text(b"0x2")
+            }
+            rpc::Request::NewBlockFilter => rpc::Reply::Text(b"0x3"),
             rpc::Request::ExchangeCapabilities { .. } => rpc::Reply::Capabilities,
             _ => rpc::Reply::Error { code: -32000, message: b"no \"such\"\n thing\x01" },
         }
@@ -205,6 +234,128 @@ pub fn http_connection(input: &[u8]) -> u64 {
         digest.word(response.status as u64);
     }
     digest.finish()
+}
+
+pub fn ws_frames(input: &[u8]) -> u64 {
+    let Some((kind, data)) = input.split_first() else { return 0 };
+    let mut digest = Digest::new();
+    let max_payload = if kind & 1 == 0 { 1024 } else { 65536 };
+    let require_mask = kind & 2 != 0;
+    let mut pos: usize = 0;
+    while pos < data.len() {
+        match rpc::ws::parse_frame(&data[pos..], max_payload, require_mask) {
+            rpc::ws::FrameStep::NeedMore => {
+                digest.word(1);
+                break;
+            }
+            rpc::ws::FrameStep::Error(code) => {
+                digest.word(2);
+                digest.word(code as u64);
+                break;
+            }
+            rpc::ws::FrameStep::Frame(frame) => {
+                assert!(frame.payload_start <= frame.payload_end);
+                assert!(frame.payload_end == frame.total_len);
+                assert!(pos + frame.total_len <= data.len());
+                if frame.total_len > 0 {
+                    assert!(matches!(
+                        rpc::ws::parse_frame(&data[pos..pos + frame.total_len - 1], max_payload, require_mask),
+                        rpc::ws::FrameStep::NeedMore
+                    ));
+                }
+                let mut payload = Vec::new();
+                rpc::ws::unmask_into(&data[pos + frame.payload_start..pos + frame.payload_end], frame.mask, &mut payload);
+                digest.word(frame.fin as u64);
+                digest.word(frame.opcode as u64);
+                digest.word(rpc::ws::is_valid_utf8(&payload) as u64);
+                if frame.opcode == rpc::ws::OPCODE_CLOSE && payload.len() >= 2 {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    digest.word(rpc::ws::is_valid_close_code(code) as u64);
+                }
+                let mut reencoded = Vec::new();
+                rpc::ws::write_frame_head(&mut reencoded, frame.fin, frame.opcode, payload.len());
+                reencoded.extend_from_slice(&payload);
+                match rpc::ws::parse_frame(&reencoded, max_payload.max(payload.len()), false) {
+                    rpc::ws::FrameStep::Frame(again) => {
+                        assert_eq!(again.fin, frame.fin);
+                        assert_eq!(again.opcode, frame.opcode);
+                        assert_eq!(&reencoded[again.payload_start..again.payload_end], payload.as_slice());
+                    }
+                    other => panic!("reencoded frame failed: {:?}", other),
+                }
+                digest.bytes(&payload);
+                pos += frame.total_len;
+            }
+        }
+    }
+    let upgrade = b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: max_payload, ..rpc::PUBLIC_LIMITS });
+    if kind & 4 != 0 {
+        policy.max_response_bytes = 256;
+    }
+    let mut whole = Answers { digest: Digest::new() };
+    let mut parts = Answers { digest: Digest::new() };
+    let mut once = rpc::Connection::new();
+    let mut piecewise = rpc::Connection::new();
+    once.receive(&mut whole, &policy, 1_700_000_000, upgrade);
+    once.receive(&mut whole, &policy, 1_700_000_000, data);
+    piecewise.receive(&mut parts, &policy, 1_700_000_000, upgrade);
+    for chunk in data.chunks(1 + ((*kind as usize) >> 3)) {
+        piecewise.receive(&mut parts, &policy, 1_700_000_000, chunk);
+    }
+    assert_eq!(once.pending(), piecewise.pending());
+    assert_eq!(once.finished(), piecewise.finished());
+    digest.word(whole.digest.finish());
+    digest.word(parts.digest.finish());
+    digest.bytes(once.pending());
+    digest.finish()
+}
+
+fn ws_mask(fin: bool, opcode: u8, payload: &[u8], key: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0f));
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&key);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ key[i & 3]);
+    }
+    out
+}
+
+pub fn ws_seeds() -> Vec<Vec<u8>> {
+    let key = [0x37, 0xfa, 0x21, 0x3d];
+    let req = call("eth_chainId", "[]");
+    let mid = req.len() / 2;
+    let mut frag = ws_mask(false, 1, &req[..mid], key);
+    frag.extend_from_slice(&ws_mask(true, 9, b"ping", key));
+    frag.extend_from_slice(&ws_mask(true, 0, &req[mid..], key));
+    let mut seeds = vec![
+        [vec![0], vec![0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]].concat(),
+        [vec![2], vec![0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]].concat(),
+        [vec![2], ws_mask(true, 1, &req, key)].concat(),
+        [vec![2], ws_mask(true, 2, &call("eth_subscribe", "[\"newHeads\"]"), key)].concat(),
+        [vec![2], frag].concat(),
+        [vec![2], ws_mask(true, 9, b"hello", key)].concat(),
+        [vec![2], ws_mask(true, 10, b"pong", key)].concat(),
+        [vec![2], ws_mask(true, 8, &1000u16.to_be_bytes(), key)].concat(),
+        [vec![2], ws_mask(true, 8, &[], key)].concat(),
+        [vec![2], ws_mask(true, 8, &[0x03], key)].concat(),
+        [vec![2], ws_mask(true, 8, &[0x03, 0xed], key)].concat(),
+        [vec![2], ws_mask(true, 1, &[0xff, 0xfe], key)].concat(),
+        [vec![2], vec![0x81, 0xfe, 0x00, 0x7d, 1, 2, 3, 4]].concat(),
+        [vec![2], vec![0x81, 0xff, 0x80, 0, 0, 0, 0, 1, 0, 0]].concat(),
+        [vec![3], ws_mask(true, 2, &vec![0xaa; 300], key)].concat(),
+    ];
+    seeds.push([vec![6], ws_mask(true, 1, &call("eth_subscribe", "[\"logs\",{}]"), key), ws_mask(true, 8, &1000u16.to_be_bytes(), key)].concat());
+    seeds
 }
 
 fn walk(value: json::Value, depth: usize, digest: &mut Digest) {
@@ -295,6 +446,14 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
     bodies.push(call("eth_getTransactionByBlockHashAndIndex", &format!("[{hash},\"0x1\"]")));
     bodies.push(call("eth_getBlockReceipts", &format!("[{hash}]")));
     bodies.push(call("eth_getBlockReceipts", "[\"safe\"]"));
+    bodies.push(call("eth_subscribe", "[\"newHeads\"]"));
+    bodies.push(call("eth_subscribe", &format!("[\"logs\",{{\"address\":{address},\"topics\":[{hash}]}}]")));
+    bodies.push(call("eth_unsubscribe", "[\"0x01\"]"));
+    bodies.push(call("eth_newFilter", &format!("[{{\"fromBlock\":\"0x1\",\"toBlock\":\"latest\",\"address\":{address}}}]")));
+    bodies.push(call("eth_newBlockFilter", "[]"));
+    bodies.push(call("eth_getFilterChanges", "[\"0x01\"]"));
+    bodies.push(call("eth_getFilterLogs", "[\"0x01\"]"));
+    bodies.push(call("eth_uninstallFilter", "[\"0x01\"]"));
     bodies.push([b"[".to_vec(), call("eth_chainId", "[]"), b",".to_vec(), call("eth_blockNumber", "[]"), b"]".to_vec()].concat());
     bodies.push(b"{\"id\":\"\\u0041\\ud83d\\ude00\",\"method\":\"net_version\",\"jsonrpc\":\"2.0\"}".to_vec());
     bodies.iter().map(|body| [vec![b' '], body.clone()].concat()).collect()
@@ -320,5 +479,6 @@ pub fn http_seeds() -> Vec<Vec<u8>> {
     seeds.push(b"\x2aOPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: https://app.example\r\n\r\n".to_vec());
     seeds.push(b"\x2cOPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: https://other.example\r\n\r\n".to_vec());
     seeds.push(b"\x28HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec());
+    seeds.push(b"\x28GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58".to_vec());
     seeds
 }

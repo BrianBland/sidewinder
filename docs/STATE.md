@@ -62,12 +62,12 @@ Details: [NET.md](NET.md).
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
 - 72 of 79 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
-- 33 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+- 34 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 
 ### The node
-- JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
+- JSON-RPC has no `eth_getProof` and no historical state. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.

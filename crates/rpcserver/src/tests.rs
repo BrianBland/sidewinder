@@ -566,3 +566,198 @@ fn unfinished_requests_together_hold_no_more_than_one_large_one() {
     }
     server.shutdown();
 }
+
+fn ws_handshake(client: i32, path: &[u8], origin: Option<&[u8]>) -> Vec<u8> {
+    let mut req: Vec<u8> = Vec::new();
+    req.extend_from_slice(b"GET ");
+    req.extend_from_slice(path);
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n");
+    if let Some(origin) = origin {
+        req.extend_from_slice(b"Origin: ");
+        req.extend_from_slice(origin);
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    assert!(sys::file::write(client, req.as_slice()).unwrap() == req.len());
+    req
+}
+
+fn ws_mask_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let key = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut out: Vec<u8> = Vec::with_capacity(14 + payload.len());
+    out.push(0x80 | (opcode & 0x0f));
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&key);
+    let mut index: usize = 0;
+    while index < payload.len() {
+        out.push(payload[index] ^ key[index & 3]);
+        index += 1;
+    }
+    out
+}
+
+fn read_ws_frame(server: &mut Server, handler: &mut Fixed, client: i32, buf: &mut Vec<u8>) -> (u8, Vec<u8>) {
+    let mut scratch = [0u8; 4096];
+    loop {
+        if let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(buf.as_slice(), 4 * 1024 * 1024, false) {
+            let mut payload: Vec<u8> = Vec::new();
+            payload.extend_from_slice(&buf[frame.payload_start..frame.payload_end]);
+            let mut rest: Vec<u8> = Vec::new();
+            rest.extend_from_slice(&buf[frame.total_len..]);
+            *buf = rest;
+            return (frame.opcode, payload);
+        }
+        pump(server, handler, 2);
+        let count = sys::file::read(client, &mut scratch).unwrap();
+        assert!(count > 0);
+        buf.extend_from_slice(&scratch[0..count]);
+    }
+}
+
+#[test]
+fn websocket_and_http_share_one_port_with_origin_checks() {
+    let mut server = Server::new(8);
+    let mut handler = Fixed { calls: 0 };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+
+    let ws_client = connect(port);
+    let http_client = connect(port);
+    let foreign_client = connect(port);
+    ws_handshake(ws_client, b"/any/path", None);
+    ws_handshake(foreign_client, b"/", Some(b"https://foreign.example"));
+    pump(&mut server, &mut handler, 3);
+
+    let mut scratch = [0u8; 4096];
+    let n = sys::file::read(ws_client, &mut scratch).unwrap();
+    let resp = http::parse_response(&scratch[0..n], &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(resp.status == 101);
+    assert!(resp.headers.value(&scratch[0..n], b"sec-websocket-accept") == Some(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    let mut ws_buf: Vec<u8> = Vec::new();
+    ws_buf.extend_from_slice(&scratch[resp.total_len..n]);
+
+    let fn_n = sys::file::read(foreign_client, &mut scratch).unwrap();
+    let foreign_resp = http::parse_response(&scratch[0..fn_n], &http::DEFAULT_LIMITS).unwrap().unwrap();
+    assert!(foreign_resp.status == 403);
+
+    assert!(answers(&mut server, &mut handler, http_client));
+
+    let call = ws_mask_frame(rpc::ws::OPCODE_TEXT, b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"eth_chainId\",\"params\":[]}");
+    assert!(sys::file::write(ws_client, call.as_slice()).unwrap() == call.len());
+    let (op, body) = read_ws_frame(&mut server, &mut handler, ws_client, &mut ws_buf);
+    assert!(op == rpc::ws::OPCODE_TEXT && quantity_result(body.as_slice(), 11) == CHAIN_ID);
+
+    let ping = ws_mask_frame(rpc::ws::OPCODE_PING, b"hi");
+    assert!(sys::file::write(ws_client, ping.as_slice()).unwrap() == ping.len());
+    let (op2, body2) = read_ws_frame(&mut server, &mut handler, ws_client, &mut ws_buf);
+    assert!(op2 == rpc::ws::OPCODE_PONG && body2.as_slice() == b"hi");
+
+    let close = ws_mask_frame(rpc::ws::OPCODE_CLOSE, &1000u16.to_be_bytes());
+    assert!(sys::file::write(ws_client, close.as_slice()).unwrap() == close.len());
+    let (op3, body3) = read_ws_frame(&mut server, &mut handler, ws_client, &mut ws_buf);
+    assert!(op3 == rpc::ws::OPCODE_CLOSE && body3 == 1000u16.to_be_bytes());
+    pump(&mut server, &mut handler, 3);
+    assert!(server.connection_count() == 1);
+
+    let _ = sys::file::close(ws_client);
+    let _ = sys::file::close(http_client);
+    let _ = sys::file::close(foreign_client);
+    server.shutdown();
+}
+
+struct PushDesk {
+    subscribers: Vec<u64>,
+    pushes: Vec<(u64, Vec<rpc::Chunk>)>,
+    slow_drops: Vec<u64>,
+    closed_clients: Vec<u64>,
+}
+
+impl rpc::Desk for PushDesk {
+    fn submit(&mut self, client: u64, _scope: Scope, _body: &[u8]) -> rpc::Submitted {
+        self.subscribers.push(client);
+        rpc::Submitted::Now(vec![rpc::Chunk::Owned(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}".to_vec())])
+    }
+
+    fn push(&mut self) -> Option<(u64, Vec<rpc::Chunk>)> {
+        if self.pushes.is_empty() {
+            return None;
+        }
+        Some(self.pushes.remove(0))
+    }
+
+    fn work(&mut self) -> bool {
+        !self.pushes.is_empty()
+    }
+
+    fn closed(&mut self, client: u64) {
+        self.closed_clients.push(client);
+    }
+
+    fn slow_reader_dropped(&mut self, client: u64) {
+        self.slow_drops.push(client);
+    }
+}
+
+#[test]
+fn slow_websocket_reader_overflow_drops_only_that_client() {
+    let mut server = Server::new(8);
+    let mut policy = Policy::public(http::DEFAULT_LIMITS);
+    policy.ws_outbound_limit = 64 * 1024;
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let mut desk = PushDesk { subscribers: Vec::new(), pushes: Vec::new(), slow_drops: Vec::new(), closed_clients: Vec::new() };
+
+    let slow = connect(port);
+    let fast = connect(port);
+    ws_handshake(slow, b"/", None);
+    ws_handshake(fast, b"/", None);
+    let sub_frame = ws_mask_frame(rpc::ws::OPCODE_TEXT, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"newHeads\"]}");
+    assert!(sys::file::write(slow, sub_frame.as_slice()).unwrap() == sub_frame.len());
+    assert!(sys::file::write(fast, sub_frame.as_slice()).unwrap() == sub_frame.len());
+    let mut round = 0;
+    while round < 5 {
+        server.poll_desk(&mut desk, 10).unwrap();
+        round += 1;
+    }
+    assert!(desk.subscribers.len() == 2);
+    let slow_id = desk.subscribers[0];
+    let fast_id = desk.subscribers[1];
+
+    let mut fast_buf = [0u8; 65536];
+    let got = sys::file::read(fast, &mut fast_buf).unwrap();
+    assert!(got > 0);
+
+    let big_msg = vec![b'x'; 32 * 1024];
+    let mut fast_received: usize = 0;
+    let mut burst: usize = 0;
+    while burst < 256 && desk.slow_drops.is_empty() {
+        desk.pushes.push((slow_id, vec![rpc::Chunk::Owned(big_msg.clone())]));
+        desk.pushes.push((fast_id, vec![rpc::Chunk::Owned(big_msg.clone())]));
+        server.poll_desk(&mut desk, 0).unwrap();
+        while let Ok(count) = sys::net::recv(fast, &mut fast_buf, sys::numbers::MSG_DONTWAIT) {
+            if count == 0 {
+                break;
+            }
+            fast_received += count;
+        }
+        burst += 1;
+    }
+    assert!(desk.slow_drops == vec![slow_id]);
+    assert!(desk.closed_clients.contains(&slow_id));
+    assert!(!desk.closed_clients.contains(&fast_id));
+    assert!(server.connection_count() == 1);
+    assert!(fast_received >= 32 * 1024);
+
+    let _ = sys::file::close(slow);
+    let _ = sys::file::close(fast);
+    server.shutdown();
+}

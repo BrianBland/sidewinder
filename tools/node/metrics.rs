@@ -40,6 +40,8 @@ static JIT_CODE_BYTES: Gauge = Gauge::new();
 static JIT_SWAPS: Counter = Counter::new();
 static POOL_TRANSACTIONS: Gauge = Gauge::new();
 pub static PAYLOADS_BUILT: Counter = Counter::new();
+static RPC_WS_SUBSCRIPTIONS: Gauge = Gauge::new();
+static RPC_WS_SLOW_DROPS: Counter = Counter::new();
 
 pub fn head(number: u64, timestamp: Option<u64>) {
     HEAD_BLOCK.set(Some(number));
@@ -87,6 +89,14 @@ pub fn compiled(tally: &forge::Tally) {
 
 pub fn pooled(transactions: usize) {
     POOL_TRANSACTIONS.set(Some(transactions as u64));
+}
+
+pub fn rpc_ws_subscriptions(count: usize) {
+    RPC_WS_SUBSCRIPTIONS.set(Some(count as u64));
+}
+
+pub fn rpc_ws_slow_drop() {
+    RPC_WS_SLOW_DROPS.add(1);
 }
 
 fn resident_bytes() -> Option<u64> {
@@ -139,6 +149,8 @@ fn render() -> Vec<u8> {
     page.counter(b"sidewinder_jit_engine_swaps_total", b"Times a full code arena was replaced by a new one.", JIT_SWAPS.total());
     page.gauge(b"sidewinder_pool_transactions", b"Transactions waiting in the pool, in Engine API mode.", POOL_TRANSACTIONS.value());
     page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
+    page.gauge(b"sidewinder_rpc_ws_subscriptions", b"Active WebSocket subscriptions on the JSON-RPC server.", RPC_WS_SUBSCRIPTIONS.value());
+    page.counter(b"sidewinder_rpc_ws_slow_drops_total", b"WebSocket connections closed because their outbound queue overflowed.", RPC_WS_SLOW_DROPS.total());
     page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
     page.gauge(b"sidewinder_process_open_fds", b"Open file descriptors of the process.", open_files());
     page.into_bytes()

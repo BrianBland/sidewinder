@@ -108,6 +108,13 @@ impl Handler for Node {
             Request::TransactionByBlockHashAndIndex { hash: _, index: _ } => Reply::Null,
             Request::BlockReceipts(_) => Reply::Json(b"[]"),
             Request::MaxPriorityFeePerGas => Reply::Word([0u8; 32]),
+            Request::Subscribe(_) => Reply::Text(b"0x1"),
+            Request::Unsubscribe(_) => Reply::Flag(true),
+            Request::NewFilter(_) => Reply::Text(b"0x2"),
+            Request::NewBlockFilter => Reply::Text(b"0x3"),
+            Request::GetFilterChanges(_) => Reply::Json(b"[]"),
+            Request::GetFilterLogs(_) => Reply::Json(b"[]"),
+            Request::UninstallFilter(_) => Reply::Flag(true),
             Request::GetPayload { version, id } => {
                 if self.stored_id != Some(*id) {
                     return failure(engine::UNKNOWN_PAYLOAD);

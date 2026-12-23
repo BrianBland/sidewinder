@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::dispatch::handle_body;
 use crate::dispatch::Handler;
 use crate::dispatch::Scope;
+use crate::ws;
 
 const PUBLIC_HEAD_BYTES: usize = 16 * 1024;
 const PUBLIC_BODY_BYTES: usize = 5 * 1024 * 1024;
@@ -15,6 +16,7 @@ pub const PUBLIC_LIMITS: http::Limits = http::Limits {
 };
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_WS_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cors {
@@ -55,6 +57,10 @@ impl Cors {
         }
     }
 
+    pub fn matches_origin(&self, origin: &[u8]) -> bool {
+        self.matches(Some(origin))
+    }
+
     fn matches(&self, origin: Option<&[u8]>) -> bool {
         match self {
             Cors::Off => false,
@@ -80,20 +86,49 @@ pub struct Policy {
     pub limits: http::Limits,
     pub cors: Cors,
     pub max_response_bytes: usize,
+    pub allow_websocket: bool,
+    pub ws_outbound_limit: usize,
     page: Option<Page>,
 }
 
 impl Policy {
     pub fn public(limits: http::Limits) -> Policy {
-        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES, page: None }
+        Policy {
+            scope: Scope::Public,
+            secret: None,
+            limits,
+            cors: Cors::Off,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            allow_websocket: true,
+            ws_outbound_limit: DEFAULT_WS_OUTBOUND_BYTES,
+            page: None,
+        }
     }
 
     pub fn engine(secret: Option<[u8; 32]>, limits: http::Limits) -> Policy {
-        Policy { scope: Scope::Engine, secret, limits, cors: Cors::Off, max_response_bytes: 0, page: None }
+        Policy {
+            scope: Scope::Engine,
+            secret,
+            limits,
+            cors: Cors::Off,
+            max_response_bytes: 0,
+            allow_websocket: false,
+            ws_outbound_limit: 0,
+            page: None,
+        }
     }
 
     pub fn page(path: &'static [u8], content_type: &'static [u8], limits: http::Limits) -> Policy {
-        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: 0, page: Some(Page { path, content_type }) }
+        Policy {
+            scope: Scope::Public,
+            secret: None,
+            limits,
+            cors: Cors::Off,
+            max_response_bytes: 0,
+            allow_websocket: false,
+            ws_outbound_limit: 0,
+            page: Some(Page { path, content_type }),
+        }
     }
 
     fn content_type(&self) -> &'static [u8] {
@@ -180,7 +215,15 @@ pub enum Submitted {
 pub trait Desk {
     fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted;
 
+    fn submit_transport(&mut self, client: u64, scope: Scope, _websocket: bool, body: &[u8]) -> Submitted {
+        self.submit(client, scope, body)
+    }
+
     fn settle(&mut self) -> Option<(u64, Vec<Chunk>)> {
+        None
+    }
+
+    fn push(&mut self) -> Option<(u64, Vec<Chunk>)> {
         None
     }
 
@@ -191,6 +234,10 @@ pub trait Desk {
     fn bell(&self) -> Option<i32> {
         None
     }
+
+    fn closed(&mut self, _client: u64) {}
+
+    fn slow_reader_dropped(&mut self, _client: u64) {}
 }
 
 pub struct Direct<'a, H> {
@@ -218,7 +265,66 @@ fn path_of(target: &[u8]) -> &[u8] {
 enum Opened {
     NeedMore,
     Refused { consumed: usize, close: bool },
+    Upgrade { consumed: usize, accept: [u8; 28] },
     Body { start: usize, end: usize, consumed: usize, keep_alive: bool, share: Share },
+}
+
+fn open_ws_upgrade(policy: &Policy, now_seconds: u64, input: &[u8], request: &http::Request, out: &mut Vec<u8>) -> Opened {
+    let close_refused = Opened::Refused { consumed: request.total_len, close: true };
+    if request.version != http::Version::Http11 {
+        http::write_response(out, 426, TEXT_TYPE, http::reason_phrase(426), false);
+        return close_refused;
+    }
+    if request.body.len() != 0 {
+        http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+        return close_refused;
+    }
+    if request.headers.count(input, b"host") != 1 {
+        http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+        return close_refused;
+    }
+    let host = match request.headers.value(input, b"host") {
+        Some(host) => host,
+        None => {
+            http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+            return close_refused;
+        }
+    };
+    if !request.headers.any_has_token(input, b"upgrade", b"websocket")
+        || !request.headers.any_has_token(input, b"connection", b"upgrade")
+    {
+        http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+        return close_refused;
+    }
+    let version_ok = request.headers.count(input, b"sec-websocket-version") == 1
+        && request.headers.value(input, b"sec-websocket-version") == Some(b"13");
+    if !version_ok {
+        let extra: [(&[u8], &[u8]); 1] = [(b"Sec-WebSocket-Version", b"13")];
+        let body = http::reason_phrase(426);
+        http::write_response_head_with_headers(out, 426, TEXT_TYPE, &extra, body.len(), false);
+        out.extend_from_slice(body);
+        return close_refused;
+    }
+    let key = match request.headers.value(input, b"sec-websocket-key") {
+        Some(key) if request.headers.count(input, b"sec-websocket-key") == 1 && ws::is_valid_ws_key(key) => key,
+        _ => {
+            http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+            return close_refused;
+        }
+    };
+    if request.headers.count(input, b"origin") > 1 {
+        http::write_response(out, 400, TEXT_TYPE, http::reason_phrase(400), false);
+        return close_refused;
+    }
+    if !ws::origin_allowed(policy.cors, host, request.headers.value(input, b"origin")) {
+        http::write_response(out, 403, TEXT_TYPE, http::reason_phrase(403), false);
+        return close_refused;
+    }
+    if !authorized(policy, now_seconds, input, request) {
+        http::write_response(out, 401, TEXT_TYPE, http::reason_phrase(401), false);
+        return close_refused;
+    }
+    Opened::Upgrade { consumed: request.total_len, accept: ws::accept_key(key) }
 }
 
 fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>) -> Opened {
@@ -239,6 +345,14 @@ fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>)
             return refused;
         }
         return Opened::Body { start: request.body.start, end: request.body.end, consumed: request.total_len, keep_alive, share: Share::Hidden };
+    }
+    if policy.allow_websocket && request.method == http::Method::Get {
+        let ws_attempt = request.headers.find(input, b"upgrade").is_some()
+            || request.headers.find(input, b"sec-websocket-key").is_some()
+            || request.headers.find(input, b"sec-websocket-version").is_some();
+        if ws_attempt {
+            return open_ws_upgrade(policy, now_seconds, input, &request, out);
+        }
     }
     let shared = policy.cors.matches(request.headers.value(input, b"origin"));
     if request.method == http::Method::Options && policy.cors != Cors::Off {
@@ -264,6 +378,10 @@ pub fn handle_http<H: Handler>(handler: &mut H, policy: &Policy, now_seconds: u6
     match open_http(policy, now_seconds, input, out) {
         Opened::NeedMore => Step::NeedMore,
         Opened::Refused { consumed, close } => Step::Replied { consumed, close },
+        Opened::Upgrade { consumed, accept: _ } => {
+            http::write_response(out, 426, TEXT_TYPE, http::reason_phrase(426), false);
+            Step::Replied { consumed, close: true }
+        }
         Opened::Body { start, end, consumed, keep_alive, share } => {
             let mut body: Vec<u8> = Vec::new();
             handle_body(handler, policy.scope, &input[start..end], &mut body);
@@ -294,6 +412,10 @@ pub struct Connection {
     closing: bool,
     submitted: usize,
     served: u64,
+    websocket: bool,
+    ws_close_sent: bool,
+    ws_frag_opcode: Option<u8>,
+    ws_frag_buf: Vec<u8>,
 }
 
 impl Connection {
@@ -302,11 +424,30 @@ impl Connection {
     }
 
     pub fn numbered(client: u64) -> Connection {
-        Connection { client, inbound: Vec::new(), outbound: VecDeque::new(), sent: 0, unsent: 0, held: false, awaiting: None, closing: false, submitted: 0, served: 0 }
+        Connection {
+            client,
+            inbound: Vec::new(),
+            outbound: VecDeque::new(),
+            sent: 0,
+            unsent: 0,
+            held: false,
+            awaiting: None,
+            closing: false,
+            submitted: 0,
+            served: 0,
+            websocket: false,
+            ws_close_sent: false,
+            ws_frag_opcode: None,
+            ws_frag_buf: Vec::new(),
+        }
     }
 
     pub fn client(&self) -> u64 {
         self.client
+    }
+
+    pub fn is_websocket(&self) -> bool {
+        self.websocket
     }
 
     fn enqueue(&mut self, chunk: Chunk) {
@@ -323,6 +464,71 @@ impl Connection {
             }
         }
         self.outbound.push_back(chunk);
+    }
+
+    fn enqueue_ws_text(&mut self, body: Vec<Chunk>, length: usize) {
+        let mut head: Vec<u8> = Vec::with_capacity(10);
+        ws::write_frame_head(&mut head, true, ws::OPCODE_TEXT, length);
+        self.enqueue(Chunk::Owned(head));
+        for chunk in body {
+            self.enqueue(chunk);
+        }
+    }
+
+    fn reply_ws(&mut self, policy: &Policy, body: Vec<Chunk>) {
+        let mut length: usize = 0;
+        for chunk in body.iter() {
+            length += chunk.bytes().len();
+        }
+        if length == 0 {
+            self.served += 1;
+            return;
+        }
+        let fits = policy.max_response_bytes == 0 || length <= policy.max_response_bytes;
+        if fits {
+            self.enqueue_ws_text(body, length);
+        } else {
+            let mut frame: Vec<u8> = Vec::with_capacity(10 + RESPONSE_TOO_LARGE_BODY.len());
+            ws::write_frame_head(&mut frame, true, ws::OPCODE_TEXT, RESPONSE_TOO_LARGE_BODY.len());
+            frame.extend_from_slice(RESPONSE_TOO_LARGE_BODY);
+            self.enqueue(Chunk::Owned(frame));
+        }
+        self.served += 1;
+    }
+
+    pub fn push_ws(&mut self, policy: &Policy, body: Vec<Chunk>) -> bool {
+        if !self.websocket || self.closing {
+            return true;
+        }
+        let mut length: usize = 0;
+        for chunk in body.iter() {
+            length += chunk.bytes().len();
+        }
+        if length == 0 {
+            return true;
+        }
+        if policy.max_response_bytes > 0 && length > policy.max_response_bytes {
+            return true;
+        }
+        let frame_bytes = ws::frame_header_len(length).saturating_add(length);
+        if policy.ws_outbound_limit > 0 && self.unsent.saturating_add(frame_bytes) > policy.ws_outbound_limit {
+            return false;
+        }
+        self.enqueue_ws_text(body, length);
+        self.served += 1;
+        true
+    }
+
+    fn close_ws(&mut self, code: u16) {
+        if !self.ws_close_sent {
+            let mut frame: Vec<u8> = Vec::with_capacity(4);
+            ws::write_close_frame(&mut frame, code);
+            self.enqueue(Chunk::Owned(frame));
+            self.ws_close_sent = true;
+        }
+        self.closing = true;
+        self.ws_frag_opcode = None;
+        self.ws_frag_buf.clear();
     }
 
     fn reply(&mut self, policy: &Policy, body: Vec<Chunk>, keep_alive: bool, share: Share) {
@@ -348,10 +554,110 @@ impl Connection {
         self.served += 1;
     }
 
+    fn advance_ws<D: Desk>(&mut self, desk: &mut D, policy: &Policy, position: &mut usize) {
+        let max_body = policy.limits.max_body_bytes;
+        while !self.closing && self.awaiting.is_none() && *position < self.inbound.len() {
+            if self.unsent >= UNSENT_LIMIT {
+                self.held = true;
+                break;
+            }
+            let remaining = max_body.saturating_sub(self.ws_frag_buf.len());
+            let frame = match ws::parse_frame(&self.inbound[*position..], remaining, true) {
+                ws::FrameStep::NeedMore => break,
+                ws::FrameStep::Error(code) => {
+                    self.close_ws(code);
+                    *position = self.inbound.len();
+                    break;
+                }
+                ws::FrameStep::Frame(frame) => frame,
+            };
+            let start = *position + frame.payload_start;
+            let end = *position + frame.payload_end;
+            *position += frame.total_len;
+            if frame.opcode == ws::OPCODE_PING {
+                let mut payload: Vec<u8> = Vec::with_capacity(end - start);
+                ws::unmask_into(&self.inbound[start..end], frame.mask, &mut payload);
+                let mut pong: Vec<u8> = Vec::with_capacity(2 + payload.len());
+                ws::write_control_frame(&mut pong, ws::OPCODE_PONG, payload.as_slice());
+                self.enqueue(Chunk::Owned(pong));
+                self.served += 1;
+                continue;
+            }
+            if frame.opcode == ws::OPCODE_PONG {
+                self.served += 1;
+                continue;
+            }
+            if frame.opcode == ws::OPCODE_CLOSE {
+                let mut payload: Vec<u8> = Vec::with_capacity(end - start);
+                ws::unmask_into(&self.inbound[start..end], frame.mask, &mut payload);
+                if payload.len() == 1 {
+                    self.close_ws(ws::CLOSE_PROTOCOL_ERROR);
+                } else if payload.len() >= 2 {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    if !ws::is_valid_close_code(code) {
+                        self.close_ws(ws::CLOSE_PROTOCOL_ERROR);
+                    } else if !ws::is_valid_utf8(&payload[2..]) {
+                        self.close_ws(ws::CLOSE_INVALID_DATA);
+                    } else {
+                        self.close_ws(code);
+                    }
+                } else {
+                    self.close_ws(ws::CLOSE_NORMAL);
+                }
+                *position = self.inbound.len();
+                break;
+            }
+            if frame.opcode == ws::OPCODE_CONTINUATION {
+                if self.ws_frag_opcode.is_none() {
+                    self.close_ws(ws::CLOSE_PROTOCOL_ERROR);
+                    *position = self.inbound.len();
+                    break;
+                }
+            } else if self.ws_frag_opcode.is_some() {
+                self.close_ws(ws::CLOSE_PROTOCOL_ERROR);
+                *position = self.inbound.len();
+                break;
+            }
+            if !frame.fin {
+                if frame.opcode != ws::OPCODE_CONTINUATION {
+                    self.ws_frag_opcode = Some(frame.opcode);
+                }
+                ws::unmask_into(&self.inbound[start..end], frame.mask, &mut self.ws_frag_buf);
+                continue;
+            }
+            let message_opcode = match self.ws_frag_opcode.take() {
+                Some(opcode) => opcode,
+                None => frame.opcode,
+            };
+            let message = if self.ws_frag_buf.is_empty() {
+                let mut unmasked: Vec<u8> = Vec::with_capacity(end - start);
+                ws::unmask_into(&self.inbound[start..end], frame.mask, &mut unmasked);
+                unmasked
+            } else {
+                ws::unmask_into(&self.inbound[start..end], frame.mask, &mut self.ws_frag_buf);
+                std::mem::take(&mut self.ws_frag_buf)
+            };
+            if message_opcode == ws::OPCODE_TEXT && !ws::is_valid_utf8(message.as_slice()) {
+                self.close_ws(ws::CLOSE_INVALID_DATA);
+                *position = self.inbound.len();
+                break;
+            }
+            self.submitted = message.len();
+            match desk.submit_transport(self.client, policy.scope, true, message.as_slice()) {
+                Submitted::Now(body) => self.reply_ws(policy, body),
+                Submitted::Later => self.awaiting = Some((true, Share::Hidden)),
+            }
+        }
+    }
+
     fn advance_input<D: Desk>(&mut self, desk: &mut D, policy: &Policy, now_seconds: u64) {
         let mut position: usize = 0;
         self.held = false;
         while !self.closing && self.awaiting.is_none() && position < self.inbound.len() {
+            if self.websocket {
+                self.advance_ws(desk, policy, &mut position);
+                break;
+            }
             if self.unsent >= UNSENT_LIMIT {
                 self.held = true;
                 break;
@@ -367,9 +673,22 @@ impl Connection {
                         self.closing = true;
                     }
                 }
+                Opened::Upgrade { consumed, accept } => {
+                    let mut head: Vec<u8> = Vec::with_capacity(160);
+                    let headers: [(&[u8], &[u8]); 3] = [
+                        (b"Upgrade", b"websocket"),
+                        (b"Connection", b"Upgrade"),
+                        (b"Sec-WebSocket-Accept", accept.as_slice()),
+                    ];
+                    http::write_upgrade_response(&mut head, &headers);
+                    self.enqueue(Chunk::Owned(head));
+                    self.websocket = true;
+                    self.served += 1;
+                    position += consumed;
+                }
                 Opened::Body { start, end, consumed, keep_alive, share } => {
                     self.submitted = end - start;
-                    let submitted = desk.submit(self.client, policy.scope, &self.inbound[position + start..position + end]);
+                    let submitted = desk.submit_transport(self.client, policy.scope, false, &self.inbound[position + start..position + end]);
                     position += consumed;
                     match submitted {
                         Submitted::Now(body) => self.reply(policy, body, keep_alive, share),
@@ -401,7 +720,11 @@ impl Connection {
 
     pub fn fulfil<D: Desk>(&mut self, desk: &mut D, policy: &Policy, now_seconds: u64, body: Vec<Chunk>) {
         if let Some((keep_alive, share)) = self.awaiting.take() {
-            self.reply(policy, body, keep_alive, share);
+            if self.websocket {
+                self.reply_ws(policy, body);
+            } else {
+                self.reply(policy, body, keep_alive, share);
+            }
             self.advance_input(desk, policy, now_seconds);
         }
     }
@@ -443,7 +766,7 @@ impl Connection {
     }
 
     pub fn buffered(&self) -> usize {
-        self.inbound.len()
+        self.inbound.len() + self.ws_frag_buf.len()
     }
 
     pub fn served(&self) -> u64 {
@@ -452,7 +775,7 @@ impl Connection {
 
     pub fn held_bytes(&self) -> usize {
         let working = if self.awaiting.is_some() { self.submitted } else { 0 };
-        self.inbound.len() + self.unsent + working
+        self.inbound.len() + self.ws_frag_buf.len() + self.unsent + working
     }
 
     pub fn finished(&self) -> bool {

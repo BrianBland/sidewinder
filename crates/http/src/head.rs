@@ -173,6 +173,19 @@ impl Headers {
         }
     }
 
+    pub fn count(&self, input: &[u8], name: &[u8]) -> usize {
+        let mut found: usize = 0;
+        let mut index: usize = 0;
+        while index < self.count {
+            let entry = self.entries[index];
+            if equals_ignore_case(entry.name.of(input), name) {
+                found += 1;
+            }
+            index += 1;
+        }
+        found
+    }
+
     pub fn any_has_token(&self, input: &[u8], name: &[u8], token: &[u8]) -> bool {
         let mut index: usize = 0;
         while index < self.count {

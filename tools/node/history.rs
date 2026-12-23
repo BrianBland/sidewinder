@@ -65,6 +65,78 @@ const TRANSACTION_OVERHEAD: usize = 256;
 const LOG_OVERHEAD: usize = 184;
 
 impl Entry {
+    pub fn hash(&self) -> B256 {
+        self.hash
+    }
+
+    pub fn number(&self) -> u64 {
+        self.header().number
+    }
+
+    pub fn bytes_weight(&self) -> usize {
+        self.weight()
+    }
+
+    pub fn render_header(&self, out: &mut Writer) {
+        let header = self.header();
+        rpc::write_header(out, &header, &self.hash, self.timestamp_millis);
+    }
+
+    pub fn matching_logs(&self, filter: &rpc::LogFilter, probe: &rpc::BloomProbe, removed: bool) -> Vec<Vec<u8>> {
+        let header = self.header();
+        if !probe.may_match(&header.logs_bloom) {
+            return Vec::new();
+        }
+        let mut rendered: Vec<Vec<u8>> = Vec::new();
+        let mut log_index: u64 = 0;
+        for (index, receipt) in self.receipts.iter().enumerate() {
+            let placement = self.placement(&header, index);
+            for log in receipt.logs.iter() {
+                if rpc::log_matches_filter(log, filter) {
+                    let mut out = Writer::new();
+                    rpc::write_log_with_removed(&mut out, log, &placement, &self.tx_hashes[index], log_index, removed);
+                    rendered.push(out.into_bytes());
+                }
+                log_index += 1;
+            }
+        }
+        rendered
+    }
+
+    pub fn write_matching_logs(
+        &self,
+        filter: &rpc::LogFilter,
+        probe: &rpc::BloomProbe,
+        removed: bool,
+        emitted: &mut usize,
+        most_logs: usize,
+        most_bytes: usize,
+        out: &mut Writer,
+    ) -> Result<(), Refusal> {
+        let header = self.header();
+        if !probe.may_match(&header.logs_bloom) {
+            return Ok(());
+        }
+        let mut log_index: u64 = 0;
+        for (index, receipt) in self.receipts.iter().enumerate() {
+            let placement = self.placement(&header, index);
+            for log in receipt.logs.iter() {
+                if rpc::log_matches_filter(log, filter) {
+                    *emitted += 1;
+                    if *emitted > most_logs {
+                        return refuse(LIMIT_EXCEEDED, format!("query returned more than {} results", most_logs));
+                    }
+                    rpc::write_log_with_removed(out, log, &placement, &self.tx_hashes[index], log_index, removed);
+                    if out.as_slice().len() > most_bytes {
+                        return refuse(LIMIT_EXCEEDED, format!("query returned more than {} bytes", most_bytes));
+                    }
+                }
+                log_index += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn weight(&self) -> usize {
         let transactions: usize = self.transactions.iter().map(|raw| raw.len() + TRANSACTION_OVERHEAD).sum();
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + LOG_OVERHEAD).sum();
@@ -206,8 +278,8 @@ impl History {
         History { blocks: BTreeMap::new(), numbers: HashMap::default(), located: HashMap::default(), capacity, budget, held: 0 }
     }
 
-    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>) {
-        self.truncate_from(number);
+    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: Vec<Vec<u8>>, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>) -> (Vec<Arc<Entry>>, Option<Arc<Entry>>) {
+        let removed = self.truncate_from(number);
         let known = OnceLock::new();
         if let Some(senders) = senders.filter(|senders| senders.len() == transactions.len()) {
             let _ = known.set(senders);
@@ -215,7 +287,7 @@ impl History {
         let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, whole: false, timestamp_millis: None };
         let (rootless, timestamp) = match types::decode_header(entry.header.as_slice()) {
             Ok(fields) => (fields.transactions_root == coil::EMPTY_STORAGE_ROOT, fields.timestamp),
-            Err(_) => return,
+            Err(_) => return (removed, None),
         };
         entry.whole = entry.transactions.len() == entry.tx_hashes.len() && entry.transactions.len() == entry.receipts.len() && rootless == entry.transactions.is_empty();
         entry.timestamp_millis = rpc::timestamp_millis(timestamp, &entry.transactions.iter().take(2).map(|raw| raw.as_slice()).collect::<Vec<&[u8]>>());
@@ -224,14 +296,16 @@ impl History {
         }
         self.numbers.insert(hash, number);
         self.held += entry.weight();
-        self.blocks.insert(number, Arc::new(entry));
+        let added = Arc::new(entry);
+        self.blocks.insert(number, Arc::clone(&added));
         while self.blocks.len() > 1 && (self.blocks.len() > self.capacity || self.held > self.budget) {
             let oldest = *self.blocks.keys().next().unwrap();
-            self.forget(oldest);
+            let _ = self.forget(oldest);
         }
+        (removed, Some(added))
     }
 
-    fn forget(&mut self, number: u64) {
+    fn forget(&mut self, number: u64) -> Option<Arc<Entry>> {
         if let Some(entry) = self.blocks.remove(&number) {
             self.held -= entry.weight();
             self.numbers.remove(&entry.hash);
@@ -240,14 +314,20 @@ impl History {
                     self.located.remove(hash);
                 }
             }
+            return Some(entry);
         }
+        None
     }
 
-    pub fn truncate_from(&mut self, number: u64) {
+    pub fn truncate_from(&mut self, number: u64) -> Vec<Arc<Entry>> {
         let doomed: Vec<u64> = self.blocks.range(number..).map(|(key, _)| *key).collect();
-        for key in doomed {
-            self.forget(key);
+        let mut removed: Vec<Arc<Entry>> = Vec::with_capacity(doomed.len());
+        for key in doomed.into_iter().rev() {
+            if let Some(entry) = self.forget(key) {
+                removed.push(entry);
+            }
         }
+        removed
     }
 
     pub fn knows(&self, hash: &B256) -> bool {

@@ -17,6 +17,7 @@ use crate::eth::BlockTag;
 use crate::eth::CallRequest;
 use crate::eth::FeeHistoryRequest;
 use crate::eth::LogFilter;
+use crate::eth::SubscriptionKind;
 
 pub const MAX_BATCH_CALLS: usize = 1024;
 pub const PUBLIC_MAX_BATCH_CALLS: usize = 100;
@@ -57,6 +58,13 @@ pub enum Request<'a> {
     GasPrice,
     MaxPriorityFeePerGas,
     Syncing,
+    Subscribe(SubscriptionKind),
+    Unsubscribe(Vec<u8>),
+    NewFilter(LogFilter),
+    NewBlockFilter,
+    GetFilterChanges(Vec<u8>),
+    GetFilterLogs(Vec<u8>),
+    UninstallFilter(Vec<u8>),
     NetVersion,
 }
 
@@ -204,6 +212,13 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         Method::EthGasPrice => without_params(call, Request::GasPrice),
         Method::EthMaxPriorityFeePerGas => without_params(call, Request::MaxPriorityFeePerGas),
         Method::EthSyncing => without_params(call, Request::Syncing),
+        Method::EthSubscribe => Ok(Request::Subscribe(eth::subscribe(call)?)),
+        Method::EthUnsubscribe => Ok(Request::Unsubscribe(eth::id_param(call)?)),
+        Method::EthNewFilter => Ok(Request::NewFilter(eth::new_filter(call)?)),
+        Method::EthNewBlockFilter => without_params(call, Request::NewBlockFilter),
+        Method::EthGetFilterChanges => Ok(Request::GetFilterChanges(eth::id_param(call)?)),
+        Method::EthGetFilterLogs => Ok(Request::GetFilterLogs(eth::id_param(call)?)),
+        Method::EthUninstallFilter => Ok(Request::UninstallFilter(eth::id_param(call)?)),
         Method::NetVersion => without_params(call, Request::NetVersion),
         Method::EngineExchangeCapabilities => match engine::decode_exchange_capabilities(positional(call)?) {
             Ok(offered) => Ok(Request::ExchangeCapabilities { offered }),
@@ -308,6 +323,13 @@ fn detached(request: Request) -> Request<'static> {
         Request::GasPrice => Request::GasPrice,
         Request::MaxPriorityFeePerGas => Request::MaxPriorityFeePerGas,
         Request::Syncing => Request::Syncing,
+        Request::Subscribe(kind) => Request::Subscribe(kind),
+        Request::Unsubscribe(id) => Request::Unsubscribe(id),
+        Request::NewFilter(filter) => Request::NewFilter(filter),
+        Request::NewBlockFilter => Request::NewBlockFilter,
+        Request::GetFilterChanges(id) => Request::GetFilterChanges(id),
+        Request::GetFilterLogs(id) => Request::GetFilterLogs(id),
+        Request::UninstallFilter(id) => Request::UninstallFilter(id),
         Request::NetVersion => Request::NetVersion,
     }
 }

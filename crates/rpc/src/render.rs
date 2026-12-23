@@ -450,6 +450,15 @@ pub fn write_transaction(writer: &mut Writer, raw: &[u8], sender: &[u8; 20], pla
     true
 }
 
+pub fn write_header(writer: &mut Writer, header: &Header, hash: &[u8; 32], timestamp_millis: Option<u64>) {
+    writer.begin_object();
+    write_header_fields(writer, header, hash);
+    if let Some(millis) = timestamp_millis {
+        field_u64(writer, b"timestampMs", millis);
+    }
+    writer.end_object();
+}
+
 pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: u64, timestamp_millis: Option<u64>, body: Body) {
     writer.begin_object();
     write_header_fields(writer, header, hash);
@@ -481,7 +490,7 @@ pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: 
     writer.end_object();
 }
 
-pub fn write_log(writer: &mut Writer, log: &evm::Log, placement: &Placement, transaction_hash: &[u8; 32], log_index: u64) {
+pub fn write_log_with_removed(writer: &mut Writer, log: &evm::Log, placement: &Placement, transaction_hash: &[u8; 32], log_index: u64, removed: bool) {
     writer.begin_object();
     field_hex(writer, b"address", log.address.as_slice());
     writer.key(b"topics");
@@ -500,8 +509,12 @@ pub fn write_log(writer: &mut Writer, log: &evm::Log, placement: &Placement, tra
     field_u64(writer, b"transactionIndex", placement.index);
     field_u64(writer, b"logIndex", log_index);
     writer.key(b"removed");
-    writer.boolean(false);
+    writer.boolean(removed);
     writer.end_object();
+}
+
+pub fn write_log(writer: &mut Writer, log: &evm::Log, placement: &Placement, transaction_hash: &[u8; 32], log_index: u64) {
+    write_log_with_removed(writer, log, placement, transaction_hash, log_index, false);
 }
 
 pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Placement) {

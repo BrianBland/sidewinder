@@ -24,7 +24,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 |---|---|---|
 | execution-layer peers | `rlp` `ethwire` `rlpx-peer` `rlpx-auth` `backfill` `discv4` `enr` | decode, encode back to the same bytes, no panic, bounded memory; `backfill` drives the real scheduler with invented replies |
 | consensus-layer peers | `discv5` `discv5-header` `discv5-message` `addresses` `libp2p-open` `yamux` `gossip-rpc` `gossip-block` `snappy` | as above; `discv5-header` masks a clear header so mutations reach the parser behind the cipher |
-| clients | `http` `rpc-body` `json` `jwt` | as above |
+| clients | `http` `ws-frame` `rpc-body` `json` `jwt` | as above |
 | your L1 node | `l1-reply` | as above; blocks, receipts, blobs and transactions of every type, starting from real replies |
 | chain data | `transaction` `header` `compression` `derive-frames` `derive-batch` | as above |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |

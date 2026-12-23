@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -11,10 +11,10 @@ use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, 
 use json::Writer;
 use keyed::HashMap;
 use node::ExecHeader;
-use rpc::{BlockTag, Call, Chunk, Desk, Reply, Request, Scope, Submitted};
+use rpc::{BlockTag, Call, Chunk, Desk, Reply, Request, Scope, Submitted, SubscriptionKind};
 use u256::U256;
 
-use crate::history::{self, Found, History, Marks, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
+use crate::history::{self, Entry, Found, History, Marks, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
 const SUGGESTED_TIP: u64 = 1_000_000;
@@ -43,6 +43,12 @@ const SERVING_NICE: i32 = 10;
 const LONGEST_WAIT: Duration = Duration::from_millis(5);
 const TURN: Duration = Duration::from_micros(500);
 const GLANCE: Duration = Duration::from_micros(200);
+const FILTER_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_FILTERS: usize = 1024;
+const MAX_FEED_EVENTS: usize = 4096;
+const MAX_REMOVED_FEED_BYTES: usize = 64 << 20;
+const MAX_SUBS_PER_CLIENT: usize = 128;
+const MAX_TOTAL_SUBS: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub struct SyncState {
@@ -143,6 +149,145 @@ fn hold<T: ?Sized>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn refuse<T>(code: i32, message: &str) -> Result<T, Refusal> {
     Err(Refusal { code, message: String::from(message) })
+}
+
+fn random_hex_id() -> Vec<u8> {
+    static FALLBACK: AtomicU64 = AtomicU64::new(1);
+    let mut raw = [0u8; 16];
+    if sys::file::fill_random(&mut raw).is_err() {
+        let a = FALLBACK.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let b = sys::time::monotonic_nanos().to_be_bytes();
+        raw[0..8].copy_from_slice(&a);
+        raw[8..16].copy_from_slice(&b);
+    }
+    let mut digits = [0u8; 32];
+    let _ = hex::encode_to_slice(&raw, &mut digits);
+    let mut out = Vec::with_capacity(34);
+    out.extend_from_slice(b"0x");
+    out.extend_from_slice(&digits);
+    out
+}
+
+#[derive(Clone)]
+enum ChainEvent {
+    Added(Arc<Entry>),
+    Removed(Arc<Entry>),
+}
+
+enum FilterKind {
+    Blocks,
+    Logs(rpc::LogFilter),
+}
+
+struct FilterEntry {
+    kind: FilterKind,
+    cursor: u64,
+    last_poll: Instant,
+}
+
+enum FilterPoll {
+    Blocks(Vec<ChainEvent>),
+    Logs { filter: rpc::LogFilter, events: Vec<ChainEvent> },
+}
+
+struct FilterStore {
+    events: VecDeque<(u64, ChainEvent)>,
+    next_seq: u64,
+    removed_bytes: usize,
+    filters: HashMap<Vec<u8>, FilterEntry>,
+}
+
+impl FilterStore {
+    fn new() -> FilterStore {
+        FilterStore { events: VecDeque::new(), next_seq: 0, removed_bytes: 0, filters: HashMap::default() }
+    }
+
+    fn push_event(&mut self, event: ChainEvent) {
+        if let ChainEvent::Removed(ref entry) = event {
+            self.removed_bytes = self.removed_bytes.saturating_add(entry.bytes_weight());
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.events.push_back((seq, event));
+        while self.events.len() > MAX_FEED_EVENTS || self.removed_bytes > MAX_REMOVED_FEED_BYTES {
+            match self.events.pop_front() {
+                Some((_, ChainEvent::Removed(entry))) => {
+                    self.removed_bytes = self.removed_bytes.saturating_sub(entry.bytes_weight());
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        self.filters.retain(|_, entry| now.saturating_duration_since(entry.last_poll) < FILTER_TIMEOUT);
+    }
+
+    fn install(&mut self, kind: FilterKind, now: Instant) -> Result<Vec<u8>, Refusal> {
+        self.sweep(now);
+        if self.filters.len() >= MAX_FILTERS {
+            return refuse(LIMIT_EXCEEDED, "too many filters");
+        }
+        let id = random_hex_id();
+        self.filters.insert(id.clone(), FilterEntry { kind, cursor: self.next_seq, last_poll: now });
+        Ok(id)
+    }
+
+    fn uninstall(&mut self, id: &[u8], now: Instant) -> bool {
+        self.sweep(now);
+        self.filters.remove(id).is_some()
+    }
+
+    fn take_changes(&mut self, id: &[u8], now: Instant) -> Result<FilterPoll, Refusal> {
+        self.sweep(now);
+        let Some(entry) = self.filters.get_mut(id) else {
+            return refuse(SERVER_ERROR, "filter not found");
+        };
+        entry.last_poll = now;
+        let from = entry.cursor;
+        entry.cursor = self.next_seq;
+        let events: Vec<ChainEvent> = self.events.iter().filter(|(seq, _)| *seq >= from).map(|(_, ev)| ev.clone()).collect();
+        match &entry.kind {
+            FilterKind::Blocks => Ok(FilterPoll::Blocks(events)),
+            FilterKind::Logs(filter) => Ok(FilterPoll::Logs { filter: filter.clone(), events }),
+        }
+    }
+
+    fn logs_criteria(&mut self, id: &[u8], now: Instant) -> Result<rpc::LogFilter, Refusal> {
+        self.sweep(now);
+        let Some(entry) = self.filters.get_mut(id) else {
+            return refuse(SERVER_ERROR, "filter not found");
+        };
+        entry.last_poll = now;
+        match &entry.kind {
+            FilterKind::Logs(filter) => Ok(filter.clone()),
+            FilterKind::Blocks => refuse(SERVER_ERROR, "filter not found"),
+        }
+    }
+}
+
+struct SubFeed {
+    events: Mutex<VecDeque<ChainEvent>>,
+    active: AtomicUsize,
+}
+
+impl SubFeed {
+    fn new() -> Arc<SubFeed> {
+        Arc::new(SubFeed { events: Mutex::new(VecDeque::new()), active: AtomicUsize::new(0) })
+    }
+
+    fn push(&self, event: ChainEvent) -> bool {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut queue = hold(&self.events);
+        while queue.len() >= MAX_FEED_EVENTS {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(event);
+        true
+    }
 }
 
 struct Sequencer {
@@ -261,6 +406,7 @@ struct Shared {
     reader: TailReader,
     published: RwLock<Arc<Published>>,
     history: RwLock<History>,
+    filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
     block_running: AtomicBool,
@@ -334,6 +480,7 @@ fn rejection(error: executor::TxError) -> &'static [u8] {
 enum Answer {
     Plain(Reply<'static>),
     Data(Vec<u8>),
+    Text(Vec<u8>),
     Reverted(Vec<u8>),
     Json(Vec<u8>),
     Refused(Refusal),
@@ -344,6 +491,7 @@ impl Answer {
         match self {
             Answer::Plain(reply) => *reply,
             Answer::Data(bytes) => Reply::Data(bytes.as_slice()),
+            Answer::Text(bytes) => Reply::Text(bytes.as_slice()),
             Answer::Reverted(bytes) => Reply::Reverted(bytes.as_slice()),
             Answer::Json(bytes) => Reply::Json(bytes.as_slice()),
             Answer::Refused(refusal) => Reply::Error { code: refusal.code, message: refusal.message.as_bytes() },
@@ -555,6 +703,56 @@ impl Worker {
             Request::Call { request, tag } => self.simulate(view, request, *tag, false)?,
             Request::EstimateGas { request, tag } => self.simulate(view, request, *tag, true)?,
             Request::SendRawTransaction(raw) => self.forward(raw.as_slice(), deadline)?,
+            Request::NewFilter(filter) => Answer::Text(hold(&self.shared.filters).install(FilterKind::Logs(filter.clone()), Instant::now())?),
+            Request::NewBlockFilter => Answer::Text(hold(&self.shared.filters).install(FilterKind::Blocks, Instant::now())?),
+            Request::UninstallFilter(id) => Answer::Plain(Reply::Flag(hold(&self.shared.filters).uninstall(id.as_slice(), Instant::now()))),
+            Request::GetFilterChanges(id) => {
+                let poll = hold(&self.shared.filters).take_changes(id.as_slice(), Instant::now())?;
+                let mut out = Writer::new();
+                out.begin_array();
+                match poll {
+                    FilterPoll::Blocks(events) => {
+                        for event in events {
+                            if let ChainEvent::Added(entry) = event {
+                                out.hex_bytes(entry.hash().as_slice());
+                                if out.as_slice().len() > self.shared.most_bytes {
+                                    return Ok(refuse(LIMIT_EXCEEDED, "response too large")?);
+                                }
+                            }
+                        }
+                    }
+                    FilterPoll::Logs { filter, events } => {
+                        let probe = rpc::BloomProbe::new(&filter);
+                        let mut emitted: usize = 0;
+                        for event in events {
+                            let (entry, removed) = match event {
+                                ChainEvent::Added(entry) => (entry, false),
+                                ChainEvent::Removed(entry) => (entry, true),
+                            };
+                            let number = entry.number();
+                            if matches!(filter.from_block, Some(BlockTag::Number(from)) if number < from) {
+                                continue;
+                            }
+                            if matches!(filter.to_block, Some(BlockTag::Number(to)) if number > to) {
+                                continue;
+                            }
+                            entry.write_matching_logs(&filter, &probe, removed, &mut emitted, MOST_LOGS, self.shared.most_bytes, &mut out)?;
+                        }
+                    }
+                }
+                out.end_array();
+                Answer::Json(out.into_bytes())
+            }
+            Request::GetFilterLogs(id) => {
+                let filter = hold(&self.shared.filters).logs_criteria(id.as_slice(), Instant::now())?;
+                let query = Request::GetLogs(filter);
+                let gathered = read(&self.shared.history).gather(&query, &marks, MOST_LOG_BLOCKS).expect("getLogs");
+                match history::render(self.shared.chain, &query, gathered?, MOST_LOGS, self.shared.most_bytes)? {
+                    Found::Json(json) => Answer::Json(json),
+                    _ => Answer::Json(b"[]".to_vec()),
+                }
+            }
+            Request::Subscribe(_) | Request::Unsubscribe(_) => refuse(SERVER_ERROR, "notifications not supported")?,
             _ => Answer::Plain(Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) }),
         })
     }
@@ -641,11 +839,145 @@ struct CompletedQueue {
     bell: front::Bell,
 }
 
+enum SubKind {
+    NewHeads,
+    Logs { filter: rpc::LogFilter, probe: rpc::BloomProbe },
+}
+
+struct Subscription {
+    id: Vec<u8>,
+    client: u64,
+    kind: SubKind,
+    ready: bool,
+}
+
 struct RpcDesk {
     queue: Arc<WorkQueue>,
     forwards: Option<Arc<WorkQueue>>,
     completed: Arc<CompletedQueue>,
+    sub_feed: Arc<SubFeed>,
+    subscriptions: Vec<Subscription>,
+    pushes: VecDeque<(u64, Vec<Chunk>)>,
     max_batch_calls: usize,
+}
+
+fn sub_notification_prefix(id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(78 + id.len());
+    out.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"eth_subscription\",\"params\":{\"subscription\":\"");
+    out.extend_from_slice(id);
+    out.extend_from_slice(b"\",\"result\":");
+    out
+}
+
+impl RpcDesk {
+    fn sync_sub_count(&self) {
+        let count = self.subscriptions.len();
+        self.sub_feed.active.store(count, Ordering::Release);
+        crate::metrics::rpc_ws_subscriptions(count);
+    }
+
+    fn drain_events(&mut self) {
+        let events: Vec<ChainEvent> = {
+            let mut queue = hold(&self.sub_feed.events);
+            if queue.is_empty() {
+                return;
+            }
+            queue.drain(..).collect()
+        };
+        if self.subscriptions.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                ChainEvent::Added(entry) => {
+                    let mut header_arc: Option<Arc<Vec<u8>>> = None;
+                    for sub in self.subscriptions.iter() {
+                        if !sub.ready {
+                            continue;
+                        }
+                        match &sub.kind {
+                            SubKind::NewHeads => {
+                                let rendered = header_arc.get_or_insert_with(|| {
+                                    let mut w = Writer::new();
+                                    entry.render_header(&mut w);
+                                    Arc::new(w.into_bytes())
+                                });
+                                let chunks = vec![
+                                    Chunk::Owned(sub_notification_prefix(sub.id.as_slice())),
+                                    Chunk::Shared(Arc::clone(rendered)),
+                                    Chunk::Owned(b"}}".to_vec()),
+                                ];
+                                self.pushes.push_back((sub.client, chunks));
+                            }
+                            SubKind::Logs { filter, probe } => {
+                                for log_json in entry.matching_logs(filter, probe, false) {
+                                    let mut msg = sub_notification_prefix(sub.id.as_slice());
+                                    msg.extend_from_slice(log_json.as_slice());
+                                    msg.extend_from_slice(b"}}");
+                                    self.pushes.push_back((sub.client, vec![Chunk::Owned(msg)]));
+                                }
+                            }
+                        }
+                    }
+                }
+                ChainEvent::Removed(entry) => {
+                    for sub in self.subscriptions.iter() {
+                        if !sub.ready {
+                            continue;
+                        }
+                        if let SubKind::Logs { filter, probe } = &sub.kind {
+                            for log_json in entry.matching_logs(filter, probe, true) {
+                                let mut msg = sub_notification_prefix(sub.id.as_slice());
+                                msg.extend_from_slice(log_json.as_slice());
+                                msg.extend_from_slice(b"}}");
+                                self.pushes.push_back((sub.client, vec![Chunk::Owned(msg)]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn subscribe(&mut self, client: u64, kind: SubscriptionKind, ready: bool) -> Result<Vec<u8>, (i32, &'static [u8])> {
+        let sub_kind = match kind {
+            SubscriptionKind::NewHeads => SubKind::NewHeads,
+            SubscriptionKind::Logs(filter) => {
+                let probe = rpc::BloomProbe::new(&filter);
+                SubKind::Logs { filter, probe }
+            }
+            SubscriptionKind::Unsupported => return Err((jsonrpc::INVALID_PARAMS, b"unsupported subscription type")),
+        };
+        if self.subscriptions.len() >= MAX_TOTAL_SUBS {
+            return Err((LIMIT_EXCEEDED, b"too many subscriptions"));
+        }
+        let client_count = self.subscriptions.iter().filter(|sub| sub.client == client).count();
+        if client_count >= MAX_SUBS_PER_CLIENT {
+            return Err((LIMIT_EXCEEDED, b"too many subscriptions"));
+        }
+        let id = random_hex_id();
+        self.subscriptions.push(Subscription { id: id.clone(), client, kind: sub_kind, ready });
+        self.sync_sub_count();
+        Ok(id)
+    }
+
+    fn unsubscribe(&mut self, client: u64, id: &[u8]) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|sub| !(sub.client == client && sub.id.as_slice() == id));
+        let removed = self.subscriptions.len() < before;
+        if removed {
+            self.sync_sub_count();
+        }
+        removed
+    }
+
+    fn activate_client(&mut self, client: u64) {
+        for sub in self.subscriptions.iter_mut() {
+            if sub.client == client {
+                sub.ready = true;
+            }
+        }
+    }
 }
 
 fn settled(batch: bool, calls: Vec<Call>) -> Submitted {
@@ -664,7 +996,47 @@ fn settled(batch: bool, calls: Vec<Call>) -> Submitted {
 
 impl Desk for RpcDesk {
     fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted {
-        let decoded = rpc::decode_body_with_limit(scope, body, self.max_batch_calls);
+        self.submit_transport(client, scope, false, body)
+    }
+
+    fn submit_transport(&mut self, client: u64, scope: Scope, websocket: bool, body: &[u8]) -> Submitted {
+        let mut decoded = rpc::decode_body_with_limit(scope, body, self.max_batch_calls);
+        let touches_subs = decoded.calls.iter().any(|call| matches!(call, Call::Open { request: Request::Subscribe(_) | Request::Unsubscribe(_), .. }));
+        if touches_subs {
+            self.drain_events();
+            let has_async = decoded.calls.iter().any(|call| matches!(call, Call::Open { request, .. } if !matches!(request, Request::Subscribe(_) | Request::Unsubscribe(_))));
+            for call in decoded.calls.iter_mut() {
+                let replacement = match call {
+                    Call::Open { id, silent, request } => match request {
+                        Request::Subscribe(kind) => {
+                            let reply = if !websocket {
+                                rpc::render_reply(id.as_slice(), *silent, &Reply::Error { code: SERVER_ERROR, message: b"notifications not supported" })
+                            } else {
+                                match self.subscribe(client, kind.clone(), !has_async) {
+                                    Ok(sub_id) => rpc::render_reply(id.as_slice(), *silent, &Reply::Text(sub_id.as_slice())),
+                                    Err((code, message)) => rpc::render_reply(id.as_slice(), *silent, &Reply::Error { code, message }),
+                                }
+                            };
+                            Some(Call::Settled(reply))
+                        }
+                        Request::Unsubscribe(sub_id) => {
+                            let reply = if !websocket {
+                                rpc::render_reply(id.as_slice(), *silent, &Reply::Error { code: SERVER_ERROR, message: b"notifications not supported" })
+                            } else {
+                                let removed = self.unsubscribe(client, sub_id.as_slice());
+                                rpc::render_reply(id.as_slice(), *silent, &Reply::Flag(removed))
+                            };
+                            Some(Call::Settled(reply))
+                        }
+                        _ => None,
+                    },
+                    Call::Settled(_) => None,
+                };
+                if let Some(done) = replacement {
+                    *call = done;
+                }
+            }
+        }
         if decoded.calls.iter().all(|call| matches!(call, Call::Settled(_))) {
             return settled(decoded.batch, decoded.calls);
         }
@@ -672,21 +1044,45 @@ impl Desk for RpcDesk {
         let queue = self.forwards.as_ref().filter(|_| sends).unwrap_or(&self.queue);
         match queue.offer(WorkItem { client, batch: decoded.batch, calls: decoded.calls, arrived: Instant::now() }) {
             Ok(()) => Submitted::Later,
-            Err(item) => settled(item.batch, item.calls),
+            Err(item) => {
+                self.activate_client(client);
+                settled(item.batch, item.calls)
+            }
         }
     }
 
     fn settle(&mut self) -> Option<(u64, Vec<Chunk>)> {
-        hold(&self.completed.items).pop_front().map(|(client, body)| (client, vec![Chunk::Owned(body)]))
+        let (client, body) = hold(&self.completed.items).pop_front()?;
+        self.activate_client(client);
+        Some((client, vec![Chunk::Owned(body)]))
+    }
+
+    fn push(&mut self) -> Option<(u64, Vec<Chunk>)> {
+        self.pushes.pop_front()
     }
 
     fn work(&mut self) -> bool {
         self.completed.bell.quiet();
-        !hold(&self.completed.items).is_empty()
+        self.drain_events();
+        !hold(&self.completed.items).is_empty() || !self.pushes.is_empty()
     }
 
     fn bell(&self) -> Option<i32> {
         Some(self.completed.bell.fd())
+    }
+
+    fn closed(&mut self, client: u64) {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|sub| sub.client != client);
+        if self.subscriptions.len() != before {
+            self.sync_sub_count();
+        }
+        self.pushes.retain(|(c, _)| *c != client);
+    }
+
+    fn slow_reader_dropped(&mut self, client: u64) {
+        crate::metrics::rpc_ws_slow_drop();
+        self.pushes.retain(|(c, _)| *c != client);
     }
 }
 
@@ -747,6 +1143,8 @@ struct Updater {
     tail: Tail,
     hashes: BTreeMap<u64, B256>,
     behind: Arc<Behind>,
+    sub_feed: Arc<SubFeed>,
+    completed: Arc<CompletedQueue>,
 }
 
 #[derive(Default)]
@@ -776,6 +1174,13 @@ impl Updater {
         drop(old);
     }
 
+    fn publish_event(&self, event: ChainEvent) {
+        hold(&self.shared.filters).push_event(event.clone());
+        if self.sub_feed.push(event) {
+            self.completed.bell.ring();
+        }
+    }
+
     fn block(&mut self, block: CommittedBlock) {
         let views = node::transactions_of(block.body_rlp.as_slice()).unwrap_or_default();
         let mut tx_hashes = vec![[0u8; 32]; views.len()];
@@ -787,12 +1192,18 @@ impl Updater {
             self.hashes.pop_first();
         }
         let hashes = seen_hashes(&self.hashes, block.number);
-        write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
+        let (removed, added) = write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
         self.change(|next| {
             (next.number, next.hash, next.header) = (block.number, block.hash, Some(Arc::new(block.header)));
             (next.safe, next.finalized, next.syncing) = (block.safe, block.finalized, block.syncing);
             next.hashes = hashes;
         });
+        for old in removed {
+            self.publish_event(ChainEvent::Removed(old));
+        }
+        if let Some(entry) = added {
+            self.publish_event(ChainEvent::Added(entry));
+        }
     }
 
     fn rewind(&mut self, rewind: Rewind) {
@@ -805,7 +1216,10 @@ impl Updater {
             (next.safe, next.finalized) = (rewind.safe, rewind.finalized);
             next.hashes = hashes;
         });
-        write(&self.shared.history).truncate_from(rewind.number + 1);
+        let removed = write(&self.shared.history).truncate_from(rewind.number + 1);
+        for old in removed {
+            self.publish_event(ChainEvent::Removed(old));
+        }
     }
 
     fn run(mut self, updates: Receiver<Update>, stopping: Arc<AtomicBool>) {
@@ -884,6 +1298,7 @@ impl RpcService {
             reader: TailReader::new(snapshot),
             published: RwLock::new(Arc::new(published)),
             history: RwLock::new(history),
+            filters: Mutex::new(FilterStore::new()),
             sequencer,
             most_bytes: config.max_response_bytes,
             block_running: AtomicBool::new(false),
@@ -899,13 +1314,21 @@ impl RpcService {
 
         let bell = front::Bell::new().map_err(|errno| format!("rpc bell Io({})", errno.0))?;
         let completed = Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell });
+        let sub_feed = SubFeed::new();
         let stopping = Arc::new(AtomicBool::new(false));
         let failing = Arc::new(Failing { stopping: Arc::clone(&stopping), lost_workers: AtomicUsize::new(0) });
         let behind = Arc::new(Behind::default());
         let (updates, inbox) = mpsc::channel::<Update>();
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
 
-        let updater = Updater { shared: Arc::clone(&shared), tail, hashes, behind: Arc::clone(&behind) };
+        let updater = Updater {
+            shared: Arc::clone(&shared),
+            tail,
+            hashes,
+            behind: Arc::clone(&behind),
+            sub_feed: Arc::clone(&sub_feed),
+            completed: Arc::clone(&completed),
+        };
         let (updater_stopping, updater_failing) = (Arc::clone(&stopping), Arc::clone(&failing));
         threads.push(spawn(String::from("rpc-updater"), move || {
             crate::halt::survive(Box::new(move |reason| updater_failing.give_up(reason)));
@@ -927,7 +1350,15 @@ impl RpcService {
             }
         }
 
-        let mut desk = RpcDesk { queue, forwards, completed: Arc::clone(&completed), max_batch_calls: config.max_batch_calls.max(1) };
+        let mut desk = RpcDesk {
+            queue,
+            forwards,
+            completed: Arc::clone(&completed),
+            sub_feed,
+            subscriptions: Vec::new(),
+            pushes: VecDeque::new(),
+            max_batch_calls: config.max_batch_calls.max(1),
+        };
         let io_stopping = Arc::clone(&stopping);
         threads.push(spawn(String::from("rpc-io"), move || {
             let _ = sysraw::thread::set_nice(0, SERVING_NICE);

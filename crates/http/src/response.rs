@@ -19,6 +19,7 @@ pub struct Response {
 
 pub fn reason_phrase(status: u16) -> &'static [u8] {
     match status {
+        101 => b"Switching Protocols",
         200 => b"OK",
         204 => b"No Content",
         400 => b"Bad Request",
@@ -28,6 +29,7 @@ pub fn reason_phrase(status: u16) -> &'static [u8] {
         405 => b"Method Not Allowed",
         413 => b"Content Too Large",
         415 => b"Unsupported Media Type",
+        426 => b"Upgrade Required",
         431 => b"Request Header Fields Too Large",
         500 => b"Internal Server Error",
         501 => b"Not Implemented",
@@ -91,6 +93,20 @@ pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], 
 pub fn write_response(out: &mut Vec<u8>, status: u16, content_type: &[u8], body: &[u8], keep_alive: bool) {
     write_response_head(out, status, content_type, body.len(), keep_alive);
     out.extend_from_slice(body);
+}
+
+pub fn write_upgrade_response(out: &mut Vec<u8>, extra_headers: &[(&[u8], &[u8])]) {
+    out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    let mut index: usize = 0;
+    while index < extra_headers.len() {
+        let (name, value) = extra_headers[index];
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+        index += 1;
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 pub fn parse_response(input: &[u8], limits: &Limits) -> Result<Option<Response>, Error> {

@@ -41,6 +41,7 @@ static TARGETS: &[Target] = &[
     Target { max_len: 65536, peak_bytes: 64 * MIB, ..bytes("gossip-block", network::gossip_block, network::gossip_block_seeds) },
     bytes("snappy", network::snappy_blocks, network::snappy_seeds),
     Target { words: serve::WORDS, ..bytes("http", serve::http_connection, serve::http_seeds) },
+    Target { words: serve::WORDS, ..bytes("ws-frame", serve::ws_frames, serve::ws_seeds) },
     Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },
     Target { words: serve::WORDS, ..bytes("json", serve::json_document, serve::rpc_seeds) },
     bytes("jwt", serve::jwt_token, serve::jwt_seeds),

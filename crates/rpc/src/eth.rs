@@ -214,6 +214,13 @@ pub struct LogFilter {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SubscriptionKind {
+    NewHeads,
+    Logs(LogFilter),
+    Unsupported,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FeeHistoryRequest {
     pub block_count: u64,
     pub newest_block: BlockTag,
@@ -327,27 +334,7 @@ pub fn block_id_only(call: &Call) -> Result<BlockTag, i32> {
     tag_param(value)
 }
 
-pub fn log_filter(call: &Call) -> Result<LogFilter, i32> {
-    let params = params(call, 1, 1)?;
-    let object = match params.index(0) {
-        Some(object) if object.kind() == Kind::Object => object,
-        _ => return Err(jsonrpc::INVALID_PARAMS),
-    };
-    let block_hash = match object.get(b"blockHash") {
-        Some(value) if !value.is_null() => Some(fixed::<32>(Some(value))?),
-        _ => None,
-    };
-    let from_block = match object.get(b"fromBlock") {
-        Some(value) if !value.is_null() => Some(tag_param(Some(value))?),
-        _ => None,
-    };
-    let to_block = match object.get(b"toBlock") {
-        Some(value) if !value.is_null() => Some(tag_param(Some(value))?),
-        _ => None,
-    };
-    if block_hash.is_some() && (from_block.is_some() || to_block.is_some()) {
-        return Err(jsonrpc::INVALID_PARAMS);
-    }
+fn log_criteria(object: Value) -> Result<(Vec<[u8; 20]>, Vec<Vec<[u8; 32]>>), i32> {
     let mut addresses: Vec<[u8; 20]> = Vec::new();
     if let Some(value) = object.get(b"address") {
         if !value.is_null() {
@@ -400,7 +387,79 @@ pub fn log_filter(call: &Call) -> Result<LogFilter, i32> {
             }
         }
     }
+    Ok((addresses, topics))
+}
+
+pub fn log_filter(call: &Call) -> Result<LogFilter, i32> {
+    let params = params(call, 1, 1)?;
+    let object = match params.index(0) {
+        Some(object) if object.kind() == Kind::Object => object,
+        _ => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    let block_hash = match object.get(b"blockHash") {
+        Some(value) if !value.is_null() => Some(fixed::<32>(Some(value))?),
+        _ => None,
+    };
+    let from_block = match object.get(b"fromBlock") {
+        Some(value) if !value.is_null() => Some(tag_param(Some(value))?),
+        _ => None,
+    };
+    let to_block = match object.get(b"toBlock") {
+        Some(value) if !value.is_null() => Some(tag_param(Some(value))?),
+        _ => None,
+    };
+    if block_hash.is_some() && (from_block.is_some() || to_block.is_some()) {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    let (addresses, topics) = log_criteria(object)?;
     Ok(LogFilter { block_hash, from_block, to_block, addresses, topics })
+}
+
+pub fn new_filter(call: &Call) -> Result<LogFilter, i32> {
+    let filter = log_filter(call)?;
+    if filter.block_hash.is_some() {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    Ok(filter)
+}
+
+pub fn subscribe(call: &Call) -> Result<SubscriptionKind, i32> {
+    let params = params(call, 1, 2)?;
+    let kind = match params.index(0) {
+        Some(value) if value.kind() == Kind::String => value,
+        _ => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    if kind.str_equals(b"newHeads") {
+        if let Some(extra) = params.index(1) {
+            if !extra.is_null() {
+                return Err(jsonrpc::INVALID_PARAMS);
+            }
+        }
+        return Ok(SubscriptionKind::NewHeads);
+    }
+    if kind.str_equals(b"logs") {
+        let (addresses, topics) = match params.index(1) {
+            None => (Vec::new(), Vec::new()),
+            Some(value) if value.is_null() => (Vec::new(), Vec::new()),
+            Some(value) if value.kind() == Kind::Object => log_criteria(value)?,
+            _ => return Err(jsonrpc::INVALID_PARAMS),
+        };
+        return Ok(SubscriptionKind::Logs(LogFilter { block_hash: None, from_block: None, to_block: None, addresses, topics }));
+    }
+    Ok(SubscriptionKind::Unsupported)
+}
+
+pub fn id_param(call: &Call) -> Result<Vec<u8>, i32> {
+    let params = params(call, 1, 1)?;
+    let value = match params.index(0) {
+        Some(value) if value.kind() == Kind::String => value,
+        _ => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    let mut text: Vec<u8> = Vec::new();
+    if !value.unescape_into(&mut text) || text.is_empty() || text.len() > 128 {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    Ok(text)
 }
 
 pub fn fee_history(call: &Call) -> Result<FeeHistoryRequest, i32> {

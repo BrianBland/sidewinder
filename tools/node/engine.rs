@@ -2174,6 +2174,12 @@ impl<'r> Handler for Engine<'r> {
             | Request::NetVersion
             | Request::Call { .. }
             | Request::EstimateGas { .. } => self.query(request),
+            Request::Subscribe(_) | Request::Unsubscribe(_) => Reply::Error { code: SERVER_ERROR, message: b"notifications not supported" },
+            Request::NewFilter(_)
+            | Request::NewBlockFilter
+            | Request::GetFilterChanges(_)
+            | Request::GetFilterLogs(_)
+            | Request::UninstallFilter(_) => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
                 let payload = match submitted.payload() {

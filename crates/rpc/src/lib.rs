@@ -2,6 +2,7 @@ mod connection;
 mod dispatch;
 mod eth;
 mod render;
+pub mod ws;
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,10 @@ mod eth_tests;
 mod eth_vectors;
 #[cfg(test)]
 mod vectors;
+#[cfg(test)]
+mod ws_tests;
+#[cfg(test)]
+mod ws_vectors;
 
 pub use connection::handle_http;
 pub use connection::Chunk;
@@ -22,6 +27,7 @@ pub use connection::Policy;
 pub use connection::Step;
 pub use connection::Submitted;
 pub use connection::DEFAULT_MAX_RESPONSE_BYTES;
+pub use connection::DEFAULT_WS_OUTBOUND_BYTES;
 pub use connection::PUBLIC_LIMITS;
 pub use connection::UNSENT_LIMIT;
 pub use dispatch::decode_body;
@@ -45,6 +51,7 @@ pub use eth::BlockTag;
 pub use eth::CallRequest;
 pub use eth::FeeHistoryRequest;
 pub use eth::LogFilter;
+pub use eth::SubscriptionKind;
 pub use eth::MAX_FEE_HISTORY_PERCENTILES;
 pub use eth::MAX_FILTER_ADDRESSES;
 pub use eth::MAX_FILTER_TOPICS;
@@ -55,8 +62,10 @@ pub use render::effective_gas_price;
 pub use render::op_receipt_facts;
 pub use render::timestamp_millis;
 pub use render::write_block;
+pub use render::write_header;
 pub use render::write_header_fields;
 pub use render::write_log;
+pub use render::write_log_with_removed;
 pub use render::write_quantity_word;
 pub use render::write_receipt;
 pub use render::write_transaction;
