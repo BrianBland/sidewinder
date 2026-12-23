@@ -13,6 +13,7 @@ pub const MAX_BODY: usize = 1 << 30;
 
 const AT_MAGIC: usize = 0;
 const AT_KIND: usize = 4;
+const AT_SKIPPED: usize = 5;
 const AT_BODY_LEN: usize = 8;
 const AT_LSN: usize = 16;
 const AT_CHECKSUM: usize = 24;
@@ -141,6 +142,14 @@ pub fn block(record: &[u8]) -> u64 {
     get_u64(record, AT_BLOCK)
 }
 
+pub fn skipped(record: &[u8]) -> u8 {
+    record[AT_SKIPPED]
+}
+
+pub fn set_skipped(record: &mut [u8], skipped: u8) {
+    record[AT_SKIPPED] = skipped;
+}
+
 pub fn hash(record: &[u8]) -> &[u8] {
     &record[AT_HASH..AT_HASH + 32]
 }
@@ -168,6 +177,7 @@ pub fn invert(record: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut parent_bytes = [0u8; 32];
     parent_bytes.copy_from_slice(parent(record));
     begin(out, block(record), &hash_bytes, &parent_bytes);
+    set_skipped(out.as_mut_slice(), skipped(record));
     let mut reader = body(record);
     let mut code = 0u32;
     while code < code_count(record) {

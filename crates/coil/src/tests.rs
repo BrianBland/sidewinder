@@ -4453,3 +4453,37 @@ fn snapshot_reads_match_their_checkpoint_while_background_checkpoints_overwrite_
 fn snapshot_reads_match_their_checkpoint_while_foreground_checkpoints_overwrite_pages() {
     snapshot_reads_are_exact(false);
 }
+
+#[test]
+fn a_stride_unwinds_to_its_parent_after_wal_replay() {
+    let path = fresh_prefix();
+    let mut store = Store::create(&path, small_config()).unwrap();
+    let mut changes = ChangeSet::new();
+    let address = [3u8; 20];
+    changes.set_account(&address, &AccountValue::empty());
+    changes.set_slot(&address, &ZERO, U256::ONE);
+    store.commit(&block_info(7), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    changes.clear();
+    changes.delete_account(&address);
+    let mut end = block_info(263);
+    assert_eq!(store.commit_stride(&end, &mut changes), Err(Error::InvalidChange));
+    end.parent_hash = block_info(7).hash;
+    store.commit_stride(&end, &mut changes).unwrap();
+    changes.clear();
+    store.commit(&block_info(264), &mut changes).unwrap();
+    drop(store);
+    let mut store = Store::open(&path, small_config()).unwrap();
+    assert_eq!(store.unwindable_blocks(), 1);
+    assert_eq!(store.account(&address).unwrap(), None);
+    store.unwind().unwrap();
+    assert_eq!(store.head().hash, end.hash);
+    store.unwind().unwrap();
+    drop(store);
+    let mut store = Store::open(&path, small_config()).unwrap();
+    assert_eq!(store.head().number, 7);
+    assert_eq!(store.head().hash, block_info(7).hash);
+    assert_eq!(store.storage(&address, &ZERO).unwrap(), U256::ONE);
+    drop(store);
+    remove_files(&path);
+}

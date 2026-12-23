@@ -39,7 +39,7 @@ An append-only file holds code. The code-hash-to-offset map lives in RAM: `Direc
 5. Pipelining: per-tx write sets stream to the hash workers during execution. Frontier recomputation starts as soon as a prefix's final value for the block is known, either speculatively at every tx boundary or at block end. Only the top levels remain after the last tx.
 
 ## Durability
-- WAL: one record per block (state diff plus header hash), group-committed, with fsync batched (`IORING_OP_FSYNC` with DATASYNC). The builder never waits on it.
+- WAL: one record per commit (one block or a stride, state diff plus header hash), group-committed, with fsync batched (`IORING_OP_FSYNC` with DATASYNC). The builder never waits on it.
 - Page apply: a background io_uring writer copies dirty pages out with their LSN. A double-write area guards against torn pages. A checkpoint writes the arena snapshot plus the superblock.
 - Recovery: load the checkpoint, then replay WAL records newer than each page's LSN. Replay is idempotent because records are "set" operations.
 - A reorg keeps reverse diffs for the last N blocks (N ≈ 2048) to unwind unsafe-head reorgs.
@@ -92,7 +92,7 @@ LE ints. checksum = 64-bit multiply-rotate mix.
  extent (2^bits pages): key keccak(slot) -> U256 BE trimmed (zero never stored)
  thresholds: small->extent >64 slots|>2048B; extent->small <=16; resize when count>64*2^b or <12*2^b to smallest b with count<=40*2^b; global grow when bytes>2600*2^b to smallest b with bytes<=1500*2^b
  allocator: per-order(0..40) free lists + bump; persisted in meta
-.wal.<seq>: hdr magic u64|seq u64; record 8-aligned: hdr 32B "CWAL" u32|kind u8(1 apply,2 unwind)|pad|body_len u32|pad|lsn u64|checksum u64
+.wal.<seq>: hdr magic u64|seq u64; record 8-aligned: hdr 32B "CWAL" u32|kind u8(1 apply,2 unwind)|skipped u8|pad|body_len u32|pad|lsn u64|checksum u64
  body: block u64|hash 32|parent 32|code_count u32|section_count u32; codes [hash][len u32][bytes]; sections asc account key: key 32|flags u8(1 acct op,2 old,4 new)|[old len u8+rec]|[new]|slot_count u32|slots: key 32|old len+bytes|new len+bytes
 checkpoint (writer thread; the committing thread only copies dirty frames and snapshots meta): fsync wal/code/direct pages -> .dwb images (1 MiB sequential runs) -> fsync -> .journal (magic|seq|count|meta_len|chk|chk hdr|table (page_id,page_chk)*|meta) fsync [commit] -> in-place writes fsync -> .meta fsync
  meta: magic|seq|lsn|head num|head hash|parent|accounts base,bits,bytes|small base,bits,bytes|code_len|wal_first_seq|allocator
@@ -100,6 +100,8 @@ recovery: valid journal with seq>meta seq and matching images -> redo; else meta
 .code append-only: [hash 32][len u32][pad 4][checksum u64][bytes][pad8]
 frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (depth,base)|arena; per level d: 64-aligned 16^d refs(32B), 16^d tags(0 empty,1..31 inline len,32 hash), dirty bitmap
 ```
+A stride records its final block number and hash and the hash of the head it extended. The checksummed header byte `skipped` counts the intermediate blocks. Inversion preserves that byte, so even after replay an unwind returns to the exact parent height. A crash may undo whole strides to the persisted frontier. `unwindable_blocks` counts the single-block suffix available for a reorg, stopping at the last stride.
+
 Checkpoint writes can be paced (`Config.checkpoint_pace`: bytes/s and queue depth; driver `--checkpoint-pace-mb-s`, `--checkpoint-depth`) so they do not queue in front of foreground cold reads.
 
 Planned, staged: (1) pacing (done); (2) copy-on-write checkpoints over a logical->physical page table (base snapshot and overlay become physical ranges; per-checkpoint (logical, physical) delta log with periodic compaction; one sequential data write plus meta, no .dwb; freed slots quarantined until the next meta is durable; durable, in-flight and live table views); (3) steal (a stolen page goes to a slot no table view references and stays in the checkpoint set); (4) growth by splitting buckets b -> 2b, 2b+1 into a virtual extent, on write and by an idle sweeper, logged as content-neutral WAL records, instead of synchronous doubling.

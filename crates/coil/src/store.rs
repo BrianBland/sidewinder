@@ -113,6 +113,7 @@ pub struct BlockInfo {
 
 #[derive(Clone, Copy)]
 struct UndoEntry {
+    stride: bool,
     seq: u64,
     offset: u64,
 }
@@ -1167,7 +1168,7 @@ impl Store {
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
             checkpoint_hook: None,
         };
-        store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { seq: 0, offset: 0 });
+        store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { stride: false, seq: 0, offset: 0 });
         if fresh {
             store.accounts = store.format(page::KIND_ACCOUNT, config.account_bits)?;
             store.small = store.format(page::KIND_SMALL, config.small_bits)?;
@@ -1285,7 +1286,15 @@ impl Store {
     }
 
     pub fn unwindable_blocks(&self) -> usize {
-        self.undo_len
+        let mut count = 0;
+        while count < self.undo_len {
+            let at = (self.undo_head + self.undo_len - count - 1) % self.undo.len();
+            if self.undo[at].stride {
+                break;
+            }
+            count += 1;
+        }
+        count
     }
 
     pub fn account_buckets(&self) -> u64 {
@@ -2666,7 +2675,7 @@ impl Store {
             self.head = BlockInfo { number, hash: key32(record::hash(bytes)), parent_hash: key32(record::parent(bytes)) };
         } else {
             self.head = BlockInfo {
-                number: if number == 0 { 0 } else { number - 1 },
+                number: number.saturating_sub(1 + record::skipped(bytes) as u64),
                 hash: key32(record::parent(bytes)),
                 parent_hash: ZERO_KEY,
             };
@@ -2697,7 +2706,7 @@ impl Store {
         Ok(())
     }
 
-    fn commit_inner(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
+    fn commit_inner(&mut self, skipped: u8, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
         self.settle_late();
         while self.pending.len() > 0 {
             self.prefetch_poll(true)?;
@@ -2705,6 +2714,7 @@ impl Store {
         let began = sys::time::monotonic_nanos();
         let expanded = self.build_record(block, changes, out)?;
         let lsn = self.lsn + 1;
+        record::set_skipped(out.as_mut_slice(), skipped);
         record::finish(out, KIND_APPLY, lsn);
         self.poisoned = true;
         let (seq, offset) = self.append(out.as_slice())?;
@@ -2713,7 +2723,7 @@ impl Store {
         self.pool.stats.record_nanos += recorded - began;
         self.pool.stats.apply_nanos += sys::time::monotonic_nanos() - recorded;
         self.adopt(out.as_slice());
-        self.undo_push(UndoEntry { seq, offset });
+        self.undo_push(UndoEntry { stride: skipped != 0, seq, offset });
         let mut plain = !expanded;
         let mut index = 0usize;
         while plain && index < changes.accounts.len() {
@@ -2759,10 +2769,22 @@ impl Store {
     }
 
     pub fn commit(&mut self, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
+        self.commit_span(0, block, changes)
+    }
+
+    pub fn commit_stride(&mut self, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
+        let span = block.number.saturating_sub(self.head.number);
+        if span < 2 || span > 256 || block.parent_hash != self.head.hash {
+            return Err(Error::InvalidChange);
+        }
+        self.commit_span((span - 1) as u8, block, changes)
+    }
+
+    fn commit_span(&mut self, skipped: u8, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
         self.live()?;
         changes.seal();
         let mut out = std::mem::take(&mut self.record);
-        let result = self.commit_inner(block, changes, &mut out);
+        let result = self.commit_inner(skipped, block, changes, &mut out);
         self.record = out;
         result
     }
@@ -2855,7 +2877,7 @@ impl Store {
             }
             state.2 = lsn + 1;
             if record::kind(bytes.as_slice()) == KIND_APPLY {
-                self.undo_push(UndoEntry { seq, offset });
+                self.undo_push(UndoEntry { stride: record::skipped(bytes.as_slice()) != 0, seq, offset });
             } else {
                 self.undo_pop();
             }
