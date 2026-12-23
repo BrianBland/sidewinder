@@ -34,6 +34,9 @@ const HASHES_SEEN: u64 = 256;
 const FRESH_VIEWS: usize = 8;
 const UPDATER_NICE: i32 = 5;
 const SERVING_NICE: i32 = 10;
+const LONGEST_WAIT: Duration = Duration::from_millis(5);
+const TURN: Duration = Duration::from_micros(500);
+const GLANCE: Duration = Duration::from_micros(200);
 
 #[derive(Clone, Copy)]
 pub struct SyncState {
@@ -236,6 +239,7 @@ struct Shared {
     history: RwLock<History>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
+    block_running: AtomicBool,
 }
 
 impl Shared {
@@ -343,11 +347,27 @@ impl From<Refusal> for Trouble {
 struct Worker {
     shared: Arc<Shared>,
     codes: node::CodeCache,
+    turn_ends: Option<Instant>,
 }
 
 impl Worker {
     fn new(shared: Arc<Shared>) -> Worker {
-        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES) }
+        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None }
+    }
+
+    fn give_way(&mut self) {
+        let running = || self.shared.block_running.load(Ordering::Relaxed);
+        if !running() {
+            return;
+        }
+        let began = Instant::now();
+        if self.turn_ends.is_some_and(|ends| began < ends) {
+            return;
+        }
+        while running() && began.elapsed() < LONGEST_WAIT {
+            std::thread::sleep(GLANCE);
+        }
+        self.turn_ends = Some(Instant::now() + TURN);
     }
 
     fn state_at(&self, view: &Published, tag: BlockTag) -> Result<(), Refusal> {
@@ -524,6 +544,9 @@ impl Worker {
             let reply = match call {
                 Call::Settled(bytes) => bytes,
                 Call::Open { id, silent, request } => {
+                    if !matches!(request, Request::SendRawTransaction(_)) {
+                        self.give_way();
+                    }
                     let too_large = Reply::Error { code: LIMIT_EXCEEDED, message: b"response too large" };
                     let reply = if total > most { Vec::new() } else { rpc::render_reply(id.as_slice(), silent, &self.answer(&request, deadline).reply()) };
                     total = total.saturating_add(reply.len());
@@ -747,6 +770,7 @@ impl Updater {
 }
 
 pub struct RpcService {
+    shared: Arc<Shared>,
     updates: Sender<Update>,
     behind: Arc<AtomicUsize>,
     port: u16,
@@ -790,6 +814,7 @@ impl RpcService {
             history: RwLock::new(history),
             sequencer,
             most_bytes: config.max_response_bytes,
+            block_running: AtomicBool::new(false),
         });
 
         let mut server = rpcserver::Server::new(config.max_connections);
@@ -840,11 +865,15 @@ impl RpcService {
         store.set_checkpoint_hook(Some(Arc::new(move |event| {
             let _ = hook.send(Update::Checkpoint(event));
         })));
-        Ok(RpcService { updates, behind, port, queues, stopping, completed, threads })
+        Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn block_running(&self, running: bool) {
+        self.shared.block_running.store(running, Ordering::Relaxed);
     }
 
     pub fn commit_block(&self, block: CommittedBlock) {

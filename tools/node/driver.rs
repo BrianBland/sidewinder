@@ -2069,7 +2069,14 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
             rewind_served(run, keeper, step.number, &step.hash, &header, rpc)?;
             (*parent, *next_number, *previous) = (step.hash, step.number + 1, Some(header));
         }
-        match derived_block(run, chain, &step, &build.attributes, workers)? {
+        if let Some(svc) = rpc {
+            svc.block_running(true);
+        }
+        let derived = derived_block(run, chain, &step, &build.attributes, workers);
+        if let Some(svc) = rpc {
+            svc.block_running(false);
+        }
+        match derived? {
             Derived::Block(item) => {
                 keeper.built(item.number);
                 pending.insert(item.number, vec![item]);
@@ -2394,6 +2401,9 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             extra_data: Vec::new(),
             withdrawals_root: Some(coil::EMPTY_STORAGE_ROOT),
         };
+        if let Some(svc) = rpc_svc.as_ref() {
+            svc.block_running(true);
+        }
         let t0 = now_ns();
         let (output_gas, output_receipts_root, output_bloom, output_blob_gas, receipts, diff) = if parallel > 0 {
             parked.wake();
@@ -2435,6 +2445,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         }
         let t3 = now_ns();
         if let Some(svc) = rpc_svc.as_ref() {
+            svc.block_running(false);
             svc.commit_block(rpc_service::CommittedBlock {
                 lsn: store.lsn(),
                 number: block.number,
@@ -3376,6 +3387,9 @@ fn main() {
             let senders = if parallel_now { recovery.take_ready(sender_key(&block.hash)) } else { recovery.take(sender_key(&block.hash)) };
             let began = now_ns();
             recover_wait_nanos += began - waited;
+            if let Some(svc) = rpc_svc.as_ref() {
+                svc.block_running(true);
+            }
             let outcome = match coil_run.as_mut() {
                 Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()) {
                     Ok((report, changes)) => Ok((report, state.take().unwrap(), changes)),
@@ -3392,6 +3406,9 @@ fn main() {
                 },
             };
             let spent = now_ns() - began;
+            if let Some(svc) = rpc_svc.as_ref() {
+                svc.block_running(false);
+            }
             match outcome {
                 Ok((report, next_state, changes)) => {
                     state = Some(next_state);
