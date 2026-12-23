@@ -470,6 +470,7 @@ struct CoilRun {
     par_rounds: u64,
     block_rounds: u64,
     par_aborts: u64,
+    par_led: u64,
     conflicts: keyed::HashMap<(Address, Option<[u8; 32]>, u8, u8), u64>,
     par_deferred: u64,
     par_nanos: u64,
@@ -864,6 +865,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         par_rounds: 0,
         block_rounds: 0,
         par_aborts: 0,
+        par_led: 0,
         conflicts: keyed::HashMap::default(),
         par_deferred: 0,
         par_nanos: 0,
@@ -1734,7 +1736,7 @@ fn print_run_stats(run: &CoilRun) {
     let mp = &run.profile;
     println!("F\tmiss_profile\tblocks={} misses={} sum_worst_tx={} ideal_qd={:.2} heavy_blocks={} mean_worst_share_pct={}", mp.blocks, mp.total, mp.worst, mp.total as f64 / mp.worst.max(1) as f64, mp.heavy_blocks, mp.single_tx_share / mp.heavy_blocks.max(1));
     let ps = run.parked.stats();
-    println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={} gather_ms={} speculate_ms={} settle_ms={} seal_ms={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds, run.stride_phases[0] / 1_000_000, run.stride_phases[1] / 1_000_000, run.stride_phases[2] / 1_000_000, run.stride_phases[3] / 1_000_000);
+    println!("F\tparallel\tworkers={} blocks={} executions={} fallbacks={} aborts={} deferred={} park_reads={} parks={} naps={} probes={} thaws={} images={} ms={} polls={} waits={} wait_ms={} inflight_at_wait={} polled_ms={} mean_inflight={:.2} hastened={} rounds={} led={} gather_ms={} execute_ms={} seal_ms={}", run.parallel_set, run.par_blocks, run.par_executions, run.par_fallbacks, run.par_aborts, run.par_deferred, ps.reads, ps.parks, ps.naps, ps.probes, ps.thaws, run.parked.images(), run.par_nanos / 1_000_000, run.par_polls, run.par_waits, run.par_wait_nanos / 1_000_000, run.par_inflight, run.par_polled_nanos / 1_000_000, run.par_inflight_nanos as f64 / run.par_polled_nanos.max(1) as f64, run.parked.hastened(), run.par_rounds, run.par_led, run.stride_phases[0] / 1_000_000, run.stride_phases[1] / 1_000_000, run.stride_phases[2] / 1_000_000);
     let mut tally: Vec<(&(Address, Option<[u8; 32]>, u8, u8), &u64)> = run.conflicts.iter().collect();
     tally.sort_by(|left, right| right.1.cmp(left.1));
     let names = ["read", "rmw", "guard", "tainted"];
@@ -2093,6 +2095,7 @@ fn report_parallel(run: &mut CoilRun, stats: sched::Report, first: u64, blocks: 
     run.par_rounds += stats.rounds as u64;
     run.block_rounds = stats.rounds as u64;
     run.par_aborts += stats.aborts as u64;
+    run.par_led += stats.led as u64;
     for conflict in stats.conflicts.iter() {
         let class: u8 = if conflict.tainted { 3 } else if conflict.guard { 2 } else if conflict.rewritten { 1 } else { 0 };
         *run.conflicts.entry((conflict.address, conflict.slot.map(|slot| slot.to_be_bytes()), conflict.fields, class)).or_insert(0) += 1;
@@ -4057,7 +4060,7 @@ fn main() {
                         });
                         exec_nanos += now_ns() - began;
                         match result {
-                            Ok(checked) if !checked.is_empty() => {
+                            Ok(checked) => {
                                 warm_strides = run.store.stats().page_evictions > evictions;
                                 strides += 1;
                                 if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
@@ -4089,7 +4092,6 @@ fn main() {
                                 }
                                 continue;
                             }
-                            Ok(_) => {}
                             Err(Stop::Block(reason)) => {
                                 writeln!(lock, "I\tstride_retry\t{}..{}\t{}", next_number, last, reason).unwrap();
                                 retry_through = last;

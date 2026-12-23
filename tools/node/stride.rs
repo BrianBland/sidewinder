@@ -96,6 +96,10 @@ impl<T: Backing> Backing for Reads<'_, T> {
     }
 }
 
+fn touches_passer(diff: &StateDiff) -> bool {
+    diff.accounts.iter().any(|account| account.address == MESSAGE_PASSER) || diff.destroyed.contains(&MESSAGE_PASSER)
+}
+
 struct View {
     base: Arc<dyn Lens>,
     writes: Arc<Writes>,
@@ -248,44 +252,26 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     let parked_before = run.parked.stats().park_nanos;
     let ahead_before = run.parked.ahead_stats();
     let parallel = run.parallel;
+    let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
     let result = with_source(run, |crew, source| {
         let source = std::cell::RefCell::new(source);
-        let result = sched::speculate_stride(chain, crew, &source, &blocks, &natives, parallel);
+        let result = {
+            let overlay = Overlay::with_cache(follow::Beneath(crew.base().settled(&source)), cache);
+            let carry = |overlay: &mut Overlay<_>, index: usize, diff: &StateDiff| {
+                overlay.apply(diff);
+                overlay.set_block_hash(blocks[index].number, &inputs[index].hash);
+            };
+            sched::execute_stride(chain, crew, &source, &blocks, &natives, parallel, overlay, carry)
+                .map(|mut stride| (stride.blocks, stride.db.take_cache(), stride.report))
+        };
         (result, source.into_inner())
     })?;
-    let (mut guesses, mut stats) = result.ok_or_else(|| Stop::Block(String::from("stride context")))?;
-    let work = now_ns();
-    let unread = std::cell::Cell::new(None);
-    let base = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
-    let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
-    let mut overlay = Overlay::with_cache(base, cache);
-    let mut states = Vec::new();
-    let mut receipts = Vec::new();
-    let mut reruns = 0;
-    let mut at = 0;
-    for (index, block) in blocks.iter().enumerate() {
-        let end = at + block.transactions.len();
-        let result = executor::settle_block(chain, overlay, &natives[index], block, &mut guesses[at..end], &mut reruns);
-        if let Some(error) = unread.get() {
-            return Err(Stop::Node(format!("store read failed {:?}", error)));
-        }
-        let (diff, receipt, db) = result.map_err(|_| Stop::Block(format!("execution at {}", block.number)))?;
-        overlay = db;
-        overlay.apply(&diff);
-        overlay.set_block_hash(block.number, &inputs[index].hash);
-        let changed = diff.accounts.iter().any(|account| account.address == MESSAGE_PASSER) || diff.destroyed.contains(&MESSAGE_PASSER);
-        states.push(diff);
-        receipts.push(receipt);
-        at = end;
-        if changed {
-            break;
-        }
-    }
-    run.codes = overlay.take_cache();
-    run.account_reads += overlay.backing().account_reads;
-    run.storage_reads += overlay.backing().storage_reads;
-    run.code_reads += overlay.backing().code_reads;
-    drop(overlay);
+    let (done, cache, mut stats) = result.map_err(|error| match error {
+        sched::StrideError::Shape => Stop::Block(String::from("stride context")),
+        sched::StrideError::Block { index, .. } => Stop::Block(format!("execution at {}", blocks[index].number)),
+    })?;
+    run.codes = cache;
+    let (states, mut receipts): (Vec<_>, Vec<_>) = done.into_iter().unzip();
     let settled = now_ns();
     let chunk = receipts.len().div_ceil(run.parallel);
     std::thread::scope(|scope| {
@@ -303,8 +289,7 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
         results.push((node::report_of(&inputs[index].header, transactions[index].len(), &output), output.state));
     }
     stats.rounds = 1;
-    stats.fallbacks = reruns;
-    stats.phase_nanos = [began - entered, work - began, settled - work, now_ns() - settled];
+    stats.phase_nanos = [began - entered, settled - began, now_ns() - settled, 0];
     for (total, nanos) in run.stride_phases.iter_mut().zip(stats.phase_nanos) {
         *total += nanos;
     }
@@ -322,6 +307,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, mut inputs: Ve
     let mut checked = Vec::with_capacity(total);
     let mut entered = now_ns();
     let mut passer = None;
+    let mut withdrawn = false;
     let reading = run.store.read_undisturbed();
     let mut outputs = match grouped {
         Some(transactions) => Some(many(run, chain, &inputs, &transactions, &mut prepare)?.into_iter()),
@@ -342,11 +328,8 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, mut inputs: Ve
         if !report.verified() {
             return Err(Stop::Block(format!("verification mismatch at {}", header.number)));
         }
-        let changed = diff.accounts.iter().any(|account| account.address == MESSAGE_PASSER) || diff.destroyed.contains(&MESSAGE_PASSER);
-        if changed && checked.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !changed && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
+        withdrawn |= touches_passer(&diff);
+        if !withdrawn && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
             if let Some(claimed) = header.withdrawals_root {
                 let root = match passer {
                     Some(root) => root,
@@ -361,10 +344,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, mut inputs: Ve
         layer.push(header.number, hash, diff);
         let elapsed = if outputs.is_some() { share } else { now_ns() - entered };
         checked.push(Checked { header, hash, transactions: report.transactions, elapsed });
-        if changed || at + 1 == total {
-            break;
-        }
-        if outputs.is_none() {
+        if outputs.is_none() && at + 1 < total {
             run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
         }
     }

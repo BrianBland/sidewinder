@@ -17,7 +17,7 @@ mod tail_tests;
 mod tests;
 mod warmth;
 
-pub use backing::CoilBacking;
+pub use backing::{Beneath, CoilBacking};
 pub use build::CrewSpeculator;
 pub use commit::adopt_storage_roots;
 pub use commit::changes_from_diff;

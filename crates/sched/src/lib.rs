@@ -13,7 +13,6 @@ mod solo;
 mod state;
 mod stride;
 
-pub use stride::{speculate_stride, STRIDE_TRANSACTIONS};
 mod versions;
 
 #[cfg(test)]
@@ -34,4 +33,5 @@ pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
 pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
+pub use stride::{execute_stride, Stride, StrideError, STRIDE_TRANSACTIONS};
 pub use versions::{Entry, Landed, Versions};

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -259,6 +260,7 @@ pub(crate) fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]
     }
 }
 
+#[derive(Default)]
 pub(crate) struct VectorState {
     pub(crate) accounts: HashMap<Address, Option<AccountInfo>>,
     storage: HashMap<(Address, [u64; 4]), U256>,
@@ -296,9 +298,57 @@ impl StateReader for VectorState {
     }
 }
 
+impl VectorState {
+    fn put(&mut self, diff: &evm::StateDiff) {
+        for address in &diff.destroyed {
+            self.accounts.insert(*address, None);
+            self.storage.retain(|(owner, _), _| owner != address);
+        }
+        for account in &diff.accounts {
+            self.accounts.insert(account.address, Some(account.info));
+            if account.storage_wiped {
+                self.storage.retain(|(owner, _), _| *owner != account.address);
+            }
+            self.storage.extend(account.storage.iter().map(|(slot, value)| ((account.address, slot.0), *value)));
+        }
+        self.codes.extend(diff.code.iter().map(|(hash, code)| (*hash, code.bytes().to_vec())));
+    }
+}
+
+struct Layered<S> {
+    base: S,
+    over: VectorState,
+    wiped: HashSet<Address>,
+}
+
+impl<S: StateReader> evm::Database for Layered<S> {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.over.account(address).unwrap_or_else(|| self.base.account(address).flatten())
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<evm::Bytecode> {
+        if *code_hash == KECCAK_EMPTY {
+            return Rc::new(evm::Bytecode::empty());
+        }
+        Rc::new(evm::Bytecode::new(&self.over.code(code_hash).or_else(|| self.base.code(code_hash)).unwrap()))
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        let beneath = || if self.wiped.contains(address) { None } else { self.base.storage(address, slot) };
+        self.over.storage(address, slot).or_else(beneath).unwrap_or(U256::ZERO)
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        self.over.block_hash(number).or_else(|| self.base.block_hash(number)).unwrap()
+    }
+
+    fn has_storage(&mut self, _address: &Address) -> bool {
+        false
+    }
+}
+
 pub(crate) fn shared_state(vector: &BlockVector) -> VectorState {
-    let mut state =
-        VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
+    let mut state = VectorState::default();
     let mut index: usize = 0;
     while index < vector.accounts.len() {
         let account = &vector.accounts[index];
@@ -3452,27 +3502,33 @@ fn strides_across_isthmus_match_both_single_block_executors() {
         let workers = [1, 2, 4, 8][run % 4];
         crew.base().clear();
         crew.base().set_ahead(run % 3 != 0);
-        let (mut specs, _) = {
+        let (done, report) = {
             let source = RefCell::new(JitterSource::new(&stage.state, 1 + next(1024) as u64));
-            crate::speculate_stride(&chain, &crew, &source, &blocks, &natives, workers).unwrap()
+            let mut carried = 0;
+            let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
+            let result = crate::execute_stride(&chain, &crew, &source, &blocks, &natives, workers, below, |db, index, diff| {
+                assert_eq!(index, carried);
+                carried += 1;
+                db.over.put(diff);
+                db.wiped.extend(&diff.destroyed);
+                db.wiped.extend(diff.accounts.iter().filter(|account| account.storage_wiped).map(|account| account.address));
+                if let Some(next) = blocks.get(index + 1) {
+                    db.over.hashes.insert(blocks[index].number, next.parent_hash);
+                }
+            });
+            let Ok(stride) = result else { panic!("stride {run}") };
+            assert_eq!(carried, blocks.len());
+            (stride.blocks, stride.report)
         };
-        if run % 2 == 1 {
-            specs.iter_mut().filter(|_| next(3) == 0).for_each(|spec| *spec = None);
-        }
-        made += specs.iter().flatten().count();
-        rerun -= specs.iter().filter(|spec| spec.is_none()).count() as i64;
-        let mut at = 0;
-        let mut reruns = 0;
-        for (i, block) in blocks.iter().enumerate() {
+        assert_eq!(done.len(), blocks.len());
+        made += report.settled as usize;
+        rerun += report.fallbacks as usize;
+        for ((i, block), (diff, pending)) in blocks.iter().enumerate().zip(done) {
             let db = crate::ReaderDb::new(&stage.state);
             let (expected, _) =
                 executor::execute_block(&chain, db, &natives[i], block).unwrap_or_else(|e| panic!("serial {i} {} {:?}", e.transaction_index, e.error));
             let (single, _) = crate::execute_block(&chain, &stage.state, &natives[i], &SharedNatives { natives: &natives[i] }, block, workers)
                 .unwrap_or_else(|e| panic!("single {i} {} {:?}", e.transaction_index, e.error));
-            let end = at + block.transactions.len();
-            let (diff, pending, _) = executor::settle_block(&chain, crate::ReaderDb::new(&stage.state), &natives[i], block, &mut specs[at..end], &mut reruns)
-                .unwrap_or_else(|e| panic!("stride {i} {} {:?}", e.transaction_index, e.error));
-            at = end;
             let many = pending.finish(diff);
             for result in [&many, &single] {
                 assert_eq!(expected.receipts_root, result.receipts_root);
@@ -3494,26 +3550,10 @@ fn strides_across_isthmus_match_both_single_block_executors() {
             if let Some(next) = blocks.get(i + 1) {
                 stage.state.hashes.insert(block.number, next.parent_hash);
             }
-            for address in expected.state.destroyed {
-                stage.state.accounts.insert(address, None);
-                stage.state.storage.retain(|(a, _), _| a != &address);
-            }
-            for account in expected.state.accounts {
-                stage.state.accounts.insert(account.address, Some(account.info));
-                if account.storage_wiped {
-                    stage.state.storage.retain(|(a, _), _| a != &account.address);
-                }
-                for (slot, value) in account.storage {
-                    stage.state.storage.insert((account.address, slot.0), value);
-                }
-            }
-            for (hash, code) in expected.state.code {
-                stage.state.codes.insert(hash, code.bytes().to_vec());
-            }
+            stage.state.put(&expected.state);
         }
-        rerun += reruns as i64;
     }
-    assert!(made > 1000 && rerun < made as i64 / 20, "{made} runs, {rerun} not used");
+    assert!(made > 1000 && rerun < made / 20, "{made} settled, {rerun} of them run again in order");
 }
 
 #[test]

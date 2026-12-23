@@ -6,6 +6,7 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::B256;
 use node::Backing;
+use sched::StateReader;
 use u256::U256;
 
 pub struct CoilBacking<'a> {
@@ -111,5 +112,25 @@ impl<'a> Backing for CoilBacking<'a> {
                 [0u8; 32]
             }
         }
+    }
+}
+
+pub struct Beneath<T>(pub T);
+
+impl<T: StateReader> Backing for Beneath<T> {
+    fn account(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.0.account(address).flatten()
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        self.0.storage(address, slot).unwrap_or(U256::ZERO)
+    }
+
+    fn code(&mut self, hash: &B256) -> Vec<u8> {
+        self.0.code(hash).unwrap_or_default()
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        self.0.block_hash(number).unwrap_or([0; 32])
     }
 }

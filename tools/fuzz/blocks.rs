@@ -367,27 +367,33 @@ fn check_stride(scene: &Scene, workers: usize, salt: u8) {
     parked.set_ahead(salt & 1 != 0);
     let crew = sched::Crew::new(parked);
     let source = RefCell::new(Delayed { state: &scene.state, clock: 0, due: HashMap::default(), salt });
-    let (mut guesses, _) = sched::speculate_stride(config, &crew, &source, &blocks, &natives, workers).unwrap();
+    let below = node::Overlay::new(follow::Beneath(crew.base().settled(&source)));
+    let stride = sched::execute_stride(config, &crew, &source, &blocks, &natives, workers, below, |overlay, index, diff| {
+        overlay.apply(diff);
+        overlay.set_block_hash(blocks[index].number, &blocks[1].parent_hash);
+    });
     let mut state = scene.state.clone();
-    let mut at = 0;
-    let mut reruns = 0;
-    for (block, native) in blocks.iter().zip(&natives) {
-        let end = at + block.transactions.len();
-        let serial = executor::execute_block(config, sched::ReaderDb::new(&state), native, block);
-        let stride = executor::settle_block(config, sched::ReaderDb::new(&state), native, block, &mut guesses[at..end], &mut reruns);
-        let diff = match (serial, stride) {
-            (Ok((expected, _)), Ok((state, pending, _))) => {
-                let result = pending.finish(state);
-                assert_eq!(expected.blob_gas_used, result.blob_gas_used);
-                assert_eq!(describe(&expected), describe(&result), "stride differs at {}", block.number);
-                expected.state
-            }
-            (Err(a), Err(b)) => {
-                assert_eq!((a.transaction_index, a.error), (b.transaction_index, b.error));
+    let (mut done, refused) = match stride {
+        Ok(stride) => (stride.blocks.into_iter(), None),
+        Err(sched::StrideError::Block { index, error }) => (Vec::new().into_iter(), Some((index, error.transaction_index, error.error))),
+        Err(sched::StrideError::Shape) => panic!("a stride of two blocks was refused"),
+    };
+    for (index, (block, native)) in blocks.iter().zip(&natives).enumerate() {
+        let expected = match executor::execute_block(config, sched::ReaderDb::new(&state), native, block) {
+            Ok((expected, _)) => expected,
+            Err(error) => {
+                assert_eq!(refused, Some((index, error.transaction_index, error.error)));
                 return;
             }
-            _ => panic!("only one executor rejected block {}", block.number),
         };
+        if let Some((diff, pending)) = done.next() {
+            let result = pending.finish(diff);
+            assert_eq!(expected.blob_gas_used, result.blob_gas_used);
+            assert_eq!(describe(&expected), describe(&result), "stride differs at {}", block.number);
+        } else {
+            assert!(refused.is_some_and(|(at, _, _)| at > index), "only one executor rejected block {}", block.number);
+        }
+        let diff = expected.state;
         for address in diff.destroyed {
             state.accounts.remove(&address);
             state.slots.retain(|(owner, _), _| owner != &address);
@@ -404,7 +410,6 @@ fn check_stride(scene: &Scene, workers: usize, salt: u8) {
         for (hash, code) in diff.code {
             state.codes.insert(hash, code.bytes().to_vec());
         }
-        at = end;
     }
 }
 

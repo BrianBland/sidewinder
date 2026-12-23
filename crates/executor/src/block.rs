@@ -287,6 +287,18 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         Ok(executor)
     }
 
+    pub fn defer_receipts(&mut self) {
+        assert!(self.gas_used == 0);
+        self.deferred = Some(Vec::new());
+    }
+
+    pub fn finish_deferred(mut self) -> (StateDiff, PendingReceipts, D) {
+        let outcomes = self.deferred.take().unwrap_or_default();
+        let blob_gas_used = self.blob_gas_used();
+        let (state, progress, db) = self.finish_delta();
+        (state, PendingReceipts { outcomes, progress, blob_gas_used, root: None }, db)
+    }
+
     pub fn gas_used(&self) -> u64 {
         self.gas_used
     }
@@ -383,6 +395,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     fn ferry(&mut self, raw: &[u8], sender: &Address, prepared: Option<&Prepared>, changes: Option<&mut Changes>) -> bool {
+        if self.deferred.is_some() {
+            return false;
+        }
         let gas_limit = self.context.block.gas_limit;
         let (gas_left, da_left) = (gas_limit - self.gas_used, gas_limit.saturating_sub(self.da_footprint_used));
         let Some(ferried) = self.lane.ferry(&mut self.journal, &self.context, self.natives, gas_left, da_left, raw, sender, prepared) else {
@@ -615,35 +630,6 @@ impl PendingReceipts {
             state,
         }
     }
-}
-
-pub fn settle_block<D: Database, N: NativeSet>(
-    config: &ChainConfig,
-    db: D,
-    natives: &N,
-    block: &BlockInput,
-    speculations: &mut [Option<Speculation>],
-    fallbacks: &mut u32,
-) -> Result<(StateDiff, PendingReceipts, D), BlockError> {
-    assert_eq!(block.transactions.len(), speculations.len());
-    let l1_info = l1_info_from_first_transaction(block.transactions);
-    let mut executor = BlockExecutor::new(config, db, natives, block, l1_info).map_err(|error| BlockError { transaction_index: 0, error })?;
-    executor.deferred = Some(Vec::with_capacity(block.transactions.len()));
-    for (index, raw) in block.transactions.iter().enumerate() {
-        if let Some(speculation) = speculations[index].take() {
-            if executor.commit(speculation) {
-                continue;
-            }
-        }
-        *fallbacks += 1;
-        if let Err(error) = executor.perform(raw, block.senders.get(index).as_ref(), None, None) {
-            return Err(BlockError { transaction_index: index, error });
-        }
-    }
-    let outcomes = executor.deferred.take().unwrap();
-    let blob_gas_used = executor.blob_gas_used();
-    let (state, progress, db) = executor.finish_delta();
-    Ok((state, PendingReceipts { outcomes, progress, blob_gas_used, root: None }, db))
 }
 
 pub fn execute_block<D: Database, N: NativeSet>(

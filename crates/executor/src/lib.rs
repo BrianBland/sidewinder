@@ -15,7 +15,7 @@ mod tests;
 mod vectors;
 
 pub use block::{
-    block_context, execute_block, settle_block, PendingReceipts, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
+    block_context, execute_block, PendingReceipts, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
 pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
