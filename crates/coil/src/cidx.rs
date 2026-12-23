@@ -1,17 +1,21 @@
 use crate::codec::{checksum, get_u64, put_u64};
 use crate::io::{CORRUPT_CODE, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
-use sysraw::Mapping;
 
 pub const INDEX_MAGIC: u64 = 0x3158_4449_4c49_4f43;
 pub const HEADER: usize = 64;
 pub const ENTRY: usize = 16;
 pub const MIN_SLOTS: u64 = 1024;
 const CHUNK_SLOTS: usize = 1 << 16;
+const WINDOW_SLOTS: usize = 32;
+
+struct Window {
+    base: Option<u64>,
+    bytes: [u8; WINDOW_SLOTS * ENTRY],
+}
 
 pub struct IndexFile {
     fd: i32,
-    map: Option<Mapping>,
     pub first: u64,
     pub covered: u64,
     pub slots: u64,
@@ -21,7 +25,6 @@ pub struct IndexFile {
 
 impl Drop for IndexFile {
     fn drop(&mut self) {
-        self.map = None;
         let _ = sys::file::close(self.fd);
     }
 }
@@ -63,7 +66,7 @@ impl IndexFile {
                 return Err(Error::Io(errno.0));
             }
         };
-        let mut index = IndexFile { fd, map: None, first: 0, covered: 0, slots: 0, count: 0, writable };
+        let mut index = IndexFile { fd, first: 0, covered: 0, slots: 0, count: 0, writable };
         let mut head = [0u8; HEADER];
         let got = read_full(fd, head.as_mut_slice(), 0)?;
         let size = io(sysraw::file::size(fd))?;
@@ -78,12 +81,10 @@ impl IndexFile {
         index.covered = get_u64(head.as_slice(), 16);
         index.slots = slots;
         index.count = get_u64(head.as_slice(), 32);
-        index.map = Some(io(Mapping::read_file(fd, 0, size as usize))?);
         Ok(Some(index))
     }
 
     pub fn clear(&mut self) {
-        self.map = None;
         self.slots = 0;
         self.count = 0;
     }
@@ -92,15 +93,23 @@ impl IndexFile {
         self.slots != 0
     }
 
-    pub fn entry(&self, slot: u64) -> (u64, u64) {
-        match &self.map {
-            Some(map) => {
-                let bytes = unsafe { map.as_slice() };
-                let at = HEADER + slot as usize * ENTRY;
-                (get_u64(bytes, at), get_u64(bytes, at + 8))
+    fn vacant(&self, tag: u64, seen: &mut Window) -> Result<u64, Error> {
+        let mask = self.slots - 1;
+        let mut slot = tag & mask;
+        for _ in 0..self.slots {
+            let base = slot & !(WINDOW_SLOTS as u64 - 1);
+            if seen.base != Some(base) {
+                if read_full(self.fd, seen.bytes.as_mut_slice(), HEADER as u64 + base * ENTRY as u64)? != WINDOW_SLOTS * ENTRY {
+                    return Err(Error::Corrupt(CORRUPT_CODE));
+                }
+                seen.base = Some(base);
             }
-            None => (0, 0),
+            if get_u64(seen.bytes.as_slice(), (slot - base) as usize * ENTRY) == 0 {
+                return Ok(slot);
+            }
+            slot = (slot + 1) & mask;
         }
+        Err(Error::Corrupt(CORRUPT_CODE))
     }
 
     pub fn each<F: FnMut(u64, u64)>(&self, mut visit: F) -> Result<(), Error> {
@@ -130,14 +139,7 @@ impl IndexFile {
     fn rewrite(&mut self, first: u64, entries: &[(u64, u64)], keep: bool) -> Result<(), Error> {
         let mut table: Vec<(u64, u64)> = Vec::new();
         if keep {
-            let mut slot = 0u64;
-            while slot < self.slots {
-                let entry = self.entry(slot);
-                if entry.0 != 0 {
-                    table.push(entry);
-                }
-                slot += 1;
-            }
+            self.each(|tag, offset| table.push((tag, offset)))?;
         }
         table.extend_from_slice(entries);
         let slots = slots_for(table.len() as u64);
@@ -155,7 +157,6 @@ impl IndexFile {
             put_u64(bytes.as_mut_slice(), HEADER + slot as usize * ENTRY + 8, offset);
             index += 1;
         }
-        self.map = None;
         io(sys::file::ftruncate(self.fd, 0))?;
         write_all(self.fd, &bytes[HEADER..bytes.len()], HEADER as u64)?;
         io(sys::file::fsync(self.fd))?;
@@ -163,7 +164,6 @@ impl IndexFile {
         self.covered = first;
         self.slots = slots;
         self.count = table.len() as u64;
-        self.map = Some(io(Mapping::read_file(self.fd, 0, bytes.len()))?);
         Ok(())
     }
 
@@ -176,18 +176,16 @@ impl IndexFile {
         } else if (self.count + entries.len() as u64) * 2 + 2 > self.slots {
             self.rewrite(first, entries, true)?;
         } else if entries.len() > 0 {
-            let mask = self.slots - 1;
+            let mut seen = Window { base: None, bytes: [0u8; WINDOW_SLOTS * ENTRY] };
             let mut index = 0usize;
             while index < entries.len() {
                 let (tag, offset) = entries[index];
-                let mut slot = tag & mask;
-                while self.entry(slot).0 != 0 {
-                    slot = (slot + 1) & mask;
-                }
+                let slot = self.vacant(tag, &mut seen)?;
                 let mut pair = [0u8; ENTRY];
                 put_u64(pair.as_mut_slice(), 0, tag);
                 put_u64(pair.as_mut_slice(), 8, offset);
                 write_all(self.fd, pair.as_slice(), HEADER as u64 + slot * ENTRY as u64)?;
+                seen.bytes[(slot % WINDOW_SLOTS as u64) as usize * ENTRY..][..ENTRY].copy_from_slice(pair.as_slice());
                 index += 1;
             }
             self.count += entries.len() as u64;
