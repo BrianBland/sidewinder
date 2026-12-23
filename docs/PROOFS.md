@@ -2,15 +2,32 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 74 of 81 crates
+## Memory safety: proved, for 75 of 82 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour in the portable build, whatever input it is given. Eight of the proved crates also hold code for one processor family that the verifier never reads (see the last section). One of them is `evm`.
 - That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
 - Seven crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine and the part of the JIT that runs compiled code, so the proofs do not cover how state is stored, nor anything the JIT's machine code does.
-- `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`). `Lib.antt` holds the only `requires` and `ensures` clauses in the repository.
+- `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`).
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
-## Functional correctness: nothing is proved
-No theorem says that a crate computes the right answer: not that the interpreter follows the EVM specification, not that keccak is keccak. That rests on tests against outside references (docs/ARCHITECTURE.md, Correctness).
+## Functional correctness: begun
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 182 of 7,370 functions have a contract.
+
+| code | proved | against | not covered |
+|---|---|---|---|
+| `rlp`: encoders and lengths | append exactly the encoding, and give its length | Yellow Paper, appendix B | |
+| `rlp`: decoders, list cursor | accept an item exactly when its canonical encoding starts there; the scalars and strings that fit, exactly; walk over exactly the items of a list | the same | which error is given; a list accepted by `decode_exact` has a right frame, its items are checked when they are read |
+| `hex` | two lowercase digits for each byte; accepts exactly pairs of digits after an optional `0x`, and gives back what was encoded | base 16 | the three functions for quantities; which error is given |
+| `page`: a page of the state store | is a sorted map: search finds the key or its place, insert, replace and remove change that key and no other, and are refused exactly when there is no room | docs/STORE.md | a page whose entries are not laid out as the format says: `verify` does not look at that, and reading such a page may stop the process |
+| `page`: checksums | are the two of the format; `verify` accepts exactly the pages with a right header and sum, and a sealed page is one | docs/STORE.md | how well a checksum finds damage |
+| `chainspec`: base fee, `extraData` | the next base fee with Holocene's and Jovian's parameters, the footprint and the minimum; exact below 2^64, above it the low 64 bits | EIP-1559, OP Stack specification | |
+| `chainspec`: forks | their order, what each brings, and from which timestamp | the table in the specification, which is written by hand | `fork_at` and helpers |
+| `chainspec`: Denim's schedule | first block, times of blocks, calldata of BaseTime | vectors of Base | |
+| `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits | OP Stack specification | the length that FastLZ gives, on which the fee since Fjord depends |
+| `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
+
+The contracts were tried before they were trusted: 92 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
+
+Everything else rests on tests against outside references (docs/ARCHITECTURE.md, Correctness). No theorem says yet that the interpreter follows the EVM specification, that keccak is keccak, or that parallel execution equals serial execution.
 
 ## The binary that runs is not the binary that is proved
 - The node is built by rustc from the same sources, with `target-cpu=native`. The verifier reads the source, not the machine code, and rustc is trusted. Release builds do not check arithmetic overflow, so what would stop the proved build wraps in the running one; the unit tests, the EEST run and the fuzzers are built with the checks on.
