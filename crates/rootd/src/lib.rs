@@ -5,6 +5,7 @@ pub mod pool;
 mod spill;
 pub mod state;
 pub mod stream;
+pub mod strip;
 pub mod subtrie;
 pub mod table;
 

@@ -1,5 +1,6 @@
 use crate::cell::{CellHasher, CellRef};
 use crate::memo::{Leaf, LeafValue, MemoKey};
+use crate::strip::Strip;
 use crate::subtrie::{combine, prefix_end, prefix_start, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::changes::SlotChange;
 use coil::frontier::TrieRead;
@@ -13,42 +14,120 @@ use u256::U256;
 
 const HASH_LANES: usize = 64;
 
-#[derive(Clone, Copy)]
-pub enum Reads<'a> {
-    Store(&'a StoreRead<'a>),
-    Nothing,
+pub struct SlotMerge<'a> {
+    strip: &'a mut Strip<U256>,
+    slots: &'a [SlotChange],
+    before: u64,
 }
 
-impl<'a> Reads<'a> {
-    pub fn storage(&self, account: &[u8; 32], prefix: usize, depth: usize, out: &mut Vec<Leaf<U256>>) -> Result<(), Miss> {
-        match self {
-            Reads::Store(store) => {
-                let end = prefix_end(prefix, depth);
-                store.scan_storage(account, &prefix_start(prefix, depth), end.as_ref(), |key, value| {
-                    out.push(Leaf::fresh(*key, value));
-                    true
-                })
-            }
-            Reads::Nothing => Err(Miss::Need(0)),
+impl<'a> SlotMerge<'a> {
+    pub fn new(strip: &'a mut Strip<U256>, slots: &'a [SlotChange]) -> SlotMerge<'a> {
+        SlotMerge { strip, slots, before: 0 }
+    }
+
+    fn set(&mut self, slot: &SlotChange) {
+        if !slot.value.is_zero() {
+            self.strip.push(&slot.slot_key, slot.value);
         }
     }
 
-    pub fn accounts(&self, prefix: usize, depth: usize, out: &mut Vec<Leaf<AccountValue>>) -> Result<(), Miss> {
-        match self {
-            Reads::Store(store) => {
-                let end = prefix_end(prefix, depth);
-                store.scan_accounts(&prefix_start(prefix, depth), end.as_ref(), |key, value| {
-                    out.push(Leaf::fresh(*key, *value));
-                    true
-                })
+    pub fn leaf(&mut self, key: &[u8; 32], value: U256) {
+        self.before += 1;
+        while let Some((slot, rest)) = self.slots.split_first() {
+            let order = slot.slot_key.cmp(key);
+            if order == Ordering::Greater {
+                break;
             }
-            Reads::Nothing => Err(Miss::Need(0)),
+            self.set(slot);
+            self.slots = rest;
+            if order == Ordering::Equal {
+                return;
+            }
+        }
+        self.strip.push(key, value);
+    }
+
+    pub fn finish(mut self, depth: usize) -> (u64, u64) {
+        for slot in self.slots.iter() {
+            self.set(slot);
+        }
+        (self.before, self.strip.close(depth) as u64)
+    }
+}
+
+pub struct AccountMerge<'a> {
+    strip: &'a mut Strip<AccountValue>,
+    overlay: &'a mut [AccountOverlay],
+    next: usize,
+    before: u64,
+}
+
+impl<'a> AccountMerge<'a> {
+    pub fn new(strip: &'a mut Strip<AccountValue>, overlay: &'a mut [AccountOverlay]) -> AccountMerge<'a> {
+        AccountMerge { strip, overlay, next: 0, before: 0 }
+    }
+
+    fn set(&mut self, old: Option<&AccountValue>) {
+        let entry = &mut self.overlay[self.next];
+        self.next += 1;
+        if let Some(value) = resolve(entry, old) {
+            self.strip.push(&entry.key, value);
         }
     }
+
+    pub fn leaf(&mut self, key: &[u8; 32], value: &AccountValue) {
+        self.before += 1;
+        while self.next < self.overlay.len() {
+            match self.overlay[self.next].key.cmp(key) {
+                Ordering::Greater => break,
+                Ordering::Less => self.set(None),
+                Ordering::Equal => {
+                    self.set(Some(value));
+                    return;
+                }
+            }
+        }
+        self.strip.push(key, *value);
+    }
+
+    pub fn finish(mut self, depth: usize) -> (u64, u64) {
+        while self.next < self.overlay.len() {
+            self.set(None);
+        }
+        (self.before, self.strip.close(depth) as u64)
+    }
+}
+
+fn lay_storage(strip: &mut Strip<U256>, reads: &StoreRead, account: &[u8; 32], prefix: usize, depth: usize, slots: &[SlotChange]) -> Result<(u64, u64), Miss> {
+    let mut merge = SlotMerge::new(strip, slots);
+    let scanned = reads.scan_storage(account, &prefix_start(prefix, depth), prefix_end(prefix, depth).as_ref(), |key, value| {
+        merge.leaf(key, value);
+        true
+    });
+    if let Err(miss) = scanned {
+        strip.drop_open();
+        return Err(miss);
+    }
+    Ok(merge.finish(depth))
+}
+
+fn lay_accounts(strip: &mut Strip<AccountValue>, reads: &StoreRead, prefix: usize, depth: usize, overlay: &mut [AccountOverlay]) -> Result<(u64, u64), Miss> {
+    let mut merge = AccountMerge::new(strip, overlay);
+    let scanned = reads.scan_accounts(&prefix_start(prefix, depth), prefix_end(prefix, depth).as_ref(), |key, value| {
+        merge.leaf(key, value);
+        true
+    });
+    if let Err(miss) = scanned {
+        strip.drop_open();
+        return Err(miss);
+    }
+    Ok(merge.finish(depth))
 }
 
 pub struct Lane {
     pub cells: CellHasher,
+    pub slots: Strip<U256>,
+    pub accounts: Strip<AccountValue>,
     scratch: Vec<u8>,
     nodes: Vec<u8>,
     jobs: Vec<(usize, usize, u8, usize, usize)>,
@@ -57,7 +136,15 @@ pub struct Lane {
 
 impl Lane {
     pub fn new() -> Lane {
-        Lane { cells: CellHasher::new(), scratch: Vec::new(), nodes: Vec::new(), jobs: Vec::new(), refs: Vec::new() }
+        Lane { cells: CellHasher::new(), slots: Strip::new(), accounts: Strip::new(), scratch: Vec::new(), nodes: Vec::new(), jobs: Vec::new(), refs: Vec::new() }
+    }
+
+    pub fn leaves_hashed(&self) -> u64 {
+        self.cells.leaves_hashed + self.slots.leaves_hashed + self.accounts.leaves_hashed
+    }
+
+    pub fn nodes_hashed(&self) -> u64 {
+        self.cells.nodes_hashed + self.slots.nodes_hashed + self.accounts.nodes_hashed
     }
 
     pub fn fold_cell<V: LeafValue>(&mut self, leaves: Vec<Leaf<V>>, depth: usize) -> (Vec<Leaf<V>>, CellRef, u64) {
@@ -270,6 +357,7 @@ pub struct SlotWork<V: LeafValue> {
     pub key: MemoKey,
     pub old: Vec<Leaf<V>>,
     pub scan: bool,
+    pub keep: bool,
     pub low: usize,
     pub high: usize,
 }
@@ -637,71 +725,73 @@ fn finish_climbs<V: LeafValue>(climbs: Vec<Climb>, dones: &mut [TrieDone<V>], li
     }
 }
 
-pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &Reads, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Vec<(usize, Done)> {
+#[derive(Clone, Copy)]
+enum Laid {
+    Cell(usize),
+    Range(usize),
+}
+
+pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreRead, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Vec<(usize, Done)> {
     let count = high - low;
     let mut dones: Vec<TrieDone<U256>> = Vec::with_capacity(count);
     let mut cells: Vec<Vec<Leaf<U256>>> = Vec::new();
     let mut depths: Vec<usize> = Vec::new();
-    let mut owners: Vec<(usize, usize)> = Vec::new();
-    let mut buffer: Vec<Leaf<U256>> = Vec::new();
-    let mut task = 0usize;
-    while task < count {
-        let job = &work[low + task];
+    let mut laid: Vec<(usize, &SlotWork<U256>, Laid)> = Vec::new();
+    lane.slots.clear();
+    for (task, job) in work[low..high].iter().enumerate() {
         let mut done = TrieDone::new();
-        let first = cells.len();
-        let mut item = 0usize;
-        while item < job.items.len() {
-            let slot = &job.items[item];
-            item += 1;
-            buffer.clear();
-            if slot.scan {
-                if let Err(miss) = reads.storage(&job.account, slot.prefix, job.depth, &mut buffer) {
-                    done.miss = Some(miss);
-                    break;
+        for item in job.items.iter() {
+            let changes = &slots[item.low..item.high];
+            let (before, after) = if item.scan {
+                laid.push((task, item, Laid::Range(lane.slots.ranges())));
+                match lay_storage(&mut lane.slots, reads, &job.account, item.prefix, job.depth, changes) {
+                    Ok((before, after)) => {
+                        done.scanned += before;
+                        (before, after)
+                    }
+                    Err(miss) => {
+                        done.miss = Some(miss);
+                        break;
+                    }
                 }
-                done.scanned += buffer.len() as u64;
-            }
-            let old = if slot.scan { buffer.as_slice() } else { slot.old.as_slice() };
-            done.before += old.len() as u64;
-            let fresh = merge_storage(old, slots, slot.low, slot.high);
-            done.after += fresh.len() as u64;
-            cells.push(fresh);
-            depths.push(job.depth);
-            owners.push((task, slot.prefix));
-        }
-        if done.miss.is_some() {
-            cells.truncate(first);
-            depths.truncate(first);
-            owners.truncate(first);
+            } else {
+                let fresh = merge_storage(item.old.as_slice(), changes, 0, changes.len());
+                let sizes = (item.old.len() as u64, fresh.len() as u64);
+                laid.push((task, item, Laid::Cell(cells.len())));
+                cells.push(fresh);
+                depths.push(job.depth);
+                sizes
+            };
+            done.before += before;
+            done.after += after;
         }
         dones.push(done);
-        task += 1;
     }
-    let leaves_before = lane.cells.leaves_hashed;
-    let nodes_before = lane.cells.nodes_hashed;
+    let leaves_before = lane.leaves_hashed();
+    let nodes_before = lane.nodes_hashed();
     lane.cells.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut lane.refs);
+    lane.slots.hash();
     let mut writes: Vec<Vec<Write>> = Vec::with_capacity(count);
-    let mut index = 0usize;
-    while index < count {
-        writes.push(Vec::new());
-        index += 1;
-    }
-    index = 0;
-    for fresh in cells.into_iter() {
-        let (owner, prefix) = owners[index];
-        let cell = lane.refs[index];
+    writes.resize_with(count, Vec::new);
+    for (owner, item, place) in laid.into_iter() {
+        if dones[owner].miss.is_some() {
+            continue;
+        }
+        let (cell, fresh) = match place {
+            Laid::Cell(at) => (lane.refs[at], std::mem::take(&mut cells[at])),
+            Laid::Range(at) => (lane.slots.root(at), if item.keep { lane.slots.leaves(at) } else { Vec::new() }),
+        };
         let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        writes[owner].push(Write { level: work[low + owner].depth, index: prefix, tag, bytes });
+        writes[owner].push(Write { level: work[low + owner].depth, index: item.prefix, tag, bytes });
         dones[owner].fresh.push(fresh);
-        index += 1;
     }
     let mut credit = 0usize;
     while credit < count && dones[credit].miss.is_some() {
         credit += 1;
     }
     if credit < count {
-        dones[credit].hashed += lane.cells.leaves_hashed - leaves_before;
-        dones[credit].cell_nodes += lane.cells.nodes_hashed - nodes_before;
+        dones[credit].hashed += lane.leaves_hashed() - leaves_before;
+        dones[credit].cell_nodes += lane.nodes_hashed() - nodes_before;
     }
     let mut climbs: Vec<Climb> = Vec::new();
     let mut live: Vec<usize> = Vec::new();
@@ -723,40 +813,52 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &Reads,
     out
 }
 
-pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &Reads, depth: usize, top: usize, work: &AccountWork) -> TrieDone<AccountValue> {
+pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, depth: usize, top: usize, work: &AccountWork) -> TrieDone<AccountValue> {
     let mut done = TrieDone::new();
     let mut overlay = work.overlay.clone();
-    let mut cells: Vec<Vec<Leaf<AccountValue>>> = Vec::with_capacity(work.items.len());
-    let mut depths: Vec<usize> = Vec::with_capacity(work.items.len());
-    let mut buffer: Vec<Leaf<AccountValue>> = Vec::new();
-    for slot in work.items.iter() {
-        buffer.clear();
-        if slot.scan {
-            if let Err(miss) = reads.accounts(slot.prefix, depth, &mut buffer) {
-                done.miss = Some(miss);
-                done.overlay = overlay;
-                return done;
+    let mut cells: Vec<Vec<Leaf<AccountValue>>> = Vec::new();
+    let mut laid: Vec<Laid> = Vec::with_capacity(work.items.len());
+    lane.accounts.clear();
+    for item in work.items.iter() {
+        let (before, after) = if item.scan {
+            laid.push(Laid::Range(lane.accounts.ranges()));
+            match lay_accounts(&mut lane.accounts, reads, item.prefix, depth, &mut overlay[item.low..item.high]) {
+                Ok((before, after)) => {
+                    done.scanned += before;
+                    (before, after)
+                }
+                Err(miss) => {
+                    done.miss = Some(miss);
+                    done.overlay = overlay;
+                    return done;
+                }
             }
-            done.scanned += buffer.len() as u64;
-        }
-        let old = if slot.scan { buffer.as_slice() } else { slot.old.as_slice() };
-        done.before += old.len() as u64;
-        let fresh = merge_accounts(old, overlay.as_mut_slice(), slot.low, slot.high);
-        done.after += fresh.len() as u64;
-        cells.push(fresh);
-        depths.push(depth);
+        } else {
+            let fresh = merge_accounts(item.old.as_slice(), overlay.as_mut_slice(), item.low, item.high);
+            let sizes = (item.old.len() as u64, fresh.len() as u64);
+            laid.push(Laid::Cell(cells.len()));
+            cells.push(fresh);
+            sizes
+        };
+        done.before += before;
+        done.after += after;
     }
     done.overlay = overlay;
-    let leaves_before = lane.cells.leaves_hashed;
-    let nodes_before = lane.cells.nodes_hashed;
+    let leaves_before = lane.leaves_hashed();
+    let nodes_before = lane.nodes_hashed();
+    let depths = vec![depth; cells.len()];
     lane.cells.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut lane.refs);
-    done.hashed += lane.cells.leaves_hashed - leaves_before;
-    done.cell_nodes += lane.cells.nodes_hashed - nodes_before;
-    let mut writes: Vec<Write> = Vec::with_capacity(cells.len());
-    for (index, fresh) in cells.into_iter().enumerate() {
-        let cell = lane.refs[index];
+    lane.accounts.hash();
+    done.hashed += lane.leaves_hashed() - leaves_before;
+    done.cell_nodes += lane.nodes_hashed() - nodes_before;
+    let mut writes: Vec<Write> = Vec::with_capacity(laid.len());
+    for (item, place) in work.items.iter().zip(laid.into_iter()) {
+        let (cell, fresh) = match place {
+            Laid::Cell(at) => (lane.refs[at], std::mem::take(&mut cells[at])),
+            Laid::Range(at) => (lane.accounts.root(at), if item.keep { lane.accounts.leaves(at) } else { Vec::new() }),
+        };
         let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        writes.push(Write { level: depth, index: work.items[index].prefix, tag, bytes });
+        writes.push(Write { level: depth, index: item.prefix, tag, bytes });
         done.fresh.push(fresh);
     }
     let mut climbs = vec![Climb::cells(Some(reader), depth, top, writes)];
@@ -826,7 +928,7 @@ pub enum Done {
     Accounts(TrieDone<AccountValue>),
 }
 
-fn run_one(lane: &mut Lane, reads: &Reads, batch: &Batch, at: usize, out: &mut Vec<(usize, Done)>) {
+fn run_one(lane: &mut Lane, reads: &StoreRead, batch: &Batch, at: usize, out: &mut Vec<(usize, Done)>) {
     match batch {
         Batch::Storage { readers, slots, work, packs } => {
             let (low, high) = packs[at];
@@ -843,7 +945,7 @@ fn batch_len(batch: &Batch) -> usize {
     }
 }
 
-pub fn drain(lane: &mut Lane, reads: &Reads, batch: &Batch, next: &AtomicUsize) -> Vec<(usize, Done)> {
+pub fn drain(lane: &mut Lane, reads: &StoreRead, batch: &Batch, next: &AtomicUsize) -> Vec<(usize, Done)> {
     let mut out: Vec<(usize, Done)> = Vec::new();
     let total = batch_len(batch);
     loop {

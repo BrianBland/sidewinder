@@ -70,6 +70,11 @@ pub fn prefix_end(prefix: usize, depth: usize) -> Option<[u8; 32]> {
     Some(prefix_start(prefix + 1, depth))
 }
 
+pub fn small_id(account: &[u8; 32]) -> u64 {
+    let [first, _, _, _] = account.as_chunks::<8>().0 else { return 0 };
+    u64::from_be_bytes(*first)
+}
+
 pub fn encode_account_leaf(out: &mut Vec<u8>, value: &AccountValue) {
     let balance = value.balance.to_be_bytes();
     let payload = rlp::encoded_len_u64(value.nonce) + rlp::encoded_len_be_trimmed(balance.as_slice()) + 33 + 33;

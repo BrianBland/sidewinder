@@ -1,4 +1,5 @@
-use crate::lanes::{drain, Batch, Done, Lane, Reads};
+use crate::lanes::{drain, Batch, Done, Lane};
+use coil::view::StoreRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -10,7 +11,7 @@ const SPIN: u32 = 1 << 12;
 const PRIMED_SPIN: u32 = 1 << 16;
 
 struct Job<'a> {
-    reads: &'a Reads<'a>,
+    reads: &'a StoreRead<'a>,
     batch: &'a Batch<'a>,
     next: &'a AtomicUsize,
 }
@@ -171,7 +172,7 @@ impl Pool {
         self.notify();
     }
 
-    pub fn run(&mut self, lane: &mut Lane, reads: &Reads, batch: &Batch) -> Option<Vec<(usize, Done)>> {
+    pub fn run(&mut self, lane: &mut Lane, reads: &StoreRead, batch: &Batch) -> Option<Vec<(usize, Done)>> {
         let next = AtomicUsize::new(0);
         let job = Job { reads, batch, next: &next };
         self.epoch += 1;

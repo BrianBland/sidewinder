@@ -1,6 +1,7 @@
 use crate::memo::{shared_nibbles, Leaf, LeafValue};
+use crate::strip::{encode_node, ROW};
 use keccak::keccak256_batch;
-use trie::{encode_branch, encode_extension, encode_leaf, Nibbles, NodeRef};
+use trie::{encode_branch, encode_extension, NodeRef};
 
 const KIND_LEAF: u8 = 0;
 const KIND_BRANCH: u8 = 1;
@@ -42,7 +43,6 @@ pub struct CellHasher {
     leaf_jobs: Vec<u32>,
     roots: Vec<(Child, bool)>,
     dirty: Vec<u32>,
-    value: Vec<u8>,
     pending: Vec<u32>,
     pub leaves_hashed: u64,
     pub nodes_hashed: u64,
@@ -70,7 +70,6 @@ impl CellHasher {
             leaf_jobs: Vec::new(),
             roots: Vec::new(),
             dirty: Vec::new(),
-            value: Vec::new(),
             pending: Vec::new(),
             leaves_hashed: 0,
             nodes_hashed: 0,
@@ -102,15 +101,11 @@ impl CellHasher {
         if leaves[at].hang as usize == hang {
             return Child::Ready(leaves[at].node);
         }
-        let path = match Nibbles::from_key(leaves[at].key.as_slice()) {
-            Some(path) => path,
-            None => Nibbles::new(),
-        };
-        self.value.clear();
-        leaves[at].value.encode(&mut self.value);
+        let mut row = [0u8; ROW];
+        let (low, high) = encode_node(&mut row, &leaves[at].key, hang, &leaves[at].value);
         let start = self.nodes.len();
-        encode_leaf(&mut self.nodes, &path.as_slice()[hang..], self.value.as_slice());
-        let len = self.nodes.len() - start;
+        self.nodes.extend_from_slice(&row[low..high]);
+        let len = high - low;
         if len < 32 {
             let node = NodeRef::of_node(&self.nodes[start..]);
             self.nodes.truncate(start);

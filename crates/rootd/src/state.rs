@@ -1,9 +1,9 @@
 use crate::subtrie::{
     combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, prefix_end, prefix_of, prefix_start, root_of,
-    root_of_ref, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
+    root_of_ref, small_id, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
 };
-use crate::lanes::{join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, AccountOverlay, AccountWork, Batch, Done, Lane, Reads, SlotWork, TrieDone, TrieWork, MODE_DELETE, MODE_INHERIT, MODE_SET};
-use crate::memo::{Leaf, Memo, MemoKey};
+use crate::lanes::{join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, AccountMerge, AccountOverlay, AccountWork, Batch, Done, Lane, SlotMerge, SlotWork, TrieDone, TrieWork, MODE_DELETE, MODE_INHERIT, MODE_SET};
+use crate::memo::{range_id, Leaf, Memo, MemoKey, Seen};
 use crate::pool::Pool;
 use crate::spill::{open_direct, Spill};
 use crate::stream::Stream;
@@ -397,6 +397,8 @@ struct Core {
     account_memo: Memo<MemoKey, AccountValue>,
     storage_memo: Memo<MemoKey, U256>,
     small_memo: Memo<[u8; 32], U256>,
+    seen: Seen,
+    keeps: bool,
     generations: Vec<u32>,
     lane: Lane,
     pool: Option<Pool>,
@@ -447,6 +449,10 @@ impl Core {
         root_of_ref(tag, reference)
     }
 
+    fn worth_keeping(&mut self, id: u64) -> bool {
+        self.keeps && self.seen.again(id)
+    }
+
     fn refresh_slot(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, prefix: usize) -> Result<(u64, u64), Error> {
         let start = prefix_start(prefix, depth);
         let end = prefix_end(prefix, depth);
@@ -456,53 +462,62 @@ impl Core {
             None => source.len(),
         };
         let key = self.memo_key(id, depth, prefix);
-        let nodes_before = self.lane.cells.nodes_hashed;
-        let (before, after, scanned, hashed, cell) = match source {
-            Source::Accounts(overlay) => {
-                let (old, scanned) = match self.account_memo.take(&key) {
-                    Some(old) => (old, 0u64),
-                    None => {
-                        let mut old: Vec<Leaf<AccountValue>> = Vec::new();
-                        stored(store.scan_accounts(&start, end.as_ref(), |key, value| {
-                            old.push(Leaf::fresh(*key, *value));
-                            true
-                        }))?;
-                        let count = old.len() as u64;
-                        (old, count)
+        let nodes_before = self.lane.nodes_hashed();
+        let leaves_before = self.lane.leaves_hashed();
+        let (before, after, scan, cell) = match source {
+            Source::Accounts(overlay) => match self.account_memo.take(&key) {
+                Some(old) => {
+                    let merged = merge_accounts(old.as_slice(), overlay, low, high);
+                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth);
+                    let after = fresh.len() as u64;
+                    self.account_memo.put(key, fresh);
+                    (old.len() as u64, after, false, cell)
+                }
+                None => {
+                    self.lane.accounts.clear();
+                    let mut merge = AccountMerge::new(&mut self.lane.accounts, &mut overlay[low..high]);
+                    stored(store.scan_accounts(&start, end.as_ref(), |key, value| {
+                        merge.leaf(key, value);
+                        true
+                    }))?;
+                    let (before, after) = merge.finish(depth);
+                    self.lane.accounts.hash();
+                    if self.worth_keeping(range_id(&key)) {
+                        self.account_memo.put(key, self.lane.accounts.leaves(0));
                     }
-                };
-                let merged = merge_accounts(old.as_slice(), overlay, low, high);
-                let (fresh, cell, hashed) = self.lane.fold_cell(merged, depth);
-                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed, cell);
-                self.account_memo.put(key, fresh);
-                counts
-            }
-            Source::Storage(account_key, slots) => {
-                let (old, scanned) = match self.storage_memo.take(&key) {
-                    Some(old) => (old, 0u64),
-                    None => {
-                        let mut old: Vec<Leaf<U256>> = Vec::new();
-                        stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
-                            old.push(Leaf::fresh(*key, value));
-                            true
-                        }))?;
-                        let count = old.len() as u64;
-                        (old, count)
+                    (before, after, true, self.lane.accounts.root(0))
+                }
+            },
+            Source::Storage(account_key, slots) => match self.storage_memo.take(&key) {
+                Some(old) => {
+                    let merged = merge_storage(old.as_slice(), slots, low, high);
+                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth);
+                    let after = fresh.len() as u64;
+                    self.storage_memo.put(key, fresh);
+                    (old.len() as u64, after, false, cell)
+                }
+                None => {
+                    self.lane.slots.clear();
+                    let mut merge = SlotMerge::new(&mut self.lane.slots, &slots[low..high]);
+                    stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
+                        merge.leaf(key, value);
+                        true
+                    }))?;
+                    let (before, after) = merge.finish(depth);
+                    self.lane.slots.hash();
+                    if self.worth_keeping(range_id(&key)) {
+                        self.storage_memo.put(key, self.lane.slots.leaves(0));
                     }
-                };
-                let merged = merge_storage(old.as_slice(), slots, low, high);
-                let (fresh, cell, hashed) = self.lane.fold_cell(merged, depth);
-                let counts = (old.len() as u64, fresh.len() as u64, scanned, hashed, cell);
-                self.storage_memo.put(key, fresh);
-                counts
-            }
+                    (before, after, true, self.lane.slots.root(0))
+                }
+            },
         };
         store_ref(&mut self.frontier, id, depth, prefix, &cell.node, cell.branch);
-        self.stats.cell_nodes_hashed += self.lane.cells.nodes_hashed - nodes_before;
+        self.stats.cell_nodes_hashed += self.lane.nodes_hashed() - nodes_before;
         self.stats.slots_refreshed += 1;
-        self.stats.leaves_scanned += scanned;
-        self.stats.leaves_hashed += hashed;
-        if scanned == 0 && before > 0 {
+        self.stats.leaves_scanned += if scan { before } else { 0 };
+        self.stats.leaves_hashed += self.lane.leaves_hashed() - leaves_before;
+        if !scan && before > 0 {
             self.stats.memo_hits += 1;
         } else {
             self.stats.memo_misses += 1;
@@ -836,8 +851,9 @@ impl Core {
                     (Vec::new(), true)
                 }
             };
+            let keep = !scan || self.worth_keeping(range_id(&key));
             weight += if scan { SCAN_WEIGHT } else { old.len() } + at - low;
-            items.push(SlotWork { prefix, key, old, scan, low: base + low, high: base + at });
+            items.push(SlotWork { prefix, key, old, scan, keep, low: base + low, high: base + at });
         }
         Ok(TrieWork { entry, account: *account_key, id: state.id, depth, top: 0, count: state.count, weight, items })
     }
@@ -854,7 +870,8 @@ impl Core {
             }
         };
         let weight = if scan { SCAN_WEIGHT } else { old.len() } + slots.len();
-        let item = SlotWork { prefix: 0, key: (0, 0, 0, 0), old, scan, low: base, high: base + slots.len() };
+        let keep = !scan || self.worth_keeping(small_id(account_key));
+        let item = SlotWork { prefix: 0, key: (0, 0, 0, 0), old, scan, keep, low: base, high: base + slots.len() };
         TrieWork { entry, account: *account_key, id: 0, depth: 0, top: 0, count: 0, weight, items: vec![item] }
     }
 
@@ -965,12 +982,11 @@ fn pack_storage(parts: &[TrieWork], lanes: usize) -> Vec<(usize, usize)> {
 
 fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &Store, batch: &Batch, tasks: usize, count: usize) -> Result<Vec<(usize, Done)>, Error> {
     let reader = store.reader();
-    let reads = Reads::Store(&reader);
     let outcome = match pool {
-        Some(pool) if tasks > 1 => pool.run(lane, &reads, batch),
+        Some(pool) if tasks > 1 => pool.run(lane, &reader, batch),
         _ => {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            Some(crate::lanes::drain(lane, &reads, batch, &next))
+            Some(crate::lanes::drain(lane, &reader, batch, &next))
         }
     };
     let mut results = match outcome {
@@ -1186,6 +1202,8 @@ impl RootState {
                 account_memo: Memo::new(config.memo_leaves),
                 storage_memo: Memo::new(config.memo_leaves),
                 small_memo: Memo::new(config.memo_leaves),
+                seen: Seen::new(),
+                keeps: config.memo_leaves > 0,
                 generations: Vec::new(),
                 lane: Lane::new(),
                 pool: None,
@@ -1582,8 +1600,9 @@ impl RootState {
                         (Vec::new(), true)
                     }
                 };
+                let keep = !scan || self.core.worth_keeping(range_id(&key));
                 weight += if scan { SCAN_WEIGHT } else { old.len() } + high - low;
-                items.push(SlotWork { prefix, key, old, scan, low: low - first, high: high - first });
+                items.push(SlotWork { prefix, key, old, scan, keep, low: low - first, high: high - first });
                 index += 1;
                 if index >= slots.len() || (items.len() >= target && slots[index].0 >> shift != prefix >> shift) {
                     break;
@@ -1630,7 +1649,7 @@ impl RootState {
                     }
                 }
                 let reader = store.reader();
-                done = crate::lanes::run_accounts(&mut self.core.lane, self.core.frontier.reader(state.id), &Reads::Store(&reader), depth, ACCOUNT_TOP, task);
+                done = crate::lanes::run_accounts(&mut self.core.lane, self.core.frontier.reader(state.id), &reader, depth, ACCOUNT_TOP, task);
             }
             if let Some(error) = done.error {
                 return Err(Error::Trie(error));
@@ -1674,7 +1693,7 @@ impl RootState {
             self.core.stats.slots_refreshed += task.items.len() as u64;
             before += done.before;
             after += done.after;
-            for (item, fresh) in task.items.into_iter().zip(done.fresh.into_iter()) {
+            for (item, fresh) in task.items.into_iter().zip(done.fresh.into_iter()).filter(|(item, _)| item.keep) {
                 self.core.account_memo.put(item.key, fresh);
             }
         }
@@ -1830,7 +1849,7 @@ impl RootState {
                 }
                 let reader = store.reader();
                 let view = if task.depth > 0 { Some(self.core.frontier.reader(task.id)) } else { None };
-                let mut single = run_storage(&mut self.core.lane, &[view], &Reads::Store(&reader), slots, std::slice::from_ref(&*task), 0, 1);
+                let mut single = run_storage(&mut self.core.lane, &[view], &reader, slots, std::slice::from_ref(&*task), 0, 1);
                 *done = match single.pop() {
                     Some((_, Done::Storage(fresh))) => fresh,
                     _ => return Err(Error::Corrupt),
@@ -1849,6 +1868,7 @@ impl RootState {
                 self.core.stats.cell_nodes_hashed += done.cell_nodes;
                 self.core.stats.slots_refreshed += 1;
                 self.core.stats.small_tries += 1;
+                let keep = task.items.iter().any(|item| item.keep);
                 task.items.clear();
                 let count = done.after;
                 let fresh_leaves = match done.fresh.pop() {
@@ -1858,7 +1878,9 @@ impl RootState {
                 if depth_for(count, self.config.storage_leaves) == 0 {
                     let (tag, bytes) = done.root_ref();
                     let root = root_of_ref(tag, bytes.as_slice());
-                    self.core.small_memo.put(entry.key, fresh_leaves);
+                    if keep {
+                        self.core.small_memo.put(entry.key, fresh_leaves);
+                    }
                     self.settle_storage(overlay, task.entry, state, root, TrieState { depth: 0, id: 0, count });
                 } else {
                     let mut source = Source::Storage(&entry.key, entry_slots);
@@ -1885,7 +1907,7 @@ impl RootState {
             let fresh_leaves = std::mem::take(&mut done.fresh);
             let items = std::mem::take(&mut task.items);
             self.core.stats.slots_refreshed += items.len() as u64;
-            for (item, fresh) in items.into_iter().zip(fresh_leaves.into_iter()) {
+            for (item, fresh) in items.into_iter().zip(fresh_leaves.into_iter()).filter(|(item, _)| item.keep) {
                 self.core.storage_memo.put(item.key, fresh);
             }
             self.core.stats.leaves_hashed += done.hashed;
