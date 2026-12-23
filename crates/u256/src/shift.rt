@@ -1,8 +1,12 @@
+#![dialect(Rust)]
 use crate::U256;
 
 impl U256 {
     #[inline]
-    pub fn shl_bits(self, bits: u32) -> U256 {
+    #[total]
+    pub fn shl_bits(self, bits: u32) -> U256
+        ensures { specs.value result ≡ specs.value self * 2 ^ bits % 2 ^ 256 }
+    {
         if bits >= 256 {
             return U256::ZERO;
         }
@@ -23,7 +27,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn shr_bits(self, bits: u32) -> U256 {
+    #[total]
+    pub fn shr_bits(self, bits: u32) -> U256
+        ensures { specs.value result ≡ specs.value self / 2 ^ bits }
+    {
         if bits >= 256 {
             return U256::ZERO;
         }
@@ -44,7 +51,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn sar_bits(self, bits: u32) -> U256 {
+    #[total]
+    pub fn sar_bits(self, bits: u32) -> U256
+        ensures { specs.value result ≡ specs.sar bits (specs.value self) }
+    {
         if !self.is_negative() {
             return self.shr_bits(bits);
         }
@@ -58,7 +68,10 @@ impl U256 {
     }
 
     #[inline]
-    fn shift_amount(amount: U256) -> u32 {
+    #[total]
+    fn shift_amount(amount: U256) -> u32
+        ensures { result ≡ min (specs.value amount) 256 }
+    {
         if !amount.fits_u64() || amount.0[0] >= 256 {
             256
         } else {
@@ -67,17 +80,26 @@ impl U256 {
     }
 
     #[inline]
-    pub fn shl(self, amount: U256) -> U256 {
+    #[total]
+    pub fn shl(self, amount: U256) -> U256
+        ensures { specs.value result ≡ specs.value self * 2 ^ specs.value amount % 2 ^ 256 }
+    {
         self.shl_bits(U256::shift_amount(amount))
     }
 
     #[inline]
-    pub fn shr(self, amount: U256) -> U256 {
+    #[total]
+    pub fn shr(self, amount: U256) -> U256
+        ensures { specs.value result ≡ specs.value self / 2 ^ specs.value amount }
+    {
         self.shr_bits(U256::shift_amount(amount))
     }
 
     #[inline]
-    pub fn sar(self, amount: U256) -> U256 {
+    #[total]
+    pub fn sar(self, amount: U256) -> U256
+        ensures { specs.value result ≡ specs.sar (specs.value amount) (specs.value self) }
+    {
         self.sar_bits(U256::shift_amount(amount))
     }
 }

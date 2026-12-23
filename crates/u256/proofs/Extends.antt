@@ -1,0 +1,147 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.crate.proofs.Words use Extended, Spot
+from Rattle.u256.specs use number
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, get_or-set-ne, get_or-set_same, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub extended_start : (limbs : List ℕ) (place top fill : ℕ) → Extended limbs limbs place top fill 0
+extended_start limbs place top fill =
+    ((λ some. absurd omega, λ some. absurd omega, λ some. absurd omega, λ _. refl),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega, λ _. refl),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega, λ _. refl),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega, λ _. refl))
+
+pub extended_next : (limbs old : List ℕ) (place top fill index word : ℕ) → length limbs ≡ 4
+    → Extended limbs old place top fill index → (index < place → word ≡ get_or limbs index 0)
+    → (index ≡ place → word ≡ top) → (place < index → word ≡ fill) → index < 4
+    → Extended (set limbs index word) old place top fill (index + 1)
+extended_next limbs old place top fill zero word size was keep at past inside =
+    ((λ some under. get_or-set_same limbs 0 word 0 (omega size) ∙ keep under ∙ was.0.3 omega,
+      λ some same. get_or-set_same limbs 0 word 0 (omega size) ∙ at same,
+      λ some over. get_or-set_same limbs 0 word 0 (omega size) ∙ past over,
+      λ none. absurd omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 0 1 word 0 (λ same. absurd (omega same)) ∙ was.1.3 omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 0 2 word 0 (λ same. absurd (omega same)) ∙ was.2.3 omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 0 3 word 0 (λ same. absurd (omega same)) ∙ was.3.3 omega))
+extended_next limbs old place top fill (suc zero) word size was keep at past inside =
+    ((λ some under. get_or-set-ne limbs 1 0 word 0 (λ same. absurd (omega same)) ∙ was.0.0 omega under,
+      λ some same. get_or-set-ne limbs 1 0 word 0 (λ same. absurd (omega same)) ∙ was.0.1 omega same,
+      λ some over. get_or-set-ne limbs 1 0 word 0 (λ same. absurd (omega same)) ∙ was.0.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set_same limbs 1 word 0 (omega size) ∙ keep under ∙ was.1.3 omega,
+      λ some same. get_or-set_same limbs 1 word 0 (omega size) ∙ at same,
+      λ some over. get_or-set_same limbs 1 word 0 (omega size) ∙ past over,
+      λ none. absurd omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 1 2 word 0 (λ same. absurd (omega same)) ∙ was.2.3 omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 1 3 word 0 (λ same. absurd (omega same)) ∙ was.3.3 omega))
+extended_next limbs old place top fill (suc (suc zero)) word size was keep at past inside =
+    ((λ some under. get_or-set-ne limbs 2 0 word 0 (λ same. absurd (omega same)) ∙ was.0.0 omega under,
+      λ some same. get_or-set-ne limbs 2 0 word 0 (λ same. absurd (omega same)) ∙ was.0.1 omega same,
+      λ some over. get_or-set-ne limbs 2 0 word 0 (λ same. absurd (omega same)) ∙ was.0.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set-ne limbs 2 1 word 0 (λ same. absurd (omega same)) ∙ was.1.0 omega under,
+      λ some same. get_or-set-ne limbs 2 1 word 0 (λ same. absurd (omega same)) ∙ was.1.1 omega same,
+      λ some over. get_or-set-ne limbs 2 1 word 0 (λ same. absurd (omega same)) ∙ was.1.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set_same limbs 2 word 0 (omega size) ∙ keep under ∙ was.2.3 omega,
+      λ some same. get_or-set_same limbs 2 word 0 (omega size) ∙ at same,
+      λ some over. get_or-set_same limbs 2 word 0 (omega size) ∙ past over,
+      λ none. absurd omega),
+     (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega,
+      λ none. get_or-set-ne limbs 2 3 word 0 (λ same. absurd (omega same)) ∙ was.3.3 omega))
+extended_next limbs old place top fill (suc (suc (suc zero))) word size was keep at past inside =
+    ((λ some under. get_or-set-ne limbs 3 0 word 0 (λ same. absurd (omega same)) ∙ was.0.0 omega under,
+      λ some same. get_or-set-ne limbs 3 0 word 0 (λ same. absurd (omega same)) ∙ was.0.1 omega same,
+      λ some over. get_or-set-ne limbs 3 0 word 0 (λ same. absurd (omega same)) ∙ was.0.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set-ne limbs 3 1 word 0 (λ same. absurd (omega same)) ∙ was.1.0 omega under,
+      λ some same. get_or-set-ne limbs 3 1 word 0 (λ same. absurd (omega same)) ∙ was.1.1 omega same,
+      λ some over. get_or-set-ne limbs 3 1 word 0 (λ same. absurd (omega same)) ∙ was.1.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set-ne limbs 3 2 word 0 (λ same. absurd (omega same)) ∙ was.2.0 omega under,
+      λ some same. get_or-set-ne limbs 3 2 word 0 (λ same. absurd (omega same)) ∙ was.2.1 omega same,
+      λ some over. get_or-set-ne limbs 3 2 word 0 (λ same. absurd (omega same)) ∙ was.2.2 omega over,
+      λ none. absurd omega),
+     (λ some under. get_or-set_same limbs 3 word 0 (omega size) ∙ keep under ∙ was.3.3 omega,
+      λ some same. get_or-set_same limbs 3 word 0 (omega size) ∙ at same,
+      λ some over. get_or-set_same limbs 3 word 0 (omega size) ∙ past over,
+      λ none. absurd omega))
+extended_next limbs old place top fill (suc (suc (suc (suc index)))) word size was keep at past inside = absurd omega
+
+pub extend_whole : (index a b c d p q r t top fill x : ℕ)
+    → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64 → index < 31
+    → Extended (p ∷ q ∷ r ∷ t ∷ []) (a ∷ b ∷ c ∷ d ∷ []) (index / 8) top fill 4
+    → get_or (a ∷ b ∷ c ∷ d ∷ []) (index / 8) 0 ≡ x
+    → top ≡ x % 2 ^ (8 * (index % 8) + 8) + x / 2 ^ (8 * (index % 8) + 7) % 2 * (2 ^ 64 - 2 ^ (8 * (index % 8) + 8))
+    → fill ≡ x / 2 ^ (8 * (index % 8) + 7) % 2 * (2 ^ 64 - 1)
+    → number (p ∷ q ∷ r ∷ t ∷ []) ≡ number (a ∷ b ∷ c ∷ d ∷ []) % 2 ^ (8 * index + 8)
+        + number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ (8 * index + 7) % 2 * (2 ^ 256 - 2 ^ (8 * index + 8))
+extend_whole zero a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc zero) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc zero)) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc zero))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc zero)))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc zero))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc zero)))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc zero))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.1 omega omega, ext.1.2 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.1 omega omega, ext.2.2 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.1 omega omega, ext.3.2 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all =
+    omega (ext.0.0 omega omega, ext.1.0 omega omega, ext.2.0 omega omega, ext.3.1 omega omega)
+extend_whole (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc index))))))))))))))))))))))))))))))) a b c d p q r t top fill x sa sb sc sd few ext own high all = absurd omega

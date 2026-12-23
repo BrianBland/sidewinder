@@ -3,7 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
 from Rattle.u256.crate.given use
-    arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given
+    arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given,
+    shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+from Rattle.u256.crate.proofs.Words use Blank, Extended, Filled
 from Rattle.u256.specs use clz, number, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -29,4 +31,25 @@ arith-impl-U256-exp = record {
       × (value now.result ≡ value now.self ^ (value now.exponent % 2 ^ now.index) % 2 ^ 256)
       × (now.index < now.bits → value now.power ≡ value now.self ^ (2 ^ now.index) % 2 ^ 256);
   loop-index-measure = λ now. now.bits - now.index;
+}
+
+abbrev pub shift-impl-U256-shl_bits {𝓁} : shift-impl-U256-shl_bits-given {𝓁, _}
+shift-impl-U256-shl_bits = record {
+  loop-index = λ now. (now.limb_shift ≤ now.index) × (now.index ≤ 4)
+      × Filled now.shifted (value now.self * 2 ^ now.bits) now.index;
+  loop-index-measure = λ now. 4 - now.index;
+}
+
+abbrev pub shift-impl-U256-shr_bits {𝓁} : shift-impl-U256-shr_bits-given {𝓁, _}
+shift-impl-U256-shr_bits = record {
+  loop-index = λ now. (now.index + now.limb_shift ≤ 4) × Filled now.shifted (value now.self / 2 ^ now.bits) now.index
+      × Blank now.shifted now.index;
+  loop-index-measure = λ now. 4 - now.index;
+}
+
+abbrev pub signed-impl-U256-signextend {𝓁} : signed-impl-U256-signextend-given {𝓁, _}
+signed-impl-U256-signextend = record {
+  loop-index = λ now. (now.index ≤ 4)
+      × Extended now.limbs now.self.field-0 now.place now.top now.fill now.index;
+  loop-index-measure = λ now. 4 - now.index;
 }

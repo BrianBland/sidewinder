@@ -77,7 +77,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn from_be_window(window: &[u8; 32], count: usize) -> U256 {
+    #[total]
+    pub fn from_be_window(window: &[u8; 32], count: usize) -> U256
+        ensures { specs.value result ≡ specs.of_big_endian window.now / 2 ^ (8 * (32 - count)) }
+    {
         let full = U256::from_be_bytes(window);
         if count >= 32 {
             full

@@ -25,3 +25,31 @@ clz word = cond (eqb word 0) 256 (255 - log2 word)
 -- Yellow Paper H.2, 0x1a BYTE: byte `index` of the 32 bytes of `word`, counted from the most significant.
 abbrev pub byte : ℕ → ℕ → ℕ
 byte index word = cond (ltb index 32) (word / 2 ^ (8 * (31 - index)) % 256) 0
+
+-- EIP-145, SAR: the word as a signed number, divided by 2^shift and rounded down.
+abbrev pub sar : ℕ → ℕ → ℕ
+sar shift word = cond (ltb word (2 ^ 255)) (word / 2 ^ shift) (2 ^ 256 - 1 - (2 ^ 256 - 1 - word) / 2 ^ shift)
+
+-- Yellow Paper H.2, the 0s: a word at or above 2^255 stands for the negative number `word - 2^256`.
+abbrev pub negative : ℕ → Bool
+negative word = leb (2 ^ 255) word
+
+abbrev pub magnitude : ℕ → ℕ
+magnitude word = cond (negative word) (2 ^ 256 - word) word
+
+abbrev pub signed_as : Bool → ℕ → ℕ
+signed_as minus size = cond minus ((2 ^ 256 - size) % 2 ^ 256) size
+
+-- Yellow Paper H.2, 0x12 SLT: `left - 2^256 [left negative] < right - 2^256 [right negative]`, with the
+-- subtractions moved to the other side.
+abbrev pub slt : ℕ → ℕ → Bool
+slt left right = ltb (left + cond (negative right) (2 ^ 256) 0) (right + cond (negative left) (2 ^ 256) 0)
+
+-- Yellow Paper H.2, 0x0b SIGNEXTEND: the bits above bit `8 * index + 7` become copies of that bit.
+abbrev pub signextend : ℕ → ℕ → ℕ
+signextend index word =
+    cond (ltb index 31)
+        (cond (eqb (word / 2 ^ (8 * index + 7) % 2) 1)
+            (word % 2 ^ (8 * index + 8) + (2 ^ 256 - 2 ^ (8 * index + 8)))
+            (word % 2 ^ (8 * index + 8)))
+        word

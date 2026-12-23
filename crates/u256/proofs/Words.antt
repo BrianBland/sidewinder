@@ -1,0 +1,26 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub Filled : List ℕ → ℕ → ℕ → Type 0
+Filled limbs whole count =
+    (0 < count → get_or limbs 0 0 ≡ whole % 2 ^ 64) × (1 < count → get_or limbs 1 0 ≡ whole / 2 ^ 64 % 2 ^ 64)
+    × (2 < count → get_or limbs 2 0 ≡ whole / 2 ^ 128 % 2 ^ 64)
+    × (3 < count → get_or limbs 3 0 ≡ whole / 2 ^ 192 % 2 ^ 64)
+
+abbrev pub Blank : List ℕ → ℕ → Type 0
+Blank limbs count =
+    (count ≤ 0 → get_or limbs 0 0 ≡ 0) × (count ≤ 1 → get_or limbs 1 0 ≡ 0)
+    × (count ≤ 2 → get_or limbs 2 0 ≡ 0) × (count ≤ 3 → get_or limbs 3 0 ≡ 0)
+
+abbrev pub Spot : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Spot limbs old place top fill count spot =
+    (spot < count → spot < place → get_or limbs spot 0 ≡ get_or old spot 0)
+    × (spot < count → spot ≡ place → get_or limbs spot 0 ≡ top)
+    × (spot < count → place < spot → get_or limbs spot 0 ≡ fill)
+    × (count ≤ spot → get_or limbs spot 0 ≡ get_or old spot 0)
+
+abbrev pub Extended : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Extended limbs old place top fill count =
+    Spot limbs old place top fill count 0 × Spot limbs old place top fill count 1
+    × Spot limbs old place top fill count 2 × Spot limbs old place top fill count 3

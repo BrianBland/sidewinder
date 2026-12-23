@@ -1,20 +1,30 @@
+#![dialect(Rust)]
 use crate::U256;
 
 impl U256 {
     #[inline]
-    pub fn is_negative(self) -> bool {
+    #[total]
+    pub fn is_negative(self) -> bool
+        ensures { result ≡ leb (2 ^ 255) (specs.value self) }
+    {
         (self.0[3] >> 63) == 1
     }
 
     #[inline]
-    pub fn negated_if(self, negative: bool) -> U256 {
+    #[total]
+    pub fn negated_if(self, negative: bool) -> U256
+        ensures { specs.value result ≡ specs.signed_as negative (specs.value self) }
+    {
         let mask = 0u64.wrapping_sub(negative as u64);
         let [a, b, c, d] = self.0;
         U256([a ^ mask, b ^ mask, c ^ mask, d ^ mask]).add(U256([negative as u64, 0, 0, 0]))
     }
 
     #[inline]
-    pub fn abs(self) -> U256 {
+    #[total]
+    pub fn abs(self) -> U256
+        ensures { specs.value result ≡ specs.magnitude (specs.value self) }
+    {
         self.negated_if(self.is_negative())
     }
 
@@ -29,7 +39,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn slt(self, other: U256) -> bool {
+    #[total]
+    pub fn slt(self, other: U256) -> bool
+        ensures { result ≡ specs.slt (specs.value self) (specs.value other) }
+    {
         let negative = self.is_negative();
         if negative != other.is_negative() {
             negative
@@ -39,12 +52,18 @@ impl U256 {
     }
 
     #[inline]
-    pub fn sgt(self, other: U256) -> bool {
+    #[total]
+    pub fn sgt(self, other: U256) -> bool
+        ensures { result ≡ specs.slt (specs.value other) (specs.value self) }
+    {
         other.slt(self)
     }
 
     #[inline]
-    pub fn signextend(self, byte_index: U256) -> U256 {
+    #[total]
+    pub fn signextend(self, byte_index: U256) -> U256
+        ensures { specs.value result ≡ specs.signextend (specs.value byte_index) (specs.value self) }
+    {
         if !byte_index.fits_u64() || byte_index.0[0] >= 31 {
             return self;
         }

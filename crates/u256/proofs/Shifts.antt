@@ -1,0 +1,280 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.crate.proofs.Digits use digit
+from Rattle.u256.crate.proofs.Words use Blank, Filled
+from Rattle.u256.specs use number, sar
+from RattleGenerated.Prelude use
+    List, [], bit_or, length, cond, eqb, false, inl, inr, leb, ltb, min, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_not, bit_not_of_lt, bit_or-lt-two-pow, eq_of_test_bit-eq_of_lt, test_bit, test_bit-bit_not, test_bit-bit_or,
+    test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow-sub-one,
+    test_bit_of_lt-two-pow, two-pow-le-two-pow, zero-test_bit
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, lengths, replicate, set
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-le_self, mul-mod_left, mul_assoc, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub limb_small : (a b c d limb : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → get_or (a ∷ b ∷ c ∷ d ∷ []) limb 0 < 2 ^ 64
+limb_small a b c d zero sa sb sc sd = sa
+limb_small a b c d (suc zero) sa sb sc sd = sb
+limb_small a b c d (suc (suc zero)) sa sb sc sd = sc
+limb_small a b c d (suc (suc (suc zero))) sa sb sc sd = sd
+limb_small a b c d (suc (suc (suc (suc limb)))) sa sb sc sd = omega
+
+pub shl_out : (v bits : ℕ) → 256 ≤ bits → 0 ≡ v * 2 ^ bits % 2 ^ 256
+shl_out v bits large =
+    let split : 2 ^ bits ≡ 2 ^ (bits - 256) * 2 ^ 256 =
+        ap (λ k. 2 ^ k) (let same : bits ≡ bits - 256 + 256 = omega in same) ∙ pow-add 2 (bits - 256) 256 in
+    sym (ap (λ p. v * p % 2 ^ 256) split
+        ∙ ap (λ p. p % 2 ^ 256) (sym (mul_assoc v (2 ^ (bits - 256)) (2 ^ 256)))
+        ∙ mul-mod_left (v * 2 ^ (bits - 256)) (2 ^ 256))
+
+pub shr_out : (v bits : ℕ) → v < 2 ^ 256 → 256 ≤ bits → 0 ≡ v / 2 ^ bits
+shr_out v bits small large = sym (div-eq_of_lt (omega (two-pow-le-two-pow 256 bits large)))
+
+pub shl_any : (v amount : ℕ) → v * 2 ^ min amount 256 % 2 ^ 256 ≡ v * 2 ^ amount % 2 ^ 256
+shl_any v amount =
+    let sides : (amount ≤ 256) ⊎ (256 < amount) = omega in
+    elim sides [
+      | inl fits ↦ ap (λ k. v * 2 ^ k % 2 ^ 256) (let same : min amount 256 ≡ amount = grind in same)
+      | inr over ↦
+          let most : min amount 256 ≡ 256 = grind in
+          ap (λ k. v * 2 ^ k % 2 ^ 256) most ∙ sym (shl_out v 256 omega) ∙ shl_out v amount omega
+    ]
+
+pub shr_any : (v amount : ℕ) → v < 2 ^ 256 → v / 2 ^ min amount 256 ≡ v / 2 ^ amount
+shr_any v amount small =
+    let sides : (amount ≤ 256) ⊎ (256 < amount) = omega in
+    elim sides [
+      | inl fits ↦ ap (λ k. v / 2 ^ k) (let same : min amount 256 ≡ amount = grind in same)
+      | inr over ↦
+          let most : min amount 256 ≡ 256 = grind in
+          ap (λ k. v / 2 ^ k) most ∙ sym (shr_out v 256 small omega) ∙ shr_out v amount small omega
+    ]
+
+pub sar_any : (v amount : ℕ) → v < 2 ^ 256 → sar (min amount 256) v ≡ sar amount v
+sar_any v amount small = rw (shr_any v amount small, shr_any (2 ^ 256 - 1 - v) amount omega)
+
+pub shl_word : (a b c d bits bs index source x word : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64 → word < 2 ^ 64
+    → bs ≡ bits % 64 → bits / 64 ≤ index → source ≡ index - bits / 64 → get_or (a ∷ b ∷ c ∷ d ∷ []) source 0 ≡ x
+    → ((y : ℕ) × (bs ≢ 0) × (0 < source) × (get_or (a ∷ b ∷ c ∷ d ∷ []) (source - 1) 0 ≡ y)
+            × (word ≡ bit_or (x * 2 ^ bs % 2 ^ 64) (y / 2 ^ (64 - bs))))
+        ⊎ (((bs ≡ 0) ⊎ (source ≡ 0)) × (word ≡ x * 2 ^ bs % 2 ^ 64))
+    → word ≡ number (a ∷ b ∷ c ∷ d ∷ []) * 2 ^ bits / 2 ^ (64 * index) % 2 ^ 64
+shl_word a b c d bits bs index source x word sa sb sc sd sw bs_is after source_is x_is shape =
+    eq_of_test_bit-eq_of_lt 64 word (number (a ∷ b ∷ c ∷ d ∷ []) * 2 ^ bits / 2 ^ (64 * index) % 2 ^ 64) sw omega
+        (λ place small.
+            let cut = test_bit-mod-two-pow 64 (number (a ∷ b ∷ c ∷ d ∷ []) * 2 ^ bits / 2 ^ (64 * index)) place in
+            let down = test_bit-div-two-pow (64 * index) (number (a ∷ b ∷ c ∷ d ∷ []) * 2 ^ bits) place in
+            let up = test_bit-mul-two-pow bits (number (a ∷ b ∷ c ∷ d ∷ [])) (64 * index + place) in
+            let within = digit a b c d ((64 * index + place - bits) / 64) ((64 * index + place - bits) % 64)
+                sa sb sc sd omega in
+            let whole : 64 * ((64 * index + place - bits) / 64) + (64 * index + place - bits) % 64
+                ≡ 64 * index + place - bits = omega in
+            let own_cut = test_bit-mod-two-pow 64 (x * 2 ^ bs) place in
+            let own_up = test_bit-mul-two-pow bs x place in
+            let sides : (bs ≤ place) ⊎ (place < bs) = omega in
+            elim shape [
+              | inl both ↦
+                  let joined = test_bit-bit_or (x * 2 ^ bs % 2 ^ 64) (both.0 / 2 ^ (64 - bs)) place in
+                  let other = test_bit-div-two-pow (64 - bs) both.0 place in
+                  elim sides [
+                    | inl high ↦
+                        let limb : (64 * index + place - bits) / 64 ≡ source = omega in
+                        let bit : (64 * index + place - bits) % 64 ≡ place - bs = omega in
+                        let reach : bits ≤ 64 * index + place = omega in
+                        let bound = subst (λ y. y < 2 ^ 64) both.3 (limb_small a b c d (source - 1) sa sb sc sd) in
+                        let gone = test_bit_of_lt-two-pow 64 both.0 (64 - bs + place) bound omega in
+                        grind (cut, down, up, within, whole, own_cut, own_up, joined, other, limb, bit, reach,
+                            gone, both.4, x_is)
+                    | inr low ↦
+                        let limb : (64 * index + place - bits) / 64 ≡ source - 1 = omega (both.2) in
+                        let bit : (64 * index + place - bits) % 64 ≡ 64 - bs + place = omega (both.2) in
+                        let reach : bits ≤ 64 * index + place = omega (both.2) in
+                        grind (cut, down, up, within, whole, own_cut, own_up, joined, other, limb, bit, reach,
+                            both.3, both.4, x_is)
+                  ]
+              | inr one ↦
+                  elim sides [
+                    | inl high ↦
+                        let limb : (64 * index + place - bits) / 64 ≡ source = omega in
+                        let bit : (64 * index + place - bits) % 64 ≡ place - bs = omega in
+                        let reach : bits ≤ 64 * index + place = omega in
+                        grind (cut, down, up, within, whole, own_cut, own_up, limb, bit, reach, one.1, x_is)
+                    | inr low ↦
+                        let first : source ≡ 0 = elim one.0 [
+                          | inl none ↦ absurd (omega (none, low))
+                          | inr first ↦ first
+                        ] in
+                        let short : 64 * index + place < bits = omega (first) in
+                        grind (cut, down, up, own_cut, own_up, short, one.1)
+                  ]
+            ])
+
+pub shr_word : (a b c d bits bs index source x word : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64 → word < 2 ^ 64 → x < 2 ^ 64
+    → bs ≡ bits % 64 → source ≡ index + bits / 64 → source < 4 → get_or (a ∷ b ∷ c ∷ d ∷ []) source 0 ≡ x
+    → ((y : ℕ) × (bs ≢ 0) × (source < 3) × (get_or (a ∷ b ∷ c ∷ d ∷ []) (source + 1) 0 ≡ y)
+            × (word ≡ bit_or (x / 2 ^ bs) (y * 2 ^ (64 - bs) % 2 ^ 64)))
+        ⊎ (((bs ≡ 0) ⊎ (3 ≤ source)) × (word ≡ x / 2 ^ bs))
+    → word ≡ number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ bits / 2 ^ (64 * index) % 2 ^ 64
+shr_word a b c d bits bs index source x word sa sb sc sd sw sx bs_is source_is inside x_is shape =
+    eq_of_test_bit-eq_of_lt 64 word (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ bits / 2 ^ (64 * index) % 2 ^ 64) sw omega
+        (λ place small.
+            let cut = test_bit-mod-two-pow 64 (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ bits / 2 ^ (64 * index)) place in
+            let down = test_bit-div-two-pow (64 * index) (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ bits) place in
+            let lower = test_bit-div-two-pow bits (number (a ∷ b ∷ c ∷ d ∷ [])) (64 * index + place) in
+            let within = digit a b c d ((bits + (64 * index + place)) / 64) ((bits + (64 * index + place)) % 64)
+                sa sb sc sd omega in
+            let whole : 64 * ((bits + (64 * index + place)) / 64) + (bits + (64 * index + place)) % 64
+                ≡ bits + (64 * index + place) = omega in
+            let own = test_bit-div-two-pow bs x place in
+            let sides : (bs + place < 64) ⊎ (64 ≤ bs + place) = omega in
+            elim shape [
+              | inl both ↦
+                  let joined = test_bit-bit_or (x / 2 ^ bs) (both.0 * 2 ^ (64 - bs) % 2 ^ 64) place in
+                  let other_cut = test_bit-mod-two-pow 64 (both.0 * 2 ^ (64 - bs)) place in
+                  let other_up = test_bit-mul-two-pow (64 - bs) both.0 place in
+                  elim sides [
+                    | inl fits ↦
+                        let limb : (bits + (64 * index + place)) / 64 ≡ source = omega in
+                        let bit : (bits + (64 * index + place)) % 64 ≡ bs + place = omega in
+                        grind (cut, down, lower, within, whole, own, joined, other_cut, other_up, limb, bit,
+                            both.4, x_is)
+                    | inr over ↦
+                        let limb : (bits + (64 * index + place)) / 64 ≡ source + 1 = omega in
+                        let bit : (bits + (64 * index + place)) % 64 ≡ place - (64 - bs) = omega in
+                        let gone = test_bit_of_lt-two-pow 64 x (bs + place) sx over in
+                        grind (cut, down, lower, within, whole, own, joined, other_cut, other_up, limb, bit, gone,
+                            both.3, both.4)
+                  ]
+              | inr one ↦
+                  elim sides [
+                    | inl fits ↦
+                        let limb : (bits + (64 * index + place)) / 64 ≡ source = omega in
+                        let bit : (bits + (64 * index + place)) % 64 ≡ bs + place = omega in
+                        grind (cut, down, lower, within, whole, own, limb, bit, one.1, x_is)
+                    | inr over ↦
+                        let last : 3 ≤ source = elim one.0 [
+                          | inl none ↦ absurd (omega (none, over))
+                          | inr last ↦ last
+                        ] in
+                        let limb : (bits + (64 * index + place)) / 64 ≡ 4 = omega (last) in
+                        let beyond : get_or (a ∷ b ∷ c ∷ d ∷ []) ((bits + (64 * index + place)) / 64) 0 ≡ 0 =
+                            ap (λ k. get_or (a ∷ b ∷ c ∷ d ∷ []) k 0) limb in
+                        let none = zero-test_bit ((bits + (64 * index + place)) % 64) in
+                        let gone = test_bit_of_lt-two-pow 64 x (bs + place) sx over in
+                        grind (cut, down, lower, within, whole, own, beyond, none, gone, one.1)
+                  ]
+            ])
+
+pub sar_fill : (v bits : ℕ) → v < 2 ^ 256 → 2 ^ 255 ≤ v → 0 < bits → bits < 256
+    → bit_or (v / 2 ^ bits) ((2 ^ 256 - 1) * 2 ^ (256 - bits) % 2 ^ 256)
+        ≡ 2 ^ 256 - 1 - (2 ^ 256 - 1 - v) / 2 ^ bits
+sar_fill v bits small negative some most =
+    eq_of_test_bit-eq_of_lt 256
+        (bit_or (v / 2 ^ bits) ((2 ^ 256 - 1) * 2 ^ (256 - bits) % 2 ^ 256))
+        (2 ^ 256 - 1 - (2 ^ 256 - 1 - v) / 2 ^ bits)
+        (bit_or-lt-two-pow 256 (v / 2 ^ bits) ((2 ^ 256 - 1) * 2 ^ (256 - bits) % 2 ^ 256)
+            (omega (div-le_self v (2 ^ bits))) omega)
+        omega
+        (λ place within.
+            let joined = test_bit-bit_or (v / 2 ^ bits) ((2 ^ 256 - 1) * 2 ^ (256 - bits) % 2 ^ 256) place in
+            let low = test_bit-div-two-pow bits v place in
+            let cut = test_bit-mod-two-pow 256 ((2 ^ 256 - 1) * 2 ^ (256 - bits)) place in
+            let up = test_bit-mul-two-pow (256 - bits) (2 ^ 256 - 1) place in
+            let ones = test_bit-two-pow-sub-one 256 (place - (256 - bits)) in
+            let rest : (2 ^ 256 - 1 - v) / 2 ^ bits < 2 ^ 256 = omega (div-le_self (2 ^ 256 - 1 - v) (2 ^ bits)) in
+            let outer = bit_not_of_lt 256 ((2 ^ 256 - 1 - v) / 2 ^ bits) rest in
+            let outer_bit = test_bit-bit_not 256 ((2 ^ 256 - 1 - v) / 2 ^ bits) place in
+            let moved = test_bit-div-two-pow bits (2 ^ 256 - 1 - v) place in
+            let inner = bit_not_of_lt 256 v small in
+            let inner_bit = test_bit-bit_not 256 v (bits + place) in
+            let sides : (bits + place < 256) ⊎ (256 ≤ bits + place) = omega in
+            elim sides [
+              | inl fits ↦ grind (joined, low, cut, up, ones, outer, outer_bit, moved, inner, inner_bit)
+              | inr over ↦
+                  let gone = test_bit_of_lt-two-pow 256 v (bits + place) small over in
+                  grind (joined, low, cut, up, ones, outer, outer_bit, moved, inner, inner_bit, gone)
+            ])
+
+pub shr_small : (v bits : ℕ) → v < 2 ^ 256
+    → (64 ≤ bits → v / 2 ^ bits < 2 ^ 192) × (128 ≤ bits → v / 2 ^ bits < 2 ^ 128)
+        × (192 ≤ bits → v / 2 ^ bits < 2 ^ 64)
+shr_small v bits small =
+    (λ large. omega (below 64 large), λ large. omega (below 128 large), λ large. omega (below 192 large))
+  where
+    below : (place : ℕ) → place ≤ bits → v / 2 ^ bits ≤ v / 2 ^ place
+    below place large =
+        let split : 2 ^ bits ≡ 2 ^ place * 2 ^ (bits - place) =
+            ap (λ k. 2 ^ k) (let same : bits ≡ place + (bits - place) = omega in same)
+            ∙ pow-add 2 place (bits - place) in
+        let twice = div-div-eq-div-mul v (2 ^ place) (2 ^ (bits - place)) in
+        let less = div-le_self (v / 2 ^ place) (2 ^ (bits - place)) in
+        let same = ap (λ p. v / p) split in
+        omega only (twice, less, same)
+
+pub zero_limbs : (v bits count : ℕ) → count ≡ bits / 64 → Filled (replicate 4 0) (v * 2 ^ bits) count
+zero_limbs v bits count is =
+    (λ some. omega only (get_or-replicate {A = ℕ} 0 0 {i = 0} 4 omega, split 64 (omega (some, is))),
+     λ some. omega only (get_or-replicate {A = ℕ} 0 0 {i = 1} 4 omega, split 128 (omega (some, is))),
+     λ some. omega only (get_or-replicate {A = ℕ} 0 0 {i = 2} 4 omega, split 192 (omega (some, is))),
+     λ some. omega only (get_or-replicate {A = ℕ} 0 0 {i = 3} 4 omega, split 256 (omega (some, is))))
+  where
+    split : (place : ℕ) → place ≤ bits → v * 2 ^ bits ≡ v * (2 ^ (bits - place) * 2 ^ place)
+    split place large =
+        ap (λ p. v * p) (ap (λ k. 2 ^ k) (let same : bits ≡ bits - place + place = omega in same)
+            ∙ pow-add 2 (bits - place) place)
+
+pub blank_limbs : Blank (replicate 4 0) 0
+blank_limbs =
+    (λ _. get_or-replicate {A = ℕ} 0 0 {i = 0} 4 omega, λ _. get_or-replicate {A = ℕ} 0 0 {i = 1} 4 omega,
+     λ _. get_or-replicate {A = ℕ} 0 0 {i = 2} 4 omega, λ _. get_or-replicate {A = ℕ} 0 0 {i = 3} 4 omega)
+
+pub empty_limbs : (limbs : List ℕ) (whole : ℕ) → Filled limbs whole 0
+empty_limbs limbs whole = (λ some. absurd omega, λ some. absurd omega, λ some. absurd omega, λ some. absurd omega)
+
+pub shr_done : (p q r t whole count : ℕ) → 1 ≤ count → count ≤ 4
+    → Filled (p ∷ q ∷ r ∷ t ∷ []) whole count → Blank (p ∷ q ∷ r ∷ t ∷ []) count → whole < 2 ^ 256
+    → (count ≤ 3 → whole < 2 ^ 192) → (count ≤ 2 → whole < 2 ^ 128) → (count ≤ 1 → whole < 2 ^ 64)
+    → number (p ∷ q ∷ r ∷ t ∷ []) ≡ whole
+shr_done p q r t whole (suc zero) low high filled blank small three two one =
+    omega (filled.0 omega, blank.1 omega, blank.2 omega, blank.3 omega, one omega)
+shr_done p q r t whole (suc (suc zero)) low high filled blank small three two one =
+    omega (filled.0 omega, filled.1 omega, blank.2 omega, blank.3 omega, two omega)
+shr_done p q r t whole (suc (suc (suc zero))) low high filled blank small three two one =
+    omega (filled.0 omega, filled.1 omega, filled.2 omega, blank.3 omega, three omega)
+shr_done p q r t whole (suc (suc (suc (suc zero)))) low high filled blank small three two one =
+    omega (filled.0 omega, filled.1 omega, filled.2 omega, filled.3 omega)
+shr_done p q r t whole zero low high filled blank small three two one = absurd omega
+shr_done p q r t whole (suc (suc (suc (suc (suc count))))) low high filled blank small three two one = absurd omega
+
+pub filled_next : (limbs : List ℕ) (whole index word : ℕ) → length limbs ≡ 4 → Filled limbs whole index
+    → word ≡ whole / 2 ^ (64 * index) % 2 ^ 64 → index < 4 → Filled (set limbs index word) whole (index + 1)
+filled_next limbs whole zero word size old is inside =
+    (λ some. omega only (get_or-set_same limbs 0 word 0 (omega size), is),
+     λ some. absurd omega,
+     λ some. absurd omega,
+     λ some. absurd omega)
+filled_next limbs whole (suc zero) word size old is inside =
+    (λ some. omega only (get_or-set-ne limbs 1 0 word 0 (λ same. absurd (omega same)), old.0 omega),
+     λ some. omega only (get_or-set_same limbs 1 word 0 (omega size), is),
+     λ some. absurd omega,
+     λ some. absurd omega)
+filled_next limbs whole (suc (suc zero)) word size old is inside =
+    (λ some. omega only (get_or-set-ne limbs 2 0 word 0 (λ same. absurd (omega same)), old.0 omega),
+     λ some. omega only (get_or-set-ne limbs 2 1 word 0 (λ same. absurd (omega same)), old.1 omega),
+     λ some. omega only (get_or-set_same limbs 2 word 0 (omega size), is),
+     λ some. absurd omega)
+filled_next limbs whole (suc (suc (suc zero))) word size old is inside =
+    (λ some. omega only (get_or-set-ne limbs 3 0 word 0 (λ same. absurd (omega same)), old.0 omega),
+     λ some. omega only (get_or-set-ne limbs 3 1 word 0 (λ same. absurd (omega same)), old.1 omega),
+     λ some. omega only (get_or-set-ne limbs 3 2 word 0 (λ same. absurd (omega same)), old.2 omega),
+     λ some. omega only (get_or-set_same limbs 3 word 0 (omega size), is))
+filled_next limbs whole (suc (suc (suc (suc index)))) word size old is inside = absurd omega
+
+pub blank_next : (limbs : List ℕ) (index word : ℕ) → Blank limbs index → Blank (set limbs index word) (index + 1)
+blank_next limbs index word old =
+    (λ none. absurd omega,
+     λ none. get_or-set-ne limbs index 1 word 0 (λ same. absurd (omega (same, none))) ∙ old.1 (omega none),
+     λ none. get_or-set-ne limbs index 2 word 0 (λ same. absurd (omega (same, none))) ∙ old.2 (omega none),
+     λ none. get_or-set-ne limbs index 3 word 0 (λ same. absurd (omega (same, none))) ∙ old.3 (omega none))

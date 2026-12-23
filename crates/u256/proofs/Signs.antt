@@ -1,0 +1,149 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.specs use number, signed_as
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_xor, cond, eqb, false, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
+from RattleIntegers.Integer use floor_div, modulo, negsuc, pos
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i64
+from native.Bits use bit_not, bit_not_of_lt, bit_xor-two-pow-sub-one, bit_xor-zero
+from native.Nat use div-le_self, mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+sar_word : (word shift top : ℕ) → word < 2 ^ 64 → top ≡ modulo (floor_div (wrap i64 (pos word)) (2 ^ shift)) (2 ^ 64)
+    → (word < 2 ^ 63 → top ≡ word / 2 ^ shift)
+        × (2 ^ 63 ≤ word → top ≡ 2 ^ 64 - 1 - (2 ^ 64 - 1 - word) / 2 ^ shift)
+sar_word word shift top small is =
+    (λ low.
+        let same : wrap i64 (pos word) ≡ pos word = grind in
+        let moved = subst (λ whole. top ≡ modulo (floor_div whole (2 ^ shift)) (2 ^ 64)) same is in
+        omega (moved, div-le_self word (2 ^ shift)),
+     λ high.
+        let same : wrap i64 (pos word) ≡ negsuc (2 ^ 64 - 1 - word) = grind in
+        let moved = subst (λ whole. top ≡ modulo (floor_div whole (2 ^ shift)) (2 ^ 64)) same is in
+        omega (moved, div-le_self (2 ^ 64 - 1 - word) (2 ^ shift)))
+
+top_at : (place x top : ℕ) → place < 8 → x < 2 ^ 64
+    → top ≡ modulo (floor_div (wrap i64 (pos (x * 2 ^ (56 - place * 8) % 2 ^ 64))) (2 ^ (56 - place * 8))) (2 ^ 64)
+    → top ≡ x % 2 ^ (8 * place + 8) + x / 2 ^ (8 * place + 7) % 2 * (2 ^ 64 - 2 ^ (8 * place + 8))
+top_at zero x top few small is =
+    let word = sar_word (x * 2 ^ 56 % 2 ^ 64) 56 top omega is in
+    let sides : (x * 2 ^ 56 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 56 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc zero) x top few small is =
+    let word = sar_word (x * 2 ^ 48 % 2 ^ 64) 48 top omega is in
+    let sides : (x * 2 ^ 48 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 48 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc zero)) x top few small is =
+    let word = sar_word (x * 2 ^ 40 % 2 ^ 64) 40 top omega is in
+    let sides : (x * 2 ^ 40 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 40 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc zero))) x top few small is =
+    let word = sar_word (x * 2 ^ 32 % 2 ^ 64) 32 top omega is in
+    let sides : (x * 2 ^ 32 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 32 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc (suc zero)))) x top few small is =
+    let word = sar_word (x * 2 ^ 24 % 2 ^ 64) 24 top omega is in
+    let sides : (x * 2 ^ 24 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 24 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc (suc (suc zero))))) x top few small is =
+    let word = sar_word (x * 2 ^ 16 % 2 ^ 64) 16 top omega is in
+    let sides : (x * 2 ^ 16 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 16 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc (suc (suc (suc zero)))))) x top few small is =
+    let word = sar_word (x * 2 ^ 8 % 2 ^ 64) 8 top omega is in
+    let sides : (x * 2 ^ 8 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 8 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc (suc (suc (suc (suc zero))))))) x top few small is =
+    let word = sar_word (x * 2 ^ 0 % 2 ^ 64) 0 top omega is in
+    let sides : (x * 2 ^ 0 % 2 ^ 64 < 2 ^ 63) ⊎ (2 ^ 63 ≤ x * 2 ^ 0 % 2 ^ 64) = omega in
+    elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr high ↦ omega (word.1 high)
+    ]
+top_at (suc (suc (suc (suc (suc (suc (suc (suc place)))))))) x top few small is = absurd omega
+
+pub top_is : (place spare x top : ℕ) → place < 8 → x < 2 ^ 64 → spare ≡ 56 - place * 8
+    → top ≡ modulo (floor_div (wrap i64 (pos (x * 2 ^ spare % 2 ^ 64))) (2 ^ spare)) (2 ^ 64)
+    → top ≡ x % 2 ^ (8 * place + 8) + x / 2 ^ (8 * place + 7) % 2 * (2 ^ 64 - 2 ^ (8 * place + 8))
+top_is place spare x top few small room is =
+    top_at place x top few small
+        (subst (λ count. top ≡ modulo (floor_div (wrap i64 (pos (x * 2 ^ count % 2 ^ 64))) (2 ^ count)) (2 ^ 64)) room is)
+
+sign_at : (place x top : ℕ) → place < 8 → x < 2 ^ 64
+    → top ≡ x % 2 ^ (8 * place + 8) + x / 2 ^ (8 * place + 7) % 2 * (2 ^ 64 - 2 ^ (8 * place + 8))
+    → top / 2 ^ 63 ≡ x / 2 ^ (8 * place + 7) % 2
+sign_at zero x top few small is = omega
+sign_at (suc zero) x top few small is = omega
+sign_at (suc (suc zero)) x top few small is = omega
+sign_at (suc (suc (suc zero))) x top few small is = omega
+sign_at (suc (suc (suc (suc zero)))) x top few small is = omega
+sign_at (suc (suc (suc (suc (suc zero))))) x top few small is = omega
+sign_at (suc (suc (suc (suc (suc (suc zero)))))) x top few small is = omega
+sign_at (suc (suc (suc (suc (suc (suc (suc zero))))))) x top few small is = omega
+sign_at (suc (suc (suc (suc (suc (suc (suc (suc place)))))))) x top few small is = absurd omega
+
+pub fill_is : (place x top fill : ℕ) → place < 8 → x < 2 ^ 64 → top < 2 ^ 64
+    → top ≡ x % 2 ^ (8 * place + 8) + x / 2 ^ (8 * place + 7) % 2 * (2 ^ 64 - 2 ^ (8 * place + 8))
+    → fill ≡ modulo (floor_div (wrap i64 (pos top)) (2 ^ 63)) (2 ^ 64)
+    → fill ≡ x / 2 ^ (8 * place + 7) % 2 * (2 ^ 64 - 1)
+fill_is place x top fill few small room high is =
+    let sign = sign_at place x top few small high in
+    let word = sar_word top 63 fill room is in
+    let sides : (top < 2 ^ 63) ⊎ (2 ^ 63 ≤ top) = omega in
+    let all : fill ≡ top / 2 ^ 63 * (2 ^ 64 - 1) = elim sides [
+      | inl low ↦ omega (word.0 low)
+      | inr most ↦ omega (word.1 most)
+    ] in
+    all ∙ ap (λ bit. bit * (2 ^ 64 - 1)) sign
+
+pub finish : (sign low high whole : ℕ) → sign < 2 → whole ≡ low + sign * high
+    → whole ≡ cond (eqb sign 1) (low + high) low
+finish zero low high whole few is = omega
+finish (suc zero) low high whole few is = omega
+finish (suc (suc sign)) low high whole few is = absurd omega
+
+flip : (a : ℕ) → a < 2 ^ 64 → bit_xor a (2 ^ 64 - 1) ≡ 2 ^ 64 - 1 - a
+flip a small =
+    ap (λ low. bit_xor low (2 ^ 64 - 1)) (sym (mod-eq_of_lt small)) ∙ bit_xor-two-pow-sub-one 64 a
+    ∙ bit_not_of_lt 64 a small
+
+pub negated : (minus : Bool) (a b c d mask sum : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → mask < 2 ^ 64 → (mask + cond minus 1 0) % 2 ^ 64 ≡ 0
+    → sum ≡ (number (bit_xor a mask ∷ bit_xor b mask ∷ bit_xor c mask ∷ bit_xor d mask ∷ [])
+        + number (cond minus 1 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])) % 2 ^ 256
+    → sum ≡ signed_as minus (number (a ∷ b ∷ c ∷ d ∷ []))
+negated true a b c d mask sum sa sb sc sd sm low is =
+    let all : mask ≡ 2 ^ 64 - 1 = omega in
+    let fa = subst (λ ones. bit_xor a ones ≡ 2 ^ 64 - 1 - a) (sym all) (flip a sa) in
+    let fb = subst (λ ones. bit_xor b ones ≡ 2 ^ 64 - 1 - b) (sym all) (flip b sb) in
+    let fc = subst (λ ones. bit_xor c ones ≡ 2 ^ 64 - 1 - c) (sym all) (flip c sc) in
+    let fd = subst (λ ones. bit_xor d ones ≡ 2 ^ 64 - 1 - d) (sym all) (flip d sd) in
+    omega (fa, fb, fc, fd)
+negated false a b c d mask sum sa sb sc sd sm low is =
+    let none : mask ≡ 0 = omega in
+    let fa = subst (λ zeros. bit_xor a zeros ≡ a) (sym none) (bit_xor-zero a) in
+    let fb = subst (λ zeros. bit_xor b zeros ≡ b) (sym none) (bit_xor-zero b) in
+    let fc = subst (λ zeros. bit_xor c zeros ≡ c) (sym none) (bit_xor-zero c) in
+    let fd = subst (λ zeros. bit_xor d zeros ≡ d) (sym none) (bit_xor-zero d) in
+    omega (fa, fb, fc, fd)

@@ -5,10 +5,14 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Bitwise
 pub mod Digits
+pub mod Extends
 pub mod Limbs
 pub mod Logs
 pub mod Powers
 pub mod Products
+pub mod Shifts
+pub mod Signs
+pub mod Words
 
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Auto use auto
@@ -21,14 +25,29 @@ from Rattle.u256.crate.needs use
     bits-impl-U256-lt-returns-then-self-other-goal, bits-impl-U256-gt_u64-returns-goal, bits-impl-U256-lt_u64-returns-goal,
     bits-impl-U256-or-returns-goal, bits-impl-U256-xor-returns-goal,
     convert-impl-U256-fits_u64-returns-goal, convert-impl-U256-fits_u128-returns-goal,
-    convert-impl-U512-fits_u256-returns-goal, convert-impl-U512-high_u256-returns-goal
+    convert-impl-U512-fits_u256-returns-goal, convert-impl-U512-high_u256-returns-goal,
+    shift-impl-U256-sar-returns-goal, shift-impl-U256-sar_bits-returns-goal,
+    shift-impl-U256-sar_bits-returns-then-bits-ge256-goal, shift-impl-U256-shl-returns-goal,
+    shift-impl-U256-shl_bits-loop-index-init-goal, shift-impl-U256-shl_bits-loop-index-preserved-goal,
+    shift-impl-U256-shl_bits-returns-then-bits-ge256-goal, shift-impl-U256-shr-returns-goal,
+    shift-impl-U256-shr_bits-loop-index-init-goal, shift-impl-U256-shr_bits-loop-index-preserved-goal,
+    shift-impl-U256-shr_bits-returns-goal, shift-impl-U256-shr_bits-returns-then-bits-ge256-goal,
+    signed-impl-U256-is_negative-returns-goal, signed-impl-U256-negated_if-returns-goal,
+    signed-impl-U256-signextend-loop-index-init-goal, signed-impl-U256-signextend-loop-index-preserved-goal,
+    signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal
+from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
+from Rattle.u256.crate.proofs.Shifts use
+    blank_limbs, blank_next, empty_limbs, filled_next, sar_any, sar_fill, shl_any, shl_out, shl_word, shr_any,
+    shr_done, shr_out, shr_small, shr_word, zero_limbs
+from Rattle.u256.crate.proofs.Signs use fill_is, finish, negated, top_is
+from Rattle.u256.crate.proofs.Words use Blank, Extended, Filled
 from Rattle.u256.crate.proofs.Bitwise use and_words, or_words, xor_words
 from Rattle.u256.crate.proofs.Digits use bit_of_word, byte_of_word
 from Rattle.u256.crate.proofs.Limbs use at_get, limbs4, limbs8, step, stop
 from Rattle.u256.crate.proofs.Powers use exp_keep, exp_square, exp_take, exp_whole, pow_none, pow_one
 from Rattle.u256.crate.proofs.Logs use clz_top, log2_shifted
 from Rattle.u256.crate.proofs.Products use full_product, low_product
-from Rattle.u256.specs use byte, clz, number, value, wide
+from Rattle.u256.specs use byte, clz, number, sar, signed_as, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -37,7 +56,7 @@ from native.List use
     elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow
-from native.Nat use div-eq_of_lt, mod-eq_of_lt
+from native.Nat use div-eq_of_lt, div-le_self, mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub number_below : (limbs : List ℕ) → length limbs ≡ 4
@@ -343,3 +362,251 @@ arith-impl-U256-exp-returns known =
     before.2
     ∙ ap (λ k. value known.args.self ^ (value known.args.exponent % 2 ^ k) % 2 ^ 256) (all ∙ before.1)
     ∙ ap (λ k. value known.args.self ^ k % 2 ^ 256) (exp_whole (value known.args.exponent) small)
+
+pub shift-impl-U256-shl_bits-returns-then-bits-ge256 {𝓁} : shift-impl-U256-shl_bits-returns-then-bits-ge256-goal {𝓁}
+shift-impl-U256-shl_bits-returns-then-bits-ge256 known =
+    shl_out (value known.args.self) known.args.bits known.if-bits-ge256.is
+
+pub shift-impl-U256-shl_bits-loop-index-init {𝓁} : shift-impl-U256-shl_bits-loop-index-init-goal {𝓁}
+shift-impl-U256-shl_bits-loop-index-init known =
+    (omega, omega (known.limb_shift.is, known.if-bits-ge256.is),
+     zero_limbs (value known.args.self) known.args.bits known.limb_shift.result known.limb_shift.is)
+
+pub shift-impl-U256-shl_bits-loop-index-preserved {𝓁} : shift-impl-U256-shl_bits-loop-index-preserved-goal {𝓁}
+shift-impl-U256-shl_bits-loop-index-preserved known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let old = known.loop-index.invariant in
+    let source = known.source.result in
+    let x = known.element-self-field-0.value in
+    let word = known.after-if-bit_shift-ne0.word in
+    let own = subst (λ limbs. get_or limbs source 0 ≡ x) s.4
+        (at_get known.args.self.field-0 source x known.element-self-field-0.is) in
+    let core = shl_word s.0 s.1 s.2 s.3 known.args.bits known.bit_shift.result known.loop-index.index source x word
+        s.5 s.6 s.7 s.8 known.ranges-after-if-bit_shift-ne0.word known.bit_shift.is
+        (omega (known.limb_shift.is, old.0)) (omega (known.source.is, known.limb_shift.is)) own
+        (elim known.after-if-bit_shift-ne0.branch [
+          | inl way ↦ inl (way.element-self-field-0-2.value, way.if-bit_shift-ne0.is, way.if-source-gt0.is,
+              subst (λ limbs. get_or limbs (source - 1) 0 ≡ way.element-self-field-0-2.value) s.4
+                  (at_get known.args.self.field-0 (source - 1) way.element-self-field-0-2.value
+                      way.element-self-field-0-2.is),
+              cc (way.word-is, way.word-2.is, known.word.is))
+          | inr way ↦ inr (elim way.not-then-bit_shift-ne0.branch [
+              | inl none ↦ inl none.if-bit_shift-ne0.is
+              | inr first ↦ inr (omega first.if-source-gt0.is)
+            ], way.word-is ∙ known.word.is)
+        ]) in
+    let is = subst (λ limbs. word
+        ≡ number limbs * 2 ^ known.args.bits / 2 ^ (64 * known.loop-index.index) % 2 ^ 64) (sym s.4) core in
+    (omega (old.0, known.index.is), omega (known.loop-index-test.is, known.index.is),
+     subst (λ count. Filled (set known.loop-index.shifted known.loop-index.index word)
+             (value known.args.self * 2 ^ known.args.bits) count) (sym known.index.is)
+         (filled_next known.loop-index.shifted (value known.args.self * 2 ^ known.args.bits) known.loop-index.index
+             word known.ranges-loop-index.shifted-length old.2 is known.loop-index-test.is))
+
+pub shift-impl-U256-shr_bits-returns-then-bits-ge256 {𝓁} : shift-impl-U256-shr_bits-returns-then-bits-ge256-goal {𝓁}
+shift-impl-U256-shr_bits-returns-then-bits-ge256 known =
+    shr_out (value known.args.self) known.args.bits
+        (number_below known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items)
+        known.if-bits-ge256.is
+
+pub shift-impl-U256-shr_bits-loop-index-init {𝓁} : shift-impl-U256-shr_bits-loop-index-init-goal {𝓁}
+shift-impl-U256-shr_bits-loop-index-init known =
+    (omega (known.limb_shift.is, known.if-bits-ge256.is),
+     empty_limbs (replicate 4 0) (value known.args.self / 2 ^ known.args.bits), blank_limbs)
+
+pub shift-impl-U256-shr_bits-loop-index-preserved {𝓁} : shift-impl-U256-shr_bits-loop-index-preserved-goal {𝓁}
+shift-impl-U256-shr_bits-loop-index-preserved known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let old = known.loop-index.invariant in
+    let source = known.source.result in
+    let x = known.element-self-field-0.value in
+    let word = known.after-if-bit_shift-ne0.word in
+    let own = subst (λ limbs. get_or limbs source 0 ≡ x) s.4
+        (at_get known.args.self.field-0 source x known.element-self-field-0.is) in
+    let core = shr_word s.0 s.1 s.2 s.3 known.args.bits known.bit_shift.result known.loop-index.index source x word
+        s.5 s.6 s.7 s.8 known.ranges-after-if-bit_shift-ne0.word known.ranges-self-field-0.value known.bit_shift.is
+        (omega (known.source.is, known.limb_shift.is)) (omega (known.source.is, known.loop-index-test.is)) own
+        (elim known.after-if-bit_shift-ne0.branch [
+          | inl way ↦ inl (way.element-self-field-0-2.value, way.if-bit_shift-ne0.is, way.if-source-lt3.is,
+              subst (λ limbs. get_or limbs (source + 1) 0 ≡ way.element-self-field-0-2.value) s.4
+                  (at_get known.args.self.field-0 (source + 1) way.element-self-field-0-2.value
+                      way.element-self-field-0-2.is),
+              cc (way.word-is, way.word-2.is, known.word.is))
+          | inr way ↦ inr (elim way.not-then-bit_shift-ne0.branch [
+              | inl none ↦ inl none.if-bit_shift-ne0.is
+              | inr last ↦ inr last.if-source-lt3.is
+            ], way.word-is ∙ known.word.is)
+        ]) in
+    let is = subst (λ limbs. word
+        ≡ number limbs / 2 ^ known.args.bits / 2 ^ (64 * known.loop-index.index) % 2 ^ 64) (sym s.4) core in
+    (omega (known.loop-index-test.is, known.index.is),
+     subst (λ count. Filled (set known.loop-index.shifted known.loop-index.index word)
+             (value known.args.self / 2 ^ known.args.bits) count) (sym known.index.is)
+         (filled_next known.loop-index.shifted (value known.args.self / 2 ^ known.args.bits) known.loop-index.index
+             word known.ranges-loop-index.shifted-length old.1 is (omega known.loop-index-test.is)),
+     subst (λ count. Blank (set known.loop-index.shifted known.loop-index.index word) count) (sym known.index.is)
+         (blank_next known.loop-index.shifted known.loop-index.index word old.2))
+
+pub shift-impl-U256-shr_bits-returns {𝓁} : shift-impl-U256-shr_bits-returns-goal {𝓁}
+shift-impl-U256-shr_bits-returns known =
+    let t = limbs4 known.loop-index.shifted known.ranges-loop-index.shifted-length
+        known.ranges-loop-index.shifted-items in
+    let old = known.loop-index.invariant in
+    let whole = value known.args.self / 2 ^ known.args.bits in
+    let small = number_below known.args.self.field-0 known.ranges.self-field-0-length
+        known.ranges.self-field-0-items in
+    let less = shr_small (value known.args.self) known.args.bits small in
+    let count = known.loop-index.index in
+    let done = shr_done t.0 t.1 t.2 t.3 whole count
+        (omega (old.0, known.loop-index-test.is, known.limb_shift.is, known.if-bits-ge256.is))
+        (omega (old.0, known.loop-index-test.is))
+        (subst (λ limbs. Filled limbs whole count) t.4 old.1)
+        (subst (λ limbs. Blank limbs count) t.4 old.2)
+        (omega (small, div-le_self (value known.args.self) (2 ^ known.args.bits)))
+        (λ few. less.0 (omega (few, old.0, known.loop-index-test.is, known.limb_shift.is)))
+        (λ few. less.1 (omega (few, old.0, known.loop-index-test.is, known.limb_shift.is)))
+        (λ few. less.2 (omega (few, old.0, known.loop-index-test.is, known.limb_shift.is))) in
+    subst (λ limbs. number limbs ≡ whole) (sym t.4) done
+
+pub shift-impl-U256-sar_bits-returns-then-bits-ge256 {𝓁} : shift-impl-U256-sar_bits-returns-then-bits-ge256-goal {𝓁}
+shift-impl-U256-sar_bits-returns-then-bits-ge256 known =
+    let small = number_below known.args.self.field-0 known.ranges.self-field-0-length
+        known.ranges.self-field-0-items in
+    let none = shr_out (2 ^ 256 - 1 - value known.args.self) known.args.bits omega known.if-bits-ge256.is in
+    grind (small, none, known.is_negative.ensures.value, known.if-not-is_negative.is)
+
+pub shift-impl-U256-sar_bits-returns {𝓁} : shift-impl-U256-sar_bits-returns-goal {𝓁}
+shift-impl-U256-sar_bits-returns known =
+    let small = number_below known.args.self.field-0 known.ranges.self-field-0-length
+        known.ranges.self-field-0-items in
+    let negative : 2 ^ 255 ≤ value known.args.self =
+        grind (known.is_negative.ensures.value, known.if-not-is_negative.is) in
+    let fill = sar_fill (value known.args.self) known.args.bits small negative (omega known.if-bits-eq0.is)
+        known.if-bits-ge256.is in
+    grind (fill, negative, known.or.ensures.value, known.shr_bits-2.ensures.value, known.shl_bits.ensures.value)
+
+pub shift-impl-U256-shl-returns {𝓁} : shift-impl-U256-shl-returns-goal {𝓁}
+shift-impl-U256-shl-returns known =
+    known.shl_bits.ensures.value
+    ∙ ap (λ bits. value known.args.self * 2 ^ bits % 2 ^ 256) known.shift_amount.ensures.value
+    ∙ shl_any (value known.args.self) (value known.args.amount)
+
+pub shift-impl-U256-shr-returns {𝓁} : shift-impl-U256-shr-returns-goal {𝓁}
+shift-impl-U256-shr-returns known =
+    known.shr_bits.ensures.value
+    ∙ ap (λ bits. value known.args.self / 2 ^ bits) known.shift_amount.ensures.value
+    ∙ shr_any (value known.args.self) (value known.args.amount)
+        (number_below known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items)
+
+pub shift-impl-U256-sar-returns {𝓁} : shift-impl-U256-sar-returns-goal {𝓁}
+shift-impl-U256-sar-returns known =
+    known.sar_bits.ensures.value
+    ∙ ap (λ bits. sar bits (value known.args.self)) known.shift_amount.ensures.value
+    ∙ sar_any (value known.args.self) (value known.args.amount)
+        (number_below known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items)
+
+pub signed-impl-U256-is_negative-returns {𝓁} : signed-impl-U256-is_negative-returns-goal {𝓁}
+signed-impl-U256-is_negative-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.4, s.5, s.6, s.7, s.8, known.element-self-field-0.is)
+
+pub signed-impl-U256-signextend-loop-index-init {𝓁} : signed-impl-U256-signextend-loop-index-init-goal {𝓁}
+signed-impl-U256-signextend-loop-index-init known =
+    (omega, extended_start known.args.self.field-0 known.place.result known.top.result known.fill.result)
+
+pub signed-impl-U256-signextend-loop-index-preserved {𝓁} : signed-impl-U256-signextend-loop-index-preserved-goal {𝓁}
+signed-impl-U256-signextend-loop-index-preserved known =
+    let old = known.loop-index.invariant in
+    let limbs = known.loop-index.limbs in
+    let index = known.loop-index.index in
+    let word = known.if-index-place.value in
+    (omega (known.loop-index-test.is, known.index.is),
+     subst (λ count. Extended (set limbs index word) known.args.self.field-0 known.place.result known.top.result
+             known.fill.result count) (sym known.index.is)
+         (extended_next limbs known.args.self.field-0 known.place.result known.top.result known.fill.result index
+             word known.ranges-loop-index.limbs-length old.1
+             (λ under. elim known.if-index-place.branch [
+               | inl way ↦ way.value-is
+                   ∙ sym (at_get limbs index way.element-limbs.value way.element-limbs.is)
+               | inr way ↦ absurd (omega (under, way.if-index-place.is))
+             ])
+             (λ same. elim known.if-index-place.branch [
+               | inl way ↦ absurd (omega (same, way.if-index-place.is))
+               | inr way ↦ elim way.if-index-place-else-index-place.branch [
+                   | inl here ↦ way.value-is ∙ here.value-is
+                   | inr off ↦ absurd (omega (same, off.if-index-place-else-index-place.is))
+                 ]
+             ])
+             (λ over. elim known.if-index-place.branch [
+               | inl way ↦ absurd (omega (over, way.if-index-place.is))
+               | inr way ↦ elim way.if-index-place-else-index-place.branch [
+                   | inl here ↦ absurd (omega (over, here.if-index-place-else-index-place.is))
+                   | inr off ↦ way.value-is ∙ off.value-is
+                 ]
+             ])
+             known.loop-index-test.is))
+
+pub signed-impl-U256-signextend-returns {𝓁} : signed-impl-U256-signextend-returns-goal {𝓁}
+signed-impl-U256-signextend-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let u = limbs4 known.args.byte_index.field-0 known.ranges.byte_index-field-0-length
+        known.ranges.byte_index-field-0-items in
+    let t = limbs4 known.loop-index.limbs known.ranges-loop-index.limbs-length
+        known.ranges-loop-index.limbs-items in
+    let old = known.loop-index.invariant in
+    let index = known.element-byte_index-field-0.value in
+    let x = known.element-self-field-0.value in
+    let few = known.if-byte_index-ge31.is in
+    let index_is : value known.args.byte_index ≡ index =
+        grind (u.4, u.5, u.6, u.7, u.8, known.fits_u64.ensures.value, known.if-not-fits_u64.is,
+            known.element-byte_index-field-0.is) in
+    let place_is : known.place.result ≡ index / 8 =
+        known.place.is ∙ mod-eq_of_lt (omega (wide_enough, known.target-width, few)) in
+    let high = top_is (index % 8) known.spare.result x known.top.result omega known.ranges-self-field-0.value
+        (omega known.spare.is) known.top.is in
+    let all = fill_is (index % 8) x known.top.result known.fill.result omega known.ranges-self-field-0.value
+        known.top.range high known.fill.is in
+    let own = subst (λ limb. get_or (s.0 ∷ s.1 ∷ s.2 ∷ s.3 ∷ []) limb 0 ≡ x) place_is
+        (subst (λ limbs. get_or limbs known.place.result 0 ≡ x) s.4
+            (at_get known.args.self.field-0 known.place.result x known.element-self-field-0.is)) in
+    let done : known.loop-index.index ≡ 4 = omega (old.0, known.loop-index-test.is) in
+    let ext = subst (λ count. Extended (t.0 ∷ t.1 ∷ t.2 ∷ t.3 ∷ []) (s.0 ∷ s.1 ∷ s.2 ∷ s.3 ∷ []) (index / 8)
+            known.top.result known.fill.result count) done
+        (subst (λ limb. Extended (t.0 ∷ t.1 ∷ t.2 ∷ t.3 ∷ []) (s.0 ∷ s.1 ∷ s.2 ∷ s.3 ∷ []) limb
+                known.top.result known.fill.result known.loop-index.index) place_is
+            (subst (λ limbs. Extended (t.0 ∷ t.1 ∷ t.2 ∷ t.3 ∷ []) limbs known.place.result known.top.result
+                    known.fill.result known.loop-index.index) s.4
+                (subst (λ limbs. Extended limbs known.args.self.field-0 known.place.result known.top.result
+                        known.fill.result known.loop-index.index) t.4 old.1))) in
+    let whole = extend_whole index s.0 s.1 s.2 s.3 t.0 t.1 t.2 t.3 known.top.result known.fill.result x
+        s.5 s.6 s.7 s.8 few ext own high all in
+    let word = number (s.0 ∷ s.1 ∷ s.2 ∷ s.3 ∷ []) in
+    let chosen = finish (word / 2 ^ (8 * index + 7) % 2) (word % 2 ^ (8 * index + 8))
+        (2 ^ 256 - 2 ^ (8 * index + 8)) (number (t.0 ∷ t.1 ∷ t.2 ∷ t.3 ∷ [])) omega whole in
+    grind (index_is, few, chosen, s.4, t.4)
+
+pub signed-impl-U256-signextend-returns-then-byte_index-ge31 {𝓁} :
+    signed-impl-U256-signextend-returns-then-byte_index-ge31-goal {𝓁}
+signed-impl-U256-signextend-returns-then-byte_index-ge31 known =
+    let u = limbs4 known.args.byte_index.field-0 known.ranges.byte_index-field-0-length
+        known.ranges.byte_index-field-0-items in
+    elim known.after-if-not-fits_u64-2.branch [
+      | inl way ↦ grind (u.4, u.5, u.6, u.7, u.8, known.fits_u64.ensures.value, way.if-not-fits_u64.is)
+      | inr way ↦ grind (u.4, u.5, u.6, u.7, u.8, known.fits_u64.ensures.value, way.if-not-fits_u64.is,
+          way.element-byte_index-field-0.is, way.if-byte_index-ge31.is)
+    ]
+
+pub signed-impl-U256-negated_if-returns {𝓁} : signed-impl-U256-negated_if-returns-goal {𝓁}
+signed-impl-U256-negated_if-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let a = known.element-self-field-0.value in
+    let b = known.element-self-field-0-2.value in
+    let c = known.element-self-field-0-3.value in
+    let d = known.element-self-field-0-4.value in
+    let same : value known.args.self ≡ number (a ∷ b ∷ c ∷ d ∷ []) =
+        grind (s.4, known.element-self-field-0.is, known.element-self-field-0-2.is,
+            known.element-self-field-0-3.is, known.element-self-field-0-4.is) in
+    let core = negated known.args.negative a b c d known.wrapping_sub-mask.result (value known.add.result)
+        known.ranges-a.a known.ranges-b.b known.ranges-c.c known.ranges-d.d known.wrapping_sub-mask.range
+        known.wrapping_sub-mask.ensures.low_bits known.add.ensures.value in
+    core ∙ ap (λ whole. signed_as known.args.negative whole) (sym same)
