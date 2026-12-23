@@ -53,6 +53,7 @@ const HOLD_AFTER_CLOSE_NS: u64 = 20_000_000;
 const SPIN_READS_NS: u64 = 300_000;
 const HALT_GRACE_NS: u64 = 200_000_000;
 const HOLD_AFTER_IMPORT_NS: u64 = 1_000_000;
+const FORKCHOICE_WAIT_NS: u64 = 2_000_000;
 
 struct Built {
     receipts: Vec<crate::history::Receipt>,
@@ -505,13 +506,19 @@ impl Sealed {
     }
 }
 
+enum Checked {
+    Built(Cumulative, Sealed),
+    Executed(crate::Matched),
+}
+
 struct Landing {
     block: Block,
-    own: Option<(Cumulative, Sealed)>,
+    checked: Checked,
     tx_hashes: Vec<B256>,
     receipts: Vec<crate::history::Receipt>,
     started: u64,
     admitted: u64,
+    chosen: bool,
     recover_nanos: u64,
 }
 
@@ -938,7 +945,7 @@ impl<'r> Engine<'r> {
             }
         }
         let landing = match (reused, self.sealed.take()) {
-            (Some(state), Some(sealed)) => Landing { block, own: Some((state, sealed)), tx_hashes: Vec::new(), receipts, started, admitted: 0, recover_nanos: 0 },
+            (Some(state), Some(sealed)) => Landing { block, checked: Checked::Built(state, sealed), tx_hashes: Vec::new(), receipts, started, admitted: 0, chosen: false, recover_nanos: 0 },
             (_, sealed) => {
                 self.sealed = sealed;
                 self.unseal()?;
@@ -967,28 +974,33 @@ impl<'r> Engine<'r> {
         }
         let known = if senders.len() == raws.len() { Some(senders.as_slice()) } else { None };
         let body = block_body(raws.as_slice());
-        let (report, _) = crate::coil_block(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known, false).map_err(crate::Stop::reason)?;
-        if !report.verified() {
-            return Err("block did not verify".to_string());
-        }
+        let _reading = self.run.store.read_undisturbed();
+        let (report, checked) = crate::coil_check(self.run, self.chain, &natives, &block.header, &block.hash, body.as_slice(), known).map_err(crate::Stop::reason)?;
+        let matched = match checked {
+            Some((_, matched)) => matched,
+            None => return Err("block did not verify".to_string()),
+        };
         let receipts = report.receipts.into_iter().map(crate::history::receipt_from_summary).collect();
-        Ok(Landing { block, own: None, tx_hashes, receipts, started, admitted: 0, recover_nanos })
+        Ok(Landing { block, checked: Checked::Executed(matched), tx_hashes, receipts, started, admitted: 0, chosen: false, recover_nanos })
     }
 
     fn land(&mut self) -> Result<(), String> {
-        let Landing { block, own, mut tx_hashes, receipts, started, admitted, recover_nanos } = match self.landing.take() {
+        let Landing { block, checked, mut tx_hashes, receipts, started, admitted, recover_nanos, .. } = match self.landing.take() {
             Some(landing) => landing,
             None => return Ok(()),
         };
-        let mode = if own.is_some() { "sealed" } else { "executed" };
         let landing = crate::now_ns();
-        if let Some((state, sealed)) = own {
-            let natives = crate::natives_for(self.chain, block.header.timestamp);
-            let sealed = Some((sealed.prior, sealed.root, sealed.places));
-            if let Err(error) = crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed, &[]) {
-                self.run.roots_dirty = true;
-                return Err(error.reason());
+        let (mode, stored) = match checked {
+            Checked::Built(state, sealed) => {
+                let natives = crate::natives_for(self.chain, block.header.timestamp);
+                let sealed = Some((sealed.prior, sealed.root, sealed.places));
+                ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, &[], None, state.diff(), false, landing, sealed, &[]))
             }
+            Checked::Executed(matched) => ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[])),
+        };
+        if let Err(error) = stored {
+            self.run.roots_dirty = true;
+            return Err(error.reason());
         }
         let committed = crate::now_ns();
         let guess = if self.guessed.is_empty() {
@@ -1588,6 +1600,9 @@ impl<'r> Engine<'r> {
         if self.reading() {
             return 0;
         }
+        if self.landing.is_some() {
+            return 1;
+        }
         match self.due_in(crate::now_ns()) {
             Some(wait) => wait.div_ceil(1_000_000).min(2) as i32,
             None => 2,
@@ -1595,6 +1610,9 @@ impl<'r> Engine<'r> {
     }
 
     pub fn idle(&mut self, ready: usize) -> Result<(), String> {
+        if self.landing.is_some() {
+            return Ok(());
+        }
         let now = crate::now_ns();
         if self.reading() {
             self.harvest()?;
@@ -2011,7 +2029,20 @@ impl<'r> Engine<'r> {
         self.run.roots_dirty
     }
 
+    fn forkchoice_may_follow(&self) -> bool {
+        let waited = |landing: &Landing| landing.chosen || crate::now_ns() - landing.admitted >= FORKCHOICE_WAIT_NS;
+        self.deferred.is_none() && !self.landing.as_ref().is_none_or(waited)
+    }
+
+    fn chooses_landing(&self, update: &engine::ForkchoiceUpdatedRequest) -> bool {
+        let builds_openly = update.attributes.is_some() && self.inclusion() == builder::Inclusion::Covered;
+        self.landing.is_some() && self.deferred.is_none() && update.state.head_block_hash == self.head_hash && !builds_openly
+    }
+
     pub fn background(&mut self) {
+        if self.forkchoice_may_follow() {
+            return;
+        }
         self.finish_deferred();
         if self.open.is_none() && self.run.relaid.waiting() > 0 {
             if let Err(reason) = crate::relaid_step(self.run, crate::RELAID_IDLE_SLOTS) {
@@ -2025,6 +2056,7 @@ impl<'r> Handler for Engine<'r> {
     fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
         match request {
             Request::SendRawTransaction(_) | Request::ChainId | Request::BlockNumber | Request::ClientVersion => {}
+            Request::ForkchoiceUpdated(update) if self.chooses_landing(update) => self.landing.iter_mut().for_each(|landing| landing.chosen = true),
             _ => self.finish_deferred(),
         }
         if self.unsound() {

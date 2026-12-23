@@ -2026,15 +2026,25 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
 
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), Stop> {
     let _reading = run.store.read_undisturbed();
+    let (report, checked) = coil_check(run, chain, natives, header, hash, body, senders)?;
+    let (diff, matched) = match checked {
+        Some(checked) => checked,
+        None => return Ok((report, None)),
+    };
+    let corrected = coil_store(run, header, hash, matched, &[])?;
+    let changes = if want_changes { Some(follow::tail::BlockChanges::new(corrected.unwrap_or(diff))) } else { None };
+    Ok((report, changes))
+}
+
+fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>) -> Result<(BlockReport, Option<(evm::StateDiff, Matched)>), Stop> {
     let entered = now_ns();
     let (report, diff) = coil_execute(run, chain, natives, header, body, senders, None)?;
     if !report.verified() {
         metrics::WRONG_BLOCKS.add(1);
         return Ok((report, None));
     }
-    let corrected = coil_commit(run, chain, natives, header, hash, body, senders, &diff, run.parallel > 0, entered, None, &[])?;
-    let changes = if want_changes { Some(follow::tail::BlockChanges::new(corrected.unwrap_or(diff))) } else { None };
-    Ok((report, changes))
+    let matched = coil_match(run, chain, natives, header, hash, body, senders, &diff, run.parallel > 0, entered, None, &[])?;
+    Ok((report, Some((diff, matched))))
 }
 
 fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
@@ -2046,7 +2056,19 @@ fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
     }
 }
 
+struct Matched {
+    info: coil::BlockInfo,
+    changes: coil::ChangeSet,
+    corrected: Option<evm::StateDiff>,
+    prebuilt: bool,
+}
+
 fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+    let matched = coil_match(run, chain, natives, header, hash, body, senders, diff, parallel_used, entered, sealed, earlier)?;
+    coil_store(run, header, hash, matched, earlier)
+}
+
+fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
     let prebuilt = sealed.is_some();
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
@@ -2127,82 +2149,81 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
         roots_revert(run, corrected.as_ref().unwrap_or(diff), first.number - 1, &prior)?;
         return Err(wrong("the header's withdrawals root is not the message passer's storage root".to_string()));
     }
-    let result = match applied {
+    let nanos = now_ns() - began;
+    run.commit_nanos += nanos;
+    match applied {
         Err(error) => {
             run.roots_dirty = true;
-            Err(follow::CommitError::Root(error))
+            Err(Stop::Node(format!("commit {:?}", follow::CommitError::Root(error))))
         }
-        Ok(root) if root != header.state_root => Err(follow::CommitError::RootMismatch(root)),
-        Ok(root) => {
-            run.root_nanos += now_ns() - began;
-            run.root_settle_nanos += run.store.stats().settle_nanos - settled;
-            run.phase[1] = now_ns() - began;
-            let stats = run.store.stats();
-            let before = [stats.settle_nanos, stats.start_nanos, stats.record_nanos, stats.apply_nanos];
-            let lanes = run.roots.stats().settle_nanos;
-            run.phase[5] = before[0] - settled + lanes - run.lane_settle;
-            run.lane_settle = lanes;
-            let committed = if earlier.is_empty() {
-                run.store.commit(&info, &mut run.changes)
-            } else {
-                run.store.commit_stride(&info, &mut run.changes)
-            };
-            match committed {
-                Ok(_) => {
-                    run.committed_at = now_ns();
-                    let stats = run.store.stats();
-                    run.commit_split = [stats.settle_nanos - before[0], stats.start_nanos - before[1], stats.record_nanos - before[2], stats.apply_nanos - before[3]];
-                    let (keys, segments) = run.store.take_relaid();
-                    run.relaid_segments += segments;
-                    run.relaid.add(keys.as_slice());
-                    if run.relaid.waiting() > RELAID_CEILING {
-                        relaid_step(run, RELAID_BEHIND_SLOTS)?;
-                    }
-                    Ok(root)
-                }
-                Err(error) => Err(follow::CommitError::Store(error)),
-            }
-        }
-    };
-    run.commit_nanos += now_ns() - began;
-    run.block_ck |= (run.store.checkpointing() as u8) << 1;
-    run.phase[2] = (now_ns() - began).saturating_sub(run.phase[1]);
-    let after = now_ns();
-    match result {
+        Ok(root) if root != header.state_root => Err(wrong(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))),
         Ok(_) => {
-            for block in earlier {
-                remember(run, &block.header, block.hash);
-                metrics::committed(&block.header, [block.elapsed, 0, 0], false, &run.store.stats());
-            }
-            metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], prebuilt, &run.store.stats());
-            remember(run, header, *hash);
-            if earlier.is_empty() {
-                if let Err(error) = run.store.checkpoint_copy(2048) {
-                    return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
-                }
-            }
-            let sieve_began = now_ns();
-            let sieved = if !earlier.is_empty() && run.sieve_step > 0 {
-                run.store.sieve_backfill()
-            } else {
-                run.store.sieve_step(run.sieve_step)
-            };
-            if let Err(error) = sieved {
-                return Err(Stop::Node(format!("sieve {:?}", error)));
-            }
-            run.sieve_nanos += now_ns() - sieve_began;
-            if persist_due(run, header.number, earlier.is_empty()) {
-                relaid_settle(run)?;
-                let persist_began = now_ns();
-                coil_persist(run, true);
-                run.phase[3] = now_ns() - persist_began;
-            }
-            run.phase[6] = (now_ns() - after).saturating_sub(run.phase[3]);
-            Ok(corrected)
+            run.root_nanos += nanos;
+            run.root_settle_nanos += run.store.stats().settle_nanos - settled;
+            run.phase[1] = nanos;
+            let lanes = run.roots.stats().settle_nanos;
+            run.phase[5] = run.store.stats().settle_nanos - settled + lanes - run.lane_settle;
+            run.lane_settle = lanes;
+            Ok(Matched { info, changes: std::mem::replace(&mut run.changes, coil::ChangeSet::new()), corrected, prebuilt })
         }
-        Err(follow::CommitError::RootMismatch(root)) => Err(wrong(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))),
-        Err(error) => Err(Stop::Node(format!("commit {:?}", error))),
     }
+}
+
+fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, mut matched: Matched, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+    let began = now_ns();
+    let stats = run.store.stats();
+    let before = [stats.settle_nanos, stats.start_nanos, stats.record_nanos, stats.apply_nanos];
+    let committed = if earlier.is_empty() {
+        run.store.commit(&matched.info, &mut matched.changes)
+    } else {
+        run.store.commit_stride(&matched.info, &mut matched.changes)
+    };
+    run.changes = matched.changes;
+    if let Err(error) = committed {
+        return Err(Stop::Node(format!("commit {:?}", follow::CommitError::Store(error))));
+    }
+    run.committed_at = now_ns();
+    let stats = run.store.stats();
+    run.commit_split = [stats.settle_nanos - before[0], stats.start_nanos - before[1], stats.record_nanos - before[2], stats.apply_nanos - before[3]];
+    let (keys, segments) = run.store.take_relaid();
+    run.relaid_segments += segments;
+    run.relaid.add(keys.as_slice());
+    if run.relaid.waiting() > RELAID_CEILING {
+        relaid_step(run, RELAID_BEHIND_SLOTS)?;
+    }
+    run.phase[2] = now_ns() - began;
+    run.commit_nanos += run.phase[2];
+    run.block_ck |= (run.store.checkpointing() as u8) << 1;
+    let after = now_ns();
+    for block in earlier {
+        remember(run, &block.header, block.hash);
+        metrics::committed(&block.header, [block.elapsed, 0, 0], false, &run.store.stats());
+    }
+    metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], matched.prebuilt, &run.store.stats());
+    remember(run, header, *hash);
+    if earlier.is_empty() {
+        if let Err(error) = run.store.checkpoint_copy(2048) {
+            return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
+        }
+    }
+    let sieve_began = now_ns();
+    let sieved = if !earlier.is_empty() && run.sieve_step > 0 {
+        run.store.sieve_backfill()
+    } else {
+        run.store.sieve_step(run.sieve_step)
+    };
+    if let Err(error) = sieved {
+        return Err(Stop::Node(format!("sieve {:?}", error)));
+    }
+    run.sieve_nanos += now_ns() - sieve_began;
+    if persist_due(run, header.number, earlier.is_empty()) {
+        relaid_settle(run)?;
+        let persist_began = now_ns();
+        coil_persist(run, true);
+        run.phase[3] = now_ns() - persist_began;
+    }
+    run.phase[6] = (now_ns() - after).saturating_sub(run.phase[3]);
+    Ok(matched.corrected)
 }
 
 fn stray_block(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &keeper::Keeper, real: &Item, workers: usize) -> Result<Option<Item>, String> {
