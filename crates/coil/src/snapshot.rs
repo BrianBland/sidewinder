@@ -254,15 +254,18 @@ impl Snapshot {
         Ok(Glance::Ready(()))
     }
 
-    pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<Glance<Vec<([u8; 32], AccountValue)>>, Error> {
+    pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>, most: usize) -> Result<Glance<Vec<([u8; 32], AccountValue)>>, Error> {
         let mut out: Vec<([u8; 32], AccountValue)> = Vec::new();
         let done = self.scan(state, &state.accounts, start, end, |key, bytes| match decode_account(bytes) {
             Some((value, _)) => {
                 out.push((*key, value));
-                Ok(true)
+                Ok(out.len() <= most)
             }
             None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
         })?;
+        if out.len() > most {
+            return Err(Error::TooLarge);
+        }
         Ok(match done {
             Glance::Ready(()) => Glance::Ready(out),
             Glance::Superseded => Glance::Superseded,

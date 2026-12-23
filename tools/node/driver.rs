@@ -483,6 +483,7 @@ struct CoilRun {
     profile: MissProfile,
     divergences: u64,
     roots_dirty: bool,
+    proof_files: Option<std::sync::Arc<past::Past>>,
     relaid: follow::RelaidCheck,
     relaid_nanos: u64,
     relaid_segments: u64,
@@ -877,6 +878,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         codes: node::CodeCache::new(CODE_CACHE),
         divergences: 0,
         roots_dirty: false,
+        proof_files: None,
         relaid: follow::RelaidCheck::new(),
         relaid_nanos: 0,
         relaid_segments: 0,
@@ -931,6 +933,7 @@ fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
     }
 }
 
+const PROOFS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 const PERSIST_NANOS: u64 = 60_000_000_000;
 
 fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
@@ -994,11 +997,18 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persisted_lsn = run.store.lsn();
     run.persisted_at = now_ns();
     run.persists += 1;
+    let proof_files = run.proof_files.clone().zip(run.hashes.get(&block).copied());
     let work = move || -> Result<(u64, rootd::PersistJob), String> {
         let started = now_ns();
         safe_on_disk()?;
-        job.run_paced(rate, &hurry, &lull).map_err(|error| format!("{:?}", error))?;
-        eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
+        let mut proofs_kept = "-";
+        let settle_proofs = || {
+            if let Some((files, hash)) = proof_files {
+                proofs_kept = if files.settle(block, &hash, PROOFS_PATIENCE) { "1" } else { "0" };
+            }
+        };
+        job.run_then(rate, &hurry, &lull, settle_proofs).map_err(|error| format!("{:?}", error))?;
+        eprintln!("I\tpersist_done\tblock={}\tproofs_kept={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, proofs_kept, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
         Ok((now_ns() - started, job))
     };
     run.persist_thread = Some(std::thread::spawn(work));
@@ -2478,7 +2488,8 @@ fn rewind_served(run: &mut CoilRun, keeper: &mut keeper::Keeper, number: u64, ha
     keeper.rewound(number);
     if let (Some(svc), Some(undone)) = (rpc, undone) {
         let (safe, finalized) = keeper.proven();
-        svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: run.store.lsn(), number, hash: *hash, header: header.clone(), undone, hashes: run.hashes.clone(), safe, finalized });
+        let version = run.roots.take_olds().version;
+        svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: run.store.lsn(), number, hash: *hash, header: header.clone(), undone, version, hashes: run.hashes.clone(), safe, finalized });
     }
     Ok(())
 }
@@ -2757,8 +2768,11 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let mut recorded = Vec::new();
     let lagging = |number: u64, times: u64| (drill.safe_lag > 0).then(|| number.saturating_sub(times * drill.safe_lag).max(anchor_number));
 
-    let start_serving = |store: &mut coil::Store, lookout: rootd::Lookout, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
-        let svc = rpc_service::RpcService::start(store, lookout, chain, initial, serving).expect("replay rpc");
+    let start_serving = |store: &mut coil::Store, roots: &mut rootd::RootState, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
+        let svc = rpc_service::RpcService::start(store, roots.lookout(), chain, initial, serving).expect("replay rpc");
+        if svc.proof_files().is_some() {
+            roots.keep_olds();
+        }
         println!("I\trpc\tport\t{}", svc.port());
         if drill.wait_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(drill.wait_ms));
@@ -2786,7 +2800,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         };
         let init_rlp = rlp_encode_header(&init_header, &coil::EMPTY_STORAGE_ROOT);
         let initial = rpc_service::InitialBlock { number: anchor_number, hash: anchor_hash, header: Some(init_header), header_rlp: Some(init_rlp), hashes: init_hashes.clone() };
-        Some(start_serving(&mut store, roots.lookout(), serving, initial))
+        Some(start_serving(&mut store, &mut roots, serving, initial))
     } else {
         None
     };
@@ -2830,7 +2844,8 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             heads.truncate(target + 1);
             let (hash, header) = &heads[target];
             if let Some(svc) = rpc_svc.as_ref() {
-                svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: store.lsn(), number: blocks[target].number, hash: *hash, header: header.clone(), undone, hashes: hashes.clone(), safe: None, finalized: None });
+                let version = roots.take_olds().version;
+                svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: store.lsn(), number: blocks[target].number, hash: *hash, header: header.clone(), undone, version, hashes: hashes.clone(), safe: None, finalized: None });
             }
             at = target + 1;
         }
@@ -2922,6 +2937,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 senders: Some(block.senders.clone()),
                 changes: follow::tail::BlockChanges::new(diff),
                 record: if svc.keeps_state() { store.last_record().to_vec() } else { Vec::new() },
+                olds: roots.take_olds(),
                 safe: lagging(block.number, 1),
                 finalized: lagging(block.number, 2),
                 syncing: None,
@@ -2934,7 +2950,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         total_publish_ns += t4 - t3;
         if let Some(serving) = serving.take_if(|_| at == drill.skip) {
             let initial = rpc_service::InitialBlock { number: block.number, hash: block_hash, header: None, header_rlp: None, hashes: hashes.clone() };
-            rpc_svc = Some(start_serving(&mut store, roots.lookout(), serving, initial));
+            rpc_svc = Some(start_serving(&mut store, &mut roots, serving, initial));
         }
         total_gas += output_gas;
         total_txs += block.txs.len() as u64;
@@ -3086,6 +3102,7 @@ fn main() {
     let mut rpc_history_gb: u64 = 64;
     let mut state_history_gb: u64 = 32;
     let mut state_flush_blocks: u64 = 512;
+    let mut proof_history_gb: u64 = 0;
     let mut rpc_idle_timeout: u64 = 30;
     let mut replay_chain_path = String::new();
     let mut drill = ReplayDrill::default();
@@ -3212,6 +3229,7 @@ fn main() {
             "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
             "--state-flush-blocks" => state_flush_blocks = value().parse().expect("state flush blocks"),
             "--state-history-gb" => state_history_gb = value().parse().expect("state history gb"),
+            "--proof-history-gb" => proof_history_gb = value().parse().expect("proof history gb"),
             "--rpc-history-gb" => rpc_history_gb = value().parse().expect("rpc history gb"),
             "--rpc-sequencer" => rpc_sequencer = value(),
             "--rpc-cors" => rpc_cors = value(),
@@ -3284,6 +3302,8 @@ fn main() {
             state_directory: beside(home, "state-history"),
             state_disk_bytes: state_history_gb << 30,
             state_flush_blocks: state_flush_blocks.max(1),
+            proof_directory: beside(home, "proof-history"),
+            proof_disk_bytes: proof_history_gb << 30,
             max_connections: rpcserver::DEFAULT_MAX_CONNECTIONS,
             sequencer_url: rpc_sequencer,
             cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *"),
@@ -3516,7 +3536,8 @@ fn main() {
         let past_opened = if state_dir.is_empty() || state_history_gb == 0 {
             None
         } else {
-            match past::Past::open(&state_dir, chain.chain_id, state_history_gb << 30, state_flush_blocks.max(1), &mut run.store) {
+            let (head, lull) = (run.store.head(), run.store.lull());
+            match past::Past::open(&past::STATE, &state_dir, chain.chain_id, state_history_gb << 30, state_flush_blocks.max(1), head, lull, past::from_log(&mut run.store)) {
                 Ok(opened) => Some(opened),
                 Err(reason) => {
                     halt::say(&format!("E\tstate_history\t{} cannot be used, state is kept for the head block only: {}", state_dir, reason));
@@ -3652,6 +3673,10 @@ fn main() {
         };
         let ip = serving.listen_ip;
         let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), chain, initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
+        run.proof_files = svc.proof_files();
+        if run.proof_files.is_some() {
+            run.roots.keep_olds();
+        }
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
         svc
     });
@@ -4036,8 +4061,9 @@ fn main() {
                                 warm_strides = run.store.stats().page_evictions > evictions;
                                 strides += 1;
                                 if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
-                                    let run = coil_run.as_ref().unwrap();
-                                    svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record());
+                                    let run = coil_run.as_mut().unwrap();
+                                    let olds = run.roots.take_olds();
+                                    svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record(), olds);
                                 }
                                 strided += checked.len() as u64;
                                 for result in checked {
@@ -4213,7 +4239,7 @@ fn main() {
                         if follow {
                             keeper.executed(&block);
                         }
-                        if let (Some(svc), Some(run), Some(changes)) = (rpc_svc.as_ref(), coil_run.as_ref(), changes) {
+                        if let (Some(svc), Some(run), Some(changes)) = (rpc_svc.as_ref(), coil_run.as_mut(), changes) {
                             let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::receipt_from_summary).collect();
                             let (safe, finalized) = keeper.proven();
                             svc.commit_block(rpc_service::CommittedBlock {
@@ -4227,6 +4253,7 @@ fn main() {
                                 senders,
                                 changes,
                                 record: if svc.keeps_state() { run.store.last_record().to_vec() } else { Vec::new() },
+                                olds: run.roots.take_olds(),
                                 safe,
                                 finalized,
                                 syncing: sync_state(anchor_number, block.number, net.peer_latest().max(far.map_or(0, |(number, _)| number))),

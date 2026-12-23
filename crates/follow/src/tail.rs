@@ -19,6 +19,8 @@ pub enum Fault {
     Moved,
     Failed,
     Unknown,
+    TooMany,
+    Damaged,
 }
 
 #[derive(Clone)]
@@ -287,6 +289,7 @@ impl TailReader {
             match read(&checkpoint) {
                 Ok(Glance::Ready(value)) => return Ok(value),
                 Ok(Glance::Superseded) => {}
+                Err(coil::Error::TooLarge) => return Err(Fault::TooMany),
                 Err(_) => return Err(Fault::Failed),
             }
             let next = latest();
@@ -387,7 +390,7 @@ impl TailReader {
     }
 }
 
-const MOST_UNTRACKED: usize = 1 << 16;
+pub const MOST_UNTRACKED: usize = 1 << 16;
 const RANGES_AT_ONCE: usize = 64;
 
 pub struct SlotProof {
@@ -406,9 +409,9 @@ struct Rewritten {
     slots: BTreeMap<B256, U256>,
 }
 
-type Range = (B256, Option<B256>);
+pub(crate) type Range = (B256, Option<B256>);
 
-fn range_of(hang: &Hang) -> Range {
+pub(crate) fn range_of(hang: &Hang) -> Range {
     (prefix_start(hang.prefix, hang.depth), prefix_end(hang.prefix, hang.depth))
 }
 
@@ -446,6 +449,49 @@ impl View {
         }
         found.into_iter().map(|(key, (info, storage))| (key, info, storage)).collect()
     }
+}
+
+fn account_leaves(accounts: &BTreeMap<B256, AccountValue>) -> Vec<(B256, Vec<u8>)> {
+    let mut leaves: Vec<(B256, Vec<u8>)> = Vec::with_capacity(accounts.len());
+    for (key, value) in accounts.iter() {
+        let mut encoded = Vec::new();
+        encode_account_leaf(&mut encoded, value);
+        leaves.push((*key, encoded));
+    }
+    leaves
+}
+
+pub(crate) fn account_twig(accounts: &BTreeMap<B256, AccountValue>, hang: &Hang) -> Option<Twig> {
+    let twig = Twig::grow(account_leaves(accounts), hang.from);
+    if hang.holds(&twig) { Some(twig) } else { None }
+}
+
+pub(crate) fn hangs_of(climbs: &[Climb]) -> BTreeMap<(usize, usize), Hang> {
+    climbs.iter().filter_map(|climb| climb.hang).map(|hang| ((hang.depth, hang.prefix), hang)).collect()
+}
+
+pub(crate) fn slot_proofs<R: Fn()>(climbs: Vec<Climb>, slot_keys: &[B256], hangs: &BTreeMap<(usize, usize), Hang>, found: Vec<Vec<(B256, U256)>>, rest: &R) -> Result<Vec<SlotProof>, Fault> {
+    let mut twigs: BTreeMap<(usize, usize), (Twig, BTreeMap<B256, U256>)> = BTreeMap::new();
+    for ((at, hang), slots) in hangs.iter().zip(found.into_iter()) {
+        rest();
+        let values: BTreeMap<B256, U256> = slots.iter().copied().collect();
+        let twig = Twig::grow(slot_leaves(slots), hang.from);
+        if !hang.holds(&twig) {
+            return Err(Fault::Failed);
+        }
+        twigs.insert(*at, (twig, values));
+    }
+    let mut out: Vec<SlotProof> = Vec::with_capacity(climbs.len());
+    for (climb, key) in climbs.into_iter().zip(slot_keys.iter()) {
+        rest();
+        let mut proof = SlotProof { value: U256::ZERO, nodes: climb.nodes };
+        if let Some((twig, values)) = climb.hang.and_then(|hang| twigs.get(&(hang.depth, hang.prefix))) {
+            twig.collect(key, &mut proof.nodes);
+            proof.value = values.get(key).copied().unwrap_or(U256::ZERO);
+        }
+        out.push(proof);
+    }
+    Ok(out)
 }
 
 fn slot_leaves(slots: Vec<(B256, U256)>) -> Vec<(B256, Vec<u8>)> {
@@ -490,30 +536,15 @@ impl TailReader {
         Ok(self.slot_ranges(view, account_key, over.as_ref(), &whole, latest, rest)?.pop().unwrap_or_default())
     }
 
-    pub fn prove<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, state_root: &B256, address: &Address, slots: &[B256], latest: &L, rest: &R) -> Result<AccountProof, Fault> {
-        let key = keccak::keccak256_20(address);
-        let trunk = lookout.climb(lookout.accounts(), state_root, &key, &mut Trodden::new()).ok_or(Fault::Moved)?;
-        let slot_keys: Vec<B256> = slots.iter().map(keccak::keccak256_32).collect();
-        let place = lookout.storage(&key);
-        let claimed = place.as_ref().map(|place| lookout.root(place));
-        let mut climbs: Vec<Climb> = Vec::with_capacity(slots.len());
-        let mut trodden = Trodden::new();
-        if let Some(root) = &claimed {
-            for slot in slot_keys.iter() {
-                climbs.push(lookout.climb(place, root, slot, &mut trodden).ok_or(Fault::Moved)?);
-            }
-        }
-        let mut nodes = trunk.nodes;
-        let Some(hang) = trunk.hang else { return Ok(AccountProof::absent(nodes, slots.len())) };
-        let range = range_of(&hang);
-        let changed = view.accounts_in(&range);
+    pub(crate) fn accounts_under<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, range: &Range, known: &BTreeMap<B256, Option<AccountValue>>, latest: &L, rest: &R) -> Result<BTreeMap<B256, AccountValue>, Fault> {
+        let mut changed = view.accounts_in(range);
+        changed.retain(|(other, _, _)| !known.contains_key(other));
         let mut roots: Vec<Option<B256>> = Vec::with_capacity(changed.len());
         for (other, _, storage) in changed.iter() {
             roots.push(if *storage { lookout.storage(other).map(|place| lookout.root(&place)) } else { None });
         }
-
         rest();
-        let kept = self.below(view, latest, |checkpoint| self.snapshot.accounts_between(checkpoint, &range.0, range.1.as_ref()))?;
+        let kept = self.below(view, latest, |checkpoint| self.snapshot.accounts_between(checkpoint, &range.0, range.1.as_ref(), MOST_UNTRACKED))?;
         let mut accounts: BTreeMap<B256, AccountValue> = kept.into_iter().collect();
         for ((other, info, storage), root) in changed.iter().zip(roots.into_iter()) {
             if let Some(None) = info {
@@ -531,18 +562,39 @@ impl TailReader {
                 };
             }
         }
+        for (other, value) in known.iter() {
+            match value {
+                Some(value) => accounts.insert(*other, *value),
+                None => accounts.remove(other),
+            };
+        }
+        Ok(accounts)
+    }
+
+    pub(crate) fn slots_under<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, hangs: &BTreeMap<(usize, usize), Hang>, latest: &L, rest: &R) -> Result<Vec<Vec<(B256, U256)>>, Fault> {
+        let ranges: Vec<Range> = hangs.values().map(range_of).collect();
+        let over = if ranges.is_empty() { None } else { view.rewritten(account_key) };
+        self.slot_ranges(view, account_key, over.as_ref(), ranges.as_slice(), latest, rest)
+    }
+
+    pub fn prove<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, state_root: &B256, address: &Address, slots: &[B256], latest: &L, rest: &R) -> Result<AccountProof, Fault> {
+        let key = keccak::keccak256_20(address);
+        let trunk = lookout.climb(lookout.accounts(), state_root, &key, &mut Trodden::new()).ok_or(Fault::Moved)?;
+        let slot_keys: Vec<B256> = slots.iter().map(keccak::keccak256_32).collect();
+        let place = lookout.storage(&key);
+        let claimed = place.as_ref().map(|place| lookout.root(place));
+        let mut climbs: Vec<Climb> = Vec::with_capacity(slots.len());
+        let mut trodden = Trodden::new();
+        if let Some(root) = &claimed {
+            for slot in slot_keys.iter() {
+                climbs.push(lookout.climb(place, root, slot, &mut trodden).ok_or(Fault::Moved)?);
+            }
+        }
+        let mut nodes = trunk.nodes;
+        let Some(hang) = trunk.hang else { return Ok(AccountProof::absent(nodes, slots.len())) };
+        let accounts = self.accounts_under(view, lookout, &range_of(&hang), &BTreeMap::new(), latest, rest)?;
         let account = accounts.get(&key).copied();
-        let mut leaves: Vec<(B256, Vec<u8>)> = Vec::with_capacity(accounts.len());
-        for (other, value) in accounts.iter() {
-            let mut encoded = Vec::new();
-            encode_account_leaf(&mut encoded, value);
-            leaves.push((*other, encoded));
-        }
-        let twig = Twig::grow(leaves, hang.from);
-        if !hang.holds(&twig) {
-            return Err(Fault::Moved);
-        }
-        twig.collect(&key, &mut nodes);
+        account_twig(&accounts, &hang).ok_or(Fault::Moved)?.collect(&key, &mut nodes);
         let Some(account) = account else { return Ok(AccountProof::absent(nodes, slots.len())) };
         if claimed.is_some_and(|root| root != account.storage_root) {
             return Err(Fault::Moved);
@@ -552,46 +604,15 @@ impl TailReader {
                 climbs.push(lookout.climb(None, &account.storage_root, slot, &mut trodden).ok_or(Fault::Moved)?);
             }
         }
-        let slots = self.prove_slots(view, &key, slot_keys.as_slice(), climbs, latest, rest)?;
+        let hangs = hangs_of(climbs.as_slice());
+        let found = self.slots_under(view, &key, &hangs, latest, rest)?;
+        let slots = slot_proofs(climbs, slot_keys.as_slice(), &hangs, found, rest)?;
         Ok(AccountProof { account: Some(account), nodes, slots })
-    }
-
-    fn prove_slots<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, slot_keys: &[B256], climbs: Vec<Climb>, latest: &L, rest: &R) -> Result<Vec<SlotProof>, Fault> {
-        let mut hangs: BTreeMap<(usize, usize), Hang> = BTreeMap::new();
-        for climb in climbs.iter() {
-            if let Some(hang) = climb.hang {
-                hangs.insert((hang.depth, hang.prefix), hang);
-            }
-        }
-        let ranges: Vec<Range> = hangs.values().map(range_of).collect();
-        let over = if ranges.is_empty() { None } else { view.rewritten(account_key) };
-        let found = self.slot_ranges(view, account_key, over.as_ref(), ranges.as_slice(), latest, rest)?;
-        let mut twigs: BTreeMap<(usize, usize), (Twig, BTreeMap<B256, U256>)> = BTreeMap::new();
-        for ((at, hang), slots) in hangs.iter().zip(found.into_iter()) {
-            rest();
-            let values: BTreeMap<B256, U256> = slots.iter().copied().collect();
-            let twig = Twig::grow(slot_leaves(slots), hang.from);
-            if !hang.holds(&twig) {
-                return Err(Fault::Failed);
-            }
-            twigs.insert(*at, (twig, values));
-        }
-        let mut out: Vec<SlotProof> = Vec::with_capacity(climbs.len());
-        for (climb, key) in climbs.into_iter().zip(slot_keys.iter()) {
-            rest();
-            let mut proof = SlotProof { value: U256::ZERO, nodes: climb.nodes };
-            if let Some((twig, values)) = climb.hang.and_then(|hang| twigs.get(&(hang.depth, hang.prefix))) {
-                twig.collect(key, &mut proof.nodes);
-                proof.value = values.get(key).copied().unwrap_or(U256::ZERO);
-            }
-            out.push(proof);
-        }
-        Ok(out)
     }
 }
 
 impl AccountProof {
-    fn absent(nodes: Vec<Vec<u8>>, slots: usize) -> AccountProof {
+    pub(crate) fn absent(nodes: Vec<Vec<u8>>, slots: usize) -> AccountProof {
         let mut proof = AccountProof { account: None, nodes, slots: Vec::with_capacity(slots) };
         while proof.slots.len() < slots {
             proof.slots.push(SlotProof { value: U256::ZERO, nodes: Vec::new() });

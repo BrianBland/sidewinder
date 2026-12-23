@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 use coil::frontier::{Place, Window, FANOUT, FANOUT_BYTES};
 use keccak::keccak256;
 use trie::{encode_branch, encode_extension, encode_leaf, Nibbles, NodeRef, EMPTY_ROOT};
 
+use crate::lanes::ref_entry;
 use crate::memo::shared_nibbles;
-use crate::subtrie::{combine, nibble_at, root_of_ref, MAX_DEPTH, TAG_EMPTY, TAG_HASH};
+use crate::subtrie::{combine, nibble_at, root_of_ref, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_EMPTY, TAG_HASH};
 use crate::table::Signs;
 
 const INLINE_LIMIT: usize = 32;
@@ -50,6 +51,45 @@ impl Trodden {
     }
 }
 
+struct Rung {
+    tags: [u8; FANOUT],
+    refs: [u8; FANOUT_BYTES],
+    kind: u8,
+    encoded: Vec<u8>,
+}
+
+struct Span {
+    node: NodeRef,
+    rungs: Vec<Rung>,
+}
+
+pub struct Older {
+    spans: BTreeMap<(usize, usize), Span>,
+}
+
+impl Older {
+    pub fn new() -> Older {
+        Older { spans: BTreeMap::new() }
+    }
+}
+
+impl Rung {
+    fn of(tags: &[u8], refs: &[u8]) -> Rung {
+        let mut rung = Rung { tags: [0u8; FANOUT], refs: [0u8; FANOUT_BYTES], kind: NODE_EMPTY, encoded: Vec::new() };
+        rung.tags.copy_from_slice(tags);
+        rung.refs.copy_from_slice(refs);
+        rung.kind = combine(tags, refs, &mut rung.encoded).0;
+        rung
+    }
+
+    fn reference(&self) -> (u8, [u8; 32]) {
+        if self.kind == NODE_EMPTY {
+            return (TAG_EMPTY, [0u8; 32]);
+        }
+        ref_entry(&NodeRef::of_node(self.encoded.as_slice()), self.kind == NODE_BRANCH)
+    }
+}
+
 pub struct Climb {
     pub nodes: Vec<Vec<u8>>,
     pub hang: Option<Hang>,
@@ -59,6 +99,7 @@ pub struct Lookout {
     window: Window,
     signs: Signs,
     accounts: Arc<AtomicU64>,
+    version: Arc<AtomicU64>,
 }
 
 fn same_ref(left: &NodeRef, right: &NodeRef) -> bool {
@@ -83,8 +124,13 @@ fn ref_of(tag: u8, bytes: &[u8]) -> NodeRef {
 }
 
 impl Lookout {
-    pub(crate) fn new(window: Window, signs: Signs, accounts: Arc<AtomicU64>) -> Lookout {
-        Lookout { window, signs, accounts }
+    pub(crate) fn new(window: Window, signs: Signs, accounts: Arc<AtomicU64>, version: Arc<AtomicU64>) -> Lookout {
+        Lookout { window, signs, accounts, version }
+    }
+
+    pub fn version(&self) -> u64 {
+        fence(Ordering::Acquire);
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn accounts(&self) -> Option<Place> {
@@ -198,6 +244,85 @@ impl Lookout {
     }
 }
 
+impl Lookout {
+    fn span<E, F: FnMut(usize, usize, usize) -> Result<Vec<(usize, u8, [u8; 32])>, E>>(&self, place: &Place, level: usize, prefix: usize, below: usize, expected: &NodeRef, olds: &mut F) -> Result<Option<Span>, E> {
+        let parents = 1usize << (4 * (below - level - 1)) as u32;
+        let first = prefix * parents;
+        let mut tags = vec![0u8; parents * FANOUT];
+        let mut refs = vec![0u8; parents * FANOUT_BYTES];
+        let mut some = [0u8; FANOUT];
+        let mut bytes = [0u8; FANOUT_BYTES];
+        for parent in 0..parents {
+            self.window.children(place, below - 1, first + parent, &mut some, &mut bytes);
+            tags[parent * FANOUT..parent * FANOUT + FANOUT].copy_from_slice(some.as_slice());
+            refs[parent * FANOUT_BYTES..parent * FANOUT_BYTES + FANOUT_BYTES].copy_from_slice(bytes.as_slice());
+        }
+        for (index, tag, reference) in olds(below, first * FANOUT, parents * FANOUT)? {
+            let at = index - first * FANOUT;
+            tags[at] = tag;
+            refs[at * 32..at * 32 + 32].copy_from_slice(reference.as_slice());
+        }
+        let mut rungs: Vec<Rung> = Vec::with_capacity(parents + 1);
+        for parent in 0..parents {
+            rungs.push(Rung::of(&tags[parent * FANOUT..parent * FANOUT + FANOUT], &refs[parent * FANOUT_BYTES..parent * FANOUT_BYTES + FANOUT_BYTES]));
+        }
+        if rungs.iter().any(|rung| rung.kind == NODE_CHAIN) {
+            return Ok(None);
+        }
+        if parents > 1 {
+            for (nibble, rung) in rungs.iter().enumerate() {
+                let (tag, reference) = rung.reference();
+                some[nibble] = tag;
+                bytes[nibble * 32..nibble * 32 + 32].copy_from_slice(reference.as_slice());
+            }
+            rungs.insert(0, Rung::of(some.as_slice(), bytes.as_slice()));
+        }
+        let top = &rungs[0];
+        if top.kind == NODE_EMPTY || top.kind == NODE_CHAIN || !hangs(top.encoded.as_slice(), level, expected) {
+            return Ok(None);
+        }
+        Ok(Some(Span { node: *expected, rungs }))
+    }
+
+    pub fn climb_older<E, F: FnMut(usize, usize, usize) -> Result<Vec<(usize, u8, [u8; 32])>, E>>(&self, place: Option<Place>, root: &[u8; 32], key: &[u8; 32], older: &mut Older, mut olds: F) -> Result<(Climb, bool), E> {
+        let mut nodes: Vec<Vec<u8>> = Vec::new();
+        if *root == EMPTY_ROOT {
+            return Ok((Climb { nodes, hang: None }, true));
+        }
+        let mut expected = NodeRef::hash(root);
+        let mut level = 0usize;
+        let mut prefix = 0usize;
+        loop {
+            let hang = Hang { from: level, depth: level, prefix, node: expected };
+            let below = if level == 0 { 1 } else { level + 2 };
+            let Some(place) = place.filter(|place| below < place.depth) else { return Ok((Climb { nodes, hang: Some(hang) }, true)) };
+            if older.spans.get(&(level, prefix)).is_none_or(|span| !same_ref(&span.node, &expected)) {
+                match self.span(&place, level, prefix, below, &expected, &mut olds)? {
+                    Some(span) => older.spans.insert((level, prefix), span),
+                    None => return Ok((Climb { nodes, hang: Some(hang) }, false)),
+                };
+            }
+            let Some(span) = older.spans.get(&(level, prefix)) else { return Ok((Climb { nodes, hang: Some(hang) }, false)) };
+            let mut rung = &span.rungs[0];
+            while level < below {
+                if level == 0 || rung.encoded.len() >= INLINE_LIMIT {
+                    nodes.push(rung.encoded.clone());
+                }
+                let nibble = nibble_at(key, level) as usize;
+                if rung.tags[nibble] == TAG_EMPTY {
+                    return Ok((Climb { nodes, hang: None }, true));
+                }
+                expected = ref_of(rung.tags[nibble], &rung.refs[nibble * 32..nibble * 32 + 32]);
+                prefix = prefix * FANOUT + nibble;
+                level += 1;
+                if level < below {
+                    rung = &span.rungs[1 + nibble];
+                }
+            }
+        }
+    }
+}
+
 struct Node {
     at: usize,
     owner: usize,
@@ -229,6 +354,11 @@ impl Twig {
 
     pub fn root(&self) -> Option<[u8; 32]> {
         self.root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn top(&self) -> NodeRef {
+        self.top
     }
 
     fn keep(&mut self, encoded: Vec<u8>, at: usize, owner: usize, top: bool) -> NodeRef {

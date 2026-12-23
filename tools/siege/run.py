@@ -261,7 +261,7 @@ class Siege:
                 self.peak = max(self.peak, usage.ru_maxrss // 1024)
 
 
-RPC = ["--rpc-listen", "127.0.0.1:0", "--rpc-workers", "2", "--rpc-history-mb", "64", "--rpc-idle-timeout", "2"]
+RPC = ["--rpc-listen", "127.0.0.1:0", "--rpc-workers", "2", "--rpc-history-mb", "64", "--rpc-idle-timeout", "2", "--proof-history-gb", "1"]
 
 
 def block_line(number):
@@ -800,6 +800,7 @@ FEW_IN_MEMORY = RPC + ["--rpc-history", "16", "--state-flush-blocks", "24"]
 ACCOUNTS = ["0x" + "11" * 19 + "%02x" % index for index in range(8)]
 STATE = [("eth_getBalance", [account]) for account in ACCOUNTS] + [("eth_getStorageAt", [COUNTER, "0x0"]), ("eth_getStorageAt", [COUNTER, "0x5"]), ("eth_getCode", [COUNTER]), ("eth_call", [{"data": TELLS_THE_BLOCK}]), ("eth_estimateGas", [{"from": ACCOUNTS[0], "to": COUNTER}])]
 RUNS = 2
+PROOFS = [("eth_getProof", proof) for proof in ([ACCOUNTS[0], []], [WHO, ["0x1"]], [COUNTER, ["0x0", "0x5", "0x77"]])]
 
 
 def state_of(port, numbers):
@@ -817,6 +818,24 @@ def state_of(port, numbers):
     return found
 
 
+def proofs_of(port, numbers):
+    found = {}
+    for number in numbers:
+        state, *answers = ask(port, [(method, params + [hex(number)]) for method, params in STATE[:1] + PROOFS])
+        if "result" in state:
+            expect(all("result" in answer for answer in answers), "block %d has its state and not its proofs: %s" % (number, str(answers)[:600]))
+            found[number] = [answer["result"] for answer in answers]
+        else:
+            expect(state["error"]["code"] in (4444, -32001), "state at %d: %s" % (number, state))
+    return found
+
+
+def proofs_now(port):
+    first, *answers, last = ask(port, [("eth_blockNumber", [])] + [(method, params + ["latest"]) for method, params in PROOFS] + [("eth_blockNumber", [])])
+    results = [answer.get("result") for answer in answers]
+    return {int(first["result"], 16): results} if first == dict(last, id=0) and all(results) else {}
+
+
 def same_state(some, others):
     return all(one == other or None in (one, other) for one, other in zip(some, others, strict=True))
 
@@ -832,9 +851,10 @@ def history_through_kills(siege):
     enodes, digest = crash_chain(siege, 2 * KILLED)
     seen, compared, lives = {}, 0, 0
     stood, recalled = {}, 0
+    proved, proved_again = {}, 0
     until = time.time() + 150
     while time.time() < until and (lives < 6 or compared < 200):
-        child, log = siege.node(enodes, extra=FEW_IN_MEMORY)
+        child, log = siege.node(enodes, extra=FEW_IN_MEMORY + ["--follow", "--state-flush-blocks", "24" if lives % 3 == 2 else "512"])
         port = serving_port(siege, log)
         head = int(siege.wait_for(log, r"^I\tcoil\thead\t(\d+)", 40).group(1))
         kept = history_of(port, dice.sample(sorted(seen), min(60, len(seen))))
@@ -844,13 +864,19 @@ def history_through_kills(siege):
         for number, answers in state_of(port, dice.sample(sorted(stood), min(60, len(stood)))).items():
             expect(same_state(answers, stood[number]), "state at %d changed over a restart" % number)
             recalled += 1
+        for number, answers in proofs_of(port, dice.sample(sorted(proved), min(20, len(proved)))).items():
+            expect(answers == proved[number], "a proof at %d changed over a restart" % number)
+            proved_again += 1
         if head < 2 * KILLED and dice.random() < 0.8:
             siege.wait_for(log, r"\tok$", 10)
         until_killed = time.time() + dice.random() * dice.choice([0.05, 0.4, 1.5])
         try:
             while time.time() < until_killed:
                 stood.update(state_now(port))
+                proved.update(proofs_now(port))
             tip = int(ask(port, [("eth_blockNumber", [])])[0]["result"], 16)
+            for number, answers in proofs_of(port, dice.sample(range(1, tip + 1), min(5, tip))).items():
+                expect(answers == proved.setdefault(number, answers), "a proof at %d changed while the node ran" % number)
             seen.update(history_of(port, dice.sample(range(1, tip + 1), min(60, tip))))
             for number, answers in state_of(port, dice.sample(range(1, tip + 1), min(60, tip))).items():
                 expect(same_state(answers, stood.setdefault(number, answers)), "state at %d changed while the node ran" % number)
@@ -871,8 +897,11 @@ def history_through_kills(siege):
     known = state_of(port, sorted(stood))
     expect(all(same_state(answers, stood[number]) for number, answers in known.items()), "older state changed over a restart")
     expect(recalled + len(known) >= 100 and len(known) == len(stood), "%d of %d states at the end, %d compared before, without %s" % (len(known), len(stood), recalled, sorted(set(stood) - set(known))[:5]))
+    proofs = proofs_of(port, sorted(proved))
+    expect(proofs == proved, "%d of %d proofs are as they were" % (sum(proved[number] == answers for number, answers in proofs.items()), len(proved)))
+    expect(len(proofs) >= 10 and proved_again >= 20, "%d proofs at the end, %d compared before" % (len(proofs), proved_again))
     expect(lives >= 5 and compared >= 100 and len(kept) >= 100, "%d lives, %d answers compared, %d of %d at the end: too few to mean anything" % (lives, compared, len(kept), len(seen)))
-    siege.note = "%d lives, %d answers compared, %d of %d blocks at the end" % (lives, compared + len(kept), len(kept), len(seen)) + ", %d states compared, %d of %d at the end" % (recalled + len(known), len(known), len(stood))
+    siege.note = "%d lives, %d answers compared, %d of %d blocks at the end" % (lives, compared + len(kept), len(kept), len(seen)) + ", %d states compared, %d of %d at the end" % (recalled + len(known), len(known), len(stood)) + ", proofs at %d blocks" % (proved_again + len(proofs))
 
 
 def history_forgets_a_fork(siege):
@@ -885,11 +914,15 @@ def history_forgets_a_fork(siege):
     numbers = range(1, BLOCKS + 1, 7)
     wrong = history_of(serving_port(siege, log), numbers)
     strange = state_of(serving_port(siege, log), numbers)
+    strange_proofs = proofs_of(serving_port(siege, log), numbers)
     expect(len(wrong) == len(numbers), "%d of %d blocks of the first chain are there" % (len(wrong), len(numbers)))
     open(siege.path("cue"), "w").close()
     stands_at(siege, child, log, BLOCKS, digest, 60)
     right = history_of(serving_port(siege, log), numbers)
     states = state_of(serving_port(siege, log), numbers)
+    proofs = proofs_of(serving_port(siege, log), numbers)
+    expect(len(strange_proofs) == len(proofs) == len(numbers), "proofs at %d and %d of %d blocks are there" % (len(strange_proofs), len(proofs), len(numbers)))
+    expect(all((proofs[number] == strange_proofs[number]) == (number < 300) for number in numbers), "the proofs of the two chains are mixed up")
     expect(len(strange) == len(states) == len(numbers), "state of %d and %d of %d blocks is there" % (len(strange), len(states), len(numbers)))
     expect(all((states[number] == strange[number]) == (number < 300) for number in numbers), "the state of the two chains is mixed up")
     expect(len(right) == len(numbers), "%d of %d blocks of the second chain are there" % (len(right), len(numbers)))
@@ -900,6 +933,7 @@ def history_forgets_a_fork(siege):
     port = serving_port(siege, log)
     expect(history_of(port, numbers) == right, "the history changed over a restart")
     expect(state_of(port, numbers) == states, "older state changed over a restart")
+    expect(proofs_of(port, numbers) == proofs, "older proofs changed over a restart")
     for number in numbers:
         if number >= 300:
             block = wrong[number][0]

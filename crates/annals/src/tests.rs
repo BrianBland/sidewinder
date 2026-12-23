@@ -236,6 +236,30 @@ impl World {
         self.compare_some(chart, oldest, 0, 1);
     }
 
+    fn compare_range(&self, chart: &Chart, number: u64, values: &Values, draw: &[u8]) {
+        let accounts = draw[0] % 3 == 0;
+        let trie = if accounts { ACCOUNTS } else { account_key(draw[0] as u64 % 10) };
+        let name = |at: u8| if accounts { account_key(at as u64 % 10) } else { slot_key(at as u64 % 10) };
+        let (from, to) = (name(draw[1]).min(name(draw[2])), name(draw[1]).max(name(draw[2])));
+        let enough = if draw[3] < 200 { 100 } else { 1 + draw[3] as usize % 4 };
+        let found = chart.range(&trie, &from, &to, number, enough).unwrap();
+        assert!(found.len() <= enough && found.keys().all(|path| *path >= from && *path <= to));
+        let mut scratch = Vec::new();
+        for path in (0..10).map(name) {
+            let alone = if path < from || path > to { None } else { chart.find(&trie, &path, number, &mut scratch).unwrap() };
+            if found.len() < enough || found.contains_key(&path) {
+                assert_eq!(found.get(&path), alone.as_ref(), "{} at {}", path[31], number);
+            }
+        }
+        if found.len() < enough {
+            let mut then: BTreeMap<Word, Vec<u8>> = self.state().range((trie, from)..=(trie, to)).map(|(key, value)| (key.1, value.clone())).collect();
+            then.extend(found);
+            then.retain(|_, value| !value.is_empty());
+            let wanted: BTreeMap<Word, Vec<u8>> = values.range((trie, from)..=(trie, to)).map(|(key, value)| (key.1, value.clone())).collect();
+            assert_eq!(then, wanted);
+        }
+    }
+
     fn compare_some(&self, chart: &Chart, oldest: u64, from: u64, each: u64) {
         assert_eq!((chart.number(), chart.hash()), self.head());
         assert_eq!(chart.oldest(), oldest);
@@ -263,6 +287,9 @@ impl World {
                     let said = chart.find(&trie, &path, number, &mut scratch).unwrap().unwrap_or(now);
                     assert_eq!(said, values.get(&(trie, path)).cloned().unwrap_or_default(), "{} {} at {}", account, path[31], number);
                 }
+            }
+            for draw in hash.chunks(4) {
+                self.compare_range(chart, number, values, draw);
             }
         }
         assert!(!chart.has(previous + 1));
@@ -658,6 +685,47 @@ fn indexes_are_checked() {
     clear(&prefix);
 }
 
+#[test]
+fn a_range_reads_little_of_a_key_that_changes_in_every_block() {
+    let prefix = prefix_for("hot", 0);
+    let settings = Settings { prefix: prefix.clone(), chain: CHAIN, limits: Limits { flush_bytes: 1 << 30, flush_steps: 1 << 30, ..limits() } };
+    let Opened { annals, mut writer, .. } = open(settings, &[], 0, &[0; 32], || None).unwrap();
+    const BLOCKS: u64 = 3000;
+    let value = |path: u64, number: u64| (path << 32 | number).to_be_bytes().to_vec();
+    let rare = |number: u64| number == 700 || number == 2100;
+    for number in 1..=BLOCKS {
+        let mut step = Step::new(number, 0, worded(1, number), if number == 1 { [0; 32] } else { worded(1, number - 1) });
+        for path in 0..5 {
+            if path % 2 == 0 || rare(number) {
+                step.keep(&ACCOUNTS, &worded(path / 4, path), value(path, number).as_slice());
+            }
+        }
+        annals.push(step);
+        while annals.chart().runs() > 16 && writer.turn(true, &Free).unwrap() == Did::Work {}
+    }
+    writer.finish(&Free).unwrap();
+    let chart = annals.chart();
+    assert_eq!((chart.runs(), chart.memory_bytes()), (1, 0));
+    let whole = contents(&prefix, 1);
+    let fences: Vec<(usize, u32)> = chart.held[0].run.index.fences.iter().map(|fence| (fence.at as usize, fence.block)).collect();
+    assert!(fences.len() > 300);
+    for number in [0, 1, 299, 700, 1500, 2099, 2100, 2998, 2999] {
+        let wanted: BTreeMap<Word, Vec<u8>> = (0..5).filter_map(|path| Some((worded(path / 4, path), value(path, if path % 2 == 0 { number + 1 } else { (number + 1..=BLOCKS).find(|number| rare(*number))? })))).collect();
+        let mut torn = whole.clone();
+        for (at, block) in fences.iter() {
+            if (*block as u64).abs_diff(number) > 40 && *block > 40 && (*block as u64) < BLOCKS - 40 && !rare(*block as u64) {
+                torn[*at + 9] ^= 1;
+            }
+        }
+        for enough in [3, 5, 9] {
+            overwrite(&prefix, 1, torn.as_slice());
+            let found = chart.range(&ACCOUNTS, &worded(0, 0), &worded(2, 0), number, enough).unwrap();
+            assert_eq!(found, wanted.iter().take(enough).map(|(path, value)| (*path, value.clone())).collect::<BTreeMap<Word, Vec<u8>>>(), "at {}", number);
+        }
+        overwrite(&prefix, 1, whole.as_slice());
+    }
+    clear(&prefix);
+}
 
 #[test]
 fn only_steps_that_follow_each_other_are_joined() {

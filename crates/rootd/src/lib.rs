@@ -13,8 +13,8 @@ pub mod table;
 #[cfg(test)]
 mod tests;
 
-pub use crate::lookout::{Climb, Hang, Lookout, Trodden, Twig};
-pub use crate::state::{Config, Error, PersistJob, RootState, Stats, StorageBuild};
+pub use crate::lookout::{Climb, Hang, Lookout, Older, Trodden, Twig};
+pub use crate::state::{is_kept, Config, Error, Old, Olds, PersistJob, RootState, Stats, StorageBuild};
 pub use crate::stream::StreamStats;
 pub use crate::subtrie::{Fold, Sub, TAG_BRANCH};
 pub use crate::table::{Table, TrieState};

@@ -2,7 +2,7 @@ use crate::subtrie::{
     combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, prefix_end, prefix_of, prefix_start, root_of,
     root_of_ref, small_id, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
 };
-use crate::lanes::{Beside, join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, split_close, split_leaf, Split, AccountMerge, AccountOverlay, AccountWork, Batch, Done, Held, Lane, Lent, SlotMerge, SlotWork, TrieDone, TrieWork, MODE_DELETE, MODE_INHERIT, MODE_SET};
+use crate::lanes::{Beside, join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, split_close, split_leaf, Split, AccountMerge, AccountOverlay, AccountWork, Batch, Done, Held, Lane, Lent, SlotMerge, SlotWork, TrieDone, TrieWork, Write, MODE_DELETE, MODE_INHERIT, MODE_SET};
 use crate::lookout::Lookout;
 use crate::memo::{Leaf, LeafValue, Memo, MemoKey, Seen, Shelf};
 use crate::pool::Pool;
@@ -287,6 +287,13 @@ impl<'a> Source<'a> {
         }
     }
 
+    fn owner(&self) -> Option<&'a [u8; 32]> {
+        match self {
+            Source::Accounts(_) => None,
+            Source::Storage(account_key, _) => Some(*account_key),
+        }
+    }
+
     fn key(&self, index: usize) -> [u8; 32] {
         match self {
             Source::Accounts(overlay) => overlay[index].key,
@@ -427,6 +434,24 @@ fn store_sub(frontier: &mut Frontier, id: u32, depth: usize, next: &mut usize, s
     *next = sub.prefix + 1;
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Old {
+    pub trie: [u8; 32],
+    pub level: u8,
+    pub prefix: u32,
+    pub tag: u8,
+    pub bytes: [u8; 32],
+}
+
+pub struct Olds {
+    pub version: u64,
+    pub list: Vec<Old>,
+}
+
+pub fn is_kept(level: usize, depth: usize) -> bool {
+    level % 2 == 1 && level < depth
+}
+
 struct Growth {
     owner: Option<[u8; 32]>,
     from: u32,
@@ -506,9 +531,27 @@ struct Core {
     growths: Vec<Growth>,
     notes: Vec<(u32, u8, usize)>,
     beside: bool,
+    olds: Option<Vec<Old>>,
 }
 
 impl Core {
+    fn keep_old(&mut self, source: Option<&[u8; 32]>, id: u32, level: usize, index: usize) {
+        let Some(olds) = self.olds.as_mut() else { return };
+        let (tag, reference) = self.frontier.get(id, level, index);
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(reference);
+        olds.push(Old { trie: source.copied().unwrap_or(ZERO_KEY), level: level as u8, prefix: index as u32, tag, bytes });
+    }
+
+    fn put_all(&mut self, source: Option<&[u8; 32]>, id: u32, depth: usize, writes: &[Write]) {
+        for write in writes.iter() {
+            if self.olds.is_some() && is_kept(write.level, depth) {
+                self.keep_old(source, id, write.level, write.index);
+            }
+            self.frontier.put(id, write.level, write.index, write.tag, write.bytes.as_slice());
+        }
+    }
+
     fn growing(&self, id: u32) -> Option<usize> {
         self.growths.iter().position(|growth| growth.from == id)
     }
@@ -895,7 +938,7 @@ impl Core {
         self.stats.nodes_hashed += jobs.len() as u64;
     }
 
-    fn propagate(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize) -> Result<(), Error> {
+    fn propagate(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, fresh: bool) -> Result<(), Error> {
         let mut level = depth;
         while level > 0 {
             level -= 1;
@@ -920,6 +963,12 @@ impl Core {
                     self.ready.push((index, node));
                 } else {
                     self.jobs.push(Job { index, tag: if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }, start, len });
+                }
+            }
+            if !fresh && self.olds.is_some() && is_kept(level, depth) {
+                let owner = source.owner();
+                for at in 0..self.dirty.len() {
+                    self.keep_old(owner, id, level, self.dirty[at]);
                 }
             }
             self.hash_jobs(id, level);
@@ -972,18 +1021,14 @@ impl Core {
                 self.stats.refused += 1;
                 return Ok(state);
             }
-            let owner = match source {
-                Source::Accounts(_) => None,
-                Source::Storage(account_key, _) => Some(**account_key),
-            };
-            self.begin_growth(owner, state)?;
+            self.begin_growth(source.owner().copied(), state)?;
             return Ok(state);
         }
         if target > state.depth {
             let began = sys::time::monotonic_nanos();
             let id = self.alloc(target)?;
             let count = self.fill(store, source, id, target)?;
-            self.propagate(store, source, id, target)?;
+            self.propagate(store, source, id, target, true)?;
             self.release(state);
             let took = sys::time::monotonic_nanos() - began;
             self.stats.grow_nanos += took;
@@ -1027,7 +1072,7 @@ impl Core {
         }
         let id = self.alloc(depth)?;
         let actual = self.fill(store, source, id, depth)?;
-        self.propagate(store, source, id, depth)?;
+        self.propagate(store, source, id, depth, true)?;
         let mut state = TrieState { depth, id, count: actual };
         let root = self.root_at(id);
         let target = next_depth(depth, actual, leaves);
@@ -1122,7 +1167,7 @@ impl Core {
             }
             count = count + after - before;
         }
-        self.propagate(store, source, state.id, state.depth)?;
+        self.propagate(store, source, state.id, state.depth, false)?;
         let root = self.root_at(state.id);
         let mut fresh = TrieState { depth: state.depth, id: state.id, count };
         let target = next_depth(state.depth, count, leaves);
@@ -1258,11 +1303,15 @@ impl PersistJob {
     }
 
     pub fn run(&mut self) -> Result<usize, Error> {
-        self.run_with(0, 0, &AtomicBool::new(false), &Lull::new())
+        self.run_with(0, 0, &AtomicBool::new(false), &Lull::new(), || {})
     }
 
     pub fn run_paced(&mut self, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
-        self.run_with(0, bytes_per_second, hurry, lull)
+        self.run_with(0, bytes_per_second, hurry, lull, || {})
+    }
+
+    pub fn run_then<F: FnOnce()>(&mut self, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull, before_it_counts: F) -> Result<usize, Error> {
+        self.run_with(0, bytes_per_second, hurry, lull, before_it_counts)
     }
 
     #[cfg(test)]
@@ -1270,14 +1319,14 @@ impl PersistJob {
         Arc::clone(&self.basket)
     }
 
-    pub(crate) fn run_with(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
+    pub(crate) fn run_with<F: FnOnce()>(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull, before_it_counts: F) -> Result<usize, Error> {
         let release = Release(Arc::clone(&self.basket));
-        let result = self.write(fault, bytes_per_second, hurry, lull);
+        let result = self.write(fault, bytes_per_second, hurry, lull, before_it_counts);
         drop(release);
         result
     }
 
-    fn write(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
+    fn write<F: FnOnce()>(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull, before_it_counts: F) -> Result<usize, Error> {
         let page = coil::frontier::PAGE;
         let prefix = self.prefix.as_slice();
         let basket = Arc::clone(&self.basket);
@@ -1316,6 +1365,7 @@ impl PersistJob {
         if fault == 1 || fault == 2 {
             return Ok(self.pages);
         }
+        before_it_counts();
         seal_sidecar(self.side.as_mut_slice(), SIDECAR_SLOTTED, sum);
         let side = self.side.as_slice();
         let head = side.len().min(page);
@@ -1489,6 +1539,7 @@ pub struct RootState {
     core: Core,
     pub(crate) accounts: TrieState,
     accounts_sign: Arc<AtomicU64>,
+    version: Arc<AtomicU64>,
     pub(crate) storage: Table,
     overlay: Vec<AccountOverlay>,
     pub(crate) root: [u8; 32],
@@ -1557,9 +1608,11 @@ impl RootState {
                 growths: Vec::new(),
                 notes: Vec::new(),
                 beside: config.grow_beside,
+                olds: None,
             },
             accounts: TrieState::untracked(),
             accounts_sign: Arc::new(AtomicU64::new(0)),
+            version: Arc::new(AtomicU64::new(0)),
             storage: Table::new(),
             overlay: Vec::new(),
             root: EMPTY_ROOT,
@@ -1698,7 +1751,22 @@ impl RootState {
     }
 
     pub fn lookout(&self) -> Lookout {
-        Lookout::new(self.core.frontier.window(), self.storage.signs(), Arc::clone(&self.accounts_sign))
+        Lookout::new(self.core.frontier.window(), self.storage.signs(), Arc::clone(&self.accounts_sign), Arc::clone(&self.version))
+    }
+
+    pub fn keep_olds(&mut self) {
+        self.core.olds.get_or_insert_default();
+    }
+
+    pub fn take_olds(&mut self) -> Olds {
+        let list = self.core.olds.as_mut().map_or(Vec::new(), std::mem::take);
+        Olds { version: self.version.load(std::sync::atomic::Ordering::Relaxed), list }
+    }
+
+    fn turn_version(&self) {
+        if self.core.olds.is_some() {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     pub fn root(&self) -> [u8; 32] {
@@ -2001,6 +2069,7 @@ impl RootState {
             return Ok(self.core.growths.len());
         }
         let began = sys::time::monotonic_nanos();
+        self.turn_version();
         self.poisoned = true;
         let result = self.advance_all(store, began, budget_nanos);
         let took = sys::time::monotonic_nanos() - began;
@@ -2040,13 +2109,12 @@ impl RootState {
             return Err(Error::Poisoned);
         }
         self.core.settle_notes();
+        self.turn_version();
         self.poisoned = true;
         if self.stream.is_open() {
             changes.seal();
             let root = self.finish_stream(store, changes)?;
-            self.root = root;
-            self.block = block;
-            self.poisoned = false;
+            self.arrive(root, block);
             return Ok(root);
         }
         self.forget_hints();
@@ -2056,10 +2124,19 @@ impl RootState {
         let result = self.apply_inner(store, changes, &mut overlay);
         self.overlay = overlay;
         let root = result?;
+        self.arrive(root, block);
+        Ok(root)
+    }
+
+    fn arrive(&mut self, root: [u8; 32], block: u64) {
+        if block < self.block {
+            if let Some(olds) = self.core.olds.as_mut() {
+                olds.clear();
+            }
+        }
         self.root = root;
         self.block = block;
         self.poisoned = false;
-        Ok(root)
     }
 
     fn apply_inner(&mut self, store: &mut Store, changes: &mut ChangeSet, overlay: &mut Vec<AccountOverlay>) -> Result<[u8; 32], Error> {
@@ -2381,9 +2458,7 @@ impl RootState {
                 return Ok(None);
             }
         };
-        for write in joined.writes.iter() {
-            self.core.frontier.put(state.id, write.level, write.index, write.tag, write.bytes.as_slice());
-        }
+        self.core.put_all(None, state.id, depth, joined.writes.as_slice());
         self.core.stats.nodes_hashed += joined.nodes;
         let mut before = 0u64;
         let mut after = 0u64;
@@ -2646,9 +2721,7 @@ impl RootState {
                 self.settle_storage(overlay, task.entry, state, root, fresh);
                 continue;
             }
-            for write in done.writes.iter() {
-                self.core.frontier.put(task.id, write.level, write.index, write.tag, write.bytes.as_slice());
-            }
+            self.core.put_all(Some(&task.account), task.id, task.depth, done.writes.as_slice());
             let cells = task.items.len() as u64;
             self.core.stats.slots_refreshed += cells;
             self.core.stats.memo_hits += done.found;
@@ -2910,7 +2983,7 @@ impl RootState {
         let hurry = AtomicBool::new(false);
         let lull = Lull::new();
         let result = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| job.run_with(fault, 0, &hurry, &lull));
+            let writer = scope.spawn(|| job.run_with(fault, 0, &hurry, &lull, || {}));
             self.core.frontier.keep_some(0, 0, true);
             writer.join().unwrap_or(Err(Error::Poisoned))
         });

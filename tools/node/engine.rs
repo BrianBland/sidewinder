@@ -1157,7 +1157,7 @@ impl<'r> Engine<'r> {
         let committed = crate::now_ns();
         let number = block.header.number;
         if let Some(past) = &self.past {
-            past.add(self.run.store.last_record(), number, &block.hash);
+            past.add(follow::state_step(self.run.store.last_record()), number, &block.hash);
         }
         let keep_from = number.saturating_sub(REORG_DEPTH as u64 + 4);
         let saved = self.run.saved_whole;

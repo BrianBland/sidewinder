@@ -16,6 +16,7 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `--rpc-workers N` | 4 | threads that answer requests |
 | `--rpc-history-gb N` | 64 | most disk for blocks, receipts and logs, 0 keeps them in memory only |
 | `--state-history-gb N` | 32 | most disk for the state at older blocks, 0 keeps the head block's only |
+| `--proof-history-gb N` | 0 | most disk for `eth_getProof` at older blocks, about 6 to 7 GB a day on Base mainnet. 0 gives proofs for the head block only. Needs the state history |
 | `--rpc-history N` | 65536 | most blocks kept in memory |
 | `--rpc-history-mb N` | 1024 | most memory for them, whichever limit comes first |
 | `--rpc-sequencer URL` | none | where `eth_sendRawTransaction` goes, `http://` only |
@@ -46,7 +47,7 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 
 Not served: `debug_*`, `trace_*`.
 
-The Engine API mode (driver flag `--http-port`) answers the same methods except `eth_getProof` (-32601) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
+The Engine API mode (driver flag `--http-port`) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
 
 ## Which blocks
 - State exists for a window of blocks that ends at the head. It begins where the node first followed the chain block by block with `--rpc-listen`, survives restarts and crashes, and loses its oldest blocks when `--state-history-gb` is used up. A state read at a block before it gives 4444 `pruned history unavailable`. With `--state-history-gb 0` only the head block has state, and any other known block gives -32000 `state is only kept for the head block`.
@@ -54,7 +55,7 @@ The Engine API mode (driver flag `--http-port`) answers the same methods except 
 - A sync that groups blocks (`--stride`) starts no window. If one exists it goes on, and the heights inside a group give 4444.
 - `eth_call` and `eth_estimateGas` at an older block also need its header, so its block has to be in the history. `BLOCKHASH` of a block that neither the window nor the history knows gives 4444 for the whole call.
 - Every way to name a block works for state: numbers, hashes, `{"blockHash": H}` with and without `requireCanonical`, `safe`, `finalized` and `earliest`. Only blocks of the current chain have state, so `requireCanonical` changes nothing.
-- Proofs exist for the head block only, -32000 `proofs exist for the head block only` otherwise. Withdrawals from L2 need one at an older block, which this node cannot give. To know which block a proof for `latest` belongs to, hash its first account node: that is the block's `stateRoot`.
+- Proofs exist for the head block, and with `--proof-history-gb` for a window of older blocks. It begins where the node was first started with the option and is never longer than the window of the state. Withdrawals from L2 need such a proof. A block before it gives 4444. Without the option any block but the head gives -32000 `proofs exist for the head block only`. To know which block a proof for `latest` belongs to, hash its first account node: that is the block's `stateRoot`.
 - History starts at the first block the node ran with `--rpc-listen` and survives restarts and crashes. When the disk budget is used up the oldest blocks go. With `--rpc-history-gb 0` it is kept in memory only and is empty after a restart. A block outside it, or in a hole, gives 4444 `pruned history unavailable`; a hash or transaction that is not in it gives `null`, because the node cannot tell a pruned one from an unknown one.
 - `pending` is `latest`. `earliest` is the oldest block in history.
 - `safe` and `finalized` need `--l1`. Until L1 has confirmed one, and always without `--l1`, blocks give `null` and state reads -32001.
@@ -88,14 +89,26 @@ The Engine API mode (driver flag `--http-port`) answers the same methods except 
 - A damaged file is set aside as in the history above, and the window begins after it. It leaves the same 8 GB of the disk free.
 - `sidewinder_state_history_oldest_block`, `_disk_bytes` and `_gaps_total` say how it does. Deleting `state-history` while the node is stopped is safe.
 
+## Proofs at older blocks
+`DATADIR/proof-history`, off by default. The files are those of the state history with other contents: the references (hashes) of trie nodes as they were before a block replaced them.
+- A node's reference depends only on the leaves under it. Kept are the nodes 1, 3 and 5 nibbles below a root, as far as `rootd` holds the top of that trie. A proof at block N takes for each of them the first reference replaced after N, or the one in the arena if there is none. It computes the levels between from up to 256 references that lie next to each other. The lowest levels come from the leaves: those of the store, with the old values of the state history over them.
+- Every node is compared with the hash its parent names, starting at the `stateRoot` of header N. A wrong or missing reference can cost time or give an error, never a wrong proof.
+- If the kept references of a level do not fit, as after a trie's top grew deeper since N, everything below that level is computed from the leaves. More than 65,536 leaves give -32005 `the proof needs too many leaves of a trie whose nodes are not kept`.
+- With the option on, the block thread copies the references it is about to replace, 342 a block. That adds about 0.05 ms (0.02 ms for the copies, measured with 289 references a block, the rest to hand them over) to a block. With the option off it does nothing.
+- The references are not in the store's log. After a start the node executes the blocks since the last save of the roots again and gets them back that way, so a save of the roots does not count before the proof files reach its block (`persist_done` in the log says `proofs_kept=1`). The thread that writes the save waits for them, at most 30 s, the block thread does not. If they are not there by then the save counts without them, and the window may begin anew after a crash.
+- Size: 15.5 KB a block for the references 700 recorded mainnet blocks replace, 342 on average with the trie depths of a full node. At a block every 200 ms that is 6 to 7 GB a day, more than the state itself, because hashes do not compress. 28,000 blocks, the recorded ones repeated with invented prefixes, came to 13.0 KB a block after merging.
+- Time: reading the kept references of one proof from a window of 28,000 blocks takes 0.05 to 0.9 ms (median, by the age of the block), 0.7 to 5.3 ms if the files are not in memory. A whole `eth_getProof` over HTTP, on a chain of 400 recorded blocks: 0.6 to 1.0 ms at the head, 3.5 to 4.3 ms at an older block, 4.2 to 4.9 ms with the files not in memory. That store holds only what the 400 blocks touch, so a range with 256 references crosses many pages with few leaves. A store with all of mainnet was not measured.
+- Memory: as for the state history, for its own budget.
+- `sidewinder_proof_history_oldest_block`, `_disk_bytes` and `_gaps_total` say how it does. Deleting `proof-history` while the node is stopped is safe.
+
 ## Errors
 | code | when |
 |---|---|
 | 3 | reverted, with the revert data if there is any |
-| 4444 | block outside the history, or state outside its window |
+| 4444 | block outside the history, or state or a proof outside its window |
 | -32000 | state not available, a stored block that fails its checksum, transaction refused, sequencer unreachable, or `state is moving, try again` when 2 s were not enough for a proof between two blocks |
 | -32001 | block not found |
-| -32005 | a limit: log range, log count, response size, server busy |
+| -32005 | a limit: log range, log count, response size, leaves of a proof, server busy |
 | -32600 -32601 -32602 -32700 | JSON-RPC standard. A log or fee range beyond the head is -32602, as are more than 1,024 slots in a proof |
 
 When a batch exceeds the response limit, the call that crossed it and all later ones get -32005 with their own ids.
@@ -106,7 +119,7 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 `eth_getProof` answers as Geth does. Every node from the root to the key is listed, nodes shorter than 32 bytes only inside their parent, and for an absent key also the leaf or extension that differs. An account that does not exist has zero for `codeHash` and `storageHash` and no nodes for its slots. `key` comes back as 32 bytes if 63 or 64 digits were sent, otherwise as the shortest quantity.
 
 ## Proofs
-- The nodes near the root come from the arena in which `rootd` keeps the tops of the tries. The block thread writes it as before, in words that other threads may read, plus one word for each trie it moves. It does nothing else for proofs, whether one is asked for or not.
+- The nodes near the root come from the arena in which `rootd` keeps the tops of the tries. The block thread writes it as before, in words that other threads may read, plus one word for each trie it moves. For proofs at the head it does nothing else, whether one is asked for or not.
 - What hangs below the arena is rebuilt from its leaves, up to a few dozen of them for a large trie and all of them for a small one: those of the last checkpoint with the layers of later changes on top.
 - A reader takes no lock, so a block may change the arena under it. Every node is therefore compared with the hash its parent names, starting at the `stateRoot` of the header. A proof that mixes two blocks does not pass, and the request starts again on a new view.
 - All reads of the arena come before the first read from disk, to fit between two blocks. After them a proof rests while a block runs, for about 40 ms in all at most.
@@ -141,13 +154,14 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 ## Tests
 - `crates/follow/src/tail_tests.rs`: 600 random blocks with rewinds and paced background checkpoints, four readers compared with a model at every view while three more verify proofs. Without threads, every proof has to hold after each block and rewind, for tries kept in the arena and for tries that are not.
 - `crates/coil`: snapshots stay exact while checkpoints overwrite the pages under them.
-- `crates/rootd`: proofs of every trie, node for node like those of the plain trie in `crates/trie`, after each random block.
+- `crates/rootd`: proofs of every trie, node for node like those of the plain trie in `crates/trie`, after each random block, and at older blocks through growth, refusals, saves, crashes and rewinds.
+- `tools/node/proof_check.py HOST:PORT --keys FILE`: checks proofs of a running node against its headers with code of its own, `--older N` also at the last N blocks.
 - `crates/rpc`: responses captured from another Base node, receipts across the forks, `eth_getProof` answers recorded from Geth, RFC 6455 vectors and adversarial frames. `crates/rpcserver`: slow clients, slow WebSocket readers, many connections, memory limit.
 - Fuzzing: `rpc-body`, `http`, `ws-frame`, `history-record` and `state-history` (FUZZING.md).
 - `crates/ledger`: random blocks, reorgs, gaps, restarts and budget cuts against a map in memory; a file cut at every byte, a crash at any moment, a flipped bit anywhere.
 - `tools/node/history_test.py`: asks a node, restarts it with the state at, below and above the history, kills it, rewinds it and damages its files, and compares answers byte for byte. `SW_HISTORY_CHAIN=FILE` does so with recorded blocks. `tools/siege` cases `history_through_kills` and `history_forgets_a_fork` do it to a syncing node.
-- `crates/annals`: random blocks with creations, wipes and destructions, reorgs, groups, gaps, budget cuts, restarts, writes stopped at any step and flipped bits, every read compared with a map of every block in memory. `tools/node/past.rs` does the same with a real store and its records.
-- `tools/node/state_test.py`: one node answers state reads and calls while its head is N, block after block. Another is asked the same at N afterwards, while its head moves, after a restart, a kill, rewinds, a fork and damaged files, and has to give the same answers. The made chain destroys and re-creates contracts and crosses Ecotone. `SW_HISTORY_CHAIN=FILE` uses recorded blocks. The two `tools/siege` cases above compare older state, too.
+- `crates/annals`: random blocks with creations, wipes and destructions, reorgs, groups, gaps, budget cuts, restarts, writes stopped at any step and flipped bits, every read of a key and of a range compared with a map of every block in memory. `tools/node/past.rs` does the same with a real store and its records, and opens a copy of the files each time a block is reported to be on the disk.
+- `tools/node/state_test.py`: one node answers state reads and calls while its head is N, block after block. Another is asked the same at N afterwards, while its head moves, after a restart, a kill, rewinds, a fork and damaged files, and has to give the same answers. Proofs are part of the questions. The made chain destroys and re-creates contracts and crosses Ecotone. `SW_HISTORY_CHAIN=FILE` uses recorded blocks. The two `tools/siege` cases above compare older state, too.
 - `tools/node/ws_test.py`: end-to-end Python (stdlib) WebSocket, subscription, reorg, filter, slow-reader and flood tests against the node driver.
 - `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-skip N` turns the RPC on after N blocks, as if the node had been restarted there, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers, `--replay-safe-lag N` puts `safe` N and `finalized` 2N blocks behind the head.
 - `python3 -I tools/node/proof_check.py HOST:PORT --keys FILE` asks a running node for proofs and checks each against the state root of its block, with its own Keccak, RLP and trie walk. `--keys` holds lines of an address and its slots.

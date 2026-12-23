@@ -1,6 +1,6 @@
 use crate::cell::CellHasher;
 use crate::lanes::merge_storage;
-use crate::lookout::{Lookout, Trodden, Twig};
+use crate::lookout::{Lookout, Older, Trodden, Twig};
 use crate::memo::{Leaf, LeafValue};
 use crate::state::{Config, Error, RootState, Stats};
 use crate::strip::Strip;
@@ -274,7 +274,50 @@ struct Past {
     heavy: Vec<[u8; 32]>,
 }
 
+fn leaves_of(model: &Model, roots: &BTreeMap<[u8; 32], [u8; 32]>, some: &[[u8; 32]]) -> (Leaves, Vec<([u8; 32], Leaves)>) {
+    let mut accounts: Leaves = BTreeMap::new();
+    for (key, value) in model.accounts.iter() {
+        let mut leaf = Vec::new();
+        encode_account_leaf(&mut leaf, &AccountValue { storage_root: roots[key], ..*value });
+        accounts.insert(*key, leaf);
+    }
+    let mut storages: Vec<([u8; 32], Leaves)> = Vec::new();
+    for key in some.iter().filter(|key| roots.contains_key(*key)) {
+        let mut slots: Leaves = BTreeMap::new();
+        for ((_, slot), value) in model.slots.range((*key, [0u8; 32])..=(*key, [0xffu8; 32])) {
+            let mut leaf = Vec::new();
+            encode_slot_leaf(&mut leaf, *value);
+            slots.insert(*slot, leaf);
+        }
+        storages.push((*key, slots));
+    }
+    (accounts, storages)
+}
+
+type Known = BTreeMap<([u8; 32], usize, usize), (u8, [u8; 32])>;
+
+struct Logged {
+    block: u64,
+    depths: BTreeMap<[u8; 32], usize>,
+    olds: Known,
+}
+
+const ACCOUNTS: [u8; 32] = [0u8; 32];
+
+fn top_of(leaves: &[([u8; 32], Vec<u8>)], level: usize) -> (u8, [u8; 32]) {
+    let twig = Twig::grow(leaves.to_vec(), level);
+    let (Some(first), Some(last)) = (leaves.first(), leaves.last()) else { return (0, [0u8; 32]) };
+    crate::lanes::ref_entry(&twig.top(), leaves.len() > 1 && crate::memo::shared_nibbles(&first.0, &last.0) == level)
+}
+
+fn tops_of(leaves: &Leaves, level: usize) -> BTreeMap<usize, (u8, [u8; 32])> {
+    let all: Vec<([u8; 32], Vec<u8>)> = leaves.iter().map(|(key, value)| (*key, value.clone())).collect();
+    all.chunk_by(|left, right| crate::subtrie::prefix_of(&left.0, level) == crate::subtrie::prefix_of(&right.0, level)).map(|some| (crate::subtrie::prefix_of(&some[0].0, level), top_of(some, level))).collect()
+}
+
 struct Harness {
+    logs: Option<Vec<Logged>>,
+    older: [u64; 6],
     lookout: Lookout,
     proofs: [u64; 4],
     dice: Rng,
@@ -310,6 +353,8 @@ impl Harness {
         let state = RootState::build(&mut store, config, 0).unwrap();
         assert!(state.root() == EMPTY_ROOT);
         Harness {
+            logs: None,
+            older: [0; 6],
             lookout: state.lookout(),
             proofs: [0; 4],
             dice: Rng(seed ^ 0x00d1_ce00),
@@ -444,7 +489,10 @@ impl Harness {
     fn commit(&mut self, changes: &mut ChangeSet) {
         self.block += 1;
         let reads = self.store.reads_completed();
+        let depths = self.depths();
+        let version = self.lookout.version();
         let root = self.state.apply(&mut self.store, changes, self.block).unwrap();
+        self.log(depths, version);
         self.apply_reads = self.store.reads_completed() - reads;
         let mut hash = [0u8; 32];
         hash[0..8].copy_from_slice(&self.block.to_le_bytes());
@@ -493,36 +541,138 @@ impl Harness {
         }
     }
 
-    fn check_proofs(&mut self, root: &[u8; 32], roots: &BTreeMap<[u8; 32], [u8; 32]>) {
-        let mut accounts: Leaves = BTreeMap::new();
-        for (key, value) in self.model.accounts.iter() {
-            let mut value = *value;
-            value.storage_root = roots[key];
-            let mut leaf = Vec::new();
-            encode_account_leaf(&mut leaf, &value);
-            accounts.insert(*key, leaf);
+    fn depths(&self) -> BTreeMap<[u8; 32], usize> {
+        let mut depths = BTreeMap::from([(ACCOUNTS, self.state.account_trie().depth)]);
+        depths.extend(self.heavy.iter().map(|key| (*key, self.depth_of(key))));
+        depths
+    }
+
+    fn keep_logs(&mut self) {
+        self.logs = Some(Vec::new());
+        self.state.keep_olds();
+    }
+
+    fn log(&mut self, depths: BTreeMap<[u8; 32], usize>, version: u64) {
+        let taken = self.state.take_olds();
+        assert!(taken.version == self.lookout.version());
+        let Some(logs) = self.logs.as_mut() else {
+            assert!(taken.version == 0 && taken.list.is_empty());
+            return;
+        };
+        assert!(taken.version > version);
+        let mut olds: Known = BTreeMap::new();
+        for old in taken.list {
+            olds.entry((old.trie, old.level as usize, old.prefix as usize)).or_insert((old.tag, old.bytes));
         }
-        check_trie(&self.lookout, self.lookout.accounts(), root, &accounts, &mut self.dice, &mut self.proofs);
-        for key in self.heavy.iter().take(3).chain(self.model.accounts.keys().next()) {
-            let Some(root) = roots.get(key) else { continue };
-            let mut slots: Leaves = BTreeMap::new();
-            for ((_, slot), value) in self.model.slots.range((*key, [0u8; 32])..=(*key, [0xffu8; 32])) {
-                let mut leaf = Vec::new();
-                encode_slot_leaf(&mut leaf, *value);
-                slots.insert(*slot, leaf);
+        logs.push(Logged { block: self.block, depths, olds });
+    }
+
+    fn check_older(&mut self, past: &[Past]) {
+        let Some(logs) = self.logs.take() else { return };
+        let first = logs.first().map_or(self.block, |log| log.block - 1);
+        let Some(then) = past.get(self.dice.below(past.len() as u64) as usize).filter(|then| then.block >= first) else {
+            self.logs = Some(logs);
+            return;
+        };
+        let since: Vec<&Logged> = logs.iter().filter(|log| log.block > then.block).collect();
+        assert!(since.iter().enumerate().all(|(at, log)| log.block == then.block + 1 + at as u64) && since.len() as u64 == self.block - then.block);
+        let model = Model { accounts: then.accounts.clone(), slots: then.slots.clone() };
+        let (root, roots) = oracle_root(&model);
+        assert!(root == then.root);
+        let (accounts, storages) = leaves_of(&model, &roots, &then.heavy);
+        self.check_older_trie(&since, &ACCOUNTS, &root, &accounts);
+        for (key, slots) in storages.iter() {
+            self.check_older_trie(&since, key, &roots[key], slots);
+        }
+        self.logs = Some(logs);
+    }
+
+    fn check_older_trie(&mut self, since: &[&Logged], trie: &[u8; 32], root: &[u8; 32], leaves: &Leaves) {
+        let state = if *trie == ACCOUNTS { self.state.account_trie() } else { self.state.storage_trie(trie).unwrap_or(crate::TrieState::untracked()) };
+        let place = if *trie == ACCOUNTS { self.lookout.accounts() } else { self.lookout.storage(trie) };
+        assert!(place.map_or(0, |place| place.depth) == state.depth);
+        let least = since.iter().map(|log| log.depths.get(trie).copied().unwrap_or(0)).min().unwrap_or(state.depth).min(state.depth);
+        let old = |level: usize, prefix: usize| since.iter().find_map(|log| log.olds.get(&(*trie, level, prefix)).copied());
+        let entries = self.state.entries(state);
+        let mut chained = BTreeSet::new();
+        for level in (0..least).rev() {
+            let tops = tops_of(leaves, level);
+            let below = tops_of(leaves, level + 1);
+            for prefix in tops.keys() {
+                let kids: Vec<u8> = below.range(prefix * 16..prefix * 16 + 16).map(|(_, top)| top.0).collect();
+                if kids.len() == 1 && kids[0] != crate::subtrie::TAG_BRANCH {
+                    chained.insert((level, *prefix));
+                }
             }
+            if !crate::is_kept(level, state.depth) {
+                continue;
+            }
+            let from = (0..level).map(|above| 1usize << (4 * above)).sum::<usize>();
+            for prefix in 0..1usize << (4 * level) {
+                let kept = old(level, prefix);
+                self.older[0] += kept.is_some() as u64;
+                assert!(kept.unwrap_or(entries[from + prefix]) == tops.get(&prefix).copied().unwrap_or((0, [0u8; 32])), "level {} prefix {:x} {} blocks back", level, prefix, since.len());
+            }
+        }
+        let mut plain = SparseTrie::new();
+        for (key, value) in leaves.iter() {
+            plain.insert(key.as_slice(), value.as_slice()).unwrap();
+        }
+        assert!(plain.root() == *root);
+        let mut spans = Older::new();
+        for key in probes(leaves, &mut self.dice) {
+            let mut most = 0;
+            let climb = self.lookout.climb_older::<(), _>(place, root, &key, &mut spans, |level, from, count| {
+                most = level;
+                Ok((from..from + count).filter_map(|prefix| old(level, prefix).map(|(tag, bytes)| (prefix, tag, bytes))).collect())
+            });
+            let (climb, sure) = climb.unwrap();
+            let mut nodes = climb.nodes;
+            self.older[1] += sure as u64;
+            self.older[2] += (!sure && most >= least) as u64;
+            if let Some(hang) = climb.hang {
+                if !sure {
+                    let near = |level: usize, prefix: usize| level < hang.depth + 2 && level >= hang.depth && prefix >> (4 * (level - hang.depth)) == hang.prefix;
+                    assert!(most >= least || chained.iter().any(|(level, prefix)| near(*level, *prefix)), "level {} of at least {} does not fit", most, least);
+                }
+                let start = prefix_start(hang.prefix, hang.depth);
+                let end = prefix_end(hang.prefix, hang.depth);
+                let under: Vec<([u8; 32], Vec<u8>)> = leaves.range(start..).take_while(|(key, _)| end.is_none_or(|end| **key < end)).map(|(key, value)| (*key, value.clone())).collect();
+                let twig = Twig::grow(under, hang.from);
+                assert!(hang.holds(&twig));
+                twig.collect(&key, &mut nodes);
+                self.older[3] += (hang.depth >= 1) as u64;
+                self.older[4] += (hang.depth >= 3) as u64;
+            } else {
+                self.older[5] += !nodes.is_empty() as u64;
+            }
+            let mut proof = ProofNodes::new();
+            plain.prove(&[key.as_slice()], &mut proof).unwrap();
+            let mut expected: Vec<&[u8]> = Vec::new();
+            assert!(proof.proof_for(key.as_slice(), &mut expected));
+            assert!(nodes == expected);
+        }
+    }
+
+    fn check_proofs(&mut self, root: &[u8; 32], roots: &BTreeMap<[u8; 32], [u8; 32]>) {
+        let probed: Vec<[u8; 32]> = self.heavy.iter().take(3).chain(self.model.accounts.keys().next()).copied().collect();
+        let (accounts, storages) = leaves_of(&self.model, roots, &probed);
+        check_trie(&self.lookout, self.lookout.accounts(), root, &accounts, &mut self.dice, &mut self.proofs);
+        for (key, slots) in storages.iter() {
+            let root = &roots[key];
             let place = self.lookout.storage(key);
             assert!(place.is_some() == self.state.storage_trie(key).is_some_and(|state| state.depth > 0));
             if let Some(place) = &place {
                 assert!(self.lookout.root(place) == *root);
             }
-            check_trie(&self.lookout, place, root, &slots, &mut self.dice, &mut self.proofs);
+            check_trie(&self.lookout, place, root, slots, &mut self.dice, &mut self.proofs);
         }
     }
 
     fn advance(&mut self, budget: u64) {
-        let before = self.state.growing();
+        let (before, version) = (self.state.growing(), self.lookout.version());
         let left = self.state.advance(&mut self.store, budget).unwrap();
+        assert!((self.lookout.version() > version) == (before > 0 && self.logs.is_some()));
         assert!(left <= before && (budget != u64::MAX || left == 0));
         self.sliced += (left > 0) as u64;
     }
@@ -564,6 +714,9 @@ impl Harness {
         self.absorb_stats();
         self.lookout = state.lookout();
         self.state = state;
+        if self.logs.is_some() {
+            self.state.keep_olds();
+        }
     }
 
     fn absorb_stats(&mut self) {
@@ -626,6 +779,10 @@ impl Harness {
         self.model = Model { accounts: last.accounts.clone(), slots: last.slots.clone() };
         self.heavy = last.heavy.clone();
         self.block = block;
+        assert!(self.state.take_olds().list.is_empty());
+        if let Some(logs) = self.logs.as_mut() {
+            logs.retain(|log| log.block <= block);
+        }
     }
 
     fn drain(&mut self) {
@@ -1058,6 +1215,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
     (config.save_chunk_pages, config.save_buffer_pages) = [(256usize, 16_384usize), (1, 2), (2, 6)][(seed >> 32) as usize / 3 % 3];
     let mut harness = Harness::with_config(tag, seed, config);
     harness.paced = true;
+    harness.keep_logs();
     let saved = prefix(tag + 1);
     remove_files(saved.as_slice());
     let mut dice = Rng(seed ^ 0x7ea5_e000);
@@ -1071,6 +1229,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
     let mut step = 0u32;
     while step < 260 || open.is_some() {
         step += 1;
+        harness.check_older(&past);
         let mut choice = dice.below(20);
         if harness.block - saved_block >= 11 {
             choice = 12;
@@ -1109,7 +1268,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
             seen[10] += (harness.state.growing() > 0) as u64;
             let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
             let handle = std::thread::spawn(move || {
-                let result = job.run_with(fault, 0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new());
+                let result = job.run_with(fault, 0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {});
                 (result, job)
             });
             open = Some((handle, harness.block, harness.state.root(), fault));
@@ -1254,11 +1413,68 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
         harness.rebuild_matches();
     }
     harness.absorb_stats();
+    assert!(harness.older.iter().enumerate().all(|(at, count)| at >= 4 || *count > 20), "{:?}", harness.older);
     seen[7] += harness.refused;
     seen[8] += harness.grown;
     seen[9] += harness.sliced;
     assert!(beside || harness.grown + harness.sliced == 0);
     remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn five_levels_read_as_they_were_in_older_blocks() {
+    let mut config = root_config(1, 1);
+    config.root_lanes = 2;
+    let mut harness = Harness::with_config(68, 0x51de_0701, config);
+    let first = harness.rng.key(false);
+    harness.heavy = vec![first];
+    harness.keep_logs();
+    harness.grow_storage(&first, 60_000);
+    let mut past: Vec<Past> = vec![harness.remember()];
+    for round in 0..9 {
+        if round == 2 {
+            harness.grow_storage(&first, 6_000);
+        } else {
+            harness.block(3, 2, 0, 0, 40, 40);
+        }
+        past.push(harness.remember());
+    }
+    assert!(harness.depth_of(&first) == 4);
+    for _ in 0..12 {
+        harness.check_older(&past);
+    }
+    assert!(harness.older[2] > 0 && harness.older[4] > 20, "{:?}", harness.older);
+    harness.finish();
+}
+
+#[test]
+fn older_blocks_prove_what_is_not_there_from_the_top_alone() {
+    let mut harness = Harness::with_config(69, 0x51de_0702, root_config(1, 1));
+    let keys = [harness.rng.key(false), harness.rng.key(false)];
+    harness.heavy = keys.to_vec();
+    harness.keep_logs();
+    let mut past: Vec<Past> = Vec::new();
+    for round in 0..12 {
+        let mut changes = harness.changes(20, 0, 0, 0, 0, 0);
+        for (key, mask) in keys.iter().zip([0x7fu8, 0x0f]) {
+            let value = harness.rng.account();
+            changes.set_account_hashed(key, &value);
+            harness.model.accounts.insert(*key, value);
+            for _ in 0..if round == 0 { 400 } else { 5 } {
+                let mut slot = harness.rng.key(false);
+                slot[0] &= mask;
+                let value = harness.rng.word();
+                changes.set_slot_hashed(key, &slot, value);
+                harness.model.slots.insert((*key, slot), value);
+            }
+        }
+        harness.commit(&mut changes);
+        past.push(harness.remember());
+        harness.check_older(&past);
+    }
+    assert!(harness.depth_of(&keys[0]) == 2 && harness.depth_of(&keys[1]) == 2);
+    assert!(harness.older[5] > 50, "{:?}", harness.older);
     harness.finish();
 }
 
@@ -1921,6 +2137,28 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     harness.adopt(resumed);
     harness.rebuild_matches();
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn a_save_does_not_count_before_what_it_waits_for_is_done() {
+    let mut harness = Harness::new(190, 0x51de_0761, 1, 1);
+    let saved = prefix(191);
+    remove_files(saved.as_slice());
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    let before = (harness.state.block(), harness.state.root());
+    harness.block(3000, 60, 8, 80, 40, 1);
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    harness.state.persist_hand_over();
+    let config = harness.config;
+    let mut meanwhile = None;
+    let found = |state: RootState| (state.block(), state.root());
+    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || meanwhile = Some(found(RootState::resume(saved.as_slice(), config).unwrap()))).unwrap();
+    assert!(meanwhile == Some(before));
+    harness.state.persist_settle(job).unwrap();
+    assert!(found(RootState::resume(saved.as_slice(), config).unwrap()) == (harness.state.block(), harness.state.root()));
     remove_files(saved.as_slice());
     harness.finish();
 }

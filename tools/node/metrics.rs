@@ -48,6 +48,9 @@ pub static RPC_HISTORY_DROPPED: Counter = Counter::new();
 static STATE_HISTORY_OLDEST: Gauge = Gauge::new();
 static STATE_HISTORY_BYTES: Gauge = Gauge::new();
 pub static STATE_HISTORY_GAPS: Counter = Counter::new();
+static PROOF_HISTORY_OLDEST: Gauge = Gauge::new();
+static PROOF_HISTORY_BYTES: Gauge = Gauge::new();
+pub static PROOF_HISTORY_GAPS: Counter = Counter::new();
 
 pub fn head(number: u64, timestamp: Option<u64>) {
     HEAD_BLOCK.set(Some(number));
@@ -115,6 +118,11 @@ pub fn state_history(oldest: u64, bytes: u64) {
     STATE_HISTORY_BYTES.set(Some(bytes));
 }
 
+pub fn proof_history(oldest: u64, bytes: u64) {
+    PROOF_HISTORY_OLDEST.set(Some(oldest));
+    PROOF_HISTORY_BYTES.set(Some(bytes));
+}
+
 fn resident_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
     Some(text.split_whitespace().nth(1)?.parse::<u64>().ok()? * PAGE_BYTES)
@@ -173,6 +181,9 @@ fn render() -> Vec<u8> {
     page.gauge(b"sidewinder_state_history_oldest_block", b"Oldest block whose state the JSON-RPC server can read.", STATE_HISTORY_OLDEST.value());
     page.gauge(b"sidewinder_state_history_disk_bytes", b"Size of the state history on disk.", STATE_HISTORY_BYTES.value());
     page.counter(b"sidewinder_state_history_gaps_total", b"Times older state was given up for another reason than the disk budget.", STATE_HISTORY_GAPS.total());
+    page.gauge(b"sidewinder_proof_history_oldest_block", b"Oldest block for which the node can answer eth_getProof, if its state is kept too.", PROOF_HISTORY_OLDEST.value());
+    page.gauge(b"sidewinder_proof_history_disk_bytes", b"Size of the proof history on disk.", PROOF_HISTORY_BYTES.value());
+    page.counter(b"sidewinder_proof_history_gaps_total", b"Times proofs at older blocks were given up for another reason than the disk budget.", PROOF_HISTORY_GAPS.total());
     page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
     page.gauge(b"sidewinder_process_open_fds", b"Open file descriptors of the process.", open_files());
     page.into_bytes()

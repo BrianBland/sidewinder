@@ -246,7 +246,8 @@ class Client:
 
 
 class Tally:
-    def __init__(self):
+    def __init__(self, older=0):
+        self.older = older
         self.guard = threading.Lock()
         self.numbers = {}
         self.times = {}
@@ -257,9 +258,9 @@ class Tally:
         with self.guard:
             self.numbers[name] = self.numbers.get(name, 0) + amount
 
-    def took(self, keys, seconds):
+    def took(self, keys, seconds, back):
         with self.guard:
-            self.times.setdefault(keys, []).append(seconds * 1000)
+            self.times.setdefault((back > 0, keys), []).append(seconds * 1000)
 
 
 def spell(dice, slot):
@@ -279,8 +280,12 @@ def ask(client, tries, tally, dice, accounts, sizes):
     if size and dice.random() < 0.3:
         keys[dice.randrange(size)] = "0x" + dice.randbytes(32).hex()
     kind = dice.choice(["latest", "number", "hash"])
+    back = 1 + dice.randrange(tally.older) if tally.older and dice.random() < 0.8 else 0
+    kind = "hash" if back and kind == "latest" else kind
     for _ in range(100):
         block = client.result("eth_getBlockByNumber", ["latest", False])
+        if back:
+            block = client.result("eth_getBlockByNumber", [hex(max(0, int(block["number"], 16) - back)), False])
         tag = {"latest": "latest", "number": block["number"], "hash": {"blockHash": block["hash"]}}[kind]
         began = time.perf_counter()
         answer = client.call("eth_getProof", [address, keys, tag])
@@ -307,8 +312,9 @@ def ask(client, tries, tally, dice, accounts, sizes):
             tally.add("block of the answer was undone")
             return
     there, present = check(tries, root, address, keys, answer["result"])
-    tally.took(size, took)
+    tally.took(size, took, back)
     tally.add("proofs")
+    tally.add("proofs at older blocks", back > 0)
     tally.add("accounts present" if there else "accounts absent")
     tally.add("slots present", present)
     tally.add("slots absent", size - present)
@@ -316,10 +322,10 @@ def ask(client, tries, tally, dice, accounts, sizes):
         tally.roots.add(root)
 
 
-def edges(client):
+def edges(client, older):
     head = int(client.result("eth_blockNumber", []), 16)
     someone = "0x" + "42" * 20
-    for tag in [hex(head - 40)] if head > 40 else []:
+    for tag in [hex(head - 40)] if head > 40 and not older else []:
         answer = client.call("eth_getProof", [someone, [], tag])
         need(answer.get("error", {}).get("code") in (STATE_GONE, PRUNED, NOT_FOUND), "an older block was not refused: %s" % str(answer)[:200])
     need(client.call("eth_getProof", [someone, ["0x1"] * (MOST_KEYS + 1), "latest"]).get("error", {}).get("code") == INVALID_PARAMS, "too many keys were not refused")
@@ -357,13 +363,14 @@ def main():
     parser.add_argument("--clients", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--least", type=int, default=1, help="fail with fewer proofs than this")
+    parser.add_argument("--older", type=int, default=0, help="ask most proofs for one of this many blocks below the head")
     parser.add_argument("--sizes", type=lambda text: [int(part) for part in text.split(",")], default=[0, 1, 3, 40, MOST_KEYS])
     options = parser.parse_args()
     need(keccak(b"") == EMPTY_CODE and keccak(b"\x80") == EMPTY_ROOT, "keccak is broken")
-    tries, tally = Tries(), Tally()
+    tries, tally = Tries(), Tally(options.older)
     accounts = load(options.keys)
     try:
-        edges(Client(options.where))
+        edges(Client(options.where), options.older)
     except Wrong as error:
         tally.wrong.append(str(error))
     until = time.time() + options.seconds
@@ -376,12 +383,12 @@ def main():
         print("%s: %d" % (name, amount))
     print("state roots: %d" % len(tally.roots))
     print("nodes hashed: %(nodes)d, inlined: %(inlined)d, extensions: %(extensions)d" % tries.counts)
-    for size, times in sorted(tally.times.items()):
+    for (older, size), times in sorted(tally.times.items()):
         times.sort()
-        print("%4d slots: %d answers, median %.2f ms, p95 %.2f ms, worst %.2f ms" % (size, len(times), times[len(times) // 2], times[len(times) * 95 // 100], times[-1]))
+        print(("older, " if older else "head, ") + "%4d slots: %d answers, median %.2f ms, p95 %.2f ms, worst %.2f ms" % (size, len(times), times[len(times) // 2], times[len(times) * 95 // 100], times[-1]))
     for wrong in tally.wrong:
         print("WRONG: " + wrong)
-    sys.exit(1 if tally.wrong or tally.numbers.get("proofs", 0) < options.least else 0)
+    sys.exit(1 if tally.wrong or tally.numbers.get("proofs at older blocks" if options.older else "proofs", 0) < options.least else 0)
 
 
 if __name__ == "__main__":

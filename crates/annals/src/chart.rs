@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::Error;
@@ -87,6 +88,18 @@ impl Chart {
             at += 1;
         }
         Ok(None)
+    }
+
+    pub fn range(&self, trie: &Word, from: &Word, to: &Word, number: u64, enough: usize) -> Result<BTreeMap<Word, Vec<u8>>, Error> {
+        let (low, high) = (Key { trie: *trie, path: *from }, Key { trie: *trie, path: *to });
+        let mut found = BTreeMap::new();
+        for held in self.held[self.first_past(number)..].iter() {
+            if found.len() >= enough {
+                break;
+            }
+            held.run.range(&low, &high, number, held.last, enough, &mut found)?;
+        }
+        Ok(found)
     }
 }
 

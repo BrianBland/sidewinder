@@ -5,6 +5,7 @@ rattle_library(
     proved = False,
     deps = [
         "@rattle//library/std",
+        "//crates/annals",
         "//crates/keyed",
         "//crates/builder",
         "//crates/chainspec",

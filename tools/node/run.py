@@ -319,6 +319,7 @@ def arguments():
     parser.add_argument("--rpc-history-mb", type=int, default=1024)
     parser.add_argument("--rpc-history-gb", type=int, default=64)
     parser.add_argument("--state-history-gb", type=int, default=32)
+    parser.add_argument("--proof-history-gb", type=int, default=0)
     parser.add_argument("--rpc-sequencer", default="")
     parser.add_argument("--rpc-cors", default="")
     parser.add_argument("--rpc-max-body-mb", type=int, default=5)
@@ -469,6 +470,7 @@ def plan(args, driver):
             "--rpc-history-mb", str(args.rpc_history_mb),
             "--rpc-history-gb", str(args.rpc_history_gb),
             "--state-history-gb", str(args.state_history_gb),
+            "--proof-history-gb", str(args.proof_history_gb),
             "--rpc-max-body-mb", str(args.rpc_max_body_mb),
             "--rpc-max-response-mb", str(args.rpc_max_response_mb),
             "--rpc-max-batch", str(args.rpc_max_batch),

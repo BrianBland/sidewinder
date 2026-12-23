@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,7 @@ CHAIN = os.environ.get("SW_HISTORY_CHAIN", "")
 BLOCKS = int(os.environ.get("SW_HISTORY_BLOCKS", "0")) or (400 if CHAIN else 240)
 KNOWN = os.environ.get("SW_STATE_KNOWN", "")
 PACE_MS = 150 if CHAIN else 25
+ASKING_PACE_MS = 250 if CHAIN else 80
 FAILED = -32000
 NOT_FOUND = -32001
 TAG = '"@"'
@@ -27,7 +29,7 @@ CHILD = "36600c57434360071655000" "05b602036146017573" "3ff005b5f35545f5260205ff
 NEW_CHILD = "4360105560aa601155602160135f3960215ff3" + CHILD
 MAKES_CHILD = "6034600f5f395f3560345f34f55000" + NEW_CHILD
 SURROUNDINGS = "43600052426020524860405244606052416080524360019003" "4060a052436002900340" "60c0524360fa900340" "60e05261010060" "00f3"
-NODE = ["--rpc-max-batch", "500", "--rpc-max-body-mb", "64", "--rpc-max-response-mb", "128", "--rpc-workers", "2"]
+NODE = ["--proof-history-gb", "1", "--rpc-max-batch", "500", "--rpc-max-body-mb", "64", "--rpc-max-response-mb", "128", "--rpc-workers", "2"]
 STRANGERS_BESIDE_PEOPLE = ["%040x" % (0xabc << 80 | at) for at in (2770, 5007, 6462, 10064, 20384, 23802, 28023, 28929)]
 SMALL_FILES = ["--state-flush-blocks", "16"]
 
@@ -145,6 +147,10 @@ def questions(blocks):
         given = [question(method, "0x" + name) for name in names for method in ("eth_getBalance", "eth_getTransactionCount")]
         given += [question("eth_getCode", "0x" + name) for name in dice.sample(names, min(6, len(names)))]
         given += [question("eth_getStorageAt", "0x" + name, "0x" + slot) for name, slot in slots]
+        holders = sorted({name for name, _ in slots})
+        for name in [*dice.sample(names, min(2, len(names))), *dice.sample(holders, min(2, len(holders))), "%040x" % dice.randrange(1 << 160)]:
+            keys = ["0x" + slot for other, slot in slots if other == name][:12]
+            given.append(question("eth_getProof", "0x" + name, [*keys, hex(dice.randrange(100)), "0x%064x" % dice.randrange(1 << 256)]))
         calls = [call_of(bytes.fromhex(raw)) for block in near for raw in dice.sample(block[3], min(6, len(block[3])))]
         calls += probes()
         given += [question("eth_call", call) for call in calls] + [question("eth_estimateGas", call) for call in calls[::3]]
@@ -181,7 +187,7 @@ def said_at_the_head(binary, chain, home, asked, known, pace):
             head = head_of(link)
             have = known.setdefault(head, []) if head in asked else []
             if head in asked and len(have) < len(asked[head]):
-                before, *answers, after = ask(link, height + asked[head][len(have):len(have) + 200] + height, "latest")
+                before, *answers, after = ask(link, height + asked[head][len(have):len(have) + 50] + height, "latest")
                 if before == after and int(before["result"], 16) == head:
                     have += answers
             elif head == last:
@@ -209,9 +215,9 @@ class StateAtOlderBlocks(unittest.TestCase):
             with open(KNOWN) as file:
                 said = {int(number): answers for number, answers in json.load(file).items()}
         for _ in range(8):
-            if all(len(said.get(number, [])) == len(given) for number, given in cls.asked.items()):
+            if sum(len(said.get(number, [])) == len(given) for number, given in cls.asked.items()) > BLOCKS * 24 // 25:
                 break
-            said_at_the_head(cls.binary, cls.chain, os.path.join(cls.home, "reference"), cls.asked, said, PACE_MS)
+            said_at_the_head(cls.binary, cls.chain, os.path.join(cls.home, "reference"), cls.asked, said, ASKING_PACE_MS)
             if KNOWN:
                 with open("%s.%d" % (KNOWN, os.getpid()), "w") as file:
                     json.dump(said, file)
@@ -239,13 +245,15 @@ class StateAtOlderBlocks(unittest.TestCase):
         numbers = range(max(0, self.first - 256), self.last + 1)
         return {number for number, answer in zip(numbers, ask(link, [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [hex(number), False]}) for number in numbers], None)) if not answer.get("result")}
 
-    def same(self, link, number, tag=None, missing=()):
+    def same(self, link, number, tag=None, missing=(), proofs=0):
         answers = ask(link, self.asked[number], tag or hex(number))
         head = head_of(link)
         near = any(known in missing for known in range(number - 256, number))
         for given, answer, known in zip(self.asked[number], answers, self.known[number], strict=True):
             runs = '"eth_call"' in given or '"eth_estimateGas"' in given
-            if runs and number in missing:
+            if '"eth_getProof"' in given and number < proofs and number != head:
+                self.assertEqual(answer.get("error", {}).get("code"), PRUNED, (number, given[:300], str(answer)[:300]))
+            elif (runs or '"eth_getProof"' in given) and number in missing:
                 self.assertEqual(answer["error"]["code"], FAILED if number == head else PRUNED, (number, given[:300]))
             elif not (runs and near and (CHAIN or SURROUNDINGS in given) and answer.get("error", {}).get("code") == PRUNED):
                 self.assertEqual(answer, known, (number, given[:300]))
@@ -254,17 +262,23 @@ class StateAtOlderBlocks(unittest.TestCase):
         answers = ask(link, self.asked[number], hex(number))
         self.assertTrue(all(answer.get("error", {}).get("code") in codes for answer in answers), (number, answers[:3]))
 
-    def window(self, node, first, last=None):
+    def oldest_proof(self, node):
+        return int(re.findall(r"^I\tproof_history\tfirst\t(\d+)", node.text(), re.M)[-1])
+
+    def window(self, node, first, last=None, proofs=True):
         link = self.link(node)
+        oldest = self.oldest_proof(node)
+        if proofs is not None:
+            self.assertEqual(oldest < self.first, proofs)
         missing = self.missing_blocks(link)
         for number in self.numbers:
             if first <= number <= (last or self.last):
-                self.same(link, number, missing=missing)
+                self.same(link, number, missing=missing, proofs=oldest)
             else:
                 self.refused(link, number, PRUNED if number < first else NOT_FOUND)
 
-    def files(self):
-        directory = os.path.join(self.home, self._testMethodName, "state-history")
+    def files(self, name="state-history"):
+        directory = os.path.join(self.home, self._testMethodName, name)
         return [os.path.join(directory, name) for name in sorted(os.listdir(directory))]
 
     def reaches(self, node, number):
@@ -304,10 +318,9 @@ class StateAtOlderBlocks(unittest.TestCase):
             self.assertEqual({answer["error"]["code"] for answer in ask(link, some, tag)}, {code})
         self.assertEqual(ask(link, some, "earliest"), ask(link, some, hex(self.first - 1)))
         self.assertTrue(all("result" in answer for answer in ask(link, some, "earliest")))
-        self.assertEqual({answer["error"]["code"] for answer in ask(link, [question("eth_getProof", "0x" + "42" * 20, [])], hex(self.first))}, {FAILED})
 
     def test_right_while_the_head_moves(self):
-        node = self.node("--replay-pace-ms", str(PACE_MS))
+        node = self.node("--replay-pace-ms", str(ASKING_PACE_MS))
         link, dice, asked, before = self.link(node), random.Random(4), 0, range(self.first)
         while "F\treplay\t" not in node.text():
             head = head_of(link)
@@ -331,10 +344,11 @@ class StateAtOlderBlocks(unittest.TestCase):
             head = self.reaches(node, self.first + dice.randrange(BLOCKS // 6, BLOCKS * 2 // 3))
             node.kill()
             node = self.node("--replay-skip", str(head - self.first + 1 + dice.randrange(3)), "--undo-blocks", "64", "--replay-wait-ms", "100000")
-            self.window(node, self.first, self.reaches(node, head))
+            self.window(node, self.first, self.reaches(node, head), proofs=None)
             self.assertNotIn("F\treplay\t", node.text(), "the wait was too short")
             node.close()
-            shutil.rmtree(os.path.dirname(self.files()[0]))
+            for name in ("state-history", "proof-history"):
+                shutil.rmtree(os.path.join(self.home, self._testMethodName, name))
 
     def test_a_store_behind_the_files_is_believed(self):
         self.filled()
@@ -348,7 +362,7 @@ class StateAtOlderBlocks(unittest.TestCase):
     def test_files_behind_the_store_are_of_no_use(self):
         self.filled("--replay-skip", str(BLOCKS // 2), count=BLOCKS * 3 // 4)
         node = self.node("--replay-skip", str(BLOCKS), "--undo-blocks", "20")
-        self.window(node, self.last - 20)
+        self.window(node, self.last - 20, proofs=False)
         self.assertEqual([path for path in self.files() if os.path.getsize(path) == 0], [])
 
     def test_files_of_another_fork_are_not_used(self):
@@ -357,10 +371,10 @@ class StateAtOlderBlocks(unittest.TestCase):
         history_test.fork_of(self.chain, fork, kept)
         self.filled(chain=fork)
         node = self.node("--replay-skip", str(BLOCKS), "--undo-blocks", "20")
-        self.window(node, self.last - 20)
+        self.window(node, self.last - 20, proofs=False)
         node.close()
         self.filled(chain=fork)
-        self.window(self.node("--replay-skip", str(BLOCKS), "--undo-blocks", str(BLOCKS - kept + 2)), self.first)
+        self.window(self.node("--replay-skip", str(BLOCKS), "--undo-blocks", str(BLOCKS - kept + 2)), self.first, proofs=False)
 
     def test_damaged_and_foreign_files(self):
         dice = random.Random(5)
@@ -391,7 +405,30 @@ class StateAtOlderBlocks(unittest.TestCase):
         self.assertIn(os.path.basename(path) + ".set-aside", names)
         node.close()
         node = self.node("--replay-skip", str(BLOCKS), "--undo-blocks", "20")
-        self.window(node, self.last - 20)
+        self.window(node, self.last - 20, proofs=True)
+
+    def test_damaged_proof_files(self):
+        dice = random.Random(15)
+        self.filled("--state-flush-blocks", "100000")
+        path = self.files("proof-history")[0]
+        with open(path, "r+b") as file:
+            file.seek(os.path.getsize(path) // 3)
+            file.write(dice.randbytes(64))
+        node = self.node("--replay-skip", str(BLOCKS), "--undo-blocks", "1")
+        link, failed = self.link(node), 0
+        for number in self.numbers[:-1]:
+            for given, answer, known in zip(self.asked[number], ask(link, self.asked[number], hex(number)), self.known[number]):
+                if '"eth_getProof"' in given and answer != known:
+                    self.assertIn(answer.get("error", {}).get("code"), (PRUNED, FAILED), (number, given[:200], answer))
+                    failed += 1
+                elif '"eth_getStorageAt"' in given:
+                    self.assertEqual(answer, known, (number, given[:200]))
+        self.assertGreater(failed, 0)
+        until = time.time() + 20
+        while "cannot be read back: set aside" not in node.text() and time.time() < until:
+            time.sleep(0.05)
+        self.assertIn("E\tproof_history\t", node.text())
+        self.assertIn("cannot be read back: set aside", node.text())
 
     def test_calls_see_the_hashes_before_their_block(self):
         count, far = 360, (1, 2, 100, 250, 256, 257)
@@ -428,12 +465,25 @@ class StateAtOlderBlocks(unittest.TestCase):
         self.assertGreater(outlived, 1)
         self.assertGreater(compared, 0)
 
+    def test_proofs_switched_off(self):
+        node = self.node("--proof-history-gb", "0").finished()
+        link = self.link(node)
+        for number in self.numbers[::20]:
+            for given, answer, known in zip(self.asked[number], ask(link, self.asked[number], hex(number)), self.known[number], strict=True):
+                if '"eth_getProof"' in given and number != self.last:
+                    self.assertEqual(answer, {"error": {"code": FAILED, "message": "proofs exist for the head block only"}})
+                elif '"eth_getStorageAt"' in given:
+                    self.assertEqual(answer, known, (number, given[:300]))
+        self.same(link, self.last)
+        self.assertFalse(os.path.exists(os.path.join(self.home, self._testMethodName, "proof-history")))
+
     def test_switched_off(self):
         node = self.node("--state-history-gb", "0").finished()
         link = self.link(node)
         self.refused(link, self.first, FAILED)
         self.same(link, self.last)
-        self.assertFalse(os.path.exists(os.path.join(self.home, self._testMethodName, "state-history")))
+        for name in ("state-history", "proof-history"):
+            self.assertFalse(os.path.exists(os.path.join(self.home, self._testMethodName, name)))
 
 
 if __name__ == "__main__":

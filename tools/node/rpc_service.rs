@@ -9,16 +9,17 @@ use std::time::{Duration, Instant};
 use annals::Chart;
 use evm::{AccountInfo, Address, B256};
 use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
+use follow::{Route, Then};
 use json::Writer;
 use keyed::HashMap;
 use node::ExecHeader;
-use rootd::Lookout;
+use rootd::{Lookout, Olds};
 use rpc::{BlockTag, Call, Chunk, Desk, ProofKey, Reply, Request, Scope, Submitted, SubscriptionKind};
 use u256::U256;
 
 use crate::archive::{self, Archive};
 use crate::berth::{Berth, Berths};
-use crate::past::{self, Past};
+use crate::past::{self, Keeper, Kind, Past};
 use crate::history::{self, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
@@ -77,15 +78,20 @@ pub struct CommittedBlock {
     pub senders: Option<Vec<Address>>,
     pub changes: BlockChanges,
     pub record: Vec<u8>,
+    pub olds: Olds,
     pub safe: Option<u64>,
     pub finalized: Option<u64>,
     pub syncing: Option<SyncState>,
 }
 
+fn olds_bytes(olds: &Olds) -> usize {
+    olds.list.len() * size_of::<rootd::Old>()
+}
+
 impl CommittedBlock {
     fn bytes(&self) -> usize {
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + size_of::<evm::Log>()).sum();
-        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes() + self.record.len()
+        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes() + self.record.len() + olds_bytes(&self.olds)
     }
 }
 
@@ -96,6 +102,7 @@ pub struct Rewind {
     pub hash: B256,
     pub header: ExecHeader,
     pub undone: UndoneChanges,
+    pub version: u64,
     pub hashes: HashMap<u64, B256>,
     pub safe: Option<u64>,
     pub finalized: Option<u64>,
@@ -104,7 +111,7 @@ pub struct Rewind {
 enum Update {
     Block(Box<CommittedBlock>, usize),
     Skipped(u64, B256),
-    Stride(u64, B256, Vec<u8>),
+    Stride(u64, B256, Vec<u8>, Olds, usize),
     Rewind(Box<Rewind>),
     Meta { safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState> },
     Checkpoint(coil::CheckpointEvent),
@@ -131,6 +138,8 @@ pub struct RpcConfig {
     pub state_directory: String,
     pub state_disk_bytes: u64,
     pub state_flush_blocks: u64,
+    pub proof_directory: String,
+    pub proof_disk_bytes: u64,
     pub max_connections: usize,
     pub sequencer_url: String,
     pub cors: rpc::Cors,
@@ -144,10 +153,14 @@ fn serving_memory(config: &RpcConfig) -> usize {
     MOST_MEMORY.max(config.max_response_bytes.saturating_mul(4))
 }
 
+fn kept_for_proofs(config: &RpcConfig) -> u64 {
+    if config.state_disk_bytes == 0 { 0 } else { config.proof_disk_bytes }
+}
+
 pub fn most_memory(config: &RpcConfig) -> u64 {
     let threads = config.workers.max(1) + if config.sequencer_url.is_empty() { 0 } else { FORWARDERS };
     let per_thread = WORKER_CODE_CACHE_BYTES + MOST_CALL_BYTES + config.max_response_bytes;
-    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes) + past::most_memory(config.state_disk_bytes);
+    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes) + past::most_memory(config.state_disk_bytes) + past::most_memory(kept_for_proofs(config));
     whole.saturating_add((threads as u64).saturating_mul(per_thread as u64))
 }
 
@@ -570,6 +583,8 @@ struct Published {
     syncing: Option<SyncState>,
     state: View,
     chart: Option<Arc<Chart>>,
+    references: Option<Arc<Chart>>,
+    version: u64,
     hashes: Arc<Hashes>,
 }
 
@@ -581,6 +596,7 @@ struct Shared {
     history: RwLock<History>,
     archive: Option<Arc<Archive>>,
     past: Option<Arc<Past>>,
+    proofs: Option<Arc<Past>>,
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
@@ -590,7 +606,7 @@ struct Shared {
 
 impl Shared {
     fn damaged(&self) -> Fault {
-        if let Some(past) = &self.past {
+        for past in self.past.iter().chain(self.proofs.iter()) {
             past.ring(false);
         }
         Fault::Failed
@@ -785,11 +801,12 @@ struct Worker {
     codes: node::CodeCache,
     turn_ends: Option<Instant>,
     berth: Berth,
+    route: Option<(B256, Address, Route)>,
 }
 
 impl Worker {
     fn new(shared: Arc<Shared>) -> Worker {
-        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None, berth: Berth::new() }
+        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None, berth: Berth::new(), route: None }
     }
 
     fn rest(&self, left: &Cell<u32>) {
@@ -929,16 +946,37 @@ impl Worker {
     }
 
     fn prove(&mut self, view: &Published, address: &Address, keys: &[ProofKey], tag: BlockTag) -> Result<Answer, Trouble> {
-        if self.moment(view, tag)?.is_some() {
-            return Ok(refuse(SERVER_ERROR, "proofs exist for the head block only")?);
-        }
-        let head = self.header_at(view, None)?;
+        let moment = self.moment(view, tag)?;
+        let references = match (&moment, &view.references) {
+            (None, _) => None,
+            (Some(_), None) => return Ok(refuse(SERVER_ERROR, "proofs exist for the head block only")?),
+            (Some(moment), Some(references)) if references.has(moment.number) => match references.hash_of(moment.number) {
+                Ok(Some(hash)) if hash == moment.hash => Some(references),
+                Ok(_) => return Err(Trouble::Fault(Fault::Stale)),
+                Err(_) => return Err(Trouble::Fault(self.shared.damaged())),
+            },
+            _ => return Ok(history::pruned()?),
+        };
+        let head = self.header_at(view, moment.as_ref())?;
         let slots: Vec<[u8; 32]> = keys.iter().map(|key| key.slot).collect();
         self.shared.berths.look();
         self.berth.shift(&self.shared.berths);
         let shared = &self.shared;
         let rests = Cell::new(PROOF_RESTS);
-        let proof = shared.reader.prove(&view.state, &shared.lookout, &head.state_root, address, slots.as_slice(), &|| shared.checkpoint(), &|| self.rest(&rests))?;
+        let known = self.route.take();
+        let (latest, rest) = (|| shared.checkpoint(), || self.rest(&rests));
+        let proof = match (&moment, references) {
+            (Some(moment), Some(references)) => {
+                let then = Then { number: moment.number, state: &moment.chart, references, version: view.version };
+                let mut route = known.filter(|(hash, about, _)| *hash == moment.hash && about == address).map_or_else(Route::new, |(_, _, route)| route);
+                let proof = shared.reader.prove_older(&view.state, &shared.lookout, &then, &mut route, &head.state_root, address, slots.as_slice(), &latest, &rest);
+                if proof.is_err() {
+                    self.route = Some((moment.hash, *address, route));
+                }
+                proof?
+            }
+            _ => shared.reader.prove(&view.state, &shared.lookout, &head.state_root, address, slots.as_slice(), &latest, &rest)?,
+        };
         let (balance, nonce, code_hash, storage_hash) = proof.account.map_or(([0; 32], 0, [0; 32], [0; 32]), |account| (account.balance.to_be_bytes(), account.nonce, account.code_hash, account.storage_root));
         let facts = rpc::ProofFacts { address: *address, nodes: proof.nodes.as_slice(), balance, nonce, code_hash, storage_hash };
         let slots: Vec<rpc::SlotFacts> = keys.iter().zip(proof.slots.iter()).map(|(key, slot)| rpc::SlotFacts { key: *key, value: slot.value.to_be_bytes(), nodes: slot.nodes.as_slice() }).collect();
@@ -956,6 +994,12 @@ impl Worker {
     }
 
     fn answer(&mut self, request: &Request, deadline: Instant) -> Answer {
+        let answer = self.persevere(request, deadline);
+        self.route = None;
+        answer
+    }
+
+    fn persevere(&mut self, request: &Request, deadline: Instant) -> Answer {
         let began = Instant::now();
         let mut stale = 0;
         while stale < FRESH_VIEWS {
@@ -967,6 +1011,11 @@ impl Worker {
                 Err(Trouble::Fault(Fault::Moved)) if began.elapsed() < PROOF_PATIENCE => std::thread::sleep(PROOF_PAUSE),
                 Err(Trouble::Fault(Fault::Moved)) => break,
                 Err(Trouble::Fault(Fault::Unknown)) => return Answer::Refused(Refusal { code: history::PRUNED, message: String::from("pruned history unavailable") }),
+                Err(Trouble::Fault(Fault::TooMany)) => return Answer::Plain(Reply::Error { code: LIMIT_EXCEEDED, message: b"the proof needs too many leaves of a trie whose nodes are not kept" }),
+                Err(Trouble::Fault(Fault::Damaged)) => {
+                    self.shared.damaged();
+                    return Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state read failed" });
+                }
                 Err(Trouble::Fault(Fault::Failed)) => return Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
             }
         }
@@ -1612,6 +1661,7 @@ impl Updater {
         let mut next = (*self.shared.published()).clone();
         next.state = self.tail.view();
         next.chart = self.shared.past.as_ref().map(|past| past.chart());
+        next.references = self.shared.proofs.as_ref().map(|proofs| proofs.chart());
         edit(&mut next);
         let next = Arc::new(next);
         let old = std::mem::replace(&mut *write(&self.shared.published), next);
@@ -1632,7 +1682,10 @@ impl Updater {
         let transactions = types::Bundle::gather(views);
         self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
         if let Some(past) = &self.shared.past {
-            past.add(&block.record, block.number, &block.hash);
+            past.add(follow::state_step(&block.record), block.number, &block.hash);
+        }
+        if let Some(proofs) = &self.shared.proofs {
+            proofs.add(follow::reference_step(&block.record, &block.olds.list), block.number, &block.hash);
         }
         self.hashes.insert(block.number, block.hash);
         while self.hashes.len() > HASHES_KEPT {
@@ -1649,6 +1702,7 @@ impl Updater {
         self.change(|next| {
             (next.number, next.hash, next.header) = (block.number, block.hash, Some(Arc::new(block.header)));
             (next.safe, next.finalized, next.syncing) = (block.safe, block.finalized, block.syncing);
+            next.version = block.olds.version;
             next.hashes = hashes;
         });
         for old in removed {
@@ -1661,7 +1715,7 @@ impl Updater {
 
     fn rewind(&mut self, rewind: Rewind) {
         self.tail.push(rewind.first_lsn, Layer::of_rewind(rewind.last_lsn, rewind.undone));
-        if let Some(past) = &self.shared.past {
+        for past in self.shared.past.iter().chain(self.shared.proofs.iter()) {
             past.rewind(rewind.number, &rewind.hash);
         }
         self.hashes = rewind.hashes.into_iter().filter(|(number, _)| *number <= rewind.number).collect();
@@ -1670,6 +1724,7 @@ impl Updater {
         self.change(|next| {
             (next.number, next.hash, next.header) = (rewind.number, rewind.hash, Some(Arc::new(rewind.header)));
             (next.safe, next.finalized) = (rewind.safe, rewind.finalized);
+            next.version = rewind.version;
             next.hashes = hashes;
         });
         let removed = write(&self.shared.history).truncate_from(rewind.number + 1);
@@ -1692,18 +1747,21 @@ impl Updater {
                 }
                 Update::Skipped(number, hash) => {
                     self.hashes.insert(number, hash);
-                    if let Some(past) = &self.shared.past {
+                    for past in self.shared.past.iter().chain(self.shared.proofs.iter()) {
                         past.restart(number, &hash);
                     }
                     if let Some(archive) = &self.shared.archive {
                         archive.miss(write(&self.shared.history).skip(), number);
                     }
                 }
-                Update::Stride(number, hash, record) => {
+                Update::Stride(number, hash, record, olds, bytes) => {
                     if let Some(past) = &self.shared.past {
-                        past.add(&record, number, &hash);
+                        past.add(follow::state_step(&record), number, &hash);
                     }
-                    self.behind.bytes.fetch_sub(record.len(), Ordering::AcqRel);
+                    if let Some(proofs) = &self.shared.proofs {
+                        proofs.add(follow::reference_step(&record, &olds.list), number, &hash);
+                    }
+                    self.behind.bytes.fetch_sub(bytes, Ordering::AcqRel);
                 }
                 Update::Rewind(rewind) => self.rewind(*rewind),
                 Update::Meta { safe, finalized, syncing } => self.change(|next| (next.safe, next.finalized, next.syncing) = (safe, finalized, syncing)),
@@ -1724,7 +1782,7 @@ impl Updater {
         if let Some(archive) = &self.shared.archive {
             archive.close();
         }
-        if let Some(past) = &self.shared.past {
+        for past in self.shared.past.iter().chain(self.shared.proofs.iter()) {
             past.close();
         }
     }
@@ -1744,6 +1802,17 @@ pub struct RpcService {
 
 fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, String> {
     std::thread::Builder::new().name(name).spawn(body).map_err(|error| format!("rpc thread {}", error))
+}
+
+fn keep(kind: &'static Kind, thread: &str, past: Arc<Past>, keeper: Keeper) -> Result<JoinHandle<()>, String> {
+    spawn(String::from(thread), move || {
+        let failed = Arc::clone(&past);
+        crate::halt::survive(Box::new(move |reason| {
+            crate::halt::say(&format!("E\t{}\t{}: older {} given up until the next start", kind.name, reason, kind.what));
+            failed.abandon();
+        }));
+        past.run(keeper);
+    })
 }
 
 impl RpcService {
@@ -1770,7 +1839,8 @@ impl RpcService {
         let past = if config.state_directory.is_empty() || config.state_disk_bytes == 0 {
             None
         } else {
-            match Past::open(&config.state_directory, chain.chain_id, config.state_disk_bytes, config.state_flush_blocks, store) {
+            let (head, lull) = (store.head(), store.lull());
+            match Past::open(&past::STATE, &config.state_directory, chain.chain_id, config.state_disk_bytes, config.state_flush_blocks, head, lull, past::from_log(store)) {
                 Ok(opened) => Some(opened),
                 Err(reason) => {
                     crate::halt::say(&format!("E\tstate_history\t{} cannot be used, state is kept for the head block only: {}", config.state_directory, reason));
@@ -1779,6 +1849,18 @@ impl RpcService {
             }
         };
         let (past, keeper) = past.map_or((None, None), |(past, keeper)| (Some(past), Some(keeper)));
+        let proofs = if past.is_none() || config.proof_directory.is_empty() || config.proof_disk_bytes == 0 {
+            None
+        } else {
+            match Past::open(&past::PROOFS, &config.proof_directory, chain.chain_id, config.proof_disk_bytes, config.state_flush_blocks, store.head(), store.lull(), || None) {
+                Ok(opened) => Some(opened),
+                Err(reason) => {
+                    crate::halt::say(&format!("E\tproof_history\t{} cannot be used, proofs exist for the head block only: {}", config.proof_directory, reason));
+                    None
+                }
+            }
+        };
+        let (proofs, proof_keeper) = proofs.map_or((None, None), |(proofs, keeper)| (Some(proofs), Some(keeper)));
         let mut stored = None;
         if let Some((archive, _)) = &shelves {
             history.above_disk(Arc::clone(&archive.settled), initial.number);
@@ -1802,6 +1884,8 @@ impl RpcService {
             syncing: None,
             state: tail.view(),
             chart: past.as_ref().map(|past| past.chart()),
+            references: proofs.as_ref().map(|proofs| proofs.chart()),
+            version: lookout.version(),
             hashes: seen_hashes(&hashes, initial.number),
         };
         let forwards = sequencer.is_some();
@@ -1814,6 +1898,7 @@ impl RpcService {
             history: RwLock::new(history),
             archive: archive.clone(),
             past: past.clone(),
+            proofs: proofs.clone(),
             filters: Mutex::new(FilterStore::new()),
             sequencer,
             most_bytes: config.max_response_bytes,
@@ -1865,14 +1950,10 @@ impl RpcService {
         }
 
         if let (Some(past), Some(keeper)) = (past, keeper) {
-            scribes.push(spawn(String::from("state-history"), move || {
-                let failed = Arc::clone(&past);
-                crate::halt::survive(Box::new(move |reason| {
-                    crate::halt::say(&format!("E\tstate_history\t{}: older state is given up until the next start", reason));
-                    failed.abandon();
-                }));
-                past.run(keeper);
-            })?);
+            scribes.push(keep(&past::STATE, "state-history", past, keeper)?);
+        }
+        if let (Some(proofs), Some(keeper)) = (proofs, proof_keeper) {
+            scribes.push(keep(&past::PROOFS, "proof-history", proofs, keeper)?);
         }
 
         let queue = WorkQueue::new(MOST_QUEUED);
@@ -1947,12 +2028,17 @@ impl RpcService {
         self.shared.past.is_some()
     }
 
-    pub fn commit_stride(&self, number: u64, hash: B256, record: &[u8]) {
-        if self.behind.bytes.fetch_add(record.len(), Ordering::AcqRel) + record.len() > MOST_BYTES_BEHIND {
-            self.behind.bytes.fetch_sub(record.len(), Ordering::AcqRel);
-            return self.send(Update::Stride(number, hash, Vec::new()));
+    pub fn proof_files(&self) -> Option<Arc<Past>> {
+        self.shared.proofs.clone()
+    }
+
+    pub fn commit_stride(&self, number: u64, hash: B256, record: &[u8], olds: Olds) {
+        let bytes = record.len() + olds_bytes(&olds);
+        if self.behind.bytes.fetch_add(bytes, Ordering::AcqRel) + bytes > MOST_BYTES_BEHIND {
+            self.behind.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return self.send(Update::Stride(number, hash, Vec::new(), Olds { list: Vec::new(), ..olds }, 0));
         }
-        self.send(Update::Stride(number, hash, record.to_vec()));
+        self.send(Update::Stride(number, hash, record.to_vec(), olds, bytes));
     }
 
     fn send(&self, update: Update) {

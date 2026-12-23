@@ -5,6 +5,7 @@ use std::sync::{mpsc, Arc, RwLock};
 
 use coil::io::path;
 use coil::{BlockInfo, ChangeSet, CheckpointEvent, Store};
+use annals::{Annals, Chart, Limits, Opened, Settings, Writer};
 use rootd::{Lookout, RootState};
 use evm::{AccountDiff, AccountInfo, Address, Bytecode, StateDiff, B256, KECCAK_EMPTY};
 use sys::numbers::AT_FDCWD;
@@ -12,7 +13,8 @@ use sysraw::PageBacking;
 use u256::U256;
 
 use crate::commit::changes_from_diff;
-use crate::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
+use crate::older::{reference_step, state_step, Route, Then};
+use crate::tail::{AccountProof, BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 
 const ADDRESSES: u64 = 24;
 const SLOTS: u64 = 40;
@@ -94,19 +96,82 @@ fn roll_block(world: &mut World, dice: &mut Dice, serial: u64) -> StateDiff {
 }
 
 enum Update {
-    Block(u64, BlockChanges, World),
-    Rewind(u64, u64, UndoneChanges, World),
+    Block(u64, BlockChanges, World, Vec<u8>, rootd::Olds),
+    Rewind(u64, u64, UndoneChanges, u64, B256, u64),
     Checkpoint(CheckpointEvent),
 }
 
-type Published = (View, Arc<World>);
+struct Chapter {
+    state: Arc<Chart>,
+    references: Arc<Chart>,
+    version: u64,
+    worlds: Vec<(u64, Arc<World>)>,
+}
 
-fn publish(shared: &RwLock<Published>, tail: &Tail, world: &Arc<World>) {
-    *shared.write().unwrap() = (tail.view(), Arc::clone(world));
+struct Books {
+    state: (Arc<Annals>, Writer),
+    references: (Arc<Annals>, Writer),
+    version: u64,
+    worlds: Vec<(u64, Arc<World>)>,
+}
+
+impl Books {
+    fn new(roots: &mut RootState, hash: &B256, world: &World) -> Books {
+        roots.keep_olds();
+        let open = |name: &str| {
+            let settings = Settings { prefix: format!("/tmp/follow-books-{}-{}-", sys::thread::getpid(), name).into_bytes(), chain: 1, limits: Limits::of(1 << 30) };
+            let Opened { annals, writer, .. } = annals::open(settings, &[], 0, hash, || None).unwrap();
+            (annals, writer)
+        };
+        Books { state: open("state"), references: open("references"), version: roots.take_olds().version, worlds: vec![(0, Arc::new(world.clone()))] }
+    }
+
+    fn block(&mut self, number: u64, world: World, record: &[u8], olds: rootd::Olds) {
+        self.state.0.push(state_step(record).unwrap());
+        self.references.0.push(reference_step(record, olds.list.as_slice()).unwrap());
+        self.version = olds.version;
+        self.worlds.push((number, Arc::new(world)));
+        if self.worlds.len() > 500 {
+            self.worlds.remove(0);
+        }
+        self.state.1.turn(false, &Open).unwrap();
+        self.references.1.turn(false, &Open).unwrap();
+    }
+
+    fn rewind(&mut self, number: u64, hash: &B256, version: u64) {
+        self.state.0.rewind(number, hash);
+        self.references.0.rewind(number, hash);
+        self.version = version;
+        self.worlds.retain(|world| world.0 <= number);
+    }
+
+    fn head(&self) -> Arc<World> {
+        Arc::clone(&self.worlds.last().unwrap().1)
+    }
+
+    fn chapter(&self) -> Arc<Chapter> {
+        Arc::new(Chapter { state: self.state.0.chart(), references: self.references.0.chart(), version: self.version, worlds: self.worlds.clone() })
+    }
+}
+
+struct Open;
+
+impl annals::Gate for Open {
+    fn wait(&self) -> bool {
+        true
+    }
+
+    fn written(&self, _fd: i32, _offset: u64, _len: u64) {}
+}
+
+type Published = (View, Arc<World>, Arc<Chapter>);
+
+fn publish(shared: &RwLock<Published>, tail: &Tail, books: &Books) {
+    *shared.write().unwrap() = (tail.view(), books.head(), books.chapter());
 }
 
 fn compare(reader: &TailReader, shared: &RwLock<Published>, dice: &mut Dice) -> Result<(), Fault> {
-    let (view, world) = shared.read().unwrap().clone();
+    let (view, world, _) = shared.read().unwrap().clone();
     let latest = || Arc::clone(shared.read().unwrap().0.checkpoint());
     assert!(view.is_whole());
     assert!(view.layers() < 20);
@@ -136,14 +201,30 @@ fn root_config() -> rootd::Config {
     config
 }
 
-fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dice: &mut Dice, deep: &AtomicU64) -> Result<(), Fault> {
-    let (view, world) = shared.read().unwrap().clone();
+fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dice: &mut Dice, deep: &AtomicU64, older: &AtomicU64) -> Result<(), Fault> {
+    let (view, mut world, chapter) = shared.read().unwrap().clone();
     let latest = || Arc::clone(shared.read().unwrap().0.checkpoint());
     let index = if dice.below(3) == 0 { 0 } else { dice.below(ADDRESSES + 6) };
     let address = address_of(index);
     let slots: Vec<u64> = (0..dice.below(5)).map(|_| dice.below(slots_of(index) + 6)).collect();
     let words: Vec<B256> = slots.iter().map(|slot| U256::from_u64(*slot).to_be_bytes()).collect();
-    let proof = reader.prove(&view, lookout, &world.root, &address, words.as_slice(), &latest, &|| {})?;
+    let head = chapter.worlds.last().unwrap().0;
+    let oldest = chapter.references.oldest().max(chapter.worlds[0].0);
+    let number = if oldest < head && dice.below(2) == 0 { oldest + dice.below(head - oldest) } else { head };
+    let proof = if number < head {
+        world = Arc::clone(&chapter.worlds.iter().find(|(block, _)| *block == number).unwrap().1);
+        let then = Then { number, state: &chapter.state, references: &chapter.references, version: chapter.version };
+        older.fetch_add(1, Ordering::Relaxed);
+        reader.prove_older(&view, lookout, &then, &mut Route::new(), &world.root, &address, words.as_slice(), &latest, &|| {})?
+    } else {
+        reader.prove(&view, lookout, &world.root, &address, words.as_slice(), &latest, &|| {})?
+    };
+    holds(&proof, &world, index, slots.as_slice(), words.as_slice(), deep);
+    Ok(())
+}
+
+fn holds(proof: &AccountProof, world: &World, index: u64, slots: &[u64], words: &[B256], deep: &AtomicU64) {
+    let address = address_of(index);
     let nodes: Vec<&[u8]> = proof.nodes.iter().map(|node| node.as_slice()).collect();
     let leaf = trie::verify_account_proof(&world.root, &address, nodes.as_slice()).unwrap();
     let known = world.accounts.get(&index);
@@ -152,7 +233,7 @@ fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dic
     assert_eq!(proof.slots.len(), slots.len());
     let (Some(leaf), Some(account), Some((info, values))) = (leaf, proof.account, known) else {
         assert!(proof.slots.iter().all(|slot| slot.value.is_zero() && slot.nodes.is_empty()));
-        return Ok(());
+        return;
     };
     assert_eq!((leaf.balance, leaf.nonce, leaf.code_hash), (info.balance.to_be_bytes(), info.nonce, info.code_hash));
     assert_eq!((account.balance, account.nonce, account.code_hash, account.storage_root), (info.balance, info.nonce, info.code_hash, leaf.storage_root));
@@ -163,7 +244,6 @@ fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dic
         assert_eq!(proof.value, values.get(slot).copied().unwrap_or(U256::ZERO));
         deep.fetch_add((nodes.len() > 2) as u64, Ordering::Relaxed);
     }
-    Ok(())
 }
 
 fn small_config() -> coil::Config {
@@ -210,7 +290,8 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     let (snapshot, checkpoint) = store.snapshot().unwrap();
     let reader = Arc::new(TailReader::new(snapshot));
     let mut tail = Tail::new(checkpoint);
-    let shared: Arc<RwLock<Published>> = Arc::new(RwLock::new((tail.view(), Arc::new(worlds[0].clone()))));
+    let mut books = Books::new(&mut roots, &hashes[0], &worlds[0]);
+    let shared: Arc<RwLock<Published>> = Arc::new(RwLock::new((tail.view(), books.head(), books.chapter())));
     let (sender, updates) = mpsc::channel::<Update>();
     let hook = sender.clone();
     store.set_checkpoint_hook(Some(Arc::new(move |event| {
@@ -220,22 +301,20 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     let turned = Arc::new(AtomicU64::new(0));
     let updater = {
         let (shared, reader, turned) = (Arc::clone(&shared), Arc::clone(&reader), Arc::clone(&turned));
-        let first = Arc::new(worlds[0].clone());
         std::thread::spawn(move || {
-            let mut world = first;
             let mut dice = Dice(77);
             while let Ok(update) = updates.recv() {
                 if dice.below(8) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(dice.below(12)));
                 }
                 match update {
-                    Update::Block(lsn, changes, next) => {
+                    Update::Block(lsn, changes, next, record, olds) => {
                         tail.push(lsn, Layer::of_block(lsn, changes));
-                        world = Arc::new(next);
+                        books.block(coil::record::block(&record), next, &record, olds);
                     }
-                    Update::Rewind(first, last, undone, next) => {
+                    Update::Rewind(first, last, undone, number, hash, version) => {
                         tail.push(first, Layer::of_rewind(last, undone));
-                        world = Arc::new(next);
+                        books.rewind(number, &hash, version);
                     }
                     Update::Checkpoint(CheckpointEvent::Starting(state)) => {
                         assert!(reader.advance_code(state.code_len));
@@ -244,14 +323,14 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                     }
                     Update::Checkpoint(CheckpointEvent::Finished { lsn }) => tail.settle(lsn),
                 }
-                publish(&shared, &tail, &world);
+                publish(&shared, &tail, &books);
             }
         })
     };
 
     let stop = Arc::new(AtomicBool::new(false));
     let (exact, stale) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let (proved, moved, deep) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (proved, moved, deep, older) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let mut readers = Vec::new();
     for seed in 1..5u64 {
         let (reader, shared, stop, exact, stale) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&exact), Arc::clone(&stale));
@@ -269,14 +348,14 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
 
     for seed in 5..8u64 {
         let (reader, shared, stop, lookout) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&lookout));
-        let (proved, moved, deep) = (Arc::clone(&proved), Arc::clone(&moved), Arc::clone(&deep));
+        let (proved, moved, deep, older) = (Arc::clone(&proved), Arc::clone(&moved), Arc::clone(&deep), Arc::clone(&older));
         readers.push(std::thread::spawn(move || {
             let mut dice = Dice(seed * 0x1234_5677);
             while !stop.load(Ordering::Acquire) {
-                match prove(&reader, &shared, &lookout, &mut dice, &deep) {
+                match prove(&reader, &shared, &lookout, &mut dice, &deep, &older) {
                     Ok(()) => proved.fetch_add(1, Ordering::Relaxed),
                     Err(Fault::Stale | Fault::Moved) => moved.fetch_add(1, Ordering::Relaxed),
-                    Err(_) => panic!("a proof failed"),
+                    Err(fault) => panic!("a proof failed: {:?}", fault),
                 };
             }
         }));
@@ -284,7 +363,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
 
     let mut rewinds: u64 = 0;
     let mut serial: u64 = 0;
-    let proofs = || proved.load(Ordering::Relaxed) > 1000 && moved.load(Ordering::Relaxed) > 100 && deep.load(Ordering::Relaxed) > 100;
+    let proofs = || proved.load(Ordering::Relaxed) > 1000 && moved.load(Ordering::Relaxed) > 100 && deep.load(Ordering::Relaxed) > 100 && older.load(Ordering::Relaxed) > 1000;
     let covered = || turned.load(Ordering::Relaxed) > 10 && exact.load(Ordering::Relaxed) > 1000 && proofs();
     while serial < 600 || (serial < 20_000 && !covered()) {
         serial += 1;
@@ -296,7 +375,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
         let info = BlockInfo { number, hash: block_hash(serial), parent_hash: *hashes.last().unwrap() };
         store.commit(&info, &mut changes).unwrap();
         store.checkpoint_copy(2048).unwrap();
-        sender.send(Update::Block(store.lsn(), BlockChanges::new(diff), world.clone())).unwrap();
+        sender.send(Update::Block(store.lsn(), BlockChanges::new(diff), world.clone(), store.last_record().to_vec(), roots.take_olds())).unwrap();
         worlds.push(world);
         hashes.push(info.hash);
         if dice.below(9) == 0 {
@@ -315,7 +394,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                 hashes.pop();
             }
             if depth > 0 {
-                sender.send(Update::Rewind(first, store.lsn(), undone, worlds.last().unwrap().clone())).unwrap();
+                sender.send(Update::Rewind(first, store.lsn(), undone, worlds.len() as u64 - 1, *hashes.last().unwrap(), roots.take_olds().version)).unwrap();
                 rewinds += 1;
             }
         }
@@ -328,7 +407,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     assert!(covered() && rewinds > 30);
     for _ in 0..200 {
         compare(&reader, &shared, &mut dice).unwrap();
-        prove(&reader, &shared, &lookout, &mut dice, &deep).unwrap();
+        prove(&reader, &shared, &lookout, &mut dice, &deep, &older).unwrap();
     }
     stop.store(true, Ordering::Release);
     for handle in readers {
@@ -356,8 +435,10 @@ fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
     let reader = TailReader::new(snapshot);
     let mut tail = Tail::new(checkpoint);
     let mut dice = Dice(0x1357_9bdf);
-    let mut worlds: Vec<World> = vec![World::default()];
-    let deep = AtomicU64::new(0);
+    let mut worlds: Vec<World> = vec![World { root: roots.root(), ..World::default() }];
+    let mut hashes: Vec<B256> = vec![block_hash(0)];
+    let (deep, older) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut books = Books::new(&mut roots, &hashes[0], &worlds[0]);
     for serial in 1..=250u64 {
         let mut world = worlds.last().unwrap().clone();
         let diff = roll_block(&mut world, &mut dice, serial);
@@ -366,7 +447,9 @@ fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
         world.root = roots.apply(&mut store, &mut changes, number).unwrap();
         store.commit(&BlockInfo { number, hash: block_hash(serial), parent_hash: store.head().hash }, &mut changes).unwrap();
         tail.push(store.lsn(), Layer::of_block(store.lsn(), BlockChanges::new(diff)));
+        books.block(number, world.clone(), store.last_record(), roots.take_olds());
         worlds.push(world);
+        hashes.push(block_hash(serial));
         if serial % 30 == 0 {
             let first = store.lsn() + 1;
             store.undo_changes(4, &mut changes).unwrap();
@@ -376,19 +459,21 @@ fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
             for _ in 0..4 {
                 store.unwind().unwrap();
                 worlds.pop();
+                hashes.pop();
             }
             tail.push(first, Layer::of_rewind(store.lsn(), undone));
+            books.rewind(number - 4, hashes.last().unwrap(), roots.take_olds().version);
         }
         if serial % 47 == 0 {
             store.checkpoint().unwrap();
             tail.rebase(Arc::new(store.snapshot().unwrap().1));
         }
-        let shared = RwLock::new((tail.view(), Arc::new(worlds.last().unwrap().clone())));
+        let shared = RwLock::new((tail.view(), books.head(), books.chapter()));
         for _ in 0..40 {
-            prove(&reader, &shared, &lookout, &mut dice, &deep).unwrap();
+            prove(&reader, &shared, &lookout, &mut dice, &deep, &older).unwrap();
         }
     }
-    assert!(deep.load(Ordering::Relaxed) > 1000);
+    assert!(deep.load(Ordering::Relaxed) > 1000 && older.load(Ordering::Relaxed) > 3000);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -436,7 +521,7 @@ fn a_gap_in_the_blocks_is_not_whole_until_a_checkpoint_covers_it() {
         }
         assert_eq!(tail.view().is_whole(), whole);
         if sent && whole {
-            let shared = RwLock::new((tail.view(), Arc::new(world.clone())));
+            let shared = RwLock::new((tail.view(), Arc::new(world.clone()), Books::new(&mut RootState::empty(root_config()).unwrap(), &[0; 32], &world).chapter()));
             for _ in 0..40 {
                 compare(&reader, &shared, &mut dice).unwrap();
             }

@@ -52,6 +52,9 @@ scrape_configs:
 | `sidewinder_state_history_oldest_block` | gauge | block number | oldest block whose state can be read |
 | `sidewinder_state_history_disk_bytes` | gauge | bytes | size of the state history on disk, against `--state-history-gb` |
 | `sidewinder_state_history_gaps_total` | counter | gaps | times the window was cut short by missing blocks or a damaged file, not by the budget |
+| `sidewinder_proof_history_oldest_block` | gauge | block number | oldest block `eth_getProof` can answer for, if its state is kept too |
+| `sidewinder_proof_history_disk_bytes` | gauge | bytes | size of the proof history on disk, against `--proof-history-gb` |
+| `sidewinder_proof_history_gaps_total` | counter | gaps | times its window was cut short, as for the state |
 | `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |

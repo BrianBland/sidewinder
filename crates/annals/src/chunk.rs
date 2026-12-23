@@ -208,6 +208,36 @@ pub fn search(bytes: &[u8], key: &Key, after: u64, upto: u64) -> Result<Look, Er
     Ok(Look::MayGoOn)
 }
 
+pub struct Swept {
+    pub last: Option<Key>,
+    pub settled: bool,
+    pub over: bool,
+}
+
+pub fn sweep<F: FnMut(&Word, &[u8]) -> bool>(bytes: &[u8], low: &Key, high: &Key, done: Option<&Key>, after: u64, upto: u64, mut found: F) -> Result<Swept, Error> {
+    let mut walk = Walk::new();
+    let mut swept = Swept { last: None, settled: false, over: false };
+    while let Some(here) = walk.group(bytes)? {
+        if here.order(high) == Ordering::Greater {
+            swept.over = true;
+            return Ok(swept);
+        }
+        swept.last = Some(here);
+        swept.settled = here.order(low) == Ordering::Less || done.is_some_and(|done| *done == here);
+        while !swept.settled {
+            let Some((block, from, to)) = walk.item(bytes)? else { break };
+            if block > after {
+                swept.settled = true;
+                if block <= upto && !found(&here.path, &bytes[from..to]) {
+                    swept.over = true;
+                    return Ok(swept);
+                }
+            }
+        }
+    }
+    Ok(swept)
+}
+
 pub fn check_chunk(bytes: &[u8]) -> Option<u64> {
     let mut walk = Walk::new();
     let mut pen = Pen::new();
@@ -220,6 +250,16 @@ pub fn check_chunk(bytes: &[u8]) -> Option<u64> {
             Ok(_) => panic!("an entry the search does not find"),
             Err(_) => return None,
         }
+        let mut seen = 0;
+        let swept = sweep(bytes, &spot.key, &spot.key, None, spot.block - 1, spot.block, |path, found| {
+            assert!(*path == spot.key.path && found == value);
+            seen += 1;
+            true
+        });
+        if swept.is_err() {
+            return None;
+        }
+        assert!(seen == 1);
         pen.put(&spot.key, spot.block, value);
         last = spot.key;
         count += 1;

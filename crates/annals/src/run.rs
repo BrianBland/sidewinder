@@ -1,4 +1,5 @@
 use std::cmp::Ordering as Order;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ledger::bytes::{fold, get_u32, get_u64, push_u32, push_u64, put_u32, put_u64, sum, word32, Reader};
@@ -6,7 +7,7 @@ use ledger::file::{named, open, File};
 use ledger::filter::Filter;
 use sys::numbers::O_RDONLY;
 
-use crate::chunk::{search, starts_with, Look, MOST_CHUNK};
+use crate::chunk::{search, starts_with, sweep, Look, MOST_CHUNK};
 use crate::error::{Error, Flaw};
 use crate::key::{order_heads, Head, Key, Word, ALL_PARTS, TRIE_PARTS};
 
@@ -223,6 +224,20 @@ impl Index {
         let narrowed = if one_key { self.point(|fence| fence.block as u64 <= after + 1, first, end) } else { start };
         Chunks { start, likely: narrowed.saturating_sub(1).max(start), end }
     }
+
+    fn chunk_ahead(&self, key: &Key, after: Option<u64>, next: usize) -> usize {
+        let head = key.head();
+        let parts = if self.twins { TRIE_PARTS } else { ALL_PARTS };
+        let mut end = next;
+        while end < self.fences.len() && !self.fences[end].fresh && order_heads(&self.fences[end].head, &head, parts) == Order::Equal {
+            end += 1;
+        }
+        let end = match after {
+            Some(after) => self.point(|fence| fence.block as u64 <= after + 1, next, end),
+            None => end,
+        };
+        end.saturating_sub(1).max(next)
+    }
 }
 
 struct Chunks {
@@ -376,5 +391,34 @@ impl Run {
             }
         }
         Ok(None)
+    }
+
+    pub fn range(&self, low: &Key, high: &Key, after: u64, upto: u64, enough: usize, found: &mut BTreeMap<Word, Vec<u8>>) -> Result<(), Error> {
+        let after = after.saturating_sub(self.index.base);
+        let upto = upto - self.index.base;
+        let fences = &self.index.fences;
+        let parts = if self.index.twins { TRIE_PARTS } else { ALL_PARTS };
+        let top = high.head();
+        let mut scratch = Vec::new();
+        let mut done: Option<Key> = None;
+        let mut number = self.index.chunks_of(low, after).start;
+        while number < fences.len() && order_heads(&fences[number].head, &top, parts) != Order::Greater {
+            let bytes = self.chunk(number, &mut scratch)?;
+            let swept = self.noted(sweep(bytes, low, high, done.as_ref(), after, upto, |path, value| {
+                found.entry(*path).or_insert_with(|| value.to_vec());
+                found.len() < enough
+            }))?;
+            if swept.over {
+                return Ok(());
+            }
+            number += 1;
+            let Some(last) = swept.last else { continue };
+            let ahead = self.index.chunk_ahead(&last, if swept.settled { None } else { Some(after) }, number);
+            if ahead > number && starts_with(self.chunk(ahead, &mut scratch)?, &last) {
+                number = ahead;
+            }
+            done = if swept.settled { Some(last) } else { None };
+        }
+        Ok(())
     }
 }
