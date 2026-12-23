@@ -625,7 +625,7 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
                 behind.accounts.insert(*sender, empty);
             }
         }
-        let read = |state: &VectorState, fronts: &[Address]| {
+        let read = |state: &VectorState, fronts: &[Address], workers: usize| {
             let source = RefCell::new(LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
             let parked = Parked::new();
             let head = std::sync::atomic::AtomicU64::new(0);
@@ -634,15 +634,15 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
                 let (natives, lanes) = (&natives, &lanes);
                 scope.spawn(move || {
                     let warm = crate::Warm::new(parked, head, 1, input.transactions, fronts);
-                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, 4);
+                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, workers);
                     parked.leave();
                 });
                 parked.serve(&source, 1, &mut || {});
             });
             source.into_inner().landed
         };
-        let known = read(&state, &[]);
-        let foreseen = read(&behind, senders.as_slice());
+        let known = read(&state, &[], 1);
+        let foreseen = read(&behind, senders.as_slice(), 4);
         assert!(known.len() > transactions.len());
         assert!(known.iter().all(|key| foreseen.contains(key)));
     }
