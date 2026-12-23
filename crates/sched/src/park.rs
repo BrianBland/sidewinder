@@ -834,11 +834,9 @@ impl Parked {
         self.get_within(key, stale, &mut Wait::patient())
     }
 
-    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
+    fn ask(&self, cells: &mut Cells, shard: usize, key: Key) -> Option<Value> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let shard = shard_of_key(&key);
-        let mut cells = locked(&self.shards[shard]);
-        let claimed = self.claim(&mut cells, &key);
+        let claimed = self.claim(cells, &key);
         match cells.resolve(shard, &key) {
             Look::Found(value) => return Some(value),
             Look::Waiting => {
@@ -855,6 +853,16 @@ impl Parked {
                 cells.deferred.insert(key);
                 self.post(key);
             }
+        }
+        None
+    }
+
+    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
+        let shard = shard_of_key(&key);
+        let mut cells = locked(&self.shards[shard]);
+        match self.ask(&mut cells, shard, key) {
+            Some(value) => return Some(value),
+            None => {}
         }
         if self.probing.load(Ordering::Acquire) {
             self.missed.fetch_add(1, Ordering::AcqRel);
@@ -1304,6 +1312,7 @@ pub struct Warm<'a> {
     head: &'a AtomicU64,
     number: u64,
     fronts: HashMap<Address, u64>,
+    hasty: bool,
 }
 
 impl<'a> Warm<'a> {
@@ -1317,7 +1326,12 @@ impl<'a> Warm<'a> {
                 _ => {}
             }
         }
-        Warm { parked, head, number, fronts }
+        Warm { parked, head, number, fronts, hasty: false }
+    }
+
+    pub fn hasty(mut self, hasty: bool) -> Warm<'a> {
+        self.hasty = hasty;
+        self
     }
 
     fn able(&self, address: &Address, held: Option<AccountInfo>) -> Option<AccountInfo> {
@@ -1349,6 +1363,17 @@ impl<'a> StateReader for Warm<'a> {
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        if self.hasty {
+            if self.head.load(Ordering::Acquire) >= self.number {
+                return None;
+            }
+            let key = Key::Slot(*address, slot.0);
+            let shard = shard_of_key(&key);
+            return match self.parked.ask(&mut locked(&self.parked.shards[shard]), shard, key) {
+                Some(Value::Slot(value)) => value,
+                _ => Some(U256::ZERO),
+            };
+        }
         match self.get(Key::Slot(*address, slot.0)) {
             Some(Value::Slot(value)) => value,
             _ => None,

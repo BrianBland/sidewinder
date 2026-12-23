@@ -922,8 +922,11 @@ fn start_warmers(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, thre
             let input = node::block_input(&job.header, transactions.as_slice(), Some(senders.as_slice()));
             let natives = natives_for(chain, job.header.timestamp);
             let lanes = sched::SharedNatives { natives: &natives };
-            let warm = sched::Warm::new(&parked, &head, job.number, transactions.as_slice(), senders.as_slice());
-            let _ = sched::execute_block(chain, &warm, &natives, &lanes, &input, workers);
+            let mut warm = sched::Warm::new(&parked, &head, job.number, transactions.as_slice(), senders.as_slice());
+            for hasty in [true, false] {
+                warm = warm.hasty(hasty);
+                let _ = sched::execute_block(chain, &warm, &natives, &lanes, &input, workers);
+            }
         });
         spawned += 1;
     }

@@ -648,6 +648,68 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
     }
 }
 
+struct DrySource<'a> {
+    inner: LaggingSource<'a>,
+    zeros: bool,
+    asked: HashSet<(Address, [u64; 4])>,
+}
+
+impl<'a> Source for DrySource<'a> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.asked.insert((*address, slot.0));
+        if self.zeros { Fetch::Ready(Some(U256::ZERO)) } else { Fetch::Pending(0) }
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.inner.progress(wait)
+    }
+}
+
+#[test]
+fn a_hasty_warm_run_ends_without_storage_and_asks_for_what_a_run_on_zeros_reads() {
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    for vector in BLOCKS {
+        let raws = raw_transactions(vector);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
+        let input = block_input(vector, transactions.as_slice());
+        let state = shared_state(vector);
+        let asked = |hasty: bool| {
+            let inner = LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 };
+            let source = RefCell::new(DrySource { inner, zeros: !hasty, asked: HashSet::default() });
+            let parked = Parked::new();
+            let head = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                let (parked, head, input, natives, lanes, senders) = (&parked, &head, &input, &natives, &lanes, senders.as_slice());
+                scope.spawn(move || {
+                    let warm = crate::Warm::new(parked, head, 1, input.transactions, senders).hasty(hasty);
+                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, 1);
+                    parked.leave();
+                });
+                parked.serve(&source, 1, &mut || {});
+            });
+            source.into_inner().asked
+        };
+        let hasty = asked(true);
+        let slow = asked(false);
+        assert!(hasty.len() > 10);
+        assert_eq!(hasty, slow);
+    }
+}
+
 #[test]
 fn a_warm_run_asks_again_for_a_value_cleared_before_it_woke() {
     let reads = 3000;
