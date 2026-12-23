@@ -7,7 +7,7 @@ What works, what does not and what is next, on 22 December 2026. Change a line h
 ### Following the chain
 - The node follows Base mainnet at the tip (`--follow`). Blocks come from consensus-layer gossip and gaps are filled from execution-layer peers.
 - Every block is executed and its state root, receipts root, logs bloom, gas used and blob gas used are compared with the header. A difference stops the node.
-- It has done this since 19 December 2026, for more than 1.3 million blocks. It stopped twice on 20 December at a block it could not reproduce. The cause was one bug in the store, fixed in `9572774`, and the state was synced again from the snapshot.
+- It has done this since 19 December 2026, for more than 1.9 million blocks. It stopped twice on 20 December at a block it could not reproduce. The cause was one bug in the store, fixed in `9572774`, and the state was synced again from the snapshot.
 - State is persisted as the node runs and a restart resumes from it, also after a kill.
 - With `--l1` it reads L1 blocks and blobs, derives the chain from the batches, and tracks the safe and finalized heads. It follows sequencer and L1 reorgs and builds from L1 when gossip stops. The heads agreed with a reference node at the tip. Blocks unwound and rebuilt from L1 came out with the same hashes. Six kills during rewinds and rebuilds each resumed on the right chain.
 - A wrong block is refused, its sender banned, and the node goes on. An invented chain is left again when a signed block, L1 or a vote of peers contradicts it. Kills, power cuts, failed writes and full disks cost at most the blocks since the last save ([FAULTS.md](FAULTS.md)).
@@ -17,7 +17,7 @@ Details: [NODE.md](NODE.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
-- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. On 22 December 2026 the two runs stood at about block 4 million of Base mainnet and 7.4 million of Base Sepolia, and were still going.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. On 23 December 2026 the two runs stood at about block 5.6 million of Base mainnet and 11.5 million of Base Sepolia, and were still going.
 
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
@@ -60,15 +60,15 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 72 of 79 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 73 of 80 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
-- 34 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+- 35 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 
 ### The node
 - JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
-- Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
+- Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon, Ecotone and Fjord transitions (blocks 2,106,456, 6,383,256 and 10,615,056), not yet Granite (block 13,855,056). Base mainnet has not reached Canyon.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
