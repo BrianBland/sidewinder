@@ -176,7 +176,7 @@ def preflight(datadir, network, machine, binary=None):
     if gigabytes < 3.5:
         say(FAIL, "memory", "%.1f GB%s: too little. 8 GB starts a sync, Base mainnet's state today needs 64 GB." % (gigabytes, source))
     elif not sizes["fits"]:
-        say(WARN, "memory", "%.1f GB%s: the smallest caches (%d MB) take more than half of it. Expect swapping; 8 GB or more is better." % (gigabytes, source, sizes["cache_mb"]))
+        say(WARN, "memory", "%.1f GB%s: the smallest sizes come to %d MB, so the node may refuse to start or swap. 8 GB or more is better." % (gigabytes, source, sizes["need_mb"]))
     elif sizes["arena_gb"] < 2 * TOPS_TODAY_GB and network == "base-mainnet":
         say(WARN, "memory", "%.1f GB%s: enough to begin (caches %d MB), with %d GB for the tops of the state trie. All of them take %d GB at block 72 million and need twice that to grow freely; with less the largest tries keep coarser tops and their state roots take longer. That it suffices for all of Base mainnet is computed, not tried. 64 GB holds everything." % (gigabytes, source, sizes["cache_mb"], sizes["arena_gb"], TOPS_TODAY_GB))
     else:

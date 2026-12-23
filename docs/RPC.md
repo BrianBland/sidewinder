@@ -25,6 +25,8 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `--rpc-max-batch N` | 100 | most calls in a batch |
 | `--rpc-idle-timeout S` | 30 | patience with silent and slow clients, 0 turns it off |
 
+`./sidewinder run` picks smaller values for the workers, the disk budgets and the memory of the history on a machine with less than 64 GB, so that the node and its RPC fit in memory together. What you pass yourself wins.
+
 ## Methods
 | method | answered from |
 |---|---|

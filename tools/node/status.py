@@ -174,7 +174,13 @@ class Readable:
         head = grouped(status.head) if status.head is not None else "unknown"
         if status.halted is not None or (code == 1 and status.last_error):
             out.write("STOPPED by the node itself: %s.\n" % (status.halted or status.last_error))
-            out.write("It refuses to go past a block it cannot reproduce. The state on disk is the last good block, %s. Details: %s\n" % (head, log.path))
+            if status.halted is not None and "Nothing that was saved is lost" not in status.halted:
+                meaning = "It refuses to go past a block it cannot reproduce. The state on disk is the last good block, %s." % head
+            elif status.head is None:
+                meaning = "It did not start, and nothing on disk was changed."
+            else:
+                meaning = "The next start goes on from the last saved block."
+            out.write("%s Details: %s\n" % (meaning, log.path))
             return 1
         if code == 0 and interrupts:
             out.write("stopped cleanly at block %s. The same command resumes from there.\n" % head)

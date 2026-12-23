@@ -104,6 +104,16 @@ def profiled_releases():
     return sorted(found, key=lambda release: [int(part) if part.isdigit() else 0 for part in release.split(".")])
 
 
+def put(path, data):
+    data = data if isinstance(data, bytes) else data.encode()
+    if os.path.isfile(path) and os.path.getsize(path) == len(data):
+        with open(path, "rb") as handle:
+            if handle.read() == data:
+                return
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
 def build(work, extra=()):
     env = toolchain()
     build_dir = os.path.join(work, "build")
@@ -115,24 +125,23 @@ def build(work, extra=()):
                  f'path = "{os.path.join(crates_dir, name, "src", "lib.rs")}"', "", "[dependencies]"]
         lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
-        open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+        put(os.path.join(d, "Cargo.toml"), "\n".join(lines) + "\n")
     d = os.path.join(build_dir, "node_driver")
     os.makedirs(d, exist_ok=True)
     lines = ["[package]", 'name = "node_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
              'name = "node_driver"', f'path = "{os.path.join(here, "driver.rs")}"', "", "[dependencies]"]
     lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in DIRECT]
-    open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    put(os.path.join(d, "Cargo.toml"), "\n".join(lines) + "\n")
     ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members + ["node_driver"]) + "]", "",
           "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'lto = "fat"', 'panic = "abort"', ""]
-    open(os.path.join(build_dir, "Cargo.toml"), "w").write("\n".join(ws))
+    put(os.path.join(build_dir, "Cargo.toml"), "\n".join(ws))
     flags = ["-Ctarget-cpu=%s" % os.environ.get("SW_TARGET_CPU", "native"), "-Awarnings"] + os.environ.get("SW_NODE_RUSTFLAGS", "").split()
     profile = "" if extra else profile_for(release_of(env))
     if profile:
         with (gzip.open if profile.endswith(".gz") else open)(profile, "rb") as handle:
             counts = handle.read()
         plain = os.path.join(os.path.abspath(build_dir), "node-%s.profdata" % hashlib.sha256(counts).hexdigest()[:12])
-        with open(plain, "wb") as handle:
-            handle.write(counts)
+        put(plain, counts)
         flags.append("-Cprofile-use=" + plain)
     flags += extra
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)

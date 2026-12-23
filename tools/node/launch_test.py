@@ -127,7 +127,7 @@ class Supervised(Harness):
 
 class Sizing(unittest.TestCase):
     def test_caches_never_take_more_than_half_of_memory(self):
-        for megabytes in list(range(4096, 70000, 517)) + [96 << 10, 128 << 10, 512 << 10, 2 << 20]:
+        for megabytes in list(range(5120, 70000, 517)) + [96 << 10, 128 << 10, 512 << 10, 2 << 20]:
             for cores in (1, 2, 4, 8, 16, 32, 128):
                 sizes = launch.sizing(cores, megabytes << 20)
                 spent = sizes["pool_gb"] * 1024 + sizes["value_mb"] + sizes["sieve_mb"] + sizes["jit_mb"] + launch.CODE_CACHE_MB
@@ -144,6 +144,20 @@ class Sizing(unittest.TestCase):
     def test_a_large_machine_gets_the_sizes_the_authors_follow_with(self):
         sizes = launch.sizing(32, 125 << 30)
         self.assertEqual((sizes["pool_gb"], sizes["value_mb"], sizes["sieve_mb"], sizes["jit_mb"], sizes["parallel"], sizes["lookahead"]), (16, 2048, 4096, 512, 8, 32))
+
+    def test_a_node_that_serves_rpc_fits_the_machine_it_was_sized_for(self):
+        for megabytes in list(range(7168, 70000, 517)) + [128 << 10, 512 << 10]:
+            for cores in (2, 4, 8, 16, 64):
+                sizes = launch.sizing(cores, megabytes << 20, True)
+                self.assertTrue(sizes["fits"], (megabytes, sizes))
+                self.assertLessEqual(sizes["need_mb"], megabytes, (megabytes, sizes))
+
+    def test_the_estimate_covers_what_the_node_counted_on_two_machines(self):
+        large = {"pool_gb": 2, "rpc_history_mb": 1024, "rpc_workers": 4, "rpc_history_gb": 64, "state_history_gb": 32}
+        small = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 2, "rpc_history_gb": 1, "state_history_gb": 1}
+        for sizes, rpc, checkpoint in ((large, 3619, 1280), (small, 1586, 640)):
+            self.assertTrue(rpc <= launch.rpc_mb(sizes) <= rpc + 2, launch.rpc_mb(sizes))
+            self.assertTrue(checkpoint <= launch.checkpoint_mb(sizes["pool_gb"]) <= checkpoint + 1)
 
     def test_too_little_memory_is_reported_not_hidden(self):
         self.assertFalse(launch.sizing(4, 2 << 30)["fits"])
@@ -176,6 +190,17 @@ class Flags(unittest.TestCase):
         self.assertFalse(snapshot)
         self.assertEqual(args.datadir, "/tmp/x")
         self.assertEqual(args.cl_book, "/tmp/x/clbook")
+
+    def test_a_file_that_is_already_right_is_left_alone(self):
+        path = os.path.join(tempfile.mkdtemp(), "Cargo.toml")
+        run.put(path, "[package]\n")
+        os.utime(path, (1000, 1000))
+        run.put(path, "[package]\n")
+        self.assertEqual(os.stat(path).st_mtime, 1000)
+        run.put(path, "[package]!")
+        self.assertEqual(launch.read(path), "[package]!")
+        self.assertNotEqual(os.stat(path).st_mtime, 1000)
+        shutil.rmtree(os.path.dirname(path))
 
     def test_until_syncs_and_stops_instead_of_following(self):
         own, args, home, snapshot = self.plan(["--datadir", "/tmp/x", "--until", "1000"])

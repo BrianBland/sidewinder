@@ -106,11 +106,25 @@ def core_count():
 
 
 CODE_CACHE_MB = 512
-REST_MB = 512 + 704 + 1024 + 2048
+CHECKPOINT_ROOM_MB = 2048
+REST_MB = 512 + 704 + 1024 + CHECKPOINT_ROOM_MB
 EACH_BLOCK_AHEAD_MB = 48
+LEAST_TRIE_MB = 64
+RPC_WORKER_MB = 64 + 128 + 16
 
 
-def sizing(cores, memory_bytes):
+def checkpoint_mb(pool_gb):
+    return min(pool_gb * 640, 1280) + 1
+
+
+def rpc_mb(sizes):
+    serving = 256 + 256 + sizes["rpc_history_mb"] + sizes["rpc_workers"] * RPC_WORKER_MB
+    blocks = 256 + sizes["rpc_history_gb"] * 1024 // 400 + 1
+    states = 320 + sizes["state_history_gb"] * 16
+    return serving + blocks + states
+
+
+def sizing(cores, memory_bytes, rpc=False):
     megabytes = memory_bytes >> 20
     budget = megabytes // 2
     sizes = {
@@ -118,23 +132,37 @@ def sizing(cores, memory_bytes):
         "value_mb": clamp(megabytes // 16, 64, 2048),
         "sieve_mb": clamp(megabytes // 16, 0, 4096),
         "jit_mb": clamp(megabytes // 32, 64, 512),
+        "lookahead": clamp(min(cores, megabytes // 1024), 4, 32),
+        "rpc_workers": clamp(cores // 4, 2, 4),
+        "rpc_history_mb": clamp(megabytes // 32, 64, 1024),
+        "rpc_history_gb": clamp(megabytes // 1024, 4, 64),
+        "state_history_gb": clamp(megabytes // 2048, 4, 32),
     }
+    sizes["rest_mb"] = REST_MB + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
 
     def total():
         return sizes["pool_gb"] * 1024 + sizes["value_mb"] + sizes["sieve_mb"] + sizes["jit_mb"] + CODE_CACHE_MB
 
-    for name, floor in (("sieve_mb", 0), ("value_mb", 64), ("jit_mb", 64)):
-        while total() > budget and sizes[name] > floor:
+    def need():
+        fixed = LEAST_TRIE_MB + checkpoint_mb(sizes["pool_gb"]) + sizes["rest_mb"] - CHECKPOINT_ROOM_MB
+        return total() + fixed + (rpc_mb(sizes) if rpc else 0)
+
+    def tight():
+        return total() > budget or need() > megabytes
+
+    shrinkable = [("sieve_mb", 0), ("value_mb", 64), ("jit_mb", 64)] + ([("rpc_history_mb", 64)] if rpc else [])
+    for name, floor in shrinkable:
+        while tight() and sizes[name] > floor:
             sizes[name] = max(floor, sizes[name] // 2)
-    while total() > budget and sizes["pool_gb"] > 1:
+    while tight() and sizes["pool_gb"] > 1:
         sizes["pool_gb"] -= 1
     sizes["cache_mb"] = total()
-    sizes["fits"] = total() <= budget
+    sizes["rpc_mb"] = rpc_mb(sizes) if rpc else 0
+    sizes["need_mb"] = need()
+    sizes["fits"] = not tight()
     sizes["parallel"] = clamp(cores // 4, 2, 8)
     sizes["recover_threads"] = clamp(cores // 8, 1, 4)
-    sizes["lookahead"] = clamp(min(cores, megabytes // 1024), 4, 32)
-    sizes["rest_mb"] = REST_MB + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
-    sizes["arena_gb"] = clamp((megabytes - sizes["cache_mb"] - sizes["rest_mb"]) // 1024, 1, 48)
+    sizes["arena_gb"] = clamp((megabytes - sizes["cache_mb"] - sizes["rest_mb"] - sizes["rpc_mb"]) // 1024, 1, 48)
     sizes["root_lanes"] = clamp(cores // 2, 1, 8)
     return sizes
 
@@ -150,6 +178,8 @@ def default_flags(sizes):
         "--value-mb", str(sizes["value_mb"]), "--sieve-mb", str(sizes["sieve_mb"]),
         "--jit", "16", "--jit-mb", str(sizes["jit_mb"]),
         "--checkpoint-pace-mb-s", "32", "--checkpoint-depth", "4", "--persist-pace-mb-s", "32",
+        "--rpc-workers", str(sizes["rpc_workers"]), "--rpc-history-mb", str(sizes["rpc_history_mb"]),
+        "--rpc-history-gb", str(sizes["rpc_history_gb"]), "--state-history-gb", str(sizes["state_history_gb"]),
     ]
 
 
@@ -197,10 +227,14 @@ def lock(datadir):
     return handle
 
 
-def machine():
+def machine(rpc=False):
     memory, bounded = total_memory()
     cores = core_count()
-    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory)}
+    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc)}
+
+
+def serves(argv):
+    return any(word.split("=", 1)[0] == "--rpc-listen" for word in argv)
 
 
 def raise_open_files():
@@ -371,7 +405,7 @@ def plan_run(argv, run):
         sys.exit("sidewinder: --coil needs --overlay and --roots (docs/NODE.md, Snapshots)")
     if not snapshot and not own.datadir and not own.build_only:
         sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
-    flags = default_flags(machine()["sizes"])
+    flags = default_flags(machine(serves(rest))["sizes"])
     if "--until" not in rest:
         flags.append("--follow")
     flags += ["--network", own.network, "--work", own.work]
@@ -401,7 +435,7 @@ def command_run(argv):
         return 0
     if not own.no_check:
         import preflight
-        if not preflight.report(preflight.preflight(home, own.network, machine(), choice)):
+        if not preflight.report(preflight.preflight(home, own.network, machine(serves(argv)), choice)):
             sys.exit("sidewinder: not starting. Fix the lines marked FAIL, or pass --no-check to try anyway.")
     if "refusal" in choice:
         sys.exit("sidewinder: " + choice["refusal"])
