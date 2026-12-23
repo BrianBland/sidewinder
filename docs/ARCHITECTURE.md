@@ -33,7 +33,7 @@ flowchart TD
 1. `clnet` receives it on the gossip topic (discv5, noise, yamux, gossipsub), checks the sequencer's signature and the block hash (`payload`).
 2. `node::Recovery` threads recover the senders, eight signatures at a time.
 3. `follow` picks the candidate whose parent is our head. A gap is filled over devp2p (`elnet`: discv4, RLPx, eth/68 and 69), checked against the hash chain.
-4. `sched` executes the transactions speculatively on N workers over multi-version memory. A run that meets a cold read continues past it on a copy of the machine to find the next reads (runahead). `coil` serves reads: any worker may look up pages in memory; one thread owns the disk ring.
+4. `sched` executes the transactions speculatively on N workers over multi-version memory. The main thread takes part whenever it has nothing to commit, and executes a plain transfer itself, on a short path, once everything before it is committed. A run that meets a cold read continues past it on a copy of the machine to find the next reads (runahead). `coil` serves reads: any worker may look up pages in memory; one thread owns the disk ring.
 5. The main thread commits speculations in order, checking each value they read, and re-executes any that no longer hold (`executor`).
 6. `rootd` folds the changed slots and accounts into the trie frontier and returns the state root.
 7. Gas used, receipts root, logs bloom, blob gas and state root must equal the header, or the node stops. Then the change set goes to `coil`'s log, and pages are written later by a background checkpoint.
