@@ -1,0 +1,279 @@
+from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.specs use digits, little, number, pair, span, splice
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at, at_take, take_next
+from native.Bits use digit_laws, eq_of_test_bit-eq, bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero, zero-bit_or
+from native.Nat use pow-add
+from native.List use
+    drop-replicate, replicate, take-replicate, get_elem?, set, set-eq-take-append-cons-drop, take-append-drop, drop, drop-append, drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le, length, take_left,
+    length-append, length-drop, length-take, take, take-append_of_le, take-length, take-take
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub length-span : (bytes : List ℕ) (at count : ℕ) → at + count ≤ length bytes
+    → length (span bytes at count) ≡ count
+unfolding span
+length-span bytes at count fits = grind (length-take, length-drop)
+
+pub length-splice : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) → at + length piece ≤ length bytes
+    → length (splice bytes at piece) ≡ length bytes
+unfolding splice
+length-splice bytes at piece fits = grind (length-take, length-drop, length-append)
+
+pub span-all : (bytes : List ℕ) → span bytes 0 (length bytes) ≡ bytes
+unfolding span
+span-all bytes = take-length bytes
+
+pub span-span : (bytes : List ℕ) (from many at count : ℕ) → at + count ≤ many
+    → span (span bytes from many) at count ≡ span bytes (from + at) count
+unfolding span
+span-span bytes from many at count fits =
+    let one : drop at (take many (drop from bytes)) ≡ take (many - at) (drop at (drop from bytes)) =
+          drop-take at many (drop from bytes) in
+    let two : min count (many - at) ≡ count = omega in
+    ap (take count) one
+      ∙ take-take count (many - at) (drop at (drop from bytes))
+      ∙ ap (λ n. take n (drop at (drop from bytes))) two
+      ∙ ap (take count) (drop-drop at from bytes)
+
+pub span-before : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → from + count ≤ at
+    → at ≤ length bytes → span (splice bytes at piece) from count ≡ span bytes from count
+unfolding span splice
+span-before bytes at piece from count below fits =
+    let rest = piece ++ drop (at + length piece) bytes in
+    let long : length (take at bytes) ≡ at = grind (length-take) in
+    let one : drop from (take at bytes ++ rest) ≡ drop from (take at bytes) ++ rest =
+          drop-append_of_le from (take at bytes) rest omega in
+    let left : length (drop from (take at bytes)) ≡ at - from = grind (length-drop) in
+    let two : take count (drop from (take at bytes) ++ rest) ≡ take count (drop from (take at bytes)) =
+          take-append_of_le count (drop from (take at bytes)) rest omega in
+    ap (take count) one ∙ two ∙ span-span bytes 0 at from count below
+      ∙ (let same : 0 + from ≡ from = omega in ap (λ n. take count (drop n bytes)) same)
+
+pub drop-splice : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (more : ℕ) → at ≤ length bytes
+    → drop (at + more) (splice bytes at piece) ≡ drop more (piece ++ drop (at + length piece) bytes)
+unfolding splice
+drop-splice bytes at piece more fits =
+    let rest = piece ++ drop (at + length piece) bytes in
+    let long : length (take at bytes) ≡ at = grind (length-take) in
+    let one : drop at (take at bytes ++ rest) ≡ rest =
+          ap (λ n. drop n (take at bytes ++ rest)) (sym long) ∙ drop_left (take at bytes) rest in
+    sym (drop-drop more at (take at bytes ++ rest)) ∙ ap (drop more) one
+
+pub span-inside : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → from + count ≤ length piece
+    → at ≤ length bytes → span (splice bytes at piece) (at + from) count ≡ span piece from count
+unfolding span
+span-inside bytes at piece from count within fits =
+    let tail = drop (at + length piece) bytes in
+    let left : length (drop from piece) ≡ length piece - from = length-drop from piece in
+    ap (take count) (drop-splice bytes at piece from fits)
+      ∙ ap (take count) (drop-append_of_le from piece tail omega)
+      ∙ take-append_of_le count (drop from piece) tail omega
+
+pub span-after : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → at + length piece ≤ from
+    → at ≤ length bytes → span (splice bytes at piece) from count ≡ span bytes from count
+unfolding span
+span-after bytes at piece from count beyond fits =
+    let tail = drop (at + length piece) bytes in
+    let where_from : from ≡ at + (from - at) = omega in
+    let none : drop (from - at) piece ≡ [] = drop_of_length-le piece omega in
+    let rest : drop (from - at) (piece ++ tail) ≡ drop (from - at - length piece) tail =
+          drop-append (from - at) piece tail ∙ ap (λ l. l ++ drop (from - at - length piece) tail) none in
+    let last : (at + length piece) + (from - at - length piece) ≡ from = omega in
+    ap (take count) (ap (λ n. drop n (splice bytes at piece)) where_from
+      ∙ drop-splice bytes at piece (from - at) fits
+      ∙ rest
+      ∙ drop-drop (from - at - length piece) (at + length piece) bytes
+      ∙ ap (λ n. drop n bytes) last)
+
+pub span-whole : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (count : ℕ) → count ≡ length piece
+    → at ≤ length bytes → span (splice bytes at piece) at count ≡ piece
+span-whole bytes at piece count long fits =
+    let here : at ≡ at + 0 = omega in
+    ap (λ n. span (splice bytes at piece) n count) here ∙ span-inside bytes at piece 0 count omega fits
+      ∙ ap (span piece 0) long ∙ span-all piece
+
+pub number-before : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → from + count ≤ at
+    → at ≤ length bytes → number (splice bytes at piece) from count ≡ number bytes from count
+unfolding number
+number-before bytes at piece from count below fits = ap little (span-before bytes at piece from count below fits)
+
+pub number-after : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → at + length piece ≤ from
+    → at ≤ length bytes → number (splice bytes at piece) from count ≡ number bytes from count
+unfolding number
+number-after bytes at piece from count beyond fits = ap little (span-after bytes at piece from count beyond fits)
+
+pub number-pair : (bytes : List ℕ) (at n : ℕ) → n < 65536 → at ≤ length bytes
+    → number (splice bytes at (pair n)) at 2 ≡ n
+unfolding number
+number-pair bytes at n small fits =
+    let sum : n % 256 + 256 * (n / 256 % 256 + 256 * 0) ≡ n = omega in
+    ap little (span-whole bytes at (pair n) 2 refl fits) ∙ sum
+
+pub number-span : (bytes : List ℕ) (from many at count : ℕ) → at + count ≤ many
+    → number (span bytes from many) at count ≡ number bytes (from + at) count
+unfolding number
+number-span bytes from many at count fits = ap little (span-span bytes from many at count fits)
+
+pub number-inside : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (from count : ℕ) → from + count ≤ length piece
+    → at ≤ length bytes → number (splice bytes at piece) (at + from) count ≡ number piece from count
+unfolding number
+number-inside bytes at piece from count within fits = ap little (span-inside bytes at piece from count within fits)
+
+pub number-step : (bytes : List ℕ) (at count : ℕ) {x : ℕ} → get_elem? bytes at ≡ some x
+    → number bytes at (suc count) ≡ x + 256 * number bytes (at + 1) count
+unfolding number span
+number-step bytes at count {x} is =
+    let next : suc at ≡ at + 1 = omega in
+    ap (λ l. little (take (suc count) l)) (drop_at bytes at is)
+      ∙ ap (λ n. x + 256 * little (take count (drop n bytes))) next
+
+pub number-none : (bytes : List ℕ) (at : ℕ) → number bytes at 0 ≡ 0
+unfolding number span
+number-none bytes at = refl
+
+pub number-two : (bytes : List ℕ) (at : ℕ) {x y : ℕ} → get_elem? bytes at ≡ some x
+    → get_elem? bytes (at + 1) ≡ some y → number bytes at 2 ≡ x + 256 * (y + 256 * 0)
+number-two bytes at one two =
+    omega (number-step bytes at 1 one, number-step bytes (at + 1) 0 two, number-none bytes (at + 1 + 1))
+
+pub number-one : (bytes : List ℕ) (at : ℕ) {x : ℕ} → get_elem? bytes at ≡ some x → number bytes at 1 ≡ x
+number-one bytes at one = omega (number-step bytes at 0 one, number-none bytes (at + 1))
+
+pub splice-none : (bytes : List ℕ) (at : ℕ) → splice bytes at [] ≡ bytes
+unfolding splice
+splice-none bytes at =
+    let same : at + 0 ≡ at = omega in
+    ap (λ n. take at bytes ++ drop n bytes) same ∙ take-append-drop at bytes
+
+pub splice-more : (bytes : List ℕ) (at : ℕ) (piece : List ℕ) (x : ℕ) → at + length piece < length bytes
+    → set (splice bytes at piece) (at + length piece) x ≡ splice bytes at (piece ++ [ x ])
+unfolding splice span
+splice-more bytes at piece x fits =
+    let here = at + length piece in
+    let whole = splice bytes at piece in
+    let long : length whole ≡ length bytes = length-splice bytes at piece omega in
+    let front : length (take at bytes ++ piece) ≡ here = grind (length-append, length-take) in
+    let split : whole ≡ (take at bytes ++ piece) ++ drop here bytes =
+          sym (append_assoc (take at bytes) piece (drop here bytes)) in
+    let one : take here whole ≡ take at bytes ++ piece =
+          ap (take here) split ∙ ap (λ n. take n ((take at bytes ++ piece) ++ drop here bytes)) (sym front)
+            ∙ take_left (take at bytes ++ piece) (drop here bytes) in
+    let two : drop (suc here) whole ≡ drop (suc here) bytes =
+          (let over : at + suc (length piece) ≡ suc here = omega in
+          let past : suc (length piece) ≡ length piece + 1 = omega in
+          let after : drop (suc (length piece)) (piece ++ drop here bytes) ≡ drop 1 (drop here bytes) =
+                ap (λ n. drop n (piece ++ drop here bytes)) past
+                  ∙ sym (drop-drop 1 (length piece) (piece ++ drop here bytes))
+                  ∙ ap (drop 1) (drop_left piece (drop here bytes)) in
+          let last : here + 1 ≡ suc here = omega in
+          ap (λ n. drop n whole) (sym over) ∙ drop-splice bytes at piece (suc (length piece)) omega ∙ after
+            ∙ drop-drop 1 here bytes ∙ ap (λ n. drop n bytes) last) in
+    let end : at + length (piece ++ [ x ]) ≡ suc here = grind (length-append) in
+    set-eq-take-append-cons-drop whole here x omega
+      ∙ ap (λ l. l ++ (x ∷ drop (suc here) whole)) one
+      ∙ ap (λ l. (take at bytes ++ piece) ++ (x ∷ l)) (two ∙ ap (λ n. drop n bytes) (sym end))
+      ∙ append_assoc (take at bytes) piece (x ∷ drop (at + length (piece ++ [ x ])) bytes)
+      ∙ ap (λ l. take at bytes ++ l) (sym (append_assoc piece [ x ] (drop (at + length (piece ++ [ x ])) bytes)))
+
+abbrev pub Small : List ℕ → Type 0
+Small bytes = (i x : ℕ) → get_elem? bytes i ≡ some x → x < 256
+
+pub small-span : (bytes : List ℕ) (at count : ℕ) → Small bytes → Small (span bytes at count)
+unfolding span
+small-span bytes at count small i x is =
+    let bound : i < length (take count (drop at bytes)) = at_bound (take count (drop at bytes)) i is in
+    let inside : i < count = grind (length-take) in
+    small (at + i) x (sym (get_drop at bytes i) ∙ sym (at_take (drop at bytes) count i inside) ∙ is)
+  where
+    get_drop : (n : ℕ) (l : List ℕ) (j : ℕ) → get_elem? (drop n l) j ≡ get_elem? l (n + j)
+    get_drop zero l j = let same : j ≡ 0 + j = omega in ap (get_elem? l) same
+    get_drop (suc n) [] j = refl
+    get_drop (suc n) (x ∷ l) j = let same : suc (n + j) ≡ suc n + j = omega in get_drop n l j ∙ ap (get_elem? (x ∷ l)) same
+
+pub little-under : (l : List ℕ) (n : ℕ) → Small l → length l ≤ n → little l < 2 ^ (8 * n)
+little-under [] n _ _ = omega
+little-under (x ∷ l) zero _ long = absurd omega
+little-under (x ∷ l) (suc n) small long =
+    let rest : little l < 2 ^ (8 * n) = little-under l n (λ i y is. small (suc i) y is) omega in
+    let byte : x < 256 = small 0 x refl in
+    let sum : 8 * suc n ≡ 8 * n + 8 = omega in
+    let power : 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256 = ap (λ k. 2 ^ k) sum ∙ pow-add 2 (8 * n) 8 in
+    omega (rest, byte, power)
+
+pub number-under : (bytes : List ℕ) (at count most : ℕ) → Small bytes → count ≤ most
+    → number bytes at count < 2 ^ (8 * most)
+unfolding number
+number-under bytes at count most small fits =
+    let short : length (span bytes at count) ≤ most = unfold span in grind (length-take) in
+    little-under (span bytes at count) most (small-span bytes at count small) short
+
+pub shifted_in : (high low : ℕ) → high < 2 ^ 56 → low < 256 → bit_or (high * 2 ^ 8 % 2 ^ 64) low ≡ low + 256 * high
+shifted_in high low small byte =
+    let whole : high * 2 ^ 8 % 2 ^ 64 ≡ high * 256 = omega in
+    let top : bit_or (high * 256) low / 256 ≡ high =
+          bit_or-div-two-pow 8 (high * 256) low ∙ (let one : high * 256 / 256 ≡ high = omega in
+          let two : low / 256 ≡ 0 = omega in ap (λ n. bit_or n (low / 256)) one ∙ ap (bit_or high) two ∙ bit_or-zero high) in
+    let bottom : bit_or (high * 256) low % 256 ≡ low =
+          bit_or-mod-two-pow 8 (high * 256) low ∙ (let one : high * 256 % 256 ≡ 0 = omega in
+          let two : low % 256 ≡ low = omega in ap (λ n. bit_or n (low % 256)) one ∙ ap (bit_or 0) two ∙ zero-bit_or low) in
+    ap (λ n. bit_or n low) whole ∙ omega (top, bottom)
+
+pub splice-between : (bytes : List ℕ) (at end : ℕ) (piece : List ℕ) → at ≤ end → end ≡ at + length piece
+    → (take at (take end bytes) ++ piece) ++ drop end bytes ≡ splice bytes at piece
+unfolding splice
+splice-between bytes at end piece fits is =
+    let same : min at end ≡ at = omega in
+    append_assoc (take at (take end bytes)) piece (drop end bytes)
+      ∙ ap (λ l. l ++ (piece ++ drop end bytes)) (take-take at end bytes ∙ ap (λ n. take n bytes) same)
+      ∙ ap (λ n. take at bytes ++ (piece ++ drop n bytes)) is
+
+pub put_pair : (bytes : List ℕ) (at x y : ℕ) → at < length bytes → at + 1 < length bytes
+    → set (set bytes at x) (at + 1) y ≡ splice bytes at [ x, y ]
+put_pair bytes at x y one two =
+    let none : at + 0 ≡ at = omega in
+    let first : set bytes at x ≡ splice bytes at [ x ] =
+          ap (λ l. set l at x) (sym (splice-none bytes at)) ∙ ap (λ n. set (splice bytes at []) n x) (sym none)
+            ∙ splice-more bytes at [] x omega in
+    ap (λ l. set l (at + 1) y) first ∙ splice-more bytes at [ x ] y two
+
+pub put_next : (bytes : List ℕ) (at i : ℕ) (all : List ℕ) (x : ℕ) → at + i < length bytes
+    → length (take i all) ≡ i → get_elem? all i ≡ some x → (now : List ℕ) → now ≡ splice bytes at (take i all)
+    → set now (at + i) x ≡ splice bytes at (take (i + 1) all)
+put_next bytes at i all x below long is now same =
+    let place : at + i ≡ at + length (take i all) = omega in
+    ap (λ l. set l (at + i) x) same ∙ ap (λ n. set (splice bytes at (take i all)) n x) place
+      ∙ splice-more bytes at (take i all) x omega ∙ ap (splice bytes at) (sym (take_next all i is))
+
+pub number-byte : (bytes : List ℕ) (at x : ℕ) → at ≤ length bytes → number (splice bytes at [ x ]) at 1 ≡ x
+unfolding number
+number-byte bytes at x fits = ap little (span-whole bytes at [ x ] 1 refl fits) ∙ (let sum : x + 256 * 0 ≡ x = omega in sum)
+
+little-digits : (many n : ℕ) → n < 2 ^ (8 * many) → little (digits many n) ≡ n
+little-digits zero n small = omega small
+little-digits (suc many) n small =
+    let sum : 8 * suc many ≡ 8 * many + 8 = omega in
+    let power : 2 ^ (8 * suc many) ≡ 2 ^ (8 * many) * 256 = ap (λ k. 2 ^ k) sum ∙ pow-add 2 (8 * many) 8 in
+    let rest : little (digits many (n / 256)) ≡ n / 256 = little-digits many (n / 256) (omega (small, power)) in
+    omega rest
+
+pub number-digits : (bytes : List ℕ) (at n : ℕ) → n < 2 ^ 64 → at ≤ length bytes
+    → number (splice bytes at (digits 8 n)) at 8 ≡ n
+unfolding number
+number-digits bytes at n small fits =
+    ap little (span-whole bytes at (digits 8 n) 8 refl fits) ∙ little-digits 8 n small
+
+little-zeros : (many : ℕ) → little (replicate many 0) ≡ 0
+unfolding replicate
+little-zeros zero = refl
+little-zeros (suc many) = omega (little-zeros many)
+
+pub number-zeros : (n at many : ℕ) → at + many ≤ n → number (replicate n 0) at many ≡ 0
+unfolding number span
+number-zeros n at many fits =
+    let least : min many (n - at) ≡ many = omega in
+    ap (λ l. little (take many l)) (drop-replicate at n 0)
+      ∙ ap little (take-replicate many (n - at) 0 ∙ ap (λ k. replicate k 0) least) ∙ little-zeros many
+
+pub low_bits : (x : ℕ) → bit_and x 127 ≡ x % 128
+low_bits x = eq_of_test_bit-eq (bit_and x (2 ^ 7 - 1)) (x % 2 ^ 7) (λ i. simp digit_laws grind_qf)

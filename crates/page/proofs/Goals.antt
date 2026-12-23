@@ -1,0 +1,191 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Goals ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from Rattle.page.crate.needs use
+    bytes-compare-loop-shared-preserved-goal, bytes-compare-returns-goal, bytes-compare-returns-then-from-to-goal,
+    bytes-compare-returns-then-left-right-goal, bytes-compare-tail-preserved-goal,
+    bytes-get_u16-returns-goal, bytes-get_u64-loop-i-init-goal, bytes-get_u64-loop-i-preserved-goal,
+    bytes-key32-returns-goal, bytes-put_u16-returns-goal, bytes-put_u64-loop-i-init-goal,
+    bytes-put_u64-loop-i-preserved-goal, bytes-write-returns-goal
+from Rattle.page.crate.proofs.Bytes use
+    Small, number-none, number-step, number-two, number-under, put_next, put_pair, shifted_in, splice-between,
+    splice-none
+from Rattle.page.crate.proofs.Order use neither_less
+from Rattle.page.crate.proofs.Words use bytes-apart, bytes-same, less-ended, less-longer, read_back, words-apart, words-same
+from Rattle.page.specs use digits, less, number, span, splice
+from native.List use drop, get_elem?, length, length-set, length-take_of_le, set, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub bytes-get_u16-returns {𝓁} : bytes-get_u16-returns-goal {𝓁}
+bytes-get_u16-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ sym (number-two known.args.bytes.now known.args.at known.element-bytes.is known.element-bytes-2.is)
+
+pub bytes-put_u16-returns {𝓁} : bytes-put_u16-returns-goal {𝓁}
+bytes-put_u16-returns known =
+    let bytes = known.args.bytes.old in
+    let at = known.args.at in
+    let first : known.element-encoded.value ≡ known.args.value % 256 = grind only (known.element-encoded.is, known.to_le_bytes-encoded.ensures.value) in
+    let second : known.element-encoded-2.value ≡ known.args.value / 256 % 256 = grind only (known.element-encoded-2.is, known.to_le_bytes-encoded.ensures.value) in
+    known.end-bytes
+      ∙ ap (λ x. set (set bytes at x) (at + 1) known.element-encoded-2.value) first
+      ∙ ap (λ x. set (set bytes at (known.args.value % 256)) (at + 1) x) second
+      ∙ put_pair bytes at (known.args.value % 256) (known.args.value / 256 % 256) (at_bound bytes at known.element-bytes.is) (grind (length-set, known.check_bound-4.ensures.value))
+
+pub bytes-get_u64-loop-i-init {𝓁} : bytes-get_u64-loop-i-init-goal {𝓁}
+bytes-get_u64-loop-i-init known = (omega, inl refl, sym (number-none known.args.bytes.now (known.args.at + 8)))
+
+pub bytes-get_u64-loop-i-preserved {𝓁} : bytes-get_u64-loop-i-preserved-goal {𝓁}
+bytes-get_u64-loop-i-preserved known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let i = known.i.result in
+    let left = 8 - known.loop-i.i in
+    let same : known.loop-i.i ≡ i + 1 = omega in
+    let old : known.loop-i.value ≡ number bytes (at + i + 1) left =
+          known.loop-i.invariant.2 ∙ (let sum : at + known.loop-i.i ≡ at + i + 1 = omega in ap (λ n. number bytes n left) sum) in
+    let under : number bytes (at + i + 1) left < 2 ^ 56 =
+          number-under bytes (at + i + 1) left 7 (λ j x is. known.ranges.bytes-items j x is) omega in
+    let small : known.loop-i.value < 2 ^ 56 = omega (old, under) in
+    let joined = shifted_in known.loop-i.value known.element-bytes.value small known.ranges-bytes.value in
+    let next : suc left ≡ 8 - i = omega in
+    let last : at + i < length bytes = known.check_bound.ensures.value in
+    (omega, inr (omega (known.loop-i.invariant.1, last, same)), joined ∙ ap (λ n. known.element-bytes.value + 256 * n) old
+      ∙ sym (number-step bytes (at + i) left known.element-bytes.is) ∙ ap (number bytes (at + i)) next)
+
+pub bytes-put_u64-loop-i-init {𝓁} : bytes-put_u64-loop-i-init-goal {𝓁}
+bytes-put_u64-loop-i-init known = (omega, inl refl, sym (splice-none known.args.bytes.old known.args.at))
+
+pub bytes-put_u64-loop-i-preserved {𝓁} : bytes-put_u64-loop-i-preserved-goal {𝓁}
+bytes-put_u64-loop-i-preserved known =
+    let bytes = known.args.bytes.old in
+    let at = known.args.at in
+    let i = known.loop-i.i in
+    let all = digits 8 known.args.value in
+    let next : known.i.result ≡ i + 1 = known.i.is in
+    let whole : length known.loop-i.bytes ≡ length bytes = grind only (known.loop-i.bytes-keeps_length) in
+    let below : at + i < length bytes = omega (whole, known.check_bound-2.ensures.value) in
+    let long : length (take i all) ≡ i = length-take_of_le i all omega in
+    let one : known.element-encoded.value ≡ known.element-encoded.value = refl in
+    let is : get_elem? all i ≡ some known.element-encoded.value =
+          ap (λ l. get_elem? l i) (sym known.to_le_bytes-encoded.ensures.value) ∙ known.element-encoded.is in
+    (omega, inr omega, put_next bytes at i all known.element-encoded.value below long is known.loop-i.bytes known.loop-i.invariant.2
+      ∙ ap (λ n. splice bytes at (take n all)) (sym next))
+
+pub bytes-write-returns {𝓁} : bytes-write-returns-goal {𝓁}
+bytes-write-returns known =
+    let bytes = known.args.bytes.old in
+    let at = known.args.at in
+    let piece = known.args.piece.now in
+    let long : known.len.result ≡ length piece = known.len.ensures.value in
+    known.end-bytes ∙ known.checked_subslice.ensures.picks.1
+      ∙ ap (λ l. (take at (take (at + known.len.result) bytes) ++ l) ++ drop (at + known.len.result) bytes) known.copy_from_slice.ensures.value
+      ∙ splice-between bytes at (at + known.len.result) piece omega omega
+
+pub bytes-key32-returns {𝓁} : bytes-key32-returns-goal {𝓁}
+unfolding span
+bytes-key32-returns known = grind
+
+same_words : (l r : List ℕ) (i m n : ℕ) → Type 0
+same_words l r i m n = (big_endian 8 m ≡ span l i 8) × (big_endian 8 n ≡ span r i 8)
+
+pub bytes-compare-returns-then-from-to {𝓁} : bytes-compare-returns-then-from-to-goal {𝓁}
+bytes-compare-returns-then-from-to known =
+    let l = known.args.left.now in
+    let r = known.args.right.now in
+    let i = known.loop-shared.i in
+    let fits : (i + 8 ≤ length l) × (i + 8 ≤ length r) = (grind, grind) in
+    let one = read_back l i known.swap_bytes.result (λ j x is. known.ranges.left-items j x is) fits.0
+          (known.swap_bytes.ensures.value.1 ∙ ap (little_endian 8) known.get_u64.ensures.value) in
+    let two = read_back r i known.swap_bytes-2.result (λ j x is. known.ranges.right-items j x is) fits.1
+          (known.swap_bytes-2.ensures.value.1 ∙ ap (little_endian 8) known.get_u64-2.ensures.value) in
+    elim known.if-from-to-then-from-to.branch [
+      | inl way ↦ inl (way.value-is, known.loop-shared.invariant.1
+          ∙ words-apart l r i i known.swap_bytes.result known.swap_bytes-2.result one two known.swap_bytes.range known.swap_bytes-2.range way.if-from-to-then-from-to.is)
+      | inr way ↦ inr (inr (way.value-is, known.loop-shared.invariant.2
+          ∙ words-apart r l i i known.swap_bytes-2.result known.swap_bytes.result two one known.swap_bytes-2.range known.swap_bytes.range
+              (differ known.swap_bytes.result known.swap_bytes-2.result known.if-from-to.is way.if-from-to-then-from-to.is)))
+    ]
+  where
+    differ : (m n : ℕ) → ¬ (m ≡ n) → n ≤ m → n < m
+    differ m n not_same most = omega
+
+pub bytes-compare-loop-shared-preserved {𝓁} : bytes-compare-loop-shared-preserved-goal {𝓁}
+bytes-compare-loop-shared-preserved known =
+    let l = known.args.left.now in
+    let r = known.args.right.now in
+    let i = known.loop-shared.i in
+    let fits : (i + 8 ≤ length l) × (i + 8 ≤ length r) = (grind, grind) in
+    let one = read_back l i known.swap_bytes.result (λ j x is. known.ranges.left-items j x is) fits.0
+          (known.swap_bytes.ensures.value.1 ∙ ap (little_endian 8) known.get_u64.ensures.value) in
+    let two = read_back r i known.swap_bytes-2.result (λ j x is. known.ranges.right-items j x is) fits.1
+          (known.swap_bytes-2.ensures.value.1 ∙ ap (little_endian 8) known.get_u64-2.ensures.value) in
+    let next = sym known.i.is in
+    (omega
+    , known.loop-shared.invariant.1 ∙ words-same l r i known.swap_bytes.result known.swap_bytes-2.result one two known.if-from-to.is
+        ∙ ap (λ n. less (drop n l) (drop n r)) next
+    , known.loop-shared.invariant.2 ∙ words-same r l i known.swap_bytes-2.result known.swap_bytes.result two one (sym known.if-from-to.is)
+        ∙ ap (λ n. less (drop n r) (drop n l)) next)
+
+pub bytes-compare-returns-then-left-right {𝓁} : bytes-compare-returns-then-left-right-goal {𝓁}
+bytes-compare-returns-then-left-right known =
+    let l = known.args.left.now in
+    let r = known.args.right.now in
+    let i = known.tail.i in
+    elim known.if-left-right-then-left-right.branch [
+      | inl way ↦ inl (way.value-is, known.tail.invariant.1
+          ∙ bytes-apart l r i known.element-left.is known.element-right.is way.if-left-right-then-left-right.is)
+      | inr way ↦ inr (inr (way.value-is, known.tail.invariant.2
+          ∙ bytes-apart r l i known.element-right.is known.element-left.is
+              (differ known.element-left.value known.element-right.value known.if-left-right.is way.if-left-right-then-left-right.is)))
+    ]
+  where
+    differ : (m n : ℕ) → ¬ (m ≡ n) → n ≤ m → n < m
+    differ m n not_same most = omega
+
+pub bytes-compare-tail-preserved {𝓁} : bytes-compare-tail-preserved-goal {𝓁}
+bytes-compare-tail-preserved known =
+    let l = known.args.left.now in
+    let r = known.args.right.now in
+    let i = known.tail.i in
+    let next = sym known.i.is in
+    (omega
+    , known.tail.invariant.1 ∙ bytes-same l r i known.element-left.is known.element-right.is known.if-left-right.is
+        ∙ ap (λ n. less (drop n l) (drop n r)) next
+    , known.tail.invariant.2 ∙ bytes-same r l i known.element-right.is known.element-left.is (sym known.if-left-right.is)
+        ∙ ap (λ n. less (drop n r) (drop n l)) next)
+
+pub bytes-compare-returns {𝓁} : bytes-compare-returns-goal {𝓁}
+bytes-compare-returns known =
+    let l = known.args.left.now in
+    let r = known.args.right.now in
+    let i = known.tail.i in
+    let left = known.tail.invariant.1 in
+    let right = known.tail.invariant.2 in
+    let ends : ((i ≡ length l) × (length l ≤ length r)) ⊎ ((i ≡ length r) × (length r ≤ length l)) =
+          elim known.if-len-len.branch [ inl way ↦ inl (grind, grind) | inr way ↦ inr (grind, grind) ] in
+    elim known.if-len-len-2.branch [
+      | inl way ↦
+          let same : length l ≡ length r = grind in
+          let both : (length l ≤ i) × (length r ≤ i) = elim ends [ inl e ↦ (omega, omega) | inr e ↦ (omega, omega) ] in
+          inr (inl (way.value-is, neither_less l r (left ∙ less-ended l r i both.0 both.1) (right ∙ less-ended r l i both.1 both.0)))
+      | inr way ↦ elim way.if-len-len-else-len-len.branch [
+          | inl less_way ↦
+              let under : length l < length r = grind in
+              let at_end : (length l ≤ i) × (i < length r) = elim ends [ inl e ↦ (omega, omega) | inr e ↦ absurd omega ] in
+              inl (way.value-is ∙ less_way.value-is, left ∙ less-longer l r i at_end.0 at_end.1)
+          | inr more_way ↦
+              let over : length r ≤ length l = grind in
+              let other : ¬ (length l ≡ length r) = λ e. way.if-len-len-2.is (known.len-3.ensures.value ∙ e ∙ sym known.len-4.ensures.value) in
+              let under : length r < length l = omega in
+              let at_end : (length r ≤ i) × (i < length l) = elim ends [ inl e ↦ absurd omega | inr e ↦ (omega, omega) ] in
+              inr (inr (way.value-is ∙ more_way.value-is, right ∙ less-longer r l i at_end.0 at_end.1))
+        ]
+    ]

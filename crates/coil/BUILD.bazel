@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "coil",
     proved = False,
-    deps = ["@rattle//library/std", "//crates/keyed", "//crates/sys", "//crates/sysraw", "//crates/uring", "//crates/keccak", "//crates/u256"],
+    deps = ["@rattle//library/std", "//crates/keyed", "//crates/page", "//crates/sys", "//crates/sysraw", "//crates/uring", "//crates/keccak", "//crates/u256"],
 )
 
 rattle_test(

@@ -1,0 +1,334 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.crate.proofs.Bytes use
+    length-span, length-splice, number-byte, number-digits, number-pair, number-zeros, span-inside, span-span, span-whole
+from Rattle.page.crate.proofs.Layout use Inserted, Removed, entry_lengths, outside, same_entry, same_number
+from Rattle.page.crate.proofs.Tables use same_table
+from Rattle.page.specs use
+    Formed, SameHead, count, digits, entries, entry, garbage, heap, kind, key_length, number, pair, size, skip, span,
+    splice, start, table, value_length, weight
+from native.List use drop, length, length-replicate, replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub copied : (bytes : List ℕ) (start end target many : ℕ) → end - start ≡ many → start + many ≤ length bytes
+    → take target bytes ++ (take (end - start) (drop start bytes) ++ drop (target + (end - start)) bytes)
+        ≡ splice bytes target (span bytes start many)
+unfolding splice
+copied bytes start end target many is fits =
+    let piece = span bytes start many in
+    let shape : take (end - start) (drop start bytes) ≡ piece = unfold span in ap (λ n. take n (drop start bytes)) is in
+    let long : end - start ≡ length piece = is ∙ sym (length-span bytes start many fits) in
+    ap (λ l. take target bytes ++ (l ++ drop (target + (end - start)) bytes)) shape
+      ∙ ap (λ n. take target bytes ++ (piece ++ drop (target + n) bytes)) long
+
+pub keeps : (b c : List ℕ) (at : ℕ) (piece : List ℕ) → c ≡ splice b at piece → length b ≡ 4096
+    → at + length piece ≤ 4096 → length c ≡ 4096
+keeps b c at piece is long fits = ap length is ∙ length-splice b at piece (omega (long, fits)) ∙ long
+
+-- A page whose entries, counts and places are those of another.
+pub same_page : (p q : List ℕ) → Formed p → length q ≡ 4096 → skip q ≡ skip p → count q ≡ count p
+    → heap q ≡ heap p → garbage q ≡ garbage p
+    → ((from many : ℕ) → 40 ≤ from → span q from many ≡ span p from many)
+    → Formed q × (entries q ≡ entries p)
+unfolding entries
+same_page p q formed long skips counts heaps garbages bytes =
+    let keys : key_length q ≡ key_length p = ap (λ n. 32 - n) skips in
+    let starts = λ (j : ℕ). same_number p q (40 + 2 * j) (40 + 2 * j) 2 (bytes (40 + 2 * j) 2 omega) in
+    let same = λ (j : ℕ) (below : j < count p). same_entry p q (heap p) j j keys
+          (λ from many above. bytes from many (omega (above, formed.directory))) (starts j) (formed.above j below) in
+    let all : table (count q) (entry q) ≡ table (count p) (entry p) =
+          ap (λ n. table n (entry q)) counts ∙ same_table (count p) (entry q) (entry p) (λ j below. (same j below).0) in
+    let inside = λ (j : ℕ) (lt : j < count q). (let r : j < count p = omega (lt, counts) in r) in
+    (record {
+      whole = long;
+      prefix = omega (skips, formed.prefix);
+      directory = omega (counts, heaps, formed.directory);
+      room = omega (heaps, formed.room);
+      above = λ j lt. omega (heaps, starts j, formed.above j (inside j lt));
+      inside = λ j lt. omega (starts j, (same j (inside j lt)).1, formed.inside j (inside j lt));
+      apart = λ a b a_lt b_lt differ. elim (formed.apart a b (inside a a_lt) (inside b b_lt) differ) [
+        | inl under ↦ inl (omega (under, starts a, starts b, (same a (inside a a_lt)).1))
+        | inr over ↦ inr (omega (over, starts a, starts b, (same b (inside b b_lt)).1))
+      ];
+      counted = omega (formed.counted, heaps, garbages, counts, ap weight all);
+    }, all)
+
+-- Writing one of the fields from byte 8 on changes no entry.
+pub same_after_field : (p q : List ℕ) (at : ℕ) (piece : List ℕ) → Formed p → q ≡ splice p at piece → 8 ≤ at
+    → at + length piece ≤ 40 → Formed q × (entries q ≡ entries p)
+same_after_field p q at piece formed is above below =
+    let whole = formed.whole in
+    let low = λ (from many : ℕ) (under : from + many ≤ 8).
+          same_number p q from from many (outside p q at piece from many is omega (inl (omega (under, above)))) in
+    same_page p q formed (keeps p q at piece is formed.whole omega) (low 1 1 omega) (low 2 2 omega) (low 4 2 omega)
+      (low 6 2 omega) (λ from many over. outside p q at piece from many is omega (inr (omega (over, below))))
+
+mod _ (p q1 q2 q3 q4 q5 q6 q7 : List ℕ) (i h : ℕ) (k v : List ℕ) (formed : Formed p)
+    (fits : i ≤ count p) (long : length k ≡ key_length p) (place : h + (length k + 2 + length v) ≡ heap p)
+    (room : 40 + 2 * suc (count p) ≤ h)
+    (e1 : q1 ≡ splice p h k) (e2 : q2 ≡ splice q1 (h + length k) (pair (length v)))
+    (e3 : q3 ≡ splice q2 (h + length k + 2) v)
+    (e4 : q4 ≡ splice q3 (40 + 2 * i + 2) (span q3 (40 + 2 * i) (2 * (count p - i))))
+    (e5 : q5 ≡ splice q4 (40 + 2 * i) (pair h)) (e6 : q6 ≡ splice q5 4 (pair h))
+    (e7 : q7 ≡ splice q6 2 (pair (suc (count p)))) where
+
+  top : h + (length k + 2 + length v) ≤ 4096
+  top = omega (place, formed.room)
+
+  l0 : length p ≡ 4096
+  l0 = formed.whole
+  l1 : length q1 ≡ 4096
+  l1 = keeps p q1 h k e1 l0 (omega top)
+  l2 : length q2 ≡ 4096
+  l2 = keeps q1 q2 (h + length k) (pair (length v)) e2 l1 (omega top)
+  l3 : length q3 ≡ 4096
+  l3 = keeps q2 q3 (h + length k + 2) v e3 l2 (omega top)
+
+  piece : List ℕ
+  piece = span q3 (40 + 2 * i) (2 * (count p - i))
+  long_piece : length piece ≡ 2 * (count p - i)
+  unfolding piece
+  long_piece = length-span q3 (40 + 2 * i) (2 * (count p - i)) (omega (l3, fits, room, top))
+
+  is4 : q4 ≡ splice q3 (40 + 2 * i + 2) piece
+  unfolding piece
+  is4 = e4
+
+  l4 : length q4 ≡ 4096
+  l4 = keeps q3 q4 (40 + 2 * i + 2) piece is4 l3 (omega (long_piece, fits, room, top))
+  l5 : length q5 ≡ 4096
+  l5 = keeps q4 q5 (40 + 2 * i) (pair h) e5 l4 (omega (fits, room, top))
+  l6 : length q6 ≡ 4096
+  l6 = keeps q5 q6 4 (pair h) e6 l5 omega
+  l7 : length q7 ≡ 4096
+  l7 = keeps q6 q7 2 (pair (suc (count p))) e7 l6 omega
+
+  -- The three writes to the heap, then the four to the directory and the header.
+  lower : (from many : ℕ) → (from + many ≤ h) ⊎ (heap p ≤ from) → span q3 from many ≡ span p from many
+  lower from many (inl under) =
+      outside q2 q3 (h + length k + 2) v from many e3 (omega (l2, top)) (inl omega)
+        ∙ outside q1 q2 (h + length k) (pair (length v)) from many e2 (omega (l1, top)) (inl omega)
+        ∙ outside p q1 h k from many e1 (omega (l0, top)) (inl under)
+  lower from many (inr over) =
+      outside q2 q3 (h + length k + 2) v from many e3 (omega (l2, top)) (inr (omega (over, place)))
+        ∙ outside q1 q2 (h + length k) (pair (length v)) from many e2 (omega (l1, top)) (inr (omega (over, place)))
+        ∙ outside p q1 h k from many e1 (omega (l0, top)) (inr (omega (over, place)))
+
+  Clear : ℕ → ℕ → Type 0
+  Clear from many = (from + many ≤ 2) ⊎ ((6 ≤ from) × (from + many ≤ 40 + 2 * i)) ⊎ (40 + 2 * suc (count p) ≤ from)
+
+  upper : (from many : ℕ) → Clear from many → span q7 from many ≡ span q3 from many
+  unfolding Clear
+  upper from many (inl low) =
+      outside q6 q7 2 (pair (suc (count p))) from many e7 (omega l6) (inl omega)
+        ∙ outside q5 q6 4 (pair h) from many e6 (omega l5) (inl omega)
+        ∙ outside q4 q5 (40 + 2 * i) (pair h) from many e5 (omega (l4, fits, room, top)) (inl omega)
+        ∙ outside q3 q4 (40 + 2 * i + 2) piece from many is4 (omega (l3, fits, room, top)) (inl omega)
+  upper from many (inr (inl mid)) =
+      outside q6 q7 2 (pair (suc (count p))) from many e7 (omega l6) (inr omega)
+        ∙ outside q5 q6 4 (pair h) from many e6 (omega l5) (inr omega)
+        ∙ outside q4 q5 (40 + 2 * i) (pair h) from many e5 (omega (l4, fits, room, top)) (inl omega)
+        ∙ outside q3 q4 (40 + 2 * i + 2) piece from many is4 (omega (l3, fits, room, top)) (inl omega)
+  upper from many (inr (inr high)) =
+      outside q6 q7 2 (pair (suc (count p))) from many e7 (omega l6) (inr omega)
+        ∙ outside q5 q6 4 (pair h) from many e6 (omega l5) (inr omega)
+        ∙ outside q4 q5 (40 + 2 * i) (pair h) from many e5 (omega (l4, fits, room, top)) (inr (omega (fits, high)))
+        ∙ outside q3 q4 (40 + 2 * i + 2) piece from many is4 (omega (l3, fits, room, top))
+            (inr (omega (long_piece, fits, high)))
+
+  shifted : (j : ℕ) → i ≤ j → j < count p → start q7 (suc j) ≡ start p j
+  unfolding piece
+  shifted j from_i below =
+      let at = 40 + 2 * suc j in
+      let back = 2 * (j - i) in
+      let place_is : at ≡ (40 + 2 * i + 2) + back = omega in
+      let source : (40 + 2 * i) + back ≡ 40 + 2 * j = omega in
+      same_number p q7 at (40 + 2 * j) 2
+        (outside q6 q7 2 (pair (suc (count p))) at 2 e7 (omega l6) (inr omega)
+          ∙ outside q5 q6 4 (pair h) at 2 e6 (omega l5) (inr omega)
+          ∙ outside q4 q5 (40 + 2 * i) (pair h) at 2 e5 (omega (l4, fits, room, top)) (inr omega)
+          ∙ ap (λ l. span l at 2) is4 ∙ ap (λ n. span (splice q3 (40 + 2 * i + 2) piece) n 2) place_is
+          ∙ span-inside q3 (40 + 2 * i + 2) piece back 2 (omega (long_piece, below, from_i)) (omega (l3, fits, room, top))
+          ∙ span-span q3 (40 + 2 * i) (2 * (count p - i)) back 2 omega
+          ∙ ap (λ n. span q3 n 2) source ∙ lower (40 + 2 * j) 2 (inl (omega (below, room))))
+
+  pub insert_steps : Inserted p q7 i k v × SameHead q7 p
+  unfolding Clear
+  insert_steps =
+      let ends : heap q7 ≡ h =
+            same_number q6 q7 4 4 2 (outside q6 q7 2 (pair (suc (count p))) 4 2 e7 (omega l6) (inr omega))
+              ∙ ap (λ l. number l 4 2) e6 ∙ number-pair q5 4 h (omega top) (omega l5) in
+      let clear = λ (from many : ℕ) (it : Clear from many) (or : (from + many ≤ h) ⊎ (heap p ≤ from)).
+            upper from many it ∙ lower from many or in
+      let body = λ (from many : ℕ) (it : h ≤ from). upper from many (inr (inr (omega (it, room)))) in
+      (record {
+        whole = l7;
+        prefix = same_number p q7 1 1 1 (clear 1 1 (inl omega) (inl (omega room)));
+        counts = ap (λ l. number l 2 2) e7 ∙ number-pair q6 2 (suc (count p)) (omega (room, top)) (omega l6);
+        heaps = omega (ends, place);
+        garbages = same_number p q7 6 6 2 (clear 6 2 (inr (inl (omega, omega))) (inl (omega room)));
+        bytes = λ from many over. clear from many (inr (inr (omega (over, place, room)))) (inr over);
+        before = λ j below. same_number p q7 (40 + 2 * j) (40 + 2 * j) 2
+          (clear (40 + 2 * j) 2 (inr (inl (omega, omega))) (inl (omega (below, fits, room))));
+        here =
+          same_number q5 q7 (40 + 2 * i) (40 + 2 * i) 2
+            (outside q6 q7 2 (pair (suc (count p))) (40 + 2 * i) 2 e7 (omega l6) (inr omega)
+              ∙ outside q5 q6 4 (pair h) (40 + 2 * i) 2 e6 (omega l5) (inr omega))
+            ∙ ap (λ l. number l (40 + 2 * i) 2) e5 ∙ number-pair q4 (40 + 2 * i) h (omega top) (omega (l4, fits, room, top))
+            ∙ sym ends;
+        after = shifted;
+        the_key = ap (λ n. span q7 n (length k)) ends ∙ body h (length k) omega
+          ∙ outside q2 q3 (h + length k + 2) v h (length k) e3 (omega (l2, top)) (inl omega)
+          ∙ outside q1 q2 (h + length k) (pair (length v)) h (length k) e2 (omega (l1, top)) (inl omega)
+          ∙ ap (λ l. span l h (length k)) e1 ∙ span-whole p h k (length k) refl (omega (l0, top));
+        the_length = ap (λ n. number q7 (n + length k) 2) ends
+          ∙ same_number q2 q7 (h + length k) (h + length k) 2
+              (body (h + length k) 2 omega
+                ∙ outside q2 q3 (h + length k + 2) v (h + length k) 2 e3 (omega (l2, top)) (inl omega))
+          ∙ ap (λ l. number l (h + length k) 2) e2 ∙ number-pair q1 (h + length k) (length v) (omega top) (omega (l1, top));
+        the_value = ap (λ n. span q7 (n + length k + 2) (length v)) ends ∙ body (h + length k + 2) (length v) omega
+          ∙ ap (λ l. span l (h + length k + 2) (length v)) e3
+          ∙ span-whole q2 (h + length k + 2) v (length v) refl (omega (l2, top));
+      }, (clear 0 2 (inl omega) (inl (omega room)), clear 8 32 (inr (inl (omega, omega))) (inl (omega room))))
+
+mod _ (p q1 q2 : List ℕ) (i : ℕ) (formed : Formed p) (below : i < count p)
+    (e1 : q1 ≡ splice p (40 + 2 * i) (span p (40 + 2 * i + 2) (2 * (count p - i - 1))))
+    (e2 : q2 ≡ splice q1 2 (pair (count p - 1))) where
+
+  gap : List ℕ
+  gap = span p (40 + 2 * i + 2) (2 * (count p - i - 1))
+
+  long_gap : length gap ≡ 2 * (count p - i - 1)
+  unfolding gap
+  long_gap = length-span p (40 + 2 * i + 2) (2 * (count p - i - 1)) (omega (formed.whole, formed.directory, formed.room, below))
+
+  is1 : q1 ≡ splice p (40 + 2 * i) gap
+  unfolding gap
+  is1 = e1
+
+  m1 : length q1 ≡ 4096
+  m1 = keeps p q1 (40 + 2 * i) gap is1 formed.whole (omega (long_gap, formed.directory, formed.room, below))
+  m2 : length q2 ≡ 4096
+  m2 = keeps q1 q2 2 (pair (count p - 1)) e2 m1 omega
+
+  Free : ℕ → ℕ → Type 0
+  Free from many = (from + many ≤ 2) ⊎ ((4 ≤ from) × (from + many ≤ 40 + 2 * i)) ⊎ (heap p ≤ from)
+
+  still : (from many : ℕ) → Free from many → span q2 from many ≡ span p from many
+  unfolding Free
+  still from many (inl low) =
+      outside q1 q2 2 (pair (count p - 1)) from many e2 (omega m1) (inl low)
+        ∙ outside p q1 (40 + 2 * i) gap from many is1 (omega (formed.whole, formed.directory, formed.room, below)) (inl omega)
+  still from many (inr (inl mid)) =
+      outside q1 q2 2 (pair (count p - 1)) from many e2 (omega m1) (inr omega)
+        ∙ outside p q1 (40 + 2 * i) gap from many is1 (omega (formed.whole, formed.directory, formed.room, below)) (inl omega)
+  still from many (inr (inr high)) =
+      outside q1 q2 2 (pair (count p - 1)) from many e2 (omega m1) (inr (omega (high, formed.directory)))
+        ∙ outside p q1 (40 + 2 * i) gap from many is1 (omega (formed.whole, formed.directory, formed.room, below))
+            (inr (omega (long_gap, high, formed.directory, below)))
+
+  closed : (j : ℕ) → i ≤ j → j < count p - 1 → start q2 j ≡ start p (suc j)
+  unfolding gap
+  closed j from_i lt =
+      let back = 2 * (j - i) in
+      let place_is : 40 + 2 * j ≡ (40 + 2 * i) + back = omega in
+      let source : (40 + 2 * i + 2) + back ≡ 40 + 2 * suc j = omega in
+      same_number p q2 (40 + 2 * j) (40 + 2 * suc j) 2
+        (outside q1 q2 2 (pair (count p - 1)) (40 + 2 * j) 2 e2 (omega m1) (inr omega)
+          ∙ ap (λ l. span l (40 + 2 * j) 2) is1 ∙ ap (λ n. span (splice p (40 + 2 * i) gap) n 2) place_is
+          ∙ span-inside p (40 + 2 * i) gap back 2 (omega (long_gap, lt, from_i)) (omega (formed.whole, formed.directory, formed.room, below))
+          ∙ span-span p (40 + 2 * i + 2) (2 * (count p - i - 1)) back 2 omega
+          ∙ ap (λ n. span p n 2) source)
+
+  small_count : count p < 65536
+  small_count = omega (formed.directory, formed.room)
+
+  count_now : count q2 ≡ count p - 1
+  count_now = ap (λ l. number l 2 2) e2 ∙ number-pair q1 2 (count p - 1) (omega small_count) (omega m1)
+
+  -- The last two writes, one for the last entry of a page and one for any other.
+  pub remove_steps : (q : List ℕ) → length q ≡ 4096
+      → ((from many : ℕ) → (from + many ≤ 4) ⊎ (8 ≤ from) → span q from many ≡ span q2 from many)
+      → ((heap q ≡ heap q2) × (garbage q ≡ garbage p + size p i)) ⊎ ((count p ≡ 1) × (heap q ≡ 4096) × (garbage q ≡ 0))
+      → Removed p q i × SameHead q p
+  unfolding Free
+  remove_steps q whole same ends =
+      let counts : count q ≡ count p - 1 = same_number q2 q 2 2 2 (same 2 2 (inl omega)) ∙ count_now in
+      let heap_was : heap q2 ≡ heap p = same_number p q2 4 4 2 (still 4 2 (inr (inl (omega, omega)))) in
+      (record {
+        whole = whole;
+        prefix = same_number p q 1 1 1 (same 1 1 (inl omega) ∙ still 1 1 (inl omega));
+        counts = omega (counts, below);
+        heaps = elim ends [
+          | inl more ↦ inl (more.0 ∙ heap_was, more.1)
+          | inr last ↦ inr (last.1, last.2, omega (counts, last.0))
+        ];
+        bytes = λ from many over. same from many (inr (omega (over, formed.directory))) ∙ still from many (inr (inr over));
+        before = λ j lt. same_number p q (40 + 2 * j) (40 + 2 * j) 2
+          (same (40 + 2 * j) 2 (inr omega) ∙ still (40 + 2 * j) 2 (inr (inl (omega, omega))));
+        after = λ j from_i lt. same_number q2 q (40 + 2 * j) (40 + 2 * j) 2 (same (40 + 2 * j) 2 (inr omega))
+          ∙ closed j from_i (omega (lt, counts));
+      }, (same 0 2 (inl omega) ∙ still 0 2 (inl omega), same 8 32 (inr omega) ∙ still 8 32 (inr (inl (omega, omega)))))
+
+-- The writes that make a page empty.
+mod _ (z p1 p2 p3 p4 : List ℕ) (kind_is skip_is id : ℕ) (e0 : z ≡ replicate 4096 0) (small : kind_is < 256)
+    (short : skip_is ≤ 5) (few : id < 2 ^ 64)
+    (e1 : p1 ≡ splice z 0 [ kind_is ]) (e2 : p2 ≡ splice p1 1 [ skip_is ]) (e3 : p3 ≡ splice p2 4 (pair 4096))
+    (e4 : p4 ≡ splice p3 24 (digits 8 id)) where
+
+  z0 : length z ≡ 4096
+  z0 = ap length e0 ∙ length-replicate 4096 0
+  z1 : length p1 ≡ 4096
+  z1 = keeps z p1 0 [ kind_is ] e1 z0 omega
+  z2 : length p2 ≡ 4096
+  z2 = keeps p1 p2 1 [ skip_is ] e2 z1 omega
+  z3 : length p3 ≡ 4096
+  z3 = keeps p2 p3 4 (pair 4096) e3 z2 omega
+  z4 : length p4 ≡ 4096
+  z4 = keeps p3 p4 24 (digits 8 id) e4 z3 omega
+
+  empty : (from many : ℕ) → from + many ≤ 4096 → number z from many ≡ 0
+  empty from many fits = ap (λ l. number l from many) e0 ∙ number-zeros 4096 from many fits
+
+  untouched : (from many : ℕ) → (((2 ≤ from) × (from + many ≤ 4)) ⊎ ((6 ≤ from) × (from + many ≤ 24)))
+      → from + many ≤ 4096 → number p4 from many ≡ 0
+  untouched from many it fits =
+      same_number z p4 from from many
+        (outside p3 p4 24 (digits 8 id) from many e4 (omega z3) (elim it [ inl a ↦ inl omega | inr a ↦ inl omega ])
+          ∙ outside p2 p3 4 (pair 4096) from many e3 (omega z2) (elim it [ inl a ↦ inl omega | inr a ↦ inr omega ])
+          ∙ outside p1 p2 1 [ skip_is ] from many e2 (omega z1) (elim it [ inl a ↦ inr omega | inr a ↦ inr omega ])
+          ∙ outside z p1 0 [ kind_is ] from many e1 (omega z0) (elim it [ inl a ↦ inr omega | inr a ↦ inr omega ]))
+        ∙ empty from many fits
+
+  pub init_steps : Formed p4 × (entries p4 ≡ []) × (kind p4 ≡ kind_is % 128) × (skip p4 ≡ skip_is)
+      × (number p4 24 8 ≡ id) × (number p4 8 8 ≡ 0) × (number p4 16 8 ≡ 0)
+  unfolding entries
+  init_steps =
+      let counts : count p4 ≡ 0 = untouched 2 2 (inl (omega, omega)) omega in
+      let heaps : heap p4 ≡ 4096 =
+            same_number p3 p4 4 4 2 (outside p3 p4 24 (digits 8 id) 4 2 e4 (omega z3) (inl omega))
+              ∙ ap (λ l. number l 4 2) e3 ∙ number-pair p2 4 4096 omega (omega z2) in
+      let garbages : garbage p4 ≡ 0 = untouched 6 2 (inr (omega, omega)) omega in
+      let skips : skip p4 ≡ skip_is =
+            same_number p2 p4 1 1 1 (outside p3 p4 24 (digits 8 id) 1 1 e4 (omega z3) (inl omega)
+              ∙ outside p2 p3 4 (pair 4096) 1 1 e3 (omega z2) (inl omega))
+              ∙ ap (λ l. number l 1 1) e2 ∙ number-byte p1 1 skip_is (omega z1) in
+      let first : number p4 0 1 ≡ kind_is =
+            same_number p1 p4 0 0 1 (outside p3 p4 24 (digits 8 id) 0 1 e4 (omega z3) (inl omega)
+              ∙ outside p2 p3 4 (pair 4096) 0 1 e3 (omega z2) (inl omega)
+              ∙ outside p1 p2 1 [ skip_is ] 0 1 e2 (omega z1) (inl omega))
+              ∙ ap (λ l. number l 0 1) e1 ∙ number-byte z 0 kind_is omega in
+      let ids : number p4 24 8 ≡ id = ap (λ l. number l 24 8) e4 ∙ number-digits p3 24 id few (omega z3) in
+      let nothing : table (count p4) (entry p4) ≡ [] = ap (λ n. table n (entry p4)) counts in
+      (record {
+        whole = z4;
+        prefix = omega (skips, short);
+        directory = omega (counts, heaps);
+        room = omega heaps;
+        above = λ j lt. absurd (omega (lt, counts));
+        inside = λ j lt. absurd (omega (lt, counts));
+        apart = λ a b lt _ _. absurd (omega (lt, counts));
+        counted = omega (counts, heaps, garbages, ap weight nothing);
+      }, nothing, ap (λ n. n % 128) first, skips, ids, untouched 8 8 (inr (omega, omega)) omega,
+        untouched 16 8 (inr (omega, omega)) omega)

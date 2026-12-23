@@ -1,0 +1,137 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, has_some
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from Rattle.page.crate.proofs.Bytes use Small, length-span, small-span
+from Rattle.page.specs use less, little, number, span
+from native.Bool use eqb, ltb
+from native.Nat use add-mul-mod_self_left, div-add-mod, mod-eq_of_lt, mod-lt, mul-le-mul_left, pow-add
+from native.List use drop, drop-drop, drop_of_length-le, get_elem?, length, take, take-append-drop
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The bytes of a number that was read are the bytes that were there.
+pub digits-little : (bytes : List ℕ) (count : ℕ) → Small bytes → length bytes ≡ count
+    → little_endian count (little bytes) ≡ bytes
+digits-little [] zero _ _ = refl
+digits-little [] (suc count) _ long = absurd omega
+digits-little (x ∷ bytes) zero _ long = absurd omega
+digits-little (x ∷ bytes) (suc count) small long =
+    let byte : x < 256 = small 0 x refl in
+    let low : (x + 256 * little bytes) % 256 ≡ x = omega in
+    let high : (x + 256 * little bytes) / 256 ≡ little bytes = omega in
+    let rest : little_endian count (little bytes) ≡ bytes =
+          digits-little bytes count (λ i y is. small (suc i) y is) omega in
+    ap (λ b. b ∷ little_endian count ((x + 256 * little bytes) / 256)) low
+      ∙ ap (λ n. x ∷ little_endian count n) high ∙ ap (λ l. x ∷ l) rest
+
+less-heads : (x y : ℕ) (a b : List ℕ) → x < y → less (x ∷ a) (y ∷ b) ≡ true
+less-heads x y a b under = grind
+
+less-tails : (x : ℕ) (a b : List ℕ) → less (x ∷ a) (x ∷ b) ≡ less a b
+less-tails x a b = grind
+
+mod_parts : (p k : ℕ) → 0 < p → k % (p * 256) ≡ k % p + p * (k / p % 256)
+mod_parts p k some_part =
+    let quotient = k / p in
+    let digit = quotient % 256 in
+    let one : p * quotient + k % p ≡ k = div-add-mod k p in
+    let two : 256 * (quotient / 256) + digit ≡ quotient = div-add-mod quotient 256 in
+    let low : k % p < p = mod-lt k some_part in
+    let short : digit < 256 = omega in
+    let most : p * digit ≤ p * 255 = mul-le-mul_left p omega in
+    let under : k % p + p * digit < p * 256 = omega in
+    let whole : k ≡ (k % p + p * digit) + p * 256 * (quotient / 256) = omega (one, ap (λ n. p * n) two) in
+    ap (λ n. n % (p * 256)) whole ∙ add-mul-mod_self_left (k % p + p * digit) (p * 256) (quotient / 256) ∙ mod-eq_of_lt under
+
+power_next : (count : ℕ) → 2 ^ (8 * suc count) ≡ 2 ^ (8 * count) * 256
+power_next count =
+    let sum : 8 * suc count ≡ 8 * count + 8 = omega in
+    ap (λ n. 2 ^ n) sum ∙ pow-add 2 (8 * count) 8
+
+by_heads : (p m n x y : ℕ) (a b : List ℕ) → 0 < p → m % p + p * x < n % p + p * y
+    → (m % p < n % p → less a b ≡ true) → less (x ∷ a) (y ∷ b) ≡ true
+by_heads p m n x y a b some_part under rest =
+    let cases : (x < y) ⊎ (x ≡ y) ⊎ (y < x) = omega in
+    elim cases [
+      | inl lt ↦ less-heads x y a b lt
+      | inr (inl same) ↦
+          let lower : m % p < n % p = omega (under, ap (λ n. p * n) same) in
+          grind only (rest lower, less-tails x a b, same)
+      | inr (inr gt) ↦
+          let more : p * suc y ≤ p * x = mul-le-mul_left p gt in
+          absurd (omega (more, mod-lt n some_part, under))
+    ]
+
+-- Words read with the high byte first compare as their bytes do.
+pub less-words : (count m n : ℕ) → m % 2 ^ (8 * count) < n % 2 ^ (8 * count)
+    → less (big_endian count m) (big_endian count n) ≡ true
+less-words zero m n under = absurd omega
+less-words (suc count) m n under =
+    let some_part : 0 < 2 ^ (8 * count) = omega in
+    let split = λ (k : ℕ). ap (λ q. k % q) (power_next count) ∙ mod_parts (2 ^ (8 * count)) k some_part in
+    by_heads (2 ^ (8 * count)) m n (m / 2 ^ (8 * count) % 256) (n / 2 ^ (8 * count) % 256)
+      (big_endian count m) (big_endian count n) some_part (omega (under, split m, split n)) (less-words count m n)
+
+pub less-append : (a b s t : List ℕ) → length a ≡ length b → less a b ≡ true → less (a ++ s) (b ++ t) ≡ true
+less-append [] [] s t _ under = absurd grind
+less-append [] (y ∷ b) s t long _ = absurd omega
+less-append (x ∷ a) [] s t long _ = absurd omega
+less-append (x ∷ a) (y ∷ b) s t long under = grind (less-append a b s t omega)
+
+pub less-common : (a s t : List ℕ) → less (a ++ s) (a ++ t) ≡ less s t
+less-common [] s t = refl
+less-common (x ∷ a) s t = less-tails x (a ++ s) (a ++ t) ∙ less-common a s t
+
+pub read_back : (l : List ℕ) (i m : ℕ) → Small l → i + 8 ≤ length l
+    → big_endian 8 m ≡ little_endian 8 (number l i 8) → big_endian 8 m ≡ span l i 8
+unfolding number
+read_back l i m small fits is =
+    is ∙ digits-little (span l i 8) 8 (small-span l i 8 small) (length-span l i 8 fits)
+
+pub cut_at : (l : List ℕ) (i : ℕ) → drop i l ≡ span l i 8 ++ drop (i + 8) l
+unfolding span
+cut_at l i = sym (take-append-drop 8 (drop i l)) ∙ ap (λ t. take 8 (drop i l) ++ t) (drop-drop 8 i l)
+
+pub words-apart : (l r : List ℕ) (i j m n : ℕ) → big_endian 8 m ≡ span l i 8 → big_endian 8 n ≡ span r j 8
+    → m < 2 ^ 64 → n < 2 ^ 64 → m < n → less (drop i l) (drop j r) ≡ true
+words-apart l r i j m n one two small small' under =
+    let words : less (big_endian 8 m) (big_endian 8 n) ≡ true =
+          less-words 8 m n (let a : m % 2 ^ 64 ≡ m = omega in let b : n % 2 ^ 64 ≡ n = omega in omega (a, b, under)) in
+    let spans : less (span l i 8) (span r j 8) ≡ true = ap (less (span l i 8)) (sym two) ∙ ap (λ a. less a (big_endian 8 n)) (sym one) ∙ words in
+    let long : length (span l i 8) ≡ length (span r j 8) = ap length (sym one) ∙ ap length two in
+    ap (less (drop i l)) (cut_at r j) ∙ ap (λ a. less a (span r j 8 ++ drop (j + 8) r)) (cut_at l i)
+      ∙ less-append (span l i 8) (span r j 8) (drop (i + 8) l) (drop (j + 8) r) long spans
+
+pub words-same : (l r : List ℕ) (i m n : ℕ) → big_endian 8 m ≡ span l i 8 → big_endian 8 n ≡ span r i 8
+    → m ≡ n → less (drop i l) (drop i r) ≡ less (drop (i + 8) l) (drop (i + 8) r)
+words-same l r i m n one two same =
+    let spans : span r i 8 ≡ span l i 8 = sym two ∙ ap (big_endian 8) (sym same) ∙ one in
+    ap (less (drop i l)) (cut_at r i ∙ ap (λ a. a ++ drop (i + 8) r) spans)
+      ∙ ap (λ a. less a (span l i 8 ++ drop (i + 8) r)) (cut_at l i)
+      ∙ less-common (span l i 8) (drop (i + 8) l) (drop (i + 8) r)
+
+pub bytes-apart : (l r : List ℕ) (i : ℕ) {x y : ℕ} → get_elem? l i ≡ some x → get_elem? r i ≡ some y → x < y
+    → less (drop i l) (drop i r) ≡ true
+bytes-apart l r i {x} {y} one two under =
+    ap (less (drop i l)) (drop_next r i two) ∙ ap (λ a. less a (y ∷ drop (i + 1) r)) (drop_next l i one)
+      ∙ less-heads x y (drop (i + 1) l) (drop (i + 1) r) under
+
+pub bytes-same : (l r : List ℕ) (i : ℕ) {x y : ℕ} → get_elem? l i ≡ some x → get_elem? r i ≡ some y → x ≡ y
+    → less (drop i l) (drop i r) ≡ less (drop (i + 1) l) (drop (i + 1) r)
+bytes-same l r i {x} {y} one two same =
+    ap (less (drop i l)) (drop_next r i two ∙ ap (λ a. a ∷ drop (i + 1) r) (sym same))
+      ∙ ap (λ a. less a (x ∷ drop (i + 1) r)) (drop_next l i one)
+      ∙ less-tails x (drop (i + 1) l) (drop (i + 1) r)
+
+-- What is left once one list has run out.
+pub less-ended : (l r : List ℕ) (i : ℕ) → length l ≤ i → length r ≤ i → less (drop i l) (drop i r) ≡ false
+less-ended l r i one two =
+    ap (less (drop i l)) (drop_of_length-le r two)
+
+pub less-longer : (l r : List ℕ) (i : ℕ) → length l ≤ i → i < length r → less (drop i l) (drop i r) ≡ true
+less-longer l r i one two = 
+    let first = has_some r i two in
+    ap (λ a. less a (drop i r)) (drop_of_length-le l one) ∙ ap (less []) (drop_next r i first.1)

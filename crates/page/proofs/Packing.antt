@@ -1,0 +1,246 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.page.crate.proofs.Bytes use length-span, number-pair, span-span, span-whole
+from Rattle.page.crate.proofs.Changes use keeps
+from Rattle.page.crate.proofs.Layout use at_entries, entry_lengths, outside, same_number
+from Rattle.page.crate.proofs.Tables use length-table, same_table, weight-least, weight-rest, weight-take
+from Rattle.page.specs use
+    Entry, Formed, SameHead, count, entries, entry, garbage, heap, key, key_length, number, pair, size, skip, span,
+    splice, start, table, value, value_length, weight
+from native.List use length, length-take_of_le, take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- An entry is the same wherever its bytes are.
+pub moved_entry : (p q : List ℕ) (i j : ℕ) → key_length q ≡ key_length p
+    → span q (start q j) (size p i) ≡ span p (start p i) (size p i)
+    → (entry q j ≡ entry p i) × (size q j ≡ size p i)
+moved_entry p q i j keys bytes =
+    let k = key_length p in
+    let s = start p i in
+    let t = start q j in
+    let all = size p i in
+    let part = λ (from many : ℕ) (fits : from + many ≤ all).
+          sym (span-span q t all from many fits) ∙ ap (λ l. span l from many) bytes ∙ span-span p s all from many fits in
+    let none : t + 0 ≡ t = omega in
+    let none' : s + 0 ≡ s = omega in
+    let one : key q j ≡ key p i =
+          ap (span q t) keys ∙ ap (λ n. span q n k) (sym none) ∙ part 0 k omega ∙ ap (λ n. span p n k) none' in
+    let long : value_length q j ≡ value_length p i =
+          ap (λ n. number q (t + n) 2) keys ∙ same_number p q (t + k) (s + k) 2 (part k 2 omega) in
+    let there : t + (k + 2) ≡ t + k + 2 = omega in
+    let there' : s + (k + 2) ≡ s + k + 2 = omega in
+    let two : value q j ≡ value p i =
+          ap (λ n. span q (t + n + 2) (value_length q j)) keys ∙ ap (span q (t + k + 2)) long
+            ∙ ap (λ n. span q n (value_length p i)) (sym there) ∙ part (k + 2) (value_length p i) omega
+            ∙ ap (λ n. span p n (value_length p i)) there' in
+    (ap (λ x. (x, value q j)) one ∙ ap (λ x. (key p i, x)) two, omega (keys, long))
+
+-- The first `i` entries of `p` lie packed in `q` from `h` on, and `q` has the header of `p`.
+pub record Packed (p q : List ℕ) (i h : ℕ) : Type 0 where
+  pub whole : length q ≡ 4096
+  pub header : (from many : ℕ) → from + many ≤ 40 → span q from many ≡ span p from many
+  pub within : i ≤ count p
+  pub sum : h + weight (take i (entries p)) ≡ 4096 + 2 * i
+  pub above : (j : ℕ) → j < i → h ≤ start q j
+  pub inside : (j : ℕ) → j < i → start q j + size p j ≤ 4096
+  pub apart : (a b : ℕ) → a < i → b < i → a ≢ b
+      → (start q a + size p a ≤ start q b) ⊎ (start q b + size p b ≤ start q a)
+  pub bytes : (j : ℕ) → j < i → span q (start q j) (size p j) ≡ span p (start p j) (size p j)
+
+pub packed-start : (p : List ℕ) → Formed p → Packed p p 0 4096
+packed-start p formed = record {
+    whole = formed.whole;
+    header = λ from many _. refl;
+    within = omega;
+    sum = refl;
+    above = λ j below. absurd omega;
+    inside = λ j below. absurd omega;
+    apart = λ a b below _ _. absurd omega;
+    bytes = λ j below. absurd omega;
+  }
+
+length-entries : (p : List ℕ) → length (entries p) ≡ count p
+unfolding entries
+length-entries p = length-table (count p) (entry p)
+
+pub packed-room : (p q : List ℕ) (i h : ℕ) → Formed p → Packed p q i h → i < count p
+    → 40 + 2 * count p + size p i ≤ h
+packed-room p q i h formed packed below =
+    let lengths = entry_lengths p i formed below in
+    let next = weight-take i (entry p i) (entries p) (at_entries p i below) in
+    let long = length-entries p in
+    let rest = weight-rest (suc i) (entries p) (omega (long, below)) in
+    omega (lengths, next, rest, long, packed.sum, formed.counted, formed.directory)
+
+mod _ (p q q1 q2 : List ℕ) (i h h' : ℕ) (formed : Formed p) (packed : Packed p q i h) (below : i < count p)
+    (heap_is : h ≡ h' + size p i) (e1 : q1 ≡ splice q h' (span p (start p i) (size p i)))
+    (e2 : q2 ≡ splice q1 (40 + 2 * i) (pair h')) where
+
+  moved : List ℕ
+  moved = span p (start p i) (size p i)
+
+  long_moved : length moved ≡ size p i
+  unfolding moved
+  long_moved = length-span p (start p i) (size p i) (omega (formed.inside i below, formed.whole))
+
+  is1 : q1 ≡ splice q h' moved
+  unfolding moved
+  is1 = e1
+
+  room : 40 + 2 * count p ≤ h'
+  room = omega (packed-room p q i h formed packed below, heap_is)
+
+  most : h ≤ 4096
+  most =
+      let long : length (take i (entries p)) ≡ i = length-take_of_le i (entries p) (omega (length-entries p, below)) in
+      omega (packed.sum, weight-least (take i (entries p)), long)
+
+  n1 : length q1 ≡ 4096
+  n1 = keeps q q1 h' moved is1 packed.whole (omega (long_moved, heap_is, most))
+  n2 : length q2 ≡ 4096
+  n2 = keeps q1 q2 (40 + 2 * i) (pair h') e2 n1 (omega (below, room, heap_is, most))
+
+  Far : ℕ → ℕ → Type 0
+  Far from many = (from + many ≤ 40 + 2 * i) ⊎ (h ≤ from)
+
+  rest : (from many : ℕ) → Far from many → span q2 from many ≡ span q from many
+  unfolding Far
+  rest from many (inl low) =
+      outside q1 q2 (40 + 2 * i) (pair h') from many e2 (omega (n1, below, room, heap_is, most)) (inl low)
+        ∙ outside q q1 h' moved from many is1 (omega (packed.whole, heap_is, most)) (inl (omega (low, below, room)))
+  rest from many (inr high) =
+      outside q1 q2 (40 + 2 * i) (pair h') from many e2 (omega (n1, below, room, heap_is, most)) (inr (omega (high, below, room, heap_is)))
+        ∙ outside q q1 h' moved from many is1 (omega (packed.whole, heap_is, most)) (inr (omega (high, long_moved, heap_is)))
+
+  start_now : start q2 i ≡ h'
+  start_now = ap (λ l. number l (40 + 2 * i) 2) e2
+      ∙ number-pair q1 (40 + 2 * i) h' (omega (heap_is, most)) (omega (n1, below, room, heap_is, most))
+
+  start_was : (j : ℕ) → j < i → start q2 j ≡ start q j
+  unfolding Far
+  start_was j lt = same_number q q2 (40 + 2 * j) (40 + 2 * j) 2 (rest (40 + 2 * j) 2 (inl omega))
+
+  bytes_now : span q2 (start q2 i) (size p i) ≡ span p (start p i) (size p i)
+  unfolding moved
+  bytes_now = ap (λ n. span q2 n (size p i)) start_now
+      ∙ outside q1 q2 (40 + 2 * i) (pair h') h' (size p i) e2 (omega (n1, below, room, heap_is, most)) (inr (omega (below, room)))
+      ∙ ap (λ l. span l h' (size p i)) e1
+      ∙ span-whole q h' (span p (start p i) (size p i)) (size p i) (sym long_moved) (omega (packed.whole, heap_is, most))
+
+  bytes_was : (j : ℕ) → j < i → span q2 (start q2 j) (size p j) ≡ span p (start p j) (size p j)
+  unfolding Far
+  bytes_was j lt = ap (λ n. span q2 n (size p j)) (start_was j lt)
+      ∙ rest (start q j) (size p j) (inr (packed.above j lt)) ∙ packed.bytes j lt
+
+  one_or_other : (j : ℕ) → j < suc i → (j < i) ⊎ (j ≡ i)
+  one_or_other j lt = omega
+
+  apart_next : (a b : ℕ) → (a < i) ⊎ (a ≡ i) → (b < i) ⊎ (b ≡ i) → a ≢ b
+      → (start q2 a + size p a ≤ start q2 b) ⊎ (start q2 b + size p b ≤ start q2 a)
+  apart_next a b (inl one) (inl two) differ = elim (packed.apart a b one two differ) [
+    | inl under ↦ inl (omega (under, start_was a one, start_was b two))
+    | inr over ↦ inr (omega (over, start_was a one, start_was b two))
+  ]
+  apart_next a b (inl one) (inr two) _ =
+      inr (omega (ap (start q2) two, ap (size p) two, start_now, start_was a one, packed.above a one, heap_is))
+  apart_next a b (inr one) (inl two) _ =
+      inl (omega (ap (start q2) one, ap (size p) one, start_now, start_was b two, packed.above b two, heap_is))
+  apart_next a b (inr one) (inr two) differ = absurd (differ (one ∙ sym two))
+
+  pub packed-next : Packed p q2 (suc i) h'
+  unfolding Far
+  packed-next = record {
+      whole = n2;
+      header = λ from many under. rest from many (inl (omega under)) ∙ packed.header from many under;
+      within = below;
+      sum =
+        (let lengths = entry_lengths p i formed below in
+        let next = weight-take i (entry p i) (entries p) (at_entries p i below) in
+        omega (lengths, next, packed.sum, heap_is));
+      above = λ j lt. elim (one_or_other j lt) [
+        | inl old ↦ omega (start_was j old, packed.above j old, heap_is)
+        | inr new ↦ omega (ap (start q2) new, start_now)
+      ];
+      inside = λ j lt. elim (one_or_other j lt) [
+        | inl old ↦ omega (start_was j old, packed.inside j old)
+        | inr new ↦ omega (ap (start q2) new, ap (size p) new, start_now, heap_is, most)
+      ];
+      apart = λ a b a_lt b_lt. apart_next a b (one_or_other a a_lt) (one_or_other b b_lt);
+      bytes = λ j lt. elim (one_or_other j lt) [
+        | inl old ↦ bytes_was j old
+        | inr new ↦ ap (λ n. span q2 (start q2 n) (size p n)) new ∙ bytes_now
+            ∙ ap (λ n. span p (start p n) (size p n)) (sym new)
+      ];
+    }
+
+mod _ (p q q1 q2 : List ℕ) (h : ℕ) (formed : Formed p) (packed : Packed p q (count p) h) (small : h ≤ 4096)
+    (e1 : q1 ≡ splice q 4 (pair h)) (e2 : q2 ≡ splice q1 6 (pair 0)) where
+
+  k1 : length q1 ≡ 4096
+  k1 = keeps q q1 4 (pair h) e1 packed.whole omega
+  k2 : length q2 ≡ 4096
+  k2 = keeps q1 q2 6 (pair 0) e2 k1 omega
+
+  away : (from many : ℕ) → (from + many ≤ 4) ⊎ (8 ≤ from) → span q2 from many ≡ span q from many
+  away from many (inl low) = outside q1 q2 6 (pair 0) from many e2 (omega k1) (inl omega)
+      ∙ outside q q1 4 (pair h) from many e1 (omega packed.whole) (inl low)
+  away from many (inr high) = outside q1 q2 6 (pair 0) from many e2 (omega k1) (inr high)
+      ∙ outside q q1 4 (pair h) from many e1 (omega packed.whole) (inr omega)
+
+  heap_now : heap q2 ≡ h
+  heap_now = same_number q1 q2 4 4 2 (outside q1 q2 6 (pair 0) 4 2 e2 (omega k1) (inl omega))
+      ∙ ap (λ l. number l 4 2) e1 ∙ number-pair q 4 h omega (omega packed.whole)
+
+  garbage_now : garbage q2 ≡ 0
+  garbage_now = ap (λ l. number l 6 2) e2 ∙ number-pair q1 6 0 omega (omega k1)
+
+  counts : count q2 ≡ count p
+  counts = same_number p q2 2 2 2 (away 2 2 (inl omega) ∙ packed.header 2 2 omega)
+
+  skips : skip q2 ≡ skip p
+  skips = same_number p q2 1 1 1 (away 1 1 (inl omega) ∙ packed.header 1 1 omega)
+
+  starts : (j : ℕ) → start q2 j ≡ start q j
+  starts j = same_number q q2 (40 + 2 * j) (40 + 2 * j) 2 (away (40 + 2 * j) 2 (inr omega))
+
+  all_of_it : h + weight (entries p) ≡ 4096 + 2 * count p
+  all_of_it = ap (λ l. h + weight l) (sym (take_all (entries p) (count p) (length-entries p))) ∙ packed.sum
+    where
+      take_all : (l : List Entry) (n : ℕ) → length l ≡ n → take n l ≡ l
+      take_all l n long = take_of_length-le l (omega long)
+
+  same : (j : ℕ) → j < count p → (entry q2 j ≡ entry p j) × (size q2 j ≡ size p j)
+  same j below = moved_entry p q2 j j (ap (λ n. 32 - n) skips)
+      (ap (λ n. span q2 n (size p j)) (starts j)
+        ∙ away (start q j) (size p j) (inr (omega (packed.above j below, all_of_it, formed.counted, formed.directory)))
+        ∙ packed.bytes j below)
+
+  same_entries : entries q2 ≡ entries p
+  unfolding entries
+  same_entries = ap (λ n. table n (entry q2)) counts
+      ∙ same_table (count p) (entry q2) (entry p) (λ j below. (same j below).0)
+
+  pub packed-end : Formed q2 × (entries q2 ≡ entries p) × (garbage q2 ≡ 0) × (count q2 ≡ count p) × SameHead q2 p
+  packed-end =
+      (record {
+        whole = k2;
+        prefix = omega (skips, formed.prefix);
+        directory = omega (counts, heap_now, all_of_it, formed.counted, formed.directory);
+        room = omega (heap_now, small);
+        above = λ j lt. (let r : j < count p = omega (lt, counts) in omega (heap_now, starts j, packed.above j r));
+        inside = λ j lt. (let r : j < count p = omega (lt, counts) in omega (starts j, (same j r).1, packed.inside j r));
+        apart = λ a b a_lt b_lt differ.
+          (let a_in : a < count p = omega (a_lt, counts) in
+          let b_in : b < count p = omega (b_lt, counts) in
+          elim (packed.apart a b a_in b_in differ) [
+            | inl under ↦ inl (omega (under, starts a, starts b, (same a a_in).1))
+            | inr over ↦ inr (omega (over, starts a, starts b, (same b b_in).1))
+          ]);
+        counted = omega (heap_now, garbage_now, counts, ap weight same_entries, all_of_it);
+      }, same_entries, garbage_now, counts,
+        (away 0 2 (inl omega) ∙ packed.header 0 2 omega, away_header))
+    where
+      away_header : span q2 8 32 ≡ span p 8 32
+      away_header = away 8 32 (inr omega) ∙ packed.header 8 32 omega

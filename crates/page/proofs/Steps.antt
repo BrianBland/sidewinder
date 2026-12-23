@@ -1,0 +1,224 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.crate.proofs.Bytes use length-span, number-pair, span-span
+from Rattle.page.crate.proofs.Changes use copied, insert_steps, keeps, remove_steps
+from Rattle.page.crate.proofs.Layout use
+    at_entries, entry_lengths, inserted-entries, inserted-formed, outside, removed-entries, removed-formed,
+    replaced-entries, replaced-formed, same_number
+from Rattle.page.crate.proofs.Packing use Packed, packed-end, packed-next, packed-room
+from Rattle.page.crate.proofs.Places use many_entries
+from Rattle.page.crate.proofs.Tables use removed_inserted, weight-insert, weight-set
+from Rattle.page.specs use
+    Entry, Fits, Formed, Refits, SameHead, count, entries, entry, garbage, heap, insert_at, key, key_length, number,
+    pair, remove_at, size, skip, span, splice, start, value, value_length, weight
+from native.List use drop, get_elem?, length, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub cut : (x : ℕ) → x < 65536 → pair (x % 2 ^ 16) ≡ pair x
+cut x small = let same : x % 2 ^ 16 ≡ x = omega small in ap pair same
+
+pub same_skip : (p q : List ℕ) → SameHead q p → skip q ≡ skip p
+same_skip p q head =
+    same_number p q 1 1 1 (sym (span-span q 0 2 1 1 omega) ∙ ap (λ l. span l 1 1) head.0 ∙ span-span p 0 2 1 1 omega)
+
+pub same_keys : (p q : List ℕ) → SameHead q p → key_length q ≡ key_length p
+same_keys p q head = ap (λ n. 32 - n) (same_skip p q head)
+
+pub weight_bound : (p : List ℕ) → Formed p → weight (entries p) ≤ 4056
+weight_bound p formed = omega (formed.counted, formed.directory)
+
+mod _ (p m w1 w2 w3 w4 w5 w6 w7 : List ℕ) (i h kl lv c f t : ℕ) (k v : List ℕ) (formed : Formed p) (now : Formed m)
+    (same : entries m ≡ entries p) (counts : count m ≡ count p) (head : SameHead m p) (fits : i ≤ c)
+    (kl_is : kl ≡ key_length p) (long : length k ≡ kl) (lv_is : lv ≡ length v) (c_is : c ≡ count p)
+    (room : kl + 2 + lv + 2 + weight (entries p) ≤ 4056)
+    (place : (garbage m ≡ 0) ⊎ (40 + 2 * (c + 1) + (kl + 2 + lv) ≤ heap m)) (h_is : h + (kl + 2 + lv) ≡ heap m)
+    (f_is : f ≡ 40 + 2 * i) (t_is : t ≡ 40 + 2 * c) (e1 : w1 ≡ splice m h k)
+    (e2 : w2 ≡ splice w1 (h + kl) (pair (lv % 2 ^ 16))) (e3 : w3 ≡ splice w2 (h + kl + 2) v)
+    (e4 : w4 ≡ take (f + 2) w3 ++ (take (t - f) (drop f w3) ++ drop (f + 2 + (t - f)) w3))
+    (e5 : w5 ≡ splice w4 f (pair (h % 2 ^ 16))) (e6 : w6 ≡ splice w5 4 (pair (h % 2 ^ 16)))
+    (e7 : w7 ≡ splice w6 2 (pair ((c + 1) % 2 ^ 16))) where
+
+  enough : 40 + 2 * suc (count m) ≤ h
+  enough = elim place [
+      | inl none ↦ omega (none, now.counted, ap weight same, room, h_is, counts)
+      | inr some_ ↦ omega (some_, h_is, counts, c_is)
+    ]
+
+  top : h + (length k + 2 + length v) ≡ heap m
+  top = omega (h_is, long, lv_is)
+
+  few : count m < 100000 × h ≤ 4096 × length v ≤ 4096
+  few = (omega (now.directory, now.room), omega (top, now.room), omega (top, now.room))
+
+  s1 : length w1 ≡ 4096
+  s1 = keeps m w1 h k e1 now.whole (omega (top, now.room))
+  n2 : w2 ≡ splice w1 (h + length k) (pair (length v))
+  n2 = e2 ∙ ap (λ n. splice w1 (h + n) (pair (lv % 2 ^ 16))) (sym long)
+      ∙ ap (splice w1 (h + length k)) (cut lv (omega (few.2, lv_is)) ∙ ap pair lv_is)
+  s2 : length w2 ≡ 4096
+  s2 = keeps w1 w2 (h + length k) (pair (length v)) n2 s1 (omega (top, now.room))
+  n3 : w3 ≡ splice w2 (h + length k + 2) v
+  n3 = e3 ∙ ap (λ n. splice w2 (h + n + 2) v) (sym long)
+  s3 : length w3 ≡ 4096
+  s3 = keeps w2 w3 (h + length k + 2) v n3 s2 (omega (top, now.room))
+  n4 : w4 ≡ splice w3 (40 + 2 * i + 2) (span w3 (40 + 2 * i) (2 * (count m - i)))
+  n4 = e4 ∙ copied w3 f t (f + 2) (2 * (count m - i)) (omega (f_is, t_is, counts, c_is, fits))
+        (omega (s3, f_is, counts, c_is, fits, enough, few.1))
+      ∙ ap (λ n. splice w3 (n + 2) (span w3 n (2 * (count m - i)))) f_is
+  n5 : w5 ≡ splice w4 (40 + 2 * i) (pair h)
+  n5 = e5 ∙ ap (λ n. splice w4 n (pair (h % 2 ^ 16))) f_is ∙ ap (splice w4 (40 + 2 * i)) (cut h (omega few.1))
+  n6 : w6 ≡ splice w5 4 (pair h)
+  n6 = e6 ∙ ap (splice w5 4) (cut h (omega few.1))
+  n7 : w7 ≡ splice w6 2 (pair (suc (count m)))
+  n7 = e7 ∙ ap (splice w6 2) (cut (c + 1) (omega (now.directory, now.room, counts, c_is))
+        ∙ ap pair (let one : c + 1 ≡ suc (count m) = omega (counts, c_is) in one))
+
+  key_fits : length k ≡ key_length m
+  key_fits = long ∙ kl_is ∙ sym (same_keys p m head)
+
+  pub insert_all : Fits p i k v × Formed w7 × (entries w7 ≡ insert_at i (k, v) (entries p)) × SameHead w7 p
+  insert_all =
+      let within : i ≤ count m = omega (fits, counts, c_is) in
+      let (done, heads) = insert_steps m w1 w2 w3 w4 w5 w6 w7 i h k v now within key_fits top enough e1 n2 n3 n4 n5 n6 n7 in
+      let heap_now : 40 + 2 * suc (count m) ≤ heap w7 = omega (enough, done.heaps, top) in
+      ((omega (fits, c_is), long ∙ kl_is, omega (weight-insert i (k, v) (entries p), long, lv_is, room)),
+        inserted-formed m w7 i k v now done within key_fits heap_now,
+        inserted-entries m w7 i k v now done within key_fits heap_now ∙ ap (insert_at i (k, v)) same,
+        (heads.0 ∙ head.0, heads.1 ∙ head.1))
+
+pub insert_refused : (p : List ℕ) (i kl lv c free : ℕ) (k v : List ℕ) → kl ≡ key_length p → lv ≡ length v → c ≡ count p
+    → free + weight (entries p) ≡ 4056
+    → (length k ≢ kl) ⊎ (c < i) ⊎ (free < kl + 2 + lv + 2) → ¬ (Fits p i k v)
+insert_refused p i kl lv c free k v kl_is lv_is c_is spare why fits =
+    elim why [
+      | inl long ↦ long (fits.1 ∙ sym kl_is)
+      | inr (inl past) ↦ omega (past, c_is, fits.0)
+      | inr (inr full) ↦ omega (full, spare, fits.2, weight-insert i (k, v) (entries p), fits.1, kl_is, lv_is)
+    ]
+
+mod _ (p w1 w2 q : List ℕ) (i c f t freed : ℕ) (formed : Formed p) (below : i < count p) (c_is : c ≡ count p)
+    (f_is : f ≡ 40 + 2 * (i + 1)) (t_is : t ≡ 40 + 2 * c) (freed_is : freed ≡ size p i)
+    (e1 : w1 ≡ take (f - 2) p ++ (take (t - f) (drop f p) ++ drop (f - 2 + (t - f)) p))
+    (e2 : w2 ≡ splice w1 2 (pair ((c - 1) % 2 ^ 16))) where
+
+  to_is : f - 2 ≡ 40 + 2 * i
+  to_is = omega f_is
+  from_is : f ≡ 40 + 2 * i + 2
+  from_is = omega f_is
+
+  gap : List ℕ
+  gap = span p (40 + 2 * i + 2) (2 * (count p - i - 1))
+
+  m1 : w1 ≡ splice p (40 + 2 * i) (span p (40 + 2 * i + 2) (2 * (count p - i - 1)))
+  m1 = e1 ∙ copied p f t (f - 2) (2 * (count p - i - 1)) (omega (f_is, t_is, c_is, below))
+        (omega (f_is, below, formed.whole, formed.directory, formed.room))
+      ∙ ap (λ n. splice p n (span p f (2 * (count p - i - 1)))) to_is
+      ∙ ap (λ n. splice p (40 + 2 * i) (span p n (2 * (count p - i - 1)))) from_is
+  m2 : w2 ≡ splice w1 2 (pair (count p - 1))
+  m2 = e2 ∙ ap (splice w1 2) (cut (c - 1) (omega (c_is, formed.directory, formed.room)) ∙ ap (λ n. pair (n - 1)) c_is)
+
+  l1 : length w1 ≡ 4096
+  l1 = keeps p w1 (40 + 2 * i) (span p (40 + 2 * i + 2) (2 * (count p - i - 1))) m1 formed.whole
+        (omega (length-span p (40 + 2 * i + 2) (2 * (count p - i - 1))
+          (omega (formed.whole, formed.directory, formed.room, below)), formed.directory, formed.room, below))
+  l2 : length w2 ≡ 4096
+  l2 = keeps w1 w2 2 (pair (count p - 1)) m2 l1 omega
+
+  waste : garbage w2 ≡ garbage p
+  waste = same_number p w2 6 6 2
+      (outside w1 w2 2 (pair (count p - 1)) 6 2 m2 (omega l1) (inr omega)
+        ∙ outside p w1 (40 + 2 * i) (span p (40 + 2 * i + 2) (2 * (count p - i - 1))) 6 2 m1
+            (omega (formed.whole, formed.directory, formed.room, below)) (inl omega))
+
+  Result : Type 0
+  Result = Formed q × (entries q ≡ remove_at i (entries p)) × SameHead q p
+
+  finish : length q ≡ 4096
+      → ((from many : ℕ) → (from + many ≤ 4) ⊎ (8 ≤ from) → span q from many ≡ span w2 from many)
+      → ((heap q ≡ heap w2) × (garbage q ≡ garbage p + size p i)) ⊎ ((count p ≡ 1) × (heap q ≡ 4096) × (garbage q ≡ 0))
+      → Result
+  unfolding Result
+  finish whole same ends =
+      let (done, heads) = remove_steps p w1 w2 i formed below m1 m2 q whole same ends in
+      (removed-formed p q i formed done below, removed-entries p q i formed done below, heads)
+
+  pub remove_last : (w3 : List ℕ) → c ≡ 1 → w3 ≡ splice w2 4 (pair 4096) → q ≡ splice w3 6 (pair 0)
+      → Formed q × (entries q ≡ remove_at i (entries p)) × SameHead q p
+  unfolding Result
+  remove_last w3 one e3 e4 =
+      let l3 : length w3 ≡ 4096 = keeps w2 w3 4 (pair 4096) e3 l2 omega in
+      finish (keeps w3 q 6 (pair 0) e4 l3 omega)
+        (λ from many away. outside w3 q 6 (pair 0) from many e4 (omega l3) (elim away [ inl a ↦ inl omega | inr a ↦ inr omega ])
+          ∙ outside w2 w3 4 (pair 4096) from many e3 (omega l2) (elim away [ inl a ↦ inl omega | inr a ↦ inr omega ]))
+        (inr (sym c_is ∙ one,
+          same_number w3 q 4 4 2 (outside w3 q 6 (pair 0) 4 2 e4 (omega l3) (inl omega))
+            ∙ ap (λ l. number l 4 2) e3 ∙ number-pair w2 4 4096 omega (omega l2),
+          ap (λ l. number l 6 2) e4 ∙ number-pair w3 6 0 omega (omega l3)))
+
+  pub remove_other : (g : ℕ) → g ≡ number w2 6 2 + freed → q ≡ splice w2 6 (pair (g % 2 ^ 16))
+      → Formed q × (entries q ≡ remove_at i (entries p)) × SameHead q p
+  unfolding Result
+  remove_other g g_is e3 =
+      let small : g < 65536 =
+            omega (g_is, waste, freed_is, formed.counted, formed.directory, formed.room, formed.inside i below) in
+      let e4 : q ≡ splice w2 6 (pair g) = e3 ∙ ap (splice w2 6) (cut g small) in
+      finish (keeps w2 q 6 (pair g) e4 l2 omega)
+        (λ from many away. outside w2 q 6 (pair g) from many e4 (omega l2) (elim away [ inl a ↦ inl omega | inr a ↦ inr omega ]))
+        (inl (same_number w2 q 4 4 2 (outside w2 q 6 (pair g) 4 2 e4 (omega l2) (inl omega)),
+          ap (λ l. number l 6 2) e4 ∙ number-pair w2 6 g small (omega l2) ∙ omega (g_is, waste, freed_is)))
+
+length-remove : (i : ℕ) (l : List Entry) → i < length l → suc (length (remove_at i l)) ≡ length l
+length-remove i [] fits = absurd omega
+length-remove zero (x ∷ l) fits = refl
+length-remove (suc i) (x ∷ l) fits = ap suc (length-remove i l omega)
+
+mod _ (p : List ℕ) (i kl at old lv : ℕ) (v : List ℕ) (formed : Formed p) (below : i < count p) (kl_is : kl ≡ key_length p)
+    (at_is : at ≡ start p i) (old_is : old ≡ number p (at + kl) 2) (lv_is : lv ≡ length v) where
+
+  was : old ≡ value_length p i
+  was = old_is ∙ ap (λ n. number p (n + kl) 2) at_is ∙ ap (λ n. number p (start p i + n) 2) kl_is
+
+  new_weight : weight (set (entries p) i (key p i, v)) + old ≡ weight (entries p) + lv
+  new_weight = omega (weight-set i (entry p i) (key p i, v) (entries p) (at_entries p i below), entry_lengths p i formed below,
+    was, lv_is)
+
+  pub replace_same : (q : List ℕ) → old ≡ lv → q ≡ splice p (at + kl + 2) v
+      → Refits p i v × Formed q × (entries q ≡ set (entries p) i (key p i, v)) × SameHead q p
+  replace_same q same e =
+      let long : length v ≡ value_length p i = sym lv_is ∙ sym same ∙ was in
+      let is : q ≡ splice p (start p i + key_length p + 2) v =
+            e ∙ ap (λ n. splice p (n + kl + 2) v) at_is ∙ ap (λ n. splice p (start p i + n + 2) v) kl_is in
+      let far : 40 ≤ start p i = omega (formed.directory, formed.above i below) in
+      let room : start p i + key_length p + 2 ≤ length p = omega (formed.whole, formed.inside i below) in
+      (omega (new_weight, same, weight_bound p formed), replaced-formed p q i v formed below long is,
+        replaced-entries p q i v formed below long is,
+        (outside p q (start p i + key_length p + 2) v 0 2 is room (inl (omega far)),
+         outside p q (start p i + key_length p + 2) v 8 32 is room (inl (omega far))))
+
+  pub replace_refused : (free : ℕ) → free + weight (entries p) ≡ 4056 → free + old < lv → ¬ (Refits p i v)
+  replace_refused free spare full fits = omega (spare, full, fits, new_weight)
+
+  pub replace_other : (r k : List ℕ) (free : ℕ) → free + weight (entries p) ≡ 4056 → lv ≤ free + old → k ≡ key p i
+      → entries r ≡ remove_at i (entries p) → SameHead r p
+      → Refits p i v × Fits r i k v × (insert_at i (k, v) (entries r) ≡ set (entries p) i (key p i, v))
+  replace_other r k free spare room k_is gone head =
+      let all : insert_at i (k, v) (entries r) ≡ set (entries p) i (key p i, v) =
+            ap (insert_at i (k, v)) gone ∙ ap (λ x. insert_at i (x, v) (remove_at i (entries p))) k_is
+              ∙ removed_inserted i (entry p i) (key p i, v) (entries p) (at_entries p i below) in
+      let light : Refits p i v = omega (new_weight, spare, room) in
+      let left : i ≤ length (remove_at i (entries p)) =
+            omega (length-remove i (entries p) (omega (many_entries p, below)), many_entries p, below) in
+      (light,
+        (omega (left, ap length gone, many_entries r),
+         ap length k_is ∙ (entry_lengths p i formed below).0 ∙ sym (same_keys p r head), omega (ap weight all, light)),
+        all)
+
+pub sized : (p c : List ℕ) (i at kl vl : ℕ) → c ≡ p → kl ≡ key_length p → at ≡ number c (40 + 2 * i) 2
+    → vl ≡ number c (at + kl) 2 → (at ≡ start p i) × (kl + 2 + vl ≡ size p i)
+sized p c i at kl vl same kl_is at_is vl_is =
+    let one : at ≡ start p i = at_is ∙ ap (λ l. number l (40 + 2 * i) 2) same in
+    let two : vl ≡ value_length p i = vl_is ∙ ap (λ l. number l (at + kl) 2) same
+          ∙ ap (λ n. number p (n + kl) 2) one ∙ ap (λ n. number p (start p i + n) 2) kl_is in
+    (one, omega (two, kl_is))

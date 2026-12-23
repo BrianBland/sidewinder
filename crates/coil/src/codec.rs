@@ -1,6 +1,8 @@
+pub use ::page::bytes::{compare, get_u16, get_u64, key32, put_u16, put_u64};
+pub use ::page::leaf::PAGE_SIZE;
+pub use ::page::sum::{checksum, wide_sum};
 use u256::{U256, short_be};
 
-pub const PAGE_SIZE: usize = 4096;
 pub const ACCOUNT_MAX: usize = 117;
 pub const LOCATOR_NONE: u8 = 0;
 pub const LOCATOR_SMALL: u8 = 1;
@@ -43,16 +45,6 @@ impl Locator {
     }
 }
 
-pub fn get_u16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-pub fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
-    let encoded = value.to_le_bytes();
-    bytes[at] = encoded[0];
-    bytes[at + 1] = encoded[1];
-}
-
 pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
@@ -66,25 +58,6 @@ pub fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     }
 }
 
-pub fn get_u64(bytes: &[u8], at: usize) -> u64 {
-    let mut value = 0u64;
-    let mut i = 8;
-    while i > 0 {
-        i -= 1;
-        value = (value << 8) | bytes[at + i] as u64;
-    }
-    value
-}
-
-pub fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
-    let encoded = value.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        bytes[at + i] = encoded[i];
-        i += 1;
-    }
-}
-
 pub fn push_u32(out: &mut Vec<u8>, value: u32) {
     let encoded = value.to_le_bytes();
     out.extend_from_slice(encoded.as_slice());
@@ -93,100 +66,6 @@ pub fn push_u32(out: &mut Vec<u8>, value: u32) {
 pub fn push_u64(out: &mut Vec<u8>, value: u64) {
     let encoded = value.to_le_bytes();
     out.extend_from_slice(encoded.as_slice());
-}
-
-pub fn compare(left: &[u8], right: &[u8]) -> i32 {
-    let shared = if left.len() < right.len() { left.len() } else { right.len() };
-    let mut i = 0;
-    while shared - i >= 8 {
-        let (from, to) = (get_u64(left, i).swap_bytes(), get_u64(right, i).swap_bytes());
-        if from != to {
-            return if from < to { -1 } else { 1 };
-        }
-        i += 8;
-    }
-    while i < shared {
-        if left[i] != right[i] {
-            return if left[i] < right[i] { -1 } else { 1 };
-        }
-        i += 1;
-    }
-    if left.len() == right.len() {
-        0
-    } else if left.len() < right.len() {
-        -1
-    } else {
-        1
-    }
-}
-
-pub fn key32(bytes: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes[0..32]);
-    key
-}
-
-fn mix(state: u64, word: u64) -> u64 {
-    let stirred = (state ^ word).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    stirred.rotate_left(29) ^ (stirred >> 31)
-}
-
-pub fn checksum(bytes: &[u8]) -> u64 {
-    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
-    let mut at = 0usize;
-    while at + 8 <= bytes.len() {
-        state = mix(state, get_u64(bytes, at));
-        at += 8;
-    }
-    let mut tail = 0u64;
-    let mut shift = 0u32;
-    while at < bytes.len() {
-        tail |= (bytes[at] as u64) << shift;
-        shift += 8;
-        at += 1;
-    }
-    state = mix(state, tail);
-    mix(state, 0xc4ce_b9fe_1a85_ec53)
-}
-
-const WIDE_KEYS: [u64; 8] = [
-    0x1cad_21f7_2c81_017c,
-    0xdb97_9083_e96d_d4de,
-    0x7e43_4b1c_d9f8_e7c9,
-    0xa4c6_3b0e_8f2d_5175,
-    0x58ef_9a6c_31b0_d4e2,
-    0x2d1e_c7f3_6a95_0b88,
-    0xf06b_a25d_9c47_e013,
-    0x93d7_1e8a_4cb6_f259,
-];
-
-pub fn wide_sum(bytes: &[u8]) -> u64 {
-    let mut lanes = WIDE_KEYS;
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
-        let mut words = [0u64; 8];
-        for lane in 0..8 {
-            words[lane] = u64::from_le_bytes(block[lane * 8..lane * 8 + 8].try_into().unwrap());
-        }
-        let mut swapped = [0u64; 8];
-        for lane in 0..8 {
-            swapped[lane] = words[lane ^ 1];
-        }
-        for lane in 0..8 {
-            let keyed = words[lane] ^ WIDE_KEYS[lane];
-            lanes[lane] = lanes[lane].wrapping_add((keyed & 0xffff_ffff).wrapping_mul(keyed >> 32)).wrapping_add(swapped[lane]);
-        }
-    }
-    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
-    for lane in lanes {
-        state = mix(state, lane);
-    }
-    for piece in blocks.remainder().chunks(8) {
-        let mut word = [0u8; 8];
-        word[..piece.len()].copy_from_slice(piece);
-        state = mix(state, u64::from_le_bytes(word));
-    }
-    mix(state, 0xc4ce_b9fe_1a85_ec53)
 }
 
 fn trimmed_start(bytes: &[u8]) -> usize {

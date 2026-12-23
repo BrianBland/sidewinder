@@ -65,7 +65,7 @@ flowchart TD
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
 | chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
 | execution | `evm`, `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
-| state | `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
+| state | `page` (a page of the store as a sorted map), `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
 | consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet` |
@@ -84,7 +84,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 74 of the 81 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 75 of the 82 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+pub fn get_u16(bytes: &[u8], at: usize) -> u16
+    ensures fits { at + 2 ≤ length bytes.now }
+    ensures value { result ≡ specs.number bytes.now at 2 }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < at + 2 }
+{
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+pub fn put_u16(bytes: &mut [u8], at: usize, value: u16)
+    ensures fits { at + 2 ≤ length bytes.old }
+    ensures value { bytes.new ≡ specs.splice bytes.old at (specs.pair value) }
+    total_if { ⊤ }
+    panics_only_if { length bytes.old < at + 2 }
+{
+    let encoded = value.to_le_bytes();
+    bytes[at] = encoded[0];
+    bytes[at + 1] = encoded[1];
+}
+
+pub fn get_u64(bytes: &[u8], at: usize) -> u64
+    ensures fits { at + 8 ≤ length bytes.now }
+    ensures value { result ≡ specs.number bytes.now at 8 }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < at + 8 }
+{
+    let mut value = 0u64;
+    let mut i = 8;
+    while i > 0 {
+        i -= 1;
+        value = (value << 8) | bytes[at + i] as u64;
+    }
+    value
+}
+
+pub fn put_u64(bytes: &mut [u8], at: usize, value: u64)
+    ensures fits { at + 8 ≤ length bytes.old }
+    ensures value { bytes.new ≡ specs.splice bytes.old at (specs.digits 8 value) }
+    total_if { ⊤ }
+    panics_only_if { length bytes.old < at + 8 }
+{
+    let encoded = value.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        bytes[at + i] = encoded[i];
+        i += 1;
+    }
+}
+
+pub fn write(bytes: &mut [u8], at: usize, piece: &[u8])
+    ensures fits { at + length piece.now ≤ length bytes.old }
+    ensures value { bytes.new ≡ specs.splice bytes.old at piece.now }
+    total_if { ⊤ }
+    panics_only_if { length bytes.old < at + length piece.now }
+{
+    bytes[at..at + piece.len()].copy_from_slice(piece);
+}
+
+pub fn compare(left: &[u8], right: &[u8]) -> i32
+    ensures {
+        (result ≡ (pos 0 -ℤ pos 1) × specs.less left.now right.now ≡ true)
+        ⊎ (result ≡ pos 0 × left.now ≡ right.now)
+        ⊎ (result ≡ pos 1 × specs.less right.now left.now ≡ true)
+    }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let shared = if left.len() < right.len() { left.len() } else { right.len() };
+    let mut i = 0;
+    while shared - i >= 8 {
+        let (from, to) = (get_u64(left, i).swap_bytes(), get_u64(right, i).swap_bytes());
+        if from != to {
+            return if from < to { -1 } else { 1 };
+        }
+        i += 8;
+    }
+    'tail: while i < shared {
+        if left[i] != right[i] {
+            return if left[i] < right[i] { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if left.len() == right.len() {
+        0
+    } else if left.len() < right.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+pub fn key32(bytes: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.span bytes.now 0 32 }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < 32 }
+{
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes[0..32]);
+    key
+}

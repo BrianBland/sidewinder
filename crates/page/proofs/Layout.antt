@@ -1,0 +1,373 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.page.crate.proofs.Bytes use length-span, length-splice, span-after, span-before, span-whole
+from Rattle.page.crate.proofs.Tables use
+    at_table, changed_table, inserted_table, removed_table, same_table, weight-insert, weight-remove, weight-set
+from Rattle.page.specs use
+    Entry, Formed, count, entries, entry, garbage, heap, insert_at, key, key_length, little, number, remove_at,
+    size, skip, span, splice, start, table, value, value_length, weight
+from native.List use get_elem?, length, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is written over `piece` leaves the rest alone.
+pub outside : (b c : List ℕ) (at : ℕ) (piece : List ℕ) (from many : ℕ) → c ≡ splice b at piece → at ≤ length b
+    → (from + many ≤ at) ⊎ (at + length piece ≤ from) → span c from many ≡ span b from many
+outside b c at piece from many is fits (inl before) = ap (λ l. span l from many) is ∙ span-before b at piece from many before fits
+outside b c at piece from many is fits (inr after) = ap (λ l. span l from many) is ∙ span-after b at piece from many after fits
+
+pub same_number : (b c : List ℕ) (from to many : ℕ) → span c from many ≡ span b to many
+    → number c from many ≡ number b to many
+unfolding number
+same_number b c from to many is = ap little is
+
+pub no_entries : (p : List ℕ) → count p ≡ 0 → weight (entries p) ≡ 0
+unfolding entries
+no_entries p none = ap (λ n. weight (table n (entry p))) none
+
+-- An entry is the same in another page, or in another place of the directory, if it starts at the same byte and
+-- all bytes from `least` on are the same.
+pub same_entry : (p q : List ℕ) (least i j : ℕ) → key_length q ≡ key_length p
+    → ((from many : ℕ) → least ≤ from → span q from many ≡ span p from many)
+    → start q j ≡ start p i → least ≤ start p i → (entry q j ≡ entry p i) × (size q j ≡ size p i)
+same_entry p q least i j keys bytes starts above =
+    let k = key_length p in
+    let s = start p i in
+    let one : key q j ≡ key p i =
+          ap (λ n. span q n (key_length q)) starts ∙ ap (span q s) keys ∙ bytes s k above in
+    let long : value_length q j ≡ value_length p i =
+          ap (λ n. number q (n + key_length q) 2) starts ∙ ap (λ n. number q (s + n) 2) keys
+            ∙ same_number p q (s + k) (s + k) 2 (bytes (s + k) 2 omega) in
+    let two : value q j ≡ value p i =
+          ap (λ n. span q (n + key_length q + 2) (value_length q j)) starts
+            ∙ ap (λ n. span q (s + n + 2) (value_length q j)) keys
+            ∙ ap (span q (s + k + 2)) long ∙ bytes (s + k + 2) (value_length p i) omega in
+    (ap (λ x. (x, value q j)) one ∙ ap (λ x. (key p i, x)) two, omega (keys, long))
+
+pub entry_lengths : (p : List ℕ) (i : ℕ) → Formed p → i < count p
+    → (length (key p i) ≡ key_length p) × (length (value p i) ≡ value_length p i)
+entry_lengths p i formed below =
+    let ends = formed.inside i below in
+    let whole = formed.whole in
+    (length-span p (start p i) (key_length p) omega,
+      length-span p (start p i + key_length p + 2) (value_length p i) omega)
+
+pub at_entries : (p : List ℕ) (i : ℕ) → i < count p → get_elem? (entries p) i ≡ some (entry p i)
+unfolding entries
+at_entries p i below = at_table (count p) (entry p) i below
+
+-- The page after an insertion: a new entry of `need` bytes just below the heap, and its place in the directory.
+pub record Inserted (p q : List ℕ) (i : ℕ) (k v : List ℕ) : Type 0 where
+  pub whole : length q ≡ 4096
+  pub prefix : skip q ≡ skip p
+  pub counts : count q ≡ suc (count p)
+  pub heaps : heap q + (length k + 2 + length v) ≡ heap p
+  pub garbages : garbage q ≡ garbage p
+  pub bytes : (from many : ℕ) → heap p ≤ from → span q from many ≡ span p from many
+  pub before : (j : ℕ) → j < i → start q j ≡ start p j
+  pub here : start q i ≡ heap q
+  pub after : (j : ℕ) → i ≤ j → j < count p → start q (suc j) ≡ start p j
+  pub the_key : span q (heap q) (length k) ≡ k
+  pub the_length : number q (heap q + length k) 2 ≡ length v
+  pub the_value : span q (heap q + length k + 2) (length v) ≡ v
+
+mod _ (p q : List ℕ) (i : ℕ) (k v : List ℕ) (formed : Formed p) (done : Inserted p q i k v)
+    (fits : i ≤ count p) (long : length k ≡ key_length p) (room : 40 + 2 * suc (count p) ≤ heap q) where
+
+  keys : key_length q ≡ key_length p
+  keys = ap (λ n. 32 - n) done.prefix
+
+  old : (j to : ℕ) → j < count p → start q to ≡ start p j → (entry q to ≡ entry p j) × (size q to ≡ size p j)
+  old j to below starts = same_entry p q (heap p) j to keys done.bytes starts (formed.above j below)
+
+  new_entry : (entry q i ≡ (k, v)) × (size q i ≡ length k + 2 + length v)
+  new_entry =
+      let same : key_length q ≡ length k = keys ∙ sym long in
+      let one : key q i ≡ k = ap (λ n. span q n (key_length q)) done.here ∙ ap (span q (heap q)) same ∙ done.the_key in
+      let size_is : value_length q i ≡ length v =
+            ap (λ n. number q (n + key_length q) 2) done.here ∙ ap (λ n. number q (heap q + n) 2) same ∙ done.the_length in
+      let two : value q i ≡ v =
+            ap (λ n. span q (n + key_length q + 2) (value_length q i)) done.here
+              ∙ ap (λ n. span q (heap q + n + 2) (value_length q i)) same
+              ∙ ap (span q (heap q + length k + 2)) size_is ∙ done.the_value in
+      (ap (λ x. (x, value q i)) one ∙ ap (λ x. (k, x)) two, omega (same, size_is))
+
+  pub inserted-entries : entries q ≡ insert_at i (k, v) (entries p)
+  unfolding entries
+  inserted-entries =
+      ap (λ n. table n (entry q)) done.counts
+        ∙ inserted_table (count p) (entry p) (entry q) i (k, v) fits
+            (λ j below. (old j j omega (done.before j below)).0)
+            new_entry.0
+            (λ j from below. (old j (suc j) below (done.after j from below)).0)
+
+  Old : ℕ → ℕ → Type 0
+  Old j was = (was < count p) × (start q j ≡ start p was) × (size q j ≡ size p was)
+      × (((was ≡ j) × (j < i)) ⊎ ((suc was ≡ j) × (i < j)))
+
+  was_old : (j : ℕ) → j < suc (count p) → j ≢ i → (was : ℕ) × Old j was
+  unfolding Old
+  was_old j below other =
+      let cases : (j < i) ⊎ (i < j) = omega in
+      elim cases [
+        | inl lt ↦ (j, (omega, done.before j lt, (old j j omega (done.before j lt)).1, inl (refl, lt)))
+        | inr gt ↦ later j gt below
+      ]
+    where
+      later : (j : ℕ) → i < j → j < suc (count p) → (was : ℕ) × Old j was
+      later zero gt _ = absurd omega
+      later (suc j) gt below =
+          let starts = done.after j omega omega in
+          (j, (omega, starts, (old j (suc j) omega starts).1, inr (refl, gt)))
+
+  Apart : ℕ → ℕ → Type 0
+  Apart a b = (start q a + size q a ≤ start q b) ⊎ (start q b + size q b ≤ start q a)
+
+  new_apart : (a b : ℕ) → a ≡ i → b < suc (count p) → b ≢ i → start q a + size q a ≤ start q b
+  unfolding Old
+  new_apart a b is below other =
+      let it = was_old b below other in
+      omega (ap (start q) is, ap (size q) is, done.here, new_entry.1, done.heaps, it.1.1, formed.above it.0 it.1.0)
+
+  apart_cases : (a b : ℕ) → a < suc (count p) → b < suc (count p) → a ≢ b → (a ≡ i) ⊎ (a ≢ i) → (b ≡ i) ⊎ (b ≢ i)
+      → Apart a b
+  unfolding Old Apart
+  apart_cases a b _ _ differ (inl one) (inl two) = absurd (differ (one ∙ sym two))
+  apart_cases a b _ below _ (inl one) (inr two) = inl (new_apart a b one below two)
+  apart_cases a b below _ _ (inr one) (inl two) = inr (new_apart b a two below one)
+  apart_cases a b a_below b_below differ (inr one) (inr two) =
+      let x = was_old a a_below one in
+      let y = was_old b b_below two in
+      let not_same : x.0 ≢ y.0 = apart_was a b x.0 y.0 differ x.1.3 y.1.3 in
+      elim (formed.apart x.0 y.0 x.1.0 y.1.0 not_same) [
+        | inl under ↦ inl (omega (under, x.1.1, x.1.2, y.1.1, y.1.2))
+        | inr over ↦ inr (omega (over, x.1.1, x.1.2, y.1.1, y.1.2))
+      ]
+    where
+      apart_was : (a b x y : ℕ) → a ≢ b → ((x ≡ a) × (a < i)) ⊎ ((suc x ≡ a) × (i < a))
+          → ((y ≡ b) × (b < i)) ⊎ ((suc y ≡ b) × (i < b)) → x ≢ y
+      apart_was a b x y differ (inl one) (inl two) same = differ (omega (one, two, same))
+      apart_was a b x y differ (inl one) (inr two) same = absurd (omega (one, two, same))
+      apart_was a b x y differ (inr one) (inl two) same = absurd (omega (one, two, same))
+      apart_was a b x y differ (inr one) (inr two) same = differ (omega (one, two, same))
+
+  pub inserted-formed : Formed q
+  unfolding Old Apart
+  inserted-formed = record {
+      whole = done.whole;
+      prefix = omega (done.prefix, formed.prefix);
+      directory = omega (done.counts, room);
+      room = omega (done.heaps, formed.room);
+      above = λ j below. elim (same_or_not j i) [
+        | inl is ↦ omega (ap (start q) is, done.here)
+        | inr other ↦ (let it = was_old j (omega (below, done.counts)) other in
+            omega (it.1.1, formed.above it.0 it.1.0, done.heaps))
+      ];
+      inside = λ j below. elim (same_or_not j i) [
+        | inl is ↦ omega (ap (start q) is, ap (size q) is, done.here, new_entry.1, done.heaps, formed.room)
+        | inr other ↦ (let it = was_old j (omega (below, done.counts)) other in
+            omega (it.1.1, it.1.2, formed.inside it.0 it.1.0))
+      ];
+      apart = λ a b a_below b_below differ.
+        apart_cases a b (omega (a_below, done.counts)) (omega (b_below, done.counts)) differ (same_or_not a i) (same_or_not b i);
+      counted =
+        (let more = weight-insert i (k, v) (entries p) in
+        let total : weight (entries q) ≡ weight (insert_at i (k, v) (entries p)) = ap weight inserted-entries in
+        omega (more, total, formed.counted, done.heaps, done.garbages, done.counts));
+    }
+
+-- The page after a removal: the directory closes the gap, and the entry's bytes stay behind as garbage.
+pub record Removed (p q : List ℕ) (i : ℕ) : Type 0 where
+  pub whole : length q ≡ 4096
+  pub prefix : skip q ≡ skip p
+  pub counts : suc (count q) ≡ count p
+  pub heaps : (heap q ≡ heap p × garbage q ≡ garbage p + size p i)
+      ⊎ (heap q ≡ 4096 × garbage q ≡ 0 × count q ≡ 0)
+  pub bytes : (from many : ℕ) → heap p ≤ from → span q from many ≡ span p from many
+  pub before : (j : ℕ) → j < i → start q j ≡ start p j
+  pub after : (j : ℕ) → i ≤ j → j < count q → start q j ≡ start p (suc j)
+
+mod _ (p q : List ℕ) (i : ℕ) (formed : Formed p) (done : Removed p q i) (below : i < count p) where
+
+  kept_keys : key_length q ≡ key_length p
+  kept_keys = ap (λ n. 32 - n) done.prefix
+
+  Stays : ℕ → ℕ → Type 0
+  Stays j was = (was < count p) × (start q j ≡ start p was) × (entry q j ≡ entry p was) × (size q j ≡ size p was)
+      × (((was ≡ j) × (j < i)) ⊎ ((was ≡ suc j) × (i ≤ j)))
+
+  stays : (j : ℕ) → j < count q → (was : ℕ) × Stays j was
+  unfolding Stays
+  stays j inside =
+      let cases : (j < i) ⊎ (i ≤ j) = omega in
+      elim cases [
+        | inl lt ↦
+            let same = same_entry p q (heap p) j j kept_keys done.bytes (done.before j lt) (formed.above j omega) in
+            (j, (omega, done.before j lt, same.0, same.1, inl (refl, lt)))
+        | inr ge ↦
+            let starts = done.after j ge inside in
+            let fits : suc j < count p = omega (inside, done.counts) in
+            let same = same_entry p q (heap p) (suc j) j kept_keys done.bytes starts (formed.above (suc j) fits) in
+            (suc j, (fits, starts, same.0, same.1, inr (refl, ge)))
+      ]
+
+  pub removed-entries : entries q ≡ remove_at i (entries p)
+  unfolding entries
+  removed-entries =
+      removed_table (count q) (entry p) (entry q) i (omega (done.counts, below))
+        (λ j lt. (same_entry p q (heap p) j j kept_keys done.bytes (done.before j lt) (formed.above j omega)).0)
+        (λ j ge lt. (same_entry p q (heap p) (suc j) j kept_keys done.bytes (done.after j ge lt)
+          (formed.above (suc j) (omega (lt, done.counts)))).0)
+        ∙ ap (λ n. remove_at i (table n (entry p))) done.counts
+
+  pub removed-formed : Formed q
+  unfolding Stays
+  removed-formed = record {
+      whole = done.whole;
+      prefix = omega (done.prefix, formed.prefix);
+      directory = elim done.heaps [
+        | inl same ↦ omega (same.0, done.counts, formed.directory)
+        | inr none ↦ omega (none.0, none.2)
+      ];
+      room = elim done.heaps [ inl same ↦ omega (same.0, formed.room) | inr none ↦ omega none.0 ];
+      above = λ j lt. (let it = stays j lt in elim done.heaps [
+        | inl same ↦ omega (same.0, it.1.1, formed.above it.0 it.1.0)
+        | inr none ↦ absurd (omega (none.2, lt))
+      ]);
+      inside = λ j lt. (let it = stays j lt in omega (it.1.1, it.1.3, formed.inside it.0 it.1.0));
+      apart = λ a b a_below b_below differ.
+        (let x = stays a a_below in
+        let y = stays b b_below in
+        elim (formed.apart x.0 y.0 x.1.0 y.1.0 (apart_were a b x.0 y.0 differ x.1.4 y.1.4)) [
+          | inl under ↦ inl (omega (under, x.1.1, x.1.3, y.1.1, y.1.3))
+          | inr over ↦ inr (omega (over, x.1.1, x.1.3, y.1.1, y.1.3))
+        ]);
+      counted =
+        (let lengths = entry_lengths p i formed below in
+        let less_now = weight-remove i (entry p i) (entries p) (at_entries p i below) in
+        let total : weight (entries q) ≡ weight (remove_at i (entries p)) = ap weight removed-entries in
+        elim done.heaps [
+          | inl same ↦ omega (less_now, total, lengths, formed.counted, same, done.counts)
+          | inr none ↦ omega (none, no_entries q none.2)
+        ]);
+    }
+    where
+      apart_were : (a b x y : ℕ) → a ≢ b → ((x ≡ a) × (a < i)) ⊎ ((x ≡ suc a) × (i ≤ a))
+          → ((y ≡ b) × (b < i)) ⊎ ((y ≡ suc b) × (i ≤ b)) → x ≢ y
+      apart_were a b x y differ (inl one) (inl two) same = differ (omega (one, two, same))
+      apart_were a b x y differ (inl one) (inr two) same = absurd (omega (one, two, same))
+      apart_were a b x y differ (inr one) (inl two) same = absurd (omega (one, two, same))
+      apart_were a b x y differ (inr one) (inr two) same = differ (omega (one, two, same))
+
+-- The page after a value of the same length was written over the old one.
+mod _ (p q : List ℕ) (i : ℕ) (v : List ℕ) (formed : Formed p) (below : i < count p)
+    (long : length v ≡ value_length p i) (is : q ≡ splice p (start p i + key_length p + 2) v) where
+
+  inside_heap : start p i + key_length p + 2 + length v ≤ 4096
+  inside_heap = omega (long, formed.inside i below)
+
+  low : (from many : ℕ) → from + many ≤ heap p → span q from many ≡ span p from many
+  low from many under =
+      outside p q (start p i + key_length p + 2) v from many is (omega (inside_heap, formed.whole))
+        (inl (omega (under, formed.above i below)))
+
+  low_number : (from many : ℕ) → from + many ≤ heap p → number q from many ≡ number p from many
+  low_number from many under = same_number p q from from many (low from many under)
+
+  other_bytes : (j : ℕ) → j < count p → j ≢ i → (from many : ℕ) → start p j ≤ from
+      → from + many ≤ start p j + size p j → span q from many ≡ span p from many
+  other_bytes j inside differ from many above under =
+      outside p q (start p i + key_length p + 2) v from many is (omega (inside_heap, formed.whole))
+        (elim (formed.apart j i inside below differ) [
+          | inl first ↦ inl (omega (first, under))
+          | inr second ↦ inr (omega (second, above, long))
+        ])
+
+  head_number : (from many : ℕ) → from + many ≤ 40 → number q from many ≡ number p from many
+  head_number from many under = low_number from many (omega (under, formed.directory))
+
+  same_start : (j : ℕ) → j < count p → start q j ≡ start p j
+  same_start j inside = low_number (40 + 2 * j) 2 (omega (inside, formed.directory))
+
+  same_keys : key_length q ≡ key_length p
+  same_keys = ap (λ n. 32 - n) (head_number 1 1 omega)
+
+  other_entry : (j : ℕ) → j < count p → j ≢ i → (entry q j ≡ entry p j) × (size q j ≡ size p j)
+  other_entry j inside differ =
+      let k = key_length p in
+      let s = start p j in
+      let starts = same_start j inside in
+      let bytes = other_bytes j inside differ in
+      let one : key q j ≡ key p j =
+            ap (λ n. span q n (key_length q)) starts ∙ ap (span q s) same_keys ∙ bytes s k omega omega in
+      let size_is : value_length q j ≡ value_length p j =
+            ap (λ n. number q (n + key_length q) 2) starts ∙ ap (λ n. number q (s + n) 2) same_keys
+              ∙ same_number p q (s + k) (s + k) 2 (bytes (s + k) 2 omega omega) in
+      let two : value q j ≡ value p j =
+            ap (λ n. span q (n + key_length q + 2) (value_length q j)) starts
+              ∙ ap (λ n. span q (s + n + 2) (value_length q j)) same_keys
+              ∙ ap (span q (s + k + 2)) size_is ∙ bytes (s + k + 2) (value_length p j) omega omega in
+      (ap (λ x. (x, value q j)) one ∙ ap (λ x. (key p j, x)) two, omega (same_keys, size_is))
+
+  this_entry : (entry q i ≡ (key p i, v)) × (size q i ≡ size p i)
+  this_entry =
+      let k = key_length p in
+      let s = start p i in
+      let starts = same_start i below in
+      let fits : s + k + 2 ≤ length p = omega (inside_heap, formed.whole) in
+      let write_at = λ (from many : ℕ) (under : from + many ≤ s + k + 2).
+            outside p q (s + k + 2) v from many is fits (inl under) in
+      let one : key q i ≡ key p i =
+            ap (λ n. span q n (key_length q)) starts ∙ ap (span q s) same_keys ∙ write_at s k omega in
+      let size_is : value_length q i ≡ value_length p i =
+            ap (λ n. number q (n + key_length q) 2) starts ∙ ap (λ n. number q (s + n) 2) same_keys
+              ∙ same_number p q (s + k) (s + k) 2 (write_at (s + k) 2 omega) in
+      let two : value q i ≡ v =
+            ap (λ n. span q (n + key_length q + 2) (value_length q i)) starts
+              ∙ ap (λ n. span q (s + n + 2) (value_length q i)) same_keys
+              ∙ ap (λ l. span l (s + k + 2) (value_length q i)) is
+              ∙ span-whole p (s + k + 2) v (value_length q i) (size_is ∙ sym long) fits in
+      (ap (λ x. (x, value q i)) one ∙ ap (λ x. (key p i, x)) two, omega (same_keys, size_is))
+
+  any_size : (j : ℕ) → j < count p → size q j ≡ size p j
+  any_size j inside = elim (same_or_not j i) [
+    | inl same ↦ ap (size q) same ∙ this_entry.1 ∙ ap (size p) (sym same)
+    | inr differ ↦ (other_entry j inside differ).1
+  ]
+
+  same_counts : count q ≡ count p
+  same_counts = head_number 2 2 omega
+
+  pub replaced-entries : entries q ≡ set (entries p) i (key p i, v)
+  unfolding entries
+  replaced-entries =
+      ap (λ n. table n (entry q)) same_counts
+        ∙ changed_table (count p) (entry p) (entry q) i (key p i, v) below
+            (λ j inside differ. (other_entry j inside differ).0) this_entry.0
+
+  pub replaced-formed : Formed q
+  replaced-formed = record {
+      whole = ap length is ∙ length-splice p (start p i + key_length p + 2) v (omega (inside_heap, formed.whole))
+        ∙ formed.whole;
+      prefix = omega (head_number 1 1 omega, formed.prefix);
+      directory = omega (same_counts, head_number 4 2 omega, formed.directory);
+      room = omega (head_number 4 2 omega, formed.room);
+      above = λ j lt. (let inside : j < count p = omega (lt, same_counts) in
+        omega (same_start j inside, head_number 4 2 omega, formed.above j inside));
+      inside = λ j lt. (let inside : j < count p = omega (lt, same_counts) in
+        omega (same_start j inside, any_size j inside, formed.inside j inside));
+      apart = λ a b a_lt b_lt differ.
+        (let a_in : a < count p = omega (a_lt, same_counts) in
+        let b_in : b < count p = omega (b_lt, same_counts) in
+        elim (formed.apart a b a_in b_in differ) [
+          | inl under ↦ inl (omega (under, same_start a a_in, any_size a a_in, same_start b b_in))
+          | inr over ↦ inr (omega (over, same_start a a_in, same_start b b_in, any_size b b_in))
+        ]);
+      counted =
+        (let lengths = entry_lengths p i formed below in
+        let changed = weight-set i (entry p i) (key p i, v) (entries p) (at_entries p i below) in
+        let total : weight (entries q) ≡ weight (set (entries p) i (key p i, v)) = ap weight replaced-entries in
+        omega (changed, total, lengths, long, formed.counted, same_counts, head_number 4 2 omega, head_number 6 2 omega));
+    }

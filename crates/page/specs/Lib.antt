@@ -1,0 +1,132 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Bytes: `count` of them from `at` on, and the list with `piece` written over it from `at` on.
+unfoldable pub span : List ℕ → ℕ → ℕ → List ℕ
+span bytes at count = take count (drop at bytes)
+
+unfoldable pub splice : List ℕ → ℕ → List ℕ → List ℕ
+splice bytes at piece = take at bytes ++ (piece ++ drop (at + length piece) bytes)
+
+-- Numbers are stored with the low byte first.
+abbrev pub little : List ℕ → ℕ
+little [] = 0
+little (byte ∷ rest) = byte + 256 * little rest
+
+unfoldable pub number : List ℕ → ℕ → ℕ → ℕ
+number bytes at count = little (span bytes at count)
+
+abbrev pub digits : ℕ → ℕ → List ℕ
+digits zero _ = []
+digits (suc many) value = value % 256 ∷ digits many (value / 256)
+
+abbrev pub pair : ℕ → List ℕ
+pair value = digits 2 value
+
+-- The order of keys: the first byte that differs decides, and a proper prefix comes first.
+abbrev pub less : List ℕ → List ℕ → Bool
+less _ [] = false
+less [] (_ ∷ _) = true
+less (x ∷ xs) (y ∷ ys) = ltb x y || (eqb x y && less xs ys)
+
+-- The header, as docs/STORE.md lays it out: kind, skip, count, heap start, garbage, and from byte 8 on
+-- next, lsn, id and checksum. The top bit of the kind says how the page was sealed.
+abbrev pub kind : List ℕ → ℕ
+kind page = number page 0 1 % 128
+
+abbrev pub skip : List ℕ → ℕ
+skip page = number page 1 1
+
+abbrev pub count : List ℕ → ℕ
+count page = number page 2 2
+
+abbrev pub heap : List ℕ → ℕ
+heap page = number page 4 2
+
+abbrev pub garbage : List ℕ → ℕ
+garbage page = number page 6 2
+
+abbrev pub key_length : List ℕ → ℕ
+key_length page = 32 - skip page
+
+-- Entry `i`: the directory says where it starts, and there are its key, the length of its value, and that.
+abbrev pub start : List ℕ → ℕ → ℕ
+start page i = number page (40 + 2 * i) 2
+
+abbrev pub value_length : List ℕ → ℕ → ℕ
+value_length page i = number page (start page i + key_length page) 2
+
+abbrev pub size : List ℕ → ℕ → ℕ
+size page i = key_length page + 2 + value_length page i
+
+abbrev pub key : List ℕ → ℕ → List ℕ
+key page i = span page (start page i) (key_length page)
+
+abbrev pub value : List ℕ → ℕ → List ℕ
+value page i = span page (start page i + key_length page + 2) (value_length page i)
+
+abbrev pub Entry : Type 0
+Entry = List ℕ × List ℕ
+
+abbrev pub entry : List ℕ → ℕ → Entry
+entry page i = (key page i, value page i)
+
+abbrev pub table {ℓ} : {A : Type ℓ} → ℕ → (ℕ → A) → List A
+table zero _ = []
+table (suc n) f = f 0 ∷ table n (λ i. f (suc i))
+
+-- What a page holds.
+unfoldable pub entries : List ℕ → List Entry
+entries page = table (count page) (entry page)
+
+-- The bytes that a list of entries takes, with two for each in the directory.
+abbrev pub weight : List Entry → ℕ
+weight [] = 0
+weight (it ∷ rest) = length it.0 + length it.1 + 4 + weight rest
+
+abbrev pub insert_at {ℓ} : {A : Type ℓ} → ℕ → A → List A → List A
+insert_at i it list = take i list ++ (it ∷ drop i list)
+
+abbrev pub remove_at {ℓ} : {A : Type ℓ} → ℕ → List A → List A
+remove_at i list = take i list ++ drop (suc i) list
+
+abbrev pub Ascending : List Entry → Type 0
+Ascending list = (i j : ℕ) (a b : Entry) → i < j → get_elem? list i ≡ some a → get_elem? list j ≡ some b
+    → less a.0 b.0 ≡ true
+
+-- Whether a key is there, and the index of the first entry whose key isn't smaller.
+abbrev pub seek : List Entry → List ℕ → Bool × ℕ
+seek [] _ = (false, 0)
+seek (it ∷ rest) wanted = cond (less it.0 wanted)
+    ((seek rest wanted).0, suc (seek rest wanted).1)
+    (cond (less wanted it.0) false true, 0)
+
+pub record Formed (page : List ℕ) : Type 0 where
+  pub whole : length page ≡ 4096
+  pub prefix : skip page ≤ 5
+  pub directory : 40 + 2 * count page ≤ heap page
+  pub room : heap page ≤ 4096
+  pub above : (i : ℕ) → i < count page → heap page ≤ start page i
+  pub inside : (i : ℕ) → i < count page → start page i + size page i ≤ 4096
+  pub apart : (i j : ℕ) → i < count page → j < count page → i ≢ j
+      → (start page i + size page i ≤ start page j) ⊎ (start page j + size page j ≤ start page i)
+  pub counted : heap page + garbage page + weight (entries page) ≡ 4096 + 2 * count page
+
+-- Kind, skip, next, lsn, id and checksum: what a change of the entries leaves alone.
+abbrev pub SameHead : List ℕ → List ℕ → Type 0
+SameHead one other = (span one 0 2 ≡ span other 0 2) × (span one 8 32 ≡ span other 8 32)
+
+-- Whether a new entry is accepted: a place in the list, a key of the page's length, and room for it. A page of
+-- 4,096 bytes has 40 for the header.
+abbrev pub Fits : List ℕ → ℕ → List ℕ → List ℕ → Type 0
+Fits page i k v = (i ≤ count page) × (length k ≡ key_length page)
+    × (weight (insert_at i (k, v) (entries page)) ≤ 4056)
+
+abbrev pub Refits : List ℕ → ℕ → List ℕ → Type 0
+Refits page i v = weight (set (entries page) i (key page i, v)) ≤ 4056

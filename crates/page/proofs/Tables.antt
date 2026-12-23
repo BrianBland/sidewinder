@@ -1,0 +1,108 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.page.specs use Entry, insert_at, remove_at, table, weight
+from native.List use drop, get_elem?, length, length-drop, set, take, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub length-table {ℓ} : {A : Type ℓ} (n : ℕ) (f : ℕ → A) → length (table n f) ≡ n
+length-table zero _ = refl
+length-table (suc n) f = ap suc (length-table n (λ i. f (suc i)))
+
+pub at_table {ℓ} : {A : Type ℓ} (n : ℕ) (f : ℕ → A) (i : ℕ) → i < n → get_elem? (table n f) i ≡ some (f i)
+at_table zero _ _ below = absurd omega
+at_table (suc n) f zero _ = refl
+at_table (suc n) f (suc i) below = at_table n (λ i. f (suc i)) i omega
+
+pub same_table {ℓ} : {A : Type ℓ} (n : ℕ) (f g : ℕ → A) → ((i : ℕ) → i < n → f i ≡ g i) → table n f ≡ table n g
+same_table zero _ _ _ = refl
+same_table (suc n) f g same =
+    let rest : table n (λ i. f (suc i)) ≡ table n (λ i. g (suc i)) =
+          same_table n (λ i. f (suc i)) (λ i. g (suc i)) (λ i below. same (suc i) omega) in
+    ap (λ x. x ∷ table n (λ i. f (suc i))) (same 0 omega) ∙ ap (λ l. g 0 ∷ l) rest
+
+pub inserted_table {ℓ} : {A : Type ℓ} (n : ℕ) (f g : ℕ → A) (i : ℕ) (x : A) → i ≤ n
+    → ((j : ℕ) → j < i → g j ≡ f j) → g i ≡ x → ((j : ℕ) → i ≤ j → j < n → g (suc j) ≡ f j)
+    → table (suc n) g ≡ insert_at i x (table n f)
+inserted_table n f g zero x _ _ here after =
+    ap (λ y. y ∷ table n (λ j. g (suc j))) here
+      ∙ ap (λ l. x ∷ l) (same_table n (λ j. g (suc j)) f (λ j below. after j omega below))
+inserted_table zero f g (suc i) x fits _ _ _ = absurd omega
+inserted_table (suc n) f g (suc i) x fits before here after =
+    let rest = inserted_table n (λ j. f (suc j)) (λ j. g (suc j)) i x omega
+          (λ j below. before (suc j) omega) here (λ j from below. after (suc j) omega omega) in
+    ap (λ y. y ∷ table (suc n) (λ j. g (suc j))) (before 0 omega) ∙ ap (λ l. f 0 ∷ l) rest
+
+pub removed_table {ℓ} : {A : Type ℓ} (n : ℕ) (f g : ℕ → A) (i : ℕ) → i ≤ n
+    → ((j : ℕ) → j < i → g j ≡ f j) → ((j : ℕ) → i ≤ j → j < n → g j ≡ f (suc j))
+    → table n g ≡ remove_at i (table (suc n) f)
+removed_table n f g zero _ _ after = same_table n g (λ j. f (suc j)) (λ j below. after j omega below)
+removed_table zero f g (suc i) fits _ _ = absurd omega
+removed_table (suc n) f g (suc i) fits before after =
+    let rest = removed_table n (λ j. f (suc j)) (λ j. g (suc j)) i omega
+          (λ j below. before (suc j) omega) (λ j from below. after (suc j) omega omega) in
+    ap (λ y. y ∷ table n (λ j. g (suc j))) (before 0 omega) ∙ ap (λ l. f 0 ∷ l) rest
+
+pub changed_table {ℓ} : {A : Type ℓ} (n : ℕ) (f g : ℕ → A) (i : ℕ) (x : A) → i < n
+    → ((j : ℕ) → j < n → j ≢ i → g j ≡ f j) → g i ≡ x → table n g ≡ set (table n f) i x
+changed_table zero f g i x below _ _ = absurd omega
+changed_table (suc n) f g zero x below others here =
+    ap (λ y. y ∷ table n (λ j. g (suc j))) here
+      ∙ ap (λ l. x ∷ l) (same_table n (λ j. g (suc j)) (λ j. f (suc j)) (λ j less. others (suc j) omega (λ e. absurd omega)))
+changed_table (suc n) f g (suc i) x below others here =
+    let rest = changed_table n (λ j. f (suc j)) (λ j. g (suc j)) i x omega
+          (λ j less other. others (suc j) omega (λ e. other omega)) here in
+    ap (λ y. y ∷ table n (λ j. g (suc j))) (others 0 omega (λ e. absurd omega)) ∙ ap (λ l. f 0 ∷ l) rest
+
+pub weight-append : (s t : List Entry) → weight (s ++ t) ≡ weight s + weight t
+weight-append [] t = omega
+weight-append (x ∷ s) t = omega (weight-append s t)
+
+pub weight-insert : (i : ℕ) (x : Entry) (l : List Entry)
+    → weight (insert_at i x l) ≡ weight l + (length x.0 + length x.1 + 4)
+weight-insert i x l =
+    let whole : weight (take i l) + weight (drop i l) ≡ weight l =
+          sym (weight-append (take i l) (drop i l)) ∙ ap weight (take-append-drop i l) in
+    omega (weight-append (take i l) (x ∷ drop i l), whole)
+
+pub weight-remove : (i : ℕ) (x : Entry) (l : List Entry) → get_elem? l i ≡ some x
+    → weight (remove_at i l) + (length x.0 + length x.1 + 4) ≡ weight l
+weight-remove i x [] is = absurd grind
+weight-remove zero x (y ∷ l) is = grind
+weight-remove (suc i) x (y ∷ l) is = omega (weight-remove i x l is)
+
+pub weight-set : (i : ℕ) (x y : Entry) (l : List Entry) → get_elem? l i ≡ some x
+    → weight (set l i y) + (length x.0 + length x.1) ≡ weight l + (length y.0 + length y.1)
+weight-set i x y [] is = absurd grind
+weight-set zero x y (z ∷ l) is = grind
+weight-set (suc i) x y (z ∷ l) is = omega (weight-set i x y l is)
+
+pub weight-take : (i : ℕ) (x : Entry) (l : List Entry) → get_elem? l i ≡ some x
+    → weight (take (suc i) l) ≡ weight (take i l) + (length x.0 + length x.1 + 4)
+weight-take i x [] is = absurd grind
+weight-take zero x (y ∷ l) is = grind
+weight-take (suc i) x (y ∷ l) is = omega (weight-take i x l is)
+
+pub weight-part : (i : ℕ) (l : List Entry) → weight (take i l) ≤ weight l
+weight-part i l = 
+    let whole : weight (take i l) + weight (drop i l) ≡ weight l =
+          sym (weight-append (take i l) (drop i l)) ∙ ap weight (take-append-drop i l) in
+    omega whole
+
+pub removed_inserted : (i : ℕ) (x y : Entry) (l : List Entry) → get_elem? l i ≡ some x
+    → insert_at i y (remove_at i l) ≡ set l i y
+removed_inserted i x y [] is = absurd grind
+removed_inserted zero x y (z ∷ l) is = refl
+removed_inserted (suc i) x y (z ∷ l) is = ap (λ t. z ∷ t) (removed_inserted i x y l is)
+
+pub weight-least : (l : List Entry) → 4 * length l ≤ weight l
+weight-least [] = omega
+weight-least (x ∷ l) = omega (weight-least l)
+
+-- What the first `i` entries take, and at least four bytes for each of the others.
+pub weight-rest : (i : ℕ) (l : List Entry) → i ≤ length l → weight (take i l) + 4 * (length l - i) ≤ weight l
+weight-rest i l fits =
+    let whole : weight (take i l) + weight (drop i l) ≡ weight l =
+          sym (weight-append (take i l) (drop i l)) ∙ ap weight (take-append-drop i l) in
+    omega (whole, weight-least (drop i l), length-drop i l)

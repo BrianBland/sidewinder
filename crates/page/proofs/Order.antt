@@ -1,0 +1,86 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.page.specs use Ascending, Entry, less, seek
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub less-itself : (l : List ℕ) → less l l ≡ false
+less-itself [] = refl
+less-itself (x ∷ l) = grind (less-itself l)
+
+pub less-trans : (a b c : List ℕ) → less a b ≡ true → less b c ≡ true → less a c ≡ true
+less-trans a b [] _ two = absurd grind
+less-trans a [] (z ∷ c) one _ = absurd grind
+less-trans [] (y ∷ b) (z ∷ c) _ _ = refl
+less-trans (x ∷ a) (y ∷ b) (z ∷ c) one two = grind (less-trans a b c)
+
+pub less-not_back : (a b : List ℕ) → less a b ≡ true → less b a ≡ false
+less-not_back a [] one = absurd grind
+less-not_back [] (y ∷ b) one = refl
+less-not_back (x ∷ a) (y ∷ b) one = grind (less-not_back a b)
+
+pub neither_less : (a b : List ℕ) → less a b ≡ false → less b a ≡ false → a ≡ b
+neither_less [] [] _ _ = refl
+neither_less [] (y ∷ b) one _ = absurd grind
+neither_less (x ∷ a) [] _ two = absurd grind
+neither_less (x ∷ a) (y ∷ b) one two = grind (neither_less a b)
+
+pub below_head : (e : Entry) (es : List Entry) (i : ℕ) (it : Entry) → Ascending (e ∷ es)
+    → get_elem? es i ≡ some it → less e.0 it.0 ≡ true
+below_head e es i it sorted is = sorted 0 (suc i) e it omega refl is
+
+pub ascending-rest : (e : Entry) (es : List Entry) → Ascending (e ∷ es) → Ascending es
+ascending-rest e es sorted i j a b under one two = sorted (suc i) (suc j) a b omega one two
+
+pub seek-found : (es : List Entry) (wanted : List ℕ) (i : ℕ) (it : Entry) → Ascending es
+    → get_elem? es i ≡ some it → it.0 ≡ wanted → seek es wanted ≡ (true, i)
+seek-found [] wanted i it _ is _ = absurd grind
+seek-found (e ∷ es) wanted zero it sorted is same =
+    let one : e.0 ≡ wanted = grind in
+    grind (less-itself wanted, one)
+seek-found (e ∷ es) wanted (suc i) it sorted is same =
+    let under : less e.0 wanted ≡ true = grind (below_head e es i it sorted is) in
+    let rest : seek es wanted ≡ (true, i) = seek-found es wanted i it (ascending-rest e es sorted) is same in
+    grind only (under, rest)
+
+pub seek-absent : (es : List Entry) (wanted : List ℕ) (i : ℕ) → i ≤ length es
+    → ((j : ℕ) (it : Entry) → j < i → get_elem? es j ≡ some it → less it.0 wanted ≡ true)
+    → ((it : Entry) → get_elem? es i ≡ some it → less wanted it.0 ≡ true)
+    → seek es wanted ≡ (false, i)
+seek-absent [] wanted zero _ _ _ = refl
+seek-absent [] wanted (suc i) fits _ _ = absurd omega
+seek-absent (e ∷ es) wanted zero _ _ above =
+    grind only (above e refl, less-not_back wanted e.0 (above e refl))
+seek-absent (e ∷ es) wanted (suc i) fits under above =
+    let rest : seek es wanted ≡ (false, i) =
+          seek-absent es wanted i omega (λ j it less is. under (suc j) it omega is) above in
+    grind only (under 0 e omega refl, rest)
+
+pub below_all : (es : List Entry) (wanted : List ℕ) (m j : ℕ) (x it : Entry) → Ascending es
+    → get_elem? es m ≡ some x → less x.0 wanted ≡ true → j ≤ m → get_elem? es j ≡ some it → less it.0 wanted ≡ true
+below_all es wanted m j x it sorted is under fits there =
+    let cases : (j < m) ⊎ (j ≡ m) = omega in
+    elim cases [
+      | inl lt ↦ less-trans it.0 x.0 wanted (sorted j m it x lt there is) under
+      | inr same ↦ grind only (there, is, under, same)
+    ]
+
+pub above_all : (es : List Entry) (wanted : List ℕ) (m j : ℕ) (x it : Entry) → Ascending es
+    → get_elem? es m ≡ some x → less wanted x.0 ≡ true → m ≤ j → get_elem? es j ≡ some it → less wanted it.0 ≡ true
+above_all es wanted m j x it sorted is over fits there =
+    let cases : (m < j) ⊎ (j ≡ m) = omega in
+    elim cases [
+      | inl lt ↦ less-trans wanted x.0 it.0 over (sorted m j x it lt is there)
+      | inr same ↦ grind only (there, is, over, same)
+    ]
+
+-- All entries before `low` are smaller than the key, and all from `high` on are larger.
+abbrev pub Smaller : List Entry → List ℕ → ℕ → Type 0
+Smaller es wanted low = (j : ℕ) (it : Entry) → j < low → get_elem? es j ≡ some it → less it.0 wanted ≡ true
+
+abbrev pub Larger : List Entry → List ℕ → ℕ → Type 0
+Larger es wanted high = (j : ℕ) (it : Entry) → high ≤ j → get_elem? es j ≡ some it → less wanted it.0 ≡ true

@@ -1,0 +1,135 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.page.crate.proofs.Bytes use span-span, splice-more, splice-none
+from Rattle.page.crate.proofs.Layout use at_entries
+from Rattle.page.crate.proofs.Order use Larger, Smaller, less-not_back, above_all, below_all, seek-absent, seek-found
+from Rattle.page.crate.proofs.Tables use length-table
+from Rattle.page.crate.proofs.Words use words-apart
+from Rattle.page.specs use
+    Ascending, Entry, Formed, count, entries, entry, key, key_length, less, seek, span, splice, start
+from native.List use drop, drop-take, get_elem?, length, set, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub many_entries : (p : List ℕ) → length (entries p) ≡ count p
+unfolding entries
+many_entries p = length-table (count p) (entry p)
+
+pub within : (es : List Entry) (j : ℕ) (it : Entry) → get_elem? es j ≡ some it → j < length es
+within [] j it is = absurd grind
+within (e ∷ es) zero it is = omega
+within (e ∷ es) (suc j) it is = omega (within es j it is)
+
+pub none_smaller : (es : List Entry) (w : List ℕ) → Smaller es w 0
+none_smaller es w j it below = absurd (omega below)
+
+pub none_larger : (p : List ℕ) (w : List ℕ) → Larger (entries p) w (count p)
+none_larger p w j it from_here is = absurd (omega (from_here, within (entries p) j it is, many_entries p))
+
+pub smaller_past : (p w : List ℕ) (m : ℕ) → Ascending (entries p) → m < count p → less (key p m) w ≡ true
+    → Smaller (entries p) w (suc m)
+smaller_past p w m sorted fits under j it below is =
+    below_all (entries p) w m j (entry p m) it sorted (at_entries p m fits) under (omega below) is
+
+pub larger_from : (p w : List ℕ) (m : ℕ) → Ascending (entries p) → m < count p → less w (key p m) ≡ true
+    → Larger (entries p) w m
+larger_from p w m sorted fits over j it from_m is =
+    above_all (entries p) w m j (entry p m) it sorted (at_entries p m fits) over from_m is
+
+pub found : (p w : List ℕ) (m : ℕ) → Ascending (entries p) → m < count p → key p m ≡ w
+    → seek (entries p) w ≡ (true, m)
+found p w m sorted fits same = seek-found (entries p) w m (entry p m) sorted (at_entries p m fits) same
+
+pub absent : (p w : List ℕ) (m : ℕ) → m ≤ count p → Smaller (entries p) w m → Larger (entries p) w m
+    → seek (entries p) w ≡ (false, m)
+absent p w m fits smaller larger =
+    seek-absent (entries p) w m (omega (fits, many_entries p)) smaller (λ it is. larger m it omega is)
+
+-- What a range of a slice picks.
+pub picked : (b : List ℕ) (from many : ℕ) → drop from (take (from + many) b) ≡ span b from many
+unfolding span
+picked b from many =
+    let same : from + many - from ≡ many = omega in
+    drop-take from (from + many) b ∙ ap (λ n. take n (drop from b)) same
+
+pub picked_first : (b : List ℕ) (many : ℕ) → drop 0 (take many b) ≡ span b 0 many
+unfolding span
+picked_first b many = refl
+
+pub set_one : (b : List ℕ) (at x : ℕ) → at < length b → set b at x ≡ splice b at [ x ]
+unfolding splice
+set_one [] at x fits = absurd omega
+set_one (y ∷ b) zero x fits = refl
+set_one (y ∷ b) (suc at) x fits =
+    let rest : set b at x ≡ take at b ++ (x ∷ drop (at + 1) b) = set_one b at x omega in
+    let same : suc (at + 1) ≡ suc at + 1 = omega in
+    ap (λ t. y ∷ t) rest ∙ ap (λ n. y ∷ (take at b ++ (x ∷ drop n (y ∷ b)))) same
+
+-- The first eight bytes of a key, read as a number, decide unless they are equal.
+pub head_of : (p : List ℕ) (i m : ℕ) → 8 ≤ key_length p → big_endian 8 m ≡ span p (start p i) 8
+    → big_endian 8 m ≡ span (key p i) 0 8
+head_of p i m long is =
+    let same : start p i + 0 ≡ start p i = omega in
+    is ∙ ap (λ n. span p n 8) (sym same) ∙ sym (span-span p (start p i) (key_length p) 0 8 long)
+
+abbrev pub Heads : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Heads p w low below step want =
+    ((s : ℕ) → s < below → less (key p (low + s)) w ≡ true)
+      × (below < step → (m : ℕ) × (m < 2 ^ 64) × (want ≤ m) × (big_endian 8 m ≡ span p (start p (low + below)) 8))
+
+mod _ (p w : List ℕ) (low below step want h : ℕ) (formed : Formed p) (sorted : Ascending (entries p))
+    (fits : low + step < count p) (part : below ≤ step) (so_far : Heads p w low below step want)
+    (is : big_endian 8 h ≡ span p (start p (low + step)) 8) (small : h < 2 ^ 64) (small' : want < 2 ^ 64)
+    (wanted : big_endian 8 want ≡ span w 0 8) where
+
+  long : 8 ≤ key_length p
+  long = omega formed.prefix
+
+  pub level : h < want → below ≡ step
+  level under =
+      let cases : (below ≡ step) ⊎ (below < step) = omega part in
+      elim cases [
+        | inl same ↦ same
+        | inr lt ↦
+            let (m, few, from_want, at) = so_far.1 lt in
+            let back : less (key p (low + step)) (key p (low + below)) ≡ true =
+                  words-apart (key p (low + step)) (key p (low + below)) 0 0 h m (head_of p (low + step) h long is)
+                    (head_of p (low + below) m long at) small few (omega (under, from_want)) in
+            let on : less (key p (low + below)) (key p (low + step)) ≡ true =
+                  sorted (low + below) (low + step) (entry p (low + below)) (entry p (low + step)) (omega lt)
+                    (at_entries p (low + below) (omega (lt, fits))) (at_entries p (low + step) fits) in
+            absurd (grind (less-not_back (key p (low + below)) (key p (low + step)) on, back))
+      ]
+
+  pub heads-less : h < want → Heads p w low (suc below) (suc step) want
+  heads-less under =
+      let same = level under in
+      (λ s lt.
+        let cases : (s < below) ⊎ (s ≡ step) = omega (lt, same) in
+        elim cases [
+          | inl before ↦ so_far.0 s before
+          | inr last ↦ ap (λ n. less (key p (low + n)) w) last
+              ∙ words-apart (key p (low + step)) w 0 0 h want (head_of p (low + step) h long is) wanted small small' under
+        ],
+       λ lt. absurd (omega (lt, same)))
+
+  pub heads-more : want ≤ h → Heads p w low below (suc step) want
+  heads-more over =
+      (so_far.0, λ lt.
+        let cases : (below < step) ⊎ (step ≡ below) = omega lt in
+        elim cases [
+          | inl before ↦ so_far.1 before
+          | inr last ↦ (h, small, over, is ∙ ap (λ n. span p (start p (low + n)) 8) last)
+        ])
+
+-- What the walk starts from: every entry before the first head that isn't smaller.
+pub walk_from : (p w : List ℕ) (low below smaller : ℕ) → Ascending (entries p) → low + below ≤ count p
+    → ((s : ℕ) → s < below → less (key p (low + s)) w ≡ true) → Smaller (entries p) w smaller
+    → (0 < below) ⊎ (low ≤ smaller) → Smaller (entries p) w (low + below)
+walk_from p w low zero smaller sorted fits heads known (inl some_) = absurd omega
+walk_from p w low zero smaller sorted fits heads known (inr before) = λ j it lt is. known j it (omega (lt, before)) is
+walk_from p w low (suc below) smaller sorted fits heads known _ = λ j it lt is.
+    smaller_past p w (low + below) sorted (omega fits) (heads below omega) j it (omega lt) is

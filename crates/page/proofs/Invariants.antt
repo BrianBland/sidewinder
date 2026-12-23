@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.crate.given use bytes-compare-given, bytes-get_u64-given, bytes-put_u64-given, leaf-compact-given, leaf-search-given, leaf-search_near-given
+from Rattle.page.specs use Ascending, Formed, count, digits, entries, key, less, number, span, splice, start
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.page.crate.proofs.Order use Larger, Smaller
+from Rattle.page.crate.proofs.Packing use Packed
+from native.List use drop, get_elem?, length, take
+from std.Bool use false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub bytes-get_u64 {𝓁} : bytes-get_u64-given {𝓁, _}
+bytes-get_u64 = record {
+  loop-i = λ now. (now.i ≤ 8) × ((now.i ≡ 8) ⊎ (now.at + 8 ≤ length now.bytes.now))
+      × (now.value ≡ number now.bytes.now (now.at + now.i) (8 - now.i));
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub bytes-put_u64 {𝓁} : bytes-put_u64-given {𝓁, _}
+bytes-put_u64 = record {
+  loop-i = λ now. (now.i ≤ 8) × ((now.i ≡ 0) ⊎ (now.at + now.i ≤ length now.args.bytes.old))
+      × (now.bytes.old ≡ splice now.args.bytes.old now.at (take now.i (digits 8 now.value)));
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub bytes-compare {𝓁} : bytes-compare-given {𝓁, _}
+bytes-compare = record {
+  loop-shared = λ now. (now.i ≤ now.shared)
+      × (less now.left.now now.right.now ≡ less (drop now.i now.left.now) (drop now.i now.right.now))
+      × (less now.right.now now.left.now ≡ less (drop now.i now.right.now) (drop now.i now.left.now));
+  loop-shared-measure = λ now. now.shared - now.i;
+  tail = λ now. (now.i ≤ now.shared)
+      × (less now.left.now now.right.now ≡ less (drop now.i now.left.now) (drop now.i now.right.now))
+      × (less now.right.now now.left.now ≡ less (drop now.i now.right.now) (drop now.i now.left.now));
+  tail-measure = λ now. now.shared - now.i;
+}
+
+abbrev pub leaf-search {𝓁} : leaf-search-given {𝓁, _}
+leaf-search = record {
+  loop-low = λ now. (now.low ≤ now.high) × (now.high ≤ count now.page.now)
+      × (Formed now.page.now → Ascending (entries now.page.now)
+        → Smaller (entries now.page.now) now.suffix.now now.low × Larger (entries now.page.now) now.suffix.now now.high);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub leaf-search_near {𝓁} : leaf-search_near-given {𝓁, _}
+leaf-search_near = record {
+  glance = λ now. (now.low ≤ now.last) × (now.low < now.larger) × (now.larger ≤ now.entries)
+      × ((now.smaller ≤ now.low) ⊎ (now.low ≡ now.last))
+      × (Formed now.page.now → Ascending (entries now.page.now)
+        → Smaller (entries now.page.now) now.suffix.now now.smaller);
+  glance-measure = λ now. now.larger - now.smaller;
+  heads = λ now. (now.step ≤ 8) × (now.below ≤ now.step)
+      × (Formed now.page.now → Ascending (entries now.page.now)
+        → ((s : ℕ) → s < now.below → less (key now.page.now (now.low + s)) now.suffix.now ≡ true)
+          × (now.below < now.step
+            → (m : ℕ) × (m < 2 ^ 64) × (now.want ≤ m)
+              × (big_endian 8 m ≡ span now.page.now (start now.page.now (now.low + now.below)) 8)));
+  heads-measure = λ now. 8 - now.step;
+  walk = λ now. (now.index ≤ now.entries)
+      × (Formed now.page.now → Ascending (entries now.page.now)
+        → Smaller (entries now.page.now) now.suffix.now now.index);
+  walk-measure = λ now. now.entries - now.index;
+}
+
+abbrev pub leaf-compact {𝓁} : leaf-compact-given {𝓁, _}
+leaf-compact = record {
+  loop-index = λ now. (now.heap ≤ 4096) × (now.index ≤ now.entries)
+      × (Formed now.args.page.old → Packed now.args.page.old now.page.old now.index now.heap);
+  loop-index-measure = λ now. now.entries - now.index;
+}
