@@ -16,7 +16,7 @@ default_rpc = os.environ.get("SW_BASE_RPC", "")
 default_chains = os.environ.get("SW_BASE_CHAINS", "")
 default_compose = os.environ.get("SW_BASE_COMPOSE", "")
 NETWORKS = {"base-mainnet": ("const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"), "base-sepolia": ("const SEPOLIA: ChainConfig", "const DEVNET: ChainConfig")}
-DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg"]
+DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg", "meter"]
 
 
 def deps_of(name):
@@ -68,6 +68,14 @@ def header_rlp(header):
         fields.append(encode(name))
     payload = b"".join(rlp_bytes(field) for field in fields)
     return rlp_length(len(payload), 0xc0) + payload
+
+
+def commit():
+    try:
+        found = subprocess.run(["git", "-C", root, "describe", "--always", "--dirty", "--exclude", "*", "--abbrev=12"], capture_output=True, text=True)
+    except OSError:
+        return "unknown"
+    return found.stdout.strip() or "unknown"
 
 
 def toolchain():
@@ -126,6 +134,7 @@ def build(work, extra=()):
         flags.append("-Cprofile-use=" + plain)
     flags += extra
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    env["SW_BUILD_COMMIT"] = commit()
     r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
     if r.returncode != 0:
         sys.exit("node: driver build failed")
@@ -260,6 +269,7 @@ def arguments():
     parser.add_argument("--engine-reseal-txs", type=int, default=1)
     parser.add_argument("--engine-reseal-budget-us", type=int, default=3000)
     parser.add_argument("--rpc-listen", default="")
+    parser.add_argument("--metrics-listen", "--metrics", default="")
     parser.add_argument("--rpc-workers", type=int, default=4)
     parser.add_argument("--rpc-history", type=int, default=65536)
     parser.add_argument("--rpc-history-mb", type=int, default=1024)
@@ -395,6 +405,8 @@ def plan(args, driver):
         command.extend(["--shadow-pool", str(args.shadow_pool), "--shadow-order", args.shadow_order, "--shadow-warm", str(args.shadow_warm), "--shadow-parallel", str(args.shadow_parallel), "--shadow-budget", str(args.shadow_budget), "--shadow-prespeculate", str(args.shadow_prespeculate), "--shadow-warm-root", str(args.shadow_warm_root), "--shadow-gas-limit", str(args.shadow_gas_limit), "--shadow-late", str(args.shadow_late)])
     if args.warm_workers:
         command.extend(["--warm-workers", str(args.warm_workers)])
+    if args.metrics_listen:
+        command.extend(["--metrics-listen", args.metrics_listen])
     if args.rpc_listen:
         command.extend([
             "--rpc-listen", args.rpc_listen,

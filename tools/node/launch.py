@@ -30,6 +30,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
             --rpc-listen 8545                  answer JSON-RPC on this machine (docs/RPC.md)
+            --metrics 9100                     serve metrics for Prometheus on this machine (docs/METRICS.md)
             --raw                              print the node's own machine-readable lines instead of a status line
             --no-check                         skip the preflight
             --build                            build from source even where a packed binary lies beside this file

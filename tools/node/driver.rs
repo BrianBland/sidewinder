@@ -5,6 +5,7 @@ mod engine;
 mod history;
 mod keeper;
 mod l1;
+mod metrics;
 mod rpc_service;
 
 use std::collections::BTreeMap;
@@ -63,6 +64,7 @@ fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
 fn report_engine() {
     if let Some(engine) = FORGE.get().and_then(forge::Forge::engine) {
         let tally = engine.tally();
+        metrics::compiled(&tally);
         eprintln!("J\tcontracts={}\tfurnished={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}\tswaps={}\tkept={}\twakes={}", tally.contracts, tally.furnished, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000, tally.swaps, tally.kept, tally.wakes);
     }
 }
@@ -946,7 +948,10 @@ fn coil_serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
         };
         let (report, diff, mut overlay) = match executed {
             Ok(done) => done,
-            Err(failure) => return Err(failure_label(failure)),
+            Err(failure) => {
+                metrics::WRONG_BLOCKS.add(1);
+                return Err(failure_label(failure));
+            }
         };
         run.codes = overlay.take_cache();
         let backing = overlay.backing_mut();
@@ -1046,6 +1051,7 @@ fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256, mut undon
     if head.number != target || head.hash != *hash {
         return Err(format!("went back to {} 0x{}, wanted {} 0x{}", head.number, hex(&head.hash), target, hex(hash)));
     }
+    metrics::head(target, run.stamps.get(&target).copied());
     run.warm_sent = target;
     run.warm_head.store(target, std::sync::atomic::Ordering::Release);
     Ok(())
@@ -1846,7 +1852,10 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
             run.par_polled_nanos += source.polled_nanos;
             let (report, diff, stats) = match result {
                 Ok(done) => done,
-                Err(failure) => return Err(failure_label(failure)),
+                Err(failure) => {
+                    metrics::WRONG_BLOCKS.add(1);
+                    return Err(failure_label(failure));
+                }
             };
             run.par_blocks += 1;
             run.par_phases = stats.phase_nanos;
@@ -1872,6 +1881,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         }
     };
     if !report.verified() {
+        metrics::WRONG_BLOCKS.add(1);
         return Ok((report, None));
     }
     coil_commit(run, chain, natives, header, hash, body, senders, &diff, parallel_used, entered, None)?;
@@ -1880,6 +1890,7 @@ fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
 }
 
 fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>) -> Result<(), String> {
+    let prebuilt = sealed.is_some();
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
         let mut out: Vec<u8> = Vec::new();
@@ -1928,7 +1939,9 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                     println!("D\t{}\tparallel\t{}", header.number, line);
                 }
                 run.divergences += 1;
+                metrics::DIVERGENCES.add(1);
                 if !serial_report.verified() {
+                    metrics::WRONG_BLOCKS.add(1);
                     return Err(format!("serial retry after parallel root 0x{} failed verification", hex(&root)));
                 }
                 follow::changes_from_diff(&serial_diff, &mut run.changes);
@@ -1978,6 +1991,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
     run.phase[2] = (now_ns() - began).saturating_sub(run.phase[1]);
     match result {
         Ok(_) => {
+            metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], prebuilt, &run.store.stats());
             run.hashes.insert(header.number, *hash);
             run.stamps.insert(header.number, header.timestamp);
             if header.number > 1100 {
@@ -1998,7 +2012,10 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
             }
             Ok(())
         }
-        Err(follow::CommitError::RootMismatch(root)) => Err(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root))),
+        Err(follow::CommitError::RootMismatch(root)) => {
+            metrics::WRONG_BLOCKS.add(1);
+            Err(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))
+        }
         Err(error) => Err(format!("commit {:?}", error)),
     }
 }
@@ -2086,6 +2103,9 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
                 keeper.refused();
             }
         }
+    }
+    if keeper.proven() != marks {
+        metrics::proven(keeper.proven());
     }
     if let Some(svc) = rpc.filter(|_| keeper.proven() != marks) {
         let (safe, finalized) = keeper.proven();
@@ -2444,6 +2464,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             heads.push((block_hash, final_header.clone()));
         }
         let t3 = now_ns();
+        metrics::committed(&final_header, [t1 - t0, t2 - t1, t3 - t2], false, &store.stats());
         if let Some(svc) = rpc_svc.as_ref() {
             svc.block_running(false);
             svc.commit_block(rpc_service::CommittedBlock {
@@ -2579,6 +2600,7 @@ fn main() {
     let mut engine_port: u16 = 0;
     let mut http_port: u16 = 0;
     let mut rpc_listen = String::new();
+    let mut metrics_listen = String::new();
     let mut rpc_workers: usize = 4;
     let mut rpc_history: usize = 65_536;
     let mut rpc_sequencer = String::new();
@@ -2696,6 +2718,7 @@ fn main() {
             "--engine-port" => engine_port = value().parse().expect("engine port"),
             "--http-port" => http_port = value().parse().expect("http port"),
             "--rpc-listen" => rpc_listen = value(),
+            "--metrics-listen" => metrics_listen = value(),
             "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
             "--rpc-history" => rpc_history = value().parse().expect("rpc history"),
             "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
@@ -2769,6 +2792,9 @@ fn main() {
             idle_timeout_secs: rpc_idle_timeout,
         })
     };
+    if !metrics_listen.is_empty() {
+        metrics::serve(&metrics_listen).expect("metrics");
+    }
     if !replay_chain_path.is_empty() {
         run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
         return;
@@ -2901,6 +2927,7 @@ fn main() {
             }
         }
         run.stamps.insert(anchor_number, config.head_timestamp);
+        metrics::head(anchor_number, Some(config.head_timestamp));
         run.hashes.insert(anchor_number, anchor_hash);
         run.rewind_crash = rewind_crash;
         Some(run)
@@ -3478,6 +3505,7 @@ fn main() {
                             let wall = clnet::reactor::clock().wall_ms;
                             gossip_executed += 1;
                             gossip_lags.push(wall.saturating_sub(block.received_ms));
+                            metrics::RECEIVE_TO_COMMIT.observe(wall.saturating_sub(block.received_ms).saturating_mul(1_000_000));
                             slot_lags.push(wall.saturating_sub(block.slot_ms));
                             let (sieve_tag, workers_tag, patience_tag) = match coil_run.as_ref() {
                                 Some(run) => (run.sieve_on as u8, run.parallel, if run.patience_on { run.patience } else { 0 }),
@@ -3506,6 +3534,7 @@ fn main() {
         if now - last_report >= 5_000_000_000 {
             last_report = now;
             let stats = net.stats();
+            metrics::downloads(&stats, fetched, net.peer_latest());
             writeln!(
                 lock,
                 "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\texec_s={:.1}\tmgas={:.1}",
@@ -3531,6 +3560,7 @@ fn main() {
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();
                 let cl = node.stats();
+                metrics::gossip(node.established_count(), gossip_received);
                 let mesh: Vec<String> = (0..node.topic_count()).map(|index| node.mesh_size(node.topic(index)).to_string()).collect();
                 if !cl_book_path.is_empty() && now.saturating_sub(cl_book_saved_at) >= 60_000_000_000 {
                     cl_book_saved_at = now;

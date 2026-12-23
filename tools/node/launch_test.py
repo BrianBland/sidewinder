@@ -193,7 +193,7 @@ class Flags(unittest.TestCase):
         kept = (run.default_chains, run.default_compose)
         run.default_chains = run.default_compose = os.path.join(directory, "absent")
         try:
-            for extra in ([], ["--l1", "http://a", "--l1-beacon", "http://b"], ["--network", "base-sepolia", "--until", "5"]):
+            for extra in ([], ["--l1", "http://a", "--l1-beacon", "http://b"], ["--network", "base-sepolia", "--until", "5"], ["--metrics", "0.0.0.0:9100", "--rpc-listen", "8545"]):
                 own, args, home, snapshot = self.plan(["--datadir", directory] + extra)
                 args.genesis = os.path.join(directory, "genesis.json")
                 command, anchor, header = run.plan(args, "node_driver")
@@ -206,6 +206,15 @@ class Flags(unittest.TestCase):
         finally:
             run.default_chains, run.default_compose = kept
             shutil.rmtree(directory)
+
+    def test_metrics_are_served_only_where_the_user_asked(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        for given, wanted in (([], []), (["--metrics", "0.0.0.0:9100"], ["0.0.0.0:9100"]), (["--metrics-listen", "9100"], ["9100"])):
+            own, args, home, snapshot = self.plan(["--datadir", directory] + given)
+            args.genesis = os.path.join(directory, "genesis.json")
+            command, anchor, header = run.plan(args, "node_driver")
+            self.assertEqual([command[at + 1] for at, word in enumerate(command) if word == "--metrics-listen"], wanted)
 
     def test_an_unknown_flag_is_refused(self):
         with self.assertRaises(SystemExit):

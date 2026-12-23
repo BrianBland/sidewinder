@@ -883,6 +883,7 @@ impl<'r> Engine<'r> {
             let seal = seal_of(&sealed, hash, block_value, restart, 0, bytes, spans)?;
             handed = publisher.publish(seal);
         }
+        crate::metrics::PAYLOADS_BUILT.add(1);
         self.payloads.insert(id, Built { receipts, header: sealed, body, block_value, parent_beacon_block_root, hash, state, ssz: Vec::new(), rendered: Vec::new(), rendered_hash: None, continuation, reseals: 0, count, publisher });
         let mut seal = Sealed { id, hash, number: sealed.number, prior, root: state_root, places: keyed::HashMap::default() };
         seal.note(&changes);
@@ -1015,6 +1016,12 @@ impl<'r> Engine<'r> {
         }
         self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
         self.forget_payloads();
+        crate::metrics::pooled(self.pending.len());
+        if let Some(tally) = crate::FORGE.get().and_then(forge::Forge::engine).and_then(|engine| engine.tally_if_free()) {
+            crate::metrics::compiled(&tally);
+        }
+        let total = admitted - started + crate::now_ns() - landing;
+        crate::metrics::RECEIVE_TO_COMMIT.observe(total);
         println!(
             "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
             number,
@@ -1022,7 +1029,7 @@ impl<'r> Engine<'r> {
             mode,
             block.transactions.len(),
             block.header.gas_used,
-            (admitted - started + crate::now_ns() - landing) as f64 / 1e6,
+            total as f64 / 1e6,
             recover_nanos as f64 / 1e6,
             self.run.phase[0] as f64 / 1e6,
             self.run.phase[1] as f64 / 1e6,
@@ -1082,6 +1089,7 @@ impl<'r> Engine<'r> {
             None => Vec::new(),
         };
         self.history.truncate_from(block.header.number);
+        crate::metrics::head(parent.number, Some(parent.timestamp));
         self.head = parent;
         self.head_hash = parent_hash;
         self.forget_payloads();
@@ -1120,6 +1128,19 @@ impl<'r> Engine<'r> {
             }
         }
         Ok(true)
+    }
+
+    fn number_of(&self, hash: &B256) -> Option<u64> {
+        if *hash == self.base.0 {
+            return Some(self.base.1.number);
+        }
+        self.canon.iter().find(|block| block.hash == *hash).map(|block| block.header.number)
+    }
+
+    fn note_proven(&self, safe: &B256, finalized: &B256) {
+        if let (Some(safe), Some(finalized)) = (self.number_of(safe), self.number_of(finalized)) {
+            crate::metrics::proven((Some(safe), Some(finalized)));
+        }
     }
 
     fn settle(&mut self, safe: &B256, finalized: &B256) -> bool {
@@ -1915,6 +1936,7 @@ impl<'r> Engine<'r> {
             self.warmth.warm(&mut self.run.store, &self.run.roots, &[(keccak::keccak256(&address), None)]);
         }
         self.pending.push(Pending { raw: raw.to_vec(), hash, sender, arrival: self.arrivals, height: self.head.number });
+        crate::metrics::pooled(self.pending.len());
     }
 
     fn landed(&mut self) -> bool {
@@ -2025,6 +2047,7 @@ impl<'r> Handler for Engine<'r> {
                         }
                     }
                 }
+                self.note_proven(&update.state.safe_block_hash, &update.state.finalized_block_hash);
                 if !self.settle(&update.state.safe_block_hash, &update.state.finalized_block_hash) {
                     return Reply::Error { code: engine::INVALID_FORKCHOICE_STATE, message: engine::message_for(engine::INVALID_FORKCHOICE_STATE) };
                 }

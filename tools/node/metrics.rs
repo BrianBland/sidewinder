@@ -1,0 +1,174 @@
+use meter::{Counter, Gauge, Histogram, Kind, Page, Service};
+use node::ExecHeader;
+
+const COMMIT: &str = match option_env!("SW_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => "unknown",
+};
+const PAGE_BYTES: u64 = 4096;
+const SERVING_NICE: i32 = 10;
+const POLL_MILLIS: i32 = 1000;
+
+const WORK: [u64; meter::BOUNDS] = [100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000, 500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000];
+const ARRIVAL: [u64; meter::BOUNDS] = [2_000_000, 5_000_000, 10_000_000, 15_000_000, 20_000_000, 30_000_000, 50_000_000, 75_000_000, 100_000_000, 150_000_000, 200_000_000, 300_000_000, 500_000_000, 1_000_000_000, 2_000_000_000];
+
+static HEAD_BLOCK: Gauge = Gauge::new();
+static HEAD_TIMESTAMP: Gauge = Gauge::new();
+static SAFE_BLOCK: Gauge = Gauge::new();
+static FINALIZED_BLOCK: Gauge = Gauge::new();
+static PEER_HEAD_BLOCK: Gauge = Gauge::new();
+static BLOCKS: Counter = Counter::new();
+static GAS: Counter = Counter::new();
+pub static RECEIVE_TO_COMMIT: Histogram = Histogram::new(ARRIVAL);
+static EXECUTION: Histogram = Histogram::new(WORK);
+static STATE_ROOT: Histogram = Histogram::new(WORK);
+static COMMITTING: Histogram = Histogram::new(WORK);
+pub static DIVERGENCES: Counter = Counter::new();
+pub static WRONG_BLOCKS: Counter = Counter::new();
+static ETH_PEERS: Gauge = Gauge::new();
+static GOSSIP_PEERS: Gauge = Gauge::new();
+static ETH_BLOCKS: Counter = Counter::new();
+static GOSSIP_BLOCKS: Counter = Counter::new();
+static ETH_BYTES: Counter = Counter::new();
+static PAGE_HITS: Counter = Counter::new();
+static PAGE_MISSES: Counter = Counter::new();
+static WAL_BYTES: Counter = Counter::new();
+static CHECKPOINTS: Counter = Counter::new();
+static CHECKPOINT_NANOS: Counter = Counter::new();
+static JIT_TRACES: Counter = Counter::new();
+static JIT_CODE_BYTES: Gauge = Gauge::new();
+static JIT_SWAPS: Counter = Counter::new();
+static POOL_TRANSACTIONS: Gauge = Gauge::new();
+pub static PAYLOADS_BUILT: Counter = Counter::new();
+
+pub fn head(number: u64, timestamp: Option<u64>) {
+    HEAD_BLOCK.set(Some(number));
+    HEAD_TIMESTAMP.set(timestamp);
+}
+
+pub fn proven((safe, finalized): (Option<u64>, Option<u64>)) {
+    SAFE_BLOCK.set(safe);
+    FINALIZED_BLOCK.set(finalized);
+}
+
+pub fn committed(header: &ExecHeader, phase: [u64; 3], prebuilt: bool, store: &coil::Stats) {
+    head(header.number, Some(header.timestamp));
+    BLOCKS.add(1);
+    GAS.add(header.gas_used);
+    if !prebuilt {
+        EXECUTION.observe(phase[0]);
+        STATE_ROOT.observe(phase[1]);
+    }
+    COMMITTING.observe(phase[2]);
+    PAGE_HITS.set_total(store.page_hits);
+    PAGE_MISSES.set_total(store.page_misses);
+    WAL_BYTES.set_total(store.wal_bytes);
+    CHECKPOINTS.set_total(store.background_checkpoints);
+    CHECKPOINT_NANOS.set_total(store.background_checkpoint_nanos);
+}
+
+pub fn downloads(peers: &elnet::Stats, blocks: u64, highest: u64) {
+    ETH_PEERS.set(Some(peers.ready as u64));
+    ETH_BYTES.set_total(peers.bytes_in);
+    ETH_BLOCKS.set_total(blocks);
+    PEER_HEAD_BLOCK.set(Some(highest).filter(|highest| *highest > 0));
+}
+
+pub fn gossip(peers: usize, blocks: u64) {
+    GOSSIP_PEERS.set(Some(peers as u64));
+    GOSSIP_BLOCKS.set_total(blocks);
+}
+
+pub fn compiled(tally: &forge::Tally) {
+    JIT_TRACES.set_total(tally.traces as u64);
+    JIT_CODE_BYTES.set(Some(tally.used as u64));
+    JIT_SWAPS.set_total(tally.swaps as u64);
+}
+
+pub fn pooled(transactions: usize) {
+    POOL_TRANSACTIONS.set(Some(transactions as u64));
+}
+
+fn resident_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+    Some(text.split_whitespace().nth(1)?.parse::<u64>().ok()? * PAGE_BYTES)
+}
+
+fn open_files() -> Option<u64> {
+    Some((std::fs::read_dir("/proc/self/fd").ok()?.count() as u64).saturating_sub(1))
+}
+
+fn render() -> Vec<u8> {
+    let mut page = Page::new();
+    page.family(b"sidewinder_build_info", Kind::Gauge, b"Always 1. The commit the binary was built from.");
+    page.sample(b"sidewinder_build_info", &[(b"commit", COMMIT.as_bytes())], 1);
+    page.gauge(b"sidewinder_head_block", b"Number of the newest committed block.", HEAD_BLOCK.value());
+    page.gauge(b"sidewinder_head_timestamp_seconds", b"Timestamp in the header of the newest committed block, in Unix time.", HEAD_TIMESTAMP.value());
+    page.gauge(b"sidewinder_safe_block", b"Number of the newest block confirmed by L1 data.", SAFE_BLOCK.value());
+    page.gauge(b"sidewinder_finalized_block", b"Number of the newest block confirmed by finalized L1 data.", FINALIZED_BLOCK.value());
+    page.gauge(b"sidewinder_peer_head_block", b"Highest block number an execution-layer peer has announced.", PEER_HEAD_BLOCK.value());
+    page.counter(b"sidewinder_blocks_executed_total", b"Blocks committed, counting one again after a reorg.", BLOCKS.total());
+    page.counter(b"sidewinder_gas_executed_total", b"Gas used by the blocks committed.", GAS.total());
+    page.histogram(b"sidewinder_block_receive_to_commit_seconds", b"From the arrival of a block at the tip to its commit.", &RECEIVE_TO_COMMIT);
+    page.histogram(b"sidewinder_block_execution_seconds", b"Executing a block.", &EXECUTION);
+    page.histogram(b"sidewinder_block_state_root_seconds", b"Computing the state root of a block.", &STATE_ROOT);
+    page.histogram(b"sidewinder_block_commit_seconds", b"Writing a block to the log and the store.", &COMMITTING);
+    page.counter(b"sidewinder_parallel_divergences_total", b"Blocks whose parallel execution gave a wrong state root and which were executed again serially.", DIVERGENCES.total());
+    page.counter(b"sidewinder_wrong_blocks_total", b"Blocks that could not be executed or whose results differ from their header.", WRONG_BLOCKS.total());
+    let peers = [(b"eth".as_slice(), ETH_PEERS.value()), (b"gossip".as_slice(), GOSSIP_PEERS.value())];
+    if peers.iter().any(|(_, count)| count.is_some()) {
+        page.family(b"sidewinder_peers", Kind::Gauge, b"Connected peers by protocol.");
+    }
+    for (protocol, count) in peers {
+        if let Some(count) = count {
+            page.sample(b"sidewinder_peers", &[(b"protocol", protocol)], count);
+        }
+    }
+    page.family(b"sidewinder_blocks_received_total", Kind::Counter, b"Blocks received from peers by protocol.");
+    page.sample(b"sidewinder_blocks_received_total", &[(b"protocol", b"eth")], ETH_BLOCKS.total());
+    page.sample(b"sidewinder_blocks_received_total", &[(b"protocol", b"gossip")], GOSSIP_BLOCKS.total());
+    page.counter(b"sidewinder_eth_received_bytes_total", b"Bytes received from execution-layer peers.", ETH_BYTES.total());
+    page.counter(b"sidewinder_store_page_hits_total", b"Page lookups the pool of the state store answered.", PAGE_HITS.total());
+    page.counter(b"sidewinder_store_page_misses_total", b"Page lookups that had to read the disk.", PAGE_MISSES.total());
+    page.counter(b"sidewinder_store_wal_bytes_total", b"Bytes appended to the write-ahead log.", WAL_BYTES.total());
+    page.counter(b"sidewinder_store_checkpoints_total", b"Background checkpoints finished.", CHECKPOINTS.total());
+    page.family(b"sidewinder_store_checkpoint_seconds_total", Kind::Counter, b"Time spent writing background checkpoints.");
+    page.seconds(b"sidewinder_store_checkpoint_seconds_total", &[], CHECKPOINT_NANOS.total());
+    page.counter(b"sidewinder_jit_traces_total", b"Traces compiled to machine code.", JIT_TRACES.total());
+    page.gauge(b"sidewinder_jit_code_bytes", b"Bytes of the code arena in use.", JIT_CODE_BYTES.value());
+    page.counter(b"sidewinder_jit_engine_swaps_total", b"Times a full code arena was replaced by a new one.", JIT_SWAPS.total());
+    page.gauge(b"sidewinder_pool_transactions", b"Transactions waiting in the pool, in Engine API mode.", POOL_TRANSACTIONS.value());
+    page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
+    page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
+    page.gauge(b"sidewinder_process_open_fds", b"Open file descriptors of the process.", open_files());
+    page.into_bytes()
+}
+
+struct Reader;
+
+impl meter::Source for Reader {
+    fn page(&mut self) -> Vec<u8> {
+        render()
+    }
+}
+
+fn address(spec: &str) -> Option<([u8; 4], u16)> {
+    let (host, port) = spec.rsplit_once(':').unwrap_or(("", spec));
+    let ip = match host {
+        "" | "localhost" => std::net::Ipv4Addr::LOCALHOST,
+        written => written.parse().ok()?,
+    };
+    Some((ip.octets(), port.parse().ok()?))
+}
+
+pub fn serve(spec: &str) -> Result<(), String> {
+    let (ip, port) = address(spec).ok_or_else(|| format!("--metrics-listen {}: must be [IPV4:]PORT", spec))?;
+    let mut service = Service::open(ip, port).map_err(|errno| format!("--metrics-listen {}: errno {}", spec, errno.0))?;
+    println!("I\tmetrics\tlistening\t{}:{}", std::net::Ipv4Addr::from(ip), service.port());
+    let body = move || {
+        let _ = sysraw::thread::set_nice(0, SERVING_NICE);
+        while service.poll(&mut Reader, POLL_MILLIS).is_ok() {}
+        eprintln!("E\tmetrics\tstopped");
+    };
+    std::thread::Builder::new().name(String::from("metrics")).spawn(body).map(|_| ()).map_err(|error| format!("metrics thread {}", error))
+}
