@@ -3018,6 +3018,35 @@ fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
 }
 
 #[test]
+fn a_filter_over_the_budget_is_refused_once_until_room_is_made() {
+    use crate::sieve::{Build, Filter, Sieve};
+    for keys in [0u64, 1, 21, 22, 64, 100_000] {
+        assert_eq!(Filter::bytes_for(keys), Filter::with_capacity(keys).bytes());
+    }
+    let mut sieve = Sieve::new(4096, 2);
+    let (built, large) = ([1u8; 32], [2u8; 32]);
+    let filter = |keys| Build { account: built, base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(keys) };
+    let busy = |sieve: &mut Sieve| {
+        for _ in 0..10 {
+            sieve.warm(&large);
+        }
+        sieve.hottest()
+    };
+    sieve.install(filter(2000));
+    assert_eq!(busy(&mut sieve), Some(large));
+    assert!(!sieve.fits(&large, Filter::bytes_for(1000)));
+    sieve.refuse(&large);
+    assert_eq!(busy(&mut sieve), None);
+    sieve.install(filter(500));
+    assert_eq!(busy(&mut sieve), Some(large));
+    assert!(sieve.fits(&large, Filter::bytes_for(1000)));
+    sieve.refuse(&large);
+    sieve.drop_account(&built);
+    assert_eq!(busy(&mut sieve), Some(large));
+    assert_eq!(sieve.stats.refused, 2);
+}
+
+#[test]
 fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
     let mut rng = Rng(4242);
     let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(4) + 12345;

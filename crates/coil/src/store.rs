@@ -2647,8 +2647,8 @@ impl Store {
         if !self.sieve.wants(account) {
             return None;
         }
-        let filter = Filter::with_capacity(roomy(count));
-        if self.sieve.fits(account, filter.bytes()) { Some(Sower::new(filter)) } else { None }
+        let keys = roomy(count);
+        if self.sieve.fits(account, Filter::bytes_for(keys)) { Some(Sower::new(Filter::with_capacity(keys))) } else { None }
     }
 
     fn maintain(&mut self, lsn: u64) -> Result<(), Error> {
@@ -3405,11 +3405,12 @@ impl Store {
                 self.sieve.forget(&account);
                 continue;
             }
-            let filter = Filter::with_capacity(roomy(locator.count));
-            if !self.sieve.fits(&account, filter.bytes()) {
-                self.sieve.forget(&account);
+            let keys = roomy(locator.count);
+            if !self.sieve.fits(&account, Filter::bytes_for(keys)) {
+                self.sieve.refuse(&account);
                 continue;
             }
+            let filter = Filter::with_capacity(keys);
             self.sieve.building = Some(Build { account, base: locator.base, bits: locator.bits, bucket: 0, overflow: Vec::new(), filter });
             return Ok(true);
         }

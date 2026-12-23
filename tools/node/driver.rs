@@ -379,7 +379,7 @@ struct CoilRun {
     root_nanos: u64,
     miss_kinds: [u64; 6],
     exec_settle_mark: u64,
-    phase: [u64; 6],
+    phase: [u64; 7],
     block_work: [u64; 6],
     block_time: [u64; 5],
     block_ck: u8,
@@ -700,7 +700,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         root_nanos: 0,
         miss_kinds: [0u64; 6],
         exec_settle_mark: 0,
-        phase: [0u64; 6],
+        phase: [0u64; 7],
         block_work: [0u64; 6],
         block_time: [0u64; 5],
         block_ck: 0,
@@ -1544,7 +1544,7 @@ fn print_run_stats(run: &CoilRun) {
         }
     }
     let sieve = run.store.sieve_stats();
-    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={} worker_pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages, sieve.worker_pages, run.sieve_nanos / 1_000_000);
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} restarts={} pages={} worker_pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.restarts, sieve.pages, sieve.worker_pages, run.sieve_nanos / 1_000_000);
     println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
     ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
     for (address, counts) in ranked.iter().take(25) {
@@ -1798,7 +1798,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     let io_lag = lag as f64 * nanos / ticks / 1e6;
     let delays = run_delays();
     let faults = (major_faults("/proc/thread-self/stat"), major_faults("/proc/self/stat"));
-    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting());
+    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\tafter\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tserve_fetch\t{:.2}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[6]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, ms(run.block_work[4]), run.block_work[5], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting());
     run.faults = faults;
     run.run_delays = delays;
     line
@@ -1806,7 +1806,7 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
 
 fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: &[u8], senders: Option<&[Address]>, layer: Option<&stride::Layer>) -> Result<(BlockReport, evm::StateDiff), Stop> {
     let entered = now_ns();
-    run.phase = [0u64; 6];
+    run.phase = [0u64; 7];
     run.block_work = [0u64; 6];
     run.par_phases = [0u64; 4];
     run.block_ck = run.store.checkpointing() as u8;
@@ -2114,6 +2114,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
     run.commit_nanos += now_ns() - began;
     run.block_ck |= (run.store.checkpointing() as u8) << 1;
     run.phase[2] = (now_ns() - began).saturating_sub(run.phase[1]);
+    let after = now_ns();
     match result {
         Ok(_) => {
             for block in earlier {
@@ -2143,6 +2144,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 coil_persist(run, true);
                 run.phase[3] = now_ns() - persist_began;
             }
+            run.phase[6] = (now_ns() - after).saturating_sub(run.phase[3]);
             Ok(corrected)
         }
         Err(follow::CommitError::RootMismatch(root)) => Err(wrong(format!("STATE ROOT MISMATCH computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)))),

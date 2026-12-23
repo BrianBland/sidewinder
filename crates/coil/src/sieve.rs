@@ -3,7 +3,7 @@ use crate::pool::Pool;
 use crate::segment::{self, Segment};
 use crate::codec::{PAGE_SIZE, get_u64, put_u64, wide_sum};
 use crate::io::{Error, io, path, read_full, write_all};
-use keyed::HashMap;
+use keyed::{HashMap, HashSet};
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 pub const ACCOUNTS: [u8; 32] = [0xff; 32];
@@ -36,14 +36,16 @@ fn mix_of(key: &[u8; 32]) -> u32 {
 }
 
 impl Filter {
+    fn blocks_for(keys: u64) -> u64 {
+        (keys * BITS_PER_KEY).div_ceil(256).max(1)
+    }
+
+    pub fn bytes_for(keys: u64) -> usize {
+        Filter::blocks_for(keys) as usize * 32
+    }
+
     pub fn with_capacity(keys: u64) -> Filter {
-        let mut blocks = (keys * BITS_PER_KEY + 255) / 256;
-        if blocks == 0 {
-            blocks = 1;
-        }
-        let mut words: Vec<u32> = Vec::new();
-        words.resize(blocks as usize * 8, 0u32);
-        Filter { words, blocks, fresh: 0, strays: 0 }
+        Filter::zeroed(Filter::blocks_for(keys))
     }
 
     pub fn bytes(&self) -> usize {
@@ -51,9 +53,7 @@ impl Filter {
     }
 
     fn zeroed(blocks: u64) -> Filter {
-        let mut words: Vec<u32> = Vec::new();
-        words.resize(blocks as usize * 8, 0u32);
-        Filter { words, blocks, fresh: 0, strays: 0 }
+        Filter { words: vec![0u32; blocks as usize * 8], blocks, fresh: 0, strays: 0 }
     }
 
     fn raw(&self) -> &[u8] {
@@ -225,6 +225,7 @@ pub struct SieveStats {
     pub answered: u64,
     pub built: u64,
     pub dropped: u64,
+    pub refused: u64,
     pub restarts: u64,
     pub pages: u64,
     pub worker_pages: u64,
@@ -250,6 +251,7 @@ pub struct Sieve {
     floor: u32,
     ready: Vec<[u8; 32]>,
     outgrown: Vec<[u8; 32]>,
+    oversized: HashSet<[u8; 32]>,
     pressure: usize,
     pub stats: SieveStats,
 }
@@ -267,8 +269,9 @@ impl Sieve {
             floor: if floor == 0 { 1 } else { floor },
             ready: Vec::new(),
             outgrown: Vec::new(),
+            oversized: HashSet::default(),
             pressure: 0,
-            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0, worker_pages: 0 },
+            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, refused: 0, restarts: 0, pages: 0, worker_pages: 0 },
         }
     }
 
@@ -308,6 +311,7 @@ impl Sieve {
     pub fn drop_account(&mut self, account: &[u8; 32]) {
         if let Some(filter) = self.filters.remove(account) {
             self.used -= filter.bytes();
+            self.oversized.clear();
             self.stats.dropped += 1;
         }
         self.cancel(account);
@@ -327,7 +331,7 @@ impl Sieve {
     }
 
     pub fn warm(&mut self, account: &[u8; 32]) {
-        if self.budget == 0 || self.filters.contains_key(account) {
+        if self.budget == 0 || self.filters.contains_key(account) || self.oversized.contains(account) {
             return;
         }
         self.pressure += 1;
@@ -391,6 +395,15 @@ impl Sieve {
         self.outgrown.retain(|other| other != account);
     }
 
+    pub fn refuse(&mut self, account: &[u8; 32]) {
+        self.forget(account);
+        if self.oversized.len() >= HEAT_LIMIT {
+            self.oversized.clear();
+        }
+        self.oversized.insert(*account);
+        self.stats.refused += 1;
+    }
+
     pub fn wants(&self, account: &[u8; 32]) -> bool {
         let hot = match self.heat.get(account) {
             Some(heat) => *heat >= self.floor,
@@ -418,6 +431,7 @@ impl Sieve {
         self.stats.built += 1;
         if let Some(old) = self.filters.insert(build.account, build.filter) {
             self.used -= old.bytes();
+            self.oversized.clear();
         }
     }
 
