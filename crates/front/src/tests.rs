@@ -320,7 +320,7 @@ impl Intake for Uneven {
 }
 
 fn admitted(raw: &[u8], hash: &[u8; 32], sender: [u8; 20]) -> Admitted {
-    let ticket = Ticket { hash: *hash, sender, nonce: raw.len() as u64, gas_limit: 21_000, max_fee: U256([1, 0, 0, 0]), max_priority_fee: U256([1, 0, 0, 0]), fee_market: true, chain_id: None, fastlz_size: 0 };
+    let ticket = Ticket { hash: *hash, sender, nonce: raw.len() as u64, gas_limit: 21_000, max_fee: U256([1, 0, 0, 0]), max_priority_fee: U256([1, 0, 0, 0]), fee_market: true, chain_id: None, fastlz_size: 0, transfer: None, leaf: None };
     Admitted { ticket, sender_key: keccak::keccak256(&sender), target_key: None }
 }
 

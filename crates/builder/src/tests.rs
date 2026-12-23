@@ -107,7 +107,7 @@ fn pop_order(pool: &mut Pool, by_tip: bool) -> Vec<u32> {
         rejected += counters.rejected[ordinal];
         ordinal += 1;
     }
-    assert!(rejected as usize + order.len() == CANDIDATES.len());
+    assert!(rejected as usize + order.len() == pool.len());
     order
 }
 
@@ -127,6 +127,8 @@ fn candidates_carry_the_fields_the_node_reports() {
         assert!(pool.raw(index as u32) == unhex_bytes(vector.0).as_slice());
         assert!(pool.find(&candidate.hash) == Some(index as u32));
         assert!(candidate.fastlz_size == fastlz::flz_compress_len(pool.raw(index as u32)));
+        assert!(candidate.transfer == types::transfer_of(pool.raw(index as u32)));
+        assert!(candidate.leaf == Some(types::ordered_leaves(&[pool.raw(index as u32)])[0]));
         index += 1;
     }
 }
@@ -155,6 +157,25 @@ fn insertion_order_reproduces_the_block_order() {
     while index < order.len() {
         assert!(order[index] == index as u32);
         index += 1;
+    }
+}
+
+#[test]
+fn a_pool_filled_between_scans_orders_like_one_filled_at_once() {
+    for split in 1..CANDIDATES.len() {
+        let mut pool = Pool::new();
+        for (index, vector) in CANDIDATES.iter().enumerate() {
+            if index == split {
+                let _ = pop_order(&mut pool, true);
+                let _ = pool.reopen();
+                let _ = pop_order(&mut pool, false);
+                pool.mark_scanned();
+                pool.forget_rejections();
+            }
+            assert!(pool.insert(unhex_bytes(vector.0).as_slice(), vector.6) == Ok(index as u32));
+        }
+        assert!(pop_order(&mut pool, false).len() == CANDIDATES.len());
+        assert!(pop_order(&mut pool, true).as_slice() == TIP_ORDER);
     }
 }
 

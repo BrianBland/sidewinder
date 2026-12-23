@@ -22,12 +22,6 @@ pub struct Prepared {
     pub leaf: Option<(u64, B256)>,
 }
 
-impl Prepared {
-    pub fn sized(size: u32) -> Prepared {
-        Prepared { size, transfer: None, leaf: None }
-    }
-}
-
 struct Signed {
     sender: Option<Address>,
     hash: B256,

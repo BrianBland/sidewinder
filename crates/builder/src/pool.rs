@@ -4,6 +4,7 @@ use std::collections::hash_map::Entry;
 use evm::Address;
 use evm::B256;
 use executor::recover_sender;
+use types::Transfer;
 use types::TxType;
 use u256::U256;
 
@@ -30,6 +31,8 @@ pub struct Candidate {
     pub fee_market: bool,
     pub chain_id: Option<u64>,
     pub fastlz_size: u32,
+    pub transfer: Option<Transfer>,
+    pub leaf: Option<B256>,
     pub arrival: u64,
     pub chain: u32,
 }
@@ -45,7 +48,11 @@ pub struct Ticket {
     pub fee_market: bool,
     pub chain_id: Option<u64>,
     pub fastlz_size: u32,
+    pub transfer: Option<Transfer>,
+    pub leaf: Option<B256>,
 }
+
+const LEAST_HASHED: usize = 32;
 
 impl Ticket {
     pub fn of(raw: &[u8], hash: &B256, sender: &Address) -> Result<Ticket, PoolError> {
@@ -66,6 +73,8 @@ impl Ticket {
             fee_market: tx.uses_fee_market(),
             chain_id: tx.chain_id,
             fastlz_size: fastlz::flz_compress_len(raw),
+            transfer: types::transfer_of(raw),
+            leaf: if raw.len() < LEAST_HASHED { None } else { types::ordered_leaves(&[raw]).pop() },
         })
     }
 }
@@ -193,6 +202,10 @@ impl Pool {
         }
     }
 
+    pub fn forget_rejections(&mut self) {
+        self.rejections = RejectionCache::new();
+    }
+
     pub fn rejections(&self) -> &RejectionCache {
         &self.rejections
     }
@@ -244,6 +257,8 @@ impl Pool {
             fee_market: ticket.fee_market,
             chain_id: ticket.chain_id,
             fastlz_size: ticket.fastlz_size,
+            transfer: ticket.transfer,
+            leaf: ticket.leaf,
             arrival,
             chain,
         });

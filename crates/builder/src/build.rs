@@ -456,7 +456,7 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
         }
         if !committed {
             gate.begin();
-            match block_executor.execute_prepared(pool.raw(id), Some(&sender), Some(&Prepared::sized(fastlz_size))) {
+            match block_executor.execute_prepared(pool.raw(id), Some(&sender), Some(&Prepared { size: fastlz_size, transfer: pool.candidate(id).transfer, leaf: None })) {
                 Ok(()) => {}
                 Err(error) => {
                     pool.reject_head(chain, reason_for(error), params.context, counters);
@@ -489,7 +489,10 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
         }
         *uncompressed += raw_len;
         included.push(id);
-        transactions_trie.push(pool.raw(id));
+        match pool.candidate(id).leaf {
+            Some(leaf) => transactions_trie.push_hashed(leaf),
+            None => transactions_trie.push(pool.raw(id)),
+        }
         pool.expected[chain] = pool.candidate(id).nonce + 1;
         pool.cursor[chain] += 1;
         pool.schedule(chain, params.context, counters);
@@ -766,7 +769,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
         None => {}
     }
     let root_started = clock.nanos();
-    let transactions_root = transactions_trie.root();
+    let transactions_root = transactions_trie.root_with(|index, out| out.extend_from_slice(items[index]));
     stats.stages.seal_transactions_root = clock.nanos() - root_started;
     let mut transaction_bytes: Vec<u8> = Vec::with_capacity(total_bytes);
     let mut transaction_spans: Vec<(usize, usize)> = Vec::with_capacity(total);
@@ -1015,7 +1018,11 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
         continuation.transaction_bytes.extend_from_slice(raw);
         index += 1;
     }
-    continuation.header.transactions_root = continuation.transactions_trie.root();
+    let Continuation { header, transactions_trie, transaction_bytes, transaction_spans, .. } = &mut *continuation;
+    header.transactions_root = transactions_trie.root_with(|index, out| {
+        let (at, len) = transaction_spans[index];
+        out.extend_from_slice(&transaction_bytes[at..at + len]);
+    });
     continuation.header.receipts_root = executor::receipts_root(&progress.receipts_trie, progress.receipts.as_slice());
     continuation.header.gas_used = progress.gas_used;
     continuation.header.logs_bloom = progress.logs_bloom;

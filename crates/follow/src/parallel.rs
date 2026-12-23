@@ -68,7 +68,8 @@ impl<'a> CoilSource<'a> {
     }
 
     pub fn finish(&mut self) {
-        self.hint(usize::MAX);
+        self.touched.clear();
+        self.hinted = 0;
         self.store.record_touches(false);
     }
 

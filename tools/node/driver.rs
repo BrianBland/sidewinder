@@ -2149,8 +2149,8 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         }
         None => None,
     };
-    if let Err(error) = run.store.prefetch_changes(&mut run.changes) {
-        return Err(Stop::Node(format!("commit prefetch {:?}", error)));
+    if !earlier.is_empty() {
+        prefetch_commit(run)?;
     }
     let (prior, mut applied) = match sealed {
         Some((prior, root)) => (prior, Ok(root)),
@@ -2220,16 +2220,21 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     }
 }
 
-fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, mut matched: Matched, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+fn prefetch_commit(run: &mut CoilRun) -> Result<(), Stop> {
+    run.store.prefetch_changes(&mut run.changes).map_err(|error| Stop::Node(format!("commit prefetch {:?}", error)))
+}
+
+fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: Matched, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
     let began = now_ns();
     let stats = run.store.stats();
     let before = [stats.settle_nanos, stats.start_nanos, stats.record_nanos, stats.apply_nanos];
-    let committed = if earlier.is_empty() {
-        run.store.commit(&matched.info, &mut matched.changes)
-    } else {
-        run.store.commit_stride(&matched.info, &mut matched.changes)
-    };
     run.changes = matched.changes;
+    let committed = if earlier.is_empty() {
+        prefetch_commit(run)?;
+        run.store.commit(&matched.info, &mut run.changes)
+    } else {
+        run.store.commit_stride(&matched.info, &mut run.changes)
+    };
     if let Err(error) = committed {
         return Err(Stop::Node(format!("commit {:?}", follow::CommitError::Store(error))));
     }
@@ -2275,6 +2280,7 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, mut matched: 
         coil_persist(run, true);
         run.phase[3] = now_ns() - persist_began;
     }
+    run.parked.clear();
     run.phase[6] = (now_ns() - after).saturating_sub(run.phase[3]);
     Ok(matched.corrected)
 }

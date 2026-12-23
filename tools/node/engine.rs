@@ -583,6 +583,7 @@ pub struct Engine<'r> {
     layer: Option<node::Overlay<Detached>>,
     warm_started: u64,
     roll: Option<std::sync::Arc<executor::Roll>>,
+    standing: Option<(builder::Pool, usize)>,
 }
 
 fn roll_over(transactions: &types::Bundle, gas_used: u64) -> executor::Roll {
@@ -762,6 +763,7 @@ impl<'r> Engine<'r> {
             layer: None,
             warm_started: 0,
             roll: None,
+            standing: None,
         }
     }
 
@@ -775,6 +777,15 @@ impl<'r> Engine<'r> {
             Some(state) => crate::roots_revert(self.run, state.diff(), sealed.number - 1, &sealed.prior),
             None => Err("sealed payload lost its state".to_string()),
         }
+    }
+
+    fn stand(&mut self) -> (builder::Pool, usize) {
+        let (mut pool, stood) = self.standing.take().unwrap_or_else(|| (builder::Pool::new(), 0));
+        for entry in self.pending[stood..].iter() {
+            let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
+        }
+        pool.forget_rejections();
+        (pool, self.pending.len())
     }
 
     fn inclusion(&self) -> builder::Inclusion {
@@ -791,6 +802,9 @@ impl<'r> Engine<'r> {
         self.unseal()?;
         self.harvest()?;
         let sequencer = sequencer_list(attributes)?;
+        let filled = !attributes.no_tx_pool.unwrap_or(false);
+        let covered = self.inclusion() == builder::Inclusion::Covered && filled;
+        let mut pool = if filled && !covered { self.stand().0 } else { builder::Pool::new() };
         let parent = builder::ParentHeader {
             hash: self.head_hash,
             number: self.head.number,
@@ -803,16 +817,14 @@ impl<'r> Engine<'r> {
         };
         let build_attributes = slot_attributes(&self.head, attributes, sequencer.as_slice());
         let build_settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
-        let mut pool = builder::Pool::new();
-        let covered = self.inclusion() == builder::Inclusion::Covered && !build_attributes.no_tx_pool;
         let mut held: Vec<u64> = Vec::new();
-        if !build_attributes.no_tx_pool {
+        if covered {
             for entry in self.pending.iter() {
-                if covered && !resident(&mut self.run.store, &entry.ticket.sender) {
+                if resident(&mut self.run.store, &entry.ticket.sender) {
+                    let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
+                } else {
                     held.push(entry.arrival);
-                    continue;
                 }
-                let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
             }
         }
         self.stash.hits.set(0);
@@ -994,7 +1006,11 @@ impl<'r> Engine<'r> {
             self.system.extend_from_slice(first);
         }
         let number = block.header.number;
+        let waiting = self.pending.len();
         self.pending.retain(|entry| !included.contains(&entry.ticket.hash) && entry.height + PENDING_BLOCKS > number);
+        if self.pending.len() != waiting {
+            self.standing = None;
+        }
         self.pending_hashes.clear();
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.ticket.hash);
@@ -1651,6 +1667,7 @@ impl<'r> Engine<'r> {
 
     fn warm(&mut self, attributes: &builder::PayloadAttributes) -> Result<(bool, u32), String> {
         let started = crate::now_ns();
+        let (mut pool, stood) = self.stand();
         let parent = builder::ParentHeader {
             hash: self.head_hash,
             number: self.head.number,
@@ -1662,10 +1679,6 @@ impl<'r> Engine<'r> {
             extra_data: self.head.extra_data.as_slice(),
         };
         let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
-        let mut pool = builder::Pool::new();
-        for entry in self.pending.iter() {
-            let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
-        }
         let natives = crate::natives_for(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let stop = if self.settings.workers > 0 { Stop::Asked(self.asked.clone()) } else { Stop::Never };
@@ -1708,7 +1721,9 @@ impl<'r> Engine<'r> {
             (drained - started) as f64 / 1e6,
             stopped
         );
-        Ok((covered >= pool.len(), warm_stats.speculation.executions.max(stopped as u32)))
+        let whole = covered >= pool.len();
+        self.standing = Some((pool, stood));
+        Ok((whole, warm_stats.speculation.executions.max(stopped as u32)))
     }
 
     fn at_head(&self, tag: rpc::BlockTag) -> Result<(), Reply<'static>> {

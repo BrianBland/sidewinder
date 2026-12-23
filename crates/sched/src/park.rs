@@ -105,6 +105,7 @@ struct Cells {
     deferred: HashSet<Key>,
     hinted: HashMap<Key, bool>,
     waiters: u32,
+    used: bool,
     lens: Option<Arc<dyn Lens>>,
 }
 
@@ -117,7 +118,7 @@ enum Look {
 
 impl Cells {
     fn new() -> Cells {
-        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), hinted: HashMap::default(), waiters: 0, lens: None }
+        Cells { accounts: HashMap::default(), slots: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default(), deferred: HashSet::default(), hinted: HashMap::default(), waiters: 0, used: false, lens: None }
     }
 
     fn look(&self, key: &Key) -> Look {
@@ -174,6 +175,7 @@ impl Cells {
     }
 
     fn reserve(&mut self, key: &Key) {
+        self.used = true;
         match key {
             Key::Account(address) => {
                 self.accounts.insert(*address, None);
@@ -191,6 +193,7 @@ impl Cells {
     }
 
     fn fill(&mut self, value: Value, key: &Key) {
+        self.used = true;
         self.deferred.remove(key);
         match (key, value) {
             (Key::Account(address), Value::Account(value)) => {
@@ -228,11 +231,15 @@ impl Cells {
     }
 
     fn clear(&mut self) {
+        if !self.used {
+            return;
+        }
         self.hinted.clear();
         self.accounts.retain(|_, cell| cell.is_none());
         self.slots.retain(|_, cell| cell.is_none());
         self.codes.retain(|_, cell| cell.is_none());
         self.hashes.retain(|_, cell| cell.is_none());
+        self.used = self.accounts.len() + self.slots.len() + self.codes.len() + self.hashes.len() != 0;
     }
 }
 
@@ -614,6 +621,7 @@ impl Parked {
         }
         cells.reserve(&key);
         cells.hinted.insert(key, false);
+        cells.used = true;
         self.hints_posted.fetch_add(1, Ordering::Relaxed);
         self.hint(key);
         true
