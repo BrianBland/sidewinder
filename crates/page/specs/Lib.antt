@@ -108,6 +108,19 @@ seek (it ∷ rest) wanted = cond (less it.0 wanted)
     ((seek rest wanted).0, suc (seek rest wanted).1)
     (cond (less wanted it.0) false true, 0)
 
+-- What the first entry with a key holds.
+abbrev pub held : List Entry → List ℕ → Option (List ℕ)
+held [] _ = none
+held (it ∷ rest) wanted = cond (less it.0 wanted) (held rest wanted)
+    (cond (less wanted it.0) (held rest wanted) (some it.1))
+
+-- What a change does to a sorted map: the one key holds the value, or nothing, and all others hold what they did.
+abbrev pub Put : List Entry → List Entry → List ℕ → List ℕ → Type 0
+Put old new k v = Ascending new × (held new k ≡ some v) × ((w : List ℕ) → w ≢ k → held new w ≡ held old w)
+
+abbrev pub Gone : List Entry → List Entry → List ℕ → Type 0
+Gone old new k = Ascending new × (held new k ≡ none) × ((w : List ℕ) → w ≢ k → held new w ≡ held old w)
+
 pub record Formed (page : List ℕ) : Type 0 where
   pub whole : length page ≡ 4096
   pub prefix : skip page ≤ 5

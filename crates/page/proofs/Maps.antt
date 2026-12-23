@@ -1,0 +1,207 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.page.crate.proofs.Layout use at_entries
+from Rattle.page.crate.proofs.Order use ascending-rest, below_head, less-itself, less-not_back, less-trans, neither_less
+from Rattle.page.crate.proofs.Tables use length-table
+from Rattle.page.specs use
+    Ascending, Entry, Gone, Put, count, entries, entry, held, insert_at, key, less, remove_at, seek, value
+from native.List use get_elem?, length, set
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Under : List ℕ → List Entry → Type 0
+Under k es = (j : ℕ) (it : Entry) → get_elem? es j ≡ some it → less k it.0 ≡ true
+
+pub ascending-first : (e : Entry) (es : List Entry) → Under e.0 es → Ascending es → Ascending (e ∷ es)
+ascending-first e es under sorted i zero a b lt _ _ = absurd omega
+ascending-first e es under sorted zero (suc j) a b lt one two = grind (under j b two)
+ascending-first e es under sorted (suc i) (suc j) a b lt one two = sorted i j a b omega one two
+
+under-inserted : (k : List ℕ) (es : List Entry) (i : ℕ) (it : Entry) → less k it.0 ≡ true → Under k es
+    → Under k (insert_at i it es)
+under-inserted k es zero it lt under zero x is = grind only (lt, is)
+under-inserted k es zero it lt under (suc j) x is = under j x is
+under-inserted k [] (suc i) it lt under zero x is = grind only (lt, is)
+under-inserted k [] (suc i) it lt under (suc j) x is = absurd grind
+under-inserted k (e ∷ es) (suc i) it lt under zero x is = under 0 x is
+under-inserted k (e ∷ es) (suc i) it lt under (suc j) x is =
+    under-inserted k es i it lt (λ j x is. under (suc j) x is) j x is
+
+under-removed : (k : List ℕ) (es : List Entry) (i : ℕ) → Under k es → Under k (remove_at i es)
+under-removed k [] zero under j x is = absurd grind
+under-removed k [] (suc i) under j x is = absurd grind
+under-removed k (e ∷ es) zero under j x is = under (suc j) x is
+under-removed k (e ∷ es) (suc i) under zero x is = under 0 x is
+under-removed k (e ∷ es) (suc i) under (suc j) x is =
+    under-removed k es i (λ j x is. under (suc j) x is) j x is
+
+under-replaced : (k : List ℕ) (es : List Entry) (i : ℕ) (it old : Entry) → get_elem? es i ≡ some old
+    → it.0 ≡ old.0 → Under k es → Under k (set es i it)
+under-replaced k [] i it old there same under j x is = absurd grind
+under-replaced k (e ∷ es) zero it old there same under zero x is =
+    let was : less k e.0 ≡ true = under 0 e refl in
+    grind only (was, there, same, is)
+under-replaced k (e ∷ es) zero it old there same under (suc j) x is = under (suc j) x is
+under-replaced k (e ∷ es) (suc i) it old there same under zero x is = under 0 x is
+under-replaced k (e ∷ es) (suc i) it old there same under (suc j) x is =
+    under-replaced k es i it old there same (λ j x is. under (suc j) x is) j x is
+
+before : (k : List ℕ) (e : Entry) (es : List Entry) → less k e.0 ≡ true → Ascending (e ∷ es) → Under k (e ∷ es)
+before k e es lt sorted zero x is = grind only (lt, is)
+before k e es lt sorted (suc j) x is = less-trans k e.0 x.0 lt (below_head e es j x sorted is)
+
+-- A new key put where `seek` says keeps the order.
+pub inserted-ascending : (es : List Entry) (k v : List ℕ) (i : ℕ) → Ascending es → seek es k ≡ (false, i)
+    → Ascending (insert_at i (k, v) es)
+inserted-ascending [] k v zero sorted at = ascending-first (k, v) [] (λ j x is. absurd grind) sorted
+inserted-ascending [] k v (suc i) sorted at = absurd grind
+inserted-ascending (e ∷ es) k v zero sorted at =
+    let two : less k e.0 ≡ true = grind (neither_less e.0 k) in
+    ascending-first (k, v) (e ∷ es) (before k e es two sorted) sorted
+inserted-ascending (e ∷ es) k v (suc n) sorted at =
+    let one : less e.0 k ≡ true = grind in
+    ascending-first e (insert_at n (k, v) es)
+      (under-inserted e.0 es n (k, v) one (λ j x is. below_head e es j x sorted is))
+      (inserted-ascending es k v n (ascending-rest e es sorted) grind)
+
+pub removed-ascending : (es : List Entry) (i : ℕ) → Ascending es → Ascending (remove_at i es)
+removed-ascending [] zero sorted = sorted
+removed-ascending [] (suc i) sorted = sorted
+removed-ascending (e ∷ es) zero sorted = ascending-rest e es sorted
+removed-ascending (e ∷ es) (suc i) sorted = ascending-first e (remove_at i es)
+    (under-removed e.0 es i (λ j x is. below_head e es j x sorted is))
+    (removed-ascending es i (ascending-rest e es sorted))
+
+pub replaced-ascending : (es : List Entry) (i : ℕ) (it old : Entry) → get_elem? es i ≡ some old → it.0 ≡ old.0
+    → Ascending es → Ascending (set es i it)
+replaced-ascending [] i it old there same sorted = absurd grind
+replaced-ascending (e ∷ es) zero it old there same sorted = ascending-first it es
+    (λ j x is. let was : less e.0 x.0 ≡ true = below_head e es j x sorted is in grind only (was, there, same))
+    (ascending-rest e es sorted)
+replaced-ascending (e ∷ es) (suc i) it old there same sorted = ascending-first e (set es i it)
+    (under-replaced e.0 es i it old there same (λ j x is. below_head e es j x sorted is))
+    (replaced-ascending es i it old there same (ascending-rest e es sorted))
+
+-- What a sorted list holds for a key, before and after.
+under-none : (es : List Entry) (w : List ℕ) → Under w es → held es w ≡ none
+under-none [] w under = refl
+under-none (e ∷ es) w under =
+    grind only (under 0 e refl, less-not_back w e.0 (under 0 e refl),
+      under-none es w (λ j x is. under (suc j) x is))
+
+pub seek-held : (es : List Entry) (w : List ℕ) (i : ℕ) (it : Entry) → seek es w ≡ (true, i)
+    → get_elem? es i ≡ some it → (it.0 ≡ w) × (held es w ≡ some it.1)
+seek-held [] w i it at is = absurd grind
+seek-held (e ∷ es) w zero it at is =
+    let one : less e.0 w ≡ false = grind in
+    let two : less w e.0 ≡ false = grind in
+    let same : e.0 ≡ w = neither_less e.0 w one two in
+    grind only (same, is, one, two)
+seek-held (e ∷ es) w (suc n) it at is =
+    let one : less e.0 w ≡ true = grind in
+    let rest : (it.0 ≡ w) × (held es w ≡ some it.1) = seek-held es w n it grind is in
+    grind only (rest, one)
+
+seek-inside : (es : List Entry) (w : List ℕ) (i : ℕ) → seek es w ≡ (true, i) → i < length es
+seek-inside [] w i at = absurd grind
+seek-inside (e ∷ es) w zero at = omega
+seek-inside (e ∷ es) w (suc i) at =
+    let one : less e.0 w ≡ true = grind in
+    let rest : i < length es = seek-inside es w i grind in omega
+
+pub seek-none : (es : List Entry) (w : List ℕ) (i : ℕ) → Ascending es → seek es w ≡ (false, i) → held es w ≡ none
+seek-none [] w i sorted at = refl
+seek-none (e ∷ es) w zero sorted at =
+    let two : less w e.0 ≡ true = grind in
+    under-none (e ∷ es) w (before w e es two sorted)
+seek-none (e ∷ es) w (suc n) sorted at =
+    let one : less e.0 w ≡ true = grind in
+    let rest : held es w ≡ none = seek-none es w n (ascending-rest e es sorted) grind in
+    grind only (rest, one)
+
+pub inserted-here : (es : List Entry) (k v : List ℕ) (i : ℕ) → seek es k ≡ (false, i)
+    → held (insert_at i (k, v) es) k ≡ some v
+inserted-here [] k v zero at = grind (less-itself k)
+inserted-here [] k v (suc i) at = absurd grind
+inserted-here (e ∷ es) k v zero at = grind (less-itself k)
+inserted-here (e ∷ es) k v (suc i) at =
+    let one : less e.0 k ≡ true = grind in
+    grind only (one, inserted-here es k v i grind)
+
+skipped : (k v w : List ℕ) (es : List Entry) → w ≢ k → held ((k, v) ∷ es) w ≡ held es w
+skipped k v w es other = grind (neither_less k w)
+
+pub inserted-others : (es : List Entry) (k v w : List ℕ) (i : ℕ) → w ≢ k
+    → held (insert_at i (k, v) es) w ≡ held es w
+inserted-others es k v w zero other = skipped k v w es other
+inserted-others [] k v w (suc i) other = skipped k v w [] other
+inserted-others (e ∷ es) k v w (suc i) other = grind only (inserted-others es k v w i other)
+
+pub removed-here : (es : List Entry) (i : ℕ) (it : Entry) → Ascending es → get_elem? es i ≡ some it
+    → held (remove_at i es) it.0 ≡ none
+removed-here [] i it sorted is = absurd grind
+removed-here (e ∷ es) zero it sorted is =
+    under-none es it.0 (λ j x there. let was = below_head e es j x sorted there in grind only (was, is))
+removed-here (e ∷ es) (suc i) it sorted is =
+    grind only (below_head e es i it sorted is, removed-here es i it (ascending-rest e es sorted) is)
+
+pub removed-others : (es : List Entry) (i : ℕ) (it : Entry) (w : List ℕ) → get_elem? es i ≡ some it → w ≢ it.0
+    → held (remove_at i es) w ≡ held es w
+removed-others [] i it w is other = absurd grind
+removed-others (e ∷ es) zero it w is other =
+    let same : e ≡ it = grind in
+    sym (skipped e.0 e.1 w es (λ eq. other (eq ∙ ap (λ x. x.0) same)))
+removed-others (e ∷ es) (suc i) it w is other = grind only (removed-others es i it w is other)
+
+pub replaced-here : (es : List Entry) (i : ℕ) (it : Entry) (v : List ℕ) → Ascending es
+    → get_elem? es i ≡ some it → held (set es i (it.0, v)) it.0 ≡ some v
+replaced-here [] i it v sorted is = absurd grind
+replaced-here (e ∷ es) zero it v sorted is = grind (less-itself it.0)
+replaced-here (e ∷ es) (suc i) it v sorted is =
+    grind only (below_head e es i it sorted is, replaced-here es i it v (ascending-rest e es sorted) is)
+
+pub replaced-others : (es : List Entry) (i : ℕ) (it : Entry) (v w : List ℕ) → get_elem? es i ≡ some it → w ≢ it.0
+    → held (set es i (it.0, v)) w ≡ held es w
+replaced-others [] i it v w is other = absurd grind
+replaced-others (e ∷ es) zero it v w is other =
+    let same : e ≡ it = grind in
+    skipped it.0 v w es other ∙ sym (skipped e.0 e.1 w es (λ eq. other (eq ∙ ap (λ x. x.0) same)))
+replaced-others (e ∷ es) (suc i) it v w is other = grind only (replaced-others es i it v w is other)
+
+-- The contracts of `insert`, `replace` and `remove`, read as changes of a sorted map.
+pub insert-puts : (p q k v : List ℕ) (i : ℕ) → Ascending (entries p) → seek (entries p) k ≡ (false, i)
+    → entries q ≡ insert_at i (k, v) (entries p) → Put (entries p) (entries q) k v
+insert-puts p q k v i sorted at is = subst (λ es. Put (entries p) es k v) (sym is)
+    (inserted-ascending (entries p) k v i sorted at, inserted-here (entries p) k v i at,
+      λ w other. inserted-others (entries p) k v w i other)
+
+pub replace-puts : (p q v : List ℕ) (i : ℕ) → Ascending (entries p) → i < count p
+    → entries q ≡ set (entries p) i (key p i, v) → Put (entries p) (entries q) (key p i) v
+replace-puts p q v i sorted below is = subst (λ es. Put (entries p) es (key p i) v) (sym is)
+    (replaced-ascending (entries p) i (key p i, v) (entry p i) (at_entries p i below) refl sorted,
+      replaced-here (entries p) i (entry p i) v sorted (at_entries p i below),
+      λ w other. replaced-others (entries p) i (entry p i) v w (at_entries p i below) other)
+
+pub remove-takes : (p q : List ℕ) (i : ℕ) → Ascending (entries p) → i < count p
+    → entries q ≡ remove_at i (entries p) → Gone (entries p) (entries q) (key p i)
+remove-takes p q i sorted below is = subst (λ es. Gone (entries p) es (key p i)) (sym is)
+    (removed-ascending (entries p) i sorted, removed-here (entries p) i (entry p i) sorted (at_entries p i below),
+      λ w other. removed-others (entries p) i (entry p i) w (at_entries p i below) other)
+
+counted : (p : List ℕ) → length (entries p) ≡ count p
+unfolding entries
+counted p = length-table (count p) (entry p)
+
+-- What `search` answers, read the same way.
+pub search-finds : (p k : List ℕ) (i : ℕ) → seek (entries p) k ≡ (true, i)
+    → (i < count p) × (key p i ≡ k) × (held (entries p) k ≡ some (value p i))
+search-finds p k i at =
+    let inside : i < count p = omega (seek-inside (entries p) k i at, counted p) in
+    let it = seek-held (entries p) k i (entry p i) at (at_entries p i inside) in
+    (inside, it.0, it.1)
+
+pub search-misses : (p k : List ℕ) (i : ℕ) → Ascending (entries p) → seek (entries p) k ≡ (false, i)
+    → held (entries p) k ≡ none
+search-misses p k i sorted at = seek-none (entries p) k i sorted at
