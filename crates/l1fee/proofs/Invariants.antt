@@ -1,0 +1,94 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.l1fee.crate.given use
+    fee-calldata_tokens-given,
+    info-load_word-given,
+    wide-impl-Wide-div_u64-given,
+    wide-impl-Wide-from_be_bytes-given,
+    wide-impl-Wide-saturating_add-given,
+    wide-impl-Wide-saturating_mul-given,
+    wide-impl-Wide-to_be_bytes-given
+from Rattle.l1fee.specs use be_bytes_n, be_nat, calldata_tokens_nat, limbs_val, sat64
+from RattleGenerated.Prelude use drop, length, take, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub wide-impl-Wide-from_be_bytes {𝓁} : wide-impl-Wide-from_be_bytes-given {𝓁, _}
+wide-impl-Wide-from_be_bytes = record {
+  loop-limb = λ now.
+    (now.limb ≤ 4)
+    × (limbs_val (take now.limb now.limbs) ≡ be_nat (drop (32 - now.limb * 8) now.bytes.now));
+  loop-limb-measure = λ now. 4 - now.limb;
+  loop-index = λ now.
+    (now.index ≤ 8)
+    × (now.value < 256 ^ now.index)
+    × (now.value ≡ be_nat (take now.index (drop now.start now.bytes.now)));
+  loop-index-measure = λ now. 8 - now.index;
+}
+
+abbrev pub wide-impl-Wide-to_be_bytes {𝓁} : wide-impl-Wide-to_be_bytes-given {𝓁, _}
+wide-impl-Wide-to_be_bytes = record {
+  loop-limb = λ now.
+    (now.limb ≤ 4)
+    × (drop (32 - now.limb * 8) now.bytes ≡ be_bytes_n (now.limb * 8) (limbs_val (take now.limb now.self.field-0)));
+  loop-limb-measure = λ now. 4 - now.limb;
+  loop-index = λ now.
+    (now.index ≤ 8)
+    × (take now.index (drop now.start now.bytes) ≡ take now.index (be_bytes_n 8 now.value))
+    × (drop (32 - now.limb * 8) now.bytes ≡ be_bytes_n (now.limb * 8) (limbs_val (take now.limb now.self.field-0)));
+  loop-index-measure = λ now. 8 - now.index;
+}
+
+abbrev pub wide-impl-Wide-saturating_add {𝓁} : wide-impl-Wide-saturating_add-given {𝓁, _}
+wide-impl-Wide-saturating_add = record {
+  loop-index = λ now.
+    (now.index ≤ 4)
+    × (now.carry ≤ 1)
+    × (limbs_val (take now.index now.limbs) + now.carry * (2 ^ 64) ^ now.index
+        ≡ limbs_val (take now.index now.self.field-0) + limbs_val (take now.index now.other.field-0));
+  loop-index-measure = λ now. 4 - now.index;
+}
+
+abbrev pub wide-impl-Wide-saturating_mul {𝓁} : wide-impl-Wide-saturating_mul-given {𝓁, _}
+wide-impl-Wide-saturating_mul = record {
+  loop-outer = λ now.
+    (now.outer ≤ 4)
+    × (limbs_val now.product ≡ limbs_val (take now.outer now.self.field-0) * limbs_val now.other.field-0)
+    × ((k : ℕ) → now.outer + 4 ≤ k → get_or now.product k 0 ≡ 0);
+  loop-outer-measure = λ now. 4 - now.outer;
+  loop-inner = λ now.
+    (now.inner ≤ 4)
+    × (now.carry < 2 ^ 64)
+    × (limbs_val now.product + now.carry * (2 ^ 64) ^ (now.outer + now.inner)
+        ≡ limbs_val (take now.outer now.self.field-0) * limbs_val now.other.field-0
+          + get_or now.self.field-0 now.outer 0 * (2 ^ 64) ^ now.outer * limbs_val (take now.inner now.other.field-0))
+    × ((k : ℕ) → now.outer + 4 ≤ k → get_or now.product k 0 ≡ 0);
+  loop-inner-measure = λ now. 4 - now.inner;
+}
+
+abbrev pub wide-impl-Wide-div_u64 {𝓁} : wide-impl-Wide-div_u64-given {𝓁, _}
+wide-impl-Wide-div_u64 = record {
+  loop-step = λ now.
+    (now.step ≤ 4)
+    × (now.remainder < now.divisor)
+    × (limbs_val (drop (4 - now.step) now.limbs) * now.divisor + now.remainder
+        ≡ limbs_val (drop (4 - now.step) now.self.field-0));
+  loop-step-measure = λ now. 4 - now.step;
+}
+
+abbrev pub fee-calldata_tokens {𝓁} : fee-calldata_tokens-given {𝓁, _}
+fee-calldata_tokens = record {
+  loop-index = λ now.
+    (now.index ≤ length now.raw_tx.now)
+    × (now.non_zero ≤ now.index)
+    × (now.index + now.non_zero * 3 ≡ calldata_tokens_nat (take now.index now.raw_tx.now));
+  loop-index-measure = λ now. length now.raw_tx - now.index;
+}
+
+abbrev pub info-load_word {𝓁} : info-load_word-given {𝓁, _}
+info-load_word = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.word ≡ take now.index (drop now.at now.data.now));
+  loop-index-measure = λ now. 32 - now.index;
+}

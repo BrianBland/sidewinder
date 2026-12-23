@@ -1,0 +1,358 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_front, at_set_other, at_set_same, at_take, drop_next, same_elements, take_next
+from Rattle.l1fee.specs use be_bytes_n, be_nat, be_nat_go, calldata_tokens_nat, limbs_val, sat64
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    max, min, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_or-eq-zero_iff, eq_of_test_bit-eq, test_bit-bit_or, test_bit-mul-two-pow,
+    test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit_of_lt-two-pow
+from native.List use
+    drop-drop, drop-set_of_lt, drop_of_length-le, elements, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, length-drop, length-replicate,
+    length-set, length-take, lengths, replicate, replicate-append-replicate, set, take-add,
+    take-append-drop, take-set_of_le
+from native.Nat use
+    add-mul-div_right, add-mul-mod_self_right, div-div-eq-div-mul, div-eq_of_lt, mod-add-div,
+    mod-eq_of_lt, pow-add
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bit_or_shifted : (k a b : ℕ) → b < 2 ^ k → bit_or (a * 2 ^ k) b ≡ a * 2 ^ k + b
+bit_or_shifted k a b b_lt = eq_of_test_bit-eq (bit_or (a * 2 ^ k) b) (a * 2 ^ k + b) (λ i.
+  let split : (i < k) ⊎ (k ≤ i) = omega in
+  elim split [
+    inl lt ↦ grind only (lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit-mul-two-pow-add_of_lt k a b i lt)
+  | inr ge ↦ grind only (ge, b_lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit_of_lt-two-pow k b i b_lt ge, test_bit-mul-two-pow-add_of_le k a b i b_lt ge)
+  ])
+
+pub be_nat_go-shift : (acc : ℕ) (ys : List ℕ) → be_nat_go acc ys ≡ acc * 256 ^ length ys + be_nat_go 0 ys
+be_nat_go-shift acc [] = omega
+be_nat_go-shift acc (y ∷ ys) =
+  let ih1 : be_nat_go (acc * 256 + y) ys ≡ (acc * 256 + y) * 256 ^ length ys + be_nat_go 0 ys =
+    be_nat_go-shift (acc * 256 + y) ys in
+  let ih2 : be_nat_go y ys ≡ y * 256 ^ length ys + be_nat_go 0 ys =
+    be_nat_go-shift y ys in
+  let pow : 256 ^ suc (length ys) ≡ 256 * 256 ^ length ys = omega in
+  grind only (ih1, ih2, pow)
+
+pub be_nat_go-append : (acc : ℕ) (xs ys : List ℕ) → be_nat_go acc (xs ++ ys) ≡ be_nat_go (be_nat_go acc xs) ys
+be_nat_go-append acc [] ys = refl
+be_nat_go-append acc (x ∷ xs) ys = be_nat_go-append (acc * 256 + x) xs ys
+
+pub be_nat-append : (xs ys : List ℕ) → be_nat (xs ++ ys) ≡ be_nat xs * 256 ^ length ys + be_nat ys
+be_nat-append xs ys = be_nat_go-append 0 xs ys ∙ be_nat_go-shift (be_nat xs) ys
+
+pub limbs_val-append : (xs ys : List ℕ) → limbs_val (xs ++ ys) ≡ limbs_val xs + limbs_val ys * (2 ^ 64) ^ length xs
+limbs_val-append [] ys = omega
+limbs_val-append (x ∷ xs) ys =
+  let ih = limbs_val-append xs ys in
+  let pow : (2 ^ 64) ^ suc (length xs) ≡ (2 ^ 64) * (2 ^ 64) ^ length xs = omega in
+  grind only (ih, pow)
+
+pub limbs_val-snoc : (xs : List ℕ) (x : ℕ) → limbs_val (xs ++ [ x ]) ≡ limbs_val xs + x * (2 ^ 64) ^ length xs
+limbs_val-snoc xs x =
+  let step = limbs_val-append xs [ x ] in
+  grind only step
+
+pub limbs_val-set : (xs : List ℕ) (i v : ℕ) → i < length xs
+    → limbs_val (set xs i v) + get_or xs i 0 * (2 ^ 64) ^ i ≡ limbs_val xs + v * (2 ^ 64) ^ i
+limbs_val-set [] _ _ h = absurd (omega only h)
+limbs_val-set (x ∷ xs) zero v _ = omega
+limbs_val-set (x ∷ xs) (suc j) v h =
+  let ih = limbs_val-set xs j v (omega only h) in
+  let pow : (2 ^ 64) ^ suc j ≡ (2 ^ 64) * (2 ^ 64) ^ j = omega in
+  grind only (ih, pow)
+
+pub limbs_val-lt : (xs : List ℕ) → ((i : ℕ) → i < length xs → get_or xs i 0 < 2 ^ 64) → limbs_val xs < (2 ^ 64) ^ length xs
+limbs_val-lt [] _ = omega
+limbs_val-lt (x ∷ xs) h =
+  let hx : x < 2 ^ 64 = h 0 omega in
+  let ih : limbs_val xs < (2 ^ 64) ^ length xs = limbs_val-lt xs (λ i lt. h (suc i) (omega only lt)) in
+  let pow : (2 ^ 64) ^ suc (length xs) ≡ (2 ^ 64) * (2 ^ 64) ^ length xs = omega in
+  omega only (hx, ih, pow)
+
+pub list_4_eq : (xs : List ℕ) (a b c d : ℕ)
+    → length xs ≡ 4
+    → get_elem? xs 0 ≡ Some a
+    → get_elem? xs 1 ≡ Some b
+    → get_elem? xs 2 ≡ Some c
+    → get_elem? xs 3 ≡ Some d
+    → xs ≡ [ a, b, c, d ]
+list_4_eq xs a b c d len h0 h1 h2 h3 = same_elements xs [ a, b, c, d ] (λ i.
+  let c0 : (i ≡ 0) ⊎ (i ≡ 1) ⊎ (i ≡ 2) ⊎ (i ≡ 3) ⊎ (4 ≤ i) = omega in
+  elim c0 [
+    inl e0 ↦ grind only (e0, h0)
+  | inr r1 ↦ elim r1 [
+      inl e1 ↦ grind only (e1, h1)
+    | inr r2 ↦ elim r2 [
+        inl e2 ↦ grind only (e2, h2)
+      | inr r3 ↦ elim r3 [
+          inl e3 ↦ grind only (e3, h3)
+        | inr ge ↦ get_elem?-eq-none xs (omega only (ge, len)) ∙ sym (get_elem?-eq-none [ a, b, c, d ] (omega only ge))
+        ]
+      ]
+    ]
+  ])
+
+pub list_8_split : (xs : List ℕ) (p0 p1 p2 p3 p4 p5 p6 p7 : ℕ)
+    → length xs ≡ 8
+    → get_elem? xs 0 ≡ Some p0 → get_elem? xs 1 ≡ Some p1 → get_elem? xs 2 ≡ Some p2 → get_elem? xs 3 ≡ Some p3
+    → get_elem? xs 4 ≡ Some p4 → get_elem? xs 5 ≡ Some p5 → get_elem? xs 6 ≡ Some p6 → get_elem? xs 7 ≡ Some p7
+    → xs ≡ [ p0, p1, p2, p3, p4, p5, p6, p7 ]
+list_8_split xs p0 p1 p2 p3 p4 p5 p6 p7 len h0 h1 h2 h3 h4 h5 h6 h7 = same_elements xs [ p0, p1, p2, p3, p4, p5, p6, p7 ] (λ i.
+  let c0 : (i ≡ 0) ⊎ (i ≡ 1) ⊎ (i ≡ 2) ⊎ (i ≡ 3) ⊎ (i ≡ 4) ⊎ (i ≡ 5) ⊎ (i ≡ 6) ⊎ (i ≡ 7) ⊎ (8 ≤ i) = omega in
+  elim c0 [
+    inl e0 ↦ grind only (e0, h0)
+  | inr r1 ↦ elim r1 [
+      inl e1 ↦ grind only (e1, h1)
+    | inr r2 ↦ elim r2 [
+        inl e2 ↦ grind only (e2, h2)
+      | inr r3 ↦ elim r3 [
+          inl e3 ↦ grind only (e3, h3)
+        | inr r4 ↦ elim r4 [
+            inl e4 ↦ grind only (e4, h4)
+          | inr r5 ↦ elim r5 [
+              inl e5 ↦ grind only (e5, h5)
+            | inr r6 ↦ elim r6 [
+                inl e6 ↦ grind only (e6, h6)
+              | inr r7 ↦ elim r7 [
+                  inl e7 ↦ grind only (e7, h7)
+                | inr ge ↦ get_elem?-eq-none xs (omega only (ge, len)) ∙ sym (get_elem?-eq-none [ p0, p1, p2, p3, p4, p5, p6, p7 ] (omega only ge))
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ])
+
+pub length-be_bytes_n : (k n : ℕ) → length (be_bytes_n k n) ≡ k
+length-be_bytes_n zero _ = refl
+length-be_bytes_n (suc k) n = grind only (lengths, length-be_bytes_n k (n / 256))
+
+pub be_bytes_n-add : (k m n : ℕ) → be_bytes_n (k + m) n ≡ be_bytes_n k (n / 256 ^ m) ++ be_bytes_n m n
+be_bytes_n-add k zero n =
+  let p1 : k + 0 ≡ k = omega in
+  let p2 : n / 256 ^ 0 ≡ n = omega in
+  grind only (p1, p2, append-nil)
+be_bytes_n-add k (suc m) n =
+  let p1 : k + suc m ≡ suc (k + m) = omega in
+  let ih : be_bytes_n (k + m) (n / 256) ≡ be_bytes_n k ((n / 256) / 256 ^ m) ++ be_bytes_n m (n / 256) =
+    be_bytes_n-add k m (n / 256) in
+  let div_eq : (n / 256) / 256 ^ m ≡ n / 256 ^ suc m =
+    div-div-eq-div-mul n 256 (256 ^ m) ∙ ap (λ d. n / d) omega in
+  ap (λ c. be_bytes_n c n) p1
+    ∙ ap (λ l. l ++ [ n % 256 ]) (ih ∙ ap (λ q. be_bytes_n k q ++ be_bytes_n m (n / 256)) div_eq)
+    ∙ append_assoc (be_bytes_n k (n / 256 ^ suc m)) (be_bytes_n m (n / 256)) [ n % 256 ]
+
+pub pow_2_8_eq_256 : (k : ℕ) → 2 ^ (8 * k) ≡ 256 ^ k
+pow_2_8_eq_256 zero = refl
+pow_2_8_eq_256 (suc k) =
+  let ih = pow_2_8_eq_256 k in
+  let p1 : 8 * suc k ≡ 8 + 8 * k = omega in
+  let p2 : 2 ^ (8 + 8 * k) ≡ 2 ^ 8 * 2 ^ (8 * k) = pow-add 2 8 (8 * k) in
+  let p3 : 256 ^ suc k ≡ 256 * 256 ^ k = omega in
+  grind only (ih, p1, p2, p3)
+
+pub be_bytes_n-mod : (k n : ℕ) → be_bytes_n k (n % 256 ^ k) ≡ be_bytes_n k n
+be_bytes_n-mod zero _ = refl
+be_bytes_n-mod (suc k) n =
+  let p_pow : 256 ^ suc k ≡ 256 ^ k * 256 = omega in
+  let p_mod : (n % 256 ^ suc k) % 256 ≡ n % 256 =
+    let q = n / 256 ^ suc k in
+    let h : n ≡ (n % 256 ^ suc k) + (q * 256 ^ k) * 256 =
+      let dm = mod-add-div n (256 ^ suc k) in
+      omega only (dm, p_pow) in
+    sym (ap (λ x. x % 256) h ∙ add-mul-mod_self_right (n % 256 ^ suc k) (q * 256 ^ k) 256) in
+  let p_div : (n % 256 ^ suc k) / 256 ≡ (n / 256) % 256 ^ k =
+    let q = n / 256 ^ suc k in
+    let r = n % 256 ^ suc k in
+    let h1 : n ≡ r + (q * 256 ^ k) * 256 = omega only (mod-add-div n (256 ^ suc k), p_pow) in
+    let pos256 : 0 < 256 = omega in
+    let h2 : n / 256 ≡ r / 256 + q * 256 ^ k =
+      ap (λ x. x / 256) h1 ∙ add-mul-div_right r (q * 256 ^ k) pos256 in
+    let r_lt : r / 256 < 256 ^ k = omega only (p_pow, mod-add-div n (256 ^ suc k)) in
+    sym (ap (λ x. x % 256 ^ k) h2 ∙ add-mul-mod_self_right (r / 256) q (256 ^ k) ∙ mod-eq_of_lt r_lt) in
+  let ih = be_bytes_n-mod k (n / 256) in
+  ap (λ x. be_bytes_n k x ++ [ (n % 256 ^ suc k) % 256 ]) p_div
+    ∙ ap (λ l. l ++ [ (n % 256 ^ suc k) % 256 ]) ih
+    ∙ ap (λ b. be_bytes_n k (n / 256) ++ [ b ]) p_mod
+
+pub get_or-be_bytes_n : (k n i : ℕ) → i < k → get_or (be_bytes_n k n) i 0 ≡ (n / 256 ^ (k - 1 - i)) % 256
+get_or-be_bytes_n zero _ _ h = absurd (omega only h)
+get_or-be_bytes_n (suc k) n i h =
+  let lk : length (be_bytes_n k (n / 256)) ≡ k = length-be_bytes_n k (n / 256) in
+  let sp : (i < k) ⊎ (i ≡ k) = omega only h in
+  elim sp [
+    inl lt ↦
+      let step : get_or (be_bytes_n k (n / 256) ++ [ n % 256 ]) i 0 ≡ get_or (be_bytes_n k (n / 256)) i 0 =
+        grind only (lt, lk, elements) in
+      let ih = get_or-be_bytes_n k (n / 256) i lt in
+      let p_exp : suc (k - 1 - i) ≡ suc k - 1 - i = omega only lt in
+      let p_s : 256 * 256 ^ (k - 1 - i) ≡ 256 ^ suc (k - 1 - i) = omega in
+      let p_d : 256 * 256 ^ (k - 1 - i) ≡ 256 ^ (suc k - 1 - i) =
+        p_s ∙ ap (λ e. 256 ^ e) p_exp in
+      let div_eq : ((n / 256) / 256 ^ (k - 1 - i)) ≡ n / 256 ^ (suc k - 1 - i) =
+        div-div-eq-div-mul n 256 (256 ^ (k - 1 - i)) ∙ ap (λ d. n / d) p_d in
+      step ∙ ih ∙ ap (λ q. q % 256) div_eq
+  | inr eq ↦
+      let step : get_or (be_bytes_n k (n / 256) ++ [ n % 256 ]) i 0 ≡ n % 256 =
+        grind only (eq, lk, elements) in
+      let p_exp : suc k - 1 - i ≡ 0 = omega only eq in
+      step ∙ sym (ap (λ e. (n / 256 ^ e) % 256) p_exp ∙ omega)
+  ]
+
+pub pow_2_64_eq_256_8 : (k : ℕ) → (2 ^ 64) ^ k ≡ 256 ^ (k * 8)
+pow_2_64_eq_256_8 zero = refl
+pow_2_64_eq_256_8 (suc k) =
+  let ih = pow_2_64_eq_256_8 k in
+  let p1 : (2 ^ 64) ^ suc k ≡ 2 ^ 64 * (2 ^ 64) ^ k = omega in
+  let p2 : suc k * 8 ≡ 8 + k * 8 = omega in
+  let p3 : 256 ^ (8 + k * 8) ≡ 256 ^ 8 * 256 ^ (k * 8) = pow-add 256 8 (k * 8) in
+  grind only (ih, p1, p2, p3)
+
+pub limbs_val-be_bytes : (k low value : ℕ) → low < (2 ^ 64) ^ k
+    → be_bytes_n ((k + 1) * 8) (low + value * (2 ^ 64) ^ k)
+      ≡ be_bytes_n 8 value ++ be_bytes_n (k * 8) low
+limbs_val-be_bytes k low value low_lt =
+  let p_pow : (2 ^ 64) ^ k ≡ 256 ^ (k * 8) = pow_2_64_eq_256_8 k in
+  let low_lt' : low < 256 ^ (k * 8) = subst (λ m. low < m) p_pow low_lt in
+  let p_len : (k + 1) * 8 ≡ 8 + k * 8 = omega in
+  let split = ap (λ c. be_bytes_n c (low + value * (2 ^ 64) ^ k)) p_len
+    ∙ be_bytes_n-add 8 (k * 8) (low + value * (2 ^ 64) ^ k) in
+  let pos_pow : 0 < 256 ^ (k * 8) = omega only low_lt' in
+  let q_eq : (low + value * (2 ^ 64) ^ k) / 256 ^ (k * 8) ≡ value =
+    ap (λ m. (low + value * m) / 256 ^ (k * 8)) p_pow
+      ∙ add-mul-div_right low value pos_pow
+      ∙ ap (λ x. x + value) (div-eq_of_lt low_lt')
+      ∙ omega in
+  let r_eq : be_bytes_n (k * 8) (low + value * (2 ^ 64) ^ k) ≡ be_bytes_n (k * 8) low =
+    sym (be_bytes_n-mod (k * 8) (low + value * (2 ^ 64) ^ k))
+      ∙ ap (be_bytes_n (k * 8)) (
+          ap (λ m. (low + value * m) % 256 ^ (k * 8)) p_pow
+          ∙ add-mul-mod_self_right low value (256 ^ (k * 8))
+          ∙ mod-eq_of_lt low_lt') in
+  split ∙ ap (λ q. be_bytes_n 8 q ++ be_bytes_n (k * 8) (low + value * (2 ^ 64) ^ k)) q_eq
+    ∙ ap (λ tail. be_bytes_n 8 value ++ tail) r_eq
+
+pub be_bytes_n-zero : (k : ℕ) → be_bytes_n k 0 ≡ replicate k 0
+unfolding replicate
+be_bytes_n-zero zero = refl
+be_bytes_n-zero (suc k) =
+  let ih = be_bytes_n-zero k in
+  let p : k + 1 ≡ suc k = omega in
+  ap (λ l. l ++ [ 0 ]) ih ∙ replicate-append-replicate k 1 0 ∙ ap (λ n. replicate n 0) p
+
+pub calldata_tokens_nat-append : (xs ys : List ℕ) → calldata_tokens_nat (xs ++ ys) ≡ calldata_tokens_nat xs + calldata_tokens_nat ys
+calldata_tokens_nat-append [] ys = omega
+calldata_tokens_nat-append (x ∷ xs) ys = omega (calldata_tokens_nat-append xs ys)
+
+pub sat64-add : (a b : ℕ) → sat64 (sat64 a + b) ≡ sat64 (a + b)
+sat64-add a b = omega
+
+pub sat64-mul4 : (a : ℕ) → sat64 (sat64 a * 4) ≡ sat64 (a * 4)
+sat64-mul4 a = omega
+
+pub take_2_drop : (xs : List ℕ) (at b0 b1 : ℕ)
+    → get_elem? xs at ≡ Some b0
+    → get_elem? xs (at + 1) ≡ Some b1
+    → take 2 (drop at xs) ≡ [ b0, b1 ]
+take_2_drop xs at b0 b1 h0 h1 =
+  let d0 : drop at xs ≡ b0 ∷ drop (at + 1) xs = drop_next xs at h0 in
+  let d1 : drop (at + 1) xs ≡ b1 ∷ drop (at + 2) xs =
+    drop_next xs (at + 1) h1 ∙ ap (λ n. b1 ∷ drop n xs) omega in
+  ap (take 2) (d0 ∙ ap (λ t. b0 ∷ t) d1)
+
+pub take_4_drop : (xs : List ℕ) (at b0 b1 b2 b3 : ℕ)
+    → get_elem? xs at ≡ Some b0
+    → get_elem? xs (at + 1) ≡ Some b1
+    → get_elem? xs (at + 2) ≡ Some b2
+    → get_elem? xs (at + 3) ≡ Some b3
+    → take 4 (drop at xs) ≡ [ b0, b1, b2, b3 ]
+take_4_drop xs at b0 b1 b2 b3 h0 h1 h2 h3 =
+  let d0 : drop at xs ≡ b0 ∷ drop (at + 1) xs = drop_next xs at h0 in
+  let d1 : drop (at + 1) xs ≡ b1 ∷ drop (at + 2) xs =
+    drop_next xs (at + 1) h1 ∙ ap (λ n. b1 ∷ drop n xs) omega in
+  let d2 : drop (at + 2) xs ≡ b2 ∷ drop (at + 3) xs =
+    drop_next xs (at + 2) h2 ∙ ap (λ n. b2 ∷ drop n xs) omega in
+  let d3 : drop (at + 3) xs ≡ b3 ∷ drop (at + 4) xs =
+    drop_next xs (at + 3) h3 ∙ ap (λ n. b3 ∷ drop n xs) omega in
+  ap (take 4) (d0 ∙ ap (λ t. b0 ∷ t) (d1 ∙ ap (λ t. b1 ∷ t) (d2 ∙ ap (λ t. b2 ∷ t) d3)))
+
+pub set_tail_4 : (b0 b1 b2 b3 : ℕ)
+    → set (set (set (set (replicate 32 0) 28 b0) 29 b1) 30 b2) 31 b3
+      ≡ replicate 28 0 ++ [ b0, b1, b2, b3 ]
+set_tail_4 b0 b1 b2 b3 = same_elements _ _ (λ i.
+  let s0 : List ℕ = replicate 32 0 in
+  let s1 = set s0 28 b0 in
+  let s2 = set s1 29 b1 in
+  let s3 = set s2 30 b2 in
+  let s4 = set s3 31 b3 in
+  let p28 : List ℕ = replicate 28 0 in
+  let rhs_l = p28 ++ [ b0, b1, b2, b3 ] in
+  let l28 : length p28 ≡ 28 = length-replicate 28 0 in
+  let c : (i < 28) ⊎ (i ≡ 28) ⊎ (i ≡ 29) ⊎ (i ≡ 30) ⊎ (i ≡ 31) ⊎ (32 ≤ i) = omega in
+  elim c [
+    inl lt ↦
+      let lhs : get_elem? s4 i ≡ get_elem? s0 i =
+        at_set_other s3 31 i b3 (omega only lt)
+        ∙ at_set_other s2 30 i b2 (omega only lt)
+        ∙ at_set_other s1 29 i b1 (omega only lt)
+        ∙ at_set_other s0 28 i b0 (omega only lt) in
+      let g0 : get_elem? s0 i ≡ Some 0 =
+        get_elem?-eq-get_or s0 0 {n = i} (grind only (lt, lengths)) ∙ grind only (lt, elements) in
+      let rhs : get_elem? rhs_l i ≡ Some 0 =
+        at_front (replicate 28 0) [ b0, b1, b2, b3 ] i (omega only (lt, l28))
+        ∙ get_elem?-eq-get_or (replicate 28 0) 0 {n = i} (omega only (lt, l28))
+        ∙ grind only (lt, elements) in
+      lhs ∙ g0 ∙ sym rhs
+  | inr r1 ↦ elim r1 [
+      inl e0 ↦
+        let lhs : get_elem? s4 i ≡ Some b0 =
+          at_set_other s3 31 i b3 (omega only e0)
+          ∙ at_set_other s2 30 i b2 (omega only e0)
+          ∙ at_set_other s1 29 i b1 (omega only e0)
+          ∙ ap (get_elem? s1) e0
+          ∙ at_set_same s0 28 b0 (grind only lengths) in
+        let rhs : get_elem? rhs_l i ≡ Some b0 =
+          at_back (replicate 28 0) [ b0, b1, b2, b3 ] i 0 (omega only (e0, l28)) in
+        lhs ∙ sym rhs
+    | inr r2 ↦ elim r2 [
+        inl e1 ↦
+          let lhs : get_elem? s4 i ≡ Some b1 =
+            at_set_other s3 31 i b3 (omega only e1)
+            ∙ at_set_other s2 30 i b2 (omega only e1)
+            ∙ ap (get_elem? s2) e1
+            ∙ at_set_same s1 29 b1 (grind only lengths) in
+          let rhs : get_elem? rhs_l i ≡ Some b1 =
+            at_back (replicate 28 0) [ b0, b1, b2, b3 ] i 1 (omega only (e1, l28)) in
+          lhs ∙ sym rhs
+      | inr r3 ↦ elim r3 [
+          inl e2 ↦
+            let lhs : get_elem? s4 i ≡ Some b2 =
+              at_set_other s3 31 i b3 (omega only e2)
+              ∙ ap (get_elem? s3) e2
+              ∙ at_set_same s2 30 b2 (grind only lengths) in
+            let rhs : get_elem? rhs_l i ≡ Some b2 =
+              at_back (replicate 28 0) [ b0, b1, b2, b3 ] i 2 (omega only (e2, l28)) in
+            lhs ∙ sym rhs
+        | inr r4 ↦ elim r4 [
+            inl e3 ↦
+              let lhs : get_elem? s4 i ≡ Some b3 =
+                ap (get_elem? s4) e3
+                ∙ at_set_same s3 31 b3 (grind only lengths) in
+              let rhs : get_elem? rhs_l i ≡ Some b3 =
+                at_back (replicate 28 0) [ b0, b1, b2, b3 ] i 3 (omega only (e3, l28)) in
+              lhs ∙ sym rhs
+          | inr ge ↦
+              get_elem?-eq-none s4 (grind only (ge, lengths))
+              ∙ sym (get_elem?-eq-none rhs_l (grind only (ge, lengths)))
+          ]
+        ]
+      ]
+    ]
+  ])

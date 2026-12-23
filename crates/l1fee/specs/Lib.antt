@@ -1,0 +1,252 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use fork_has
+from Rattle.chainspec.types use
+    ActualL1SignatureBytes, BlobAwareL1Fees, DaFootprint, FastLzL1Fees, OperatorFee,
+    ScaledOperatorFees,
+    fork-Feature as Feature,
+    fork-Fork as Fork
+from Rattle.l1fee.types use
+    Bedrock as InfoBedrock,
+    Ecotone as InfoEcotone,
+    InvalidLength as InfoInvalidLength,
+    Isthmus as InfoIsthmus,
+    Jovian as InfoJovian,
+    MissingSelector as InfoMissingSelector,
+    UnknownSelector as InfoUnknownSelector,
+    info-L1BlockInfo as L1BlockInfo,
+    info-L1InfoError as L1InfoError,
+    info-L1InfoVersion as L1InfoVersion,
+    wide-Wide as Wide
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    max, min, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_or, replicate
+
+abbrev pub U256_MAX : ℕ
+U256_MAX = 2 ^ 256 - 1
+
+abbrev pub U128_MAX : ℕ
+U128_MAX = 2 ^ 128 - 1
+
+abbrev pub U64_MAX : ℕ
+U64_MAX = 2 ^ 64 - 1
+
+abbrev pub sat256 : ℕ → ℕ
+sat256 n = min U256_MAX n
+
+abbrev pub sat128 : ℕ → ℕ
+sat128 n = min U128_MAX n
+
+abbrev pub sat64 : ℕ → ℕ
+sat64 n = min U64_MAX n
+
+abbrev pub be_nat_go : ℕ → List ℕ → ℕ
+be_nat_go acc [] = acc
+be_nat_go acc (b ∷ bs) = be_nat_go (acc * 256 + b) bs
+
+abbrev pub be_nat : List ℕ → ℕ
+be_nat bs = be_nat_go 0 bs
+
+abbrev pub limbs_val : List ℕ → ℕ
+limbs_val [] = 0
+limbs_val (x ∷ xs) = x + limbs_val xs * 2 ^ 64
+
+abbrev pub wide_val : Wide → ℕ
+wide_val w = limbs_val w.field-0
+
+abbrev pub be_bytes_n : ℕ → ℕ → List ℕ
+be_bytes_n zero _ = []
+be_bytes_n (suc k) n = be_bytes_n k (n / 256) ++ [ n % 256 ]
+
+abbrev pub is_exempt : List ℕ → Bool
+is_exempt bs = eqb (length bs) 0 || eqb (get_or bs 0 0) 126
+
+abbrev pub fjord_estimated_size_spec : ℕ → ℕ
+fjord_estimated_size_spec flz = max 100000000 (flz * 836500 - 42585600)
+
+abbrev pub byte_tokens : ℕ → ℕ
+byte_tokens b = cond (eqb b 0) 1 4
+
+abbrev pub calldata_tokens_nat : List ℕ → ℕ
+calldata_tokens_nat [] = 0
+calldata_tokens_nat (b ∷ bs) = byte_tokens b + calldata_tokens_nat bs
+
+abbrev pub rollup_data_gas_spec : List ℕ → Fork → ℕ
+rollup_data_gas_spec bs fork =
+  (calldata_tokens_nat bs + cond (fork_has fork ActualL1SignatureBytes) 0 272) * 4
+
+abbrev pub fjord_data_gas_spec : ℕ → ℕ
+fjord_data_gas_spec flz = fjord_estimated_size_spec flz * 16 / 1000000
+
+abbrev pub data_gas_for_flz_spec : List ℕ → Fork → ℕ → ℕ
+data_gas_for_flz_spec bs fork flz =
+  cond (fork_has fork FastLzL1Fees) (fjord_data_gas_spec flz) (sat64 (rollup_data_gas_spec bs fork))
+
+abbrev pub info_overhead : L1BlockInfo → ℕ
+info_overhead info = be_nat info.l1_fee_overhead
+
+abbrev pub info_base_fee_scalar : L1BlockInfo → ℕ
+info_base_fee_scalar info =
+  elim info.version [
+    InfoBedrock ↦ be_nat info.l1_fee_scalar
+  | InfoEcotone ↦ info.base_fee_scalar
+  | InfoIsthmus ↦ info.base_fee_scalar
+  | InfoJovian ↦ info.base_fee_scalar
+  ]
+
+abbrev pub fee_scaled_spec : L1BlockInfo → ℕ
+fee_scaled_spec info =
+  sat256 (sat256 (sat256 (be_nat info.base_fee * 16) * info_base_fee_scalar info)
+    + sat256 (be_nat info.blob_base_fee * info.blob_base_fee_scalar))
+
+abbrev pub bedrock_fee_spec : L1BlockInfo → List ℕ → Fork → ℕ
+bedrock_fee_spec info bs fork =
+  sat256 (sat256 (sat256 (sat64 (rollup_data_gas_spec bs fork) + info_overhead info) * be_nat info.base_fee) * info_base_fee_scalar info) / 1000000
+
+abbrev pub ecotone_fee_spec : L1BlockInfo → List ℕ → Fork → ℕ
+ecotone_fee_spec info bs fork =
+  cond info.empty_ecotone_scalars
+    (bedrock_fee_spec info bs fork)
+    (sat256 (fee_scaled_spec info * sat64 (rollup_data_gas_spec bs fork)) / 16000000)
+
+abbrev pub fjord_fee_spec : ℕ → ℕ → ℕ
+fjord_fee_spec scaled flz = sat256 (fjord_estimated_size_spec flz * scaled) / 1000000000000
+
+abbrev pub data_fee_for_flz_spec : L1BlockInfo → List ℕ → Fork → ℕ → ℕ
+data_fee_for_flz_spec info bs fork flz =
+  cond (is_exempt bs) 0
+    (cond (fork_has fork FastLzL1Fees)
+      (fjord_fee_spec (fee_scaled_spec info) flz)
+      (cond (fork_has fork BlobAwareL1Fees)
+        (ecotone_fee_spec info bs fork)
+        (bedrock_fee_spec info bs fork)))
+
+abbrev pub operator_fee_spec : L1BlockInfo → ℕ → Fork → ℕ
+operator_fee_spec info gas fork =
+  cond (fork_has fork ScaledOperatorFees)
+    (gas * info.operator_fee_scalar * 100)
+    (gas * info.operator_fee_scalar / 1000000)
+  + info.operator_fee_constant
+
+abbrev pub operator_fee_charge_spec : L1BlockInfo → List ℕ → ℕ → Fork → ℕ
+operator_fee_charge_spec info bs gas_limit fork =
+  cond (is_exempt bs) 0 (operator_fee_spec info gas_limit fork)
+
+abbrev pub operator_fee_refund_spec : L1BlockInfo → ℕ → ℕ → Fork → ℕ
+operator_fee_refund_spec info gas_limit gas_spent fork =
+  cond (fork_has fork OperatorFee)
+    (operator_fee_spec info gas_limit fork - operator_fee_spec info gas_spent fork)
+    0
+
+abbrev pub operator_fee_refund_accounting : L1BlockInfo → ℕ → ℕ → Fork → ℕ → Type 0
+operator_fee_refund_accounting info gas_limit gas_spent fork refund =
+  fork_has fork OperatorFee ≡ true
+  → gas_spent ≤ gas_limit
+  → operator_fee_spec info gas_limit fork - refund ≡ operator_fee_spec info gas_spent fork
+
+abbrev pub tx_additional_cost_for_flz_spec : L1BlockInfo → List ℕ → ℕ → Fork → ℕ → ℕ
+tx_additional_cost_for_flz_spec info bs gas_limit fork flz =
+  cond (fork_has fork OperatorFee)
+    (sat256 (data_fee_for_flz_spec info bs fork flz + operator_fee_charge_spec info bs gas_limit fork))
+    (data_fee_for_flz_spec info bs fork flz)
+
+abbrev pub da_footprint_spec : ℕ → ℕ → ℕ
+da_footprint_spec flz scalar = (fjord_estimated_size_spec flz / 1000000) * scalar
+
+abbrev pub tariff_none_ok : L1BlockInfo → Fork → Type 0
+tariff_none_ok info fork =
+  (fork_has fork FastLzL1Fees ≡ false) ⊎ (2 ^ 72 ≤ fee_scaled_spec info)
+
+abbrev pub tariff_some_ok : L1BlockInfo → Fork → ℕ → ℕ → Type 0
+tariff_some_ok info fork scaled footprint_scalar =
+  (fork_has fork FastLzL1Fees ≡ true)
+  × (scaled ≡ fee_scaled_spec info)
+  × (footprint_scalar ≡ cond (fork_has fork DaFootprint) info.da_footprint_gas_scalar 0)
+
+abbrev pub info_version_rank : L1InfoVersion → ℕ
+info_version_rank InfoBedrock = 0
+info_version_rank InfoEcotone = 1
+info_version_rank InfoIsthmus = 2
+info_version_rank InfoJovian = 3
+
+abbrev pub info_min_len : L1InfoVersion → ℕ
+info_min_len InfoBedrock = 260
+info_min_len InfoEcotone = 164
+info_min_len InfoIsthmus = 176
+info_min_len InfoJovian = 178
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes [] [] = true
+eq_bytes (x ∷ xs) (y ∷ ys) = eqb x y && eq_bytes xs ys
+eq_bytes _ _ = false
+
+abbrev pub BEDROCK_SEL : List ℕ
+BEDROCK_SEL = [ 1, 93, 142, 185 ]
+
+abbrev pub ECOTONE_SEL : List ℕ
+ECOTONE_SEL = [ 68, 10, 94, 32 ]
+
+abbrev pub ISTHMUS_SEL : List ℕ
+ISTHMUS_SEL = [ 9, 137, 153, 190 ]
+
+abbrev pub JOVIAN_SEL : List ℕ
+JOVIAN_SEL = [ 61, 182, 190, 43 ]
+
+abbrev pub parse_bedrock_spec : List ℕ → Result L1BlockInfo L1InfoError
+parse_bedrock_spec bs =
+  cond (not (eqb (length bs) 260)) (Err InfoInvalidLength)
+    (Ok (record {
+      version = InfoBedrock;
+      number = be_nat (take 8 (drop 28 bs));
+      time = be_nat (take 8 (drop 60 bs));
+      sequence_number = be_nat (take 8 (drop 156 bs));
+      base_fee = take 32 (drop 68 bs);
+      block_hash = take 32 (drop 100 bs);
+      batcher_hash = take 32 (drop 164 bs);
+      l1_fee_overhead = take 32 (drop 196 bs);
+      l1_fee_scalar = take 32 (drop 228 bs);
+      blob_base_fee = replicate 32 0;
+      base_fee_scalar = 0;
+      blob_base_fee_scalar = 0;
+      operator_fee_scalar = 0;
+      operator_fee_constant = 0;
+      da_footprint_gas_scalar = 0;
+      empty_ecotone_scalars = true;
+    }))
+
+abbrev pub parse_ecotone_layout_spec : List ℕ → L1InfoVersion → L1BlockInfo
+parse_ecotone_layout_spec bs version =
+  let bfs = be_nat (take 4 (drop 4 bs)) in
+  let bbfs = be_nat (take 4 (drop 8 bs)) in
+  record {
+    version = version;
+    number = be_nat (take 8 (drop 28 bs));
+    time = be_nat (take 8 (drop 20 bs));
+    sequence_number = be_nat (take 8 (drop 12 bs));
+    base_fee = take 32 (drop 36 bs);
+    block_hash = take 32 (drop 100 bs);
+    batcher_hash = take 32 (drop 132 bs);
+    l1_fee_overhead = replicate 32 0;
+    l1_fee_scalar = replicate 28 0 ++ take 4 (drop 4 bs);
+    blob_base_fee = take 32 (drop 68 bs);
+    base_fee_scalar = bfs;
+    blob_base_fee_scalar = bbfs;
+    operator_fee_scalar = cond (leb 2 (info_version_rank version)) (be_nat (take 4 (drop 164 bs))) 0;
+    operator_fee_constant = cond (leb 2 (info_version_rank version)) (be_nat (take 8 (drop 168 bs))) 0;
+    da_footprint_gas_scalar = cond (leb 3 (info_version_rank version)) (be_nat (take 2 (drop 176 bs))) 0;
+    empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+  }
+
+abbrev pub parse_l1_info_spec : List ℕ → Result L1BlockInfo L1InfoError
+parse_l1_info_spec bs =
+  cond (ltb (length bs) 4) (Err InfoMissingSelector)
+    (cond (eq_bytes (take 4 bs) JOVIAN_SEL)
+      (cond (eqb (length bs) 178) (Ok (parse_ecotone_layout_spec bs InfoJovian)) (Err InfoInvalidLength))
+      (cond (eq_bytes (take 4 bs) ISTHMUS_SEL)
+        (cond (eqb (length bs) 176) (Ok (parse_ecotone_layout_spec bs InfoIsthmus)) (Err InfoInvalidLength))
+        (cond (eq_bytes (take 4 bs) ECOTONE_SEL)
+          (cond (eqb (length bs) 164) (Ok (parse_ecotone_layout_spec bs InfoEcotone)) (Err InfoInvalidLength))
+          (cond (eq_bytes (take 4 bs) BEDROCK_SEL)
+            (parse_bedrock_spec bs)
+            (Err InfoUnknownSelector)))))

@@ -1,0 +1,635 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod WideLemmas
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_front, at_set_other, at_set_same, at_take, drop_next, same_elements, take_next,
+    written_next
+from Rattle.l1fee.crate.needs use
+    fee-calldata_tokens-loop-index-preserved-goal,
+    fee-calldata_tokens-returns-goal,
+    fee-impl-Tariff-toll-mul-allowed-goal,
+    fee-l1_data_fee_from_fastlz_size-returns-then-is_fee_exempt-goal,
+    fee-l1_data_fee_from_fastlz_size-returns-then-is_zero-goal,
+    fee-operator_fee_refund-returns-clause-accounting-goal,
+    info-load_u32-returns-goal,
+    info-load_u64-returns-goal,
+    info-load_word-loop-index-preserved-goal,
+    info-parse_ecotone_layout-returns-goal,
+    wide-impl-Wide-div_u64-loop-step-preserved-goal,
+    wide-impl-Wide-from_be_bytes-loop-index-preserved-goal,
+    wide-impl-Wide-from_be_bytes-loop-limb-preserved-goal,
+    wide-impl-Wide-is_zero-returns-goal,
+    wide-impl-Wide-saturating_add-returns-goal,
+    wide-impl-Wide-saturating_mul-loop-inner-preserved-goal,
+    wide-impl-Wide-saturating_mul-loop-outer-init-goal,
+    wide-impl-Wide-saturating_mul-loop-outer-preserved-goal,
+    wide-impl-Wide-saturating_mul-returns-goal,
+    wide-impl-Wide-to_be_bytes-loop-index-preserved-goal,
+    wide-impl-Wide-to_be_bytes-loop-limb-init-goal,
+    wide-impl-Wide-to_be_bytes-loop-limb-preserved-goal,
+    wide-impl-Wide-to_u128_saturating-returns-goal
+from Rattle.l1fee.crate.proofs.WideLemmas use
+    be_bytes_n-zero, be_nat-append, bit_or_shifted, calldata_tokens_nat-append, get_or-be_bytes_n,
+    length-be_bytes_n, limbs_val-append, limbs_val-be_bytes, limbs_val-lt, limbs_val-set,
+    limbs_val-snoc, list_4_eq, list_8_split, pow_2_64_eq_256_8, pow_2_8_eq_256, sat64-add,
+    sat64-mul4, set_tail_4, take_2_drop, take_4_drop
+from Rattle.l1fee.specs use
+    U128_MAX, U256_MAX, be_bytes_n, be_nat, calldata_tokens_nat, fjord_estimated_size_spec,
+    fjord_fee_spec, limbs_val, operator_fee_spec, sat128, sat256, sat64, wide_val
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    max, min, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_or-eq-zero_iff, two-pow-le-two-pow
+from native.List use
+    drop-drop, drop-set_of_lt, drop_of_length-le, elements, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-drop,
+    length-replicate, length-set, length-take, lengths, replicate, set, take-add, take-append-drop,
+    take-length, take-set_of_le, take-suc
+from native.Nat use div-lt_iff_lt-mul, mod-add-div, mod-eq_of_lt, mod-lt, mul-le-mul, pow-add
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+
+pub wide-impl-Wide-from_be_bytes-loop-index-preserved {𝓁} : wide-impl-Wide-from_be_bytes-loop-index-preserved-goal {𝓁}
+wide-impl-Wide-from_be_bytes-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let v = known.loop-index.value in
+  let b = known.element-bytes.value in
+  let st = known.start.result in
+  let bs = known.args.bytes.now in
+  let v_lt : v < 256 ^ idx = known.loop-index.invariant.1 in
+  let pow_bound : 256 ^ idx * 256 ≤ 2 ^ 64 =
+    let p1 : 256 ^ idx * 256 ≡ 256 ^ suc idx = omega in
+    let p2 : 256 ^ suc idx ≤ 2 ^ 64 =
+      let s1 : 2 ^ (8 * suc idx) ≡ 256 ^ suc idx = pow_2_8_eq_256 (suc idx) in
+      let s2 : 2 ^ (8 * suc idx) ≤ 2 ^ 64 = two-pow-le-two-pow (8 * suc idx) 64 (omega only known.loop-index-test.is) in
+      omega only (s1, s2) in
+    omega only (p1, p2) in
+  let mul_no_wrap : (v * 2 ^ 8) % 2 ^ 64 ≡ v * 2 ^ 8 = omega only (v_lt, pow_bound) in
+  let bor_eq : bit_or (v * 2 ^ 8) b ≡ v * 256 + b =
+    bit_or_shifted 8 v b known.ranges-bytes.value ∙ omega in
+  let next_lt : v * 256 + b < 256 ^ (idx + 1) =
+    let p1 : 256 ^ (idx + 1) ≡ 256 * 256 ^ idx = omega in
+    omega only (v_lt, known.ranges-bytes.value, p1) in
+  let get_drop : get_elem? (drop st bs) idx ≡ Some b =
+    let g1 = get_elem?-eq-get_or (drop st bs) 0 {n = idx} (grind only (lengths, known.ranges.bytes-length, known.start.is, known.loop-limb-test.is, known.loop-index-test.is)) in
+    let g2 = get_elem?-eq-get_or bs 0 {n = st + idx} (omega only (known.ranges.bytes-length, known.start.is, known.loop-limb-test.is, known.loop-index-test.is)) in
+    grind only (g1, g2, elements, known.element-bytes.is) in
+  let t_next : take (idx + 1) (drop st bs) ≡ take idx (drop st bs) ++ [ b ] =
+    take_next (drop st bs) idx get_drop in
+  let b_next : be_nat (take (idx + 1) (drop st bs)) ≡ v * 256 + b =
+    ap be_nat t_next ∙ be_nat-append (take idx (drop st bs)) [ b ]
+      ∙ grind only (known.loop-index.invariant.2) in
+  (omega only (known.index.is, known.loop-index-test.is),
+   grind only (mul_no_wrap, bor_eq, next_lt, known.index.is),
+   grind only (mul_no_wrap, bor_eq, b_next, known.index.is))
+
+pub wide-impl-Wide-from_be_bytes-loop-limb-preserved {𝓁} : wide-impl-Wide-from_be_bytes-loop-limb-preserved-goal {𝓁}
+wide-impl-Wide-from_be_bytes-loop-limb-preserved known =
+  let limb = known.loop-limb.limb in
+  let limbs = known.loop-limb.limbs in
+  let v = known.loop-index.value in
+  let bs = known.args.bytes.now in
+  let idx_eq : known.loop-index.index ≡ 8 = omega only (known.loop-index.invariant.0, known.loop-index-test.is) in
+  let v_eq : v ≡ be_nat (take 8 (drop (24 - limb * 8) bs)) =
+    known.loop-index.invariant.2 ∙ ap (λ k. be_nat (take k (drop known.start.result bs))) idx_eq
+      ∙ ap (λ s. be_nat (take 8 (drop s bs))) known.start.is in
+  let t_written : take (limb + 1) (set limbs limb v) ≡ take limb limbs ++ [ v ] =
+    written_next limbs limb v (omega only (known.ranges-loop-limb.limbs-length, known.loop-limb-test.is)) in
+  let lhs : limbs_val (take (limb + 1) (set limbs limb v)) ≡ limbs_val (take limb limbs) + v * (2 ^ 64) ^ limb =
+    ap limbs_val t_written ∙ limbs_val-snoc (take limb limbs) v
+      ∙ ap (λ n. limbs_val (take limb limbs) + v * (2 ^ 64) ^ n) (grind only (lengths, known.ranges-loop-limb.limbs-length, known.loop-limb-test.is)) in
+  let pos_eq : 32 - (limb + 1) * 8 ≡ 24 - limb * 8 = omega only known.loop-limb-test.is in
+  let d_split : drop (24 - limb * 8) bs ≡ take 8 (drop (24 - limb * 8) bs) ++ drop (32 - limb * 8) bs =
+    sym (take-append-drop 8 (drop (24 - limb * 8) bs))
+      ∙ ap (λ t. take 8 (drop (24 - limb * 8) bs) ++ t) (drop-drop 8 (24 - limb * 8) bs ∙ ap (λ n. drop n bs) (omega only known.loop-limb-test.is)) in
+  let len_tail : length (drop (32 - limb * 8) bs) ≡ limb * 8 =
+    grind only (lengths, known.ranges.bytes-length, known.loop-limb-test.is) in
+  let rhs : be_nat (drop (32 - (limb + 1) * 8) bs) ≡ v * 256 ^ (limb * 8) + be_nat (drop (32 - limb * 8) bs) =
+    ap (λ n. be_nat (drop n bs)) pos_eq
+      ∙ ap be_nat d_split
+      ∙ be_nat-append (take 8 (drop (24 - limb * 8) bs)) (drop (32 - limb * 8) bs)
+      ∙ grind only (v_eq, len_tail) in
+  let p_pow : (2 ^ 64) ^ limb ≡ 256 ^ (limb * 8) = pow_2_64_eq_256_8 limb in
+  (omega only (known.limb.is, known.loop-limb-test.is),
+   grind only (known.limb.is, lhs, rhs, p_pow, known.loop-limb.invariant.1))
+
+pub wide-impl-Wide-to_be_bytes-loop-limb-init {𝓁} : wide-impl-Wide-to_be_bytes-loop-limb-init-goal {𝓁}
+wide-impl-Wide-to_be_bytes-loop-limb-init known =
+  (omega, drop_of_length-le (replicate 32 0) {i = 32} (grind only lengths))
+
+pub wide-impl-Wide-to_be_bytes-loop-index-preserved {𝓁} : wide-impl-Wide-to_be_bytes-loop-index-preserved-goal {𝓁}
+wide-impl-Wide-to_be_bytes-loop-index-preserved known =
+  let limb = known.loop-limb.limb in
+  let st = known.start.result in
+  let idx = known.loop-index.index in
+  let bytes = known.loop-index.bytes in
+  let val = known.element-self-field-0.value in
+  let byte_v = (val / 2 ^ (56 - 8 * idx)) % 2 ^ 8 in
+  let bytes' = set bytes (st + idx) byte_v in
+  let p_pow : 2 ^ (56 - 8 * idx) ≡ 256 ^ (8 - 1 - idx) =
+    let s1 : 56 - 8 * idx ≡ 8 * (8 - 1 - idx) = omega only known.loop-index-test.is in
+    ap (λ e. 2 ^ e) s1 ∙ pow_2_8_eq_256 (8 - 1 - idx) in
+  let b_eq : byte_v ≡ get_or (be_bytes_n 8 val) idx 0 =
+    ap (λ d. (val / d) % 256) p_pow ∙ sym (get_or-be_bytes_n 8 val idx known.loop-index-test.is) in
+  let d_step : take (idx + 1) (drop st bytes') ≡ take idx (drop st bytes) ++ [ byte_v ] =
+    ap (take (idx + 1)) (same_elements (drop st bytes') (set (drop st bytes) idx byte_v) (λ i.
+      let sp : (st + i < 32) ⊎ (32 ≤ st + i) = omega in
+      elim sp [
+        inl inb ↦
+          let lhs = get_elem?-eq-get_or (drop st bytes') 0 {n = i} (grind only (inb, lengths, known.ranges-loop-index.bytes-length)) in
+          let rhs = get_elem?-eq-get_or (set (drop st bytes) idx byte_v) 0 {n = i} (grind only (inb, lengths, known.ranges-loop-index.bytes-length)) in
+          let c : (i ≡ idx) ⊎ (i ≢ idx) = omega in
+          elim c [
+            inl eq ↦ grind only (lhs, rhs, eq, elements, lengths, inb, known.ranges-loop-index.bytes-length)
+          | inr ne ↦ grind only (lhs, rhs, ne, elements, lengths, inb, known.ranges-loop-index.bytes-length)
+          ]
+      | inr oob ↦
+          get_elem?-eq-none (drop st bytes') (grind only (oob, lengths, known.ranges-loop-index.bytes-length))
+          ∙ sym (get_elem?-eq-none (set (drop st bytes) idx byte_v) (grind only (oob, lengths, known.ranges-loop-index.bytes-length)))
+      ]))
+    ∙ written_next (drop st bytes) idx byte_v (grind only (lengths, known.ranges-loop-index.bytes-length, known.start.is, known.loop-limb-test.is, known.loop-index-test.is)) in
+  let idx_suc : idx + 1 ≡ suc idx = omega in
+  let rhs_step : take (idx + 1) (be_bytes_n 8 val) ≡ take idx (be_bytes_n 8 val) ++ [ get_or (be_bytes_n 8 val) idx 0 ] =
+    ap (λ n. take n (be_bytes_n 8 val)) idx_suc
+    ∙ take-suc (be_bytes_n 8 val) idx 0 (grind only (length-be_bytes_n 8 val, known.loop-index-test.is)) in
+  let tail_same : drop (32 - limb * 8) bytes' ≡ drop (32 - limb * 8) bytes =
+    drop-set_of_lt (32 - limb * 8) bytes (st + idx) byte_v (omega only (known.start.is, known.loop-limb-test.is, known.loop-index-test.is)) in
+  (omega only (known.index.is, known.loop-index-test.is),
+   grind only (known.index.is, d_step, rhs_step, b_eq, known.loop-index.invariant.1),
+   tail_same ∙ known.loop-index.invariant.2)
+
+pub wide-impl-Wide-to_be_bytes-loop-limb-preserved {𝓁} : wide-impl-Wide-to_be_bytes-loop-limb-preserved-goal {𝓁}
+wide-impl-Wide-to_be_bytes-loop-limb-preserved known =
+  let limb = known.loop-limb.limb in
+  let st = known.start.result in
+  let bytes = known.loop-index.bytes in
+  let val = known.element-self-field-0.value in
+  let idx_eq : known.loop-index.index ≡ 8 = omega only (known.loop-index.invariant.0, known.loop-index-test.is) in
+  let head_eq : take 8 (drop st bytes) ≡ be_bytes_n 8 val =
+    sym (ap (λ n. take n (drop st bytes)) idx_eq)
+      ∙ known.loop-index.invariant.1
+      ∙ ap (λ n. take n (be_bytes_n 8 val)) idx_eq
+      ∙ grind only (lengths, length-be_bytes_n 8 val) in
+  let pos_eq : 32 - (limb + 1) * 8 ≡ st = omega only (known.start.is, known.loop-limb-test.is) in
+  let d_split : drop (32 - (limb + 1) * 8) bytes ≡ take 8 (drop st bytes) ++ drop (32 - limb * 8) bytes =
+    ap (λ n. drop n bytes) pos_eq
+      ∙ sym (take-append-drop 8 (drop st bytes))
+      ∙ ap (λ t. take 8 (drop st bytes) ++ t) (drop-drop 8 st bytes ∙ ap (λ n. drop n bytes) (omega only (known.start.is, known.loop-limb-test.is))) in
+  let take_self_next : take (limb + 1) known.args.self.field-0 ≡ take limb known.args.self.field-0 ++ [ val ] =
+    take_next known.args.self.field-0 limb known.element-self-field-0.is in
+  let lv_next : limbs_val (take (limb + 1) known.args.self.field-0)
+      ≡ limbs_val (take limb known.args.self.field-0) + val * (2 ^ 64) ^ limb =
+    ap limbs_val take_self_next ∙ limbs_val-snoc (take limb known.args.self.field-0) val
+      ∙ ap (λ n. limbs_val (take limb known.args.self.field-0) + val * (2 ^ 64) ^ n) (grind only (lengths, known.ranges.self-field-0-length, known.loop-limb-test.is)) in
+  let low_lt : limbs_val (take limb known.args.self.field-0) < (2 ^ 64) ^ limb =
+    let ltake : length (take limb known.args.self.field-0) ≡ limb =
+      grind only (lengths, known.ranges.self-field-0-length, known.loop-limb-test.is) in
+    subst (λ n. limbs_val (take limb known.args.self.field-0) < (2 ^ 64) ^ n) ltake
+      (limbs_val-lt (take limb known.args.self.field-0) (λ i ilt.
+        let i_lt_4 : i < 4 = omega only (ilt, ltake, known.loop-limb-test.is) in
+        let g = get_elem?-eq-get_or known.args.self.field-0 0 {n = i} (omega only (i_lt_4, known.ranges.self-field-0-length)) in
+        grind only (ilt, ltake, elements, g, known.ranges.self-field-0-items))) in
+  let combine = limbs_val-be_bytes limb (limbs_val (take limb known.args.self.field-0)) val low_lt in
+  (omega only (known.limb.is, known.loop-limb-test.is),
+   grind only (known.limb.is, d_split, head_eq, known.loop-index.invariant.2, lv_next, combine))
+
+pub wide-impl-Wide-is_zero-returns {𝓁} : wide-impl-Wide-is_zero-returns-goal {𝓁}
+wide-impl-Wide-is_zero-returns known =
+  let a = known.element-self-field-0.value in
+  let b = known.element-self-field-0-2.value in
+  let c = known.element-self-field-0-3.value in
+  let d = known.element-self-field-0-4.value in
+  let l4 = list_4_eq known.args.self.field-0 a b c d
+    known.ranges.self-field-0-length
+    known.element-self-field-0.is known.element-self-field-0-2.is
+    known.element-self-field-0-3.is known.element-self-field-0-4.is in
+  let or3 = bit_or-eq-zero_iff (bit_or (bit_or a b) c) d in
+  let or2 = bit_or-eq-zero_iff (bit_or a b) c in
+  let or1 = bit_or-eq-zero_iff a b in
+  grind only (l4, or1, or2, or3)
+
+pub wide-impl-Wide-to_u128_saturating-returns {𝓁} : wide-impl-Wide-to_u128_saturating-returns-goal {𝓁}
+wide-impl-Wide-to_u128_saturating-returns known =
+  let a = known.element-self-field-0-4.value in
+  let b = known.element-self-field-0-3.value in
+  let c = known.element-self-field-0.value in
+  let d = known.element-self-field-0-2.value in
+  let l4 = list_4_eq known.args.self.field-0 a b c d
+    known.ranges.self-field-0-length
+    known.element-self-field-0-4.is known.element-self-field-0-3.is
+    known.element-self-field-0.is known.element-self-field-0-2.is in
+  let cd0 : (c ≡ 0) × (d ≡ 0) = (bit_or-eq-zero_iff c d).0 known.if-self-ne0.is in
+  let shl_eq : known.shl.result ≡ b * 2 ^ 64 =
+    grind only (known.shl.ensures.value, known.ranges-self-field-0-3.value) in
+  let comb : bit_or (b * 2 ^ 64) a ≡ b * 2 ^ 64 + a =
+    bit_or_shifted 64 b a known.ranges-self-field-0-4.value in
+  grind only (l4, cd0, shl_eq, comb, known.ranges-self-field-0-3.value, known.ranges-self-field-0-4.value)
+
+pub wide-impl-Wide-saturating_add-returns {𝓁} : wide-impl-Wide-saturating_add-returns-goal {𝓁}
+wide-impl-Wide-saturating_add-returns known =
+  let limbs = known.loop-index.limbs in
+  let idx_eq : known.loop-index.index ≡ 4 = omega only (known.loop-index.invariant.0, known.loop-index-test.is) in
+  let lv_lt : limbs_val limbs < 2 ^ 256 =
+    let p_pow : (2 ^ 64) ^ length limbs ≡ 2 ^ 256 =
+      ap (λ n. (2 ^ 64) ^ n) known.ranges-loop-index.limbs-length in
+    subst (λ m. limbs_val limbs < m) p_pow
+      (limbs_val-lt limbs (λ i ilt.
+        let g = get_elem?-eq-get_or limbs 0 ilt in
+        grind only (ilt, g, known.ranges-loop-index.limbs-items))) in
+  grind only (idx_eq, lv_lt, known.loop-index.invariant.2, known.if-carry-ne0.is,
+    known.ranges-loop-index.limbs-length, known.ranges.self-field-0-length, known.ranges.other-field-0-length, lengths)
+
+pub wide-impl-Wide-saturating_mul-loop-outer-init {𝓁} : wide-impl-Wide-saturating_mul-loop-outer-init-goal {𝓁}
+wide-impl-Wide-saturating_mul-loop-outer-init known =
+  let zero_val : limbs_val (replicate 8 0) ≡ 0 =
+    let r = replicate 8 0 in
+    let p : r ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ] = list_8_split r 0 0 0 0 0 0 0 0
+      (length-replicate 8 0)
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega))
+      (get_elem?-eq-get_or r 0 (grind only lengths) ∙ ap Some (get_or-replicate 0 0 8 omega)) in
+    ap limbs_val p in
+  (omega, zero_val ∙ omega, λ k _.
+    let sp : (k < 8) ⊎ (8 ≤ k) = omega in
+    elim sp [
+      inl lt ↦ get_or-replicate 0 0 8 lt
+    | inr ge ↦ grind only (ge, elements, lengths)
+    ])
+
+pub wide-impl-Wide-saturating_mul-loop-inner-preserved {𝓁} : wide-impl-Wide-saturating_mul-loop-inner-preserved-goal {𝓁}
+wide-impl-Wide-saturating_mul-loop-inner-preserved known =
+  let o = known.loop-outer.outer in
+  let j = known.loop-inner.inner in
+  let prod = known.loop-inner.product in
+  let c = known.loop-inner.carry in
+  let ao = known.element-self-field-0.value in
+  let bj = known.element-other-field-0.value in
+  let pij = known.element-product.value in
+  let term = known.add-term.result in
+  let prod' = set prod (o + j) (term % 2 ^ 64) in
+  let c' = known.shr-carry.result in
+  let term_eq : term ≡ ao * bj + pij + c =
+    grind only (known.mul.ensures.value, known.add-2.ensures.value, known.add-term.ensures.value) in
+  let c'_eq : c' ≡ term / 2 ^ 64 = grind only (known.shr-carry.ensures.value) in
+  let c'_lt : c' < 2 ^ 64 =
+    let max_term : term < 2 ^ 128 = known.add-term.range in
+    omega only (c'_eq, max_term) in
+  let get_pij : get_or prod (o + j) 0 ≡ pij =
+    let g = get_elem?-eq-get_or prod 0 {n = o + j} (omega only (known.ranges-loop-inner.product-length, known.loop-outer-test.is, known.loop-inner-test.is)) in
+    grind only (g, known.element-product.is) in
+  let set_law : limbs_val prod' + pij * (2 ^ 64) ^ (o + j) ≡ limbs_val prod + (term % 2 ^ 64) * (2 ^ 64) ^ (o + j) =
+    subst (λ x. limbs_val prod' + x * (2 ^ 64) ^ (o + j) ≡ limbs_val prod + (term % 2 ^ 64) * (2 ^ 64) ^ (o + j))
+      get_pij (limbs_val-set prod (o + j) (term % 2 ^ 64) (omega only (known.ranges-loop-inner.product-length, known.loop-outer-test.is, known.loop-inner-test.is))) in
+  let dm : term % 2 ^ 64 + c' * 2 ^ 64 ≡ term =
+    ap (λ x. term % 2 ^ 64 + x * 2 ^ 64) c'_eq ∙ grind only (mod-add-div term (2 ^ 64)) in
+  let oj_suc : o + (j + 1) ≡ suc (o + j) = omega in
+  let p_step : (2 ^ 64) ^ (o + (j + 1)) ≡ (2 ^ 64) * (2 ^ 64) ^ (o + j) =
+    ap (λ e. (2 ^ 64) ^ e) oj_suc ∙ omega in
+  let p_split : (2 ^ 64) ^ (o + j) ≡ (2 ^ 64) ^ o * (2 ^ 64) ^ j = pow-add (2 ^ 64) o j in
+  let take_b_next : take (j + 1) known.args.other.field-0 ≡ take j known.args.other.field-0 ++ [ bj ] =
+    take_next known.args.other.field-0 j known.element-other-field-0.is in
+  let lv_b_next : limbs_val (take (j + 1) known.args.other.field-0) ≡ limbs_val (take j known.args.other.field-0) + bj * (2 ^ 64) ^ j =
+    ap limbs_val take_b_next ∙ limbs_val-snoc (take j known.args.other.field-0) bj
+      ∙ ap (λ n. limbs_val (take j known.args.other.field-0) + bj * (2 ^ 64) ^ n) (grind only (lengths, known.ranges.other-field-0-length, known.loop-inner-test.is)) in
+  let get_ao : get_or known.args.self.field-0 o 0 ≡ ao =
+    let g = get_elem?-eq-get_or known.args.self.field-0 0 {n = o} (omega only (known.ranges.self-field-0-length, known.loop-outer-test.is)) in
+    grind only (g, known.element-self-field-0.is) in
+  let eq_main : limbs_val prod' + c' * (2 ^ 64) ^ (o + (j + 1))
+      ≡ limbs_val (take o known.args.self.field-0) * limbs_val known.args.other.field-0
+        + get_or known.args.self.field-0 o 0 * (2 ^ 64) ^ o * limbs_val (take (j + 1) known.args.other.field-0) =
+    let B = (2 ^ 64) ^ (o + j) in
+    let h1 : limbs_val prod' + c' * (2 ^ 64) ^ (o + (j + 1)) + pij * B
+        ≡ limbs_val prod + term * B =
+      grind only (set_law, p_step, dm) in
+    let h2 : limbs_val prod + term * B
+        ≡ (limbs_val prod + c * B) + (ao * bj) * B + pij * B =
+      grind only term_eq in
+    let h3 : limbs_val prod' + c' * (2 ^ 64) ^ (o + (j + 1))
+        ≡ (limbs_val prod + c * B) + ao * (2 ^ 64) ^ o * (bj * (2 ^ 64) ^ j) =
+      grind only (h1, h2, p_split) in
+    grind only (h3, known.loop-inner.invariant.2, lv_b_next, get_ao) in
+  let tail_zero : (k : ℕ) → o + 4 ≤ k → get_or prod' k 0 ≡ 0 = λ k hk.
+    get_or-set-ne prod (o + j) k (term % 2 ^ 64) 0 (omega only (hk, known.loop-inner-test.is))
+      ∙ known.loop-inner.invariant.3 k hk in
+  (omega only (known.inner.is, known.loop-inner-test.is),
+   c'_lt,
+   grind only (known.inner.is, eq_main),
+   tail_zero)
+
+pub wide-impl-Wide-saturating_mul-loop-outer-preserved {𝓁} : wide-impl-Wide-saturating_mul-loop-outer-preserved-goal {𝓁}
+wide-impl-Wide-saturating_mul-loop-outer-preserved known =
+  let o = known.loop-outer.outer in
+  let prod = known.loop-inner.product in
+  let c = known.loop-inner.carry in
+  let prod' = set prod (o + 4) (c % 2 ^ 64) in
+  let j_eq : known.loop-inner.inner ≡ 4 = omega only (known.loop-inner.invariant.0, known.loop-inner-test.is) in
+  let c_mod : c % 2 ^ 64 ≡ c = omega only known.loop-inner.invariant.1 in
+  let z_at : get_or prod (o + 4) 0 ≡ 0 = known.loop-inner.invariant.3 (o + 4) omega in
+  let set_law : limbs_val prod' ≡ limbs_val prod + c * (2 ^ 64) ^ (o + 4) =
+    let s = limbs_val-set prod (o + 4) (c % 2 ^ 64) (omega only (known.ranges-loop-inner.product-length, known.loop-outer-test.is)) in
+    grind only (s, z_at, c_mod) in
+  let ao = get_or known.args.self.field-0 o 0 in
+  let get_ao : get_elem? known.args.self.field-0 o ≡ Some ao =
+    get_elem?-eq-get_or known.args.self.field-0 0 {n = o} (omega only (known.ranges.self-field-0-length, known.loop-outer-test.is)) in
+  let take_a_next : take (o + 1) known.args.self.field-0 ≡ take o known.args.self.field-0 ++ [ ao ] =
+    take_next known.args.self.field-0 o get_ao in
+  let lv_a_next : limbs_val (take (o + 1) known.args.self.field-0) ≡ limbs_val (take o known.args.self.field-0) + ao * (2 ^ 64) ^ o =
+    ap limbs_val take_a_next ∙ limbs_val-snoc (take o known.args.self.field-0) ao
+      ∙ ap (λ n. limbs_val (take o known.args.self.field-0) + ao * (2 ^ 64) ^ n) (grind only (lengths, known.ranges.self-field-0-length, known.loop-outer-test.is)) in
+  let take_b_all : take 4 known.args.other.field-0 ≡ known.args.other.field-0 =
+    grind only (lengths, known.ranges.other-field-0-length) in
+  let eq_main : limbs_val prod' ≡ limbs_val (take (o + 1) known.args.self.field-0) * limbs_val known.args.other.field-0 =
+    grind only (set_law, j_eq, take_b_all, known.loop-inner.invariant.2, lv_a_next) in
+  let tail_zero : (k : ℕ) → (o + 1) + 4 ≤ k → get_or prod' k 0 ≡ 0 = λ k hk.
+    get_or-set-ne prod (o + 4) k (c % 2 ^ 64) 0 (omega only hk)
+      ∙ known.loop-inner.invariant.3 k (omega only hk) in
+  (omega only (known.outer.is, known.loop-outer-test.is),
+   grind only (known.outer.is, eq_main),
+   λ k hk. tail_zero k (omega only (hk, known.outer.is)))
+
+pub wide-impl-Wide-saturating_mul-returns {𝓁} : wide-impl-Wide-saturating_mul-returns-goal {𝓁}
+wide-impl-Wide-saturating_mul-returns known =
+  let p0 = known.element-product-5.value in
+  let p1 = known.element-product-6.value in
+  let p2 = known.element-product-7.value in
+  let p3 = known.element-product-8.value in
+  let p4 = known.element-product.value in
+  let p5 = known.element-product-2.value in
+  let p6 = known.element-product-3.value in
+  let p7 = known.element-product-4.value in
+  let l8 = list_8_split known.loop-outer.product p0 p1 p2 p3 p4 p5 p6 p7
+    known.ranges-loop-outer.product-length
+    known.element-product-5.is known.element-product-6.is known.element-product-7.is known.element-product-8.is
+    known.element-product.is known.element-product-2.is known.element-product-3.is known.element-product-4.is in
+  let or3 = bit_or-eq-zero_iff (bit_or (bit_or p4 p5) p6) p7 in
+  let or2 = bit_or-eq-zero_iff (bit_or p4 p5) p6 in
+  let or1 = bit_or-eq-zero_iff p4 p5 in
+  let o_eq : known.loop-outer.outer ≡ 4 = omega only (known.loop-outer.invariant.0, known.loop-outer-test.is) in
+  let take_a_all : take 4 known.args.self.field-0 ≡ known.args.self.field-0 =
+    grind only (lengths, known.ranges.self-field-0-length) in
+  grind only (l8, or1, or2, or3, known.if-product-ne0.is, o_eq, take_a_all, known.loop-outer.invariant.1,
+    known.ranges-product-5.value, known.ranges-product-6.value, known.ranges-product-7.value, known.ranges-product-8.value)
+
+pub wide-impl-Wide-div_u64-loop-step-preserved {𝓁} : wide-impl-Wide-div_u64-loop-step-preserved-goal {𝓁}
+wide-impl-Wide-div_u64-loop-step-preserved known =
+  let step = known.loop-step.step in
+  let idx = known.index.result in
+  let rem = known.loop-step.remainder in
+  let div = known.args.divisor in
+  let limbs = known.loop-step.limbs in
+  let si = known.element-self-field-0.value in
+  let cur = known.current.result in
+  let q = known.div.result in
+  let r' = known.rem-remainder.result in
+  let rem_lt_div : rem < div = known.loop-step.invariant.1 in
+  let shl_eq : known.shl.result ≡ rem * 2 ^ 64 =
+    grind only (known.shl.ensures.value, rem_lt_div, known.ranges.divisor) in
+  let cur_eq : cur ≡ rem * 2 ^ 64 + si =
+    known.current.is ∙ ap (λ x. bit_or x si) shl_eq ∙ bit_or_shifted 64 rem si known.ranges-self-field-0.value in
+  let q_eq : q ≡ cur / div = grind only known.div.ensures.value in
+  let r'_eq : r' ≡ cur % div = grind only known.rem-remainder.ensures.value in
+  let q_lt : q < 2 ^ 64 =
+    let cur_lt : cur < 2 ^ 64 * div = omega only (cur_eq, rem_lt_div, known.ranges-self-field-0.value) in
+    let div_pos : 0 < div = omega only known.if-divisor-eq0.is in
+    let q_lt' : cur / div < 2 ^ 64 = (div-lt_iff_lt-mul div_pos).1 cur_lt in
+    subst (λ x. x < 2 ^ 64) (sym q_eq) q_lt' in
+  let q_mod : q % 2 ^ 64 ≡ q = omega only q_lt in
+  let r'_lt : r' < div =
+    let div_pos : 0 < div = omega only known.if-divisor-eq0.is in
+    subst (λ x. x < div) (sym r'_eq) (mod-lt cur div_pos) in
+  let p_idx : 4 - (step + 1) ≡ idx = omega only (known.index.is, known.loop-step-test.is) in
+  let p_prev : idx + 1 ≡ 4 - step = omega only (known.index.is, known.loop-step-test.is) in
+  let d_limbs : drop idx (set limbs idx (q % 2 ^ 64)) ≡ q ∷ drop (4 - step) limbs =
+    drop_next (set limbs idx (q % 2 ^ 64)) idx (at_set_same limbs idx (q % 2 ^ 64) (omega only (known.index.is, known.loop-step-test.is, known.ranges-loop-step.limbs-length)))
+      ∙ ap (λ x. x ∷ drop (idx + 1) (set limbs idx (q % 2 ^ 64))) q_mod
+      ∙ ap (λ t. q ∷ t) (drop-set_of_lt (idx + 1) limbs idx (q % 2 ^ 64) omega ∙ ap (λ n. drop n limbs) p_prev) in
+  let d_self : drop idx known.args.self.field-0 ≡ si ∷ drop (4 - step) known.args.self.field-0 =
+    drop_next known.args.self.field-0 idx known.element-self-field-0.is
+      ∙ ap (λ n. si ∷ drop n known.args.self.field-0) p_prev in
+  let dm_cur : r' + div * q ≡ cur =
+    ap (λ x. x + div * q) r'_eq ∙ ap (λ x. cur % div + div * x) q_eq ∙ mod-add-div cur div in
+  let main_eq : limbs_val (drop (4 - (step + 1)) (set limbs idx (q % 2 ^ 64))) * div + r'
+      ≡ limbs_val (drop (4 - (step + 1)) known.args.self.field-0) =
+    let L = limbs_val (drop (4 - step) limbs) in
+    let R = limbs_val (drop (4 - step) known.args.self.field-0) in
+    let step1 : limbs_val (drop (4 - (step + 1)) (set limbs idx (q % 2 ^ 64))) ≡ q + L * 2 ^ 64 =
+      ap (λ n. limbs_val (drop n (set limbs idx (q % 2 ^ 64)))) p_idx ∙ ap limbs_val d_limbs in
+    let step2 : limbs_val (drop (4 - (step + 1)) known.args.self.field-0) ≡ si + R * 2 ^ 64 =
+      ap (λ n. limbs_val (drop n known.args.self.field-0)) p_idx ∙ ap limbs_val d_self in
+    grind only (step1, step2, dm_cur, cur_eq, known.loop-step.invariant.2) in
+  (omega only (known.step.is, known.loop-step-test.is),
+   r'_lt,
+   grind only (known.step.is, main_eq))
+
+pub fee-calldata_tokens-loop-index-preserved {𝓁} : fee-calldata_tokens-loop-index-preserved-goal {𝓁}
+fee-calldata_tokens-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let xs = known.args.raw_tx.now in
+  let b = known.element-raw_tx.value in
+  let t_next : take (idx + 1) xs ≡ take idx xs ++ [ b ] = take_next xs idx known.element-raw_tx.is in
+  let c_next : calldata_tokens_nat (take (idx + 1) xs) ≡ calldata_tokens_nat (take idx xs) + calldata_tokens_nat [ b ] =
+    ap calldata_tokens_nat t_next ∙ calldata_tokens_nat-append (take idx xs) [ b ] in
+  let inv_le = known.loop-index.invariant.1 in
+  let inv_eq = known.loop-index.invariant.2 in
+  let step : (known.if-raw_tx-ne0.non_zero ≤ idx + 1) × ((idx + 1) + known.if-raw_tx-ne0.non_zero * 3 ≡ calldata_tokens_nat (take (idx + 1) xs)) =
+    elim known.if-raw_tx-ne0.branch [
+      inl way ↦
+        (omega only (way.non_zero-is, way.non_zero.is, inv_le),
+         grind only (way.non_zero-is, way.non_zero.is, way.if-raw_tx-ne0.is, inv_eq, c_next))
+    | inr way ↦
+        (omega only (way.non_zero-is, inv_le),
+         grind only (way.non_zero-is, way.if-raw_tx-ne0.is, inv_eq, c_next))
+    ] in
+  (omega only (known.index.is, known.loop-index-test.is, known.len.ensures.value),
+   grind only (known.index.is, step.0),
+   grind only (known.index.is, step.1))
+
+pub fee-calldata_tokens-returns {𝓁} : fee-calldata_tokens-returns-goal {𝓁}
+fee-calldata_tokens-returns known =
+  let xs = known.args.raw_tx.now in
+  let idx_eq : known.loop-index.index ≡ length xs =
+    omega only (known.loop-index.invariant.0, known.loop-index-test.is, known.len.ensures.value) in
+  let take_all : take known.loop-index.index xs ≡ xs =
+    ap (λ n. take n xs) idx_eq ∙ take-length xs in
+  let len_lt : length xs < 2 ^ 64 =
+    let sp : (2 * length xs < 2 ^ 64) = grind only (known.ranges.raw_tx-length, known.target-width) in
+    omega only sp in
+  let nz_lt : known.loop-index.non_zero < 2 ^ 64 =
+    omega only (known.loop-index.invariant.1, idx_eq, len_lt) in
+  let sum_eq : length xs + known.loop-index.non_zero * 3 ≡ calldata_tokens_nat xs =
+    sym (ap (λ n. n + known.loop-index.non_zero * 3) idx_eq)
+      ∙ known.loop-index.invariant.2
+      ∙ ap calldata_tokens_nat take_all in
+  let tok0 : known.saturating_add-tokens.result ≡ sat64 (calldata_tokens_nat xs) =
+    let len_mod : length xs % 2 ^ 64 ≡ length xs = omega only len_lt in
+    let nz_mod : known.loop-index.non_zero % 2 ^ 64 ≡ known.loop-index.non_zero = omega only nz_lt in
+    let s_mul = known.saturating_mul.ensures.value in
+    let s_add = known.saturating_add-tokens.ensures.value in
+    grind only (known.len-2.ensures.value, len_mod, nz_mod, s_mul, s_add, sum_eq) in
+  let tok1 : known.if-not-has.tokens ≡ sat64 (calldata_tokens_nat xs + cond known.has.result 0 272) =
+    elim known.if-not-has.branch [
+      inl way ↦
+        let s = sat64-add (calldata_tokens_nat xs) 272 in
+        grind only (way.tokens-is, way.saturating_add-tokens-then-not-has.ensures.value, way.if-not-has.is, tok0, s)
+    | inr way ↦
+        grind only (way.tokens-is, way.if-not-has.is, tok0)
+    ] in
+  let s4 = sat64-mul4 (calldata_tokens_nat xs + cond known.has.result 0 272) in
+  grind only (known.saturating_mul-2.ensures.value, tok1, s4, known.has.ensures.value)
+
+pub fee-l1_data_fee_from_fastlz_size-returns-then-is_fee_exempt {𝓁} : fee-l1_data_fee_from_fastlz_size-returns-then-is_fee_exempt-goal {𝓁}
+fee-l1_data_fee_from_fastlz_size-returns-then-is_fee_exempt known =
+  sym (be_bytes_n-zero 32) ∙ grind only (known.is_fee_exempt.ensures.value, known.if-is_fee_exempt.is)
+
+pub fee-l1_data_fee_from_fastlz_size-returns-then-is_zero {𝓁} : fee-l1_data_fee_from_fastlz_size-returns-then-is_zero-goal {𝓁}
+fee-l1_data_fee_from_fastlz_size-returns-then-is_zero known =
+  let z : fjord_fee_spec 0 known.args.fastlz_size ≡ 0 = omega in
+  sym (be_bytes_n-zero 32)
+    ∙ grind only (known.is_fee_exempt.ensures.value, known.if-is_fee_exempt.is,
+        known.fee_scaled-scaled.ensures.value, known.is_zero.ensures.value, known.if-is_zero.is, z)
+
+pub fee-operator_fee_refund-returns-clause-accounting {𝓁} : fee-operator_fee_refund-returns-clause-accounting-goal {𝓁}
+fee-operator_fee_refund-returns-clause-accounting known h_active h_le =
+  let s = known.args.info.now.operator_fee_scalar in
+  let s_le : s ≤ s = omega in
+  let prod_le : known.args.gas_spent * s ≤ known.args.gas_limit * s = mul-le-mul h_le s_le in
+  let div_le : known.args.gas_spent * s / 1000000 ≤ known.args.gas_limit * s / 1000000 = omega only prod_le in
+  let fee_le : operator_fee_spec known.args.info.now known.args.gas_spent known.args.fork
+      ≤ operator_fee_spec known.args.info.now known.args.gas_limit known.args.fork =
+    grind only (prod_le, div_le) in
+  grind only (known.saturating_sub.ensures.value, known.operator_fee.ensures.value, known.operator_fee-2.ensures.value, fee_le)
+
+pub fee-impl-Tariff-toll-mul-allowed {𝓁} : fee-impl-Tariff-toll-mul-allowed-goal {𝓁}
+fee-impl-Tariff-toll-mul-allowed known ovf =
+  let est = known.tx_estimated_size_fjord_from_fastlz_size.result in
+  let sc = known.args.self.now.scaled in
+  let est_le : est ≤ 2 ^ 56 - 1 =
+    omega only (known.tx_estimated_size_fjord_from_fastlz_size.ensures.value, known.ranges.size) in
+  let sc_le : sc ≤ 2 ^ 72 - 1 = omega only known.ranges.self-invariant in
+  let prod_le : est * sc ≤ (2 ^ 56 - 1) * (2 ^ 72 - 1) = mul-le-mul est_le sc_le in
+  absurd (omega only (ovf, prod_le))
+
+pub info-load_u32-returns {𝓁} : info-load_u32-returns-goal {𝓁}
+info-load_u32-returns known =
+  let b0 = known.element-data.value in
+  let b1 = known.element-data-2.value in
+  let b2 = known.element-data-3.value in
+  let b3 = known.element-data-4.value in
+  let t4 : take 4 (drop known.args.at known.args.data.now) ≡ [ b0, b1, b2, b3 ] =
+    take_4_drop known.args.data.now known.args.at b0 b1 b2 b3
+      known.element-data.is known.element-data-2.is known.element-data-3.is known.element-data-4.is in
+  let m0 : (b0 * 2 ^ 24) % 2 ^ 32 ≡ b0 * 2 ^ 24 = omega only known.ranges-data.value in
+  let m1 : (b1 * 2 ^ 16) % 2 ^ 32 ≡ b1 * 2 ^ 16 = omega only known.ranges-data-2.value in
+  let m2 : (b2 * 2 ^ 8) % 2 ^ 32 ≡ b2 * 2 ^ 8 = omega only known.ranges-data-3.value in
+  let o1 : bit_or (b0 * 2 ^ 24) (b1 * 2 ^ 16) ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 =
+    bit_or_shifted 24 b0 (b1 * 2 ^ 16) (omega only known.ranges-data-2.value) in
+  let s12 : (b0 * 2 ^ 24 + b1 * 2 ^ 16) ≡ (b0 * 256 + b1) * 2 ^ 16 = omega in
+  let o2 : bit_or ((b0 * 256 + b1) * 2 ^ 16) (b2 * 2 ^ 8) ≡ (b0 * 256 + b1) * 2 ^ 16 + b2 * 2 ^ 8 =
+    bit_or_shifted 16 (b0 * 256 + b1) (b2 * 2 ^ 8) (omega only known.ranges-data-3.value) in
+  let s123 : ((b0 * 256 + b1) * 2 ^ 16 + b2 * 2 ^ 8) ≡ ((b0 * 256 + b1) * 256 + b2) * 2 ^ 8 = omega in
+  let o3 : bit_or (((b0 * 256 + b1) * 256 + b2) * 2 ^ 8) b3 ≡ ((b0 * 256 + b1) * 256 + b2) * 2 ^ 8 + b3 =
+    bit_or_shifted 8 ((b0 * 256 + b1) * 256 + b2) b3 known.ranges-data-4.value in
+  grind only (t4, m0, m1, m2, o1, s12, o2, s123, o3)
+
+pub info-load_u64-returns {𝓁} : info-load_u64-returns-goal {𝓁}
+info-load_u64-returns known =
+  let xs = known.args.data.now in
+  let at = known.args.at in
+  let hi = known.load_u32.result in
+  let lo = known.load_u32-2.result in
+  let mhi : (hi * 2 ^ 32) % 2 ^ 64 ≡ hi * 2 ^ 32 = omega only known.load_u32.range in
+  let comb : bit_or (hi * 2 ^ 32) lo ≡ hi * 2 ^ 32 + lo =
+    bit_or_shifted 32 hi lo known.load_u32-2.range in
+  let split : take 8 (drop at xs) ≡ take 4 (drop at xs) ++ take 4 (drop (at + 4) xs) =
+    take-add 4 4 (drop at xs) ∙ ap (λ t. take 4 (drop at xs) ++ take 4 t) (drop-drop 4 at xs) in
+  let len_lo : length (take 4 (drop (at + 4) xs)) ≡ 4 =
+    grind only (lengths, known.requires) in
+  let bapp : be_nat (take 4 (drop at xs) ++ take 4 (drop (at + 4) xs)) ≡
+      be_nat (take 4 (drop at xs)) * 256 ^ length (take 4 (drop (at + 4) xs)) + be_nat (take 4 (drop (at + 4) xs)) =
+    be_nat-append (take 4 (drop at xs)) (take 4 (drop (at + 4) xs)) in
+  grind only (mhi, comb, split, len_lo, bapp, known.load_u32.ensures.value, known.load_u32-2.ensures.value)
+
+pub info-load_word-loop-index-preserved {𝓁} : info-load_word-loop-index-preserved-goal {𝓁}
+info-load_word-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let at = known.args.at in
+  let xs = known.args.data.now in
+  let b = known.element-data.value in
+  let lhs : take (idx + 1) (set known.loop-index.word idx b) ≡ take idx known.loop-index.word ++ [ b ] =
+    written_next known.loop-index.word idx b (omega only (known.ranges-loop-index.word-length, known.loop-index-test.is)) in
+  let get_d : get_elem? (drop at xs) idx ≡ Some b =
+    let g1 = get_elem?-eq-get_or (drop at xs) 0 {n = idx} (grind only (lengths, known.requires, known.loop-index-test.is)) in
+    let g2 = get_elem?-eq-get_or xs 0 {n = at + idx} (omega only (known.requires, known.loop-index-test.is)) in
+    grind only (g1, g2, elements, known.element-data.is) in
+  let rhs : take (idx + 1) (drop at xs) ≡ take idx (drop at xs) ++ [ b ] =
+    take_next (drop at xs) idx get_d in
+  (omega only (known.index.is, known.loop-index-test.is),
+   grind only (known.index.is, lhs, rhs, known.loop-index.invariant.1))
+
+pub info-parse_ecotone_layout-returns {𝓁} : info-parse_ecotone_layout-returns-goal {𝓁}
+info-parse_ecotone_layout-returns known =
+  let xs = known.args.data.now in
+  let b0 = known.element-data.value in
+  let b1 = known.element-data-2.value in
+  let b2 = known.element-data-3.value in
+  let b3 = known.element-data-4.value in
+  let t4 : take 4 (drop 4 xs) ≡ [ b0, b1, b2, b3 ] =
+    take_4_drop xs 4 b0 b1 b2 b3
+      known.element-data.is known.element-data-2.is known.element-data-3.is known.element-data-4.is in
+  let scalar_bytes : set (set (set (set (replicate 32 0) 28 b0) 29 b1) 30 b2) 31 b3
+      ≡ replicate 28 0 ++ take 4 (drop 4 xs) =
+    set_tail_4 b0 b1 b2 b3 ∙ ap (λ t. replicate 28 0 ++ t) (sym t4) in
+  let da_eq : known.if-rank-rank-2.da_footprint_gas_scalar
+      ≡ cond (leb 3 (known.rank-3.result)) (be_nat (take 2 (drop 176 xs))) 0 =
+    elim known.if-rank-rank-2.branch [
+      inl way ↦
+        let d0 = way.element-data.value in
+        let d1 = way.element-data-2.value in
+        let t2 : take 2 (drop 176 xs) ≡ [ d0, d1 ] =
+          take_2_drop xs 176 d0 d1 way.element-data.is way.element-data-2.is in
+        let m0 : (d0 * 2 ^ 8) % 2 ^ 16 ≡ d0 * 2 ^ 8 = omega only way.ranges-data.value in
+        let bor : bit_or (d0 * 2 ^ 8) d1 ≡ d0 * 256 + d1 =
+          bit_or_shifted 8 d0 d1 way.ranges-data-2.value ∙ omega in
+        grind only (way.da_footprint_gas_scalar-is, way.if-rank-rank-2.is, known.rank-4.ensures.value, t2, m0, bor)
+    | inr way ↦
+        grind only (way.da_footprint_gas_scalar-is, way.if-rank-rank-2.is, known.rank-4.ensures.value)
+    ] in
+  let op_s_eq : known.if-rank-rank.operator_fee_scalar
+      ≡ cond (leb 2 known.rank.result) (be_nat (take 4 (drop 164 xs))) 0 =
+    elim known.if-rank-rank.branch [
+      inl way ↦ grind only (way.operator_fee_scalar-is, way.load_u32-operator_fee_scalar.ensures.value, way.if-rank-rank.is, known.rank-2.ensures.value)
+    | inr way ↦ grind only (way.operator_fee_scalar-is, way.if-rank-rank.is, known.rank-2.ensures.value)
+    ] in
+  let op_c_eq : known.if-rank-rank.operator_fee_constant
+      ≡ cond (leb 2 known.rank.result) (be_nat (take 8 (drop 168 xs))) 0 =
+    elim known.if-rank-rank.branch [
+      inl way ↦ grind only (way.operator_fee_constant-is, way.load_u64-operator_fee_constant.ensures.value, way.if-rank-rank.is, known.rank-2.ensures.value)
+    | inr way ↦ grind only (way.operator_fee_constant-is, way.if-rank-rank.is, known.rank-2.ensures.value)
+    ] in
+  let empty_eq : known.after-if-base_fee_scalar-eq0.value
+      ≡ (eqb known.load_u32-base_fee_scalar.result 0 && eqb known.load_u32-blob_base_fee_scalar.result 0) =
+    elim known.after-if-base_fee_scalar-eq0.branch [
+      inl way ↦ grind only (way.value-is, way.if-base_fee_scalar-eq0.is, way.if-blob_base_fee_scalar-eq0.is)
+    | inr way ↦ elim way.not-then-base_fee_scalar-eq0.branch [
+        inl w1 ↦ grind only (way.value-is, w1.if-base_fee_scalar-eq0.is)
+      | inr w2 ↦ grind only (way.value-is, w2.if-base_fee_scalar-eq0.is, w2.if-blob_base_fee_scalar-eq0.is)
+      ]
+    ] in
+  grind only (scalar_bytes, da_eq, op_s_eq, op_c_eq, empty_eq,
+    known.rank.ensures.value, known.rank-3.ensures.value,
+    known.load_u32-base_fee_scalar.ensures.value, known.load_u32-blob_base_fee_scalar.ensures.value,
+    known.load_u64.ensures.value, known.load_u64-2.ensures.value, known.load_u64-3.ensures.value,
+    known.load_word.ensures.value, known.load_word-2.ensures.value, known.load_word-3.ensures.value,
+    known.load_word-4.ensures.value)

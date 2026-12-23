@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 pub const BEDROCK_SELECTOR: [u8; 4] = [0x01, 0x5d, 0x8e, 0xb9];
 pub const ECOTONE_SELECTOR: [u8; 4] = [0x44, 0x0a, 0x5e, 0x20];
 pub const ISTHMUS_SELECTOR: [u8; 4] = [0x09, 0x89, 0x99, 0xbe];
@@ -59,7 +61,10 @@ impl L1BlockInfo {
 }
 
 impl L1InfoVersion {
-    pub fn rank(self) -> u8 {
+    #[total]
+    pub fn rank(self) -> u8
+        ensures { result ≡ specs.info_version_rank self }
+    {
         match self {
             L1InfoVersion::Bedrock => 0,
             L1InfoVersion::Ecotone => 1,
@@ -69,15 +74,27 @@ impl L1InfoVersion {
     }
 }
 
-fn load_u32(data: &[u8], at: usize) -> u32 {
+#[total]
+fn load_u32(data: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length data.now }
+    ensures { result ≡ specs.be_nat (take 4 (drop at data.now)) }
+{
     ((data[at] as u32) << 24) | ((data[at + 1] as u32) << 16) | ((data[at + 2] as u32) << 8) | (data[at + 3] as u32)
 }
 
-fn load_u64(data: &[u8], at: usize) -> u64 {
+#[total]
+fn load_u64(data: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length data.now }
+    ensures { result ≡ specs.be_nat (take 8 (drop at data.now)) }
+{
     ((load_u32(data, at) as u64) << 32) | (load_u32(data, at + 4) as u64)
 }
 
-fn load_word(data: &[u8], at: usize) -> [u8; 32] {
+#[total]
+fn load_word(data: &[u8], at: usize) -> [u8; 32]
+    requires { at + 32 ≤ length data.now }
+    ensures { result ≡ take 32 (drop at data.now) }
+{
     let mut word = [0u8; 32];
     let mut index = 0;
     while index < 32 {
@@ -87,11 +104,18 @@ fn load_word(data: &[u8], at: usize) -> [u8; 32] {
     word
 }
 
-fn has_selector(data: &[u8], selector: &[u8; 4]) -> bool {
+#[total]
+fn has_selector(data: &[u8], selector: &[u8; 4]) -> bool
+    requires { 4 ≤ length data.now }
+    ensures { result ≡ specs.eq_bytes (take 4 data.now) selector.now }
+{
     data[0] == selector[0] && data[1] == selector[1] && data[2] == selector[2] && data[3] == selector[3]
 }
 
-fn parse_bedrock(data: &[u8]) -> Result<L1BlockInfo, L1InfoError> {
+#[total]
+fn parse_bedrock(data: &[u8]) -> Result<L1BlockInfo, L1InfoError>
+    ensures { result ≡ specs.parse_bedrock_spec data.now }
+{
     if data.len() != BEDROCK_CALLDATA_LEN {
         return Err(L1InfoError::InvalidLength);
     }
@@ -115,7 +139,11 @@ fn parse_bedrock(data: &[u8]) -> Result<L1BlockInfo, L1InfoError> {
     })
 }
 
-fn parse_ecotone_layout(data: &[u8], version: L1InfoVersion) -> L1BlockInfo {
+#[total]
+fn parse_ecotone_layout(data: &[u8], version: L1InfoVersion) -> L1BlockInfo
+    requires { specs.info_min_len version ≤ length data.now }
+    ensures { result ≡ specs.parse_ecotone_layout_spec data.now version }
+{
     let base_fee_scalar = load_u32(data, 4);
     let blob_base_fee_scalar = load_u32(data, 8);
     let mut operator_fee_scalar = 0u32;
@@ -153,7 +181,10 @@ fn parse_ecotone_layout(data: &[u8], version: L1InfoVersion) -> L1BlockInfo {
     }
 }
 
-pub fn parse_l1_info(calldata: &[u8]) -> Result<L1BlockInfo, L1InfoError> {
+#[total]
+pub fn parse_l1_info(calldata: &[u8]) -> Result<L1BlockInfo, L1InfoError>
+    ensures { result ≡ specs.parse_l1_info_spec calldata.now }
+{
     if calldata.len() < 4 {
         return Err(L1InfoError::MissingSelector);
     }

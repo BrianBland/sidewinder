@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 use chainspec::Feature;
 use chainspec::Fork;
 
@@ -19,14 +21,20 @@ pub const MIN_TX_SIZE_SCALED: u64 = 100000000;
 const MILLION: u64 = 1000000;
 const TRILLION: u64 = 1000000000000;
 
-pub fn is_fee_exempt(raw_tx: &[u8]) -> bool {
+#[total]
+pub fn is_fee_exempt(raw_tx: &[u8]) -> bool
+    ensures { result ≡ specs.is_exempt raw_tx.now }
+{
     if raw_tx.len() == 0 {
         return true;
     }
     raw_tx[0] == DEPOSIT_TX_TYPE
 }
 
-pub fn tx_estimated_size_fjord_from_fastlz_size(fastlz_size: u32) -> u64 {
+#[total]
+pub fn tx_estimated_size_fjord_from_fastlz_size(fastlz_size: u32) -> u64
+    ensures { result ≡ specs.fjord_estimated_size_spec fastlz_size }
+{
     let scaled = (fastlz_size as u64)
         .saturating_mul(L1_COST_FASTLZ_COEF)
         .saturating_sub(L1_COST_INTERCEPT);
@@ -41,50 +49,69 @@ pub fn fastlz_size(raw_tx: &[u8]) -> u32 {
     fastlz::flz_compress_len(raw_tx)
 }
 
-pub fn tx_estimated_size_fjord(raw_tx: &[u8]) -> u64 {
+pub fn tx_estimated_size_fjord(raw_tx: &[u8]) -> u64
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.fjord_estimated_size_spec flz) }
+{
     tx_estimated_size_fjord_from_fastlz_size(fastlz_size(raw_tx))
 }
 
-fn calldata_tokens(raw_tx: &[u8], fork: Fork) -> u64 {
-    let mut tokens = 0u64;
+#[total]
+fn calldata_tokens(raw_tx: &[u8], fork: Fork) -> u64
+    ensures { result ≡ specs.sat64 (specs.rollup_data_gas_spec raw_tx.now fork) }
+{
+    let mut non_zero = 0usize;
     let mut index = 0;
     while index < raw_tx.len() {
-        if raw_tx[index] == 0 {
-            tokens += 1;
-        } else {
-            tokens += NON_ZERO_BYTE_MULTIPLIER_ISTANBUL;
+        if raw_tx[index] != 0 {
+            non_zero += 1;
         }
         index += 1;
     }
+    let mut tokens = (raw_tx.len() as u64)
+        .saturating_add((non_zero as u64).saturating_mul(NON_ZERO_BYTE_MULTIPLIER_ISTANBUL - 1));
     if !fork.has(Feature::ActualL1SignatureBytes) {
-        tokens += PRE_REGOLITH_SIGNATURE_BYTES * NON_ZERO_BYTE_MULTIPLIER_ISTANBUL;
+        tokens = tokens.saturating_add(PRE_REGOLITH_SIGNATURE_BYTES * NON_ZERO_BYTE_MULTIPLIER_ISTANBUL);
     }
     tokens.saturating_mul(STANDARD_TOKEN_COST)
 }
 
-pub fn data_gas_from_fastlz_size(fastlz_size: u32) -> u64 {
+#[total]
+pub fn data_gas_from_fastlz_size(fastlz_size: u32) -> u64
+    ensures { result ≡ specs.fjord_data_gas_spec fastlz_size }
+{
     tx_estimated_size_fjord_from_fastlz_size(fastlz_size).saturating_mul(NON_ZERO_BYTE_COST) / MILLION
 }
 
-pub fn data_gas(raw_tx: &[u8], fork: Fork) -> u64 {
+pub fn data_gas(raw_tx: &[u8], fork: Fork) -> u64
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.data_gas_for_flz_spec raw_tx.now fork flz) }
+{
     if fork.has(Feature::FastLzL1Fees) {
         return data_gas_from_fastlz_size(fastlz::flz_compress_len(raw_tx));
     }
     calldata_tokens(raw_tx, fork)
 }
 
-fn overhead(info: &L1BlockInfo) -> Wide {
+#[total]
+fn overhead(info: &L1BlockInfo) -> Wide
+    ensures { specs.wide_val result ≡ specs.info_overhead info.now }
+{
     Wide::from_be_bytes(&info.l1_fee_overhead)
 }
 
-fn base_fee_scalar(info: &L1BlockInfo) -> Wide {
+#[total]
+fn base_fee_scalar(info: &L1BlockInfo) -> Wide
+    ensures { specs.wide_val result ≡ specs.info_base_fee_scalar info.now }
+{
     match info.version {
         L1InfoVersion::Bedrock => Wide::from_be_bytes(&info.l1_fee_scalar),
         _ => Wide::from_u64(info.base_fee_scalar as u64),
     }
 }
 
-fn fee_scaled(info: &L1BlockInfo) -> Wide {
+#[total]
+fn fee_scaled(info: &L1BlockInfo) -> Wide
+    ensures { specs.wide_val result ≡ specs.fee_scaled_spec info.now }
+{
     let calldata_cost_per_byte = Wide::from_be_bytes(&info.base_fee)
         .saturating_mul(Wide::from_u64(NON_ZERO_BYTE_COST))
         .saturating_mul(base_fee_scalar(info));
@@ -93,11 +120,17 @@ fn fee_scaled(info: &L1BlockInfo) -> Wide {
     calldata_cost_per_byte.saturating_add(blob_cost_per_byte)
 }
 
-pub fn l1_fee_scaled(info: &L1BlockInfo) -> [u8; 32] {
+#[total]
+pub fn l1_fee_scaled(info: &L1BlockInfo) -> [u8; 32]
+    ensures { result ≡ specs.be_bytes_n 32 (specs.fee_scaled_spec info.now) }
+{
     fee_scaled(info).to_be_bytes()
 }
 
-fn bedrock_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
+#[total]
+fn bedrock_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide
+    ensures { specs.wide_val result ≡ specs.bedrock_fee_spec info.now raw_tx.now fork }
+{
     Wide::from_u64(calldata_tokens(raw_tx, fork))
         .saturating_add(overhead(info))
         .saturating_mul(Wide::from_be_bytes(&info.base_fee))
@@ -105,7 +138,10 @@ fn bedrock_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
         .div_u64(MILLION)
 }
 
-fn ecotone_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
+#[total]
+fn ecotone_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide
+    ensures { specs.wide_val result ≡ specs.ecotone_fee_spec info.now raw_tx.now fork }
+{
     if info.empty_ecotone_scalars {
         return bedrock_fee(info, raw_tx, fork);
     }
@@ -114,13 +150,18 @@ fn ecotone_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
         .div_u64(MILLION * NON_ZERO_BYTE_COST)
 }
 
-fn fjord_fee(scaled: Wide, fastlz_size: u32) -> Wide {
+#[total]
+fn fjord_fee(scaled: Wide, fastlz_size: u32) -> Wide
+    ensures { specs.wide_val result ≡ specs.fjord_fee_spec (specs.wide_val scaled) fastlz_size }
+{
     Wide::from_u64(tx_estimated_size_fjord_from_fastlz_size(fastlz_size))
         .saturating_mul(scaled)
         .div_u64(TRILLION)
 }
 
-fn data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
+fn data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (specs.wide_val result ≡ specs.data_fee_for_flz_spec info.now raw_tx.now fork flz) }
+{
     if is_fee_exempt(raw_tx) {
         return Wide::from_u64(0);
     }
@@ -137,15 +178,22 @@ fn data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide {
     bedrock_fee(info, raw_tx, fork)
 }
 
-pub fn l1_data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> [u8; 32] {
+pub fn l1_data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> [u8; 32]
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.be_bytes_n 32 (specs.data_fee_for_flz_spec info.now raw_tx.now fork flz)) }
+{
     data_fee(info, raw_tx, fork).to_be_bytes()
 }
 
-pub fn l1_data_fee_u128(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128 {
+pub fn l1_data_fee_u128(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.sat128 (specs.data_fee_for_flz_spec info.now raw_tx.now fork flz)) }
+{
     data_fee(info, raw_tx, fork).to_u128_saturating()
 }
 
-pub fn l1_data_fee_from_fastlz_size(info: &L1BlockInfo, raw_tx: &[u8], fastlz_size: u32) -> [u8; 32] {
+#[total]
+pub fn l1_data_fee_from_fastlz_size(info: &L1BlockInfo, raw_tx: &[u8], fastlz_size: u32) -> [u8; 32]
+    ensures { result ≡ specs.be_bytes_n 32 (cond (specs.is_exempt raw_tx.now) 0 (specs.fjord_fee_spec (specs.fee_scaled_spec info.now) fastlz_size)) }
+{
     if is_fee_exempt(raw_tx) {
         return [0u8; 32];
     }
@@ -156,11 +204,16 @@ pub fn l1_data_fee_from_fastlz_size(info: &L1BlockInfo, raw_tx: &[u8], fastlz_si
     fjord_fee(scaled, fastlz_size).to_be_bytes()
 }
 
-pub fn l1_gas_used(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128 {
+pub fn l1_gas_used(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.sat128 (specs.sat256 (specs.data_gas_for_flz_spec raw_tx.now fork flz + specs.info_overhead info.now))) }
+{
     Wide::from_u64(data_gas(raw_tx, fork)).saturating_add(overhead(info)).to_u128_saturating()
 }
 
-pub fn operator_fee(info: &L1BlockInfo, gas: u64, fork: Fork) -> u128 {
+#[total]
+pub fn operator_fee(info: &L1BlockInfo, gas: u64, fork: Fork) -> u128
+    ensures { result ≡ specs.operator_fee_spec info.now gas fork }
+{
     let product = (gas as u128) * (info.operator_fee_scalar as u128);
     let scaled = if fork.has(Feature::ScaledOperatorFees) {
         product * (OPERATOR_FEE_JOVIAN_MULTIPLIER as u128)
@@ -170,21 +223,30 @@ pub fn operator_fee(info: &L1BlockInfo, gas: u64, fork: Fork) -> u128 {
     scaled + (info.operator_fee_constant as u128)
 }
 
-pub fn operator_fee_charge(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, fork: Fork) -> u128 {
+#[total]
+pub fn operator_fee_charge(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, fork: Fork) -> u128
+    ensures { result ≡ specs.operator_fee_charge_spec info.now raw_tx.now gas_limit fork }
+{
     if is_fee_exempt(raw_tx) {
         return 0;
     }
     operator_fee(info, gas_limit, fork)
 }
 
-pub fn operator_fee_refund(info: &L1BlockInfo, gas_limit: u64, gas_spent: u64, fork: Fork) -> u128 {
+#[total]
+pub fn operator_fee_refund(info: &L1BlockInfo, gas_limit: u64, gas_spent: u64, fork: Fork) -> u128
+    ensures value { result ≡ specs.operator_fee_refund_spec info.now gas_limit gas_spent fork }
+    ensures accounting { specs.operator_fee_refund_accounting info.now gas_limit gas_spent fork result }
+{
     if !fork.has(Feature::OperatorFee) {
         return 0;
     }
     operator_fee(info, gas_limit, fork).saturating_sub(operator_fee(info, gas_spent, fork))
 }
 
-pub fn tx_additional_cost(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, fork: Fork) -> [u8; 32] {
+pub fn tx_additional_cost(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, fork: Fork) -> [u8; 32]
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.be_bytes_n 32 (specs.tx_additional_cost_for_flz_spec info.now raw_tx.now gas_limit fork flz)) }
+{
     let mut cost = data_fee(info, raw_tx, fork);
     if fork.has(Feature::OperatorFee) {
         cost = cost.saturating_add(Wide::from_u128(operator_fee_charge(info, raw_tx, gas_limit, fork)));
@@ -192,11 +254,16 @@ pub fn tx_additional_cost(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, for
     cost.to_be_bytes()
 }
 
-pub fn da_footprint_from_fastlz_size(fastlz_size: u32, da_footprint_gas_scalar: u16) -> u64 {
+#[total]
+pub fn da_footprint_from_fastlz_size(fastlz_size: u32, da_footprint_gas_scalar: u16) -> u64
+    ensures { result ≡ specs.da_footprint_spec fastlz_size da_footprint_gas_scalar }
+{
     (tx_estimated_size_fjord_from_fastlz_size(fastlz_size) / MILLION).saturating_mul(da_footprint_gas_scalar as u64)
 }
 
-pub fn da_footprint(raw_tx: &[u8], da_footprint_gas_scalar: u16) -> u64 {
+pub fn da_footprint(raw_tx: &[u8], da_footprint_gas_scalar: u16) -> u64
+    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.da_footprint_spec flz da_footprint_gas_scalar) }
+{
     da_footprint_from_fastlz_size(fastlz::flz_compress_len(raw_tx), da_footprint_gas_scalar)
 }
 
@@ -210,10 +277,20 @@ pub struct Toll {
 pub struct Tariff {
     scaled: u128,
     footprint_scalar: u16,
+    ghost bounded: { scaled < 2 ^ 72 },
 }
 
 impl Tariff {
-    pub fn new(info: &L1BlockInfo, fork: Fork) -> Option<Tariff> {
+    #[total]
+    pub fn new(info: &L1BlockInfo, fork: Fork) -> Option<Tariff>
+        ensures none_case {
+            result ≡ None → specs.tariff_none_ok info.now fork
+        }
+        ensures some_case {
+            (t : types.fee-Tariff) → result ≡ Some t →
+              specs.tariff_some_ok info.now fork t.scaled t.footprint_scalar
+        }
+    {
         let scaled = fee_scaled(info).to_u128_saturating();
         if !fork.has(Feature::FastLzL1Fees) || scaled >= 1 << 72 {
             return None;
@@ -221,7 +298,13 @@ impl Tariff {
         Some(Tariff { scaled, footprint_scalar: if fork.has(Feature::DaFootprint) { info.da_footprint_gas_scalar } else { 0 } })
     }
 
-    pub fn toll(&self, size: u32) -> Toll {
+    #[total]
+    pub fn toll(&self, size: u32) -> Toll
+        ensures {
+            (result.l1 ≡ specs.fjord_fee_spec self.now.scaled size)
+            × (result.da_footprint ≡ specs.da_footprint_spec size self.now.footprint_scalar)
+        }
+    {
         let l1 = tx_estimated_size_fjord_from_fastlz_size(size) as u128 * self.scaled / TRILLION as u128;
         Toll { l1, da_footprint: da_footprint_from_fastlz_size(size, self.footprint_scalar) }
     }
