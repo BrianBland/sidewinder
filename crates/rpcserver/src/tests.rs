@@ -183,31 +183,95 @@ fn two_ports_serve_over_loopback_with_auth_only_on_the_engine_port() {
     assert!(handler.calls == 3);
 }
 
+fn answers(server: &mut Server, handler: &mut Fixed, client: i32) -> bool {
+    let mut request: Vec<u8> = Vec::new();
+    post(&mut request, b"web3_clientVersion", 9, None);
+    if sys::file::write(client, request.as_slice()).is_err() {
+        return false;
+    }
+    let replies = read_responses(server, handler, client, 1);
+    let document = json::Document::parse(replies[0].1.as_slice()).unwrap();
+    match jsonrpc::parse_response(document.root()).unwrap().outcome {
+        jsonrpc::Outcome::Result(value) => value.str_equals(NAME),
+        jsonrpc::Outcome::Error { code: _, message: _ } => false,
+    }
+}
+
 #[test]
-fn connection_cap_closes_extra_clients() {
-    let mut server = Server::new(1);
+fn a_new_client_takes_the_place_of_the_quietest_one() {
+    let mut server = Server::new(3);
     let mut handler = Fixed { calls: 0 };
     let policy = Policy::public(http::DEFAULT_LIMITS);
     let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
     let port = server.port(endpoint).unwrap();
-    let first = connect(port);
+    let mut clients: Vec<i32> = Vec::new();
+    while clients.len() < 3 {
+        clients.push(connect(port));
+        pump(&mut server, &mut handler, 2);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    poll_for(&mut server, &mut handler, 250);
+    assert!(answers(&mut server, &mut handler, clients[0]));
+    clients.push(connect(port));
     pump(&mut server, &mut handler, 2);
-    let second = connect(port);
-    pump(&mut server, &mut handler, 2);
-    assert!(server.connection_count() == 1);
+    assert!(server.connection_count() == 3);
     let mut buffer = [0u8; 16];
-    assert!(sys::file::read(second, &mut buffer).unwrap() == 0);
+    assert!(sys::file::read(clients[1], &mut buffer).unwrap() == 0);
+    assert!(answers(&mut server, &mut handler, clients[0]));
+    assert!(answers(&mut server, &mut handler, clients[2]));
+    assert!(answers(&mut server, &mut handler, clients[3]));
+    server.shutdown();
+}
+
+#[test]
+fn a_crowd_on_one_port_leaves_the_other_port_its_share() {
+    let mut server = Server::new(8);
+    let mut handler = Fixed { calls: 0 };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
+    let quiet = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let quiet_port = server.port(quiet).unwrap();
+    let crowded = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let crowded_port = server.port(crowded).unwrap();
+    let own = connect(quiet_port);
+    pump(&mut server, &mut handler, 2);
+    let mut crowd: Vec<i32> = Vec::new();
+    while crowd.len() < 50 {
+        let client = connect(crowded_port);
+        assert!(sys::file::write(client, b"POST / HTTP/1.1\r\n").unwrap() == 17);
+        crowd.push(client);
+        pump(&mut server, &mut handler, 1);
+        assert!(server.connection_count() <= 5);
+    }
+    assert!(answers(&mut server, &mut handler, own));
+    let late = connect(quiet_port);
+    assert!(answers(&mut server, &mut handler, late));
+    server.shutdown();
+}
+
+#[test]
+fn a_client_whose_answer_is_being_worked_on_keeps_its_place() {
+    let mut server = Server::new(1);
+    let mut desk = Later { waiting: Vec::new(), submitted: 0, released: false };
+    let policy = Policy::public(http::DEFAULT_LIMITS);
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let first = connect(port);
     let mut request: Vec<u8> = Vec::new();
     post(&mut request, b"web3_clientVersion", 9, None);
     assert!(sys::file::write(first, request.as_slice()).unwrap() == request.len());
-    let replies = read_responses(&mut server, &mut handler, first, 1);
-    let document = json::Document::parse(replies[0].1.as_slice()).unwrap();
-    match jsonrpc::parse_response(document.root()).unwrap().outcome {
-        jsonrpc::Outcome::Result(value) => assert!(value.str_equals(NAME)),
-        jsonrpc::Outcome::Error { code: _, message: _ } => assert!(false),
+    let mut round = 0;
+    while round < 4 {
+        server.poll_desk(&mut desk, 20).unwrap();
+        round += 1;
     }
-    sys::file::close(first).unwrap();
-    sys::file::close(second).unwrap();
+    assert!(desk.submitted == 1);
+    let second = connect(port);
+    server.poll_desk(&mut desk, 20).unwrap();
+    let mut buffer = [0u8; 256];
+    assert!(sys::file::read(second, &mut buffer).unwrap() == 0);
+    desk.released = true;
+    server.poll_desk(&mut desk, 20).unwrap();
+    assert!(sys::file::read(first, &mut buffer).unwrap() > 0);
     server.shutdown();
 }
 
@@ -448,6 +512,57 @@ fn a_full_server_gives_the_place_of_its_longest_silent_client_to_a_new_one() {
     }
     for client in [first, second, third, early, late] {
         let _ = sys::file::close(client);
+    }
+    server.shutdown();
+}
+
+#[test]
+fn unfinished_requests_together_hold_no_more_than_one_large_one() {
+    let mut server = Server::new(8);
+    let mut limits = http::DEFAULT_LIMITS;
+    limits.max_body_bytes = 8 << 20;
+    let policy = Policy::public(limits);
+    let port = {
+        let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+        server.port(endpoint).unwrap()
+    };
+    let mut handler = Fixed { calls: 0 };
+    let small = connect(port);
+    let mut clients: Vec<i32> = Vec::new();
+    while clients.len() < 4 {
+        clients.push(connect(port));
+    }
+    pump(&mut server, &mut handler, 5);
+    assert!(server.connection_count() == 5);
+    let head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 8000000\r\n\r\n";
+    let filler = [b' '; 65536];
+    let mut index: usize = 0;
+    while index < clients.len() {
+        assert!(sys::net::send(clients[index], head, 0).unwrap() == head.len());
+        let mut sent: usize = 0;
+        while sent < 7_000_000 {
+            match sys::net::send(clients[index], &filler, sys::numbers::MSG_DONTWAIT) {
+                Ok(count) => sent += count,
+                Err(errno) => {
+                    if errno.0 != sys::numbers::EAGAIN {
+                        break;
+                    }
+                }
+            }
+            server.poll_once(&mut handler, 0).unwrap();
+        }
+        index += 1;
+    }
+    pump(&mut server, &mut handler, 5);
+    assert!(server.connection_count() == 4);
+    let mut request: Vec<u8> = Vec::new();
+    post(&mut request, b"eth_chainId", 7, None);
+    assert!(sys::net::send(small, request.as_slice(), 0).unwrap() == request.len());
+    let replies = read_responses(&mut server, &mut handler, small, 1);
+    assert!(quantity_result(replies[0].1.as_slice(), 7) == CHAIN_ID);
+    sys::file::close(small).unwrap();
+    for client in clients {
+        sys::file::close(client).unwrap();
     }
     server.shutdown();
 }

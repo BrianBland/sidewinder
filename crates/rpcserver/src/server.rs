@@ -23,6 +23,9 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 const READS_PER_WAKE: usize = 16;
 const SLOWEST_BYTES_PER_SECOND: u64 = 64 * 1024;
 const SETTLED_NANOS: u64 = 200_000_000;
+const UNREAD_ANSWER_NANOS: u64 = 30_000_000_000;
+const UNFINISHED_SPARE_BYTES: usize = 16 * 1024 * 1024;
+const ACCEPT_REST_NANOS: u64 = 100_000_000;
 
 struct Endpoint {
     fd: i32,
@@ -64,6 +67,17 @@ impl Slot {
         }
     }
 
+    fn slowness(&self, now: u64) -> u64 {
+        let earned = self.moved.saturating_mul(1_000_000_000 / SLOWEST_BYTES_PER_SECOND);
+        now.saturating_sub(self.since_nanos).saturating_sub(earned)
+    }
+
+    fn gives_way(&self, now: u64) -> bool {
+        let stage = self.stage_now();
+        let grace = if stage == Stage::Sending { UNREAD_ANSWER_NANOS } else { SETTLED_NANOS };
+        stage == self.stage && stage != Stage::Working && self.slowness(now) >= grace
+    }
+
     fn overdue(&mut self, now: u64, allowance: u64) -> bool {
         let stage = self.stage_now();
         if stage != self.stage || self.connection.served() != self.served {
@@ -73,8 +87,7 @@ impl Slot {
             self.moved = 0;
             return false;
         }
-        let earned = self.moved.saturating_mul(1_000_000_000 / SLOWEST_BYTES_PER_SECOND);
-        allowance > 0 && stage != Stage::Working && now.saturating_sub(self.since_nanos) >= allowance.saturating_add(earned)
+        allowance > 0 && stage != Stage::Working && self.slowness(now) >= allowance
     }
 }
 
@@ -85,6 +98,7 @@ pub struct Server {
     memory_limit: usize,
     scratch: Vec<u8>,
     admitted: u64,
+    deaf_until: u64,
 }
 
 fn would_block(errno: Errno) -> bool {
@@ -114,6 +128,7 @@ impl Server {
             memory_limit: 0,
             scratch,
             admitted: 0,
+            deaf_until: 0,
         }
     }
 
@@ -167,29 +182,29 @@ impl Server {
         self.slots.len()
     }
 
+    fn share(&self) -> usize {
+        let share = self.max_connections / self.endpoints.len();
+        if share == 0 { 1 } else { share }
+    }
+
     fn make_room(&mut self, endpoint: usize) -> bool {
-        if self.endpoints[endpoint].patience_nanos == 0 {
-            return false;
-        }
         let now = now_mono();
-        let mut longest: u64 = 0;
+        let mut held: usize = 0;
+        let mut slowest: u64 = 0;
         let mut found: Option<usize> = None;
-        let mut open: usize = 0;
         let mut index: usize = 0;
         while index < self.slots.len() {
             let slot = &self.slots[index];
-            if !slot.failed {
-                open += 1;
-                let stage = slot.stage_now();
-                let silent = now.saturating_sub(slot.since_nanos);
-                if slot.endpoint == endpoint && stage == slot.stage && stage != Stage::Working && stage != Stage::Sending && silent >= SETTLED_NANOS && silent > longest {
-                    longest = silent;
+            if slot.endpoint == endpoint && !slot.failed {
+                held += 1;
+                if slot.gives_way(now) && slot.slowness(now) > slowest {
+                    slowest = slot.slowness(now);
                     found = Some(index);
                 }
             }
             index += 1;
         }
-        if open < self.max_connections {
+        if held < self.share() {
             return true;
         }
         match found {
@@ -206,9 +221,17 @@ impl Server {
             let mut peer = [0u8; SOCKADDR_IN_SIZE];
             let fd = match sys::net::accept4(self.endpoints[endpoint].fd, &mut peer, SOCK_CLOEXEC | SOCK_NONBLOCK) {
                 Ok((fd, _)) => fd,
-                Err(_) => return,
+                Err(errno) => {
+                    if errno.0 == EINTR {
+                        continue;
+                    }
+                    if errno.0 != EAGAIN {
+                        self.deaf_until = now_mono().saturating_add(ACCEPT_REST_NANOS);
+                    }
+                    return;
+                }
             };
-            if self.slots.len() >= self.max_connections && !self.make_room(endpoint) {
+            if !self.make_room(endpoint) {
                 let _ = sys::file::close(fd);
                 continue;
             }
@@ -225,6 +248,35 @@ impl Server {
                 since_nanos: now_mono(),
                 moved: 0,
             });
+        }
+    }
+
+    fn drop_largest_unfinished(&mut self, endpoint: usize) {
+        let limits = self.endpoints[endpoint].policy.limits;
+        let room = limits.max_head_bytes + limits.max_body_bytes + UNFINISHED_SPARE_BYTES;
+        let mut held: usize = 0;
+        let mut largest: usize = 0;
+        let mut found: Option<usize> = None;
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.endpoint == endpoint && !slot.failed {
+                let size = slot.connection.buffered();
+                held += size;
+                if size > largest {
+                    largest = size;
+                    found = Some(index);
+                }
+            }
+            index += 1;
+        }
+        match found {
+            Some(index) => {
+                if held > room {
+                    self.slots[index].failed = true;
+                }
+            }
+            None => {}
         }
     }
 
@@ -247,6 +299,10 @@ impl Server {
             self.slots[index].moved += count as u64;
             let policy = self.endpoints[self.slots[index].endpoint].policy;
             self.slots[index].connection.receive_for(desk, &policy, now, &self.scratch[0..count]);
+            self.drop_largest_unfinished(self.slots[index].endpoint);
+            if self.slots[index].failed {
+                return;
+            }
             if count < self.scratch.len() || !self.slots[index].connection.reads() {
                 return;
             }
@@ -399,9 +455,10 @@ impl Server {
         let endpoint_count = self.endpoints.len();
         let slot_count = self.slots.len();
         let mut entries: Vec<u64> = Vec::with_capacity(endpoint_count + slot_count + 1);
+        let deaf = now_mono() < self.deaf_until;
         let mut index: usize = 0;
         while index < endpoint_count {
-            entries.push(os::poll_entry(self.endpoints[index].fd, os::POLLIN));
+            entries.push(os::poll_entry(self.endpoints[index].fd, if deaf { 0 } else { os::POLLIN }));
             index += 1;
         }
         index = 0;

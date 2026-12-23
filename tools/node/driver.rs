@@ -78,6 +78,7 @@ const FAR_GOSSIP: u64 = 4096;
 const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
 const PENDING_BYTES: usize = 512 << 20;
 const INDEPENDENT: usize = 3;
+const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
 
@@ -3029,7 +3030,8 @@ fn main() {
         server.listen([127, 0, 0, 1], engine_port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).expect("engine listen");
         println!("I\tengine\tlistening={}", engine_port);
         if http_port > 0 {
-            server.listen([127, 0, 0, 1], http_port, rpc::Policy::public(rpc::PUBLIC_LIMITS)).expect("http listen");
+            let public = server.listen([127, 0, 0, 1], http_port, rpc::Policy::public(rpc::PUBLIC_LIMITS)).expect("http listen");
+            server.set_patience(public, PUBLIC_PATIENCE_MS);
             println!("I\thttp\tlistening={}", http_port);
         }
         let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
