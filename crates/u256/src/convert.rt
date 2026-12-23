@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 use crate::U256;
 use crate::U512;
 
@@ -16,17 +17,26 @@ pub fn short_be(bytes: &[u8]) -> u64 {
 
 impl U256 {
     #[inline]
-    pub fn from_u64(value: u64) -> U256 {
+    #[total]
+    pub fn from_u64(value: u64) -> U256
+        ensures { specs.value result ≡ value }
+    {
         U256([value, 0, 0, 0])
     }
 
     #[inline]
-    pub fn from_u128(value: u128) -> U256 {
+    #[total]
+    pub fn from_u128(value: u128) -> U256
+        ensures { specs.value result ≡ value }
+    {
         U256([value as u64, (value >> 64) as u64, 0, 0])
     }
 
     #[inline]
-    pub fn from_bool(value: bool) -> U256 {
+    #[total]
+    pub fn from_bool(value: bool) -> U256
+        ensures { specs.value result ≡ cond value 1 0 }
+    {
         if value {
             U256::ONE
         } else {
@@ -35,7 +45,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn from_be_bytes(bytes: &[u8; 32]) -> U256 {
+    #[total]
+    pub fn from_be_bytes(bytes: &[u8; 32]) -> U256
+        ensures { specs.value result ≡ specs.of_big_endian bytes.now }
+    {
         U256([
             u64::from_be_bytes([
                 bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
@@ -49,7 +62,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn to_be_bytes(self) -> [u8; 32] {
+    #[total]
+    pub fn to_be_bytes(self) -> [u8; 32]
+        ensures { specs.of_big_endian result ≡ specs.value self }
+    {
         let a = self.0[3].to_be_bytes();
         let b = self.0[2].to_be_bytes();
         let c = self.0[1].to_be_bytes();
@@ -100,32 +116,50 @@ impl U256 {
     }
 
     #[inline]
-    pub fn low_u64(self) -> u64 {
+    #[total]
+    pub fn low_u64(self) -> u64
+        ensures { result ≡ specs.value self % 2 ^ 64 }
+    {
         self.0[0]
     }
 
     #[inline]
-    pub fn low_u128(self) -> u128 {
+    #[total]
+    pub fn low_u128(self) -> u128
+        ensures { result ≡ specs.value self % 2 ^ 128 }
+    {
         ((self.0[1] as u128) << 64) | (self.0[0] as u128)
     }
 
     #[inline]
-    pub fn fits_u64(self) -> bool {
+    #[total]
+    pub fn fits_u64(self) -> bool
+        ensures { result ≡ ltb (specs.value self) (2 ^ 64) }
+    {
         (self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
     #[inline]
-    pub fn fits_u128(self) -> bool {
+    #[total]
+    pub fn fits_u128(self) -> bool
+        ensures { result ≡ ltb (specs.value self) (2 ^ 128) }
+    {
         (self.0[2] | self.0[3]) == 0
     }
 
     #[inline]
-    pub fn fits_usize(self) -> bool {
+    #[total]
+    pub fn fits_usize(self) -> bool
+        ensures { result ≡ ltb (specs.value self) (2 ^ 64) }
+    {
         self.fits_u64()
     }
 
     #[inline]
-    pub fn as_u64_saturating(self) -> u64 {
+    #[total]
+    pub fn as_u64_saturating(self) -> u64
+        ensures { result ≡ min (specs.value self) (2 ^ 64 - 1) }
+    {
         if self.fits_u64() {
             self.0[0]
         } else {
@@ -134,39 +168,60 @@ impl U256 {
     }
 
     #[inline]
-    pub fn as_usize_saturating(self) -> usize {
+    #[total]
+    pub fn as_usize_saturating(self) -> usize
+        ensures { result ≡ min (specs.value self) (2 ^ 64 - 1) % 2 ^ usize_bits }
+    {
         self.as_u64_saturating() as usize
     }
 
     #[inline]
-    pub fn is_zero(self) -> bool {
+    #[total]
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb (specs.value self) 0 }
+    {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 }
 
 impl U512 {
     #[inline]
-    pub fn from_u256(value: U256) -> U512 {
+    #[total]
+    pub fn from_u256(value: U256) -> U512
+        ensures { specs.wide result ≡ specs.value value }
+    {
         U512([value.0[0], value.0[1], value.0[2], value.0[3], 0, 0, 0, 0])
     }
 
     #[inline]
-    pub fn low_u256(self) -> U256 {
+    #[total]
+    pub fn low_u256(self) -> U256
+        ensures { specs.value result ≡ specs.wide self % 2 ^ 256 }
+    {
         U256([self.0[0], self.0[1], self.0[2], self.0[3]])
     }
 
     #[inline]
-    pub fn high_u256(self) -> U256 {
+    #[total]
+    pub fn high_u256(self) -> U256
+        ensures { specs.value result ≡ specs.wide self / 2 ^ 256 }
+    {
         U256([self.0[4], self.0[5], self.0[6], self.0[7]])
     }
 
     #[inline]
-    pub fn fits_u256(self) -> bool {
+    #[total]
+    pub fn fits_u256(self) -> bool
+        ensures { result ≡ ltb (specs.wide self) (2 ^ 256) }
+    {
         (self.0[4] | self.0[5] | self.0[6] | self.0[7]) == 0
     }
 
     #[inline]
-    pub fn is_zero(self) -> bool {
+    #[total]
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb (specs.wide self) 0 }
+    {
         self.fits_u256() && self.low_u256().is_zero()
     }
 }

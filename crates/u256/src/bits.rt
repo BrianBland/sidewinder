@@ -1,8 +1,12 @@
+#![dialect(Rust)]
 use crate::U256;
 
 impl U256 {
     #[inline]
-    pub fn and(self, other: U256) -> U256 {
+    #[total]
+    pub fn and(self, other: U256) -> U256
+        ensures { specs.value result ≡ bit_and (specs.value self) (specs.value other) }
+    {
         U256([
             self.0[0] & other.0[0],
             self.0[1] & other.0[1],
@@ -12,7 +16,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn or(self, other: U256) -> U256 {
+    #[total]
+    pub fn or(self, other: U256) -> U256
+        ensures { specs.value result ≡ bit_or (specs.value self) (specs.value other) }
+    {
         U256([
             self.0[0] | other.0[0],
             self.0[1] | other.0[1],
@@ -22,7 +29,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn xor(self, other: U256) -> U256 {
+    #[total]
+    pub fn xor(self, other: U256) -> U256
+        ensures { specs.value result ≡ bit_xor (specs.value self) (specs.value other) }
+    {
         U256([
             self.0[0] ^ other.0[0],
             self.0[1] ^ other.0[1],
@@ -32,12 +42,18 @@ impl U256 {
     }
 
     #[inline]
-    pub fn not(self) -> U256 {
+    #[total]
+    pub fn not(self) -> U256
+        ensures { specs.value result ≡ 2 ^ 256 - 1 - specs.value self }
+    {
         U256([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
     }
 
     #[inline]
-    pub fn eq(self, other: U256) -> bool {
+    #[total]
+    pub fn eq(self, other: U256) -> bool
+        ensures { result ≡ eqb (specs.value self) (specs.value other) }
+    {
         self.0[0] == other.0[0]
             && self.0[1] == other.0[1]
             && self.0[2] == other.0[2]
@@ -45,27 +61,42 @@ impl U256 {
     }
 
     #[inline]
-    pub fn eq_u64(self, value: u64) -> bool {
+    #[total]
+    pub fn eq_u64(self, value: u64) -> bool
+        ensures { result ≡ eqb (specs.value self) value }
+    {
         ((self.0[0] ^ value) | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
     #[inline]
-    pub fn lt_u64(self, value: u64) -> bool {
+    #[total]
+    pub fn lt_u64(self, value: u64) -> bool
+        ensures { result ≡ ltb (specs.value self) value }
+    {
         (self.0[1] | self.0[2] | self.0[3]) == 0 && self.0[0] < value
     }
 
     #[inline]
-    pub fn gt_u64(self, value: u64) -> bool {
+    #[total]
+    pub fn gt_u64(self, value: u64) -> bool
+        ensures { result ≡ ltb value (specs.value self) }
+    {
         (self.0[1] | self.0[2] | self.0[3]) != 0 || self.0[0] > value
     }
 
     #[inline]
-    pub fn iszero(self) -> bool {
+    #[total]
+    pub fn iszero(self) -> bool
+        ensures { result ≡ eqb (specs.value self) 0 }
+    {
         self.is_zero()
     }
 
     #[inline]
-    pub fn lt(self, other: U256) -> bool {
+    #[total]
+    pub fn lt(self, other: U256) -> bool
+        ensures { result ≡ ltb (specs.value self) (specs.value other) }
+    {
         let mut limb = 4usize;
         while limb > 0 {
             limb -= 1;
@@ -77,12 +108,18 @@ impl U256 {
     }
 
     #[inline]
-    pub fn gt(self, other: U256) -> bool {
+    #[total]
+    pub fn gt(self, other: U256) -> bool
+        ensures { result ≡ ltb (specs.value other) (specs.value self) }
+    {
         other.lt(self)
     }
 
     #[inline]
-    pub fn leading_zeros(self) -> u32 {
+    #[total]
+    pub fn leading_zeros(self) -> u32
+        ensures { result ≡ specs.clz (specs.value self) }
+    {
         let mut zeros = 0u32;
         let mut limb = 4usize;
         while limb > 0 {
@@ -96,17 +133,26 @@ impl U256 {
     }
 
     #[inline]
-    pub fn bit_len(self) -> u32 {
+    #[total]
+    pub fn bit_len(self) -> u32
+        ensures { result ≡ 256 - specs.clz (specs.value self) }
+    {
         256 - self.leading_zeros()
     }
 
     #[inline]
-    pub fn clz(self) -> U256 {
+    #[total]
+    pub fn clz(self) -> U256
+        ensures { specs.value result ≡ specs.clz (specs.value self) }
+    {
         U256::from_u64(self.leading_zeros() as u64)
     }
 
     #[inline]
-    pub fn bit(self, index: u32) -> bool {
+    #[total]
+    pub fn bit(self, index: u32) -> bool
+        ensures { result ≡ eqb (specs.value self / 2 ^ index % 2) 1 }
+    {
         if index >= 256 {
             return false;
         }
@@ -115,7 +161,10 @@ impl U256 {
     }
 
     #[inline]
-    pub fn byte(self, index: U256) -> U256 {
+    #[total]
+    pub fn byte(self, index: U256) -> U256
+        ensures { specs.value result ≡ specs.byte (specs.value index) (specs.value self) }
+    {
         if !index.fits_u64() || index.0[0] >= 32 {
             return U256::ZERO;
         }

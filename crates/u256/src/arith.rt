@@ -147,7 +147,10 @@ impl U256 {
         U512([p0, p1, p2, p3, p4, p5, p6, p7])
     }
 
-    pub fn exp(self, exponent: U256) -> U256 {
+    #[total]
+    pub fn exp(self, exponent: U256) -> U256
+        ensures { specs.value result ≡ (specs.value self ^ specs.value exponent) % 2 ^ 256 }
+    {
         let bits = exponent.bit_len();
         let mut result = U256::ONE;
         let mut power = self;

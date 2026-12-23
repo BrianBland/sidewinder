@@ -1,0 +1,27 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Prim.Native.Nat use log2
+from native.List use get_or
+pub from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.u256.types use U256, U512
+
+abbrev pub number : List ℕ → ℕ
+number [] = 0
+number (limb ∷ rest) = limb + 2 ^ 64 * number rest
+
+abbrev pub value : U256 → ℕ
+value word = number word.field-0
+
+abbrev pub wide : U512 → ℕ
+wide word = number word.field-0
+
+-- EIP-7939, CLZ: the number of zero bits above the highest one bit of a 256-bit word, and 256 for zero.
+abbrev pub clz : ℕ → ℕ
+clz word = cond (eqb word 0) 256 (255 - log2 word)
+
+-- Yellow Paper H.2, 0x1a BYTE: byte `index` of the 32 bytes of `word`, counted from the most significant.
+abbrev pub byte : ℕ → ℕ → ℕ
+byte index word = cond (ltb index 32) (word / 2 ^ (8 * (31 - index)) % 256) 0

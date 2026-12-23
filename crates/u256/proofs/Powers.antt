@@ -1,0 +1,77 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.u256.specs use clz
+from RattleGenerated.Prelude use cond, eqb, false, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Nat use
+    mod-add-div, mod-eq_of_lt, mod-lt, mul-add-mod_self_left, mul-le-mul_left, mul-mod, pow-add, pow-suc, pow-zero, two-pow-succ
+from std.Path use ap, sym, ◌∙◌
+
+pub mod_unique : (n m q r : ℕ) → r < m → n ≡ m * q + r → n % m ≡ r
+mod_unique n m q r small is =
+    ap (λ k. k % m) is ∙ mul-add-mod_self_left m q r ∙ mod-eq_of_lt small
+
+pub mod_next : (e i : ℕ) → e % 2 ^ suc i ≡ e % 2 ^ i + 2 ^ i * (e / 2 ^ i % 2)
+mod_next e i =
+    let whole = mod-add-div e (2 ^ i) in
+    let small = mod-lt e (two-pow-pos i) in
+    let halves : e / 2 ^ i ≡ e / 2 ^ i % 2 + 2 * (e / 2 ^ i / 2) = omega in
+    let spread = ap (λ q. 2 ^ i * q) halves in
+    let bit = mul-le-mul_left (2 ^ i) (let one : e / 2 ^ i % 2 ≤ 1 = omega in one) in
+    let double = two-pow-succ i in
+    mod_unique e (2 ^ suc i) (e / 2 ^ i / 2) (e % 2 ^ i + 2 ^ i * (e / 2 ^ i % 2))
+        (omega only (small, bit, double)) (omega only (whole, spread, double))
+
+pub exp_keep : (a e i r : ℕ) → r ≡ a ^ (e % 2 ^ i) % 2 ^ 256 → eqb (e / 2 ^ i % 2) 1 ≡ false
+    → r ≡ a ^ (e % 2 ^ (i + 1)) % 2 ^ 256
+exp_keep a e i r is clear =
+    let next = mod_next e i in
+    let none : e / 2 ^ i % 2 ≡ 0 = grind in
+    let same : e % 2 ^ (i + 1) ≡ e % 2 ^ i = grind (next, none) in
+    is ∙ sym (ap (λ k. a ^ k % 2 ^ 256) same)
+
+pub exp_take : (a e i r w p : ℕ) → r ≡ a ^ (e % 2 ^ i) % 2 ^ 256 → w ≡ a ^ (2 ^ i) % 2 ^ 256
+    → eqb (e / 2 ^ i % 2) 1 ≡ true → p ≡ r * w % 2 ^ 256 → p ≡ a ^ (e % 2 ^ (i + 1)) % 2 ^ 256
+exp_take a e i r w p is power set product =
+    let next = mod_next e i in
+    let one : e / 2 ^ i % 2 ≡ 1 = grind in
+    let same : e % 2 ^ (i + 1) ≡ e % 2 ^ i + 2 ^ i = grind (next, one) in
+    let joined = pow-add a (e % 2 ^ i) (2 ^ i) in
+    let reduced = mul-mod (a ^ (e % 2 ^ i)) (a ^ (2 ^ i)) (2 ^ 256) in
+    product ∙ ap (λ k. k * w % 2 ^ 256) is ∙ ap (λ k. a ^ (e % 2 ^ i) % 2 ^ 256 * k % 2 ^ 256) power
+        ∙ sym reduced ∙ sym (ap (λ k. k % 2 ^ 256) joined) ∙ sym (ap (λ k. a ^ k % 2 ^ 256) same)
+
+pub exp_square : (a i w p : ℕ) → w ≡ a ^ (2 ^ i) % 2 ^ 256 → p ≡ w * w % 2 ^ 256
+    → p ≡ a ^ (2 ^ (i + 1)) % 2 ^ 256
+exp_square a i w p power product =
+    let joined = pow-add a (2 ^ i) (2 ^ i) in
+    let reduced = mul-mod (a ^ (2 ^ i)) (a ^ (2 ^ i)) (2 ^ 256) in
+    let same : 2 ^ (i + 1) ≡ 2 ^ i + 2 ^ i = ap (λ k. 2 ^ k) (let next : i + 1 ≡ suc i = omega in next) ∙ two-pow-succ i in
+    product ∙ ap (λ k. k * w % 2 ^ 256) power ∙ ap (λ k. a ^ (2 ^ i) % 2 ^ 256 * k % 2 ^ 256) power
+        ∙ sym reduced ∙ sym (ap (λ k. k % 2 ^ 256) joined) ∙ sym (ap (λ k. a ^ k % 2 ^ 256) same)
+
+pub pow_none : (a e : ℕ) → 1 ≡ a ^ (e % 2 ^ 0) % 2 ^ 256
+pow_none a e =
+    let none : e % 2 ^ 0 ≡ 0 = omega in
+    sym (ap (λ k. a ^ k % 2 ^ 256) none ∙ ap (λ k. k % 2 ^ 256) (pow-zero a))
+
+pub pow_one : (a : ℕ) → a < 2 ^ 256 → a ≡ a ^ (2 ^ 0) % 2 ^ 256
+pow_one a small =
+    let once : a ^ 0 * a ≡ a = omega (pow-zero a) in
+    sym (ap (λ k. k % 2 ^ 256) (pow-suc a 0 ∙ once) ∙ mod-eq_of_lt small)
+
+pub exp_whole : (e : ℕ) → e < 2 ^ 256 → e % 2 ^ (256 - clz e) ≡ e
+exp_whole e small =
+    let cases : (e ≡ 0) ⊎ (0 < e) = omega in
+    elim cases [
+      | inl none ↦ rw none
+      | inr some ↦
+          let under = log2_self-le e some in
+          let over = lt-log2_self e in
+          let sides : (log2 e ≤ 255) ⊎ (256 ≤ log2 e) = omega in
+          let place : log2 e ≤ 255 = elim sides [
+            | inl fits ↦ fits
+            | inr large ↦ absurd (omega (two-pow-le-two-pow 256 (log2 e) large))
+          ] in
+          let width : 256 - clz e ≡ suc (log2 e) = grind in
+          ap (λ k. e % 2 ^ k) width ∙ mod-eq_of_lt over
+    ]

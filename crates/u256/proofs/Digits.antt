@@ -1,0 +1,63 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.specs use number
+from RattleGenerated.Prelude use
+    List, [], bit_and, eqb, false, ltb, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bits use
+    bit_and-le_right, bit_and-one, eq_of_test_bit-eq_of_lt, test_bit, test_bit-bit_and, test_bit-div-two-pow,
+    test_bit-mod-two-pow, test_bit-two-pow-sub-one, test_bit_def, test_bit_of_lt-two-pow, zero-test_bit
+from native.List use get_or
+from std.Path use ap, sym, ◌∙◌
+
+part : (whole limb shift place : ℕ) → whole / 2 ^ shift % 2 ^ 64 ≡ limb → place < 64
+    → test_bit whole (shift + place) ≡ test_bit limb place
+part whole limb shift place is small =
+    let above = test_bit-div-two-pow shift whole place in
+    let below = test_bit-mod-two-pow 64 (whole / 2 ^ shift) place in
+    let same = ap (λ word. test_bit word place) is in
+    grind (above, below, same)
+
+pub digit : (a b c d limb place : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64 → place < 64
+    → test_bit (number (a ∷ b ∷ c ∷ d ∷ [])) (64 * limb + place)
+        ≡ test_bit (get_or (a ∷ b ∷ c ∷ d ∷ []) limb 0) place
+digit a b c d zero place sa sb sc sd small = part (number (a ∷ b ∷ c ∷ d ∷ [])) a 0 place omega small
+digit a b c d (suc zero) place sa sb sc sd small = part (number (a ∷ b ∷ c ∷ d ∷ [])) b 64 place omega small
+digit a b c d (suc (suc zero)) place sa sb sc sd small =
+    part (number (a ∷ b ∷ c ∷ d ∷ [])) c 128 place omega small
+digit a b c d (suc (suc (suc zero))) place sa sb sc sd small =
+    part (number (a ∷ b ∷ c ∷ d ∷ [])) d 192 place omega small
+digit a b c d (suc (suc (suc (suc limb)))) place sa sb sc sd small =
+    test_bit_of_lt-two-pow 256 (number (a ∷ b ∷ c ∷ d ∷ [])) (64 * suc (suc (suc (suc limb))) + place) omega omega
+        ∙ sym (zero-test_bit place)
+
+pub bit_of_word : (a b c d index : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → eqb (bit_and (get_or (a ∷ b ∷ c ∷ d ∷ []) (index / 64) 0 / 2 ^ (index % 64)) 1) 1
+        ≡ eqb (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ index % 2) 1
+bit_of_word a b c d index sa sb sc sd =
+    let lowest = bit_and-one (get_or (a ∷ b ∷ c ∷ d ∷ []) (index / 64) 0 / 2 ^ (index % 64)) in
+    let moved = test_bit-div-two-pow (index % 64) (get_or (a ∷ b ∷ c ∷ d ∷ []) (index / 64) 0) 0 in
+    let within = digit a b c d (index / 64) (index % 64) sa sb sc sd omega in
+    let means = test_bit_def (number (a ∷ b ∷ c ∷ d ∷ [])) index in
+    let whole : 64 * (index / 64) + index % 64 ≡ index = omega in
+    let none : index % 64 + 0 ≡ index % 64 = omega in
+    grind (lowest, moved, within, means, whole, none)
+
+pub byte_of_word : (a b c d from_low : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → bit_and (get_or (a ∷ b ∷ c ∷ d ∷ []) (from_low / 8) 0 / 2 ^ (from_low % 8 * 8)) 255
+        ≡ number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ (8 * from_low) % 256
+byte_of_word a b c d from_low sa sb sc sd =
+    eq_of_test_bit-eq_of_lt 8
+        (bit_and (get_or (a ∷ b ∷ c ∷ d ∷ []) (from_low / 8) 0 / 2 ^ (from_low % 8 * 8)) 255)
+        (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ (8 * from_low) % 256)
+        (omega (bit_and-le_right (get_or (a ∷ b ∷ c ∷ d ∷ []) (from_low / 8) 0 / 2 ^ (from_low % 8 * 8)) 255))
+        omega
+        (λ place small.
+            let masked = test_bit-bit_and
+                (get_or (a ∷ b ∷ c ∷ d ∷ []) (from_low / 8) 0 / 2 ^ (from_low % 8 * 8)) 255 place in
+            let mask = test_bit-two-pow-sub-one 8 place in
+            let moved = test_bit-div-two-pow (from_low % 8 * 8)
+                (get_or (a ∷ b ∷ c ∷ d ∷ []) (from_low / 8) 0) place in
+            let cut = test_bit-mod-two-pow 8 (number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ (8 * from_low)) place in
+            let down = test_bit-div-two-pow (8 * from_low) (number (a ∷ b ∷ c ∷ d ∷ [])) place in
+            let within = digit a b c d (from_low / 8) (from_low % 8 * 8 + place) sa sb sc sd omega in
+            let same : 64 * (from_low / 8) + (from_low % 8 * 8 + place) ≡ 8 * from_low + place = omega in
+            grind (masked, mask, moved, cut, down, within, same, small))

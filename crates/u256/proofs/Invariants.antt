@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.crate.given use
+    arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given
+from Rattle.u256.specs use clz, number, value, wide
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub bits-impl-U256-lt {𝓁} : bits-impl-U256-lt-given {𝓁, _}
+bits-impl-U256-lt = record {
+  loop-limb = λ now. (now.limb ≤ 4) × (drop now.limb now.self.field-0 ≡ drop now.limb now.other.field-0);
+  loop-limb-measure = λ now. now.limb;
+}
+
+abbrev pub bits-impl-U256-leading_zeros {𝓁} : bits-impl-U256-leading_zeros-given {𝓁, _}
+bits-impl-U256-leading_zeros = record {
+  loop-limb = λ now. (now.limb ≤ 4) × (now.zeros + 64 * now.limb ≡ 256)
+      × (number (drop now.limb now.self.field-0) ≡ 0);
+  loop-limb-measure = λ now. now.limb;
+}
+
+abbrev pub arith-impl-U256-exp {𝓁} : arith-impl-U256-exp-given {𝓁, _}
+arith-impl-U256-exp = record {
+  loop-index = λ now. (now.index ≤ now.bits) × (now.bits ≡ 256 - clz (value now.exponent))
+      × (value now.result ≡ value now.self ^ (value now.exponent % 2 ^ now.index) % 2 ^ 256)
+      × (now.index < now.bits → value now.power ≡ value now.self ^ (2 ^ now.index) % 2 ^ 256);
+  loop-index-measure = λ now. now.bits - now.index;
+}

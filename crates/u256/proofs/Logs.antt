@@ -1,0 +1,39 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.u256.specs use clz
+from RattleGenerated.Prelude use cond, eqb, inl, inr, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Nat use mul-le-mul_right, pow-add
+from std.Path use ap, sym, ◌∙◌
+
+pub log2_unique : (n m : ℕ) → 2 ^ m ≤ n → n < 2 ^ suc m → log2 n ≡ m
+log2_unique n m low high =
+    let positive : 0 < n = omega (two-pow-pos m) in
+    let under = log2_self-le n positive in
+    let over = lt-log2_self n in
+    let cases : (log2 n < m) ⊎ ((log2 n ≡ m) ⊎ (m < log2 n)) = omega in
+    elim cases [
+      | inl less ↦ absurd (omega (two-pow-le-two-pow (suc (log2 n)) m less))
+      | inr rest ↦ elim rest [
+          | inl same ↦ same
+          | inr more ↦ absurd (omega (two-pow-le-two-pow (suc m) (log2 n) more))
+        ]
+    ]
+
+pub log2_shifted : (top lower k : ℕ) → 0 < top → lower < 2 ^ k → log2 (top * 2 ^ k + lower) ≡ log2 top + k
+log2_shifted top lower k positive small =
+    let under = mul-le-mul_right (2 ^ k) (log2_self-le top positive) in
+    let over = mul-le-mul_right (2 ^ k) (lt-log2_self top) in
+    let low = pow-add 2 (log2 top) k in
+    let high = pow-add 2 (suc (log2 top)) k in
+    let next : suc (log2 top + k) ≡ suc (log2 top) + k = omega in
+    let last = ap (λ e. 2 ^ e) next in
+    log2_unique (top * 2 ^ k + lower) (log2 top + k) (omega only (under, low)) (omega only (over, high, last, small))
+
+pub clz_top : (top lower k count : ℕ) → 0 < top → lower < 2 ^ k → k ≤ 192 → LeadingZeros 64 top count
+    → 192 - k + count ≡ clz (top * 2 ^ k + lower)
+clz_top top lower k count positive small room zeros =
+    let place = log2_shifted top lower k positive small in
+    let some = mul-le-mul_right (2 ^ k) positive in
+    let more = two-pow-pos k in
+    grind (zeros.above_one positive)

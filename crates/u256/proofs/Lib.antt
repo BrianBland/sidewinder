@@ -1,0 +1,345 @@
+from RattleGenerated.Prelude use ThisTarget
+from RattleLanguage.Target use address_space, bits32, bits64
+from RattleSpecs.ThisTarget use bits_in, usize_bits
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bitwise
+pub mod Digits
+pub mod Limbs
+pub mod Logs
+pub mod Powers
+pub mod Products
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.u256.crate.needs use
+    arith-impl-U256-exp-loop-index-init-goal, arith-impl-U256-exp-loop-index-preserved-goal,
+    arith-impl-U256-exp-returns-goal, arith-impl-U256-mul-returns-goal, arith-impl-U256-mul_full-returns-goal,
+    bits-impl-U256-and-returns-goal, bits-impl-U256-bit-returns-goal,
+    bits-impl-U256-bit-returns-then-index-ge256-goal, bits-impl-U256-byte-returns-goal,
+    convert-impl-U256-from_be_bytes-returns-goal, convert-impl-U256-low_u128-returns-goal, bits-impl-U256-leading_zeros-returns-then-self-ne0-goal,
+    bits-impl-U256-lt-returns-then-self-other-goal, bits-impl-U256-gt_u64-returns-goal, bits-impl-U256-lt_u64-returns-goal,
+    bits-impl-U256-or-returns-goal, bits-impl-U256-xor-returns-goal,
+    convert-impl-U256-fits_u64-returns-goal, convert-impl-U256-fits_u128-returns-goal,
+    convert-impl-U512-fits_u256-returns-goal, convert-impl-U512-high_u256-returns-goal
+from Rattle.u256.crate.proofs.Bitwise use and_words, or_words, xor_words
+from Rattle.u256.crate.proofs.Digits use bit_of_word, byte_of_word
+from Rattle.u256.crate.proofs.Limbs use at_get, limbs4, limbs8, step, stop
+from Rattle.u256.crate.proofs.Powers use exp_keep, exp_square, exp_take, exp_whole, pow_none, pow_one
+from Rattle.u256.crate.proofs.Logs use clz_top, log2_shifted
+from Rattle.u256.crate.proofs.Products use full_product, low_product
+from Rattle.u256.specs use byte, clz, number, value, wide
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow
+from native.Nat use div-eq_of_lt, mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub number_below : (limbs : List ℕ) → length limbs ≡ 4
+    → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64) → number limbs < 2 ^ 256
+number_below (a ∷ b ∷ c ∷ d ∷ []) _ small =
+    omega (small 0 a refl, small 1 b refl, small 2 c refl, small 3 d refl)
+number_below [] size _ = absurd omega
+number_below (a ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ c ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ c ∷ d ∷ e ∷ rest) size _ = absurd (omega (lengths))
+
+pub number_of : (limbs : List ℕ) (a b c d : ℕ) → length limbs ≡ 4
+    → get_elem? limbs 0 ≡ Some a → get_elem? limbs 1 ≡ Some b → get_elem? limbs 2 ≡ Some c
+    → get_elem? limbs 3 ≡ Some d → number limbs ≡ a + 2 ^ 64 * (b + 2 ^ 64 * (c + 2 ^ 64 * d))
+number_of (w ∷ x ∷ y ∷ z ∷ []) a b c d _ first second third fourth = grind
+number_of [] _ _ _ _ size _ _ _ _ = absurd omega
+number_of (w ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+number_of (w ∷ x ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+number_of (w ∷ x ∷ y ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+number_of (w ∷ x ∷ y ∷ z ∷ e ∷ rest) _ _ _ _ size _ _ _ _ = absurd (omega (lengths))
+
+times : {a b x y p : ℕ} → x ≡ a → y ≡ b → p ≡ a * b → p ≡ x * y
+times left right product = rw (left, right) product
+
+times_mod : {a b x y p m : ℕ} → x ≡ a → y ≡ b → p ≡ (a * b) % m → p ≡ (x * y) % m
+times_mod left right product = rw (left, right) product
+
+pub or_is_zero : (a b : ℕ) → eqb (bit_or a b) 0 ≡ (eqb a 0 && eqb b 0)
+or_is_zero a b = grind ((bit_or-eq-zero_iff a b).0, (bit_or-eq-zero_iff a b).1)
+
+pub xor_is_zero : (a b : ℕ) → eqb (bit_xor a b) 0 ≡ eqb a b
+xor_is_zero a b = grind ((bit_xor-eq-zero_iff a b).0, (bit_xor-eq-zero_iff a b).1)
+
+pub ruleset default_tactic = (auto, number_below, or_is_zero, xor_is_zero)
+
+pub arith-impl-U256-mul_full-returns {𝓁} : arith-impl-U256-mul_full-returns-goal {𝓁}
+arith-impl-U256-mul_full-returns known =
+    let left = number_of known.args.self.field-0 _ _ _ _ known.ranges.self-field-0-length
+               known.element-self-field-0.is known.element-self-field-0-2.is known.element-self-field-0-3.is
+               known.element-self-field-0-4.is in
+    let right = number_of known.args.other.field-0 _ _ _ _ known.ranges.other-field-0-length
+               known.element-other-field-0.is known.element-other-field-0-2.is known.element-other-field-0-3.is
+               known.element-other-field-0-4.is in
+    let product = full_product _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+               known.carrying_mul_add-p0.ensures.value known.carrying_mul_add-p1.ensures.value
+               known.carrying_mul_add-p2.ensures.value known.carrying_mul_add-p3.ensures.value
+               known.carrying_mul_add-p1-2.ensures.value known.carrying_mul_add-p2-2.ensures.value
+               known.carrying_mul_add-p3-2.ensures.value known.carrying_mul_add-p4.ensures.value
+               known.carrying_mul_add-p2-3.ensures.value known.carrying_mul_add-p3-3.ensures.value
+               known.carrying_mul_add-p4-2.ensures.value known.carrying_mul_add-p5.ensures.value
+               known.carrying_mul_add-p3-4.ensures.value known.carrying_mul_add-p4-3.ensures.value
+               known.carrying_mul_add-p5-2.ensures.value known.carrying_mul_add-p6.ensures.value in
+    omega only (times left right product)
+
+pub arith-impl-U256-mul-returns {𝓁} : arith-impl-U256-mul-returns-goal {𝓁}
+arith-impl-U256-mul-returns known =
+    let left = number_of known.args.self.field-0 _ _ _ _ known.ranges.self-field-0-length
+               known.element-self-field-0.is known.element-self-field-0-2.is known.element-self-field-0-3.is
+               known.element-self-field-0-4.is in
+    let right = number_of known.args.other.field-0 _ _ _ _ known.ranges.other-field-0-length
+               known.element-other-field-0.is known.element-other-field-0-2.is known.element-other-field-0-3.is
+               known.element-other-field-0-4.is in
+    let product = low_product _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+               known.carrying_mul_add-p0.range-field-0 known.carrying_mul_add-p1-2.range-field-0
+               known.carrying_mul_add-p2-3.range-field-0 known.carrying_mul_add-p3-4.range-field-0
+               known.carrying_mul_add-p0.ensures.value known.carrying_mul_add-p1.ensures.value
+               known.carrying_mul_add-p2.ensures.value known.carrying_mul_add-p3.ensures.value
+               known.carrying_mul_add-p1-2.ensures.value known.carrying_mul_add-p2-2.ensures.value
+               known.carrying_mul_add-p3-2.ensures.value known.carrying_mul_add-p2-3.ensures.value
+               known.carrying_mul_add-p3-3.ensures.value known.carrying_mul_add-p3-4.ensures.value in
+    omega only (times_mod left right product)
+
+pub convert-impl-U256-fits_u64-returns {𝓁} : convert-impl-U256-fits_u64-returns-goal {𝓁}
+convert-impl-U256-fits_u64-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
+
+pub convert-impl-U256-fits_u128-returns {𝓁} : convert-impl-U256-fits_u128-returns-goal {𝓁}
+convert-impl-U256-fits_u128-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
+
+pub convert-impl-U512-fits_u256-returns {𝓁} : convert-impl-U512-fits_u256-returns-goal {𝓁}
+convert-impl-U512-fits_u256-returns known =
+    let s = limbs8 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.8, s.9, s.10, s.11, s.12, s.13, s.14, s.15, s.16, or_is_zero)
+
+pub convert-impl-U512-high_u256-returns {𝓁} : convert-impl-U512-high_u256-returns-goal {𝓁}
+convert-impl-U512-high_u256-returns known =
+    let s = limbs8 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.8, s.9, s.10, s.11, s.12, s.13, s.14, s.15, s.16)
+
+pub bits-impl-U256-and-returns {𝓁} : bits-impl-U256-and-returns-goal {𝓁}
+bits-impl-U256-and-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let o = limbs4 known.args.other.field-0 known.ranges.other-field-0-length known.ranges.other-field-0-items in
+    grind (s.4, o.4, and_words s.0 s.1 s.2 s.3 o.0 o.1 o.2 o.3 s.5 s.6 s.7 s.8 o.5 o.6 o.7 o.8)
+
+pub bits-impl-U256-or-returns {𝓁} : bits-impl-U256-or-returns-goal {𝓁}
+bits-impl-U256-or-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let o = limbs4 known.args.other.field-0 known.ranges.other-field-0-length known.ranges.other-field-0-items in
+    grind (s.4, o.4, or_words s.0 s.1 s.2 s.3 o.0 o.1 o.2 o.3 s.5 s.6 s.7 s.8 o.5 o.6 o.7 o.8)
+
+pub bits-impl-U256-xor-returns {𝓁} : bits-impl-U256-xor-returns-goal {𝓁}
+bits-impl-U256-xor-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let o = limbs4 known.args.other.field-0 known.ranges.other-field-0-length known.ranges.other-field-0-items in
+    grind (s.4, o.4, xor_words s.0 s.1 s.2 s.3 o.0 o.1 o.2 o.3 s.5 s.6 s.7 s.8 o.5 o.6 o.7 o.8)
+
+pub bits-impl-U256-lt_u64-returns {𝓁} : bits-impl-U256-lt_u64-returns-goal {𝓁}
+bits-impl-U256-lt_u64-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
+
+pub bits-impl-U256-gt_u64-returns {𝓁} : bits-impl-U256-gt_u64-returns-goal {𝓁}
+bits-impl-U256-gt_u64-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
+
+pub bits-impl-U256-lt-returns-then-self-other {𝓁} : bits-impl-U256-lt-returns-then-self-other-goal {𝓁}
+bits-impl-U256-lt-returns-then-self-other known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let o = limbs4 known.args.other.field-0 known.ranges.other-field-0-length known.ranges.other-field-0-items in
+    let cases : (known.loop-limb.limb ≡ 1) ⊎ ((known.loop-limb.limb ≡ 2) ⊎ ((known.loop-limb.limb ≡ 3)
+        ⊎ (known.loop-limb.limb ≡ 4))) = omega in
+    elim cases [
+      | inl one ↦ grind (s.4, o.4, one)
+      | inr above_one ↦ elim above_one [
+          | inl two ↦ grind (s.4, o.4, two)
+          | inr above_two ↦ elim above_two [
+              | inl three ↦ grind (s.4, o.4, three)
+              | inr four ↦ grind (s.4, o.4, four)
+            ]
+        ]
+    ]
+
+wide_enough : 2 ^ 32 ≤ 2 ^ usize_bits
+unfolding usize_bits
+wide_enough = elim this_target.target.pointer_size as (λ size. 2 ^ 32 ≤ 2 ^ bits_in size) [
+  | bits32 ↦ omega
+  | bits64 ↦ omega
+]
+
+pub bits-impl-U256-leading_zeros-returns-then-self-ne0 {𝓁} :
+    bits-impl-U256-leading_zeros-returns-then-self-ne0-goal {𝓁}
+bits-impl-U256-leading_zeros-returns-then-self-ne0 known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let top = known.element-self-field-0.value in
+    let positive : 0 < known.element-self-field-0.value = omega (known.if-self-ne0.is) in
+    let count = known.leading_zeros.ensures.value in
+    let cases : (known.loop-limb.limb ≡ 1) ⊎ ((known.loop-limb.limb ≡ 2) ⊎ ((known.loop-limb.limb ≡ 3)
+        ⊎ (known.loop-limb.limb ≡ 4))) = omega in
+    elim cases [
+      | inl one ↦
+          let same : number known.args.self.field-0 ≡ known.element-self-field-0.value * 2 ^ 0 + 0 =
+              grind (s.4, one) in
+          let found = clz_top known.element-self-field-0.value 0 0 known.leading_zeros.result positive
+              omega omega count in
+          omega only (known.loop-limb.invariant.1, one) ∙ found ∙ sym (ap clz same)
+      | inr above_one ↦ elim above_one [
+          | inl two ↦
+              let same : number known.args.self.field-0 ≡ known.element-self-field-0.value * 2 ^ 64 + s.0 =
+                  grind (s.4, two) in
+              let found = clz_top known.element-self-field-0.value s.0 64 known.leading_zeros.result positive
+                  (omega s.5) omega count in
+              omega only (known.loop-limb.invariant.1, two) ∙ found ∙ sym (ap clz same)
+          | inr above_two ↦ elim above_two [
+              | inl three ↦
+                  let same : number known.args.self.field-0
+                      ≡ known.element-self-field-0.value * 2 ^ 128 + (s.0 + 2 ^ 64 * s.1) = grind (s.4, three) in
+                  let found = clz_top known.element-self-field-0.value (s.0 + 2 ^ 64 * s.1) 128
+                      known.leading_zeros.result positive (omega (s.5, s.6)) omega count in
+                  omega only (known.loop-limb.invariant.1, three) ∙ found ∙ sym (ap clz same)
+              | inr four ↦
+                  let same : number known.args.self.field-0
+                      ≡ known.element-self-field-0.value * 2 ^ 192 + (s.0 + 2 ^ 64 * (s.1 + 2 ^ 64 * s.2)) =
+                      grind (s.4, four) in
+                  let found = clz_top known.element-self-field-0.value (s.0 + 2 ^ 64 * (s.1 + 2 ^ 64 * s.2)) 192
+                      known.leading_zeros.result positive (omega (s.5, s.6, s.7)) omega count in
+                  omega only (known.loop-limb.invariant.1, four) ∙ found ∙ sym (ap clz same)
+            ]
+        ]
+    ]
+
+pub bits-impl-U256-bit-returns-then-index-ge256 {𝓁} : bits-impl-U256-bit-returns-then-index-ge256-goal {𝓁}
+bits-impl-U256-bit-returns-then-index-ge256 known =
+    let small = number_below known.args.self.field-0 known.ranges.self-field-0-length
+        known.ranges.self-field-0-items in
+    let large = two-pow-le-two-pow 256 known.args.index known.if-index-ge256.is in
+    let none : number known.args.self.field-0 / 2 ^ known.args.index ≡ 0 = div-eq_of_lt (omega (small, large)) in
+    grind (none)
+
+pub bits-impl-U256-bit-returns {𝓁} : bits-impl-U256-bit-returns-goal {𝓁}
+bits-impl-U256-bit-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let limb = at_get known.args.self.field-0 known.limb.result known.element-self-field-0.value
+        known.element-self-field-0.is in
+    let core = bit_of_word s.0 s.1 s.2 s.3 known.args.index s.5 s.6 s.7 s.8 in
+    grind (s.4, limb, known.limb.is, core)
+
+pub bits-impl-U256-byte-returns {𝓁} : bits-impl-U256-byte-returns-goal {𝓁}
+bits-impl-U256-byte-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let o = limbs4 known.args.index.field-0 known.ranges.index-field-0-length
+        known.ranges.index-field-0-items in
+    let place : number known.args.index.field-0 ≡ known.element-index-field-0.value =
+        grind (o.4, o.5, o.6, o.7, o.8) in
+    let cast : known.element-index-field-0.value % address_space known.target ≡ known.element-index-field-0.value =
+        mod-eq_of_lt (omega (wide_enough, known.target-width, known.if-index-ge32.is)) in
+    let limb = at_get known.args.self.field-0 (known.from_low.result / 8) known.element-self-field-0.value
+        known.element-self-field-0.is in
+    let core = byte_of_word s.0 s.1 s.2 s.3 known.from_low.result s.5 s.6 s.7 s.8 in
+    grind (s.4, place, cast, limb, core, known.from_low.is, known.shift.is, known.if-index-ge32.is)
+
+pub convert-impl-U256-low_u128-returns {𝓁} : convert-impl-U256-low_u128-returns-goal {𝓁}
+convert-impl-U256-low_u128-returns known =
+    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
+    let joined = mul-two-pow-bit_or 64 known.element-self-field-0.value known.element-self-field-0-2.value
+        known.ranges-self-field-0-2.value in
+    grind (s.4, s.5, s.6, s.7, s.8, joined)
+
+pub convert-impl-U256-from_be_bytes-returns {𝓁} : convert-impl-U256-from_be_bytes-returns-goal {𝓁}
+convert-impl-U256-from_be_bytes-returns known =
+    let all = step known.args.bytes.now 0 _ _ known.element-bytes-25.is
+        (step known.args.bytes.now 1 _ _ known.element-bytes-26.is
+        (step known.args.bytes.now 2 _ _ known.element-bytes-27.is
+        (step known.args.bytes.now 3 _ _ known.element-bytes-28.is
+        (step known.args.bytes.now 4 _ _ known.element-bytes-29.is
+        (step known.args.bytes.now 5 _ _ known.element-bytes-30.is
+        (step known.args.bytes.now 6 _ _ known.element-bytes-31.is
+        (step known.args.bytes.now 7 _ _ known.element-bytes-32.is
+        (step known.args.bytes.now 8 _ _ known.element-bytes-17.is
+        (step known.args.bytes.now 9 _ _ known.element-bytes-18.is
+        (step known.args.bytes.now 10 _ _ known.element-bytes-19.is
+        (step known.args.bytes.now 11 _ _ known.element-bytes-20.is
+        (step known.args.bytes.now 12 _ _ known.element-bytes-21.is
+        (step known.args.bytes.now 13 _ _ known.element-bytes-22.is
+        (step known.args.bytes.now 14 _ _ known.element-bytes-23.is
+        (step known.args.bytes.now 15 _ _ known.element-bytes-24.is
+        (step known.args.bytes.now 16 _ _ known.element-bytes-9.is
+        (step known.args.bytes.now 17 _ _ known.element-bytes-10.is
+        (step known.args.bytes.now 18 _ _ known.element-bytes-11.is
+        (step known.args.bytes.now 19 _ _ known.element-bytes-12.is
+        (step known.args.bytes.now 20 _ _ known.element-bytes-13.is
+        (step known.args.bytes.now 21 _ _ known.element-bytes-14.is
+        (step known.args.bytes.now 22 _ _ known.element-bytes-15.is
+        (step known.args.bytes.now 23 _ _ known.element-bytes-16.is
+        (step known.args.bytes.now 24 _ _ known.element-bytes.is
+        (step known.args.bytes.now 25 _ _ known.element-bytes-2.is
+        (step known.args.bytes.now 26 _ _ known.element-bytes-3.is
+        (step known.args.bytes.now 27 _ _ known.element-bytes-4.is
+        (step known.args.bytes.now 28 _ _ known.element-bytes-5.is
+        (step known.args.bytes.now 29 _ _ known.element-bytes-6.is
+        (step known.args.bytes.now 30 _ _ known.element-bytes-7.is
+        (step known.args.bytes.now 31 _ _ known.element-bytes-8.is
+        (stop known.args.bytes.now 32 known.ranges.bytes-length)))))))))))))))))))))))))))))))) in
+    let whole = ap of_big_endian all in
+    omega only (whole, known.from_be_bytes.ensures.value.0, known.from_be_bytes-2.ensures.value.0,
+        known.from_be_bytes-3.ensures.value.0, known.from_be_bytes-4.ensures.value.0)
+
+pub arith-impl-U256-exp-loop-index-init {𝓁} : arith-impl-U256-exp-loop-index-init-goal {𝓁}
+arith-impl-U256-exp-loop-index-init known =
+    (omega, known.bit_len-bits.ensures.value, pow_none (value known.args.self) (value known.args.exponent),
+     λ _. pow_one (value known.args.self)
+         (number_below known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items))
+
+pub arith-impl-U256-exp-loop-index-preserved {𝓁} : arith-impl-U256-exp-loop-index-preserved-goal {𝓁}
+arith-impl-U256-exp-loop-index-preserved known =
+    let before = known.loop-index.invariant in
+    let power = before.3 known.loop-index-test.is in
+    (omega (known.index.is, known.loop-index-test.is),
+     before.1,
+     elim known.if-bit.branch [
+       | inl way ↦
+           ap value way.result-is
+           ∙ exp_take (value known.args.self) (value known.args.exponent) known.loop-index.index
+               (value known.loop-index.result) (value known.loop-index.power) (value way.mul-result.result)
+               before.2 power (sym known.bit.ensures.value ∙ way.if-bit.is) way.mul-result.ensures.value
+           ∙ ap (λ k. value known.args.self ^ (value known.args.exponent % 2 ^ k) % 2 ^ 256) (sym known.index.is)
+       | inr way ↦
+           ap value way.result-is
+           ∙ exp_keep (value known.args.self) (value known.args.exponent) known.loop-index.index
+               (value known.loop-index.result) before.2 (sym known.bit.ensures.value ∙ way.if-bit.is)
+           ∙ ap (λ k. value known.args.self ^ (value known.args.exponent % 2 ^ k) % 2 ^ 256) (sym known.index.is)
+     ],
+     λ more. elim known.if-index-bits.branch [
+       | inl way ↦
+           ap value way.power-is
+           ∙ exp_square (value known.args.self) known.loop-index.index (value known.loop-index.power)
+               (value way.mul-power.result) power way.mul-power.ensures.value
+           ∙ ap (λ k. value known.args.self ^ (2 ^ k) % 2 ^ 256) (sym known.index.is)
+       | inr way ↦ absurd (omega (more, way.if-index-bits.is))
+     ])
+
+pub arith-impl-U256-exp-returns {𝓁} : arith-impl-U256-exp-returns-goal {𝓁}
+arith-impl-U256-exp-returns known =
+    let before = known.loop-index.invariant in
+    let all : known.loop-index.index ≡ known.bit_len-bits.result = omega only (before.0, known.loop-index-test.is) in
+    let small = number_below known.args.exponent.field-0 known.ranges.exponent-field-0-length
+        known.ranges.exponent-field-0-items in
+    before.2
+    ∙ ap (λ k. value known.args.self ^ (value known.args.exponent % 2 ^ k) % 2 ^ 256) (all ∙ before.1)
+    ∙ ap (λ k. value known.args.self ^ k % 2 ^ 256) (exp_whole (value known.args.exponent) small)

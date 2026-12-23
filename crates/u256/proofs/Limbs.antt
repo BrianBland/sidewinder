@@ -1,0 +1,47 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.specs use number
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, lengths
+from std.Path use ap, sym, ◌∙◌
+
+pub limbs4 : (limbs : List ℕ) → length limbs ≡ 4
+    → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64)
+    → (a b c d : ℕ) × (limbs ≡ a ∷ b ∷ c ∷ d ∷ []) × (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+limbs4 (a ∷ b ∷ c ∷ d ∷ []) _ small =
+    (a, b, c, d, refl, small 0 a refl, small 1 b refl, small 2 c refl, small 3 d refl)
+limbs4 [] size _ = absurd omega
+limbs4 (a ∷ []) size _ = absurd omega
+limbs4 (a ∷ b ∷ []) size _ = absurd omega
+limbs4 (a ∷ b ∷ c ∷ []) size _ = absurd omega
+limbs4 (a ∷ b ∷ c ∷ d ∷ e ∷ rest) size _ = absurd (omega (lengths))
+
+pub limbs8 : (limbs : List ℕ) → length limbs ≡ 8
+    → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64)
+    → (a b c d e f g h : ℕ) × (limbs ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ [])
+        × (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+        × (e < 2 ^ 64) × (f < 2 ^ 64) × (g < 2 ^ 64) × (h < 2 ^ 64)
+limbs8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) _ small =
+    (a, b, c, d, e, f, g, h, refl, small 0 a refl, small 1 b refl, small 2 c refl, small 3 d refl,
+     small 4 e refl, small 5 f refl, small 6 g refl, small 7 h refl)
+limbs8 [] size _ = absurd omega
+limbs8 (a ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ d ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ d ∷ e ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) size _ = absurd omega
+limbs8 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ rest) size _ = absurd (omega (lengths))
+
+pub at_get : (all : List ℕ) (index item : ℕ) → get_elem? all index ≡ Some item → get_or all index 0 ≡ item
+at_get all index item here =
+    let other = get_elem?-eq-get_or all 0 (at_bound all index here) in
+    cc (here, other)
+
+pub step : (all : List ℕ) (start item : ℕ) (rest : List ℕ) → get_elem? all start ≡ Some item
+    → drop (suc start) all ≡ rest → drop start all ≡ item ∷ rest
+step all start item rest here tail = drop_at all start here ∙ ap (λ others. item ∷ others) tail
+
+pub stop : (all : List ℕ) (size : ℕ) → length all ≡ size → drop size all ≡ []
+stop all size same = drop_of_length-le all (omega same)
