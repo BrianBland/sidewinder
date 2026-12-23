@@ -5,7 +5,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 ## Status
 
 - **Experimental and days old.** The first commit is from 18 December 2026. Do not put funds or a service behind it.
-- **Built by AI agents directed by one engineer.** AI agents wrote the code, most of them Claude: more than 200 commits in the first five days. One person sets the goals and decides what is kept. Do not assume that a person has read every line. [How it is built and reviewed](#how-it-is-built-and-reviewed) says what is relied on instead.
+- **Built by AI agents directed by one engineer.** AI agents wrote the code, most of them Claude: more than 300 commits in the first five days. One person sets the goals and decides what is kept. Do not assume that a person has read every line. [How it is built and reviewed](#how-it-is-built-and-reviewed) says what is relied on instead.
 - **Checked against every mainnet block it executes.** For each block the node computes the state root, the receipts root, the logs bloom and the gas used, and compares them with the header. It stops at the first difference.
 - It has followed Base mainnet since 19 December 2026, more than 1.9 million blocks. It has never accepted a block whose roots did not match. On 20 December it stopped twice at a block it could not reproduce: a bug in its store had kept a stale copy of a page (fixed in `9572774`). The state was then synced again from the snapshot.
 - It has had one kind of user: its authors, on one machine.
@@ -23,7 +23,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 
 ## Evidence
 
-Each row is a check that can fail, with the command that runs it. Sizes are as of 22 December 2026.
+Each row is a check that can fail, with the command that runs it. Sizes are as of 23 December 2026.
 
 | Check | Size | Command |
 |---|---|---|
@@ -32,7 +32,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 35 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
-| Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 34 cases | `python3 -I tools/siege/run.py` |
+| Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
 | Unit tests: official vectors and vectors made by generators kept beside each crate | 80 crates | `python3 -I tools/rustc_check.py` |
 | Memory-safety proofs | 73 of 80 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 

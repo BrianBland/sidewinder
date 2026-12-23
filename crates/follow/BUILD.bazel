@@ -27,7 +27,7 @@ rattle_library(
 
 rattle_test(
     name = "follow_test",
-    size = "small",
+    size = "medium",
     cc_deps = [],
     crate = ":follow",
     proved = False,
