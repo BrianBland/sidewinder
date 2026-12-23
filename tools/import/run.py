@@ -5,6 +5,9 @@ import subprocess
 import sys
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_IMPORT_DIR", "/tmp/sw-import")
@@ -69,7 +72,7 @@ def build():
         directory = os.path.join(WORK, name)
         os.makedirs(directory, exist_ok=True)
         lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % os.path.join(CRATES, name, "src", "lib.rs"), "", "[dependencies]"]
+                 'path = "%s"' % clauses.root(name, WORK, CRATES), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")

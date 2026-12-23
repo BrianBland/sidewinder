@@ -8,6 +8,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 crates_dir = os.path.join(root, "crates")
@@ -45,7 +48,7 @@ def build(work):
             'edition = "2024"',
             "",
             "[lib]",
-            f'path = "{os.path.join(crates_dir, name, "src", "lib.rs")}"',
+            f'path = "{clauses.root(name, work, crates_dir)}"',
             "",
             "[dependencies]",
         ]

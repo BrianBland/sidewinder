@@ -7,6 +7,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.join(ROOT, "tools", "fuzz")
 CRATES = os.path.join(ROOT, "crates")
@@ -58,7 +61,7 @@ def build(kind):
     flags, covered = KINDS[kind]
     members = closure(DIRECT)
     for name in members:
-        manifest(os.path.join(BUILD, name), name, "[lib]", os.path.join(CRATES, name, "src", "lib.rs"), deps_of(name))
+        manifest(os.path.join(BUILD, name), name, "[lib]", clauses.root(name, BUILD, CRATES), deps_of(name))
     manifest(os.path.join(BUILD, "fuzz_engine"), "fuzz_engine", "[lib]", os.path.join(HERE, "engine.rs"), [])
     manifest(os.path.join(BUILD, "fuzz_driver"), "fuzz_driver", "[[bin]]", os.path.join(HERE, "driver.rs"), DIRECT + ["fuzz_engine"])
     workspace = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{name}"' for name in members + ["fuzz_engine", "fuzz_driver"]) + "]", "",

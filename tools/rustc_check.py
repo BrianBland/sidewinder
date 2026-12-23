@@ -3,6 +3,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import clauses
+
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 work = os.environ.get("SW_RUSTC_DIR", "/tmp/sw-rustc-gate")
 crates_dir = os.path.join(root, "crates")
@@ -56,7 +59,7 @@ def main():
             'edition = "2024"',
             "",
             "[lib]",
-            f'path = "{os.path.join(crates_dir, name, "src", "lib.rs")}"',
+            f'path = "{clauses.root(name, work, crates_dir)}"',
             "",
             "[dependencies]",
         ]

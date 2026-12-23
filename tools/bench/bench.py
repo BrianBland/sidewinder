@@ -5,6 +5,9 @@ import os
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 WORK = os.environ.get("SW_BENCH_DIR", "/tmp/sw-bench")
@@ -75,7 +78,7 @@ def build_rustc(tag):
         directory = os.path.join(work, name)
         os.makedirs(directory, exist_ok=True)
         lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % os.path.join(ROOT, "crates", name, "src", "lib.rs"), "", "[dependencies]"]
+                 'path = "%s"' % clauses.root(name, work), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in replay.deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")

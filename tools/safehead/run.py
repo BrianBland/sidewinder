@@ -4,6 +4,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "elnet"))
 sys.dont_write_bytecode = True
@@ -25,7 +28,7 @@ def build(work):
     for name in DIRECT:
         elnet.closure(name, names)
     for name in sorted(names):
-        manifest(work, name, "[lib]", os.path.join(elnet.crates_dir, name, "src", "lib.rs"), elnet.deps_of(name))
+        manifest(work, name, "[lib]", clauses.root(name, work, elnet.crates_dir), elnet.deps_of(name))
     manifest(work, "safehead_driver", "[[bin]]", os.path.join(here, "driver.rs"), DIRECT)
     members = ", ".join(f'"{name}"' for name in sorted(names) + ["safehead_driver"])
     open(os.path.join(work, "Cargo.toml"), "w").write(f'[workspace]\nresolver = "2"\nmembers = [{members}]\n\n[profile.release]\nopt-level = 3\noverflow-checks = true\ndebug = 1\n')

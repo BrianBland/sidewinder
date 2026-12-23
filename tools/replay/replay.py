@@ -9,6 +9,9 @@ import subprocess
 import sys
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
 RPC = os.environ.get("SW_BASE_RPC", "")
@@ -223,7 +226,7 @@ def build_driver():
         directory = os.path.join(WORK, name)
         os.makedirs(directory, exist_ok=True)
         lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % (os.environ["SW_EVM_SRC"] if name == "evm" and "SW_EVM_SRC" in os.environ else os.path.join(CRATES, name, "src", "lib.rs")), "", "[dependencies]"]
+                 'path = "%s"' % (os.environ["SW_EVM_SRC"] if name == "evm" and "SW_EVM_SRC" in os.environ else clauses.root(name, WORK, CRATES)), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")

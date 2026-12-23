@@ -12,6 +12,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "node"))
 sys.dont_write_bytecode = True
@@ -44,7 +47,7 @@ def manifest(name, kind, path, deps):
 def build():
     names = node.closure(node.DIRECT + OURS)
     for name in names:
-        manifest(name, "[lib]", os.path.join(node.crates_dir, name, "src", "lib.rs"), node.deps_of(name))
+        manifest(name, "[lib]", clauses.root(name, WORK, node.crates_dir), node.deps_of(name))
     manifest("siege_driver", "[[bin]]", os.path.join(here, "driver.rs"), OURS)
     manifest("node_driver", "[[bin]]", os.path.join(here, "..", "node", "driver.rs"), node.DIRECT)
     members = ", ".join(f'"{name}"' for name in names + ["siege_driver", "node_driver"])

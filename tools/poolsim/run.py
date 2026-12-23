@@ -5,6 +5,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import clauses
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORK = os.environ.get("SW_POOLSIM_DIR", "/tmp/sw-poolsim")
 LARGE = os.environ.get("SW_LARGE_DIR", os.path.join(ROOT, "fixtures", "large"))
@@ -38,7 +41,7 @@ def build_driver(unchecked):
         directory = os.path.join(WORK, name)
         os.makedirs(directory, exist_ok=True)
         lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % os.path.join(CRATES, name, "src", "lib.rs"), "", "[dependencies]"]
+                 'path = "%s"' % clauses.root(name, WORK, CRATES), "", "[dependencies]"]
         lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
         lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
         open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
