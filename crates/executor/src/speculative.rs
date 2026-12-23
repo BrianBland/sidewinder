@@ -112,12 +112,12 @@ impl ContextStamp {
 
 pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8, floor: U256) -> bool {
     let before = match seen {
-        Some(info) => *info,
-        None => AccountInfo::empty(),
+        Some(info) => info,
+        None => &AccountInfo::EMPTY,
     };
     let after = match now {
-        Some(info) => *info,
-        None => AccountInfo::empty(),
+        Some(info) => info,
+        None => &AccountInfo::EMPTY,
     };
     let seen_void = match seen {
         Some(info) => info.is_empty(),
@@ -155,11 +155,11 @@ pub fn capture_writes<D: Database>(
     let mut index: usize = 0;
     while index < journal.account_count() {
         let account = journal.account(index);
-        let before = match account.db_info {
+        let before = match &account.db_info {
             Some(info) => info,
-            None => AccountInfo::empty(),
+            None => &AccountInfo::EMPTY,
         };
-        let after = if account.exists { account.info } else { AccountInfo::empty() };
+        let after = if account.exists { &account.info } else { &AccountInfo::EMPTY };
         let mut balance = if after.balance != before.balance { Some(after.balance) } else { None };
         if after.balance.gt(before.balance) || (after.balance.lt(before.balance) && account.exists && !journal.balance_observed(index)) {
             match &mut credits {

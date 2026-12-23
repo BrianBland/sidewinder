@@ -27,8 +27,10 @@ pub struct AccountInfo {
 }
 
 impl AccountInfo {
+    pub const EMPTY: AccountInfo = AccountInfo { balance: U256::ZERO, nonce: 0, code_hash: KECCAK_EMPTY };
+
     pub fn empty() -> AccountInfo {
-        AccountInfo { balance: U256::ZERO, nonce: 0, code_hash: KECCAK_EMPTY }
+        AccountInfo::EMPTY
     }
 
     pub fn is_empty(&self) -> bool {

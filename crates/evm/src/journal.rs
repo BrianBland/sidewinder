@@ -1176,11 +1176,11 @@ impl<D: Database> Journal<D> {
                     }
                     at += 1;
                 }
-                let info_changed = match account.db_info {
-                    Some(previous) => previous != account.info,
+                let info_changed = match &account.db_info {
+                    Some(previous) => *previous != account.info,
                     None => true,
                 };
-                let code_changed = match account.db_info {
+                let code_changed = match &account.db_info {
                     Some(previous) => previous.code_hash != account.info.code_hash,
                     None => true,
                 };
