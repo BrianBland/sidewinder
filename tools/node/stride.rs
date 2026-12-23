@@ -32,12 +32,14 @@ impl Writes {
 pub struct Layer {
     writes: Arc<Writes>,
     code: HashMap<B256, Rc<evm::Bytecode>>,
+    weight: usize,
 }
 
 impl Layer {
     fn push(&mut self, number: u64, hash: B256, diff: StateDiff) {
         let writes = Arc::get_mut(&mut self.writes).expect("stride lens still in use");
         writes.hashes.insert(number, hash);
+        self.weight += diff.accounts.iter().map(|account| 1 + account.storage.len()).sum::<usize>();
         self.code.extend(diff.code);
         for address in diff.destroyed {
             writes.accounts.insert(address, Account { wiped: true, ..Account::default() });
@@ -206,6 +208,8 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
     inputs
 }
 
+const LAYER_WEIGHT: usize = 1 << 16;
+
 fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> {
     if run.parallel == 0 || run.probe_rounds != 0 || run.parallel_alternate != 0 || run.parallel_toggle_s != 0 || run.patience_alternate || run.runahead_alternate || run.slice_alternate {
         return None;
@@ -226,7 +230,7 @@ fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> 
     Some(transactions)
 }
 
-fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], transactions: &[Vec<&[u8]>], prepare: &mut impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<(BlockReport, StateDiff)>, Stop> {
+fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], transactions: &[Vec<&[u8]>], layer: &Layer, prepare: &mut impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<(BlockReport, StateDiff)>, Stop> {
     let entered = now_ns();
     let mut senders = Vec::new();
     let mut natives = Vec::new();
@@ -254,7 +258,7 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     let parallel = run.parallel;
     let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
     let result = with_source(run, |crew, source| {
-        let source = std::cell::RefCell::new(source);
+        let source = std::cell::RefCell::new(Reads { base: source, layer });
         let result = {
             let overlay = Overlay::with_cache(follow::Beneath(crew.base().settled(&source)), cache);
             let carry = |overlay: &mut Overlay<_>, index: usize, diff: &StateDiff| {
@@ -264,7 +268,7 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
             sched::execute_stride(chain, crew, &source, &blocks, &natives, parallel, overlay, carry)
                 .map(|mut stride| (stride.blocks, stride.db.take_cache(), stride.report))
         };
-        (result, source.into_inner())
+        (result, source.into_inner().base)
     })?;
     let (done, cache, mut stats) = result.map_err(|error| match error {
         sched::StrideError::Shape => Stop::Block(String::from("stride context")),
@@ -297,63 +301,57 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     Ok(results)
 }
 
-pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, mut inputs: Vec<Input>, mut prepare: impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<Checked>, Stop> {
+pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<Input>, mut prepare: impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<Checked>, Stop> {
     let mut layer = Layer::default();
-    let grouped = batch(run, &inputs);
-    if let Some(transactions) = &grouped {
-        inputs.truncate(transactions.len());
-    }
-    let total = inputs.len();
-    let mut checked = Vec::with_capacity(total);
-    let mut entered = now_ns();
+    let mut checked: Vec<Checked> = Vec::with_capacity(inputs.len());
     let mut passer = None;
     let mut withdrawn = false;
+    let mut entered = now_ns();
     let reading = run.store.read_undisturbed();
-    let mut outputs = match grouped {
-        Some(transactions) => Some(many(run, chain, &inputs, &transactions, &mut prepare)?.into_iter()),
-        None => None,
-    };
-    let share = (now_ns() - entered) / total as u64;
-    for (at, input) in inputs.into_iter().enumerate() {
-        let Input { header, hash, body } = input;
-        let (report, diff) = match outputs.as_mut() {
-            Some(done) => done.next().expect("stride block output"),
+    while checked.len() < inputs.len() && layer.weight < LAYER_WEIGHT {
+        let at = checked.len();
+        if at > 0 {
+            run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
+        }
+        entered = now_ns();
+        let outputs = match batch(run, &inputs[at..]) {
+            Some(transactions) => many(run, chain, &inputs[at..at + transactions.len()], &transactions, &layer, &mut |run, index, number, hash| prepare(run, at + index, number, hash))?,
             None => {
-                let senders = prepare(run, at, header.number, &hash);
+                let Input { header, hash, body } = &inputs[at];
+                let senders = prepare(run, at, header.number, hash);
                 let natives = natives_for(chain, header.timestamp);
-                entered = now_ns();
-                coil_execute(run, chain, &natives, &header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?
+                vec![coil_execute(run, chain, &natives, header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?]
             }
         };
-        if !report.verified() {
-            return Err(Stop::Block(format!("verification mismatch at {}", header.number)));
-        }
-        withdrawn |= touches_passer(&diff);
-        if !withdrawn && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
-            if let Some(claimed) = header.withdrawals_root {
-                let root = match passer {
-                    Some(root) => root,
-                    None => run.store.account(&MESSAGE_PASSER).map_err(|error| Stop::Node(format!("message passer {:?}", error)))?.map_or(coil::EMPTY_STORAGE_ROOT, |value| value.storage_root),
-                };
-                if claimed != root {
-                    return Err(Stop::Block(format!("withdrawals root mismatch at {}", header.number)));
-                }
-                passer = Some(root);
+        let elapsed = (now_ns() - entered) / outputs.len() as u64;
+        for ((report, diff), Input { header, hash, .. }) in outputs.into_iter().zip(&inputs[at..]) {
+            if !report.verified() {
+                return Err(Stop::Block(format!("verification mismatch at {}", header.number)));
             }
-        }
-        layer.push(header.number, hash, diff);
-        let elapsed = if outputs.is_some() { share } else { now_ns() - entered };
-        checked.push(Checked { header, hash, transactions: report.transactions, elapsed });
-        if outputs.is_none() && at + 1 < total {
-            run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
+            withdrawn |= touches_passer(&diff);
+            if !withdrawn && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
+                if let Some(claimed) = header.withdrawals_root {
+                    let root = match passer {
+                        Some(root) => root,
+                        None => run.store.account(&MESSAGE_PASSER).map_err(|error| Stop::Node(format!("message passer {:?}", error)))?.map_or(coil::EMPTY_STORAGE_ROOT, |value| value.storage_root),
+                    };
+                    if claimed != root {
+                        return Err(Stop::Block(format!("withdrawals root mismatch at {}", header.number)));
+                    }
+                    passer = Some(root);
+                }
+            }
+            layer.push(header.number, *hash, diff);
+            checked.push(Checked { header: header.clone(), hash: *hash, transactions: report.transactions, elapsed });
         }
     }
     drop(reading);
     let diff = layer.finish();
     let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
+    let executed = now_ns();
     coil_commit(run, chain, &natives, &last.header, &last.hash, node::Body::Listed(&[]), Senders::Unknown, &diff, false, entered, None, earlier)?;
-    last.elapsed = (now_ns() - entered).saturating_sub(if outputs.is_some() { share * earlier.len() as u64 } else { 0 });
+    last.elapsed += now_ns() - executed;
     Ok(checked)
 }
 

@@ -1239,7 +1239,7 @@ impl Parked {
         }
     }
 
-    fn recall<S: Source>(&self, source: &mut S) {
+    pub(crate) fn recall<S: Source>(&self, source: &mut S) {
         if self.lending.swap(false, Ordering::AcqRel) {
             let mut loans = locked(&self.loans);
             while let Some(mut loan) = loans.pop() {

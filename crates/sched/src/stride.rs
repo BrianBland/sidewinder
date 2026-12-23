@@ -173,6 +173,7 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
         }
     }
     report.fallbacks = follower.reruns;
+    parked.recall(&mut *source.borrow_mut());
     match (follower.failure, follower.db) {
         (None, Some(db)) => Ok(Stride { blocks: follower.done, db, report }),
         (failure, _) => Err(failure.map_or(StrideError::Shape, |error| StrideError::Block { index: follower.done.len(), error })),
