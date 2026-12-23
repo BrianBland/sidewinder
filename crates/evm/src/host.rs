@@ -32,6 +32,32 @@ pub struct Frame {
     pub return_len: usize,
 }
 
+impl Frame {
+    pub fn idle(code: Rc<Bytecode>) -> Frame {
+        Frame {
+            code,
+            pc: 0,
+            gas: 0,
+            refund: 0,
+            sp: 0,
+            stack_base: 0,
+            memory_base: 0,
+            address: [0u8; 20],
+            account: 0,
+            caller: [0u8; 20],
+            value: U256::ZERO,
+            input_offset: 0,
+            input_len: 0,
+            is_static: false,
+            is_create: false,
+            depth: 0,
+            checkpoint: Checkpoint { undo_len: 0, logs_len: 0 },
+            return_offset: 0,
+            return_len: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallKind {
     Call,

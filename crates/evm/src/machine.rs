@@ -44,7 +44,7 @@ struct Parent {
 }
 
 enum Begin {
-    Started(Frame),
+    Started,
     Finished(Outcome),
 }
 
@@ -102,6 +102,7 @@ pub struct Machine {
     memory: Vec<u8>,
     return_data: Vec<u8>,
     frames: Vec<Frame>,
+    open: usize,
     ghost: Ghost,
 }
 
@@ -197,12 +198,24 @@ impl Machine {
             memory: Vec::new(),
             return_data: Vec::new(),
             frames: Vec::new(),
+            open: 0,
             ghost: Ghost::new(),
         }
     }
 
     pub fn spec(&self) -> &Spec {
         &self.spec
+    }
+
+    fn enter(&mut self, code: Rc<Bytecode>) -> &mut Frame {
+        let at = self.open;
+        self.open += 1;
+        if at < self.frames.len() {
+            self.frames[at].code = code;
+        } else {
+            self.frames.push(Frame::idle(code));
+        }
+        &mut self.frames[at]
     }
 
     fn set_return_data(&mut self, offset: usize, len: usize) {
@@ -332,27 +345,27 @@ impl Machine {
                 created: None,
             });
         }
-        Begin::Started(Frame {
-            code,
-            pc: 0,
-            gas: request.gas_limit,
-            refund: 0,
-            sp: 0,
-            stack_base: parent.child_stack_base,
-            memory_base: self.memory.len(),
-            address,
-            account,
-            caller,
-            value,
-            input_offset: request.input_offset,
-            input_len: request.input_len,
-            is_static,
-            is_create: false,
-            depth: parent.child_depth,
-            checkpoint,
-            return_offset: request.return_offset,
-            return_len: request.return_len,
-        })
+        let memory_base = self.memory.len();
+        let frame = self.enter(code);
+        frame.pc = 0;
+        frame.gas = request.gas_limit;
+        frame.refund = 0;
+        frame.sp = 0;
+        frame.stack_base = parent.child_stack_base;
+        frame.memory_base = memory_base;
+        frame.address = address;
+        frame.account = account;
+        frame.caller = caller;
+        frame.value = value;
+        frame.input_offset = request.input_offset;
+        frame.input_len = request.input_len;
+        frame.is_static = is_static;
+        frame.is_create = false;
+        frame.depth = parent.child_depth;
+        frame.checkpoint = checkpoint;
+        frame.return_offset = request.return_offset;
+        frame.return_len = request.return_len;
+        Begin::Started
     }
 
     fn begin_create<D: Database>(
@@ -394,101 +407,105 @@ impl Machine {
         let checkpoint = journal.checkpoint();
         journal.mark_created(account);
         let _ = journal.transfer(parent.account, account, request.value);
-        Begin::Started(Frame {
-            code: Rc::new(initcode),
-            pc: 0,
-            gas: request.gas_limit,
-            refund: 0,
-            sp: 0,
-            stack_base: parent.child_stack_base,
-            memory_base: self.memory.len(),
-            address,
-            account,
-            caller: parent.address,
-            value: request.value,
-            input_offset: 0,
-            input_len: 0,
-            is_static: false,
-            is_create: true,
-            depth: parent.child_depth,
-            checkpoint,
-            return_offset: 0,
-            return_len: 0,
-        })
+        let memory_base = self.memory.len();
+        let frame = self.enter(Rc::new(initcode));
+        frame.pc = 0;
+        frame.gas = request.gas_limit;
+        frame.refund = 0;
+        frame.sp = 0;
+        frame.stack_base = parent.child_stack_base;
+        frame.memory_base = memory_base;
+        frame.address = address;
+        frame.account = account;
+        frame.caller = parent.address;
+        frame.value = request.value;
+        frame.input_offset = 0;
+        frame.input_len = 0;
+        frame.is_static = false;
+        frame.is_create = true;
+        frame.depth = parent.child_depth;
+        frame.checkpoint = checkpoint;
+        frame.return_offset = 0;
+        frame.return_len = 0;
+        Begin::Started
     }
 
-    fn abort<D: Database>(&mut self, journal: &mut Journal<D>, frame: &Frame, reason: HaltReason) -> Outcome {
-        journal.revert(frame.checkpoint);
+    fn abort<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, reason: HaltReason) -> Outcome {
+        journal.revert(self.frames[at].checkpoint);
         self.return_data.clear();
-        self.memory.truncate(frame.memory_base);
+        self.memory.truncate(self.frames[at].memory_base);
         Outcome { status: ExitStatus::Halt(reason), gas_left: 0, refund: 0, created: None }
     }
 
-    fn finish<D: Database>(&mut self, journal: &mut Journal<D>, frame: &mut Frame, step: Step) -> Outcome {
-        let mut offset = frame.memory_base;
+    fn finish<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Outcome {
+        let frame = &self.frames[at];
+        let memory_base = frame.memory_base;
+        let gas = frame.gas;
+        let refund = frame.refund;
+        let mut offset = memory_base;
         let mut len: usize = 0;
         let mut reverted = false;
         match step {
             Step::Stop => {}
             Step::Return { offset: start, len: size } => {
-                offset = start;
-                len = size;
+                offset = *start;
+                len = *size;
             }
             Step::Revert { offset: start, len: size } => {
-                offset = start;
-                len = size;
+                offset = *start;
+                len = *size;
                 reverted = true;
             }
             Step::Halt(reason) => {
-                return self.abort(journal, frame, reason);
+                return self.abort(journal, at, *reason);
             }
             Step::Call(_) => {
-                return self.abort(journal, frame, HaltReason::InvalidOpcode);
+                return self.abort(journal, at, HaltReason::InvalidOpcode);
             }
             Step::Create(_) | Step::Resume => {
-                return self.abort(journal, frame, HaltReason::InvalidOpcode);
+                return self.abort(journal, at, HaltReason::InvalidOpcode);
             }
         }
         if reverted {
-            journal.revert(frame.checkpoint);
+            journal.revert(self.frames[at].checkpoint);
             self.set_return_data(offset, len);
-            self.memory.truncate(frame.memory_base);
-            return Outcome { status: ExitStatus::Revert, gas_left: frame.gas, refund: 0, created: None };
+            self.memory.truncate(memory_base);
+            return Outcome { status: ExitStatus::Revert, gas_left: gas, refund: 0, created: None };
         }
-        if !frame.is_create {
+        if !self.frames[at].is_create {
             self.set_return_data(offset, len);
-            self.memory.truncate(frame.memory_base);
-            return Outcome { status: ExitStatus::Success, gas_left: frame.gas, refund: frame.refund, created: None };
+            self.memory.truncate(memory_base);
+            return Outcome { status: ExitStatus::Success, gas_left: gas, refund, created: None };
         }
         if len > self.spec.max_code_size {
-            return self.abort(journal, frame, HaltReason::CodeSizeLimit);
+            return self.abort(journal, at, HaltReason::CodeSizeLimit);
         }
         if len > 0 && self.memory[offset] == 0xef {
-            return self.abort(journal, frame, HaltReason::InvalidCodePrefix);
+            return self.abort(journal, at, HaltReason::InvalidCodePrefix);
         }
         let deposit = CODE_DEPOSIT_BYTE * (len as u64);
-        if frame.gas < deposit {
-            return self.abort(journal, frame, HaltReason::OutOfGas);
+        if gas < deposit {
+            return self.abort(journal, at, HaltReason::OutOfGas);
         }
-        frame.gas -= deposit;
         if len > 0 {
             let code_hash = keccak::keccak256(&self.memory[offset..offset + len]);
             let code = Rc::new(Bytecode::new(&self.memory[offset..offset + len]));
-            journal.set_code(frame.account, code_hash, code);
+            journal.set_code(self.frames[at].account, code_hash, code);
         }
         self.return_data.clear();
-        self.memory.truncate(frame.memory_base);
-        Outcome { status: ExitStatus::Success, gas_left: frame.gas, refund: frame.refund, created: Some(frame.address) }
+        self.memory.truncate(memory_base);
+        Outcome { status: ExitStatus::Success, gas_left: gas - deposit, refund, created: Some(self.frames[at].address) }
     }
 
     fn deliver(
         &mut self,
-        parent: &mut Frame,
+        at: usize,
         was_create: bool,
         return_offset: usize,
         return_len: usize,
         outcome: &Outcome,
     ) {
+        let parent = &mut self.frames[at];
         parent.gas += outcome.gas_left;
         let succeeded = outcome.status == ExitStatus::Success;
         if succeeded {
@@ -556,7 +573,7 @@ impl Machine {
     ) -> FrameResult {
         self.memory.clear();
         self.return_data.clear();
-        self.frames.clear();
+        self.open = 0;
         self.memory.extend_from_slice(message.input);
         let (caller_account, _) = journal.warm_address(&message.caller);
         if self.spec.eip3651_warm_coinbase {
@@ -618,26 +635,25 @@ impl Machine {
                 }
             }
         };
-        let mut current = match begin {
-            Begin::Started(frame) => frame,
-            Begin::Finished(outcome) => {
-                return self.result(journal, outcome);
-            }
-        };
+        if let Begin::Finished(outcome) = begin {
+            return self.result(journal, outcome);
+        }
         let mut learning = false;
         loop {
+            let at = self.open - 1;
+            let (parents, rest) = self.frames.split_at_mut(at);
+            let current = &mut rest[0];
             let base = current.stack_base;
             if self.stack.len() < base + STACK_LIMIT {
                 self.stack.resize(base + STACK_LIMIT, slot(U256::ZERO));
             }
             let (below, rest) = self.stack.split_at_mut(base - 1);
-            let mut backdrop =
-                Backdrop { parents: self.frames.as_slice(), below: words(below), ghost: &mut self.ghost, stalled: learning };
+            let mut backdrop = Backdrop { parents, below: words(below), ghost: &mut self.ghost, stalled: learning };
             let step = match room(rest) {
                 Some(room) => {
                     if learning {
                         run::<D, P, N, true>(
-                            &mut current,
+                            current,
                             room,
                             &mut self.memory,
                             self.return_data.as_slice(),
@@ -651,7 +667,7 @@ impl Machine {
                         )
                     } else {
                         run::<D, P, N, false>(
-                            &mut current,
+                            current,
                             room,
                             &mut self.memory,
                             self.return_data.as_slice(),
@@ -668,44 +684,29 @@ impl Machine {
                 None => Step::Halt(HaltReason::StackOverflow),
             };
             learning = backdrop.stalled;
-            match step {
+            match &step {
                 Step::Resume => {}
                 Step::Call(request) => {
-                    let parent = parent_of(&current);
-                    match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
-                        Begin::Started(child) => {
-                            self.frames.push(current);
-                            current = child;
-                        }
-                        Begin::Finished(outcome) => {
-                            self.deliver(&mut current, false, request.return_offset, request.return_len, &outcome);
-                        }
+                    let parent = parent_of(&self.frames[at]);
+                    if let Begin::Finished(outcome) = self.begin_call(journal, env, precompiles, natives, &parent, request) {
+                        self.deliver(at, false, request.return_offset, request.return_len, &outcome);
                     }
                 }
                 Step::Create(request) => {
-                    let parent = parent_of(&current);
-                    match self.begin_create(journal, &parent, &request) {
-                        Begin::Started(child) => {
-                            self.frames.push(current);
-                            current = child;
-                        }
-                        Begin::Finished(outcome) => {
-                            self.deliver(&mut current, true, 0, 0, &outcome);
-                        }
+                    let parent = parent_of(&self.frames[at]);
+                    if let Begin::Finished(outcome) = self.begin_create(journal, &parent, request) {
+                        self.deliver(at, true, 0, 0, &outcome);
                     }
                 }
                 finished => {
-                    let outcome = self.finish(journal, &mut current, finished);
-                    match self.frames.pop() {
-                        None => {
-                            return self.result(journal, outcome);
-                        }
-                        Some(parent_frame) => {
-                            let child = current;
-                            current = parent_frame;
-                            self.deliver(&mut current, child.is_create, child.return_offset, child.return_len, &outcome);
-                        }
+                    let outcome = self.finish(journal, at, finished);
+                    if at == 0 {
+                        return self.result(journal, outcome);
                     }
+                    let child = &self.frames[at];
+                    let (was_create, return_offset, return_len) = (child.is_create, child.return_offset, child.return_len);
+                    self.open = at;
+                    self.deliver(at - 1, was_create, return_offset, return_len, &outcome);
                 }
             }
         }
