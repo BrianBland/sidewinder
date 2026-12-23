@@ -2777,7 +2777,9 @@ impl Store {
         if span < 2 || span > 256 || block.parent_hash != self.head.hash {
             return Err(Error::InvalidChange);
         }
-        self.commit_span((span - 1) as u8, block, changes)
+        let lsn = self.commit_span((span - 1) as u8, block, changes)?;
+        self.checkpoint_copy(usize::MAX)?;
+        Ok(lsn)
     }
 
     fn commit_span(&mut self, skipped: u8, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
@@ -3135,7 +3137,10 @@ impl Store {
             Some(job) => job,
             None => return Ok(()),
         };
-        let written = match job.handle.map(|handle| handle.join()) {
+        let began = sys::time::monotonic_nanos();
+        let joined = job.handle.map(|handle| handle.join());
+        self.pool.stats.checkpoint_join_nanos += sys::time::monotonic_nanos() - began;
+        let written = match joined {
             Some(Ok(written)) => written,
             _ => {
                 self.poisoned = true;

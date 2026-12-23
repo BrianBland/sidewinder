@@ -4487,3 +4487,35 @@ fn a_stride_unwinds_to_its_parent_after_wal_replay() {
     drop(store);
     remove_files(&path);
 }
+
+#[test]
+fn a_stride_starts_its_checkpoint_without_another_commit_or_settle() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.checkpoint_background = true;
+    config.checkpoint_blocks = 1;
+    let mut store = Store::create(&path, config).unwrap();
+    let completed = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&completed);
+    store.set_checkpoint_hook(Some(Arc::new(move |event| {
+        if let crate::CheckpointEvent::Finished { lsn } = event {
+            seen.store(lsn, Ordering::Release);
+        }
+    })));
+    let mut end = block_info(32);
+    end.parent_hash = store.head().hash;
+    let mut changes = ChangeSet::new();
+    let address = [3u8; 20];
+    changes.set_account(&address, &AccountValue::empty());
+    changes.set_slot(&address, &ZERO, U256::ONE);
+    let lsn = store.commit_stride(&end, &mut changes).unwrap();
+    drop(store);
+    assert_eq!(completed.load(Ordering::Acquire), lsn);
+    let mut store = Store::open(&path, config).unwrap();
+    assert_eq!(store.checkpoint_lsn(), lsn);
+    assert_eq!(store.storage(&address, &ZERO).unwrap(), U256::ONE);
+    drop(store);
+    remove_files(&path);
+}

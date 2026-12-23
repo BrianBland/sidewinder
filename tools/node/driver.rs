@@ -389,6 +389,7 @@ struct CoilRun {
     warm_began: u64,
     miss_mix: HashMap<Address, [u64; 4]>,
     sieve_step: usize,
+    sieve_nanos: u64,
     sieve_toggle_s: u64,
     root_hints: bool,
     parallel_toggle_s: u64,
@@ -709,6 +710,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         warm_began: now_ns(),
         miss_mix: HashMap::default(),
         sieve_step: 16,
+        sieve_nanos: 0,
         sieve_toggle_s: 0,
         root_hints: true,
         parallel_toggle_s: 0,
@@ -1536,7 +1538,7 @@ fn print_run_stats(run: &CoilRun) {
         }
     }
     let sieve = run.store.sieve_stats();
-    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages);
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages, run.sieve_nanos / 1_000_000);
     println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
     ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
     for (address, counts) in ranked.iter().take(25) {
@@ -2113,12 +2115,16 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
             }
             metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], prebuilt, &run.store.stats());
             remember(run, header, *hash);
-            if let Err(error) = run.store.checkpoint_copy(2048) {
-                return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
+            if earlier.is_empty() {
+                if let Err(error) = run.store.checkpoint_copy(2048) {
+                    return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
+                }
             }
+            let sieve_began = now_ns();
             if let Err(error) = run.store.sieve_step(run.sieve_step) {
                 return Err(Stop::Node(format!("sieve {:?}", error)));
             }
+            run.sieve_nanos += now_ns() - sieve_began;
             if header.number - run.last_persist >= run.persist_every {
                 relaid_settle(run)?;
                 let persist_began = now_ns();
@@ -3326,7 +3332,9 @@ fn main() {
         let mut trickling = false;
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
+                let sieve_began = now_ns();
                 sieved = run.store.sieve_step(64).expect("sieve step");
+                run.sieve_nanos += now_ns() - sieve_began;
                 if run.relaid.waiting() > 0 {
                     if let Err(reason) = relaid_step(run, RELAID_IDLE_SLOTS) {
                         halt::stop(&reason);
@@ -3933,7 +3941,7 @@ fn main() {
     if let Some(run) = coil_run.as_mut() {
         print_run_stats(run);
         let stats = run.store.stats();
-        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000);
+        println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
         run.store.checkpoint_settle().expect("coil checkpoint settle");
         let final_began = now_ns();
         run.store.checkpoint().expect("coil final checkpoint");

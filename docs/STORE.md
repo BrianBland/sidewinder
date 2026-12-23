@@ -102,7 +102,7 @@ frontier snapshot: magic|stamp|used|trie_count|payload chk|hdr chk|per trie (dep
 ```
 A stride records its final block number and hash and the hash of the head it extended. The checksummed header byte `skipped` counts the intermediate blocks. Inversion preserves that byte, so even after replay an unwind returns to the exact parent height. A crash may undo whole strides to the persisted frontier. `unwindable_blocks` counts the single-block suffix available for a reorg, stopping at the last stride.
 
-Checkpoint writes can be paced (`Config.checkpoint_pace`: bytes/s and queue depth; driver `--checkpoint-pace-mb-s`, `--checkpoint-depth`) so they do not queue in front of foreground cold reads.
+A stride copies the full set of frozen frames before returning from the commit so the checkpoint writer can start immediately. Single-block commits still copy in small steps. Checkpoint writes can be paced (`Config.checkpoint_pace`: bytes/s and queue depth; driver `--checkpoint-pace-mb-s`, `--checkpoint-depth`) so they do not queue in front of foreground cold reads.
 
 Planned, staged: (1) pacing (done); (2) copy-on-write checkpoints over a logical->physical page table (base snapshot and overlay become physical ranges; per-checkpoint (logical, physical) delta log with periodic compaction; one sequential data write plus meta, no .dwb; freed slots quarantined until the next meta is durable; durable, in-flight and live table views); (3) steal (a stolen page goes to a slot no table view references and stays in the checkpoint set); (4) growth by splitting buckets b -> 2b, 2b+1 into a virtual extent, on write and by an idle sweeper, logged as content-neutral WAL records, instead of synchronous doubling.
 
