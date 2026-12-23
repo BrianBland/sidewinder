@@ -74,6 +74,7 @@ pub struct Config {
     pub checkpoint_background: bool,
     pub background_fault: u8,
     pub checkpoint_pace: Pace,
+    pub stride_pace: Pace,
     pub sieve_bytes: usize,
     pub sieve_heat: u32,
 }
@@ -98,6 +99,7 @@ impl Config {
             checkpoint_background: false,
             background_fault: FAULT_NONE,
             checkpoint_pace: Pace { bytes_per_second: 0, depth: 0 },
+            stride_pace: Pace { bytes_per_second: 0, depth: 0 },
             sieve_bytes: 0,
             sieve_heat: 32,
         }
@@ -2783,6 +2785,9 @@ impl Store {
             return Err(Error::InvalidChange);
         }
         let lsn = self.commit_span((span - 1) as u8, block, changes)?;
+        if let Some(snapshot) = self.background.as_mut().and_then(|job| job.snapshot.as_mut()) {
+            snapshot.pace = self.config.stride_pace;
+        }
         self.checkpoint_copy(usize::MAX)?;
         Ok(lsn)
     }

@@ -3675,15 +3675,20 @@ fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
     }
 }
 
-#[test]
-fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
-    let prefix = prefix(98);
+fn a_paced_checkpoint_holds_its_rate(stride: bool) {
+    let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
     let mut config = small_config();
     config.pool_pages = 512;
     config.checkpoint_dirty_pages = 0;
     config.checkpoint_background = true;
-    config.checkpoint_pace = Pace { bytes_per_second: 4 << 20, depth: 2 };
+    let pace = Pace { bytes_per_second: 4 << 20, depth: 2 };
+    if stride {
+        config.checkpoint_blocks = 41;
+        config.stride_pace = pace;
+    } else {
+        config.checkpoint_pace = pace;
+    }
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let universe = universe(41, 400);
     let mut rng = Rng(17);
@@ -3697,7 +3702,15 @@ fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state(
     }
     let dirty = store.stats().page_writes;
     let began = sys::time::monotonic_nanos();
-    store.checkpoint_background().unwrap();
+    let mut end = block_info(40);
+    if stride {
+        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+        end = block_info(72);
+        end.parent_hash = store.head().hash;
+        store.commit_stride(&end, &mut changes).unwrap();
+    } else {
+        store.checkpoint_background().unwrap();
+    }
     store.checkpoint_settle().unwrap();
     let spent = sys::time::monotonic_nanos() - began;
     let written = store.stats().page_writes - dirty;
@@ -3705,10 +3718,20 @@ fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state(
     assert!(spent as u128 >= written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / (4u128 << 20) * 9 / 10);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    assert_eq!(store.head(), block_info(40));
+    assert_eq!(store.head(), end);
     check(&mut store, &model, &universe, &mut rng);
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+#[test]
+fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
+    a_paced_checkpoint_holds_its_rate(false);
+}
+
+#[test]
+fn a_checkpoint_started_by_a_stride_holds_the_pace_for_strides() {
+    a_paced_checkpoint_holds_its_rate(true);
 }
 
 #[test]

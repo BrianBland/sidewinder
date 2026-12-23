@@ -81,6 +81,7 @@ const PENDING_BYTES: usize = 512 << 20;
 const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
+const STRIDE_PACE: coil::Pace = coil::Pace { bytes_per_second: 300 << 20, depth: 8 };
 const WARM_FIRST: usize = 1 << 18;
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -595,6 +596,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         config.undo_blocks = undo_blocks;
     }
     config.checkpoint_pace = pace;
+    config.stride_pace = STRIDE_PACE;
     config.pool_pages = pool_mb << 8;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
