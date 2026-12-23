@@ -848,7 +848,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
         std::fs::rename(&temporary, &name).map_err(|error| format!("{}", error))?;
         sync_directory(&name).map_err(|error| format!("{}", error))
     };
-    let job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
+    let mut job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
     run.persist_split[0] += text_done - began;
     run.persist_split[1] += synced - text_done;
     run.persist_split[2] += now_ns() - synced;

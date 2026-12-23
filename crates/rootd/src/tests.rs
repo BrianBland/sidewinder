@@ -1204,7 +1204,7 @@ fn background_persist_captures_the_block_it_began_at() {
         let root = harness.state.root();
         let block = harness.state.block();
         let trie = harness.state.account_trie();
-        let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
         harness.block(10, 25, 3, 40, 2, 1);
         harness.block(10, 25, 3, 40, 2, 1);
         assert!(harness.state.root() != root);
@@ -1214,7 +1214,7 @@ fn background_persist_captures_the_block_it_began_at() {
         assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
         round += 1;
     }
-    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     job.run().unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
@@ -1234,7 +1234,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     harness.block(4000, 0, 0, 0, 60, 0);
     harness.state.persist(saved.as_slice()).unwrap();
     harness.block(3000, 60, 8, 80, 40, 1);
-    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     let bytes = 2 * (job.pages() * coil::frontier::PAGE) as u64;
     let rate = bytes * 4;
     let began = sys::time::monotonic_nanos();
@@ -1244,7 +1244,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root());
     harness.block(3000, 60, 8, 80, 40, 1);
-    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     let hurry = std::sync::atomic::AtomicBool::new(false);
     let began = sys::time::monotonic_nanos();
     std::thread::scope(|scope| {
@@ -1271,7 +1271,8 @@ fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
     harness.state.persist(saved.as_slice()).unwrap();
     for hurried in [false, true] {
         harness.block(1000, 60, 8, 80, 40, 1);
-        let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        let pages = job.pages();
         let hurry = std::sync::atomic::AtomicBool::new(false);
         let lull = coil::Lull::new();
         let reading = lull.read();
@@ -1283,11 +1284,11 @@ fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
             assert!(held < harness.state.block());
             if hurried {
                 hurry.store(true, std::sync::atomic::Ordering::Release);
-                assert!(writer.join().unwrap() == job.pages());
+                assert!(writer.join().unwrap() == pages);
                 drop(reading);
             } else {
                 drop(reading);
-                assert!(writer.join().unwrap() == job.pages());
+                assert!(writer.join().unwrap() == pages);
             }
         });
         harness.state.recycle(job.into_image());
@@ -1317,7 +1318,7 @@ fn lane_split_copies_and_hashes_every_page_like_a_serial_pass() {
         data.resize(pages.len() * page, 0xeeu8);
         let mut fresh: Vec<u64> = Vec::new();
         fresh.resize(pages.len(), 0u64);
-        crate::state::copy_and_hash(arena.as_slice(), pages.as_slice(), data.as_mut_slice(), fresh.as_mut_slice(), lanes);
+        crate::state::copy_and_hash(arena.as_slice(), pages.as_slice(), data.as_mut_slice(), fresh.as_mut_slice(), lanes, || ());
         let mut at = 0usize;
         while at < pages.len() {
             let id = pages[at] as usize;

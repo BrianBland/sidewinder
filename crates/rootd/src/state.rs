@@ -1007,6 +1007,8 @@ pub struct PersistJob {
     prefix: Vec<u8>,
     image: Vec<u8>,
     pages: usize,
+    side_at: usize,
+    page_sums: u64,
 }
 
 impl PersistJob {
@@ -1018,18 +1020,27 @@ impl PersistJob {
         self.image
     }
 
-    pub fn run(&self) -> Result<usize, Error> {
+    pub fn run(&mut self) -> Result<usize, Error> {
         self.run_with(0, 0, &AtomicBool::new(false), &Lull::new())
     }
 
-    pub fn run_paced(&self, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
+    pub fn run_paced(&mut self, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
         self.run_with(0, bytes_per_second, hurry, lull)
     }
 
-    fn run_with(&self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
+    fn seal(&mut self) {
+        let end = self.image.len();
+        let sum = checksum(&self.image[self.side_at..end - 8]);
+        put_u64(self.image.as_mut_slice(), end - 8, sum);
+        let sum = journal_sum(&self.image[0..JOURNAL_HEADER], &self.image[JOURNAL_HEADER..JOURNAL_HEADER + get_u64(self.image.as_slice(), 16) as usize * 8], &self.image[self.side_at..end], self.page_sums);
+        put_u64(self.image.as_mut_slice(), 32, sum);
+    }
+
+    fn run_with(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
         if self.image.is_empty() {
             return Ok(self.pages);
         }
+        self.seal();
         let prefix = self.prefix.as_slice();
         let mut spill = Spill::new(bytes_per_second, hurry, lull)?;
         write_journal(prefix, self.image.as_slice(), fault == 3, &mut spill)?;
@@ -1133,7 +1144,7 @@ pub struct RootState {
 
 const COPY_LANES: usize = 8;
 
-pub(crate) fn copy_and_hash(arena: &[u8], pages: &[u32], data: &mut [u8], fresh: &mut [u64], lanes: usize) {
+pub(crate) fn copy_and_hash(arena: &[u8], pages: &[u32], data: &mut [u8], fresh: &mut [u64], lanes: usize, beside: impl FnOnce()) {
     let page = coil::frontier::PAGE;
     let count = pages.len();
     let per = (count + lanes - 1) / lanes;
@@ -1160,6 +1171,7 @@ pub(crate) fn copy_and_hash(arena: &[u8], pages: &[u32], data: &mut [u8], fresh:
             });
             start += take;
         }
+        beside();
     });
 }
 
@@ -2078,7 +2090,13 @@ impl RootState {
     fn sidecar(&self, frontier_sum: Option<u64>) -> Vec<u8> {
         let mut out = Vec::new();
         out.resize(self.sidecar_len(frontier_sum.is_some()), 0u8);
-        self.sidecar_into(out.as_mut_slice(), frontier_sum);
+        self.sidecar_fill(out.as_mut_slice(), frontier_sum.is_some());
+        let end = out.len();
+        if let Some(frontier_sum) = frontier_sum {
+            put_u64(out.as_mut_slice(), end - 16, frontier_sum);
+        }
+        let sum = checksum(&out[0..end - 8]);
+        put_u64(out.as_mut_slice(), end - 8, sum);
         out
     }
 
@@ -2093,7 +2111,7 @@ impl RootState {
         SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + extra + 8
     }
 
-    fn sidecar_into(&self, bytes: &mut [u8], frontier_sum: Option<u64>) {
+    fn sidecar_fill(&self, bytes: &mut [u8], frontier: bool) {
         bytes[0..SIDECAR_FIXED].fill(0u8);
         let mut free_count = 0usize;
         let mut depth = 0usize;
@@ -2101,7 +2119,7 @@ impl RootState {
             free_count += self.core.free[depth].len();
             depth += 1;
         }
-        put_u64(bytes, 0, if frontier_sum.is_some() { SIDECAR2_MAGIC } else { SIDECAR_MAGIC });
+        put_u64(bytes, 0, if frontier { SIDECAR2_MAGIC } else { SIDECAR_MAGIC });
         put_u64(bytes, 8, self.block);
         bytes[16..48].copy_from_slice(self.root.as_slice());
         put_u64(bytes, 48, self.config.account_leaves);
@@ -2134,15 +2152,10 @@ impl RootState {
             }
             depth += 1;
         }
-        if let Some(frontier_sum) = frontier_sum {
+        if frontier {
             let meta_len = self.core.frontier.meta_len();
             self.core.frontier.meta(&mut bytes[at..at + meta_len]);
-            at += meta_len;
-            put_u64(bytes, at, frontier_sum);
-            at += 8;
         }
-        let sum = checksum(&bytes[0..at]);
-        put_u64(bytes, at, sum);
     }
 
     pub fn recycle(&mut self, image: Vec<u8>) {
@@ -2162,7 +2175,7 @@ impl RootState {
     }
 
     fn persist_with(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
-        let job = self.persist_begin(prefix)?;
+        let mut job = self.persist_begin(prefix)?;
         let result = job.run_with(fault, 0, &AtomicBool::new(false), &Lull::new());
         if result.is_err() {
             self.poisoned = true;
@@ -2202,9 +2215,7 @@ impl RootState {
             put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
             put_u64(image.as_mut_slice(), 8, self.block);
             put_u64(image.as_mut_slice(), 24, side.len() as u64);
-            let sum = journal_sum(&image[0..JOURNAL_HEADER], &[], side.as_slice(), 0);
-            put_u64(image.as_mut_slice(), 32, sum);
-            return Ok(PersistJob { prefix: prefix.to_vec(), image, pages: self.core.frontier.pages_in_use() });
+            return Ok(PersistJob { prefix: prefix.to_vec(), image, pages: self.core.frontier.pages_in_use(), side_at: JOURNAL_HEADER, page_sums: 0 });
         }
         let pages = self.core.frontier.take_touched();
         let page = coil::frontier::PAGE;
@@ -2223,6 +2234,7 @@ impl RootState {
         fresh.resize(count, 0u64);
         {
             let (head, rest) = image.split_at_mut(data_at);
+            let (data, side) = rest.split_at_mut(count * page);
             head[0..JOURNAL_HEADER].fill(0u8);
             let mut index = 0usize;
             while index < count {
@@ -2230,7 +2242,7 @@ impl RootState {
                 index += 1;
             }
             let lanes = if count / 256 < COPY_LANES { count / 256 + 1 } else { COPY_LANES };
-            copy_and_hash(self.core.frontier.arena_bytes(), pages.as_slice(), &mut rest[0..count * page], fresh.as_mut_slice(), lanes);
+            copy_and_hash(self.core.frontier.arena_bytes(), pages.as_slice(), data, fresh.as_mut_slice(), lanes, || self.sidecar_fill(side, true));
         }
         let frontier_sum = self.core.frontier.resealed(pages.as_slice(), fresh.as_slice());
         let mut page_sums = 0u64;
@@ -2239,14 +2251,12 @@ impl RootState {
             page_sums ^= fresh[index];
             index += 1;
         }
-        self.sidecar_into(&mut image[side_at..total], Some(frontier_sum));
+        put_u64(image.as_mut_slice(), total - 16, frontier_sum);
         put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
         put_u64(image.as_mut_slice(), 8, self.block);
         put_u64(image.as_mut_slice(), 16, count as u64);
         put_u64(image.as_mut_slice(), 24, side_len as u64);
-        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], &image[side_at..total], page_sums);
-        put_u64(image.as_mut_slice(), 32, sum);
-        Ok(PersistJob { prefix: prefix.to_vec(), image, pages: count })
+        Ok(PersistJob { prefix: prefix.to_vec(), image, pages: count, side_at, page_sums })
     }
 
     fn redo_journal(prefix: &[u8]) -> Result<bool, Error> {
