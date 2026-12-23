@@ -2124,12 +2124,16 @@ impl RootState {
         Ok(root)
     }
 
-    pub(crate) fn fold_core(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &mut [AccountOverlay], dirty: Option<(&[(usize, usize)], &[[u8; 32]])>, prefetch: bool) -> Result<[u8; 32], Error> {
-        let began = sys::time::monotonic_nanos();
-        self.rest();
+    pub fn ready(&self) {
         if let Some(pool) = &self.core.pool {
             pool.prime();
         }
+    }
+
+    pub(crate) fn fold_core(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &mut [AccountOverlay], dirty: Option<(&[(usize, usize)], &[[u8; 32]])>, prefetch: bool) -> Result<[u8; 32], Error> {
+        let began = sys::time::monotonic_nanos();
+        self.rest();
+        self.ready();
         let planned = prefetch && self.lanes_fit(overlay);
         if prefetch && !planned {
             self.prefetch_refreshes(store, slots, overlay);

@@ -2272,6 +2272,9 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
 
 fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
     let prebuilt = sealed.is_some();
+    if !prebuilt {
+        run.roots.ready();
+    }
     follow::changes_from_diff(diff, &mut run.changes);
     if let Some(file) = run.capture.as_mut() {
         let mut out: Vec<u8> = Vec::new();
