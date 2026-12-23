@@ -231,6 +231,15 @@ enum Undo {
 
 const _: () = assert!(std::mem::size_of::<Undo>() == 48);
 
+pub struct Trailed {
+    pub account: usize,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub code_hash: Option<B256>,
+    pub renewed: bool,
+    pub slots: Vec<(u32, U256)>,
+}
+
 pub struct Journal<D> {
     pub db: D,
     index: HashMap<Address, u32>,
@@ -246,6 +255,9 @@ pub struct Journal<D> {
     symbols: Vec<Symbol>,
     predicates: Vec<Predicate>,
     env_reads: u8,
+    trailing: bool,
+    trail: Vec<Trailed>,
+    trailed: HashMap<u32, u32>,
 }
 
 pub(crate) struct Past<'a> {
@@ -384,6 +396,9 @@ impl<D: Database> Journal<D> {
             symbols: Vec::new(),
             predicates: Vec::new(),
             env_reads: 0,
+            trailing: false,
+            trail: Vec::new(),
+            trailed: HashMap::default(),
         }
     }
 
@@ -665,6 +680,16 @@ impl<D: Database> Journal<D> {
         self.debit(from, amount);
         self.credit(to, amount);
         true
+    }
+
+    pub fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256) {
+        let sender = &mut self.accounts[from];
+        sender.info.balance = whole(sender.info.balance.sub(spent));
+        sender.info.nonce += 1;
+        sender.exists = true;
+        let receiver = &mut self.accounts[to];
+        receiver.info.balance = whole(receiver.info.balance.add(value));
+        receiver.exists = true;
     }
 
     pub fn set_nonce(&mut self, account: usize, nonce: u64) {
@@ -1121,7 +1146,52 @@ impl<D: Database> Journal<D> {
         }
     }
 
+    pub fn set_trailing(&mut self, on: bool) {
+        self.trailing = on;
+        self.trail.clear();
+    }
+
+    pub fn trail(&self) -> &[Trailed] {
+        self.trail.as_slice()
+    }
+
+    fn follow_undo(&mut self) {
+        self.trail.clear();
+        self.trailed.clear();
+        for entry in self.undo.iter() {
+            let account = match entry {
+                Undo::Balance { account, .. }
+                | Undo::Nonce { account, .. }
+                | Undo::Code { account, .. }
+                | Undo::Storage { account, .. }
+                | Undo::Created { account, .. }
+                | Undo::Destroyed { account } => *account,
+                _ => continue,
+            };
+            let next = self.trail.len() as u32;
+            let place = *self.trailed.entry(account).or_insert(next);
+            if place == next {
+                self.trail.push(Trailed { account: account as usize, balance: None, nonce: None, code_hash: None, renewed: false, slots: Vec::new() });
+            }
+            let trailed = &mut self.trail[place as usize];
+            match entry {
+                Undo::Balance { previous, .. } => trailed.balance = trailed.balance.or(Some(*previous)),
+                Undo::Nonce { previous, .. } => trailed.nonce = trailed.nonce.or(Some(*previous)),
+                Undo::Code { previous, .. } => trailed.code_hash = trailed.code_hash.or(Some(previous.0)),
+                Undo::Storage { slot, previous, .. } => trailed.slots.push((*slot, *previous)),
+                _ => trailed.renewed = true,
+            }
+        }
+        for trailed in self.trail.iter_mut() {
+            trailed.slots.sort_by_key(|slot| slot.0);
+            trailed.slots.dedup_by_key(|slot| slot.0);
+        }
+    }
+
     pub fn end_tx(&mut self) {
+        if self.trailing {
+            self.follow_undo();
+        }
         let mut index: usize = 0;
         while index < self.undo.len() {
             let settled: Option<usize> = match &self.undo[index] {

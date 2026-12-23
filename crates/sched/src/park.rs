@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use keyed::HashMap;
 use keyed::HashSet;
 use std::collections::VecDeque;
+use std::sync::atomic::fence;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU32;
@@ -22,12 +23,15 @@ use u256::U256;
 use crate::engine::Serve;
 use crate::shared::locked;
 use crate::shared::shard_of;
+use crate::solo::Habit;
 use crate::state::StateReader;
 use crate::state::Wait;
 
 const PARK_SHARDS: usize = 64;
 const WORKER_SPIN: u32 = 1 << 12;
 const SERVE_SPIN: u32 = 1 << 12;
+const SETTLE_SPIN: u32 = 1 << 5;
+const SETTLE_SLICE: usize = 8;
 const AHEAD_SPIN: u32 = 1 << 9;
 pub(crate) const HINT_CREDIT: i64 = 2048;
 const FOLLOW_LIMIT: u32 = 4;
@@ -76,7 +80,7 @@ pub trait Source {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Key {
+pub(crate) enum Key {
     Account(Address),
     Slot(Address, [u64; 4]),
     Code(B256),
@@ -84,7 +88,7 @@ enum Key {
 }
 
 #[derive(Clone)]
-enum Value {
+pub(crate) enum Value {
     Account(Option<Option<AccountInfo>>),
     Slot(Option<U256>),
     Code(Option<Vec<u8>>),
@@ -302,6 +306,8 @@ pub struct Parked {
     fills: Vec<AtomicU64>,
     queue: Mutex<Queue>,
     ring: Condvar,
+    resting: AtomicBool,
+    habit: Mutex<Habit>,
     posted: AtomicU64,
     naps: AtomicU64,
     images: Mutex<Images>,
@@ -421,6 +427,8 @@ impl Parked {
             fills,
             queue: Mutex::new(Queue { keys: Vec::new(), hints: Vec::new(), left: 0, asleep: false, nudged: false }),
             ring: Condvar::new(),
+            resting: AtomicBool::new(false),
+            habit: Mutex::new(Habit::new()),
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
             images: Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: 512 << 20 }),
@@ -1005,6 +1013,13 @@ impl Parked {
         }
     }
 
+    fn overhear(&self, key: &Key) -> Option<Value> {
+        match self.shards[shard_of_key(key)].try_lock().ok()?.look(key) {
+            Look::Found(value) => Some(value),
+            _ => None,
+        }
+    }
+
     fn peek(&self, key: &Key) -> Option<Value> {
         match locked(&self.shards[shard_of_key(key)]).look(key) {
             Look::Found(value) => Some(value),
@@ -1028,7 +1043,7 @@ impl Parked {
         }
     }
 
-    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut()) {
+    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut(bool) -> bool) {
         let drain = self.probing.load(Ordering::Acquire);
         let mut waiting: Vec<(Key, u64)> = Vec::new();
         let mut hopeful: Vec<(Key, u64)> = Vec::new();
@@ -1037,20 +1052,32 @@ impl Parked {
         let mut arrived: Vec<u64> = Vec::new();
         let mut landed = false;
         let mut chores = false;
+        let mut seen = u64::MAX;
         self.lend(&mut *source.borrow_mut());
         loop {
             let rest = waiting.len() == 0 && hopeful.len() == 0 && hints.len() == 0 && !chores;
+            let mut calm = rest;
             if rest {
-                let seen = self.posted.load(Ordering::Acquire);
                 let mut spins: u32 = 0;
                 while spins < SERVE_SPIN && self.posted.load(Ordering::Acquire) == seen {
+                    if spins % SETTLE_SPIN == 0 && idle(true) {
+                        spins = 0;
+                        continue;
+                    }
                     std::hint::spin_loop();
                     spins += 1;
+                }
+                self.resting.store(true, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+                calm = self.posted.load(Ordering::Acquire) == seen;
+                if calm && idle(true) {
+                    self.resting.store(false, Ordering::Relaxed);
+                    continue;
                 }
             }
             let gone = {
                 let mut queue = locked(&self.queue);
-                while rest && !queue.nudged && queue.keys.len() == 0 && queue.hints.len() == 0 && queue.left < workers {
+                while calm && !queue.nudged && queue.keys.len() == 0 && queue.hints.len() == 0 && queue.left < workers {
                     queue.asleep = true;
                     queue = match self.ring.wait(queue) {
                         Ok(guard) => guard,
@@ -1058,15 +1085,18 @@ impl Parked {
                     };
                     queue.asleep = false;
                 }
+                self.resting.store(false, Ordering::Relaxed);
                 queue.nudged = false;
+                seen = self.posted.load(Ordering::Acquire);
                 fresh.append(&mut queue.keys);
                 hints.extend(queue.hints.drain(..));
                 queue.left >= workers
             };
             if gone && (!drain || (waiting.len() == 0 && fresh.len() == 0)) {
+                while idle(true) {}
                 break;
             }
-            idle();
+            let _ = (0..SETTLE_SLICE).all(|_| idle(false));
             let mut source = source.borrow_mut();
             if landed {
                 arrived.clear();
@@ -1169,6 +1199,10 @@ impl Parked {
                 }
             }
         }
+    }
+
+    pub fn glance<'a, S: Source>(&'a self, source: &'a RefCell<S>) -> Glance<'a, S> {
+        Glance { parked: self, source }
     }
 
     pub fn settled<'a, S: Source>(&'a self, source: &'a RefCell<S>) -> Settled<'a, S> {
@@ -1284,6 +1318,13 @@ impl StateReader for Parked {
         self.ahead_guesses.fetch_add(vision.guesses as u64, Ordering::Relaxed);
         if vision.ending.is_some() {
             self.ahead_ended.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn executed(&self) {
+        fence(Ordering::SeqCst);
+        if self.resting.load(Ordering::Relaxed) {
+            self.nudge();
         }
     }
 
@@ -1409,7 +1450,7 @@ pub struct Server<'a, S> {
 }
 
 impl<'a, S: Source> Serve for Server<'a, S> {
-    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut()) {
+    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut(bool) -> bool) {
         self.parked.serve(self.source, workers, idle);
     }
 
@@ -1420,6 +1461,74 @@ impl<'a, S: Source> Serve for Server<'a, S> {
     fn missed(&mut self) -> u64 {
         self.parked.missed()
     }
+
+    fn habit(&self) -> Habit {
+        *locked(&self.parked.habit)
+    }
+
+    fn keep_habit(&mut self, habit: Habit) {
+        *locked(&self.parked.habit) = habit;
+    }
+}
+
+pub struct Glance<'a, S> {
+    parked: &'a Parked,
+    source: &'a RefCell<S>,
+}
+
+impl<'a, S: Source> Glance<'a, S> {
+    pub(crate) fn get(&self, key: Key) -> Option<Value> {
+        let shard = shard_of_key(&key);
+        if let Look::Found(value) = locked(&self.parked.shards[shard]).resolve(shard, &key) {
+            return Some(value);
+        }
+        let fetched = fetch(&mut *self.source.borrow_mut(), &key);
+        match fetched {
+            Fetch::Ready(value) => {
+                self.parked.fill(&key, value.clone());
+                Some(value)
+            }
+            Fetch::Pending(_) => self.parked.ask(&mut locked(&self.parked.shards[shard]), shard, key),
+        }
+    }
+}
+
+impl<'a, S: Source> StateReader for Glance<'a, S> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        match self.get(Key::Account(*address)) {
+            Some(Value::Account(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        match self.get(Key::Slot(*address, slot.0)) {
+            Some(Value::Slot(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        match self.get(Key::Code(*code_hash)) {
+            Some(Value::Code(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        match self.get(Key::Hash(number)) {
+            Some(Value::Hash(value)) => value,
+            _ => None,
+        }
+    }
+
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+        self.parked.image_of(code_hash)
+    }
+
+    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+        self.parked.publish_image(code_hash, image);
+    }
 }
 
 pub struct Settled<'a, S> {
@@ -1429,18 +1538,25 @@ pub struct Settled<'a, S> {
 
 impl<'a, S: Source> Settled<'a, S> {
     fn get(&self, key: Key) -> Value {
-        match self.parked.peek(&key) {
-            Some(value) => return value,
-            None => {}
+        if let Some(value) = self.parked.overhear(&key) {
+            return value;
         }
         let mut source = self.source.borrow_mut();
+        let mut asked = false;
         loop {
             match fetch(&mut *source, &key) {
                 Fetch::Ready(value) => {
-                    self.parked.fill(&key, value.clone());
+                    if let Key::Code(_) = key {
+                        self.parked.fill(&key, value.clone());
+                    }
                     return value;
                 }
                 Fetch::Pending(token) => {
+                    if !std::mem::replace(&mut asked, true) {
+                        if let Some(value) = self.parked.peek(&key) {
+                            return value;
+                        }
+                    }
                     if token == 0 && source.starving() {
                         self.parked.recall(&mut *source);
                         self.parked.lend(&mut *source);
@@ -1478,6 +1594,20 @@ impl<'a, S: Source> StateReader for Settled<'a, S> {
         match self.get(Key::Hash(number)) {
             Value::Hash(value) => value,
             _ => None,
+        }
+    }
+
+    fn hint(&self, address: &Address) -> bool {
+        let key = Key::Account(*address);
+        if self.parked.peek(&key).is_some() {
+            return false;
+        }
+        match fetch(&mut *self.source.borrow_mut(), &key) {
+            Fetch::Ready(value) => {
+                self.parked.fill(&key, value);
+                false
+            }
+            Fetch::Pending(_) => true,
         }
     }
 

@@ -19,21 +19,25 @@ use precompiles::BasePrecompiles;
 use types::OrderedRoot;
 use u256::U256;
 
+use crate::lane::Lane;
 use crate::deployer::CREATE2_DEPLOYER_ADDRESS;
 use crate::deployer::CREATE2_DEPLOYER_CODE;
 use crate::deployer::CREATE2_DEPLOYER_CODE_HASH;
 use crate::receipt::bloom_of;
 use crate::receipt::ExecutedReceipt;
+use crate::simulate::TRANSFER_GAS;
 use crate::transaction::evm_spec_for;
 use crate::speculative::apply_deltas;
 use crate::speculative::apply_writes;
 use crate::speculative::guards_hold;
 use crate::speculative::capture_writes;
 use crate::speculative::reads_hold;
+use crate::speculative::trail_changes;
 use crate::speculative::AccountWrite;
+use crate::speculative::Changes;
 use crate::speculative::Speculation;
 use crate::transaction::credit_fees;
-use crate::transaction::execute_transaction;
+use crate::transaction::execute_with_fees;
 use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
@@ -130,6 +134,7 @@ pub struct BlockExecutor<'a, D, N> {
     gas_used: u64,
     da_footprint_used: u64,
     logs_bloom: [u8; 256],
+    lane: Lane,
 }
 
 pub fn l1_info_from_first_transaction(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
@@ -203,10 +208,12 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             gas_used: progress.gas_used,
             da_footprint_used: progress.da_footprint_used,
             logs_bloom: progress.logs_bloom,
+            lane: Lane::new(),
         })
     }
 
     pub fn finish_delta(mut self) -> (StateDiff, Progress, D) {
+        self.settle();
         let state = self.journal.finalize();
         let progress = Progress {
             receipts: self.receipts,
@@ -239,6 +246,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             gas_used: 0,
             da_footprint_used: 0,
             logs_bloom: [0u8; 256],
+            lane: Lane::new(),
         };
         if block.timestamp == config.canyon_timestamp && block.number != 0 {
             deploy_create2_deployer(&mut executor.journal);
@@ -275,6 +283,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.gas_used
     }
 
+    #[cfg(test)]
+    pub(crate) fn trips(&self) -> u32 {
+        self.lane.trips()
+    }
+
     pub fn da_footprint_used(&self) -> u64 {
         self.da_footprint_used
     }
@@ -284,10 +297,37 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn set_l1_info(&mut self, l1_info: Option<L1BlockInfo>) {
+        self.settle();
+        self.lane = Lane::new();
         self.context.l1_info = l1_info;
     }
 
     pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError> {
+        if known_sender.is_some_and(|sender| self.ferry(raw, sender, None)) {
+            return Ok(());
+        }
+        self.perform(raw, known_sender, None)
+    }
+
+    pub fn execute_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError> {
+        let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
+        if known_sender.is_some_and(|sender| self.ferry(raw, sender, Some(&mut changes))) {
+            return Ok(changes);
+        }
+        self.perform_trailed(raw, known_sender)
+    }
+
+    pub(crate) fn perform_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError> {
+        let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
+        self.settle();
+        self.journal.set_trailing(true);
+        let done = self.perform(raw, known_sender, Some(&mut changes));
+        self.journal.set_trailing(false);
+        done.map(|_| changes)
+    }
+
+    pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, changes: Option<&mut Changes>) -> Result<(), TxError> {
+        self.settle();
         let tx = match types::decode(raw) {
             Ok(tx) => tx,
             Err(_) => return Err(TxError::Malformed),
@@ -300,7 +340,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             },
         };
         let gas_limit = self.context.block.gas_limit;
-        let outcome = match execute_transaction(
+        let (outcome, fees) = match execute_with_fees(
             &mut self.machine,
             &mut self.journal,
             &self.context,
@@ -309,12 +349,55 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             &sender,
             gas_limit - self.gas_used,
             gas_limit.saturating_sub(self.da_footprint_used),
+            changes.is_some(),
         ) {
-            Ok(outcome) => outcome,
+            Ok(done) => done,
             Err(error) => return Err(error),
         };
+        if let Some(changes) = changes {
+            *changes = trail_changes(&self.journal);
+            if let Some(fees) = fees {
+                credit_fees(&mut self.journal, &self.context.block.coinbase, &fees);
+                self.journal.end_tx();
+            }
+        }
         self.record(tx.tx_type.type_byte(), outcome);
         Ok(())
+    }
+
+    fn settle(&mut self) {
+        self.lane.settle(&mut self.journal, &self.context);
+    }
+
+    fn ferry(&mut self, raw: &[u8], sender: &Address, changes: Option<&mut Changes>) -> bool {
+        let gas_limit = self.context.block.gas_limit;
+        let (gas_left, da_left) = (gas_limit - self.gas_used, gas_limit.saturating_sub(self.da_footprint_used));
+        let Some(ferried) = self.lane.ferry(&mut self.journal, &self.context, self.natives, gas_left, da_left, raw, sender) else {
+            return false;
+        };
+        if let Some(changes) = changes {
+            *changes = ferried.changes(sender);
+        }
+        self.gas_used += TRANSFER_GAS;
+        self.da_footprint_used = self.da_footprint_used.saturating_add(ferried.da_footprint);
+        self.file(ExecutedReceipt {
+            type_byte: ferried.type_byte,
+            success: true,
+            gas_used: TRANSFER_GAS,
+            cumulative_gas_used: self.gas_used,
+            logs: Vec::new(),
+            bloom: None,
+            deposit_nonce: None,
+            deposit_receipt_version: None,
+        });
+        true
+    }
+
+    fn file(&mut self, receipt: ExecutedReceipt) {
+        self.encoded.clear();
+        receipt.encode_for_root(&mut self.encoded);
+        self.receipts_trie.push(self.encoded.as_slice());
+        self.receipts.push(receipt);
     }
 
     fn record(&mut self, type_byte: u8, outcome: TxOutcome) {
@@ -322,8 +405,13 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         if self.context.fork.has(Feature::DaFootprint) {
             self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
         }
-        let bloom = bloom_of(outcome.logs.as_slice());
-        types::bloom_union(&mut self.logs_bloom, &bloom);
+        let bloom = if outcome.logs.is_empty() {
+            None
+        } else {
+            let bloom = bloom_of(outcome.logs.as_slice());
+            types::bloom_union(&mut self.logs_bloom, &bloom);
+            Some(Box::new(bloom))
+        };
         let receipt = ExecutedReceipt {
             type_byte,
             success: outcome.success,
@@ -334,10 +422,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             deposit_nonce: outcome.deposit_nonce,
             deposit_receipt_version: outcome.deposit_receipt_version,
         };
-        self.encoded.clear();
-        receipt.encode_for_root(&mut self.encoded);
-        self.receipts_trie.push(self.encoded.as_slice());
-        self.receipts.push(receipt);
+        self.file(receipt);
     }
 
     pub fn context(&self) -> &BlockContext {
@@ -352,11 +437,13 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         &mut self.journal.db
     }
 
-    pub fn overlay(&self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
+    pub fn overlay(&mut self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
+        self.settle();
         capture_writes(&self.journal, codes, None)
     }
 
     pub fn holds(&mut self, speculation: &Speculation) -> bool {
+        self.settle();
         if !speculation.stamp.admits(&self.context) {
             return false;
         }
@@ -390,6 +477,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             Ok(outcome) => outcome,
             Err(_) => return false,
         };
+        self.settle();
         apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
         apply_deltas(&mut self.journal, deltas.as_slice());
         for (address, amount) in credits.iter() {
@@ -406,6 +494,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn finish(mut self) -> (BlockOutput, D) {
+        self.settle();
         let fork = self.context.fork;
         let blob_gas_used = if fork.has(Feature::DaFootprint) {
             Some(self.da_footprint_used)

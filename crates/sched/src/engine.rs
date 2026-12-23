@@ -12,6 +12,7 @@ use evm::B256;
 use executor::AccountWrite;
 use executor::BlockContext;
 use executor::BlockExecutor;
+use executor::Changes;
 use executor::Speculation;
 
 use crate::memory::Location;
@@ -20,19 +21,28 @@ use crate::scheduler::Task;
 use crate::shared::locked;
 use crate::shared::Check;
 use crate::shared::Conflict;
+use crate::shared::Ground;
 use crate::shared::Memory;
 use crate::shared::View;
+use crate::solo::Habit;
+use crate::solo::Solo;
+use crate::solo::Turn;
 use crate::state::Lane;
 use crate::state::Lanes;
 use crate::state::StateReader;
 
 const MAX_MISS_ROUNDS: u32 = 255;
 const SPECULATIVE_ROUND: u32 = 1 << 31;
+const FORETOLD_ROUND: u32 = u32::MAX;
+const KEPT_AT_REST: u32 = 32;
+const KEPT_BESIDE_READS: u32 = 4;
 
 pub struct Report {
     pub transactions: u32,
     pub workers: u32,
     pub executions: u32,
+    pub led: u32,
+    pub rests: u32,
     pub validations: u32,
     pub aborts: u32,
     pub suspensions: u32,
@@ -56,6 +66,8 @@ impl Report {
             transactions: 0,
             workers: 0,
             executions: 0,
+            led: 0,
+            rests: 0,
             validations: 0,
             aborts: 0,
             suspensions: 0,
@@ -80,6 +92,7 @@ struct TxSlot {
     locations: Vec<Location>,
     sender: Option<Address>,
     tainted: bool,
+    nanos: u64,
 }
 
 pub(crate) struct Shared<'a, S, L> {
@@ -92,11 +105,16 @@ pub(crate) struct Shared<'a, S, L> {
 
 pub(crate) struct Board {
     memory: Memory,
+    kept: Vec<u32>,
+    busy: u32,
     scheduler: Mutex<Scheduler>,
     wake: Condvar,
+    idlers: AtomicU32,
     slots: Vec<Mutex<TxSlot>>,
     previous: Vec<Option<u32>>,
     executions: AtomicU32,
+    led: AtomicU32,
+    rests: AtomicU32,
     validations: AtomicU32,
     aborts: AtomicU32,
     suspensions: AtomicU32,
@@ -107,6 +125,15 @@ pub(crate) struct Board {
     longest: Mutex<(u64, u64, u32)>,
     conflicts: Mutex<Vec<Conflict>>,
     deadline: u64,
+}
+
+fn orphaned<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> bool {
+    let mut scheduler = locked(&shared.board.scheduler);
+    if scheduler.owns(tx, incarnation) {
+        return false;
+    }
+    scheduler.withdraw();
+    true
 }
 
 fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
@@ -122,27 +149,37 @@ fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
                 return None;
             }
             Task::Wait => {
+                if scheduler.stalled() {
+                    shared.base.executed();
+                }
+                shared.board.idlers.fetch_add(1, Ordering::Relaxed);
                 scheduler = match shared.board.wake.wait(scheduler) {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                shared.board.idlers.fetch_sub(1, Ordering::Relaxed);
             }
-            task => return Some(task),
+            task => {
+                if scheduler.more() {
+                    shared.board.rouse();
+                }
+                return Some(task);
+            }
         }
     }
 }
 
-fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, blocker: u32) -> bool {
+fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32, blocker: u32) -> bool {
     if blocker == 0 {
         return false;
     }
     let suspended = {
         let mut scheduler = locked(&shared.board.scheduler);
-        scheduler.add_dependency(tx, blocker - 1)
+        scheduler.add_dependency(tx, incarnation, blocker - 1)
     };
     if suspended {
         let _ = shared.board.suspensions.fetch_add(1, Ordering::Relaxed);
-        shared.board.wake.notify_all();
+        shared.board.rouse();
     }
     suspended
 }
@@ -159,7 +196,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
     let mut view = view;
     match shared.board.previous[tx as usize] {
         Some(previous) => {
-            if suspend(shared, tx, previous + 1) {
+            if suspend(shared, tx, incarnation, previous + 1) {
                 return (Task::Wait, view);
             }
         }
@@ -168,7 +205,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
     let known_sender = {
         let slot = locked(&shared.board.slots[tx as usize]);
         let blocked = match &slot.speculation {
-            Some(previous) => match shared.board.memory.check(shared.base, &previous.reads, previous.guards.as_slice(), version, true) {
+            Some(previous) => match shared.board.memory.check(&view.ground, &previous.reads, previous.guards.as_slice(), version, true) {
                 Check::Blocked(blocker, _) => Some(blocker),
                 _ => None,
             },
@@ -176,7 +213,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         };
         match blocked {
             Some(blocker) => {
-                if suspend(shared, tx, blocker) {
+                if suspend(shared, tx, incarnation, blocker) {
                     return (Task::Wait, view);
                 }
             }
@@ -223,7 +260,14 @@ fn execute<'a, S: StateReader, L: Lanes>(
         let _ = shared.board.executions.fetch_add(1, Ordering::Relaxed);
         match view.blocker(&speculation.reads) {
             Some(blocker) => {
-                if suspend(shared, tx, blocker) {
+                {
+                    let mut slot = locked(&shared.board.slots[tx as usize]);
+                    if locked(&shared.board.scheduler).owns(tx, incarnation) {
+                        slot.speculation = Some(speculation);
+                        slot.tainted = true;
+                    }
+                }
+                if suspend(shared, tx, incarnation, blocker) {
                     return (Task::Wait, view);
                 }
                 let _ = shared.board.retries.fetch_add(1, Ordering::Relaxed);
@@ -234,6 +278,10 @@ fn execute<'a, S: StateReader, L: Lanes>(
         if view.wanted() > 0 && rounds < cap && !shared.base.probing() {
             let round = SPECULATIVE_ROUND | (incarnation.wrapping_mul(MAX_MISS_ROUNDS + 1) + rounds);
             let mut locations: Vec<Location> = Vec::new();
+            let mut slot = locked(&shared.board.slots[tx as usize]);
+            if orphaned(shared, tx, incarnation) {
+                return (Task::Wait, view);
+            }
             let fresh = shared.board.memory.record(
                 version,
                 round,
@@ -243,12 +291,10 @@ fn execute<'a, S: StateReader, L: Lanes>(
                 speculation.deltas.as_slice(),
                 &mut locations,
             );
-            shared.board.memory.mark(version, locations.as_slice());
-            {
-                let mut slot = locked(&shared.board.slots[tx as usize]);
-                shared.board.memory.sweep(version, round, slot.locations.as_slice());
-                slot.locations = locations;
-            }
+            doubt(&shared.board.memory, version, locations.as_slice(), &speculation.sender);
+            shared.board.memory.sweep(version, round, slot.locations.as_slice());
+            slot.locations = locations;
+            drop(slot);
             early_fresh |= fresh;
             view.settle_wanted();
             rounds += 1;
@@ -256,9 +302,12 @@ fn execute<'a, S: StateReader, L: Lanes>(
             continue;
         }
         let tainted = lane.tainted() || view.missing != 0;
-        let credits = credits_of(&shared.context.block.coinbase, &speculation);
+        let credits = credits_of(&speculation);
         let mut locations: Vec<Location> = Vec::new();
         let mut slot = locked(&shared.board.slots[tx as usize]);
+        if orphaned(shared, tx, incarnation) {
+            return (Task::Wait, view);
+        }
         let wrote_new_location = shared.board.memory.record(
             version,
             incarnation,
@@ -272,18 +321,20 @@ fn execute<'a, S: StateReader, L: Lanes>(
         slot.locations = locations;
         slot.sender = speculation.sender;
         slot.tainted = tainted;
+        slot.nanos = spent;
         slot.speculation = Some(speculation);
         let next = {
             let mut scheduler = locked(&shared.board.scheduler);
-            scheduler.finish_execution(tx, wrote_new_location || early_fresh)
+            scheduler.finish_execution(tx, incarnation, wrote_new_location || early_fresh)
         };
         let _ = shared.board.landed.fetch_add(1, Ordering::Release);
-        shared.board.wake.notify_all();
+        shared.base.executed();
+        shared.board.rouse();
         return (next, view);
     }
 }
 
-fn credits_of(_coinbase: &Address, speculation: &Speculation) -> Vec<(Address, u256::U256)> {
+fn credits_of(speculation: &Speculation) -> Vec<(Address, u256::U256)> {
     let mut credits: Vec<(Address, u256::U256)> = Vec::with_capacity(speculation.credits.len());
     for (address, amount) in speculation.credits.iter() {
         match credits.iter_mut().find(|credit| credit.0 == *address) {
@@ -310,12 +361,12 @@ fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
     false
 }
 
-fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> Task {
+fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>, tx: u32, incarnation: u32) -> Task {
     let version = tx + 1;
     let _ = shared.board.validations.fetch_add(1, Ordering::Relaxed);
     let slot = locked(&shared.board.slots[tx as usize]);
     let verdict = match &slot.speculation {
-        Some(speculation) => shared.board.memory.check(shared.base, &speculation.reads, speculation.guards.as_slice(), version, false),
+        Some(speculation) => shared.board.memory.check(ground, &speculation.reads, speculation.guards.as_slice(), version, false),
         None => Check::Holds,
     };
     let conflict = match verdict {
@@ -339,7 +390,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
                 scheduler.try_validation_abort(tx, incarnation)
             };
             if aborted {
-                shared.board.memory.mark(version, slot.locations.as_slice());
+                doubt(&shared.board.memory, version, slot.locations.as_slice(), &slot.sender);
                 let _ = shared.board.aborts.fetch_add(1, Ordering::Relaxed);
                 let mut conflicts = locked(&shared.board.conflicts);
                 conflicts.push(conflict);
@@ -351,7 +402,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: 
         let mut scheduler = locked(&shared.board.scheduler);
         scheduler.finish_validation(tx, aborted)
     };
-    shared.board.wake.notify_all();
+    shared.board.rouse();
     next
 }
 
@@ -372,7 +423,7 @@ fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View
                 view = returned;
                 next
             }
-            Task::Validate { tx, incarnation } => validate(shared, tx, incarnation),
+            Task::Validate { tx, incarnation } => validate(shared, &view.ground, tx, incarnation),
             Task::Wait => match next_task(shared) {
                 Some(next) => next,
                 None => break,
@@ -397,17 +448,58 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
 }
 
 pub trait Serve {
-    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut());
+    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut(bool) -> bool);
     fn probe(&mut self, on: bool);
     fn missed(&mut self) -> u64;
+    fn habit(&self) -> Habit {
+        Habit::new()
+    }
+    fn keep_habit(&mut self, _habit: Habit) {}
+}
+
+pub enum Direct {
+    Done,
+    Away,
+    Refused,
 }
 
 pub trait Settler {
+    fn keeps(&self, _tx: usize) -> bool {
+        false
+    }
+
+    fn direct(&mut self, _tx: u32, _sender: &Address, _memory: Option<&Memory>) -> Direct {
+        Direct::Refused
+    }
+
+    fn perform(&mut self, _tx: u32, _sender: Option<&Address>) -> Option<Changes> {
+        None
+    }
+
+    fn carry_out(&mut self, _raw: &[u8], _sender: Option<&Address>, _trail: bool) -> Option<Changes> {
+        None
+    }
+
+    fn gas(&self) -> u64 {
+        0
+    }
+
     fn holds(&mut self, speculation: &Speculation) -> bool;
     fn apply(&mut self, speculation: Speculation);
+    fn leads(&mut self, _tx: u32) -> bool {
+        false
+    }
+
+    fn run(&mut self, _memory: &Memory, _tx: u32, _sender: Option<&Address>) -> Option<Speculation> {
+        None
+    }
 }
 
 impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
+    fn gas(&self) -> u64 {
+        self.gas_used()
+    }
+
     fn holds(&mut self, speculation: &Speculation) -> bool {
         BlockExecutor::holds(self, speculation)
     }
@@ -415,17 +507,31 @@ impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
     fn apply(&mut self, speculation: Speculation) {
         let _ = BlockExecutor::apply(self, speculation);
     }
+
+    fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes> {
+        if trail {
+            return self.execute_trailed(raw, sender).ok();
+        }
+        self.execute(raw, sender).ok()?;
+        Some(Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() })
+    }
 }
 
 struct Cursor {
     next: u32,
     seen: Option<u32>,
+    tried: Option<(u32, u32)>,
+    kept: usize,
+    stuck: bool,
+    work: u64,
+    solo: Solo,
+    owed: Vec<(u32, u32, Changes)>,
 }
 
 pub struct Unserved;
 
 impl Serve for Unserved {
-    fn serve(&mut self, _workers: u32, _idle: &mut dyn FnMut()) {}
+    fn serve(&mut self, _workers: u32, _idle: &mut dyn FnMut(bool) -> bool) {}
 
     fn probe(&mut self, _on: bool) {}
 
@@ -455,7 +561,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     if count == 0 {
         return (speculations, report);
     }
-    let board = Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known, deadline);
+    let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline);
     let shared = Shared { context, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
@@ -493,11 +599,32 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     (speculations, report)
 }
 
+fn doubt(memory: &Memory, version: u32, locations: &[Location], sender: &Option<Address>) {
+    let settled = sender.map(Location::Nonce);
+    let doubtful: Vec<Location> = locations.iter().copied().filter(|location| Some(*location) != settled).collect();
+    memory.mark(version, doubtful.as_slice());
+}
+
+fn foretell(memory: &Memory, slots: &[Mutex<TxSlot>], earlier: u32, sender: Address, next: Option<u64>) -> bool {
+    let mut slot = locked(&slots[earlier as usize]);
+    match next {
+        _ if slot.speculation.is_some() => return true,
+        None => return false,
+        Some(nonce) => {
+            let write = AccountWrite { address: sender, balance: None, nonce: Some(nonce), code: None, cleared: false, storage: Vec::new() };
+            let _ = memory.record(earlier + 1, FORETOLD_ROUND, &[write], &[], &[], &[], &mut slot.locations);
+        }
+    }
+    true
+}
+
 impl Board {
     pub(crate) fn new(
         overlay: &[AccountWrite],
         overlay_codes: &[(B256, Vec<u8>)],
         senders: Option<&[Address]>,
+        nonce_of: &dyn Fn(usize) -> Option<u64>,
+        keeps: &dyn Fn(usize) -> bool,
         count: usize,
         coinbase: &Address,
         known: Vec<Option<Speculation>>,
@@ -511,19 +638,31 @@ impl Board {
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
         let mut previous: Vec<Option<u32>> = Vec::with_capacity(count);
         let mut last: keyed::HashMap<Address, u32> = keyed::HashMap::default();
+        let mut kept: Vec<u32> = Vec::new();
+        let mut busy: u32 = 0;
         let mut index: usize = 0;
         while index < count {
             let sender = match senders {
                 Some(senders) => Some(senders[index]),
                 None => None,
             };
-            previous.push(match sender {
+            let mut before = match sender {
                 Some(sender) => last.insert(sender, index as u32),
                 None => None,
-            });
-            let mut slot = TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false };
+            };
+            if let (Some(sender), Some(earlier)) = (sender, before) {
+                if foretell(&memory, &slots, earlier, sender, nonce_of(index)) {
+                    before = None;
+                } else {
+                    scheduler.release(earlier);
+                    kept.retain(|index| *index != earlier);
+                    busy = busy.max(earlier);
+                }
+            }
+            previous.push(before);
+            let mut slot = TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false, nanos: 0 };
             if let Some(Some(speculation)) = known.next() {
-                let credits = credits_of(coinbase, &speculation);
+                let credits = credits_of(&speculation);
                 let _ = memory.record(
                     index as u32 + 1,
                     0,
@@ -536,17 +675,27 @@ impl Board {
                 slot.sender = speculation.sender;
                 slot.speculation = Some(speculation);
                 scheduler.preset_executed(index as u32);
+            } else if sender.is_some() && keeps(index) {
+                scheduler.keep(index as u32);
+                kept.push(index as u32);
+            } else {
+                busy = index as u32;
             }
             slots.push(Mutex::new(slot));
             index += 1;
         }
         Board {
             memory,
+            kept,
+            busy,
             scheduler: Mutex::new(scheduler),
             wake: Condvar::new(),
+            idlers: AtomicU32::new(0),
             slots,
             previous,
             executions: AtomicU32::new(0),
+            led: AtomicU32::new(0),
+            rests: AtomicU32::new(0),
             validations: AtomicU32::new(0),
             aborts: AtomicU32::new(0),
             suspensions: AtomicU32::new(0),
@@ -561,20 +710,123 @@ impl Board {
     }
 
     pub(crate) fn serve<V: Serve>(&self, serve: &mut V, workers: u32, settler: Option<&mut dyn Settler>) -> u32 {
-        let mut cursor = Cursor { next: 0, seen: None };
+        let mut cursor = Cursor { next: 0, seen: None, tried: None, kept: 0, stuck: false, work: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
         match settler {
-            Some(settler) => serve.serve(workers, &mut || self.settle_next(&mut cursor, settler)),
-            None => serve.serve(workers, &mut || {}),
+            Some(settler) => {
+                cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
+                serve.serve(workers, &mut |rested| self.settle_next(&mut cursor, settler, rested));
+                serve.keep_habit(cursor.solo.habit());
+            }
+            None => serve.serve(workers, &mut |_| false),
         }
         cursor.next
     }
 
-    fn settle_next(&self, cursor: &mut Cursor, settler: &mut dyn Settler) {
-        let landed = self.landed.load(Ordering::Acquire);
-        if cursor.seen == Some(landed) || cursor.next as usize >= self.slots.len() {
-            return;
+    fn rouse(&self) {
+        if self.idlers.load(Ordering::Relaxed) > 0 {
+            self.wake.notify_one();
         }
-        let tx = cursor.next;
+    }
+
+    fn wake(&self, cursor: &mut Cursor) {
+        let owed = std::mem::replace(&mut cursor.owed, Vec::new());
+        let first = owed.first().map(|(tx, _, _)| *tx);
+        if (cursor.next as usize) < self.slots.len() {
+            for (tx, incarnation, changes) in owed {
+                let mut slot = locked(&self.slots[tx as usize]);
+                let _ = self.memory.record(tx + 1, incarnation, changes.writes.as_slice(), changes.codes.as_slice(), changes.credits.as_slice(), &[], &mut slot.locations);
+            }
+        }
+        locked(&self.scheduler).resume_after(first);
+        self.wake.notify_all();
+    }
+
+    fn settle_next(&self, cursor: &mut Cursor, settler: &mut dyn Settler, rested: bool) -> bool {
+        let kept = self.kept.get(cursor.kept) == Some(&cursor.next);
+        let moved = self.settle_one(cursor, settler, rested, kept);
+        let turn = if !moved {
+            if rested { cursor.solo.blocked() } else { Turn::Stay }
+        } else if kept {
+            cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
+            Turn::Stay
+        } else {
+            cursor.solo.settled(sys::time::monotonic_nanos(), settler.gas(), cursor.work, self.executions.load(Ordering::Relaxed), cursor.next, self.slots.len() as u32)
+        };
+        match turn {
+            Turn::Stay => {}
+            Turn::Rest => {
+                self.rests.fetch_add(1, Ordering::Relaxed);
+                locked(&self.scheduler).rest();
+            }
+            Turn::Wake => self.wake(cursor),
+        }
+        moved
+    }
+
+    fn settle_one(&self, cursor: &mut Cursor, settler: &mut dyn Settler, rested: bool, kept: bool) -> bool {
+        if cursor.stuck || cursor.next as usize >= self.slots.len() {
+            return false;
+        }
+        if kept {
+            return self.settle_kept(cursor, settler, if rested { KEPT_AT_REST } else { KEPT_BESIDE_READS });
+        }
+        let landed = self.landed.load(Ordering::Acquire);
+        if cursor.seen != Some(landed) {
+            if let Some(work) = self.settle_executed(cursor.next, settler) {
+                cursor.work = work;
+                cursor.next += 1;
+                return true;
+            }
+            cursor.seen = Some(landed);
+        }
+        if !rested || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled()) {
+            return false;
+        }
+        match self.lead(cursor, settler) {
+            Some(true) => {
+                cursor.next += 1;
+                true
+            }
+            Some(false) => {
+                cursor.tried = Some((cursor.next, landed));
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn settle_kept(&self, cursor: &mut Cursor, settler: &mut dyn Settler, most: u32) -> bool {
+        let from = cursor.next;
+        let mut refused = false;
+        while cursor.next - from < most && self.kept.get(cursor.kept) == Some(&cursor.next) {
+            let sender = locked(&self.slots[cursor.next as usize]).sender;
+            let memory = if cursor.next < self.busy { Some(&self.memory) } else { None };
+            match sender.map_or(Direct::Refused, |sender| settler.direct(cursor.next, &sender, memory)) {
+                Direct::Done => cursor.next += 1,
+                Direct::Away => break,
+                Direct::Refused => {
+                    refused = true;
+                    cursor.kept += 1;
+                    break;
+                }
+            }
+            cursor.kept += 1;
+        }
+        let moved = cursor.next > from;
+        if moved || refused {
+            let mut scheduler = locked(&self.scheduler);
+            scheduler.settle_kept(from, cursor.next);
+            self.led.fetch_add(cursor.next - from, Ordering::Relaxed);
+            if refused {
+                scheduler.release(cursor.next);
+            }
+            drop(scheduler);
+            self.rouse();
+        }
+        moved
+    }
+
+    fn settle_executed(&self, tx: u32, settler: &mut dyn Settler) -> Option<u64> {
         let mut slot = locked(&self.slots[tx as usize]);
         let executed = locked(&self.scheduler).status(tx) == crate::scheduler::Status::Executed;
         let holds = match &slot.speculation {
@@ -582,20 +834,91 @@ impl Board {
             None => false,
         };
         if !holds {
-            cursor.seen = Some(landed);
-            return;
+            return None;
         }
         locked(&self.scheduler).settle(tx);
+        let nanos = slot.nanos;
         let speculation = std::mem::replace(&mut slot.speculation, None);
         drop(slot);
         if let Some(speculation) = speculation {
             settler.apply(speculation);
         }
-        cursor.next += 1;
+        Some(nanos)
+    }
+
+    fn lead(&self, cursor: &mut Cursor, settler: &mut dyn Settler) -> Option<bool> {
+        let tx = cursor.next;
+        let version = tx + 1;
+        let alone = cursor.solo.on();
+        let quick = alone || locked(&self.slots[tx as usize]).speculation.is_some();
+        let incarnation = locked(&self.scheduler).claim(tx, quick)?;
+        let (sender, before) = {
+            let mut slot = locked(&self.slots[tx as usize]);
+            slot.speculation = None;
+            if !alone {
+                doubt(&self.memory, version, slot.locations.as_slice(), &slot.sender);
+            }
+            (slot.sender, std::mem::replace(&mut slot.locations, Vec::new()))
+        };
+        let mut locations: Vec<Location> = Vec::new();
+        if !quick {
+            let began = sys::time::monotonic_nanos();
+            let speculation = match settler.run(&self.memory, tx, sender.as_ref()) {
+                Some(speculation) => speculation,
+                None => {
+                    locked(&self.slots[tx as usize]).locations = before;
+                    locked(&self.scheduler).give_back(tx);
+                    self.rouse();
+                    return Some(false);
+                }
+            };
+            if settler.holds(&speculation) {
+                cursor.work = sys::time::monotonic_nanos() - began;
+                let credits = credits_of(&speculation);
+                let fresh = self.memory.record(version, incarnation, speculation.writes.as_slice(), speculation.codes.as_slice(), credits.as_slice(), speculation.deltas.as_slice(), &mut locations);
+                self.memory.sweep(version, incarnation, before.as_slice());
+                self.land(tx, fresh, locations);
+                self.rouse();
+                settler.apply(speculation);
+                return Some(true);
+            }
+        }
+        if alone {
+            self.memory.sweep(version, incarnation, before.as_slice());
+        }
+        let began = sys::time::monotonic_nanos();
+        let changes = settler.perform(tx, sender.as_ref());
+        cursor.work = sys::time::monotonic_nanos() - began;
+        let Some(changes) = changes else {
+            cursor.stuck = true;
+            self.memory.sweep(version, incarnation, before.as_slice());
+            self.land(tx, false, locations);
+            locked(&self.scheduler).halt();
+            self.wake.notify_all();
+            return Some(false);
+        };
+        if alone {
+            self.land(tx, false, locations);
+            cursor.owed.push((tx, incarnation, changes));
+            return Some(true);
+        }
+        let fresh = self.memory.record(version, incarnation, changes.writes.as_slice(), changes.codes.as_slice(), changes.credits.as_slice(), &[], &mut locations);
+        self.memory.sweep(version, incarnation, before.as_slice());
+        self.land(tx, fresh, locations);
+        self.rouse();
+        Some(true)
+    }
+
+    fn land(&self, tx: u32, fresh: bool, locations: Vec<Location>) {
+        locked(&self.slots[tx as usize]).locations = locations;
+        locked(&self.scheduler).land(tx, fresh);
+        self.led.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn harvest(&self, report: &mut Report, speculations: &mut Vec<Option<Speculation>>) {
         report.executions = self.executions.load(Ordering::Relaxed);
+        report.led = self.led.load(Ordering::Relaxed);
+        report.rests = self.rests.load(Ordering::Relaxed);
         report.validations = self.validations.load(Ordering::Relaxed);
         report.aborts = self.aborts.load(Ordering::Relaxed);
         report.suspensions = self.suspensions.load(Ordering::Relaxed);

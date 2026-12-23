@@ -213,7 +213,7 @@ fn render(output: &executor::BlockOutput) -> String {
             receipt.cumulative_gas_used,
             optional(receipt.deposit_nonce),
             optional(receipt.deposit_receipt_version),
-            hex(&receipt.bloom),
+            hex(receipt.logs_bloom()),
             receipt.gas_used
         )
         .unwrap();

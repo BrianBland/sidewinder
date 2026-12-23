@@ -32,7 +32,7 @@ use crate::transaction::FeeCredits;
 use crate::transaction::TxError;
 use crate::transaction::TxOutcome;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AccountWrite {
     pub address: Address,
     pub balance: Option<U256>,
@@ -210,6 +210,46 @@ pub fn capture_writes<D: Database>(
         index += 1;
     }
     writes
+}
+
+pub struct Changes {
+    pub writes: Vec<AccountWrite>,
+    pub codes: Vec<(B256, Vec<u8>)>,
+    pub credits: Vec<(Address, U256)>,
+}
+
+pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
+    let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
+    for trailed in journal.trail().iter() {
+        let account = journal.account(trailed.account);
+        let now = if account.exists { &account.info } else { &AccountInfo::EMPTY };
+        let mut balance = trailed.balance.filter(|before| *before != now.balance).map(|_| now.balance);
+        if account.exists && !trailed.renewed {
+            if let (Some(after), Some(before)) = (balance, trailed.balance) {
+                changes.credits.push((account.address, after.sub(before)));
+                balance = None;
+            }
+        }
+        let nonce = trailed.nonce.filter(|before| *before != now.nonce).map(|_| now.nonce);
+        let code = trailed.code_hash.filter(|before| *before != now.code_hash).map(|_| now.code_hash);
+        if let (Some(hash), Some(bytecode)) = (code, &account.code) {
+            if hash != KECCAK_EMPTY {
+                changes.codes.push((hash, bytecode.bytes().to_vec()));
+            }
+        }
+        let mut storage: Vec<(U256, U256)> = Vec::with_capacity(trailed.slots.len());
+        for (slot, before) in trailed.slots.iter() {
+            let slot = &account.slots[*slot as usize];
+            if slot.present != *before {
+                storage.push((slot.key, slot.present));
+            }
+        }
+        let cleared = trailed.renewed && account.storage_cleared;
+        if cleared || balance.is_some() || nonce.is_some() || code.is_some() || !storage.is_empty() {
+            changes.writes.push(AccountWrite { address: account.address, balance, nonce, code, cleared, storage });
+        }
+    }
+    changes
 }
 
 pub fn fold_symbols<D: Database>(

@@ -1,31 +1,80 @@
 use chainspec::ChainConfig;
 use evm::Address;
+use evm::Bytecode;
+use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
+use evm::KECCAK_EMPTY;
 use executor::AccountWrite;
 use executor::BlockContext;
 use executor::BlockError;
 use executor::BlockExecutor;
 use executor::BlockInput;
 use executor::BlockOutput;
+use executor::Changes;
 use executor::Speculation;
 use l1fee::L1BlockInfo;
 
+use keyed::HashMap;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::crew::Crew;
 use crate::engine::speculate_served;
+use crate::engine::Direct;
 use crate::engine::Report;
 use crate::engine::Serve;
 use crate::engine::Settler;
 use crate::engine::Unserved;
+use crate::memory::Location;
+use crate::park::Glance;
+use crate::park::Key;
 use crate::park::Parked;
 use crate::park::Server;
 use crate::park::Source;
+use crate::park::Value;
+use crate::shared::Memory;
+use crate::shared::View;
+use crate::state::publish_codes;
+use crate::state::Lane;
 use crate::state::Lanes;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
+
+const LEAD_GAS: u64 = 3_000_000;
+const TRANSFER_GAS: u64 = 21_000;
+const SCOUT_WINDOW: usize = 128;
+const SCOUT_PAUSE: usize = 896;
+
+fn is_transfer(raw: &[u8]) -> bool {
+    types::gas_limit_of(raw).is_some_and(|gas| gas <= TRANSFER_GAS)
+}
+
+fn recipient(raw: &[u8]) -> Option<Address> {
+    match types::transfer_of(raw) {
+        Some(transfer) => Some(transfer.to),
+        None => types::decode(raw).ok()?.to,
+    }
+}
+
+fn busy_end(block: &BlockInput) -> usize {
+    if block.senders.is_none() {
+        return block.transactions.len();
+    }
+    block.transactions.iter().rposition(|raw| !is_transfer(raw)).map_or(0, |last| last + 1)
+}
+
+fn scout<C: StateReader>(serial: &C, transactions: &[&[u8]], senders: &[Address], from: usize, to: usize) -> bool {
+    let mut away = false;
+    for index in from..to {
+        away |= serial.hint(&senders[index]);
+        if let Some(to) = recipient(transactions[index]) {
+            away |= serial.hint(&to);
+        }
+    }
+    away
+}
 
 fn l1_info_of(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
     if transactions.len() == 0 {
@@ -81,19 +130,162 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     workers: usize,
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
-    parked.expect(source, block.transactions, block.senders);
+    let busy = busy_end(block);
+    parked.expect(source, &block.transactions[..busy], block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         server.probe(probing);
+        let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
         let (speculations, report) =
-            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server), if probing { None } else { Some(settler) });
+            speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server), if probing { None } else { Some(&mut front) });
+        publish_codes(&front.glance, &front.codes);
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);
         }
         (speculations, report, missed)
     })
+}
+
+struct Front<'e, S: Source, L: Lanes> {
+    executor: &'e mut dyn Settler,
+    glance: Glance<'e, S>,
+    lane: L::Lane,
+    machine: Machine,
+    codes: HashMap<B256, Rc<Bytecode>>,
+    context: &'e BlockContext,
+    transactions: &'e [&'e [u8]],
+    senders: Option<&'e [Address]>,
+    scouted: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Held,
+    Asked,
+    Lost,
+}
+
+impl<'e, S: Source, L: Lanes> Front<'e, S, L> {
+    fn over(
+        executor: &'e mut dyn Settler,
+        parked: &'e Parked,
+        source: &'e RefCell<S>,
+        lanes: &L,
+        context: &'e BlockContext,
+        transactions: &'e [&'e [u8]],
+        senders: Option<&'e [Address]>,
+    ) -> Front<'e, S, L> {
+        Front {
+            executor,
+            glance: parked.glance(source),
+            lane: lanes.open(),
+            machine: Machine::new(context.spec),
+            codes: HashMap::default(),
+            context,
+            transactions,
+            senders,
+            scouted: 0,
+        }
+    }
+
+    fn lookup(&self, address: &Address) -> Lookup {
+        let info = match self.glance.get(Key::Account(*address)) {
+            Some(Value::Account(Some(Some(info)))) => info,
+            Some(Value::Account(Some(None))) => return Lookup::Held,
+            Some(_) => return Lookup::Lost,
+            None => return Lookup::Asked,
+        };
+        if info.code_hash == KECCAK_EMPTY || info.code_hash == [0u8; 32] {
+            return Lookup::Held;
+        }
+        match self.glance.get(Key::Code(info.code_hash)) {
+            Some(Value::Code(Some(_))) => Lookup::Held,
+            Some(_) => Lookup::Lost,
+            None => Lookup::Asked,
+        }
+    }
+
+    fn scout(&mut self, tx: u32) {
+        let end = self.transactions.len().min(tx as usize + SCOUT_WINDOW);
+        self.scouted = self.scouted.max(tx as usize + 1);
+        while self.scouted < end {
+            let index = self.scouted;
+            self.scouted += 1;
+            if !self.keeps(index) {
+                continue;
+            }
+            if let Some(senders) = self.senders {
+                let _ = self.glance.account(&senders[index]);
+            }
+            if let Some(to) = recipient(self.transactions[index]) {
+                let _ = self.glance.account(&to);
+            }
+        }
+    }
+}
+
+impl<S: Source, L: Lanes> Settler for Front<'_, S, L> {
+    fn gas(&self) -> u64 {
+        self.executor.gas()
+    }
+
+    fn holds(&mut self, speculation: &Speculation) -> bool {
+        self.executor.holds(speculation)
+    }
+
+    fn apply(&mut self, speculation: Speculation) {
+        self.executor.apply(speculation);
+    }
+
+    fn keeps(&self, tx: usize) -> bool {
+        is_transfer(self.transactions[tx])
+    }
+
+    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct {
+        let raw = self.transactions[tx as usize];
+        let Some(to) = recipient(raw) else {
+            return Direct::Refused;
+        };
+        match (self.lookup(sender), self.lookup(&to)) {
+            (Lookup::Held, Lookup::Held) => {}
+            (Lookup::Lost, _) | (_, Lookup::Lost) => return Direct::Refused,
+            _ => {
+                self.scout(tx);
+                return Direct::Away;
+            }
+        }
+        let changes = match self.executor.carry_out(raw, Some(sender), memory.is_some()) {
+            Some(changes) => changes,
+            None => return Direct::Refused,
+        };
+        if let Some(memory) = memory {
+            let mut locations: Vec<Location> = Vec::new();
+            memory.record(tx + 1, 0, changes.writes.as_slice(), &[], changes.credits.as_slice(), &[], &mut locations);
+        }
+        Direct::Done
+    }
+
+    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes> {
+        self.executor.carry_out(self.transactions[tx as usize], sender, true)
+    }
+
+    fn leads(&mut self, tx: u32) -> bool {
+        types::gas_limit_of(self.transactions[tx as usize]).is_some_and(|gas| gas <= LEAD_GAS)
+    }
+
+    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation> {
+        let raw = self.transactions[tx as usize];
+        self.lane.begin();
+        let mut view = View::new(memory, &self.glance);
+        view.swap_codes(&mut self.codes);
+        view.begin(tx + 1);
+        let (speculation, mut view) = executor::speculate(&mut self.machine, self.context, &self.lane, view, raw, sender);
+        view.swap_codes(&mut self.codes);
+        let whole = view.missing == 0 && !self.lane.tainted() && view.blocker(&speculation.reads).is_none();
+        whole.then_some(speculation)
+    }
 }
 
 pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
@@ -107,7 +299,8 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
     let parked = crew.base();
-    parked.expect(source, block.transactions, block.senders);
+    let busy = busy_end(block);
+    parked.expect(source, &block.transactions[..busy], block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;
@@ -120,8 +313,10 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
             None => Arc::new(Vec::new()),
         };
         server.probe(probing);
+        let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
         let (speculations, report) =
-            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server, if probing { None } else { Some(settler) });
+            crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server, if probing { None } else { Some(&mut front) });
+        publish_codes(&front.glance, &front.codes);
         let missed = server.missed();
         if !probing || missed == 0 {
             server.probe(false);
@@ -173,6 +368,7 @@ where
         }
         index += 1;
     }
+    let busy = busy_end(block).max(prefix) - prefix;
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
     let context = executor.context().clone();
@@ -184,9 +380,9 @@ where
             &context,
             overlay.as_slice(),
             codes.as_slice(),
-            rest.as_slice(),
+            &rest[..busy],
             match block.senders {
-                Some(_) => Some(rest_senders.as_slice()),
+                Some(_) => Some(&rest_senders[..busy]),
                 None => None,
             },
             probing,
@@ -201,7 +397,13 @@ where
     let speculated = sys::time::monotonic_nanos();
     let mut position = report.settled as usize;
     let mut pending = speculations.into_iter().skip(position);
+    let mut scouted = busy;
     while position < rest.len() {
+        if position >= busy && position + SCOUT_WINDOW > scouted && scouted < rest.len() {
+            let end = rest.len().min(scouted + if scouted == busy { 2 * SCOUT_WINDOW } else { SCOUT_WINDOW });
+            let away = scout(serial, rest.as_slice(), rest_senders.as_slice(), scouted, end);
+            scouted = if away { end } else { end + SCOUT_PAUSE };
+        }
         let speculation = match pending.next() {
             Some(speculation) => speculation,
             None => None,
@@ -223,7 +425,11 @@ where
             None => false,
         };
         if !committed {
-            report.fallbacks += 1;
+            if position < busy {
+                report.fallbacks += 1;
+            } else {
+                report.led += 1;
+            }
             let known_sender = match &sender {
                 Some(sender) => Some(sender),
                 None => None,
@@ -236,7 +442,8 @@ where
         position += 1;
     }
     let committed = sys::time::monotonic_nanos();
-    let (output, _) = executor.finish();
+    let (output, db) = executor.finish();
+    db.publish();
     report.phase_nanos = [prepared - began, speculated - prepared, committed - speculated, sys::time::monotonic_nanos() - committed];
     Ok((output, report))
 }

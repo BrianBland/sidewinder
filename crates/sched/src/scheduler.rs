@@ -6,6 +6,7 @@ pub enum Status {
     Settled,
     Aborting,
     Suspended,
+    Kept,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,6 +26,8 @@ pub struct Scheduler {
     incarnation: Vec<u32>,
     dependents: Vec<Vec<u32>>,
     halted: bool,
+    resting: bool,
+    kept: u32,
 }
 
 impl Scheduler {
@@ -39,11 +42,22 @@ impl Scheduler {
             dependents.push(Vec::new());
             index += 1;
         }
-        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, halted: false }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, halted: false, resting: false, kept: 0 }
     }
 
     pub fn halt(&mut self) {
         self.halted = true;
+    }
+
+    pub fn rest(&mut self) {
+        self.resting = true;
+    }
+
+    pub fn resume_after(&mut self, renewed: Option<u32>) {
+        self.resting = false;
+        if let Some(tx) = renewed {
+            self.validation_index = self.validation_index.min(tx + 1);
+        }
     }
 
     pub fn halted(&self) -> bool {
@@ -52,6 +66,37 @@ impl Scheduler {
 
     pub fn preset_executed(&mut self, tx: u32) {
         self.status[tx as usize] = Status::Executed;
+    }
+
+    pub fn keep(&mut self, tx: u32) {
+        self.status[tx as usize] = Status::Kept;
+        self.kept += 1;
+    }
+
+    pub fn release(&mut self, tx: u32) {
+        if self.status[tx as usize] == Status::Kept {
+            self.status[tx as usize] = Status::Ready;
+            self.kept -= 1;
+            if self.execution_index > tx {
+                self.execution_index = tx;
+            }
+        }
+    }
+
+    pub fn settle_kept(&mut self, from: u32, to: u32) {
+        for tx in from..to {
+            self.status[tx as usize] = Status::Settled;
+            self.kept -= 1;
+            self.resume(tx);
+        }
+    }
+
+    pub fn more(&self) -> bool {
+        self.execution_index < self.count || self.validation_index < self.execution_index.min(self.count)
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.active == 0 && !self.halted && !self.resting && !self.more()
     }
 
     pub fn status(&self, tx: u32) -> Status {
@@ -71,10 +116,13 @@ impl Scheduler {
     }
 
     pub fn finished(&self) -> bool {
-        self.execution_index >= self.count && self.validation_index >= self.count && self.active == 0
+        self.execution_index >= self.count && self.validation_index >= self.count && self.active == 0 && self.kept == 0
     }
 
     pub fn next_task(&mut self) -> Task {
+        if self.resting && !self.halted {
+            return Task::Wait;
+        }
         loop {
             if self.validation_index < self.execution_index && self.validation_index < self.count {
                 let tx = self.validation_index;
@@ -91,7 +139,7 @@ impl Scheduler {
                     self.active += 1;
                     return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
                 }
-            } else if self.active == 0 {
+            } else if self.active == 0 && (self.kept == 0 || self.halted) {
                 return Task::Done;
             } else {
                 return Task::Wait;
@@ -99,7 +147,19 @@ impl Scheduler {
         }
     }
 
-    pub fn add_dependency(&mut self, tx: u32, blocker: u32) -> bool {
+    pub fn owns(&self, tx: u32, incarnation: u32) -> bool {
+        self.status[tx as usize] == Status::Executing && self.incarnation[tx as usize] == incarnation
+    }
+
+    pub fn withdraw(&mut self) {
+        self.active -= 1;
+    }
+
+    pub fn add_dependency(&mut self, tx: u32, incarnation: u32, blocker: u32) -> bool {
+        if !self.owns(tx, incarnation) {
+            self.withdraw();
+            return true;
+        }
         if blocker >= tx || matches!(self.status[blocker as usize], Status::Executed | Status::Settled) {
             return false;
         }
@@ -109,8 +169,43 @@ impl Scheduler {
         true
     }
 
-    pub fn finish_execution(&mut self, tx: u32, wrote_new_location: bool) -> Task {
-        self.status[tx as usize] = Status::Executed;
+    pub fn claim(&mut self, tx: u32, race: bool) -> Option<u32> {
+        match self.status[tx as usize] {
+            _ if self.halted => return None,
+            Status::Ready | Status::Suspended => {}
+            Status::Executing if race => self.incarnation[tx as usize] += 1,
+            Status::Executed => {
+                self.incarnation[tx as usize] += 1;
+                if self.validation_index > tx + 1 {
+                    self.validation_index = tx + 1;
+                }
+            }
+            _ => return None,
+        }
+        self.status[tx as usize] = Status::Executing;
+        self.active += 1;
+        Some(self.incarnation[tx as usize])
+    }
+
+    pub fn give_back(&mut self, tx: u32) {
+        self.status[tx as usize] = Status::Ready;
+        self.incarnation[tx as usize] += 1;
+        if self.execution_index > tx {
+            self.execution_index = tx;
+        }
+        self.active -= 1;
+    }
+
+    pub fn land(&mut self, tx: u32, wrote_new_location: bool) {
+        self.status[tx as usize] = Status::Settled;
+        self.resume(tx);
+        if wrote_new_location && self.validation_index > tx + 1 {
+            self.validation_index = tx + 1;
+        }
+        self.active -= 1;
+    }
+
+    fn resume(&mut self, tx: u32) {
         let waiting = std::mem::replace(&mut self.dependents[tx as usize], Vec::new());
         let mut index: usize = 0;
         while index < waiting.len() {
@@ -124,6 +219,15 @@ impl Scheduler {
             }
             index += 1;
         }
+    }
+
+    pub fn finish_execution(&mut self, tx: u32, incarnation: u32, wrote_new_location: bool) -> Task {
+        if !self.owns(tx, incarnation) {
+            self.withdraw();
+            return Task::Wait;
+        }
+        self.status[tx as usize] = Status::Executed;
+        self.resume(tx);
         if self.validation_index > tx {
             if wrote_new_location {
                 self.validation_index = tx;
@@ -151,8 +255,12 @@ impl Scheduler {
                 self.validation_index = tx + 1;
             }
             if self.execution_index > tx && !self.halted {
-                self.status[tx as usize] = Status::Executing;
-                return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
+                if self.resting {
+                    self.execution_index = tx;
+                } else {
+                    self.status[tx as usize] = Status::Executing;
+                    return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
+                }
             }
         }
         self.active -= 1;

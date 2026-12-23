@@ -195,3 +195,31 @@ pub fn da_footprint_from_fastlz_size(fastlz_size: u32, da_footprint_gas_scalar: 
 pub fn da_footprint(raw_tx: &[u8], da_footprint_gas_scalar: u16) -> u64 {
     da_footprint_from_fastlz_size(fastlz::flz_compress_len(raw_tx), da_footprint_gas_scalar)
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Toll {
+    pub l1: u128,
+    pub da_footprint: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tariff {
+    scaled: u128,
+    footprint_scalar: u16,
+}
+
+impl Tariff {
+    pub fn new(info: &L1BlockInfo, fork: Fork) -> Option<Tariff> {
+        let scaled = fee_scaled(info).to_u128_saturating();
+        if !fork.has(Feature::FastLzL1Fees) || scaled >= 1 << 72 {
+            return None;
+        }
+        Some(Tariff { scaled, footprint_scalar: if fork.has(Feature::DaFootprint) { info.da_footprint_gas_scalar } else { 0 } })
+    }
+
+    pub fn toll(&self, raw_tx: &[u8]) -> Toll {
+        let size = fastlz::flz_compress_len(raw_tx);
+        let l1 = tx_estimated_size_fjord_from_fastlz_size(size) as u128 * self.scaled / TRILLION as u128;
+        Toll { l1, da_footprint: da_footprint_from_fastlz_size(size, self.footprint_scalar) }
+    }
+}

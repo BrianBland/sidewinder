@@ -1,9 +1,16 @@
 use keyed::HashMap;
+use keyed::Keyed;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::cell::RefCell;
+use std::hash::BuildHasher;
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
+use std::sync::RwLockWriteGuard;
 
 use evm::AccountInfo;
 use evm::Address;
@@ -28,12 +35,22 @@ use u256::U256;
 use crate::memory::compose;
 use crate::memory::location_address;
 use crate::memory::Location;
-use crate::memory::Shard;
+use crate::memory::empty_slot;
+use crate::memory::AccountShard;
+use crate::memory::AccountView;
+use crate::memory::SlotShard;
+use crate::memory::SlotView;
 use crate::state::load_code;
 use crate::state::StateReader;
 use crate::state::Wait;
 
 pub const SHARD_COUNT: usize = 64;
+const SLOT_SHARD_COUNT: usize = 256;
+const WRITTEN_WORDS: usize = 1024;
+
+fn slot_shard_of(hash: u64) -> usize {
+    (hash >> 32) as usize % SLOT_SHARD_COUNT
+}
 
 pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -82,28 +99,86 @@ pub struct SlotResolution {
     pub missing: bool,
 }
 
+struct Written {
+    words: Vec<AtomicU64>,
+}
+
+impl Written {
+    fn has(&self, hash: u64) -> bool {
+        (self.words[(hash >> 54) as usize].load(Ordering::Acquire) >> ((hash >> 48) & 63)) & 1 != 0
+    }
+
+    fn set(&self, hash: u64) {
+        if !self.has(hash) {
+            let _ = self.words[(hash >> 54) as usize].fetch_or(1 << ((hash >> 48) & 63), Ordering::AcqRel);
+        }
+    }
+}
+
 pub struct Memory {
-    shards: Vec<Mutex<Shard>>,
+    accounts: Vec<RwLock<AccountShard>>,
+    slots: Vec<RwLock<SlotShard>>,
+    written: Written,
+    hashes: Keyed,
     cleared: AtomicU32,
     codes: Mutex<Vec<(B256, Vec<u8>)>>,
 }
 
+fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 impl Memory {
     pub fn new() -> Memory {
-        let mut shards: Vec<Mutex<Shard>> = Vec::with_capacity(SHARD_COUNT);
-        let mut index: usize = 0;
-        while index < SHARD_COUNT {
-            shards.push(Mutex::new(Shard::new()));
-            index += 1;
+        Memory {
+            accounts: (0..SHARD_COUNT).map(|_| RwLock::new(AccountShard::new())).collect(),
+            slots: (0..SLOT_SHARD_COUNT).map(|_| RwLock::new(SlotShard::new())).collect(),
+            written: Written { words: (0..WRITTEN_WORDS).map(|_| AtomicU64::new(0)).collect() },
+            hashes: Keyed::default(),
+            cleared: AtomicU32::new(0),
+            codes: Mutex::new(Vec::new()),
         }
-        Memory { shards, cleared: AtomicU32::new(0), codes: Mutex::new(Vec::new()) }
+    }
+
+    fn account_view(&self, address: &Address, tx: u32) -> Option<AccountView> {
+        if !self.written.has(self.hashes.hash_one(address)) {
+            return None;
+        }
+        shared(&self.accounts[shard_of(address)]).account(address, tx)
+    }
+
+    fn slot_view(&self, address: &Address, key: &U256, tx: u32) -> SlotView {
+        let cleared = if self.cleared.load(Ordering::Acquire) == 0 { None } else { shared(&self.accounts[shard_of(address)]).cleared(address, tx) };
+        let hash = self.hashes.hash_one((address, &key.0));
+        if !self.written.has(hash) {
+            return empty_slot(cleared);
+        }
+        shared(&self.slots[slot_shard_of(hash)]).slot(address, key, tx, cleared)
+    }
+
+    fn slot_shard(&self, address: &Address, key: &U256) -> RwLockWriteGuard<'_, SlotShard> {
+        let hash = self.hashes.hash_one((address, &key.0));
+        self.written.set(hash);
+        exclusive(&self.slots[slot_shard_of(hash)])
+    }
+
+    fn account_shard(&self, address: &Address) -> RwLockWriteGuard<'_, AccountShard> {
+        self.written.set(self.hashes.hash_one(address));
+        exclusive(&self.accounts[shard_of(address)])
     }
 
     pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, wait: &mut Wait) -> AccountResolution {
-        let view = {
-            let shard = locked(&self.shards[shard_of(address)]);
-            shard.account(address, tx)
-        };
+        let view = self.account_view(address, tx);
         let (known, missing) = match base.account_within(address, wait) {
             Some(found) => (found, false),
             None => (None, true),
@@ -126,11 +201,7 @@ impl Memory {
     }
 
     pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, wait: &mut Wait) -> SlotResolution {
-        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
-        let view = {
-            let shard = locked(&self.shards[shard_of(address)]);
-            shard.slot(address, key, tx, check_cleared)
-        };
+        let view = self.slot_view(address, key, tx);
         match view.value {
             Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false },
             None => match base.storage_within(address, key, wait) {
@@ -146,15 +217,11 @@ impl Memory {
     }
 
     fn needs_base(&self, address: &Address, key: &U256, tx: u32) -> bool {
-        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
-        locked(&self.shards[shard_of(address)]).slot(address, key, tx, check_cleared).value.is_none()
+        self.slot_view(address, key, tx).value.is_none()
     }
 
     fn glimpse_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> Glimpse {
-        let view = {
-            let shard = locked(&self.shards[shard_of(address)]);
-            shard.account(address, tx)
-        };
+        let view = self.account_view(address, tx);
         let known = match base.glimpse_account(address) {
             Some(known) => known,
             None => return Glimpse::Pending,
@@ -171,11 +238,7 @@ impl Memory {
     }
 
     fn glimpse_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> Option<U256> {
-        let check_cleared = self.cleared.load(Ordering::Acquire) != 0;
-        let view = {
-            let shard = locked(&self.shards[shard_of(address)]);
-            shard.slot(address, key, tx, check_cleared)
-        };
+        let view = self.slot_view(address, key, tx);
         let value = match view.value {
             Some(value) => value,
             None => match base.glimpse_storage(address, key) {
@@ -230,26 +293,24 @@ impl Memory {
             if write.cleared {
                 let _ = self.cleared.fetch_add(1, Ordering::AcqRel);
             }
-            let mut shard = locked(&self.shards[shard_of(&write.address)]);
-            if shard.record(tx, round, write, locations) {
-                fresh = true;
+            if write.cleared || write.balance.is_some() || write.nonce.is_some() || write.code.is_some() {
+                fresh |= self.account_shard(&write.address).record(tx, round, write, locations);
+            }
+            for (key, value) in write.storage.iter() {
+                fresh |= self.slot_shard(&write.address, key).put(tx, round, &write.address, key, *value);
+                locations.push(Location::Slot(write.address, *key));
             }
             index += 1;
         }
         index = 0;
         while index < credits.len() {
             let (address, amount) = credits[index];
-            let mut shard = locked(&self.shards[shard_of(&address)]);
-            if shard.credit(tx, round, &address, amount, locations) {
-                fresh = true;
-            }
+            fresh |= self.account_shard(&address).credit(tx, round, &address, amount, locations);
             index += 1;
         }
         for delta in deltas.iter() {
-            let mut shard = locked(&self.shards[shard_of(&delta.address)]);
-            if shard.delta(tx, round, delta, locations) {
-                fresh = true;
-            }
+            fresh |= self.slot_shard(&delta.address, &delta.key).put_delta(tx, round, delta);
+            locations.push(Location::Slot(delta.address, delta.key));
         }
         fresh
     }
@@ -257,9 +318,10 @@ impl Memory {
     pub fn mark(&self, tx: u32, locations: &[Location]) {
         let mut index: usize = 0;
         while index < locations.len() {
-            let address = location_address(&locations[index]);
-            let mut shard = locked(&self.shards[shard_of(&address)]);
-            shard.mark(tx, &locations[index]);
+            match &locations[index] {
+                Location::Slot(address, key) => self.slot_shard(address, key).mark(tx, address, key),
+                location => self.account_shard(&location_address(location)).mark(tx, location),
+            }
             index += 1;
         }
     }
@@ -267,9 +329,10 @@ impl Memory {
     pub fn sweep(&self, tx: u32, round: u32, locations: &[Location]) {
         let mut index: usize = 0;
         while index < locations.len() {
-            let address = location_address(&locations[index]);
-            let mut shard = locked(&self.shards[shard_of(&address)]);
-            shard.sweep(tx, round, &locations[index]);
+            match &locations[index] {
+                Location::Slot(address, key) => self.slot_shard(address, key).sweep(tx, round, address, key),
+                location => self.account_shard(&location_address(location)).sweep(tx, round, location),
+            }
             index += 1;
         }
     }
@@ -358,9 +421,65 @@ pub struct Hit {
     pub blocker: u32,
 }
 
+pub struct Ground<'a, S> {
+    base: &'a S,
+    accounts: RefCell<HashMap<Address, Option<AccountInfo>>>,
+    slots: RefCell<HashMap<(Address, [u64; 4]), U256>>,
+}
+
+impl<'a, S: StateReader> Ground<'a, S> {
+    fn new(base: &'a S) -> Ground<'a, S> {
+        Ground { base, accounts: RefCell::new(HashMap::default()), slots: RefCell::new(HashMap::default()) }
+    }
+
+    fn holds(&self, address: &Address, slot: Option<&U256>) -> bool {
+        match slot {
+            Some(slot) => self.slots.borrow().contains_key(&(*address, slot.0)),
+            None => self.accounts.borrow().contains_key(address),
+        }
+    }
+}
+
+impl<S: StateReader> StateReader for Ground<'_, S> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        self.account_within(address, &mut Wait::patient())
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        self.storage_within(address, slot, &mut Wait::patient())
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        self.base.code(code_hash)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        self.base.block_hash(number)
+    }
+
+    fn account_within(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>> {
+        if let Some(known) = self.accounts.borrow().get(address) {
+            return Some(*known);
+        }
+        let found = self.base.account_within(address, wait)?;
+        self.accounts.borrow_mut().insert(*address, found);
+        Some(found)
+    }
+
+    fn storage_within(&self, address: &Address, slot: &U256, wait: &mut Wait) -> Option<U256> {
+        if let Some(known) = self.slots.borrow().get(&(*address, slot.0)) {
+            return Some(*known);
+        }
+        let found = self.base.storage_within(address, slot, wait)?;
+        self.slots.borrow_mut().insert((*address, slot.0), found);
+        Some(found)
+    }
+}
+
 pub struct View<'a, S> {
     memory: &'a Memory,
     base: &'a S,
+    pub ground: Ground<'a, S>,
     tx: u32,
     codes: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
@@ -379,6 +498,7 @@ impl<'a, S: StateReader> View<'a, S> {
         View {
             memory,
             base,
+            ground: Ground::new(base),
             tx: 0,
             codes: HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
@@ -391,6 +511,10 @@ impl<'a, S: StateReader> View<'a, S> {
             blocked: None,
             ticket: 0,
         }
+    }
+
+    pub fn swap_codes(&mut self, codes: &mut HashMap<B256, Rc<Bytecode>>) {
+        std::mem::swap(&mut self.codes, codes);
     }
 
     pub fn publish(&self) {
@@ -471,7 +595,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
         let before = self.wait.nanos;
         self.end_stall();
-        let resolved = self.memory.resolve_account(self.base, address, self.tx, &mut self.wait);
+        let resolved = self.memory.resolve_account(&self.ground, address, self.tx, &mut self.wait);
         self.count_stop(before);
         if resolved.missing {
             self.missing += 1;
@@ -512,7 +636,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
         let before = self.wait.nanos;
         self.end_stall();
-        let resolved = self.memory.resolve_slot(self.base, address, slot, self.tx, &mut self.wait);
+        let resolved = self.memory.resolve_slot(&self.ground, address, slot, self.tx, &mut self.wait);
         self.count_stop(before);
         if resolved.missing {
             self.missing += 1;
@@ -546,7 +670,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {
-        if !self.ahead {
+        if !self.ahead || self.ground.holds(address, slot) {
             return false;
         }
         if let Some(key) = slot {

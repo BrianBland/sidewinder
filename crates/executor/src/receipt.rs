@@ -6,7 +6,7 @@ pub struct ExecutedReceipt {
     pub gas_used: u64,
     pub cumulative_gas_used: u64,
     pub logs: Vec<Log>,
-    pub bloom: [u8; 256],
+    pub bloom: Option<Box<[u8; 256]>>,
     pub deposit_nonce: Option<u64>,
     pub deposit_receipt_version: Option<u64>,
 }
@@ -29,7 +29,16 @@ pub fn bloom_of(logs: &[Log]) -> [u8; 256] {
     bloom
 }
 
+const NO_LOGS: [u8; 256] = [0u8; 256];
+
 impl ExecutedReceipt {
+    pub fn logs_bloom(&self) -> &[u8; 256] {
+        match &self.bloom {
+            Some(bloom) => bloom,
+            None => &NO_LOGS,
+        }
+    }
+
     pub fn encode_for_root(&self, out: &mut Vec<u8>) {
         let mut logs: Vec<types::Log> = Vec::with_capacity(self.logs.len());
         let mut index: usize = 0;
@@ -49,7 +58,7 @@ impl ExecutedReceipt {
             deposit_nonce: self.deposit_nonce,
             deposit_receipt_version: self.deposit_receipt_version,
         };
-        receipt.encode_for_root_with_bloom(&self.bloom, out);
+        receipt.encode_for_root_with_bloom(self.logs_bloom(), out);
     }
 }
 

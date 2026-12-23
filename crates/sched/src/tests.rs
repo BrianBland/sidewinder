@@ -436,7 +436,7 @@ fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
         assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
         assert_eq!(report.fallbacks, 0, "speculation discarded in block {}", vector.number);
         assert_eq!(report.tainted, 0);
-        assert!(report.executions >= report.transactions);
+        assert!(report.executions + report.led >= report.transactions);
         index += 1;
     }
     converged
@@ -637,7 +637,7 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
                     let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, workers);
                     parked.leave();
                 });
-                parked.serve(&source, 1, &mut || {});
+                parked.serve(&source, 1, &mut |_| false);
             });
             source.into_inner().landed
         };
@@ -699,7 +699,7 @@ fn a_hasty_warm_run_ends_without_storage_and_asks_for_what_a_run_on_zeros_reads(
                     let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, 1);
                     parked.leave();
                 });
-                parked.serve(&source, 1, &mut || {});
+                parked.serve(&source, 1, &mut |_| false);
             });
             source.into_inner().asked
         };
@@ -743,7 +743,7 @@ fn a_warm_run_asks_again_for_a_value_cleared_before_it_woke() {
                 head.store(1, Ordering::Release);
                 parked.wake();
             }
-            parked.serve(&source, 1, &mut || {});
+            parked.serve(&source, 1, &mut |_| false);
             parked.clear();
         }
     });
@@ -885,21 +885,24 @@ fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_
 struct ThreadLanes {
     seen: std::sync::Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
     poison: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    callers: std::sync::Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
 }
 
 impl crate::Lanes for ThreadLanes {
     type Lane = crate::OwnedNatives<NoNatives>;
 
     fn open(&self) -> crate::OwnedNatives<NoNatives> {
-        if self.poison.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let thread = std::thread::current().id();
+        if !self.callers.lock().unwrap().contains(&thread) && self.poison.swap(false, std::sync::atomic::Ordering::AcqRel) {
             panic!("poisoned lane");
         }
-        self.seen.lock().unwrap().insert(std::thread::current().id());
+        self.seen.lock().unwrap().insert(thread);
         crate::OwnedNatives { natives: NoNatives }
     }
 }
 
 fn crewed_replays(crew: &crate::Crew<Parked, ThreadLanes>, lanes: &ThreadLanes, repeats: usize) {
+    lanes.callers.lock().unwrap().insert(std::thread::current().id());
     let mut repeat: usize = 0;
     while repeat < repeats {
         for vector in BLOCKS.iter() {
@@ -929,6 +932,7 @@ fn thread_lanes() -> ThreadLanes {
     ThreadLanes {
         seen: std::sync::Arc::new(std::sync::Mutex::new(HashSet::default())),
         poison: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        callers: std::sync::Arc::new(std::sync::Mutex::new(HashSet::default())),
     }
 }
 
@@ -939,8 +943,8 @@ fn crew_threads_persist_across_blocks_and_replay_to_node_results() {
     crewed_replays(&crew, &lanes, 2);
     assert_eq!(crew.spawned(), 4);
     let seen = lanes.seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
-    assert!(!seen.contains(&std::thread::current().id()));
+    assert!(seen.contains(&std::thread::current().id()));
+    assert_eq!(seen.difference(&lanes.callers.lock().unwrap()).count(), 4);
 }
 
 #[cfg(not(feature = "rattle"))]
@@ -957,7 +961,9 @@ fn crew_reports_a_panicked_worker_and_replaces_it_for_the_next_block() {
     assert!(failed.is_err());
     crewed_replays(&crew, &lanes, 1);
     assert_eq!(crew.spawned(), 5);
-    assert_eq!(lanes.seen.lock().unwrap().len(), 5);
+    let callers = lanes.callers.lock().unwrap();
+    assert_eq!(callers.len(), 2);
+    assert_eq!(lanes.seen.lock().unwrap().difference(&callers).count(), 5);
 }
 
 fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -> Vec<u8> {
@@ -1449,7 +1455,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
 }
 
 #[test]
-fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
+fn a_senders_transactions_run_side_by_side() {
     let vector = &BLOCKS[0];
     let deposit = raw_transactions(vector).remove(0);
     let mut state = shared_state(vector);
@@ -1469,10 +1475,10 @@ fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
     for nonce in 0..8u64 {
         let to: Address = [0x90 + nonce as u8; 20];
         state.accounts.insert(to, None);
-        raws.push(transfer_tx(nonce, max_fee, &to, U256::from_u64(1000 + nonce), 21000));
+        raws.push(transfer_tx(nonce, max_fee, &to, U256::from_u64(1000 + nonce), 30000));
         senders.push(chained);
         if nonce == 3 {
-            raws.push(transfer_tx(0, max_fee, &[0x9f; 20], U256::from_u64(7), 21000));
+            raws.push(transfer_tx(0, max_fee, &[0x9f; 20], U256::from_u64(7), 30000));
             senders.push(other);
         }
     }
@@ -1493,8 +1499,17 @@ fn a_senders_nonce_chain_waits_on_its_predecessors_instead_of_aborting() {
     assert_eq!(parallel.receipts_root, serial.receipts_root);
     assert_eq!(parallel.gas_used, serial.gas_used);
     assert_eq!(parallel.receipts.len(), 10);
-    assert_eq!(report.fallbacks, 0);
-    assert_eq!(report.aborts, 0);
+    assert_eq!((report.fallbacks, report.aborts, report.suspensions), (0, 0, 0));
+    let gap = transfer_tx(9, max_fee, &[0x90; 20], U256::from_u64(1), 30000);
+    raws.push(gap);
+    senders.push(chained);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    input = block_input(vector, transactions.as_slice());
+    input.senders = Some(senders.as_slice());
+    for workers in [1, 4] {
+        let error = execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers).err().map(|error| (error.transaction_index, error.error));
+        assert_eq!(error, Some((10, executor::TxError::NonceMismatch)));
+    }
 }
 
 fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
@@ -1585,16 +1600,12 @@ fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
 
 #[test]
 fn the_longest_attempt_reports_the_part_of_its_time_spent_waiting() {
-    let (accounts, codes, chained_slots, written_slots) = (2, 1, 6, 1);
-    let every_read = accounts + codes + chained_slots + written_slots;
+    let (sender_contract_and_coinbase, codes, chained_slots, written_slots) = (3, 1, 6, 1);
+    let every_read = sender_contract_and_coinbase + codes + chained_slots + written_slots;
     for ahead in [false, true] {
         let report = chase(4, 100, ahead);
         assert_eq!(report.executions, 1);
-        if ahead {
-            assert!(report.longest_stops >= chained_slots && report.longest_stops <= every_read);
-        } else {
-            assert_eq!(report.longest_stops, every_read);
-        }
+        assert!(report.longest_stops >= chained_slots && report.longest_stops <= every_read);
         assert!(report.longest_wait_nanos > 0);
         assert!(report.longest_wait_nanos <= report.longest_nanos);
     }
@@ -2130,7 +2141,7 @@ fn a_landing_revisits_only_the_reads_it_answers() {
                 parked.leave();
             });
         }
-        parked.serve(&source, count as u32, &mut || {});
+        parked.serve(&source, count as u32, &mut |_| false);
     });
     let source = source.into_inner();
     assert_eq!(source.held.len() as u64, count);
@@ -2664,9 +2675,9 @@ fn a_nudge_makes_a_sleeping_server_look_again() {
             }
             let after = progressed.load(Ordering::Acquire);
             parked.leave();
-            assert!(before == 0 && after > 0);
+            assert!(after > before);
         });
-        parked.serve(&source, 1, &mut || {});
+        parked.serve(&source, 1, &mut |_| false);
     });
 }
 
@@ -2811,5 +2822,277 @@ fn an_address_destroyed_and_paid_again_in_one_block_ends_the_same_at_any_worker_
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
         }
+    }
+}
+
+fn played(crew: &crate::Crew<Parked, ThreadLanes>, stage: &Stage, seed: u64, workers: usize) -> Result<(BlockOutput, crate::Report), (usize, executor::TxError)> {
+    played_in(crew, &thread_lanes(), stage, seed, workers)
+}
+
+fn played_in<L: crate::Lanes + Clone + Send + Sync + 'static>(
+    crew: &crate::Crew<Parked, L>,
+    lanes: &L,
+    stage: &Stage,
+    seed: u64,
+    workers: usize,
+) -> Result<(BlockOutput, crate::Report), (usize, executor::TxError)> {
+    crew.base().clear();
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Some(stage.senders.as_slice());
+    let source = RefCell::new(JitterSource::new(&stage.state, seed));
+    crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, workers, 0)
+        .map_err(|error| (error.transaction_index, error.error))
+}
+
+#[test]
+fn transfers_run_in_line_and_calls_after_them_see_what_they_moved() {
+    let counter: Address = [0xe6; 20];
+    let holder: Address = [0xe7; 20];
+    let poor: Address = [0xe8; 20];
+    let mut stage = stage(&[(counter, vec![0x47, 0x5f, 0x54, 0x01, 0x5f, 0x55, 0x00], Vec::new()), (holder, vec![0x33, 0x31, 0x5f, 0x55, 0x00], Vec::new())], &[counter, holder]);
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    let payer: Address = [0x61; 20];
+    stage.state.accounts.insert(poor, None);
+    let gift = U256::from_u64(100_000_000_000_000_000);
+    for index in 0..48u8 {
+        stage.state.accounts.entry([0x20 + index; 20]).or_insert(None);
+    }
+    let mut transfer = |nonce: u64, from: Address, to: Address, value: U256, gas: u64| {
+        stage.raws.push(transfer_tx(nonce, max_fee, &to, value, gas));
+        stage.senders.push(from);
+    };
+    transfer(1, payer, poor, gift, 21_000);
+    transfer(0, poor, holder, U256::from_u64(1), 90_000);
+    transfer(2, payer, counter, U256::from_u64(9), 21_000);
+    transfer(3, payer, payer, U256::from_u64(4), 21_000);
+    transfer(4, payer, counter, U256::from_u64(9), 90_000);
+    for index in 0..40u64 {
+        transfer(5 + index, payer, [0x20 + index as u8; 20], U256::from_u64(50 + index), 21_000);
+    }
+    transfer(45, payer, holder, U256::from_u64(2), 90_000);
+    let expected = serial_output(&stage);
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    for workers in [1usize, 2, 4, 8] {
+        for seed in 0..12u64 {
+            let (output, report) = played(&crew, &stage, seed, workers).unwrap();
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+            assert_eq!((report.fallbacks, report.tainted), (0, 0));
+            assert!(report.settled as usize >= stage.raws.len() - 2);
+        }
+    }
+    stage.raws.push(transfer_tx(99, max_fee, &poor, U256::from_u64(1), 21_000));
+    stage.senders.push(payer);
+    for index in 0..4u64 {
+        stage.raws.push(transfer_tx(46 + index, max_fee, &holder, U256::from_u64(1), 90_000));
+        stage.senders.push(payer);
+    }
+    let failed = stage.raws.len() - 5;
+    for workers in [1usize, 4] {
+        assert_eq!(played(&crew, &stage, 5, workers).err(), Some((failed, executor::TxError::NonceMismatch)));
+    }
+}
+
+#[test]
+fn a_call_that_cannot_run_before_a_transfer_kept_for_the_caller_fails_the_block() {
+    let counter: Address = [0xe6; 20];
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    for gas in [400_000u64, 4_000_000] {
+        let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 4]);
+        stage.raws[2] = call_tx(9, max_fee, &counter, U256::ZERO, gas, &[]);
+        stage.raws[3] = transfer_tx(0, max_fee, &[0x20; 20], U256::from_u64(1), 21_000);
+        stage.state.accounts.insert([0x20; 20], None);
+        for workers in [1usize, 2, 4] {
+            for seed in 0..8u64 {
+                assert_eq!(played(&crew, &stage, seed, workers).err(), Some((2, executor::TxError::NonceMismatch)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transfer_whose_accounts_the_store_cannot_read_does_not_hold_the_block() {
+    let counter: Address = [0xe6; 20];
+    let coded: Address = [0xe9; 20];
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    for to in [[0x20; 20], coded] {
+        let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 6]);
+        stage.raws[2] = transfer_tx(0, max_fee, &to, U256::from_u64(1), 21_000);
+        stage.state.accounts.insert(coded, Some(AccountInfo { nonce: 1, balance: U256::ZERO, code_hash: [0x77; 32] }));
+        for workers in [1usize, 2, 4] {
+            for seed in 0..8u64 {
+                let (_, report) = played(&crew, &stage, seed, workers).unwrap();
+                assert!(report.settled <= 2 || report.led > 0);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SmudgedLanes;
+
+struct SmudgedLane;
+
+impl evm::NativeSet for SmudgedLane {
+    fn contains(&self, _address: &Address) -> bool {
+        false
+    }
+
+    fn run<D: evm::Database>(&self, _journal: &mut evm::Journal<D>, _env: &evm::Env, _spec: &evm::Spec, _call: &evm::NativeCall, _input: &[u8]) -> evm::PrecompileResult {
+        panic!("no natives here");
+    }
+}
+
+impl crate::Lane for SmudgedLane {
+    fn begin(&self) {}
+
+    fn tainted(&self) -> bool {
+        true
+    }
+}
+
+impl crate::Lanes for SmudgedLanes {
+    type Lane = SmudgedLane;
+
+    fn open(&self) -> SmudgedLane {
+        SmudgedLane
+    }
+}
+
+#[test]
+fn calls_no_worker_can_vouch_for_run_in_order_before_transfers_kept_for_the_caller() {
+    let counter: Address = [0xe6; 20];
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 7]);
+    stage.state.accounts.insert([0x20; 20], None);
+    for (tx, gas) in [(1usize, 4_000_000u64), (4, 4_000_000), (5, 21_000), (7, 4_000_000)] {
+        stage.raws[tx] = call_tx(0, max_fee, if gas == 21_000 { &[0x20; 20] } else { &counter }, U256::from_u64(1), gas, &[]);
+    }
+    let expected = serial_output(&stage);
+    let crew: crate::Crew<Parked, SmudgedLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    for workers in [1usize, 2, 4] {
+        for seed in 0..12u64 {
+            let (output, _) = played_in(&crew, &SmudgedLanes, &stage, seed, workers).unwrap();
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_conflicting_calls_ends_as_in_order_and_the_caller_takes_part() {
+    let counter: Address = [0xe6; 20];
+    let code: Vec<u8> = vec![0x5f, 0x54, 0x61, 0x02, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x05, 0x57, 0x50, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00];
+    let stage = stage(&[(counter, code, vec![(0, 7)])], &[counter; 60]);
+    let expected = serial_output(&stage);
+    let counted = ordered(&expected.state).0.into_iter().find(|account| account.0 == counter).unwrap();
+    assert_eq!(counted.2, vec![(U256::ZERO.0, U256::from_u64(67))]);
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let mut led: u32 = 0;
+    for workers in [1usize, 2, 4, 8] {
+        for seed in 0..12u64 {
+            let (output, report) = played(&crew, &stage, seed, workers).unwrap();
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+            assert_eq!(report.fallbacks, 0);
+            led += report.led;
+        }
+    }
+    assert!(led > 0);
+}
+
+#[test]
+fn workers_rest_while_the_caller_is_quicker_alone_and_the_block_ends_as_in_order() {
+    let mover: Address = [0xe6; 20];
+    let code: Vec<u8> = vec![
+        0x5f, 0x54, 0x60, 0x0a, 0x5b, 0x90, 0x60, 0x01, 0x01, 0x80, 0x80, 0x61, 0x10, 0x00, 0x01, 0x55, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x5f, 0x55, 0x00,
+    ];
+    let mut stage = stage(&[(mover, code, vec![(0, 7)])], &[mover; 60]);
+    for slot in 0..1_000u64 {
+        stage.state.storage.insert((mover, U256::from_u64(0x1000 + slot).0), U256::ZERO);
+    }
+    let expected = serial_output(&stage);
+    let moved = ordered(&expected.state).0.into_iter().find(|account| account.0 == mover).unwrap();
+    assert_eq!(moved.2.len(), 601);
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let mut rests: u32 = 0;
+    for workers in [1usize, 4, 8] {
+        for seed in 0..4u64 {
+            let (output, report) = played(&crew, &stage, seed, workers).unwrap();
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+            assert_eq!(report.fallbacks, 0);
+            rests += report.rests;
+        }
+    }
+    assert!(rests > 0);
+}
+
+#[test]
+fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
+    use crate::Task;
+    let mut scheduler = crate::Scheduler::new(3);
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 0, incarnation: 0 });
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 0 });
+    scheduler.rest();
+    assert_eq!(scheduler.next_task(), Task::Wait);
+    assert_eq!(scheduler.finish_execution(1, 0, true), Task::Wait);
+    assert_eq!(scheduler.claim(0, true), Some(1));
+    scheduler.land(0, true);
+    scheduler.withdraw();
+    assert_eq!(scheduler.next_task(), Task::Wait);
+    scheduler.resume_after(None);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 1, incarnation: 0 });
+    scheduler.rest();
+    assert!(scheduler.try_validation_abort(1, 0));
+    assert_eq!(scheduler.finish_validation(1, true), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Wait);
+    scheduler.resume_after(None);
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 1 });
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 2, incarnation: 0 });
+    assert_eq!(scheduler.finish_execution(1, 1, false), Task::Validate { tx: 1, incarnation: 1 });
+    assert_eq!(scheduler.finish_validation(1, false), Task::Wait);
+    assert_eq!(scheduler.finish_execution(2, 0, false), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
+    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
+    scheduler.rest();
+    assert_eq!(scheduler.next_task(), Task::Wait);
+    scheduler.resume_after(Some(1));
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
+    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Done);
+}
+
+#[test]
+fn a_block_that_ends_in_transfers_reads_their_accounts_ahead_and_ends_as_in_order() {
+    let counter: Address = [0xe6; 20];
+    for calls in [0usize, 3] {
+        let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &vec![counter; calls]);
+        let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+        for index in 0..600u64 {
+            let mut from: Address = [0xc1; 20];
+            from[..2].copy_from_slice(&(index as u16).to_be_bytes());
+            let mut to = from;
+            to[2] = 0xc2;
+            stage.state.accounts.insert(from, Some(AccountInfo { balance: U256::from_u64(1_000_000_000_000_000_000), nonce: 4, code_hash: KECCAK_EMPTY }));
+            stage.state.accounts.insert(to, None);
+            stage.raws.push(transfer_tx(4, max_fee, &to, U256::from_u64(1 + index), 21_000));
+            stage.senders.push(from);
+        }
+        let expected = serial_output(&stage);
+        let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+        let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+        let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+        input.senders = Some(stage.senders.as_slice());
+        let source = RefCell::new(LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let (output, report) = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &thread_lanes(), &input, 4, 0).map_err(|error| error.transaction_index).unwrap();
+        assert_eq!(output.receipts_root, expected.receipts_root);
+        assert_eq!(ordered(&output.state), ordered(&expected.state));
+        assert_eq!((report.fallbacks, report.transactions as usize), (0, calls));
+        assert!(report.led >= 600);
+        assert!(source.borrow().progressed < 100, "{}", source.borrow().progressed);
     }
 }

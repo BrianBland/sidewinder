@@ -24,7 +24,7 @@ impl<'a, D: evm::Database, N: evm::NativeSet, S: StateReader + Sync, L: Lanes + 
 
     fn speculate(
         &self,
-        executor: &BlockExecutor<'_, D, N>,
+        executor: &mut BlockExecutor<'_, D, N>,
         transactions: &[&[u8]],
         senders: &[Address],
         stats: &mut SpeculationStats,

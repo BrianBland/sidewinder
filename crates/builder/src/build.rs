@@ -70,7 +70,7 @@ pub trait Speculator<D, N> {
     fn budget(&self, gas_remaining: u64) -> u64;
     fn speculate(
         &self,
-        executor: &BlockExecutor<'_, D, N>,
+        executor: &mut BlockExecutor<'_, D, N>,
         transactions: &[&[u8]],
         senders: &[Address],
         stats: &mut SpeculationStats,
@@ -78,7 +78,7 @@ pub trait Speculator<D, N> {
 
     fn speculate_known(
         &self,
-        executor: &BlockExecutor<'_, D, N>,
+        executor: &mut BlockExecutor<'_, D, N>,
         transactions: &[&[u8]],
         senders: &[Address],
         known: Vec<Option<Speculation>>,
@@ -107,7 +107,7 @@ impl<D, N> Speculator<D, N> for NoSpeculation {
 
     fn speculate(
         &self,
-        _executor: &BlockExecutor<'_, D, N>,
+        _executor: &mut BlockExecutor<'_, D, N>,
         _transactions: &[&[u8]],
         _senders: &[Address],
         _stats: &mut SpeculationStats,
@@ -355,6 +355,10 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
     stats.considered = counters.considered;
 }
 
+
+fn worth_speculating(pool: &Pool, plan: Vec<u32>) -> Vec<u32> {
+    plan.into_iter().filter(|id| pool.candidate(*id).gas_limit > MIN_TRANSACTION_GAS).collect()
+}
 
 struct FillParams<'c> {
     context: &'c ScanContext,
@@ -686,7 +690,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
     let mut speculation_of: Vec<u32> = Vec::new();
     let budget = if use_pool { speculator.budget(gas_limit.saturating_sub(block_executor.gas_used())) } else { 0 };
     if budget != 0 {
-        let plan = pool.plan(&context, budget);
+        let plan = worth_speculating(pool, pool.plan(&context, budget));
         if plan.len() != 0 {
             let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
             let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
@@ -700,7 +704,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
             }
             stats.speculation.planned = plan.len() as u32;
             speculations =
-                speculator.speculate(&block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
+                speculator.speculate(&mut block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
         }
         stats.stages.speculate = clock.nanos() - exec_started;
     }
@@ -961,7 +965,10 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
     let mut speculation_of: Vec<u32> = Vec::new();
     let budget = speculator.budget(gas_limit.saturating_sub(block_executor.gas_used()));
     if budget != 0 {
-        let plan = pool.plan(&context, budget);
+        let mut plan = pool.plan(&context, budget);
+        if inclusion != Inclusion::Covered {
+            plan = worth_speculating(pool, plan);
+        }
         if plan.len() != 0 {
             let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
             let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
@@ -974,7 +981,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
                 at += 1;
             }
             stats.speculation.planned = plan.len() as u32;
-            speculations = speculator.speculate(&block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
+            speculations = speculator.speculate(&mut block_executor, raws.as_slice(), senders.as_slice(), &mut stats.speculation);
         }
         stats.stages.speculate = clock.nanos() - started;
     }

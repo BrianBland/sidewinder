@@ -267,6 +267,36 @@ fn open_fields<'a>(raw: &'a [u8], at: usize) -> Result<Reader<'a>, Error> {
     Ok(fields)
 }
 
+pub fn nonce_of(raw: &[u8]) -> Option<u64> {
+    let typed = *raw.first()? < 0x80;
+    if typed && raw[0] == DEPOSIT_TX_TYPE {
+        return None;
+    }
+    let mut fields = open_fields(raw, typed as usize).ok()?;
+    if typed {
+        fields.u64().ok()?;
+    }
+    fields.u64().ok()
+}
+
+pub fn gas_limit_of(raw: &[u8]) -> Option<u64> {
+    let prices = match *raw.first()? {
+        0xc0..=0xff | 1 => 1,
+        2 | 4 => 2,
+        _ => return None,
+    };
+    let typed = raw[0] < 0x80;
+    let mut fields = open_fields(raw, typed as usize).ok()?;
+    if typed {
+        fields.u64().ok()?;
+    }
+    fields.u64().ok()?;
+    for _ in 0..prices {
+        fields.word().ok()?;
+    }
+    fields.u64().ok()
+}
+
 fn decode_legacy<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error> {
     let mut fields = open_fields(raw, 0)?;
     let mut tx = blank(raw, TxType::Legacy);

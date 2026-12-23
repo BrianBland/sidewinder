@@ -8,7 +8,8 @@ BlockExecutor (serial journal over D)
   pre-block system calls, leading deposits (serial prefix)
   overlay = capture_writes(journal)            -> MV version 0
 sched::speculate_all (N workers, Block-STM)    -> Vec<Option<Speculation>>, Report
-commit loop, tx order:
+  meanwhile the caller settles in order: a finished speculation is committed, a conflicting one is executed again directly
+commit loop, tx order, for what is left:
   BlockExecutor::commit(speculation)            validate reads by value against the serial journal, apply writes, credit fees
   else BlockExecutor::execute(raw)              serial fallback, always correct
 finish()                                        receipts root over leaves hashed at each commit, StateDiff from the serial journal
@@ -27,29 +28,50 @@ A deletion shadows the account and all its storage. Recreating the account retai
 - `executor::speculate(machine, context, natives, db, raw, sender) -> (Speculation, db)`: fresh `Journal` per tx, block gas and DA remainders set to the block limit, fees deferred. `Speculation { sender, result, fees, type_byte, gas_limit, reads: evm::ReadSet, writes: Vec<AccountWrite>, codes }`.
 - `AccountWrite { address, balance: Option, nonce: Option, code: Option<hash>, cleared, storage }`: per field, present only where the settled value differs from the value loaded. `cleared` is the journal's `storage_cleared` (created or destroyed in the tx).
 - `BlockExecutor::commit(speculation) -> bool`: refuses on tx error, block gas remainder, DA remainder or any stale read; otherwise applies writes through the journal API (`mark_created` for created accounts, field setters, `sstore`), credits fees, `end_tx`, pushes the receipt. `overlay` snapshots the journal as writes; `context()` and `base()` expose what workers share.
+- A plain transfer takes a short path (`executor/lane.rs`), wherever `execute` or `execute_trailed` gets a known sender: exactly 21,000 gas, no data, a value, two different accounts without code, not a precompile or native. `types::transfer_of` reads it without building a `Transaction`; anything it does not recognise goes to the decoder. The L1 fee factor and the operator fee are worked out once per block (`l1fee::Tariff`), FastLZ runs once instead of twice, and no frame, undo log or warmth is needed, because nothing can fail after the checks. What the four fee collectors are owed is summed up and credited before anything else touches the journal; until then their balances are only too low, so a transfer they could not pay for goes the long way and gets the exact answer. Every other case, and every refusal, is left to `execute_with_fees`. The test `transfers_in_the_short_lane_end_as_in_the_general_path` runs both on random transfers and compares errors, published changes, receipts and state.
 - `account_read_holds(seen, now, fields)`: masked comparison of balance, nonce and code hash with absent == empty; an existing-but-empty account must match exactly.
 
 ## MV memory (`versions.rs`, `memory.rs`, `shared.rs`)
 - Version index: 0 = overlay, tx position + 1 otherwise. A reader at version v sees entries with tx < v.
 - `Versions`: sorted `Vec<Entry { tx, round, estimate, value: U256 }>`, binary search, one per location.
-- Locations: `Balance(a)`, `Credit(a)`, `Nonce(a)`, `Code(a)`, `Cleared(a)`, `Slot(a, key)`. Account fields live in one `AccountCell` per address, slots in a map keyed by (address, key). 64 shards by address bytes, one `Mutex<Shard>` each; an account and its slots share a shard.
+- Locations: `Balance(a)`, `Credit(a)`, `Nonce(a)`, `Code(a)`, `Cleared(a)`, `Slot(a, key)`. Account fields live in one `AccountCell` per address (64 shards by address), slots in a map keyed by (address, key) (256 shards by a keyed hash of both, so the slots of one busy contract do not share a lock). Each shard is an `RwLock`; readers do not exclude each other. An account and its slots are recorded one after the other, not in one step: a reader that sees half of a write fails its validation, like any reader that came too early.
+- `Written`: a bitmap of 65,536 bits, set by a keyed hash before a location's first entry is recorded. A read of a location whose bit is clear takes no lock at all.
+- `Ground`: each worker keeps the pre-block accounts and slots it has read. They do not change during the block, so a repeated read, a validation or a second run asks no shared structure for them.
 - Balance = latest absolute entry below v (else base) + sum of `Credit` entries from that entry's tx up to v. Fee vault and coinbase credits are `Credit` entries: they commute, and a tx that really reads such a balance is validated by value like any other read.
 - Slot = latest slot entry below v, unless a later `Cleared` entry of the account shadows it (then zero). `Cleared` lookups are skipped while a global counter of cleared writes is zero.
 - Account resolution composes fields over the base account; all fields empty after composition means absent.
+- A sender's nonce is foretold: before any worker starts, `Board::new` writes the nonce of each sender's next transaction as the `Nonce` entry of the one before it (`types::nonce_of` reads it from the encoded transaction). The sender's balance is a floor and a credit already, so transactions of one sender run side by side. The entry is replaced when its transaction executes, stays certain through aborts and early rounds, and the commit checks every read as always, so a foretelling that is wrong (an authorization that raises the nonce again) costs a serial execution. A transaction whose follower's nonce cannot be read, or whose sender is unknown, still holds its follower back.
 - New code is kept by hash in a side list; each worker builds its own `Rc<Bytecode>`.
 - `record` replaces a tx's entries and reports whether any location is new; `sweep` drops entries of older rounds; `mark` turns a tx's entries into estimates.
 
 ## Scheduler (`scheduler.rs`, pure, one lock)
-Block-STM: `execution_index`, `validation_index`, `active`, per-tx `Status { Ready, Executing, Executed, Aborting, Suspended }`, incarnation, dependents.
-- `next_task`: validation first while `validation_index < execution_index`, else execution; `Done` iff both indices are past the end and `active == 0`.
+Block-STM: `execution_index`, `validation_index`, `active`, `kept`, per-tx `Status { Ready, Executing, Executed, Aborting, Suspended, Settled, Kept }`, incarnation, dependents.
+- `next_task`: validation first while `validation_index < execution_index`, else execution; `Done` iff both indices are past the end, `active == 0` and no kept transaction is left.
 - `finish_execution(tx, wrote_new_location)`: resumes dependents (incarnation + 1, lowers `execution_index`); lowers `validation_index` to tx on a new location, else hands back the validation of tx.
 - `try_validation_abort` / `finish_validation`: one validator wins the abort, the tx's entries become estimates, `validation_index` drops to tx + 1, the tx is re-executed.
-- `add_dependency(tx, blocker)`: false if the blocker has already executed (the caller retries at once).
+- `add_dependency(tx, incarnation, blocker)`: false if the blocker has already executed (the caller retries at once).
+- `claim(tx, race)`: the caller takes over a transaction. With `race` it takes one that a worker is running: the incarnation goes up, and the worker finds at its next step (`owns`) that it lost the transaction and drops its result. Every write to multi-version memory by a worker is made under the lock of the transaction's slot and after that check, so an overtaken worker cannot overwrite the settled entries. `land` settles the transaction, `give_back` returns it unexecuted.
 - Invariants: a Ready tx is at or above `execution_index` or has been handed out; a Suspended tx has an unexecuted blocker below it; estimates exist only for txs that are not Executed.
+
+## The caller takes part (`engine.rs` `settle_next`, `block.rs` `Front`)
+The thread that calls `execute_block_crewed` owns the serial journal and the store. Between IO it settles transactions in order, so the commit runs beside the workers and not after them. For the next transaction in line:
+1. A finished speculation whose reads hold by value is committed.
+2. If it does not hold, or an earlier run was suspended or is being repeated, the caller executes the transaction itself, directly on the serial journal. Its reads are in memory, because the earlier run asked for them. The journal keeps a trail of what the transaction changed (`Journal::set_trailing`, `trail_changes`), and the trail is published to multi-version memory for the workers. So a chain of conflicting transactions advances at the pace of serial execution, whatever the workers do.
+3. If no worker has started it, the caller runs it as a speculation over a reader that never blocks (`Glance`). A read that is not in memory is posted, and the transaction goes back to the workers.
+4. If a worker is on its first run, the caller waits: it cannot know that the reads are in memory.
+5. The workers rest while the caller is quicker alone (`solo.rs`). In a chain where each call needs what the one before wrote, every speculation is wasted, and the workers slow the caller down through the shared caches. The caller measures legs of four transactions: the time its own and the workers' accepted runs took, divided by the time that passed. This gain is smoothed (half old, half new), kept from block to block, and measured only once the workers have finished four runs, because the time they need to wake up says nothing. Below 1.25 `Scheduler::rest` hands out no more work and the caller runs the next 8 transactions alone. If that was quicker per gas than the leg before, the next rest is four times as long, up to 1,024; if not, the next one needs twice as many poor legs first. While alone, the caller keeps what its transactions changed to itself, and publishes it in one go when the workers wake (`Board::wake`), or not at all if the block is over. A rest also ends as soon as the caller cannot go on.
+
+2 and 3 are limited to transactions of at most 3M gas, and happen only while no read is outstanding, so IO is served in time. A larger one the caller runs itself only when nothing is left for the workers to do (`Scheduler::stalled`).
+
+Plain transfers (gas limit 21,000, sender known) never go to a worker: the work of a speculation and its commit is more than the transfer. The scheduler marks them `Kept`. The caller executes them on the serial journal when their turn comes and both accounts are in memory; a missing account is requested together with those of the next 128 transfers. What they change is published if a later transaction can read it. The transfers at the end of a block are not given to the scheduler at all: they run in the commit loop, with the same lookahead. A block of nothing but transfers therefore runs serially.
+
+An invalid transaction at the head halts the scheduler; the workers finish what they are running, and the commit loop reports it.
+
+A kept transaction makes workers wait for the caller, so the caller must never wait for them without one of them having something to do. Two rules keep it so. A worker that finds nothing to do while nobody else runs anything wakes the caller, which then executes the next transaction whatever its size. And the caller announces that it is going to sleep before it looks at the board for the last time, so a result either is seen by that look or finds the announcement and wakes it.
 
 ## Engine (`engine.rs`)
 - Workers: `std::thread::scope`, the caller is worker 0, at most one worker per tx. Each has a `Machine`, a `View` (`evm::Database` over MV memory + `StateReader`, own bytecode cache) and a `Lane` (natives plus a taint probe).
-- Execute: before a re-execution the previous read set is probed for estimates; a hit suspends the tx on the blocker without running it. An estimate met during execution on an observed field or any slot discards the result and suspends (or retries if the blocker has finished).
+- Execute: before a re-execution the previous read set is probed for estimates; a hit suspends the tx on the blocker without running it. An estimate met during execution on an observed field or any slot suspends the transaction (or retries if the blocker has finished); its read set is kept for that probe, so a resumed transaction does not run again only to find the next estimate.
 - Validate: re-resolve every read at the tx's version; an estimate or a different value aborts.
 - Taint: a lane that reports taint, or any read the base could not answer, drops the speculation, and the commit loop executes that tx serially. Lock order: tx slot, then shard or scheduler.
 - `StateReader { account, storage, code, block_hash }` returns `None` for state the base does not hold. `ReaderDb` adapts it to `evm::Database` for the serial journal. `SharedNatives` shares one `NativeSet` across lanes.
@@ -78,7 +100,7 @@ Block-STM: `execution_index`, `validation_index`, `active`, per-tx `Status { Rea
 - The views answer `has_storage` false: EIP-7610 collision checks are off on Base. With that spec flag on, the parallel path needs a per-account nonzero-slot index.
 - A slot loaded before the same tx creates the account keeps its loaded value (as in the journal).
 - Value transfers into one hot account conflict (balance read-modify-write inside the interpreter). A blind-increment `add_balance` in the journal would turn them into credits.
-- Threads are spawned per block. No pinning, no spinning, a condvar `notify_all` on every scheduler step.
+- No pinning. A worker without a task sleeps on a condvar. A step that creates work wakes one sleeper, and a worker that takes a task while there are more wakes the next.
 
 ## Measured
 rustc release stand-in. The host was shared and overloaded for every run, so parallel wall times are pessimistic and noisy. Per-block best-of-K.
@@ -105,13 +127,22 @@ Builder, `tools/poolsim/run.py --from 71989000 --to 71989040 --all-visible --loo
 | 1 worker | 37.4 / 141.7 | 39.9 / 156.5 | 17.2 | 146 | 0.55 | 0 |
 | 8 workers | 106.5 / 469.8 | 108.2 / 501.5 | 38.8 | 146 | 0.55 | 0.197 |
 
-The builder path is correct and currently slower than serial. With one worker the speculate-then-commit path costs 1.3x serial. With eight, on an overloaded host, the speculate stage alone took longer than the whole serial build; candidates from ten blocks contain long same-sender nonce chains, which run as abort chains with a condvar wake per step. 100% fill was not measured.
+The builder path is correct and currently slower than serial. With one worker the speculate-then-commit path costs 1.3x serial. With eight, on an overloaded host, the speculate stage alone took longer than the whole serial build; candidates from ten blocks contain long same-sender nonce chains, which ran as abort chains with a condvar wake per step (before nonces were foretold; not measured again since). 100% fill was not measured.
+
+In memory, no IO, interpreter and rustc release build, best of 200 runs (transfers: of 16), 8 workers and the caller, on a busy host (microseconds):
+
+| block | serial | parallel |
+|---|---|---|
+| 19,000 transfers from 1,000 senders | 13,531 | 15,528 |
+| 100 calls of 20 us each, 100 senders | 1,842 | 317 |
+| the same calls, one sender | 1,842 | 338 |
+| 100 calls of 20 us that all add to one slot | 1,853 | 1,941 |
+| 100 calls of 5 us, each reading 130 slots that the call before chose | 481 | 783 |
 
 ## Open
-1. Wake latency: every scheduler step does `notify_all`. Spin-then-futex, wake-one, and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.
+1. Wake latency: spin-then-futex and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.
 2. Persistent pinned worker pool, NUMA-local.
 3. MV memory layout: per-location version arrays in a `HugeArena`, cache-line aligned, locations pre-hashed once with `keyed`, batched AVX-512 compares for read-set validation. Not started. Measure shard-lock and HashMap cost on a quiet host first.
-4. Same-sender nonce chains in the builder plan: execute a chain as one lane.
-5. The speculation budget is static (sum of gas limits); at 200%, 45% of included txs were not planned.
-6. Sender recovery runs inside the workers; move it to ingest.
+4. The speculation budget is static (sum of gas limits); at 200%, 45% of included txs were not planned.
+5. Sender recovery runs inside the workers; move it to ingest.
 7. Re-measure everything on an idle host, with 100% fill in particular.

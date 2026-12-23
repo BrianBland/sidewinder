@@ -41,6 +41,7 @@ pub trait StateReader {
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
     fn leave(&self) {}
+    fn executed(&self) {}
     fn expired(&self) -> bool {
         false
     }
@@ -85,6 +86,9 @@ pub trait StateReader {
         None
     }
     fn foreseen(&self, _vision: &Vision) {}
+    fn hint(&self, _address: &Address) -> bool {
+        false
+    }
 }
 
 pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode>>) {
@@ -248,6 +252,10 @@ pub struct ReaderDb<'a, S> {
 impl<'a, S: StateReader> ReaderDb<'a, S> {
     pub fn new(base: &'a S) -> ReaderDb<'a, S> {
         ReaderDb { base, codes: HashMap::default(), empty: Rc::new(Bytecode::empty()), missing: 0 }
+    }
+
+    pub fn publish(&self) {
+        publish_codes(self.base, &self.codes);
     }
 }
 

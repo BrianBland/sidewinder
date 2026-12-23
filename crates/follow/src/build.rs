@@ -31,7 +31,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Clone + Send 
 
     fn speculate(
         &self,
-        executor: &BlockExecutor<'_, D, M>,
+        executor: &mut BlockExecutor<'_, D, M>,
         transactions: &[&[u8]],
         senders: &[Address],
         stats: &mut SpeculationStats,
@@ -41,7 +41,7 @@ impl<'a, D: evm::Database, M: NativeSet, S: Source, N: NativeSet + Clone + Send 
 
     fn speculate_known(
         &self,
-        executor: &BlockExecutor<'_, D, M>,
+        executor: &mut BlockExecutor<'_, D, M>,
         transactions: &[&[u8]],
         senders: &[Address],
         known: Vec<Option<Speculation>>,

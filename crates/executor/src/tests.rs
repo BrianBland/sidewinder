@@ -452,3 +452,170 @@ fn rlp_list(fields: &[&[u8]]) -> Vec<u8> {
     out.extend_from_slice(payload.as_slice());
     out
 }
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (self.0 >> 33) % bound
+    }
+}
+
+fn rlp_number(out: &mut Vec<u8>, value: u128) {
+    let bytes = value.to_be_bytes();
+    let bytes = &bytes[(value.leading_zeros() / 8) as usize..];
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        out.push(bytes[0]);
+    } else {
+        out.push(0x80 + bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+}
+
+struct Sent {
+    kind: u8,
+    chain: u64,
+    nonce: u64,
+    tip: u128,
+    cap: u128,
+    gas: u64,
+    to: Address,
+    value: u128,
+    data: bool,
+}
+
+fn body_of(sent: &Sent) -> Vec<u8> {
+    let mut fields: Vec<u8> = Vec::new();
+    if sent.kind != 0 {
+        rlp_number(&mut fields, sent.chain as u128);
+    }
+    rlp_number(&mut fields, sent.nonce as u128);
+    if sent.kind == 2 {
+        rlp_number(&mut fields, sent.tip);
+    }
+    rlp_number(&mut fields, sent.cap);
+    rlp_number(&mut fields, sent.gas as u128);
+    fields.push(0x94);
+    fields.extend_from_slice(&sent.to);
+    rlp_number(&mut fields, sent.value);
+    fields.push(if sent.data { 7 } else { 0x80 });
+    if sent.kind == 0 {
+        rlp_number(&mut fields, if sent.nonce % 5 == 0 { 27 } else { 35 + 2 * sent.chain as u128 + (sent.nonce & 1) as u128 });
+    } else {
+        fields.extend_from_slice(&[0xc0, if sent.nonce & 1 == 0 { 0x80 } else { 1 }]);
+    }
+    for seed in [0x51u8, 0x17] {
+        fields.push(0xa0);
+        fields.extend_from_slice(&keccak::keccak256(&[seed, sent.nonce as u8, sent.to[19]])[..]);
+        let first = fields.len() - 32;
+        fields[first] |= 1;
+    }
+    let mut out: Vec<u8> = if sent.kind == 0 { Vec::new() } else { vec![sent.kind] };
+    out.extend_from_slice(&[0xf8, fields.len() as u8]);
+    out.extend_from_slice(&fields);
+    out
+}
+
+fn sorted(mut writes: Vec<crate::AccountWrite>) -> Vec<crate::AccountWrite> {
+    writes.sort_by_key(|write| write.address);
+    writes
+}
+
+fn town(vector: &BlockVector, coinbase: Address, dice: &mut Dice) -> (Vec<Address>, InMemoryDb) {
+    let mut db = prestate(vector);
+    let mut people: Vec<Address> = (0..14u8).map(|index| [0x90 + index; 20]).collect();
+    for (index, person) in people.iter().enumerate().take(10) {
+        let wealth = if index < 6 { 1u128 << 90 } else { dice.below(1 << 50) as u128 };
+        db.set_account(person, U256::from_u128(wealth), dice.below(3) * 200);
+    }
+    db.set_account(&people[10], U256::ZERO, 0);
+    let _ = db.set_code(&people[4], &[0x60, 0, 0x60, 0, 0xfd]);
+    let mut pointer = vec![0xef, 1, 0];
+    pointer.extend_from_slice(&people[4]);
+    let _ = db.set_code(&people[5], &pointer);
+    let mut low = [0u8; 20];
+    low[19] = 2;
+    people.extend_from_slice(&[low, coinbase, chainspec::L1_FEE_VAULT, chainspec::BASE_FEE_VAULT, chainspec::OPERATOR_FEE_VAULT]);
+    for vault in &people[15..] {
+        db.set_account(vault, U256::from_u64(1 << 60), 0);
+    }
+    (people, db)
+}
+
+#[test]
+fn transfers_in_the_short_lane_end_as_in_the_general_path() {
+    let mut dice = Dice(0x7a5f);
+    let mut short = 0usize;
+    let mut refused = 0usize;
+    for vector in BLOCKS.iter().cycle().take(BLOCKS.len().max(8)) {
+        let raws = raw_transactions(vector);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let input = block_input(vector, &transactions);
+        let info = crate::l1_info_from_first_transaction(&transactions);
+        let first = dice.0;
+        let (people, db) = town(vector, input.coinbase, &mut dice);
+        let (_, twin) = town(vector, input.coinbase, &mut Dice(first));
+        let natives = NoNatives;
+        let mut nonces: std::collections::BTreeMap<Address, u64> = people.iter().map(|person| (*person, db.account_info(person).map_or(0, |info| info.nonce))).collect();
+        let mut quick = BlockExecutor::new(&chainspec::BASE_MAINNET, db, &natives, &input, info).ok().unwrap();
+        let mut plain = BlockExecutor::new(&chainspec::BASE_MAINNET, twin, &natives, &input, info).ok().unwrap();
+        let base_fee = input.base_fee.low_u128();
+        for _ in 0..500 {
+            let callers = if dice.below(9) == 0 { 19 } else { 8 };
+            let targets = if dice.below(4) == 0 { 19 } else { 13 };
+            let sender = people[dice.below(callers) as usize];
+            let odd = |dice: &mut Dice| dice.below(40) == 0;
+            let cap = if odd(&mut dice) { base_fee / 2 } else { base_fee + dice.below(1 << 24) as u128 };
+            let sent = Sent {
+                kind: dice.below(3) as u8,
+                chain: if odd(&mut dice) { 1 } else { 8453 },
+                nonce: nonces[&sender] + odd(&mut dice) as u64,
+                tip: if odd(&mut dice) { cap + 1 } else { dice.below(1 << 22).min(cap as u64) as u128 },
+                cap,
+                gas: if odd(&mut dice) { 20_999 + dice.below(9000) } else { 21_000 },
+                to: people[dice.below(targets) as usize],
+                value: if odd(&mut dice) { 0 } else { (dice.below(1 << 30) as u128) << dice.below(24) },
+                data: odd(&mut dice),
+            };
+            let raw = body_of(&sent);
+            let before = quick.trips();
+            if dice.below(2) == 0 {
+                let ours = quick.execute_trailed(&raw, Some(&sender));
+                let theirs = plain.perform_trailed(&raw, Some(&sender));
+                match (ours, theirs) {
+                    (Ok(ours), Ok(theirs)) => {
+                        assert_eq!((&ours.writes, &ours.credits), (&theirs.writes, &theirs.credits));
+                        *nonces.get_mut(&sender).unwrap() += 1;
+                    }
+                    (Err(ours), Err(theirs)) => {
+                        assert_eq!(ours, theirs);
+                        refused += 1;
+                    }
+                    _ => panic!("one path refused what the other took"),
+                }
+            } else {
+                let ours = quick.execute(&raw, Some(&sender));
+                assert_eq!(ours, plain.perform(&raw, Some(&sender), None));
+                *nonces.get_mut(&sender).unwrap() += ours.is_ok() as u64;
+                refused += ours.is_err() as usize;
+            }
+            short += (quick.trips() > before) as usize;
+            assert_eq!((quick.gas_used(), quick.da_footprint_used()), (plain.gas_used(), plain.da_footprint_used()));
+            if dice.below(60) == 0 {
+                let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+                assert_eq!(sorted(quick.overlay(&mut ours)), sorted(plain.overlay(&mut theirs)));
+            }
+        }
+        let ((mut ours, _), (mut theirs, _)) = (quick.finish(), plain.finish());
+        assert_eq!((ours.receipts_root, ours.gas_used, ours.blob_gas_used, ours.logs_bloom), (theirs.receipts_root, theirs.gas_used, theirs.blob_gas_used, theirs.logs_bloom));
+        ours.state.accounts.sort_by_key(|account| account.address);
+        theirs.state.accounts.sort_by_key(|account| account.address);
+        assert_eq!(ours.state.accounts.len(), theirs.state.accounts.len());
+        for (left, right) in ours.state.accounts.iter().zip(theirs.state.accounts.iter()) {
+            assert_eq!((left.address, left.info, &left.storage, left.storage_wiped), (right.address, right.info, &right.storage, right.storage_wiped));
+        }
+        assert_eq!(ours.state.destroyed, theirs.state.destroyed);
+    }
+    assert!(short > 1500 && refused > 200, "{} {}", short, refused);
+}

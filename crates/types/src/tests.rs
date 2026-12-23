@@ -290,6 +290,8 @@ fn expected_type(type_byte: u8) -> TxType {
 fn check_transaction(case: &TxCase, base_fee: U256) {
     let raw_bytes = unhex(case.raw);
     let raw = raw_bytes.as_slice();
+    assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
+    assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
     let tx = match crate::decode(raw) {
         Ok(tx) => tx,
         Err(_) => {
@@ -562,6 +564,8 @@ fn synthetic_transactions_decode_and_hash() {
         let case = &SYNTHETIC[i];
         let raw_bytes = unhex(case.raw);
         let raw = raw_bytes.as_slice();
+        assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
+        assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
         match crate::decode(raw) {
             Err(_) => {
                 assert!(false);
@@ -808,4 +812,52 @@ fn batched_bloom_equals_member_by_member() {
     let mut one = [0u8; 256];
     crate::bloom_add(&mut one, members[0]);
     assert!(single == one && single != [0u8; 256]);
+}
+
+fn transfer_agrees(raw: &[u8]) -> bool {
+    let Some(short) = crate::transfer_of(raw) else {
+        return false;
+    };
+    let tx = crate::decode(raw).unwrap();
+    assert_eq!((tx.tx_type.type_byte(), tx.chain_id, tx.nonce, tx.gas_limit, tx.to), (short.type_byte, short.chain_id, short.nonce, short.gas_limit, Some(short.to)));
+    assert_eq!((tx.max_fee_per_gas, tx.max_priority_fee_per_gas, tx.value), (U256::from_u128(short.max_fee), U256::from_u128(short.max_tip), U256::from_u128(short.value)));
+    assert_eq!((tx.input().len(), tx.access_list_addresses), (0, 0));
+    true
+}
+
+#[test]
+fn the_short_way_to_read_a_transfer_agrees_with_the_decoder_after_any_changed_byte() {
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let texts = BLOCKS.iter().flat_map(|block| block.transactions.iter().map(|case| case.raw)).chain(SYNTHETIC.iter().map(|case| case.raw));
+    for text in texts {
+        let raw = unhex(text);
+        let plain = crate::decode(&raw).is_ok_and(|tx| matches!(tx.tx_type, TxType::Legacy | TxType::Eip2930 | TxType::Eip1559) && tx.to.is_some() && tx.input().is_empty() && tx.access_list_addresses == 0);
+        assert!(plain || !transfer_agrees(&raw));
+        if plain && transfer_agrees(&raw) {
+            bodies.push(raw);
+        }
+    }
+    let kinds: Vec<u8> = [0xf8, 1, 2].into_iter().filter(|kind| bodies.iter().any(|raw| raw[0] == *kind)).collect();
+    assert!(kinds.len() >= 2, "{:?}", kinds);
+    let mut short = vec![0x02, 0xe4, 0x82, 0x21, 0x05, 0x05, 0x80, 0x82, 0x03, 0xe8, 0x82, 0x52, 0x08, 0x94];
+    short.extend_from_slice(&[0x77; 20]);
+    short.extend_from_slice(&[0x82, 0x03, 0xe9, 0x80, 0xc0, 0x80, 0x01, 0x01]);
+    short[1] = 0xc0 + short.len() as u8 - 2;
+    assert!(transfer_agrees(&short));
+    bodies.insert(0, short);
+    let mut still = 0usize;
+    for raw in bodies.iter().take(24) {
+        for at in 0..raw.len() {
+            for byte in 0..=255u8 {
+                let mut changed = raw.clone();
+                changed[at] = byte;
+                still += transfer_agrees(&changed) as usize;
+            }
+            assert!(!transfer_agrees(&raw[..at]));
+        }
+        let mut longer = raw.clone();
+        longer.push(0);
+        assert!(!transfer_agrees(&longer));
+    }
+    assert!(still > 1000);
 }

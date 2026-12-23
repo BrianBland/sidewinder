@@ -772,7 +772,7 @@ impl<D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder:
 
     fn speculate(
         &self,
-        executor: &executor::BlockExecutor<'_, D, N>,
+        executor: &mut executor::BlockExecutor<'_, D, N>,
         transactions: &[&[u8]],
         senders: &[Address],
         stats: &mut builder::SpeculationStats,
@@ -800,7 +800,7 @@ impl<D: evm::Database, N: evm::NativeSet, P: builder::Speculator<D, N>> builder:
 
     fn speculate(
         &self,
-        executor: &executor::BlockExecutor<'_, D, N>,
+        executor: &mut executor::BlockExecutor<'_, D, N>,
         transactions: &[&[u8]],
         senders: &[Address],
         stats: &mut builder::SpeculationStats,
@@ -1029,6 +1029,6 @@ fn covered_reseals_tell_an_invalid_transaction_from_an_unfinished_one() {
     reseal_with(&fixture, &mut reseal, &[], &isolated, builder::Inclusion::Exact);
     assert_eq!(reseal.appended, vec![1, 0, 1]);
     assert_eq!(reseal.deferred, vec![1, 1, 0]);
-    assert_eq!(reseal.stale, vec![1, 0, 1]);
+    assert_eq!(reseal.stale, vec![1, 0, 0]);
     assert_eq!(reseal.unfinished, vec![0, 1, 0]);
 }

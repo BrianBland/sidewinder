@@ -6,6 +6,7 @@ mod memory;
 mod park;
 mod scheduler;
 mod shared;
+mod solo;
 mod state;
 mod versions;
 
@@ -20,8 +21,9 @@ pub use block::{execute_block, execute_block_crewed, execute_block_served, seria
 pub use crew::Crew;
 pub use engine::{speculate_all, speculate_served, Report, Serve, Settler, Unserved};
 pub use park::{AheadStats, Fetch, Lens, ParkStats, Sight, Parked, Server, Settled, Source, Warm};
-pub use memory::{compose, AccountView, Location, Shard, SlotView};
+pub use memory::{compose, AccountShard, AccountView, Location, SlotShard, SlotView};
 pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
+pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
 pub use versions::{Entry, Versions};

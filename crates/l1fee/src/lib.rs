@@ -8,6 +8,8 @@ mod tests;
 mod vectors;
 
 pub use crate::fee::DEPOSIT_TX_TYPE;
+pub use crate::fee::Tariff;
+pub use crate::fee::Toll;
 pub use crate::fee::L1_COST_FASTLZ_COEF;
 pub use crate::fee::L1_COST_INTERCEPT;
 pub use crate::fee::MIN_TX_SIZE_SCALED;

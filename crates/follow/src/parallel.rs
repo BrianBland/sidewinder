@@ -38,7 +38,6 @@ pub struct CoilSource<'a> {
     pub inflight_nanos: u64,
     pub polled_nanos: u64,
     pub missed: Vec<(Address, u8)>,
-    pub fetch_nanos: u64,
     waiting: keyed::HashSet<(Address, [u64; 4], bool)>,
     last_poll: u64,
     roots: Option<&'a mut rootd::RootState>,
@@ -58,7 +57,7 @@ pub const MISS_SLOT_ZERO: u8 = 3;
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
         let landings = store.landings();
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), fetch_nanos: 0, waiting: keyed::HashSet::default(), last_poll: 0, roots: None, touched: Vec::new(), hinted: 0, landings }
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), waiting: keyed::HashSet::default(), last_poll: 0, roots: None, touched: Vec::new(), hinted: 0, landings }
     }
 
     pub fn with_hints(mut self, roots: &'a mut rootd::RootState) -> CoilSource<'a> {
@@ -125,9 +124,7 @@ fn info_of(value: &coil::AccountValue) -> AccountInfo {
 impl<'a> Source for CoilSource<'a> {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
         self.account_reads += 1;
-        let began = sys::time::monotonic_nanos();
         let poked = self.store.poke_account(address);
-        self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match poked {
             Ok(Some(Some(value))) => {
                 if self.waiting.remove(&(*address, [0u64; 4], false)) {
@@ -155,9 +152,7 @@ impl<'a> Source for CoilSource<'a> {
 
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
         self.storage_reads += 1;
-        let began = sys::time::monotonic_nanos();
         let poked = self.store.poke_storage(address, &slot.to_be_bytes());
-        self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match poked {
             Ok(Some(value)) => {
                 if self.waiting.remove(&(*address, slot.0, true)) {
@@ -180,9 +175,7 @@ impl<'a> Source for CoilSource<'a> {
     fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
         self.code_reads += 1;
         let mut out = Vec::new();
-        let began = sys::time::monotonic_nanos();
         let found = self.store.poke_code(code_hash, &mut out);
-        self.fetch_nanos += sys::time::monotonic_nanos() - began;
         match found {
             Ok(Some(true)) => Fetch::Ready(Some(out)),
             Ok(Some(false)) => Fetch::Ready(None),

@@ -224,6 +224,7 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
     assert!(TX_CASES.len() > 400);
     let mut priced = 0;
     let mut footprints = 0;
+    let mut tolls = 0;
     let mut index = 0;
     while index < TX_CASES.len() {
         let (info_index, offset, length, fee, gas_used, footprint) = TX_CASES[index];
@@ -240,6 +241,14 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
             let size = fastlz::flz_compress_len(raw);
             assert!(same_bytes(&crate::l1_data_fee_from_fastlz_size(&info, raw, size), &word_of(fee)));
         }
+        match crate::Tariff::new(&info, fork) {
+            Some(tariff) => {
+                let expected = if footprint == NO_FOOTPRINT { 0 } else { footprint };
+                assert_eq!(tariff.toll(raw), crate::Toll { l1: fee, da_footprint: expected });
+                tolls += 1;
+            }
+            None => assert!(!fork.is_at_least(Fork::Fjord)),
+        }
         if footprint != NO_FOOTPRINT {
             assert!(crate::da_footprint(raw, info.da_footprint_gas_scalar) == footprint);
             footprints += 1;
@@ -251,6 +260,7 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
     }
     assert!(priced > 100);
     assert!(footprints > 300);
+    assert!(tolls > 300);
 }
 
 #[test]

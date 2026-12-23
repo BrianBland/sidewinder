@@ -187,7 +187,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             base: self.base.clone(),
             lanes,
             bodies: bodies.clone(),
-            board: Board::new(overlay, overlay_codes, senders, count, &context.block.coinbase, known, deadline),
+            board: Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline),
             panicked: AtomicBool::new(false),
         });
         {

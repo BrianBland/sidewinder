@@ -313,7 +313,7 @@ impl<'a, D: evm::Database, M: evm::NativeSet, S: sched::Source> builder::Specula
         gas_remaining.saturating_mul(self.budget_percent) / 100
     }
 
-    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+    fn speculate(&self, executor: &mut executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
         let bodies: std::sync::Arc<Vec<Vec<u8>>> = std::sync::Arc::new(transactions.iter().map(|body| body.to_vec()).collect());
         let mut server = sched::Server { parked: self.crew.base(), source: self.source };
         let deadline = if self.budget_ns == 0 { 0 } else { crate::now_ns() + self.budget_ns };
@@ -339,7 +339,7 @@ impl<D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> builder:
         self.inner.budget(gas_remaining)
     }
 
-    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+    fn speculate(&self, executor: &mut executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
         if self.stop.now() {
             return transactions.iter().map(|_| None).collect();
         }
@@ -361,7 +361,7 @@ impl<'a, 'b, D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> 
         builder::Speculator::<D, M>::budget(&self.inner.inner, gas_remaining)
     }
 
-    fn speculate(&self, executor: &executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
+    fn speculate(&self, executor: &mut executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
         let speculations = self.inner.speculate(executor, transactions, senders, stats);
         let touches: Vec<Option<Vec<follow::Touch>>> = speculations.iter().map(|speculation| speculation.as_ref().map(follow::root_touches)).collect();
         let ready = touches.iter().flatten().count();
@@ -1036,7 +1036,7 @@ impl<'r> Engine<'r> {
         let total = admitted - started + crate::now_ns() - landing;
         crate::metrics::RECEIVE_TO_COMMIT.observe(total);
         println!(
-            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
+            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tled\t{}\twork\t{:.3}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
             number,
             crate::hex(&block.hash),
             mode,
@@ -1055,6 +1055,8 @@ impl<'r> Engine<'r> {
             self.run.par_phases[3] as f64 / 1e6,
             self.run.block_work[1],
             self.run.block_work[2],
+            self.run.block_work[5],
+            self.run.block_work[6] as f64 / 1e6,
             (admitted - started) as f64 / 1e6,
             (committed - landing) as f64 / 1e6,
             (crate::now_ns() - committed) as f64 / 1e6
