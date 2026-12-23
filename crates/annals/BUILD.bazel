@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "annals",
+    deps = [
+        "@rattle//library/std",
+        "//crates/ledger",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "annals_test",
+    size = "medium",
+    args = ["300"],
+    crate = ":annals",
+)

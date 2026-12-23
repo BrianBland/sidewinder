@@ -28,6 +28,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | your L1 node | `l1-reply` | as above; blocks, receipts, blobs and transactions of every type, starting from real replies |
 | chain data | `transaction` `header` `compression` `derive-frames` `derive-batch` | as above |
 | files of the RPC history | `history-record` | as above, with checksums made right first so mutations reach the parser |
+| files of the state history | `state-history` | chunks and indexes behind the checksum: what is accepted is written again byte for byte, and each entry is found by a search |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
 | interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
 | serial against parallel | `blocks` `blocks-vault` `transfers` | an invented block gives the same result executed in order and executed speculatively by 2 to 5 workers with random read delays |

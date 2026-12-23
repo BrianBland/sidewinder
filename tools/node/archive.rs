@@ -12,14 +12,14 @@ use ledger::{Flaw, Ledger, Limits, Opened, Settings, Writer};
 use crate::history::Entry;
 
 pub const MOST_WAITING: usize = 128 << 20;
-const CHUNK: usize = 1 << 20;
+pub const CHUNK: usize = 1 << 20;
 const LONGEST_STAGED: Duration = Duration::from_millis(200);
-const REST_AFTER_TROUBLE: Duration = Duration::from_secs(30);
-const KEPT_FREE: u64 = 8 << 30;
-const LEAST_FREE: u64 = 4 << 30;
+pub const REST_AFTER_TROUBLE: Duration = Duration::from_secs(30);
+pub const KEPT_FREE: u64 = 8 << 30;
+pub const LEAST_FREE: u64 = 4 << 30;
 const UNCHECKED_BLOCKS: u64 = 1 << 14;
-const NICE: i32 = 10;
-const TO_THE_END: u64 = 0;
+pub const NICE: i32 = 10;
+pub const TO_THE_END: u64 = 0;
 const OPEN_FILE_TABLES: u64 = 128 << 20;
 const BYTES_PER_FILTER_BYTE: u64 = 400;
 const SUFFIX: &str = ".blocks";
@@ -72,8 +72,12 @@ impl ledger::Gate for Quiet<'_> {
     }
 }
 
-fn sequence(name: &str) -> Option<u64> {
-    let digits = name.strip_suffix(SUFFIX)?;
+pub fn sequences(directory: &str, suffix: &str) -> Result<Vec<u64>, String> {
+    Ok(std::fs::read_dir(directory).map_err(|error| error.to_string())?.filter_map(|item| item.ok()?.file_name().to_str().and_then(|name| sequence(name, suffix))).collect())
+}
+
+fn sequence(name: &str, suffix: &str) -> Option<u64> {
+    let digits = name.strip_suffix(suffix)?;
     if digits.len() == 10 && digits.bytes().all(|byte| byte.is_ascii_digit()) { digits.parse().ok() } else { None }
 }
 
@@ -87,25 +91,35 @@ fn meaning(flaw: Flaw) -> String {
     }
 }
 
+pub fn explain_errno(errno: i32) -> String {
+    match errno {
+        28 => String::from("the disk is full"),
+        5 => String::from("the disk reported an error"),
+        errno => format!("Io({})", errno),
+    }
+}
+
 fn explain(error: ledger::Error) -> String {
     match error {
-        ledger::Error::Io(28) => String::from("the disk is full"),
-        ledger::Error::Io(5) => String::from("the disk reported an error"),
-        ledger::Error::Io(errno) => format!("Io({})", errno),
+        ledger::Error::Io(errno) => explain_errno(errno),
         ledger::Error::Damaged => String::from("a file is damaged"),
         ledger::Error::Gone => String::from("a file is gone"),
     }
 }
 
-fn set_aside(directory: &str, seq: u64, flaw: Flaw) {
+pub fn set_aside(kind: &str, directory: &str, name: &str, meaning: &str) {
+    let free = (0..1000).map(|copy| if copy == 0 { format!("{}/{}.set-aside", directory, name) } else { format!("{}/{}.set-aside-{}", directory, name, copy) }).find(|path| !std::path::Path::new(path).exists());
+    let moved = free.is_some_and(|free| std::fs::rename(format!("{}/{}", directory, name), free).is_ok());
+    let fate = if moved { "set aside, nothing in it is used" } else { "left alone, nothing in it is used" };
+    crate::halt::say(&format!("E\t{}\t{}/{}\t{}: {}", kind, directory, name, meaning, fate));
+}
+
+fn refuse(directory: &str, seq: u64, flaw: Flaw) {
     let name = format!("{:010}{}", seq, SUFFIX);
     if let Flaw::Io(_) = flaw {
         return crate::halt::say(&format!("E\trpc_history\t{}/{}\t{}: left alone", directory, name, meaning(flaw)));
     }
-    let free = (0..1000).map(|copy| if copy == 0 { format!("{}/{}.set-aside", directory, name) } else { format!("{}/{}.set-aside-{}", directory, name, copy) }).find(|path| !std::path::Path::new(path).exists());
-    let moved = free.is_some_and(|free| std::fs::rename(format!("{}/{}", directory, name), free).is_ok());
-    let fate = if moved { "set aside, nothing in it is used" } else { "left alone, nothing in it is used" };
-    crate::halt::say(&format!("E\trpc_history\t{}/{}\t{}: {}", directory, name, meaning(flaw), fate));
+    set_aside("rpc_history", directory, &name, &meaning(flaw));
 }
 
 fn agreed(ledger: &Ledger, head: u64, hashes: &HashMap<u64, B256>) -> u64 {
@@ -126,7 +140,7 @@ pub fn most_memory(budget: u64) -> u64 {
 impl Archive {
     pub fn open(directory: &str, chain: u64, budget: u64, lull: Arc<coil::Lull>, head: u64, hashes: &HashMap<u64, B256>) -> Result<(Arc<Archive>, Shelves), String> {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        let present: Vec<u64> = std::fs::read_dir(directory).map_err(|error| error.to_string())?.filter_map(|item| item.ok()?.file_name().to_str().and_then(sequence)).collect();
+        let present = sequences(directory, SUFFIX)?;
         let handle = std::fs::File::open(directory).map_err(|error| error.to_string())?;
         let hurry = AtomicBool::new(true);
         let unsent = Cell::new(0);
@@ -134,7 +148,7 @@ impl Archive {
         let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
         let Opened { ledger, mut writer, refused, torn, scanned } = ledger::open(settings, &present, &gate).map_err(explain)?;
         for (seq, flaw) in refused {
-            set_aside(directory, seq, flaw);
+            refuse(directory, seq, flaw);
         }
         let reached = ledger.reach();
         writer.cut(agreed(&ledger, head, hashes));

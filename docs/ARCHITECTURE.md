@@ -3,7 +3,7 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 80 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 81 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
@@ -69,7 +69,7 @@ flowchart TD
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
 | consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet` |
-| RPC | `http`, `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `meter` (metrics) |
+| RPC | `http`, `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
 | testing | `eest`, `evmbench` |
 
 `node` holds the pieces the driver shares: header parsing, sender recovery, code cache, block checks.
@@ -84,13 +84,13 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 73 of the 80 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 74 of the 81 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet
 - L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
-- JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT; the driver has a listener without authentication (`--http-port`) that `tools/node/run.py` does not pass on.
+- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), but `eth_getProof` for the head block only. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT; the driver has a listener without authentication (`--http-port`) that `tools/node/run.py` does not pass on.
 - In Engine API mode the node does not resume: each start begins at its anchor, or at genesis, and the consensus client has to send the blocks again. Following the chain resumes.
 - The JIT keeps nothing between runs.
 - No packaged binary.

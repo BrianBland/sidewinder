@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use annals::Chart;
 use evm::{AccountInfo, Address, B256};
 use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 use json::Writer;
@@ -17,6 +18,7 @@ use u256::U256;
 
 use crate::archive::{self, Archive};
 use crate::berth::{Berth, Berths};
+use crate::past::{self, Past};
 use crate::history::{self, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
@@ -40,7 +42,7 @@ const FORWARD_LIMIT: Duration = Duration::from_secs(12);
 const FORWARD_LIMITS: http::Limits = http::Limits { max_head_bytes: 16 * 1024, max_headers: 64, max_body_bytes: 64 * 1024 };
 const WORKER_CODE_CACHE_BYTES: usize = 64 << 20;
 const HASHES_KEPT: usize = 1100;
-const HASHES_SEEN: u64 = 256;
+const HASHES_SEEN: u64 = 257;
 const FRESH_VIEWS: usize = 8;
 const PROOF_PATIENCE: Duration = Duration::from_secs(2);
 const PROOF_RESTS: u32 = 200;
@@ -74,6 +76,7 @@ pub struct CommittedBlock {
     pub receipts: Vec<Receipt>,
     pub senders: Option<Vec<Address>>,
     pub changes: BlockChanges,
+    pub record: Vec<u8>,
     pub safe: Option<u64>,
     pub finalized: Option<u64>,
     pub syncing: Option<SyncState>,
@@ -82,7 +85,7 @@ pub struct CommittedBlock {
 impl CommittedBlock {
     fn bytes(&self) -> usize {
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + size_of::<evm::Log>()).sum();
-        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes()
+        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes() + self.record.len()
     }
 }
 
@@ -101,6 +104,7 @@ pub struct Rewind {
 enum Update {
     Block(Box<CommittedBlock>, usize),
     Skipped(u64, B256),
+    Stride(u64, B256, Vec<u8>),
     Rewind(Box<Rewind>),
     Meta { safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState> },
     Checkpoint(coil::CheckpointEvent),
@@ -124,6 +128,9 @@ pub struct RpcConfig {
     pub history_bytes: usize,
     pub history_directory: String,
     pub history_disk_bytes: u64,
+    pub state_directory: String,
+    pub state_disk_bytes: u64,
+    pub state_flush_blocks: u64,
     pub max_connections: usize,
     pub sequencer_url: String,
     pub cors: rpc::Cors,
@@ -140,7 +147,7 @@ fn serving_memory(config: &RpcConfig) -> usize {
 pub fn most_memory(config: &RpcConfig) -> u64 {
     let threads = config.workers.max(1) + if config.sequencer_url.is_empty() { 0 } else { FORWARDERS };
     let per_thread = WORKER_CODE_CACHE_BYTES + MOST_CALL_BYTES + config.max_response_bytes;
-    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes);
+    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes) + past::most_memory(config.state_disk_bytes);
     whole.saturating_add((threads as u64).saturating_mul(per_thread as u64))
 }
 
@@ -562,6 +569,7 @@ struct Published {
     finalized: Option<u64>,
     syncing: Option<SyncState>,
     state: View,
+    chart: Option<Arc<Chart>>,
     hashes: Arc<Hashes>,
 }
 
@@ -572,6 +580,7 @@ struct Shared {
     published: RwLock<Arc<Published>>,
     history: RwLock<History>,
     archive: Option<Arc<Archive>>,
+    past: Option<Arc<Past>>,
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
@@ -580,6 +589,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn damaged(&self) -> Fault {
+        if let Some(past) = &self.past {
+            past.ring(false);
+        }
+        Fault::Failed
+    }
+
     fn published(&self) -> Arc<Published> {
         Arc::clone(&read(&self.published))
     }
@@ -602,29 +618,98 @@ impl Shared {
     }
 }
 
+#[derive(Clone)]
+struct Moment {
+    number: u64,
+    hash: B256,
+    chart: Arc<Chart>,
+}
+
 struct Backing<'a> {
     shared: &'a Shared,
     view: &'a Published,
+    moment: Option<Moment>,
+    header: Option<&'a ExecHeader>,
+    renewed: Option<Arc<Published>>,
+    scratch: Vec<u8>,
     fault: Option<Fault>,
 }
 
 impl<'a> Backing<'a> {
+    fn new(shared: &'a Shared, view: &'a Published, moment: Option<Moment>) -> Backing<'a> {
+        Backing { shared, view, moment, header: None, renewed: None, scratch: Vec::new(), fault: None }
+    }
+
     fn keep<T>(&mut self, found: Result<T, Fault>, otherwise: T) -> T {
         found.unwrap_or_else(|fault| {
             self.fault = self.fault.or(Some(fault));
             otherwise
         })
     }
+
+    fn renew(&mut self) -> bool {
+        let next = self.shared.published();
+        let current = self.renewed.as_deref().unwrap_or(self.view);
+        let (Some(moment), Some(chart)) = (self.moment.as_mut(), next.chart.as_ref()) else { return false };
+        if next.state.head() <= current.state.head() || !next.state.is_whole() || !chart.has(moment.number) || chart.hash_of(moment.number) != Ok(Some(moment.hash)) {
+            return false;
+        }
+        moment.chart = Arc::clone(chart);
+        self.renewed = Some(next);
+        true
+    }
+
+    fn read<T>(&mut self, trie: &B256, path: impl Fn() -> B256, old: impl Fn(&[u8]) -> Option<T>, now: impl Fn(&Shared, &Published) -> Result<T, Fault>) -> Result<T, Fault> {
+        loop {
+            if let Some(moment) = &self.moment {
+                if let Some(value) = moment.chart.find(trie, &path(), moment.number, &mut self.scratch).map_err(|_| self.shared.damaged())? {
+                    return old(&value).ok_or(Fault::Failed);
+                }
+            }
+            match now(self.shared, self.renewed.as_deref().unwrap_or(self.view)) {
+                Err(Fault::Stale) if self.renew() => {}
+                found => return found,
+            }
+        }
+    }
+
+    fn account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Fault> {
+        if self.moment.is_none() {
+            return self.shared.account(self.view, address);
+        }
+        self.read(&annals::ACCOUNTS, || keccak::keccak256_20(address), past::account_in, |shared, view| shared.account(view, address))
+    }
+
+    fn slot(&mut self, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
+        if self.moment.is_none() {
+            return self.shared.slot(self.view, address, slot);
+        }
+        self.read(&keccak::keccak256_20(address), || keccak::keccak256_32(slot), past::word_in, |shared, view| shared.slot(view, address, slot))
+    }
+
+    fn earlier_hash(&self, moment: &Moment, number: u64) -> Result<B256, Fault> {
+        if self.header.is_some_and(|header| header.number == number + 1) {
+            return Ok(self.header.map_or([0; 32], |header| header.parent_hash));
+        }
+        if let Some(hash) = moment.chart.hash_of(number).map_err(|_| self.shared.damaged())? {
+            return Ok(hash);
+        }
+        match self.shared.chronicle(self.view).hash_of(number) {
+            Ok(Some(hash)) => Ok(hash),
+            Ok(None) => Err(Fault::Unknown),
+            Err(_) => Err(Fault::Failed),
+        }
+    }
 }
 
 impl<'a> node::Backing for Backing<'a> {
     fn account(&mut self, address: &Address) -> Option<AccountInfo> {
-        let found = self.shared.account(self.view, address);
+        let found = Backing::account(self, address);
         self.keep(found, None)
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
-        let found = self.shared.slot(self.view, address, &slot.to_be_bytes());
+        let found = self.slot(address, &slot.to_be_bytes());
         self.keep(found, U256::ZERO)
     }
 
@@ -635,7 +720,14 @@ impl<'a> node::Backing for Backing<'a> {
 
     fn block_hash(&mut self, number: u64) -> B256 {
         let hashes = &self.view.hashes;
-        number.checked_sub(hashes.first).and_then(|at| hashes.list.get(at as usize)).copied().unwrap_or([0u8; 32])
+        let seen = number.checked_sub(hashes.first).and_then(|at| hashes.list.get(at as usize)).copied();
+        match (seen, &self.moment) {
+            (None, Some(moment)) => {
+                let found = self.earlier_hash(moment, number);
+                self.keep(found, [0; 32])
+            }
+            (seen, _) => seen.unwrap_or([0u8; 32]),
+        }
     }
 }
 
@@ -722,31 +814,51 @@ impl Worker {
         self.turn_ends = Some(Instant::now() + TURN);
     }
 
-    fn state_at(&self, view: &Published, tag: BlockTag) -> Result<(), Refusal> {
-        let number = match tag {
-            BlockTag::Latest | BlockTag::Pending => Some(view.number),
-            BlockTag::Number(number) => Some(number),
-            BlockTag::Hash(hash) if hash == view.hash => Some(view.number),
-            BlockTag::Hash(hash) => if self.shared.chronicle(view).knows(&hash)? { Some(0) } else { None },
-            BlockTag::Earliest => Some(0),
-            BlockTag::Safe => view.safe,
-            BlockTag::Finalized => view.finalized,
+    fn moment(&self, view: &Published, tag: BlockTag) -> Result<Option<Moment>, Trouble> {
+        let now = match tag {
+            BlockTag::Latest | BlockTag::Pending => true,
+            BlockTag::Number(number) => number == view.number,
+            BlockTag::Hash(hash) => hash == view.hash,
+            _ => false,
         };
-        match number {
-            Some(number) if number == view.number => {}
-            Some(number) if number > view.number => return refuse(NOT_FOUND, "block not found"),
-            Some(_) => return refuse(SERVER_ERROR, "state is only kept for the head block"),
-            None => return refuse(NOT_FOUND, "block not found"),
-        }
+        let number = if now { Some(view.number) } else { self.shared.chronicle(view).number(tag)? };
+        let Some(number) = number.filter(|number| *number <= view.number) else { return Ok(refuse(NOT_FOUND, "block not found")?) };
         if !view.state.is_whole() {
-            return refuse(SERVER_ERROR, "state is catching up, try again");
+            return Ok(refuse(SERVER_ERROR, "state is catching up, try again")?);
         }
-        Ok(())
+        if number == view.number {
+            return Ok(None);
+        }
+        let Some(chart) = view.chart.as_ref() else { return Ok(refuse(SERVER_ERROR, "state is only kept for the head block")?) };
+        if !chart.has(number) {
+            return Ok(history::pruned()?);
+        }
+        match chart.hash_of(number) {
+            Ok(Some(hash)) => match tag {
+                BlockTag::Hash(asked) if asked != hash => Ok(refuse(NOT_FOUND, "block not found")?),
+                _ => Ok(Some(Moment { number, hash, chart: Arc::clone(chart) })),
+            },
+            _ => Err(Trouble::Fault(self.shared.damaged())),
+        }
+    }
+
+    fn header_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Arc<ExecHeader>, Trouble> {
+        let Some(moment) = moment else {
+            return match view.header.as_ref() {
+                Some(header) => Ok(Arc::clone(header)),
+                None => Ok(refuse(SERVER_ERROR, "the head block is not loaded yet")?),
+            };
+        };
+        match self.shared.chronicle(view).header_of(moment.number)? {
+            Some((hash, header)) if hash == moment.hash => Ok(Arc::new(header)),
+            Some(_) => Err(Trouble::Fault(Fault::Stale)),
+            None => Ok(history::pruned()?),
+        }
     }
 
     fn simulate(&mut self, view: &Published, call: &rpc::CallRequest, tag: BlockTag, estimate: bool) -> Result<Answer, Trouble> {
-        self.state_at(view, tag)?;
-        let Some(head) = view.header.as_ref() else { return Ok(refuse(SERVER_ERROR, "the head block is not loaded yet")?) };
+        let moment = self.moment(view, tag)?;
+        let head = self.header_at(view, moment.as_ref())?;
         let basefee = head.base_fee;
         let gas_price = match (call.gas_price, call.max_fee_per_gas) {
             (Some(price), _) => U256::from_be_bytes(&price),
@@ -776,7 +888,7 @@ impl Worker {
         };
         let natives = native::BaseNatives::for_chain(self.shared.chain, head.timestamp);
         let cache = std::mem::replace(&mut self.codes, node::CodeCache::new(0));
-        let overlay = node::Overlay::with_cache(Backing { shared: &self.shared, view, fault: None }, cache);
+        let overlay = node::Overlay::with_cache(Backing { header: Some(&head), ..Backing::new(&self.shared, view, moment) }, cache);
         let mut simulator = match executor::Simulator::new(self.shared.chain, overlay, &natives, block) {
             Ok(simulator) => simulator.without_memo(),
             Err(_) => return Ok(refuse(SERVER_ERROR, "unsupported fork")?),
@@ -812,13 +924,15 @@ impl Worker {
     }
 
     fn account(&self, view: &Published, address: &Address, tag: BlockTag) -> Result<Option<AccountInfo>, Trouble> {
-        self.state_at(view, tag)?;
-        Ok(self.shared.account(view, address)?)
+        let moment = self.moment(view, tag)?;
+        Ok(Backing::new(&self.shared, view, moment).account(address)?)
     }
 
     fn prove(&mut self, view: &Published, address: &Address, keys: &[ProofKey], tag: BlockTag) -> Result<Answer, Trouble> {
-        self.state_at(view, tag)?;
-        let Some(head) = view.header.as_ref() else { return Ok(refuse(SERVER_ERROR, "the head block is not loaded yet")?) };
+        if self.moment(view, tag)?.is_some() {
+            return Ok(refuse(SERVER_ERROR, "proofs exist for the head block only")?);
+        }
+        let head = self.header_at(view, None)?;
         let slots: Vec<[u8; 32]> = keys.iter().map(|key| key.slot).collect();
         self.shared.berths.look();
         self.berth.shift(&self.shared.berths);
@@ -852,6 +966,7 @@ impl Worker {
                 Err(Trouble::Fault(Fault::Stale)) => stale += 1,
                 Err(Trouble::Fault(Fault::Moved)) if began.elapsed() < PROOF_PATIENCE => std::thread::sleep(PROOF_PAUSE),
                 Err(Trouble::Fault(Fault::Moved)) => break,
+                Err(Trouble::Fault(Fault::Unknown)) => return Answer::Refused(Refusal { code: history::PRUNED, message: String::from("pruned history unavailable") }),
                 Err(Trouble::Fault(Fault::Failed)) => return Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
             }
         }
@@ -907,8 +1022,8 @@ impl Worker {
                 None => Answer::Data(Vec::new()),
             },
             Request::StorageAt { address, slot, tag } => {
-                self.state_at(view, *tag)?;
-                Answer::Data(self.shared.slot(view, address, slot)?.to_be_bytes().to_vec())
+                let moment = self.moment(view, *tag)?;
+                Answer::Data(Backing::new(&self.shared, view, moment).slot(address, slot)?.to_be_bytes().to_vec())
             }
             Request::Proof { address, keys, tag } => self.prove(view, address, keys.as_slice(), *tag)?,
             Request::Call { request, tag } => self.simulate(view, request, *tag, false)?,
@@ -1496,6 +1611,7 @@ impl Updater {
     fn change(&self, edit: impl FnOnce(&mut Published)) {
         let mut next = (*self.shared.published()).clone();
         next.state = self.tail.view();
+        next.chart = self.shared.past.as_ref().map(|past| past.chart());
         edit(&mut next);
         let next = Arc::new(next);
         let old = std::mem::replace(&mut *write(&self.shared.published), next);
@@ -1515,6 +1631,9 @@ impl Updater {
         keccak::keccak256_many(views.as_slice(), tx_hashes.as_mut_slice());
         let transactions: Vec<Vec<u8>> = views.into_iter().map(|raw| raw.to_vec()).collect();
         self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
+        if let Some(past) = &self.shared.past {
+            past.add(&block.record, block.number, &block.hash);
+        }
         self.hashes.insert(block.number, block.hash);
         while self.hashes.len() > HASHES_KEPT {
             self.hashes.pop_first();
@@ -1542,6 +1661,9 @@ impl Updater {
 
     fn rewind(&mut self, rewind: Rewind) {
         self.tail.push(rewind.first_lsn, Layer::of_rewind(rewind.last_lsn, rewind.undone));
+        if let Some(past) = &self.shared.past {
+            past.rewind(rewind.number, &rewind.hash);
+        }
         self.hashes = rewind.hashes.into_iter().filter(|(number, _)| *number <= rewind.number).collect();
         self.hashes.insert(rewind.number, rewind.hash);
         let hashes = seen_hashes(&self.hashes, rewind.number);
@@ -1559,7 +1681,7 @@ impl Updater {
     fn run(mut self, updates: Receiver<Update>, stopping: Arc<AtomicBool>) {
         let _ = sysraw::thread::set_nice(0, UPDATER_NICE);
         while let Ok(update) = updates.recv() {
-            if stopping.load(Ordering::Acquire) && self.shared.archive.is_none() {
+            if stopping.load(Ordering::Acquire) && self.shared.archive.is_none() && self.shared.past.is_none() {
                 return;
             }
             match update {
@@ -1570,9 +1692,18 @@ impl Updater {
                 }
                 Update::Skipped(number, hash) => {
                     self.hashes.insert(number, hash);
+                    if let Some(past) = &self.shared.past {
+                        past.restart(number, &hash);
+                    }
                     if let Some(archive) = &self.shared.archive {
                         archive.miss(write(&self.shared.history).skip(), number);
                     }
+                }
+                Update::Stride(number, hash, record) => {
+                    if let Some(past) = &self.shared.past {
+                        past.add(&record, number, &hash);
+                    }
+                    self.behind.bytes.fetch_sub(record.len(), Ordering::AcqRel);
                 }
                 Update::Rewind(rewind) => self.rewind(*rewind),
                 Update::Meta { safe, finalized, syncing } => self.change(|next| (next.safe, next.finalized, next.syncing) = (safe, finalized, syncing)),
@@ -1593,6 +1724,9 @@ impl Updater {
         if let Some(archive) = &self.shared.archive {
             archive.close();
         }
+        if let Some(past) = &self.shared.past {
+            past.close();
+        }
     }
 }
 
@@ -1605,7 +1739,7 @@ pub struct RpcService {
     stopping: Arc<AtomicBool>,
     completed: Arc<CompletedQueue>,
     threads: Vec<JoinHandle<()>>,
-    scribe: Option<JoinHandle<()>>,
+    scribes: Vec<JoinHandle<()>>,
 }
 
 fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, String> {
@@ -1633,6 +1767,18 @@ impl RpcService {
                 }
             }
         };
+        let past = if config.state_directory.is_empty() || config.state_disk_bytes == 0 {
+            None
+        } else {
+            match Past::open(&config.state_directory, chain.chain_id, config.state_disk_bytes, config.state_flush_blocks, store) {
+                Ok(opened) => Some(opened),
+                Err(reason) => {
+                    crate::halt::say(&format!("E\tstate_history\t{} cannot be used, state is kept for the head block only: {}", config.state_directory, reason));
+                    None
+                }
+            }
+        };
+        let (past, keeper) = past.map_or((None, None), |(past, keeper)| (Some(past), Some(keeper)));
         let mut stored = None;
         if let Some((archive, _)) = &shelves {
             history.above_disk(Arc::clone(&archive.settled), initial.number);
@@ -1655,6 +1801,7 @@ impl RpcService {
             finalized: None,
             syncing: None,
             state: tail.view(),
+            chart: past.as_ref().map(|past| past.chart()),
             hashes: seen_hashes(&hashes, initial.number),
         };
         let forwards = sequencer.is_some();
@@ -1666,6 +1813,7 @@ impl RpcService {
             published: RwLock::new(Arc::new(published)),
             history: RwLock::new(history),
             archive: archive.clone(),
+            past: past.clone(),
             filters: Mutex::new(FilterStore::new()),
             sequencer,
             most_bytes: config.max_response_bytes,
@@ -1704,15 +1852,26 @@ impl RpcService {
             updater.run(inbox, updater_stopping)
         })?);
 
-        let mut scribe = None;
+        let mut scribes = Vec::new();
         if let (Some(archive), Some(shelves)) = (archive, shelves) {
-            scribe = Some(spawn(String::from("rpc-history"), move || {
+            scribes.push(spawn(String::from("rpc-history"), move || {
                 let failed = Arc::clone(&archive);
                 crate::halt::survive(Box::new(move |reason| {
                     crate::halt::say(&format!("E\trpc_history\t{}: no more blocks are written until the next start", reason));
                     failed.abandon();
                 }));
                 archive.run(shelves);
+            })?);
+        }
+
+        if let (Some(past), Some(keeper)) = (past, keeper) {
+            scribes.push(spawn(String::from("state-history"), move || {
+                let failed = Arc::clone(&past);
+                crate::halt::survive(Box::new(move |reason| {
+                    crate::halt::say(&format!("E\tstate_history\t{}: older state is given up until the next start", reason));
+                    failed.abandon();
+                }));
+                past.run(keeper);
             })?);
         }
 
@@ -1762,7 +1921,7 @@ impl RpcService {
                 let _ = hook.send(Update::Checkpoint(event));
             }
         })));
-        Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads, scribe })
+        Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads, scribes })
     }
 
     pub fn port(&self) -> u16 {
@@ -1782,6 +1941,18 @@ impl RpcService {
         behind.blocks.fetch_add(1, Ordering::AcqRel);
         behind.bytes.fetch_add(bytes, Ordering::AcqRel);
         self.send(Update::Block(Box::new(block), bytes));
+    }
+
+    pub fn keeps_state(&self) -> bool {
+        self.shared.past.is_some()
+    }
+
+    pub fn commit_stride(&self, number: u64, hash: B256, record: &[u8]) {
+        if self.behind.bytes.fetch_add(record.len(), Ordering::AcqRel) + record.len() > MOST_BYTES_BEHIND {
+            self.behind.bytes.fetch_sub(record.len(), Ordering::AcqRel);
+            return self.send(Update::Stride(number, hash, Vec::new()));
+        }
+        self.send(Update::Stride(number, hash, record.to_vec()));
     }
 
     fn send(&self, update: Update) {
@@ -1811,7 +1982,7 @@ impl RpcService {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        if let Some(scribe) = self.scribe {
+        for scribe in self.scribes {
             while !scribe.is_finished() && began.elapsed() < HISTORY_STOP_LIMIT {
                 std::thread::sleep(Duration::from_millis(1));
             }

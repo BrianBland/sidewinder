@@ -1,8 +1,8 @@
 mod book;
-mod bytes;
+pub mod bytes;
 mod error;
-mod file;
-mod filter;
+pub mod file;
+pub mod filter;
 mod ledger;
 mod record;
 mod scan;

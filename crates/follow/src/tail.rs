@@ -18,6 +18,7 @@ pub enum Fault {
     Stale,
     Moved,
     Failed,
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -170,6 +171,10 @@ pub struct View {
 }
 
 impl View {
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
     pub fn is_whole(&self) -> bool {
         self.checkpoint.lsn >= self.whole_from
     }

@@ -261,7 +261,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                 match compare(&reader, &shared, &mut dice) {
                     Ok(()) => exact.fetch_add(1, Ordering::Relaxed),
                     Err(Fault::Stale) => stale.fetch_add(1, Ordering::Relaxed),
-                    Err(Fault::Moved | Fault::Failed) => panic!("a read failed"),
+                    Err(_) => panic!("a read failed"),
                 };
             }
         }));
@@ -276,7 +276,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                 match prove(&reader, &shared, &lookout, &mut dice, &deep) {
                     Ok(()) => proved.fetch_add(1, Ordering::Relaxed),
                     Err(Fault::Stale | Fault::Moved) => moved.fetch_add(1, Ordering::Relaxed),
-                    Err(Fault::Failed) => panic!("a proof failed"),
+                    Err(_) => panic!("a proof failed"),
                 };
             }
         }));

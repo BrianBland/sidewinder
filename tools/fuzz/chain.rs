@@ -189,6 +189,33 @@ pub fn header_seeds() -> Vec<Vec<u8>> {
 
 const HISTORY_SEED: u64 = 0x5eed;
 
+pub fn state_files(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let Some((kind, bytes)) = input.split_first() else { return digest.finish() };
+    match kind & 1 {
+        0 => digest.word(annals::check_chunk(bytes).map_or(0, |entries| entries + 1)),
+        _ => digest.word(annals::check_index(bytes) as u64),
+    }
+    digest.finish()
+}
+
+pub fn state_file_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for (skipped, tries) in [(0, 0u8), (0, 1), (3, 2), (7, 9)] {
+        let mut step = annals::Step::new(100, skipped, [1; 32], [2; 32]);
+        for trie in 0..tries {
+            step.keep(&annals::ACCOUNTS, &[trie * 16; 32], &[trie; 40][..trie as usize * 4]);
+            for slot in 0..trie {
+                step.keep(&[trie * 16; 32], &[slot * 3; 32], &[slot; 32][..slot as usize]);
+            }
+        }
+        let (chunk, index) = annals::image(step);
+        seeds.push([&[1], index.as_slice()].concat());
+        seeds.extend(Some(chunk).filter(|chunk| !chunk.is_empty()).map(|chunk| [&[0], chunk.as_slice()].concat()));
+    }
+    seeds
+}
+
 pub fn history_records(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let mut record = input.to_vec();

@@ -462,7 +462,7 @@ impl Held {
     }
 }
 
-fn pruned<T>() -> Result<T, Refusal> {
+pub fn pruned<T>() -> Result<T, Refusal> {
     refuse(PRUNED, String::from("pruned history unavailable"))
 }
 
@@ -523,8 +523,23 @@ impl<'a> Chronicle<'a> {
         self.look(|history| history.located(hash), |disk, ceiling| Ok(disk.by_hash(hash, ceiling)?.and_then(|(place, index)| Some((Held::Disk(place), index?)))))
     }
 
-    pub fn knows(&self, hash: &B256) -> Result<bool, Refusal> {
-        Ok(self.named(hash)?.is_some())
+    pub fn hash_of(&self, number: u64) -> Result<Option<B256>, Refusal> {
+        Ok(self.at(number)?.map(|held| match held {
+            Held::Memory(entry) => entry.hash,
+            Held::Disk(place) => place.hash,
+        }))
+    }
+
+    pub fn header_of(&self, number: u64) -> Result<Option<(B256, node::ExecHeader)>, Refusal> {
+        let (hash, header) = match (self.at(number)?, self.disk) {
+            (Some(Held::Memory(entry)), _) => (entry.hash, node::parse_header(entry.header.as_slice())),
+            (Some(Held::Disk(place)), Some(disk)) => {
+                let block = disk.read(&place, Depth::Header).map_err(|error| unreadable(Some(number), error))?;
+                (place.hash, node::parse_header(block.header.as_slice()))
+            }
+            _ => return Ok(None),
+        };
+        Ok(header.map(|header| (hash, header)))
     }
 
     fn latest(&self) -> Option<u64> {
@@ -539,7 +554,7 @@ impl<'a> Chronicle<'a> {
         self.disk.and_then(|disk| disk.oldest()).filter(|oldest| *oldest <= ceiling).or(near)
     }
 
-    fn number(&self, tag: rpc::BlockTag) -> Result<Option<u64>, Refusal> {
+    pub fn number(&self, tag: rpc::BlockTag) -> Result<Option<u64>, Refusal> {
         Ok(match tag {
             rpc::BlockTag::Number(number) => Some(number),
             rpc::BlockTag::Latest | rpc::BlockTag::Pending => self.latest(),

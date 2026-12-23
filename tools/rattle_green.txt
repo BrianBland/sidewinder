@@ -1,5 +1,6 @@
 aes
 aesgcm
+annals
 blake2f
 bls12_381
 bn254

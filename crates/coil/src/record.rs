@@ -9,6 +9,7 @@ pub const KIND_UNWIND: u8 = 2;
 pub const FLAG_ACCOUNT: u8 = 1;
 pub const FLAG_OLD: u8 = 2;
 pub const FLAG_NEW: u8 = 4;
+pub const ACCOUNT_TRIE: [u8; 32] = [0u8; 32];
 pub const MAX_BODY: usize = 1 << 30;
 
 const AT_MAGIC: usize = 0;
@@ -246,6 +247,40 @@ pub fn collect(record: &[u8], changes: &mut ChangeSet) -> Option<()> {
             let slot = key32(reader.take(32)?);
             reader.short()?;
             changes.set_slot_hashed(&key, &slot, decode_word(reader.short()?)?);
+        }
+    }
+    Some(())
+}
+
+pub fn olds<F: FnMut(&[u8; 32], &[u8; 32], &[u8])>(record: &[u8], mut keep: F) -> Option<()> {
+    for accounts in [true, false] {
+        let mut reader = body(record);
+        for _ in 0..code_count(record) {
+            reader.take(32)?;
+            let len = reader.u32()? as usize;
+            reader.take(len)?;
+        }
+        for _ in 0..section_count(record) {
+            let key = key32(reader.take(32)?);
+            let flags = reader.u8()?;
+            let old = if flags & FLAG_OLD != 0 { reader.short()? } else { &record[0..0] };
+            if flags & FLAG_NEW != 0 {
+                reader.short()?;
+            }
+            if accounts && flags & FLAG_ACCOUNT != 0 {
+                keep(&ACCOUNT_TRIE, &key, old);
+            }
+            for _ in 0..reader.u32()? {
+                let slot = key32(reader.take(32)?);
+                let old = reader.short()?;
+                reader.short()?;
+                if !accounts {
+                    keep(&key, &slot, old);
+                }
+            }
+        }
+        if !reader.done() {
+            return None;
         }
     }
     Some(())

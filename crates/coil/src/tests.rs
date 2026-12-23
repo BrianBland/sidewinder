@@ -3511,6 +3511,29 @@ fn changes_that_undo_several_blocks_can_be_read_without_unwinding() {
         assert!(undone.accounts == snapshots[12 - blocks].accounts, "{} blocks", blocks);
         assert!(undone.slots == snapshots[12 - blocks].slots, "{} blocks", blocks);
     }
+    let mut read = snapshots[12].clone();
+    let mut bytes = Vec::new();
+    for back in 0..8usize {
+        assert!(store.record_back(back, &mut bytes).unwrap());
+        assert!(back > 0 || bytes.as_slice() == store.last_record());
+        assert_eq!(record::block(bytes.as_slice()), 12 - back as u64);
+        record::olds(bytes.as_slice(), |trie, path, old| {
+            if *trie == record::ACCOUNT_TRIE {
+                match decode_account(old) {
+                    Some((value, _)) => read.accounts.insert(*path, value),
+                    None => read.accounts.remove(path),
+                };
+            } else {
+                match decode_word(old).unwrap() {
+                    U256::ZERO => read.slots.remove(&(*trie, *path)),
+                    value => read.slots.insert((*trie, *path), value),
+                };
+            }
+        })
+        .unwrap();
+        assert!(read.accounts == snapshots[11 - back].accounts && read.slots == snapshots[11 - back].slots, "{} back", back);
+    }
+    assert_eq!(store.record_back(8, &mut bytes), Ok(false));
     assert_eq!(store.undo_changes(9, &mut changes), Err(Error::NothingToUnwind));
     assert_eq!(store.head(), block_info(12));
     check(&mut store, &snapshots[12], &universe, &mut rng);

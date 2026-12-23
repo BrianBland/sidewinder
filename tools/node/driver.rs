@@ -18,6 +18,7 @@ mod engine;
 mod guide;
 mod halt;
 mod archive;
+mod past;
 mod history;
 mod keeper;
 mod l1;
@@ -550,11 +551,11 @@ fn directory_of(prefix: &str) -> &str {
     prefix.rsplit_once('/').map_or("", |(directory, _)| if directory.is_empty() { "/" } else { directory })
 }
 
-fn history_directory(home: Option<&str>) -> String {
+fn beside(home: Option<&str>, name: &str) -> String {
     match home {
         None => String::new(),
-        Some("") => String::from("rpc-history"),
-        Some(home) => format!("{}/rpc-history", home),
+        Some("") => String::from(name),
+        Some(home) => format!("{}/{}", home, name),
     }
 }
 
@@ -2383,6 +2384,8 @@ struct ReplayDrill {
     rewind_depth: usize,
     state_file: String,
     headers_file: String,
+    undo_blocks: usize,
+    safe_lag: u64,
 }
 
 fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, serving: Option<rpc_service::RpcConfig>, drill: &ReplayDrill) {
@@ -2502,6 +2505,9 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     cfg.checkpoint_background = true;
     cfg.checkpoint_blocks = 64;
     cfg.backing = sysraw::PageBacking::Transparent;
+    if drill.undo_blocks > 0 {
+        cfg.undo_blocks = drill.undo_blocks;
+    }
     let mut store = coil::Store::create(store_prefix.as_bytes(), cfg).expect("replay store");
     let mut changes = coil::ChangeSet::new();
     for idx in used_codes.iter() {
@@ -2536,6 +2542,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         None
     };
     let mut recorded = Vec::new();
+    let lagging = |number: u64, times: u64| (drill.safe_lag > 0).then(|| number.saturating_sub(times * drill.safe_lag).max(anchor_number));
 
     let start_serving = |store: &mut coil::Store, lookout: rootd::Lookout, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
         let svc = rpc_service::RpcService::start(store, lookout, chain, initial, serving).expect("replay rpc");
@@ -2701,8 +2708,9 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 receipts,
                 senders: Some(block.senders.clone()),
                 changes: follow::tail::BlockChanges::new(diff),
-                safe: None,
-                finalized: None,
+                record: if svc.keeps_state() { store.last_record().to_vec() } else { Vec::new() },
+                safe: lagging(block.number, 1),
+                finalized: lagging(block.number, 2),
                 syncing: None,
             });
         }
@@ -2863,6 +2871,8 @@ fn main() {
     let mut rpc_max_batch: usize = rpc::PUBLIC_MAX_BATCH_CALLS;
     let mut rpc_history_mb: usize = 1024;
     let mut rpc_history_gb: u64 = 64;
+    let mut state_history_gb: u64 = 32;
+    let mut state_flush_blocks: u64 = 512;
     let mut rpc_idle_timeout: u64 = 30;
     let mut replay_chain_path = String::new();
     let mut drill = ReplayDrill::default();
@@ -2987,6 +2997,8 @@ fn main() {
             "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
             "--rpc-history" => rpc_history = value().parse().expect("rpc history"),
             "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
+            "--state-flush-blocks" => state_flush_blocks = value().parse().expect("state flush blocks"),
+            "--state-history-gb" => state_history_gb = value().parse().expect("state history gb"),
             "--rpc-history-gb" => rpc_history_gb = value().parse().expect("rpc history gb"),
             "--rpc-sequencer" => rpc_sequencer = value(),
             "--rpc-cors" => rpc_cors = value(),
@@ -3004,6 +3016,7 @@ fn main() {
             "--replay-headers" => drill.headers_file = value(),
             "--replay-stride" => drill.stride = value().parse().expect("replay stride"),
             "--replay-state" => drill.state_file = value(),
+            "--replay-safe-lag" => drill.safe_lag = value().parse().expect("replay safe lag"),
             "--genesis" => genesis_path = value(),
             "--datadir" => datadir = value(),
             "--block-time" => block_time = value().parse().expect("block time"),
@@ -3046,14 +3059,18 @@ fn main() {
         None
     } else {
         let (listen_ip, listen_port) = rpc_service::parse_listen(&rpc_listen);
+        let home = if !datadir.is_empty() { Some(datadir.as_str()) } else if persist.is_empty() { None } else { Some(directory_of(&persist)) };
         Some(rpc_service::RpcConfig {
             listen_ip,
             listen_port,
             workers: rpc_workers,
             history_blocks: rpc_history,
             history_bytes: rpc_history_mb << 20,
-            history_directory: history_directory(if !datadir.is_empty() { Some(&datadir) } else if persist.is_empty() { None } else { Some(directory_of(&persist)) }),
+            history_directory: beside(home, "rpc-history"),
             history_disk_bytes: rpc_history_gb << 30,
+            state_directory: beside(home, "state-history"),
+            state_disk_bytes: state_history_gb << 30,
+            state_flush_blocks: state_flush_blocks.max(1),
             max_connections: rpcserver::DEFAULT_MAX_CONNECTIONS,
             sequencer_url: rpc_sequencer,
             cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *"),
@@ -3079,6 +3096,7 @@ fn main() {
         assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
         std::fs::create_dir_all(&datadir).expect("datadir");
         claim(&[&datadir]);
+        drill.undo_blocks = undo_blocks;
         run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
         report_engine();
         return;
@@ -3706,6 +3724,10 @@ fn main() {
                         match result {
                             Ok(checked) if !checked.is_empty() => {
                                 strides += 1;
+                                if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
+                                    let run = coil_run.as_ref().unwrap();
+                                    svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record());
+                                }
                                 strided += checked.len() as u64;
                                 for result in checked {
                                     let header = result.header;
@@ -3894,6 +3916,7 @@ fn main() {
                                 receipts,
                                 senders,
                                 changes,
+                                record: if svc.keeps_state() { run.store.last_record().to_vec() } else { Vec::new() },
                                 safe,
                                 finalized,
                                 syncing: sync_state(anchor_number, block.number, net.peer_latest().max(far.map_or(0, |(number, _)| number))),

@@ -31,10 +31,10 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Sync from genesis with every receipts root checked, and the state root of every block or, far behind the tip, of every 32nd | more than 5.6 million blocks of Base mainnet and 11.5 million of Base Sepolia, both still running | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
-| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 35 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
+| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 36 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 80 crates | `python3 -I tools/rustc_check.py` |
-| Memory-safety proofs | 73 of 80 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 81 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 74 of 81 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0).
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
@@ -44,7 +44,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 
 ## What "proved" means
 
-- Rattle's verifier proves memory safety for the portable build of 73 of the 80 crates: no undefined behaviour, whatever the input. The other seven hold the state store, the state-root engine and the code that runs what the JIT compiled.
+- Rattle's verifier proves memory safety for the portable build of 74 of the 81 crates: no undefined behaviour, whatever the input. The other seven hold the state store, the state-root engine and the code that runs what the JIT compiled.
 - Nothing is proved about results. No theorem says the EVM here is the EVM. That rests on the checks above.
 - The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 
@@ -61,7 +61,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
 - Packed binaries (Linux with glibc; x86-64-v3, x86-64-v4, and v4 with IFMA and VBMI) are built by a workflow when a version tag is pushed, and published as pre-releases with checksums, not signatures.
-- JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
+- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), but `eth_getProof` for the head block only. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
 - L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).

@@ -2915,6 +2915,19 @@ impl Store {
         Ok(info)
     }
 
+    pub fn last_record(&self) -> &[u8] {
+        self.record.as_slice()
+    }
+
+    pub fn record_back(&mut self, back: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+        self.live()?;
+        if back >= self.undo_len {
+            return Ok(false);
+        }
+        let entry = self.undo[(self.undo_head + self.undo_len - 1 - back) % self.undo.len()];
+        Ok(self.wal.read(entry.seq, entry.offset, out)? && record::kind(out.as_slice()) == KIND_APPLY)
+    }
+
     pub fn undo_changes(&mut self, blocks: usize, changes: &mut ChangeSet) -> Result<(), Error> {
         self.live()?;
         changes.clear();

@@ -53,6 +53,7 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 | blocks the RPC has not taken in | chain | 2,048 blocks or 256 MB, then they are left out of its history |
 | RPC history | chain | `--rpc-history-mb`; it and the two lines above are `rpc` in the budget |
 | RPC history on its way to the disk | chain, a slow disk | 128 MB, then blocks are left out and counted; the indexes of `--rpc-history-gb` are in the budget too |
+| state history on its way to the disk | chain, a slow disk | 128 MB, then the window is cut and starts later; the indexes of `--state-history-gb` are in the budget too |
 | RPC of the engine mode | clients | 8 connections per port; unfinished requests 21 MB on the public port, 272 MB on the engine port; 4 MB of unread answers per connection |
 | L1 replies | your L1 node | 256 MB each |
 

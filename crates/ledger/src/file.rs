@@ -16,6 +16,10 @@ impl Drop for File {
 }
 
 pub fn path_of(prefix: &[u8], seq: u64) -> Vec<u8> {
+    named(prefix, seq, SUFFIX)
+}
+
+pub fn named(prefix: &[u8], seq: u64, suffix: &[u8]) -> Vec<u8> {
     let mut digits = [b'0'; DIGITS];
     let mut left = seq;
     let mut at = DIGITS;
@@ -24,15 +28,15 @@ pub fn path_of(prefix: &[u8], seq: u64) -> Vec<u8> {
         digits[at] = b'0' + (left % 10) as u8;
         left /= 10;
     }
-    let mut path = Vec::with_capacity(prefix.len() + DIGITS + SUFFIX.len() + 1);
+    let mut path = Vec::with_capacity(prefix.len() + DIGITS + suffix.len() + 1);
     path.extend_from_slice(prefix);
     path.extend_from_slice(digits.as_slice());
-    path.extend_from_slice(SUFFIX);
+    path.extend_from_slice(suffix);
     path.push(0);
     path
 }
 
-fn open(path: &[u8], flags: i64) -> Result<File, Error> {
+pub fn open(path: &[u8], flags: i64) -> Result<File, Error> {
     match sys::file::openat(AT_FDCWD, path, flags | O_CLOEXEC, 0o644) {
         Ok(fd) => Ok(File { fd }),
         Err(errno) => Err(if errno.0 == ENOENT { Error::Gone } else { Error::Io(errno.0) }),
