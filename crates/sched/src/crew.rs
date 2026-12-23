@@ -16,6 +16,7 @@ use crate::engine::work;
 use crate::engine::Board;
 use crate::engine::Report;
 use crate::engine::Serve;
+use crate::engine::Sequence;
 use crate::engine::Settler;
 use crate::engine::Shared;
 use crate::shared::locked;
@@ -23,6 +24,7 @@ use crate::state::Lanes;
 use crate::state::StateReader;
 
 struct Round<S, L> {
+    sequence: Option<Sequence<L>>,
     context: BlockContext,
     base: Arc<S>,
     lanes: L,
@@ -105,6 +107,7 @@ fn serve_rounds<S: StateReader, L: Lanes>(inner: Arc<Inner<S, L>>, index: usize,
         let transactions: Vec<&[u8]> = round.bodies.iter().map(|body| body.as_slice()).collect();
         let shared = Shared {
             context: &round.context,
+            sequence: round.sequence.as_ref(),
             base: &*round.base,
             lanes: &round.lanes,
             transactions: transactions.as_slice(),
@@ -170,6 +173,24 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         serve: &mut V,
         settler: Option<&mut dyn Settler>,
     ) -> (Vec<Option<Speculation>>, Report) {
+        self.schedule(context, lanes, None, overlay, overlay_codes, bodies, senders, known, deadline, workers, serve, settler)
+    }
+
+    pub(crate) fn schedule<V: Serve>(
+        &self,
+        context: &BlockContext,
+        lanes: L,
+        sequence: Option<Sequence<L>>,
+        overlay: &[AccountWrite],
+        overlay_codes: &[(B256, Vec<u8>)],
+        bodies: &Arc<Vec<Vec<u8>>>,
+        senders: Option<&[Address]>,
+        known: Vec<Option<Speculation>>,
+        deadline: u64,
+        workers: usize,
+        serve: &mut V,
+        settler: Option<&mut dyn Settler>,
+    ) -> (Vec<Option<Speculation>>, Report) {
         let count = bodies.len();
         let mut report = Report::empty();
         report.transactions = count as u32;
@@ -185,6 +206,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         let climbers = serve.climbers();
         let round = Arc::new(Round {
             context: context.clone(),
+            sequence,
             base: self.base.clone(),
             lanes,
             bodies: bodies.clone(),

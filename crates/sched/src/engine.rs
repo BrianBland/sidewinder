@@ -102,10 +102,16 @@ struct TxSlot {
 
 pub(crate) struct Shared<'a, S, L> {
     pub(crate) context: &'a BlockContext,
+    pub(crate) sequence: Option<&'a Sequence<L>>,
     pub(crate) base: &'a S,
     pub(crate) lanes: &'a L,
     pub(crate) transactions: &'a [&'a [u8]],
     pub(crate) board: &'a Board,
+}
+
+pub(crate) struct Sequence<L> {
+    pub(crate) blocks: Vec<(BlockContext, L)>,
+    pub(crate) indices: Vec<usize>,
 }
 
 pub(crate) struct Board {
@@ -193,6 +199,7 @@ fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32, blocker: 
 
 fn execute<'a, S: StateReader, L: Lanes>(
     shared: &'a Shared<'a, S, L>,
+    context: &BlockContext,
     lane: &L::Lane,
     machine: &mut Machine,
     view: View<'a, S>,
@@ -247,7 +254,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         let began = sys::time::monotonic_nanos();
         let (speculation, returned) = executor::speculate(
             machine,
-            shared.context,
+            context,
             lane,
             view,
             shared.transactions[tx as usize],
@@ -427,14 +434,28 @@ pub(crate) fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) {
 }
 
 fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View<'a, S> {
-    let lane = shared.lanes.open();
+    let mut lane = shared.lanes.open();
+    let mut context = shared.context;
+    let mut block = 0;
     let mut machine = Machine::new(shared.context.spec);
     let mut view = View::new(&shared.board.memory, shared.base);
     let mut task = Task::Wait;
     loop {
         task = match task {
             Task::Execute { tx, incarnation } => {
-                let (next, returned) = execute(shared, &lane, &mut machine, view, tx, incarnation);
+                if let Some(sequence) = shared.sequence {
+                    let index = sequence.indices[tx as usize];
+                    if index != block {
+                        let (next, lanes) = &sequence.blocks[index];
+                        if context.spec != next.spec {
+                            machine = Machine::new(next.spec);
+                        }
+                        context = next;
+                        lane = lanes.open();
+                        block = index;
+                    }
+                }
+                let (next, returned) = execute(shared, context, &lane, &mut machine, view, tx, incarnation);
                 view = returned;
                 next
             }
@@ -597,7 +618,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     }
     let climbers = serve.as_mut().map_or(Climbers::new(), |serve| serve.climbers());
     let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| purpose_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers);
-    let shared = Shared { context, base, lanes, transactions, board: &board };
+    let shared = Shared { context, sequence: None, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
         threads = count;

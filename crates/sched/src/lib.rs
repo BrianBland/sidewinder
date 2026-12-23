@@ -11,6 +11,9 @@ mod scheduler;
 mod shared;
 mod solo;
 mod state;
+mod stride;
+
+pub use stride::{speculate_stride, STRIDE_TRANSACTIONS};
 mod versions;
 
 #[cfg(test)]

@@ -2032,7 +2032,64 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     line
 }
 
-fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders, layer: Option<&stride::Layer>) -> Result<(BlockReport, evm::StateDiff), Stop> {
+fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>, follow::CoilSource<'a>) -> (R, follow::CoilSource<'a>)) -> Result<R, Stop> {
+    let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
+    if run.root_hints {
+        source = source.with_hints(&mut run.roots);
+    }
+    let (result, mut source) = execute(&run.crew, source);
+    source.finish();
+    if let Some(error) = source.failure {
+        return Err(Stop::Node(format!("store read failed {:?}", error)));
+    }
+    run.account_reads += source.account_reads;
+    run.storage_reads += source.storage_reads;
+    run.code_reads += source.code_reads;
+    run.par_deferred += source.deferred;
+    run.block_work[0] = source.deferred;
+    run.block_work[4] = source.account_reads + source.storage_reads + source.code_reads;
+    run.block_work[3] = source.missed.iter().filter(|(_, kind)| *kind == follow::MISS_SLOT_ZERO).count() as u64;
+    for (address, kind) in source.missed.iter() {
+        run.miss_mix.entry(*address).or_insert([0u64; 4])[*kind as usize] += 1;
+    }
+    run.par_waits += source.waits;
+    run.par_wait_nanos += source.wait_nanos;
+    run.par_inflight += source.inflight_at_wait;
+    run.par_polls += source.polls;
+    run.par_inflight_nanos += source.inflight_nanos;
+    run.par_polled_nanos += source.polled_nanos;
+    Ok(result)
+}
+
+fn report_parallel(run: &mut CoilRun, stats: sched::Report, first: u64, blocks: u64, began: u64, parked_before: u64, ahead_before: sched::AheadStats) {
+    let repeated = run.parked.stats().repeats;
+    if repeated > run.reads_repeated {
+        println!("E\tread_repeated\tblock {}: {} reads had no answer after a second and were asked for again", first, repeated - run.reads_repeated);
+        run.reads_repeated = repeated;
+    }
+    run.par_blocks += blocks;
+    run.par_phases = stats.phase_nanos;
+    run.block_settled = stats.settled;
+    run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before, stats.longest_wait_nanos, stats.longest_stops as u64];
+    run.block_ahead = run.parked.ahead_stats().since(&ahead_before);
+    run.block_work[1] = stats.executions as u64;
+    run.block_work[2] = stats.aborts as u64;
+    run.block_work[5] = stats.led as u64;
+    run.block_work[6] = stats.exec_nanos;
+    run.par_executions += stats.executions as u64;
+    run.par_fallbacks += stats.fallbacks as u64;
+    run.par_rounds += stats.rounds as u64;
+    run.block_rounds = stats.rounds as u64;
+    run.par_aborts += stats.aborts as u64;
+    for conflict in stats.conflicts.iter() {
+        let class: u8 = if conflict.tainted { 3 } else if conflict.guard { 2 } else if conflict.rewritten { 1 } else { 0 };
+        *run.conflicts.entry((conflict.address, conflict.slot.map(|slot| slot.to_be_bytes()), conflict.fields, class)).or_insert(0) += 1;
+    }
+    run.probe_passes += stats.probes as u64;
+    run.par_nanos += now_ns() - began;
+}
+
+fn begin_execution(run: &mut CoilRun, header: &ExecHeader) {
     let entered = now_ns();
     run.phase = [0u64; 7];
     run.block_work = [0u64; 7];
@@ -2082,6 +2139,10 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
         }
         run.parallel = workers;
     }
+}
+
+fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders, layer: Option<&stride::Layer>) -> Result<(BlockReport, evm::StateDiff), Stop> {
+    begin_execution(run, header);
     let (report, diff) = {
         if layer.is_none() && run.parallel == 0 && run.prewarm > 0 {
             if let Senders::Known(senders) = senders {
@@ -2130,71 +2191,25 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
             run.parked.clear();
             let parked_before = run.parked.stats().park_nanos;
             let ahead_before = run.parked.ahead_stats();
-            let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
-            if run.root_hints {
-                source = source.with_hints(&mut run.roots);
-            }
-            let (result, mut source) = match layer {
+            let parallel = run.parallel;
+            let probes = run.probe_rounds;
+            let result = with_source(run, |crew, source| match layer {
                 Some(layer) => {
                     let source = std::cell::RefCell::new(stride::Reads { base: source, layer });
-                    let result = follow::execute_parallel(chain, &run.crew, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
+                    let result = follow::execute_parallel(chain, crew, &source, natives, header, body, senders, parallel, probes);
                     (result, source.into_inner().base)
                 }
                 None => {
                     let source = std::cell::RefCell::new(source);
-                    let result = follow::execute_parallel(chain, &run.crew, &source, natives, header, body, senders, run.parallel, run.probe_rounds);
+                    let result = follow::execute_parallel(chain, crew, &source, natives, header, body, senders, parallel, probes);
                     (result, source.into_inner())
                 }
-            };
-            source.finish();
-            if let Some(error) = source.failure {
-                return Err(Stop::Node(format!("store read failed {:?}", error)));
-            }
-            run.account_reads += source.account_reads;
-            run.storage_reads += source.storage_reads;
-            run.code_reads += source.code_reads;
-            run.par_deferred += source.deferred;
-            run.block_work[0] = source.deferred;
-            run.block_work[4] = source.account_reads + source.storage_reads + source.code_reads;
-            run.block_work[3] = source.missed.iter().filter(|(_, kind)| *kind == follow::MISS_SLOT_ZERO).count() as u64;
-            for (address, kind) in source.missed.iter() {
-                run.miss_mix.entry(*address).or_insert([0u64; 4])[*kind as usize] += 1;
-            }
-            run.par_waits += source.waits;
-            run.par_wait_nanos += source.wait_nanos;
-            run.par_inflight += source.inflight_at_wait;
-            run.par_polls += source.polls;
-            run.par_inflight_nanos += source.inflight_nanos;
-            run.par_polled_nanos += source.polled_nanos;
+            })?;
             let (report, diff, stats) = match result {
                 Ok(done) => done,
                 Err(failure) => return Err(wrong(failure_label(failure))),
             };
-            run.par_blocks += 1;
-            run.par_phases = stats.phase_nanos;
-            run.block_settled = stats.settled;
-            run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before, stats.longest_wait_nanos, stats.longest_stops as u64];
-            let repeated = run.parked.stats().repeats;
-            if repeated > run.reads_repeated {
-                println!("E\tread_repeated\tblock {}: {} reads had no answer after a second and were asked for again", header.number, repeated - run.reads_repeated);
-                run.reads_repeated = repeated;
-            }
-            run.block_ahead = run.parked.ahead_stats().since(&ahead_before);
-            run.block_work[1] = stats.executions as u64;
-            run.block_work[2] = stats.aborts as u64;
-            run.block_work[5] = stats.led as u64;
-            run.block_work[6] = stats.exec_nanos;
-            run.par_executions += stats.executions as u64;
-            run.par_fallbacks += stats.fallbacks as u64;
-            run.par_rounds += stats.rounds as u64;
-            run.block_rounds = stats.rounds as u64;
-            run.par_aborts += stats.aborts as u64;
-            for conflict in stats.conflicts.iter() {
-                let class: u8 = if conflict.tainted { 3 } else if conflict.guard { 2 } else if conflict.rewritten { 1 } else { 0 };
-                *run.conflicts.entry((conflict.address, conflict.slot.map(|slot| slot.to_be_bytes()), conflict.fields, class)).or_insert(0) += 1;
-            }
-            run.probe_passes += stats.probes as u64;
-            run.par_nanos += now_ns() - began;
+            report_parallel(run, stats, header.number, 1, began, parked_before, ahead_before);
             (report, diff)
         } else if let Some(layer) = layer {
             stride::serial(run, chain, natives, header, body, senders, layer)?

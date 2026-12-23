@@ -136,6 +136,7 @@ pub struct BlockExecutor<'a, D, N> {
     receipts: Vec<ExecutedReceipt>,
     receipts_trie: OrderedRoot,
     encoded: Vec<u8>,
+    deferred: Option<Vec<Unsealed>>,
     gas_used: u64,
     da_footprint_used: u64,
     logs_bloom: [u8; 256],
@@ -167,7 +168,7 @@ pub struct Progress {
     pub logs_bloom: [u8; 256],
 }
 
-fn block_context(config: &ChainConfig, block: &BlockInput, l1_info: Option<L1BlockInfo>) -> Result<BlockContext, TxError> {
+pub fn block_context(config: &ChainConfig, block: &BlockInput, l1_info: Option<L1BlockInfo>) -> Result<BlockContext, TxError> {
     let fork = config.fork_at(block.timestamp);
     let spec = match evm_spec_for(fork) {
         Some(spec) => spec,
@@ -210,6 +211,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             receipts: progress.receipts,
             receipts_trie: progress.receipts_trie,
             encoded: Vec::new(),
+            deferred: None,
             gas_used: progress.gas_used,
             da_footprint_used: progress.da_footprint_used,
             logs_bloom: progress.logs_bloom,
@@ -248,6 +250,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             receipts: Vec::new(),
             receipts_trie: OrderedRoot::new(),
             encoded: Vec::new(),
+            deferred: None,
             gas_used: 0,
             da_footprint_used: 0,
             logs_bloom: [0u8; 256],
@@ -371,7 +374,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
                 self.journal.end_tx();
             }
         }
-        self.record(tx.tx_type.type_byte(), outcome);
+        self.record(Unsealed { type_byte: tx.tx_type.type_byte(), outcome, bloom: None, encoded_logs: Vec::new() });
         Ok(())
     }
 
@@ -411,84 +414,17 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         true
     }
 
-    fn file(&mut self, receipt: ExecutedReceipt) {
-        self.encoded.clear();
-        receipt.encode_for_root(&mut self.encoded);
-        self.receipts_trie.push(self.encoded.as_slice());
-        self.receipts.push(receipt);
-    }
-
-    fn file_prepared(&mut self, receipt: ExecutedReceipt, encoded_logs: &[u8]) {
-        self.encoded.clear();
-        types::encode_receipt_with_encoded_logs(
-            receipt.type_byte,
-            receipt.success,
-            receipt.cumulative_gas_used,
-            receipt.logs_bloom(),
-            encoded_logs,
-            receipt.deposit_nonce,
-            receipt.deposit_receipt_version,
-            &mut self.encoded,
-        );
-        self.receipts_trie.push(self.encoded.as_slice());
-        self.receipts.push(receipt);
-    }
-
-    fn record(&mut self, type_byte: u8, outcome: TxOutcome) {
-        self.gas_used += outcome.gas_used;
+    fn record(&mut self, mut unsealed: Unsealed) {
+        self.gas_used += unsealed.outcome.gas_used;
         if self.context.fork.has(Feature::DaFootprint) {
-            self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
+            self.da_footprint_used = self.da_footprint_used.saturating_add(unsealed.outcome.da_footprint);
         }
-        let bloom = if outcome.logs.is_empty() {
-            None
-        } else {
-            let bloom = bloom_of(outcome.logs.as_slice());
-            types::bloom_union(&mut self.logs_bloom, &bloom);
-            Some(Box::new(bloom))
-        };
-        let receipt = ExecutedReceipt {
-            type_byte,
-            success: outcome.success,
-            gas_used: outcome.gas_used,
-            cumulative_gas_used: self.gas_used,
-            logs: outcome.logs,
-            bloom,
-            deposit_nonce: outcome.deposit_nonce,
-            deposit_receipt_version: outcome.deposit_receipt_version,
-        };
-        self.file(receipt);
-    }
-
-    fn record_prepared(&mut self, type_byte: u8, outcome: TxOutcome, bloom: Option<Box<[u8; 256]>>, encoded_logs: &[u8]) {
-        self.gas_used += outcome.gas_used;
-        if self.context.fork.has(Feature::DaFootprint) {
-            self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
-        }
-        let bloom = if outcome.logs.is_empty() {
-            None
-        } else {
-            let bloom = match bloom {
-                Some(bloom) => bloom,
-                None => Box::new(bloom_of(outcome.logs.as_slice())),
-            };
-            types::bloom_union(&mut self.logs_bloom, &bloom);
-            Some(bloom)
-        };
-        let has_preencoded = outcome.logs.is_empty() || !encoded_logs.is_empty();
-        let receipt = ExecutedReceipt {
-            type_byte,
-            success: outcome.success,
-            gas_used: outcome.gas_used,
-            cumulative_gas_used: self.gas_used,
-            logs: outcome.logs,
-            bloom,
-            deposit_nonce: outcome.deposit_nonce,
-            deposit_receipt_version: outcome.deposit_receipt_version,
-        };
-        if has_preencoded {
-            self.file_prepared(receipt, encoded_logs);
-        } else {
-            self.file(receipt);
+        match self.deferred.as_mut() {
+            Some(deferred) => {
+                unsealed.outcome.output = Vec::new();
+                deferred.push(unsealed);
+            }
+            None => self.receipts.push(unsealed.seal(self.gas_used, &mut self.logs_bloom, &mut self.encoded, &mut self.receipts_trie)),
         }
     }
 
@@ -565,20 +501,24 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             None => {}
         }
         self.journal.finish_commit();
-        self.record_prepared(type_byte, outcome, bloom, encoded_logs.as_slice());
+        self.record(Unsealed { type_byte, outcome, bloom, encoded_logs });
         true
     }
 
-    pub fn finish(mut self) -> (BlockOutput, D) {
-        self.settle();
+    fn blob_gas_used(&self) -> Option<u64> {
         let fork = self.context.fork;
-        let blob_gas_used = if fork.has(Feature::DaFootprint) {
+        if fork.has(Feature::DaFootprint) {
             Some(self.da_footprint_used)
         } else if fork.has(Feature::BlobHeader) {
             Some(0)
         } else {
             None
-        };
+        }
+    }
+
+    pub fn finish(mut self) -> (BlockOutput, D) {
+        self.settle();
+        let blob_gas_used = self.blob_gas_used();
         let state = self.journal.finalize();
         let output = BlockOutput {
             receipts_root: receipts_root(&self.receipts_trie, self.receipts.as_slice()),
@@ -591,6 +531,119 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         };
         (output, self.journal.into_db())
     }
+}
+
+struct Unsealed {
+    type_byte: u8,
+    outcome: TxOutcome,
+    bloom: Option<Box<[u8; 256]>>,
+    encoded_logs: Vec<u8>,
+}
+
+impl Unsealed {
+    fn seal(self, cumulative_gas_used: u64, logs_bloom: &mut [u8; 256], encoded: &mut Vec<u8>, trie: &mut OrderedRoot) -> ExecutedReceipt {
+        let Unsealed { type_byte, outcome, bloom, encoded_logs } = self;
+        let bloom = if outcome.logs.is_empty() {
+            None
+        } else {
+            let bloom = bloom.unwrap_or_else(|| Box::new(bloom_of(outcome.logs.as_slice())));
+            types::bloom_union(logs_bloom, &bloom);
+            Some(bloom)
+        };
+        let receipt = ExecutedReceipt {
+            type_byte,
+            success: outcome.success,
+            gas_used: outcome.gas_used,
+            cumulative_gas_used,
+            logs: outcome.logs,
+            bloom,
+            deposit_nonce: outcome.deposit_nonce,
+            deposit_receipt_version: outcome.deposit_receipt_version,
+        };
+        encoded.clear();
+        if receipt.logs.is_empty() || !encoded_logs.is_empty() {
+            types::encode_receipt_with_encoded_logs(
+                receipt.type_byte,
+                receipt.success,
+                receipt.cumulative_gas_used,
+                receipt.logs_bloom(),
+                encoded_logs.as_slice(),
+                receipt.deposit_nonce,
+                receipt.deposit_receipt_version,
+                encoded,
+            );
+        } else {
+            receipt.encode_for_root(encoded);
+        }
+        trie.push(encoded.as_slice());
+        receipt
+    }
+}
+
+pub struct PendingReceipts {
+    outcomes: Vec<Unsealed>,
+    progress: Progress,
+    blob_gas_used: Option<u64>,
+    root: Option<B256>,
+}
+
+impl PendingReceipts {
+    pub fn seal(&mut self) {
+        if self.root.is_some() {
+            return;
+        }
+        let mut encoded = Vec::new();
+        let progress = &mut self.progress;
+        let mut gas = 0;
+        for unsealed in std::mem::take(&mut self.outcomes) {
+            gas += unsealed.outcome.gas_used;
+            let receipt = unsealed.seal(gas, &mut progress.logs_bloom, &mut encoded, &mut progress.receipts_trie);
+            progress.receipts.push(receipt);
+        }
+        self.root = Some(receipts_root(&progress.receipts_trie, progress.receipts.as_slice()));
+    }
+
+    pub fn finish(mut self, state: StateDiff) -> BlockOutput {
+        self.seal();
+        BlockOutput {
+            receipts_root: self.root.unwrap(),
+            receipts: self.progress.receipts,
+            receipts_trie: self.progress.receipts_trie,
+            gas_used: self.progress.gas_used,
+            blob_gas_used: self.blob_gas_used,
+            logs_bloom: self.progress.logs_bloom,
+            state,
+        }
+    }
+}
+
+pub fn settle_block<D: Database, N: NativeSet>(
+    config: &ChainConfig,
+    db: D,
+    natives: &N,
+    block: &BlockInput,
+    speculations: &mut [Option<Speculation>],
+    fallbacks: &mut u32,
+) -> Result<(StateDiff, PendingReceipts, D), BlockError> {
+    assert_eq!(block.transactions.len(), speculations.len());
+    let l1_info = l1_info_from_first_transaction(block.transactions);
+    let mut executor = BlockExecutor::new(config, db, natives, block, l1_info).map_err(|error| BlockError { transaction_index: 0, error })?;
+    executor.deferred = Some(Vec::with_capacity(block.transactions.len()));
+    for (index, raw) in block.transactions.iter().enumerate() {
+        if let Some(speculation) = speculations[index].take() {
+            if executor.commit(speculation) {
+                continue;
+            }
+        }
+        *fallbacks += 1;
+        if let Err(error) = executor.perform(raw, block.senders.get(index).as_ref(), None, None) {
+            return Err(BlockError { transaction_index: index, error });
+        }
+    }
+    let outcomes = executor.deferred.take().unwrap();
+    let blob_gas_used = executor.blob_gas_used();
+    let (state, progress, db) = executor.finish_delta();
+    Ok((state, PendingReceipts { outcomes, progress, blob_gas_used, root: None }, db))
 }
 
 pub fn execute_block<D: Database, N: NativeSet>(

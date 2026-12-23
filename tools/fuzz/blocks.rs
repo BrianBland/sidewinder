@@ -36,7 +36,9 @@ pub const WORDS: &[&[u8]] = &[
 
 const SPECIAL: [Address; 6] = [native::ACTIVATION_REGISTRY, native::POLICY_REGISTRY, native::B20_FACTORY, native::NONCE_MANAGER, native::TX_CONTEXT, chainspec::BASE_TIME];
 
+#[derive(Clone)]
 struct State {
+    slots: HashMap<(Address, [u64; 4]), U256>,
     accounts: HashMap<Address, AccountInfo>,
     codes: HashMap<B256, Vec<u8>>,
     wild: Option<u8>,
@@ -53,7 +55,7 @@ fn token(tag: u8) -> Address {
 
 impl State {
     fn new() -> State {
-        State { accounts: HashMap::default(), codes: HashMap::default(), wild: None, coins: HashMap::default() }
+        State { slots: HashMap::default(), accounts: HashMap::default(), codes: HashMap::default(), wild: None, coins: HashMap::default() }
     }
 
     fn put(&mut self, address: Address, balance: u64, nonce: u64, code: &[u8]) {
@@ -69,6 +71,9 @@ impl sched::StateReader for State {
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        if let Some(value) = self.slots.get(&(*address, slot.0)) {
+            return Some(*value);
+        }
         if *address == native::ACTIVATION_REGISTRY && (self.wild.is_some() || !self.coins.is_empty()) {
             return Some(U256::from_u64(1));
         }
@@ -345,6 +350,64 @@ fn vault() -> Vec<u8> {
     [amount.as_slice(), &deposit, &withdraw, &refuse].concat()
 }
 
+fn check_stride(scene: &Scene, workers: usize, salt: u8) {
+    let config = &chainspec::BASE_MAINNET;
+    let cut = 1 + salt as usize % (scene.raws.len() - 1);
+    let raws: Vec<_> = scene.raws.iter().map(Vec::as_slice).collect();
+    let second: Vec<_> = [&raws[..1], &raws[cut..]].concat();
+    let senders = [&scene.senders[..1], &scene.senders[cut..]].concat();
+    let mut blocks = [scene.input(&raws[..cut]), scene.input(&second)];
+    blocks[0].senders = Senders::Known(&scene.senders[..cut]);
+    blocks[1].senders = Senders::Known(&senders);
+    blocks[1].number += 1;
+    blocks[1].timestamp += 2;
+    blocks[1].parent_hash = keccak::keccak256(&blocks[0].number.to_be_bytes());
+    let natives = blocks.each_ref().map(|block| native::BaseNatives::for_chain(config, block.timestamp));
+    let parked = std::sync::Arc::new(sched::Parked::new());
+    parked.set_ahead(salt & 1 != 0);
+    let crew = sched::Crew::new(parked);
+    let source = RefCell::new(Delayed { state: &scene.state, clock: 0, due: HashMap::default(), salt });
+    let (mut guesses, _) = sched::speculate_stride(config, &crew, &source, &blocks, &natives, workers).unwrap();
+    let mut state = scene.state.clone();
+    let mut at = 0;
+    let mut reruns = 0;
+    for (block, native) in blocks.iter().zip(&natives) {
+        let end = at + block.transactions.len();
+        let serial = executor::execute_block(config, sched::ReaderDb::new(&state), native, block);
+        let stride = executor::settle_block(config, sched::ReaderDb::new(&state), native, block, &mut guesses[at..end], &mut reruns);
+        let diff = match (serial, stride) {
+            (Ok((expected, _)), Ok((state, pending, _))) => {
+                let result = pending.finish(state);
+                assert_eq!(expected.blob_gas_used, result.blob_gas_used);
+                assert_eq!(describe(&expected), describe(&result), "stride differs at {}", block.number);
+                expected.state
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!((a.transaction_index, a.error), (b.transaction_index, b.error));
+                return;
+            }
+            _ => panic!("only one executor rejected block {}", block.number),
+        };
+        for address in diff.destroyed {
+            state.accounts.remove(&address);
+            state.slots.retain(|(owner, _), _| owner != &address);
+        }
+        for account in diff.accounts {
+            state.accounts.insert(account.address, account.info);
+            if account.storage_wiped {
+                state.slots.retain(|(owner, _), _| owner != &account.address);
+            }
+            for (slot, value) in account.storage {
+                state.slots.insert((account.address, slot.0), value);
+            }
+        }
+        for (hash, code) in diff.code {
+            state.codes.insert(hash, code.bytes().to_vec());
+        }
+        at = end;
+    }
+}
+
 pub fn whole_blocks(input: &[u8]) -> u64 {
     let mut take = Take(input);
     let flags = take.byte();
@@ -370,7 +433,13 @@ pub fn whole_blocks(input: &[u8]) -> u64 {
         };
         calls.push(Call { to, value: value as u64, data, gas: 400_000, tip: (value & 3) as u64 });
     }
-    agree(&Scene::new(state, &calls), 2 + (flags & 3) as usize, flags >> 2)
+    let scene = Scene::new(state, &calls);
+    let workers = 2 + (flags & 3) as usize;
+    let digest = agree(&scene, workers, flags >> 2);
+    if !calls.is_empty() {
+        check_stride(&scene, workers, flags >> 2);
+    }
+    digest
 }
 
 pub fn shared_vault(input: &[u8]) -> u64 {

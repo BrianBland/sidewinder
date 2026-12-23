@@ -785,6 +785,11 @@ impl Parked {
         self.cutoff.store(0, Ordering::Release);
     }
 
+    pub(crate) fn put_hash(&self, number: u64, hash: B256) {
+        let key = Key::Hash(number);
+        self.fill(&key, Value::Hash(Some(hash)));
+    }
+
     pub fn put_account(&self, address: &Address, value: Option<AccountInfo>) {
         let key = Key::Account(*address);
         locked(&self.shards[shard_of_key(&key)]).fill(Value::Account(Some(value)), &key);

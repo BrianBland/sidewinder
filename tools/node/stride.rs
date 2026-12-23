@@ -202,19 +202,139 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
     inputs
 }
 
-pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<Input>, mut prepare: impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<Checked>, Stop> {
+fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> {
+    if run.parallel == 0 || run.probe_rounds != 0 || run.parallel_alternate != 0 || run.parallel_toggle_s != 0 || run.patience_alternate || run.runahead_alternate || run.slice_alternate {
+        return None;
+    }
+    let mut transactions = Vec::new();
+    let mut count = 0;
+    for input in inputs {
+        let block = node::transactions_of(input.body)?;
+        if block.len() > sched::STRIDE_TRANSACTIONS - count {
+            break;
+        }
+        count += block.len();
+        transactions.push(block);
+    }
+    if transactions.len() < 2 || count < transactions.len() * 2 || count < run.parallel {
+        return None;
+    }
+    Some(transactions)
+}
+
+fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], transactions: &[Vec<&[u8]>], prepare: &mut impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<(BlockReport, StateDiff)>, Stop> {
+    let mut senders = Vec::new();
+    let mut natives = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let recovered = match prepare(run, index, input.header.number, &input.hash) {
+            Some(senders) if senders.len() == transactions[index].len() => senders,
+            _ => executor::recover_senders(&transactions[index]).into_iter().collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Stop::Block(format!("sender recovery at {}", input.header.number)))?,
+        };
+        senders.push(recovered);
+        natives.push(natives_for(chain, input.header.timestamp));
+    }
+    let mut blocks = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        blocks.push(node::block_input(&input.header, &transactions[index], Senders::Known(&senders[index])));
+    }
+    begin_execution(run, &inputs[0].header);
+    let began = now_ns();
+    run.exec_settle_mark = run.store.stats().settle_nanos;
+    run.warm_head.store(inputs.last().unwrap().header.number, std::sync::atomic::Ordering::Release);
+    run.parked.wake();
+    run.parked.clear();
+    let parked_before = run.parked.stats().park_nanos;
+    let ahead_before = run.parked.ahead_stats();
+    let parallel = run.parallel;
+    let result = with_source(run, |crew, source| {
+        let source = std::cell::RefCell::new(source);
+        let result = sched::speculate_stride(chain, crew, &source, &blocks, &natives, parallel);
+        (result, source.into_inner())
+    })?;
+    let (mut guesses, mut stats) = result.ok_or_else(|| Stop::Block(String::from("stride context")))?;
+    let work = now_ns();
+    let unread = std::cell::Cell::new(None);
+    let base = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
+    let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
+    let mut overlay = Overlay::with_cache(base, cache);
+    let mut states = Vec::new();
+    let mut receipts = Vec::new();
+    let mut reruns = 0;
+    let mut at = 0;
+    for (index, block) in blocks.iter().enumerate() {
+        let end = at + block.transactions.len();
+        let result = executor::settle_block(chain, overlay, &natives[index], block, &mut guesses[at..end], &mut reruns);
+        if let Some(error) = unread.get() {
+            return Err(Stop::Node(format!("store read failed {:?}", error)));
+        }
+        let (diff, receipt, db) = result.map_err(|_| Stop::Block(format!("execution at {}", block.number)))?;
+        overlay = db;
+        overlay.apply(&diff);
+        overlay.set_block_hash(block.number, &inputs[index].hash);
+        let changed = diff.accounts.iter().any(|account| account.address == MESSAGE_PASSER) || diff.destroyed.contains(&MESSAGE_PASSER);
+        states.push(diff);
+        receipts.push(receipt);
+        at = end;
+        if changed {
+            break;
+        }
+    }
+    run.codes = overlay.take_cache();
+    run.account_reads += overlay.backing().account_reads;
+    run.storage_reads += overlay.backing().storage_reads;
+    run.code_reads += overlay.backing().code_reads;
+    drop(overlay);
+    let settled = now_ns();
+    let chunk = receipts.len().div_ceil(run.parallel);
+    std::thread::scope(|scope| {
+        for group in receipts.chunks_mut(chunk) {
+            scope.spawn(move || {
+                for receipt in group {
+                    receipt.seal();
+                }
+            });
+        }
+    });
+    let mut results = Vec::new();
+    for (index, (receipt, state)) in receipts.into_iter().zip(states).enumerate() {
+        let output = receipt.finish(state);
+        results.push((node::report_of(&inputs[index].header, transactions[index].len(), &output), output.state));
+    }
+    stats.rounds = 1;
+    stats.fallbacks = reruns;
+    stats.phase_nanos = [0, work - began, settled - work, now_ns() - settled];
+    report_parallel(run, stats, inputs[0].header.number, results.len() as u64, began, parked_before, ahead_before);
+    Ok(results)
+}
+
+pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, mut inputs: Vec<Input>, mut prepare: impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<Checked>, Stop> {
     let mut layer = Layer::default();
+    let grouped = batch(run, &inputs);
+    if let Some(transactions) = &grouped {
+        inputs.truncate(transactions.len());
+    }
     let total = inputs.len();
     let mut checked = Vec::with_capacity(total);
     let mut entered = now_ns();
     let mut passer = None;
     let reading = run.store.read_undisturbed();
+    let mut outputs = match grouped {
+        Some(transactions) => Some(many(run, chain, &inputs, &transactions, &mut prepare)?.into_iter()),
+        None => None,
+    };
+    let share = (now_ns() - entered) / total as u64;
     for (at, input) in inputs.into_iter().enumerate() {
         let Input { header, hash, body } = input;
-        let senders = prepare(run, at, header.number, &hash);
-        let natives = natives_for(chain, header.timestamp);
-        entered = now_ns();
-        let (report, diff) = coil_execute(run, chain, &natives, &header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?;
+        let (report, diff) = match outputs.as_mut() {
+            Some(done) => done.next().expect("stride block output"),
+            None => {
+                let senders = prepare(run, at, header.number, &hash);
+                let natives = natives_for(chain, header.timestamp);
+                entered = now_ns();
+                coil_execute(run, chain, &natives, &header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?
+            }
+        };
         if !report.verified() {
             return Err(Stop::Block(format!("verification mismatch at {}", header.number)));
         }
@@ -235,18 +355,21 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
             }
         }
         layer.push(header.number, hash, diff);
-        checked.push(Checked { header, hash, transactions: report.transactions, elapsed: now_ns() - entered });
+        let elapsed = if outputs.is_some() { share } else { now_ns() - entered };
+        checked.push(Checked { header, hash, transactions: report.transactions, elapsed });
         if changed || at + 1 == total {
             break;
         }
-        run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
+        if outputs.is_none() {
+            run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
+        }
     }
     drop(reading);
     let diff = layer.finish();
     let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
     coil_commit(run, chain, &natives, &last.header, &last.hash, node::Body::Listed(&[]), Senders::Unknown, &diff, false, entered, None, earlier)?;
-    last.elapsed = now_ns() - entered;
+    last.elapsed = (now_ns() - entered).saturating_sub(if outputs.is_some() { share * earlier.len() as u64 } else { 0 });
     Ok(checked)
 }
 
@@ -278,7 +401,31 @@ impl Replay {
         self.codes.extend(diff.code.iter().map(|(hash, _)| *hash));
     }
 
+    #[cfg(test)]
+    fn reject_each(&mut self, chain: &chainspec::ChainConfig, blocks: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)]) {
+        let head = self.run.store.head().hash;
+        let root = self.run.roots.root();
+        for bad in 0..blocks.len() {
+            let mut inputs: Vec<_> = blocks.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
+            assert_eq!(batch(&self.run, &inputs).unwrap().len(), blocks.len());
+            let header = &mut inputs[bad].header;
+            match bad % 3 {
+                0 => header.gas_used ^= 1,
+                1 => header.receipts_root[14] ^= 1,
+                _ => header.logs_bloom[75] ^= 1,
+            }
+            match execute(&mut self.run, chain, inputs, |_, index, _, _| Some(blocks[index].3.clone())) {
+                Err(Stop::Block(reason)) => assert_eq!(reason, format!("verification mismatch at {}", blocks[bad].1.number)),
+                _ => panic!("bad header at position {}", bad),
+            }
+            assert_eq!(self.run.store.head().hash, head);
+            assert_eq!(self.run.roots.root(), root);
+        }
+    }
+
     pub fn check(&mut self, chain: &chainspec::ChainConfig, blocks: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)], width: usize) {
+        #[cfg(test)]
+        self.reject_each(chain, &blocks[..width]);
         let mut at = 0;
         while at < blocks.len() {
             let batch = &blocks[at..blocks.len().min(at + width)];
@@ -333,6 +480,7 @@ impl Replay {
             count += storage.len();
             assert_eq!(slots(store, key), storage, "storage {:?}", key);
         }
+        store.checkpoint_settle().expect("stride checkpoint");
         let (pending, own, shared) = store.code_layers();
         assert_eq!(pending as u64 + own + shared, self.codes.len() as u64);
         let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -368,4 +516,16 @@ fn recreation_hides_both_stored_and_uncommitted_slots() {
     assert!(diff.destroyed.is_empty());
     assert!(diff.accounts[0].storage_wiped);
     assert_eq!(diff.accounts[0].storage, vec![(U256::ONE, U256::ONE)]);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the offline mainnet chain in SW_REPLAY_CHAIN"]
+fn a_bad_header_anywhere_discards_the_whole_stride() {
+    let fixture = std::env::var("SW_REPLAY_CHAIN").expect("offline chain file");
+    let dir = std::env::temp_dir().join(format!("stride-{}-{}", std::process::id(), now_ns()));
+    std::fs::create_dir(&dir).unwrap();
+    let drill = ReplayDrill { stride: 32, ..ReplayDrill::default() };
+    run_replay_chain(&fixture, dir.to_str().unwrap(), 32, 8, None, &drill);
+    std::fs::remove_dir_all(dir).unwrap();
 }

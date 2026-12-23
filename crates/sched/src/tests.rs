@@ -3357,3 +3357,178 @@ fn a_block_that_ends_in_transfers_reads_their_accounts_ahead_and_ends_as_in_orde
         assert!(source.borrow().progressed < 100, "{}", source.borrow().progressed);
     }
 }
+
+#[derive(Clone, Copy)]
+struct Activated(bool);
+
+impl evm::NativeSet for Activated {
+    fn contains(&self, address: &Address) -> bool {
+        self.0 && address == &[0xd9; 20]
+    }
+
+    fn run<D: evm::Database>(
+        &self,
+        _journal: &mut evm::Journal<D>,
+        _env: &evm::Env,
+        _spec: &evm::Spec,
+        _call: &evm::NativeCall,
+        _input: &[u8],
+    ) -> evm::PrecompileResult {
+        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: 1324, output: Vec::new() }
+    }
+}
+
+#[test]
+fn strides_across_isthmus_match_both_single_block_executors() {
+    let crew = crate::Crew::new(Arc::new(Parked::new()));
+    let mut seed = 4913u64;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % bound
+    };
+    let (mut made, mut rerun) = (0, 0);
+    for run in 0..64 {
+        let factory: Address = [0xe5; 20];
+        let child = evm::create2_address(&factory, U256::ZERO, &keccak::keccak256(&[0x33, 0xff]));
+        let counter = [0xca; 20];
+        let hash = [0xcc; 20];
+        let native = [0xd9; 20];
+        let mut calls = Vec::new();
+        let mut borders = vec![0];
+        let count = 3 + next(6);
+        for i in 0..count {
+            calls.push(if i % 2 == 0 { factory } else { child });
+            calls.push(hash);
+            calls.push(native);
+            calls.push(counter);
+            for _ in 0..next(5) {
+                calls.push([factory, child, counter, hash, native][next(5)]);
+            }
+            borders.push(calls.len());
+        }
+        let contracts = [
+            (factory, unhex("6133ff5f525f6002601e5ff500"), Vec::new()),
+            (counter, unhex("5f546001015f555f5fa000"), vec![(0, 9)]),
+            (hash, unhex("60014303405f5500"), vec![(0, 1)]),
+            (native, unhex("5f5ffd"), Vec::new()),
+            (executor::HISTORY_STORAGE_ADDRESS, unhex("5f355f5500"), vec![(0, 1)]),
+            (executor::BEACON_ROOTS_ADDRESS, unhex("5f355f5500"), vec![(0, 1)]),
+        ];
+        let mut stage = stage(&contracts, &calls);
+        stage.state.accounts.insert(child, Some(AccountInfo { balance: U256::from_u64(7), nonce: 0, code_hash: KECCAK_EMPTY }));
+        for byte in 0..50 {
+            stage.state.accounts.entry([byte; 20]).or_insert(None);
+        }
+        let chain = chainspec::BASE_MAINNET.clone();
+        let timestamp = chain.isthmus_timestamp - 2;
+        let mut raw = Vec::new();
+        let mut known = Vec::new();
+        let mut natives = Vec::new();
+        for i in 0..count {
+            let mut txs = vec![stage.raws[0].as_slice()];
+            let mut senders = vec![stage.senders[0]];
+            for j in borders[i]..borders[i + 1] {
+                txs.push(stage.raws[j + 1].as_slice());
+                senders.push(stage.senders[j + 1]);
+            }
+            raw.push(txs);
+            known.push(senders);
+            natives.push(Activated(i > 0));
+        }
+        let mut blocks = Vec::new();
+        for i in 0..count {
+            let mut input = block_input(&BLOCKS[0], &raw[i]);
+            input.senders = Senders::Known(&known[i]);
+            input.number += i as u64;
+            input.timestamp = timestamp + 2 * i as u64;
+            input.parent_beacon_block_root = Some([0x50 + i as u8; 32]);
+            input.parent_hash = [0x20 + i as u8; 32];
+            input.coinbase = [next(50) as u8; 20];
+            blocks.push(input);
+        }
+        stage.state.hashes.insert(blocks[0].number - 1, blocks[0].parent_hash);
+        let workers = [1, 2, 4, 8][run % 4];
+        crew.base().clear();
+        crew.base().set_ahead(run % 3 != 0);
+        let (mut specs, _) = {
+            let source = RefCell::new(JitterSource::new(&stage.state, 1 + next(1024) as u64));
+            crate::speculate_stride(&chain, &crew, &source, &blocks, &natives, workers).unwrap()
+        };
+        if run % 2 == 1 {
+            specs.iter_mut().filter(|_| next(3) == 0).for_each(|spec| *spec = None);
+        }
+        made += specs.iter().flatten().count();
+        rerun -= specs.iter().filter(|spec| spec.is_none()).count() as i64;
+        let mut at = 0;
+        let mut reruns = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            let db = crate::ReaderDb::new(&stage.state);
+            let (expected, _) =
+                executor::execute_block(&chain, db, &natives[i], block).unwrap_or_else(|e| panic!("serial {i} {} {:?}", e.transaction_index, e.error));
+            let (single, _) = crate::execute_block(&chain, &stage.state, &natives[i], &SharedNatives { natives: &natives[i] }, block, workers)
+                .unwrap_or_else(|e| panic!("single {i} {} {:?}", e.transaction_index, e.error));
+            let end = at + block.transactions.len();
+            let (diff, pending, _) = executor::settle_block(&chain, crate::ReaderDb::new(&stage.state), &natives[i], block, &mut specs[at..end], &mut reruns)
+                .unwrap_or_else(|e| panic!("stride {i} {} {:?}", e.transaction_index, e.error));
+            at = end;
+            let many = pending.finish(diff);
+            for result in [&many, &single] {
+                assert_eq!(expected.receipts_root, result.receipts_root);
+                assert_eq!(expected.gas_used, result.gas_used);
+                assert_eq!(expected.logs_bloom, result.logs_bloom);
+                assert_eq!(expected.blob_gas_used, result.blob_gas_used);
+                assert_eq!(ordered(&expected.state), ordered(&result.state));
+            }
+            let value = |address| {
+                expected.state.accounts.iter().find(|a| a.address == address).and_then(|a| a.storage.iter().find(|(key, _)| key.is_zero())).map(|(_, v)| *v)
+            };
+            assert_eq!(value(hash), Some(U256::from_be_bytes(&block.parent_hash)));
+            assert_eq!(value(executor::BEACON_ROOTS_ADDRESS), Some(U256::from_be_bytes(&block.parent_beacon_block_root.unwrap())));
+            if i > 0 {
+                assert_eq!(value(executor::HISTORY_STORAGE_ADDRESS), Some(U256::from_be_bytes(&block.parent_hash)));
+            }
+            assert_eq!(expected.receipts[3].success, i > 0);
+            assert!(expected.state.accounts.iter().any(|account| account.address == chainspec::BASE_FEE_VAULT));
+            if let Some(next) = blocks.get(i + 1) {
+                stage.state.hashes.insert(block.number, next.parent_hash);
+            }
+            for address in expected.state.destroyed {
+                stage.state.accounts.insert(address, None);
+                stage.state.storage.retain(|(a, _), _| a != &address);
+            }
+            for account in expected.state.accounts {
+                stage.state.accounts.insert(account.address, Some(account.info));
+                if account.storage_wiped {
+                    stage.state.storage.retain(|(a, _), _| a != &account.address);
+                }
+                for (slot, value) in account.storage {
+                    stage.state.storage.insert((account.address, slot.0), value);
+                }
+            }
+            for (hash, code) in expected.state.code {
+                stage.state.codes.insert(hash, code.bytes().to_vec());
+            }
+        }
+        rerun += reruns as i64;
+    }
+    assert!(made > 1000 && rerun < made as i64 / 20, "{made} runs, {rerun} not used");
+}
+
+#[test]
+fn unserved_hints_do_not_leave_a_waiting_cell_for_the_next_stride() {
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    let state = shared_state(&BLOCKS[0]);
+    let sender = [0x31; 20];
+    let transaction = transfer_tx(0, U256::ONE, &[0xa1; 20], U256::ONE, 21000);
+    for seed in [7, 11] {
+        parked.clear();
+        let mut source = JitterSource::new(&state, seed);
+        source.stuck.insert(account_key(&sender));
+        let source = RefCell::new(source);
+        parked.expect(&source, &[transaction.as_slice()], Senders::Known(&[sender]));
+        assert!(source.borrow().asked.contains(&account_key(&sender)));
+    }
+}
