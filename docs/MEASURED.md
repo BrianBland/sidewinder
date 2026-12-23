@@ -45,7 +45,7 @@ Measurements of our own code, with their method, moved out of the status page on
 - rootd matches a full recompute in randomized tests; synthetic 4M accounts 10-25 ms/block, keccak-bound.
 - Not mainnet-benchmarked.
 - `apply` prefetches every dirty storage/account prefix range, plus exec-read hints (coil Store::record_touches -> RootState::hint prefetches the frontier slots exec touched, during exec).
-- A prefix range read from the store is hashed in a strip (`rootd::strip`): the leaves of all ranges of a lane lie in flat arrays, every leaf node is written with its path and value ending and starting at a fixed column of its row, padded in place, and all leaves, then all branches of each depth, are hashed in batches of eight. 131 -> 73 ns per leaf on one core (`rootd` against the per-leaf cells, 89 leaves per range).
+- A prefix range read from the store is hashed in a strip (`rootd::strip`): the leaves of all ranges of a lane lie in flat arrays, every leaf node is written with its path and value ending and starting at a fixed column of its row, padded in place, and all leaves, then all branches of each depth, are hashed in batches of eight. 131 -> 73 ns per leaf on one core (`rootd` against the per-leaf cells, 89 leaves per range). Reading a storage leaf out of a resident page: 31 -> 17 ns.
 - A range is kept in memory from the second time it is read (`Seen`, a table of 65,536 marks). In a sync from genesis most ranges are read once.
 - Lanes on a persistent pool (rootdN threads): storage tries and first-nibble account subtrees fold and propagate in parallel from a borrowed coil StoreRead view (memo misses scanned by the lanes themselves); the owner gathers, joins tops and applies writes.
 - Hot frontier slots memoized.

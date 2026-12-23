@@ -4609,3 +4609,30 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
     }
     remove_files(&base);
 }
+
+#[test]
+fn whole_keys_and_words_read_like_their_bytes() {
+    let mut rng = Rng(0x3a9e_0001);
+    for skip in 0..6usize {
+        let segment = Segment { base: 0, bits: (8 * skip) as u8, kind: page::KIND_SLOT };
+        let bucket = if skip == 0 { 0 } else { rng.next() >> (64 - 8 * skip) };
+        let head = if skip == 0 { 0 } else { bucket << (64 - 8 * skip) };
+        let mut bytes = vec![0u8; PAGE_SIZE];
+        page::init(&mut bytes, page::KIND_SLOT, skip, 9);
+        for length in 0..33usize {
+            let suffix = rng.bytes32();
+            let mut value = rng.bytes32();
+            value[0] = if length % 7 == 6 { 0 } else { value[0] | 1 };
+            assert!(page::insert(&mut bytes, length, &suffix[skip..], &value[..length]));
+        }
+        for index in 0..page::count(&bytes) {
+            assert_eq!(page::whole_key(&bytes, index, head), crate::segment::full_key(&segment, bucket, page::key_at(&bytes, index)));
+            let value = page::value_at(&bytes, index);
+            assert_eq!(page::word_at(&bytes, index), crate::codec::decode_word(value));
+            assert_eq!(page::word_at(&bytes, index).is_none(), value.first() == Some(&0));
+        }
+        let suffix = rng.bytes32();
+        assert!(page::insert(&mut bytes, 33, &suffix[skip..], &[1; 33]));
+        assert_eq!(page::word_at(&bytes, 33), None);
+    }
+}

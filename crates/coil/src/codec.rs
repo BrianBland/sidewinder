@@ -1,4 +1,4 @@
-use u256::U256;
+use u256::{U256, short_be};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const ACCOUNT_MAX: usize = 117;
@@ -277,12 +277,7 @@ pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)> {
         return None;
     }
     let mut at = 2usize;
-    let mut nonce = 0u64;
-    let mut i = 0;
-    while i < nonce_len {
-        nonce = (nonce << 8) | bytes[at + i] as u64;
-        i += 1;
-    }
+    let nonce = short_be(&bytes[at..at + nonce_len]);
     if nonce_len > 0 && bytes[at] == 0 {
         return None;
     }

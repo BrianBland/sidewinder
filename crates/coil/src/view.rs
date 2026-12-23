@@ -2,7 +2,7 @@ use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare
 use crate::store::blob_find;
 use crate::page;
 use crate::pool::Index;
-use crate::segment::{Segment, full_key};
+use crate::segment::Segment;
 use crate::store::blob_entry;
 use u256::U256;
 
@@ -140,7 +140,7 @@ impl<'a> StoreRead<'a> {
             return Ok(());
         }
         let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
-        self.scan_segment(&segment, start, end, |key, bytes| match decode_word(bytes) {
+        self.scan_segment(&segment, start, end, |key, bytes, index| match page::word_at(bytes, index) {
             Some(word) => Ok(visit(key, word)),
             None => Err(Miss::Corrupt),
         })
@@ -148,36 +148,33 @@ impl<'a> StoreRead<'a> {
 
     pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(&self, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
         let accounts = self.accounts;
-        self.scan_segment(&accounts, start, end, |key, bytes| match decode_account(bytes) {
+        self.scan_segment(&accounts, start, end, |key, bytes, index| match decode_account(page::value_at(bytes, index)) {
             Some((value, _)) => Ok(visit(key, &value)),
             None => Err(Miss::Corrupt),
         })
     }
 
-    fn scan_segment<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Miss>>(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+    fn scan_segment<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
         let first = segment.bucket(start);
         let last = segment.last_bucket(end);
+        let skip = segment.skip();
         let mut bucket = first;
         while bucket <= last {
+            let head = if skip > 0 { bucket << (64 - segment.bits as u32) } else { 0 };
+            let bound = end.filter(|end| segment.bucket(end) == bucket);
             let mut id = segment.base + bucket;
             loop {
                 let bytes = self.page(segment, id)?;
                 let count = page::count(bytes);
-                let mut index = 0usize;
-                if bucket == first {
-                    index = page::search(bytes, &start[segment.skip()..32]).1;
-                }
-                while index < count {
-                    let key = full_key(segment, bucket, page::key_at(bytes, index));
-                    if let Some(end) = end {
-                        if compare(key.as_slice(), end.as_slice()) >= 0 {
-                            return Ok(());
-                        }
-                    }
-                    if !visit(&key, page::value_at(bytes, index))? {
+                let from = if bucket == first { page::search(bytes, &start[skip..32]).1 } else { 0 };
+                let to = bound.map_or(count, |end| page::search(bytes, &end[skip..32]).1);
+                for index in from..to {
+                    if !visit(&page::whole_key(bytes, index, head), bytes, index)? {
                         return Ok(());
                     }
-                    index += 1;
+                }
+                if to < count {
+                    return Ok(());
                 }
                 id = page::next(bytes);
                 if id == 0 {

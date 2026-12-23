@@ -14,6 +14,11 @@ use u256::U256;
 
 const HASH_LANES: usize = 64;
 
+fn order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
+    let head = |key: &[u8; 32]| key.first_chunk::<8>().map(|head| u64::from_be_bytes(*head));
+    head(left).cmp(&head(right)).then_with(|| left.cmp(right))
+}
+
 pub struct SlotMerge<'a> {
     strip: &'a mut Strip<U256>,
     slots: &'a [SlotChange],
@@ -34,7 +39,7 @@ impl<'a> SlotMerge<'a> {
     pub fn leaf(&mut self, key: &[u8; 32], value: U256) {
         self.before += 1;
         while let Some((slot, rest)) = self.slots.split_first() {
-            let order = slot.slot_key.cmp(key);
+            let order = order(&slot.slot_key, key);
             if order == Ordering::Greater {
                 break;
             }
@@ -78,7 +83,7 @@ impl<'a> AccountMerge<'a> {
     pub fn leaf(&mut self, key: &[u8; 32], value: &AccountValue) {
         self.before += 1;
         while self.next < self.overlay.len() {
-            match self.overlay[self.next].key.cmp(key) {
+            match order(&self.overlay[self.next].key, key) {
                 Ordering::Greater => break,
                 Ordering::Less => self.set(None),
                 Ordering::Equal => {

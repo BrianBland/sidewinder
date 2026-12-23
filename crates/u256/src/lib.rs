@@ -14,6 +14,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use convert::short_be;
 pub use div::Divisor;
 pub use modular::Modulus;
 

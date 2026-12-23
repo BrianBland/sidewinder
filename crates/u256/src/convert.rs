@@ -1,6 +1,19 @@
 use crate::U256;
 use crate::U512;
 
+pub fn short_be(bytes: &[u8]) -> u64 {
+    let count = bytes.len() as u32;
+    match (bytes.first_chunk::<8>(), bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        (Some(all), _, _) => return u64::from_be_bytes(*all),
+        (None, Some(first), Some(last)) => return (u32::from_be_bytes(*first) as u64) << (8 * (count - 4)) | u32::from_be_bytes(*last) as u64,
+        _ => {}
+    }
+    match (bytes.first_chunk::<2>(), bytes.last_chunk::<2>()) {
+        (Some(first), Some(last)) => (u16::from_be_bytes(*first) as u64) << (8 * (count - 2)) | u16::from_be_bytes(*last) as u64,
+        _ => bytes.first().map_or(0, |byte| *byte as u64),
+    }
+}
+
 impl U256 {
     #[inline]
     pub fn from_u64(value: u64) -> U256 {
@@ -58,29 +71,22 @@ impl U256 {
     }
 
     pub fn from_be_slice(bytes: &[u8]) -> U256 {
-        let length = bytes.len();
-        if length == 32 {
-            return U256([
-                u64::from_be_bytes([
-                    bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-                ]),
-                u64::from_be_bytes([
-                    bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-                ]),
-                u64::from_be_bytes([
-                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-                ]),
-                u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
-            ]);
+        if let Some(whole) = bytes.as_array::<32>() {
+            return U256::from_be_bytes(whole);
         }
-        let used = if length > 32 { 32 } else { length };
         let mut limbs = [0u64; 4];
-        let mut index = 0usize;
-        while index < used {
-            let value = bytes[length - 1 - index] as u64;
-            let shift = ((index % 8) * 8) as u32;
-            limbs[index / 8] |= value << shift;
-            index += 1;
+        let mut rest = bytes;
+        for limb in limbs.iter_mut() {
+            match rest.split_last_chunk::<8>() {
+                Some((front, last)) => {
+                    *limb = u64::from_be_bytes(*last);
+                    rest = front;
+                }
+                None => {
+                    *limb = short_be(rest);
+                    break;
+                }
+            }
         }
         U256(limbs)
     }
