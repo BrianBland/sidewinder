@@ -43,6 +43,17 @@ impl BlockChanges {
         }
         BlockChanges { accounts: diff.accounts, destroyed: diff.destroyed, code }
     }
+
+    pub fn bytes(&self) -> usize {
+        let mut total = self.destroyed.len() * size_of::<Address>() + self.accounts.len() * size_of::<AccountDiff>();
+        for account in self.accounts.iter() {
+            total += account.storage.len() * size_of::<(U256, U256)>();
+        }
+        for (_, bytes) in self.code.iter() {
+            total += bytes.len();
+        }
+        total
+    }
 }
 
 pub struct UndoneChanges {

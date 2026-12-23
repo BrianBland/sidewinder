@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -23,7 +24,12 @@ const MOST_CALL_GAS: u64 = 50_000_000;
 const MOST_QUEUED: usize = 1024;
 const MOST_FORWARDS: usize = 64;
 const MOST_BEHIND: usize = 2048;
+const MOST_BYTES_BEHIND: usize = 256 << 20;
 const MOST_MEMORY: usize = 256 << 20;
+const MOST_CALL_BYTES: usize = 128 << 20;
+const MOST_LOST_WORKERS: usize = 8;
+const STOP_LIMIT: Duration = Duration::from_secs(2);
+const LOST_ANSWER: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}";
 const FORWARDERS: usize = 2;
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const FORWARD_LIMIT: Duration = Duration::from_secs(12);
@@ -60,6 +66,13 @@ pub struct CommittedBlock {
     pub syncing: Option<SyncState>,
 }
 
+impl CommittedBlock {
+    fn bytes(&self) -> usize {
+        let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + size_of::<evm::Log>()).sum();
+        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes()
+    }
+}
+
 pub struct Rewind {
     pub first_lsn: u64,
     pub last_lsn: u64,
@@ -73,7 +86,7 @@ pub struct Rewind {
 }
 
 enum Update {
-    Block(Box<CommittedBlock>),
+    Block(Box<CommittedBlock>, usize),
     Skipped(u64, B256),
     Rewind(Box<Rewind>),
     Meta { safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState> },
@@ -103,6 +116,17 @@ pub struct RpcConfig {
     pub max_response_bytes: usize,
     pub max_batch_calls: usize,
     pub idle_timeout_secs: u64,
+}
+
+fn serving_memory(config: &RpcConfig) -> usize {
+    MOST_MEMORY.max(config.max_response_bytes.saturating_mul(4))
+}
+
+pub fn most_memory(config: &RpcConfig) -> u64 {
+    let threads = config.workers.max(1) + if config.sequencer_url.is_empty() { 0 } else { FORWARDERS };
+    let per_thread = WORKER_CODE_CACHE_BYTES + MOST_CALL_BYTES + config.max_response_bytes;
+    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64;
+    whole.saturating_add((threads as u64).saturating_mul(per_thread as u64))
 }
 
 fn read<T: ?Sized>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -666,14 +690,55 @@ impl Desk for RpcDesk {
     }
 }
 
-fn run_worker(shared: Arc<Shared>, queue: Arc<WorkQueue>, completed: Arc<CompletedQueue>) {
+#[derive(Clone)]
+struct Crew {
+    shared: Arc<Shared>,
+    queue: Arc<WorkQueue>,
+    completed: Arc<CompletedQueue>,
+    failing: Arc<Failing>,
+}
+
+struct Failing {
+    stopping: Arc<AtomicBool>,
+    lost_workers: AtomicUsize,
+}
+
+impl Failing {
+    fn give_up(&self, reason: &str) {
+        crate::halt::say(&format!("E\trpc_stopped\t{}: the node goes on without it", reason));
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static SERVED: Cell<u64> = const { Cell::new(0) };
+}
+
+fn replace_worker(crew: Crew, reason: &str) {
+    let client = SERVED.with(|served| served.get());
+    hold(&crew.completed.items).push_back((client, LOST_ANSWER.to_vec()));
+    crew.completed.bell.ring();
+    let failing = Arc::clone(&crew.failing);
+    if failing.lost_workers.fetch_add(1, Ordering::AcqRel) + 1 >= MOST_LOST_WORKERS {
+        return failing.give_up(reason);
+    }
+    crate::halt::say(&format!("E\trpc_worker\t{}: the request is dropped", reason));
+    if let Err(error) = spawn(String::from("rpc-worker-new"), move || run_worker(crew)) {
+        failing.give_up(&error);
+    }
+}
+
+fn run_worker(crew: Crew) {
     let _ = sysraw::thread::set_nice(0, SERVING_NICE);
-    let mut worker = Worker::new(shared);
-    while let Some(item) = queue.next() {
+    let successor = crew.clone();
+    crate::halt::survive(Box::new(move |reason| replace_worker(successor, reason)));
+    let mut worker = Worker::new(crew.shared);
+    while let Some(item) = crew.queue.next() {
         let client = item.client;
+        SERVED.with(|served| served.set(client));
         let body = worker.work(item);
-        hold(&completed.items).push_back((client, body));
-        completed.bell.ring();
+        hold(&crew.completed.items).push_back((client, body));
+        crew.completed.bell.ring();
     }
 }
 
@@ -681,7 +746,13 @@ struct Updater {
     shared: Arc<Shared>,
     tail: Tail,
     hashes: BTreeMap<u64, B256>,
-    behind: Arc<AtomicUsize>,
+    behind: Arc<Behind>,
+}
+
+#[derive(Default)]
+struct Behind {
+    blocks: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
 fn seen_hashes(hashes: &BTreeMap<u64, B256>, head: u64) -> Arc<Hashes> {
@@ -744,9 +815,10 @@ impl Updater {
                 return;
             }
             match update {
-                Update::Block(block) => {
+                Update::Block(block, bytes) => {
                     self.block(*block);
-                    self.behind.fetch_sub(1, Ordering::AcqRel);
+                    self.behind.blocks.fetch_sub(1, Ordering::AcqRel);
+                    self.behind.bytes.fetch_sub(bytes, Ordering::AcqRel);
                 }
                 Update::Skipped(number, hash) => {
                     self.hashes.insert(number, hash);
@@ -772,7 +844,7 @@ impl Updater {
 pub struct RpcService {
     shared: Arc<Shared>,
     updates: Sender<Update>,
-    behind: Arc<AtomicUsize>,
+    behind: Arc<Behind>,
     port: u16,
     queues: Vec<Arc<WorkQueue>>,
     stopping: Arc<AtomicBool>,
@@ -818,36 +890,40 @@ impl RpcService {
         });
 
         let mut server = rpcserver::Server::new(config.max_connections);
-        server.set_memory_limit(MOST_MEMORY.max(config.max_response_bytes.saturating_mul(4)));
+        server.set_memory_limit(serving_memory(&config));
         let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: config.max_body_bytes, ..rpc::PUBLIC_LIMITS });
         policy.cors = config.cors;
-        let endpoint = server.listen(config.listen_ip, config.listen_port, policy).map_err(|errno| format!("rpc listen errno {}", errno.0))?;
+        let endpoint = server.listen(config.listen_ip, config.listen_port, policy).map_err(|errno| format!("--rpc-listen Io({})", errno.0))?;
         server.set_patience(endpoint, config.idle_timeout_secs.saturating_mul(1000));
         let port = server.port(endpoint).unwrap_or(config.listen_port);
 
-        let bell = front::Bell::new().map_err(|errno| format!("rpc bell errno {}", errno.0))?;
+        let bell = front::Bell::new().map_err(|errno| format!("rpc bell Io({})", errno.0))?;
         let completed = Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell });
         let stopping = Arc::new(AtomicBool::new(false));
-        let behind = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::new(Failing { stopping: Arc::clone(&stopping), lost_workers: AtomicUsize::new(0) });
+        let behind = Arc::new(Behind::default());
         let (updates, inbox) = mpsc::channel::<Update>();
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
 
         let updater = Updater { shared: Arc::clone(&shared), tail, hashes, behind: Arc::clone(&behind) };
-        let updater_stopping = Arc::clone(&stopping);
-        threads.push(spawn(String::from("rpc-updater"), move || updater.run(inbox, updater_stopping))?);
+        let (updater_stopping, updater_failing) = (Arc::clone(&stopping), Arc::clone(&failing));
+        threads.push(spawn(String::from("rpc-updater"), move || {
+            crate::halt::survive(Box::new(move |reason| updater_failing.give_up(reason)));
+            updater.run(inbox, updater_stopping)
+        })?);
 
         let queue = WorkQueue::new(MOST_QUEUED);
         for index in 0..config.workers.max(1) {
-            let (shared, queue, completed) = (Arc::clone(&shared), Arc::clone(&queue), Arc::clone(&completed));
-            threads.push(spawn(format!("rpc-worker-{}", index), move || run_worker(shared, queue, completed))?);
+            let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
+            threads.push(spawn(format!("rpc-worker-{}", index), move || run_worker(crew))?);
         }
         let mut queues = vec![Arc::clone(&queue)];
         let forwards = if forwards { Some(WorkQueue::new(MOST_FORWARDS)) } else { None };
         if let Some(forwards) = &forwards {
             queues.push(Arc::clone(forwards));
             for index in 0..FORWARDERS {
-                let (shared, queue, completed) = (Arc::clone(&shared), Arc::clone(forwards), Arc::clone(&completed));
-                spawn(format!("rpc-forward-{}", index), move || run_worker(shared, queue, completed))?;
+                let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(forwards), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
+                spawn(format!("rpc-forward-{}", index), move || run_worker(crew))?;
             }
         }
 
@@ -855,15 +931,18 @@ impl RpcService {
         let io_stopping = Arc::clone(&stopping);
         threads.push(spawn(String::from("rpc-io"), move || {
             let _ = sysraw::thread::set_nice(0, SERVING_NICE);
+            crate::halt::survive(Box::new(move |reason| failing.give_up(reason)));
             while !io_stopping.load(Ordering::Acquire) {
                 let _ = server.poll_desk(&mut desk, 200);
             }
             server.shutdown();
         })?);
 
-        let hook = updates.clone();
+        let (hook, hook_stopping) = (updates.clone(), Arc::clone(&stopping));
         store.set_checkpoint_hook(Some(Arc::new(move |event| {
-            let _ = hook.send(Update::Checkpoint(event));
+            if !hook_stopping.load(Ordering::Acquire) {
+                let _ = hook.send(Update::Checkpoint(event));
+            }
         })));
         Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads })
     }
@@ -877,21 +956,28 @@ impl RpcService {
     }
 
     pub fn commit_block(&self, block: CommittedBlock) {
-        let update = if self.behind.load(Ordering::Acquire) >= MOST_BEHIND {
-            Update::Skipped(block.number, block.hash)
-        } else {
-            self.behind.fetch_add(1, Ordering::AcqRel);
-            Update::Block(Box::new(block))
-        };
-        let _ = self.updates.send(update);
+        let bytes = block.bytes();
+        let behind = &self.behind;
+        if behind.blocks.load(Ordering::Acquire) >= MOST_BEHIND || behind.bytes.load(Ordering::Acquire).saturating_add(bytes) > MOST_BYTES_BEHIND {
+            return self.send(Update::Skipped(block.number, block.hash));
+        }
+        behind.blocks.fetch_add(1, Ordering::AcqRel);
+        behind.bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.send(Update::Block(Box::new(block), bytes));
+    }
+
+    fn send(&self, update: Update) {
+        if !self.stopping.load(Ordering::Acquire) {
+            let _ = self.updates.send(update);
+        }
     }
 
     pub fn rewind(&self, rewind: Rewind) {
-        let _ = self.updates.send(Update::Rewind(Box::new(rewind)));
+        self.send(Update::Rewind(Box::new(rewind)));
     }
 
     pub fn update_meta(&self, safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState>) {
-        let _ = self.updates.send(Update::Meta { safe, finalized, syncing });
+        self.send(Update::Meta { safe, finalized, syncing });
     }
 
     pub fn shutdown(self) {
@@ -901,8 +987,11 @@ impl RpcService {
         for queue in self.queues.iter() {
             queue.stop();
         }
-        for thread in self.threads {
-            let _ = thread.join();
+        let began = Instant::now();
+        for thread in self.threads.iter() {
+            while !thread.is_finished() && began.elapsed() < STOP_LIMIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

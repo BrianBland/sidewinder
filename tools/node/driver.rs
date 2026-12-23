@@ -2983,6 +2983,7 @@ fn main() {
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
             memo_leaves: memo_leaves as u64,
             waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
+            rpc: serving.as_ref().filter(|_| engine_port == 0).map_or(0, rpc_service::most_memory),
             may_use: memory_mb << 20,
         };
         match memory::check(&wants) {
@@ -3140,7 +3141,7 @@ fn main() {
             hashes: run.hashes.clone(),
         };
         let ip = serving.listen_ip;
-        let svc = rpc_service::RpcService::start(&mut run.store, chain, initial, serving).expect("rpc service");
+        let svc = rpc_service::RpcService::start(&mut run.store, chain, initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
         svc
     });
@@ -3589,8 +3590,12 @@ fn main() {
             if let Some(svc) = rpc_svc.as_ref() {
                 svc.block_running(true);
             }
-            let outcome = match coil_run.as_mut() {
-                Some(run) => match coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()) {
+            let committed = coil_run.as_mut().map(|run| coil_block(run, chain, &natives, &header, &block.hash, block.body.as_slice(), senders.as_deref(), rpc_svc.is_some()));
+            if let Some(svc) = rpc_svc.as_ref() {
+                svc.block_running(false);
+            }
+            let outcome = match committed {
+                Some(result) => match result {
                     Ok((report, changes)) => Ok((report, state.take().unwrap(), changes)),
                     Err(Stop::Block(reason)) => {
                         refuse(&block, &reason, follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
@@ -3606,9 +3611,6 @@ fn main() {
                 },
             };
             let spent = now_ns() - began;
-            if let Some(svc) = rpc_svc.as_ref() {
-                svc.block_running(false);
-            }
             match outcome {
                 Ok((report, next_state, changes)) => {
                     state = Some(next_state);

@@ -70,14 +70,15 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - Below the layers, workers read the checkpoint's pages with `pread`. The store overwrites pages in place during a checkpoint, so every page is checked for its checksum, id and LSN. A page that is too new sends the reader to the next checkpoint; if that is newer than the request's view, the request starts again on a new view.
 - Everything is ordered by LSN, which grows with rewinds as well as with blocks.
 - Calls run in the interpreter with their own code cache. They do not use the compiled code or the table of precompile results that block execution uses, because callers could fill both and the table has locks.
-- If the updater falls 2,048 blocks behind, the block thread drops blocks for the RPC instead of queueing them. State reads then answer `state is catching up` until the next checkpoint, and the dropped blocks are missing from history.
+- If the updater falls 2,048 blocks or 256 MB behind, the block thread drops blocks for the RPC instead of queueing them. State reads then answer `state is catching up` until the next checkpoint, and the dropped blocks are missing from history.
 - Serving threads run at nice 10, the updater at nice 5.
 - While a block executes and commits, a worker holds back its next call, because busy neighbours slow the block's cores and caches even when nothing is locked. The block thread only stores a flag; it never wakes anyone. A call waits 5 ms at most and then its worker has a turn of 0.5 ms, so requests are still answered, at a lower rate, while the node syncs without a pause.
 
 ## Clients
-- 256 connections. At the limit a new one replaces the client that has been silent longest, or is closed if none has been silent for 200 ms.
+- 256 connections. At the limit a new one replaces the client that has been silent longest, or is closed if none has been silent for 200 ms. A client that does not read its answer counts as silent after 30 s.
 - A request has to arrive, and a response has to be taken, at 64 KiB/s or faster once the idle timeout has passed.
-- Buffers of all connections together may hold 256 MB; beyond that the largest holder is closed.
+- Buffers of all connections together may hold 256 MB; beyond that the largest holder is closed. Unfinished requests together may hold one of the largest size and 16 MB.
+- A request that panics costs its thread, not the node (FAULTS.md).
 - `eth_sendRawTransaction` has two threads of its own, 5 s to connect and 12 s in all, so a dead sequencer does not hold up reads.
 
 ## Tests

@@ -13,6 +13,7 @@ pub struct Wants {
     pub jit: u64,
     pub memo_leaves: u64,
     pub waiting: u64,
+    pub rpc: u64,
     pub may_use: u64,
 }
 
@@ -46,6 +47,7 @@ pub fn check(wants: &Wants) -> Result<String, String> {
         ("trie_memo", wants.memo_leaves.saturating_mul(3 * LEAF_BYTES), "--root-memo-leaves"),
         ("code", wants.code, "code cache"),
         ("waiting_blocks", wants.waiting, "waiting blocks"),
+        ("rpc", wants.rpc, "--rpc-history-mb"),
         ("rest", REST, "rest"),
     ];
     let total = parts.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));

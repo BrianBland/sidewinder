@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 unsafe extern "C" {
@@ -12,7 +13,13 @@ const SIGXFSZ: i32 = 25;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 
-const MEANINGS: [(&str, &str); 14] = [
+type Wish = Box<dyn FnOnce(&str)>;
+
+thread_local! {
+    static LAST_WISH: RefCell<Option<Wish>> = const { RefCell::new(None) };
+}
+
+const MEANINGS: [(&str, &str); 16] = [
     ("Io(5)", "the disk reported a read or write error"),
     ("Io(12)", "the kernel is out of memory"),
     ("Io(13)", "a file of the node cannot be opened with this user's rights"),
@@ -24,6 +31,8 @@ const MEANINGS: [(&str, &str); 14] = [
     ("Io(30)", "the file system is mounted read-only"),
     ("Io(2)", "a file of the node is missing"),
     ("Io(122)", "the disk quota is used up"),
+    ("Io(98)", "another program uses that port"),
+    ("Io(99)", "this machine does not have that address"),
     ("os error 28", "the disk is full"),
     ("os error 5)", "the disk reported a read or write error"),
     ("os error 24", "too many open files: raise the limit (ulimit -n)"),
@@ -36,7 +45,7 @@ pub fn explain(reason: &str) -> String {
     }
 }
 
-fn say(line: &str) {
+pub fn say(line: &str) {
     use std::io::Write;
     use std::os::fd::FromRawFd;
     let text = format!("{}\n", line);
@@ -60,6 +69,10 @@ pub fn asked() -> bool {
     ASKED.load(Ordering::Acquire)
 }
 
+pub fn survive(wish: Wish) {
+    LAST_WISH.with(|kept| *kept.borrow_mut() = Some(wish));
+}
+
 pub fn install() {
     std::panic::set_hook(Box::new(|info| {
         let text = match (info.payload().downcast_ref::<&str>(), info.payload().downcast_ref::<String>()) {
@@ -68,7 +81,12 @@ pub fn install() {
             _ => "unknown failure".to_string(),
         };
         let place = info.location().map(|at| format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line())).unwrap_or_default();
-        stop(&format!("{} ({})", text, place));
+        let reason = format!("{} ({})", text, place);
+        let Some(wish) = LAST_WISH.try_with(|kept| kept.try_borrow_mut().ok().and_then(|mut kept| kept.take())).ok().flatten() else { stop(&reason) };
+        wish(&reason);
+        loop {
+            std::thread::park();
+        }
     }));
     let handler = ask as extern "C" fn(i32) as usize;
     unsafe {

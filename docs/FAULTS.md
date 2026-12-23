@@ -29,8 +29,8 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 - An interrupted `--genesis` start is recognized by the missing `hashes` file and begun again.
 - Our own faults (`Stop::Node`) are kept apart from faults of a block (`Stop::Block`): a failed read never bans a peer. They stop the node with exit status 1 and one line `E stopped REASON`, which names a full disk, failed IO or too few descriptors.
 - Failing to accept or open a connection is not fatal. SIGTERM and SIGINT save and stop, exit status 0.
-
 - One node per directory: the driver takes `flock` on the directories of `--datadir`, `--overlay` and `--persist` before it opens a file there and holds it until the process ends, however it ends. A second one says `another node is using DIR` and stops.
+- The RPC service (`--rpc-listen`) cannot stop the node. A request that panics gets `-32603`, its thread is given up and replaced; after eight of them, or a panic in the thread that serves connections or the one that updates the state, `E rpc_stopped` says so, the port closes and the node goes on without it. It only reads the store's files; a read that fails is an error for that request (`state read failed`). What it cannot open or bind at the start stops the start, with the reason.
 - The word on why it stopped is written past the lock of standard output, which another thread may hold for ever.
 
 ## Memory
@@ -48,7 +48,10 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 | gossip ids, promises | peers | 8,192 and 5,000 |
 | signed blocks remembered | signer | 5 per height, 256 heights |
 | discv5 | anyone | 1,024 sessions, 256 challenges, 16 per bucket |
-| RPC | clients | 8 connections per port; unfinished requests 36 MB on the public port, 260 MB on the engine port; 4 MB of unread answers per connection |
+| RPC beside `--follow` | clients | 256 connections; unfinished requests 21 MB, all buffers 256 MB; 1,024 requests waiting; per thread 64 MB of code, 128 MB for a call, one response |
+| blocks the RPC has not taken in | chain | 2,048 blocks or 256 MB, then they are left out of its history |
+| RPC history | chain | `--rpc-history-mb`; it and the two lines above are `rpc` in the budget |
+| RPC of the engine mode | clients | 8 connections per port; unfinished requests 21 MB on the public port, 272 MB on the engine port; 4 MB of unread answers per connection |
 | L1 replies | your L1 node | 256 MB each |
 
 ## tools/siege
@@ -56,12 +59,15 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 python3 -I tools/siege/run.py                         every case
 python3 -I tools/siege/run.py --jobs 2 wrong_root     some cases
 python3 -I tools/siege/run.py --seed 7 killed_often   other moments
+python3 -I tools/siege/run.py --rpc                   every node serves RPC and is asked all the time
 ```
 Builds the node, makes a chain of its own from an invented genesis, serves it from honest and hostile peers on 127.x addresses and starts the node as a process. It needs no network and no data. `full_disk` needs user namespaces.
 - `chain.rs` makes chains: forks, wrong state root, withdrawals root, gas, limit, time. `peers.rs` serves them: late, silent, claiming heights they do not have, and signs gossip. `faults.rs` starts the node under ptrace with a seccomp filter and makes chosen system calls fail after a count, or kills the node there and cuts every file back to what was synced (a power cut).
-- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; 34 power cuts at chosen system calls, 18 of them in the first start; a second node on the same directory; milestones against a majority with an invented chain; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory.
+- Cases: honest catch-up and following; a clock two hours off; replayed orphans; six kinds of wrong blocks; invented chains, short, long, undone by a signed block, by a vote, and too deep to undo; claims of impossible heights; 1 to 30 kills per run, with the end of the log cut, flipped, zeroed or extended; 34 power cuts at chosen system calls, 18 of them in the first start; a second node on the same directory; milestones against a majority with an invented chain; failing writes, syncs, reads, opens, threads, maps; disks of several sizes; few descriptors; SIGTERM; too little memory; RPC clients during a sync; a taken RPC port.
+- The RPC clients are three: one reads blocks, receipts, logs and balances, one makes calls that never end or create themselves until the gas is gone, one leaves connections, half requests and garbage behind.
 
 ## Open
+- Whoever may use the RPC port can keep all its threads busy with expensive calls, and then others wait. Block execution goes first (the threads run at nice 10).
 - Without signed gossip and without `--l1` the node follows the majority of address ranges. Whoever holds most ranges that the node reaches can keep it on an invented chain, until a signed block arrives. `E unproven` warns when fewer than three ranges agree.
 - A hostile signer key can stop the node: a signed block that fails is taken as our own fault.
 - The first block after a start is checked against its parent's hash and time, not its base fee.

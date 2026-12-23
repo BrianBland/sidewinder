@@ -1,12 +1,15 @@
 import argparse
 import concurrent.futures
+import json
 import os
 import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +23,11 @@ OURS = ["builder", "chainspec", "clnet", "derive", "elnet", "evm", "executor", "
 BLOCKS = 1200
 LONG = 12000
 KILLED = 4000
+ALL_BLOCKS = {"fromBlock": "0x0", "toBlock": "latest"}
+NEVER_ENDS = "0x5b5f56"
+CREATES_ITSELF = "0x38805f5f395f5ff000"
+CREATES_ITSELF_WIDE = "0x5f6203d0905238805f5f395f5ff000"
+WHO = "0x" + "11" * 20
 
 
 def manifest(name, kind, path, deps):
@@ -49,6 +57,97 @@ def build():
     return os.path.join(release, "siege_driver"), os.path.join(release, "node_driver")
 
 
+def http_post(body, length=None):
+    return b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (length or len(body)) + body
+
+
+def ask(port, calls, seconds=20):
+    body = json.dumps([{"jsonrpc": "2.0", "id": at, "method": method, "params": params} for at, (method, params) in enumerate(calls)]).encode()
+    with socket.create_connection(("127.0.0.1", port), seconds) as link:
+        link.settimeout(seconds)
+        link.sendall(http_post(body))
+        data = b""
+        while b"\r\n\r\n" not in data:
+            got = link.recv(65536)
+            if not got:
+                raise ConnectionError("closed")
+            data += got
+        head, data = data.split(b"\r\n\r\n", 1)
+        want = int(re.search(rb"content-length: *(\d+)", head, re.I).group(1))
+        while len(data) < want:
+            got = link.recv(65536)
+            if not got:
+                raise ConnectionError("closed")
+            data += got
+    return json.loads(data)
+
+
+class Askers:
+    KINDS = ["reads", "calls", "spoils"]
+
+    def __init__(self):
+        self.log, self.over = None, threading.Event()
+        self.answers = {kind: 0 for kind in self.KINDS}
+        self.silent, self.wrong = 0, []
+        self.threads = [threading.Thread(target=self.run, args=(kind,), daemon=True) for kind in self.KINDS]
+        for thread in self.threads:
+            thread.start()
+
+    def port(self):
+        found = re.findall(r"^I\trpc\tlistening\t[\d.]+:(\d+)$", open(self.log, errors="replace").read(), re.M) if self.log else []
+        return int(found[-1]) if found else 0
+
+    def run(self, kind):
+        dice, port = random.Random(kind), 0
+        while not self.over.wait(0.05 if port else 0.1):
+            try:
+                port = port or self.port()
+                if port:
+                    getattr(self, kind)(port, dice)
+                    self.answers[kind] += 1
+            except TimeoutError:
+                self.silent += 1
+            except (KeyError, TypeError) as error:
+                self.wrong.append("%s: %r" % (kind, error))
+            except (OSError, AttributeError):
+                port = 0
+
+    def judge(self, answers):
+        for answer in answers if isinstance(answers, list) else [answers]:
+            code = answer.get("error", {}).get("code", 0)
+            if code not in (0, 3, 4444, -32000, -32001, -32005):
+                self.wrong.append(json.dumps(answer)[:300])
+        return answers
+
+    def reads(self, port, dice):
+        latest = self.judge(ask(port, [("eth_blockNumber", []), ("eth_getBlockByNumber", ["latest", False]), ("eth_syncing", []), ("eth_getBalance", [WHO, "latest"]), ("eth_feeHistory", ["0x10", "latest", []])]))
+        number = int(latest[0].get("result", "0x0"), 16)
+        some = hex(dice.randrange(number + 1))
+        self.judge(ask(port, [("eth_getBlockByNumber", [some, True]), ("eth_getBlockReceipts", [some]), ("eth_getLogs", [ALL_BLOCKS])]))
+
+    def calls(self, port, dice):
+        code = dice.choice([NEVER_ENDS, CREATES_ITSELF, CREATES_ITSELF_WIDE])
+        self.judge(ask(port, [("eth_call", [{"from": WHO, "data": code}, "latest"]), ("eth_estimateGas", [{"from": WHO, "data": code}, "latest"])] * 3))
+
+    def spoils(self, port, dice):
+        links = [socket.create_connection(("127.0.0.1", port), 5) for _ in range(dice.choice([1, 5, 40]))]
+        for link in links:
+            link.settimeout(5)
+            word = dice.choice([b"", b"POST / HT", b"\x00\xff" * 300, http_post(b"[" * 100000), http_post(b"{}" * 1000, 4 << 20), http_post(b'{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x0"}]}')])
+            try:
+                link.sendall(word)
+            except OSError:
+                pass
+        time.sleep(dice.choice([0, 0.3]))
+        for link in links:
+            link.close()
+
+    def close(self):
+        self.over.set()
+        for thread in self.threads:
+            thread.join(60)
+
+
 class Siege:
     def __init__(self, name, tools, options):
         self.siege, self.driver = tools
@@ -62,6 +161,7 @@ class Siege:
         self.peak = 0
         self.note = ""
         self.genesis = os.path.join(self.dir, "genesis.json")
+        self.askers = Askers() if options.rpc else None
 
     def path(self, name):
         return os.path.join(self.dir, name)
@@ -94,6 +194,8 @@ class Siege:
         self.logs += 1
         log = open(self.path("node%d.log" % self.logs), "w+")
         command = list(prefix) + self.command(enodes, seconds, datadir) + self.listening(voices, signer)
+        if self.askers:
+            self.askers.log = log.name
         child = subprocess.Popen(command + list(extra), stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {})))
         self.children.append(child)
         return child, log.name
@@ -102,6 +204,8 @@ class Siege:
         command = [self.driver, "--genesis", self.genesis, "--datadir", self.path(datadir), "--block-time", "1", "--pool-mb", "384", "--arena-mb", "256",
                                   "--count", "100000000", "--duration-ms", str(seconds * 1000), "--persist-every", "64", "--checkpoint-pages", "64",
                                   "--root-memo-leaves", "65536", "--value-mb", "16", "--first-word-s", "1"]
+        if self.askers:
+            command += RPC
         for enode in enodes:
             command += ["--peer", enode]
         return command
@@ -133,7 +237,15 @@ class Siege:
         expect(code is not None, "the node neither ended nor went on for %d s\n%s" % (seconds, open(path, errors="replace").read()[-1500:]))
         return code
 
+    def judge(self):
+        if self.askers:
+            self.askers.close()
+            expect(not self.askers.wrong, "wrong answers: " + "\n".join(self.askers.wrong[:5]))
+            self.note += " asked " + "/".join(str(self.askers.answers[kind]) for kind in Askers.KINDS) + (" %d unanswered" % self.askers.silent if self.askers.silent else "")
+
     def close(self):
+        if self.askers:
+            self.askers.over.set()
         for child in self.children:
             if child.poll() is None:
                 child.kill()
@@ -141,6 +253,9 @@ class Siege:
             if usage:
                 child.returncode = 0
                 self.peak = max(self.peak, usage.ru_maxrss // 1024)
+
+
+RPC = ["--rpc-listen", "127.0.0.1:0", "--rpc-workers", "2", "--rpc-history-mb", "64", "--rpc-idle-timeout", "2"]
 
 
 def block_line(number):
@@ -183,6 +298,34 @@ def follows(siege):
     enodes, voices, signer, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (chain, BLOCKS, BLOCKS - 40)], ["127.1.0.1,%s,%d,50" % (chain, BLOCKS - 40)])
     child, log = siege.node(enodes, voices, signer)
     reaches(siege, child, log, BLOCKS, 60)
+
+
+def asked_while_following(siege):
+    chain, digest = siege.chain("honest", BLOCKS)
+    enodes, voices, signer, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (chain, BLOCKS, BLOCKS - 40)], ["127.1.0.1,%s,%d,50" % (chain, BLOCKS - 40)])
+    askers = Askers()
+    child, askers.log = siege.node(enodes, voices, signer, extra=RPC)
+    stands_at(siege, child, askers.log, BLOCKS, digest, 60)
+    until = time.time() + 30
+    while time.time() < until and min(askers.answers.values()) < 5:
+        time.sleep(0.1)
+    port = askers.port()
+    askers.close()
+    expect(not askers.wrong and min(askers.answers.values()) >= 5, "answers %s, wrong: %s" % (askers.answers, askers.wrong[:3]))
+    number, block, balance = ask(port, [("eth_blockNumber", []), ("eth_getBlockByNumber", ["latest", False]), ("eth_getBalance", [WHO, "latest"])])
+    expect(int(number["result"], 16) == BLOCKS and block["result"]["hash"] == digest and "result" in balance, "the head is told wrongly: %s %s" % (number, balance))
+    child.terminate()
+    expect(siege.exit_of(child, askers.log, 20) == 0, "the node did not stop in order")
+    siege.note = "%s, %d unanswered" % (askers.answers, askers.silent)
+
+
+def rpc_port_taken(siege):
+    siege.chain("honest", 5)
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        child, log = siege.node([], extra=RPC + ["--rpc-listen", "127.0.0.1:%d" % taken.getsockname()[1]])
+        expect(siege.exit_of(child, log, 20) == 1, "the node started")
+    clean_stop(log)
+    expect("another program uses that port" in open(log).read(), "the reason is not named")
 
 
 def follows_with_clock_off(siege, seconds, side):
@@ -495,6 +638,8 @@ def full_disk(siege):
     small = siege.path("small")
     os.makedirs(small)
     log = siege.path("full.log")
+    if siege.askers:
+        siege.askers.log = log
     script = "mount -t tmpfs -o size=1200M none %s && { head -c %dM /dev/zero > %s/ballast; %s; echo EXIT $?; rm %s/ballast; %s; echo EXIT $?; }"
     stops = 0
     for size in siege.options.sizes:
@@ -574,7 +719,7 @@ def claims_the_impossible(siege):
     tall_claim(siege, 2 ** 64 - 2)
 
 
-CASES = [plain, follows, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
+CASES = [plain, follows, asked_while_following, rpc_port_taken, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
          killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, two_on_one_directory, too_little_memory]
 
 
@@ -586,6 +731,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--sizes", type=lambda text: [int(size) for size in text.split(",")], default=[2, 280, 300, 340])
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--rpc", action="store_true")
     options = parser.parse_args()
     tools = build()
     if options.build_only:
@@ -597,6 +743,7 @@ def main():
         began = time.time()
         try:
             case(siege)
+            siege.judge()
             siege.close()
             print("ok     %-28s %5.1f s  %5d MB  %s" % (case.__name__, time.time() - began, siege.peak, siege.note), flush=True)
         except (AssertionError, subprocess.SubprocessError) as error:
