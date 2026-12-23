@@ -396,7 +396,11 @@ pub fn replace(page: &mut [u8], index: usize, value: &[u8]) -> bool
     insert(page, index, &key[0..key_len], value)
 }
 
-fn compute_checksum(page: &[u8]) -> u64 {
+fn compute_checksum(page: &[u8]) -> u64
+    ensures { result ≡ specs.checksum page.now }
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4096 }
+{
     if page[AT_KIND] & WIDE_SEALED != 0 {
         return wide_sum(&page[0..AT_CHECKSUM]) ^ wide_sum(&page[HEADER..PAGE_SIZE]).rotate_left(1);
     }
@@ -404,13 +408,31 @@ fn compute_checksum(page: &[u8]) -> u64 {
 }
 
 #[inline]
-pub fn seal(page: &mut [u8]) {
+pub fn seal(page: &mut [u8])
+    ensures value {
+        page.new ≡ specs.splice (specs.marked page.old) 32 (specs.digits 8 (specs.checksum (specs.marked page.old)))
+    }
+    ensures leaves {
+        length page.old ≡ 4096 → (specs.kind page.new ≡ specs.kind page.old)
+            × (specs.Formed page.old → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old))
+    }
+    ensures accepted {
+        specs.Formed page.old → 1 ≤ specs.kind page.old → specs.kind page.old ≤ 3
+        → specs.Accepted page.new (specs.number page.old 24 8)
+    }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 }
+{
     page[AT_KIND] |= WIDE_SEALED;
     let sum = compute_checksum(page);
     put_u64(page, AT_CHECKSUM, sum);
 }
 
-pub fn verify(page: &[u8], id: u64) -> bool {
+pub fn verify(page: &[u8], id: u64) -> bool
+    ensures { (result ≡ true → specs.Accepted page.now id) × (specs.Accepted page.now id → result ≡ true) }
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4096 }
+{
     let kind = kind(page);
     if kind == KIND_BLANK || kind > KIND_SLOT || page[AT_SKIP] > 5 {
         return false;

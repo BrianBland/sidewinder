@@ -1,5 +1,6 @@
 use crate::bytes::{compare, get_u16, get_u64, key32, put_u16, put_u64};
 use crate::leaf::*;
+use crate::sum::{checksum, wide_sum};
 use std::collections::BTreeMap;
 
 struct Dice(u64);
@@ -169,5 +170,20 @@ fn compare_orders_like_slices() {
         }
         let want = if left < right { -1 } else if left == right { 0 } else { 1 };
         assert_eq!(compare(left.as_slice(), right.as_slice()), want);
+    }
+}
+
+#[test]
+fn sums_are_those_of_stores_on_disk() {
+    let bytes: Vec<u8> = (0..4056usize).map(|index| (index * 7 + index / 256 * 31 + 3) as u8).collect();
+    for (len, narrow, wide) in [
+        (0usize, 0x73fb_56db_75e7_6955u64, 0xf1cc_004f_443a_f90fu64),
+        (7, 0x5112_e71d_b699_51d7, 0x96d8_e06e_1040_cf9f),
+        (32, 0xe54a_7b50_df87_8560, 0xad79_3ed2_f3ed_5414),
+        (100, 0x2987_19d1_6b11_360b, 0xfd2b_e1db_abbe_0e04),
+        (4056, 0xd1d7_004d_54fd_78b6, 0x2910_3a34_c454_2ec7),
+    ] {
+        assert_eq!(checksum(&bytes[0..len]), narrow, "{} bytes", len);
+        assert_eq!(wide_sum(&bytes[0..len]), wide, "{} bytes", len);
     }
 }

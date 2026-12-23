@@ -1,0 +1,86 @@
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.page.crate.proofs.Sums use number-over
+from Rattle.page.specs use
+    absorbed, folded, lane, lanes_after, little, mix, narrow_sum, number, seed, span, wide_sum
+from native.List use drop, drop-replicate, length, replicate
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- One more word: `at` moves by eight, and the fold takes a step.
+pub word_step : (f : ℕ → ℕ) (state now next word at more : ℕ) → at ≡ 8 * (at / 8) → now ≡ folded f state (at / 8)
+    → word ≡ f (at / 8) → next ≡ mix now word → more ≡ at + 8 → next ≡ folded f state (more / 8)
+word_step f state now next word at more even is word_is step moved =
+    let one : more / 8 ≡ suc (at / 8) = omega (even, moved) in
+    step ∙ ap (λ s. mix s word) is ∙ ap (mix (folded f state (at / 8))) word_is ∙ ap (folded f state) (sym one)
+
+pub block_step : (b now next : List ℕ) (at more : ℕ) → at ≡ 64 * (at / 64) → now ≡ lanes_after b (at / 64)
+    → next ≡ absorbed now (span b at 64) → more ≡ at + 64 → next ≡ lanes_after b (more / 64)
+unfolding lanes_after
+block_step b now next at more even is step moved =
+    let one : more / 64 ≡ suc (at / 64) = omega (even, moved) in
+    step ∙ ap (λ l. absorbed l (span b at 64)) is ∙ ap (λ n. absorbed (lanes_after b (at / 64)) (span b n 64)) even
+      ∙ ap (lanes_after b) (sym one)
+
+-- The narrow sum, from where its two loops end.
+pub narrow_end : (b : List ℕ) (at tail state : ℕ) → at ≤ length b → length b < at + 8 → at ≡ 8 * (at / 8)
+    → state ≡ folded (λ i. number b (8 * i) 8) (seed b) (at / 8) → tail ≡ number b at (length b - at)
+    → mix (mix state tail) 0xc4ceb9fe1a85ec53 ≡ narrow_sum b
+unfolding narrow_sum
+narrow_end b at tail state fits last even is tail_is =
+    let whole : at / 8 ≡ length b / 8 = omega (fits, last, even) in
+    let place : at ≡ 8 * (length b / 8) = omega (even, whole) in
+    let word : tail ≡ number b (8 * (length b / 8)) 8 =
+          tail_is ∙ sym (number-over b at (length b - at) 8 omega omega) ∙ ap (λ n. number b n 8) place in
+    ap (λ s. mix (mix s tail) 0xc4ceb9fe1a85ec53) (is ∙ ap (folded (λ i. number b (8 * i) 8) (seed b)) whole)
+      ∙ ap (λ w. mix (mix (folded (λ i. number b (8 * i) 8) (seed b) (length b / 8)) w) 0xc4ceb9fe1a85ec53) word
+
+-- One more word of what the blocks leave: eight bytes, or all that remain.
+pub rest_step : (b : List ℕ) (state now next word at more base : ℕ) → base ≡ 64 * (length b / 64) → base ≤ at → at < length b
+    → at % 8 ≡ 0 → (more ≡ at + 8 × at + 8 ≤ length b) ⊎ (more ≡ length b × length b < at + 8)
+    → now ≡ folded (λ i. number b (base + 8 * i) 8) state ((at - base + 7) / 8)
+    → word ≡ number b at (more - at) → next ≡ mix now word
+    → next ≡ folded (λ i. number b (base + 8 * i) 8) state ((more - base + 7) / 8)
+rest_step b state now next word at more base base_is from_base below even moved is word_is step =
+    let k = (at - base + 7) / 8 in
+    let one : (more - base + 7) / 8 ≡ suc k = elim moved [
+          | inl eight ↦ omega (eight, base_is, from_base, even)
+          | inr end ↦ omega (end, base_is, from_base, even, below)
+        ] in
+    let place : at ≡ base + 8 * k = omega (base_is, from_base, even) in
+    let whole : word ≡ number b at 8 = elim moved [
+          | inl eight ↦ word_is ∙ (let size : more - at ≡ 8 = omega eight in ap (number b at) size)
+          | inr end ↦ word_is ∙ sym (number-over b at (more - at) 8 (omega (end, below)) (omega (end, below)))
+        ] in
+    step ∙ ap (λ s. mix s word) is
+      ∙ ap (mix (folded (λ i. number b (base + 8 * i) 8) state k)) (whole ∙ ap (λ n. number b n 8) place)
+      ∙ ap (folded (λ i. number b (base + 8 * i) 8) state) (sym one)
+
+pub wide_end : (b lanes : List ℕ) (at mid state : ℕ) → at ≡ length b → lanes ≡ lanes_after b (length b / 64)
+    → mid ≡ folded (lane lanes) (seed b) 8
+    → state ≡ folded (λ i. number b (64 * (length b / 64) + 8 * i) 8) mid ((at - 64 * (length b / 64) + 7) / 8)
+    → mix state 0xc4ceb9fe1a85ec53 ≡ wide_sum b
+unfolding wide_sum
+wide_end b lanes at mid state all lanes_is mid_is is =
+    let f = λ (i : ℕ). number b (64 * (length b / 64) + 8 * i) 8 in
+    let many : (at - 64 * (length b / 64) + 7) / 8 ≡ (length b % 64 + 7) / 8 = omega all in
+    ap (λ s. mix s 0xc4ceb9fe1a85ec53)
+      (is ∙ ap (folded f mid) many ∙ ap (λ s. folded f s ((length b % 64 + 7) / 8)) mid_is
+        ∙ ap (λ l. folded f (folded (lane l) (seed b) 8) ((length b % 64 + 7) / 8)) lanes_is)
+
+pub little_same : (l : List ℕ) → of_little_endian l ≡ little l
+little_same [] = refl
+little_same (x ∷ l) = ap (λ n. x + 256 * n) (little_same l)
+
+zeros_little : (l : List ℕ) (n : ℕ) → little (l ++ replicate n 0) ≡ little l
+unfolding replicate
+zeros_little [] zero = refl
+zeros_little [] (suc n) = let rest : little (replicate n 0) ≡ 0 = zeros_little [] n in omega rest
+zeros_little (x ∷ l) n = ap (λ m. x + 256 * m) (zeros_little l n)
+
+-- A word of which only the first bytes were written.
+pub padded : (buffer piece : List ℕ) (size : ℕ) → buffer ≡ piece ++ drop size (replicate 8 0)
+    → of_little_endian buffer ≡ little piece
+padded buffer piece size is =
+    little_same buffer ∙ ap little (is ∙ ap (λ l. piece ++ l) (drop-replicate size 8 0)) ∙ zeros_little piece (8 - size)

@@ -1,0 +1,80 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.page.crate.proofs.Bytes use number-byte, number-digits
+from Rattle.page.crate.proofs.Changes use keeps, same_page
+from Rattle.page.crate.proofs.Layout use outside, same_number
+from Rattle.page.specs use
+    Accepted, Formed, checksum, count, digits, entries, heap, kind, marked, narrow_sum, number, skip, span, splice,
+    wide_sum
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev every : ℕ → (ℕ → Bool) → Bool
+every zero f = true
+every (suc n) f = f n && every n f
+
+every_is : (n : ℕ) (f : ℕ → Bool) → every n f ≡ true → (i : ℕ) → i < n → f i ≡ true
+every_is zero f all i below = absurd omega
+every_is (suc n) f all i below =
+    let cases : (i < n) ⊎ (i ≡ n) = omega in
+    elim cases [ inl less_ ↦ every_is n f (grind all) i less_ | inr same ↦ grind (all, same) ]
+
+pub marked_byte : (x : ℕ) → x < 256 → bit_or x 128 ≡ x % 128 + 128
+marked_byte x small = grind (every_is 256 (λ n. eqb (bit_or n 128) (n % 128 + 128)) refl x small)
+
+pub mark_of : (x : ℕ) → x < 256 → bit_and x 128 ≡ x / 128 * 128
+mark_of x small = grind (every_is 256 (λ n. eqb (bit_and n 128) (n / 128 * 128)) refl x small)
+
+pub same_checksum : (p q : List ℕ) → span q 0 32 ≡ span p 0 32 → span q 40 4056 ≡ span p 40 4056 → number q 0 1 ≡ number p 0 1
+    → checksum q ≡ checksum p
+unfolding checksum
+same_checksum p q low high first =
+    ap (λ n. cond (ltb n 128) (bit_xor (narrow_sum (span q 0 32)) (rotate_left 64 (narrow_sum (span q 40 4056)) 1))
+        (bit_xor (wide_sum (span q 0 32)) (rotate_left 64 (wide_sum (span q 40 4056)) 1))) first
+      ∙ ap (λ l. cond (ltb (number p 0 1) 128) (bit_xor (narrow_sum l) (rotate_left 64 (narrow_sum (span q 40 4056)) 1))
+        (bit_xor (wide_sum l) (rotate_left 64 (wide_sum (span q 40 4056)) 1))) low
+      ∙ ap (λ l. cond (ltb (number p 0 1) 128) (bit_xor (narrow_sum (span p 0 32)) (rotate_left 64 (narrow_sum l) 1))
+        (bit_xor (wide_sum (span p 0 32)) (rotate_left 64 (wide_sum l) 1))) high
+
+mod _ (p m q : List ℕ) (c : ℕ) (long : length p ≡ 4096) (e1 : m ≡ marked p) (e2 : q ≡ splice m 32 (digits 8 c))
+    (c_is : c ≡ checksum m) (few : c < 2 ^ 64) where
+
+  long_m : length m ≡ 4096
+  long_m = keeps p m 0 [ kind p + 128 ] e1 long omega
+
+  far : (from many : ℕ) → 1 ≤ from → (from + many ≤ 32) ⊎ (40 ≤ from) → span q from many ≡ span p from many
+  far from many some_ away =
+      outside m q 32 (digits 8 c) from many e2 (omega long_m) (elim away [ inl a ↦ inl a | inr a ↦ inr a ])
+        ∙ outside p m 0 [ kind p + 128 ] from many e1 omega (inr some_)
+
+  first : number q 0 1 ≡ kind p + 128
+  first = same_number m q 0 0 1 (outside m q 32 (digits 8 c) 0 1 e2 (omega long_m) (inl omega))
+      ∙ ap (λ l. number l 0 1) e1 ∙ number-byte p 0 (kind p + 128) omega
+
+  field : (from many : ℕ) → 1 ≤ from → (from + many ≤ 32) ⊎ (40 ≤ from) → number q from many ≡ number p from many
+  field from many some_ away = same_number p q from from many (far from many some_ away)
+
+  pub kept_kind : kind q ≡ kind p
+  kept_kind = omega first
+
+  pub sealed-formed : Formed p → Formed q × (entries q ≡ entries p)
+  sealed-formed formed =
+      same_page p q formed (keeps m q 32 (digits 8 c) e2 long_m omega) (field 1 1 omega (inl omega))
+        (field 2 2 omega (inl omega)) (field 4 2 omega (inl omega)) (field 6 2 omega (inl omega))
+        (λ from many over. far from many (omega over) (inr over))
+
+  pub sealed-accepted : Formed p → 1 ≤ kind p → kind p ≤ 3 → Accepted q (number p 24 8)
+  sealed-accepted formed some_ known =
+      let sums : checksum q ≡ checksum m =
+            same_checksum m q (outside m q 32 (digits 8 c) 0 32 e2 (omega long_m) (inl omega))
+              (outside m q 32 (digits 8 c) 40 4056 e2 (omega long_m) (inr omega))
+              (same_number m q 0 0 1 (outside m q 32 (digits 8 c) 0 1 e2 (omega long_m) (inl omega))) in
+      (omega (kept_kind, some_), omega (kept_kind, known), omega (field 1 1 omega (inl omega), formed.prefix),
+        field 24 8 omega (inl omega),
+        ap (λ l. number l 32 8) e2 ∙ number-digits m 32 c few (omega long_m) ∙ c_is ∙ sym sums,
+        omega (field 4 2 omega (inl omega), formed.room),
+        omega (field 4 2 omega (inl omega), field 2 2 omega (inl omega), formed.directory))

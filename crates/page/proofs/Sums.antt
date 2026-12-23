@@ -1,0 +1,63 @@
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.crate.proofs.Bytes use length-span, span-span
+from Rattle.page.crate.proofs.Tables use length-table
+from Rattle.page.specs use
+    absorbed, after, folded, halves, lane, lanes_after, little, mix, number, span, table, wide_keys
+from native.Bits use digit_laws, eq_of_test_bit-eq
+from native.List use drop, drop_of_length-le, get_elem?, length, length-drop, length-set, set, take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub lane_is : (l : List ℕ) (i x : ℕ) → get_elem? l i ≡ some x → lane l i ≡ x
+lane_is [] i x is = absurd grind
+lane_is (y ∷ l) zero x is = grind
+lane_is (y ∷ l) (suc i) x is = lane_is l i x is
+
+pub lane_set : (l : List ℕ) (i j x : ℕ) → i < length l → (i ≡ j → lane (set l i x) j ≡ x) × (i ≢ j → lane (set l i x) j ≡ lane l j)
+lane_set [] i j x fits = absurd omega
+lane_set (y ∷ l) zero zero x fits = (λ _. refl, λ no. absurd (no refl))
+lane_set (y ∷ l) zero (suc j) x fits = (λ is. absurd (omega is), λ _. refl)
+lane_set (y ∷ l) (suc i) zero x fits = (λ is. absurd (omega is), λ _. refl)
+lane_set (y ∷ l) (suc i) (suc j) x fits =
+    let rest = lane_set l i j x omega in
+    (λ is. rest.0 (omega is), λ no. rest.1 (λ same. no (ap suc same)))
+
+-- Two lists of the same length with the same lanes are the same.
+pub same_lanes : (n : ℕ) (l : List ℕ) (f : ℕ → ℕ) → length l ≡ n → ((i : ℕ) → i < n → lane l i ≡ f i) → l ≡ table n f
+same_lanes zero [] f long each = refl
+same_lanes zero (x ∷ l) f long each = absurd omega
+same_lanes (suc n) [] f long each = absurd omega
+same_lanes (suc n) (x ∷ l) f long each =
+    ap (λ y. y ∷ l) (each 0 omega) ∙ ap (λ t. f 0 ∷ t) (same_lanes n l (λ i. f (suc i)) omega (λ i below. each (suc i) omega))
+
+pub same_folded : (f g : ℕ → ℕ) (state n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → folded f state n ≡ folded g state n
+same_folded f g state zero each = refl
+same_folded f g state (suc n) each =
+    ap (λ s. mix s (f n)) (same_folded f g state n (λ i below. each i omega)) ∙ ap (mix (folded g state n)) (each n omega)
+
+-- Past the end there is nothing more to read.
+pub number-over : (b : List ℕ) (at many more : ℕ) → length b ≤ at + many → many ≤ more → number b at more ≡ number b at many
+unfolding number span
+number-over b at many more ends fits =
+    let left : length (drop at b) ≤ many = omega (length-drop at b, ends) in
+    ap little (take_of_length-le (drop at b) (omega (left, fits)) ∙ sym (take_of_length-le (drop at b) left))
+
+low_word : (x : ℕ) → bit_and x 0xffffffff ≡ x % 2 ^ 32
+low_word x = eq_of_test_bit-eq (bit_and x (2 ^ 32 - 1)) (x % 2 ^ 32) (λ i. simp digit_laws grind_qf)
+
+pub absorb_step : (old block : List ℕ) (l keyed w s o k new : ℕ)
+    → new ≡ ((o + bit_and keyed 0xffffffff * (keyed / 2 ^ 32) % 2 ^ 64) % 2 ^ 64 + s) % 2 ^ 64 → o ≡ lane old l
+    → w ≡ number block (8 * l) 8 → s ≡ number block (8 * bit_xor l 1) 8 → k ≡ lane wide_keys l → keyed ≡ bit_xor w k
+    → new ≡ after old block l
+unfolding after
+absorb_step old block l keyed w s o k new is o_is w_is s_is k_is keyed_is =
+    let key_is : keyed ≡ bit_xor (number block (8 * l) 8) (lane wide_keys l) =
+          keyed_is ∙ ap (λ x. bit_xor x k) w_is ∙ ap (bit_xor (number block (8 * l) 8)) k_is in
+    is ∙ ap (λ x. ((o + x * (keyed / 2 ^ 32) % 2 ^ 64) % 2 ^ 64 + s) % 2 ^ 64) (low_word keyed) ∙ sums o (halves keyed) s
+      ∙ ap (λ x. (x + halves keyed + s) % 2 ^ 64) o_is ∙ ap (λ x. (lane old l + halves keyed + x) % 2 ^ 64) s_is
+      ∙ ap (λ x. (lane old l + halves x + number block (8 * bit_xor l 1) 8) % 2 ^ 64) key_is
+  where
+    sums : (a b c : ℕ) → ((a + b % 2 ^ 64) % 2 ^ 64 + c) % 2 ^ 64 ≡ (a + b + c) % 2 ^ 64
+    sums a b c = omega

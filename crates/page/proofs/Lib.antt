@@ -12,6 +12,10 @@ pub mod Places
 pub mod Steps
 pub mod Pages
 pub mod Edits
+pub mod Sums
+pub mod Folds
+pub mod Seals
+pub mod Digests
 pub mod Goals
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

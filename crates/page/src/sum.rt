@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+use crate::bytes::get_u64;
+
+#[inline]
+fn mix(state: u64, word: u64) -> u64
+    ensures { result ≡ specs.mix state word }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let stirred = (state ^ word).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    stirred.rotate_left(29) ^ (stirred >> 31)
+}
+
+pub fn checksum(bytes: &[u8]) -> u64
+    ensures { result ≡ specs.narrow_sum bytes.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
+    let mut at = 0usize;
+    'words: while at + 8 <= bytes.len() {
+        state = mix(state, get_u64(bytes, at));
+        at += 8;
+    }
+    let mut tail = 0u64;
+    let mut end = bytes.len();
+    'tail: while end > at {
+        end -= 1;
+        tail = (tail << 8) | bytes[end] as u64;
+    }
+    state = mix(state, tail);
+    mix(state, 0xc4ce_b9fe_1a85_ec53)
+}
+
+const WIDE_KEYS: [u64; 8] = [
+    0x1cad_21f7_2c81_017c,
+    0xdb97_9083_e96d_d4de,
+    0x7e43_4b1c_d9f8_e7c9,
+    0xa4c6_3b0e_8f2d_5175,
+    0x58ef_9a6c_31b0_d4e2,
+    0x2d1e_c7f3_6a95_0b88,
+    0xf06b_a25d_9c47_e013,
+    0x93d7_1e8a_4cb6_f259,
+];
+
+#[inline]
+fn absorb(lanes: &mut [u64; 8], block: &[u8])
+    ensures { lanes.new ≡ specs.absorbed lanes.old block.now }
+    total_if { ⊤ }
+    panics_only_if { length block.now < 64 }
+{
+    let mut words = [0u64; 8];
+    let mut lane = 0usize;
+    'load: while lane < 8 {
+        words[lane] = u64::from_le_bytes(block[lane * 8..lane * 8 + 8].try_into().unwrap());
+        lane += 1;
+    }
+    let mut swapped = [0u64; 8];
+    lane = 0;
+    'swap: while lane < 8 {
+        swapped[lane] = words[lane ^ 1];
+        lane += 1;
+    }
+    lane = 0;
+    'gather: while lane < 8 {
+        let keyed = words[lane] ^ WIDE_KEYS[lane];
+        lanes[lane] = lanes[lane].wrapping_add((keyed & 0xffff_ffff).wrapping_mul(keyed >> 32)).wrapping_add(swapped[lane]);
+        lane += 1;
+    }
+}
+
+pub fn wide_sum(bytes: &[u8]) -> u64
+    ensures { result ≡ specs.wide_sum bytes.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let mut lanes = WIDE_KEYS;
+    let mut at = 0usize;
+    'blocks: while bytes.len() - at >= 64 {
+        absorb(&mut lanes, &bytes[at..at + 64]);
+        at += 64;
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
+    let mut lane = 0usize;
+    'lanes: while lane < 8 {
+        state = mix(state, lanes[lane]);
+        lane += 1;
+    }
+    'rest: while at < bytes.len() {
+        let size = if bytes.len() - at < 8 { bytes.len() - at } else { 8 };
+        let mut word = [0u8; 8];
+        word[0..size].copy_from_slice(&bytes[at..at + size]);
+        state = mix(state, u64::from_le_bytes(word));
+        at += size;
+    }
+    mix(state, 0xc4ce_b9fe_1a85_ec53)
+}

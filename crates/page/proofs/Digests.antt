@@ -1,0 +1,295 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Digests ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.page.crate.needs use
+    leaf-compute_checksum-returns-goal, leaf-compute_checksum-returns-then-page-ne0-goal,
+    leaf-seal-returns-clause-accepted-goal, leaf-seal-returns-clause-leaves-goal, leaf-seal-returns-goal,
+    leaf-verify-add-allowed-goal, leaf-verify-mul-allowed-goal, leaf-verify-returns-goal,
+    leaf-verify-returns-then-page-gt5-goal, sum-absorb-gather-preserved-goal, sum-absorb-load-preserved-goal,
+    sum-absorb-swap-preserved-goal, sum-checksum-returns-goal, sum-checksum-tail-init-goal,
+    sum-checksum-tail-preserved-goal, sum-mix-returns-goal, sum-wide_sum-blocks-init-goal,
+    sum-wide_sum-blocks-preserved-goal, sum-wide_sum-rest-preserved-goal, sum-wide_sum-returns-goal
+from Rattle.page.crate.proofs.Bytes use number-none, number-one, number-step, number-under, shifted_in
+from Rattle.page.crate.proofs.Changes use keeps
+from Rattle.page.crate.proofs.Folds use block_step, little_same, narrow_end, padded, rest_step, wide_end, word_step
+from Rattle.page.crate.proofs.Places use picked, picked_first, set_one
+from Rattle.page.crate.proofs.Seals use kept_kind, mark_of, marked_byte, sealed-accepted, sealed-formed
+from Rattle.page.crate.proofs.Sums use absorb_step, lane_is, lane_set, same_lanes
+from Rattle.page.specs use
+    Accepted, Formed, absorbed, after, checksum, count, digits, entries, folded, heap, kind, lane, lanes_after, little,
+    marked, mix, narrow_sum, number, seed, skip, span, splice, wide_keys, wide_sum
+from RattleLanguage.Target use PointerSize, bits32, bits64
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-set, replicate, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sum-mix-returns {𝓁} : sum-mix-returns-goal {𝓁}
+unfolding mix
+sum-mix-returns known =
+    ap (λ n. bit_xor n (known.wrapping_mul-stirred.result / 2 ^ 31)) known.rotate_left.ensures.value
+      ∙ ap (λ n. bit_xor (rotate_left 64 n 29) (n / 2 ^ 31)) known.wrapping_mul-stirred.ensures.value
+
+pub sum-checksum-tail-init {𝓁} : sum-checksum-tail-init-goal {𝓁}
+sum-checksum-tail-init known =
+    let b = known.args.bytes.now in let long = known.len-end.ensures.value in
+    let none : length b - known.len-end.result ≡ 0 = omega long in
+    (omega (known.words.invariant.0, long), omega long,
+      sym (ap (number b known.len-end.result) none ∙ number-none b known.len-end.result))
+
+pub sum-checksum-tail-preserved {𝓁} : sum-checksum-tail-preserved-goal {𝓁}
+sum-checksum-tail-preserved known =
+    let b = known.args.bytes.now in let e = known.end.result in let left = length b - known.tail.end in
+    let was = known.tail.invariant in
+    let one : known.tail.end ≡ e + 1 = omega (known.end.is, known.sub-end.passed) in
+    let old : known.tail.tail ≡ number b (e + 1) left = was.2 ∙ ap (λ n. number b n left) one in
+    let few : left ≤ 7 = omega (known.words-test.is, known.tail-test.is, known.len-2.ensures.value) in
+    let under : number b (e + 1) left < 2 ^ 56 =
+          number-under b (e + 1) left 7 (λ j x is. known.ranges.bytes-items j x is) few in
+    let next : suc left ≡ length b - e = omega (one, was.1) in
+    (omega (one, known.tail-test.is), omega (one, was.1),
+      shifted_in known.tail.tail known.element-bytes.value (omega (old, under)) known.ranges-bytes.value
+        ∙ ap (λ n. known.element-bytes.value + 256 * n) old ∙ sym (number-step b e left known.element-bytes.is)
+        ∙ ap (number b e) next)
+
+pub sum-checksum-returns {𝓁} : sum-checksum-returns-goal {𝓁}
+sum-checksum-returns known =
+    let b = known.args.bytes.now in let was = known.words.invariant in
+    let end : known.tail.end ≡ known.words.at = omega (known.tail-test.is, known.tail.invariant.0) in
+    known.mix.ensures.value ∙ ap (λ s. mix s 0xc4ceb9fe1a85ec53) known.mix-state-2.ensures.value
+      ∙ narrow_end b known.words.at known.tail.tail known.words.state was.0
+          (omega (known.words-test.is, known.len-2.ensures.value)) was.1 was.2
+          (known.tail.invariant.2 ∙ ap (λ n. number b n (length b - n)) end)
+
+pub sum-absorb-load-preserved {𝓁} : sum-absorb-load-preserved-goal {𝓁}
+unfolding number
+sum-absorb-load-preserved known =
+    let l = known.load.lane in let was = known.load.invariant in
+    let word : known.from_le_bytes-words.result ≡ number known.args.block.now (8 * l) 8 =
+          let piece : known.unwrap.result ≡ known.checked_subslice.result.now =
+                grind (known.try_into.ensures.value, known.unwrap.ensures.value) in
+          let place : l * 8 ≡ 8 * l = omega in
+          known.from_le_bytes-words.ensures.value.0 ∙ little_same known.unwrap.result
+            ∙ ap little (piece ∙ known.checked_subslice.ensures.picks ∙ picked known.args.block.now (l * 8) 8)
+            ∙ ap (λ n. number known.args.block.now n 8) place in
+    (omega (known.lane.is, known.load-test.is), grind (length-set, was.1), λ j lt.
+      let there = lane_set known.load.words l j known.from_le_bytes-words.result (omega (was.1, known.load-test.is)) in
+      let cases : (l ≡ j) ⊎ ((l ≢ j) × (j < l)) = omega (lt, known.lane.is) in
+      elim cases [
+        | inl same ↦ there.0 same ∙ word ∙ ap (λ n. number known.args.block.now (8 * n) 8) same
+        | inr other ↦ there.1 other.0 ∙ was.2 j other.1
+      ])
+
+pub sum-absorb-swap-preserved {𝓁} : sum-absorb-swap-preserved-goal {𝓁}
+sum-absorb-swap-preserved known =
+    let l = known.swap.lane in let was = known.swap.invariant in
+    let word : known.element-words.value ≡ number known.args.block.now (8 * bit_xor l 1) 8 =
+          sym (lane_is known.load.words (bit_xor l 1) known.element-words.value known.element-words.is)
+            ∙ known.load.invariant.2 (bit_xor l 1) (omega (known.check_bound-2.ensures.value, known.load-test.is)) in
+    (omega (known.lane.is, known.swap-test.is), grind (length-set, was.1), λ j lt.
+      let there = lane_set known.swap.swapped l j known.element-words.value (omega (was.1, known.swap-test.is)) in
+      let cases : (l ≡ j) ⊎ ((l ≢ j) × (j < l)) = omega (lt, known.lane.is) in
+      elim cases [
+        | inl same ↦ there.0 same ∙ word ∙ ap (λ n. number known.args.block.now (8 * bit_xor n 1) 8) same
+        | inr other ↦ there.1 other.0 ∙ was.2 j other.1
+      ])
+
+pub sum-absorb-gather-preserved {𝓁} : sum-absorb-gather-preserved-goal {𝓁}
+sum-absorb-gather-preserved known =
+    let l = known.gather.lane in let was = known.gather.invariant in let old = known.args.lanes.old in
+    let new = known.wrapping_add-lanes.result in let below = known.gather-test.is in
+    let fits : l < length known.gather.lanes = omega (was.1, below) in
+    let halves_is : known.wrapping_mul.result ≡ bit_and known.keyed.result 0xffffffff * (known.keyed.result / 2 ^ 32) % 2 ^ 64 =
+          known.wrapping_mul.ensures.value in
+    let value : new ≡ ((known.element-lanes.value + known.wrapping_mul.result) % 2 ^ 64 + known.element-swapped.value) % 2 ^ 64 =
+          known.wrapping_add-lanes.ensures.value
+            ∙ ap (λ n. (n + known.element-swapped.value) % 2 ^ 64) known.wrapping_add.ensures.value in
+    let here : lane (set known.gather.lanes l new) l ≡ after old known.args.block.now l =
+          (lane_set known.gather.lanes l l new fits).0 refl
+            ∙ absorb_step old known.args.block.now l known.keyed.result known.element-words.value
+                known.element-swapped.value known.element-lanes.value known.element-value.value new
+                (value ∙ ap (λ n. ((known.element-lanes.value + n) % 2 ^ 64 + known.element-swapped.value) % 2 ^ 64) halves_is)
+                (sym (lane_is known.gather.lanes l known.element-lanes.value known.element-lanes.is) ∙ was.3 l omega)
+                (sym (lane_is known.load.words l known.element-words.value known.element-words.is)
+                  ∙ known.load.invariant.2 l (omega (below, known.load-test.is)))
+                (sym (lane_is known.swap.swapped l known.element-swapped.value known.element-swapped.is)
+                  ∙ known.swap.invariant.2 l (omega (below, known.swap-test.is)))
+                (sym (lane_is wide_keys l known.element-value.value known.element-value.is)) known.keyed.is in
+    (omega (known.lane.is, below), grind (length-set, was.1),
+      λ j lt.
+        let cases : (l ≡ j) ⊎ ((l ≢ j) × (j < l)) = omega (lt, known.lane.is) in
+        elim cases [
+          | inl same ↦ subst (λ n. lane (set known.gather.lanes l new) n ≡ after old known.args.block.now n) same here
+          | inr other ↦ (lane_set known.gather.lanes l j new fits).1 other.0 ∙ was.2 j other.1
+        ],
+      λ j from_here. (lane_set known.gather.lanes l j new fits).1 (omega (from_here, known.lane.is))
+        ∙ was.3 j (omega (from_here, known.lane.is)))
+
+pub sum-wide_sum-blocks-init {𝓁} : sum-wide_sum-blocks-init-goal {𝓁}
+unfolding lanes_after
+sum-wide_sum-blocks-init known = (omega, refl, refl)
+
+pub sum-wide_sum-blocks-preserved {𝓁} : sum-wide_sum-blocks-preserved-goal {𝓁}
+sum-wide_sum-blocks-preserved known =
+    let b = known.args.bytes.now in let was = known.blocks.invariant in let at = known.blocks.at in
+    (omega (known.at.is, known.blocks-test.is, known.len.ensures.value), omega (known.at.is, was.1),
+      block_step b known.blocks.lanes known.borrow-absorb.new at known.at.result was.1 was.2
+        (known.absorb.ensures.value
+          ∙ ap (absorbed known.blocks.lanes) (known.checked_subslice.ensures.picks ∙ picked b at 64)) known.at.is)
+
+pub sum-wide_sum-rest-preserved {𝓁} : sum-wide_sum-rest-preserved-goal {𝓁}
+unfolding number
+sum-wide_sum-rest-preserved known =
+    let b = known.args.bytes.now in let was = known.rest.invariant in let at = known.rest.at in
+    let size = known.if-sub-lt8.size in
+    let below : at < length b = omega (known.rest-test.is, known.len-3.ensures.value) in
+    let even : at % 8 ≡ 0 = elim was.2 [ inl a ↦ a | inr a ↦ absurd (omega (a, below)) ] in
+    let moved : (known.at.result ≡ at + 8 × at + 8 ≤ length b) ⊎ (known.at.result ≡ length b × length b < at + 8) =
+          elim known.if-sub-lt8.branch [
+            | inl way ↦ inr (omega (known.at.is, way.size-is, way.size.is, way.len-then-sub-lt8.ensures.value, below),
+                omega (way.if-sub-lt8.is, known.len-4.ensures.value, below))
+            | inr way ↦ inl (omega (known.at.is, way.size-is),
+                omega (way.if-sub-lt8.is, known.len-4.ensures.value, below))
+          ] in
+    let size_is : size ≡ known.at.result - at = omega known.at.is in
+    let word : known.from_le_bytes.result ≡ number b at (known.at.result - at) =
+          known.from_le_bytes.ensures.value.0
+            ∙ padded known.borrow-checked_subslice.new (span b at size) size
+                (known.checked_subslice-2.ensures.picks.1
+                  ∙ ap (λ l. l ++ drop size (replicate 8 0))
+                      (known.copy_from_slice.ensures.value ∙ known.checked_subslice-3.ensures.picks ∙ picked b at size))
+            ∙ ap (number b at) size_is in
+    (elim moved [ inl a ↦ omega a | inr a ↦ omega a ], omega (was.1, known.at.is),
+      elim moved [ inl a ↦ inl (omega (a.0, even)) | inr a ↦ inr a.0 ],
+      rest_step b known.lanes.state known.rest.state known.mix-state-2.result known.from_le_bytes.result at known.at.result
+        (64 * (length b / 64)) refl was.1 below even moved was.3 word known.mix-state-2.ensures.value)
+
+pub sum-wide_sum-returns {𝓁} : sum-wide_sum-returns-goal {𝓁}
+sum-wide_sum-returns known =
+    let b = known.args.bytes.now in
+    let blocks = known.blocks.invariant in
+    let whole : known.blocks.at / 64 ≡ length b / 64 =
+          omega (known.blocks-test.is, known.len.ensures.value, blocks.0, blocks.1) in
+    let all : known.lanes.lane ≡ 8 = omega (known.lanes.invariant.0, known.lanes-test.is) in
+    known.mix.ensures.value
+      ∙ wide_end b known.blocks.lanes known.rest.at known.lanes.state known.rest.state
+          (omega (known.rest.invariant.0, known.rest-test.is, known.len-3.ensures.value))
+          (blocks.2 ∙ ap (lanes_after b) whole)
+          (known.lanes.invariant.1 ∙ ap (folded (lane known.blocks.lanes) (seed b)) all) known.rest.invariant.3
+
+pub leaf-compute_checksum-returns-then-page-ne0 {𝓁} : leaf-compute_checksum-returns-then-page-ne0-goal {𝓁}
+unfolding checksum
+leaf-compute_checksum-returns-then-page-ne0 known =
+    let p = known.args.page.now in let x = known.element-page.value in
+    let first = number-one p 0 known.element-page.is in
+    let high : ltb (number p 0 1) 128 ≡ false =
+          grind (first, mark_of x known.ranges-page.value, known.if-page-ne0.is) in
+    let one : known.wide_sum.result ≡ wide_sum (span p 0 32) =
+          known.wide_sum.ensures.value ∙ ap wide_sum (known.checked_subslice.ensures.picks ∙ picked p 0 32) in
+    let two : known.wide_sum-then-page-ne0.result ≡ wide_sum (span p 40 4056) =
+          known.wide_sum-then-page-ne0.ensures.value
+            ∙ ap wide_sum (known.checked_subslice-then-page-ne0.ensures.picks ∙ picked p 40 4056) in
+    ap (λ n. bit_xor n known.rotate_left.result) one
+      ∙ ap (bit_xor (wide_sum (span p 0 32))) (known.rotate_left.ensures.value ∙ ap (λ n. rotate_left 64 n 1) two)
+      ∙ ap (λ c. cond c (bit_xor (narrow_sum (span p 0 32)) (rotate_left 64 (narrow_sum (span p 40 4056)) 1))
+          (bit_xor (wide_sum (span p 0 32)) (rotate_left 64 (wide_sum (span p 40 4056)) 1))) (sym high)
+
+pub leaf-compute_checksum-returns {𝓁} : leaf-compute_checksum-returns-goal {𝓁}
+unfolding checksum
+leaf-compute_checksum-returns known =
+    let p = known.args.page.now in let x = known.element-page.value in
+    let first = number-one p 0 known.element-page.is in
+    let zero_mark : x / 128 * 128 ≡ 0 = sym (mark_of x known.ranges-page.value) ∙ known.if-page-ne0.is in
+    let under : number p 0 1 < 128 = omega (first, zero_mark) in
+    let low : ltb (number p 0 1) 128 ≡ true = grind under in
+    let one : known.checksum.result ≡ narrow_sum (span p 0 32) =
+          known.checksum.ensures.value ∙ ap narrow_sum (known.checked_subslice-2.ensures.picks ∙ picked p 0 32) in
+    let two : known.checksum-2.result ≡ narrow_sum (span p 40 4056) =
+          known.checksum-2.ensures.value ∙ ap narrow_sum (known.checked_subslice-3.ensures.picks ∙ picked p 40 4056) in
+    ap (λ n. bit_xor n known.rotate_left-2.result) one
+      ∙ ap (bit_xor (narrow_sum (span p 0 32))) (known.rotate_left-2.ensures.value ∙ ap (λ n. rotate_left 64 n 1) two)
+      ∙ ap (λ c. cond c (bit_xor (narrow_sum (span p 0 32)) (rotate_left 64 (narrow_sum (span p 40 4056)) 1))
+          (bit_xor (wide_sum (span p 0 32)) (rotate_left 64 (wide_sum (span p 40 4056)) 1))) (sym low)
+
+marks : (p : List ℕ) (x : ℕ) → get_elem? p 0 ≡ some x → x < 256 → 0 < length p → set p 0 (bit_or x 128) ≡ marked p
+marks p x is small some_ =
+    let same : bit_or x 128 ≡ kind p + 128 = omega (marked_byte x small, number-one p 0 is) in
+    ap (set p 0) same ∙ set_one p 0 (kind p + 128) some_
+
+pub leaf-seal-returns {𝓁} : leaf-seal-returns-goal {𝓁}
+leaf-seal-returns known =
+    let p = known.args.page.old in
+    let m = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    known.end-page ∙ known.put_u64.ensures.value
+      ∙ ap (λ c. splice (set p 0 (bit_or known.element-page.value 128)) 32 (digits 8 c)) known.compute_checksum-sum.ensures.value
+      ∙ ap (λ l. splice l 32 (digits 8 (checksum l))) m
+
+pub leaf-seal-returns-clause-leaves {𝓁} : leaf-seal-returns-clause-leaves-goal {𝓁}
+leaf-seal-returns-clause-leaves known long =
+    let p = known.args.page.old in let m = set p 0 (bit_or known.element-page.value 128) in
+    let is = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    let end = known.end-page ∙ known.put_u64.ensures.value in
+    (kept_kind p m known.args.page.new known.compute_checksum-sum.result long is end known.compute_checksum-sum.ensures.value
+        known.compute_checksum-sum.range,
+     sealed-formed p m known.args.page.new known.compute_checksum-sum.result long is end
+        known.compute_checksum-sum.ensures.value known.compute_checksum-sum.range)
+
+pub leaf-seal-returns-clause-accepted {𝓁} : leaf-seal-returns-clause-accepted-goal {𝓁}
+leaf-seal-returns-clause-accepted known formed =
+    let p = known.args.page.old in let m = set p 0 (bit_or known.element-page.value 128) in
+    let is = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    sealed-accepted p m known.args.page.new known.compute_checksum-sum.result formed.whole is
+      (known.end-page ∙ known.put_u64.ensures.value) known.compute_checksum-sum.ensures.value
+      known.compute_checksum-sum.range formed
+
+pub leaf-verify-returns-then-page-gt5 {𝓁} : leaf-verify-returns-then-page-gt5-goal {𝓁}
+leaf-verify-returns-then-page-gt5 known =
+    let kinds = known.kind-kind.ensures.value in
+    (λ taken. absurd (grind taken), λ fine. elim known.after-if-kind-eq0-2.branch [
+      | inl way ↦ elim way.after-if-kind-eq0-3.branch [
+          | inl none ↦ absurd (omega (none.if-kind-eq0.is, kinds, fine.0))
+          | inr more ↦ absurd (omega (more.if-kind-gt3.is, kinds, fine.1))
+        ]
+      | inr way ↦ absurd (omega (way.if-page-gt5.is, number-one known.args.page.now 1 way.element-page.is, fine.2))
+    ])
+
+-- An address has at least 32 bits.
+roomy : (size : PointerSize) → 4294967296 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
+roomy bits32 = omega
+roomy bits64 = omega
+
+few_entries : (p : List ℕ) → ((i x : ℕ) → get_elem? p i ≡ some x → x < 256) → count p < 65536
+few_entries p small = number-under p 2 2 2 small omega
+
+pub leaf-verify-mul-allowed {𝓁} : leaf-verify-mul-allowed-goal {𝓁}
+leaf-verify-mul-allowed known over =
+    absurd (omega (over, roomy known.target.pointer_size, known.count-count.ensures.value,
+      few_entries known.args.page.now (λ j x is. known.ranges.page-items j x is)))
+
+pub leaf-verify-add-allowed {𝓁} : leaf-verify-add-allowed-goal {𝓁}
+leaf-verify-add-allowed known over =
+    absurd (omega (over, roomy known.target.pointer_size, known.count-count.ensures.value,
+      few_entries known.args.page.now (λ j x is. known.ranges.page-items j x is)))
+
+pub leaf-verify-returns {𝓁} : leaf-verify-returns-goal {𝓁}
+leaf-verify-returns known =
+    let p = known.args.page.now in
+    let kinds = known.kind-kind.ensures.value in
+    let sums = sym known.get_u64-else-get_u64-id.ensures.value ∙ known.if-get_u64-compute_checksum.is
+          ∙ known.compute_checksum.ensures.value in
+    let heap_is : known.heap.result ≡ heap p = known.heap.is ∙ known.get_u16.ensures.value in
+    elim known.after-if-heap-le4096.branch [
+      | inl way ↦ (λ _. (omega (kinds, known.if-kind-eq0.is), omega (kinds, known.if-kind-gt3.is),
+            omega (known.if-page-gt5.is, number-one p 1 known.element-page.is),
+            sym known.get_u64.ensures.value ∙ known.if-get_u64-id.is, sums, omega (heap_is, way.if-heap-le4096.is),
+            omega (heap_is, way.if-add-heap.is, known.count-count.ensures.value)), λ _. way.value-is)
+      | inr way ↦ (λ taken. absurd (grind (taken, way.value-is)), λ fine. elim way.not-then-heap-le4096.branch [
+          | inl high ↦ absurd (omega (high.if-heap-le4096.is, heap_is, fine.5))
+          | inr low ↦ absurd (omega (low.if-add-heap.is, heap_is, known.count-count.ensures.value, fine.6))
+        ])
+    ]

@@ -1,9 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.page.crate.given use bytes-compare-given, bytes-get_u64-given, bytes-put_u64-given, leaf-compact-given, leaf-search-given, leaf-search_near-given
-from Rattle.page.specs use Ascending, Formed, count, digits, entries, key, less, number, span, splice, start
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.page.crate.given use bytes-compare-given, bytes-get_u64-given, bytes-put_u64-given, leaf-compact-given, leaf-search-given, leaf-search_near-given,
+    sum-absorb-given, sum-checksum-given, sum-wide_sum-given
+from Rattle.page.specs use
+    Ascending, Formed, after, count, digits, entries, folded, key, lane, lanes_after, less, number, seed, span, splice,
+    start
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.page.crate.proofs.Order use Larger, Smaller
 from Rattle.page.crate.proofs.Packing use Packed
@@ -72,4 +75,42 @@ leaf-compact = record {
   loop-index = λ now. (now.heap ≤ 4096) × (now.index ≤ now.entries)
       × (Formed now.args.page.old → Packed now.args.page.old now.page.old now.index now.heap);
   loop-index-measure = λ now. now.entries - now.index;
+}
+
+abbrev pub sum-checksum {𝓁} : sum-checksum-given {𝓁, _}
+sum-checksum = record {
+  words = λ now. (now.at ≤ length now.bytes.now) × (now.at ≡ 8 * (now.at / 8))
+      × (now.state ≡ folded (λ i. number now.bytes.now (8 * i) 8) (seed now.bytes.now) (now.at / 8));
+  words-measure = λ now. length now.bytes - now.at;
+  tail = λ now. (now.at ≤ now.end) × (now.end ≤ length now.bytes.now)
+      × (now.tail ≡ number now.bytes.now now.end (length now.bytes.now - now.end));
+  tail-measure = λ now. now.end - now.at;
+}
+
+abbrev pub sum-absorb {𝓁} : sum-absorb-given {𝓁, _}
+sum-absorb = record {
+  load = λ now. (now.lane ≤ 8) × (length now.words ≡ 8)
+      × ((j : ℕ) → j < now.lane → lane now.words j ≡ number now.block.now (8 * j) 8);
+  load-measure = λ now. 8 - now.lane;
+  swap = λ now. (now.lane ≤ 8) × (length now.swapped ≡ 8)
+      × ((j : ℕ) → j < now.lane → lane now.swapped j ≡ number now.block.now (8 * bit_xor j 1) 8);
+  swap-measure = λ now. 8 - now.lane;
+  gather = λ now. (now.lane ≤ 8) × (length now.lanes.old ≡ 8)
+      × ((j : ℕ) → j < now.lane → lane now.lanes.old j ≡ after now.args.lanes.old now.block.now j)
+      × ((j : ℕ) → now.lane ≤ j → lane now.lanes.old j ≡ lane now.args.lanes.old j);
+  gather-measure = λ now. 8 - now.lane;
+}
+
+abbrev pub sum-wide_sum {𝓁} : sum-wide_sum-given {𝓁, _}
+sum-wide_sum = record {
+  blocks = λ now. (now.at ≤ length now.bytes.now) × (now.at ≡ 64 * (now.at / 64))
+      × (now.lanes ≡ lanes_after now.bytes.now (now.at / 64));
+  blocks-measure = λ now. length now.bytes - now.at;
+  lanes = λ now. (now.lane ≤ 8) × (now.state ≡ folded (lane now.lanes) (seed now.bytes.now) now.lane);
+  lanes-measure = λ now. 8 - now.lane;
+  rest = λ now. (now.at ≤ length now.bytes.now) × (64 * (length now.bytes.now / 64) ≤ now.at)
+      × ((now.at % 8 ≡ 0) ⊎ (now.at ≡ length now.bytes.now))
+      × (now.state ≡ folded (λ i. number now.bytes.now (64 * (length now.bytes.now / 64) + 8 * i) 8) now.state-initial
+          ((now.at - 64 * (length now.bytes.now / 64) + 7) / 8));
+  rest-measure = λ now. length now.bytes - now.at;
 }

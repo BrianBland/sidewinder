@@ -1,4 +1,5 @@
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -130,3 +131,67 @@ Fits page i k v = (i ≤ count page) × (length k ≡ key_length page)
 
 abbrev pub Refits : List ℕ → ℕ → List ℕ → Type 0
 Refits page i v = weight (set (entries page) i (key page i, v)) ≤ 4056
+
+-- The checksums. Both stir 64-bit words into a state that starts from the length.
+abbrev pub stir : ℕ → ℕ
+stir x = bit_xor (rotate_left 64 x 29) (x / 2 ^ 31)
+
+unfoldable pub mix : ℕ → ℕ → ℕ
+mix state word = stir (bit_xor state word * 0xff51afd7ed558ccd % 2 ^ 64)
+
+abbrev pub folded : (ℕ → ℕ) → ℕ → ℕ → ℕ
+folded words state zero = state
+folded words state (suc n) = mix (folded words state n) (words n)
+
+abbrev pub seed : List ℕ → ℕ
+seed bytes = bit_xor 0x9e3779b97f4a7c15 (length bytes)
+
+-- The older one: all whole words, then the bytes that are left as one word, which may be zero.
+unfoldable pub narrow_sum : List ℕ → ℕ
+narrow_sum bytes = mix
+    (mix (folded (λ i. number bytes (8 * i) 8) (seed bytes) (length bytes / 8)) (number bytes (8 * (length bytes / 8)) 8))
+    0xc4ceb9fe1a85ec53
+
+abbrev pub lane : List ℕ → ℕ → ℕ
+lane [] _ = 0
+lane (x ∷ _) zero = x
+lane (_ ∷ xs) (suc i) = lane xs i
+
+abbrev pub wide_keys : List ℕ
+wide_keys = [ 0x1cad21f72c81017c, 0xdb979083e96dd4de, 0x7e434b1cd9f8e7c9, 0xa4c63b0e8f2d5175,
+    0x58ef9a6c31b0d4e2, 0x2d1ec7f36a950b88, 0xf06ba25d9c47e013, 0x93d71e8a4cb6f259 ]
+
+abbrev pub halves : ℕ → ℕ
+halves x = x % 2 ^ 32 * (x / 2 ^ 32)
+
+-- What a block of 64 bytes does to a lane: the halves of its keyed word are multiplied, and its neighbour's word is added.
+unfoldable pub after : List ℕ → List ℕ → ℕ → ℕ
+after lanes block l =
+    (lane lanes l + halves (bit_xor (number block (8 * l) 8) (lane wide_keys l)) + number block (8 * bit_xor l 1) 8) % 2 ^ 64
+
+abbrev pub absorbed : List ℕ → List ℕ → List ℕ
+absorbed lanes block = table 8 (after lanes block)
+
+unfoldable pub lanes_after : List ℕ → ℕ → List ℕ
+lanes_after _ zero = wide_keys
+lanes_after bytes (suc n) = absorbed (lanes_after bytes n) (span bytes (64 * n) 64)
+
+unfoldable pub wide_sum : List ℕ → ℕ
+wide_sum bytes = mix
+    (folded (λ i. number bytes (64 * (length bytes / 64) + 8 * i) 8)
+      (folded (lane (lanes_after bytes (length bytes / 64))) (seed bytes) 8) ((length bytes % 64 + 7) / 8))
+    0xc4ceb9fe1a85ec53
+
+-- A page's checksum covers all but its own eight bytes. The top bit of the kind says which of the two it is.
+unfoldable pub checksum : List ℕ → ℕ
+checksum page = cond (ltb (number page 0 1) 128)
+    (bit_xor (narrow_sum (span page 0 32)) (rotate_left 64 (narrow_sum (span page 40 4056)) 1))
+    (bit_xor (wide_sum (span page 0 32)) (rotate_left 64 (wide_sum (span page 40 4056)) 1))
+
+-- What `verify` checks of a page that was read. It says nothing about the entries.
+abbrev pub Accepted : List ℕ → ℕ → Type 0
+Accepted page id = (1 ≤ kind page) × (kind page ≤ 3) × (skip page ≤ 5) × (number page 24 8 ≡ id)
+    × (number page 32 8 ≡ checksum page) × (heap page ≤ 4096) × (40 + 2 * count page ≤ heap page)
+
+abbrev pub marked : List ℕ → List ℕ
+marked page = splice page 0 [ kind page + 128 ]
