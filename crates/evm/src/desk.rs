@@ -4,7 +4,7 @@ use u256::{
 };
 
 use crate::gas::{
-    sstore_cost, sstore_refund, word_count, COLD_SLOAD, COPY_WORD, EXP_BYTE, KECCAK_WORD, LOG_DATA_BYTE, SSTORE_SENTRY, WARM_ACCESS,
+    COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS, copy_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
 use crate::host::{copy_padded, copy_padded_within, Frame};
 use crate::interpreter::{calldata_word, memory_region};
@@ -62,7 +62,7 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     pub fn power(&mut self, base: U256, exponent: U256) -> Served {
-        charge!(self, EXP_BYTE * (((exponent.bit_len() as u64) + 7) / 8));
+        charge!(self, exp_cost(exponent.bit_len()));
         self.out = base.exp(exponent);
         Served::Done
     }
@@ -70,21 +70,21 @@ impl<'a, D: Database> Desk<'a, D> {
     #[inline]
     pub fn keccak(&mut self, offset: U256, len: U256) -> Served {
         let (start, len) = region!(self, offset, len);
-        charge!(self, KECCAK_WORD * word_count(len as u64));
+        charge!(self, keccak_cost(len as u64));
         self.out = crate::kcache::keccak_cached(&self.memory[start..start + len]);
         Served::Done
     }
 
     pub fn copy_input(&mut self, to: U256, from: U256, len: U256) -> Served {
         let (start, len) = region!(self, to, len);
-        charge!(self, COPY_WORD * word_count(len as u64));
+        charge!(self, copy_cost(len as u64));
         copy_padded_within(self.memory, start, len, self.frame.input_offset, self.frame.input_len, from);
         Served::Done
     }
 
     pub fn copy_code(&mut self, to: U256, from: U256, len: U256) -> Served {
         let (start, len) = region!(self, to, len);
-        charge!(self, COPY_WORD * word_count(len as u64));
+        charge!(self, copy_cost(len as u64));
         copy_padded(self.memory, start, len, self.frame.code.bytes(), from);
         Served::Done
     }
@@ -95,7 +95,7 @@ impl<'a, D: Database> Desk<'a, D> {
             return Served::Refused;
         }
         let (start, len) = region!(self, to, len);
-        charge!(self, COPY_WORD * word_count(len as u64));
+        charge!(self, copy_cost(len as u64));
         copy_padded(self.memory, start, len, self.return_data, from);
         Served::Done
     }
@@ -104,7 +104,7 @@ impl<'a, D: Database> Desk<'a, D> {
         let _ = region!(self, if to.gt(from) { to } else { from }, len);
         if !len.is_zero() {
             let count = len.low_u64() as usize;
-            charge!(self, COPY_WORD * word_count(count as u64));
+            charge!(self, copy_cost(count as u64));
             let base = self.frame.memory_base;
             let start = base + (from.low_u64() as usize);
             self.memory.as_mut_slice().copy_within(start..start + count, base + (to.low_u64() as usize));
@@ -209,7 +209,7 @@ impl<'a, D: Database> Desk<'a, D> {
             return Served::Refused;
         }
         let (start, len) = region!(self, offset, len);
-        charge!(self, LOG_DATA_BYTE * (len as u64));
+        charge!(self, log_cost(len as u64));
         let mut topics = [[0u8; 32]; 4];
         let mut at: usize = 0;
         while at < topic_count {

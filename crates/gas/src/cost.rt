@@ -177,3 +177,84 @@ pub fn intrinsic_gas(
         floor: if floor > u64::MAX as u128 { u64::MAX } else { floor as u64 },
     }
 }
+
+#[inline(always)]
+#[total]
+pub fn memory_expansion(current: u64, end: u64) -> (u64, u64)
+    ensures length { specs.rounded end result.0 }
+    ensures gas {
+        result.1 ≡ min (2 ^ 64 - 1)
+            (specs.memory result.0 - specs.memory (current / 32))
+    }
+{
+    let words = word_count(end);
+    let increase = memory_cost(words).saturating_sub(memory_cost(current / 32));
+    let gas = if increase > u64::MAX as u128 { u64::MAX } else { increase as u64 };
+    (words, gas)
+}
+
+#[inline(always)]
+#[total]
+pub fn copy_cost(len: u64) -> u64
+    ensures { specs.units len 32 3 result }
+{
+    COPY_WORD * word_count(len)
+}
+
+#[inline(always)]
+#[total]
+pub fn call_cap(gas: u64) -> u64
+    ensures { result + gas / 64 ≡ gas }
+{
+    gas - gas / 64
+}
+
+#[inline(always)]
+#[total]
+pub fn call_gas(gas: u64, requested: u64, transfers: bool) -> (u64, u64)
+    ensures debit { result.0 ≡ min requested (gas - gas / 64) }
+    ensures forwarded { result.1 ≡ result.0 + cond transfers 2300 0 }
+{
+    let available = call_cap(gas);
+    let debit = if requested < available { requested } else { available };
+    let forwarded = if transfers { debit + CALL_STIPEND } else { debit };
+    (debit, forwarded)
+}
+
+#[inline(always)]
+#[total]
+pub fn exp_cost(bits: u32) -> u64
+    ensures { specs.units bits 8 50 result }
+{
+    EXP_BYTE * (((bits as u64) + 7) / 8)
+}
+
+#[inline(always)]
+#[total]
+pub fn log_cost(len: u64) -> u64
+    ensures { result ≡ min (2 ^ 64 - 1) (8 * len) }
+{
+    len.saturating_mul(LOG_DATA_BYTE)
+}
+
+#[inline(always)]
+#[total]
+pub fn keccak_cost(len: u64) -> u64
+    ensures { specs.units len 32 6 result }
+{
+    KECCAK_WORD * word_count(len)
+}
+
+#[inline(always)]
+#[total]
+pub fn create_cost(len: u64, initcode: bool, create2: bool) -> u64
+    ensures {
+        result ≡ cond initcode (2 * ((len + 31) / 32)) 0
+                 + cond create2 (6 * ((len + 31) / 32)) 0
+    }
+{
+    let words = word_count(len);
+    let metered = if initcode { INITCODE_WORD } else { 0 };
+    let word_cost = if create2 { metered + KECCAK_WORD } else { metered };
+    word_cost * words
+}

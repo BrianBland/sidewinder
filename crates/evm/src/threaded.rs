@@ -12,8 +12,8 @@ use u256::{slot, Divisor, U256};
 
 use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::gas::{
-    sstore_cost, sstore_refund, word_count, CALL_STIPEND, CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, COPY_WORD,
-    EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS,
+    CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS, call_cap, call_gas,
+    copy_cost, create_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
 use crate::host::{
     access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step,
@@ -316,7 +316,7 @@ unsafe extern "C" fn helper_exp(ctx: *mut Ctx, gas: u64, base_val: __m256i, exp_
     unsafe {
         let b = to_u256(base_val);
         let e = to_u256(exp_val);
-        let cost = EXP_BYTE * (((e.bit_len() as u64) + 7) / 8);
+        let cost = exp_cost(e.bit_len());
         if gas < cost {
             (*ctx).host_gas = u64::MAX;
             return _mm256_setzero_si256();
@@ -356,7 +356,7 @@ unsafe extern "C" fn helper_keccak_slow(ctx: *mut Ctx, gas: u64, off_v: __m256i,
             }
         };
         sync_mem(ctx, memory);
-        let cost = KECCAK_WORD * word_count(len as u64);
+        let cost = keccak_cost(len as u64);
         if left < cost {
             (*ctx).host_gas = u64::MAX;
             return _mm256_setzero_si256();
@@ -464,7 +464,7 @@ unsafe extern "C" fn helper_mcopy(ctx: *mut Ctx, gas: u64, dest_v: __m256i, src_
         sync_mem(ctx, memory);
         if !len.is_zero() {
             let count = len.low_u64() as usize;
-            let cost = COPY_WORD * word_count(count as u64);
+            let cost = copy_cost(count as u64);
             if left < cost {
                 return false;
             }
@@ -488,7 +488,7 @@ unsafe extern "C" fn helper_calldatacopy(ctx: *mut Ctx, gas: u64, dest_v: __m256
             None => return false,
         };
         sync_mem(ctx, memory);
-        let cost = COPY_WORD * word_count(size as u64);
+        let cost = copy_cost(size as u64);
         if left < cost {
             return false;
         }
@@ -509,7 +509,7 @@ unsafe extern "C" fn helper_codecopy(ctx: *mut Ctx, gas: u64, dest_v: __m256i, s
             None => return false,
         };
         sync_mem(ctx, memory);
-        let cost = COPY_WORD * word_count(size as u64);
+        let cost = copy_cost(size as u64);
         if left < cost {
             return false;
         }
@@ -537,7 +537,7 @@ unsafe extern "C" fn helper_returndatacopy(ctx: *mut Ctx, gas: u64, dest_v: __m2
             None => return 1,
         };
         sync_mem(ctx, memory);
-        let cost = COPY_WORD * word_count(size as u64);
+        let cost = copy_cost(size as u64);
         if left < cost {
             return 1;
         }
@@ -2005,7 +2005,7 @@ unsafe extern "C" fn op_keccak256(
         }
         let off_u = low_u64(tos);
         if fits_u64(tos) && fits_u64(len_v) && off_u.checked_add(len_u).is_some_and(|e| e <= (*ctx).mem_len as u64) {
-            let cost = KECCAK_WORD * word_count(len_u);
+            let cost = keccak_cost(len_u);
             if gas < cost {
                 return halt(ctx, HaltReason::OutOfGas);
             }
@@ -2455,7 +2455,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                 let (account, cost, stalled) = reach_h!(sp, &address, 0);
                 charge_h!(cost);
                 let (start, len) = region_h!(stack[sp - 2], stack[sp - 4]);
-                charge_h!(COPY_WORD * word_count(len as u64));
+                charge_h!(copy_cost(len as u64));
                 let target_code = journal.code(account);
                 copy_padded(memory, start, len, target_code.bytes(), source_offset);
                 sp -= 4;
@@ -2592,7 +2592,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let topic_count = (op - 0xa0) as usize;
                 let (start, len) = region_h!(stack[sp - 1], stack[sp - 2]);
-                charge_h!(LOG_DATA_BYTE * (len as u64));
+                charge_h!(log_cost(len as u64));
                 let mut topics = [[0u8; 32]; 4];
                 let mut at: usize = 0;
                 while at < topic_count {
@@ -2617,11 +2617,8 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                     bail!(Step::Halt(HaltReason::InitcodeSizeLimit));
                 }
                 let (start, len) = region_h!(offset, size);
-                let words = word_count(len as u64);
-                let metered = if spec.eip3860_initcode { INITCODE_WORD } else { 0 };
-                let word_cost = if op == 0xf5 { metered + KECCAK_WORD } else { metered };
-                charge_h!(word_cost * words);
-                let gas_limit = gas - gas / 64;
+                charge_h!(create_cost(len as u64, spec.eip3860_initcode, op == 0xf5));
+                let gas_limit = call_cap(gas);
                 gas -= gas_limit;
                 leave_host!(Step::Create(CreateRequest {
                     gas_limit,
@@ -2668,15 +2665,8 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                     }
                 }
                 charge_h!(cost);
-                let available = gas - gas / 64;
-                let mut gas_limit = available;
-                if requested.fits_u64() && requested.low_u64() < available {
-                    gas_limit = requested.low_u64();
-                }
-                gas -= gas_limit;
-                if !value.is_zero() {
-                    gas_limit += CALL_STIPEND;
-                }
+                let (debit, gas_limit) = call_gas(gas, requested.as_u64_saturating(), !value.is_zero());
+                gas -= debit;
                 let kind = if op == 0xf1 {
                     CallKind::Call
                 } else if op == 0xf2 {

@@ -5,9 +5,9 @@ use u256::U256;
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::branch::{guess, observe, Guess};
 use crate::gas::{
-    sstore_cost, word_count, CALL_STIPEND, CALL_VALUE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, COPY_WORD,
-    EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, NEW_ACCOUNT, SSTORE_RESET, SSTORE_SENTRY, SSTORE_SET,
-    WARM_ACCESS,
+    CALL_VALUE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_RESET, SSTORE_SENTRY,
+    SSTORE_SET, WARM_ACCESS, call_cap, call_gas, copy_cost, create_cost, exp_cost, keccak_cost, log_cost,
+    sstore_cost, word_count,
 };
 use crate::host::{copy_padded, copy_padded_within, CallKind, Frame, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use crate::interpreter::{calldata_word, memory_region, memory_word, push_small, push_wide};
@@ -887,7 +887,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     level.loose = true;
                 }
                 let bytes = ((exponent.bit_len() as u64) + 7) / 8;
-                charge!(level, gas, EXP_BYTE * bytes);
+                charge!(level, gas, exp_cost(exponent.bit_len()));
                 labour!(scene, 16 * bytes as usize);
                 put!(stack, marks, sp, 2, base.exp(exponent), unknown);
                 sp = sp.wrapping_sub(1);
@@ -916,7 +916,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
             0x20 => {
                 let unsure = marks[at(sp, 1)] | marks[at(sp, 2)];
                 let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 2)], unsure);
-                charge!(level, gas, KECCAK_WORD * word_count(len as u64));
+                charge!(level, gas, keccak_cost(len as u64));
                 if !scene.labour(len / 4) || shade.covers(start, len) {
                     put!(stack, marks, sp, 2, U256::ZERO, true);
                 } else {
@@ -964,7 +964,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 let source = stack[at(sp, 2)];
                 let unsure = marks[at(sp, 1)] | marks[at(sp, 3)];
                 let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 3)], unsure);
-                charge!(level, gas, COPY_WORD * word_count(len as u64));
+                charge!(level, gas, copy_cost(len as u64));
                 labour!(scene, len / 64);
                 copy_padded_within(memory, start, len, level.input_offset, level.input_len, source);
                 let (from, count) = overlap(source, level.input_len, len);
@@ -977,7 +977,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 let source = stack[at(sp, 2)];
                 let unsure = marks[at(sp, 1)] | marks[at(sp, 3)];
                 let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 3)], unsure);
-                charge!(level, gas, COPY_WORD * word_count(len as u64));
+                charge!(level, gas, copy_cost(len as u64));
                 labour!(scene, len / 64);
                 copy_padded(memory, start, len, code_handle.bytes(), source);
                 shade.set(start, len, false);
@@ -998,7 +998,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let unsure = marks[at(sp, 2)] | marks[at(sp, 4)];
                 let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 2)], stack[at(sp, 4)], unsure);
-                charge!(level, gas, COPY_WORD * word_count(len as u64));
+                charge!(level, gas, copy_cost(len as u64));
                 labour!(scene, len / 64);
                 match found {
                     Some(found) => {
@@ -1031,7 +1031,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     }
                 }
                 let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], requested, unsure);
-                charge!(level, gas, COPY_WORD * word_count(len as u64));
+                charge!(level, gas, copy_cost(len as u64));
                 labour!(scene, len / 64);
                 copy_padded(memory, start, len, returned.bytes.as_slice(), source);
                 let (from, count) = overlap(source, returned.bytes.len(), len);
@@ -1190,7 +1190,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 let _ = region!(level, gas, memory, scene, farthest, len, unsure);
                 if !len.is_zero() {
                     let count = len.low_u64() as usize;
-                    charge!(level, gas, COPY_WORD * word_count(count as u64));
+                    charge!(level, gas, copy_cost(count as u64));
                     labour!(scene, count / 64);
                     let from = level.memory_base + (source.low_u64() as usize);
                     let to = level.memory_base + (dest.low_u64() as usize);
@@ -1226,7 +1226,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let unsure = marks[at(sp, 1)] | marks[at(sp, 2)];
                 let (_, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 2)], unsure);
-                charge!(level, gas, LOG_DATA_BYTE * (len as u64));
+                charge!(level, gas, log_cost(len as u64));
                 sp = sp.wrapping_sub(2 + ((op - 0xa0) as usize));
             }
             0xf0 | 0xf5 => {
@@ -1254,9 +1254,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     fail!(level, gas);
                 }
                 let (start, len) = region!(level, gas, memory, scene, offset, size, unsure);
-                let metered = if rules.spec.eip3860_initcode { INITCODE_WORD } else { 0 };
-                let word_cost = if op == 0xf5 { metered + KECCAK_WORD } else { metered };
-                charge!(level, gas, word_cost * word_count(len as u64));
+                charge!(level, gas, create_cost(len as u64, rules.spec.eip3860_initcode, op == 0xf5));
                 if vague || !scene.labour(len / 2) || shade.covers(start, len) {
                     vision.skips += 1;
                     level.loose = true;
@@ -1264,7 +1262,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     push!(stack, marks, sp, U256::ZERO, true);
                     enter_at!(level, gas, sp, pc, blocks);
                 } else {
-                    let gas_limit = gas - gas / 64;
+                    let gas_limit = call_cap(gas);
                     gas -= gas_limit;
                     leave!(
                         level,
@@ -1339,15 +1337,9 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                         enter_at!(level, gas, sp, pc, blocks);
                     }
                     Some(found) => {
-                        let available = gas - gas / 64;
-                        let mut gas_limit = available;
-                        if !requested_unknown && requested.fits_u64() && requested.low_u64() < available {
-                            gas_limit = requested.low_u64();
-                        }
-                        gas -= gas_limit;
-                        if !value.is_zero() && !value_unknown {
-                            gas_limit += CALL_STIPEND;
-                        }
+                        let requested_gas = if requested_unknown { u64::MAX } else { requested.as_u64_saturating() };
+                        let (debit, gas_limit) = call_gas(gas, requested_gas, !value.is_zero() && !value_unknown);
+                        gas -= debit;
                         let kind = if op == 0xf1 {
                             CallKind::Call
                         } else if op == 0xf2 {

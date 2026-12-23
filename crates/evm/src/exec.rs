@@ -2,8 +2,8 @@ use u256::{slot, U256};
 
 use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::gas::{
-    sstore_cost, sstore_refund, word_count, CALL_STIPEND, CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, COPY_WORD,
-    EXP_BYTE, INITCODE_WORD, KECCAK_WORD, LOG_DATA_BYTE, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS,
+    CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS, call_cap, call_gas,
+    copy_cost, create_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
 use crate::host::{
     access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step,
@@ -571,8 +571,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
             0x0a => {
                 let base = peek(stack, sp, 1);
                 let exponent = peek(stack, sp, 2);
-                let exponent_bytes = ((exponent.bit_len() as u64) + 7) / 8;
-                charge!(gas, EXP_BYTE * exponent_bytes);
+                charge!(gas, exp_cost(exponent.bit_len()));
                 poke(stack, sp, 2, base.exp(exponent));
                 sp = sp.wrapping_sub(1);
             }
@@ -603,7 +602,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
             }
             0x20 => {
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 2));
-                charge!(gas, KECCAK_WORD * word_count(len as u64));
+                charge!(gas, keccak_cost(len as u64));
                 let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
                 poke(stack, sp, 2, digest);
                 sp = sp.wrapping_sub(1);
@@ -629,14 +628,14 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
             0x37 => {
                 let source_offset = peek(stack, sp, 2);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 3));
-                charge!(gas, COPY_WORD * word_count(len as u64));
+                charge!(gas, copy_cost(len as u64));
                 copy_padded_within(memory, start, len, frame.input_offset, frame.input_len, source_offset);
                 sp = sp.wrapping_sub(3);
             }
             0x39 => {
                 let source_offset = peek(stack, sp, 2);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 3));
-                charge!(gas, COPY_WORD * word_count(len as u64));
+                charge!(gas, copy_cost(len as u64));
                 copy_padded(memory, start, len, code_bytes, source_offset);
                 sp = sp.wrapping_sub(3);
             }
@@ -657,7 +656,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 let (account, cost, stalled) = reach!(frame, inst.pc_after, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
                 charge!(gas, cost);
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 2), peek(stack, sp, 4));
-                charge!(gas, COPY_WORD * word_count(len as u64));
+                charge!(gas, copy_cost(len as u64));
                 let target_code = journal.code(account);
                 copy_padded(memory, start, len, target_code.bytes(), source_offset);
                 sp = sp.wrapping_sub(4);
@@ -677,7 +676,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                     return Step::Halt(HaltReason::ReturnDataOutOfBounds);
                 }
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), requested);
-                charge!(gas, COPY_WORD * word_count(len as u64));
+                charge!(gas, copy_cost(len as u64));
                 copy_padded(memory, start, len, return_data, source_offset);
                 sp = sp.wrapping_sub(3);
             }
@@ -880,7 +879,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 let _ = region!(gas, memory, memory_base, farthest, len);
                 if !len.is_zero() {
                     let count = len.low_u64() as usize;
-                    charge!(gas, COPY_WORD * word_count(count as u64));
+                    charge!(gas, copy_cost(count as u64));
                     let from = memory_base + (source.low_u64() as usize);
                     let to = memory_base + (dest.low_u64() as usize);
                     memory.as_mut_slice().copy_within(from..from + count, to);
@@ -905,7 +904,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let topic_count = (inst.op - 0xa0) as usize;
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 2));
-                charge!(gas, LOG_DATA_BYTE * (len as u64));
+                charge!(gas, log_cost(len as u64));
                 let mut topics = [[0u8; 32]; 4];
                 let mut at: usize = 0;
                 while at < topic_count {
@@ -930,11 +929,8 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                     return Step::Halt(HaltReason::InitcodeSizeLimit);
                 }
                 let (start, len) = region!(gas, memory, memory_base, offset, size);
-                let words = word_count(len as u64);
-                let metered = if spec.eip3860_initcode { INITCODE_WORD } else { 0 };
-                let word_cost = if inst.op == 0xf5 { metered + KECCAK_WORD } else { metered };
-                charge!(gas, word_cost * words);
-                let gas_limit = gas - gas / 64;
+                charge!(gas, create_cost(len as u64, spec.eip3860_initcode, inst.op == 0xf5));
+                let gas_limit = call_cap(gas);
                 gas -= gas_limit;
                 leave!(
                     frame,
@@ -981,15 +977,8 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                     }
                 }
                 charge!(gas, cost);
-                let available = gas - gas / 64;
-                let mut gas_limit = available;
-                if requested.fits_u64() && requested.low_u64() < available {
-                    gas_limit = requested.low_u64();
-                }
-                gas -= gas_limit;
-                if !value.is_zero() {
-                    gas_limit += CALL_STIPEND;
-                }
+                let (debit, gas_limit) = call_gas(gas, requested.as_u64_saturating(), !value.is_zero());
+                gas -= debit;
                 let kind = if inst.op == 0xf1 {
                     CallKind::Call
                 } else if inst.op == 0xf2 {

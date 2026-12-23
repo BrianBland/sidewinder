@@ -56,3 +56,7 @@ standard calldata creation initcode delegation addresses keys authorities =
 
 abbrev pub floor : List ℕ → Bool → ℕ
 floor calldata enabled = cond enabled (21000 + 10 * tokens calldata) 0
+
+abbrev pub units : ℕ → ℕ → ℕ → ℕ → Type 0
+units size width price gas =
+    gas ≡ price * ((size + width - 1) / width)
