@@ -1,6 +1,9 @@
-fn word_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
+#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f")))]
+use crate::narrow::{fill, mix_whole, PAD_BYTES};
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f"))]
+use crate::wide::{fill, mix_whole, PAD_BYTES};
+
+pub(crate) const BLOCK_BYTES: usize = 64;
 
 #[inline(always)]
 fn quarter_round(a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32) {
@@ -120,40 +123,69 @@ fn permuted_sum(initial: &[u32; 16]) -> [u32; 16] {
     ]
 }
 
-pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
-    let words = permuted_sum(&initial_state(key, counter, nonce));
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; BLOCK_BYTES]) {
+    fill_block(&mut initial_state(key, counter, nonce), out);
+}
+
+pub(crate) fn fill_block(state: &mut [u32; 16], pad: &mut [u8; BLOCK_BYTES]) {
+    let words = permuted_sum(state);
     for index in 0..16 {
         let encoded = words[index].to_le_bytes();
-        out[4 * index] = encoded[0];
-        out[4 * index + 1] = encoded[1];
-        out[4 * index + 2] = encoded[2];
-        out[4 * index + 3] = encoded[3];
+        for offset in 0..4 {
+            pad[4 * index + offset] = encoded[offset];
+        }
+    }
+    state[12] = state[12].wrapping_add(1);
+}
+
+pub(crate) struct Pad {
+    state: [u32; 16],
+    bytes: [u8; PAD_BYTES],
+    used: usize,
+}
+
+impl Pad {
+    pub(crate) fn new(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> Pad {
+        Pad { state: initial_state(key, counter, nonce), bytes: [0u8; PAD_BYTES], used: PAD_BYTES }
+    }
+
+    pub(crate) fn one_time_key(&mut self) -> [u8; 32] {
+        fill(&mut self.state, &mut self.bytes);
+        self.used = BLOCK_BYTES;
+        let mut key = [0u8; 32];
+        for index in 0..32 {
+            key[index] = self.bytes[index];
+        }
+        key
+    }
+
+    pub(crate) fn mix(&mut self, data: &mut [u8]) {
+        let length = data.len();
+        let mut at = 0;
+        while at < length {
+            if self.used == PAD_BYTES {
+                at += mix_whole(&mut self.state, &mut data[at..]);
+                if at == length {
+                    return;
+                }
+                fill(&mut self.state, &mut self.bytes);
+                self.used = 0;
+            }
+            let mut take = PAD_BYTES - self.used;
+            if take > length - at {
+                take = length - at;
+            }
+            let pad = &self.bytes[self.used..self.used + take];
+            let part = &mut data[at..at + take];
+            for offset in 0..take {
+                part[offset] ^= pad[offset];
+            }
+            self.used += take;
+            at += take;
+        }
     }
 }
 
 pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut initial = initial_state(key, counter, nonce);
-    let length = data.len();
-    let mut at = 0;
-    while at + 64 <= length {
-        let words = permuted_sum(&initial);
-        for index in 0..16 {
-            let mixed = (word_at(data, at + 4 * index) ^ words[index]).to_le_bytes();
-            data[at + 4 * index] = mixed[0];
-            data[at + 4 * index + 1] = mixed[1];
-            data[at + 4 * index + 2] = mixed[2];
-            data[at + 4 * index + 3] = mixed[3];
-        }
-        initial[12] = initial[12].wrapping_add(1);
-        at += 64;
-    }
-    if at < length {
-        let words = permuted_sum(&initial);
-        let mut offset = 0;
-        while at + offset < length {
-            let encoded = words[offset / 4].to_le_bytes();
-            data[at + offset] ^= encoded[offset % 4];
-            offset += 1;
-        }
-    }
+    Pad::new(key, counter, nonce).mix(data);
 }

@@ -1,5 +1,8 @@
-const MASK_44: u64 = 0xfffffffffff;
-const MASK_42: u64 = 0x3ffffffffff;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+use crate::ifma::absorb_whole;
+
+pub(crate) const MASK_44: u64 = 0xfffffffffff;
+pub(crate) const MASK_42: u64 = 0x3ffffffffff;
 
 pub struct Poly1305 {
     r: [u64; 3],
@@ -18,7 +21,7 @@ fn high_word(bytes: &[u8; 16]) -> u64 {
 }
 
 #[inline(always)]
-fn absorb(r: &[u64; 3], h: &mut [u64; 3], low: u64, high: u64, high_bit: u64) {
+pub(crate) fn absorb(r: &[u64; 3], h: &mut [u64; 3], low: u64, high: u64, high_bit: u64) {
     let h0 = h[0] + (low & MASK_44);
     let h1 = h[1] + (((low >> 44) | (high << 20)) & MASK_44);
     let h2 = h[2] + (((high >> 24) & MASK_42) | (high_bit << 40));
@@ -34,6 +37,11 @@ fn absorb(r: &[u64; 3], h: &mut [u64; 3], low: u64, high: u64, high_bit: u64) {
     h[0] = f0 & MASK_44;
     h[1] = ((d1 as u64) & MASK_44) + (f0 >> 44);
     h[2] = (d2 as u64) & MASK_42;
+}
+
+#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma")))]
+fn absorb_whole(_r: &[u64; 3], _h: &mut [u64; 3], _data: &[u8]) -> usize {
+    0
 }
 
 #[inline(always)]
@@ -93,6 +101,7 @@ impl Poly1305 {
             absorb(&self.r, &mut self.h, low_word(&block), high_word(&block), 1);
             self.buffered = 0;
         }
+        at += absorb_whole(&self.r, &mut self.h, &data[at..]);
         while at + 16 <= length {
             absorb(&self.r, &mut self.h, word_at(data, at), word_at(data, at + 8), 1);
             at += 16;

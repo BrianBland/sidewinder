@@ -166,3 +166,81 @@ fn open_rejects_truncation() {
         assert!(opened.len() == 0);
     }
 }
+
+fn sample(length: usize, seed: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut word = seed;
+    for _ in 0..length {
+        word = word.wrapping_mul(0x41c64e6d).wrapping_add(12345);
+        bytes.push((word >> 16) as u8);
+    }
+    bytes
+}
+
+fn mac_in_short_pieces(key: &[u8; 32], message: &[u8]) -> [u8; 16] {
+    let mut mac = Poly1305::new(key);
+    let mut at = 0;
+    while at < message.len() {
+        let end = if at + 100 < message.len() { at + 100 } else { message.len() };
+        mac.update(&message[at..end]);
+        at = end;
+    }
+    mac.finish()
+}
+
+#[test]
+fn a_long_message_has_the_mac_of_its_short_pieces() {
+    let mut mixed = [0u8; 32];
+    let random = sample(32, 7);
+    for index in 0..32 {
+        mixed[index] = random[index];
+    }
+    let mut ones = Vec::new();
+    for _ in 0..5000 {
+        ones.push(0xffu8);
+    }
+    for length in [511usize, 512, 513, 640, 767, 1024, 1300, 2048, 4999] {
+        for key in [mixed, [0xffu8; 32], [0u8; 32]] {
+            let message = sample(length, length as u32);
+            assert!(same(&poly1305(&key, &message), &mac_in_short_pieces(&key, &message)));
+            assert!(same(&poly1305(&key, &ones[..length]), &mac_in_short_pieces(&key, &ones[..length])));
+        }
+    }
+}
+
+#[test]
+fn a_long_stream_is_one_block_per_counter() {
+    let key = [9u8; 32];
+    let nonce = [3u8; 12];
+    for length in [65usize, 1023, 1024, 1025, 3000] {
+        for first in [0u32, 1, 0xfffffff9] {
+            let text = sample(length, first);
+            let mut data = copy_of(&text);
+            chacha20_xor(&key, first, &nonce, &mut data);
+            let mut block = [0u8; 64];
+            for index in 0..length {
+                if index % 64 == 0 {
+                    chacha20_block(&key, first.wrapping_add((index / 64) as u32), &nonce, &mut block);
+                }
+                assert!(data[index] == text[index] ^ block[index % 64]);
+            }
+        }
+    }
+}
+
+#[test]
+fn sealed_messages_of_every_size_open_again() {
+    let key = [5u8; 32];
+    let nonce = [8u8; 12];
+    for length in [0usize, 1, 63, 959, 960, 961, 1984, 1985, 4000] {
+        let text = sample(length, 99);
+        let mut sealed = Vec::new();
+        seal(&key, &nonce, &text[..length / 3], &text, &mut sealed);
+        let mut opened = Vec::new();
+        assert!(open(&key, &nonce, &text[..length / 3], &sealed, &mut opened).is_ok());
+        assert!(same(&opened, &text));
+        let mut stream = copy_of(&text);
+        chacha20_xor(&key, 1, &nonce, &mut stream);
+        assert!(same(&sealed[..length], &stream));
+    }
+}

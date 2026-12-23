@@ -1,12 +1,20 @@
 mod chacha20;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
+mod ifma;
+#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f")))]
+mod narrow;
 mod poly1305;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f"))]
+mod wide;
 
 pub use chacha20::{chacha20_block, chacha20_xor};
 pub use poly1305::{poly1305, Poly1305};
+
+use chacha20::Pad;
 
 pub const TAG_BYTES: usize = 16;
 
@@ -20,20 +28,9 @@ pub fn tags_equal(left: &[u8; 16], right: &[u8; 16]) -> bool {
     difference == 0
 }
 
-fn one_time_key(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    chacha20_block(key, 0, nonce, &mut block);
-    let mut derived = [0u8; 32];
-    for index in 0..32 {
-        derived[index] = block[index];
-    }
-    derived
-}
-
-fn authenticate(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+fn authenticate(mac_key: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     let zeros = [0u8; 16];
-    let mac_key = one_time_key(key, nonce);
-    let mut mac = Poly1305::new(&mac_key);
+    let mut mac = Poly1305::new(mac_key);
     mac.update(aad);
     let aad_tail = aad.len() % 16;
     if aad_tail != 0 {
@@ -52,8 +49,10 @@ fn authenticate(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8])
 }
 
 pub fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-    chacha20_xor(key, 1, nonce, data);
-    authenticate(key, nonce, aad, data)
+    let mut pad = Pad::new(key, 0, nonce);
+    let mac_key = pad.one_time_key();
+    pad.mix(data);
+    authenticate(&mac_key, aad, data)
 }
 
 pub fn open_in_place(
@@ -63,19 +62,18 @@ pub fn open_in_place(
     data: &mut [u8],
     tag: &[u8; 16],
 ) -> Result<(), AuthenticationFailed> {
-    let expected = authenticate(key, nonce, aad, data);
+    let mut pad = Pad::new(key, 0, nonce);
+    let expected = authenticate(&pad.one_time_key(), aad, data);
     if !tags_equal(&expected, tag) {
         return Err(AuthenticationFailed);
     }
-    chacha20_xor(key, 1, nonce, data);
+    pad.mix(data);
     Ok(())
 }
 
 pub fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
-    for index in 0..plaintext.len() {
-        out.push(plaintext[index]);
-    }
+    out.extend_from_slice(plaintext);
     let end = out.len();
     let tag = seal_in_place(key, nonce, aad, &mut out[start..end]);
     for index in 0..16 {
@@ -98,15 +96,14 @@ pub fn open(
     for index in 0..16 {
         tag[index] = sealed[length + index];
     }
-    let expected = authenticate(key, nonce, aad, &sealed[0..length]);
+    let mut pad = Pad::new(key, 0, nonce);
+    let expected = authenticate(&pad.one_time_key(), aad, &sealed[0..length]);
     if !tags_equal(&expected, &tag) {
         return Err(AuthenticationFailed);
     }
     let start = out.len();
-    for index in 0..length {
-        out.push(sealed[index]);
-    }
+    out.extend_from_slice(&sealed[0..length]);
     let end = out.len();
-    chacha20_xor(key, 1, nonce, &mut out[start..end]);
+    pad.mix(&mut out[start..end]);
     Ok(())
 }
