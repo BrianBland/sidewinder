@@ -1,0 +1,39 @@
+from Prim.Native.Nat use suc
+from Rattle.hex.specs use Reads, encoded, letter, nothing, pair, value
+from RattleGenerated.Prelude use
+    List, Some, [], length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌++◌, ◌∷◌, ◌≡◌
+from std.Option use some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub all_bytes : List ℕ → Type 0
+all_bytes [] = Unit
+all_bytes (x ∷ rest) = (x < 256) × all_bytes rest
+
+pub value-letter : (digit : ℕ) → digit < 16 → value (letter digit) ≡ Some digit
+value-letter digit small = grind
+
+pub value-small : (code digit : ℕ) → value code ≡ Some digit → digit < 16
+value-small code digit same = grind
+
+pub reads-encoded : (bytes : List ℕ) → all_bytes bytes → Reads (encoded bytes) bytes
+reads-encoded [] _ = nothing
+reads-encoded (x ∷ rest) each =
+    let whole : x / 16 * 16 + x % 16 ≡ x = omega in
+    subst (λ b. Reads (encoded (x ∷ rest)) (b ∷ rest)) whole
+        (pair (x / 16) (x % 16) (value-letter (x / 16) (omega each.0)) (value-letter (x % 16) omega)
+            (reads-encoded rest each.1))
+
+pub length-encoded : (bytes : List ℕ) → length (encoded bytes) ≡ 2 * length bytes
+length-encoded [] = refl
+length-encoded (_ ∷ rest) = omega (length-encoded rest)
+
+pub encoded-append : (s t : List ℕ) → encoded (s ++ t) ≡ encoded s ++ encoded t
+encoded-append [] _ = refl
+encoded-append (x ∷ s) t = ap (λ it. letter (x / 16) ∷ letter (x % 16) ∷ it) (encoded-append s t)
+
+pub reads-same : {digits a b : List ℕ} → Reads digits a → Reads digits b → a ≡ b
+reads-same nothing nothing = refl
+reads-same (pair {bytes = bytes} h l highs lows more) (pair h' l' highs' lows' more') =
+    let top : h ≡ h' = some_inj.0 (sym highs ∙ highs') in
+    let bottom : l ≡ l' = some_inj.0 (sym lows ∙ lows') in
+    ap (λ b. b ∷ bytes) (ap (λ k. k * 16 + l) top ∙ ap (λ k. h' * 16 + k) bottom) ∙ ap (λ it. (h' * 16 + l') ∷ it) (reads-same more more')

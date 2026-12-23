@@ -1,0 +1,27 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.hex.specs use Reads, encoded, letter, prefixed, stripped
+from Rattle.hex.specs.Lemmas.Digits use all_bytes, reads-encoded, reads-same
+from RattleGenerated.Prelude use List, [], cond, drop, false, refl, ◌∷◌, ◌≡◌, ◌≢◌
+from std.Path use ap, subst, sym
+
+letter-plain : (digit : ℕ) → digit < 16 → (letter digit ≢ 120) × (letter digit ≢ 88)
+letter-plain digit small = (grind, grind)
+
+never-prefixed : (bytes : List ℕ) → prefixed (encoded bytes) ≡ false
+never-prefixed [] = refl
+never-prefixed (x ∷ rest) =
+    let plain : (letter (x % 16) ≢ 120) × (letter (x % 16) ≢ 88) = letter-plain (x % 16) omega in
+    grind plain
+
+pub kept : (bytes : List ℕ) → stripped (encoded bytes) ≡ encoded bytes
+kept bytes = ap (λ b. cond b (drop 2 (encoded bytes)) (encoded bytes)) (never-prefixed bytes)
+
+pub decode-encode : (bytes back : List ℕ) → all_bytes bytes → Reads (stripped (encoded bytes)) back → back ≡ bytes
+decode-encode bytes back each it = reads-same (subst (λ s. Reads s back) (kept bytes) it) (reads-encoded bytes each)
+
+pub decode-encode-prefixed : (bytes back : List ℕ) → all_bytes bytes → Reads (stripped (48 ∷ 120 ∷ encoded bytes)) back
+    → back ≡ bytes
+decode-encode-prefixed bytes back each it = reads-same it (reads-encoded bytes each)
+
+pub accepted : (bytes : List ℕ) → all_bytes bytes → Reads (stripped (encoded bytes)) bytes
+accepted bytes each = subst (λ s. Reads s bytes) (sym (kept bytes)) (reads-encoded bytes each)

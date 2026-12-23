@@ -1,0 +1,193 @@
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.hex.specs use Reads, nothing, pair, value
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, take, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-bit_or_self, bit_and-zero, bit_or_comm
+from native.List use get_elem?, length-append, length-drop, length-set, length-take_of_le, set, take-add, take_left, take_of_length-le
+from std.List use append_assoc
+from std.Option use some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub reads-length : {digits bytes : List ℕ} → Reads digits bytes → length digits ≡ 2 * length bytes
+reads-length nothing = refl
+reads-length (pair _ _ _ _ rest) = omega (reads-length rest)
+
+pub reads-append : {a x b y : List ℕ} → Reads a x → Reads b y → Reads (a ++ b) (x ++ y)
+reads-append nothing after = after
+reads-append (pair h l high low rest) after = pair h l high low (reads-append rest after)
+
+abbrev twice : ℕ → ℕ
+twice zero = zero
+twice (suc n) = suc (suc (twice n))
+
+twice-is : (n : ℕ) → twice n ≡ 2 * n
+twice-is zero = refl
+twice-is (suc n) = omega (twice-is n)
+
+cut-twice : (n : ℕ) {digits bytes : List ℕ} → Reads digits bytes
+    → Reads (take (twice n) digits) (take n bytes) × Reads (drop (twice n) digits) (drop n bytes)
+cut-twice zero it = (nothing, it)
+cut-twice (suc n) nothing = (nothing, nothing)
+cut-twice (suc n) (pair h l high low rest) = (pair h l high low (cut-twice n rest).0, (cut-twice n rest).1)
+
+pub reads-cut : (n : ℕ) {digits bytes : List ℕ} → Reads digits bytes
+    → Reads (take (2 * n) digits) (take n bytes) × Reads (drop (2 * n) digits) (drop n bytes)
+reads-cut n {digits} {bytes} it =
+    subst (λ k. Reads (take k digits) (take n bytes) × Reads (drop k digits) (drop n bytes)) (twice-is n) (cut-twice n it)
+
+pub or-left : (a b : ℕ) → bit_or a b ≡ 0 → a ≡ 0
+or-left a b none = sym (bit_and-bit_or_self a b) ∙ (ap (bit_and a) none ∙ bit_and-zero a)
+
+pub or-right : (a b : ℕ) → bit_or a b ≡ 0 → b ≡ 0
+or-right a b none = or-left b a (bit_or_comm b a ∙ none)
+
+pub record Decoded (digits : List ℕ) (at wrong total : ℕ) (out : List ℕ) : Type 0 where
+  pub inside : at ≤ total
+  pub size : length out ≡ total
+  pub right : wrong ≡ 0 → Reads (take (2 * at) digits) (take at out)
+  pub never : (wrong ≡ 0 → ⊥) → (bytes : List ℕ) → Reads digits bytes → ⊥
+
+pub decoded-init : (digits out : List ℕ) (size : ℕ) → length out ≡ size → Decoded digits 0 0 size out
+decoded-init digits out size is =
+    record { inside = omega; size = is; right = λ _. nothing; never = λ some _ _. some refl }
+
+both : (a b : ℕ) → (bit_or a b ≡ 0 → ⊥) → (a ≡ 0 → ⊥) ⊎ ((a ≡ 0) × (b ≡ 0 → ⊥))
+both zero b some = inr (refl, λ none. some (ap (bit_or 0) none))
+both (suc a) b some = inl (λ none. absurd (omega none))
+
+pub decoded-next : (digits out after part : List ℕ) (at more wrong bad size : ℕ) → length digits ≡ 2 * size
+    → at + more ≤ size → length part ≡ more → (bad ≡ 0 → Reads (take (2 * more) (drop (2 * at) digits)) part)
+    → ((bad ≡ 0 → ⊥) → (bytes : List ℕ) → Reads (take (2 * more) (drop (2 * at) digits)) bytes → ⊥)
+    → after ≡ take at out ++ (part ++ drop (at + more) out)
+    → Decoded digits at wrong size out → Decoded digits (at + more) (bit_or wrong bad) size after
+decoded-next digits out after part at more wrong bad size whole inside width right never is now = record {
+  inside = inside;
+  size = ap length is ∙ omega (length-append (take at out) (part ++ drop (at + more) out), length-append part (drop (at + more) out),
+      width, length-take_of_le at out (omega (now.inside, now.size)), length-drop (at + more) out, now.size, inside);
+  right = λ none.
+      let first : Reads (take (2 * at) digits) (take at out) = now.right (or-left wrong bad none) in
+      let joined : take (2 * at) digits ++ take (2 * more) (drop (2 * at) digits) ≡ take (2 * (at + more)) digits
+            = sym (take-add (2 * at) (2 * more) digits) ∙ ap (λ k. take k digits) omega in
+      let front : take at out ++ part ≡ take (at + more) after
+            = sym (take-exact (take at out ++ part) (drop (at + more) out) (at + more)
+                (omega (length-append (take at out) part, width, length-take_of_le at out (omega (now.inside, now.size)))))
+              ∙ ap (take (at + more)) (append_assoc (take at out) part (drop (at + more) out) ∙ sym is) in
+      subst (λ it. Reads it (take (at + more) after)) joined
+          (subst (Reads (take (2 * at) digits ++ take (2 * more) (drop (2 * at) digits))) front
+              (reads-append first (right (or-right wrong bad none))));
+  never = λ some bytes it. elim (both wrong bad some) [
+      inl first ↦ now.never first bytes it
+    | inr (_, second) ↦ never second (take more (drop at bytes)) (reads-cut more (reads-cut at it).1).0
+  ];
+}
+  where
+    take-exact : (a b : List ℕ) (n : ℕ) → n ≡ length a → take n (a ++ b) ≡ a
+    take-exact a b n is = ap (λ n. take n (a ++ b)) is ∙ take_left a b
+
+pub decoded-less : (digits out : List ℕ) (at less wrong size : ℕ) → less ≤ at → Decoded digits at wrong size out
+    → Decoded digits less wrong size out
+decoded-less digits out at less wrong size small now = record {
+  inside = omega (small, now.inside);
+  size = now.size;
+  right = λ none.
+      subst (λ it. Reads it (take less out)) (shorter (2 * less) (2 * at) digits (omega small))
+          (subst (Reads (take (2 * less) (take (2 * at) digits))) (shorter less at out small)
+              (reads-cut less (now.right none)).0);
+  never = now.never;
+}
+  where
+    shorter : (a b : ℕ) (list : List ℕ) → a ≤ b → take a (take b list) ≡ take a list
+    shorter zero _ _ _ = refl
+    shorter (suc a) zero _ small = absurd (omega small)
+    shorter (suc a) (suc b) [] _ = refl
+    shorter (suc a) (suc b) (x ∷ list) small = ap (λ it. x ∷ it) (shorter a b list (omega small))
+
+pub decoded-done : (digits out : List ℕ) (at wrong size : ℕ) → length digits ≡ 2 * size → size ≤ at
+    → Decoded digits at wrong size out → wrong ≡ 0 → Reads digits out
+decoded-done digits out at wrong size whole end now none =
+    subst (λ it. Reads it out) (take_of_length-le digits (omega (whole, end)))
+        (subst (Reads (take (2 * at) digits)) (take_of_length-le out (omega (now.size, end))) (now.right none))
+
+set-split : (list : List ℕ) (i x : ℕ) → i < length list → set list i x ≡ take i list ++ (x ∷ drop (suc i) list)
+set-split [] _ _ more = absurd (omega more)
+set-split (_ ∷ _) zero _ _ = refl
+set-split (y ∷ list) (suc i) x more = ap (λ it. y ∷ it) (set-split list i x (omega more))
+
+two-at : (list : List ℕ) (k : ℕ) {a b : ℕ} → get_elem? list k ≡ Some a → get_elem? list (suc k) ≡ Some b
+    → take 2 (drop k list) ≡ a ∷ b ∷ []
+two-at [] _ here _ = absurd grind
+two-at (x ∷ []) zero _ next = absurd grind
+two-at (x ∷ y ∷ list) zero here next = grind (here, next)
+two-at (_ ∷ list) (suc k) here next = two-at list k here next
+
+pub decoded-set : (digits out : List ℕ) (i byte wrong bad size high low : ℕ) → length digits ≡ 2 * size → i < size
+    → get_elem? digits (2 * i) ≡ Some high → get_elem? digits (2 * i + 1) ≡ Some low
+    → (bad ≡ 0 → Reads (high ∷ low ∷ []) (byte ∷ []))
+    → ((bad ≡ 0 → ⊥) → (bytes : List ℕ) → Reads (high ∷ low ∷ []) bytes → ⊥)
+    → Decoded digits i wrong size out → Decoded digits (i + 1) (bit_or wrong bad) size (set out i byte)
+decoded-set digits out i byte wrong bad size high low whole more first second right never now =
+    let after : 2 * i + 1 ≡ suc (2 * i) = omega in
+    let next : suc i ≡ i + 1 = omega in
+    let two : take (2 * 1) (drop (2 * i) digits) ≡ high ∷ low ∷ []
+          = two-at digits (2 * i) first (ap (get_elem? digits) (sym after) ∙ second) in
+    decoded-next digits out (set out i byte) (byte ∷ []) i 1 wrong bad size whole (omega more) refl
+        (λ none. subst (λ it. Reads it (byte ∷ [])) (sym two) (right none))
+        (λ some bytes it. never some bytes (subst (λ it. Reads it bytes) two it))
+        (set-split out i byte (omega (now.size, more)) ∙ ap (λ k. take i out ++ (byte ∷ drop k out)) next)
+        now
+
+pub set-same : (list : List ℕ) (i x : ℕ) → i < length list → get_elem? (set list i x) i ≡ Some x
+set-same [] _ _ more = absurd (omega more)
+set-same (_ ∷ _) zero _ _ = refl
+set-same (_ ∷ list) (suc i) x more = set-same list i x (omega more)
+
+pub set-other : (list : List ℕ) (i j x : ℕ) → j < i → get_elem? (set list i x) j ≡ get_elem? list j
+set-other [] _ _ _ _ = refl
+set-other (_ ∷ _) zero _ _ less = absurd (omega less)
+set-other (_ ∷ _) (suc _) zero _ _ = refl
+set-other (_ ∷ list) (suc i) (suc j) x less = set-other list i j x (omega less)
+
+pub record Nibbles (digits : List ℕ) (at wrong total : ℕ) (values : List ℕ) : Type 0 where
+  pub inside : at ≤ total
+  pub size : length values ≡ total
+  pub right : wrong ≡ 0 → (i code digit : ℕ) → i < at → get_elem? digits i ≡ Some code → get_elem? values i ≡ Some digit
+      → value code ≡ Some digit
+  pub never : (wrong ≡ 0 → ⊥) → (bytes : List ℕ) → Reads digits bytes → ⊥
+
+pub reads-digit : {digits bytes : List ℕ} (i : ℕ) {code : ℕ} → Reads digits bytes → get_elem? digits i ≡ Some code
+    → (digit : ℕ) × (value code ≡ Some digit)
+reads-digit _ nothing here = absurd grind
+reads-digit zero (pair h _ high _ _) here = (h, ap value (sym (some_inj.0 here)) ∙ high)
+reads-digit (suc zero) (pair _ l _ low _) here = (l, ap value (sym (some_inj.0 here)) ∙ low)
+reads-digit (suc (suc i)) (pair _ _ _ _ rest) here = reads-digit i rest here
+
+pub nibbles-init : (digits values : List ℕ) (total : ℕ) → length values ≡ total → Nibbles digits 0 0 total values
+nibbles-init digits values total is = record {
+  inside = omega; size = is; right = λ _ _ _ _ less. absurd (omega less); never = λ some _ _. some refl
+}
+
+pub nibbles-next : (digits values : List ℕ) (at wrong bad total code digit : ℕ) → at < total
+    → get_elem? digits at ≡ Some code → (bad ≡ 0 → value code ≡ Some digit)
+    → ((bad ≡ 0 → ⊥) → (d : ℕ) → value code ≡ Some d → ⊥) → Nibbles digits at wrong total values
+    → Nibbles digits (at + 1) (bit_or wrong bad) total (set values at digit)
+nibbles-next digits values at wrong bad total code digit more here right never now = record {
+  inside = omega more;
+  size = length-set values at digit ∙ now.size;
+  right = λ none i c d less at-i set-i. by_place none i c d less at-i set-i (split i less);
+  never = λ some bytes it. elim (both wrong bad some) [
+      inl first ↦ now.never first bytes it
+    | inr (_, second) ↦ never second (reads-digit at it here).0 (reads-digit at it here).1
+  ];
+}
+  where
+    split : (i : ℕ) → i < at + 1 → (i < at) ⊎ (i ≡ at)
+    split i less = omega less
+    by_place : bit_or wrong bad ≡ 0 → (i c d : ℕ) → i < at + 1 → get_elem? digits i ≡ Some c
+        → get_elem? (set values at digit) i ≡ Some d → (i < at) ⊎ (i ≡ at) → value c ≡ Some d
+    by_place none i c d _ at-i set-i (inl less) =
+        now.right (or-left wrong bad none) i c d less at-i (sym (set-other values at i digit less) ∙ set-i)
+    by_place none i c d _ at-i set-i (inr is) =
+        let codes : code ≡ c = some_inj.0 (sym here ∙ (ap (get_elem? digits) (sym is) ∙ at-i)) in
+        let digits-same : digit ≡ d
+              = some_inj.0 (sym (set-same values at digit (omega (now.size, more)))
+                  ∙ (ap (get_elem? (set values at digit)) (sym is) ∙ set-i)) in
+        ap value (sym codes) ∙ (right (or-right wrong bad none) ∙ ap Some digits-same)

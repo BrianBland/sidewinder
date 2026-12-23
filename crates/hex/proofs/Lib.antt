@@ -1,0 +1,389 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Tables
+
+from Prim.Native.Nat use bit_and, bit_or
+from RattleGenerated.Prelude use List, Some, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌++◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use length-clones
+from Rattle.hex.specs use Reads, encoded, letter, stripped
+from Rattle.hex.crate.proofs.Tables use letter-at, looked-at
+from Rattle.hex.specs.Lemmas.Answers use
+    block-decoded, block-written, first-written, grown, joined, last-written, looked-next, odd-refused, pair-next
+from Rattle.hex.specs.Lemmas.Blocks use Filled, Written, filled-done, filled-next
+from Rattle.hex.specs.Lemmas.Codes use
+    decimal, digit, digit-high, digit-low, digit-right, digit-wrong, fails, fails-is, looked_up, small
+from Rattle.hex.specs.Lemmas.Digits use length-encoded
+from Rattle.hex.specs.Lemmas.Reading use
+    Decoded, Nibbles, decoded-done, decoded-init, decoded-less, nibbles-next, reads-length
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use drop_of_length-le, get_elem?, length-append, length-drop, length-replicate, length-set, replicate, set, take_left, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.hex.crate.needs use
+    codec-decode_block-loop-at-preserved-goal,
+    codec-decode_block-loop-index-init-goal,
+    codec-decode_block-loop-index-preserved-goal,
+    codec-decode_digits-loop-at-init-goal,
+    codec-decode_digits-loop-at-preserved-goal,
+    codec-decode_digits-loop-index-init-goal,
+    codec-decode_digits-loop-index-preserved-goal,
+    codec-decode_digits-returns-clause-accepts-goal,
+    codec-decode_digits-returns-then-len-ge32-clause-accepts-goal,
+    codec-decode_digits-returns-then-len-ge32-clause-refuses-goal,
+    codec-decode_digits-returns-then-len-mul-clause-refuses-goal,
+    codec-decode_into-returns-clause-accepts-goal,
+    codec-decode_into-returns-clause-refuses-goal,
+    codec-decode_into-returns-then-rem-ne0-clause-refuses-goal,
+    codec-decode_into_array-loop-index-init-goal,
+    codec-decode_into_array-loop-index-preserved-goal,
+    codec-decode_into_array-returns-clause-accepts-goal,
+    codec-decode_into_array-returns-then-div-clause-refuses-goal,
+    codec-decode_into_array-returns-then-rem-ne0-clause-refuses-goal,
+    codec-decode_to_slice-returns-then-rem-ne0-clause-refuses-goal,
+    codec-encode_block-loop-index-preserved-goal,
+    codec-encode_block-returns-goal,
+    codec-encode_blocks-loop-at-preserved-goal,
+    codec-encode_blocks-returns-goal,
+    codec-encode_digits-loop-index-preserved-goal,
+    codec-encode_ends-returns-goal,
+    codec-encode_into-returns-goal
+
+whole-taken : (list : List ℕ) (n : ℕ) → length list ≤ n → take n list ≡ list
+whole-taken list n = take_of_length-le list
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, drop_of_length-le, length-encoded)
+
+pub codec-encode_ends-returns {𝓁} : codec-encode_ends-returns-goal {𝓁}
+codec-encode_ends-returns generics known =
+    let first : Written known.args.input.now generics.N known.borrow-checked_subslice.new
+          = first-written known.args.input.now known.args.output.old known.borrow-checked_subslice.new known.checked_subslice-2.result.new generics.N
+              known.requires.0 known.requires.2
+              (known.end-value ∙ (known.encode_block.ensures.value ∙ ap encoded known.checked_subslice.ensures.picks))
+              known.checked_subslice-2.ensures.picks.1 in
+    known.end-output
+    ∙ last-written known.args.input.now known.borrow-checked_subslice.new known.borrow-checked_subslice-2.new
+        known.checked_subslice-3.result.now known.checked_subslice-4.result.new generics.N known.last.result generics.N
+        (known.last.is ∙ ap (λ n. n - generics.N) known.len.ensures.value) known.requires.0
+        (omega (known.last.is, known.len.ensures.value, known.requires.1)) known.checked_subslice-3.ensures.picks
+        (known.end-value-2 ∙ known.encode_block-2.ensures.value) known.checked_subslice-4.ensures.picks.1 first
+
+pub codec-encode_digits-loop-index-preserved {𝓁} : codec-encode_digits-loop-index-preserved-goal {𝓁}
+codec-encode_digits-loop-index-preserved known =
+    let high : known.element-value.value ≡ letter (known.element-input.value / 16)
+          = letter-at {𝓁} (known.element-input.value / 16) known.element-value.value known.element-value.is
+              (omega known.ranges-byte.byte) in
+    let low : known.element-value-2.value ≡ letter (known.element-input.value % 16)
+          = letter-at {𝓁} (bit_and known.element-input.value 15) known.element-value-2.value known.element-value-2.is
+              (omega (bit_and-two-pow-sub-one 4 known.element-input.value))
+              ∙ ap letter (bit_and-two-pow-sub-one 4 known.element-input.value) in
+    subst (λ k. Filled known.args.input.now known.args.output.old k (set (set known.loop-index.output (2 * known.loop-index.index)
+            known.element-value.value) (2 * known.loop-index.index + 1) known.element-value-2.value)) (sym known.index.is)
+        (filled-next known.args.input.now known.args.output.old known.loop-index.output known.loop-index.index known.element-input.value
+            known.element-value.value known.element-value-2.value known.requires
+            (omega (known.loop-index-test.is, known.len-len.ensures.value)) known.element-input.is high low
+            known.loop-index.invariant)
+
+pub codec-decode_to_slice-returns-then-rem-ne0-clause-refuses {𝓁} : codec-decode_to_slice-returns-then-rem-ne0-clause-refuses-goal {𝓁}
+codec-decode_to_slice-returns-then-rem-ne0-clause-refuses known =
+    λ _ _ bytes _ it. odd-refused (λ even. known.if-rem-ne0.is (ap (λ n. n % 2) (known.len.ensures.value ∙ ap length known.strip_prefix-digits.ensures.value) ∙ even)) it
+
+pub codec-decode_into_array-returns-then-rem-ne0-clause-refuses {𝓁} : codec-decode_into_array-returns-then-rem-ne0-clause-refuses-goal {𝓁}
+codec-decode_into_array-returns-then-rem-ne0-clause-refuses generics known =
+    λ _ _ bytes _ it. odd-refused (λ even. known.if-rem-ne0.is (ap (λ n. n % 2) (known.len.ensures.value ∙ ap length known.strip_prefix-digits.ensures.value) ∙ even)) it
+
+pub codec-decode_into-returns-then-rem-ne0-clause-refuses {𝓁} : codec-decode_into-returns-then-rem-ne0-clause-refuses-goal {𝓁}
+codec-decode_into-returns-then-rem-ne0-clause-refuses known =
+    λ _ _. (known.end-output, λ bytes it. odd-refused (λ even. known.if-rem-ne0.is (ap (λ n. n % 2) (known.len.ensures.value ∙ ap length known.strip_prefix-digits.ensures.value) ∙ even)) it)
+
+pub codec-decode_digits-returns-then-len-mul-clause-refuses {𝓁} : codec-decode_digits-returns-then-len-mul-clause-refuses-goal {𝓁}
+codec-decode_digits-returns-then-len-mul-clause-refuses known =
+    λ _ _ bytes size it. known.if-len-mul.is (omega (known.len.ensures.value, known.len-2.ensures.value, reads-length it, size))
+
+pub codec-encode_block-loop-index-preserved {𝓁} : codec-encode_block-loop-index-preserved-goal {𝓁}
+codec-encode_block-loop-index-preserved generics known =
+    subst (λ k. Filled known.args.input.now known.args.output.old k (set (set known.loop-index.output (2 * known.loop-index.index)
+            known.letter_of-output.result) (2 * known.loop-index.index + 1) known.letter_of-output-2.result)) (sym known.index.is)
+        (filled-next known.args.input.now known.args.output.old known.loop-index.output known.loop-index.index known.element-input.value
+            known.letter_of-output.result known.letter_of-output-2.result
+            (known.requires.1 ∙ ap (λ n. 2 * n) (sym known.requires.0))
+            (omega (known.loop-index-test.is, known.requires.0)) known.element-input.is known.letter_of-output.ensures.value
+            (known.letter_of-output-2.ensures.value ∙ ap letter (bit_and-two-pow-sub-one 4 known.element-input.value))
+            known.loop-index.invariant)
+
+pub codec-encode_block-returns {𝓁} : codec-encode_block-returns-goal {𝓁}
+codec-encode_block-returns generics known =
+    known.end-output
+    ∙ filled-done known.args.input.now known.args.output.old known.loop-index.output known.loop-index.index
+        (known.requires.1 ∙ ap (λ n. 2 * n) (sym known.requires.0))
+        (omega (known.loop-index-test.is, known.requires.0)) known.loop-index.invariant
+
+pub codec-encode_blocks-loop-at-preserved {𝓁} : codec-encode_blocks-loop-at-preserved-goal {𝓁}
+codec-encode_blocks-loop-at-preserved generics known =
+    subst (λ k. Written known.args.input.now k known.borrow-checked_subslice.new) (sym known.at.is)
+        (block-written known.args.input.now known.loop-at.output known.borrow-checked_subslice.new known.checked_subslice.result.now
+            known.checked_subslice-2.result.new known.loop-at.at generics.N
+            (omega (known.loop-at-test.is, known.end.is, known.len.ensures.value)) known.checked_subslice.ensures.picks
+            (known.end-value ∙ known.encode_block.ensures.value) known.checked_subslice-2.ensures.picks.1
+            known.loop-at.invariant)
+
+pub codec-encode_blocks-returns {𝓁} : codec-encode_blocks-returns-goal {𝓁}
+codec-encode_blocks-returns generics known =
+    known.end-output
+    ∙ last-written known.args.input.now known.loop-at.output known.borrow-checked_subslice-2.new known.checked_subslice-3.result.now
+        known.checked_subslice-4.result.new known.loop-at.at known.last.result generics.N
+        (known.last.is ∙ ap (λ n. n - generics.N) known.len-2.ensures.value) known.requires.1
+        (omega (known.loop-at-test.is, known.end.is, known.last.is, known.len.ensures.value, known.len-2.ensures.value))
+        known.checked_subslice-3.ensures.picks (known.end-value ∙ known.encode_block-2.ensures.value)
+        known.checked_subslice-4.ensures.picks.1 known.loop-at.invariant
+
+pub codec-encode_into-returns {𝓁} : codec-encode_into-returns-goal {𝓁}
+codec-encode_into-returns known =
+    let kept : take (length known.args.output.old) known.borrow-resize.new ≡ known.args.output.old
+          = grown known.args.output.old known.resize.ensures.value.0 known.borrow-resize.new
+              (known.len-start.result + known.len.result * 2) known.resize.ensures.value.2
+              (omega known.len-start.ensures.value) in
+    sym known.deref_mut.ensures.after ∙ (known.checked_subslice.ensures.picks.1
+    ∙ (ap (λ it. it ++ known.checked_subslice.result.new)
+        (ap (λ n. take n known.deref_mut.result.old) known.len-start.ensures.value
+        ∙ (ap (take (length known.args.output.old)) known.deref_mut.ensures.before ∙ kept))
+    ∙ ap (λ it. known.args.output.old ++ it) (known.end-value ∙ known.encode_digits.ensures.value)))
+
+pub codec-decode_block-loop-at-preserved {𝓁} : codec-decode_block-loop-at-preserved-goal {𝓁}
+codec-decode_block-loop-at-preserved known =
+    let code : ℕ = known.element-digits.value in
+    let first : known.wrapping_sub-decimal.result ≡ decimal code = known.wrapping_sub-decimal.ensures.value in
+    let second : known.wrapping_sub-letter.result ≡ small code = known.wrapping_sub-letter.ensures.value in
+    let byte : code < 2 ^ 8 = known.ranges.digits-items known.loop-at.at code known.element-digits.is in
+    let bad : known.wrong.result ≡ bit_or known.loop-at.wrong (fails code)
+          = known.wrong.is ∙ ap (bit_or known.loop-at.wrong)
+              (fails-is code known.wrapping_sub-decimal.result known.wrapping_sub-letter.result first second) in
+    let nibble : known.if-decimal-gt9.value ≡ digit code
+          = elim known.if-decimal-gt9.branch [
+              inl way ↦ way.value-is ∙ (way.wrapping_add-values.ensures.value
+                  ∙ digit-high code known.wrapping_sub-decimal.result known.wrapping_sub-letter.result first second
+                      way.if-decimal-gt9.is)
+            | inr way ↦ way.value-is ∙ digit-low code known.wrapping_sub-decimal.result first way.if-decimal-gt9.is
+          ] in
+    subst (λ k. Nibbles known.args.digits.now k known.wrong.result 64
+            (set known.loop-at.values known.loop-at.at known.if-decimal-gt9.value)) (sym known.at.is)
+        (subst (λ w. Nibbles known.args.digits.now (known.loop-at.at + 1) w 64
+                (set known.loop-at.values known.loop-at.at known.if-decimal-gt9.value)) (sym bad)
+            (nibbles-next known.args.digits.now known.loop-at.values known.loop-at.at known.loop-at.wrong (fails code) 64 code
+                known.if-decimal-gt9.value known.loop-at-test.is known.element-digits.is
+                (λ none. digit-right code byte none ∙ ap Some (sym nibble)) (digit-wrong code byte)
+                known.loop-at.invariant))
+
+pub codec-decode_block-loop-index-init {𝓁} : codec-decode_block-loop-index-init-goal {𝓁}
+codec-decode_block-loop-index-init known =
+    (omega, known.requires.1, λ _. decoded-init known.args.digits.now known.args.output.old 32 known.requires.1)
+
+pub codec-decode_block-loop-index-preserved {𝓁} : codec-decode_block-loop-index-preserved-goal {𝓁}
+codec-decode_block-loop-index-preserved known =
+    let next : known.loop-at.wrong ≡ 0 → Decoded known.args.digits.now (known.loop-index.index + 1) 0 32
+            (set known.loop-index.output known.loop-index.index
+                (joined known.element-values.value (bit_and known.element-values-2.value 15)))
+          = λ none. pair-next known.args.digits.now known.loop-at.values known.loop-index.output known.loop-at.at known.loop-index.index
+              known.element-values.value known.element-values-2.value known.loop-at.wrong known.requires.0
+              known.loop-index-test.is known.loop-at-test.is none known.element-values.is known.element-values-2.is
+              known.loop-at.invariant (known.loop-index.invariant.2 none) in
+    (omega (known.index.is, known.loop-index-test.is),
+    length-set known.loop-index.output known.loop-index.index
+        (joined known.element-values.value (bit_and known.element-values-2.value 15)) ∙ known.loop-index.invariant.1,
+    subst (λ k. known.loop-at.wrong ≡ 0 → Decoded known.args.digits.now k 0 32
+            (set known.loop-index.output known.loop-index.index
+                (joined known.element-values.value (bit_and known.element-values-2.value 15)))) (sym known.index.is) next)
+
+pub codec-decode_digits-loop-at-init {𝓁} : codec-decode_digits-loop-at-init-goal {𝓁}
+codec-decode_digits-loop-at-init known =
+    decoded-init known.args.digits.now known.args.output.old (length known.args.output.old) refl
+
+pub codec-decode_digits-loop-index-init {𝓁} : codec-decode_digits-loop-index-init-goal {𝓁}
+codec-decode_digits-loop-index-init known =
+    decoded-init known.args.digits.now known.args.output.old (length known.args.output.old) refl
+
+pub codec-decode_digits-loop-at-preserved {𝓁} : codec-decode_digits-loop-at-preserved-goal {𝓁}
+codec-decode_digits-loop-at-preserved known =
+    let whole : length known.args.digits.now ≡ 2 * length known.args.output.old
+          = omega (known.len.ensures.value, known.if-len-mul.is, known.len-2.ensures.value) in
+    subst (λ k. Decoded known.args.digits.now k known.wrong.result (length known.args.output.old) known.borrow-checked_subslice.new) (sym known.at.is)
+        (subst (λ w. Decoded known.args.digits.now (known.loop-at.at + 32) w (length known.args.output.old) known.borrow-checked_subslice.new) (sym known.wrong.is)
+        (block-decoded known.args.digits.now known.loop-at.output known.borrow-checked_subslice.new known.checked_subslice.result.now known.checked_subslice-then-len-ge32.result.new known.loop-at.at 32
+            known.loop-at.wrong known.decode_block.result (length known.args.output.old) whole
+            (omega (known.loop-at-test.is, known.last.is, known.len-then-len-ge32.ensures.value))
+            (ap length known.end-value ∙ known.decode_block.ensures.size) known.checked_subslice.ensures.picks
+            (λ none. subst (Reads known.checked_subslice.result.now) (sym known.end-value) (known.decode_block.ensures.accepts none))
+            known.decode_block.ensures.refuses known.checked_subslice-then-len-ge32.ensures.picks.1 known.loop-at.invariant))
+
+pub codec-decode_digits-returns-then-len-ge32-clause-accepts {𝓁} : codec-decode_digits-returns-then-len-ge32-clause-accepts-goal {𝓁}
+codec-decode_digits-returns-then-len-ge32-clause-accepts known =
+    let whole : length known.args.digits.now ≡ 2 * length known.args.output.old
+          = omega (known.len.ensures.value, known.if-len-mul.is, known.len-2.ensures.value) in
+    let done : Decoded known.args.digits.now (known.last.result + 32) known.wrong.result (length known.args.output.old)
+            known.borrow-checked_subslice-then-len-ge32.new
+          = subst (λ w. Decoded known.args.digits.now (known.last.result + 32) w (length known.args.output.old)
+                known.borrow-checked_subslice-then-len-ge32.new) (sym known.wrong.is)
+        (block-decoded known.args.digits.now known.loop-at.output known.borrow-checked_subslice-then-len-ge32.new known.checked_subslice-then-len-ge32-2.result.now known.checked_subslice-then-len-ge32-3.result.new known.last.result 32
+            known.loop-at.wrong known.decode_block-then-len-ge32.result (length known.args.output.old) whole
+            (omega (known.last.is, known.sub-last.passed, known.len-then-len-ge32.ensures.value))
+            (ap length known.end-value ∙ known.decode_block-then-len-ge32.ensures.size) known.checked_subslice-then-len-ge32-2.ensures.picks
+            (λ none. subst (Reads known.checked_subslice-then-len-ge32-2.result.now) (sym known.end-value) (known.decode_block-then-len-ge32.ensures.accepts none))
+            known.decode_block-then-len-ge32.ensures.refuses known.checked_subslice-then-len-ge32-3.ensures.picks.1 (decoded-less known.args.digits.now known.loop-at.output known.loop-at.at known.last.result known.loop-at.wrong (length known.args.output.old) known.loop-at-test.is known.loop-at.invariant)) in
+    λ right. elim known.if-wrong-eq0.branch [
+        inl way ↦ subst (Reads known.args.digits.now) (sym known.end-output)
+            (decoded-done known.args.digits.now known.borrow-checked_subslice-then-len-ge32.new (known.last.result + 32) known.wrong.result
+                (length known.args.output.old) whole (omega (known.last.is, known.sub-last.passed, known.len-then-len-ge32.ensures.value))
+                done way.if-wrong-eq0.is)
+      | inr way ↦ absurd (grind only (way.value-is, right))
+    ]
+
+pub codec-decode_digits-returns-then-len-ge32-clause-refuses {𝓁} : codec-decode_digits-returns-then-len-ge32-clause-refuses-goal {𝓁}
+codec-decode_digits-returns-then-len-ge32-clause-refuses known =
+    let whole : length known.args.digits.now ≡ 2 * length known.args.output.old
+          = omega (known.len.ensures.value, known.if-len-mul.is, known.len-2.ensures.value) in
+    let done : Decoded known.args.digits.now (known.last.result + 32) known.wrong.result (length known.args.output.old)
+            known.borrow-checked_subslice-then-len-ge32.new
+          = subst (λ w. Decoded known.args.digits.now (known.last.result + 32) w (length known.args.output.old)
+                known.borrow-checked_subslice-then-len-ge32.new) (sym known.wrong.is)
+        (block-decoded known.args.digits.now known.loop-at.output known.borrow-checked_subslice-then-len-ge32.new known.checked_subslice-then-len-ge32-2.result.now known.checked_subslice-then-len-ge32-3.result.new known.last.result 32
+            known.loop-at.wrong known.decode_block-then-len-ge32.result (length known.args.output.old) whole
+            (omega (known.last.is, known.sub-last.passed, known.len-then-len-ge32.ensures.value))
+            (ap length known.end-value ∙ known.decode_block-then-len-ge32.ensures.size) known.checked_subslice-then-len-ge32-2.ensures.picks
+            (λ none. subst (Reads known.checked_subslice-then-len-ge32-2.result.now) (sym known.end-value) (known.decode_block-then-len-ge32.ensures.accepts none))
+            known.decode_block-then-len-ge32.ensures.refuses known.checked_subslice-then-len-ge32-3.ensures.picks.1 (decoded-less known.args.digits.now known.loop-at.output known.loop-at.at known.last.result known.loop-at.wrong (length known.args.output.old) known.loop-at-test.is known.loop-at.invariant)) in
+    λ e wrong bytes _ it. elim known.if-wrong-eq0.branch [
+        inl way ↦ grind only (way.value-is, wrong)
+      | inr way ↦ done.never way.if-wrong-eq0.is bytes it
+    ]
+
+pub codec-decode_digits-loop-index-preserved {𝓁} : codec-decode_digits-loop-index-preserved-goal {𝓁}
+codec-decode_digits-loop-index-preserved known =
+    let whole : length known.args.digits.now ≡ 2 * length known.args.output.old
+          = omega (known.len.ensures.value, known.if-len-mul.is, known.len-2.ensures.value) in
+    let left : known.loop-index.index * 2 ≡ 2 * known.loop-index.index = omega in
+    subst (λ k. Decoded known.args.digits.now k (bit_and known.seen.result 240) (length known.args.output.old) (set known.loop-index.output known.loop-index.index
+            (joined (bit_and known.element-value.value 15) (bit_and known.element-value-2.value 15)))) (sym known.index.is)
+        (subst (λ s. Decoded known.args.digits.now (known.loop-index.index + 1) (bit_and s 240) (length known.args.output.old)
+                (set known.loop-index.output known.loop-index.index
+                    (joined (bit_and known.element-value.value 15) (bit_and known.element-value-2.value 15)))) (sym known.seen.is)
+            (looked-next known.args.digits.now known.loop-index.output known.loop-index.index known.loop-index.seen
+                known.element-digits.value known.element-digits-2.value known.element-value.value known.element-value-2.value
+                (length known.args.output.old) whole (omega (known.loop-index-test.is, known.len-4.ensures.value, known.loop-index.invariant.size))
+                (subst (λ k. get_elem? known.args.digits.now k ≡ Some known.element-digits.value) left known.element-digits.is)
+                (subst (λ k. get_elem? known.args.digits.now (k + 1) ≡ Some known.element-digits-2.value) left known.element-digits-2.is)
+                (looked-at {𝓁} known.element-digits.value known.element-value.value
+                    known.element-value.is known.ranges-digits.value)
+                (looked-at {𝓁} known.element-digits-2.value known.element-value-2.value
+                    known.element-value-2.is known.ranges-digits-2.value)
+                known.loop-index.invariant))
+
+pub codec-decode_digits-returns-clause-accepts {𝓁} : codec-decode_digits-returns-clause-accepts-goal {𝓁}
+codec-decode_digits-returns-clause-accepts known =
+    let whole : length known.args.digits.now ≡ 2 * length known.args.output.old
+          = omega (known.len.ensures.value, known.if-len-mul.is, known.len-2.ensures.value) in
+    λ _. subst (Reads known.args.digits.now) (sym known.end-output)
+        (decoded-done known.args.digits.now known.loop-index.output known.loop-index.index (bit_and known.loop-index.seen 240)
+            (length known.args.output.old) whole (omega (known.loop-index-test.is, known.len-4.ensures.value, known.loop-index.invariant.size))
+            known.loop-index.invariant known.if-seen-ne0.is)
+
+pub codec-decode_into_array-returns-then-div-clause-refuses {𝓁} : codec-decode_into_array-returns-then-div-clause-refuses-goal {𝓁}
+codec-decode_into_array-returns-then-div-clause-refuses generics known =
+    λ _ _ bytes size it. known.if-div.is
+        (omega (known.len-2.ensures.value, ap length known.strip_prefix-digits.ensures.value, reads-length it, size))
+
+pub codec-decode_into_array-loop-index-init {𝓁} : codec-decode_into_array-loop-index-init-goal {𝓁}
+codec-decode_into_array-loop-index-init generics known =
+    decoded-init known.strip_prefix-digits.result.now (replicate generics.N 0) generics.N (length-replicate generics.N 0)
+
+pub codec-decode_into_array-loop-index-preserved {𝓁} : codec-decode_into_array-loop-index-preserved-goal {𝓁}
+codec-decode_into_array-loop-index-preserved generics known =
+    let whole : length known.strip_prefix-digits.result.now ≡ 2 * generics.N
+          = omega (known.len.ensures.value, known.len-2.ensures.value, known.if-rem-ne0.is, known.if-div.is) in
+    let left : known.loop-index.index * 2 ≡ 2 * known.loop-index.index = omega in
+    subst (λ k. Decoded known.strip_prefix-digits.result.now k (bit_and known.seen.result 240) generics.N (set known.loop-index.output known.loop-index.index
+            (joined (bit_and known.element-value.value 15) (bit_and known.element-value-2.value 15)))) (sym known.index.is)
+        (subst (λ s. Decoded known.strip_prefix-digits.result.now (known.loop-index.index + 1) (bit_and s 240) generics.N
+                (set known.loop-index.output known.loop-index.index
+                    (joined (bit_and known.element-value.value 15) (bit_and known.element-value-2.value 15)))) (sym known.seen.is)
+            (looked-next known.strip_prefix-digits.result.now known.loop-index.output known.loop-index.index known.loop-index.seen
+                known.element-digits.value known.element-digits-2.value known.element-value.value known.element-value-2.value
+                generics.N whole known.loop-index-test.is
+                (subst (λ k. get_elem? known.strip_prefix-digits.result.now k ≡ Some known.element-digits.value) left known.element-digits.is)
+                (subst (λ k. get_elem? known.strip_prefix-digits.result.now (k + 1) ≡ Some known.element-digits-2.value) left known.element-digits-2.is)
+                (looked-at {𝓁} known.element-digits.value known.element-value.value
+                    known.element-value.is known.ranges-digits.value)
+                (looked-at {𝓁} known.element-digits-2.value known.element-value-2.value
+                    known.element-value-2.is known.ranges-digits-2.value)
+                known.loop-index.invariant))
+
+pub codec-decode_into_array-returns-clause-accepts {𝓁} : codec-decode_into_array-returns-clause-accepts-goal {𝓁}
+codec-decode_into_array-returns-clause-accepts generics known =
+    let whole : length known.strip_prefix-digits.result.now ≡ 2 * generics.N
+          = omega (known.len.ensures.value, known.len-2.ensures.value, known.if-rem-ne0.is, known.if-div.is) in
+    let read : Reads (stripped known.args.input.now) known.loop-index.output
+          = subst (λ it. Reads it known.loop-index.output) known.strip_prefix-digits.ensures.value
+              (decoded-done known.strip_prefix-digits.result.now known.loop-index.output known.loop-index.index (bit_and known.loop-index.seen 240)
+                  generics.N whole known.loop-index-test.is known.loop-index.invariant known.if-seen-ne0.is) in
+    λ _ same. grind only (read, same)
+
+pub codec-decode_into-returns-clause-accepts {𝓁} : codec-decode_into-returns-clause-accepts-goal {𝓁}
+codec-decode_into-returns-clause-accepts known =
+    let kept : take (length known.args.output.old) known.borrow-resize.new ≡ known.args.output.old
+          = grown known.args.output.old known.resize.ensures.value.0 known.borrow-resize.new
+              (known.len-original_length.result + known.len-2.result / 2) known.resize.ensures.value.2
+              (omega known.len-original_length.ensures.value) in
+    let whole : known.borrow-deref_mut.new ≡ known.args.output.old ++ known.borrow.new
+          = sym known.deref_mut.ensures.after ∙ (known.checked_subslice.ensures.picks.1
+              ∙ (ap (λ it. it ++ known.checked_subslice.result.new)
+                  (ap (λ n. take n known.deref_mut.result.old) known.len-original_length.ensures.value
+                  ∙ (ap (take (length known.args.output.old)) known.deref_mut.ensures.before ∙ kept))
+              ∙ ap (λ it. known.args.output.old ++ it) known.end-value)) in
+    λ right. elim known.if-is_err.branch [
+        inl way ↦ absurd (grind (way.if-is_err.is, known.is_err.ensures.value, right))
+      | inr way ↦ (known.borrow.new, way.end-output ∙ whole,
+          subst (λ it. Reads it known.borrow.new) known.strip_prefix-digits.ensures.value
+              (known.decode_digits-decoded.ensures.accepts right))
+    ]
+
+pub codec-decode_into-returns-clause-refuses {𝓁} : codec-decode_into-returns-clause-refuses-goal {𝓁}
+codec-decode_into-returns-clause-refuses known =
+    let kept : take (length known.args.output.old) known.borrow-resize.new ≡ known.args.output.old
+          = grown known.args.output.old known.resize.ensures.value.0 known.borrow-resize.new
+              (known.len-original_length.result + known.len-2.result / 2) known.resize.ensures.value.2
+              (omega known.len-original_length.ensures.value) in
+    let whole : known.borrow-deref_mut.new ≡ known.args.output.old ++ known.borrow.new
+          = sym known.deref_mut.ensures.after ∙ (known.checked_subslice.ensures.picks.1
+              ∙ (ap (λ it. it ++ known.checked_subslice.result.new)
+                  (ap (λ n. take n known.deref_mut.result.old) known.len-original_length.ensures.value
+                  ∙ (ap (take (length known.args.output.old)) known.deref_mut.ensures.before ∙ kept))
+              ∙ ap (λ it. known.args.output.old ++ it) known.end-value)) in
+    let room : (bytes : List ℕ) → Reads known.strip_prefix-digits.result.now bytes → length bytes ≡ length known.checked_subslice.result.old
+          = λ bytes it.
+              let grew : length known.borrow-deref_mut.new ≡ length known.args.output.old + length known.borrow.new
+                    = ap length whole ∙ length-append known.args.output.old known.borrow.new in
+              let size : length known.borrow-resize.new ≡ known.len-original_length.result + known.len-2.result / 2
+                    = ap length known.resize.ensures.value.2
+                        ∙ omega (length-append (take (known.len-original_length.result + known.len-2.result / 2) known.args.output.old)
+                              known.resize.ensures.value.0,
+                            length-clones _ (replicate (known.len-original_length.result + known.len-2.result / 2
+                                - length known.args.output.old) 0) known.resize.ensures.value.0 known.resize.ensures.value.1,
+                            length-replicate {A = ℕ} (known.len-original_length.result + known.len-2.result / 2
+                                - length known.args.output.old) 0,
+                            ap length (whole-taken known.args.output.old (known.len-original_length.result + known.len-2.result / 2)
+                                (omega known.len-original_length.ensures.value)),
+                            known.len-original_length.ensures.value) in
+              omega (reads-length it, known.len-2.ensures.value, size,
+                  ap length known.checked_subslice.ensures.picks.0,
+                  length-drop known.len-original_length.result known.deref_mut.result.old,
+                  ap length known.deref_mut.ensures.before) in
+    λ e wrong. elim known.if-is_err.branch [
+        inl way ↦ (way.truncate.ensures.keeps
+            ∙ (ap (take known.len-original_length.result) whole
+            ∙ (ap (λ n. take n (known.args.output.old ++ known.borrow.new)) known.len-original_length.ensures.value
+            ∙ take_left known.args.output.old known.borrow.new)),
+          λ bytes it. known.decode_digits-decoded.ensures.refuses e wrong bytes
+              (room bytes (subst (λ it. Reads it bytes) (sym known.strip_prefix-digits.ensures.value) it))
+              (subst (λ it. Reads it bytes) (sym known.strip_prefix-digits.ensures.value) it))
+      | inr way ↦ absurd (grind (way.if-is_err.is, known.is_err.ensures.value, wrong))
+    ]

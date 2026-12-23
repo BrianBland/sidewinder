@@ -1,0 +1,123 @@
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hex.specs use value
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, inl, inr, ltb, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from Rattle.hex.specs.Lemmas.Digits use value-small
+from native.List use get_elem?
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub decimal : ℕ → ℕ
+decimal code = (code + 2 ^ 8 - 48) % 2 ^ 8
+
+abbrev pub small : ℕ → ℕ
+small code = (bit_or code 32 + 2 ^ 8 - 97) % 2 ^ 8
+
+abbrev pub fails : ℕ → ℕ
+fails code = bit_and (cond (ltb 9 (decimal code)) 1 0) (cond (ltb 5 (small code)) 1 0)
+
+abbrev pub digit : ℕ → ℕ
+digit code = cond (ltb 9 (decimal code)) ((small code + 10) % 2 ^ 8) (decimal code)
+
+abbrev agrees : ℕ → Bool
+agrees code = elim (value code) [
+    None ↦ eqb (fails code) 1
+  | Some d ↦ eqb (fails code) 0 && eqb (digit code) d
+]
+
+abbrev all_agree : ℕ → Bool
+all_agree zero = true
+all_agree (suc n) = agrees n && all_agree n
+
+checked : all_agree 256 ≡ true
+checked = refl
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true _ _ = refl
+and-left false _ both = both
+
+and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true _ both = both
+and-right false _ both = absurd (grind both)
+
+agrees-below : (n code : ℕ) → all_agree n ≡ true → code < n → agrees code ≡ true
+agrees-below zero _ _ less = absurd (omega less)
+agrees-below (suc n) code all less =
+    by_place (agrees-below n code (and-right (agrees n) (all_agree n) all)) (split less)
+  where
+    split : code < suc n → (code ≡ n) ⊎ (code < n)
+    split less = omega less
+    by_place : (code < n → agrees code ≡ true) → (code ≡ n) ⊎ (code < n) → agrees code ≡ true
+    by_place _ (inl is) = ap agrees is ∙ and-left (agrees n) (all_agree n) all
+    by_place before (inr less) = before less
+
+pub digit-right : (code : ℕ) → code < 2 ^ 8 → fails code ≡ 0 → value code ≡ Some (digit code)
+digit-right code small none = grind (agrees-below 256 code checked small, none)
+
+pub digit-wrong : (code : ℕ) → code < 2 ^ 8 → (fails code ≡ 0 → ⊥) → (d : ℕ) → value code ≡ Some d → ⊥
+digit-wrong code small some d is = grind (agrees-below 256 code checked small, some, is)
+
+abbrev pub looked_up : ℕ → ℕ
+looked_up code = elim (value code) [ None ↦ 255 | Some d ↦ d ]
+
+abbrev pub head_agrees : (ℕ → ℕ) → List ℕ → ℕ → Bool
+head_agrees f table n = elim (get_elem? table n) [ None ↦ false | Some d ↦ eqb d (f n) ]
+
+abbrev pub is_table : (ℕ → ℕ) → List ℕ → ℕ → Bool
+is_table _ _ zero = true
+is_table f table (suc n) = head_agrees f table n && is_table f table n
+
+pub table-at : (f : ℕ → ℕ) {table : List ℕ} (n code d : ℕ) → get_elem? table code ≡ Some d
+    → is_table f table n ≡ true → code < n → d ≡ f code
+table-at f zero _ _ _ _ less = absurd (omega less)
+table-at f {table} (suc n) code d here all less =
+    by_place (λ less. table-at f n code d here (and-right (head_agrees f table n) (is_table f table n) all) less) (split less)
+  where
+    split : code < suc n → (code ≡ n) ⊎ (code < n)
+    split less = omega less
+    by_place : (code < n → d ≡ f code) → (code ≡ n) ⊎ (code < n) → d ≡ f code
+    by_place before (inr less) = before less
+    by_place _ (inl is) =
+        let top : head_agrees f table n ≡ true = and-left (head_agrees f table n) (is_table f table n) all in
+        let at-n : get_elem? table n ≡ Some d = ap (get_elem? table) (sym is) ∙ here in
+        grind (top, at-n, is)
+
+abbrev lows : ℕ → Bool
+lows zero = true
+lows (suc n) = eqb (bit_and n 240) 0 && lows n
+
+low-below : (n x : ℕ) → lows n ≡ true → x < n → bit_and x 240 ≡ 0
+low-below zero _ _ less = absurd (omega less)
+low-below (suc n) x all less = by_place (low-below n x (and-right (eqb (bit_and n 240) 0) (lows n) all)) (split less)
+  where
+    split : x < suc n → (x ≡ n) ⊎ (x < n)
+    split less = omega less
+    by_place : (x < n → bit_and x 240 ≡ 0) → (x ≡ n) ⊎ (x < n) → bit_and x 240 ≡ 0
+    by_place before (inr less) = before less
+    by_place _ (inl is) = grind (and-left (eqb (bit_and n 240) 0) (lows n) all, is)
+
+pub low-only : (x : ℕ) → x < 16 → bit_and x 240 ≡ 0
+low-only x small = low-below 16 x refl small
+
+pub looked-right : (code d : ℕ) → d ≡ looked_up code → bit_and d 240 ≡ 0 → value code ≡ Some d
+looked-right code d is low = by_value (value code) refl
+  where
+    by_value : (v : Option ℕ) → value code ≡ v → value code ≡ Some d
+    by_value None same = absurd (grind (is, low, same))
+    by_value (Some x) same = grind (is, same)
+
+pub looked-wrong : (code d : ℕ) → d ≡ looked_up code → (bit_and d 240 ≡ 0 → ⊥) → (x : ℕ) → value code ≡ Some x → ⊥
+looked-wrong code d is high x same =
+    let small : x < 16 = value-small code x same in
+    let none : bit_and x 240 ≡ 0 = low-only x small in
+    high (ap (λ d. bit_and d 240) (is ∙ grind same) ∙ none)
+
+pub fails-is : (code d s : ℕ) → d ≡ decimal code → s ≡ small code
+    → bit_and (cond (ltb 9 d) 1 0) (cond (ltb 5 s) 1 0) ≡ fails code
+fails-is code d s first second =
+    ap (λ d. bit_and (cond (ltb 9 d) 1 0) (cond (ltb 5 s) 1 0)) first
+    ∙ ap (λ s. bit_and (cond (ltb 9 (decimal code)) 1 0) (cond (ltb 5 s) 1 0)) second
+
+pub digit-high : (code d s : ℕ) → d ≡ decimal code → s ≡ small code → 9 < d → (s + 10) % 2 ^ 8 ≡ digit code
+digit-high code d s first second more = grind (first, second, more)
+
+pub digit-low : (code d : ℕ) → d ≡ decimal code → d ≤ 9 → d ≡ digit code
+digit-low code d first few = grind (first, few)

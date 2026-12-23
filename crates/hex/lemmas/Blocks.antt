@@ -1,0 +1,128 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.hex.specs use encoded, letter
+from Rattle.hex.specs.Lemmas.Digits use encoded-append, length-encoded
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, take, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use
+    drop-drop, drop_of_length-le, get_elem?, length-append, length-drop, length-take_of_le, set, take-add, take-append-drop,
+    take_left, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub taken-suc : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → take (suc i) list ≡ take i list ++ [ x ]
+taken-suc [] _ here = absurd grind
+taken-suc (y ∷ rest) zero here = grind here
+taken-suc (y ∷ rest) (suc i) here = ap (λ it. y ∷ it) (taken-suc rest i here)
+
+pub taken-next : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → take (i + 1) list ≡ take i list ++ [ x ]
+taken-next list i here =
+    let step : i + 1 ≡ suc i = omega in
+    ap (λ k. take k list) step ∙ taken-suc list i here
+
+pub pair-set : (front tail : List ℕ) (a b : ℕ) → 2 ≤ length tail
+    → set (set (front ++ tail) (length front) a) (suc (length front)) b ≡ front ++ (a ∷ b ∷ drop 2 tail)
+pair-set [] [] _ _ more = absurd (omega more)
+pair-set [] (_ ∷ []) _ _ more = absurd (omega more)
+pair-set [] (_ ∷ _ ∷ _) _ _ _ = refl
+pair-set (z ∷ front) tail a b more = ap (λ it. z ∷ it) (pair-set front tail a b more)
+
+pub encoded-next : (input : List ℕ) (i : ℕ) {x : ℕ} → get_elem? input i ≡ Some x
+    → encoded (take (i + 1) input) ≡ encoded (take i input) ++ (letter (x / 16) ∷ letter (x % 16) ∷ [])
+encoded-next input i {x} here = ap encoded (taken-next input i here) ∙ encoded-append (take i input) [ x ]
+
+pub record Filled (input old : List ℕ) (i : ℕ) (out : List ℕ) : Type 0 where
+  pub inside : i ≤ length input
+  pub is : out ≡ encoded (take i input) ++ drop (2 * i) old
+
+pub filled-next : (input old out : List ℕ) (i x a b : ℕ) → length old ≡ 2 * length input → i < length input
+    → get_elem? input i ≡ Some x → a ≡ letter (x / 16) → b ≡ letter (x % 16) → Filled input old i out
+    → Filled input old (i + 1) (set (set out (2 * i) a) (2 * i + 1) b)
+filled-next input old out i x a b size more here high low now =
+    let front : List ℕ = encoded (take i input) in
+    let tail : List ℕ = drop (2 * i) old in
+    let place : length front ≡ 2 * i
+          = length-encoded (take i input) ∙ ap (λ k. 2 * k) (length-take_of_le i input (omega more)) in
+    let room : 2 ≤ length tail = omega (length-drop (2 * i) old, size, more) in
+    let next : 2 * i + 1 ≡ suc (2 * i) = omega in
+    let step : set (set (front ++ tail) (2 * i) a) (2 * i + 1) b ≡ front ++ (a ∷ b ∷ drop 2 tail)
+          = ap (λ k. set (set (front ++ tail) (2 * i) a) k b) next
+          ∙ subst (λ k. set (set (front ++ tail) k a) (suc k) b ≡ front ++ (a ∷ b ∷ drop 2 tail)) place
+              (pair-set front tail a b room) in
+    let rest : drop 2 tail ≡ drop (2 * (i + 1)) old
+          = drop-drop 2 (2 * i) old ∙ ap (λ k. drop k old) omega in
+    let digits : front ++ (a ∷ b ∷ []) ≡ encoded (take (i + 1) input)
+          = ap (λ a. front ++ (a ∷ b ∷ [])) high
+          ∙ (ap (λ b. front ++ (letter (x / 16) ∷ b ∷ [])) low ∙ sym (encoded-next input i here)) in
+    record {
+      inside = omega more;
+      is = ap (λ it. set (set it (2 * i) a) (2 * i + 1) b) now.is
+          ∙ (step
+          ∙ (ap (λ it. front ++ (a ∷ b ∷ it)) rest
+          ∙ (sym (append_assoc front (a ∷ b ∷ []) (drop (2 * (i + 1)) old))
+          ∙ ap (λ it. it ++ drop (2 * (i + 1)) old) digits)));
+    }
+
+pub filled-done : (input old out : List ℕ) (i : ℕ) → length old ≡ 2 * length input → length input ≤ i
+    → Filled input old i out → out ≡ encoded input
+filled-done input old out i size end now =
+    now.is
+    ∙ (ap (λ it. encoded (take i input) ++ it) (drop_of_length-le old (omega (size, end)))
+    ∙ (append-nil (encoded (take i input)) ∙ ap encoded (take_of_length-le input end)))
+
+pub record Written (input : List ℕ) (at : ℕ) (out : List ℕ) : Type 0 where
+  pub inside : at ≤ length input
+  pub size : length out ≡ 2 * length input
+  pub front : take (2 * at) out ≡ encoded (take at input)
+
+pub written-init : (input out : List ℕ) → length out ≡ 2 * length input → Written input 0 out
+written-init input out size = record { inside = omega; size = size; front = refl }
+
+take-exact : (a b : List ℕ) (n : ℕ) → n ≡ length a → take n (a ++ b) ≡ a
+take-exact a b n is = ap (λ n. take n (a ++ b)) is ∙ take_left a b
+
+pub written-next : (input out after : List ℕ) (at more : ℕ) → at + more ≤ length input
+    → after ≡ take (2 * at) out ++ (encoded (take more (drop at input)) ++ drop (2 * at + 2 * more) out)
+    → Written input at out → Written input (at + more) after
+written-next input out after at more inside is now =
+    let part : List ℕ = encoded (take more (drop at input)) in
+    let rest : List ℕ = drop (2 * at + 2 * more) out in
+    let whole : after ≡ encoded (take (at + more) input) ++ rest
+          = is
+          ∙ (ap (λ it. it ++ (part ++ rest)) now.front
+          ∙ (sym (append_assoc (encoded (take at input)) part rest)
+          ∙ ap (λ it. it ++ rest)
+              (sym (encoded-append (take at input) (take more (drop at input))) ∙ ap encoded (sym (take-add at more input))))) in
+    let size : length (encoded (take (at + more) input)) ≡ 2 * (at + more)
+          = length-encoded (take (at + more) input) ∙ ap (λ k. 2 * k) (length-take_of_le (at + more) input inside) in
+    record {
+      inside = inside;
+      size = omega (ap length whole, length-append (encoded (take (at + more) input)) rest, size,
+          length-drop (2 * at + 2 * more) out, now.size, inside);
+      front = ap (take (2 * (at + more))) whole
+          ∙ take-exact (encoded (take (at + more) input)) rest (2 * (at + more)) (sym size);
+    }
+
+pub written-less : (input out : List ℕ) (at less : ℕ) → less ≤ at → Written input at out → Written input less out
+written-less input out at less small now = record {
+  inside = omega (small, now.inside);
+  size = now.size;
+  front = sym (shorter (2 * less) (2 * at) out (omega small))
+      ∙ (ap (take (2 * less)) (now.front ∙ (ap (λ it. encoded (take at it)) (sym (take-append-drop less input)) ∙ split))
+      ∙ take-exact (encoded (take less input)) (encoded (take (at - less) (drop less input))) (2 * less)
+          (sym (length-encoded (take less input) ∙ ap (λ k. 2 * k) (length-take_of_le less input (omega (small, now.inside))))));
+}
+  where
+    shorter : (a b : ℕ) (list : List ℕ) → a ≤ b → take a (take b list) ≡ take a list
+    shorter zero _ _ _ = refl
+    shorter (suc a) zero _ small = absurd (omega small)
+    shorter (suc a) (suc b) [] _ = refl
+    shorter (suc a) (suc b) (x ∷ list) small = ap (λ it. x ∷ it) (shorter a b list (omega small))
+    split : encoded (take at (take less input ++ drop less input))
+        ≡ encoded (take less input) ++ encoded (take (at - less) (drop less input))
+    split = ap (λ it. encoded (take at it)) (take-append-drop less input)
+        ∙ (ap (λ k. encoded (take k input)) {x = at} {y = less + (at - less)} (omega small)
+        ∙ (ap encoded (take-add less (at - less) input) ∙ encoded-append (take less input) (take (at - less) (drop less input))))
+
+pub written-done : (input out : List ℕ) (at : ℕ) → at ≡ length input → Written input at out → out ≡ encoded input
+written-done input out at all now =
+    sym (take_of_length-le out (omega (now.size, all)))
+    ∙ (now.front ∙ ap encoded (take_of_length-le input (omega all)))

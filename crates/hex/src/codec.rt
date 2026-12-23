@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    OddLength,
+    InvalidDigit,
+    InvalidLength,
+    MissingPrefix,
+    EmptyQuantity,
+    LeadingZero,
+    Overflow,
+}
+
+const INVALID_DIGIT: u8 = 255;
+const BLOCK: usize = 32;
+
+static ENCODE_LOWER: [u8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
+];
+
+static DECODE: [u8; 256] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+#[total]
+pub fn has_prefix(input: &[u8]) -> bool
+    ensures { result ≡ specs.prefixed input.now }
+{
+    input.len() >= 2 && input[0] == b'0' && (input[1] == b'x' || input[1] == b'X')
+}
+
+#[total]
+pub fn strip_prefix(input: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.stripped input.now }
+{
+    if has_prefix(input) {
+        return &input[2..];
+    }
+    input
+}
+
+#[total]
+fn letter_of(nibble: u8) -> u8
+    requires { nibble < 16 }
+    ensures { result ≡ specs.letter nibble }
+{
+    nibble + if nibble > 9 { b'a' - 10 } else { b'0' }
+}
+
+#[inline(always)]
+#[total]
+fn encode_block<const N: usize>(input: &[u8], output: &mut [u8])
+    requires { (length input.now ≡ N) × (length output.old ≡ 2 * N) }
+    ensures { output.new ≡ specs.encoded input.now }
+{
+    let mut index = 0;
+    while index < N {
+        let byte = input[index];
+        output[2 * index] = letter_of(byte >> 4);
+        output[2 * index + 1] = letter_of(byte & 0x0f);
+        index += 1;
+    }
+}
+
+#[inline(always)]
+#[total]
+fn encode_blocks<const N: usize>(input: &[u8], output: &mut [u8])
+    requires { (1 ≤ N) × (N ≤ length input.now) × (length output.old ≡ 2 * length input.now) }
+    ensures { output.new ≡ specs.encoded input.now }
+{
+    let end = input.len() - N;
+    let mut at = 0;
+    while at < end {
+        encode_block::<N>(&input[at..at + N], &mut output[2 * at..2 * at + 2 * N]);
+        at += N;
+    }
+    let last = input.len() - N;
+    encode_block::<N>(&input[last..last + N], &mut output[2 * last..2 * last + 2 * N]);
+}
+
+#[inline(always)]
+#[total]
+fn encode_ends<const N: usize>(input: &[u8], output: &mut [u8])
+    requires { (N ≤ length input.now) × (length input.now ≤ 2 * N) × (length output.old ≡ 2 * length input.now) }
+    ensures { output.new ≡ specs.encoded input.now }
+{
+    encode_block::<N>(&input[..N], &mut output[..2 * N]);
+    let last = input.len() - N;
+    encode_block::<N>(&input[last..last + N], &mut output[2 * last..2 * last + 2 * N]);
+}
+
+#[total]
+fn encode_digits(input: &[u8], output: &mut [u8])
+    requires { length output.old ≡ 2 * length input.now }
+    ensures { output.new ≡ specs.encoded input.now }
+{
+    let len = input.len();
+    if len < 4 {
+        let mut index = 0;
+        while index < len {
+            let byte = input[index];
+            output[2 * index] = ENCODE_LOWER[(byte >> 4) as usize];
+            output[2 * index + 1] = ENCODE_LOWER[(byte & 0x0f) as usize];
+            index += 1;
+        }
+    } else if len >= 64 {
+        encode_blocks::<64>(input, output);
+    } else if len >= 32 {
+        encode_ends::<32>(input, output);
+    } else if len >= 16 {
+        encode_ends::<16>(input, output);
+    } else if len >= 8 {
+        encode_ends::<8>(input, output);
+    } else {
+        encode_ends::<4>(input, output);
+    }
+}
+
+pub fn encode_into(input: &[u8], output: &mut Vec<u8>)
+    ensures { output.new ≡ output.old ++ specs.encoded input.now }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ usize_bits ≤ length output.old + 2 * length input.now }
+{
+    let start = output.len();
+    output.resize(start + input.len() * 2, 0);
+    encode_digits(input, &mut output[start..]);
+}
+
+pub fn encode_prefixed(input: &[u8], output: &mut Vec<u8>)
+    ensures { output.new ≡ output.old ++ (48 ∷ 120 ∷ specs.encoded input.now) }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ usize_bits ≤ length output.old + 2 + 2 * length input.now }
+{
+    output.reserve(input.len() * 2 + 2);
+    output.push(b'0');
+    output.push(b'x');
+    encode_into(input, output);
+}
+
+#[total]
+pub fn encode_to_slice(input: &[u8], output: &mut [u8]) -> Result<(), Error>
+    ensures fits { length output.old ≡ 2 * length input.now → (result ≡ Ok tt) × (output.new ≡ specs.encoded input.now) }
+    ensures refuses { (length output.old ≡ 2 * length input.now → ⊥) → (result ≡ Err types.codec-Error.InvalidLength) × (output.new ≡ output.old) }
+{
+    if output.len() != input.len() * 2 {
+        return Err(Error::InvalidLength);
+    }
+    encode_digits(input, output);
+    Ok(())
+}
+
+#[inline(always)]
+#[total]
+fn decode_block(digits: &[u8], output: &mut [u8]) -> u8
+    requires { (length digits.now ≡ 64) × (length output.old ≡ 32) }
+    ensures size { length output.new ≡ 32 }
+    ensures accepts { result ≡ 0 → specs.Reads digits.now output.new }
+    ensures refuses { (result ≡ 0 → ⊥) → (bytes : List ℕ) → specs.Reads digits.now bytes → ⊥ }
+{
+    let mut values = [0u8; 2 * BLOCK];
+    let mut wrong: u8 = 0;
+    let mut at = 0;
+    while at < 2 * BLOCK {
+        let digit = digits[at];
+        let decimal = digit.wrapping_sub(b'0');
+        let letter = (digit | 0x20).wrapping_sub(b'a');
+        wrong |= (decimal > 9) as u8 & (letter > 5) as u8;
+        values[at] = if decimal > 9 { letter.wrapping_add(10) } else { decimal };
+        at += 1;
+    }
+    let mut index = 0;
+    while index < BLOCK {
+        output[index] = (values[2 * index] << 4) | (values[2 * index + 1] & 0x0f);
+        index += 1;
+    }
+    wrong
+}
+
+#[total]
+fn decode_digits(digits: &[u8], output: &mut [u8]) -> Result<(), Error>
+    ensures size { length output.new ≡ length output.old }
+    ensures accepts { result ≡ Ok tt → specs.Reads digits.now output.new }
+    ensures refuses { (e : types.codec-Error) → result ≡ Err e → (bytes : List ℕ) → length bytes ≡ length output.old → specs.Reads digits.now bytes → ⊥ }
+{
+    if digits.len() != output.len() * 2 {
+        return Err(Error::InvalidLength);
+    }
+    if output.len() >= BLOCK {
+        let last = output.len() - BLOCK;
+        let mut wrong: u8 = 0;
+        let mut at = 0;
+        while at < last {
+            wrong |= decode_block(&digits[2 * at..2 * at + 2 * BLOCK], &mut output[at..at + BLOCK]);
+            at += BLOCK;
+        }
+        wrong |= decode_block(&digits[2 * last..2 * last + 2 * BLOCK], &mut output[last..last + BLOCK]);
+        return if wrong == 0 { Ok(()) } else { Err(Error::InvalidDigit) };
+    }
+    let mut seen: u8 = 0;
+    let mut index = 0;
+    while index < output.len() {
+        let high = DECODE[digits[index * 2] as usize];
+        let low = DECODE[digits[index * 2 + 1] as usize];
+        seen |= high | low;
+        output[index] = ((high & 0x0f) << 4) | (low & 0x0f);
+        index += 1;
+    }
+    if (seen & 0xf0) != 0 {
+        return Err(Error::InvalidDigit);
+    }
+    Ok(())
+}
+
+#[total]
+pub fn decode_to_slice(input: &[u8], output: &mut [u8]) -> Result<(), Error>
+    ensures size { length output.new ≡ length output.old }
+    ensures accepts { result ≡ Ok tt → specs.Reads (specs.stripped input.now) output.new }
+    ensures refuses { (e : types.codec-Error) → result ≡ Err e → (bytes : List ℕ) → length bytes ≡ length output.old → specs.Reads (specs.stripped input.now) bytes → ⊥ }
+{
+    let digits = strip_prefix(input);
+    if digits.len() % 2 != 0 {
+        return Err(Error::OddLength);
+    }
+    decode_digits(digits, output)
+}
+
+#[total]
+pub fn decode_into_array<const N: usize>(input: &[u8]) -> Result<[u8; N], Error>
+    ensures accepts { (bytes : List ℕ) → result ≡ Ok bytes → specs.Reads (specs.stripped input.now) bytes }
+    ensures refuses { (e : types.codec-Error) → result ≡ Err e → (bytes : List ℕ) → length bytes ≡ N → specs.Reads (specs.stripped input.now) bytes → ⊥ }
+{
+    let digits = strip_prefix(input);
+    if digits.len() % 2 != 0 {
+        return Err(Error::OddLength);
+    }
+    if digits.len() / 2 != N {
+        return Err(Error::InvalidLength);
+    }
+    let mut output = [0u8; N];
+    let mut seen: u8 = 0;
+    let mut index = 0;
+    while index < N {
+        let high = DECODE[digits[index * 2] as usize];
+        let low = DECODE[digits[index * 2 + 1] as usize];
+        seen |= high | low;
+        output[index] = ((high & 0x0f) << 4) | (low & 0x0f);
+        index += 1;
+    }
+    if (seen & 0xf0) != 0 {
+        return Err(Error::InvalidDigit);
+    }
+    Ok(output)
+}
+
+#[total]
+pub fn decode_into(input: &[u8], output: &mut Vec<u8>) -> Result<(), Error>
+    ensures accepts { result ≡ Ok tt → (bytes : List ℕ) × (output.new ≡ output.old ++ bytes) × specs.Reads (specs.stripped input.now) bytes }
+    ensures refuses { (e : types.codec-Error) → result ≡ Err e → (output.new ≡ output.old) × ((bytes : List ℕ) → specs.Reads (specs.stripped input.now) bytes → ⊥) }
+{
+    let digits = strip_prefix(input);
+    if digits.len() % 2 != 0 {
+        return Err(Error::OddLength);
+    }
+    let original_length = output.len();
+    output.resize(original_length + digits.len() / 2, 0);
+    let decoded = decode_digits(digits, &mut output[original_length..]);
+    if decoded.is_err() {
+        output.truncate(original_length);
+    }
+    decoded
+}
+
+#[total]
+pub fn decode(input: &[u8]) -> Result<Vec<u8>, Error>
+    ensures accepts { (bytes : List ℕ) → result ≡ Ok bytes → specs.Reads (specs.stripped input.now) bytes }
+    ensures refuses { (e : types.codec-Error) → result ≡ Err e → (bytes : List ℕ) → specs.Reads (specs.stripped input.now) bytes → ⊥ }
+{
+    let mut output = Vec::new();
+    match decode_into(input, &mut output) {
+        Ok(()) => Ok(output),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn decode_quantity_u64(input: &[u8]) -> Result<u64, Error> {
+    if !has_prefix(input) {
+        return Err(Error::MissingPrefix);
+    }
+    let digits = &input[2..];
+    if digits.len() == 0 {
+        return Err(Error::EmptyQuantity);
+    }
+    if digits.len() > 1 && digits[0] == b'0' {
+        return Err(Error::LeadingZero);
+    }
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < digits.len() {
+        let digit = DECODE[digits[index] as usize];
+        if digit == INVALID_DIGIT {
+            return Err(Error::InvalidDigit);
+        }
+        if index >= 16 {
+            return Err(Error::Overflow);
+        }
+        value = (value << 4) | (digit as u64);
+        index += 1;
+    }
+    Ok(value)
+}
+
+pub const QUANTITY_U64_MAX_LENGTH: usize = 18;
+
+pub fn encode_quantity_u64_to_array(value: u64) -> ([u8; 18], usize) {
+    let mut output = [0u8; 18];
+    output[0] = b'0';
+    output[1] = b'x';
+    let mut digits = [0u8; 16];
+    let mut count = 0;
+    let mut rest = value;
+    loop {
+        digits[count] = ENCODE_LOWER[(rest & 0x0f) as usize];
+        count += 1;
+        rest = rest >> 4;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut index = 0;
+    while index < count {
+        output[2 + index] = digits[count - 1 - index];
+        index += 1;
+    }
+    (output, count + 2)
+}
+
+pub fn encode_quantity_u64(value: u64, output: &mut Vec<u8>) {
+    let (encoded, length) = encode_quantity_u64_to_array(value);
+    let mut index = 0;
+    while index < length {
+        output.push(encoded[index]);
+        index += 1;
+    }
+}

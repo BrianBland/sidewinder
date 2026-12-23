@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Tables {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.hex.crate.contracts {𝓁} use codec-DECODE-value, codec-ENCODE_LOWER-value
+from Rattle.hex.specs use letter
+from Rattle.hex.specs.Lemmas.Codes use looked_up, table-at
+from RattleGenerated.Prelude use Some, refl, ◌≡◌
+from native.List use get_elem?
+
+pub letter-at : (digit code : ℕ) → get_elem? codec-ENCODE_LOWER-value digit ≡ Some code → digit < 16 → code ≡ letter digit
+letter-at digit code here = table-at letter {table = codec-ENCODE_LOWER-value} 16 digit code here refl
+
+pub looked-at : (code d : ℕ) → get_elem? codec-DECODE-value code ≡ Some d → code < 2 ^ 8 → d ≡ looked_up code
+looked-at code d here = table-at looked_up {table = codec-DECODE-value} 256 code d here refl

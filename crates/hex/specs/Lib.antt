@@ -1,0 +1,30 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ℕ, ⊤, ◌&&◌, ◌||◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌
+
+pub mod Lemmas
+
+abbrev pub letter : ℕ → ℕ
+letter digit = cond (leb digit 9) (48 + digit) (87 + digit)
+
+abbrev pub value : ℕ → Option ℕ
+value code =
+    cond (leb 48 code && leb code 57) (Some (code - 48))
+        (cond (leb 97 code && leb code 102) (Some (code - 87))
+            (cond (leb 65 code && leb code 70) (Some (code - 55)) None))
+
+abbrev pub encoded : List ℕ → List ℕ
+encoded [] = []
+encoded (byte ∷ rest) = letter (byte / 16) ∷ letter (byte % 16) ∷ encoded rest
+
+pub data Reads : (digits bytes : List ℕ) → Type 0 where
+  nothing : Reads [] []
+  pair : {high low : ℕ} {digits bytes : List ℕ} (h l : ℕ) → value high ≡ Some h → value low ≡ Some l
+      → Reads digits bytes → Reads (high ∷ low ∷ digits) ((h * 16 + l) ∷ bytes)
+
+abbrev pub prefixed : List ℕ → Bool
+prefixed (x ∷ y ∷ _) = eqb x 48 && (eqb y 120 || eqb y 88)
+prefixed _ = false
+
+abbrev pub stripped : List ℕ → List ℕ
+stripped text = cond (prefixed text) (drop 2 text) text

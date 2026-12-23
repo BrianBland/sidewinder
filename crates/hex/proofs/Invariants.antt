@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.hex.crate.given use
+    codec-decode_block-given, codec-decode_digits-given, codec-decode_into_array-given, codec-encode_block-given, codec-encode_blocks-given,
+    codec-encode_digits-given
+from Prim.Native.Nat use bit_and
+from Rattle.hex.specs.Lemmas.Blocks use Filled, Written
+from Rattle.hex.specs.Lemmas.Reading use Decoded, Nibbles
+from RattleGenerated.Prelude use length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub codec-encode_block {𝓁} : (generics : _) → codec-encode_block-given {𝓁, _} generics
+codec-encode_block generics = record {
+  loop-index = λ now. Filled now.input.now now.args.output.old now.index now.output.old;
+  loop-index-measure = λ now. generics.N - now.index;
+}
+
+abbrev pub codec-encode_blocks {𝓁} : (generics : _) → codec-encode_blocks-given {𝓁, _} generics
+codec-encode_blocks generics = record {
+  loop-at = λ now. Written now.input.now now.at now.output.old;
+  loop-at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub codec-encode_digits {𝓁} : codec-encode_digits-given {𝓁, _}
+codec-encode_digits = record {
+  loop-index = λ now. Filled now.input.now now.args.output.old now.index now.output.old;
+  loop-index-measure = λ now. now.len - now.index;
+}
+
+abbrev pub codec-decode_block {𝓁} : codec-decode_block-given {𝓁, _}
+codec-decode_block = record {
+  loop-at = λ now. Nibbles now.digits.now now.at now.wrong 64 now.values;
+  loop-at-measure = λ now. 64 - now.at;
+  loop-index = λ now. (now.index ≤ 32) × (length now.output.old ≡ 32)
+      × (now.wrong ≡ 0 → Decoded now.digits.now now.index 0 32 now.output.old);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub codec-decode_digits {𝓁} : codec-decode_digits-given {𝓁, _}
+codec-decode_digits = record {
+  loop-at = λ now. Decoded now.digits.now now.at now.wrong (length now.args.output.old) now.output.old;
+  loop-at-measure = λ now. now.last - now.at;
+  loop-index = λ now.
+      Decoded now.digits.now now.index (bit_and now.seen 240) (length now.args.output.old) now.output.old;
+  loop-index-measure = λ now. length now.args.output - now.index;
+}
+
+abbrev pub codec-decode_into_array {𝓁} : (generics : _) → codec-decode_into_array-given {𝓁, _} generics
+codec-decode_into_array generics = record {
+  loop-index = λ now. Decoded now.digits.now now.index (bit_and now.seen 240) generics.N now.output;
+  loop-index-measure = λ now. generics.N - now.index;
+}

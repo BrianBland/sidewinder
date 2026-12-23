@@ -1,0 +1,157 @@
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hex.specs use Reads, encoded, nothing, pair, value
+from Rattle.hex.specs.Lemmas.Blocks use Written, written-done, written-less, written-next
+from Rattle.hex.specs.Lemmas.Codes use low-only, looked-right, looked_up
+from Rattle.hex.specs.Lemmas.Digits use value-small
+from Rattle.hex.specs.Lemmas.Reading use Decoded, Nibbles, decoded-next, decoded-set, or-left, or-right, reads-length
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, take, ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_and-bit_or_distrib_right, bit_and-two-pow-sub-one, mul-two-pow-bit_or
+from native.List use get_elem?, set, take_left, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub part-is : (start size : ℕ) (list : List ℕ) → drop start (take (start + size) list) ≡ take size (drop start list)
+part-is zero size list =
+    let all : 0 + size ≡ size = omega in
+    ap (λ n. take n list) all
+part-is (suc start) size [] =
+    let more : suc start + size ≡ suc (start + size) = omega in
+    ap (λ n. drop (suc start) (take n [])) more ∙ sym (nothing-taken size)
+  where
+    nothing-taken : (n : ℕ) → take {A = ℕ} n [] ≡ []
+    nothing-taken zero = refl
+    nothing-taken (suc _) = refl
+part-is (suc start) size (x ∷ list) =
+    let more : suc start + size ≡ suc (start + size) = omega in
+    ap (λ n. drop (suc start) (take n (x ∷ list))) more ∙ part-is start size list
+
+pub front-is : (start end : ℕ) (list : List ℕ) → start ≤ end → take start (take end list) ≡ take start list
+front-is zero _ _ _ = refl
+front-is (suc _) zero _ less = absurd (omega less)
+front-is (suc _) (suc _) [] _ = refl
+front-is (suc start) (suc end) (x ∷ list) less = ap (λ it. x ∷ it) (front-is start end list (omega less))
+
+pub lent : (whole after part : List ℕ) (start end : ℕ) → start ≤ end
+    → after ≡ (take start (take end whole) ++ part) ++ drop end whole → after ≡ take start whole ++ (part ++ drop end whole)
+lent whole after part start end less is =
+    is ∙ (append_assoc (take start (take end whole)) part (drop end whole)
+        ∙ ap (λ it. it ++ (part ++ drop end whole)) (front-is start end whole less))
+
+pub block-written : (input out after piece part : List ℕ) (at size : ℕ) → at + size ≤ length input
+    → piece ≡ drop at (take (at + size) input) → part ≡ encoded piece
+    → after ≡ (take (2 * at) (take (2 * at + 2 * size) out) ++ part) ++ drop (2 * at + 2 * size) out
+    → Written input at out → Written input (at + size) after
+block-written input out after piece part at size inside from-input is whole now =
+    written-next input out after at size inside
+        (lent out after part (2 * at) (2 * at + 2 * size) omega whole
+        ∙ ap (λ it. take (2 * at) out ++ (it ++ drop (2 * at + 2 * size) out))
+            (is ∙ ap encoded (from-input ∙ part-is at size input)))
+        now
+
+pub first-written : (input out after part : List ℕ) (size : ℕ) → size ≤ length input → length out ≡ 2 * length input
+    → part ≡ encoded (take size input) → after ≡ part ++ drop (2 * size) out → Written input size after
+first-written input out after part size inside whole is all =
+    let none : 0 + size ≡ size = omega in
+    subst (λ k. Written input k after) none
+        (written-next input out after 0 size (omega inside)
+            (all ∙ (ap (λ it. it ++ drop (2 * size) out) is ∙ ap (λ k. encoded (take size input) ++ drop k out) omega))
+            (record { inside = omega; size = whole; front = refl }))
+
+pub last-written : (input out after piece part : List ℕ) (at last size : ℕ) → last ≡ length input - size
+    → size ≤ length input → last ≤ at → piece ≡ drop last (take (last + size) input) → part ≡ encoded piece
+    → after ≡ (take (2 * last) (take (2 * last + 2 * size) out) ++ part) ++ drop (2 * last + 2 * size) out
+    → Written input at out → after ≡ encoded input
+last-written input out after piece part at last size place inside past from-input is whole now =
+    written-done input after (last + size) (omega (place, inside))
+        (block-written input out after piece part last size (omega (place, inside)) from-input is whole
+            (written-less input out at last past now))
+
+pub block-decoded : (digits out after piece part : List ℕ) (at size wrong bad total : ℕ) → length digits ≡ 2 * total
+    → at + size ≤ total → length part ≡ size → piece ≡ drop (2 * at) (take (2 * at + 2 * size) digits)
+    → (bad ≡ 0 → Reads piece part) → ((bad ≡ 0 → ⊥) → (bytes : List ℕ) → Reads piece bytes → ⊥)
+    → after ≡ (take at (take (at + size) out) ++ part) ++ drop (at + size) out
+    → Decoded digits at wrong total out → Decoded digits (at + size) (bit_or wrong bad) total after
+block-decoded digits out after piece part at size wrong bad total whole inside width from-digits right never is now =
+    let same : piece ≡ take (2 * size) (drop (2 * at) digits) = from-digits ∙ part-is (2 * at) (2 * size) digits in
+    decoded-next digits out after part at size wrong bad total whole inside width
+        (λ none. subst (λ it. Reads it part) same (right none))
+        (λ some bytes it. never some bytes (subst (λ it. Reads it bytes) (sym same) it))
+        (lent out after part at (at + size) omega is) now
+
+abbrev pub joined : ℕ → ℕ → ℕ
+joined high low = bit_or ((high * 2 ^ 4) % 2 ^ 8) low
+
+pub joined-is : (high low : ℕ) → high < 16 → low < 16 → joined high low ≡ high * 16 + low
+joined-is high low small least =
+    ap (λ n. bit_or n low) (mod-eq_of_lt (omega small)) ∙ mul-two-pow-bit_or 4 high low least
+
+pub low-half : (n : ℕ) → n < 16 → bit_and n 15 ≡ n
+low-half n small = bit_and-two-pow-sub-one 4 n ∙ mod-eq_of_lt small
+
+pub pair-read : (high low h l byte : ℕ) → value high ≡ Some h → value low ≡ Some l → byte ≡ h * 16 + l
+    → Reads (high ∷ low ∷ []) (byte ∷ [])
+pair-read high low h l byte first second is =
+    subst (λ it. Reads (high ∷ low ∷ []) (it ∷ [])) (sym is) (pair h l first second nothing)
+
+pub pair-values : {high low : ℕ} {bytes : List ℕ} → Reads (high ∷ low ∷ []) bytes
+    → (h l : ℕ) × (value high ≡ Some h) × (value low ≡ Some l)
+pair-values (pair h l first second nothing) = (h, l, first, second)
+
+pub looked-next : (digits out : List ℕ) (i seen high low h l total : ℕ) → length digits ≡ 2 * total → i < total
+    → get_elem? digits (2 * i) ≡ Some high → get_elem? digits (2 * i + 1) ≡ Some low
+    → h ≡ looked_up high → l ≡ looked_up low → Decoded digits i (bit_and seen 240) total out
+    → Decoded digits (i + 1) (bit_and (bit_or seen (bit_or h l)) 240) total (set out i (joined (bit_and h 15) (bit_and l 15)))
+looked-next digits out i seen high low h l total whole more first second is-high is-low now =
+    let apart : bit_and (bit_or h l) 240 ≡ bit_or (bit_and h 240) (bit_and l 240)
+          = bit_and-bit_or_distrib_right h l 240 in
+    subst (λ w. Decoded digits (i + 1) w total (set out i (joined (bit_and h 15) (bit_and l 15))))
+        (sym (bit_and-bit_or_distrib_right seen (bit_or h l) 240))
+        (decoded-set digits out i (joined (bit_and h 15) (bit_and l 15)) (bit_and seen 240) (bit_and (bit_or h l) 240)
+            total high low whole more first second
+            (λ none.
+                let top : value high ≡ Some h
+                      = looked-right high h is-high (or-left (bit_and h 240) (bit_and l 240) (sym apart ∙ none)) in
+                let bottom : value low ≡ Some l
+                      = looked-right low l is-low (or-right (bit_and h 240) (bit_and l 240) (sym apart ∙ none)) in
+                let small : h < 16 = value-small high h top in
+                let least : l < 16 = value-small low l bottom in
+                pair-read high low h l (joined (bit_and h 15) (bit_and l 15)) top bottom
+                    (ap (λ a. joined a (bit_and l 15)) (low-half h small)
+                    ∙ (ap (joined h) (low-half l least) ∙ joined-is h l small least)))
+            (λ some bytes it. some (apart ∙ both-low (pair-values it)))
+            now)
+  where
+    low-of : (code d x : ℕ) → d ≡ looked_up code → value code ≡ Some x → bit_and d 240 ≡ 0
+    low-of code d x is same =
+        ap (λ d. bit_and d 240) (is ∙ grind same) ∙ low-only x (value-small code x same)
+    both-low : ((a b : ℕ) × (value high ≡ Some a) × (value low ≡ Some b)) → bit_or (bit_and h 240) (bit_and l 240) ≡ 0
+    both-low (a, b, first, second) =
+        ap (λ n. bit_or n (bit_and l 240)) (low-of high h a is-high first) ∙ ap (bit_or 0) (low-of low l b is-low second)
+
+pub odd-refused : {digits bytes : List ℕ} → (length digits % 2 ≡ 0 → ⊥) → Reads digits bytes → ⊥
+odd-refused odd it = odd (omega (reads-length it))
+
+pub grown : (old clones whole : List ℕ) (n : ℕ) → whole ≡ take n old ++ clones → length old ≤ n
+    → take (length old) whole ≡ old
+grown old clones whole n is more =
+    ap (take (length old)) (is ∙ ap (λ it. it ++ clones) (take_of_length-le old more)) ∙ take_left old clones
+
+some-at : (list : List ℕ) (i : ℕ) → i < length list → (x : ℕ) × (get_elem? list i ≡ Some x)
+some-at [] _ more = absurd (omega more)
+some-at (x ∷ _) zero _ = (x, refl)
+some-at (_ ∷ list) (suc i) more = some-at list i (omega more)
+
+pub pair-next : (digits values out : List ℕ) (at i v w wrong : ℕ) → length digits ≡ 64 → i < 32 → 64 ≤ at → wrong ≡ 0
+    → get_elem? values (2 * i) ≡ Some v → get_elem? values (2 * i + 1) ≡ Some w → Nibbles digits at wrong 64 values
+    → Decoded digits i 0 32 out → Decoded digits (i + 1) 0 32 (set out i (joined v (bit_and w 15)))
+pair-next digits values out at i v w wrong size more past none first second all now =
+    let high : (x : ℕ) × (get_elem? digits (2 * i) ≡ Some x) = some-at digits (2 * i) (omega (size, more)) in
+    let low : (x : ℕ) × (get_elem? digits (2 * i + 1) ≡ Some x) = some-at digits (2 * i + 1) (omega (size, more)) in
+    let top : value high.0 ≡ Some v = all.right none (2 * i) high.0 v (omega (more, past)) high.1 first in
+    let bottom : value low.0 ≡ Some w = all.right none (2 * i + 1) low.0 w (omega (more, past)) low.1 second in
+    decoded-set digits out i (joined v (bit_and w 15)) 0 0 32 high.0 low.0 size more high.1 low.1
+        (λ _. pair-read high.0 low.0 v w (joined v (bit_and w 15)) top bottom
+            (ap (joined v) (low-half w (value-small low.0 w bottom))
+            ∙ joined-is v w (value-small high.0 v top) (value-small low.0 w bottom)))
+        (λ some _ _. some refl) now
