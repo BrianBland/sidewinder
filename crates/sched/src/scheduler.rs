@@ -29,6 +29,7 @@ pub struct Scheduler {
     halted: bool,
     resting: bool,
     kept: u32,
+    owed: u32,
 }
 
 impl Scheduler {
@@ -43,7 +44,11 @@ impl Scheduler {
             dependents.push(Vec::new());
             index += 1;
         }
-        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], halted: false, resting: false, kept: 0 }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], halted: false, resting: false, kept: 0, owed: 0 }
+    }
+
+    pub fn hold(&mut self) {
+        self.owed = self.count;
     }
 
     pub fn halt(&mut self) {
@@ -94,7 +99,7 @@ impl Scheduler {
 
     pub fn settle_kept(&mut self, from: u32, to: u32) {
         for tx in from..to {
-            self.status[tx as usize] = Status::Settled;
+            self.settle(tx);
             self.kept -= 1;
             self.resume(tx);
         }
@@ -116,8 +121,17 @@ impl Scheduler {
         self.incarnation[tx as usize]
     }
 
+    pub fn staffed(&self) -> bool {
+        !self.halted && !self.resting && (self.active > 0 || self.more() || self.kept > 0 || self.owed > 0)
+    }
+
+    pub fn doubted(&self, tx: u32) -> bool {
+        self.doubted[tx as usize]
+    }
+
     pub fn settle(&mut self, tx: u32) {
         self.status[tx as usize] = Status::Settled;
+        self.owed = self.owed.saturating_sub(1);
     }
 
     pub fn active(&self) -> u32 {
@@ -125,7 +139,7 @@ impl Scheduler {
     }
 
     pub fn finished(&self) -> bool {
-        self.execution_index >= self.count && self.validation_index >= self.count && self.active == 0 && self.kept == 0
+        self.execution_index >= self.count && self.validation_index >= self.count && self.active == 0 && self.kept == 0 && self.owed == 0
     }
 
     pub fn next_task(&mut self) -> Task {
@@ -147,7 +161,7 @@ impl Scheduler {
                     self.active += 1;
                     return self.execute(tx);
                 }
-            } else if self.active == 0 && (self.kept == 0 || self.halted) {
+            } else if self.active == 0 && ((self.kept == 0 && self.owed == 0) || self.halted) {
                 return Task::Done;
             } else {
                 return Task::Wait;
@@ -211,7 +225,7 @@ impl Scheduler {
     }
 
     pub fn land(&mut self, tx: u32, readers: &[u32]) {
-        self.status[tx as usize] = Status::Settled;
+        self.settle(tx);
         self.resume(tx);
         self.doubt_all(readers);
         self.active -= 1;

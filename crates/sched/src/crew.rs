@@ -204,13 +204,14 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         }
         report.workers = threads as u32;
         let climbers = serve.climbers();
+        let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| crate::purpose_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers);
         let round = Arc::new(Round {
             context: context.clone(),
+            board: if sequence.is_some() && settler.is_some() { board.hold_workers() } else { board },
             sequence,
             base: self.base.clone(),
             lanes,
             bodies: bodies.clone(),
-            board: Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| crate::purpose_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers),
             panicked: AtomicBool::new(false),
         });
         {

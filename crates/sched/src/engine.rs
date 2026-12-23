@@ -115,6 +115,7 @@ pub(crate) struct Sequence<L> {
 }
 
 pub(crate) struct Board {
+    held: bool,
     memory: Memory,
     ledger: Ledger,
     kept: Vec<u32>,
@@ -573,6 +574,7 @@ impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
 
 struct Cursor {
     next: u32,
+    asked: Option<(u32, u32)>,
     seen: Option<u32>,
     tried: Option<(u32, u32)>,
     kept: usize,
@@ -581,6 +583,12 @@ struct Cursor {
     lessons: u32,
     solo: Solo,
     owed: Vec<(u32, u32, Changes)>,
+}
+
+enum Verdict {
+    Settled(u64),
+    Refused(u32),
+    Unready,
 }
 
 pub struct Unserved;
@@ -748,6 +756,7 @@ impl Board {
             index += 1;
         }
         Board {
+            held: false,
             memory,
             ledger,
             kept,
@@ -774,8 +783,14 @@ impl Board {
         }
     }
 
+    pub(crate) fn hold_workers(mut self) -> Board {
+        locked(&self.scheduler).hold();
+        self.held = true;
+        self
+    }
+
     pub(crate) fn serve<V: Serve>(&self, serve: &mut V, workers: u32, settler: Option<&mut dyn Settler>) -> u32 {
-        let mut cursor = Cursor { next: 0, seen: None, tried: None, kept: 0, stuck: false, work: 0, lessons: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
+        let mut cursor = Cursor { next: 0, asked: None, seen: None, tried: None, kept: 0, stuck: false, work: 0, lessons: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
         match settler {
             Some(settler) => {
                 cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
@@ -813,6 +828,9 @@ impl Board {
     fn settle_next(&self, cursor: &mut Cursor, settler: &mut dyn Settler, rested: bool) -> bool {
         let kept = self.kept.get(cursor.kept) == Some(&cursor.next);
         let moved = self.settle_one(cursor, settler, rested, kept);
+        if moved && self.held && cursor.next as usize == self.slots.len() {
+            self.wake.notify_all();
+        }
         if moved && !cursor.solo.on() {
             self.memory.settle(cursor.next);
         }
@@ -849,14 +867,19 @@ impl Board {
         }
         let landed = self.landed.load(Ordering::Acquire);
         if cursor.seen != Some(landed) {
-            if let Some(work) = self.settle_executed(cursor.next, settler) {
-                cursor.work = work;
-                cursor.next += 1;
-                return true;
+            match self.settle_executed(cursor.next, settler) {
+                Verdict::Settled(work) => {
+                    cursor.work = work;
+                    cursor.next += 1;
+                    return true;
+                }
+                Verdict::Refused(incarnation) => self.recheck(cursor, incarnation),
+                _ => {}
             }
             cursor.seen = Some(landed);
         }
-        if !rested || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled()) {
+        let unseen = cursor.asked.is_some_and(|(tx, incarnation)| tx == cursor.next && self.upheld(tx, incarnation));
+        if !unseen && (!rested || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled())) {
             return false;
         }
         match self.lead(cursor, settler) {
@@ -903,7 +926,23 @@ impl Board {
         moved
     }
 
-    fn settle_executed(&self, tx: u32, settler: &mut dyn Settler) -> Option<u64> {
+    fn recheck(&self, cursor: &mut Cursor, incarnation: u32) {
+        let head = Some((cursor.next, incarnation));
+        let mut scheduler = locked(&self.scheduler);
+        if scheduler.staffed() && cursor.asked != head {
+            cursor.asked = head;
+            scheduler.doubt(cursor.next);
+            drop(scheduler);
+            self.rouse();
+        }
+    }
+
+    fn upheld(&self, tx: u32, incarnation: u32) -> bool {
+        let scheduler = locked(&self.scheduler);
+        scheduler.status(tx) == crate::scheduler::Status::Executed && scheduler.incarnation(tx) == incarnation && !scheduler.doubted(tx)
+    }
+
+    fn settle_executed(&self, tx: u32, settler: &mut dyn Settler) -> Verdict {
         let mut slot = locked(&self.slots[tx as usize]);
         let executed = locked(&self.scheduler).status(tx) == crate::scheduler::Status::Executed;
         let same_base = slot.same_base;
@@ -912,7 +951,7 @@ impl Board {
             None => false,
         };
         if !holds {
-            return None;
+            return if executed && !slot.tainted { Verdict::Refused(locked(&self.scheduler).incarnation(tx)) } else { Verdict::Unready };
         }
         locked(&self.scheduler).settle(tx);
         let nanos = slot.nanos;
@@ -925,7 +964,7 @@ impl Board {
                 settler.apply(speculation);
             }
         }
-        Some(nanos)
+        Verdict::Settled(nanos)
     }
 
     fn lead(&self, cursor: &mut Cursor, settler: &mut dyn Settler) -> Option<bool> {
