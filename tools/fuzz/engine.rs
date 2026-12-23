@@ -804,7 +804,6 @@ pub fn start(targets: &'static [Target]) {
         found: BTreeMap::new(),
         runs: 0,
     };
-    let deadline = Instant::now() + Duration::from_secs(seconds);
     for input in (target.seeds)() {
         campaign.try_input(input, true);
     }
@@ -818,6 +817,7 @@ pub fn start(targets: &'static [Target]) {
     let mut mutator = Mutator { random: Random(seed), target };
     let mut random = Random(seed ^ 0x5851_f42d_4c95_7f2d);
     let mut synced = Instant::now();
+    let deadline = synced + Duration::from_secs(seconds);
     while Instant::now() < deadline {
         for _ in 0..64 {
             let (one, two) = (campaign.pick(&mut random), random.below(campaign.entries.len()));
