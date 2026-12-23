@@ -103,6 +103,10 @@ struct Image {
 }
 
 impl Image {
+    fn elder_bytes(&self) -> usize {
+        [&self.merge, &self.shanghai].into_iter().filter_map(|elder| elder.get()).map(|elder| elder.padded.len() * 2).sum()
+    }
+
     fn program_bytes(&self) -> usize {
         let elders = [&self.merge, &self.shanghai].into_iter().filter_map(|elder| elder.get()).map(|elder| &elder.program);
         let programs = [&self.program, &self.program_clz].into_iter().chain(elders);
@@ -127,7 +131,7 @@ pub struct FrozenCode {
 
 impl FrozenCode {
     pub fn bytes(&self) -> usize {
-        self.image.padded.len() * 2 + self.image.program_bytes()
+        self.image.padded.len() * 2 + self.image.elder_bytes() + self.image.program_bytes()
     }
 
     pub fn delegation_target(&self) -> Option<Address> {
@@ -145,7 +149,8 @@ impl Bytecode {
     }
 
     pub fn analyzed(&self) -> bool {
-        self.image.analysis.get().is_some() || self.image.analysis_clz.get().is_some()
+        let image = &self.image;
+        image.analysis.get().is_some() || image.analysis_clz.get().is_some() || image.shanghai.get().is_some() || image.merge.get().is_some()
     }
 
     pub fn decoded(&self) -> bool {

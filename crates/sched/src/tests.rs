@@ -723,6 +723,34 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     }
 }
 
+#[test]
+fn code_images_carry_across_blocks_of_every_fork() {
+    let vector = &BLOCKS[0];
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).filter(|raw| raw[0] != 4).collect();
+    let state = shared_state(vector);
+    let natives = NoNatives;
+    let lanes = SharedNatives { natives: &natives };
+    let chain = &chainspec::BASE_MAINNET;
+    for timestamp in [chain.canyon_timestamp - 2, chain.canyon_timestamp + 2, chain.ecotone_timestamp + 2, chain.isthmus_timestamp + 2] {
+        let mut input = block_input(vector, transactions.as_slice());
+        input.timestamp = timestamp;
+        let parked = Parked::new();
+        let mut run = || {
+            parked.clear();
+            let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+            let done = execute_block_served(chain, &parked, &source, &natives, &lanes, &input, 4, 0);
+            let codes = source.borrow().landed.iter().filter(|key| key.len() == code_key(&[0; 32]).len()).count();
+            (done.map(|(output, _)| output.gas_used).map_err(|error| error.transaction_index), codes)
+        };
+        let (first, codes) = run();
+        let (second, again) = run();
+        assert_eq!(first, second);
+        assert!(first.unwrap() > 0);
+        assert!(codes > 10 && again * 4 < codes, "{timestamp} {codes} {again}");
+    }
+}
+
 struct SlowSource<'a> {
     inner: LaggingSource<'a>,
 }
