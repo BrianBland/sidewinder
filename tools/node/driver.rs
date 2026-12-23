@@ -3702,6 +3702,7 @@ fn main() {
         stride = 1;
     }
     let mut retry_through = 0;
+    let mut warm_strides = false;
     let mut strides = 0u64;
     let mut strided = 0u64;
     let mut guide = Guide::new(milestones, reactor.is_some(), undo_blocks as u64, first_word_s, anchor_number, started);
@@ -4000,8 +4001,11 @@ fn main() {
                     if inputs.len() > 1 {
                         let last = next_number + inputs.len() as u64 - 1;
                         let began = now_ns();
+                        let evictions = run.store.stats().page_evictions;
                         let result = stride::execute(run, chain, inputs, |run, _, number, hash| {
-                            warm_ahead(run, &pending, &mut recovery, number);
+                            if warm_strides {
+                                warm_ahead(run, &pending, &mut recovery, number);
+                            }
                             let key = sender_key(hash);
                             let began = now_ns();
                             let senders = if run.parallel > 0 { recovery.take_ready(key) } else { recovery.take(key) };
@@ -4011,6 +4015,7 @@ fn main() {
                         exec_nanos += now_ns() - began;
                         match result {
                             Ok(checked) if !checked.is_empty() => {
+                                warm_strides = run.store.stats().page_evictions > evictions;
                                 strides += 1;
                                 if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
                                     let run = coil_run.as_ref().unwrap();
