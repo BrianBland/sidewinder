@@ -401,6 +401,18 @@ pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fe
     credit(journal, &chainspec::OPERATOR_FEE_VAULT, fees.operator);
 }
 
+pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
+    credit_commit(journal, coinbase, fees.tip);
+    credit_commit(journal, &chainspec::L1_FEE_VAULT, fees.l1);
+    credit_commit(journal, &chainspec::BASE_FEE_VAULT, fees.base);
+    credit_commit(journal, &chainspec::OPERATOR_FEE_VAULT, fees.operator);
+}
+
+fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
+    let account = journal.load_account_commit(address, None);
+    journal.commit_credit(account, amount);
+}
+
 pub fn execute_with_fees<D: Database, N: NativeSet>(
     machine: &mut Machine,
     journal: &mut Journal<D>,

@@ -48,6 +48,12 @@ pub trait Database {
     fn storage(&mut self, address: &Address, slot: &U256) -> U256;
     fn block_hash(&mut self, number: u64) -> B256;
     fn has_storage(&mut self, address: &Address) -> bool;
+    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool) {
+        (self.basic(address), false)
+    }
+    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
+        (self.storage(address, slot), false)
+    }
     fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool {
         false
     }

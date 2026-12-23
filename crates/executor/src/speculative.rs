@@ -25,6 +25,8 @@ use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
 use u256::U256;
 
+use crate::receipt::bloom_of;
+use crate::receipt::encode_logs;
 use crate::transaction::execute_with_fees;
 use crate::transaction::recover_sender;
 use crate::transaction::BlockContext;
@@ -37,6 +39,7 @@ pub struct SlotWrite {
     pub key: U256,
     pub value: U256,
     pub start: Option<U256>,
+    pub from_base: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -77,6 +80,8 @@ pub struct Speculation {
     pub deltas: Vec<SlotDelta>,
     pub codes: Vec<(B256, Vec<u8>)>,
     pub stamp: ContextStamp,
+    pub bloom: Option<Box<[u8; 256]>>,
+    pub encoded_logs: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -196,7 +201,7 @@ pub fn capture_writes<D: Database>(
         let mut at: usize = 0;
         while at < account.slots.len() {
             if account.slots[at].present != account.slots[at].db_value {
-                storage.push(SlotWrite { key: account.slots[at].key, value: account.slots[at].present, start: Some(account.slots[at].db_value) });
+                storage.push(SlotWrite { key: account.slots[at].key, value: account.slots[at].present, start: Some(account.slots[at].db_value), from_base: account.slots[at].from_base });
             }
             at += 1;
         }
@@ -248,7 +253,7 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
         for (slot, before) in trailed.slots.iter() {
             let slot = &account.slots[*slot as usize];
             if slot.present != *before {
-                storage.push(SlotWrite { key: slot.key, value: slot.present, start: Some(*before) });
+                storage.push(SlotWrite { key: slot.key, value: slot.present, start: Some(*before), from_base: false });
             }
         }
         let cleared = trailed.renewed && account.storage_cleared;
@@ -306,9 +311,20 @@ pub fn fold_symbols<D: Database>(
 }
 
 pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) -> bool {
+    let mut cached: Option<(Address, Option<usize>)> = None;
     for guard in guards.iter() {
-        let account = journal.load_account(&guard.address);
-        let (value, _) = journal.sload(account, guard.key);
+        let account = match cached {
+            Some((address, found)) if address == guard.address => found,
+            _ => {
+                let found = journal.held_account(&guard.address);
+                cached = Some((guard.address, found));
+                found
+            }
+        };
+        let value = match account.and_then(|account| journal.peek_slot(account, guard.key)) {
+            Some(value) => value,
+            None => journal.db_storage(&guard.address, &guard.key),
+        };
         if !guard.predicate.holds_for(value) {
             return false;
         }
@@ -324,29 +340,165 @@ pub fn apply_deltas<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta])
     }
 }
 
+pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) {
+    let mut cached: Option<(Address, usize)> = None;
+    for delta in deltas.iter() {
+        let account = match cached {
+            Some((address, found)) if address == delta.address => found,
+            _ => {
+                let found = journal.load_account_commit(&delta.address, None);
+                cached = Some((delta.address, found));
+                found
+            }
+        };
+        journal.commit_delta(account, delta.key, delta.delta);
+    }
+}
+
 pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool {
+    reads_hold_checked(journal, reads, false)
+}
+
+pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &ReadSet, same_base: bool) -> bool {
     let mut index: usize = 0;
     while index < reads.accounts.len() {
         let read = &reads.accounts[index];
-        let account = journal.load_account(&read.address);
-        let current = journal.account(account);
-        let now = if current.exists { Some(current.info) } else { None };
-        if !account_read_holds(&read.info, &now, read.fields, read.floor) {
-            return false;
+        match journal.peek_account_info(&read.address) {
+            Some(now) => {
+                if !account_read_holds(&read.info, &now, read.fields, read.floor) {
+                    return false;
+                }
+            }
+            None => {
+                if same_base && read.from_base {
+                    if !account_read_holds(&read.info, &read.info, read.fields, read.floor) {
+                        return false;
+                    }
+                } else {
+                    let now = journal.db_basic(&read.address);
+                    if !account_read_holds(&read.info, &now, read.fields, read.floor) {
+                        return false;
+                    }
+                }
+            }
         }
         index += 1;
     }
+    let mut cached: Option<(Address, Option<usize>)> = None;
     index = 0;
     while index < reads.storage.len() {
         let read = &reads.storage[index];
-        let account = journal.load_account(&read.address);
-        let (value, _) = journal.sload(account, read.slot);
-        if value != read.value {
-            return false;
+        let account = match cached {
+            Some((address, found)) if address == read.address => found,
+            _ => {
+                let found = journal.held_account(&read.address);
+                cached = Some((read.address, found));
+                found
+            }
+        };
+        match account.and_then(|account| journal.peek_slot(account, read.slot)) {
+            Some(value) => {
+                if value != read.value {
+                    return false;
+                }
+            }
+            None => {
+                if !(same_base && read.from_base) {
+                    let value = journal.db_storage(&read.address, &read.slot);
+                    if value != read.value {
+                        return false;
+                    }
+                }
+            }
         }
         index += 1;
     }
     true
+}
+
+fn known_account_base(reads: &ReadSet, address: &Address) -> Option<Option<AccountInfo>> {
+    let mut index: usize = 0;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        if read.address == *address {
+            return if read.from_base { Some(read.info) } else { None };
+        }
+        index += 1;
+    }
+    None
+}
+
+pub(crate) fn apply_writes_commit<D: Database>(
+    journal: &mut Journal<D>,
+    writes: &[AccountWrite],
+    reads: &ReadSet,
+    codes: &[(B256, Vec<u8>)],
+    same_base: bool,
+) {
+    let mut index: usize = 0;
+    while index < writes.len() {
+        let write = &writes[index];
+        let known_base = if same_base && journal.held_account(&write.address).is_none() {
+            known_account_base(reads, &write.address)
+        } else {
+            None
+        };
+        let account = journal.load_account_commit(&write.address, known_base);
+        journal.commit_touch(account);
+        let created = write.cleared
+            && match write.nonce {
+                Some(nonce) => nonce != 0,
+                None => false,
+            };
+        if created {
+            journal.commit_created(account);
+        }
+        if let Some(balance) = write.balance {
+            journal.commit_balance(account, balance);
+        }
+        if let Some(nonce) = write.nonce {
+            journal.commit_nonce(account, nonce);
+        }
+        if let Some(code_hash) = write.code {
+            if code_hash == KECCAK_EMPTY {
+                journal.commit_clear_code(account);
+            } else {
+                let mut at: usize = 0;
+                while at < codes.len() {
+                    if codes[at].0 == code_hash {
+                        journal.commit_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
+                        break;
+                    }
+                    at += 1;
+                }
+            }
+        }
+        let mut at: usize = 0;
+        while at < write.storage.len() {
+            let slot = &write.storage[at];
+            let slot_base = if same_base && slot.from_base { slot.start } else { None };
+            journal.commit_slot(account, slot.key, slot.value, slot_base);
+            at += 1;
+        }
+        index += 1;
+    }
+}
+
+pub(crate) fn apply_credits_commit<D: Database>(
+    journal: &mut Journal<D>,
+    credits: &[(Address, U256)],
+    reads: &ReadSet,
+    same_base: bool,
+) {
+    for (address, amount) in credits.iter() {
+        let known_base = if same_base && journal.held_account(address).is_none() {
+            known_account_base(reads, address)
+        } else {
+            None
+        };
+        let account = journal.load_account_commit(address, known_base);
+        journal.commit_credit(account, *amount);
+    }
 }
 
 pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
@@ -424,6 +576,8 @@ pub fn speculate<D: Database, N: NativeSet>(
                     deltas: Vec::new(),
                     codes: Vec::new(),
                     stamp: ContextStamp::of(context, 0),
+                    bloom: None,
+                    encoded_logs: Vec::new(),
                 },
                 db,
             );
@@ -450,6 +604,8 @@ pub fn speculate<D: Database, N: NativeSet>(
                     deltas: Vec::new(),
                     codes: Vec::new(),
                     stamp: ContextStamp::of(context, 0),
+                    bloom: None,
+                    encoded_logs: Vec::new(),
                 },
                 db,
             );
@@ -463,10 +619,16 @@ pub fn speculate<D: Database, N: NativeSet>(
     let mut fees: Option<FeeCredits> = None;
     let mut writes: Vec<AccountWrite> = Vec::new();
     let mut credits: Vec<(Address, U256)> = Vec::new();
+    let mut bloom: Option<Box<[u8; 256]>> = None;
+    let mut encoded_logs: Vec<u8> = Vec::new();
     let result = match executed {
         Ok((outcome, deferred)) => {
             fees = deferred;
             writes = capture_writes(&journal, &mut codes, Some(&mut credits));
+            if !outcome.logs.is_empty() {
+                bloom = Some(Box::new(bloom_of(outcome.logs.as_slice())));
+                encode_logs(outcome.logs.as_slice(), &mut encoded_logs);
+            }
             Ok(outcome)
         }
         Err(error) => Err(error),
@@ -490,6 +652,8 @@ pub fn speculate<D: Database, N: NativeSet>(
             deltas,
             codes,
             stamp: ContextStamp::of(context, journal.env_reads()),
+            bloom,
+            encoded_logs,
         },
         journal.into_db(),
     )

@@ -86,6 +86,7 @@ pub struct Slot {
     pub present: U256,
     pub original: U256,
     pub db_value: U256,
+    pub from_base: bool,
 }
 
 struct Fleeting {
@@ -117,6 +118,7 @@ pub struct AccountRead {
     pub info: Option<AccountInfo>,
     pub fields: u8,
     pub floor: U256,
+    pub from_base: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +126,7 @@ pub struct StorageRead {
     pub address: Address,
     pub slot: U256,
     pub value: U256,
+    pub from_base: bool,
 }
 
 #[derive(Clone)]
@@ -258,6 +261,7 @@ pub struct Journal<D> {
     trailing: bool,
     trail: Vec<Trailed>,
     trailed: HashMap<u32, u32>,
+    commit_touched: Vec<u32>,
 }
 
 pub(crate) struct Past<'a> {
@@ -399,6 +403,7 @@ impl<D: Database> Journal<D> {
             trailing: false,
             trail: Vec::new(),
             trailed: HashMap::default(),
+            commit_touched: Vec::new(),
         }
     }
 
@@ -443,7 +448,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn fetch_account(&mut self, address: &Address) -> usize {
-        let db_info = self.db.basic(address);
+        let (db_info, from_base) = self.db.basic_from_base(address);
         let info = match db_info {
             Some(loaded) => loaded,
             None => AccountInfo::empty(),
@@ -454,7 +459,7 @@ impl<D: Database> Journal<D> {
         };
         let position = self.accounts.len();
         let read_index = self.reads.accounts.len();
-        self.reads.accounts.push(AccountRead { address: *address, info: db_info, fields: 0, floor: U256::ZERO });
+        self.reads.accounts.push(AccountRead { address: *address, info: db_info, fields: 0, floor: U256::ZERO, from_base });
         self.accounts.push(Account {
             address: *address,
             info,
@@ -473,6 +478,196 @@ impl<D: Database> Journal<D> {
         });
         self.index.insert(*address, position as u32);
         position
+    }
+
+    #[inline]
+    pub fn peek_account_info(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        let position = self.held_account(address)?;
+        let account = &self.accounts[position];
+        Some(if account.exists { Some(account.info) } else { None })
+    }
+
+    #[inline]
+    pub fn peek_slot(&self, account: usize, key: U256) -> Option<U256> {
+        let entry = &self.accounts[account];
+        if let Some(position) = entry.slot_index.find(key, entry.slots.as_slice()) {
+            return Some(entry.slots[position].present);
+        }
+        if entry.storage_cleared {
+            return Some(U256::ZERO);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn db_basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.db.basic(address)
+    }
+
+    #[inline]
+    pub fn db_storage(&mut self, address: &Address, key: &U256) -> U256 {
+        let key = whole(*key);
+        self.db.storage(address, &key)
+    }
+
+    pub fn load_account_commit(&mut self, address: &Address, known_base: Option<Option<AccountInfo>>) -> usize {
+        if let Some(position) = self.held_account(address) {
+            return position;
+        }
+        let db_info = match known_base {
+            Some(known) => known,
+            None => self.db.basic(address),
+        };
+        let info = match db_info {
+            Some(loaded) => loaded,
+            None => AccountInfo::empty(),
+        };
+        let exists = db_info.is_some();
+        let position = self.accounts.len();
+        self.accounts.push(Account {
+            address: *address,
+            info,
+            db_info,
+            code: None,
+            exists,
+            touched: false,
+            destroyed: false,
+            storage_cleared: false,
+            storage_wiped: false,
+            warm_tx: 0,
+            created_tx: 0,
+            read_index: usize::MAX,
+            slot_index: SlotIndex::new(),
+            slots: Vec::new(),
+        });
+        self.index.insert(*address, position as u32);
+        position
+    }
+
+    #[inline]
+    pub fn commit_touch(&mut self, account: usize) {
+        if !self.accounts[account].touched {
+            self.accounts[account].touched = true;
+            self.commit_touched.push(account as u32);
+        }
+    }
+
+    pub fn commit_created(&mut self, account: usize) {
+        self.commit_touch(account);
+        self.accounts[account].created_tx = self.tx;
+        self.accounts[account].storage_cleared = true;
+        self.accounts[account].info.nonce = 1;
+    }
+
+    #[inline]
+    pub fn commit_balance(&mut self, account: usize, balance: U256) {
+        self.commit_touch(account);
+        self.accounts[account].info.balance = whole(balance);
+    }
+
+    #[inline]
+    pub fn commit_credit(&mut self, account: usize, amount: U256) {
+        self.commit_touch(account);
+        let balance = whole(self.accounts[account].info.balance.add(amount));
+        self.accounts[account].info.balance = balance;
+    }
+
+    #[inline]
+    pub fn commit_nonce(&mut self, account: usize, nonce: u64) {
+        self.commit_touch(account);
+        self.accounts[account].info.nonce = nonce;
+    }
+
+    pub fn commit_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>) {
+        self.commit_touch(account);
+        self.accounts[account].code = Some(code);
+        self.accounts[account].info.code_hash = code_hash;
+    }
+
+    pub fn commit_clear_code(&mut self, account: usize) {
+        let code = Rc::clone(&self.empty_code);
+        self.commit_code(account, KECCAK_EMPTY, code);
+    }
+
+    #[inline]
+    pub fn commit_slot(&mut self, account: usize, key: U256, value: U256, known_base: Option<U256>) {
+        let key = whole(key);
+        let value = whole(value);
+        if let Some(position) = self.held_slot(account, key) {
+            if self.accounts[account].slots[position].present != value {
+                self.commit_touch(account);
+                self.accounts[account].slots[position].present = value;
+            }
+            return;
+        }
+        let db_value = if self.accounts[account].storage_cleared {
+            U256::ZERO
+        } else if let Some(base) = known_base {
+            whole(base)
+        } else {
+            let address = self.accounts[account].address;
+            self.db.storage(&address, &key)
+        };
+        if db_value != value {
+            self.commit_touch(account);
+        }
+        let position = self.accounts[account].slots.len();
+        self.accounts[account].slots.push(Slot {
+            key,
+            db_value,
+            original: db_value,
+            present: value,
+            accessed_tx: 0,
+            tag: TAG_NONE,
+            from_base: false,
+        });
+        self.accounts[account].slot_index.insert(key, position);
+    }
+
+    #[inline]
+    pub fn commit_delta(&mut self, account: usize, key: U256, delta: U256) {
+        let key = whole(key);
+        if let Some(position) = self.held_slot(account, key) {
+            let present = self.accounts[account].slots[position].present;
+            let next = whole(present.add(delta));
+            if present != next {
+                self.commit_touch(account);
+                self.accounts[account].slots[position].present = next;
+            }
+            return;
+        }
+        let db_value = if self.accounts[account].storage_cleared {
+            U256::ZERO
+        } else {
+            let address = self.accounts[account].address;
+            self.db.storage(&address, &key)
+        };
+        let next = whole(db_value.add(delta));
+        if db_value != next {
+            self.commit_touch(account);
+        }
+        let position = self.accounts[account].slots.len();
+        self.accounts[account].slots.push(Slot {
+            key,
+            db_value,
+            original: db_value,
+            present: next,
+            accessed_tx: 0,
+            tag: TAG_NONE,
+            from_base: false,
+        });
+        self.accounts[account].slot_index.insert(key, position);
+    }
+
+    pub fn finish_commit(&mut self) {
+        let mut index: usize = 0;
+        while index < self.commit_touched.len() {
+            let account = self.commit_touched[index] as usize;
+            self.settle(account);
+            index += 1;
+        }
+        self.commit_touched.clear();
+        self.tx += 1;
     }
 
     pub fn account(&self, account: usize) -> &Account {
@@ -776,13 +971,13 @@ impl<D: Database> Journal<D> {
 
     pub fn fetch_slot(&mut self, account: usize, key: U256) -> usize {
         let key = whole(key);
-        let value = if self.accounts[account].storage_cleared {
-            U256::ZERO
+        let (value, from_base) = if self.accounts[account].storage_cleared {
+            (U256::ZERO, false)
         } else {
             let address = self.accounts[account].address;
-            let loaded = self.db.storage(&address, &key);
-            self.reads.storage.push(StorageRead { address, slot: key, value: loaded });
-            loaded
+            let (loaded, from_base) = self.db.storage_from_base(&address, &key);
+            self.reads.storage.push(StorageRead { address, slot: key, value: loaded, from_base });
+            (loaded, from_base)
         };
         let position = self.accounts[account].slots.len();
         self.accounts[account].slots.push(Slot {
@@ -792,6 +987,7 @@ impl<D: Database> Journal<D> {
             present: value,
             accessed_tx: 0,
             tag: TAG_NONE,
+            from_base,
         });
         self.accounts[account].slot_index.insert(key, position);
         position

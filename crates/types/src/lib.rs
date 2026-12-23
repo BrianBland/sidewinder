@@ -21,6 +21,8 @@ pub use receipt::bloom_bits;
 pub use receipt::bloom_has;
 pub use receipt::bloom_union;
 pub use receipt::encode_log;
+pub use receipt::encode_logs_list;
+pub use receipt::encode_receipt_with_encoded_logs;
 pub use receipt::encode_transfer_receipt;
 pub use receipt::logs_bloom;
 pub use receipt::Log;

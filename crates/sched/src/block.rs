@@ -240,8 +240,16 @@ impl<S: Source, L: Lanes> Settler for Front<'_, S, L> {
         self.executor.holds(speculation)
     }
 
+    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+        self.executor.holds_same_base(speculation)
+    }
+
     fn apply(&mut self, speculation: Speculation) {
         self.executor.apply(speculation);
+    }
+
+    fn apply_same_base(&mut self, speculation: Speculation) {
+        self.executor.apply_same_base(speculation);
     }
 
     fn keeps(&self, tx: usize) -> bool {

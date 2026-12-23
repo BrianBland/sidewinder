@@ -92,6 +92,7 @@ pub struct AccountResolution {
     pub estimates: u8,
     pub blocker: u32,
     pub missing: bool,
+    pub from_base: bool,
 }
 
 pub struct SlotResolution {
@@ -99,6 +100,7 @@ pub struct SlotResolution {
     pub blocker: Option<u32>,
     pub absolute_blocker: Option<u32>,
     pub missing: bool,
+    pub from_base: bool,
 }
 
 struct Written {
@@ -233,24 +235,26 @@ impl Memory {
                     estimates: view.estimates,
                     blocker: view.blocker,
                     missing: missing && !overridden,
+                    from_base: !view.written && !missing,
                 }
             }
-            None => AccountResolution { info: known, estimates: 0, blocker: 0, missing },
+            None => AccountResolution { info: known, estimates: 0, blocker: 0, missing, from_base: !missing },
         }
     }
 
     pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, wait: &mut Wait) -> SlotResolution {
         let view = self.slot_view(address, key, tx);
         match view.value {
-            Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false },
+            Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false, from_base: false },
             None => match base.storage_within(address, key, wait) {
                 Some(value) => SlotResolution {
                     value: whole(value.add(view.delta)),
                     blocker: view.blocker,
                     absolute_blocker: view.absolute_blocker,
                     missing: false,
+                    from_base: view.delta.is_zero() && view.blocker.is_none(),
                 },
-                None => SlotResolution { value: view.delta, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: true },
+                None => SlotResolution { value: view.delta, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: true, from_base: false },
             },
         }
     }
@@ -637,6 +641,10 @@ impl<'a, S: StateReader> View<'a, S> {
 
 impl<'a, S: StateReader> Database for View<'a, S> {
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.basic_from_base(address).0
+    }
+
+    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool) {
         let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_account(&self.ground, address, self.tx, &mut self.wait);
@@ -653,7 +661,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
                 blocker: resolved.blocker,
             });
         }
-        resolved.info
+        (resolved.info, resolved.from_base)
     }
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
@@ -678,6 +686,10 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        self.storage_from_base(address, slot).0
+    }
+
+    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
         let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_slot(&self.ground, address, slot, self.tx, &mut self.wait);
@@ -696,7 +708,7 @@ impl<'a, S: StateReader> Database for View<'a, S> {
             }
             None => {}
         }
-        resolved.value
+        (resolved.value, resolved.from_base)
     }
 
     fn block_hash(&mut self, number: u64) -> B256 {

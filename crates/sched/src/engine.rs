@@ -95,6 +95,7 @@ struct TxSlot {
     locations: Vec<Location>,
     sender: Option<Address>,
     tainted: bool,
+    same_base: bool,
     nanos: u64,
 }
 
@@ -326,6 +327,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         slot.locations = locations;
         slot.sender = speculation.sender;
         slot.tainted = tainted;
+        slot.same_base = !tainted;
         slot.nanos = spent;
         slot.speculation = Some(speculation);
         let next = {
@@ -494,7 +496,13 @@ pub trait Settler {
     }
 
     fn holds(&mut self, speculation: &Speculation) -> bool;
+    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+        self.holds(speculation)
+    }
     fn apply(&mut self, speculation: Speculation);
+    fn apply_same_base(&mut self, speculation: Speculation) {
+        self.apply(speculation);
+    }
     fn leads(&mut self, _tx: u32) -> bool {
         false
     }
@@ -513,8 +521,16 @@ impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
         BlockExecutor::holds(self, speculation)
     }
 
+    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+        BlockExecutor::holds_same_base(self, speculation)
+    }
+
     fn apply(&mut self, speculation: Speculation) {
         let _ = BlockExecutor::apply(self, speculation);
+    }
+
+    fn apply_same_base(&mut self, speculation: Speculation) {
+        let _ = BlockExecutor::apply_same_base(self, speculation);
     }
 
     fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes> {
@@ -675,7 +691,7 @@ impl Board {
                 }
             }
             previous.push(before);
-            let mut slot = TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false, nanos: 0 };
+            let mut slot = TxSlot { speculation: None, locations: Vec::new(), sender, tainted: false, same_base: false, nanos: 0 };
             if let Some(Some(speculation)) = known.next() {
                 let credits = credits_of(&speculation);
                 let _ = memory.record(
@@ -858,8 +874,9 @@ impl Board {
     fn settle_executed(&self, tx: u32, settler: &mut dyn Settler) -> Option<u64> {
         let mut slot = locked(&self.slots[tx as usize]);
         let executed = locked(&self.scheduler).status(tx) == crate::scheduler::Status::Executed;
+        let same_base = slot.same_base;
         let holds = match &slot.speculation {
-            Some(speculation) => executed && !slot.tainted && settler.holds(speculation),
+            Some(speculation) => executed && !slot.tainted && if same_base { settler.holds_same_base(speculation) } else { settler.holds(speculation) },
             None => false,
         };
         if !holds {
@@ -870,7 +887,11 @@ impl Board {
         let speculation = std::mem::replace(&mut slot.speculation, None);
         drop(slot);
         if let Some(speculation) = speculation {
-            settler.apply(speculation);
+            if same_base {
+                settler.apply_same_base(speculation);
+            } else {
+                settler.apply(speculation);
+            }
         }
         Some(nanos)
     }
@@ -901,14 +922,14 @@ impl Board {
                     return Some(false);
                 }
             };
-            if settler.holds(&speculation) {
+            if settler.holds_same_base(&speculation) {
                 cursor.work = sys::time::monotonic_nanos() - began;
                 let credits = credits_of(&speculation);
                 let fresh = self.memory.record(version, incarnation, speculation.writes.as_slice(), speculation.codes.as_slice(), credits.as_slice(), speculation.deltas.as_slice(), &mut locations);
                 self.memory.sweep(version, incarnation, before.as_slice());
                 self.land(tx, fresh, locations);
                 self.rouse();
-                settler.apply(speculation);
+                settler.apply_same_base(speculation);
                 return Some(true);
             }
         }

@@ -27,16 +27,18 @@ use crate::receipt::bloom_of;
 use crate::receipt::ExecutedReceipt;
 use crate::simulate::TRANSFER_GAS;
 use crate::transaction::evm_spec_for;
-use crate::speculative::apply_deltas;
-use crate::speculative::apply_writes;
+use crate::speculative::apply_credits_commit;
+use crate::speculative::apply_deltas_commit;
+use crate::speculative::apply_writes_commit;
 use crate::speculative::guards_hold;
 use crate::speculative::capture_writes;
-use crate::speculative::reads_hold;
+use crate::speculative::reads_hold_checked;
 use crate::speculative::trail_changes;
 use crate::speculative::AccountWrite;
 use crate::speculative::Changes;
 use crate::speculative::Speculation;
 use crate::transaction::credit_fees;
+use crate::transaction::credit_fees_commit;
 use crate::transaction::execute_with_fees;
 use crate::receipt::receipts_root;
 use crate::roll::Prepared;
@@ -416,6 +418,22 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.receipts.push(receipt);
     }
 
+    fn file_prepared(&mut self, receipt: ExecutedReceipt, encoded_logs: &[u8]) {
+        self.encoded.clear();
+        types::encode_receipt_with_encoded_logs(
+            receipt.type_byte,
+            receipt.success,
+            receipt.cumulative_gas_used,
+            receipt.logs_bloom(),
+            encoded_logs,
+            receipt.deposit_nonce,
+            receipt.deposit_receipt_version,
+            &mut self.encoded,
+        );
+        self.receipts_trie.push(self.encoded.as_slice());
+        self.receipts.push(receipt);
+    }
+
     fn record(&mut self, type_byte: u8, outcome: TxOutcome) {
         self.gas_used += outcome.gas_used;
         if self.context.fork.has(Feature::DaFootprint) {
@@ -441,6 +459,39 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.file(receipt);
     }
 
+    fn record_prepared(&mut self, type_byte: u8, outcome: TxOutcome, bloom: Option<Box<[u8; 256]>>, encoded_logs: &[u8]) {
+        self.gas_used += outcome.gas_used;
+        if self.context.fork.has(Feature::DaFootprint) {
+            self.da_footprint_used = self.da_footprint_used.saturating_add(outcome.da_footprint);
+        }
+        let bloom = if outcome.logs.is_empty() {
+            None
+        } else {
+            let bloom = match bloom {
+                Some(bloom) => bloom,
+                None => Box::new(bloom_of(outcome.logs.as_slice())),
+            };
+            types::bloom_union(&mut self.logs_bloom, &bloom);
+            Some(bloom)
+        };
+        let has_preencoded = outcome.logs.is_empty() || !encoded_logs.is_empty();
+        let receipt = ExecutedReceipt {
+            type_byte,
+            success: outcome.success,
+            gas_used: outcome.gas_used,
+            cumulative_gas_used: self.gas_used,
+            logs: outcome.logs,
+            bloom,
+            deposit_nonce: outcome.deposit_nonce,
+            deposit_receipt_version: outcome.deposit_receipt_version,
+        };
+        if has_preencoded {
+            self.file_prepared(receipt, encoded_logs);
+        } else {
+            self.file(receipt);
+        }
+    }
+
     pub fn context(&self) -> &BlockContext {
         &self.context
     }
@@ -459,6 +510,14 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn holds(&mut self, speculation: &Speculation) -> bool {
+        self.holds_checked(speculation, false)
+    }
+
+    pub fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+        self.holds_checked(speculation, true)
+    }
+
+    fn holds_checked(&mut self, speculation: &Speculation, same_base: bool) -> bool {
         self.settle();
         if !speculation.stamp.admits(&self.context) {
             return false;
@@ -476,11 +535,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         {
             return false;
         }
-        let holds = reads_hold(&mut self.journal, &speculation.reads) && guards_hold(&mut self.journal, speculation.guards.as_slice());
-        if !holds {
-            self.journal.end_tx();
-        }
-        holds
+        reads_hold_checked(&mut self.journal, &speculation.reads, same_base) && guards_hold(&mut self.journal, speculation.guards.as_slice())
     }
 
     pub fn commit(&mut self, speculation: Speculation) -> bool {
@@ -488,24 +543,29 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn apply(&mut self, speculation: Speculation) -> bool {
-        let Speculation { result, fees, type_byte, writes, credits, deltas, codes, .. } = speculation;
+        self.apply_checked(speculation, false)
+    }
+
+    pub fn apply_same_base(&mut self, speculation: Speculation) -> bool {
+        self.apply_checked(speculation, true)
+    }
+
+    fn apply_checked(&mut self, speculation: Speculation, same_base: bool) -> bool {
+        let Speculation { result, fees, type_byte, reads, writes, credits, deltas, codes, bloom, encoded_logs, .. } = speculation;
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(_) => return false,
         };
         self.settle();
-        apply_writes(&mut self.journal, writes.as_slice(), codes.as_slice());
-        apply_deltas(&mut self.journal, deltas.as_slice());
-        for (address, amount) in credits.iter() {
-            let account = self.journal.load_account(address);
-            self.journal.credit(account, *amount);
-        }
+        apply_writes_commit(&mut self.journal, writes.as_slice(), &reads, codes.as_slice(), same_base);
+        apply_deltas_commit(&mut self.journal, deltas.as_slice());
+        apply_credits_commit(&mut self.journal, credits.as_slice(), &reads, same_base);
         match fees {
-            Some(fees) => credit_fees(&mut self.journal, &self.context.block.coinbase, &fees),
+            Some(fees) => credit_fees_commit(&mut self.journal, &self.context.block.coinbase, &fees),
             None => {}
         }
-        self.journal.end_tx();
-        self.record(type_byte, outcome);
+        self.journal.finish_commit();
+        self.record_prepared(type_byte, outcome, bloom, encoded_logs.as_slice());
         true
     }
 

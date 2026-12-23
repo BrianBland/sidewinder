@@ -115,6 +115,59 @@ pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>) {
 
 const NO_LOGS: usize = 256;
 
+pub fn encode_logs_list<'a>(logs: &[Log<'a>], out: &mut Vec<u8>) {
+    if logs.is_empty() {
+        out.push(0xc0);
+        return;
+    }
+    let mut items: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < logs.len() {
+        encode_log(&logs[i], &mut items);
+        i += 1;
+    }
+    deps::put_list(out, items.as_slice());
+}
+
+pub fn encode_receipt_with_encoded_logs(
+    type_byte: u8,
+    success: bool,
+    cumulative_gas_used: u64,
+    bloom: &[u8; 256],
+    encoded_logs: &[u8],
+    deposit_nonce: Option<u64>,
+    deposit_receipt_version: Option<u64>,
+    out: &mut Vec<u8>,
+) {
+    let logs_len = if encoded_logs.is_empty() { 1 } else { encoded_logs.len() };
+    let mut payload_len = 1 + deps::u64_len(cumulative_gas_used) + 3 + NO_LOGS + logs_len;
+    if let Some(version) = deposit_receipt_version {
+        if let Some(nonce) = deposit_nonce {
+            payload_len += deps::u64_len(nonce);
+        }
+        payload_len += deps::u64_len(version);
+    }
+    if type_byte != 0 {
+        out.push(type_byte);
+    }
+    deps::put_list_header(out, payload_len);
+    out.push(if success { 1 } else { 0x80 });
+    deps::put_u64(out, cumulative_gas_used);
+    out.extend_from_slice(&[0xb9, 1, 0]);
+    out.extend_from_slice(bloom.as_slice());
+    if encoded_logs.is_empty() {
+        out.push(0xc0);
+    } else {
+        out.extend_from_slice(encoded_logs);
+    }
+    if let Some(version) = deposit_receipt_version {
+        if let Some(nonce) = deposit_nonce {
+            deps::put_u64(out, nonce);
+        }
+        deps::put_u64(out, version);
+    }
+}
+
 pub fn encode_transfer_receipt(type_byte: u8, cumulative_gas_used: u64, out: &mut Vec<u8>) {
     if type_byte != 0 {
         out.push(type_byte);

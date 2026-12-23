@@ -112,7 +112,7 @@ impl Cumulative {
                                 self.log.push(Undo::Added { at });
                                 self.slots[at].insert(slot.0, self.diff.accounts[at].storage.len());
                                 self.diff.accounts[at].storage.push((slot, value));
-                                self.writes[at].storage.push(SlotWrite { key: slot, value, start: None });
+                                self.writes[at].storage.push(SlotWrite { key: slot, value, start: None, from_base: false });
                             }
                         }
                     }
@@ -131,7 +131,7 @@ impl Cumulative {
                         nonce: Some(account.info.nonce),
                         code: None,
                         cleared: false,
-                        storage: account.storage.iter().map(|(key, value)| SlotWrite { key: *key, value: *value, start: None }).collect(),
+                        storage: account.storage.iter().map(|(key, value)| SlotWrite { key: *key, value: *value, start: None, from_base: false }).collect(),
                     });
                     self.accounts.insert(account.address, at);
                     self.slots.push(index);

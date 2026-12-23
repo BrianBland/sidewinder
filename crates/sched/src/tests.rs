@@ -1407,7 +1407,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let empty = evm::ReadSet { accounts: Vec::new(), storage: Vec::new() };
     let exact = evm::ReadSet {
         accounts: Vec::new(),
-        storage: vec![evm::StorageRead { address: pool, slot: key, value: U256::from_u64(105) }],
+        storage: vec![evm::StorageRead { address: pool, slot: key, value: U256::from_u64(105), from_base: false }],
     };
     let guards = [guard];
     assert_eq!(memory.check(&state, &empty, &guards, 4, false), crate::shared::Check::Holds);
@@ -1434,7 +1434,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
         nonce: None,
         code: None,
         cleared: false,
-        storage: vec![executor::SlotWrite { key, value: U256::from_u64(70), start: None }],
+        storage: vec![executor::SlotWrite { key, value: U256::from_u64(70), start: None, from_base: false }],
     };
     let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
     memory.mark(1, absolute.as_slice());
@@ -1461,7 +1461,7 @@ fn a_slot_that_grows_by_the_same_step_from_any_start_is_foretold() {
     let read = |runs: &[(u32, u64, u64)], tx: u32| {
         let mut shard = crate::memory::SlotShard::new();
         for (round, (tx, start, value)) in runs.iter().enumerate() {
-            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)) });
+            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)), from_base: false });
             shard.mark(*tx, &[0x51; 20], &U256::ONE);
         }
         let view = shard.slot(&[0x51; 20], &U256::ONE, tx, 0, &crate::Cast::new(Vec::new()), None);
@@ -1484,7 +1484,7 @@ fn a_slot_known_to_climb_is_foretold_from_the_first_run() {
     let address: Address = [0x52; 20];
     let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
     let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
-        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)) };
+        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)), from_base: false };
         let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
         let mut locations = Vec::new();
         memory.record(tx, round, &[write], &[], &[], &[], &mut locations)
@@ -1518,7 +1518,7 @@ fn calls_that_have_not_run_yet_are_counted_by_what_their_function_did_before() {
     let address: Address = [0x53; 20];
     let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
     let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
-        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)) };
+        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)), from_base: false };
         let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
         let _ = memory.record(tx, round, &[write], &[], &[], &[], &mut Vec::new());
         memory.ran(tx);

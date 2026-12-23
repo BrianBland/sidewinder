@@ -11,6 +11,23 @@ pub struct ExecutedReceipt {
     pub deposit_receipt_version: Option<u64>,
 }
 
+pub fn encode_logs(logs: &[Log], out: &mut Vec<u8>) {
+    if logs.is_empty() {
+        return;
+    }
+    let mut mapped: Vec<types::Log> = Vec::with_capacity(logs.len());
+    let mut index: usize = 0;
+    while index < logs.len() {
+        mapped.push(types::Log {
+            address: logs[index].address,
+            topics: logs[index].topics(),
+            data: logs[index].data.as_slice(),
+        });
+        index += 1;
+    }
+    types::encode_logs_list(mapped.as_slice(), out);
+}
+
 pub fn bloom_of(logs: &[Log]) -> [u8; 256] {
     let mut members: Vec<&[u8]> = Vec::new();
     let mut index: usize = 0;
