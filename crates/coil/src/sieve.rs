@@ -1,4 +1,7 @@
-use crate::codec::{get_u64, put_u64, wide_sum};
+use crate::page;
+use crate::pool::Pool;
+use crate::segment::{self, Segment};
+use crate::codec::{PAGE_SIZE, get_u64, put_u64, wide_sum};
 use crate::io::{Error, io, path, read_full, write_all};
 use keyed::HashMap;
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
@@ -101,6 +104,8 @@ impl Filter {
 }
 
 const SOWING: usize = 16;
+const BATCH_PAGES: u64 = 8192;
+const READ_PAGES: usize = 256;
 
 pub struct Sower {
     filter: Filter,
@@ -126,11 +131,81 @@ impl Sower {
         self.count += 1;
     }
 
+    pub(crate) fn page(&mut self, segment: &Segment, bucket: u64, bytes: &[u8]) {
+        for entry in 0..page::count(bytes) {
+            self.sow(&segment::full_key(segment, bucket, page::key_at(bytes, entry)));
+        }
+    }
+
     pub fn finish(mut self) -> Filter {
         for (at, mix) in &self.waiting[..self.count.min(SOWING)] {
             self.filter.mark(*at, *mix);
         }
         self.filter
+    }
+}
+
+pub(crate) struct Batch {
+    sources: Vec<i32>,
+    held: Vec<u8>,
+    segment: Segment,
+    lsn: u64,
+}
+
+impl Batch {
+    pub fn capture(pool: &Pool, segment: Segment, bucket: u64, lsn: u64) -> Batch {
+        let count = (segment.buckets() - bucket).min(BATCH_PAGES) as usize;
+        let mut sources = Vec::with_capacity(count);
+        let mut held = Vec::new();
+        for index in 0..count {
+            let id = segment.base + bucket + index as u64;
+            if let Some(frame) = pool.standing(id) {
+                held.extend_from_slice(pool.page(frame));
+                sources.push(-1);
+            } else {
+                sources.push(pool.source(id));
+            }
+        }
+        Batch { sources, held, segment, lsn }
+    }
+
+    pub fn scan(self, mut build: Build) -> Result<(Build, usize), Error> {
+        let mut scratch = vec![0u8; (READ_PAGES + 1) * PAGE_SIZE];
+        let offset = (PAGE_SIZE - scratch.as_ptr() as usize % PAGE_SIZE) % PAGE_SIZE;
+        let mut sower = Sower::new(build.filter);
+        let mut held = 0usize;
+        let mut at = 0usize;
+        while at < self.sources.len() {
+            let fd = self.sources[at];
+            let mut end = at + 1;
+            while end < self.sources.len() && self.sources[end] == fd && end - at < READ_PAGES {
+                end += 1;
+            }
+            let len = (end - at) * PAGE_SIZE;
+            let bytes = if fd < 0 {
+                held += len;
+                &self.held[held - len..held]
+            } else {
+                let buf = &mut scratch[offset..offset + len];
+                let first = self.segment.base + build.bucket;
+                let got = read_full(fd, buf, first * PAGE_SIZE as u64)?;
+                buf[got..].fill(0);
+                &buf[..]
+            };
+            for page in bytes.chunks_exact(PAGE_SIZE) {
+                let id = self.segment.base + build.bucket;
+                if (fd >= 0 && (!page::verify(page, id) || page::lsn(page) > self.lsn))
+                    || page::kind(page) != self.segment.kind || page::skip(page) != self.segment.skip() || page::next(page) != 0 {
+                    build.overflow.push((id, build.bucket));
+                } else {
+                    sower.page(&self.segment, build.bucket, page);
+                }
+                build.bucket += 1;
+            }
+            at = end;
+        }
+        build.filter = sower.finish();
+        Ok((build, at))
     }
 }
 
@@ -152,6 +227,7 @@ pub struct SieveStats {
     pub dropped: u64,
     pub restarts: u64,
     pub pages: u64,
+    pub worker_pages: u64,
 }
 
 pub type Filters = HashMap<[u8; 32], Filter>;
@@ -169,6 +245,7 @@ pub struct Sieve {
     used: usize,
     filters: Filters,
     pub building: Option<Build>,
+    pub(crate) pending: Option<([u8; 32], Vec<[u8; 32]>)>,
     heat: HashMap<[u8; 32], u32>,
     floor: u32,
     ready: Vec<[u8; 32]>,
@@ -185,12 +262,13 @@ impl Sieve {
             used: 0,
             filters: HashMap::default(),
             building: None,
+            pending: None,
             heat: HashMap::default(),
             floor: if floor == 0 { 1 } else { floor },
             ready: Vec::new(),
             outgrown: Vec::new(),
             pressure: 0,
-            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0 },
+            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, restarts: 0, pages: 0, worker_pages: 0 },
         }
     }
 
@@ -215,6 +293,11 @@ impl Sieve {
             }
             filter.insert(slot);
         }
+        if let Some((target, inserts)) = self.pending.as_mut() {
+            if target == account {
+                inserts.push(*slot);
+            }
+        }
         if let Some(build) = self.building.as_mut() {
             if build.account == *account {
                 build.filter.insert(slot);
@@ -227,12 +310,19 @@ impl Sieve {
             self.used -= filter.bytes();
             self.stats.dropped += 1;
         }
-        let cancel = match &self.building {
-            Some(build) => build.account == *account,
-            None => false,
-        };
-        if cancel {
-            self.building = None;
+        self.cancel(account);
+    }
+
+    fn cancel(&mut self, account: &[u8; 32]) {
+        if let Some(build) = &self.building {
+            if build.account == *account {
+                self.building = None;
+            }
+        }
+        if let Some((target, _)) = &self.pending {
+            if target == account {
+                self.pending = None;
+            }
         }
     }
 
@@ -310,11 +400,7 @@ impl Sieve {
     }
 
     pub fn replace(&mut self, account: &[u8; 32], filter: Filter) {
-        if let Some(build) = &self.building {
-            if build.account == *account {
-                self.building = None;
-            }
-        }
+        self.cancel(account);
         self.install(Build { account: *account, base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter });
     }
 

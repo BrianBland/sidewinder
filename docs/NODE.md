@@ -44,6 +44,8 @@ Only the main loop selects or changes the chain. It leaves the candidates on the
 
 One WAL record covers the stride, with the starting head as parent. The hashes file retains intermediate block hashes and timestamps. A restart unwinds whole records to the persisted frontier. Reorgs can rewind the single-block tail above the last committed stride. Strides are confined to trusted history outside the tip's undo window. RPC, change capture, shadow building, stray-block drills, miss profiling and per-block phase tracing keep single-block commits throughout. Metrics and progress count every accepted block, with root and commit time charged to the last block of a stride.
 
+Stride commits start the checkpoint writer as soon as the dirty pages freeze. With the sieve enabled and a positive step size, they send batches of buckets to a background reader. Single-block commits retain incremental checkpoint copies and foreground sieve steps. `F coil_pages join_ms` measures time waiting for the checkpoint writer, included in commit time during backfill. `F sieve main_ms` measures foreground sieve work including idle steps. `worker_pages` counts pages returned by the background reader, included in `pages`. Rechecking a bucket counts another read.
+
 Checks with the built driver and local fixture:
 
 ```

@@ -339,7 +339,7 @@ impl Pool {
         total
     }
 
-    fn source(&self, page: u64) -> i32 {
+    pub(crate) fn source(&self, page: u64) -> i32 {
         if self.base < 0 || page >= self.base_pages || self.covered[(page >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (page & 63)) != 0 {
             self.fd
         } else {

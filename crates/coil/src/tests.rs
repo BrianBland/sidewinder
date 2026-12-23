@@ -4519,3 +4519,70 @@ fn a_stride_starts_its_checkpoint_without_another_commit_or_settle() {
     drop(store);
     remove_files(&path);
 }
+
+#[test]
+fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_extent() {
+    let base = fresh_prefix();
+    let top = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let address = [0x11u8; 20];
+    let mut rng = Rng(191);
+    let mut model = BTreeMap::new();
+    let mut store = Store::create(&base, config).unwrap();
+    let first: Vec<_> = (0..1000u64).map(|i| (i * 3, (1 << 50) + i)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
+    let more: Vec<_> = (0..980u64).map(|i| (i * 3 + 1, (1 << 51) + i)).collect();
+    sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
+    drop(store);
+    for wipe in [false, true] {
+        let mut model = model.clone();
+        let mut store = Store::open_overlay(&base, &top, config).unwrap();
+        let mut probe = 2u64;
+        while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+            probe += 3;
+            assert!(probe < 10000);
+        }
+        store.prefetch_poll(true).unwrap();
+        let mut dirty = ChangeSet::new();
+        dirty.set_slot(&address, &sieve_slot(6001), U256::ONE);
+        model.insert(6001, 1);
+        store.commit(&block_info(3), &mut dirty).unwrap();
+        store.sieve_backfill().unwrap();
+        assert_eq!(store.sieve_stats().built, 0);
+        if wipe {
+            let erase: Vec<_> = model.keys().map(|i| (*i, 0)).collect();
+            sieve_commit(&mut store, 4, &address, &mut rng, &erase, &mut model);
+            let reborn: Vec<_> = (0..800u64).map(|i| (6000 + i, i + 1)).collect();
+            sieve_commit(&mut store, 5, &address, &mut rng, &reborn, &mut model);
+        } else {
+            let fresh: Vec<_> = (0..64u64).map(|i| (i * 3 + 2, 3000 + i)).collect();
+            sieve_commit(&mut store, 4, &address, &mut rng, &fresh, &mut model);
+        }
+        for _ in 0..5000 {
+            store.sieve_backfill().unwrap();
+            if store.sieve_stats().worker_pages > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let stats = store.sieve_stats();
+        assert!(stats.worker_pages > 0);
+        if wipe {
+            assert_eq!(stats.filters, 0);
+        } else {
+            assert_eq!(stats.filters, 1);
+            assert!(stats.pages > stats.worker_pages);
+        }
+        sieve_check(&mut store, &address, &model, 7000);
+        if !wipe {
+            assert!(store.sieve_stats().answered > 1000);
+        }
+        drop(store);
+        remove_files(&top);
+    }
+    remove_files(&base);
+}

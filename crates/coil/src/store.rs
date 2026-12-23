@@ -17,7 +17,7 @@ use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
-use crate::sieve::{ACCOUNTS, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
+use crate::sieve::{ACCOUNTS, Batch, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
 use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot as ReadSnapshot, StagedPages};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
@@ -239,6 +239,7 @@ pub struct Store {
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sieve: Sieve,
+    sieve_job: Option<std::thread::JoinHandle<Result<(Build, usize), Error>>>,
     lent: Option<std::sync::Arc<Lens>>,
     lends: bool,
     stripes: Vec<Stripe>,
@@ -463,6 +464,9 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        if let Some(job) = self.sieve_job.take() {
+            let _ = job.join();
+        }
         if let Some(job) = self.background.take() {
             if let Some(handle) = job.handle {
                 let _ = handle.join();
@@ -1155,6 +1159,7 @@ impl Store {
             background: None,
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sieve_job: None,
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
             lent: None,
             lends: false,
@@ -3233,8 +3238,36 @@ impl Store {
     }
 
     pub fn sieve_step(&mut self, max_pages: usize) -> Result<usize, Error> {
+        self.sieve_advance(max_pages, false)
+    }
+
+    pub fn sieve_backfill(&mut self) -> Result<usize, Error> {
+        self.sieve_advance(0, true)
+    }
+
+    fn sieve_advance(&mut self, max_pages: usize, backfill: bool) -> Result<usize, Error> {
         if self.sieve.budget == 0 || self.lent.is_some() {
             return Ok(0);
+        }
+        let mut completed = 0usize;
+        if let Some(job) = &self.sieve_job {
+            if !job.is_finished() {
+                return Ok(0);
+            }
+        }
+        if let Some(job) = self.sieve_job.take() {
+            let (mut build, pages) = job.join().map_err(|_| Error::Io(EIO))??;
+            self.sieve.stats.worker_pages += pages as u64;
+            self.sieve.stats.pages += pages as u64;
+            let inserts = match self.sieve.pending.take() {
+                Some((_, inserts)) => inserts,
+                None => return Ok(pages),
+            };
+            for key in &inserts {
+                build.filter.insert(key);
+            }
+            self.sieve.building = Some(build);
+            completed = pages;
         }
         if self.sieve.building.is_none() && !self.sieve_begin()? {
             return Ok(0);
@@ -3255,7 +3288,7 @@ impl Store {
             Some(build) => build,
             None => return Ok(0),
         };
-        if build.base != locator.base || build.bits != locator.bits {
+        if build.base != locator.base || build.bits != locator.bits || (backfill && completed == 0 && !build.overflow.is_empty()) {
             build.base = locator.base;
             build.bits = locator.bits;
             build.bucket = 0;
@@ -3266,7 +3299,7 @@ impl Store {
         let buckets = segment.buckets();
         let mut sower = Sower::new(build.filter);
         let mut done = 0usize;
-        while done < limit {
+        while done < limit || (completed > 0 && !build.overflow.is_empty()) {
             let (first, count, chained) = match build.overflow.pop() {
                 Some((id, bucket)) => (id, 1usize, Some(bucket)),
                 None => {
@@ -3294,13 +3327,7 @@ impl Store {
                     Some(bucket) => bucket,
                     None => build.bucket + index as u64,
                 };
-                let entries = page::count(bytes);
-                let mut entry = 0usize;
-                while entry < entries {
-                    let key = segment::full_key(&segment, bucket, page::key_at(bytes, entry));
-                    sower.sow(&key);
-                    entry += 1;
-                }
+                sower.page(&segment, bucket, bytes);
                 let next = page::next(bytes);
                 if next != 0 {
                     build.overflow.push((next, bucket));
@@ -3315,11 +3342,19 @@ impl Store {
         build.filter = sower.finish();
         self.sieve.stats.pages += done as u64;
         if build.bucket >= buckets && build.overflow.is_empty() {
-            self.sieve.install(build);
+            if completed == 0 || self.sieve.fits(&account, build.filter.bytes()) {
+                self.sieve.install(build);
+            } else {
+                self.sieve.forget(&account);
+            }
+        } else if backfill {
+            let batch = Batch::capture(&self.pool, segment, build.bucket, self.lsn);
+            self.sieve.pending = Some((account, Vec::new()));
+            self.sieve_job = Some(std::thread::spawn(move || batch.scan(build)));
         } else {
             self.sieve.building = Some(build);
         }
-        Ok(done)
+        Ok(done + completed)
     }
 
     fn sieve_begin(&mut self) -> Result<bool, Error> {

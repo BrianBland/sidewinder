@@ -1538,7 +1538,7 @@ fn print_run_stats(run: &CoilRun) {
         }
     }
     let sieve = run.store.sieve_stats();
-    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages, run.sieve_nanos / 1_000_000);
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} restarts={} pages={} worker_pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.restarts, sieve.pages, sieve.worker_pages, run.sieve_nanos / 1_000_000);
     println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
     ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
     for (address, counts) in ranked.iter().take(25) {
@@ -2121,7 +2121,12 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 }
             }
             let sieve_began = now_ns();
-            if let Err(error) = run.store.sieve_step(run.sieve_step) {
+            let sieved = if !earlier.is_empty() && run.sieve_step > 0 {
+                run.store.sieve_backfill()
+            } else {
+                run.store.sieve_step(run.sieve_step)
+            };
+            if let Err(error) = sieved {
                 return Err(Stop::Node(format!("sieve {:?}", error)));
             }
             run.sieve_nanos += now_ns() - sieve_began;
