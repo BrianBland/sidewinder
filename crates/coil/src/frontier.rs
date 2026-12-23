@@ -43,6 +43,7 @@ struct Layout {
     tags: [usize; MAX_DEPTH + 1],
     dirty: [usize; MAX_DEPTH + 1],
     end: usize,
+    noted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -127,10 +128,16 @@ pub struct Frontier {
     touched: Vec<u64>,
     sums: Vec<u64>,
     sum: u64,
+    sealed: bool,
+    notes: Vec<(u32, u8, usize)>,
+}
+
+fn page_mix(index: usize) -> u64 {
+    (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
 }
 
 pub fn page_hash(index: usize, bytes: &[u8]) -> u64 {
-    wide_sum(bytes) ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+    wide_sum(bytes) ^ page_mix(index)
 }
 
 fn align(value: usize, to: usize) -> usize {
@@ -138,7 +145,7 @@ fn align(value: usize, to: usize) -> usize {
 }
 
 fn layout(depth: usize, base: usize) -> Layout {
-    let mut out = Layout { depth, base, refs: [0; MAX_DEPTH + 1], tags: [0; MAX_DEPTH + 1], dirty: [0; MAX_DEPTH + 1], end: 0 };
+    let mut out = Layout { depth, base, refs: [0; MAX_DEPTH + 1], tags: [0; MAX_DEPTH + 1], dirty: [0; MAX_DEPTH + 1], end: 0, noted: false };
     let mut at = base;
     let mut level = 0usize;
     while level <= depth {
@@ -168,7 +175,7 @@ impl Frontier {
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
         let limit = capacity.min(arena.len());
-        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0 })
+        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new() })
     }
 
     pub fn populate(&self) -> Result<(), Error> {
@@ -203,10 +210,33 @@ impl Frontier {
         if shape.end > self.arena.len() {
             return Err(Error::ArenaFull);
         }
+        let sealed = self.pages_in_use();
         self.used = shape.end;
         self.tries.push(shape);
-        self.touch(shape.base, shape.end - shape.base);
+        if self.sealed && self.sums.len() == sealed {
+            let blank = page_hash(0, [0u8; PAGE].as_slice());
+            let pages = self.pages_in_use();
+            self.sums.reserve(pages - sealed);
+            let mut page = sealed;
+            while page < pages {
+                let fresh = blank ^ page_mix(page);
+                self.sums.push(fresh);
+                self.sum ^= fresh;
+                page += 1;
+            }
+        } else {
+            self.touch(shape.base, shape.end - shape.base);
+        }
         Ok((self.tries.len() - 1) as u32)
+    }
+
+    pub fn watch(&mut self, trie: u32, on: bool) {
+        self.tries[trie as usize].noted = on;
+    }
+
+    pub fn take_notes(&mut self, out: &mut Vec<(u32, u8, usize)>) {
+        out.clear();
+        std::mem::swap(out, &mut self.notes);
     }
 
     pub fn depth(&self, trie: u32) -> usize {
@@ -286,6 +316,9 @@ impl Frontier {
         self.write_word(tag_at, others | (tag as u64) << shift);
         self.touch(at, REF_SIZE);
         self.touch(shape.tags[depth] + index, 1);
+        if shape.noted {
+            self.notes.push((trie, depth as u8, index));
+        }
     }
 
     pub fn mark_dirty(&mut self, trie: u32, depth: usize, index: usize) {
@@ -488,6 +521,7 @@ impl Frontier {
             self.touched[word] = 0;
             word += 1;
         }
+        self.sealed = true;
         self.sum
     }
 
@@ -577,9 +611,7 @@ impl Frontier {
                         let mut at = 0usize;
                         while at < part.len() {
                             let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
-                            if read_full(fd, &mut part[at..at + len], (start + at) as u64)? != len {
-                                return Err(Error::Corrupt(CORRUPT_FRONTIER));
-                            }
+                            read_full(fd, &mut part[at..at + len], (start + at) as u64)?;
                             at += len;
                         }
                         let mut folded = 0u64;
@@ -605,6 +637,7 @@ impl Frontier {
         }
         frontier.sums = sums;
         frontier.sum = sum;
+        frontier.sealed = true;
         let mut word = 0usize;
         while word < frontier.touched.len() {
             frontier.touched[word] = 0;

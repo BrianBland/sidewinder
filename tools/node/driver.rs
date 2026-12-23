@@ -637,6 +637,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     root_config.arena_bytes = arena_mb << 20;
     root_config.memo_leaves = memo_leaves;
     root_config.root_lanes = root_lanes;
+    root_config.grow_beside = true;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
     let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes()).expect("rootd persisted state");
@@ -825,6 +826,24 @@ fn persist_join(run: &mut CoilRun) {
         run.persisted_pages += pages as u64;
         run.persist_background_nanos += nanos;
         run.persist_join_nanos += now_ns() - waited;
+    }
+}
+
+const GROW_NANOS: u64 = 2_000_000;
+const GROW_AT_ONCE_SECONDS: u64 = 60;
+
+fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
+    if run.roots.growing() == 0 {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
+    let budget = if now > timestamp + GROW_AT_ONCE_SECONDS { u64::MAX } else { GROW_NANOS };
+    match run.roots.advance(&mut run.store, budget) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            run.roots_dirty = true;
+            Err(format!("growing a trie {:?}", error))
+        }
     }
 }
 
@@ -1584,7 +1603,7 @@ fn print_run_stats(run: &CoilRun) {
     println!("F\trunahead\truns={} work={} guesses={} ended={} posted={} used={} cold_posted={} cold_used={}", ahead.runs, ahead.work, ahead.guesses, ahead.ended, ahead.posted, ahead.used, ahead.cold_posted, ahead.cold_used);
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
-    println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} tops_mb={} arena_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20);
+    println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} grows={} growing={} tops_mb={} arena_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, rs.grows, rs.growing, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
     println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
     println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
@@ -2217,6 +2236,7 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, mut matched: 
         return Err(Stop::Node(format!("sieve {:?}", error)));
     }
     run.sieve_nanos += now_ns() - sieve_began;
+    coil_grow(run, header.timestamp).map_err(Stop::Node)?;
     if persist_due(run, header.number, earlier.is_empty()) {
         relaid_settle(run)?;
         let persist_began = now_ns();

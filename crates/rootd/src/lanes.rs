@@ -1,7 +1,7 @@
 use crate::cell::{CellHasher, CellRef};
 use crate::memo::{Leaf, LeafValue, MemoKey};
 use crate::strip::Strip;
-use crate::subtrie::{combine, prefix_end, prefix_start, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
+use crate::subtrie::{combine, prefix_end, prefix_of, prefix_start, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::changes::SlotChange;
 use coil::frontier::TrieRead;
 use coil::view::{Miss, StoreRead};
@@ -923,14 +923,128 @@ pub fn join_tops<V: LeafValue>(lane: &mut Lane, reader: TrieRead, parts: &[TrieD
     }
 }
 
+pub struct Split {
+    pub low: usize,
+    pub high: usize,
+    pub writes: Vec<Write>,
+    pub miss: Option<Miss>,
+    pub wrong: bool,
+    pub scanned: u64,
+    pub hashed: u64,
+    pub nodes: u64,
+}
+
+pub fn split_leaf<V: LeafValue>(strip: &mut Strip<V>, depth: usize, open: &mut usize, key: &[u8; 32], value: V) {
+    let child = prefix_of(key, depth + 1);
+    while *open < child {
+        strip.close(depth + 1);
+        *open += 1;
+    }
+    strip.push(key, value);
+}
+
+pub fn split_close<V: LeafValue>(strip: &mut Strip<V>, reader: &TrieRead, depth: usize, low: usize, high: usize, mut open: usize, scanned: u64) -> Split {
+    while open < high * 16 {
+        strip.close(depth + 1);
+        open += 1;
+    }
+    let (leaves, nodes) = (strip.leaves_hashed, strip.nodes_hashed);
+    strip.hash();
+    let mut out = Split { low, high, writes: Vec::with_capacity((high - low) * 16), miss: None, wrong: false, scanned, hashed: strip.leaves_hashed - leaves, nodes: strip.nodes_hashed - nodes };
+    let mut index = 0usize;
+    while index < (high - low) * 16 {
+        let cell = strip.root(index);
+        let (tag, bytes) = ref_entry(&cell.node, cell.branch);
+        out.writes.push(Write { level: depth + 1, index: low * 16 + index, tag, bytes });
+        index += 1;
+    }
+    let mut encoded: Vec<u8> = Vec::new();
+    let mut jobs: Vec<(usize, usize, usize, u8)> = Vec::new();
+    let mut tags = [0u8; 16];
+    let mut refs = [0u8; 512];
+    let mut parent = low;
+    while parent < high {
+        let kids = &out.writes[(parent - low) * 16..(parent - low) * 16 + 16];
+        for (child, kid) in kids.iter().enumerate() {
+            tags[child] = kid.tag;
+            refs[child * 32..child * 32 + 32].copy_from_slice(&kid.bytes);
+        }
+        let start = encoded.len();
+        let (kind, _) = combine(&tags, &refs, &mut encoded);
+        let len = encoded.len() - start;
+        let (tag, held) = reader.get(depth, parent);
+        if kind == NODE_EMPTY {
+            out.wrong |= tag != TAG_EMPTY;
+        } else if kind == NODE_CHAIN {
+            out.wrong |= tag == TAG_EMPTY || tag == TAG_BRANCH;
+        } else if len < 32 {
+            out.wrong |= tag as usize != len || held[0..len] != encoded[start..];
+        } else {
+            jobs.push((parent, start, len, if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }));
+        }
+        parent += 1;
+    }
+    let nothing: &[u8] = &[];
+    for group in jobs.chunks(HASH_LANES) {
+        let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
+        let mut hashes = [[0u8; 32]; HASH_LANES];
+        for (input, (_, start, len, _)) in inputs.iter_mut().zip(group.iter()) {
+            *input = &encoded[*start..start + len];
+        }
+        keccak256_batch(&inputs[0..group.len()], &mut hashes[0..group.len()]);
+        for (hash, (parent, _, _, wanted)) in hashes.iter().zip(group.iter()) {
+            let (tag, held) = reader.get(depth, *parent);
+            out.wrong |= tag != *wanted || held != hash.as_slice();
+        }
+    }
+    out.nodes += jobs.len() as u64;
+    out
+}
+
+pub fn run_split(lane: &mut Lane, reader: &TrieRead, reads: &StoreRead, owner: Option<&[u8; 32]>, depth: usize, low: usize, high: usize) -> Split {
+    let start = prefix_start(low, depth);
+    let end = prefix_end(high - 1, depth);
+    let mut open = low * 16;
+    let mut scanned = 0u64;
+    let found = match owner {
+        Some(account) => {
+            let strip = &mut lane.slots;
+            strip.clear();
+            reads.scan_storage(account, &start, end.as_ref(), |key, value| {
+                scanned += 1;
+                split_leaf(strip, depth, &mut open, key, value);
+                true
+            })
+        }
+        None => {
+            let strip = &mut lane.accounts;
+            strip.clear();
+            reads.scan_accounts(&start, end.as_ref(), |key, value| {
+                scanned += 1;
+                split_leaf(strip, depth, &mut open, key, *value);
+                true
+            })
+        }
+    };
+    if let Err(miss) = found {
+        return Split { low, high, writes: Vec::new(), miss: Some(miss), wrong: false, scanned: 0, hashed: 0, nodes: 0 };
+    }
+    match owner {
+        Some(_) => split_close(&mut lane.slots, reader, depth, low, high, open, scanned),
+        None => split_close(&mut lane.accounts, reader, depth, low, high, open, scanned),
+    }
+}
+
 pub enum Batch<'a> {
     Storage { readers: &'a [Option<TrieRead<'a>>], slots: &'a [SlotChange], work: &'a [TrieWork], packs: &'a [(usize, usize)] },
     Accounts { reader: TrieRead<'a>, depth: usize, top: usize, work: &'a [AccountWork] },
+    Split { reader: TrieRead<'a>, owner: Option<&'a [u8; 32]>, depth: usize, chunks: &'a [(usize, usize)] },
 }
 
 pub enum Done {
     Storage(TrieDone<U256>),
     Accounts(TrieDone<AccountValue>),
+    Split(Split),
 }
 
 fn run_one(lane: &mut Lane, reads: &StoreRead, batch: &Batch, at: usize, out: &mut Vec<(usize, Done)>) {
@@ -940,6 +1054,7 @@ fn run_one(lane: &mut Lane, reads: &StoreRead, batch: &Batch, at: usize, out: &m
             out.extend(run_storage(lane, readers, reads, slots, work, low, high));
         }
         Batch::Accounts { reader, depth, top, work } => out.push((at, Done::Accounts(run_accounts(lane, *reader, reads, *depth, *top, &work[at])))),
+        Batch::Split { reader, owner, depth, chunks } => out.push((at, Done::Split(run_split(lane, reader, reads, *owner, *depth, chunks[at].0, chunks[at].1)))),
     }
 }
 
@@ -947,6 +1062,7 @@ fn batch_len(batch: &Batch) -> usize {
     match batch {
         Batch::Storage { packs, .. } => packs.len(),
         Batch::Accounts { work, .. } => work.len(),
+        Batch::Split { chunks, .. } => chunks.len(),
     }
 }
 

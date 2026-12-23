@@ -1144,6 +1144,54 @@ fn frontier_levels_are_contiguous_and_track_dirty_ancestors() {
 }
 
 #[test]
+fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_watched_top_are_noted() {
+    let capacity = 1usize << 20;
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let first = frontier.create(2).unwrap();
+    assert!(frontier.touched_pages() == frontier.pages_in_use());
+    frontier.set(first, 2, 5, TAG_HASH, &[7u8; 32]);
+    frontier.seal_all();
+    let name = crate::io::path(prefix(4711).as_slice(), b".fpages");
+    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    sys::file::ftruncate(fd, 0).unwrap();
+    frontier.write_all_pages(fd).unwrap();
+    let pages = frontier.pages_in_use();
+    let second = frontier.create(3).unwrap();
+    assert!(frontier.touched_pages() == 0 && frontier.pages_in_use() >= pages + 35);
+    let mut meta = vec![0u8; frontier.meta_len()];
+    frontier.meta(meta.as_mut_slice());
+    let sum = frontier.reseal(&[]);
+    let again = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).unwrap();
+    assert!(again.used() == frontier.used() && again.get(first, 2, 5) == (TAG_HASH, [7u8; 32].as_slice()));
+    assert!(again.get(second, 3, 4000).0 == 0);
+    let mut notes = Vec::new();
+    frontier.put(second, 3, 4000, TAG_HASH, &[9u8; 32]);
+    frontier.take_notes(&mut notes);
+    assert!(notes.len() == 0);
+    frontier.watch(second, true);
+    frontier.put(second, 3, 4000, TAG_HASH, &[9u8; 32]);
+    frontier.set(second, 1, 3, TAG_HASH, &[5u8; 32]);
+    frontier.put(first, 2, 6, TAG_HASH, &[4u8; 32]);
+    frontier.take_notes(&mut notes);
+    assert!(notes == vec![(second, 3u8, 4000usize), (second, 1u8, 3usize)]);
+    frontier.watch(second, false);
+    frontier.put(second, 3, 4001, TAG_HASH, &[9u8; 32]);
+    frontier.take_notes(&mut notes);
+    assert!(notes.len() == 0);
+    let touched = frontier.take_touched();
+    assert!(touched.len() >= 4 && touched.len() <= 8, "{}", touched.len());
+    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).unwrap().get(second, 3, 4000).0 == 0);
+    frontier.write_pages(fd, touched.as_slice()).unwrap();
+    let fresh = frontier.reseal(touched.as_slice());
+    assert!(fresh != sum && Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_err());
+    let again = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, fresh).unwrap();
+    assert!(again.get(second, 3, 4000) == (TAG_HASH, [9u8; 32].as_slice()) && again.get(second, 1, 3) == (TAG_HASH, [5u8; 32].as_slice()));
+    assert!(again.is_dirty(second, 0, 0) && again.touched_pages() == 0);
+    sys::file::close(fd).unwrap();
+    sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+}
+
+#[test]
 fn open_without_meta_fails_and_leaves_files_untouched() {
     let prefix = prefix(9);
     remove_files(prefix.as_slice());
@@ -3185,7 +3233,15 @@ fn multi_lane_frontier_pages_resume_with_the_sealed_sum_and_reject_damage() {
         byte[0] ^= 0x08;
         sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
     }
-    sys::file::ftruncate(fd, (pages * 4096 - 1) as u64).unwrap();
+    let mut last = pages * 4096;
+    while frontier.arena_bytes()[last - 1] == 0 {
+        last -= 1;
+    }
+    assert!(last < pages * 4096);
+    sys::file::ftruncate(fd, last as u64).unwrap();
+    let short = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).unwrap();
+    assert!(short.page(pages - 1) == frontier.page(pages - 1) && short.page(last / 4096) == frontier.page(last / 4096));
+    sys::file::ftruncate(fd, (last - 1) as u64).unwrap();
     assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
     sys::file::close(fd).unwrap();
     sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
