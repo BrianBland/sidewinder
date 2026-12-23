@@ -1478,6 +1478,10 @@ impl Store {
         }
     }
 
+    pub fn undo_ring(&self) -> usize {
+        self.undo.len()
+    }
+
     fn undo_push(&mut self, entry: UndoEntry) {
         if self.config.undo_blocks == 0 {
             return;

@@ -2277,6 +2277,10 @@ impl RootState {
         self.core.frontier.pages_in_use()
     }
 
+    pub fn unsaved_pages(&self) -> usize {
+        self.core.frontier.touched_pages()
+    }
+
     pub fn has_persisted(prefix: &[u8]) -> Result<bool, Error> {
         RootState::redo_journal(prefix)?;
         exists(prefix, b".fstate".as_slice())

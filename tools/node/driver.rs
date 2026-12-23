@@ -373,6 +373,8 @@ struct CoilRun {
     persist: String,
     persist_every: u64,
     last_persist: u64,
+    persisted_lsn: u64,
+    persisted_at: u64,
     rewind_crash: u32,
     persist_nanos: u64,
     persists: u64,
@@ -693,6 +695,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     let (user, system, minor, major) = process_usage();
     println!("I\topen_cpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     let block = roots.block();
+    let persisted_lsn = store.lsn();
     let parked = std::sync::Arc::new(sched::Parked::new());
     CoilRun {
         store,
@@ -703,6 +706,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         rewind_crash: 0,
         persist_every: 512,
         last_persist: block,
+        persisted_lsn,
+        persisted_at: now_ns(),
         persist_nanos: 0,
         persists: 0,
         persisted_pages: 0,
@@ -824,6 +829,19 @@ fn persist_join(run: &mut CoilRun) {
     }
 }
 
+const PERSIST_NANOS: u64 = 60_000_000_000;
+const PERSIST_PAGES: usize = 65_536;
+
+fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
+    let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(4);
+    number - run.last_persist >= run.persist_every
+        && (single
+            || run.last_persist == 0
+            || now_ns() - run.persisted_at >= PERSIST_NANOS
+            || undone_by >= run.store.undo_ring() as u64
+            || run.roots.unsaved_pages() >= PERSIST_PAGES)
+}
+
 fn coil_persist(run: &mut CoilRun, background: bool) {
     if run.roots_dirty || run.roots.block() > run.store.head().number {
         persist_join(run);
@@ -868,6 +886,8 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     let block = run.roots.block();
     eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000, rate >> 20);
     run.last_persist = run.roots.block();
+    run.persisted_lsn = run.store.lsn();
+    run.persisted_at = now_ns();
     run.persists += 1;
     let work = move || -> Result<(usize, u64, Vec<u8>), String> {
         let started = now_ns();
@@ -2159,7 +2179,7 @@ fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nati
                 return Err(Stop::Node(format!("sieve {:?}", error)));
             }
             run.sieve_nanos += now_ns() - sieve_began;
-            if header.number - run.last_persist >= run.persist_every {
+            if persist_due(run, header.number, earlier.is_empty()) {
                 relaid_settle(run)?;
                 let persist_began = now_ns();
                 coil_persist(run, true);
@@ -3637,7 +3657,6 @@ fn main() {
                 let limit = end.min(trusted.saturating_sub(distance)).min(next_number.saturating_add(stride - 1));
                 if limit > next_number {
                     let run = coil_run.as_mut().unwrap();
-                    let limit = limit.min(run.last_persist.saturating_add(run.persist_every));
                     let inputs = stride::candidates(&pending, chain, parent, previous.as_ref(), next_number, limit);
                     if inputs.len() > 1 {
                         let last = next_number + inputs.len() as u64 - 1;

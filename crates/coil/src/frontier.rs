@@ -418,6 +418,10 @@ impl Frontier {
         out
     }
 
+    pub fn touched_pages(&self) -> usize {
+        self.touched.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
     pub fn arena_bytes(&self) -> &[u8] {
         self.bytes()
     }
