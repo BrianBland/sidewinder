@@ -39,7 +39,22 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#correctness) lists every check, strongest first.
 
-<!-- performance -->
+## Performance
+
+Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https://github.com/base/benchmark). One instance of a node builds blocks, a second one of the same node validates them, both through the engine API. Each figure is the median of the runs' medians. The runs took turns on 23 December 2026:
+
+| Block | Time to | sidewinder | base-reth-node | |
+|---|---|---:|---:|---:|
+| 100 contract calls, 51 million gas | validate (`engine_newPayload`) | 4.0 ms | 17.6 ms | 4.4 times faster |
+| 19,043 plain transfers, 400 million gas | validate (`engine_newPayload`) | 20.9 ms | 97.7 ms | 4.7 times faster |
+| | build (`engine_getPayload`) | 18.6 ms | 26.7 ms | 1.4 times faster |
+| | take in the transactions over JSON-RPC | 45 ms | 279 ms | 6.2 times faster |
+
+- One run's median lies between 3.9 and 4.4 ms (five runs) and 20.1 and 22.3 ms (three runs) for sidewinder, 15.6 and 19.0 ms (eleven runs) and 93.3 and 101.9 ms (nine runs) for `base-reth-node`.
+- `base-reth-node` is [`9b2ddd64`](https://github.com/base/base/commit/9b2ddd64ae9bf68507e2f52aad1eb98b38e0bb50) of 18 December 2026, built twice: into the image that Base's Dockerfile makes, and with the `maxperf` profile for the processor at hand. The table takes both together, since we could measure no difference. It ran with the settings the benchmark gives it. sidewinder ran with 8 execution threads and its JIT.
+- **These loads are synthetic.** They start from a small state that fits in memory, so they say nothing about reading a large state from disk, as a node on mainnet has to. The 100 calls all count up the same counters: a worst case for parallel execution, which sidewinder gets around by predicting the values. Real contracts are less regular.
+- The times include the benchmark's own work and the socket: about half of sidewinder's 20.9 ms.
+- One machine, 16 cores with AVX-512. The client that teaches the benchmark to start sidewinder is not published yet, so nobody else has repeated this.
 
 ## What "proved" means
 

@@ -91,6 +91,23 @@ Measurements of our own code, with their method, moved out of the status page on
 - KECCAK256 cache (evm kcache): global seqlocked table (64K entries, two places per key, atomics) for 32- and 64-byte inputs (mapping and array slot keys); window bench +10% single-thread with one rep.
 - Dynamic op mix of the window (docs/JIT.md): 130.7M ops for 2.34 Ggas (~4 ns/op); top pairs PUSH2 JUMPI 4.9%, PUSH1 PUSH1 2.9%, PUSH2 JUMP 2.4%, POP POP 2.1%, ISZERO PUSH2 1.8%, PUSH1 SHL 1.7%; top triples ISZERO PUSH2 JUMPI 1.8%, PUSH1 PUSH1 SHL 1.3%, EQ PUSH2 JUMPI 1.1%, PUSH1 SHL SUB 1.0%.
 
+## Against base-reth-node
+
+The README has the table and its conditions. In detail, medians of the runs' medians in ms, 23 December 2026, each run's first two blocks left out, runs by turns with nothing else of ours running but a live node:
+
+| Load | Call | sidewinder | base-reth-node |
+|---|---|---:|---:|
+| 10 blocks of 100 contract calls, 51 million gas | `engine_newPayload` | 4.03 (3.87-4.36) | 17.61 (15.63-18.98) |
+| | `engine_getPayload` | 1.18 (0.98-1.32) | 1.70 (1.56-1.80) |
+| | sending the transactions | 1.21 (1.06-1.36) | 6.67 (6.38-7.86) |
+| 20 blocks of 19,043 plain transfers, 400 million gas | `engine_newPayload` | 20.92 (20.12-22.29) | 97.71 (93.25-101.94) |
+| | `engine_getPayload` | 18.58 (17.72-18.71) | 26.72 (26.09-29.93) |
+| | sending the transactions | 45.2 (45.0-46.5) | 279.4 (276.8-287.6) |
+
+- sidewinder: `9f9df28`, built by rustc for the processor at hand, `--pool-gb 1 --arena-gb 8 --parallel 8 --jit 16 --jit-mb 512`. Five and three runs.
+- base-reth-node: `9b2ddd64`, eleven and nine runs over four setups: the image that Base's Dockerfile makes and a `maxperf` build, each with the benchmark's settings and without `--engine.state-provider-metrics`, a flag of the benchmark that costs reth a little. No setup stood out: 16.3-19.0 and 97.2-100.0 ms with the flag, 15.6-17.9 and 93.3-101.9 ms without it.
+- All runs were in the kernel's idle scheduling class, so that they could not disturb the live node, with 16 GB of memory at most.
+
 ## Toolchain
 
 - The toolchain is Rattle at 3237c149 with toolchain/rattle-isa.patch: 19 zmm mnemonics in the asm model (vprol*/vpror*, vpshld*/vpshrd*, vpmadd52l/huq, vpmultishiftqb), validated byte-exact vs GNU as and 11,400 differential cases vs the CPU. Gaps: refinement proof not extended for them (agreement rests on differential tests); processor string has no IFMA feature, so IFMA kernels would need a check at run time; still missing ADX/SHA-NI/VAES/CLMUL/GFNI/masked forms; backend emits no zmm for Simd.
