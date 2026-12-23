@@ -3675,19 +3675,16 @@ fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
     }
 }
 
-fn a_paced_checkpoint_holds_its_rate(stride: bool) {
+fn a_checkpoint_beside_a_pace(rate: u64, stride: bool) {
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
     let mut config = small_config();
     config.pool_pages = 512;
     config.checkpoint_dirty_pages = 0;
     config.checkpoint_background = true;
-    let pace = Pace { bytes_per_second: 4 << 20, depth: 2 };
+    config.checkpoint_pace = Pace { bytes_per_second: rate, depth: 2 };
     if stride {
         config.checkpoint_blocks = 41;
-        config.stride_pace = pace;
-    } else {
-        config.checkpoint_pace = pace;
     }
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let universe = universe(41, 400);
@@ -3715,7 +3712,8 @@ fn a_paced_checkpoint_holds_its_rate(stride: bool) {
     let spent = sys::time::monotonic_nanos() - began;
     let written = store.stats().page_writes - dirty;
     assert!(written >= 64);
-    assert!(spent as u128 >= written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / (4u128 << 20) * 9 / 10);
+    let due = written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / rate as u128;
+    assert!(if stride { (spent as u128) < due / 2 } else { spent as u128 >= due * 9 / 10 });
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     assert_eq!(store.head(), end);
@@ -3724,14 +3722,68 @@ fn a_paced_checkpoint_holds_its_rate(stride: bool) {
     remove_files(prefix.as_slice());
 }
 
-#[test]
-fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
-    a_paced_checkpoint_holds_its_rate(false);
+fn file_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let name = crate::io::path(prefix, suffix);
+    std::fs::read(std::str::from_utf8(&name[..name.len() - 1]).unwrap()).unwrap()
 }
 
 #[test]
-fn a_checkpoint_started_by_a_stride_holds_the_pace_for_strides() {
-    a_paced_checkpoint_holds_its_rate(true);
+fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.checkpoint_dirty_pages = 0;
+    config.checkpoint_background = true;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let universe = universe(43, 400);
+    let mut rng = Rng(19);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let suffixes = [".pages", ".dwb", ".journal", ".meta"];
+    let mut number = 1u64;
+    for joined in [false, true] {
+        for _ in 0..20 {
+            build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+            store.commit(&block_info(number), &mut changes).unwrap();
+            number += 1;
+        }
+        let before = suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes()));
+        let reading = store.lull().read();
+        store.checkpoint_background().unwrap();
+        store.checkpoint_copy(usize::MAX).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes())) == before);
+        if joined {
+            store.checkpoint_settle().unwrap();
+            drop(reading);
+        } else {
+            drop(reading);
+            let began = std::time::Instant::now();
+            while file_bytes(prefix.as_slice(), b".meta") == before[3] {
+                assert!(began.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            store.checkpoint_settle().unwrap();
+        }
+        assert_eq!(store.checkpoint_lsn(), number - 1);
+    }
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.checkpoint_lsn(), number - 1);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
+    a_checkpoint_beside_a_pace(4 << 20, false);
+}
+
+#[test]
+fn a_checkpoint_started_by_a_stride_is_not_held_to_the_pace() {
+    a_checkpoint_beside_a_pace(64 << 10, true);
 }
 
 #[test]

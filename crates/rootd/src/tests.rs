@@ -1096,7 +1096,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     let bytes = 2 * (job.pages() * coil::frontier::PAGE) as u64;
     let rate = bytes * 4;
     let began = sys::time::monotonic_nanos();
-    job.run_paced(rate, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    job.run_paced(rate, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new()).unwrap();
     assert!(sys::time::monotonic_nanos() - began >= 240_000_000);
     harness.state.recycle(job.into_image());
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
@@ -1106,7 +1106,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     let hurry = std::sync::atomic::AtomicBool::new(false);
     let began = sys::time::monotonic_nanos();
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| job.run_paced(bytes / 600, &hurry).unwrap());
+        let writer = scope.spawn(|| job.run_paced(bytes / 600, &hurry, &coil::Lull::new()).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!writer.is_finished());
         hurry.store(true, std::sync::atomic::Ordering::Release);
@@ -1116,6 +1116,42 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     harness.state = resumed;
     harness.rebuild_matches();
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
+    let mut harness = Harness::new(78, 0x51de_0780, 1, 1);
+    let saved = prefix(79);
+    remove_files(saved.as_slice());
+    harness.block(2000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    for hurried in [false, true] {
+        harness.block(1000, 60, 8, 80, 40, 1);
+        let job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        let hurry = std::sync::atomic::AtomicBool::new(false);
+        let lull = coil::Lull::new();
+        let reading = lull.read();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| job.run_paced(0, &hurry, &lull).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(!writer.is_finished());
+            let held = RootState::persisted_block(saved.as_slice()).unwrap().unwrap();
+            assert!(held < harness.state.block());
+            if hurried {
+                hurry.store(true, std::sync::atomic::Ordering::Release);
+                assert!(writer.join().unwrap() == job.pages());
+                drop(reading);
+            } else {
+                drop(reading);
+                assert!(writer.join().unwrap() == job.pages());
+            }
+        });
+        harness.state.recycle(job.into_image());
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
+    }
     remove_files(saved.as_slice());
     harness.finish();
 }

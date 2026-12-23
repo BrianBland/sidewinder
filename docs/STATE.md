@@ -72,7 +72,7 @@ Details: [NET.md](NET.md).
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
-- A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has not run on GitHub yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
+- A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has passed a dry run on GitHub and has not packed a release yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
 
 ### Execution and building

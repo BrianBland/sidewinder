@@ -208,6 +208,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
     let mut checked = Vec::with_capacity(total);
     let mut entered = now_ns();
     let mut passer = None;
+    let reading = run.store.read_undisturbed();
     for (at, input) in inputs.into_iter().enumerate() {
         let Input { header, hash, body } = input;
         let senders = prepare(run, at, header.number, &hash);
@@ -240,6 +241,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
         }
         run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
     }
+    drop(reading);
     let diff = layer.finish();
     for account in &diff.accounts {
         if account.storage_wiped && run.store.account(&account.address).map_err(|error| Stop::Node(format!("renewed account {:?}", error)))?.is_some_and(|old| old.storage_root != coil::EMPTY_STORAGE_ROOT) {

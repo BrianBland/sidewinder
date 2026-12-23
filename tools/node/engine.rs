@@ -697,6 +697,7 @@ struct Budget {
 }
 
 fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
+    let _reading = run.store.read_undisturbed();
     run.parked.wake();
     run.parked.clear();
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), &Stop::Never, &run.parked));

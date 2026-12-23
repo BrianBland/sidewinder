@@ -81,7 +81,6 @@ const PENDING_BYTES: usize = 512 << 20;
 const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
-const STRIDE_PACE: coil::Pace = coil::Pace { bytes_per_second: 300 << 20, depth: 8 };
 const WARM_FIRST: usize = 1 << 18;
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -596,7 +595,6 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         config.undo_blocks = undo_blocks;
     }
     config.checkpoint_pace = pace;
-    config.stride_pace = STRIDE_PACE;
     config.pool_pages = pool_mb << 8;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
@@ -844,6 +842,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     let rate = if background && (!run.persist_alternate || run.persists % 2 == 0) { run.persist_rate } else { 0 };
     let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     run.persist_hurry = hurry.clone();
+    let lull = run.store.lull();
     let block = run.roots.block();
     eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000, rate >> 20);
     run.last_persist = run.roots.block();
@@ -851,7 +850,7 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     let work = move || -> Result<(usize, u64, Vec<u8>), String> {
         let started = now_ns();
         safe_on_disk()?;
-        let pages = job.run_paced(rate, &hurry).map_err(|error| format!("{:?}", error))?;
+        let pages = job.run_paced(rate, &hurry, &lull).map_err(|error| format!("{:?}", error))?;
         eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8);
         Ok((pages, now_ns() - started, job.into_image()))
     };
@@ -1972,6 +1971,7 @@ fn coil_execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
 }
 
 fn coil_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: &[u8], senders: Option<&[Address]>, want_changes: bool) -> Result<(BlockReport, Option<follow::tail::BlockChanges>), Stop> {
+    let _reading = run.store.read_undisturbed();
     let entered = now_ns();
     let (report, diff) = coil_execute(run, chain, natives, header, body, senders, None)?;
     if !report.verified() {

@@ -9,6 +9,7 @@ use crate::codec::{
 };
 use crate::hot::{HotAccount, HotCache};
 use crate::lens::{Find, Lens, Stripe, stripes};
+use crate::lull::{Lull, Reading};
 use crate::io::{
     CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
     write_all,
@@ -74,7 +75,6 @@ pub struct Config {
     pub checkpoint_background: bool,
     pub background_fault: u8,
     pub checkpoint_pace: Pace,
-    pub stride_pace: Pace,
     pub sieve_bytes: usize,
     pub sieve_heat: u32,
 }
@@ -98,8 +98,7 @@ impl Config {
             checkpoint_blocks: 0,
             checkpoint_background: false,
             background_fault: FAULT_NONE,
-            checkpoint_pace: Pace { bytes_per_second: 0, depth: 0 },
-            stride_pace: Pace { bytes_per_second: 0, depth: 0 },
+            checkpoint_pace: UNPACED,
             sieve_bytes: 0,
             sieve_heat: 32,
         }
@@ -240,6 +239,7 @@ pub struct Store {
     background: Option<Background>,
     staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lull: std::sync::Arc<Lull>,
     sieve: Sieve,
     sieve_job: Option<std::thread::JoinHandle<Result<(Build, usize), Error>>>,
     lent: Option<std::sync::Arc<Lens>>,
@@ -268,6 +268,7 @@ struct Background {
     snapshot: Option<Snapshot>,
     handle: Option<std::thread::JoinHandle<Written>>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     frames: Vec<u32>,
     ids: Vec<u64>,
     epoch: u32,
@@ -296,6 +297,8 @@ struct Snapshot {
     index: Option<IndexUpdate>,
     sync_pages: bool,
     pace: Pace,
+    lull: std::sync::Arc<Lull>,
+    hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hook: Option<CheckpointHook>,
     state: Option<CheckpointState>,
 }
@@ -306,45 +309,66 @@ pub struct Pace {
     pub depth: usize,
 }
 
+const UNPACED: Pace = Pace { bytes_per_second: 0, depth: 0 };
 const SEQUENTIAL_RUN: usize = 256;
+const SEQUENTIAL_DEPTH: usize = 8;
+const WRITER_RING: u32 = 256;
 
-fn ring_write(ring: &mut Ring, fd: i32, staging: &[u8], base: usize, ids: &[u64], sequential: bool, pace: Pace) -> Result<(), Error> {
-    let mut issued = 0usize;
-    let mut done = 0usize;
-    let mut inflight = 0usize;
-    let mut failed = false;
-    let ring_depth = ring.sq_entries() as usize;
-    let depth = if pace.depth > 0 && pace.depth < ring_depth { pace.depth } else { ring_depth };
-    let began = sys::time::monotonic_nanos();
-    while done < ids.len() {
-        while issued < ids.len() && inflight < depth {
-            let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { 1 };
-            let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
-            let data = staging[base + issued * PAGE_SIZE..base + (issued + pages) * PAGE_SIZE].as_ptr();
-            let sqe = Sqe::write(fd, data, (pages * PAGE_SIZE) as u32, offset, pages as u64);
-            if !unsafe { ring.push(&sqe) } {
-                break;
+impl Snapshot {
+    fn write(&self, ring: &mut Ring, fd: i32, ids: &[u64], sequential: bool) -> Result<(), Error> {
+        let mut issued = 0usize;
+        let mut done = 0usize;
+        let mut inflight = 0usize;
+        let mut failed = false;
+        let most = if sequential { SEQUENTIAL_DEPTH } else { ring.sq_entries() as usize };
+        let depth = if self.pace.depth > 0 && self.pace.depth < most { self.pace.depth } else { most };
+        let began = sys::time::monotonic_nanos();
+        while done < ids.len() {
+            if inflight == 0 {
+                self.lull.wait(&self.hurry);
             }
-            issued += pages;
-            inflight += 1;
-        }
-        io(ring.submit_and_wait(1))?;
-        while let Some(cqe) = ring.pop() {
-            if cqe.result != (cqe.user_data as usize * PAGE_SIZE) as i32 {
-                failed = true;
+            while issued < ids.len() && inflight < depth && self.lull.open(&self.hurry) {
+                let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { 1 };
+                let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
+                let data = self.staging[self.base + issued * PAGE_SIZE..self.base + (issued + pages) * PAGE_SIZE].as_ptr();
+                let sqe = Sqe::write(fd, data, (pages * PAGE_SIZE) as u32, offset, pages as u64);
+                if !unsafe { ring.push(&sqe) } {
+                    break;
+                }
+                issued += pages;
+                inflight += 1;
             }
-            done += cqe.user_data as usize;
-            inflight -= 1;
-        }
-        if pace.bytes_per_second > 0 {
-            let due = (done as u128 * PAGE_SIZE as u128 * 1_000_000_000 / pace.bytes_per_second as u128) as u64;
-            let spent = sys::time::monotonic_nanos() - began;
-            if due > spent {
-                std::thread::sleep(std::time::Duration::from_nanos(due - spent));
+            if inflight == 0 {
+                continue;
+            }
+            io(ring.submit_and_wait(1))?;
+            while let Some(cqe) = ring.pop() {
+                if cqe.result != (cqe.user_data as usize * PAGE_SIZE) as i32 {
+                    failed = true;
+                }
+                done += cqe.user_data as usize;
+                inflight -= 1;
+            }
+            if self.pace.bytes_per_second > 0 {
+                let due = (done as u128 * PAGE_SIZE as u128 * 1_000_000_000 / self.pace.bytes_per_second as u128) as u64;
+                let spent = sys::time::monotonic_nanos() - began;
+                if due > spent {
+                    std::thread::sleep(std::time::Duration::from_nanos(due - spent));
+                }
             }
         }
+        if failed { Err(Error::Io(EIO)) } else { Ok(()) }
     }
-    if failed { Err(Error::Io(EIO)) } else { Ok(()) }
+
+    fn sync(&self, ring: &mut Ring, fd: i32) -> Result<(), Error> {
+        self.lull.wait(&self.hurry);
+        ring_sync(ring, fd)
+    }
+
+    fn settle(&self, fd: i32) -> Result<(), Error> {
+        self.lull.wait(&self.hurry);
+        io(sys::file::fsync(fd))
+    }
 }
 
 fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
@@ -399,13 +423,13 @@ fn write_snapshot(mut snapshot: Snapshot) -> Written {
 }
 
 fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
-    io(sys::file::fsync(snapshot.code))?;
+    snapshot.settle(snapshot.code)?;
     if snapshot.sync_pages {
-        io(sys::file::fsync(snapshot.pages))?;
+        snapshot.settle(snapshot.pages)?;
     }
     snapshot.wal_tail.wait()?;
     if let Some(fd) = wal::open_segment(snapshot.wal_prefix.as_slice(), snapshot.wal_seq)? {
-        let synced = io(sys::file::fsync(fd));
+        let synced = snapshot.settle(fd);
         let _ = sys::file::close(fd);
         synced?;
     }
@@ -423,15 +447,15 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     put_u64(snapshot.head.as_mut_slice(), 32, body_sum);
     let head_sum = checksum(&snapshot.head[0..40]);
     put_u64(snapshot.head.as_mut_slice(), 40, head_sum);
-    let mut ring = io(Ring::new(RingConfig::new(128)))?;
+    let mut ring = io(Ring::new(RingConfig::new(WRITER_RING)))?;
     let fault = snapshot.fault;
     let images = if fault == FAULT_IMAGES { count / 2 } else { count };
-    ring_write(&mut ring, snapshot.images, snapshot.staging.as_slice(), base, &snapshot.ids[0..images], true, snapshot.pace)?;
-    ring_sync(&mut ring, snapshot.images)?;
+    snapshot.write(&mut ring, snapshot.images, &snapshot.ids[0..images], true)?;
+    snapshot.sync(&mut ring, snapshot.images)?;
     let head_len = if fault == FAULT_JOURNAL { snapshot.head.len() / 2 } else { snapshot.head.len() };
     io(sys::file::ftruncate(snapshot.journal, 0))?;
     write_all(snapshot.journal, &snapshot.head[0..head_len], 0)?;
-    io(sys::file::fsync(snapshot.journal))?;
+    snapshot.settle(snapshot.journal)?;
     if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
         return Err(Error::Injected);
     }
@@ -445,15 +469,15 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
         _ => None,
     };
     let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
-    ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..in_place], false, snapshot.pace)?;
+    snapshot.write(&mut ring, snapshot.pages, &snapshot.ids[0..in_place], false)?;
     if fault == FAULT_IN_PLACE {
         if count > 0 {
             snapshot.staging[base..base + PAGE_SIZE].fill(0xa5);
-            ring_write(&mut ring, snapshot.pages, snapshot.staging.as_slice(), base, &snapshot.ids[0..1], false, snapshot.pace)?;
+            snapshot.write(&mut ring, snapshot.pages, &snapshot.ids[0..1], false)?;
         }
         return Err(Error::Injected);
     }
-    ring_sync(&mut ring, snapshot.pages)?;
+    snapshot.sync(&mut ring, snapshot.pages)?;
     if fault == FAULT_META {
         return Err(Error::Injected);
     }
@@ -471,6 +495,7 @@ impl Drop for Store {
         }
         if let Some(job) = self.background.take() {
             if let Some(handle) = job.handle {
+                job.hurry.store(true, std::sync::atomic::Ordering::Release);
                 let _ = handle.join();
             }
         }
@@ -1161,6 +1186,7 @@ impl Store {
             background: None,
             staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lull: Lull::new(),
             sieve_job: None,
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
             lent: None,
@@ -2786,7 +2812,7 @@ impl Store {
         }
         let lsn = self.commit_span((span - 1) as u8, block, changes)?;
         if let Some(snapshot) = self.background.as_mut().and_then(|job| job.snapshot.as_mut()) {
-            snapshot.pace = self.config.stride_pace;
+            snapshot.pace = UNPACED;
         }
         self.checkpoint_copy(usize::MAX)?;
         Ok(lsn)
@@ -3024,8 +3050,7 @@ impl Store {
         }
         let threshold = self.config.checkpoint_dirty_pages;
         if self.background.is_some() {
-            let ceiling = if threshold == 0 { self.pool.frames() / 2 } else { (threshold * 2).min(self.pool.frames() / 2) };
-            if self.pool.dirty_pages() < ceiling {
+            if self.pool.dirty_pages() < self.dirty_ceiling() {
                 return Ok(());
             }
             self.background_finish()?;
@@ -3073,6 +3098,7 @@ impl Store {
         } else {
             None
         };
+        let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let snapshot = Snapshot {
             wal_prefix: self.prefix.clone(),
             wal_seq: durable.0,
@@ -3091,6 +3117,8 @@ impl Store {
             index: self.code.take_index(),
             sync_pages,
             pace: self.config.checkpoint_pace,
+            lull: std::sync::Arc::clone(&self.lull),
+            hurry: std::sync::Arc::clone(&hurry),
             hook,
             state,
         };
@@ -3098,6 +3126,7 @@ impl Store {
             snapshot: Some(snapshot),
             handle: None,
             done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hurry,
             frames,
             ids,
             epoch,
@@ -3148,6 +3177,7 @@ impl Store {
             None => return Ok(()),
         };
         let began = sys::time::monotonic_nanos();
+        job.hurry.store(true, std::sync::atomic::Ordering::Release);
         let joined = job.handle.map(|handle| handle.join());
         self.pool.stats.checkpoint_join_nanos += sys::time::monotonic_nanos() - began;
         let written = match joined {
@@ -3425,6 +3455,21 @@ impl Store {
         }
         self.pool.drain(0)?;
         Ok(used)
+    }
+
+    fn dirty_ceiling(&self) -> usize {
+        let most = self.pool.frames() / 2;
+        let threshold = self.config.checkpoint_dirty_pages;
+        if threshold == 0 { most } else { (threshold * 2).min(most) }
+    }
+
+    pub fn lull(&self) -> std::sync::Arc<Lull> {
+        std::sync::Arc::clone(&self.lull)
+    }
+
+    pub fn read_undisturbed(&self) -> Option<Reading> {
+        let crowded = self.background.is_some() && self.pool.dirty_pages() >= self.dirty_ceiling() / 4 * 3;
+        if crowded { None } else { Some(self.lull.read()) }
     }
 
     pub fn hold_checkpoints(&self, hold: bool) {

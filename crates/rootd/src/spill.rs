@@ -1,6 +1,7 @@
 use crate::state::Error;
 use coil::frontier::PAGE;
 use coil::io::write_all;
+use coil::Lull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sys::numbers::{EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, AT_FDCWD};
@@ -14,6 +15,7 @@ pub struct Spill<'a> {
     staging: Mapping,
     bytes_per_second: u64,
     hurry: &'a AtomicBool,
+    lull: &'a Lull,
     began: u64,
     written: u64,
 }
@@ -32,9 +34,9 @@ pub fn open_direct(name: &[u8]) -> Result<i32, Error> {
 }
 
 impl<'a> Spill<'a> {
-    pub fn new(bytes_per_second: u64, hurry: &'a AtomicBool) -> Result<Spill<'a>, Error> {
+    pub fn new(bytes_per_second: u64, hurry: &'a AtomicBool, lull: &'a Lull) -> Result<Spill<'a>, Error> {
         let staging = Mapping::anonymous(RUN_PAGES * PAGE, 0).map_err(failed)?;
-        Ok(Spill { staging, bytes_per_second, hurry, began: sys::time::monotonic_nanos(), written: 0 })
+        Ok(Spill { staging, bytes_per_second, hurry, lull, began: sys::time::monotonic_nanos(), written: 0 })
     }
 
     fn charge(&mut self, bytes: usize) {
@@ -57,9 +59,15 @@ impl<'a> Spill<'a> {
         let staging = unsafe { self.staging.as_mut_slice() };
         staging[..data.len()].copy_from_slice(data);
         staging[data.len()..padded].fill(0u8);
+        self.lull.wait(self.hurry);
         write_all(fd, &staging[..padded], at).map_err(Error::Store)?;
         self.charge(padded);
         Ok(())
+    }
+
+    pub fn settle(&self, fd: i32) -> Result<(), Error> {
+        self.lull.wait(self.hurry);
+        sys::file::fsync(fd).map_err(failed)
     }
 
     pub fn stream(&mut self, fd: i32, data: &[u8], from: usize) -> Result<(), Error> {

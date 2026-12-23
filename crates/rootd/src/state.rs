@@ -12,7 +12,7 @@ use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
-use coil::{AccountValue, ChangeSet, Frontier, Store, EMPTY_STORAGE_ROOT};
+use coil::{AccountValue, ChangeSet, Frontier, Lull, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;
@@ -1016,19 +1016,19 @@ impl PersistJob {
     }
 
     pub fn run(&self) -> Result<usize, Error> {
-        self.run_with(0, 0, &AtomicBool::new(false))
+        self.run_with(0, 0, &AtomicBool::new(false), &Lull::new())
     }
 
-    pub fn run_paced(&self, bytes_per_second: u64, hurry: &AtomicBool) -> Result<usize, Error> {
-        self.run_with(0, bytes_per_second, hurry)
+    pub fn run_paced(&self, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
+        self.run_with(0, bytes_per_second, hurry, lull)
     }
 
-    fn run_with(&self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool) -> Result<usize, Error> {
+    fn run_with(&self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull) -> Result<usize, Error> {
         if self.image.is_empty() {
             return Ok(self.pages);
         }
         let prefix = self.prefix.as_slice();
-        let mut spill = Spill::new(bytes_per_second, hurry)?;
+        let mut spill = Spill::new(bytes_per_second, hurry, lull)?;
         write_journal(prefix, self.image.as_slice(), fault == 3, &mut spill)?;
         if fault == 1 || fault == 3 {
             return Ok(self.pages);
@@ -1040,20 +1040,20 @@ impl PersistJob {
     }
 }
 
-fn spilled(prefix: &[u8], suffix: &[u8], write: impl FnOnce(i32) -> Result<(), Error>) -> Result<(), Error> {
+fn spilled(prefix: &[u8], suffix: &[u8], spill: &mut Spill, write: impl FnOnce(&mut Spill, i32) -> Result<(), Error>) -> Result<(), Error> {
     let fd = open_direct(path(prefix, suffix).as_slice())?;
-    let result = write(fd).and_then(|()| os(sys::file::fsync(fd)));
+    let result = write(spill, fd).and_then(|()| spill.settle(fd));
     let _ = sys::file::close(fd);
     result
 }
 
 fn write_journal(prefix: &[u8], image: &[u8], headless: bool, spill: &mut Spill) -> Result<(), Error> {
     let head = image.len().min(coil::frontier::PAGE);
-    spilled(prefix, b".fjournal".as_slice(), |fd| {
+    spilled(prefix, b".fjournal".as_slice(), spill, |spill, fd| {
         os(sys::file::ftruncate(fd, 0))?;
         spill.stream(fd, image, head)?;
         os(sys::file::ftruncate(fd, image.len() as u64))?;
-        os(sys::file::fsync(fd))?;
+        spill.settle(fd)?;
         if headless {
             return Ok(());
         }
@@ -1088,13 +1088,13 @@ fn apply_journal(prefix: &[u8], bytes: &[u8], fault: u8, spill: &mut Spill) -> R
     if sum != get_u64(bytes, 32) {
         return Ok(false);
     }
-    spilled(prefix, b".fpages".as_slice(), |fd| {
+    spilled(prefix, b".fpages".as_slice(), spill, |spill, fd| {
         spill.scatter(fd, &bytes[data_at..side_at], |index| get_u64(bytes, JOURNAL_HEADER + index * 8) as usize)
     })?;
     if fault == 2 {
         return Ok(true);
     }
-    spilled(prefix, b".fstate".as_slice(), |fd| {
+    spilled(prefix, b".fstate".as_slice(), spill, |spill, fd| {
         spill.stream(fd, &bytes[side_at..side_at + side_len], 0)?;
         os(sys::file::ftruncate(fd, side_len as u64))
     })?;
@@ -2144,7 +2144,7 @@ impl RootState {
 
     fn persist_with(&mut self, prefix: &[u8], fault: u8) -> Result<usize, Error> {
         let job = self.persist_begin(prefix)?;
-        let result = job.run_with(fault, 0, &AtomicBool::new(false));
+        let result = job.run_with(fault, 0, &AtomicBool::new(false), &Lull::new());
         if result.is_err() {
             self.poisoned = true;
         }
@@ -2239,7 +2239,8 @@ impl RootState {
             return Ok(false);
         }
         let hurry = AtomicBool::new(true);
-        let mut spill = Spill::new(0, &hurry)?;
+        let lull = Lull::new();
+        let mut spill = Spill::new(0, &hurry, &lull)?;
         apply_journal(prefix, bytes.as_slice(), 0, &mut spill)
     }
 
