@@ -5,6 +5,8 @@ mod plain;
 mod single;
 #[cfg(not(feature = "rattle"))]
 mod wide;
+#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f"))]
+mod wide_rounds;
 #[cfg(feature = "rattle")]
 mod narrow;
 #[cfg(not(feature = "rattle"))]
@@ -19,7 +21,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-pub use crate::many::keccak256_many;
+pub use crate::many::{keccak256_many, keccak256_many_padded, pad};
 #[cfg(feature = "rattle")]
 pub use crate::permutation::keccak_f1600;
 #[cfg(not(feature = "rattle"))]
@@ -27,7 +29,7 @@ pub use crate::single::keccak_f1600;
 
 use crate::plain::{absorb_blocks, absorb_remainder, finish};
 
-const RATE: usize = 136;
+pub const RATE: usize = 136;
 const RATE_LANES: usize = 17;
 const FINAL_LANE: usize = 16;
 const FINAL_BIT: u64 = 0x8000000000000000;

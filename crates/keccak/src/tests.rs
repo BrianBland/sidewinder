@@ -292,6 +292,27 @@ fn many_matches_scalar_on_ragged_lengths() {
 }
 
 #[test]
+fn padded_messages_hash_like_plain_ones() {
+    let mut messages: Vec<Vec<u8>> = Vec::new();
+    let mut length = 0;
+    while length < 600 {
+        let mut message = vec![0xeeu8; (length / crate::RATE + 1) * crate::RATE + 7];
+        fill(&mut message, length);
+        messages.push(message);
+        length += 1;
+    }
+    let mut order: Vec<usize> = (0..messages.len()).collect();
+    order.sort_by_key(|length| length * 7919 % 601);
+    let ends: Vec<usize> = messages.iter_mut().enumerate().map(|(length, message)| crate::pad(message, length)).collect();
+    let inputs: Vec<&[u8]> = order.iter().map(|length| &messages[*length][0..ends[*length]]).collect();
+    let mut out = vec![[0u8; 32]; inputs.len()];
+    crate::keccak256_many_padded(&inputs, &mut out);
+    for (length, digest) in order.iter().zip(out.iter()) {
+        assert!(same(digest, &crate::keccak256(&messages[*length][0..*length])), "{} bytes", length);
+    }
+}
+
+#[test]
 fn many_keeps_input_order_across_sorted_chunks() {
     let mut buffer = [0u8; 2000];
     let mut i = 0;

@@ -66,6 +66,12 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     finish(&mut state, position)
 }
 
+pub fn keccak256_padded(blocks: &[u8]) -> [u8; 32] {
+    let mut state = [0u64; 25];
+    absorb_blocks(&mut state, blocks, 0);
+    squeeze(&state)
+}
+
 pub fn keccak256_words<const N: usize>(words: &[u64; N], tail: u64) -> [u8; 32] {
     let mut state = [0u64; 25];
     let mut index = 0;

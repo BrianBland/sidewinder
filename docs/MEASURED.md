@@ -56,7 +56,7 @@ Measurements of our own code, with their method, moved out of the status page on
 - Split into 64 feeds, last feed -> root: spread resident p50 0.34-0.40 ms (p99 0.42-2.2 ms across runs), deep resident p99 0.29-0.60 ms, accounts resident p99 0.15 ms; cold 0.6-1.3 ms p99 with 15-62 page reads, except a deep run with 4-5 ms p90/p99 blocks.
 - Replay (700 blocks, 8 lanes + hints): apply p50 0.73 -> 0.50 ms, p99 2.29 -> 1.75 ms; with 8 feeds per block the residual is p50 0.18 ms, p99 0.66 ms.
 - Next: wire feed into the executor's per-tx commit path (no hook today); fold on a lane concurrently with exec (needs a store view usable during exec); per-fold fixed cost (about 0.25 ms resident, half of it the account trie) bounds how fine feeds can be.
-- 8-way AVX-512 keccak is in (rustc build); bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
+- 8-way AVX-512 keccak is in (rustc build). Its rounds are generated (`tools/keccak/wide.py`): all 25 lanes stay in registers, 115 instructions per round for eight states, 21 ns per state. The gate checks the file against the generator; bucket refresh rehashes ~5k storage leaves/block (storage_leaves=32).
 
 ## Store (`coil`, docs/STORE.md)
 
