@@ -42,6 +42,7 @@ kzg
 l1fee
 l1rpc
 mdbx
+meter
 modexp
 multiaddr
 multistream

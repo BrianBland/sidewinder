@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "meter",
+    deps = [
+        "@rattle//library/std",
+        "//crates/http",
+        "//crates/rpc",
+        "//crates/rpcserver",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "meter_test",
+    size = "small",
+    crate = ":meter",
+)

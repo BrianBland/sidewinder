@@ -68,21 +68,39 @@ impl Cors {
 }
 
 #[derive(Clone, Copy)]
+struct Page {
+    path: &'static [u8],
+    content_type: &'static [u8],
+}
+
+#[derive(Clone, Copy)]
 pub struct Policy {
     pub scope: Scope,
     pub secret: Option<[u8; 32]>,
     pub limits: http::Limits,
     pub cors: Cors,
     pub max_response_bytes: usize,
+    page: Option<Page>,
 }
 
 impl Policy {
     pub fn public(limits: http::Limits) -> Policy {
-        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES }
+        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES, page: None }
     }
 
     pub fn engine(secret: Option<[u8; 32]>, limits: http::Limits) -> Policy {
-        Policy { scope: Scope::Engine, secret, limits, cors: Cors::Off, max_response_bytes: 0 }
+        Policy { scope: Scope::Engine, secret, limits, cors: Cors::Off, max_response_bytes: 0, page: None }
+    }
+
+    pub fn page(path: &'static [u8], content_type: &'static [u8], limits: http::Limits) -> Policy {
+        Policy { scope: Scope::Public, secret: None, limits, cors: Cors::Off, max_response_bytes: 0, page: Some(Page { path, content_type }) }
+    }
+
+    fn content_type(&self) -> &'static [u8] {
+        match &self.page {
+            Some(page) => page.content_type,
+            None => JSON_TYPE,
+        }
     }
 }
 
@@ -189,6 +207,14 @@ impl<'a, H: Handler> Desk for Direct<'a, H> {
     }
 }
 
+fn path_of(target: &[u8]) -> &[u8] {
+    let mut end: usize = 0;
+    while end < target.len() && target[end] != b'?' {
+        end += 1;
+    }
+    &target[0..end]
+}
+
 enum Opened {
     NeedMore,
     Refused { consumed: usize, close: bool },
@@ -207,6 +233,13 @@ fn open_http(policy: &Policy, now_seconds: u64, input: &[u8], out: &mut Vec<u8>)
     };
     let keep_alive = request.keep_alive;
     let refused = Opened::Refused { consumed: request.total_len, close: !keep_alive };
+    if let Some(page) = &policy.page {
+        if request.method != http::Method::Get || path_of(request.target.of(input)) != page.path {
+            http::write_response(out, 404, TEXT_TYPE, http::reason_phrase(404), keep_alive);
+            return refused;
+        }
+        return Opened::Body { start: request.body.start, end: request.body.end, consumed: request.total_len, keep_alive, share: Share::Hidden };
+    }
     let shared = policy.cors.matches(request.headers.value(input, b"origin"));
     if request.method == http::Method::Options && policy.cors != Cors::Off {
         if shared {
@@ -239,7 +272,7 @@ pub fn handle_http<H: Handler>(handler: &mut H, policy: &Policy, now_seconds: u6
             } else {
                 body.as_slice()
             };
-            write_head(policy, out, 200, JSON_TYPE, payload.len(), keep_alive, share);
+            write_head(policy, out, 200, policy.content_type(), payload.len(), keep_alive, share);
             out.extend_from_slice(payload);
             Step::Replied { consumed, close: !keep_alive }
         }
@@ -299,7 +332,7 @@ impl Connection {
         }
         let fits = policy.max_response_bytes == 0 || length <= policy.max_response_bytes;
         let mut head: Vec<u8> = Vec::with_capacity(256);
-        write_head(policy, &mut head, 200, JSON_TYPE, if fits { length } else { RESPONSE_TOO_LARGE_BODY.len() }, keep_alive, share);
+        write_head(policy, &mut head, 200, policy.content_type(), if fits { length } else { RESPONSE_TOO_LARGE_BODY.len() }, keep_alive, share);
         if !fits {
             head.extend_from_slice(RESPONSE_TOO_LARGE_BODY);
         }
