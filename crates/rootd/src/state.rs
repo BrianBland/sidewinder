@@ -2634,16 +2634,22 @@ impl RootState {
     }
 
     fn prefetch_entry(&mut self, store: &mut Store, slots: &[SlotChange], entry: &AccountOverlay) -> bool {
-        let depth = match self.storage.get(&entry.key) {
-            Some(state) => state.depth,
-            None => 0,
+        let (depth, id) = match self.storage.get(&entry.key) {
+            Some(state) => (state.depth, state.id),
+            None => (0, 0),
         };
+        if depth == 0 && self.core.small_memo.contains(&entry.key) {
+            return true;
+        }
         let mut at = entry.slot_start;
         while at < entry.slot_end {
             let prefix = prefix_of(&slots[at].slot_key, depth);
             at += 1;
             while at < entry.slot_end && prefix_of(&slots[at].slot_key, depth) == prefix {
                 at += 1;
+            }
+            if depth > 0 && self.core.storage_memo.contains(&self.core.memo_key(id, depth, prefix)) {
+                continue;
             }
             let end = prefix_end(prefix, depth);
             if let Ok(false) = store.try_prefetch_range(Some(&entry.key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES) {
@@ -2674,6 +2680,9 @@ impl RootState {
             index += 1;
             while index < overlay.len() && prefix_of(&overlay[index].key, depth) == prefix {
                 index += 1;
+            }
+            if self.core.account_memo.contains(&self.core.memo_key(self.accounts.id, depth, prefix)) {
+                continue;
             }
             let end = prefix_end(prefix, depth);
             let _ = store.prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
