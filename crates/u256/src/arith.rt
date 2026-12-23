@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+use crate::U256;
+use crate::U512;
+
+impl U256 {
+    #[inline]
+    #[total]
+    pub fn overflowing_add(self, other: U256) -> (U256, bool)
+        ensures { specs.value result.0 + cond result.1 (2 ^ 256) 0 ≡ specs.value self + specs.value other }
+    {
+        let (limb0, carry0) = self.0[0].carrying_add(other.0[0], false);
+        let (limb1, carry1) = self.0[1].carrying_add(other.0[1], carry0);
+        let (limb2, carry2) = self.0[2].carrying_add(other.0[2], carry1);
+        let (limb3, carry3) = self.0[3].carrying_add(other.0[3], carry2);
+        (U256([limb0, limb1, limb2, limb3]), carry3)
+    }
+
+    #[inline]
+    #[total]
+    pub fn overflowing_sub(self, other: U256) -> (U256, bool)
+        ensures { specs.value result.0 + specs.value other ≡ specs.value self + cond result.1 (2 ^ 256) 0 }
+    {
+        let (limb0, borrow0) = self.0[0].borrowing_sub(other.0[0], false);
+        let (limb1, borrow1) = self.0[1].borrowing_sub(other.0[1], borrow0);
+        let (limb2, borrow2) = self.0[2].borrowing_sub(other.0[2], borrow1);
+        let (limb3, borrow3) = self.0[3].borrowing_sub(other.0[3], borrow2);
+        (U256([limb0, limb1, limb2, limb3]), borrow3)
+    }
+
+    #[inline]
+    #[total]
+    pub fn add(self, other: U256) -> U256
+        ensures { specs.value result ≡ (specs.value self + specs.value other) % 2 ^ 256 }
+    {
+        let (sum, _) = self.overflowing_add(other);
+        sum
+    }
+
+    #[inline]
+    #[total]
+    pub fn add_u64(self, value: u64) -> U256
+        ensures { specs.value result ≡ (specs.value self + value) % 2 ^ 256 }
+    {
+        let (limb0, carry0) = self.0[0].carrying_add(value, false);
+        let (limb1, carry1) = self.0[1].carrying_add(0, carry0);
+        let (limb2, carry2) = self.0[2].carrying_add(0, carry1);
+        let (limb3, _) = self.0[3].carrying_add(0, carry2);
+        U256([limb0, limb1, limb2, limb3])
+    }
+
+    #[inline]
+    #[total]
+    pub fn sub(self, other: U256) -> U256
+        ensures { specs.value result ≡ (specs.value self + 2 ^ 256 - specs.value other) % 2 ^ 256 }
+    {
+        let (difference, _) = self.overflowing_sub(other);
+        difference
+    }
+
+    #[inline]
+    #[total]
+    pub fn sub_u64(self, value: u64) -> U256
+        ensures { specs.value result ≡ (specs.value self + 2 ^ 256 - value) % 2 ^ 256 }
+    {
+        let (limb0, borrow0) = self.0[0].borrowing_sub(value, false);
+        let (limb1, borrow1) = self.0[1].borrowing_sub(0, borrow0);
+        let (limb2, borrow2) = self.0[2].borrowing_sub(0, borrow1);
+        let (limb3, _) = self.0[3].borrowing_sub(0, borrow2);
+        U256([limb0, limb1, limb2, limb3])
+    }
+
+    #[inline]
+    #[total]
+    pub fn rsub_u64(self, value: u64) -> U256
+        ensures { specs.value result ≡ (value + 2 ^ 256 - specs.value self) % 2 ^ 256 }
+    {
+        let (limb0, borrow0) = value.borrowing_sub(self.0[0], false);
+        let (limb1, borrow1) = 0u64.borrowing_sub(self.0[1], borrow0);
+        let (limb2, borrow2) = 0u64.borrowing_sub(self.0[2], borrow1);
+        let (limb3, _) = 0u64.borrowing_sub(self.0[3], borrow2);
+        U256([limb0, limb1, limb2, limb3])
+    }
+
+    #[inline]
+    #[total]
+    pub fn neg(self) -> U256
+        ensures { specs.value result ≡ (2 ^ 256 - specs.value self) % 2 ^ 256 }
+    {
+        U256::ZERO.sub(self)
+    }
+
+    #[inline]
+    #[total]
+    pub fn mul(self, other: U256) -> U256
+        ensures { specs.value result ≡ (specs.value self * specs.value other) % 2 ^ 256 }
+    {
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = other.0;
+        let (p0, carry) = a0.carrying_mul_add(b0, 0, 0);
+        let (p1, carry) = a0.carrying_mul_add(b1, 0, carry);
+        let (p2, carry) = a0.carrying_mul_add(b2, 0, carry);
+        let (p3, _) = a0.carrying_mul_add(b3, 0, carry);
+        let (p1, carry) = a1.carrying_mul_add(b0, p1, 0);
+        let (p2, carry) = a1.carrying_mul_add(b1, p2, carry);
+        let (p3, _) = a1.carrying_mul_add(b2, p3, carry);
+        let (p2, carry) = a2.carrying_mul_add(b0, p2, 0);
+        let (p3, _) = a2.carrying_mul_add(b1, p3, carry);
+        let (p3, _) = a3.carrying_mul_add(b0, p3, 0);
+        U256([p0, p1, p2, p3])
+    }
+
+    #[inline]
+    #[total]
+    pub fn mul_u64(self, factor: u64) -> (U256, u64)
+        ensures { specs.value result.0 + result.1 * 2 ^ 256 ≡ specs.value self * factor }
+    {
+        let (limb0, carry0) = self.0[0].carrying_mul(factor, 0);
+        let (limb1, carry1) = self.0[1].carrying_mul(factor, carry0);
+        let (limb2, carry2) = self.0[2].carrying_mul(factor, carry1);
+        let (limb3, carry3) = self.0[3].carrying_mul(factor, carry2);
+        (U256([limb0, limb1, limb2, limb3]), carry3)
+    }
+
+    #[inline]
+    #[total]
+    pub fn mul_full(self, other: U256) -> U512
+        ensures { specs.wide result ≡ specs.value self * specs.value other }
+    {
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = other.0;
+        let (p0, carry) = a0.carrying_mul_add(b0, 0, 0);
+        let (p1, carry) = a0.carrying_mul_add(b1, 0, carry);
+        let (p2, carry) = a0.carrying_mul_add(b2, 0, carry);
+        let (p3, p4) = a0.carrying_mul_add(b3, 0, carry);
+        let (p1, carry) = a1.carrying_mul_add(b0, p1, 0);
+        let (p2, carry) = a1.carrying_mul_add(b1, p2, carry);
+        let (p3, carry) = a1.carrying_mul_add(b2, p3, carry);
+        let (p4, p5) = a1.carrying_mul_add(b3, p4, carry);
+        let (p2, carry) = a2.carrying_mul_add(b0, p2, 0);
+        let (p3, carry) = a2.carrying_mul_add(b1, p3, carry);
+        let (p4, carry) = a2.carrying_mul_add(b2, p4, carry);
+        let (p5, p6) = a2.carrying_mul_add(b3, p5, carry);
+        let (p3, carry) = a3.carrying_mul_add(b0, p3, 0);
+        let (p4, carry) = a3.carrying_mul_add(b1, p4, carry);
+        let (p5, carry) = a3.carrying_mul_add(b2, p5, carry);
+        let (p6, p7) = a3.carrying_mul_add(b3, p6, carry);
+        U512([p0, p1, p2, p3, p4, p5, p6, p7])
+    }
+
+    pub fn exp(self, exponent: U256) -> U256 {
+        let bits = exponent.bit_len();
+        let mut result = U256::ONE;
+        let mut power = self;
+        let mut index = 0u32;
+        while index < bits {
+            if exponent.bit(index) {
+                result = result.mul(power);
+            }
+            index += 1;
+            if index < bits {
+                power = power.mul(power);
+            }
+        }
+        result
+    }
+}
