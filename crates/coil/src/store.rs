@@ -257,6 +257,7 @@ struct Written {
     index: Option<IndexUpdate>,
     indexed: Result<(), Error>,
     result: Result<(), Error>,
+    nanos: u64,
 }
 
 struct Background {
@@ -384,12 +385,13 @@ impl WalHandle {
 const COPY_PAGES: usize = 64;
 
 fn write_snapshot(mut snapshot: Snapshot) -> Written {
+    let began = sys::time::monotonic_nanos();
     let result = write_snapshot_inner(&mut snapshot);
     let indexed = match (&result, &mut snapshot.index) {
         (Ok(()), Some(update)) => update.write(),
         _ => Ok(()),
     };
-    Written { staging: snapshot.staging, head: snapshot.head, index: snapshot.index, indexed, result }
+    Written { staging: snapshot.staging, head: snapshot.head, index: snapshot.index, indexed, result, nanos: sys::time::monotonic_nanos() - began }
 }
 
 fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
@@ -3152,6 +3154,8 @@ impl Store {
         }
         self.wal_first = job.keep;
         self.pool.stats.checkpoints += 1;
+        self.pool.stats.background_checkpoints += 1;
+        self.pool.stats.background_checkpoint_nanos += written.nanos;
         Ok(())
     }
 

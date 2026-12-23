@@ -256,6 +256,11 @@ impl Engine {
         }
     }
 
+    pub fn tally_if_free(&self) -> Option<Tally> {
+        let shop = self.shop.try_lock().ok()?;
+        Some(Tally { contracts: self.count.load(Ordering::Relaxed) as usize, used: shop.used, ..shop.tally })
+    }
+
     fn contract(&self, handle: u32) -> Option<&Contract> {
         self.contracts.get((handle as usize).wrapping_sub(1))?.get()
     }
