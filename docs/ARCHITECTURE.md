@@ -3,7 +3,7 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 79 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 80 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).

@@ -829,15 +829,18 @@ fn persist_join(run: &mut CoilRun) {
 
 const PERSIST_NANOS: u64 = 60_000_000_000;
 const PERSIST_PAGES: usize = 65_536;
+const PERSIST_PAGES_BEHIND: usize = 4 * PERSIST_PAGES;
 
 fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
-    let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(4);
+    let saving = run.persist_thread.as_ref().is_some_and(|thread| !thread.is_finished());
+    let (ring_share, pages) = if saving { (2, PERSIST_PAGES_BEHIND) } else { (4, PERSIST_PAGES) };
+    let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(ring_share);
     number - run.last_persist >= run.persist_every
         && (single
             || run.last_persist == 0
-            || now_ns() - run.persisted_at >= PERSIST_NANOS
+            || (!saving && now_ns() - run.persisted_at >= PERSIST_NANOS)
             || undone_by >= run.store.undo_ring() as u64
-            || run.roots.unsaved_pages() >= PERSIST_PAGES)
+            || run.roots.unsaved_pages() >= pages)
 }
 
 fn coil_persist(run: &mut CoilRun, background: bool) {
