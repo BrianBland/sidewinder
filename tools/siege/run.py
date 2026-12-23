@@ -468,25 +468,31 @@ def invented_beyond_undo(siege):
     expect(siege.exit_of(child, log, 10) == 1, "the node did not stop with an error")
 
 
-def blocks_after_the_last_save(log):
-    count = 0
-    for line in open(log, errors="replace").read().splitlines():
-        if line.startswith("I\tpersist_done"):
-            count = 0
-        elif line.startswith("E\t") and line.endswith("\tok"):
-            count += 1
-    return count
+def unsaved_tail(file, size, protected):
+    at = 16
+    tail = 0
+    while at < size:
+        file.seek(at)
+        header = file.read(40)
+        if len(header) < 40 or header[:4] != b"CWAL":
+            return 0
+        block = int.from_bytes(header[32:40], "little")
+        tail = size - at if header[4] == 1 and block > protected else 0
+        body = int.from_bytes(header[8:12], "little")
+        at += (32 + body + 7) & ~7
+    return tail
 
 
-def tear(siege, dice):
+def tear(siege, dice, protected):
     segments = sorted(name for name in os.listdir(siege.path("data")) if name.startswith("live.wal."))
     path = os.path.join(siege.path("data"), segments[-1])
     size = os.path.getsize(path)
-    kind = dice.choice(["cut", "garbage", "flip", "zero", "longer"])
     with open(path, "r+b") as file:
-        reach = min(size - 16, dice.randrange(1, 400))
-        if reach <= 0:
+        tail = unsaved_tail(file, size, protected)
+        if not tail:
             return "nothing"
+        kind = dice.choice(["cut", "garbage", "flip", "zero", "longer"])
+        reach = min(tail, dice.randrange(1, 400))
         if kind == "cut":
             file.truncate(size - reach)
         elif kind == "longer":
@@ -572,8 +578,10 @@ def killed(siege, torn):
         saved = re.findall(r"^I\tpersist_done\tblock=(\d+)", text, re.M)
         last = max([head] + [int(block) for block in saved])
         lives += 1
-        if torn and blocks_after_the_last_save(log) > 2:
-            tears += tear(siege, dice) != "nothing"
+        if torn:
+            begun = re.findall(r"^I\tpersist_begin\tblock=(\d+)", text, re.M)
+            protected = max([last] + [int(block) for block in begun])
+            tears += tear(siege, dice, protected) != "nothing"
         if last >= KILLED - 200:
             break
     child, log = siege.node(enodes)
