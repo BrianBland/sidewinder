@@ -4,7 +4,7 @@ rattle_library(
     name = "evm",
     const_eval = True,
     crate_features = ["rattle"],
-    deps = ["@rattle//library/std", "//crates/keyed", "//crates/u256", "//crates/keccak"],
+    deps = ["@rattle//library/std", "//crates/gas", "//crates/keyed", "//crates/u256", "//crates/keccak"],
 )
 
 rattle_test(

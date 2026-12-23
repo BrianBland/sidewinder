@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub memory : ℕ → ℕ
+memory words = 3 * words + words * words / 512
+
+abbrev pub rounded : ℕ → ℕ → Type 0
+rounded bytes words =
+    bytes ≤ 32 * words × 32 * words < bytes + 32

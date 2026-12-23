@@ -265,7 +265,7 @@ macro_rules! place {
 fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<u64> {
     let current = (memory.len() - base) as u64;
     let new_words = (end + 31) / 32;
-    let cost = memory_cost(new_words) - memory_cost(current / 32);
+    let cost = (memory_cost(new_words) - memory_cost(current / 32)) as u64;
     if gas < cost {
         return None;
     }

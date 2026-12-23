@@ -25,6 +25,7 @@ fastlz
 follow
 forge
 front
+gas
 genesis
 gossipsub
 hex

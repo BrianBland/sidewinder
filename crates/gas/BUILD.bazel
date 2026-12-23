@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "gas",
+    deps = ["@rattle//library/std", "//crates/u256"],
+)
+
+rattle_test(
+    name = "gas_test",
+    size = "small",
+    crate = ":gas",
+)

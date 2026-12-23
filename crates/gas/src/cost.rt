@@ -1,7 +1,15 @@
+#![dialect(Rust)]
+
 use u256::U256;
 
-use crate::journal::SstoreState;
-use crate::types::Spec;
+use crate::Spec;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SstoreState {
+    pub original: U256,
+    pub present: U256,
+    pub cold: bool,
+}
 
 pub const WARM_ACCESS: u64 = 100;
 pub const COLD_ACCOUNT_ACCESS: u64 = 2600;
@@ -29,12 +37,22 @@ pub const AUTH_EMPTY_ACCOUNT: u64 = 25000;
 pub const AUTH_BASE: u64 = 12500;
 pub const MEMORY_LIMIT: u64 = 0x1_0000_0000;
 
-pub fn memory_cost(words: u64) -> u64 {
-    words * 3 + words * words / 512
+#[inline(always)]
+#[total]
+pub fn memory_cost(words: u64) -> u128
+    ensures { result ≡ specs.memory words }
+{
+    let count = words as u128;
+    count * 3 + count * count / 512
 }
 
-pub fn word_count(len: u64) -> u64 {
-    (len + 31) / 32
+#[inline(always)]
+#[total]
+pub fn word_count(len: u64) -> u64
+    ensures { specs.rounded len result }
+    ensures { result ≡ (len + 31) / 32 }
+{
+    (((len as u128) + 31) / 32) as u64
 }
 
 #[inline(always)]

@@ -12,7 +12,7 @@ mod desk;
 ))))]
 mod exec;
 mod flight;
-mod gas;
+use gas;
 mod host;
 mod index;
 mod interpreter;

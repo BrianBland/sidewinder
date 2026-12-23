@@ -212,12 +212,7 @@ pub struct Checkpoint {
     pub logs_len: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SstoreState {
-    pub original: U256,
-    pub present: U256,
-    pub cold: bool,
-}
+pub use gas::SstoreState;
 
 enum Undo {
     AccountWarmed { account: u32 },
