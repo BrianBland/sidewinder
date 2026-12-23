@@ -18,6 +18,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
 - Executes a block's transactions speculatively on several cores and commits them in order.
 - Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
+- Metrics for Prometheus (`--metrics`): [docs/METRICS.md](docs/METRICS.md).
 - JSON-RPC while following or syncing (`--rpc-listen`) and in Engine API mode: the usual `eth_*` reads, `eth_call`, logs, receipts and fee history over a window of recent blocks, state at the head only. [docs/RPC.md](docs/RPC.md)
 
 ## Evidence
@@ -30,7 +31,8 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Sync from genesis with every state root and receipts root checked | more than 4 million blocks of Base mainnet and 7.4 million of Base Sepolia, both still running | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
-| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 32 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
+| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 33 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
+| Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 34 cases | `python3 -I tools/siege/run.py` |
 | Unit tests: official vectors and vectors made by generators kept beside each crate | 79 crates | `python3 -I tools/rustc_check.py` |
 | Memory-safety proofs | 72 of 79 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 
@@ -61,7 +63,8 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 - Packed binaries (Linux with glibc; x86-64-v3, x86-64-v4, and v4 with IFMA and VBMI) are built by a workflow when a version tag is pushed, and published as pre-releases with checksums, not signatures.
 - JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
-- Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
+- Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
+- A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).
 - The JIT keeps nothing between runs.
 - Nobody has run a sync from genesis to the tip of either network.
 - Starting from a snapshot needs an import from another node's database. Only the genesis path starts from nothing.

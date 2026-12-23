@@ -10,7 +10,7 @@ What works, what does not and what is next, on 22 December 2026. Change a line h
 - It has done this since 19 December 2026, for more than 1.3 million blocks. It stopped twice on 20 December at a block it could not reproduce. The cause was one bug in the store, fixed in `9572774`, and the state was synced again from the snapshot.
 - State is persisted as the node runs and a restart resumes from it, also after a kill.
 - With `--l1` it reads L1 blocks and blobs, derives the chain from the batches, and tracks the safe and finalized heads. It follows sequencer and L1 reorgs and builds from L1 when gossip stops. The heads agreed with a reference node at the tip. Blocks unwound and rebuilt from L1 came out with the same hashes. Six kills during rewinds and rebuilds each resumed on the right chain.
-
+- A wrong block is refused, its sender banned, and the node goes on. An invented chain is left again when a signed block, L1 or a vote of peers contradicts it. Kills, power cuts, failed writes and full disks cost at most the blocks since the last save ([FAULTS.md](FAULTS.md)).
 - With `--metrics` it serves its numbers to Prometheus ([METRICS.md](METRICS.md)).
 
 Details: [NODE.md](NODE.md).
@@ -61,14 +61,16 @@ Details: [NET.md](NET.md).
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
 - 72 of 79 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
-- 32 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+- `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks: 34 cases, all passing, with and without RPC clients asking all the time.
+- 33 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 
 ### The node
 - JSON-RPC has no `eth_getProof`, no historical state and no websockets. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
-- Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
+- Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
+- A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is still executed and checked.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
 - A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has not run on GitHub yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
