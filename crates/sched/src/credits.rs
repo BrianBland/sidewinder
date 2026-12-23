@@ -84,8 +84,9 @@ impl Credits {
         let chunk = &mut self.chunks[position];
         let bit = 1u64 << (tx % SPAN);
         let index = (tx % SPAN) as usize;
-        let fresh = (chunk.present & bit) == 0;
-        if !fresh {
+        let present = (chunk.present & bit) != 0;
+        let changed = !present || chunk.values[index] != value;
+        if present {
             chunk.sum = chunk.sum.sub(chunk.values[index]);
         }
         chunk.present |= bit;
@@ -97,7 +98,7 @@ impl Credits {
         chunk.rounds[index] = round;
         chunk.values[index] = value;
         chunk.sum = chunk.sum.add(value);
-        fresh
+        changed
     }
 
     fn promote(&mut self) {
@@ -115,31 +116,31 @@ impl Credits {
         if self.promoted {
             return self.place(tx, round, value, false);
         }
-        let fresh = self.small.put(tx, round, value);
+        let changed = self.small.put(tx, round, value);
         if self.small.len() > PROMOTE_AT {
             self.promote();
         }
-        fresh
+        changed
     }
 
-    pub fn mark(&mut self, tx: u32) {
+    pub fn mark(&mut self, tx: u32) -> bool {
         if !self.promoted {
-            self.small.mark(tx);
-            return;
+            return self.small.mark(tx);
         }
         if let Ok(position) = self.find(tx - tx % SPAN) {
             let chunk = &mut self.chunks[position];
             let bit = 1u64 << (tx % SPAN);
             if (chunk.present & bit) != 0 {
                 chunk.estimate |= bit;
+                return true;
             }
         }
+        false
     }
 
-    pub fn sweep(&mut self, tx: u32, round: u32) {
+    pub fn sweep(&mut self, tx: u32, round: u32) -> bool {
         if !self.promoted {
-            self.small.sweep(tx, round);
-            return;
+            return self.small.sweep(tx, round);
         }
         if let Ok(position) = self.find(tx - tx % SPAN) {
             let chunk = &mut self.chunks[position];
@@ -150,8 +151,10 @@ impl Credits {
                 chunk.values[index] = U256::ZERO;
                 chunk.present &= !bit;
                 chunk.estimate &= !bit;
+                return true;
             }
         }
+        false
     }
 
     pub fn range(&self, from: u32, to: u32) -> Credited {

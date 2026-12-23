@@ -216,12 +216,16 @@ pub fn capture_writes<D: Database>(
             Some(_) => true,
             None => false,
         };
-        if changed || cleared || storage.len() != 0 {
+        if changed || storage.len() != 0 || (cleared && !stays_absent(account)) {
             writes.push(AccountWrite { address: account.address, balance, nonce, code, cleared, storage });
         }
         index += 1;
     }
     writes
+}
+
+fn stays_absent(account: &evm::Account) -> bool {
+    account.db_info.is_none() && !account.exists
 }
 
 pub struct Changes {
@@ -257,7 +261,7 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
             }
         }
         let cleared = trailed.renewed && account.storage_cleared;
-        if cleared || balance.is_some() || nonce.is_some() || code.is_some() || !storage.is_empty() {
+        if balance.is_some() || nonce.is_some() || code.is_some() || !storage.is_empty() || (cleared && !stays_absent(account)) {
             changes.writes.push(AccountWrite { address: account.address, balance, nonce, code, cleared, storage });
         }
     }

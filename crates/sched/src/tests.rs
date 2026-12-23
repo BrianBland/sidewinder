@@ -1391,7 +1391,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let mut locations: Vec<crate::Location> = Vec::new();
     let delta = executor::SlotDelta { address: pool, key, delta: U256::from_u64(5) };
     let _ = memory.record(2, 0, &[], &[], &[], &[delta], &mut locations);
-    memory.mark(2, locations.as_slice());
+    let _ = memory.mark(2, locations.as_slice());
     let guard = executor::SlotGuard {
         address: pool,
         key,
@@ -1437,7 +1437,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
         storage: vec![executor::SlotWrite { key, value: U256::from_u64(70), start: None, from_base: false }],
     };
     let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
-    memory.mark(1, absolute.as_slice());
+    let _ = memory.mark(1, absolute.as_slice());
     let blocked_guard = match memory.check(&state, &empty, &guards, 4, false) {
         crate::shared::Check::Blocked(blocker, _) => blocker,
         _ => 0,
@@ -1447,7 +1447,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let mut cleared: Vec<crate::Location> = Vec::new();
     let clear = executor::AccountWrite { address: pool, balance: None, nonce: Some(1), code: None, cleared: true, storage: Vec::new() };
     let _ = wiped.record(1, 0, &[clear], &[], &[], &[delta], &mut cleared);
-    wiped.mark(1, cleared.as_slice());
+    let _ = wiped.mark(1, cleared.as_slice());
     let blocked_by_clear = match wiped.check(&state, &empty, &guards, 4, false) {
         crate::shared::Check::Blocked(blocker, _) => blocker,
         _ => 0,
@@ -1461,7 +1461,7 @@ fn a_slot_that_grows_by_the_same_step_from_any_start_is_foretold() {
     let read = |runs: &[(u32, u64, u64)], tx: u32| {
         let mut shard = crate::memory::SlotShard::new();
         for (round, (tx, start, value)) in runs.iter().enumerate() {
-            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)), from_base: false });
+            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)), from_base: false }, &crate::Cast::new(Vec::new()));
             shard.mark(*tx, &[0x51; 20], &U256::ONE);
         }
         let view = shard.slot(&[0x51; 20], &U256::ONE, tx, 0, &crate::Cast::new(Vec::new()), None);
@@ -2902,8 +2902,9 @@ fn chunked_credits_answer_ranges_like_a_sorted_ledger() {
                 }
             }
             1 => {
-                credits.sweep(tx, round);
-                if model.get(&tx).map(|entry| entry.0 != round).unwrap_or(false) {
+                let stale = model.get(&tx).is_some_and(|entry| entry.0 != round);
+                assert!(credits.sweep(tx, round) == stale);
+                if stale {
                     model.remove(&tx);
                 }
             }
@@ -2928,8 +2929,8 @@ fn chunked_credits_answer_ranges_like_a_sorted_ledger() {
             }
             _ => {
                 let value = U256::from_u64(next(1 << 40)).shl_bits(next(200) as u32);
-                let fresh = credits.put(tx, round, value);
-                assert!(fresh == !model.contains_key(&tx));
+                let changed = credits.put(tx, round, value);
+                assert!(changed == !model.get(&tx).is_some_and(|entry| entry.1 == value));
                 model.insert(tx, (round, value, false));
             }
         }
@@ -3253,9 +3254,9 @@ fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
     assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 0 });
     scheduler.rest();
     assert_eq!(scheduler.next_task(), Task::Wait);
-    assert_eq!(scheduler.finish_execution(1, 0, true), Task::Wait);
+    assert_eq!(scheduler.finish_execution(1, 0, false, &[]), Task::Wait);
     assert_eq!(scheduler.claim(0, true), Some(1));
-    scheduler.land(0, true);
+    scheduler.land(0, &[1]);
     scheduler.withdraw();
     assert_eq!(scheduler.next_task(), Task::Wait);
     scheduler.resume_after(None);
@@ -3267,16 +3268,36 @@ fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
     scheduler.resume_after(None);
     assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 1 });
     assert_eq!(scheduler.next_task(), Task::Execute { tx: 2, incarnation: 0 });
-    assert_eq!(scheduler.finish_execution(1, 1, false), Task::Validate { tx: 1, incarnation: 1 });
-    assert_eq!(scheduler.finish_validation(1, false), Task::Wait);
-    assert_eq!(scheduler.finish_execution(2, 0, false), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
-    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
+    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Wait);
     scheduler.rest();
     assert_eq!(scheduler.next_task(), Task::Wait);
     scheduler.resume_after(Some(1));
     assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
     assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
+    assert_eq!(scheduler.finish_execution(1, 1, false, &[]), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Done);
+}
+
+#[test]
+fn a_run_is_checked_again_only_when_something_it_read_has_changed() {
+    use crate::Task;
+    let mut scheduler = crate::Scheduler::new(4);
+    for tx in 0..4 {
+        assert_eq!(scheduler.next_task(), Task::Execute { tx, incarnation: 0 });
+    }
+    assert_eq!(scheduler.finish_execution(3, 0, false, &[]), Task::Wait);
+    assert_eq!(scheduler.finish_execution(1, 0, true, &[]), Task::Validate { tx: 1, incarnation: 0 });
+    assert_eq!(scheduler.finish_validation(1, false), Task::Wait);
+    assert_eq!(scheduler.finish_execution(0, 0, false, &[2, 3]), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 3, incarnation: 0 });
+    scheduler.doubt(3);
+    assert_eq!(scheduler.finish_validation(3, false), Task::Wait);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 3, incarnation: 0 });
+    assert!(scheduler.try_validation_abort(3, 0));
+    assert_eq!(scheduler.finish_validation(3, true), Task::Execute { tx: 3, incarnation: 1 });
+    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Validate { tx: 2, incarnation: 0 });
+    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
+    assert_eq!(scheduler.finish_execution(3, 1, false, &[]), Task::Wait);
     assert_eq!(scheduler.next_task(), Task::Done);
 }
 

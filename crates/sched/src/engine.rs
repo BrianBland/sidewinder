@@ -18,6 +18,7 @@ use executor::Speculation;
 use crate::cast::purpose_of;
 use crate::cast::Cast;
 use crate::climbers::Climbers;
+use crate::ledger::Ledger;
 use crate::memory::Location;
 use crate::scheduler::Scheduler;
 use crate::scheduler::Task;
@@ -109,6 +110,7 @@ pub(crate) struct Shared<'a, S, L> {
 
 pub(crate) struct Board {
     memory: Memory,
+    ledger: Ledger,
     kept: Vec<u32>,
     busy: u32,
     scheduler: Mutex<Scheduler>,
@@ -230,8 +232,9 @@ fn execute<'a, S: StateReader, L: Lanes>(
     let cap = if patience == u32::MAX { 0 } else { patience.min(MAX_MISS_ROUNDS) };
     let waits = shared.base.waits();
     let mut rounds: u32 = 0;
-    let mut early_fresh = false;
+    let mut touched: Vec<u64> = Vec::new();
     loop {
+        let since = shared.board.ledger.length();
         lane.begin();
         view.begin(version);
         view.wait.patience = if rounds >= cap {
@@ -287,7 +290,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             if orphaned(shared, tx, incarnation) {
                 return (Task::Wait, view);
             }
-            let fresh = shared.board.memory.record(
+            touched.extend(shared.board.memory.record(
                 version,
                 round,
                 speculation.writes.as_slice(),
@@ -295,12 +298,11 @@ fn execute<'a, S: StateReader, L: Lanes>(
                 &[],
                 speculation.deltas.as_slice(),
                 &mut locations,
-            );
-            doubt(&shared.board.memory, version, locations.as_slice(), &speculation.sender);
-            shared.board.memory.sweep(version, round, slot.locations.as_slice());
+            ));
+            let _ = doubt(&shared.board.memory, version, locations.as_slice(), &speculation.sender);
+            shared.board.memory.sweep(version, round, slot.locations.as_slice(), &mut touched);
             slot.locations = locations;
             drop(slot);
-            early_fresh |= fresh;
             view.settle_wanted();
             rounds += 1;
             let _ = shared.board.rounds.fetch_add(1, Ordering::Relaxed);
@@ -308,12 +310,13 @@ fn execute<'a, S: StateReader, L: Lanes>(
         }
         let tainted = lane.tainted() || view.missing != 0;
         let credits = credits_of(&speculation);
+        let reads = shared.board.memory.reads_of(&speculation.reads, speculation.guards.as_slice());
         let mut locations: Vec<Location> = Vec::new();
         let mut slot = locked(&shared.board.slots[tx as usize]);
         if orphaned(shared, tx, incarnation) {
             return (Task::Wait, view);
         }
-        let wrote_new_location = shared.board.memory.record(
+        touched.extend(shared.board.memory.record(
             version,
             incarnation,
             speculation.writes.as_slice(),
@@ -321,8 +324,8 @@ fn execute<'a, S: StateReader, L: Lanes>(
             credits.as_slice(),
             speculation.deltas.as_slice(),
             &mut locations,
-        );
-        shared.board.memory.sweep(version, incarnation, slot.locations.as_slice());
+        ));
+        shared.board.memory.sweep(version, incarnation, slot.locations.as_slice(), &mut touched);
         shared.board.memory.ran(version);
         slot.locations = locations;
         slot.sender = speculation.sender;
@@ -330,9 +333,11 @@ fn execute<'a, S: StateReader, L: Lanes>(
         slot.same_base = !tainted;
         slot.nanos = spent;
         slot.speculation = Some(speculation);
+        let mut readers: Vec<u32> = Vec::new();
+        let overtaken = shared.board.ledger.finish(tx, since, &reads, &touched, &mut readers);
         let next = {
             let mut scheduler = locked(&shared.board.scheduler);
-            scheduler.finish_execution(tx, incarnation, wrote_new_location || early_fresh)
+            scheduler.finish_execution(tx, incarnation, overtaken, &readers)
         };
         let _ = shared.board.landed.fetch_add(1, Ordering::Release);
         shared.base.executed();
@@ -390,6 +395,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>
         (conflict, _) => conflict,
     };
     let mut aborted = false;
+    let mut readers: Vec<u32> = Vec::new();
     match conflict {
         Some(conflict) => {
             aborted = {
@@ -397,7 +403,8 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>
                 scheduler.try_validation_abort(tx, incarnation)
             };
             if aborted {
-                doubt(&shared.board.memory, version, slot.locations.as_slice(), &slot.sender);
+                let touched = doubt(&shared.board.memory, version, slot.locations.as_slice(), &slot.sender);
+                shared.board.ledger.note(tx, &touched, &mut readers);
                 let _ = shared.board.aborts.fetch_add(1, Ordering::Relaxed);
                 let mut conflicts = locked(&shared.board.conflicts);
                 conflicts.push(conflict);
@@ -407,6 +414,7 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>
     }
     let next = {
         let mut scheduler = locked(&shared.board.scheduler);
+        scheduler.doubt_all(&readers);
         scheduler.finish_validation(tx, aborted)
     };
     shared.board.rouse();
@@ -626,10 +634,10 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     (speculations, report)
 }
 
-fn doubt(memory: &Memory, version: u32, locations: &[Location], sender: &Option<Address>) {
+fn doubt(memory: &Memory, version: u32, locations: &[Location], sender: &Option<Address>) -> Vec<u64> {
     let settled = sender.map(Location::Nonce);
     let doubtful: Vec<Location> = locations.iter().copied().filter(|location| Some(*location) != settled).collect();
-    memory.mark(version, doubtful.as_slice());
+    memory.mark(version, doubtful.as_slice())
 }
 
 fn foretell(memory: &Memory, slots: &[Mutex<TxSlot>], earlier: u32, sender: Address, next: Option<u64>) -> bool {
@@ -665,6 +673,7 @@ impl Board {
         let mut ignored: Vec<Location> = Vec::new();
         let _ = memory.record(0, 0, overlay, overlay_codes, &[], &[], &mut ignored);
         let mut scheduler = Scheduler::new(count as u32);
+        let ledger = Ledger::new(count);
         let mut known = known.into_iter();
         let mut slots: Vec<Mutex<TxSlot>> = Vec::with_capacity(count);
         let mut previous: Vec<Option<u32>> = Vec::with_capacity(count);
@@ -704,6 +713,7 @@ impl Board {
                     &mut slot.locations,
                 );
                 memory.ran(index as u32 + 1);
+                ledger.finish(index as u32, 0, &memory.reads_of(&speculation.reads, speculation.guards.as_slice()), &[], &mut Vec::new());
                 slot.sender = speculation.sender;
                 slot.speculation = Some(speculation);
                 scheduler.preset_executed(index as u32);
@@ -718,6 +728,7 @@ impl Board {
         }
         Board {
             memory,
+            ledger,
             kept,
             busy,
             scheduler: Mutex::new(scheduler),
@@ -906,7 +917,8 @@ impl Board {
             let mut slot = locked(&self.slots[tx as usize]);
             slot.speculation = None;
             if !alone {
-                doubt(&self.memory, version, slot.locations.as_slice(), &slot.sender);
+                let touched = doubt(&self.memory, version, slot.locations.as_slice(), &slot.sender);
+                self.touch(tx, &touched);
             }
             (slot.sender, std::mem::replace(&mut slot.locations, Vec::new()))
         };
@@ -925,44 +937,55 @@ impl Board {
             if settler.holds_same_base(&speculation) {
                 cursor.work = sys::time::monotonic_nanos() - began;
                 let credits = credits_of(&speculation);
-                let fresh = self.memory.record(version, incarnation, speculation.writes.as_slice(), speculation.codes.as_slice(), credits.as_slice(), speculation.deltas.as_slice(), &mut locations);
-                self.memory.sweep(version, incarnation, before.as_slice());
-                self.land(tx, fresh, locations);
+                let mut touched = self.memory.record(version, incarnation, speculation.writes.as_slice(), speculation.codes.as_slice(), credits.as_slice(), speculation.deltas.as_slice(), &mut locations);
+                self.memory.sweep(version, incarnation, before.as_slice(), &mut touched);
+                self.land(tx, &touched, locations);
                 self.rouse();
                 settler.apply_same_base(speculation);
                 return Some(true);
             }
         }
+        let mut touched: Vec<u64> = Vec::new();
         if alone {
-            self.memory.sweep(version, incarnation, before.as_slice());
+            self.memory.sweep(version, incarnation, before.as_slice(), &mut touched);
         }
         let began = sys::time::monotonic_nanos();
         let changes = settler.perform(tx, sender.as_ref());
         cursor.work = sys::time::monotonic_nanos() - began;
         let Some(changes) = changes else {
             cursor.stuck = true;
-            self.memory.sweep(version, incarnation, before.as_slice());
-            self.land(tx, false, locations);
+            self.memory.sweep(version, incarnation, before.as_slice(), &mut touched);
+            self.land(tx, &touched, locations);
             locked(&self.scheduler).halt();
             self.wake.notify_all();
             return Some(false);
         };
         if alone {
-            self.land(tx, false, locations);
+            self.land(tx, &touched, locations);
             cursor.owed.push((tx, incarnation, changes));
             return Some(true);
         }
-        let fresh = self.memory.record(version, incarnation, changes.writes.as_slice(), changes.codes.as_slice(), changes.credits.as_slice(), &[], &mut locations);
-        self.memory.sweep(version, incarnation, before.as_slice());
-        self.land(tx, fresh, locations);
+        touched.extend(self.memory.record(version, incarnation, changes.writes.as_slice(), changes.codes.as_slice(), changes.credits.as_slice(), &[], &mut locations));
+        self.memory.sweep(version, incarnation, before.as_slice(), &mut touched);
+        self.land(tx, &touched, locations);
         self.rouse();
         Some(true)
     }
 
-    fn land(&self, tx: u32, fresh: bool, locations: Vec<Location>) {
+    fn touch(&self, tx: u32, touched: &[u64]) {
+        let mut readers: Vec<u32> = Vec::new();
+        self.ledger.note(tx, touched, &mut readers);
+        if readers.len() != 0 {
+            locked(&self.scheduler).doubt_all(&readers);
+        }
+    }
+
+    fn land(&self, tx: u32, touched: &[u64], locations: Vec<Location>) {
         self.memory.ran(tx + 1);
         locked(&self.slots[tx as usize]).locations = locations;
-        locked(&self.scheduler).land(tx, fresh);
+        let mut readers: Vec<u32> = Vec::new();
+        self.ledger.note(tx, touched, &mut readers);
+        locked(&self.scheduler).land(tx, &readers);
         self.led.fetch_add(1, Ordering::Relaxed);
     }
 

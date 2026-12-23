@@ -189,27 +189,27 @@ impl AccountShard {
         Some(view)
     }
 
-    pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>) -> bool {
-        let mut fresh = false;
+    pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>, changed: &mut dyn FnMut(Location)) {
         let address = write.address;
         let cell = self.accounts.entry(address).or_insert_with(new_cell);
+        let mut place = |location: Location, fresh: bool| {
+            locations.push(location);
+            if fresh {
+                changed(location);
+            }
+        };
         if let Some(balance) = write.balance {
-            fresh |= cell.balance.put(tx, round, balance);
-            locations.push(Location::Balance(address));
+            place(Location::Balance(address), cell.balance.put(tx, round, balance));
         }
         if let Some(nonce) = write.nonce {
-            fresh |= cell.nonce.put(tx, round, U256::from_u64(nonce));
-            locations.push(Location::Nonce(address));
+            place(Location::Nonce(address), cell.nonce.put(tx, round, U256::from_u64(nonce)));
         }
         if let Some(code) = &write.code {
-            fresh |= cell.code.put(tx, round, U256::from_be_bytes(code));
-            locations.push(Location::Code(address));
+            place(Location::Code(address), cell.code.put(tx, round, U256::from_be_bytes(code)));
         }
         if write.cleared {
-            fresh |= cell.cleared.put(tx, round, U256::ZERO);
-            locations.push(Location::Cleared(address));
+            place(Location::Cleared(address), cell.cleared.put(tx, round, U256::ZERO));
         }
-        fresh
     }
 
     pub fn credit(&mut self, tx: u32, round: u32, address: &Address, amount: U256, locations: &mut Vec<Location>) -> bool {
@@ -228,28 +228,18 @@ impl AccountShard {
         }
     }
 
-    pub fn mark(&mut self, tx: u32, location: &Location) {
+    pub fn mark(&mut self, tx: u32, location: &Location) -> bool {
         if let Location::Credit(address) = location {
-            if let Some(cell) = self.accounts.get_mut(address) {
-                cell.credit.mark(tx);
-            }
-            return;
+            return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.mark(tx));
         }
-        if let Some(versions) = self.versions(location) {
-            versions.mark(tx);
-        }
+        self.versions(location).is_some_and(|versions| versions.mark(tx))
     }
 
-    pub fn sweep(&mut self, tx: u32, round: u32, location: &Location) {
+    pub fn sweep(&mut self, tx: u32, round: u32, location: &Location) -> bool {
         if let Location::Credit(address) = location {
-            if let Some(cell) = self.accounts.get_mut(address) {
-                cell.credit.sweep(tx, round);
-            }
-            return;
+            return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.sweep(tx, round));
         }
-        if let Some(versions) = self.versions(location) {
-            versions.sweep(tx, round);
-        }
+        self.versions(location).is_some_and(|versions| versions.sweep(tx, round))
     }
 }
 
@@ -311,8 +301,8 @@ impl SlotShard {
         }
     }
 
-    pub fn put(&mut self, tx: u32, round: u32, address: &Address, slot: &SlotWrite) -> Landed {
-        self.slots.entry((*address, slot.key.0)).or_insert_with(Versions::new).put_from(tx, round, slot.start, slot.value)
+    pub fn put(&mut self, tx: u32, round: u32, address: &Address, slot: &SlotWrite, cast: &Cast) -> Landed {
+        self.slots.entry((*address, slot.key.0)).or_insert_with(Versions::new).put_from(tx, round, slot.start, slot.value, cast)
     }
 
     pub fn expect(&mut self, climber: &Climber) {
@@ -331,16 +321,12 @@ impl SlotShard {
         self.slots.entry((delta.address, delta.key.0)).or_insert_with(Versions::new).put_delta(tx, round, delta.delta)
     }
 
-    pub fn mark(&mut self, tx: u32, address: &Address, key: &U256) {
-        if let Some(versions) = self.slots.get_mut(&(*address, key.0)) {
-            versions.mark(tx);
-        }
+    pub fn mark(&mut self, tx: u32, address: &Address, key: &U256) -> bool {
+        self.slots.get_mut(&(*address, key.0)).is_some_and(|versions| versions.mark(tx))
     }
 
-    pub fn sweep(&mut self, tx: u32, round: u32, address: &Address, key: &U256) {
-        if let Some(versions) = self.slots.get_mut(&(*address, key.0)) {
-            versions.sweep(tx, round);
-        }
+    pub fn sweep(&mut self, tx: u32, round: u32, address: &Address, key: &U256) -> bool {
+        self.slots.get_mut(&(*address, key.0)).is_some_and(|versions| versions.sweep(tx, round))
     }
 }
 

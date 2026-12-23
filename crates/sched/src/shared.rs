@@ -32,6 +32,7 @@ use executor::SlotGuard;
 use u256::slot::whole;
 use u256::U256;
 
+use crate::ledger::Reads;
 use crate::memory::compose;
 use crate::memory::location_address;
 use crate::memory::Location;
@@ -52,6 +53,10 @@ const WRITTEN_WORDS: usize = 1024;
 
 fn slot_shard_of(hash: u64) -> usize {
     (hash >> 32) as usize % SLOT_SHARD_COUNT
+}
+
+fn field_key(hash: u64, field: u8) -> u64 {
+    hash ^ (field as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,7 +173,7 @@ impl Memory {
 
     pub fn expect(&self, climbers: &Climbers) {
         for climber in climbers.slots() {
-            self.slot_shard(&climber.address, &climber.key).expect(climber);
+            self.slot_shard(self.slot_key(&climber.address, &climber.key)).expect(climber);
         }
     }
 
@@ -199,7 +204,11 @@ impl Memory {
     }
 
     fn slot_view(&self, address: &Address, key: &U256, tx: u32) -> SlotView {
-        let cleared = if self.cleared.load(Ordering::Acquire) == 0 { None } else { shared(&self.accounts[shard_of(address)]).cleared(address, tx) };
+        let cleared = if self.cleared.load(Ordering::Acquire) == 0 || !self.written.has(self.clear_key(address)) {
+            None
+        } else {
+            shared(&self.accounts[shard_of(address)]).cleared(address, tx)
+        };
         let hash = self.hashes.hash_one((address, &key.0));
         if !self.written.has(hash) {
             return empty_slot(cleared);
@@ -207,8 +216,43 @@ impl Memory {
         shared(&self.slots[slot_shard_of(hash)]).slot(address, key, tx, self.settled.load(Ordering::Acquire), &self.cast, cleared)
     }
 
-    fn slot_shard(&self, address: &Address, key: &U256) -> RwLockWriteGuard<'_, SlotShard> {
-        let hash = self.hashes.hash_one((address, &key.0));
+    fn slot_key(&self, address: &Address, key: &U256) -> u64 {
+        self.hashes.hash_one((address, &key.0))
+    }
+
+    fn key_of(&self, location: &Location) -> u64 {
+        match location {
+            Location::Slot(address, key) => self.slot_key(address, key),
+            Location::Balance(address) | Location::Credit(address) => field_key(self.hashes.hash_one(address), FIELD_BALANCE),
+            Location::Nonce(address) => field_key(self.hashes.hash_one(address), FIELD_NONCE),
+            Location::Code(address) => field_key(self.hashes.hash_one(address), FIELD_CODE),
+            Location::Cleared(address) => self.clear_key(address),
+        }
+    }
+
+    fn clear_key(&self, address: &Address) -> u64 {
+        field_key(self.hashes.hash_one(address), FIELD_LIVE)
+    }
+
+    pub fn reads_of(&self, reads: &ReadSet, guards: &[SlotGuard]) -> Reads {
+        let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len() + guards.len() + 3 * reads.accounts.len());
+        for read in reads.accounts.iter() {
+            let fields = estimated(read.fields);
+            let hash = self.hashes.hash_one(&read.address);
+            keys.extend([FIELD_BALANCE, FIELD_NONCE, FIELD_CODE].iter().filter(|field| (fields & **field) != 0).map(|field| field_key(hash, *field)));
+        }
+        let mut last: Option<Address> = None;
+        for (address, key) in reads.storage.iter().map(|read| (&read.address, &read.slot)).chain(guards.iter().map(|guard| (&guard.address, &guard.key))) {
+            if last != Some(*address) {
+                last = Some(*address);
+                keys.push(self.clear_key(address));
+            }
+            keys.push(self.slot_key(address, key));
+        }
+        Reads::of(&keys)
+    }
+
+    fn slot_shard(&self, hash: u64) -> RwLockWriteGuard<'_, SlotShard> {
         self.written.set(hash);
         exclusive(&self.slots[slot_shard_of(hash)])
     }
@@ -318,8 +362,8 @@ impl Memory {
         credits: &[(Address, U256)],
         deltas: &[SlotDelta],
         locations: &mut Vec<Location>,
-    ) -> bool {
-        let mut fresh = false;
+    ) -> Vec<u64> {
+        let mut changed: Vec<u64> = Vec::new();
         if codes.len() != 0 {
             let mut known = locked(&self.codes);
             let mut index: usize = 0;
@@ -334,14 +378,18 @@ impl Memory {
         while index < writes.len() {
             let write = &writes[index];
             if write.cleared {
+                self.written.set(self.clear_key(&write.address));
                 let _ = self.cleared.fetch_add(1, Ordering::AcqRel);
             }
             if write.cleared || write.balance.is_some() || write.nonce.is_some() || write.code.is_some() {
-                fresh |= self.account_shard(&write.address).record(tx, round, write, locations);
+                self.account_shard(&write.address).record(tx, round, write, locations, &mut |location| changed.push(self.key_of(&location)));
             }
             for slot in write.storage.iter() {
-                let landed = self.slot_shard(&write.address, &slot.key).put(tx, round, &write.address, slot);
-                fresh |= landed.fresh;
+                let key = self.slot_key(&write.address, &slot.key);
+                let landed = self.slot_shard(key).put(tx, round, &write.address, slot, &self.cast);
+                if landed.fresh {
+                    changed.push(key);
+                }
                 if landed.learned {
                     locked(&self.learned).push((write.address, slot.key));
                     let _ = self.lessons.fetch_add(1, Ordering::Relaxed);
@@ -353,35 +401,44 @@ impl Memory {
         index = 0;
         while index < credits.len() {
             let (address, amount) = credits[index];
-            fresh |= self.account_shard(&address).credit(tx, round, &address, amount, locations);
+            if self.account_shard(&address).credit(tx, round, &address, amount, locations) {
+                changed.push(self.key_of(&Location::Credit(address)));
+            }
             index += 1;
         }
         for delta in deltas.iter() {
-            fresh |= self.slot_shard(&delta.address, &delta.key).put_delta(tx, round, delta);
+            let key = self.slot_key(&delta.address, &delta.key);
+            if self.slot_shard(key).put_delta(tx, round, delta) {
+                changed.push(key);
+            }
             locations.push(Location::Slot(delta.address, delta.key));
         }
-        fresh
+        changed
     }
 
-    pub fn mark(&self, tx: u32, locations: &[Location]) {
-        let mut index: usize = 0;
-        while index < locations.len() {
-            match &locations[index] {
-                Location::Slot(address, key) => self.slot_shard(address, key).mark(tx, address, key),
+    pub fn mark(&self, tx: u32, locations: &[Location]) -> Vec<u64> {
+        let mut doubted: Vec<u64> = Vec::new();
+        for location in locations {
+            let marked = match location {
+                Location::Slot(address, key) => self.slot_shard(self.slot_key(address, key)).mark(tx, address, key),
                 location => self.account_shard(&location_address(location)).mark(tx, location),
+            };
+            if marked {
+                doubted.push(self.key_of(location));
             }
-            index += 1;
         }
+        doubted
     }
 
-    pub fn sweep(&self, tx: u32, round: u32, locations: &[Location]) {
-        let mut index: usize = 0;
-        while index < locations.len() {
-            match &locations[index] {
-                Location::Slot(address, key) => self.slot_shard(address, key).sweep(tx, round, address, key),
+    pub fn sweep(&self, tx: u32, round: u32, locations: &[Location], changed: &mut Vec<u64>) {
+        for location in locations {
+            let swept = match location {
+                Location::Slot(address, key) => self.slot_shard(self.slot_key(address, key)).sweep(tx, round, address, key),
                 location => self.account_shard(&location_address(location)).sweep(tx, round, location),
+            };
+            if swept {
+                changed.push(self.key_of(location));
             }
-            index += 1;
         }
     }
 

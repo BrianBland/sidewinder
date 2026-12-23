@@ -77,7 +77,7 @@ impl Versions {
     }
 
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool {
-        self.put_from(tx, round, None, value).fresh
+        self.insert(Entry { tx, round, estimate: false, delta: false, value, start: None })
     }
 
     pub fn climbs(&self) -> bool {
@@ -143,15 +143,17 @@ impl Versions {
         steps
     }
 
-    pub fn put_from(&mut self, tx: u32, round: u32, start: Option<U256>, value: U256) -> Landed {
+    pub fn put_from(&mut self, tx: u32, round: u32, start: Option<U256>, value: U256, cast: &Cast) -> Landed {
         let entry = Entry { tx, round, estimate: false, delta: false, value, start };
         let position = self.lower_bound(tx);
-        let before = self.entries.get(position).filter(|held| held.tx == tx && !held.delta).copied();
-        let fresh = self.insert(entry);
-        let (Some(before), Some(start)) = (before, start) else { return Landed { fresh, learned: false } };
-        let Some(origin) = before.start else { return Landed { fresh, learned: false } };
-        let same_step = value.sub(start) == before.value.sub(origin);
+        let held = self.entries.get(position).filter(|held| held.tx == tx).copied();
         let climbed = self.climbs();
+        let foretold = climbed && held.is_none() && start.is_some_and(|start| cast.awaited(tx).is_some_and(|purpose| self.step(purpose, cast) == value.sub(start)));
+        let changed = self.insert(entry);
+        let before = held.filter(|held| !held.delta);
+        let (Some(before), Some(start)) = (before, start) else { return Landed { fresh: changed && !foretold, learned: false } };
+        let Some(origin) = before.start else { return Landed { fresh: changed, learned: false } };
+        let same_step = value.sub(start) == before.value.sub(origin);
         if start != origin {
             let seen = if value == before.value {
                 Trend::Fixed
@@ -163,7 +165,7 @@ impl Versions {
             self.trend = if self.trend == Trend::Unknown || self.trend == seen { seen } else { Trend::Wild };
         }
         let climbs = self.climbs();
-        Landed { fresh: fresh || climbed != climbs || (climbed && !same_step), learned: climbs && !climbed }
+        Landed { fresh: climbed != climbs || if climbs { !same_step } else { changed }, learned: climbs && !climbed }
     }
 
     pub fn put_delta(&mut self, tx: u32, round: u32, delta: U256) -> bool {
@@ -174,24 +176,29 @@ impl Versions {
         let tx = entry.tx;
         let position = self.lower_bound(tx);
         if position < self.entries.len() && self.entries[position].tx == tx {
+            let held = self.entries[position];
             self.entries[position] = entry;
-            return false;
+            return held.delta != entry.delta || held.value != entry.value;
         }
         self.entries.insert(position, entry);
         true
     }
 
-    pub fn mark(&mut self, tx: u32) {
+    pub fn mark(&mut self, tx: u32) -> bool {
         let position = self.lower_bound(tx);
-        if position < self.entries.len() && self.entries[position].tx == tx {
+        let found = self.entries.get(position).is_some_and(|held| held.tx == tx);
+        if found {
             self.entries[position].estimate = true;
         }
+        found && !self.climbs()
     }
 
-    pub fn sweep(&mut self, tx: u32, round: u32) {
+    pub fn sweep(&mut self, tx: u32, round: u32) -> bool {
         let position = self.lower_bound(tx);
-        if position < self.entries.len() && self.entries[position].tx == tx && self.entries[position].round != round {
+        let stale = self.entries.get(position).is_some_and(|held| held.tx == tx && held.round != round);
+        if stale {
             let _ = self.entries.remove(position);
         }
+        stale
     }
 }

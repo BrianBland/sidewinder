@@ -38,7 +38,7 @@ A deletion shadows the account and all its storage. Recreating the account retai
 - `Written`: a bitmap of 65,536 bits, set by a keyed hash before a location's first entry is recorded. A read of a location whose bit is clear takes no lock at all.
 - `Ground`: each worker keeps the pre-block accounts and slots it has read. They do not change during the block, so a repeated read, a validation or a second run asks no shared structure for them.
 - Balance = latest absolute entry below v (else base) + sum of `Credit` entries from that entry's tx up to v. Fee vault and coinbase credits are `Credit` entries: they commute, and a tx that really reads such a balance is validated by value like any other read.
-- Slot = latest slot entry below v, unless a later `Cleared` entry of the account shadows it (then zero). `Cleared` lookups are skipped while a global counter of cleared writes is zero.
+- Slot = latest slot entry below v, unless a later `Cleared` entry of the account shadows it (then zero). `Cleared` lookups are skipped unless that account was cleared in this block (one counter and one bit filter). A touched account that never existed leaves no write at all.
 - Account resolution composes fields over the base account; all fields empty after composition means absent.
 - A sender's nonce is foretold: before any worker starts, `Board::new` writes the nonce of each sender's next transaction as the `Nonce` entry of the one before it (`types::nonce_of` reads it from the encoded transaction). The sender's balance is a floor and a credit already, so transactions of one sender run side by side. The entry is replaced when its transaction executes, stays certain through aborts and early rounds, and the commit checks every read as always, so a foretelling that is wrong (an authorization that raises the nonce again) costs a serial execution. A transaction whose follower's nonce cannot be read, or whose sender is unknown, still holds its follower back.
 - New code is kept by hash in a side list; each worker builds its own `Rc<Bytecode>`.
@@ -46,13 +46,21 @@ A deletion shadows the account and all its storage. Recreating the account retai
   - of one that has run, what it did, also when the run was aborted: the change of an aborted run is the best guess for the next one, so the reader does not wait;
   - of one that has not run yet, what the last call of the same function did (`Cast`: contract and selector of each transaction, and which have run).
 - One transaction that changes the slot by a different amount from another start, or writes the same value from both, ends this for the block (`Trend`). The slots that climb and the steps of up to four functions each go on to the next block (`Climbers`, at most 256 slots, dropped after 64 blocks without a write), so there the first run already starts from the right values. The commit compares every read with the real value as always: a wrong forecast costs a run and never a result.
-- `record` replaces a tx's entries and reports whether any location is new; `sweep` drops entries of older rounds; `mark` turns a tx's entries into estimates.
+- `record` replaces a tx's entries; `sweep` drops entries of older rounds; `mark` turns a tx's entries into estimates. Each reports the keys of the places where a later reader could now see something else. A new entry that says what was foretold is not one of them.
+
+## Who has to be checked again (`ledger.rs`, one lock)
+A finished run is checked again only if something it read has changed since. The ledger holds, per transaction, a small filter of what its last run read (32 bits a read, three of them set), and a list of notes: who touched which keys, in order.
+- A run remembers how long the list was when it began. When it ends, `finish` compares the notes that came later, of earlier transactions, with its own filter. A hit means it was overtaken, and the worker checks it at once.
+- `finish` then adds the keys the run itself touched, and names the later finished runs whose filter holds one of them. Those are doubted, and the scheduler hands them out for a check.
+- Aborts and what the caller does itself are noted in the same way (`note`).
+- The filter leaves out balances that were only compared with a floor, and a wrong hit costs one check. Nothing rests on the ledger: the commit compares every read by value in any case.
 
 ## Scheduler (`scheduler.rs`, pure, one lock)
 Block-STM: `execution_index`, `validation_index`, `active`, `kept`, per-tx `Status { Ready, Executing, Executed, Aborting, Suspended, Settled, Kept }`, incarnation, dependents.
-- `next_task`: validation first while `validation_index < execution_index`, else execution; `Done` iff both indices are past the end, `active == 0` and no kept transaction is left.
-- `finish_execution(tx, wrote_new_location)`: resumes dependents (incarnation + 1, lowers `execution_index`); lowers `validation_index` to tx on a new location, else hands back the validation of tx.
-- `try_validation_abort` / `finish_validation`: one validator wins the abort, the tx's entries become estimates, `validation_index` drops to tx + 1, the tx is re-executed.
+- `next_task`: first the doubted transactions below `execution_index`, else execution; `Done` iff both indices are past the end, `active == 0` and no kept transaction is left.
+- `doubt(tx)`: marks a transaction for a check and lowers `validation_index` to it. The mark goes away when the check or a new run is handed out.
+- `finish_execution(tx, incarnation, overtaken, readers)`: resumes dependents (incarnation + 1, lowers `execution_index`), doubts the readers, and hands back the validation of tx if it was overtaken or doubted while it ran.
+- `try_validation_abort` / `finish_validation`: one validator wins the abort, the tx's entries become estimates, those who read them are doubted, the tx is re-executed.
 - `add_dependency(tx, incarnation, blocker)`: false if the blocker has already executed (the caller retries at once).
 - `claim(tx, race)`: the caller takes over a transaction. With `race` it takes one that a worker is running: the incarnation goes up, and the worker finds at its next step (`owns`) that it lost the transaction and drops its result. Every write to multi-version memory by a worker is made under the lock of the transaction's slot and after that check, so an overtaken worker cannot overwrite the settled entries. `land` settles the transaction, `give_back` returns it unexecuted.
 - Invariants: a Ready tx is at or above `execution_index` or has been handed out; a Suspended tx has an unexecuted blocker below it; estimates exist only for txs that are not Executed.

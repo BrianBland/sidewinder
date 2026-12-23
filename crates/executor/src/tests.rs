@@ -410,6 +410,35 @@ fn canyon_deploys_the_create2_deployer_once() {
 }
 
 #[test]
+fn a_touched_account_that_was_never_there_leaves_no_write() {
+    let (absent, emptied, made): (Address, Address, Address) = ([0x11; 20], [0x12; 20], [0x13; 20]);
+    let mut db = InMemoryDb::new();
+    db.set_account(&emptied, U256::ONE, 0);
+    let mut journal = evm::Journal::new(db);
+    journal.set_trailing(true);
+    for address in [absent, emptied, made] {
+        let account = journal.load_account(&address);
+        journal.touch(account);
+        if address == emptied {
+            journal.set_balance(account, U256::ZERO);
+        }
+        if address == made {
+            journal.mark_created(account);
+            journal.set_nonce(account, 1);
+        }
+    }
+    journal.end_tx();
+    let seen = |writes: &[crate::AccountWrite]| -> Vec<(Address, bool)> {
+        let mut seen: Vec<(Address, bool)> = writes.iter().map(|write| (write.address, write.cleared)).collect();
+        seen.sort();
+        seen
+    };
+    let captured = crate::speculative::capture_writes(&journal, &mut Vec::new(), None);
+    assert_eq!(seen(&captured), [(emptied, true), (made, true)]);
+    assert_eq!(seen(&crate::speculative::trail_changes(&journal).writes), [(emptied, false), (made, true)]);
+}
+
+#[test]
 fn deposit_receipts_carry_a_version_from_canyon_on() {
     let mut body: Vec<u8> = Vec::new();
     let list = rlp_list(&[&[3u8; 32], &[0x55; 20], &[0x66; 20], &[], &[], &[0x01, 0x86, 0xa0], &[], &[]]);

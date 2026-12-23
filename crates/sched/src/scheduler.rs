@@ -25,6 +25,7 @@ pub struct Scheduler {
     status: Vec<Status>,
     incarnation: Vec<u32>,
     dependents: Vec<Vec<u32>>,
+    doubted: Vec<bool>,
     halted: bool,
     resting: bool,
     kept: u32,
@@ -42,7 +43,7 @@ impl Scheduler {
             dependents.push(Vec::new());
             index += 1;
         }
-        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, halted: false, resting: false, kept: 0 }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], halted: false, resting: false, kept: 0 }
     }
 
     pub fn halt(&mut self) {
@@ -56,8 +57,15 @@ impl Scheduler {
     pub fn resume_after(&mut self, renewed: Option<u32>) {
         self.resting = false;
         if let Some(tx) = renewed {
-            self.validation_index = self.validation_index.min(tx + 1);
+            for reader in tx + 1..self.execution_index.min(self.count) {
+                self.doubt(reader);
+            }
         }
+    }
+
+    pub fn doubt(&mut self, tx: u32) {
+        self.doubted[tx as usize] = true;
+        self.validation_index = self.validation_index.min(tx);
     }
 
     pub fn halted(&self) -> bool {
@@ -66,6 +74,7 @@ impl Scheduler {
 
     pub fn preset_executed(&mut self, tx: u32) {
         self.status[tx as usize] = Status::Executed;
+        self.doubt(tx);
     }
 
     pub fn keep(&mut self, tx: u32) {
@@ -127,17 +136,16 @@ impl Scheduler {
             if self.validation_index < self.execution_index && self.validation_index < self.count {
                 let tx = self.validation_index;
                 self.validation_index += 1;
-                if self.status[tx as usize] == Status::Executed {
+                if self.status[tx as usize] == Status::Executed && self.doubted[tx as usize] {
                     self.active += 1;
-                    return Task::Validate { tx, incarnation: self.incarnation[tx as usize] };
+                    return self.validate(tx);
                 }
             } else if !self.halted && self.execution_index < self.count {
                 let tx = self.execution_index;
                 self.execution_index += 1;
                 if self.status[tx as usize] == Status::Ready {
-                    self.status[tx as usize] = Status::Executing;
                     self.active += 1;
-                    return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
+                    return self.execute(tx);
                 }
             } else if self.active == 0 && (self.kept == 0 || self.halted) {
                 return Task::Done;
@@ -145,6 +153,17 @@ impl Scheduler {
                 return Task::Wait;
             }
         }
+    }
+
+    fn validate(&mut self, tx: u32) -> Task {
+        self.doubted[tx as usize] = false;
+        Task::Validate { tx, incarnation: self.incarnation[tx as usize] }
+    }
+
+    fn execute(&mut self, tx: u32) -> Task {
+        self.status[tx as usize] = Status::Executing;
+        self.doubted[tx as usize] = false;
+        Task::Execute { tx, incarnation: self.incarnation[tx as usize] }
     }
 
     pub fn owns(&self, tx: u32, incarnation: u32) -> bool {
@@ -174,12 +193,7 @@ impl Scheduler {
             _ if self.halted => return None,
             Status::Ready | Status::Suspended => {}
             Status::Executing if race => self.incarnation[tx as usize] += 1,
-            Status::Executed => {
-                self.incarnation[tx as usize] += 1;
-                if self.validation_index > tx + 1 {
-                    self.validation_index = tx + 1;
-                }
-            }
+            Status::Executed => self.incarnation[tx as usize] += 1,
             _ => return None,
         }
         self.status[tx as usize] = Status::Executing;
@@ -196,13 +210,17 @@ impl Scheduler {
         self.active -= 1;
     }
 
-    pub fn land(&mut self, tx: u32, wrote_new_location: bool) {
+    pub fn land(&mut self, tx: u32, readers: &[u32]) {
         self.status[tx as usize] = Status::Settled;
         self.resume(tx);
-        if wrote_new_location && self.validation_index > tx + 1 {
-            self.validation_index = tx + 1;
-        }
+        self.doubt_all(readers);
         self.active -= 1;
+    }
+
+    pub fn doubt_all(&mut self, readers: &[u32]) {
+        for reader in readers {
+            self.doubt(*reader);
+        }
     }
 
     fn resume(&mut self, tx: u32) {
@@ -221,19 +239,16 @@ impl Scheduler {
         }
     }
 
-    pub fn finish_execution(&mut self, tx: u32, incarnation: u32, wrote_new_location: bool) -> Task {
+    pub fn finish_execution(&mut self, tx: u32, incarnation: u32, overtaken: bool, readers: &[u32]) -> Task {
+        self.doubt_all(readers);
         if !self.owns(tx, incarnation) {
             self.withdraw();
             return Task::Wait;
         }
         self.status[tx as usize] = Status::Executed;
         self.resume(tx);
-        if self.validation_index > tx {
-            if wrote_new_location {
-                self.validation_index = tx;
-            } else {
-                return Task::Validate { tx, incarnation: self.incarnation[tx as usize] };
-            }
+        if overtaken || self.doubted[tx as usize] {
+            return self.validate(tx);
         }
         self.active -= 1;
         Task::Wait
@@ -251,15 +266,11 @@ impl Scheduler {
         if aborted {
             self.status[tx as usize] = Status::Ready;
             self.incarnation[tx as usize] += 1;
-            if self.validation_index > tx + 1 {
-                self.validation_index = tx + 1;
-            }
             if self.execution_index > tx && !self.halted {
                 if self.resting {
                     self.execution_index = tx;
                 } else {
-                    self.status[tx as usize] = Status::Executing;
-                    return Task::Execute { tx, incarnation: self.incarnation[tx as usize] };
+                    return self.execute(tx);
                 }
             }
         }
