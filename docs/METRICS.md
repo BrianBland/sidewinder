@@ -1,0 +1,77 @@
+# METRICS
+
+Numbers about a running node in the text format Prometheus reads (version 0.0.4). Code: `crates/meter` (counters, gauges, histograms, the text, the HTTP service), `tools/node/metrics.rs` (the table below).
+
+## Turning it on
+```
+./sidewinder run --datadir D --metrics 9100
+python3 -I tools/node/run.py --coil ... --follow --metrics-listen 0.0.0.0:9100
+```
+Off unless asked for. `--metrics` and `--metrics-listen` are the same flag; the driver itself takes `--metrics-listen [ADDR:]PORT`. A port alone and `localhost:PORT` bind 127.0.0.1. Any other IPv4 address has to be written out. There is no authentication and no TLS. If the address cannot be bound the node does not start.
+
+`GET /metrics` answers. Every other path and method is a 404.
+
+```
+scrape_configs:
+  - job_name: sidewinder
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+```
+
+## The metrics
+| name | type | unit | meaning |
+|---|---|---|---|
+| `sidewinder_build_info{commit}` | gauge | | always 1. The commit the binary was built from, `-dirty` if the tree had changes, `unknown` without git |
+| `sidewinder_head_block` | gauge | block number | newest committed block |
+| `sidewinder_head_timestamp_seconds` | gauge | Unix time | timestamp in its header |
+| `sidewinder_safe_block` | gauge | block number | newest block confirmed by L1 data: needs `--l1`, or a forkchoice update in Engine API mode |
+| `sidewinder_finalized_block` | gauge | block number | the same for finalized L1 data |
+| `sidewinder_peer_head_block` | gauge | block number | highest block an execution-layer peer has announced |
+| `sidewinder_blocks_executed_total` | counter | blocks | blocks committed. A block committed again after a reorg counts again |
+| `sidewinder_gas_executed_total` | counter | gas | gas used by those blocks |
+| `sidewinder_block_receive_to_commit_seconds` | histogram | seconds | from the arrival of a gossiped block to its commit, in whole milliseconds. In Engine API mode: the work on one `newPayload`, commit included. Backfilled blocks are not in it |
+| `sidewinder_block_execution_seconds` | histogram | seconds | executing a block, with prewarming if that is on |
+| `sidewinder_block_state_root_seconds` | histogram | seconds | computing the state root, with the reads it needs |
+| `sidewinder_block_commit_seconds` | histogram | seconds | writing the block to the log and the store |
+| `sidewinder_parallel_divergences_total` | counter | blocks | parallel execution gave a wrong state root, so the block was executed again serially |
+| `sidewinder_wrong_blocks_total` | counter | blocks | blocks that could not be executed or whose results differ from their header |
+| `sidewinder_peers{protocol}` | gauge | peers | connected peers: `eth` is the execution layer, `gossip` the consensus layer |
+| `sidewinder_blocks_received_total{protocol}` | counter | blocks | blocks fetched from `eth` peers, and blocks that arrived by `gossip` |
+| `sidewinder_eth_received_bytes_total` | counter | bytes | bytes received from execution-layer peers. Gossip bytes are not counted |
+| `sidewinder_store_page_hits_total` | counter | lookups | page lookups the store's pool answered from memory |
+| `sidewinder_store_page_misses_total` | counter | lookups | page lookups that had to read the disk |
+| `sidewinder_store_wal_bytes_total` | counter | bytes | bytes appended to the write-ahead log |
+| `sidewinder_store_checkpoints_total` | counter | checkpoints | background checkpoints finished |
+| `sidewinder_store_checkpoint_seconds_total` | counter | seconds | time the checkpoint thread spent writing them, pacing included |
+| `sidewinder_jit_traces_total` | counter | traces | traces compiled to machine code |
+| `sidewinder_jit_code_bytes` | gauge | bytes | part of the code arena in use |
+| `sidewinder_jit_engine_swaps_total` | counter | swaps | times a full arena was replaced by a new one |
+| `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
+| `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
+| `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |
+| `sidewinder_process_open_fds` | gauge | descriptors | open descriptors, read from `/proc` when scraped |
+
+A payload this node built itself is only committed when it comes back, so it counts in the commit histogram and not in those for execution and state root.
+
+A gauge that has no value yet is left out, not reported as 0. Counters start at 0 with the process.
+
+## Useful queries
+```
+time() - sidewinder_head_timestamp_seconds
+rate(sidewinder_gas_executed_total[1m])
+histogram_quantile(0.99, rate(sidewinder_block_receive_to_commit_seconds_bucket[5m]))
+rate(sidewinder_store_checkpoint_seconds_total[10m]) / rate(sidewinder_store_checkpoints_total[10m])
+```
+A block that is wrong stops a node that follows the chain, so the last scrape may miss `sidewinder_wrong_blocks_total`. Alert on `up == 0` and on the age of the head as well.
+
+## How fresh the values are
+- Head, blocks, gas, the histograms and the store: at each commit.
+- Peers, downloads and the JIT: about every five seconds, with the `P` line. In Engine API mode the JIT values follow each imported block, and peers and downloads do not exist.
+
+## What it costs the block path
+- Recording is a relaxed atomic add or store into a static: no lock, no allocation, no text. Every duration was already measured for the log lines. The one clock added is read on the checkpoint thread.
+- Recording happens with or without the flag. The flag only starts the thread that answers.
+- The page is written on that thread, at nice 10. A scrape during a commit may see the new block count and the old gas; the buckets, `_sum` and `_count` of one histogram may be one block apart, but `_count` always equals the `+Inf` bucket.
+
+## Tests
+`crates/meter/src/tests.rs`: the text is read back by a parser written for the test, every bucket edge is hit from both sides, a running service is asked for the page and for things that are not the page, and four threads record while a client scrapes. `tools/node/launch_test.py`: the flag reaches the driver, and only when given.

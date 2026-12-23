@@ -11,6 +11,8 @@ What works, what does not and what is next, on 22 December 2026. Change a line h
 - State is persisted as the node runs and a restart resumes from it, also after a kill.
 - With `--l1` it reads L1 blocks and blobs, derives the chain from the batches, and tracks the safe and finalized heads. It follows sequencer and L1 reorgs and builds from L1 when gossip stops. The heads agreed with a reference node at the tip. Blocks unwound and rebuilt from L1 came out with the same hashes. Six kills during rewinds and rebuilds each resumed on the right chain.
 
+- With `--metrics` it serves its numbers to Prometheus ([METRICS.md](METRICS.md)).
+
 Details: [NODE.md](NODE.md).
 
 ### Syncing
@@ -58,7 +60,7 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 71 of 78 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 72 of 79 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - 32 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
@@ -68,7 +70,7 @@ Details: [NET.md](NET.md).
 - Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
 - Without `--l1`, following handles no reorgs beyond choosing among competing blocks.
 - L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
-- No metrics endpoint. A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has not run on GitHub yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
+- A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has not run on GitHub yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
 
 ### Execution and building

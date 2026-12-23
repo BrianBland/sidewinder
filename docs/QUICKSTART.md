@@ -71,6 +71,8 @@ git pull
 ## Asking it questions
 `--rpc-listen 8545` answers JSON-RPC on 127.0.0.1 while the node syncs or follows. State is served for the newest block only. Methods, limits and other flags: [RPC.md](RPC.md).
 
+`--metrics 9100` serves metrics for Prometheus on 127.0.0.1:9100/metrics. The list is in [METRICS.md](METRICS.md).
+
 ## Following from L1, starting from a snapshot
 - `--l1 URL --l1-beacon URL` (Base mainnet only) makes the node read Ethereum L1 itself, so that it knows which blocks are safe and finalized. It needs an L1 execution RPC and a beacon API. [NODE.md](NODE.md) describes it; it was not tried through this command, only through the flags underneath it.
 - If you have a reth database of Base, for example the snapshot Base publishes, the state can be imported from it instead of executing the whole chain: `./sidewinder import`, `./sidewinder frontier`, then `./sidewinder run --coil ... --overlay ... --roots ...`. The steps, and what they cost in disk and time, are in [NODE.md](NODE.md) under Snapshots.
