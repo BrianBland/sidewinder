@@ -3751,7 +3751,8 @@ fn main() {
         if halted.is_some() {
             break;
         }
-        if !follow && last != 0 && next_number > last {
+        let nothing_new = last == 0 && settled && tip != 0 && tip < next_number;
+        if !follow && (nothing_new || last != 0 && next_number > last) {
             break;
         }
         if (now - started) / 1_000_000 >= duration_ms || halt::asked() {

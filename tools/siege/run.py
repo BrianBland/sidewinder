@@ -291,6 +291,9 @@ def plain(siege):
     reaches(siege, child, log, BLOCKS, 60)
     siege.exit_of(child, log, 30)
     head_is(log, BLOCKS, digest)
+    child, log = siege.node(enodes)
+    expect(siege.exit_of(child, log, 30) == 0, "a start with nothing left to do did not end well")
+    head_is(log, BLOCKS, digest)
 
 
 def follows(siege):
