@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+use sysraw::memory::PAGE_2M;
 use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
@@ -338,7 +339,8 @@ impl Frontier {
     }
 
     pub fn merge_pages(&mut self, breath: Duration) {
-        self.merger = Merger::start(Arc::clone(&self.arena), self.used, breath);
+        let arena = Arc::clone(&self.arena);
+        self.merger = Merger::start(self.used.min(arena.len()) / PAGE_2M, breath, move |block| arena.collapse(block * PAGE_2M).is_ok());
     }
 
     pub fn merged_pages(&self) -> (usize, usize) {
@@ -346,8 +348,8 @@ impl Frontier {
     }
 
     pub fn await_merged(&mut self) {
-        if let Some(merger) = self.merger.as_mut() {
-            merger.finish();
+        if let Some(merger) = self.merger.as_ref() {
+            merger.settle();
         }
     }
 

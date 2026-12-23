@@ -6,6 +6,7 @@ use crate::codec::{
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
+use crate::merger::Merger;
 use crate::page;
 use crate::record;
 use crate::segment::Segment;
@@ -13,6 +14,9 @@ use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_P
 use crate::view::Miss;
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use sysraw::PageBacking;
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use u256::U256;
@@ -3216,11 +3220,35 @@ fn a_frontier_is_written_while_its_pages_are_merged() {
     frontier.merge_pages(std::time::Duration::from_micros(50));
     write(&mut frontier, 200_000);
     frontier.await_merged();
-    let (merged, refused) = frontier.merged_pages();
-    assert_eq!(merged + refused, frontier.used() / sysraw::memory::PAGE_2M);
+    let (merged, small) = frontier.merged_pages();
+    assert_eq!(merged + small, frontier.used() / sysraw::memory::PAGE_2M);
     for (index, bytes) in refs.iter() {
         assert_eq!(frontier.get(trie, 5, *index), (TAG_HASH, bytes.as_slice()));
     }
+}
+
+#[test]
+fn blocks_refused_at_the_start_are_merged_once_the_kernel_has_room() {
+    let room = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&room);
+    let merger = Merger::start(300, Duration::from_micros(20), move |block| block >= 100 && seen.load(Ordering::Relaxed)).unwrap();
+    merger.settle();
+    assert_eq!(merger.counts(), (0, 300));
+    room.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while merger.counts() != (200, 100) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_merger_that_rests_ends_when_it_is_dropped() {
+    let merger = Merger::start(3, Duration::from_millis(1), |_| false).unwrap();
+    merger.settle();
+    let began = Instant::now();
+    drop(merger);
+    assert!(began.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
