@@ -1,3 +1,8 @@
+#[cfg(feature = "rattle")]
+use core::ptr::{read as take, write as put};
+#[cfg(not(feature = "rattle"))]
+use core::ptr::{read_volatile as take, write_volatile as put};
+
 use evm::{Database, Desk, Served};
 use jit::frame::{BROKE, DONE, HELPER_COUNT, REFUSED};
 use u256::{slot::whole, Divisor, Modulus, U256};
@@ -10,7 +15,7 @@ pub type Helper = unsafe extern "C" fn(*mut Context, u64, u64) -> u64;
 unsafe fn argument(context: *mut Context, index: usize) -> U256 {
     unsafe {
         let limbs = (&raw const (*context).arguments[index]).cast::<u64>();
-        U256([limbs.read_volatile(), limbs.add(1).read_volatile(), limbs.add(2).read_volatile(), limbs.add(3).read_volatile()])
+        U256([take(limbs), take(limbs.add(1)), take(limbs.add(2)), take(limbs.add(3))])
     }
 }
 
@@ -19,7 +24,7 @@ unsafe fn answer(context: *mut Context, out: &U256) {
     unsafe {
         let limbs = (&raw mut (*context).result).cast::<u64>();
         for (index, limb) in out.0.iter().enumerate() {
-            limbs.add(index).write_volatile(*limb);
+            put(limbs.add(index), *limb);
         }
     }
 }
@@ -74,92 +79,164 @@ unsafe extern "C" fn fits(context: *mut Context, _: u64, _: u64) -> u64 {
 }
 
 macro_rules! served {
-    ($name:ident, $moves:expr, |$desk:ident, $first:ident, $second:ident, $at:ident| $action:expr) => {
-        unsafe extern "C" fn $name<D: Database>(context: *mut Context, $first: u64, $second: u64) -> u64 {
-            unsafe {
-                let $desk = &mut *(*context).desk.cast::<Desk<D>>();
-                let $at = |index: usize| argument(context, index);
-                $desk.gas = (*context).gas;
-                let outcome = $action;
-                (*context).gas = $desk.gas;
-                answer(context, &$desk.out);
-                if $moves {
-                    (*context).look($desk);
+    ($which:literal, $name:ident, $moves:expr, |$desk:ident, $first:ident, $second:ident, $at:ident| $action:expr) => {
+        mod $name {
+            use super::*;
+
+            #[inline(always)]
+            pub unsafe fn run<D: Database>(context: *mut Context, $first: u64, $second: u64) -> u64 {
+                unsafe {
+                    let $desk = &mut *(*context).desk.cast::<Desk<D>>();
+                    let $at = |index: usize| argument(context, index);
+                    $desk.gas = (*context).gas;
+                    let outcome = $action;
+                    (*context).gas = $desk.gas;
+                    answer(context, &$desk.out);
+                    if $moves {
+                        (*context).look($desk);
+                    }
+                    match outcome {
+                        Served::Done => DONE,
+                        Served::Refused => REFUSED,
+                        Served::Broke => BROKE,
+                    }
                 }
-                match outcome {
-                    Served::Done => DONE,
-                    Served::Refused => REFUSED,
-                    Served::Broke => BROKE,
-                }
+            }
+
+            #[cfg(not(feature = "rattle"))]
+            pub unsafe extern "C" fn door<D: Database>(context: *mut Context, first: u64, second: u64) -> u64 {
+                unsafe { run::<D>(context, first, second) }
+            }
+
+            #[cfg(feature = "rattle")]
+            pub const WHICH: u32 = $which;
+
+            #[cfg(feature = "rattle")]
+            pub unsafe extern "C" fn door(context: *mut Context, first: u64, second: u64) -> u64 {
+                unsafe { ((*context).serve)(WHICH, context, first, second) }
             }
         }
     };
 }
 
-served!(power, false, |desk, _f, _s, at| desk.power(at(0), at(1)));
-served!(keccak, true, |desk, _f, _s, at| desk.keccak(at(0), at(1)));
-served!(copy_input, true, |desk, _f, _s, at| desk.copy_input(at(0), at(1), at(2)));
-served!(copy_code, true, |desk, _f, _s, at| desk.copy_code(at(0), at(1), at(2)));
-served!(copy_output, true, |desk, _f, _s, at| desk.copy_output(at(0), at(1), at(2)));
-served!(copy_memory, true, |desk, _f, _s, at| desk.copy_memory(at(0), at(1), at(2)));
-served!(load, false, |desk, _f, _s, at| desk.load(at(0)));
-served!(store, false, |desk, _f, _s, at| desk.store(at(0), at(1)));
-served!(load_transient, false, |desk, _f, _s, at| desk.load_transient(at(0)));
-served!(store_transient, false, |desk, _f, _s, at| desk.store_transient(at(0), at(1)));
-served!(own_balance, false, |desk, _f, _s, _at| desk.own_balance());
-served!(balance, false, |desk, _f, _s, at| desk.balance(at(0)));
-served!(code_size, false, |desk, _f, _s, at| desk.code_size(at(0)));
-served!(code_hash, false, |desk, _f, _s, at| desk.code_hash(at(0)));
-served!(log0, true, |desk, _f, _s, at| desk.log(0, at(0), at(1), &[U256::ZERO; 4]));
-served!(log1, true, |desk, _f, _s, at| desk.log(1, at(0), at(1), &[at(2), U256::ZERO, U256::ZERO, U256::ZERO]));
-served!(log2, true, |desk, _f, _s, at| desk.log(2, at(0), at(1), &[at(2), at(3), U256::ZERO, U256::ZERO]));
-served!(log3, true, |desk, _f, _s, at| desk.log(3, at(0), at(1), &[at(2), at(3), at(4), U256::ZERO]));
-served!(log4, true, |desk, _f, _s, at| desk.log(4, at(0), at(1), &[at(2), at(3), at(4), at(5)]));
-served!(input_word, false, |desk, _f, _s, at| desk.input_word(at(0)));
-served!(grow, true, |desk, first, second, _at| desk.grow(first, second));
+served!(0, power, false, |desk, _f, _s, at| desk.power(at(0), at(1)));
+served!(1, keccak, true, |desk, _f, _s, at| desk.keccak(at(0), at(1)));
+served!(2, copy_input, true, |desk, _f, _s, at| desk.copy_input(at(0), at(1), at(2)));
+served!(3, copy_code, true, |desk, _f, _s, at| desk.copy_code(at(0), at(1), at(2)));
+served!(4, copy_output, true, |desk, _f, _s, at| desk.copy_output(at(0), at(1), at(2)));
+served!(5, copy_memory, true, |desk, _f, _s, at| desk.copy_memory(at(0), at(1), at(2)));
+served!(6, load, false, |desk, _f, _s, at| desk.load(at(0)));
+served!(7, store, false, |desk, _f, _s, at| desk.store(at(0), at(1)));
+served!(8, load_transient, false, |desk, _f, _s, at| desk.load_transient(at(0)));
+served!(9, store_transient, false, |desk, _f, _s, at| desk.store_transient(at(0), at(1)));
+served!(10, own_balance, false, |desk, _f, _s, _at| desk.own_balance());
+served!(11, balance, false, |desk, _f, _s, at| desk.balance(at(0)));
+served!(12, code_size, false, |desk, _f, _s, at| desk.code_size(at(0)));
+served!(13, code_hash, false, |desk, _f, _s, at| desk.code_hash(at(0)));
+served!(14, log0, true, |desk, _f, _s, at| desk.log(0, at(0), at(1), &[U256::ZERO; 4]));
+served!(15, log1, true, |desk, _f, _s, at| desk.log(1, at(0), at(1), &[at(2), U256::ZERO, U256::ZERO, U256::ZERO]));
+served!(16, log2, true, |desk, _f, _s, at| desk.log(2, at(0), at(1), &[at(2), at(3), U256::ZERO, U256::ZERO]));
+served!(17, log3, true, |desk, _f, _s, at| desk.log(3, at(0), at(1), &[at(2), at(3), at(4), U256::ZERO]));
+served!(18, log4, true, |desk, _f, _s, at| desk.log(4, at(0), at(1), &[at(2), at(3), at(4), at(5)]));
+served!(19, input_word, false, |desk, _f, _s, at| desk.input_word(at(0)));
+served!(20, grow, true, |desk, first, second, _at| desk.grow(first, second));
 
-pub struct Table<D>(core::marker::PhantomData<D>);
+macro_rules! table {
+    ($($of:tt)*) => {
+        [
+            div,
+            sdiv,
+            rem,
+            smod,
+            addmod,
+            mulmod,
+            shl,
+            shr,
+            sar,
+            byte,
+            signextend,
+            clz,
+            power::door $($of)*,
+            keccak::door $($of)*,
+            copy_input::door $($of)*,
+            copy_code::door $($of)*,
+            copy_output::door $($of)*,
+            copy_memory::door $($of)*,
+            load::door $($of)*,
+            store::door $($of)*,
+            load_transient::door $($of)*,
+            store_transient::door $($of)*,
+            own_balance::door $($of)*,
+            balance::door $($of)*,
+            code_size::door $($of)*,
+            code_hash::door $($of)*,
+            log0::door $($of)*,
+            log1::door $($of)*,
+            log2::door $($of)*,
+            log3::door $($of)*,
+            log4::door $($of)*,
+            input_word::door $($of)*,
+            grow::door $($of)*,
+            div_by,
+            mod_by,
+            sdiv_by,
+            smod_by,
+            mulmod_by,
+            fits,
+        ]
+    };
+}
 
+#[cfg(not(feature = "rattle"))]
+struct Table<D>(core::marker::PhantomData<D>);
+
+#[cfg(not(feature = "rattle"))]
 impl<D: Database> Table<D> {
-    pub const HELPERS: [Helper; HELPER_COUNT] = [
-        div,
-        sdiv,
-        rem,
-        smod,
-        addmod,
-        mulmod,
-        shl,
-        shr,
-        sar,
-        byte,
-        signextend,
-        clz,
-        power::<D>,
-        keccak::<D>,
-        copy_input::<D>,
-        copy_code::<D>,
-        copy_output::<D>,
-        copy_memory::<D>,
-        load::<D>,
-        store::<D>,
-        load_transient::<D>,
-        store_transient::<D>,
-        own_balance::<D>,
-        balance::<D>,
-        code_size::<D>,
-        code_hash::<D>,
-        log0::<D>,
-        log1::<D>,
-        log2::<D>,
-        log3::<D>,
-        log4::<D>,
-        input_word::<D>,
-        grow::<D>,
-        div_by,
-        mod_by,
-        sdiv_by,
-        smod_by,
-        mulmod_by,
-        fits,
-    ];
+    const HELPERS: [Helper; HELPER_COUNT] = table!(::<D>);
+}
+
+#[cfg(not(feature = "rattle"))]
+pub fn table<D: Database>() -> *const Helper {
+    const { &Table::<D>::HELPERS }.as_ptr()
+}
+
+#[cfg(feature = "rattle")]
+static HELPERS: [Helper; HELPER_COUNT] = table!();
+
+#[cfg(feature = "rattle")]
+pub fn table<D: Database>() -> *const Helper {
+    HELPERS.as_ptr()
+}
+
+#[cfg(feature = "rattle")]
+pub type Serve = unsafe fn(u32, *mut Context, u64, u64) -> u64;
+
+#[cfg(feature = "rattle")]
+pub unsafe fn serve<D: Database>(which: u32, context: *mut Context, first: u64, second: u64) -> u64 {
+    unsafe {
+        match which {
+            power::WHICH => power::run::<D>(context, first, second),
+            keccak::WHICH => keccak::run::<D>(context, first, second),
+            copy_input::WHICH => copy_input::run::<D>(context, first, second),
+            copy_code::WHICH => copy_code::run::<D>(context, first, second),
+            copy_output::WHICH => copy_output::run::<D>(context, first, second),
+            copy_memory::WHICH => copy_memory::run::<D>(context, first, second),
+            load::WHICH => load::run::<D>(context, first, second),
+            store::WHICH => store::run::<D>(context, first, second),
+            load_transient::WHICH => load_transient::run::<D>(context, first, second),
+            store_transient::WHICH => store_transient::run::<D>(context, first, second),
+            own_balance::WHICH => own_balance::run::<D>(context, first, second),
+            balance::WHICH => balance::run::<D>(context, first, second),
+            code_size::WHICH => code_size::run::<D>(context, first, second),
+            code_hash::WHICH => code_hash::run::<D>(context, first, second),
+            log0::WHICH => log0::run::<D>(context, first, second),
+            log1::WHICH => log1::run::<D>(context, first, second),
+            log2::WHICH => log2::run::<D>(context, first, second),
+            log3::WHICH => log3::run::<D>(context, first, second),
+            log4::WHICH => log4::run::<D>(context, first, second),
+            input_word::WHICH => input_word::run::<D>(context, first, second),
+            grow::WHICH => grow::run::<D>(context, first, second),
+            _ => unreachable!(),
+        }
+    }
 }

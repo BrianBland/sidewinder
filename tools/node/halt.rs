@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 unsafe extern "C" {
     fn signal(number: i32, handler: usize) -> usize;
+
+    #[link_name = "signal"]
+    fn on_signal(number: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
 const DEFAULT_ACTION: usize = 0;
@@ -110,10 +113,9 @@ pub fn install() {
             std::thread::park();
         }
     }));
-    let handler = ask as extern "C" fn(i32) as usize;
     unsafe {
-        signal(SIGINT, handler);
-        signal(SIGTERM, handler);
+        on_signal(SIGINT, ask);
+        on_signal(SIGTERM, ask);
         signal(SIGXFSZ, IGNORE);
     }
 }

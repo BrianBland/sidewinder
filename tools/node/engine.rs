@@ -121,9 +121,9 @@ impl Built {
         Ok(())
     }
 
-    fn freeze(&mut self, continuation: builder::Continuation) {
-        let mut spans = continuation.transaction_spans;
-        let mut bytes = continuation.transaction_bytes;
+    fn freeze(&mut self, mut continuation: builder::Continuation) {
+        let mut spans = std::mem::take(&mut continuation.transaction_spans);
+        let mut bytes = std::mem::take(&mut continuation.transaction_bytes);
         spans.truncate(self.count);
         bytes.truncate(spans.last().map(|(at, len)| at + len).unwrap_or(0));
         self.body = Some((bytes, spans));

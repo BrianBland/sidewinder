@@ -1,0 +1,26 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "replay_driver",
+    srcs = glob(["*.rs"]),
+    cc_deps = [],
+    const_eval = True,
+    crate_features = ["rattle"],
+    o3 = True,
+    proved = False,
+    root = "driver.rs",
+    deps = [
+        "@rattle//library/std",
+        "//crates/chainspec",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/forge",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/l1fee",
+        "//crates/native",
+        "//crates/sched",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)

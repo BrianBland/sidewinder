@@ -1,7 +1,6 @@
 mod arena;
 pub mod cpu;
 mod engine;
-#[cfg(not(feature = "rattle"))]
 mod helpers;
 mod probe;
 mod swap;

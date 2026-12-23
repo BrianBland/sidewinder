@@ -733,8 +733,9 @@ def main():
     parser.add_argument("--verbose", type=int, default=12)
     parser.add_argument("--parallel", type=int)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--driver")
     arguments = parser.parse_args()
-    driver = build_driver()
+    driver = os.path.abspath(arguments.driver) if arguments.driver else build_driver()
     index = index_blocks()
     use_overlay = False
     stages = None

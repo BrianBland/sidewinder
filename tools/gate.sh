@@ -14,6 +14,7 @@ if [ -x toolchain/rattle/rattle/build/rattle ]; then
     bazel build "${rt[@]}"
     bazel test "${rt[@]}" --test_tag_filters=-slow
   fi
+  bazel build //tools/node:node_driver //tools/replay:replay_driver
   mode=rattle
 else
   echo "gate: no rattle binary, stand-in mode" >&2

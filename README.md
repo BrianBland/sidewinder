@@ -46,7 +46,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 
 - Rattle's verifier proves memory safety for the portable build of 74 of the 81 crates: no undefined behaviour, whatever the input. The other seven hold the state store, the state-root engine and the code that runs what the JIT compiled.
 - Nothing is proved about results. No theorem says the EVM here is the EVM. That rests on the checks above.
-- The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. [docs/PROOFS.md](docs/PROOFS.md) has the details.
+- The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 
 ## Quickstart
 

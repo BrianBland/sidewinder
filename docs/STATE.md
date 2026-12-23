@@ -88,7 +88,7 @@ Details: [NET.md](NET.md).
 - Copy-on-write checkpoints and growth by splitting are designed, not finished ([STORE.md](STORE.md)).
 
 ### Proofs and toolchain
-- The node that runs is built by rustc. A Rattle build of the node does not exist.
+- The node that runs is built by rustc. Rattle builds it as well (`bazel build //tools/node:node_driver`), unproved as a whole program and with portable code only, and the gate replays 200 mainnet blocks through a Rattle build of the same engine. Nobody has run the Rattle-built node for longer than its tests take.
 - Seven crates are not proved. No functional property is proved anywhere.
 - `toolchain/rattle-isa.patch` adds 19 AVX-512 instructions to Rattle's assembly model. Their agreement with the processor rests on differential tests: the refinement proof was not extended to them.
 - No proved assembly kernel is in the tree. The fast paths are rustc-only.

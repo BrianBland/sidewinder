@@ -11,10 +11,7 @@ use jit::{compile, stubs, Joints, Plan, Scratch, Stubs};
 use u256::U256;
 
 use crate::arena::Arena;
-#[cfg(not(feature = "rattle"))]
-use crate::helpers::{Helper, Table};
-#[cfg(feature = "rattle")]
-type Helper = u64;
+use crate::helpers::{table, Helper};
 
 const CONTRACTS: usize = 1 << 16;
 const MOST_BLOCKS: usize = 60_000;
@@ -59,6 +56,8 @@ pub struct Context {
     pub arguments: [U256; ARGUMENT_COUNT],
     pub result: U256,
     spills: [u64; SPILL_COUNT],
+    #[cfg(feature = "rattle")]
+    pub serve: crate::helpers::Serve,
 }
 
 pub(crate) const FACTS: Facts = Facts {
@@ -221,7 +220,7 @@ fn fingerprint(code: &[u8]) -> u64 {
 
 impl Engine {
     pub fn new(bytes: usize, threshold: u16) -> Option<Engine> {
-        if cfg!(feature = "rattle") || !crate::cpu::runs_compiled_code() {
+        if !crate::cpu::runs_compiled_code() {
             return None;
         }
         let arena = Arena::new(bytes)?;
@@ -740,12 +739,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "rattle")]
-    pub fn fly<D: Database>(&self, _flight: Flight, _desk: &mut Desk<D>) -> Option<Landing> {
-        None
-    }
-
-    #[cfg(not(feature = "rattle"))]
     pub fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
         let contract = self.contract(flight.handle)?;
         let cells = contract.cells.load(Ordering::Acquire);
@@ -771,7 +764,11 @@ impl Engine {
             (*place).frame = &raw const *desk.frame;
             (*place).env = desk.env;
             (*place).desk = (&raw mut *desk).cast();
-            (*place).helpers = const { &Table::<D>::HELPERS }.as_ptr();
+            (*place).helpers = table::<D>();
+            #[cfg(feature = "rattle")]
+            {
+                (*place).serve = crate::helpers::serve::<D>;
+            }
             (*place).env_reads = 0;
             let enter: extern "C" fn(*mut Context, u64) = core::mem::transmute(self.stubs.enter as usize);
             enter(place, entry);

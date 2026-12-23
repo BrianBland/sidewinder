@@ -20,6 +20,16 @@ Facts about Rattle (commit in `toolchain/RATTLE_COMMIT`) that shape sidewinder's
 - Generics may be compiled once with runtime type info (Swift-style); monomorphization is an optimization.
 - Debug info has function names only; inlined functions show up under their caller in profiles.
 
+## Whole programs in the Rust dialect
+
+The node (`tools/node`) and the replay tool (`tools/replay`) build with `rattle_binary(root = "driver.rs", cc_deps = [], const_eval = True, crate_features = ["rattle"], o3 = True, proved = False)`. What rustc takes and Rattle does not:
+
+- Moving one field out of a struct of another crate that has private fields. Use `std::mem::take`.
+- A cast from `extern "C" fn` to `usize`. Declare the foreign function a second time with a function-pointer parameter and `#[link_name]`.
+- A generic `extern "C" fn`. `crates/forge/src/helpers.rs` has one plain `extern "C"` function per helper that calls through a pointer to a generic Rust function kept in the JIT's context.
+- `read_volatile` and `write_volatile`.
+- `Deref` through `&'static T` where a generic asks for `Deref`. Wrap the reference in a type of your own.
+
 ## Workflow
 
 - Plain version first, then fast version under the same contract (see upstream `skills/rattle/references/large.md`).
