@@ -243,11 +243,6 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
     }
     drop(reading);
     let diff = layer.finish();
-    for account in &diff.accounts {
-        if account.storage_wiped && run.store.account(&account.address).map_err(|error| Stop::Node(format!("renewed account {:?}", error)))?.is_some_and(|old| old.storage_root != coil::EMPTY_STORAGE_ROOT) {
-            return Err(Stop::Block("recreated account with stored slots".into()));
-        }
-    }
     let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
     coil_commit(run, chain, &natives, &last.header, &last.hash, &[], None, &diff, false, entered, None, earlier)?;

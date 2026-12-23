@@ -1464,6 +1464,7 @@ impl RootState {
             return Ok(root);
         }
         self.forget_hints();
+        store.spell_out_renewed(changes).map_err(Error::Store)?;
         changes.seal();
         let mut overlay = std::mem::take(&mut self.overlay);
         let result = self.apply_inner(store, changes, &mut overlay);

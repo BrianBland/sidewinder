@@ -2168,6 +2168,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn spell_out_renewed(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
+        if changes.renewed.is_empty() {
+            return Ok(());
+        }
+        changes.seal();
+        let mut gone: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        for address in changes.renewed.iter() {
+            let key = keccak::keccak256_20(address);
+            let Some((_, locator)) = self.read_account(&key)? else { continue };
+            let from = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) < 0);
+            let to = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) <= 0);
+            let written = &changes.slots[from..to];
+            self.for_each_slot(&locator, &key, &ZERO_KEY, None, |slot_key, _| {
+                let at = written.partition_point(|change| compare(change.slot_key.as_slice(), slot_key.as_slice()) < 0);
+                if at == written.len() || written[at].slot_key != *slot_key {
+                    gone.push((key, *slot_key));
+                }
+                true
+            })?;
+        }
+        for (account_key, slot_key) in gone.iter() {
+            changes.set_slot_hashed(account_key, slot_key, U256::ZERO);
+        }
+        changes.renewed.clear();
+        changes.seal();
+        Ok(())
+    }
+
     fn build_record(&mut self, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<bool, Error> {
         for address in changes.renewed.iter() {
             if let Some((_, locator)) = self.read_account(&keccak::keccak256_20(address))? {

@@ -1270,6 +1270,17 @@ fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u
             }
         }
     }
+    for account in diff.accounts.iter().filter(|account| account.storage_wiped) {
+        let key = keccak::keccak256(&account.address);
+        let restored = run.store.scan_storage(&key, &[0; 32], None, |slot, value| {
+            changes.set_slot_hashed(&key, slot, value);
+            true
+        });
+        if let Err(error) = restored {
+            run.roots_dirty = true;
+            return Err(format!("revert read {:?}", error));
+        }
+    }
     match run.roots.apply(&mut run.store, &mut changes, number) {
         Ok(root) if root == *want => Ok(()),
         Ok(root) => {

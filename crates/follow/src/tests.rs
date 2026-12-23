@@ -75,8 +75,8 @@ impl Model {
         }
         for account in diff.accounts.iter() {
             let mut slots = match self.accounts.remove(&account.address) {
-                Some((_, slots)) => slots,
-                None => BTreeMap::new(),
+                Some((_, slots)) if !account.storage_wiped => slots,
+                _ => BTreeMap::new(),
             };
             for (slot, value) in account.storage.iter() {
                 if value.is_zero() {
@@ -251,13 +251,75 @@ fn an_address_destroyed_and_used_again_in_one_block_is_committed() {
     assert_eq!(step(&mut store, &mut roots, &second, 2, &model.root()), Ok(model.root()));
     assert_eq!(store.account(&paid).unwrap().unwrap().balance, U256::from_u64(3));
     assert_eq!(store.storage(&paid, &U256::from_u64(3).to_be_bytes()).unwrap(), U256::from_u64(9));
-    let mut held = account(holder, 1, 8, KECCAK_EMPTY, &[]);
-    let kept = StateDiff { accounts: vec![held], destroyed: vec![], code: vec![] };
-    model.apply(&kept);
-    held = account(holder, 1, 8, KECCAK_EMPTY, &[]);
-    held.storage_wiped = true;
-    let third = StateDiff { accounts: vec![held], destroyed: vec![], code: vec![] };
-    assert_eq!(step(&mut store, &mut roots, &third, 3, &model.root()), Err(CommitError::Store(coil::Error::InvalidChange)));
+    let mut renewed = account(holder, 1, 8, KECCAK_EMPTY, &[(2, 5), (4, 6)]);
+    renewed.storage_wiped = true;
+    let third = StateDiff { accounts: vec![renewed], destroyed: vec![], code: vec![] };
+    model.apply(&third);
+    assert_eq!(step(&mut store, &mut roots, &third, 3, &model.root()), Ok(model.root()));
+    let read = |store: &mut Store, slot: u64| store.storage(&holder, &U256::from_u64(slot).to_be_bytes()).unwrap().low_u64();
+    assert_eq!([1, 2, 3, 4].map(|slot| read(&mut store, slot)), [0, 5, 0, 6]);
+    store.unwind().unwrap();
+    assert_eq!([1, 2, 3, 4].map(|slot| read(&mut store, slot)), [11, 22, 0, 0]);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 8) % limit
+    }
+}
+
+#[test]
+fn accounts_destroyed_and_used_again_at_random_leave_nothing_behind() {
+    let prefix = prefix(68);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let mut dice = Dice(0x9d17_c0de);
+    let mut wiped_with_slots = 0u32;
+    let mut number = 1u64;
+    while number <= 120 {
+        let mut diff = StateDiff { accounts: vec![], destroyed: vec![], code: vec![] };
+        for index in 0..5u8 {
+            let address: Address = [index + 1; 20];
+            let stored = model.accounts.get(&address).map(|held| held.1.len());
+            match dice.below(4) {
+                0 => {}
+                1 if stored.is_some() && dice.below(2) == 0 => diff.destroyed.push(address),
+                choice => {
+                    let most = [6, 6, 40, 400][dice.below(4) as usize];
+                    let slots: BTreeMap<u64, u64> = (0..dice.below(most)).map(|_| (dice.below(most * 2), dice.below(3))).collect();
+                    let mut change = account(address, number, dice.below(1_000), KECCAK_EMPTY, slots.into_iter().collect::<Vec<(u64, u64)>>().as_slice());
+                    change.storage_wiped = choice == 1;
+                    wiped_with_slots += (choice == 1 && stored.is_some_and(|count| count > 0)) as u32;
+                    diff.accounts.push(change);
+                }
+            }
+        }
+        model.apply(&diff);
+        assert_eq!(step(&mut store, &mut roots, &diff, number, &model.root()), Ok(model.root()), "block {}", number);
+        for (address, (_, slots)) in model.accounts.iter() {
+            let mut left = 0usize;
+            store.scan_storage(&keccak::keccak256(address.as_slice()), &[0u8; 32], None, |_, _| {
+                left += 1;
+                true
+            }).unwrap();
+            assert_eq!(left, slots.len(), "block {}", number);
+            for slot in 0..12u64 {
+                let key = U256::from_u64(slot).to_be_bytes();
+                assert_eq!(store.storage(address, &key).unwrap(), slots.get(&key).copied().unwrap_or(U256::ZERO));
+            }
+        }
+        number += 1;
+    }
+    assert!(wiped_with_slots > 20, "{}", wiped_with_slots);
     drop(store);
     remove_files(prefix.as_slice());
 }
