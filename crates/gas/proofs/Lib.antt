@@ -2,10 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use ℕ, ◌*◌, ◌-◌, ◌^◌, ◌≤◌
-from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Auto use with_elements
 from native.Nat use mul-le-mul
+
+pub mod Storage
+from Rattle.gas.crate.proofs.Storage use same_words, four_limbs
 
 pub square_bound : (n : ℕ) → n ≤ 2 ^ 64 - 1 → n * n ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1)
 square_bound n bound = mul-le-mul bound bound
 
-pub ruleset default_tactic = (auto, square_bound)
+pub ruleset default_tactic = (with_elements, square_bound, same_words, four_limbs)

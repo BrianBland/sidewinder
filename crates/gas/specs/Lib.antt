@@ -1,3 +1,5 @@
+from Rattle.core.specs.Traits.Cmp use list_eq
+from RattleGenerated.Prelude use ◌+ℤ◌, ◌-ℤ◌
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -7,3 +9,37 @@ memory words = 3 * words + words * words / 512
 abbrev pub rounded : ℕ → ℕ → Type 0
 rounded bytes words =
     bytes ≤ 32 * words × 32 * words < bytes + 32
+
+abbrev pub Word : Type 0
+Word = List ℕ
+
+abbrev pub empty : Word
+empty = [ 0, 0, 0, 0 ]
+
+abbrev pub same : Word → Word → Bool
+same = list_eq eqb
+
+abbrev pub warm : Word → Word → Word → ℕ
+warm original present next =
+    cond (same present next) 100
+      (cond (same original present) (cond (same original empty) 20000 (5000 - 2100)) 100)
+
+abbrev pub charge : Word → Word → Word → Bool → ℕ
+charge original present next cold =
+    warm original present next + cond cold 2100 0
+
+abbrev pub refund : Word → Word → Word → ℤ
+refund original present next =
+    cond (same present next) (pos 0)
+      (cond (same original present)
+        (cond (same original empty) (pos 0) (cond (same next empty) (pos 4800) (pos 0)))
+        (cond (same original empty) (pos 0)
+          (pos (cond (same next empty) 4800 0) -ℤ pos (cond (same present empty) 4800 0))
+         +ℤ pos (cond (same original next) (cond (same original empty) 19900 2800) 0)))
+
+abbrev pub premium : Word → Word → ℕ
+premium original value =
+    cond (same original value) 0 (cond (same original empty) 19900 2800)
+
+abbrev pub clearing : Word → Word → ℕ
+clearing original value = cond (same original empty) 0 (cond (same value empty) 4800 0)

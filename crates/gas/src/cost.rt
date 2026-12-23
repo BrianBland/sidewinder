@@ -56,11 +56,22 @@ pub fn word_count(len: u64) -> u64
 }
 
 #[inline(always)]
-pub fn sstore_cost(state: &SstoreState, value: U256) -> u64 {
-    let base = if value == state.present {
+#[total]
+fn same_word(a: U256, b: U256) -> bool
+    ensures { result ≡ specs.same a.field-0 b.field-0 }
+{
+    (a.0[0] == b.0[0]) & (a.0[1] == b.0[1]) & (a.0[2] == b.0[2]) & (a.0[3] == b.0[3])
+}
+
+#[inline(always)]
+#[total]
+pub fn sstore_cost(state: &SstoreState, value: U256) -> u64
+    ensures { result ≡ specs.charge state.now.original.field-0 state.now.present.field-0 value.field-0 state.now.cold }
+{
+    let base = if same_word(state.present, value) {
         WARM_ACCESS
-    } else if state.original == state.present {
-        if state.original.is_zero() {
+    } else if same_word(state.original, state.present) {
+        if same_word(state.original, U256::ZERO) {
             SSTORE_SET
         } else {
             SSTORE_RESET
@@ -76,30 +87,28 @@ pub fn sstore_cost(state: &SstoreState, value: U256) -> u64 {
 }
 
 #[inline(always)]
-pub fn sstore_refund(state: &SstoreState, value: U256) -> i64 {
-    if value == state.present {
+#[total]
+pub fn sstore_refund(state: &SstoreState, value: U256) -> i64
+    ensures { result ≡ specs.refund state.now.original.field-0 state.now.present.field-0 value.field-0 }
+{
+    if same_word(state.present, value) {
         return 0;
     }
-    if state.original == state.present {
-        if !state.original.is_zero() && value.is_zero() {
-            return SSTORE_CLEARS_REFUND;
+    if same_word(value, U256::ZERO) {
+        if same_word(state.original, U256::ZERO) {
+            return (SSTORE_SET - WARM_ACCESS) as i64;
         }
+        return SSTORE_CLEARS_REFUND;
+    }
+    if same_word(state.original, U256::ZERO) {
         return 0;
     }
-    let mut refund: i64 = 0;
-    if !state.original.is_zero() {
-        if state.present.is_zero() {
-            refund -= SSTORE_CLEARS_REFUND;
-        } else if value.is_zero() {
-            refund += SSTORE_CLEARS_REFUND;
-        }
+    let mut refund = 0i64;
+    if same_word(state.original, value) {
+        refund = (SSTORE_RESET - WARM_ACCESS) as i64;
     }
-    if value == state.original {
-        if state.original.is_zero() {
-            refund += (SSTORE_SET - WARM_ACCESS) as i64;
-        } else {
-            refund += (SSTORE_RESET - WARM_ACCESS) as i64;
-        }
+    if same_word(state.present, U256::ZERO) {
+        refund -= SSTORE_CLEARS_REFUND;
     }
     refund
 }

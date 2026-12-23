@@ -1,0 +1,59 @@
+from native.List use ext_get_or, get_or
+from Rattle.gas.specs use Word, clearing, empty, premium, refund, same, warm
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from RattleGenerated.Prelude use
+    List, [], eqb, length, true, ℕ, ◌*◌, ◌+◌, ◌∷◌, ◌≡◌, ◌↔◌, ◌≤◌
+from RattleIntegers.Integer use negative_part, positive_part
+
+pub same_words : (a b : Word) → (same a b ≡ true) ↔ (a ≡ b)
+same_words a b = (λ eq. same_if_list_eq eqb a b eq (λ x y h. grind),
+                  λ eq. rw eq (list_eq_itself eqb b (λ x. grind)))
+
+pub step_balance : (o p n : Word)
+    → positive_part (refund o p n) + premium o n + clearing o p + 100
+      ≡ negative_part (refund o p n) + premium o p + clearing o n + warm o p n
+step_balance o p n = grind (same_words o p, same_words p n, same_words o n,
+                             same_words o empty, same_words p empty, same_words n empty)
+
+abbrev pub final_value : Word → List Word → Word
+final_value p [] = p
+final_value p (n ∷ ns) = final_value n ns
+
+abbrev pub charges : Word → Word → List Word → ℕ
+charges o p [] = 0
+charges o p (n ∷ ns) = warm o p n + charges o n ns
+
+abbrev pub paid : Word → Word → List Word → ℕ
+paid o p [] = 0
+paid o p (n ∷ ns) = positive_part (refund o p n) + paid o n ns
+
+abbrev pub debited : Word → Word → List Word → ℕ
+debited o p [] = 0
+debited o p (n ∷ ns) = negative_part (refund o p n) + debited o n ns
+
+pub balance : (o p : Word) (ns : List Word)
+    → paid o p ns + premium o (final_value p ns) + clearing o p + 100 * length ns
+      ≡ debited o p ns + premium o p + clearing o (final_value p ns) + charges o p ns
+balance o p [] = omega
+balance o p (n ∷ ns) = omega (step_balance o p n, balance o n ns)
+
+pub transaction : (o : Word) (ns : List Word)
+    → paid o o ns + premium o (final_value o ns) + 100 * length ns
+      ≡ debited o o ns + clearing o (final_value o ns) + charges o o ns
+transaction o ns =
+    let clean : premium o o ≡ 0 = grind (same_words o o) in
+    let clear : clearing o o ≡ 0 = grind in
+    omega (balance o o ns)
+
+pub four_limbs : (a b : Word) → length a ≡ 4 → length b ≡ 4
+    → get_or a 0 0 ≡ get_or b 0 0 → get_or a 1 0 ≡ get_or b 1 0
+    → get_or a 2 0 ≡ get_or b 2 0 → get_or a 3 0 ≡ get_or b 3 0 → a ≡ b
+four_limbs a b la lb h0 h1 h2 h3 = ext_get_or 0 a b (grind) (λ i lt. grind)
+
+pub refund_bound : (o : Word) (ns : List Word)
+    → paid o o ns + 100 * length ns ≤ debited o o ns + charges o o ns + 2000
+refund_bound o ns =
+    let final = final_value o ns in
+    let limit : clearing o final ≤ premium o final + 2000 =
+        grind (same_words o final, same_words o empty, same_words final empty) in
+    omega (transaction o ns)
