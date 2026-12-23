@@ -259,6 +259,9 @@ class Raw:
         return 0 if code == 0 else 1
 
 
+ECHO_SECONDS = 0.25
+
+
 def supervise(command, log, view, out=sys.stdout):
     signals = []
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", preexec_fn=die_with_parent)
@@ -269,7 +272,10 @@ def supervise(command, log, view, out=sys.stdout):
             view.aside(line)
 
     def on_signal(number, frame):
-        signals.append(number)
+        now = time.monotonic()
+        if signals and now - signals[-1] < ECHO_SECONDS:
+            return
+        signals.append(now)
         try:
             if len(signals) == 1:
                 view.stopping(out)

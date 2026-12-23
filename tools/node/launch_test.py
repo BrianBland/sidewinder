@@ -27,6 +27,7 @@ FAKE_NODE = """
 import signal, sys, time
 mode = sys.argv[1]
 def stop(number, frame):
+    time.sleep(0.4 if mode == "slow" else 0)
     print("I\\tstopping\\tsignal=%d" % number)
     print("F\\thead\\t777\\t0xab")
     print("F\\thalted\\t-")
@@ -69,7 +70,7 @@ class Harness(unittest.TestCase):
         signal.signal(signal.SIGTERM, self.kept[1])
         shutil.rmtree(self.directory)
 
-    def supervise(self, mode, signals=0, view=None):
+    def supervise(self, mode, signals=0, view=None, gap=0.5):
         out = io.StringIO()
         log = launch.Log(os.path.join(self.directory, "log"))
 
@@ -80,7 +81,7 @@ class Harness(unittest.TestCase):
                 time.sleep(0.05)
             for _ in range(signals):
                 os.kill(os.getpid(), signal.SIGINT)
-                time.sleep(0.5)
+                time.sleep(gap)
 
         if signals:
             threading.Thread(target=interrupt, daemon=True).start()
@@ -103,6 +104,11 @@ class Supervised(Harness):
         code, shown, logged = self.supervise("clean", signals=1)
         self.assertEqual(code, 0)
         self.assertIn("I\tstopping\tsignal=15", logged)
+        self.assertIn("F\thead\t777", shown)
+
+    def test_a_signal_sent_twice_at_once_is_one_interrupt(self):
+        code, shown, logged = self.supervise("slow", signals=2, gap=0.02)
+        self.assertEqual(code, 0)
         self.assertIn("F\thead\t777", shown)
 
     def test_a_second_interrupt_kills_a_node_that_does_not_stop(self):
