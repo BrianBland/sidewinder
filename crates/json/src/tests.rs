@@ -381,3 +381,33 @@ fn reports_where_it_stopped() {
         Err(error) => assert!(error.kind == ErrorKind::ExpectedColon && error.offset == 5),
     }
 }
+
+#[test]
+fn a_string_ends_at_the_first_byte_that_may_not_stand_in_it() {
+    for length in [1usize, 7, 63, 64, 65, 130, 200] {
+        for at in 0..length {
+            for byte in 0..=255u8 {
+                let mut text = vec![b'k'; length + 2];
+                text[0] = b'"';
+                text[length + 1] = b'"';
+                text[at + 1] = byte;
+                let found = match Document::parse(&text) {
+                    Ok(document) => {
+                        assert!(document.root().raw() == text.as_slice());
+                        None
+                    }
+                    Err(error) => Some((error.kind, error.offset)),
+                };
+                let expected = match byte {
+                    b'"' => Some((ErrorKind::TrailingData, at + 2)),
+                    b'\\' if at + 1 == length => Some((ErrorKind::UnexpectedEnd, length + 2)),
+                    b'\\' => Some((ErrorKind::InvalidEscape, at + 1)),
+                    0..=0x1f => Some((ErrorKind::ControlCharacter, at + 1)),
+                    0x80..=0xff => Some((ErrorKind::InvalidUtf8, at + 1)),
+                    _ => None,
+                };
+                assert!(found == expected);
+            }
+        }
+    }
+}

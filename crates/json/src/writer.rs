@@ -138,15 +138,7 @@ impl Writer {
         self.before_value();
         self.buf.reserve(bytes.len() * 2 + 4);
         self.buf.push(b'"');
-        self.buf.push(b'0');
-        self.buf.push(b'x');
-        let mut index = 0;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            self.buf.push(HEX_LOWER[(byte >> 4) as usize]);
-            self.buf.push(HEX_LOWER[(byte & 0x0f) as usize]);
-            index += 1;
-        }
+        hex::encode_prefixed(bytes, &mut self.buf);
         self.buf.push(b'"');
     }
 

@@ -2,7 +2,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "json",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/hex",
+    ],
 )
 
 rattle_test(

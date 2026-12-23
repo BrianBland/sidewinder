@@ -164,3 +164,41 @@ fn rejects_malformed_quantities() {
     assert!(decode_quantity_u64(b"1") == Err(Error::MissingPrefix));
     assert!(decode_quantity_u64(b"0x10000000000000000") == Err(Error::Overflow));
 }
+
+#[test]
+fn every_length_and_every_digit_is_read_as_the_standard_library_reads_it() {
+    let mut bytes: Vec<u8> = Vec::new();
+    while bytes.len() < 140 {
+        let mut text: Vec<u8> = vec![b'<'];
+        super::encode_into(&bytes, &mut text);
+        let expected: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
+        assert!(text[0] == b'<' && &text[1..] == expected.as_bytes());
+        assert!(super::decode(&text[1..]) == Ok(bytes.clone()));
+        let mut upper = vec![0u8; bytes.len()];
+        assert!(super::decode_to_slice(expected.to_uppercase().as_bytes(), &mut upper) == Ok(()) && upper == bytes);
+        bytes.push((bytes.len() as u8).wrapping_mul(181).wrapping_add(7));
+    }
+    for size in [9usize, 32, 47, 70] {
+        for at in 0..2 * size {
+            let mut text = vec![b'0'; 2 * size];
+            for digit in 0..=255u8 {
+                text[at] = digit;
+                let mut out: Vec<u8> = vec![0xee];
+                let decoded = super::decode_into(&text, &mut out);
+                match (digit as char).to_digit(16) {
+                    Some(value) => {
+                        assert!(decoded == Ok(()) && out.len() == size + 1);
+                        for (index, byte) in out[1..].iter().enumerate() {
+                            let expected = if index != at / 2 { 0 } else if at % 2 == 0 { 16 * value as u8 } else { value as u8 };
+                            assert!(*byte == expected);
+                        }
+                    }
+                    None => {
+                        let expected = if at == 1 && (digit == b'x' || digit == b'X') { Ok(()) } else { Err(super::Error::InvalidDigit) };
+                        assert!(decoded == expected && (expected.is_ok() || out == [0xee]));
+                    }
+                }
+            }
+        }
+    }
+}

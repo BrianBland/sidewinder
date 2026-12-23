@@ -15,6 +15,7 @@ pub enum Error {
 }
 
 const INVALID_DIGIT: u8 = 255;
+const BLOCK: usize = 32;
 
 static ENCODE_LOWER: [u8; 16] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
@@ -50,15 +51,35 @@ pub fn strip_prefix(input: &[u8]) -> &[u8] {
     input
 }
 
-pub fn encode_into(input: &[u8], output: &mut Vec<u8>) {
-    output.reserve(input.len() * 2);
-    let mut index = 0;
-    while index < input.len() {
-        let byte = input[index];
-        output.push(ENCODE_LOWER[(byte >> 4) as usize]);
-        output.push(ENCODE_LOWER[(byte & 0x0f) as usize]);
-        index += 1;
+fn letter_of(nibble: u8) -> u8 {
+    nibble + if nibble > 9 { b'a' - 10 } else { b'0' }
+}
+
+fn encode_block(input: &[u8; BLOCK], output: &mut [u8; 2 * BLOCK]) {
+    for (pair, byte) in output.chunks_exact_mut(2).zip(input.iter()) {
+        pair[0] = letter_of(byte >> 4);
+        pair[1] = letter_of(byte & 0x0f);
     }
+}
+
+fn encode_digits(input: &[u8], output: &mut [u8]) {
+    if let (Some(block), Some(digits)) = (input.last_chunk::<BLOCK>(), output.last_chunk_mut::<{ 2 * BLOCK }>()) {
+        encode_block(block, digits);
+        for (block, digits) in input.as_chunks::<BLOCK>().0.iter().zip(output.as_chunks_mut::<{ 2 * BLOCK }>().0.iter_mut()) {
+            encode_block(block, digits);
+        }
+        return;
+    }
+    for (byte, pair) in input.iter().zip(output.chunks_exact_mut(2)) {
+        pair[0] = ENCODE_LOWER[(byte >> 4) as usize];
+        pair[1] = ENCODE_LOWER[(byte & 0x0f) as usize];
+    }
+}
+
+pub fn encode_into(input: &[u8], output: &mut Vec<u8>) {
+    let start = output.len();
+    output.resize(start + input.len() * 2, 0);
+    encode_digits(input, &mut output[start..]);
 }
 
 pub fn encode_prefixed(input: &[u8], output: &mut Vec<u8>) {
@@ -72,19 +93,35 @@ pub fn encode_to_slice(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     if output.len() != input.len() * 2 {
         return Err(Error::InvalidLength);
     }
-    let mut index = 0;
-    while index < input.len() {
-        let byte = input[index];
-        output[index * 2] = ENCODE_LOWER[(byte >> 4) as usize];
-        output[index * 2 + 1] = ENCODE_LOWER[(byte & 0x0f) as usize];
-        index += 1;
-    }
+    encode_digits(input, output);
     Ok(())
+}
+
+fn decode_block(digits: &[u8; 2 * BLOCK], output: &mut [u8; BLOCK]) -> u8 {
+    let mut values = [0u8; 2 * BLOCK];
+    let mut wrong: u8 = 0;
+    for (value, digit) in values.iter_mut().zip(digits.iter()) {
+        let decimal = digit.wrapping_sub(b'0');
+        let letter = (digit | 0x20).wrapping_sub(b'a');
+        wrong |= (decimal > 9) as u8 & (letter > 5) as u8;
+        *value = if decimal > 9 { letter.wrapping_add(10) } else { decimal };
+    }
+    for (byte, pair) in output.iter_mut().zip(values.chunks_exact(2)) {
+        *byte = (pair[0] << 4) | (pair[1] & 0x0f);
+    }
+    wrong
 }
 
 fn decode_digits(digits: &[u8], output: &mut [u8]) -> Result<(), Error> {
     if digits.len() != output.len() * 2 {
         return Err(Error::InvalidLength);
+    }
+    if let (Some(block), Some(bytes)) = (digits.last_chunk::<{ 2 * BLOCK }>(), output.last_chunk_mut::<BLOCK>()) {
+        let mut wrong = decode_block(block, bytes);
+        for (block, bytes) in digits.as_chunks::<{ 2 * BLOCK }>().0.iter().zip(output.as_chunks_mut::<BLOCK>().0.iter_mut()) {
+            wrong |= decode_block(block, bytes);
+        }
+        return if wrong == 0 { Ok(()) } else { Err(Error::InvalidDigit) };
     }
     let mut seen: u8 = 0;
     let mut index = 0;
@@ -139,22 +176,12 @@ pub fn decode_into(input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
         return Err(Error::OddLength);
     }
     let original_length = output.len();
-    let count = digits.len() / 2;
-    output.reserve(count);
-    let mut seen: u8 = 0;
-    let mut index = 0;
-    while index < count {
-        let high = DECODE[digits[index * 2] as usize];
-        let low = DECODE[digits[index * 2 + 1] as usize];
-        seen |= high | low;
-        output.push(((high & 0x0f) << 4) | (low & 0x0f));
-        index += 1;
-    }
-    if (seen & 0xf0) != 0 {
+    output.resize(original_length + digits.len() / 2, 0);
+    let decoded = decode_digits(digits, &mut output[original_length..]);
+    if decoded.is_err() {
         output.truncate(original_length);
-        return Err(Error::InvalidDigit);
     }
-    Ok(())
+    decoded
 }
 
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, Error> {

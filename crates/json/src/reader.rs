@@ -11,6 +11,8 @@ const COUNT_SHIFT: u32 = 4;
 const COUNT_UNIT: u32 = 0x10;
 const COUNT_LIMIT: u32 = 0xffff_fff0;
 
+const BLOCK: usize = 64;
+
 const WORD_OF_ONES: u64 = 0x0101_0101_0101_0101;
 const WORD_OF_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 const WORD_OF_SPACES: u64 = 0x2020_2020_2020_2020;
@@ -126,8 +128,21 @@ struct Text {
     escaped: bool,
 }
 
+fn is_plain(block: &[u8; BLOCK]) -> bool {
+    let mut stop: u8 = 0;
+    for byte in block.iter() {
+        stop |= (byte.wrapping_sub(0x20) > 0x5f) as u8 | (*byte == b'"') as u8 | (*byte == b'\\') as u8;
+    }
+    stop == 0
+}
+
+fn plain_blocks(input: &[u8]) -> usize {
+    let blocks = input.as_chunks::<BLOCK>().0;
+    BLOCK * blocks.iter().position(|block| !is_plain(block)).unwrap_or(blocks.len())
+}
+
 fn scan_string(input: &[u8], start: usize) -> Result<Text, Error> {
-    let mut position = start;
+    let mut position = start + plain_blocks(&input[start..]);
     let mut escaped = false;
     while position < input.len() {
         while position + 8 <= input.len() {
