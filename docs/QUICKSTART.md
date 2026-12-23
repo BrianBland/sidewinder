@@ -6,6 +6,7 @@ One command runs the node: from a packed release, which needs no Rust, or from t
 - An x86-64 machine running Linux. Not ARM, not macOS. Kernel 5.15 or newer; it was developed on a current kernel and older ones are untried.
 - Python 3 (3.9 or newer). To build from source also Rust 1.85 or newer with cargo (https://rustup.rs) and git; a packed release needs neither. Nothing else is downloaded or installed: the node has no dependencies.
 - A local disk with ext4 or xfs for the data, 20 GB free to begin. An SSD, better NVMe.
+- Weekly trims on that SSD (`sudo systemctl enable --now fstrim.timer`; many distributions leave it off). A sync writes terabytes. A drive that is never told which blocks are free keeps moving old data around, and reads get slower. `check` warns when a terabyte or more was written since boot without a single trim.
 - 8 GB of memory to begin.
 - An internet connection that allows outgoing TCP and UDP. No port has to be opened.
 

@@ -12,6 +12,7 @@ MIN_RUST = (1, 85)
 MIN_KERNEL = (5, 15)
 TRIED_KERNEL = (7, 0)
 JIT_FLAGS = ("avx", "bmi2", "popcnt", "movbe")
+MANY_WRITES = 1 << 40
 WIDE_FLAGS = ("avx512f", "avx512vl", "avx512bw", "avx512ifma", "avx512vbmi", "avx512_vbmi2")
 
 
@@ -90,6 +91,32 @@ def existing(path):
     return path
 
 
+def untrimmed(counters, largest_trim, rotational):
+    numbers = [int(word) for word in counters.split()]
+    if rotational or largest_trim == 0 or len(numbers) < 12:
+        return 0
+    written = numbers[6] * 512
+    return written if written >= MANY_WRITES and numbers[11] == 0 else 0
+
+
+def untrimmed_drive(place):
+    try:
+        device = os.stat(place).st_dev
+        node = os.path.realpath("/sys/dev/block/%d:%d" % (os.major(device), os.minor(device)))
+        whole = node if os.path.isdir(os.path.join(node, "queue")) else os.path.dirname(node)
+        queue = os.path.join(whole, "queue")
+        return untrimmed(read(os.path.join(node, "stat")), int(read(os.path.join(queue, "discard_max_bytes"))), int(read(os.path.join(queue, "rotational"))))
+    except (OSError, ValueError):
+        return 0
+
+
+def mount_of(place):
+    place = os.path.realpath(place)
+    while not os.path.ismount(place):
+        place = os.path.dirname(place)
+    return place
+
+
 OK, WARN, FAIL = "ok", "warn", "FAIL"
 
 
@@ -165,6 +192,9 @@ def preflight(datadir, network, machine, binary=None):
             say(WARN, "disk", "%.0f GB free in %s: enough to begin, not for all of Base mainnet. Its state at block 72 million takes 1.4 TB in our store; plan for 2 TB of NVMe." % (free, place))
         else:
             say(OK, "disk", "%.0f GB free in %s, direct I/O works" % (free, place))
+        written = untrimmed_drive(place)
+        if written:
+            say(WARN, "trim", "%.0f TB written since boot and not one trim: an SSD that is never told which blocks are free gets slow under steady writes. Run once: sudo fstrim -v %s. Then weekly: sudo systemctl enable --now fstrim.timer." % (written / 1e12, mount_of(place)))
     binary = binary or {"source": True, "target_cpu": "native"}
     if "refusal" in binary:
         say(FAIL, "binary", binary["refusal"][0].upper() + binary["refusal"][1:] + ".")

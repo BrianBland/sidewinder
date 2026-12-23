@@ -31,13 +31,26 @@ class Preflight(unittest.TestCase):
             lines = preflight.preflight(directory, "base-sepolia", launch.machine())
         finally:
             shutil.rmtree(directory)
-        names = [name for _, name, _ in lines]
+        names = [name for _, name, _ in lines if name != "trim"]
         self.assertEqual(names, ["platform", "cpu", "kernel", "io_uring", "open files", "memlock", "memory", "disk", "binary", "rust", "clock"])
         for level, name, text in lines:
             self.assertIn(level, (preflight.OK, preflight.WARN, preflight.FAIL))
             self.assertNotIn("\n", text)
             if level != preflight.OK:
                 self.assertRegex(text, r"[.:]")
+
+    def test_only_an_ssd_with_many_writes_and_no_trim_is_named(self):
+        def drive(sectors, trims):
+            return "  10 0 80 5 20 0 %d 9 0 3 14 %d 0 0 0 0 0\n" % (sectors, trims)
+
+        many = 3 * preflight.MANY_WRITES // 512
+        self.assertEqual(preflight.untrimmed(drive(many, 0), 1 << 30, 0), 3 * preflight.MANY_WRITES)
+        self.assertEqual(preflight.untrimmed(drive(many, 1), 1 << 30, 0), 0)
+        self.assertEqual(preflight.untrimmed(drive(many // 4, 0), 1 << 30, 0), 0)
+        self.assertEqual(preflight.untrimmed(drive(many, 0), 0, 0), 0)
+        self.assertEqual(preflight.untrimmed(drive(many, 0), 1 << 30, 1), 0)
+        self.assertEqual(preflight.untrimmed("1 2 3 4 5 6 %d 8 9 10 11" % many, 1 << 30, 0), 0)
+        self.assertEqual(preflight.untrimmed_drive("/proc"), 0)
 
     def test_versions_are_read_from_the_usual_strings(self):
         self.assertEqual(preflight.version_of("rustc 1.84.1 (abc 2025-01-01)"), (1, 84))
