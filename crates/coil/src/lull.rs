@@ -28,6 +28,21 @@ impl Lull {
         self.readers.load(Ordering::Acquire) == 0 || hurry.load(Ordering::Acquire)
     }
 
+    pub fn wait_either(&self, hurry: &AtomicBool, pressed: &AtomicBool) {
+        while !pressed.load(Ordering::Acquire) && !self.open(hurry) {
+            let guard = match self.lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !pressed.load(Ordering::Acquire) && !self.open(hurry) {
+                drop(match self.bell.wait_timeout(guard, LOOK_AGAIN) {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                });
+            }
+        }
+    }
+
     pub fn wait(&self, hurry: &AtomicBool) {
         if self.open(hurry) {
             return;

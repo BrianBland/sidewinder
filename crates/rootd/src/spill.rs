@@ -15,6 +15,7 @@ pub struct Spill<'a> {
     staging: Mapping,
     bytes_per_second: u64,
     hurry: &'a AtomicBool,
+    pressed: &'a AtomicBool,
     lull: &'a Lull,
     began: u64,
     written: u64,
@@ -36,7 +37,12 @@ pub fn open_direct(name: &[u8]) -> Result<i32, Error> {
 impl<'a> Spill<'a> {
     pub fn new(bytes_per_second: u64, hurry: &'a AtomicBool, lull: &'a Lull) -> Result<Spill<'a>, Error> {
         let staging = Mapping::anonymous(RUN_PAGES * PAGE, 0).map_err(failed)?;
-        Ok(Spill { staging, bytes_per_second, hurry, lull, began: sys::time::monotonic_nanos(), written: 0 })
+        Ok(Spill { staging, bytes_per_second, hurry, pressed: hurry, lull, began: sys::time::monotonic_nanos(), written: 0 })
+    }
+
+    pub fn pressed_by(mut self, pressed: &'a AtomicBool) -> Spill<'a> {
+        self.pressed = pressed;
+        self
     }
 
     fn charge(&mut self, bytes: usize) {
@@ -45,7 +51,7 @@ impl<'a> Spill<'a> {
             return;
         }
         let due = (self.written as u128 * 1_000_000_000 / self.bytes_per_second as u128) as u64;
-        while !self.hurry.load(Ordering::Acquire) {
+        while !self.hurry.load(Ordering::Acquire) && !self.pressed.load(Ordering::Acquire) {
             let ahead = due.saturating_sub(sys::time::monotonic_nanos() - self.began);
             if ahead < SLACK_NANOS {
                 return;
@@ -59,7 +65,7 @@ impl<'a> Spill<'a> {
         let staging = unsafe { self.staging.as_mut_slice() };
         staging[..data.len()].copy_from_slice(data);
         staging[data.len()..padded].fill(0u8);
-        self.lull.wait(self.hurry);
+        self.lull.wait_either(self.hurry, self.pressed);
         write_all(fd, &staging[..padded], at).map_err(Error::Store)?;
         self.charge(padded);
         Ok(())
@@ -76,6 +82,20 @@ impl<'a> Spill<'a> {
             let end = data.len().min(at + RUN_PAGES * PAGE);
             self.put(fd, &data[at..end], at as u64)?;
             at = end;
+        }
+        Ok(())
+    }
+
+    pub fn runs(&mut self, fds: [i32; 2], data: &[u8], pages: &[u32], targets: &[u8]) -> Result<(), Error> {
+        let mut start = 0usize;
+        while start < pages.len() {
+            let first = pages[start] as usize;
+            let mut end = start + 1;
+            while end < pages.len() && end - start < RUN_PAGES && pages[end] as usize == first + end - start && targets[end] == targets[start] {
+                end += 1;
+            }
+            self.put(fds[targets[start] as usize], &data[start * PAGE..end * PAGE], (first * PAGE) as u64)?;
+            start = end;
         }
         Ok(())
     }

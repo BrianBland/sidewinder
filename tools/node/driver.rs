@@ -380,13 +380,23 @@ struct CoilRun {
     persist_nanos: u64,
     persists: u64,
     persisted_pages: u64,
-    persist_thread: Option<std::thread::JoinHandle<Result<(usize, u64, Vec<u8>), String>>>,
+    persist_thread: Option<std::thread::JoinHandle<Result<(u64, rootd::PersistJob), String>>>,
     persist_background_nanos: u64,
     persist_rate: u64,
     persist_alternate: bool,
     persist_hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     persist_join_nanos: u64,
     persist_split: [u64; 3],
+    persist_step_nanos: u64,
+    persist_step_longest: u64,
+    persist_begin_longest: u64,
+    persist_most_held: u64,
+    persist_wait_nanos: u64,
+    persist_early: u64,
+    persist_block: u64,
+    saved_whole: u64,
+    hashes_from: u64,
+    far_behind: bool,
     changes: coil::ChangeSet,
     account_reads: u64,
     storage_reads: u64,
@@ -718,6 +728,16 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         persist_background_nanos: 0,
         persist_join_nanos: 0,
         persist_split: [0u64; 3],
+        persist_step_nanos: 0,
+        persist_step_longest: 0,
+        persist_begin_longest: 0,
+        persist_most_held: 0,
+        persist_wait_nanos: 0,
+        persist_early: 0,
+        persist_block: block,
+        saved_whole: block,
+        hashes_from: block,
+        far_behind: false,
         changes: coil::ChangeSet::new(),
         account_reads: 0,
         storage_reads: 0,
@@ -820,10 +840,15 @@ fn sync_directory(name: &str) -> std::io::Result<()> {
 fn persist_join(run: &mut CoilRun) {
     if let Some(handle) = run.persist_thread.take() {
         let waited = now_ns();
+        run.roots.persist_hand_over();
         run.persist_hurry.store(true, std::sync::atomic::Ordering::Release);
-        let (pages, nanos, image) = handle.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died")).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
-        run.roots.recycle(image);
-        run.persisted_pages += pages as u64;
+        let (nanos, job) = handle.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died")).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
+        run.persisted_pages += job.pages() as u64;
+        run.persist_most_held = run.persist_most_held.max(job.most_held() as u64);
+        run.persist_wait_nanos += job.waited_nanos();
+        run.persist_early += job.kept_early();
+        run.roots.persist_settle(job).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {:?}", error)));
+        run.saved_whole = run.persist_block;
         run.persist_background_nanos += nanos;
         run.persist_join_nanos += now_ns() - waited;
     }
@@ -833,11 +858,12 @@ const GROW_NANOS: u64 = 2_000_000;
 const GROW_AT_ONCE_SECONDS: u64 = 60;
 
 fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
+    run.far_behind = now > timestamp + GROW_AT_ONCE_SECONDS;
     if run.roots.growing() == 0 {
         return Ok(());
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
-    let budget = if now > timestamp + GROW_AT_ONCE_SECONDS { u64::MAX } else { GROW_NANOS };
+    let budget = if run.far_behind { u64::MAX } else { GROW_NANOS };
     match run.roots.advance(&mut run.store, budget) {
         Ok(_) => Ok(()),
         Err(error) => {
@@ -848,19 +874,10 @@ fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
 }
 
 const PERSIST_NANOS: u64 = 60_000_000_000;
-const PERSIST_PAGES: usize = 65_536;
-const PERSIST_PAGES_BEHIND: usize = 4 * PERSIST_PAGES;
 
 fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
-    let saving = run.persist_thread.as_ref().is_some_and(|thread| !thread.is_finished());
-    let (ring_share, pages) = if saving { (2, PERSIST_PAGES_BEHIND) } else { (4, PERSIST_PAGES) };
-    let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(ring_share);
-    number - run.last_persist >= run.persist_every
-        && (single
-            || run.last_persist == 0
-            || (!saving && now_ns() - run.persisted_at >= PERSIST_NANOS)
-            || undone_by >= run.store.undo_ring() as u64
-            || run.roots.unsaved_pages() >= pages)
+    let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(2);
+    number - run.last_persist >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= PERSIST_NANOS || undone_by >= run.store.undo_ring() as u64)
 }
 
 fn coil_persist(run: &mut CoilRun, background: bool) {
@@ -901,31 +918,42 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persist_split[1] += synced - text_done;
     run.persist_split[2] += now_ns() - synced;
     let rate = if background && (!run.persist_alternate || run.persists % 2 == 0) { run.persist_rate } else { 0 };
-    let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(run.far_behind));
     run.persist_hurry = hurry.clone();
     let lull = run.store.lull();
     let block = run.roots.block();
-    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_ms={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000_000, rate >> 20);
+    run.persist_begin_longest = run.persist_begin_longest.max(now_ns() - began);
+    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_us={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000, rate >> 20);
     run.last_persist = run.roots.block();
+    run.persist_block = block;
     run.persisted_lsn = run.store.lsn();
     run.persisted_at = now_ns();
     run.persists += 1;
-    let work = move || -> Result<(usize, u64, Vec<u8>), String> {
+    let work = move || -> Result<(u64, rootd::PersistJob), String> {
         let started = now_ns();
         safe_on_disk()?;
-        let pages = job.run_paced(rate, &hurry, &lull).map_err(|error| format!("{:?}", error))?;
-        eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8);
-        Ok((pages, now_ns() - started, job.into_image()))
+        job.run_paced(rate, &hurry, &lull).map_err(|error| format!("{:?}", error))?;
+        eprintln!("I\tpersist_done\tblock={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
+        Ok((now_ns() - started, job))
     };
-    if background {
-        run.persist_thread = Some(std::thread::spawn(work));
-    } else {
-        let (pages, nanos, image) = work().unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
-        run.roots.recycle(image);
-        run.persisted_pages += pages as u64;
-        run.persist_background_nanos += nanos;
+    run.persist_thread = Some(std::thread::spawn(work));
+    if !background {
+        persist_join(run);
     }
     run.persist_nanos += now_ns() - began;
+}
+
+const PERSIST_STEP_PAGES: usize = 512;
+const PERSIST_STEP_PAGES_BEHIND: usize = 4096;
+
+fn persist_step(run: &mut CoilRun) {
+    if run.persist_thread.is_some() && run.roots.persisting() {
+        let began = now_ns();
+        run.roots.persist_step(if run.far_behind { PERSIST_STEP_PAGES_BEHIND } else { PERSIST_STEP_PAGES });
+        let took = now_ns() - began;
+        run.persist_step_nanos += took;
+        run.persist_step_longest = run.persist_step_longest.max(took);
+    }
 }
 
 struct WarmJob {
@@ -1605,7 +1633,7 @@ fn print_run_stats(run: &CoilRun) {
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} grows={} growing={} tops_mb={} arena_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, rs.grows, rs.growing, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
-    println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block());
+    println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={} step_ms={} step_longest_us={} begin_longest_us={} most_held_mb={} wait_ms={} early_pages={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block(), run.persist_step_nanos / 1_000_000, run.persist_step_longest / 1_000, run.persist_begin_longest / 1_000, run.persist_most_held, run.persist_wait_nanos / 1_000_000, run.persist_early);
     println!("F\tcoil_head\t{}\tlsn\t{}", run.store.head().number, run.store.lsn());
     let mut mix = [0u64; 4];
     let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
@@ -2067,12 +2095,16 @@ fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     Ok((report, Some((diff, matched))))
 }
 
+const HASHES_KEPT: u64 = 1100;
+
 fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
     run.hashes.insert(header.number, hash);
     run.stamps.insert(header.number, header.timestamp);
-    if header.number > 1100 {
-        run.hashes.remove(&(header.number - 1100));
-        run.stamps.remove(&(header.number - 1100));
+    let keep = (header.number + 1).saturating_sub(HASHES_KEPT).min(run.saved_whole);
+    while run.hashes_from < keep {
+        run.hashes.remove(&run.hashes_from);
+        run.stamps.remove(&run.hashes_from);
+        run.hashes_from += 1;
     }
 }
 
@@ -2237,7 +2269,8 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, mut matched: 
     }
     run.sieve_nanos += now_ns() - sieve_began;
     coil_grow(run, header.timestamp).map_err(Stop::Node)?;
-    if persist_due(run, header.number, earlier.is_empty()) {
+    persist_step(run);
+    if persist_due(run, header.number, earlier.is_empty() && !run.far_behind) {
         relaid_settle(run)?;
         let persist_began = now_ns();
         coil_persist(run, true);
@@ -3201,7 +3234,7 @@ fn main() {
             pool: (pool_mb as u64) << 20,
             checkpoint: coil::checkpoint_bytes(pool_mb << 20, checkpoint_pages) as u64,
             arena: (arena_mb as u64) << 20,
-            roots_on_disk: (size_of(format!("{}.fpages", persist)) + size_of(format!("{}.fjournal", persist))).max(size_of(format!("{}.frontier", coil_roots))),
+            roots_on_disk: size_of(format!("{}.fpages", persist)).max(size_of(format!("{}.fpages1", persist))).max(size_of(format!("{}.frontier", coil_roots))),
             values: (value_mb as u64) << 20,
             sieve: (sieve_mb as u64) << 20,
             code: CODE_CACHE as u64,
@@ -3286,6 +3319,7 @@ fn main() {
         run.stamps.insert(anchor_number, config.head_timestamp);
         metrics::head(anchor_number, Some(config.head_timestamp));
         run.hashes.insert(anchor_number, anchor_hash);
+        run.hashes_from = run.hashes.keys().copied().min().unwrap_or(anchor_number);
         run.rewind_crash = rewind_crash;
         Some(run)
     };
@@ -3508,6 +3542,9 @@ fn main() {
                     }
                 }
             }
+        }
+        if let Some(run) = coil_run.as_mut() {
+            persist_step(run);
         }
         net.poll(if pending.is_empty() && sieved == 0 { if trickling || keeper.building() { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).unwrap_or_else(|error| {
             if now_ns() - poll_failed_at > 10_000_000_000 {

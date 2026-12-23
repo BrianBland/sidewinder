@@ -144,6 +144,19 @@ def build(work, extra=()):
 
 
 JOURNAL_MAGIC = 0x4c4e524a44544f52
+STATE_MAGICS = (0x3244544f4f525753, 0x3344544f4f525753)
+WORD = (1 << 64) - 1
+
+
+def checksum(data):
+    def mix(state, word):
+        stirred = ((state ^ word) * 0xff51afd7ed558ccd) & WORD
+        return (((stirred << 29) | (stirred >> 35)) & WORD) ^ (stirred >> 31)
+    state = 0x9e3779b97f4a7c15 ^ len(data)
+    whole = len(data) // 8 * 8
+    for at in range(0, whole, 8):
+        state = mix(state, int.from_bytes(data[at:at + 8], "little"))
+    return mix(mix(state, int.from_bytes(data[whole:], "little")), 0xc4ceb9fe1a85ec53)
 
 
 def call(rpc, method, params):
@@ -169,15 +182,28 @@ def enodes(path, start, end):
 
 
 def persisted_block(prefix):
-    def words(suffix, count):
+    def held(suffix):
         path = prefix + suffix
-        data = open(path, "rb").read(count * 8) if os.path.exists(path) else b""
-        return [int.from_bytes(data[at:at + 8], "little") for at in range(0, len(data) - 7, 8)]
-    journal = words(".fjournal", 4)
-    if len(journal) == 4 and journal[0] == JOURNAL_MAGIC and os.path.getsize(prefix + ".fjournal") == 40 + journal[2] * (8 + 4096) + journal[3]:
-        return journal[1]
-    state = words(".fstate", 2)
-    return state[1] if len(state) == 2 else None
+        return open(path, "rb").read() if os.path.exists(path) else b""
+    def word(data, at):
+        return int.from_bytes(data[at:at + 8], "little")
+    best = None
+    for file, suffix in enumerate((".fstate", ".fstate1")):
+        data = held(suffix)
+        if len(data) < 136 or checksum(data[:-8]) != word(data, len(data) - 8):
+            continue
+        if word(data, 0) == STATE_MAGICS[1]:
+            epoch = word(data, len(data) - 32)
+        elif word(data, 0) == STATE_MAGICS[0] and file == 0:
+            epoch = 0
+        else:
+            continue
+        if best is None or epoch > best[0]:
+            best = (epoch, word(data, 8))
+    journal = held(".fjournal")
+    if (best is None or best[0] == 0) and len(journal) >= 40 and word(journal, 0) == JOURNAL_MAGIC and len(journal) == 40 + word(journal, 16) * (8 + 4096) + word(journal, 24):
+        return word(journal, 8)
+    return best[1] if best else None
 
 
 def arguments():

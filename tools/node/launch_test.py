@@ -190,6 +190,42 @@ class Flags(unittest.TestCase):
         self.assertLess(args.duration * 1000 * 1_000_000, 1 << 63)
         self.assertGreater(args.count, 1 << 32)
 
+    def test_the_saved_block_comes_from_the_newer_whole_state_file(self):
+        self.assertEqual(run.checksum(b"the state file a save ends with"), 0x8f9cd2f5b70e528a)
+        prefix = os.path.join(tempfile.mkdtemp(), "head")
+        word = lambda value: value.to_bytes(8, "little")
+        def state(block, epoch):
+            body = word(run.STATE_MAGICS[1 if epoch else 0]) + word(block) + bytes(104 + 16)
+            body += (word(epoch) + word(0) if epoch else b"") + word(0)
+            return body + word(run.checksum(body))
+        def put(suffix, data):
+            with open(prefix + suffix, "wb") as handle:
+                handle.write(data)
+        self.assertIsNone(run.persisted_block(prefix))
+        put(".fstate1", state(5, 0))
+        self.assertIsNone(run.persisted_block(prefix))
+        put(".fstate", state(7, 0))
+        self.assertEqual(run.persisted_block(prefix), 7)
+        side = state(8, 0)
+        journal = word(run.JOURNAL_MAGIC) + word(8) + word(0) + word(len(side)) + word(0) + side
+        put(".fjournal", journal[:-1])
+        self.assertEqual(run.persisted_block(prefix), 7)
+        put(".fjournal", journal)
+        self.assertEqual(run.persisted_block(prefix), 8)
+        put(".fstate1", state(9, 1))
+        self.assertEqual(run.persisted_block(prefix), 9)
+        put(".fjournal", b"")
+        put(".fstate", state(12, 2))
+        self.assertEqual(run.persisted_block(prefix), 12)
+        put(".fstate1", state(15, 3)[:-9] + b"\x01" + state(15, 3)[-8:])
+        self.assertEqual(run.persisted_block(prefix), 12)
+        put(".fstate1", state(15, 3))
+        self.assertEqual(run.persisted_block(prefix), 15)
+        put(".fstate1", bytes(4096) + state(15, 3)[4096:])
+        put(".fstate", bytes(8) + state(12, 2)[8:])
+        self.assertIsNone(run.persisted_block(prefix))
+        shutil.rmtree(os.path.dirname(prefix))
+
     def test_a_snapshot_keeps_its_three_paths_and_persists_beside_the_overlay(self):
         own, args, home, snapshot = self.plan(["--coil", "/s/coil", "--overlay", "/r/coil", "--roots", "/k/state", "--anchor", "72131931", "--l1", "http://a", "--l1-beacon", "http://b"])
         self.assertTrue(snapshot)

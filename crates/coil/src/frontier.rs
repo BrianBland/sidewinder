@@ -1,8 +1,9 @@
 use crate::codec::{checksum, get_u64, put_u64, wide_sum};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
@@ -120,6 +121,158 @@ impl Window {
     }
 }
 
+#[derive(Default)]
+pub struct Kept {
+    pub pages: Vec<u32>,
+    pub bytes: Vec<u8>,
+}
+
+struct Shelf {
+    full: VecDeque<Kept>,
+    spare: Vec<Kept>,
+    closed: bool,
+    dropped: bool,
+    most: usize,
+}
+
+pub struct Basket {
+    shelf: Mutex<Shelf>,
+    bell: Condvar,
+    limit: usize,
+    chunk: usize,
+    pressed: AtomicBool,
+    waited: AtomicU64,
+    early: AtomicU64,
+}
+
+impl Basket {
+    pub fn new(limit: usize, chunk: usize) -> Arc<Basket> {
+        let shelf = Shelf { full: VecDeque::new(), spare: Vec::new(), closed: false, dropped: false, most: 0 };
+        Arc::new(Basket { shelf: Mutex::new(shelf), bell: Condvar::new(), limit: if limit < 2 { 2 } else { limit }, chunk: if chunk < 1 { 1 } else { chunk }, pressed: AtomicBool::new(false), waited: AtomicU64::new(0), early: AtomicU64::new(0) })
+    }
+
+    fn shelf(&self) -> MutexGuard<'_, Shelf> {
+        match self.shelf.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn most(&self) -> usize {
+        self.shelf().most
+    }
+
+    pub fn pressed(&self) -> &AtomicBool {
+        &self.pressed
+    }
+
+    pub fn waited_nanos(&self) -> u64 {
+        self.waited.load(Ordering::Relaxed)
+    }
+
+    pub fn kept_early(&self) -> u64 {
+        self.early.load(Ordering::Relaxed)
+    }
+
+    fn has_room(&self, reserve: usize) -> bool {
+        let shelf = self.shelf();
+        shelf.dropped || shelf.full.len() + reserve < self.limit
+    }
+
+    fn give(&self, kept: Kept) -> Kept {
+        let mut shelf = self.shelf();
+        if shelf.full.len() >= self.limit && !shelf.dropped {
+            let began = sys::time::monotonic_nanos();
+            while shelf.full.len() >= self.limit && !shelf.dropped {
+                self.pressed.store(true, Ordering::Release);
+                shelf = match self.bell.wait(shelf) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            self.waited.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
+        }
+        let mut spare = if shelf.dropped {
+            kept
+        } else {
+            shelf.full.push_back(kept);
+            if shelf.full.len() > shelf.most {
+                shelf.most = shelf.full.len();
+            }
+            self.pressed.store(shelf.full.len() * 4 >= self.limit, Ordering::Release);
+            shelf.spare.pop().unwrap_or_default()
+        };
+        drop(shelf);
+        self.bell.notify_all();
+        spare.pages.clear();
+        spare.bytes.clear();
+        spare
+    }
+
+    fn close(&self) {
+        self.shelf().closed = true;
+        self.bell.notify_all();
+    }
+
+    pub fn take(&self) -> Option<Kept> {
+        let mut shelf = self.shelf();
+        loop {
+            if shelf.dropped {
+                return None;
+            }
+            if let Some(kept) = shelf.full.pop_front() {
+                self.pressed.store(shelf.full.len() * 4 >= self.limit, Ordering::Release);
+                drop(shelf);
+                self.bell.notify_all();
+                return Some(kept);
+            }
+            if shelf.closed {
+                return None;
+            }
+            shelf = match self.bell.wait(shelf) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    pub fn give_back(&self, kept: Kept) {
+        let mut shelf = self.shelf();
+        if shelf.spare.len() < self.limit {
+            shelf.spare.push(kept);
+        }
+    }
+
+    pub fn drop_all(&self) {
+        let mut shelf = self.shelf();
+        shelf.dropped = true;
+        shelf.full.clear();
+        shelf.spare.clear();
+        drop(shelf);
+        self.bell.notify_all();
+    }
+}
+
+struct Keeper {
+    pending: Vec<u64>,
+    left: usize,
+    cursor: usize,
+    chunk: Kept,
+    basket: Arc<Basket>,
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        if self.left + self.chunk.pages.len() > 0 {
+            self.basket.drop_all();
+        }
+    }
+}
+
 pub struct Frontier {
     arena: Arc<HugeArena>,
     limit: usize,
@@ -130,6 +283,9 @@ pub struct Frontier {
     sum: u64,
     sealed: bool,
     notes: Vec<(u32, u8, usize)>,
+    slots: Vec<u64>,
+    floor: usize,
+    keeper: Option<Keeper>,
 }
 
 fn page_mix(index: usize) -> u64 {
@@ -175,7 +331,7 @@ impl Frontier {
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
         let limit = capacity.min(arena.len());
-        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new() })
+        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new(), slots: Vec::new(), floor: 0, keeper: None })
     }
 
     pub fn populate(&self) -> Result<(), Error> {
@@ -213,7 +369,7 @@ impl Frontier {
         let sealed = self.pages_in_use();
         self.used = shape.end;
         self.tries.push(shape);
-        if self.sealed && self.sums.len() == sealed {
+        if self.sealed && self.sums.len() == sealed && sealed >= self.floor {
             let blank = page_hash(0, [0u8; PAGE].as_slice());
             let pages = self.pages_in_use();
             self.sums.reserve(pages - sealed);
@@ -232,6 +388,46 @@ impl Frontier {
 
     pub fn watch(&mut self, trie: u32, on: bool) {
         self.tries[trie as usize].noted = on;
+    }
+
+    pub fn slot(&self, page: usize) -> usize {
+        match self.slots.get(page / 64) {
+            Some(word) => ((word >> (page % 64) as u32) & 1) as usize,
+            None => 0,
+        }
+    }
+
+    pub fn flip_slots(&mut self, pages: &[u32]) {
+        let words = self.slot_words();
+        if self.slots.len() < words {
+            self.slots.resize(words, 0u64);
+        }
+        for page in pages.iter() {
+            self.slots[*page as usize / 64] ^= 1u64 << (*page % 64);
+        }
+    }
+
+    pub fn adopt_slots(&mut self, slots: &[u8]) {
+        self.slots = slots.chunks_exact(8).map(|word| get_u64(word, 0)).collect();
+    }
+
+    pub fn written_up_to(&mut self, pages: usize) {
+        self.sealed = true;
+        if pages > self.floor {
+            self.floor = pages;
+        }
+    }
+
+    pub fn slot_words(&self) -> usize {
+        (self.pages_in_use() + 63) / 64
+    }
+
+    pub fn slots_fill(&self, out: &mut [u8]) {
+        let mut word = 0usize;
+        while word < self.slot_words() {
+            put_u64(out, word * 8, self.slots.get(word).copied().unwrap_or(0));
+            word += 1;
+        }
     }
 
     pub fn take_notes(&mut self, out: &mut Vec<(u32, u8, usize)>) {
@@ -263,7 +459,83 @@ impl Frontier {
         Place { depth: shape.depth, base: shape.base }
     }
 
+    pub fn keep(&mut self, pages: &[u32], basket: Arc<Basket>) {
+        let mut pending: Vec<u64> = Vec::new();
+        pending.resize((self.pages_in_use() + 63) / 64, 0u64);
+        for page in pages.iter() {
+            pending[*page as usize / 64] |= 1u64 << (*page % 64);
+        }
+        self.keeper = Some(Keeper { pending, left: pages.len(), cursor: 0, chunk: Kept::default(), basket });
+        self.keep_some(0, 0, false);
+    }
+
+    pub fn keeping(&self) -> bool {
+        self.keeper.is_some()
+    }
+
+    fn keep_page(&self, keeper: &mut Keeper, page: usize) {
+        keeper.pending[page / 64] &= !(1u64 << (page % 64) as u32);
+        keeper.left -= 1;
+        keeper.chunk.pages.push(page as u32);
+        keeper.chunk.bytes.extend_from_slice(&self.bytes()[page * PAGE..page * PAGE + PAGE]);
+    }
+
+    pub fn keep_some(&mut self, most: usize, reserve: usize, wait: bool) -> usize {
+        let Some(mut keeper) = self.keeper.take() else { return 0 };
+        let mut copied = 0usize;
+        while keeper.left > 0 && (wait || (copied < most && keeper.basket.has_room(reserve))) {
+            while keeper.pending[keeper.cursor] == 0 {
+                keeper.cursor = if keeper.cursor + 1 < keeper.pending.len() { keeper.cursor + 1 } else { 0 };
+            }
+            let page = keeper.cursor * 64 + keeper.pending[keeper.cursor].trailing_zeros() as usize;
+            self.keep_page(&mut keeper, page);
+            copied += 1;
+            if keeper.chunk.pages.len() >= keeper.basket.chunk {
+                keeper.chunk = keeper.basket.give(std::mem::take(&mut keeper.chunk));
+            }
+        }
+        if keeper.chunk.pages.len() > 0 && (wait || keeper.basket.has_room(0)) {
+            keeper.chunk = keeper.basket.give(std::mem::take(&mut keeper.chunk));
+        }
+        let left = keeper.left + keeper.chunk.pages.len();
+        if left == 0 {
+            keeper.basket.close();
+        } else {
+            self.keeper = Some(keeper);
+        }
+        left
+    }
+
+    fn keep_before_write(&mut self, page: usize) {
+        if let Some(mut keeper) = self.keeper.take() {
+            self.keep_page(&mut keeper, page);
+            keeper.basket.early.fetch_add(1, Ordering::Relaxed);
+            if keeper.chunk.pages.len() >= keeper.basket.chunk {
+                keeper.chunk = keeper.basket.give(std::mem::take(&mut keeper.chunk));
+            }
+            self.keeper = Some(keeper);
+        }
+    }
+
+    pub fn sum_without(&mut self, pages: &[u32]) -> u64 {
+        let wanted = self.pages_in_use();
+        if self.sums.len() < wanted {
+            self.sums.resize(wanted, 0u64);
+        }
+        let mut sum = self.sum;
+        for page in pages.iter() {
+            sum ^= self.sums[*page as usize];
+        }
+        sum
+    }
+
     fn write_word(&mut self, at: usize, value: u64) {
+        if let Some(keeper) = self.keeper.as_ref() {
+            let page = at / PAGE;
+            if keeper.pending.get(page / 64).is_some_and(|word| (word >> (page % 64) as u32) & 1 == 1) {
+                self.keep_before_write(page);
+            }
+        }
         let words = unsafe { self.arena.words() };
         words[at / 8].store(value, Ordering::Relaxed);
     }
@@ -567,6 +839,10 @@ impl Frontier {
     }
 
     pub fn from_pages(meta: &[u8], fd: i32, capacity: usize, backing: PageBacking, expected: u64) -> Result<Frontier, Error> {
+        Frontier::from_slots(meta, [fd, fd], &[], capacity, backing, expected)
+    }
+
+    pub fn from_slots(meta: &[u8], fds: [i32; 2], slots: &[u8], capacity: usize, backing: PageBacking, expected: u64) -> Result<Frontier, Error> {
         let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
         if meta.len() < 16 {
             return Err(corrupt);
@@ -608,10 +884,27 @@ impl Frontier {
                 .map(|(lane, (part, sums))| {
                     scope.spawn(move || -> Result<u64, Error> {
                         let start = lane * per;
+                        let second = |page: usize| page / 8 < slots.len() && slots[page / 8] >> (page % 8) as u32 & 1 == 1;
+                        let mut spare: Vec<u8> = Vec::new();
                         let mut at = 0usize;
                         while at < part.len() {
                             let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
-                            read_full(fd, &mut part[at..at + len], (start + at) as u64)?;
+                            let first = (start + at) / PAGE;
+                            let pages = len / PAGE;
+                            let moved = (first..first + pages).filter(|page| second(*page)).count();
+                            if moved < pages {
+                                read_full(fds[0], &mut part[at..at + len], (start + at) as u64)?;
+                            }
+                            if moved == pages {
+                                read_full(fds[1], &mut part[at..at + len], (start + at) as u64)?;
+                            } else if moved > 0 {
+                                spare.clear();
+                                spare.resize(len, 0u8);
+                                read_full(fds[1], spare.as_mut_slice(), (start + at) as u64)?;
+                                for page in (0..pages).filter(|page| second(first + *page)) {
+                                    part[at + page * PAGE..at + page * PAGE + PAGE].copy_from_slice(&spare[page * PAGE..page * PAGE + PAGE]);
+                                }
+                            }
                             at += len;
                         }
                         let mut folded = 0u64;
@@ -637,7 +930,11 @@ impl Frontier {
         }
         frontier.sums = sums;
         frontier.sum = sum;
-        frontier.sealed = true;
+        frontier.adopt_slots(slots);
+        for fd in fds {
+            let len = io(sysraw::file::size(fd))? as usize;
+            frontier.written_up_to((len + PAGE - 1) / PAGE);
+        }
         let mut word = 0usize;
         while word < frontier.touched.len() {
             frontier.touched[word] = 0;

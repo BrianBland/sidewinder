@@ -1187,8 +1187,101 @@ fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_wat
     let again = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, fresh).unwrap();
     assert!(again.get(second, 3, 4000) == (TAG_HASH, [9u8; 32].as_slice()) && again.get(second, 1, 3) == (TAG_HASH, [5u8; 32].as_slice()));
     assert!(again.is_dirty(second, 0, 0) && again.touched_pages() == 0);
+    let mut again = again;
+    let in_use = again.pages_in_use();
+    again.create(2).unwrap();
+    assert!(again.touched_pages() == 0 && again.pages_in_use() >= in_use + 2);
+    let mut meta = vec![0u8; again.meta_len()];
+    again.meta(meta.as_mut_slice());
+    let sum = again.reseal(&[]);
+    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_ok());
+    sys::file::pwrite(fd, &[3u8; 8], ((in_use + 1) * crate::frontier::PAGE) as u64).unwrap();
+    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_err());
+    let mut meta = vec![0u8; frontier.meta_len()];
+    frontier.meta(meta.as_mut_slice());
+    let mut left = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, fresh).unwrap();
+    let first_page = left.used() / crate::frontier::PAGE;
+    assert!(left.pages_in_use() == in_use);
+    left.create(2).unwrap();
+    assert!(left.touched_pages() == left.pages_in_use() - first_page && left.touched_pages() >= 2);
     sys::file::close(fd).unwrap();
     sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+}
+
+#[test]
+fn pages_a_save_still_needs_are_handed_over_as_they_were_and_the_basket_keeps_to_its_limit() {
+    use crate::frontier::{Basket, PAGE};
+    let mut frontier = Frontier::new(1usize << 20, PageBacking::Base).unwrap();
+    let tries: Vec<u32> = (0..24).map(|_| frontier.create(2).unwrap()).collect();
+    let mut rng = 0x6a5e_0001u64;
+    let mut next = |below: u64| {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) % below
+    };
+    let mut stir = |frontier: &mut Frontier, writes: u64, next: &mut dyn FnMut(u64) -> u64| {
+        for _ in 0..writes {
+            let trie = tries[next(24) as usize];
+            let index = next(256) as usize;
+            match next(4) {
+                0 => frontier.clear_nodes(trie, 1, &[index % 16]),
+                1 => frontier.clear_dirty(trie, 2),
+                _ => frontier.set(trie, 2, index, TAG_HASH, &[next(250) as u8 + 1; 32]),
+            }
+        }
+    };
+    stir(&mut frontier, 4000, &mut next);
+    for (limit, chunk) in [(2usize, 1usize), (3, 4), (64, 256), (2, 7)] {
+        let in_use = frontier.pages_in_use();
+        let before: Vec<u8> = frontier.arena_bytes()[0..in_use * PAGE].to_vec();
+        let wanted: Vec<u32> = (0..in_use as u32).filter(|page| page % 5 != 3).collect();
+        let basket = Basket::new(limit, chunk);
+        frontier.keep(wanted.as_slice(), std::sync::Arc::clone(&basket));
+        assert!(frontier.keeping());
+        let taker = std::sync::Arc::clone(&basket);
+        let reader = std::thread::spawn(move || {
+            let mut got: Vec<(u32, Vec<u8>)> = Vec::new();
+            while let Some(kept) = taker.take() {
+                assert!(kept.pages.len() <= chunk && kept.bytes.len() == kept.pages.len() * PAGE);
+                for (at, page) in kept.pages.iter().enumerate() {
+                    got.push((*page, kept.bytes[at * PAGE..at * PAGE + PAGE].to_vec()));
+                }
+                if got.len() % 3 == 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                taker.give_back(kept);
+            }
+            got
+        });
+        let mut round = 0u64;
+        while round < 30 && frontier.keeping() {
+            stir(&mut frontier, 1 + next(40), &mut next);
+            if next(3) == 0 {
+                frontier.create(1).unwrap();
+            }
+            frontier.keep_some(next(6) as usize, limit / 2, false);
+            round += 1;
+        }
+        assert!(frontier.keep_some(0, 0, true) == 0 && !frontier.keeping());
+        let mut got = reader.join().unwrap();
+        got.sort();
+        assert!(got.len() == wanted.len() && basket.most() <= limit && basket.most() > 0 && basket.kept_early() > 0);
+        assert!(limit > 3 || basket.waited_nanos() > 0);
+        let mut changed = 0usize;
+        for (at, (page, bytes)) in got.iter().enumerate() {
+            let from = *page as usize * PAGE;
+            assert!(*page == wanted[at] && bytes.as_slice() == &before[from..from + PAGE]);
+            changed += (bytes.as_slice() != &frontier.arena_bytes()[from..from + PAGE]) as usize;
+        }
+        assert!(changed > 5, "{}", changed);
+        frontier.take_touched();
+    }
+    let basket = Basket::new(2, 1);
+    let all: Vec<u32> = (0..frontier.pages_in_use() as u32).collect();
+    frontier.keep(all.as_slice(), std::sync::Arc::clone(&basket));
+    assert!(frontier.keep_some(100, 0, false) == all.len() - 2 && basket.most() == 2);
+    basket.drop_all();
+    stir(&mut frontier, 500, &mut next);
+    assert!(frontier.keep_some(0, 0, true) == 0 && basket.take().is_none());
 }
 
 #[test]

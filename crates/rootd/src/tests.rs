@@ -89,7 +89,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".rootd", ".fpages", ".fstate", ".fjournal"] {
+    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -1048,13 +1048,14 @@ fn a_trie_grows_beside_its_old_top_while_blocks_saves_and_rewinds_go_on() {
     harness.finish();
 }
 
-fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 12]) {
+fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 13]) {
     let shapes: [(u64, u64); 5] = [(1, 1), (2, 3), (1, 8), (32, 256), (4, 2)];
     let mut config = root_config(1, 1);
     config.arena_bytes = 40_000;
     config.grow_beside = beside;
     config.grow_leaves = 1;
     config.root_lanes = 1 + (seed >> 32) as usize % 3;
+    (config.save_chunk_pages, config.save_buffer_pages) = [(256usize, 16_384usize), (1, 2), (2, 6)][(seed >> 32) as usize / 3 % 3];
     let mut harness = Harness::with_config(tag, seed, config);
     harness.paced = true;
     let saved = prefix(tag + 1);
@@ -1066,12 +1067,53 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
     let mut past: Vec<Past> = vec![harness.remember()];
     let mut growing = true;
     let mut wide = false;
+    let mut open: Option<(std::thread::JoinHandle<(Result<usize, Error>, crate::state::PersistJob)>, u64, [u8; 32], u8)> = None;
     let mut step = 0u32;
-    while step < 260 {
+    while step < 260 || open.is_some() {
         step += 1;
         let mut choice = dice.below(20);
         if harness.block - saved_block >= 11 {
             choice = 12;
+        }
+        if let Some((handle, block, root, fault)) = open.take() {
+            harness.state.persist_step(dice.below(4) as usize);
+            if choice < 12 && dice.below(3) > 0 {
+                open = Some((handle, block, root, fault));
+            } else {
+                harness.state.persist_hand_over();
+                let (result, job) = handle.join().unwrap();
+                assert!(result.unwrap() == job.pages() && job.most_held() <= (harness.config.save_buffer_pages / harness.config.save_chunk_pages).max(2));
+                if fault == 0 {
+                    harness.state.persist_settle(job).unwrap();
+                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+                    assert!(resumed.root() == root && resumed.block() == block && resumed.growing() == 0);
+                    saved_block = block;
+                    if dice.below(3) == 0 {
+                        harness.adopt(resumed);
+                        harness.return_to(&mut past, saved_block);
+                    }
+                    seen[12] += (harness.block > block) as u64;
+                } else {
+                    drop(job);
+                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+                    assert!(resumed.block() == saved_block);
+                    harness.adopt(resumed);
+                    harness.return_to(&mut past, saved_block);
+                    seen[4] += 1;
+                }
+                continue;
+            }
+        }
+        if (choice == 12 || choice == 13) && dice.below(2) == 0 {
+            let fault = if dice.below(4) == 0 { 1 + dice.below(3) as u8 } else { 0 };
+            seen[10] += (harness.state.growing() > 0) as u64;
+            let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+            let handle = std::thread::spawn(move || {
+                let result = job.run_with(fault, 0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new());
+                (result, job)
+            });
+            open = Some((handle, harness.block, harness.state.root(), fault));
+            continue;
         }
         if choice < 12 {
             if dice.below(12) == 0 {
@@ -1113,18 +1155,13 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
             continue;
         }
         if choice == 12 || choice == 13 {
-            let fault = if choice == 12 { 0 } else { 1 + dice.below(2) as u8 };
             seen[10] += (harness.state.growing() > 0) as u64;
-            if fault == 0 {
-                harness.state.persist(saved.as_slice()).unwrap();
-            } else {
-                harness.state.persist_interrupted(saved.as_slice(), fault).unwrap();
-            }
+            harness.state.persist(saved.as_slice()).unwrap();
             let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
             assert!(resumed.root() == harness.state.root() && resumed.block() == harness.block);
             assert!(resumed.account_trie() == harness.state.account_trie() && resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
             assert!(resumed.growing() == 0 && resumed.arena_used() == harness.state.arena_used());
-            if fault != 0 || harness.state.growing() == 0 || dice.below(2) == 0 {
+            if harness.state.growing() == 0 || dice.below(2) == 0 {
                 harness.adopt(resumed);
             }
             saved_block = harness.block;
@@ -1136,7 +1173,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
         }
         if choice == 14 || choice == 15 {
             if choice == 14 {
-                harness.state.persist_interrupted(saved.as_slice(), 3).unwrap();
+                harness.state.persist_interrupted(saved.as_slice(), 1 + dice.below(3) as u8).unwrap();
             }
             let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
             assert!(resumed.block() == saved_block);
@@ -1225,15 +1262,22 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
     harness.finish();
 }
 
+fn any_order(seeds: std::ops::Range<u32>, least: u64) {
+    let mut seen = [0u64; 13];
+    for seed in seeds {
+        tight_arena_in_any_order(500 + 2 * seed, 0x7167_0003 + ((seed as u64) << 32), seed % 2 == 1, &mut seen);
+    }
+    assert!(seen.iter().all(|count| *count >= least), "{:?}", seen);
+}
+
 #[test]
 fn growth_refusals_saves_crashes_and_rewinds_meet_in_any_order() {
-    let mut seen = [0u64; 12];
-    let mut seed = 0u32;
-    while seed < 8 {
-        tight_arena_in_any_order(500 + 2 * seed, 0x7167_0001 + ((seed as u64) << 32), seed % 2 == 1, &mut seen);
-        seed += 1;
-    }
-    assert!(seen.iter().all(|count| *count >= 6), "{:?}", seen);
+    any_order(0..4, 6);
+}
+
+#[test]
+fn growth_refusals_saves_crashes_and_rewinds_meet_in_any_order_from_other_seeds() {
+    any_order(4..8, 4);
 }
 
 fn chain_keys(shared_nibbles: usize, count: usize, rng: &mut Rng) -> Vec<[u8; 32]> {
@@ -1513,48 +1557,104 @@ fn truncate_tail(prefix: &[u8], suffix: &[u8]) {
     sys::file::close(fd).unwrap();
 }
 
-#[test]
-fn persisted_frontier_resumes_after_crashes() {
-    let mut harness = Harness::new(70, 0x51de_0700, 1, 1);
-    let saved = prefix(71);
+fn file_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let name = path(prefix, suffix);
+    let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(_) => return Vec::new(),
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.resize(sysraw::file::size(fd).unwrap() as usize, 0u8);
+    let mut at = 0usize;
+    while at < bytes.len() {
+        at += sys::file::pread(fd, &mut bytes[at..], at as u64).unwrap();
+    }
+    sys::file::close(fd).unwrap();
+    bytes
+}
+
+fn pages_changed(before: &[u8], after: &[u8]) -> Vec<usize> {
+    let page = coil::frontier::PAGE;
+    let blank = [0u8; coil::frontier::PAGE];
+    let image = |bytes: &[u8], index: usize| -> Vec<u8> {
+        let mut out = blank.to_vec();
+        if index * page < bytes.len() {
+            let end = (index * page + page).min(bytes.len());
+            out[0..end - index * page].copy_from_slice(&bytes[index * page..end]);
+        }
+        out
+    };
+    let pages = (before.len().max(after.len()) + page - 1) / page;
+    (0..pages).filter(|index| image(before, *index) != image(after, *index)).collect()
+}
+
+fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
+    let mut config = root_config(1, 1);
+    config.save_chunk_pages = chunk;
+    config.save_buffer_pages = buffer;
+    let mut harness = Harness::with_config(tag, 0x51de_0700, config);
+    let saved = prefix(tag + 1);
     remove_files(saved.as_slice());
     harness.block(6000, 0, 0, 0, 80, 0);
     assert!(harness.state.account_trie().depth >= 3);
     let full = harness.state.persist(saved.as_slice()).unwrap();
     assert!(full == harness.state_pages());
-    let mut persisted_root = harness.state.root();
+    assert!(file_bytes(saved.as_slice(), b".fpages").len() == full * coil::frontier::PAGE && file_bytes(saved.as_slice(), b".fpages1").len() == 0);
+    let mut past: Vec<Past> = vec![harness.remember()];
+    let mut saved_block = harness.block;
     let mut round = 0u32;
-    while round < 9 {
+    while round < 16 {
         harness.block(12, 30, 4, 50, 2, 1);
+        past.push(harness.remember());
         let root = harness.state.root();
-        let block = harness.state.block();
-        let fault = (round % 3) as u8;
+        let fault = (round % 4) as u8;
+        let slots: Vec<usize> = (0..harness.state_pages()).map(|page| harness.state.slot_of(page)).collect();
+        let before = [file_bytes(saved.as_slice(), b".fpages"), file_bytes(saved.as_slice(), b".fpages1")];
         let written = if fault == 0 {
             harness.state.persist(saved.as_slice()).unwrap()
         } else {
             harness.state.persist_interrupted(saved.as_slice(), fault).unwrap()
         };
         assert!(written > 0 && written <= harness.state_pages());
+        let mut changed = 0usize;
+        for (file, suffix) in [b".fpages".as_slice(), b".fpages1".as_slice()].into_iter().enumerate() {
+            for page in pages_changed(before[file].as_slice(), file_bytes(saved.as_slice(), suffix).as_slice()) {
+                assert!(slots.get(page).copied().unwrap_or(0) != file);
+                changed += 1;
+            }
+        }
+        assert!(changed > 0 && changed <= written && (fault != 2 || changed <= written / 2));
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        assert!(resumed.root() == root && resumed.block() == block);
-        assert!(resumed.account_trie() == harness.state.account_trie());
-        assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
-        harness.adopt(resumed);
-        persisted_root = root;
+        if fault == 0 {
+            assert!(resumed.root() == root && resumed.block() == harness.block);
+            assert!(resumed.account_trie() == harness.state.account_trie());
+            assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
+            saved_block = harness.block;
+            if round % 8 == 0 {
+                harness.adopt(resumed);
+            }
+        } else {
+            assert!(resumed.block() == saved_block && resumed.root() != root);
+            harness.adopt(resumed);
+            harness.return_to(&mut past, saved_block);
+        }
         round += 1;
     }
     harness.rebuild_matches();
     harness.block(0, 1, 0, 0, 0, 0);
     let small = harness.state.persist(saved.as_slice()).unwrap();
     assert!(small > 0 && small * 4 < harness.state_pages() && small <= 3 * (harness.state.account_trie().depth + 1));
-    persisted_root = harness.state.root();
-    harness.block(12, 30, 4, 50, 2, 1);
-    harness.state.persist_interrupted(saved.as_slice(), 3).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        harness.adopt(resumed);
-    assert!(harness.state.root() == persisted_root);
+    assert!(file_bytes(saved.as_slice(), b".fjournal").len() == 0);
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.block)));
     remove_files(saved.as_slice());
     harness.finish();
+}
+
+#[test]
+fn a_save_writes_each_page_once_and_a_crash_at_any_point_leaves_the_save_before_it() {
+    saves_survive_crashes(70, 256, 16_384);
+    saves_survive_crashes(170, 1, 2);
+    saves_survive_crashes(172, 5, 15);
 }
 
 #[test]
@@ -1592,27 +1692,58 @@ fn frontier_steps_back_over_blocks_the_store_still_holds() {
 }
 
 #[test]
-fn a_first_persist_cut_short_leaves_nothing_or_all_of_it() {
-    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
-    harness.block(4000, 0, 0, 0, 60, 0);
+fn a_first_save_cut_short_leaves_nothing_and_a_later_one_leaves_the_first() {
     let saved = prefix(91);
     remove_files(saved.as_slice());
+    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
+    harness.block(4000, 0, 0, 0, 60, 0);
     let job = harness.state.persist_begin(saved.as_slice()).unwrap();
     assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
     drop(job);
-    let mut twin = Harness::new(92, 0x51de_0900, 1, 1);
-    twin.block(4000, 0, 0, 0, 60, 0);
-    twin.state.persist_interrupted(saved.as_slice(), 3).unwrap();
-    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
-    twin.finish();
-    harness.state.persist_interrupted(saved.as_slice(), 1).unwrap();
-    let torn = path(saved.as_slice(), b".fstate".as_slice());
-    let fd = sys::file::openat(AT_FDCWD, torn.as_slice(), O_RDWR | sys::numbers::O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    sys::file::pwrite(fd, &[7u8; 100], 0).unwrap();
-    sys::file::close(fd).unwrap();
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.state.block())));
+    assert!(harness.state.persist_begin(saved.as_slice()).is_err());
+    assert!(harness.state.persist(saved.as_slice()).is_err());
+    harness.finish();
+    for fault in [1u8, 2, 3] {
+        let mut twin = Harness::new(92, 0x51de_0900, 1, 1);
+        twin.block(4000, 0, 0, 0, 60, 0);
+        twin.state.persist_interrupted(saved.as_slice(), fault).unwrap();
+        assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+        assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
+        assert!(RootState::resume(saved.as_slice(), twin.config).is_err());
+        twin.finish();
+    }
+    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
+    harness.block(4000, 0, 0, 0, 60, 0);
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    assert!(harness.state.persisting() && harness.state.persist_step(3) == harness.state_pages() - 3);
+    harness.state.persist_hand_over();
+    assert!(job.run().unwrap() == harness.state_pages());
+    harness.state.persist_settle(job).unwrap();
+    assert!(!harness.state.persisting());
+    let first = (harness.state.root(), harness.state.block());
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(first.1)));
+    harness.block(12, 30, 4, 50, 2, 1);
+    harness.state.persist(saved.as_slice()).unwrap();
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.block)));
+    let tear = |suffix: &[u8]| {
+        let torn = path(saved.as_slice(), suffix);
+        let fd = sys::file::openat(AT_FDCWD, torn.as_slice(), O_RDWR | O_CLOEXEC, 0o644).unwrap();
+        sys::file::pwrite(fd, &[7u8; 100], 0).unwrap();
+        sys::file::close(fd).unwrap();
+    };
+    assert!(coil::codec::checksum(b"the state file a save ends with") == 0x8f9c_d2f5_b70e_528a);
+    for (suffix, epoch, block) in [(b".fstate".as_slice(), 1u64, first.1), (b".fstate1".as_slice(), 2, harness.block)] {
+        let held = file_bytes(saved.as_slice(), suffix);
+        let word = |at: usize| u64::from_le_bytes(held[at..at + 8].try_into().unwrap());
+        assert!(word(0) == 0x3344_544f_4f52_5753 && word(8) == block && word(held.len() - 32) == epoch);
+        assert!(word(held.len() - 8) == coil::codec::checksum(&held[0..held.len() - 8]));
+    }
+    tear(b".fstate1".as_slice());
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == harness.state.root());
+    assert!(resumed.root() == first.0 && resumed.block() == first.1);
+    tear(b".fstate".as_slice());
+    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+    assert!(RootState::resume(saved.as_slice(), harness.config).is_err());
     remove_files(saved.as_slice());
     assert!(RootState::has_persisted([saved.as_slice(), b"/no-directory".as_slice()].concat().as_slice()) == Ok(false));
     let blocker = path(saved.as_slice(), b"".as_slice());
@@ -1624,19 +1755,91 @@ fn a_first_persist_cut_short_leaves_nothing_or_all_of_it() {
 }
 
 #[test]
-fn torn_journal_resumes_at_the_previous_persist() {
+fn a_state_built_anew_saves_over_an_older_save_without_losing_it_first() {
+    let saved = prefix(175);
+    remove_files(saved.as_slice());
+    let mut harness = Harness::new(174, 0x51de_0920, 1, 1);
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    harness.block(900, 30, 4, 50, 40, 1);
+    harness.state.persist(saved.as_slice()).unwrap();
+    let mut held = (harness.state.root(), harness.block);
+    for fault in [1u8, 2, 3, 0, 2, 0] {
+        harness.block(700, 30, 300, 50, 20, 10);
+        let mut fresh = RootState::build(&mut harness.store, harness.config, harness.block).unwrap();
+        assert!(fresh.root() == harness.state.root());
+        if fault == 0 {
+            assert!(fresh.persist(saved.as_slice()).unwrap() == fresh.frontier_pages());
+            held = (fresh.root(), harness.block);
+        } else {
+            fresh.persist_interrupted(saved.as_slice(), fault).unwrap();
+        }
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(resumed.root() == held.0 && resumed.block() == held.1);
+        if fault == 0 {
+            harness.adopt(fresh);
+            harness.block(12, 30, 4, 50, 2, 1);
+            harness.state.persist(saved.as_slice()).unwrap();
+            held = (harness.state.root(), harness.block);
+            let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+            assert!(resumed.root() == held.0 && resumed.block() == held.1);
+        }
+    }
+    harness.rebuild_matches();
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn a_store_saved_with_a_journal_is_taken_over_where_it_stands() {
     let mut harness = Harness::new(74, 0x51de_0740, 1, 1);
     let saved = prefix(75);
     remove_files(saved.as_slice());
     harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let persisted_root = harness.state.root();
-    harness.block(12, 30, 4, 50, 2, 1);
-    harness.state.persist_interrupted(saved.as_slice(), 1).unwrap();
-    truncate_tail(saved.as_slice(), b".fjournal".as_slice());
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == persisted_root);
-    assert!(resumed.root() != harness.state.root());
+    assert!(harness.state.persist_journaled(saved.as_slice(), 0).unwrap() == 0);
+    let mut past: Vec<Past> = vec![harness.remember()];
+    let mut saved_block = harness.block;
+    for step in 0..8u32 {
+        harness.block(12, 30, 4, 50, 2, 1);
+        past.push(harness.remember());
+        let root = harness.state.root();
+        let kept = match step {
+            0 => {
+                harness.state.persist_journaled(saved.as_slice(), 3).unwrap();
+                false
+            }
+            1 => {
+                harness.state.persist_journaled(saved.as_slice(), 1).unwrap();
+                truncate_tail(saved.as_slice(), b".fjournal".as_slice());
+                false
+            }
+            2 => {
+                assert!(harness.state.persist_journaled(saved.as_slice(), 1).unwrap() > 0);
+                assert!(file_bytes(saved.as_slice(), b".fjournal").len() > 0);
+                true
+            }
+            3 | 4 | 5 => {
+                harness.state.persist_interrupted(saved.as_slice(), (step - 2) as u8).unwrap();
+                false
+            }
+            _ => {
+                harness.state.persist(saved.as_slice()).unwrap();
+                true
+            }
+        };
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        if kept {
+            assert!(resumed.root() == root && resumed.block() == harness.block);
+            saved_block = harness.block;
+        } else {
+            assert!(resumed.block() == saved_block && resumed.root() != root);
+        }
+        assert!(step != 2 || file_bytes(saved.as_slice(), b".fjournal").len() == 0);
+        harness.adopt(resumed);
+        harness.return_to(&mut past, saved_block);
+    }
+    assert!(file_bytes(saved.as_slice(), b".fstate1").len() > 0 && file_bytes(saved.as_slice(), b".fpages1").len() > 0);
+    harness.rebuild_matches();
     remove_files(saved.as_slice());
     harness.finish();
 }
@@ -1662,14 +1865,17 @@ fn background_persist_captures_the_block_it_began_at() {
         harness.block(10, 25, 3, 40, 2, 1);
         harness.block(10, 25, 3, 40, 2, 1);
         assert!(harness.state.root() != root);
+        harness.state.persist_hand_over();
         assert!(job.run().unwrap() == job.pages() && job.pages() > 0);
-        harness.state.recycle(job.into_image());
+        harness.state.persist_settle(job).unwrap();
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
         assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
         round += 1;
     }
     let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    harness.state.persist_hand_over();
     job.run().unwrap();
+    harness.state.persist_settle(job).unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     assert!(resumed.account_trie() == harness.state.account_trie());
@@ -1689,17 +1895,19 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     harness.state.persist(saved.as_slice()).unwrap();
     harness.block(3000, 60, 8, 80, 40, 1);
     let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    let bytes = 2 * (job.pages() * coil::frontier::PAGE) as u64;
+    let bytes = (job.pages() * coil::frontier::PAGE) as u64;
     let rate = bytes * 4;
+    harness.state.persist_hand_over();
     let began = sys::time::monotonic_nanos();
     job.run_paced(rate, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new()).unwrap();
     assert!(sys::time::monotonic_nanos() - began >= 240_000_000);
-    harness.state.recycle(job.into_image());
+    harness.state.persist_settle(job).unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root());
     harness.block(3000, 60, 8, 80, 40, 1);
     let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     let hurry = std::sync::atomic::AtomicBool::new(false);
+    harness.state.persist_hand_over();
     let began = sys::time::monotonic_nanos();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| job.run_paced(bytes / 600, &hurry, &coil::Lull::new()).unwrap());
@@ -1708,12 +1916,109 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
         hurry.store(true, std::sync::atomic::Ordering::Release);
     });
     assert!(sys::time::monotonic_nanos() - began < 60_000_000_000);
+    harness.state.persist_settle(job).unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     harness.adopt(resumed);
     harness.rebuild_matches();
     remove_files(saved.as_slice());
     harness.finish();
+}
+
+#[test]
+fn a_save_whose_queue_is_full_is_written_though_a_read_is_going_on() {
+    let mut config = root_config(1, 1);
+    config.save_chunk_pages = 1;
+    config.save_buffer_pages = 2;
+    let mut harness = Harness::with_config(178, 0x51de_0940, config);
+    let saved = prefix(179);
+    remove_files(saved.as_slice());
+    harness.block(4000, 0, 0, 0, 60, 0);
+    harness.state.persist(saved.as_slice()).unwrap();
+    harness.block(3000, 60, 8, 80, 40, 1);
+    let held = (harness.state.root(), harness.block);
+    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+    let pages = job.pages();
+    assert!(pages > 8);
+    let lull = coil::Lull::new();
+    let reading = lull.read();
+    let hurry = std::sync::atomic::AtomicBool::new(false);
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let late = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| job.run_paced(0, &hurry, &lull));
+        scope.spawn(|| {
+            let began = sys::time::monotonic_nanos();
+            while !finished.load(order) {
+                if sys::time::monotonic_nanos() - began > 10_000_000_000 {
+                    late.store(true, order);
+                    hurry.store(true, order);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        harness.block(12, 30, 4, 50, 2, 1);
+        harness.state.persist_hand_over();
+        finished.store(true, order);
+        hurry.store(true, order);
+        assert!(writer.join().unwrap().unwrap() == pages);
+    });
+    drop(reading);
+    assert!(!late.load(order) && job.most_held() == 2 && job.waited_nanos() > 0 && job.kept_early() > 0);
+    harness.state.persist_settle(job).unwrap();
+    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+    assert!(resumed.root() == held.0 && resumed.block() == held.1 && resumed.root() != harness.state.root());
+    remove_files(saved.as_slice());
+    harness.finish();
+}
+
+#[test]
+fn a_save_whose_state_is_gone_before_its_pages_are_handed_over_fails_and_leaves_the_save_before() {
+    for (tag, chunk, buffer, handed) in [(180u32, 1usize, 2usize, 0usize), (182, 4, 64, 9), (184, 256, 16_384, 0)] {
+        let mut config = root_config(1, 1);
+        config.save_chunk_pages = chunk;
+        config.save_buffer_pages = buffer;
+        let mut harness = Harness::with_config(tag, 0x51de_0960, config);
+        let saved = prefix(tag + 1);
+        remove_files(saved.as_slice());
+        harness.block(4000, 0, 0, 0, 60, 0);
+        harness.state.persist(saved.as_slice()).unwrap();
+        let held = (harness.state.root(), harness.block);
+        harness.block(3000, 60, 8, 80, 40, 1);
+        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
+        assert!(job.pages() > 16);
+        assert!(harness.state.persist_step(handed) > 0);
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        harness.adopt(resumed);
+        let basket = job.basket();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let late = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::atomic::Ordering::SeqCst;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let began = sys::time::monotonic_nanos();
+                while !finished.load(order) {
+                    if sys::time::monotonic_nanos() - began > 10_000_000_000 {
+                        late.store(true, order);
+                        basket.drop_all();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let result = job.run();
+            finished.store(true, order);
+            assert!(result.is_err());
+        });
+        assert!(!late.load(order));
+        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        assert!(resumed.root() == held.0 && resumed.block() == held.1);
+        drop(job);
+        remove_files(saved.as_slice());
+        harness.finish();
+    }
 }
 
 #[test]
@@ -1727,6 +2032,7 @@ fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
         harness.block(1000, 60, 8, 80, 40, 1);
         let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
         let pages = job.pages();
+        harness.state.persist_hand_over();
         let hurry = std::sync::atomic::AtomicBool::new(false);
         let lull = coil::Lull::new();
         let reading = lull.read();
@@ -1745,44 +2051,12 @@ fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
                 assert!(writer.join().unwrap() == pages);
             }
         });
-        harness.state.recycle(job.into_image());
+        harness.state.persist_settle(job).unwrap();
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
         assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
     }
     remove_files(saved.as_slice());
     harness.finish();
-}
-
-#[test]
-fn lane_split_copies_and_hashes_every_page_like_a_serial_pass() {
-    let page = coil::frontier::PAGE;
-    let mut rng = 0x1a4e_5eedu64;
-    let mut arena: Vec<u8> = Vec::new();
-    arena.resize(64 * page, 0u8);
-    let mut index = 0usize;
-    while index < arena.len() {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        arena[index] = (rng >> 56) as u8;
-        index += 1;
-    }
-    let pages: Vec<u32> = vec![63, 0, 17, 18, 5, 40, 41, 2, 33, 9, 60, 1, 22, 50, 7, 31, 12, 44, 3, 58, 26, 37, 11, 48, 19, 55, 6, 29, 14, 61, 35, 24, 52, 8, 46, 21, 39];
-    let mut lanes = 1usize;
-    while lanes <= 9 {
-        let mut data: Vec<u8> = Vec::new();
-        data.resize(pages.len() * page, 0xeeu8);
-        let mut fresh: Vec<u64> = Vec::new();
-        fresh.resize(pages.len(), 0u64);
-        crate::state::copy_and_hash(arena.as_slice(), pages.as_slice(), data.as_mut_slice(), fresh.as_mut_slice(), lanes, || ());
-        let mut at = 0usize;
-        while at < pages.len() {
-            let id = pages[at] as usize;
-            let source = &arena[id * page..id * page + page];
-            assert!(&data[at * page..at * page + page] == source);
-            assert!(fresh[at] == coil::frontier::page_hash(id, source));
-            at += 1;
-        }
-        lanes += 1;
-    }
 }
 
 fn copy_changes(changes: &ChangeSet) -> ChangeSet {
