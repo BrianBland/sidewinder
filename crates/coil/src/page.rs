@@ -7,6 +7,7 @@ pub const KIND_BLANK: u8 = 0;
 pub const KIND_ACCOUNT: u8 = 1;
 pub const KIND_SMALL: u8 = 2;
 pub const KIND_SLOT: u8 = 3;
+pub const GLANCE: usize = 8;
 
 const AT_KIND: usize = 0;
 const AT_SKIP: usize = 1;
@@ -185,6 +186,48 @@ pub fn search(page: &[u8], suffix: &[u8]) -> (bool, usize) {
         }
     }
     (false, low)
+}
+
+fn head_at(page: &[u8], index: usize) -> u64 {
+    get_u64(page, entry_at(page, index)).swap_bytes()
+}
+
+pub fn search_near(page: &[u8], suffix: &[u8], fraction: u64) -> (bool, usize) {
+    let entries = count(page);
+    if entries < GLANCE {
+        return search(page, suffix);
+    }
+    let want = get_u64(suffix, 0).swap_bytes();
+    let last = entries - GLANCE;
+    let guess = ((fraction as u128 * entries as u128) >> 64) as usize;
+    let mut low = guess.saturating_sub(GLANCE / 2).min(last);
+    let mut smaller = 0usize;
+    let mut larger = entries;
+    let mut index = loop {
+        let mut below = 0usize;
+        let mut step = 0usize;
+        while step < GLANCE {
+            below += (head_at(page, low + step) < want) as usize;
+            step += 1;
+        }
+        if below == GLANCE && low + GLANCE < larger {
+            smaller = low + GLANCE;
+            low = smaller.min(last);
+        } else if below == 0 && low > smaller {
+            larger = low;
+            low = low.saturating_sub(GLANCE).max(smaller);
+        } else {
+            break low + below;
+        }
+    };
+    while index < entries {
+        let order = compare(key_at(page, index), suffix);
+        if order >= 0 {
+            return (order == 0, index);
+        }
+        index += 1;
+    }
+    (false, index)
 }
 
 fn compact(page: &mut [u8]) {

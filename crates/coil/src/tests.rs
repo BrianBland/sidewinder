@@ -447,6 +447,9 @@ fn leaf_page_matches_ordered_map() {
             let suffix = key[skip..32].to_vec();
             let (found, index) = page::search(bytes.as_slice(), suffix.as_slice());
             assert_eq!(found, model.contains_key(&suffix));
+            for fraction in [0, rng.next(), u64::MAX] {
+                assert_eq!(page::search_near(bytes.as_slice(), suffix.as_slice(), fraction), (found, index));
+            }
             let roll = rng.below(10);
             if roll < 4 {
                 if found {

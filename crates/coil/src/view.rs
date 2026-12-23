@@ -1,3 +1,4 @@
+use crate::approach::near;
 use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, key32};
 use crate::store::blob_find;
 use crate::page;
@@ -34,6 +35,7 @@ impl<'a> StoreRead<'a> {
             Some(bytes) => bytes,
             None => return Err(Miss::Need(id)),
         };
+        near(bytes);
         if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
             return Err(Miss::Corrupt);
         }
@@ -49,7 +51,7 @@ impl<'a> StoreRead<'a> {
                 id = page::next(bytes);
                 continue;
             }
-            let (found, index) = page::search(bytes, suffix);
+            let (found, index) = page::search_near(bytes, suffix, segment.fraction(key));
             return Ok(if found { Some(page::value_at(bytes, index)) } else { None });
         }
     }

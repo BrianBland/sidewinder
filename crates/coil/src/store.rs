@@ -138,6 +138,11 @@ struct Awaited {
     lane: usize,
 }
 
+enum Sought<T> {
+    Away(u64),
+    Held(T),
+}
+
 #[derive(Clone, Copy)]
 struct Pending {
     account_key: [u8; 32],
@@ -1793,22 +1798,51 @@ impl Store {
         self.pool.set_sticky(id, pinned)
     }
 
-    fn needed_page(&mut self, item: &Pending, located: Option<Locator>) -> Result<Option<u64>, Error> {
+    fn seek_account(&mut self, key: &[u8; 32]) -> Result<Sought<Option<(AccountValue, Locator)>>, Error> {
+        let accounts = self.accounts;
+        let held = match segment::probe(&mut self.pool, &accounts, key)? {
+            Probe::Need(page) => return Ok(Sought::Away(page)),
+            Probe::Absent => None,
+            Probe::Found(frame, index) => Some(need(decode_account(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?),
+        };
+        Ok(Sought::Held(held))
+    }
+
+    fn seek_slot(&mut self, located: Option<Locator>, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<Sought<U256>, Error> {
         let locator = match located {
             Some(locator) => locator,
-            None => {
-                let accounts = self.accounts;
-                match segment::probe(&mut self.pool, &accounts, &item.account_key)? {
-                    Probe::Need(id) => return Ok(Some(id)),
-                    Probe::Absent => return Ok(None),
-                    Probe::Found(frame, index) => {
-                        if !item.slot {
-                            return Ok(None);
-                        }
-                        need(decode_account(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?.1
-                    }
-                }
+            None => match self.seek_account(account_key)? {
+                Sought::Away(page) => return Ok(Sought::Away(page)),
+                Sought::Held(Some((_, locator))) => locator,
+                Sought::Held(None) => Locator::none(),
+            },
+        };
+        if locator.kind == LOCATOR_NONE {
+            return Ok(Sought::Held(U256::ZERO));
+        }
+        let packed = locator.kind == LOCATOR_SMALL;
+        let (target, key) = if packed { (self.small, account_key) } else { (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, slot_key) };
+        let found = match segment::probe(&mut self.pool, &target, key)? {
+            Probe::Need(page) => return Ok(Sought::Away(page)),
+            Probe::Absent if packed => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            Probe::Absent => None,
+            Probe::Found(frame, index) => {
+                let bytes = page::value_at(self.pool.page(frame), index);
+                if packed { blob_find(bytes, slot_key)? } else { Some(bytes) }
             }
+        };
+        let value = match found {
+            Some(bytes) => need(decode_word(bytes), CORRUPT_SEGMENT)?,
+            None => U256::ZERO,
+        };
+        Ok(Sought::Held(value))
+    }
+
+    fn needed_page(&mut self, item: &Pending) -> Result<Option<u64>, Error> {
+        let locator = match self.seek_account(&item.account_key)? {
+            Sought::Away(page) => return Ok(Some(page)),
+            Sought::Held(Some((_, locator))) if item.slot => locator,
+            Sought::Held(_) => return Ok(None),
         };
         if locator.kind == LOCATOR_NONE {
             return Ok(None);
@@ -1901,18 +1935,19 @@ impl Store {
             self.keep_account(address, HotAccount { key, value: None, locator: Some(Locator::none()) });
             return Ok(Some(None));
         }
-        let item = Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 };
-        match self.needed_page(&item, None)? {
-            Some(page) => {
+        let (value, locator) = match self.seek_account(&key)? {
+            Sought::Away(page) => {
                 self.warm_sieve(&ACCOUNTS);
-                self.defer(item, page, follow)?;
-                Ok(None)
+                self.defer(Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 }, page, follow)?;
+                return Ok(None);
             }
-            None => {
-                self.pool.stats.hot_account_misses += 1;
-                Ok(Some(self.cache_account(address, &key)?))
-            }
-        }
+            Sought::Held(Some((value, locator))) => (Some(value), locator),
+            Sought::Held(None) => (None, Locator::none()),
+        };
+        self.pool.stats.hot_account_misses += 1;
+        self.pool.stats.page_hits += 1;
+        self.keep_account(address, HotAccount { key, value, locator: Some(locator) });
+        Ok(Some(value))
     }
 
     fn storage_or_start(&mut self, address: &[u8; 20], slot: &[u8; 32], follow: bool) -> Result<Option<U256>, Error> {
@@ -1929,16 +1964,15 @@ impl Store {
             self.keep_slot(address, slot, U256::ZERO, &account_key, &slot_key);
             return Ok(Some(U256::ZERO));
         }
-        let item = Pending { account_key, slot_key, slot: true, tries: 0 };
-        match self.needed_page(&item, locator)? {
-            Some(page) => {
+        match self.seek_slot(locator, &account_key, &slot_key)? {
+            Sought::Away(page) => {
                 self.warm_sieve(&account_key);
-                self.defer(item, page, follow)?;
+                self.defer(Pending { account_key, slot_key, slot: true, tries: 0 }, page, follow)?;
                 Ok(None)
             }
-            None => {
+            Sought::Held(value) => {
                 self.pool.stats.hot_slot_misses += 1;
-                let value = self.read_located(locator, &account_key, &slot_key)?;
+                self.pool.stats.page_hits += 1;
                 self.keep_slot(address, slot, value, &account_key, &slot_key);
                 Ok(Some(value))
             }
@@ -1946,7 +1980,7 @@ impl Store {
     }
 
     fn advance(&mut self, item: &mut Pending) -> Result<bool, Error> {
-        let wanted = match self.needed_page(item, None)? {
+        let wanted = match self.needed_page(item)? {
             Some(id) => id,
             None => return Ok(true),
         };

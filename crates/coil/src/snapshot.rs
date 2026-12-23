@@ -215,7 +215,7 @@ impl Snapshot {
                 id = page::next(bytes);
                 continue;
             }
-            let (found, index) = page::search(bytes, suffix);
+            let (found, index) = page::search_near(bytes, suffix, segment.fraction(key));
             if found {
                 out.clear();
                 out.extend_from_slice(page::value_at(bytes, index));

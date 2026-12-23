@@ -30,6 +30,12 @@ pub fn touch<T>(at: *const T) {
 #[inline(always)]
 pub fn touch<T>(_at: *const T) {}
 
+#[inline(always)]
+pub fn near(bytes: &[u8]) {
+    touch(&bytes[LINE]);
+    touch(&bytes[2 * LINE]);
+}
+
 fn touch_entry(bytes: &[u8], index: usize) {
     let at = page::entry_start(bytes, index);
     touch(&bytes[at]);

@@ -1,4 +1,5 @@
 use crate::alloc::Allocator;
+use crate::approach::near;
 use crate::codec::{PAGE_SIZE, compare};
 use crate::io::{CORRUPT_SEGMENT, Error, write_all};
 use crate::page;
@@ -41,6 +42,11 @@ impl Segment {
         if bucket > 0 && aligned { bucket - 1 } else { bucket }
     }
 
+    pub fn fraction(&self, key: &[u8; 32]) -> u64 {
+        let head = u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
+        head << self.bits as u32
+    }
+
     pub fn page_of(&self, key: &[u8; 32]) -> u64 {
         self.base + self.bucket(key)
     }
@@ -79,13 +85,14 @@ pub fn probe(pool: &mut Pool, segment: &Segment, key: &[u8; 32]) -> Result<Probe
             Some(frame) => frame,
             None => return Ok(Probe::Need(id)),
         };
+        near(pool.page(frame));
         prepare(pool, segment, frame)?;
         let bytes = pool.page(frame);
         if beyond(bytes, suffix) {
             id = page::next(bytes);
             continue;
         }
-        let (found, index) = page::search(bytes, suffix);
+        let (found, index) = page::search_near(bytes, suffix, segment.fraction(key));
         return Ok(if found { Probe::Found(frame, index) } else { Probe::Absent });
     }
 }
