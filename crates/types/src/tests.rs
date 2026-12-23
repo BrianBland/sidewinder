@@ -721,12 +721,12 @@ fn appended_ordered_roots_match_reference_vectors() {
         while i < count {
             root.push(pattern_item(i, length).as_slice());
             if i % 7 == 3 {
-                root.root();
+                root.root_with(|_, _| unreachable!());
             }
             i += 1;
         }
         let expected = unhex(ORDERED_TRIE[c].2);
-        assert!(same(root.root().as_slice(), expected.as_slice()));
+        assert!(same(root.root_with(|_, _| unreachable!()).as_slice(), expected.as_slice()));
         c += 1;
     }
 }
@@ -755,7 +755,7 @@ fn appended_ordered_roots_track_full_recomputation() {
             items.push(storage[j].as_slice());
             j += 1;
         }
-        assert_eq!(root.root(), crate::ordered_trie_root(items.as_slice()), "after {} items", storage.len());
+        assert_eq!(root.root_with(|_, _| unreachable!()), crate::ordered_trie_root(items.as_slice()), "after {} items", storage.len());
     }
 }
 

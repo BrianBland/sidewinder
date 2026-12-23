@@ -531,10 +531,6 @@ impl OrderedRoot {
         deps::keccak256_many(&inputs[..count], &mut self.hashes[first..]);
     }
 
-    pub fn root(&self) -> [u8; 32] {
-        self.root_with(|_, _| {})
-    }
-
     pub fn root_with(&self, write: impl Fn(usize, &mut Vec<u8>)) -> [u8; 32] {
         let count = self.spans.len();
         let mut written: Vec<(usize, Vec<u8>)> = Vec::new();

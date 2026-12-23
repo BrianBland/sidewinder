@@ -1981,6 +1981,9 @@ impl<'r> Engine<'r> {
                 self.roll.clone_from(roll);
                 let body = rpc::render_reply(id.as_slice(), *silent, &self.handle(request));
                 self.roll = None;
+                if let Some(roll) = roll {
+                    roll.dismiss();
+                }
                 self.outbox.answer(*client, *part, body);
             }
             front::Job::Served { id, track, count, transactions, arrived, claimed, rendered } => {
