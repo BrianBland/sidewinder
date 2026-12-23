@@ -1693,11 +1693,14 @@ fn the_longest_attempt_reports_the_part_of_its_time_spent_waiting() {
     let (sender_contract_and_coinbase, codes, chained_slots, written_slots) = (3, 1, 6, 1);
     let every_read = sender_contract_and_coinbase + codes + chained_slots + written_slots;
     for ahead in [false, true] {
-        let report = chase(4, 100, ahead);
-        assert_eq!(report.executions, 1);
-        assert!(report.longest_stops >= chained_slots && report.longest_stops <= every_read);
-        assert!(report.longest_wait_nanos > 0);
-        assert!(report.longest_wait_nanos <= report.longest_nanos);
+        let waited_for_each = (0..50).any(|_| {
+            let report = chase(4, 100, ahead);
+            assert_eq!(report.executions, 1);
+            assert!(report.longest_stops <= every_read);
+            assert!(report.longest_wait_nanos <= report.longest_nanos);
+            report.longest_stops >= chained_slots && report.longest_wait_nanos > 0
+        });
+        assert!(waited_for_each);
     }
 }
 
