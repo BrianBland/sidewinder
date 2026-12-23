@@ -2513,6 +2513,32 @@ fn a_read_a_copy_abandoned_in_one_block_still_lands_in_the_next() {
     assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(60)), Ok(U256::from_u64(6)));
 }
 
+#[test]
+fn what_a_block_of_deposits_asked_for_still_lands_in_the_next() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let deposits = stage(&[], &[]);
+        let called = types::decode(deposits.raws[0].as_slice()).ok().and_then(|deposit| deposit.to).unwrap();
+        let reader: Address = [0xe7; 20];
+        let mut code: Vec<u8> = vec![0x73];
+        code.extend_from_slice(&called);
+        code.extend_from_slice(&[0x31, 0x5f, 0x55, 0x00]);
+        let calls = stage(&[(reader, code, Vec::new())], &[reader]);
+        let (first, second) = (serial_output(&deposits), serial_output(&calls));
+        for seed in 1..20 {
+            let parked = Parked::new();
+            parked.set_ahead(true);
+            let source = RefCell::new(JitterSource::new(&deposits.state, seed));
+            assert_eq!(play_ahead(&deposits, &parked, &source, 1).receipts_root, first.receipts_root);
+            parked.clear();
+            let source = RefCell::new(JitterSource::new(&calls.state, 100 + seed));
+            assert_eq!(play_ahead(&calls, &parked, &source, 1).receipts_root, second.receipts_root);
+        }
+        done.send(()).unwrap();
+    });
+    assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(20)), Ok(()));
+}
+
 fn longest_streak(judge: Address, read: &[u8], right: &[u8], calls: &[Address], watched: Vec<u8>) -> u64 {
     let mut wrong: Vec<u8> = Vec::new();
     for number in 100..250u8 {

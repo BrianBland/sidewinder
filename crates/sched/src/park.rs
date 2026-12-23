@@ -234,11 +234,13 @@ impl Cells {
         if !self.used {
             return;
         }
-        self.hinted.clear();
-        self.accounts.retain(|_, cell| cell.is_none());
-        self.slots.retain(|_, cell| cell.is_none());
-        self.codes.retain(|_, cell| cell.is_none());
+        let hinted = &self.hinted;
+        self.accounts.retain(|address, cell| cell.is_none() && !hinted.contains_key(&Key::Account(*address)));
+        self.slots.retain(|(address, slot), cell| cell.is_none() && !hinted.contains_key(&Key::Slot(*address, *slot)));
+        self.codes.retain(|hash, cell| cell.is_none() && !hinted.contains_key(&Key::Code(*hash)));
         self.hashes.retain(|_, cell| cell.is_none());
+        self.deferred.retain(|key| !hinted.contains_key(key));
+        self.hinted.clear();
         self.used = self.accounts.len() + self.slots.len() + self.codes.len() + self.hashes.len() != 0;
     }
 }
