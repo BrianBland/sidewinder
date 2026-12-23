@@ -11,7 +11,9 @@ use types::Transfer;
 use crate::simulate::TRANSFER_GAS;
 use crate::transaction::recover_senders;
 
-const SLICE: usize = 16;
+const NARROW: usize = 4;
+const WIDE: usize = 16;
+const SHARES: usize = 32;
 const PAGE: usize = 64;
 const SPINS: u32 = 4096;
 
@@ -37,6 +39,7 @@ struct Page {
 pub struct Roll {
     transactions: Bundle,
     gas_used: u64,
+    width: usize,
     slices: Vec<OnceLock<Vec<Signed>>>,
     claimed: AtomicUsize,
     pages: Vec<OnceLock<Page>>,
@@ -74,9 +77,10 @@ fn receipt_leaves(transfers: &[(u8, u64)]) -> Vec<B256> {
 
 impl Roll {
     pub fn new(transactions: Bundle, gas_used: u64) -> Roll {
-        let slices = (0..transactions.len().div_ceil(SLICE)).map(|_| OnceLock::new()).collect();
+        let width = transactions.len().div_ceil(SHARES).clamp(NARROW, WIDE);
+        let slices = (0..transactions.len().div_ceil(width)).map(|_| OnceLock::new()).collect();
         let pages = (0..transactions.len().div_ceil(PAGE)).map(|_| OnceLock::new()).collect();
-        Roll { transactions, gas_used, slices, claimed: AtomicUsize::new(0), pages, pages_claimed: AtomicUsize::new(0), waited: AtomicU64::new(0) }
+        Roll { transactions, gas_used, width, slices, claimed: AtomicUsize::new(0), pages, pages_claimed: AtomicUsize::new(0), waited: AtomicU64::new(0) }
     }
 
     pub fn len(&self) -> usize {
@@ -142,7 +146,7 @@ impl Roll {
     }
 
     fn sign(&self, slice: usize, busy_end: usize) -> Vec<Signed> {
-        let range = self.range(slice, SLICE);
+        let range = self.range(slice, self.width);
         let raws: Vec<&[u8]> = range.clone().map(|index| self.transactions.raw(index)).collect();
         let mut hashes: Vec<B256> = vec![[0u8; 32]; raws.len()];
         keccak::keccak256_many(raws.as_slice(), hashes.as_mut_slice());
@@ -182,21 +186,21 @@ impl Roll {
     }
 
     fn signed(&self, index: usize) -> &Signed {
-        match self.slices[index / SLICE].get() {
-            Some(signed) => &signed[index % SLICE],
+        match self.slices[index / self.width].get() {
+            Some(signed) => &signed[index % self.width],
             None => self.await_signed(index),
         }
     }
 
     #[cold]
     fn await_signed(&self, index: usize) -> &Signed {
-        let slice = index / SLICE;
+        let slice = index / self.width;
         let began = sys::time::monotonic_nanos();
         let mut spins: u32 = 0;
         loop {
             if let Some(signed) = self.slices[slice].get() {
                 self.waited.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
-                return &signed[index % SLICE];
+                return &signed[index % self.width];
             }
             if self.claimed.load(Ordering::Relaxed) <= slice {
                 let _ = self.help(self.busy_end());
