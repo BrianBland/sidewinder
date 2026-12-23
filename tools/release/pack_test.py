@@ -250,8 +250,8 @@ class Choice(unittest.TestCase):
         self.assertEqual([packed.RUSTC[level][0] for level in packed.LEVELS], ["x86-64-v3", "x86-64-v4", "x86-64-v4"])
         compiled = sorted(packed.RUSTC["x86-64-v4-wide"][1].split("=")[1].replace("+", "").split(","))
         asked = sorted(flag.replace("_ni", "").replace("avx512_", "avx512") for flag in packed.WIDE_FLAGS)
-        self.assertEqual(compiled, asked)
-        self.assertEqual(packed.RUSTC["x86-64-v3"][1] + packed.RUSTC["x86-64-v4"][1], "")
+        self.assertEqual(compiled, sorted(asked + ["aes"]))
+        self.assertEqual({packed.RUSTC[level][1] for level in ("x86-64-v3", "x86-64-v4")}, {"-C target-feature=+aes"})
 
     def test_each_build_is_run_only_where_the_cpu_has_all_that_rustc_compiles_in(self):
         kernel_names = {"lzcnt": "abm", "cmpxchg16b": "cx16", "sse3": "pni", "sse4.1": "sse4_1", "sse4.2": "sse4_2", "avx512vbmi2": "avx512_vbmi2", "sha": "sha_ni"}

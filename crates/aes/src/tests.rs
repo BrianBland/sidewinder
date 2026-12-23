@@ -125,3 +125,59 @@ fn counter_mode_streams_across_uneven_calls() {
         assert!(same(&data, case.3));
     }
 }
+
+fn counter_after(iv: &[u8; 16], blocks: u64) -> [u8; 16] {
+    let mut counter = *iv;
+    let mut carry = blocks;
+    let mut index = 16;
+    while index > 0 && carry > 0 {
+        index -= 1;
+        let sum = counter[index] as u64 + (carry & 0xff);
+        counter[index] = (sum & 0xff) as u8;
+        carry = (carry >> 8) + (sum >> 8);
+    }
+    counter
+}
+
+fn check_long_stream(iv: &[u8; 16], length: usize, first: usize) {
+    let key = BLOCK_256[0].0;
+    let cipher = Aes256::new(&key);
+    let mut data = Vec::new();
+    for index in 0..length {
+        data.push((index % 251) as u8);
+    }
+    let mut stream = Aes256Ctr::new(&key, iv);
+    stream.apply_keystream(&mut data[..first]);
+    stream.apply_keystream(&mut data[first..]);
+    let mut expected = Vec::new();
+    let mut block = 0u64;
+    while expected.len() < length {
+        let mut pad = counter_after(iv, block);
+        cipher.encrypt_block(&mut pad);
+        for offset in 0..16 {
+            let index = expected.len();
+            if index < length {
+                expected.push((index % 251) as u8 ^ pad[offset]);
+            }
+        }
+        block += 1;
+    }
+    assert!(same(&data, &expected));
+}
+
+#[test]
+fn long_streams_equal_one_encrypted_counter_per_block() {
+    let plain = [7u8; 16];
+    let mut half = [0xffu8; 16];
+    half[7] = 3;
+    half[15] = 0xf1;
+    let mut full = [0xffu8; 16];
+    full[15] = 0xe9;
+    for length in [16usize, 128, 255, 256, 400, 640, 1000] {
+        for first in [0usize, 5, 16] {
+            check_long_stream(&plain, length, first);
+            check_long_stream(&half, length, first);
+            check_long_stream(&full, length, first);
+        }
+    }
+}
