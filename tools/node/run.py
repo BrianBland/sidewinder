@@ -18,7 +18,7 @@ default_rpc = os.environ.get("SW_BASE_RPC", "")
 default_chains = os.environ.get("SW_BASE_CHAINS", "")
 default_compose = os.environ.get("SW_BASE_COMPOSE", "")
 NETWORKS = {"base-mainnet": ("const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"), "base-sepolia": ("const SEPOLIA: ChainConfig", "const DEVNET: ChainConfig")}
-DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg", "meter"]
+DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg", "meter", "ledger"]
 
 
 def deps_of(name):
@@ -279,6 +279,7 @@ def arguments():
     parser.add_argument("--rpc-workers", type=int, default=4)
     parser.add_argument("--rpc-history", type=int, default=65536)
     parser.add_argument("--rpc-history-mb", type=int, default=1024)
+    parser.add_argument("--rpc-history-gb", type=int, default=64)
     parser.add_argument("--rpc-sequencer", default="")
     parser.add_argument("--rpc-cors", default="")
     parser.add_argument("--rpc-max-body-mb", type=int, default=5)
@@ -425,6 +426,7 @@ def plan(args, driver):
             "--rpc-workers", str(args.rpc_workers),
             "--rpc-history", str(args.rpc_history),
             "--rpc-history-mb", str(args.rpc_history_mb),
+            "--rpc-history-gb", str(args.rpc_history_gb),
             "--rpc-max-body-mb", str(args.rpc_max_body_mb),
             "--rpc-max-response-mb", str(args.rpc_max_response_mb),
             "--rpc-max-batch", str(args.rpc_max_batch),

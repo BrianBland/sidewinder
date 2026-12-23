@@ -46,6 +46,9 @@ scrape_configs:
 | `sidewinder_jit_traces_total` | counter | traces | traces compiled to machine code |
 | `sidewinder_jit_code_bytes` | gauge | bytes | part of the code arena in use |
 | `sidewinder_jit_engine_swaps_total` | counter | swaps | times a full arena was replaced by a new one |
+| `sidewinder_rpc_history_oldest_block` | gauge | block number | oldest block the RPC history has on disk |
+| `sidewinder_rpc_history_disk_bytes` | gauge | bytes | size of the RPC history on disk, against `--rpc-history-gb` |
+| `sidewinder_rpc_history_dropped_blocks_total` | counter | blocks | blocks left out of it because writing fell behind or failed |
 | `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |

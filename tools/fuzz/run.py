@@ -14,7 +14,7 @@ BUILD = os.environ.get("SW_FUZZ_BUILD", "/tmp/sw-fuzz-build")
 WORK = os.environ.get("SW_FUZZ_DIR", "/var/tmp/sw-fuzz")
 DIRECT = ["aes", "aesgcm", "bls12_381", "brotli", "builder", "chainspec", "clnet", "derive", "discv4", "discv5", "elnet", "engine", "enr",
           "ethwire", "evm", "executor", "fastlz", "forge", "gossipsub", "http", "identify", "inflate", "json", "jwt", "keccak", "keyed", "l1rpc",
-          "multiaddr", "multistream", "native", "node", "noise", "payload", "precompiles", "protobuf", "rlp", "rlpx", "rpc", "sched",
+          "ledger", "multiaddr", "multistream", "native", "node", "noise", "payload", "precompiles", "protobuf", "rlp", "rlpx", "rpc", "sched",
           "secp256k1", "snappy", "types", "u256", "x25519", "yamux", "zstd"]
 COVERAGE = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3", "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
             "-Cllvm-args=-sanitizer-coverage-pc-table", "-Cllvm-args=-sanitizer-coverage-trace-compares"]

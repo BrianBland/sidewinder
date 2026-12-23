@@ -41,6 +41,7 @@ keyed
 kzg
 l1fee
 l1rpc
+ledger
 mdbx
 meter
 modexp

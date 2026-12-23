@@ -771,8 +771,99 @@ def claims_the_impossible(siege):
     tall_claim(siege, 2 ** 64 - 2)
 
 
+def serving_port(siege, log):
+    found = siege.wait_for(log, r"^I\trpc\tlistening\t[\d.]+:(\d+)$", 40)
+    expect(found, "the node serves no RPC:\n" + open(log, errors="replace").read()[-1500:])
+    return int(found.group(1))
+
+
+def history_of(port, numbers):
+    found = {}
+    for number in numbers:
+        block, receipts, logs = ask(port, [("eth_getBlockByNumber", [hex(number), True]), ("eth_getBlockReceipts", [hex(number)]), ("eth_getLogs", [{"fromBlock": hex(number), "toBlock": hex(number)}])])
+        if block.get("result"):
+            hash = block["result"]["hash"]
+            again, *deals = ask(port, [("eth_getBlockByHash", [hash, True])] + [(method, [tx["hash"]]) for tx in block["result"]["transactions"][:3] for method in ("eth_getTransactionByHash", "eth_getTransactionReceipt")])
+            expect(again == dict(block, id=0) and all(deal.get("result") for deal in deals), "block %d is only half there" % number)
+            found[number] = [block["result"], receipts["result"], logs["result"]]
+        else:
+            expect(block.get("error", {}).get("code") == 4444 or "result" in block, "block %d: %s" % (number, block))
+    return found
+
+
+FEW_IN_MEMORY = RPC + ["--rpc-history", "16"]
+
+
+def history_through_kills(siege):
+    dice = random.Random(siege.options.seed)
+    enodes, digest = crash_chain(siege, KILLED)
+    seen, compared, lives, oldest = {}, 0, 0, 0
+    until = time.time() + 150
+    while time.time() < until and (lives < 6 or compared < 200):
+        child, log = siege.node(enodes, extra=FEW_IN_MEMORY)
+        port = serving_port(siege, log)
+        head = int(siege.wait_for(log, r"^I\tcoil\thead\t(\d+)", 40).group(1))
+        kept = history_of(port, dice.sample(sorted(seen), min(60, len(seen))))
+        for number, answer in kept.items():
+            expect(answer == seen[number], "block %d changed over a restart" % number)
+        compared += len(kept)
+        if dice.random() < 0.8:
+            siege.wait_for(log, r"\tok$", 10)
+        time.sleep(dice.random() * dice.choice([0.05, 0.4, 1.5]))
+        try:
+            tip = int(ask(port, [("eth_blockNumber", [])])[0]["result"], 16)
+            seen.update(history_of(port, dice.sample(range(1, tip + 1), min(60, tip))))
+        except (OSError, AttributeError):
+            pass
+        child.kill()
+        child.wait()
+        lives += 1
+        if head >= KILLED - 200:
+            break
+    child, log = siege.node(enodes, extra=FEW_IN_MEMORY + ["--duration-ms", "600000", "--follow"])
+    port = serving_port(siege, log)
+    kept = history_of(port, sorted(seen))
+    for number, answer in kept.items():
+        expect(answer == seen[number], "block %d changed over a restart" % number)
+    expect(lives >= 5 and compared >= 100 and len(kept) >= 100, "%d lives, %d answers compared, %d of %d at the end: too few to mean anything" % (lives, compared, len(kept), len(seen)))
+    siege.note = "%d lives, %d answers compared, %d of %d blocks at the end" % (lives, compared + len(kept), len(kept), len(seen))
+
+
+def history_forgets_a_fork(siege):
+    honest, digest = siege.chain("honest", BLOCKS)
+    evil, worse = siege.chain("evil", BLOCKS, fork_at=300)
+    peers = ["127.%d.0.1,%s,%d,%d" % (part, blocks, BLOCKS, BLOCKS) for part, blocks in ((2, evil), (3, evil), (1, honest))]
+    enodes, voices, signer, _ = siege.serve(peers, ["127.1.0.1,%s,%d,50,%s" % (honest, BLOCKS - 40, siege.path("cue"))])
+    child, log = siege.node(enodes, voices, signer, extra=FEW_IN_MEMORY)
+    stands_at(siege, child, log, BLOCKS, worse, 60)
+    numbers = range(1, BLOCKS + 1, 7)
+    wrong = history_of(serving_port(siege, log), numbers)
+    expect(len(wrong) == len(numbers), "%d of %d blocks of the first chain are there" % (len(wrong), len(numbers)))
+    open(siege.path("cue"), "w").close()
+    stands_at(siege, child, log, BLOCKS, digest, 60)
+    right = history_of(serving_port(siege, log), numbers)
+    expect(len(right) == len(numbers), "%d of %d blocks of the second chain are there" % (len(right), len(numbers)))
+    expect(all((right[number] == wrong[number]) == (number < 300) for number in numbers), "the two chains are mixed up")
+    child.terminate()
+    expect(siege.exit_of(child, log, 30) == 0, "the node did not stop in order")
+    child, log = siege.node(enodes, voices, signer, extra=FEW_IN_MEMORY)
+    port = serving_port(siege, log)
+    expect(history_of(port, numbers) == right, "the history changed over a restart")
+    for number in numbers:
+        if number >= 300:
+            block = wrong[number][0]
+            answers = ask(port, [("eth_getBlockByHash", [block["hash"], False]), ("eth_getLogs", [{"blockHash": block["hash"]}])] + [("eth_getTransactionReceipt", [tx["hash"]]) for tx in block["transactions"]])
+            still = [tx["hash"] for tx in right[number][0]["transactions"]]
+            expect(not answers[0].get("result") and not answers[1].get("result"), "block %d of the first chain is back" % number)
+            for tx, answer in zip(block["transactions"], answers[2:]):
+                receipt = answer.get("result")
+                expect(not receipt or receipt["blockHash"] != block["hash"], "a transaction of the first chain is back in block %d" % number)
+                expect(bool(receipt) or tx["hash"] not in still, "a transaction of both chains is gone")
+    siege.note = "%d blocks of a fork gone" % sum(number >= 300 for number in numbers)
+
+
 CASES = [plain, follows, asked_while_following, rpc_port_taken, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
-         wrong_credit, stride_stop, killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, asked_to_stop, two_on_one_directory, too_little_memory]
+         wrong_credit, stride_stop, killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, history_through_kills, history_forgets_a_fork, asked_to_stop, two_on_one_directory, too_little_memory]
 
 
 def main():

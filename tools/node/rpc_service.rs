@@ -15,8 +15,9 @@ use rootd::Lookout;
 use rpc::{BlockTag, Call, Chunk, Desk, ProofKey, Reply, Request, Scope, Submitted, SubscriptionKind};
 use u256::U256;
 
+use crate::archive::{self, Archive};
 use crate::berth::{Berth, Berths};
-use crate::history::{self, Entry, Found, History, Marks, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
+use crate::history::{self, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
 const SUGGESTED_TIP: u64 = 1_000_000;
@@ -31,6 +32,7 @@ const MOST_MEMORY: usize = 256 << 20;
 const MOST_CALL_BYTES: usize = 128 << 20;
 const MOST_LOST_WORKERS: usize = 8;
 const STOP_LIMIT: Duration = Duration::from_secs(2);
+const HISTORY_STOP_LIMIT: Duration = Duration::from_secs(20);
 const LOST_ANSWER: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}";
 const FORWARDERS: usize = 2;
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -120,6 +122,8 @@ pub struct RpcConfig {
     pub workers: usize,
     pub history_blocks: usize,
     pub history_bytes: usize,
+    pub history_directory: String,
+    pub history_disk_bytes: u64,
     pub max_connections: usize,
     pub sequencer_url: String,
     pub cors: rpc::Cors,
@@ -136,7 +140,7 @@ fn serving_memory(config: &RpcConfig) -> usize {
 pub fn most_memory(config: &RpcConfig) -> u64 {
     let threads = config.workers.max(1) + if config.sequencer_url.is_empty() { 0 } else { FORWARDERS };
     let per_thread = WORKER_CODE_CACHE_BYTES + MOST_CALL_BYTES + config.max_response_bytes;
-    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64;
+    let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes);
     whole.saturating_add((threads as u64).saturating_mul(per_thread as u64))
 }
 
@@ -567,6 +571,7 @@ struct Shared {
     lookout: Lookout,
     published: RwLock<Arc<Published>>,
     history: RwLock<History>,
+    archive: Option<Arc<Archive>>,
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
@@ -577,6 +582,11 @@ struct Shared {
 impl Shared {
     fn published(&self) -> Arc<Published> {
         Arc::clone(&read(&self.published))
+    }
+
+    fn chronicle(&self, view: &Published) -> Chronicle<'_> {
+        let marks = Marks { head: view.number, safe: view.safe, finalized: view.finalized };
+        Chronicle { history: &self.history, disk: self.archive.as_ref().and_then(|archive| archive.disk()), marks }
     }
 
     fn checkpoint(&self) -> Arc<coil::CheckpointState> {
@@ -717,7 +727,7 @@ impl Worker {
             BlockTag::Latest | BlockTag::Pending => Some(view.number),
             BlockTag::Number(number) => Some(number),
             BlockTag::Hash(hash) if hash == view.hash => Some(view.number),
-            BlockTag::Hash(hash) => Some(0).filter(|_| read(&self.shared.history).knows(&hash)),
+            BlockTag::Hash(hash) => if self.shared.chronicle(view).knows(&hash)? { Some(0) } else { None },
             BlockTag::Earliest => Some(0),
             BlockTag::Safe => view.safe,
             BlockTag::Finalized => view.finalized,
@@ -848,11 +858,20 @@ impl Worker {
         Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state is moving, try again" })
     }
 
+    fn recall(&mut self, view: &Published, request: &Request) -> Option<Result<Found, Refusal>> {
+        let shared = Arc::clone(&self.shared);
+        let chronicle = shared.chronicle(view);
+        let gathered = match chronicle.gather(request, MOST_LOG_BLOCKS)? {
+            Ok(gathered) => gathered,
+            Err(refusal) => return Some(Err(refusal)),
+        };
+        let mut pages = Pages { disk: chronicle.disk, rest: &mut || self.give_way() };
+        Some(history::render(shared.chain, request, gathered, MOST_LOGS, shared.most_bytes, &mut pages))
+    }
+
     fn attempt(&mut self, view: &Published, request: &Request, deadline: Instant) -> Result<Answer, Trouble> {
-        let marks = Marks { head: view.number, safe: view.safe, finalized: view.finalized };
-        let gathered = read(&self.shared.history).gather(request, &marks, MOST_LOG_BLOCKS);
-        if let Some(gathered) = gathered {
-            return Ok(match history::render(self.shared.chain, request, gathered?, MOST_LOGS, self.shared.most_bytes)? {
+        if let Some(found) = self.recall(view, request) {
+            return Ok(match found? {
                 Found::Nothing => Answer::Plain(Reply::Null),
                 Found::Count(count) => Answer::Plain(Reply::Quantity(count)),
                 Found::Json(json) => Answer::Json(json),
@@ -908,8 +927,7 @@ impl Worker {
             Request::GetFilterLogs(id) => {
                 let filter = hold(&self.shared.filters).logs_criteria(id.as_slice(), Instant::now())?;
                 let query = Request::GetLogs(filter);
-                let gathered = read(&self.shared.history).gather(&query, &marks, MOST_LOG_BLOCKS).expect("getLogs");
-                match history::render(self.shared.chain, &query, gathered?, MOST_LOGS, self.shared.most_bytes)? {
+                match self.recall(view, &query).expect("getLogs")? {
                     Found::Json(json) => Answer::Json(json),
                     _ => Answer::Json(b"[]".to_vec()),
                 }
@@ -1502,7 +1520,13 @@ impl Updater {
             self.hashes.pop_first();
         }
         let hashes = seen_hashes(&self.hashes, block.number);
-        let (removed, added) = write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
+        let Inserted { removed, added, ticket } = write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
+        if let Some(archive) = &self.shared.archive {
+            match &added {
+                Some(entry) => archive.keep(ticket, Arc::clone(entry)),
+                None => archive.miss(ticket, block.number),
+            }
+        }
         self.change(|next| {
             (next.number, next.hash, next.header) = (block.number, block.hash, Some(Arc::new(block.header)));
             (next.safe, next.finalized, next.syncing) = (block.safe, block.finalized, block.syncing);
@@ -1535,7 +1559,7 @@ impl Updater {
     fn run(mut self, updates: Receiver<Update>, stopping: Arc<AtomicBool>) {
         let _ = sysraw::thread::set_nice(0, UPDATER_NICE);
         while let Ok(update) = updates.recv() {
-            if stopping.load(Ordering::Acquire) {
+            if stopping.load(Ordering::Acquire) && self.shared.archive.is_none() {
                 return;
             }
             match update {
@@ -1546,6 +1570,9 @@ impl Updater {
                 }
                 Update::Skipped(number, hash) => {
                     self.hashes.insert(number, hash);
+                    if let Some(archive) = &self.shared.archive {
+                        archive.miss(write(&self.shared.history).skip(), number);
+                    }
                 }
                 Update::Rewind(rewind) => self.rewind(*rewind),
                 Update::Meta { safe, finalized, syncing } => self.change(|next| (next.safe, next.finalized, next.syncing) = (safe, finalized, syncing)),
@@ -1560,8 +1587,11 @@ impl Updater {
                     self.shared.lookout.refresh();
                     self.change(|_| {});
                 }
-                Update::Shutdown => return,
+                Update::Shutdown => break,
             }
+        }
+        if let Some(archive) = &self.shared.archive {
+            archive.close();
         }
     }
 }
@@ -1575,6 +1605,7 @@ pub struct RpcService {
     stopping: Arc<AtomicBool>,
     completed: Arc<CompletedQueue>,
     threads: Vec<JoinHandle<()>>,
+    scribe: Option<JoinHandle<()>>,
 }
 
 fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, String> {
@@ -1588,15 +1619,38 @@ impl RpcService {
         let (snapshot, checkpoint) = store.snapshot().map_err(|error| format!("rpc snapshot {:?}", error))?;
         let tail = Tail::new(checkpoint);
         let mut history = History::new(config.history_blocks.max(1), config.history_bytes);
-        if let Some(header) = initial.header_rlp {
-            history.insert(initial.number, initial.hash, header, Vec::new(), Vec::new(), Vec::new(), None);
+        let mut known = initial.hashes.clone();
+        known.insert(initial.number, initial.hash);
+        let mut head = initial.header;
+        let shelves = if config.history_directory.is_empty() || config.history_disk_bytes == 0 {
+            None
+        } else {
+            match Archive::open(&config.history_directory, chain.chain_id, config.history_disk_bytes, store.lull(), initial.number, &known) {
+                Ok(opened) => Some(opened),
+                Err(reason) => {
+                    crate::halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", config.history_directory, reason));
+                    None
+                }
+            }
+        };
+        let mut stored = None;
+        if let Some((archive, _)) = &shelves {
+            history.above_disk(Arc::clone(&archive.settled), initial.number);
+            stored = archive.header_of(initial.number, &initial.hash);
+            head = head.or(stored.as_ref().and_then(|header| node::parse_header(header.as_slice())));
+        }
+        if let Some(header) = initial.header_rlp.filter(|_| stored.is_none()) {
+            let Inserted { added, ticket, .. } = history.insert(initial.number, initial.hash, header, Vec::new(), Vec::new(), Vec::new(), None);
+            if let (Some((archive, _)), Some(entry)) = (&shelves, added) {
+                archive.keep(ticket, entry);
+            }
         }
         let mut hashes: BTreeMap<u64, B256> = initial.hashes.into_iter().collect();
         hashes.insert(initial.number, initial.hash);
         let published = Published {
             number: initial.number,
             hash: initial.hash,
-            header: initial.header.map(Arc::new),
+            header: head.map(Arc::new),
             safe: None,
             finalized: None,
             syncing: None,
@@ -1604,12 +1658,14 @@ impl RpcService {
             hashes: seen_hashes(&hashes, initial.number),
         };
         let forwards = sequencer.is_some();
+        let (archive, shelves) = shelves.map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
         let shared = Arc::new(Shared {
             chain,
             reader: TailReader::new(snapshot),
             lookout,
             published: RwLock::new(Arc::new(published)),
             history: RwLock::new(history),
+            archive: archive.clone(),
             filters: Mutex::new(FilterStore::new()),
             sequencer,
             most_bytes: config.max_response_bytes,
@@ -1647,6 +1703,18 @@ impl RpcService {
             crate::halt::survive(Box::new(move |reason| updater_failing.give_up(reason)));
             updater.run(inbox, updater_stopping)
         })?);
+
+        let mut scribe = None;
+        if let (Some(archive), Some(shelves)) = (archive, shelves) {
+            scribe = Some(spawn(String::from("rpc-history"), move || {
+                let failed = Arc::clone(&archive);
+                crate::halt::survive(Box::new(move |reason| {
+                    crate::halt::say(&format!("E\trpc_history\t{}: no more blocks are written until the next start", reason));
+                    failed.abandon();
+                }));
+                archive.run(shelves);
+            })?);
+        }
 
         let queue = WorkQueue::new(MOST_QUEUED);
         for index in 0..config.workers.max(1) {
@@ -1694,7 +1762,7 @@ impl RpcService {
                 let _ = hook.send(Update::Checkpoint(event));
             }
         })));
-        Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads })
+        Ok(RpcService { shared, updates, behind, port, queues, stopping, completed, threads, scribe })
     }
 
     pub fn port(&self) -> u16 {
@@ -1743,14 +1811,19 @@ impl RpcService {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        if let Some(scribe) = self.scribe {
+            while !scribe.is_finished() && began.elapsed() < HISTORY_STOP_LIMIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn test_entry(number: u64, log_count: usize, log_data_len: usize) -> Arc<Entry> {
+    pub fn test_entry(number: u64, log_count: usize, log_data_len: usize) -> Arc<Entry> {
         let mut logs: Vec<evm::Log> = Vec::with_capacity(log_count);
         for i in 0..log_count {
             let mut topic0 = [0u8; 32];
@@ -1802,7 +1875,7 @@ mod tests {
                 }],
             )
         };
-        let (_, added) = history.insert(number, hash, header, txs, tx_hashes, receipts, None);
+        let added = history.insert(number, hash, header, txs, tx_hashes, receipts, None).added;
         added.expect("test entry")
     }
 

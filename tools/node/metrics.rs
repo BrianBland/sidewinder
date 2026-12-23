@@ -42,6 +42,9 @@ static POOL_TRANSACTIONS: Gauge = Gauge::new();
 pub static PAYLOADS_BUILT: Counter = Counter::new();
 static RPC_WS_SUBSCRIPTIONS: Gauge = Gauge::new();
 static RPC_WS_SLOW_DROPS: Counter = Counter::new();
+static RPC_HISTORY_OLDEST: Gauge = Gauge::new();
+static RPC_HISTORY_BYTES: Gauge = Gauge::new();
+pub static RPC_HISTORY_DROPPED: Counter = Counter::new();
 
 pub fn head(number: u64, timestamp: Option<u64>) {
     HEAD_BLOCK.set(Some(number));
@@ -99,6 +102,11 @@ pub fn rpc_ws_slow_drop() {
     RPC_WS_SLOW_DROPS.add(1);
 }
 
+pub fn rpc_history(oldest: Option<u64>, bytes: u64) {
+    RPC_HISTORY_OLDEST.set(oldest);
+    RPC_HISTORY_BYTES.set(Some(bytes));
+}
+
 fn resident_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
     Some(text.split_whitespace().nth(1)?.parse::<u64>().ok()? * PAGE_BYTES)
@@ -151,6 +159,9 @@ fn render() -> Vec<u8> {
     page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
     page.gauge(b"sidewinder_rpc_ws_subscriptions", b"Active WebSocket subscriptions on the JSON-RPC server.", RPC_WS_SUBSCRIPTIONS.value());
     page.counter(b"sidewinder_rpc_ws_slow_drops_total", b"WebSocket connections closed because their outbound queue overflowed.", RPC_WS_SLOW_DROPS.total());
+    page.gauge(b"sidewinder_rpc_history_oldest_block", b"Oldest block the JSON-RPC history has on disk.", RPC_HISTORY_OLDEST.value());
+    page.gauge(b"sidewinder_rpc_history_disk_bytes", b"Size of the JSON-RPC history on disk.", RPC_HISTORY_BYTES.value());
+    page.counter(b"sidewinder_rpc_history_dropped_blocks_total", b"Blocks left out of the JSON-RPC history on disk because writing fell behind or failed.", RPC_HISTORY_DROPPED.total());
     page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
     page.gauge(b"sidewinder_process_open_fds", b"Open file descriptors of the process.", open_files());
     page.into_bytes()

@@ -96,3 +96,6 @@ pub const FS_IOC_FIEMAP: i64 = 0xc020_660b;
 pub const FIEMAP_FLAG_SYNC: u32 = 1;
 pub const FIEMAP_EXTENT_LAST: u32 = 1;
 pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
+pub const SYS_FSTATFS: i64 = 138;
+pub const SYS_SYNC_FILE_RANGE: i64 = 277;
+pub const SYNC_FILE_RANGE_ALL: i64 = 7;

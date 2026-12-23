@@ -567,7 +567,7 @@ pub struct Engine<'r> {
     side: HashMap<B256, Block>,
     guessed: Vec<Vec<u8>>,
     open: Option<Open>,
-    history: crate::history::History,
+    history: std::sync::RwLock<crate::history::History>,
     deferred: Option<([u8; 8], engine::PayloadAttributes, Option<front::Publisher>)>,
     outbox: front::Outbox,
     asked: std::sync::Arc<front::Asked>,
@@ -769,7 +769,7 @@ impl<'r> Engine<'r> {
             side: HashMap::default(),
             guessed: Vec::new(),
             open: None,
-            history,
+            history: std::sync::RwLock::new(history),
             deferred: None,
             landing: None,
             outbox,
@@ -855,7 +855,7 @@ impl<'r> Engine<'r> {
         let executed = crate::now_ns();
         let (state_root, withdrawals_root, rooted, prior, changes) = crate::seal_roots_applied(self.run, &built.state, self.head.number + 1)?;
         let mut sealed = built.header;
-        let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::Receipt::from_executed).collect();
+        let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::receipt_from_executed).collect();
         let pooled = pool.len();
         let deferred = pool.deferred_chains() + held.len();
         let holding = held.len();
@@ -971,7 +971,7 @@ impl<'r> Engine<'r> {
         if !report.verified() {
             return Err("block did not verify".to_string());
         }
-        let receipts = report.receipts.into_iter().map(crate::history::Receipt::from_summary).collect();
+        let receipts = report.receipts.into_iter().map(crate::history::receipt_from_summary).collect();
         Ok(Landing { block, own: None, tx_hashes, receipts, started, admitted: 0, recover_nanos })
     }
 
@@ -1015,7 +1015,7 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.hash);
         }
-        self.history.insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
+        self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
         self.forget_payloads();
         crate::metrics::pooled(self.pending.len());
         if let Some(tally) = crate::FORGE.get().and_then(forge::Forge::engine).and_then(|engine| engine.tally_if_free()) {
@@ -1089,7 +1089,7 @@ impl<'r> Engine<'r> {
             Some(parent) => parent.transactions.first().cloned().unwrap_or_default(),
             None => Vec::new(),
         };
-        self.history.truncate_from(block.header.number);
+        self.history.get_mut().unwrap().truncate_from(block.header.number);
         crate::metrics::head(parent.number, Some(parent.timestamp));
         self.head = parent;
         self.head_hash = parent_hash;
@@ -1525,7 +1525,7 @@ impl<'r> Engine<'r> {
         let receipts = continuation.receipts();
         let mut index = built.receipts.len();
         while index < receipts.len() {
-            built.receipts.push(crate::history::Receipt::from_executed(&receipts[index]));
+            built.receipts.push(crate::history::receipt_from_executed(&receipts[index]));
             index += 1;
         }
         built.count = count;
@@ -1734,11 +1734,11 @@ impl<'r> Engine<'r> {
 
     fn recall<'a>(&'a mut self, request: &Request) -> Reply<'a> {
         let marks = crate::history::Marks { head: self.head.number, safe: Some(self.head.number), finalized: Some(self.head.number) };
-        let gathered = match self.history.gather(request, &marks, MOST_LOG_BLOCKS) {
+        let gathered = match (crate::history::Chronicle { history: &self.history, disk: None, marks }).gather(request, MOST_LOG_BLOCKS) {
             Some(gathered) => gathered,
             None => return Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
         };
-        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES)) {
+        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES, &mut crate::history::Pages { disk: None, rest: &mut || {} })) {
             Ok(crate::history::Found::Nothing) => Reply::Null,
             Ok(crate::history::Found::Count(count)) => Reply::Quantity(count),
             Ok(crate::history::Found::Json(json)) => {

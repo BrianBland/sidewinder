@@ -1,0 +1,433 @@
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use evm::B256;
+use keyed::HashMap;
+use ledger::{Flaw, Ledger, Limits, Opened, Settings, Writer};
+
+use crate::history::Entry;
+
+pub const MOST_WAITING: usize = 128 << 20;
+const CHUNK: usize = 1 << 20;
+const LONGEST_STAGED: Duration = Duration::from_millis(200);
+const REST_AFTER_TROUBLE: Duration = Duration::from_secs(30);
+const KEPT_FREE: u64 = 8 << 30;
+const LEAST_FREE: u64 = 4 << 30;
+const UNCHECKED_BLOCKS: u64 = 1 << 14;
+const NICE: i32 = 10;
+const TO_THE_END: u64 = 0;
+const OPEN_FILE_TABLES: u64 = 128 << 20;
+const BYTES_PER_FILTER_BYTE: u64 = 400;
+const SUFFIX: &str = ".blocks";
+
+enum Task {
+    Keep { ticket: u64, entry: Arc<Entry>, bytes: usize },
+    Missing { ticket: u64, first: u64, last: u64 },
+}
+
+struct Desk {
+    tasks: VecDeque<Task>,
+    waiting: usize,
+    shedding: bool,
+    closed: bool,
+}
+
+pub struct Archive {
+    ledger: Arc<Ledger>,
+    pub settled: Arc<AtomicU64>,
+    desk: Mutex<Desk>,
+    bell: Condvar,
+    hurry: AtomicBool,
+    lost: AtomicBool,
+    lull: Arc<coil::Lull>,
+}
+
+pub struct Shelves {
+    writer: Writer,
+    directory: std::fs::File,
+    budget: u64,
+}
+
+struct Quiet<'a> {
+    lull: &'a coil::Lull,
+    hurry: &'a AtomicBool,
+    unsent: &'a Cell<u64>,
+}
+
+impl ledger::Gate for Quiet<'_> {
+    fn wait(&self) {
+        self.lull.wait(self.hurry);
+    }
+
+    fn written(&self, fd: i32, _offset: u64, len: u64) {
+        self.unsent.set(self.unsent.get() + len);
+        if self.unsent.get() >= CHUNK as u64 && !self.hurry.load(Ordering::Acquire) {
+            let _ = sysraw::file::write_out(fd, 0, TO_THE_END);
+            self.unsent.set(0);
+        }
+    }
+}
+
+fn sequence(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(SUFFIX)?;
+    if digits.len() == 10 && digits.bytes().all(|byte| byte.is_ascii_digit()) { digits.parse().ok() } else { None }
+}
+
+fn meaning(flaw: Flaw) -> String {
+    match flaw {
+        Flaw::Foreign => String::from("not a history file of this node"),
+        Flaw::Version(version) => format!("written by another version of the node (format {})", version),
+        Flaw::Chain(chain) => format!("holds blocks of chain {}", chain),
+        Flaw::Damaged => String::from("its first page is damaged"),
+        Flaw::Io(errno) => format!("cannot be read: Io({})", errno),
+    }
+}
+
+fn explain(error: ledger::Error) -> String {
+    match error {
+        ledger::Error::Io(28) => String::from("the disk is full"),
+        ledger::Error::Io(5) => String::from("the disk reported an error"),
+        ledger::Error::Io(errno) => format!("Io({})", errno),
+        ledger::Error::Damaged => String::from("a file is damaged"),
+        ledger::Error::Gone => String::from("a file is gone"),
+    }
+}
+
+fn set_aside(directory: &str, seq: u64, flaw: Flaw) {
+    let name = format!("{:010}{}", seq, SUFFIX);
+    if let Flaw::Io(_) = flaw {
+        return crate::halt::say(&format!("E\trpc_history\t{}/{}\t{}: left alone", directory, name, meaning(flaw)));
+    }
+    let free = (0..1000).map(|copy| if copy == 0 { format!("{}/{}.set-aside", directory, name) } else { format!("{}/{}.set-aside-{}", directory, name, copy) }).find(|path| !std::path::Path::new(path).exists());
+    let moved = free.is_some_and(|free| std::fs::rename(format!("{}/{}", directory, name), free).is_ok());
+    let fate = if moved { "set aside, nothing in it is used" } else { "left alone, nothing in it is used" };
+    crate::halt::say(&format!("E\trpc_history\t{}/{}\t{}: {}", directory, name, meaning(flaw), fate));
+}
+
+fn agreed(ledger: &Ledger, head: u64, hashes: &HashMap<u64, B256>) -> u64 {
+    let mut known: Vec<u64> = hashes.keys().copied().filter(|number| *number <= head).collect();
+    known.sort_unstable();
+    for number in known.iter().rev() {
+        if matches!(ledger.by_number(*number), Ok(Some(place)) if place.hash == hashes[number]) {
+            return number + 1;
+        }
+    }
+    ledger.reach().min(known.first().copied().unwrap_or(0)).saturating_sub(UNCHECKED_BLOCKS)
+}
+
+pub fn most_memory(budget: u64) -> u64 {
+    if budget == 0 { 0 } else { MOST_WAITING as u64 + OPEN_FILE_TABLES + budget / BYTES_PER_FILTER_BYTE }
+}
+
+impl Archive {
+    pub fn open(directory: &str, chain: u64, budget: u64, lull: Arc<coil::Lull>, head: u64, hashes: &HashMap<u64, B256>) -> Result<(Arc<Archive>, Shelves), String> {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let present: Vec<u64> = std::fs::read_dir(directory).map_err(|error| error.to_string())?.filter_map(|item| item.ok()?.file_name().to_str().and_then(sequence)).collect();
+        let handle = std::fs::File::open(directory).map_err(|error| error.to_string())?;
+        let hurry = AtomicBool::new(true);
+        let unsent = Cell::new(0);
+        let gate = Quiet { lull: &lull, hurry: &hurry, unsent: &unsent };
+        let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
+        let Opened { ledger, mut writer, refused, torn, scanned } = ledger::open(settings, &present, &gate).map_err(explain)?;
+        for (seq, flaw) in refused {
+            set_aside(directory, seq, flaw);
+        }
+        let reached = ledger.reach();
+        writer.cut(agreed(&ledger, head, hashes));
+        writer.flush(&gate).map_err(explain)?;
+        let (first, end) = (ledger.oldest(), ledger.reach());
+        println!(
+            "I\trpc_history\tfirst\t{}\tlast\t{}\tmissing_below_head\t{}\tdropped\t{}\tmb\t{}\tread_again\t{}\ttorn\t{}",
+            first.map_or_else(|| String::from("-"), |first| first.to_string()),
+            first.map_or_else(|| String::from("-"), |_| (end - 1).to_string()),
+            (head + 1).saturating_sub(end),
+            reached.saturating_sub(end),
+            ledger.size() >> 20,
+            scanned.len(),
+            torn.len()
+        );
+        let archive = Archive {
+            ledger,
+            settled: Arc::new(AtomicU64::new(0)),
+            desk: Mutex::new(Desk { tasks: VecDeque::new(), waiting: 0, shedding: false, closed: false }),
+            bell: Condvar::new(),
+            hurry: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            lull,
+        };
+        archive.count();
+        Ok((Arc::new(archive), Shelves { writer, directory: handle, budget }))
+    }
+
+    fn hold(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn header_of(&self, number: u64, hash: &B256) -> Option<Vec<u8>> {
+        let place = self.ledger.by_number(number).ok()?.filter(|place| place.hash == *hash)?;
+        Some(self.ledger.read(&place, ledger::Depth::Header).ok()?.header)
+    }
+
+    pub fn disk(&self) -> Option<&Ledger> {
+        if self.lost.load(Ordering::Acquire) { None } else { Some(&self.ledger) }
+    }
+
+    fn count(&self) {
+        crate::metrics::rpc_history(self.ledger.oldest(), self.ledger.size());
+    }
+
+    pub fn keep(&self, ticket: u64, entry: Arc<Entry>) {
+        let bytes = entry.bytes_weight();
+        let mut desk = self.hold();
+        if desk.closed {
+            return;
+        }
+        desk.shedding = desk.waiting + bytes > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
+        if desk.shedding || !entry.is_whole() {
+            drop(desk);
+            return self.miss(ticket, entry.number());
+        }
+        desk.waiting += bytes;
+        desk.tasks.push_back(Task::Keep { ticket, entry, bytes });
+        drop(desk);
+        self.bell.notify_one();
+    }
+
+    pub fn miss(&self, ticket: u64, number: u64) {
+        let mut desk = self.hold();
+        if desk.closed {
+            return;
+        }
+        if let Some(Task::Missing { ticket: newest, last, .. }) = desk.tasks.back_mut() {
+            if number == *last + 1 {
+                (*newest, *last) = (ticket, number);
+                return;
+            }
+        }
+        desk.tasks.push_back(Task::Missing { ticket, first: number, last: number });
+        drop(desk);
+        self.bell.notify_one();
+    }
+
+    pub fn close(&self) {
+        self.hurry.store(true, Ordering::Release);
+        self.hold().closed = true;
+        self.bell.notify_all();
+    }
+
+    pub fn abandon(&self) {
+        let mut desk = self.hold();
+        desk.closed = true;
+        desk.tasks.clear();
+        self.lost.store(true, Ordering::Release);
+        self.settled.store(u64::MAX, Ordering::Release);
+    }
+
+    fn next(&self, patience: Option<Duration>) -> Next {
+        let ends = patience.map(|patience| Instant::now() + patience);
+        let mut desk = self.hold();
+        loop {
+            if let Some(task) = desk.tasks.pop_front() {
+                return Next::Task(task);
+            }
+            if desk.closed {
+                return Next::Closed;
+            }
+            desk = match ends {
+                None => self.bell.wait(desk).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(ends) => {
+                    let left = ends.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Next::Late;
+                    }
+                    self.bell.wait_timeout(desk, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0
+                }
+            };
+        }
+    }
+
+    pub fn run(&self, shelves: Shelves) {
+        let _ = sysraw::thread::set_nice(0, NICE);
+        let mut scribe = Scribe { archive: self, shelves, staged_at: None, ticket: 0, bytes: 0, resting: None, hole: None, unsent: Cell::new(0) };
+        loop {
+            let patience = scribe.staged_at.map(|since| LONGEST_STAGED.saturating_sub(since.elapsed()));
+            match self.next(patience) {
+                Next::Task(task) => scribe.take(task),
+                Next::Late => scribe.flush(),
+                Next::Closed => {
+                    scribe.flush();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+enum Next {
+    Task(Task),
+    Late,
+    Closed,
+}
+
+struct Scribe<'a> {
+    archive: &'a Archive,
+    shelves: Shelves,
+    staged_at: Option<Instant>,
+    ticket: u64,
+    bytes: usize,
+    resting: Option<Instant>,
+    hole: Option<(u64, u64)>,
+    unsent: Cell<u64>,
+}
+
+impl Scribe<'_> {
+    fn trouble(&mut self, reason: String) {
+        if self.hole.is_none() {
+            crate::halt::say(&format!("E\trpc_history\tnothing is written for now: {}", reason));
+        }
+        self.resting = Some(Instant::now() + REST_AFTER_TROUBLE);
+    }
+
+    fn missed(&mut self, first: u64, last: u64) {
+        crate::metrics::RPC_HISTORY_DROPPED.add(last - first + 1);
+        self.shelves.writer.cut(first);
+        self.hole = Some(self.hole.map_or((first, last), |(from, to)| (from.min(first), to.max(last))));
+    }
+
+    fn take(&mut self, task: Task) {
+        self.staged_at.get_or_insert_with(Instant::now);
+        match task {
+            Task::Missing { ticket, first, last } => {
+                self.missed(first, last);
+                self.ticket = ticket;
+            }
+            Task::Keep { ticket, entry, bytes } => {
+                self.ticket = ticket;
+                self.bytes += bytes;
+                self.keep(&entry);
+            }
+        }
+        if self.shelves.writer.staged() >= CHUNK || self.bytes >= MOST_WAITING / 2 {
+            self.flush();
+        }
+    }
+
+    fn keep(&mut self, entry: &Entry) {
+        let number = entry.number();
+        if self.resting.is_some_and(|until| Instant::now() < until) {
+            return self.missed(number, number);
+        }
+        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, unsent: &self.unsent };
+        match self.shelves.writer.put(&entry.draft(), &gate) {
+            Ok(true) => {
+                self.resting = None;
+                if let Some((first, last)) = self.hole.take() {
+                    crate::halt::say(&format!("E\trpc_history\tblocks {} to {} are missing on the disk", first, last));
+                }
+            }
+            Ok(false) => self.missed(number, number),
+            Err(error) => {
+                self.trouble(explain(error));
+                self.missed(number, number);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let writer = &mut self.shelves.writer;
+        if let Ok(free) = sysraw::file::free_bytes(self.shelves.directory.as_raw_fd()) {
+            writer.set_budget(self.shelves.budget.min((self.archive.ledger.size() + free).saturating_sub(KEPT_FREE)));
+            if free < LEAST_FREE && self.resting.is_none_or(|until| Instant::now() >= until) {
+                self.trouble(format!("less than {} GB are free, and the state needs them", LEAST_FREE >> 30));
+            }
+        }
+        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, unsent: &self.unsent };
+        if let Err(error) = self.shelves.writer.flush(&gate) {
+            self.trouble(explain(error));
+        }
+        if let Some((first, last)) = self.shelves.writer.take_lost() {
+            self.missed(first, last);
+        }
+        self.archive.settled.store(self.ticket, Ordering::Release);
+        self.archive.hold().waiting -= self.bytes;
+        self.bytes = 0;
+        self.staged_at = None;
+        self.archive.count();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Chronicle, Gathered, History, Marks};
+    use crate::rpc_service::tests::test_entry;
+
+    #[test]
+    fn the_free_space_is_what_df_shows() {
+        let directory = std::fs::File::open(std::env::temp_dir()).unwrap();
+        let free = sysraw::file::free_bytes(directory.as_raw_fd()).unwrap();
+        let said = std::process::Command::new("df").args(["--output=avail", "-B1"]).arg(std::env::temp_dir()).output().unwrap();
+        let shown: u64 = String::from_utf8(said.stdout).unwrap().lines().last().unwrap().trim().parse().unwrap();
+        assert!(free.abs_diff(shown) < 8 << 30);
+    }
+
+    #[test]
+    fn a_block_left_out_takes_the_one_it_replaced_with_it() {
+        let directory = format!("{}/sw-archive-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        let reopen = |head: u64, known: &HashMap<u64, B256>| Archive::open(&directory, 8453, 1 << 30, coil::Lull::new(), head, known).unwrap();
+        let old: Vec<Arc<Entry>> = (0..8).map(|number| test_entry(number, 1, 10)).collect();
+        let new = test_entry(6, 2, 10);
+        let (archive, shelves) = reopen(0, &HashMap::default());
+        for (at, entry) in old.iter().enumerate() {
+            archive.keep(at as u64 + 1, Arc::clone(entry));
+        }
+        archive.miss(9, 5);
+        archive.keep(10, Arc::clone(&new));
+        archive.close();
+        archive.run(shelves);
+        assert_eq!(archive.settled.load(Ordering::Acquire), 10);
+        let wanted: Vec<Option<B256>> = (0..8).map(|number| if number < 5 { Some(old[number].hash()) } else if number == 6 { Some(new.hash()) } else { None }).collect();
+        let held = |archive: &Archive| (0..8).map(|number| archive.ledger.by_number(number).unwrap().map(|place| place.hash)).collect::<Vec<Option<B256>>>();
+        assert_eq!(held(&archive), wanted);
+        let known = |numbers: &[u64], wrong: u64| numbers.iter().map(|number| (*number, if *number >= wrong { [9; 32] } else { wanted[*number as usize].unwrap() })).collect::<HashMap<u64, B256>>();
+        assert_eq!(held(&reopen(7, &known(&[3, 4, 6], 9)).0), wanted);
+        assert_eq!(held(&reopen(6, &known(&[3, 4, 6], 6)).0)[4..], [wanted[4], None, None, None]);
+        assert_eq!(held(&reopen(3, &known(&[2, 3, 4], 9)).0)[3..], [wanted[3], None, None, None, None]);
+        assert!(held(&reopen(9, &known(&[2, 3], 0)).0).iter().all(|hash| hash.is_none()));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn blocks_the_disk_still_has_are_not_served_once_they_are_undone() {
+        let directory = format!("{}/sw-archive-undone-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        let (archive, shelves) = Archive::open(&directory, 8453, 1 << 30, coil::Lull::new(), 0, &HashMap::default()).unwrap();
+        let blocks: Vec<Arc<Entry>> = (0..8).map(|number| test_entry(number, 1, 10)).collect();
+        for (at, entry) in blocks.iter().enumerate() {
+            archive.keep(at as u64 + 1, Arc::clone(entry));
+        }
+        archive.close();
+        archive.run(shelves);
+        let mut history = History::new(4, 1 << 20);
+        history.above_disk(Arc::clone(&archive.settled), 6);
+        let history = std::sync::RwLock::new(history);
+        let served = || {
+            let chronicle = Chronicle { history: &history, disk: archive.disk(), marks: Marks { head: 7, safe: None, finalized: None } };
+            let finds = |request: rpc::Request| matches!(chronicle.gather(&request, 100), Some(Ok(Gathered::Block(_))));
+            blocks.iter().map(|block| {
+                let named = finds(rpc::Request::BlockByHash { hash: block.hash(), full: false });
+                assert_eq!(named, finds(rpc::Request::BlockByNumber { tag: rpc::BlockTag::Number(block.number()), full: false }));
+                named
+            }).filter(|named| *named).count()
+        };
+        assert_eq!(served(), 7);
+        history.write().unwrap().truncate_from(4);
+        assert_eq!(served(), 4);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 # RPC
 
-JSON-RPC over HTTP and WebSocket (RFC 6455) on the same port while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads, subscriptions and filters), `tools/node/berth.rs` (which processors they use), `tools/node/history.rs` (recent blocks), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rootd/src/lookout.rs` (reads of the tries' tops for proofs), `crates/rpc` (decoding, rendering and WebSocket framing), `crates/rpcserver` (connections).
+JSON-RPC over HTTP and WebSocket (RFC 6455) on the same port while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads, subscriptions and filters), `tools/node/berth.rs` (which processors they use), `tools/node/history.rs` (blocks in memory, and answers from both places), `tools/node/archive.rs` and `crates/ledger` (blocks on disk), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rootd/src/lookout.rs` (reads of the tries' tops for proofs), `crates/rpc` (decoding, rendering and WebSocket framing), `crates/rpcserver` (connections).
 
 ## Turning it on
 ```
@@ -14,7 +14,8 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 |---|---|---|
 | `--rpc-listen [ADDR:]PORT` | off | address to serve on |
 | `--rpc-workers N` | 4 | threads that answer requests |
-| `--rpc-history N` | 65536 | most blocks kept |
+| `--rpc-history-gb N` | 64 | most disk for blocks, receipts and logs, 0 keeps them in memory only |
+| `--rpc-history N` | 65536 | most blocks kept in memory |
 | `--rpc-history-mb N` | 1024 | most memory for them, whichever limit comes first |
 | `--rpc-sequencer URL` | none | where `eth_sendRawTransaction` goes, `http://` only |
 | `--rpc-cors ORIGIN` | none | one allowed browser origin, or `*` (also checked on WebSocket upgrades; without it a foreign `Origin` is refused) |
@@ -47,18 +48,32 @@ The Engine API mode (driver flag `--http-port`) answers the same methods except 
 ## Which blocks
 - State exists for the head block only. A state read naming another known block gives -32000 `state is only kept for the head block`. Blocks arrive every 200 ms, so ask for `latest`, not for a number read a moment ago.
 - Proofs, too, exist for the head block only. Withdrawals from L2 need one at an older block, which this node cannot give. To know which block a proof for `latest` belongs to, hash its first account node: that is the block's `stateRoot`.
-- History starts at the block the node started from, is kept in memory and is empty after a restart. A block outside it gives 4444 `pruned history unavailable`; a hash or transaction that is not in it gives `null`, because the node cannot tell a pruned one from an unknown one.
+- History starts at the first block the node ran with `--rpc-listen` and survives restarts and crashes. When the disk budget is used up the oldest blocks go. With `--rpc-history-gb 0` it is kept in memory only and is empty after a restart. A block outside it, or in a hole, gives 4444 `pruned history unavailable`; a hash or transaction that is not in it gives `null`, because the node cannot tell a pruned one from an unknown one.
 - `pending` is `latest`. `earliest` is the oldest block in history.
 - `safe` and `finalized` need `--l1`. Until L1 has confirmed one, and always without `--l1`, blocks give `null` and state reads -32001.
-- After a start from a snapshot the first block has to arrive before `eth_call` and `eth_gasPrice` work, because the header of the start block is not stored.
+- After a start whose head block is not in the history, as the first one from a snapshot, the first block has to arrive before `eth_call` and `eth_gasPrice` work.
 - A reorg takes effect in one step for the head and the state. For a moment history may still hold blocks above the new head.
+
+## History on disk
+`DATADIR/rpc-history/0000000001.blocks` and so on: append-only files of a 64th of the budget each, 8 MB to 1 GB. One file goes at a time, the oldest, as a whole; nothing is ever rewritten.
+- A record holds one block: header, transaction hashes, receipts, senders and transactions, in that order, so a header or the logs can be read without the rest. The header, the logs and the rest each have a checksum. A finished file ends with its own index: a row per block (place, hash, bloom), and the sorted hashes of its blocks and transactions.
+- In memory, for each finished file: one number per page of the index and a filter over the hashes. A block or transaction is found with two reads of 4 KB and one of its record. `eth_getLogs` reads the blooms from the index and then only the blocks they do not rule out.
+- A thread of its own at nice 10 hands blocks to the kernel within 200 ms and to the disk 1 MB at a time, and stands still while a block executes (`Store::lull`). The block thread does nothing for it. If the disk is too slow, blocks over 128 MB of waiting are left out and the log names the hole.
+- Blocks stay in memory until they are on the disk. A killed node loses the last 200 ms of them, and a power cut what the disk had not taken. The state falls back too, usually further. Blocks it still has and the history has not are a hole, reported as pruned.
+- At a start the unfinished file is read once and cut at its first bad record. Then the history is held against the block hashes the state knows, and everything above the last block they agree on goes. So a reorg or a state that fell back never leaves a wrong block behind.
+- A file that is damaged, of another chain or of another format is renamed to `.set-aside` and not used. The log says so. It no longer counts for the budget; delete it when you like. A bad record inside a finished file fails its checksum when it is read and gives -32000 `stored block cannot be read`.
+- The history leaves 8 GB of the disk free and gives up its oldest files for that. Below 4 GB it writes nothing, because the state needs the space more.
+- `sidewinder_rpc_history_oldest_block`, `_disk_bytes` and `_dropped_blocks_total` say how it does. Deleting `rpc-history` while the node is stopped is safe.
+- Size: 400 recorded mainnet blocks of 32 transactions on average take 35 KB each, 1.1 KB per transaction. At a block every 200 ms the default of 64 GB holds about 1.8 million blocks and 60 million transactions, four days. It is the default because it is small beside the 2 TB a mainnet node needs and lets an indexer that was down for a few days catch up.
+- Memory: 1.5 bytes per block and per transaction in finished files, about 95 MB at 64 GB, and up to 50 MB for the index of the file being written. With 10 million transactions the whole index was 49 MB.
+- Time on an NVMe disk with nothing cached: 70 us to find a block by number, 220 us by transaction hash, 340 us with the whole block read. An unknown hash is ruled out in memory in 0.3 us.
 
 ## Errors
 | code | when |
 |---|---|
 | 3 | reverted, with the revert data if there is any |
 | 4444 | block outside the history |
-| -32000 | state not available, transaction refused, sequencer unreachable, or `state is moving, try again` when 2 s were not enough for a proof between two blocks |
+| -32000 | state not available, a stored block that fails its checksum, transaction refused, sequencer unreachable, or `state is moving, try again` when 2 s were not enough for a proof between two blocks |
 | -32001 | block not found |
 | -32005 | a limit: log range, log count, response size, server busy |
 | -32600 -32601 -32602 -32700 | JSON-RPC standard. A log or fee range beyond the head is -32602, as are more than 1,024 slots in a proof |
@@ -82,7 +97,7 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - Below the layers, workers read the checkpoint's pages with `pread`. The store overwrites pages in place during a checkpoint, so every page is checked for its checksum, id and LSN. A page that is too new sends the reader to the next checkpoint; if that is newer than the request's view, the request starts again on a new view.
 - Everything is ordered by LSN, which grows with rewinds as well as with blocks.
 - Calls run in the interpreter with their own code cache. They do not use the compiled code or the table of precompile results that block execution uses, because callers could fill both and the table has locks.
-- If the updater falls 2,048 blocks or 256 MB behind, the block thread drops blocks for the RPC instead of queueing them. State reads then answer `state is catching up` until the next checkpoint, and the dropped blocks are missing from history.
+- If the updater falls 2,048 blocks or 256 MB behind, the block thread drops blocks for the RPC instead of queueing them. State reads then answer `state is catching up` until the next checkpoint, and the dropped blocks are missing from history, in memory and on disk.
 - Serving threads run at nice 10, the updater at nice 5.
 - Large proofs move megabytes and would push the state a block needs out of the L3 cache. When a proof is asked for, the serving threads therefore look where the block thread last ran and move to processors with another L3 cache. With a single L3 cache they stay, and a steady stream of proofs of 1,000 slots makes each block about 0.5 ms slower.
 - While a block executes and commits, a worker holds back its next call, because busy neighbours slow the block's cores and caches even when nothing is locked. The block thread only stores a flag; it never wakes anyone. A call waits 5 ms at most and then its worker has a turn of 0.5 ms, so requests are still answered, at a lower rate, while the node syncs without a pause.
@@ -108,7 +123,9 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - `crates/coil`: snapshots stay exact while checkpoints overwrite the pages under them.
 - `crates/rootd`: proofs of every trie, node for node like those of the plain trie in `crates/trie`, after each random block.
 - `crates/rpc`: responses captured from another Base node, receipts across the forks, `eth_getProof` answers recorded from Geth, RFC 6455 vectors and adversarial frames. `crates/rpcserver`: slow clients, slow WebSocket readers, many connections, memory limit.
-- Fuzzing: `rpc-body`, `http` and `ws-frame` (FUZZING.md).
+- Fuzzing: `rpc-body`, `http`, `ws-frame` and `history-record` (FUZZING.md).
+- `crates/ledger`: random blocks, reorgs, gaps, restarts and budget cuts against a map in memory; a file cut at every byte, a crash at any moment, a flipped bit anywhere.
+- `tools/node/history_test.py`: asks a node, restarts it with the state at, below and above the history, kills it, rewinds it and damages its files, and compares answers byte for byte. `SW_HISTORY_CHAIN=FILE` does so with recorded blocks. `tools/siege` cases `history_through_kills` and `history_forgets_a_fork` do it to a syncing node.
 - `tools/node/ws_test.py`: end-to-end Python (stdlib) WebSocket, subscription, reorg, filter, slow-reader and flood tests against the node driver.
-- `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.
+- `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-skip N` turns the RPC on after N blocks, as if the node had been restarted there, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers.
 - `python3 -I tools/node/proof_check.py HOST:PORT --keys FILE` asks a running node for proofs and checks each against the state root of its block, with its own Keccak, RLP and trie walk. `--keys` holds lines of an address and its slots.

@@ -48,6 +48,20 @@ pub fn expect_random(fd: i32) -> Result<(), Errno> {
     check_unit(unsafe { raw::syscall4(SYS_FADVISE64, fd as i64, 0, 0, FADV_RANDOM) })
 }
 
+pub fn write_out(fd: i32, offset: u64, len: u64) -> Result<(), Errno> {
+    check_unit(unsafe { raw::syscall4(SYS_SYNC_FILE_RANGE, fd as i64, offset as i64, len as i64, SYNC_FILE_RANGE_ALL) })
+}
+
+const STATFS_WORDS: usize = 15;
+const STATFS_BLOCK_SIZE: usize = 1;
+const STATFS_AVAILABLE: usize = 4;
+
+pub fn free_bytes(fd: i32) -> Result<u64, Errno> {
+    let mut words = [0u64; STATFS_WORDS];
+    check_unit(unsafe { raw::syscall2(SYS_FSTATFS, fd as i64, words.as_mut_ptr() as usize as i64) })?;
+    Ok(words[STATFS_AVAILABLE].saturating_mul(words[STATFS_BLOCK_SIZE]))
+}
+
 pub fn fchmod(fd: i32, mode: u32) -> Result<(), Errno> {
     check_unit(unsafe { raw::syscall2(SYS_FCHMOD, fd as i64, mode as i64) })
 }

@@ -19,7 +19,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 - Executes a block's transactions speculatively on several cores and commits them in order.
 - Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
 - Metrics for Prometheus (`--metrics`): [docs/METRICS.md](docs/METRICS.md).
-- JSON-RPC while following or syncing (`--rpc-listen`) and in Engine API mode: the usual `eth_*` reads, `eth_call`, logs, receipts and fee history over a window of recent blocks, state at the head only. [docs/RPC.md](docs/RPC.md)
+- JSON-RPC while following or syncing (`--rpc-listen`) and in Engine API mode: the usual `eth_*` reads, `eth_call`, logs, receipts and fee history over the blocks of a disk budget, also after a restart, state at the head only. [docs/RPC.md](docs/RPC.md)
 
 ## Evidence
 
@@ -61,7 +61,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
 - Packed binaries (Linux with glibc; x86-64-v3, x86-64-v4, and v4 with IFMA and VBMI) are built by a workflow when a version tag is pushed, and published as pre-releases with checksums, not signatures.
-- JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
+- JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
 - L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).

@@ -187,6 +187,74 @@ pub fn header_seeds() -> Vec<Vec<u8>> {
     vec![sample_header()]
 }
 
+const HISTORY_SEED: u64 = 0x5eed;
+
+pub fn history_records(input: &[u8]) -> u64 {
+    let mut digest = Digest::new();
+    let mut record = input.to_vec();
+    digest.word(ledger::decode(&record, HISTORY_SEED, ledger::Depth::Whole).is_some() as u64);
+    ledger::seal(&mut record, HISTORY_SEED);
+    let header = ledger::decode(&record, HISTORY_SEED, ledger::Depth::Header);
+    let logs = ledger::decode(&record, HISTORY_SEED, ledger::Depth::Logs);
+    let Some(whole) = ledger::decode(&record, HISTORY_SEED, ledger::Depth::Whole) else { return digest.finish() };
+    assert!(header.is_some_and(|header| (header.number, header.hash, header.header) == (whole.number, whole.hash, whole.header.clone())));
+    assert!(logs.is_some_and(|logs| logs.tx_hashes == whole.tx_hashes && logs.receipts.len() == whole.receipts.len()));
+    let draft = ledger::Draft {
+        number: whole.number,
+        hash: &whole.hash,
+        header: &whole.header,
+        timestamp_millis: whole.timestamp_millis,
+        transactions: &whole.transactions,
+        tx_hashes: &whole.tx_hashes,
+        senders: &whole.senders,
+        receipts: &whole.receipts,
+    };
+    assert!(draft.fits());
+    let mut again = Vec::new();
+    let extent = ledger::append_block(&mut again, HISTORY_SEED, &draft);
+    assert!(again[..extent.len as usize] == record[..extent.len as usize]);
+    assert!(ledger::decode(&record, HISTORY_SEED + 1, ledger::Depth::Header).is_none());
+    digest.bytes(&again);
+    digest.finish()
+}
+
+pub fn history_seeds() -> Vec<Vec<u8>> {
+    let kinds = [0x7e, 0, 2];
+    let bodies: Vec<Vec<u8>> = kinds.iter().map(|kind| sample_transaction(*kind)).collect();
+    let receipts: Vec<ledger::Receipt> = (0..kinds.len())
+        .map(|at| ledger::Receipt {
+            type_byte: kinds[at],
+            success: at != 1,
+            gas_used: 21_000,
+            cumulative_gas_used: 21_000 * (at as u64 + 1),
+            logs: (0..at * 2).map(|topics| evm::Log { address: evm::Address::from([7; 20]), topics: [[9; 32]; 4], topic_count: topics, data: vec![1; 5 * topics] }).collect(),
+            deposit_nonce: if at == 0 { Some(5) } else { None },
+            deposit_receipt_version: if at == 0 { Some(1) } else { None },
+        })
+        .collect();
+    let header = sample_header();
+    (0..=kinds.len())
+        .map(|count| {
+            let mut out = Vec::new();
+            ledger::append_block(
+                &mut out,
+                HISTORY_SEED,
+                &ledger::Draft {
+                    number: 1000 + count as u64,
+                    hash: &evm::B256::from([3; 32]),
+                    header: &header,
+                    timestamp_millis: if count == 1 { Some(1_797_000_000_200) } else { None },
+                    transactions: &bodies[..count],
+                    tx_hashes: &vec![evm::B256::from([4; 32]); count],
+                    senders: &vec![evm::Address::from([5; 20]); count],
+                    receipts: &receipts[..count],
+                },
+            );
+            out
+        })
+        .collect()
+}
+
 pub fn compression(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let Some((kind, data)) = input.split_first() else { return 0 };

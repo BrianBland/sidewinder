@@ -270,3 +270,16 @@ fn a_lock_has_one_holder_until_the_file_is_closed() {
     file::close(second).unwrap();
     file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
 }
+
+#[test]
+fn written_pages_are_sent_to_the_disk_and_a_closed_file_is_an_error() {
+    let name = format!("/tmp/sysraw-write-out-{}\0", thread::gettid()).into_bytes();
+    let fd = file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    assert_eq!(file::pwrite(fd, &[7; 10_000], 0), Ok(10_000));
+    crate::file::write_out(fd, 0, 10_000).unwrap();
+    assert!(crate::file::free_bytes(fd).is_ok());
+    file::close(fd).unwrap();
+    file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+    assert_eq!(crate::file::write_out(-1, 0, 1), Err(Errno(EBADF)));
+    assert_eq!(crate::file::free_bytes(-1), Err(Errno(EBADF)));
+}

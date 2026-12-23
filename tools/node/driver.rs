@@ -17,6 +17,7 @@ mod berth;
 mod engine;
 mod guide;
 mod halt;
+mod archive;
 mod history;
 mod keeper;
 mod l1;
@@ -545,6 +546,14 @@ fn claim(paths: &[&str]) {
 
 fn directory_of(prefix: &str) -> &str {
     prefix.rsplit_once('/').map_or("", |(directory, _)| if directory.is_empty() { "/" } else { directory })
+}
+
+fn history_directory(home: Option<&str>) -> String {
+    match home {
+        None => String::new(),
+        Some("") => String::from("rpc-history"),
+        Some(home) => format!("{}/rpc-history", home),
+    }
 }
 
 fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
@@ -2312,6 +2321,7 @@ fn rlp_encode_body(transactions: &[Vec<u8>]) -> Vec<u8> {
 
 #[derive(Default)]
 struct ReplayDrill {
+    skip: usize,
     stride: usize,
     wait_ms: u64,
     linger_ms: u64,
@@ -2474,7 +2484,16 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     };
     let mut recorded = Vec::new();
 
-    let rpc_svc = if let Some(serving) = serving {
+    let start_serving = |store: &mut coil::Store, lookout: rootd::Lookout, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
+        let svc = rpc_service::RpcService::start(store, lookout, chain, initial, serving).expect("replay rpc");
+        println!("I\trpc\tport\t{}", svc.port());
+        if drill.wait_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(drill.wait_ms));
+        }
+        svc
+    };
+    let mut serving = serving;
+    let mut rpc_svc = if let Some(serving) = serving.take_if(|_| drill.skip == 0) {
         let init_header = ExecHeader {
             parent_hash: [0u8; 32],
             coinbase: blocks[0].coinbase,
@@ -2494,16 +2513,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         };
         let init_rlp = rlp_encode_header(&init_header, &coil::EMPTY_STORAGE_ROOT);
         let initial = rpc_service::InitialBlock { number: anchor_number, hash: anchor_hash, header: Some(init_header), header_rlp: Some(init_rlp), hashes: init_hashes.clone() };
-        let svc = rpc_service::RpcService::start(&mut store, roots.lookout(), chain, initial, serving).expect("replay rpc");
-        println!("I\trpc\tport\t{}", svc.port());
-        Some(svc)
+        Some(start_serving(&mut store, roots.lookout(), serving, initial))
     } else {
         None
     };
-
-    if drill.wait_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(drill.wait_ms));
-    }
 
     let parked = std::sync::Arc::new(sched::Parked::new());
     let crew = sched::Crew::new(std::sync::Arc::clone(&parked));
@@ -2584,7 +2597,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut store, &hashes));
             let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, body_rlp.as_slice(), Some(block.senders.as_slice()), parallel, 0).expect("parallel exec");
             source.into_inner().finish();
-            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::Receipt::from_summary).collect();
+            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::receipt_from_summary).collect();
             (report.gas_used, report.computed_receipts_root, [0u8; 256], Some(0), receipts, diff)
         } else {
             let input = node::block_input(&exec_header, tx_views.as_slice(), Some(block.senders.as_slice()));
@@ -2592,7 +2605,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             let overlay = Overlay::with_cache(follow::CoilBacking::new(&mut store, &hashes), cache);
             let (output, mut overlay) = executor::execute_block(chain, overlay, &natives, &input).expect("serial exec");
             code_cache = overlay.take_cache();
-            let receipts: Vec<history::Receipt> = output.receipts.iter().map(history::Receipt::from_executed).collect();
+            let receipts: Vec<history::Receipt> = output.receipts.iter().map(history::receipt_from_executed).collect();
             (output.gas_used, output.receipts_root, output.logs_bloom, output.blob_gas_used, receipts, output.state)
         };
         let t1 = now_ns();
@@ -2645,6 +2658,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         total_root_ns += t2 - t1;
         total_commit_ns += t3 - t2;
         total_publish_ns += t4 - t3;
+        if let Some(serving) = serving.take_if(|_| at == drill.skip) {
+            let initial = rpc_service::InitialBlock { number: block.number, hash: block_hash, header: None, header_rlp: None, hashes: hashes.clone() };
+            rpc_svc = Some(start_serving(&mut store, roots.lookout(), serving, initial));
+        }
         total_gas += output_gas;
         total_txs += block.txs.len() as u64;
         mixed_receipts = mixed_receipts.rotate_left(7) ^ u64::from_le_bytes(output_receipts_root[0..8].try_into().unwrap());
@@ -2792,6 +2809,7 @@ fn main() {
     let mut rpc_max_response_mb: usize = 16;
     let mut rpc_max_batch: usize = rpc::PUBLIC_MAX_BATCH_CALLS;
     let mut rpc_history_mb: usize = 1024;
+    let mut rpc_history_gb: u64 = 64;
     let mut rpc_idle_timeout: u64 = 30;
     let mut replay_chain_path = String::new();
     let mut drill = ReplayDrill::default();
@@ -2916,6 +2934,7 @@ fn main() {
             "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
             "--rpc-history" => rpc_history = value().parse().expect("rpc history"),
             "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
+            "--rpc-history-gb" => rpc_history_gb = value().parse().expect("rpc history gb"),
             "--rpc-sequencer" => rpc_sequencer = value(),
             "--rpc-cors" => rpc_cors = value(),
             "--rpc-max-body-mb" => rpc_max_body_mb = value().parse().expect("rpc max body mb"),
@@ -2924,6 +2943,7 @@ fn main() {
             "--rpc-idle-timeout" => rpc_idle_timeout = value().parse().expect("rpc idle timeout"),
             "--replay-chain" => replay_chain_path = value(),
             "--replay-wait-ms" => drill.wait_ms = value().parse().expect("replay wait ms"),
+            "--replay-skip" => drill.skip = value().parse().expect("replay skip"),
             "--replay-linger-ms" => drill.linger_ms = value().parse().expect("replay linger ms"),
             "--replay-pace-ms" => drill.pace_ms = value().parse().expect("replay pace ms"),
             "--replay-rewind-every" => drill.rewind_every = value().parse().expect("replay rewind every"),
@@ -2979,6 +2999,8 @@ fn main() {
             workers: rpc_workers,
             history_blocks: rpc_history,
             history_bytes: rpc_history_mb << 20,
+            history_directory: history_directory(if !datadir.is_empty() { Some(&datadir) } else if persist.is_empty() { None } else { Some(directory_of(&persist)) }),
+            history_disk_bytes: rpc_history_gb << 30,
             max_connections: rpcserver::DEFAULT_MAX_CONNECTIONS,
             sequencer_url: rpc_sequencer,
             cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *"),
@@ -3808,7 +3830,7 @@ fn main() {
                             keeper.executed(&block);
                         }
                         if let (Some(svc), Some(run), Some(changes)) = (rpc_svc.as_ref(), coil_run.as_ref(), changes) {
-                            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::Receipt::from_summary).collect();
+                            let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::receipt_from_summary).collect();
                             let (safe, finalized) = keeper.proven();
                             svc.commit_block(rpc_service::CommittedBlock {
                                 lsn: run.store.lsn(),

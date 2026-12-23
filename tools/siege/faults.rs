@@ -1,7 +1,9 @@
 use crate::chain;
 use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 unsafe extern "C" {
     fn fork() -> i32;
@@ -43,13 +45,14 @@ const EVENT_SECCOMP: i32 = 7;
 const ALLOW: u32 = 0x7fff_0000;
 const TRACE: u32 = 0x7ff0_0000;
 const RAX: usize = 10;
+const SYNC_FILE_RANGE: u32 = 277;
 const ORIG_RAX: usize = 15;
 const RDI: usize = 14;
 
 fn calls(name: &str) -> &'static [u32] {
     match name {
         "write" => &[1, 18, 20, 296],
-        "sync" => &[74, 75, 277],
+        "sync" => &[74, 75, SYNC_FILE_RANGE],
         "ring" => &[426],
         "ring-setup" => &[425],
         "open" => &[2, 257],
@@ -75,15 +78,28 @@ fn number(name: &str) -> i64 {
     }
 }
 
+fn files(dir: &str) -> Vec<(PathBuf, Metadata)> {
+    let mut found = Vec::new();
+    let mut directories = vec![PathBuf::from(dir)];
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else { continue };
+        for path in entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()) {
+            match std::fs::metadata(&path) {
+                Ok(file) if file.is_dir() => directories.push(path),
+                Ok(file) => found.push((path, file)),
+                Err(_) => {}
+            }
+        }
+    }
+    found
+}
+
 fn sizes(dir: &str) -> BTreeMap<u64, u64> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return BTreeMap::new() };
-    entries.filter_map(|entry| entry.ok()?.metadata().ok()).map(|file| (file.ino(), file.len())).collect()
+    files(dir).into_iter().map(|(_, file)| (file.ino(), file.len())).collect()
 }
 
 fn lose_unsynced(dir: &str, synced: &BTreeMap<u64, u64>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for path in entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()) {
-        let file = std::fs::metadata(&path).unwrap();
+    for (path, file) in files(dir) {
         let kept = synced.get(&file.ino()).copied().unwrap_or(0);
         let written_through_the_ring = path.extension().is_some_and(|kind| kind == "pages" || kind == "dwb");
         if !written_through_the_ring && file.len() > kept {
@@ -171,7 +187,7 @@ pub fn run(args: &[String]) -> ! {
                 registers[ORIG_RAX] = u64::MAX;
                 registers[RAX] = (-error) as u64;
                 unsafe { ptrace(SET_REGISTERS, pid, 0, registers.as_ptr() as usize) };
-            } else if cut.is_some() && calls("sync").contains(&call) {
+            } else if cut.is_some() && call != SYNC_FILE_RANGE && calls("sync").contains(&call) {
                 if let Ok(file) = std::fs::metadata(format!("/proc/{}/fd/{}", child, registers[RDI])) {
                     synced.insert(file.ino(), file.len());
                 }

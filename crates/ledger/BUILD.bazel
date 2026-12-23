@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ledger",
+    deps = [
+        "@rattle//library/std",
+        "//crates/evm",
+        "//crates/keyed",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "ledger_test",
+    size = "medium",
+    args = ["300"],
+    crate = ":ledger",
+)

@@ -50,6 +50,7 @@ static TARGETS: &[Target] = &[
     items("header", 0, chain::headers, chain::header_seeds),
     Target { peak_bytes: 128 * MIB, ..bytes("compression", chain::compression, chain::compression_seeds) },
     Target { peak_bytes: 128 * MIB, max_len: 16384, ..bytes("derive-frames", chain::derive_frames, chain::derive_seeds) },
+    Target { max_len: 16384, ..bytes("history-record", chain::history_records, chain::history_seeds) },
     items("derive-batch", 1, chain::derive_batch, chain::batch_seeds),
     Target { max_len: 2048, cpu_ms: 2000, ..bytes("precompiles", chain::precompile_calls, chain::precompile_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("evm", blocks::one_call, blocks::call_seeds) },
