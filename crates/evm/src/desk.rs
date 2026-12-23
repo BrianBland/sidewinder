@@ -1,4 +1,7 @@
-use u256::U256;
+use u256::{
+    slot::{get_be, whole},
+    U256,
+};
 
 use crate::gas::{
     sstore_cost, sstore_refund, word_count, COLD_SLOAD, COPY_WORD, EXP_BYTE, KECCAK_WORD, LOG_DATA_BYTE, SSTORE_SENTRY, WARM_ACCESS,
@@ -137,6 +140,7 @@ impl<'a, D: Database> Desk<'a, D> {
             None if self.journal.slot_stalls(account, key) => return Served::Refused,
             None => self.journal.fetch_slot(account, key),
         };
+        let value = whole(value);
         let state = self.journal.sstore_at(account, slot, value);
         charge!(self, sstore_cost(&state, value));
         self.frame.refund += sstore_refund(&state, value);
@@ -209,7 +213,7 @@ impl<'a, D: Database> Desk<'a, D> {
         let mut topics = [[0u8; 32]; 4];
         let mut at: usize = 0;
         while at < topic_count {
-            topics[at] = words[at].to_be_bytes();
+            get_be(&whole(words[at]), &mut topics[at]);
             at += 1;
         }
         let mut data: Vec<u8> = Vec::with_capacity(len);

@@ -1,8 +1,11 @@
+use crate::U256;
+
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2"))]
 mod kernels {
     use core::arch::asm;
     use core::arch::x86_64::{
-        __m128i, __m256i, _bzhi_u32, _mm256_loadu_si256, _mm256_maskz_permutexvar_epi8, _mm256_permute4x64_epi64,
+        __m128i, __m256i, _bzhi_u32, _mm_storeu_si128, _mm_storeu_si32, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_maskz_permutexvar_epi8, _mm256_permute4x64_epi64,
         _mm256_permutex2var_epi64, _mm256_permutexvar_epi8, _mm256_set1_epi64x, _mm256_set1_epi8, _mm256_setr_epi64x,
         _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shldv_epi64, _mm256_shrdv_epi64, _mm256_srai_epi64, _mm256_storeu_si256,
         _mm256_sub_epi64, _mm256_add_epi64, _mm256_sub_epi8, _mm256_testz_si256,
@@ -32,10 +35,10 @@ mod kernels {
     }
 
     #[inline(always)]
-    pub fn put(slot: &mut U256, value: U256) {
+    fn joined(value: U256) -> __m256i {
         let [limb0, limb1, limb2, limb3] = value.0;
+        let low: __m256i;
         unsafe {
-            let _low: __m256i;
             let _high: __m128i;
             asm!(
                 "vmovq {low:x}, {limb0}",
@@ -43,16 +46,33 @@ mod kernels {
                 "vmovq {high:x}, {limb2}",
                 "vpinsrq {high:x}, {high:x}, {limb3}, 1",
                 "vinserti128 {low:y}, {low:y}, {high:x}, 1",
-                "vmovdqu ymmword ptr [{slot}], {low:y}",
-                slot = in(reg) slot.0.as_mut_ptr(),
                 limb0 = in(reg) limb0,
                 limb1 = in(reg) limb1,
                 limb2 = in(reg) limb2,
                 limb3 = in(reg) limb3,
-                low = out(ymm_reg) _low,
+                low = out(ymm_reg) low,
                 high = out(xmm_reg) _high,
-                options(nostack, preserves_flags),
+                options(pure, nomem, nostack, preserves_flags),
             );
+        }
+        low
+    }
+
+    #[inline(always)]
+    pub fn put(slot: &mut U256, value: U256) {
+        store(slot, joined(value))
+    }
+
+    #[inline(always)]
+    pub fn put_address(address: &mut [u8; 20], value: &U256) {
+        unsafe {
+            let order = _mm256_setr_epi8(
+                19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            );
+            let bytes = _mm256_permutexvar_epi8(order, load(value));
+            let at: *mut u8 = address.as_mut_ptr();
+            _mm_storeu_si128(at.cast(), _mm256_castsi256_si128(bytes));
+            _mm_storeu_si32(at.add(16), _mm256_extracti128_si256::<1>(bytes));
         }
     }
 
@@ -148,6 +168,16 @@ mod kernels {
     }
 
     #[inline]
+    pub fn put_address(address: &mut [u8; 20], value: &U256) {
+        let bytes = value.to_be_bytes();
+        let mut index: usize = 0;
+        while index < 20 {
+            address[index] = bytes[12 + index];
+            index += 1;
+        }
+    }
+
+    #[inline]
     pub fn put_low(slot: &mut U256, value: u64) {
         *slot = U256([value, 0, 0, 0]);
     }
@@ -188,4 +218,11 @@ mod kernels {
     }
 }
 
-pub use kernels::{get_be, is_zero, put, put_be, put_be_prefix, put_low, sar, shl, shr};
+pub use kernels::{get_be, is_zero, put, put_address, put_be, put_be_prefix, put_low, sar, shl, shr};
+
+#[inline(always)]
+pub fn whole(value: U256) -> U256 {
+    let mut held = U256::ZERO;
+    put(&mut held, value);
+    held
+}

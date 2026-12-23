@@ -1,6 +1,6 @@
 use keyed::HashMap;
 use std::rc::Rc;
-use u256::U256;
+use u256::{slot::whole, U256};
 
 use crate::index::SlotIndex;
 use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_EMPTY};
@@ -615,6 +615,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn set_balance(&mut self, account: usize, balance: U256) {
+        let balance = whole(balance);
         self.touch(account);
         self.observe(account, FIELD_BALANCE);
         let previous = self.accounts[account].info.balance;
@@ -633,7 +634,7 @@ impl<D: Database> Journal<D> {
     pub fn credit(&mut self, account: usize, amount: U256) {
         self.touch(account);
         let previous = self.accounts[account].info.balance;
-        let balance = previous.add(amount);
+        let balance = whole(previous.add(amount));
         if previous != balance {
             self.undo.push(Undo::Balance { account: account as u32, previous });
             self.accounts[account].info.balance = balance;
@@ -740,6 +741,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn slot_stalls(&mut self, account: usize, key: U256) -> bool {
+        let key = whole(key);
         if self.accounts[account].storage_cleared {
             return false;
         }
@@ -748,6 +750,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn fetch_slot(&mut self, account: usize, key: U256) -> usize {
+        let key = whole(key);
         let value = if self.accounts[account].storage_cleared {
             U256::ZERO
         } else {

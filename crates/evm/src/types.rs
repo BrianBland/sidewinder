@@ -444,14 +444,10 @@ pub enum ExitStatus {
     Halt(HaltReason),
 }
 
+#[inline(always)]
 pub fn word_to_address(word: U256) -> Address {
-    let bytes = word.to_be_bytes();
     let mut address = [0u8; 20];
-    let mut index: usize = 0;
-    while index < 20 {
-        address[index] = bytes[12 + index];
-        index += 1;
-    }
+    u256::slot::put_address(&mut address, &word);
     address
 }
 

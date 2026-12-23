@@ -22,6 +22,7 @@ use executor::account_read_holds;
 use executor::AccountWrite;
 use executor::SlotDelta;
 use executor::SlotGuard;
+use u256::slot::whole;
 use u256::U256;
 
 use crate::memory::compose;
@@ -134,7 +135,7 @@ impl Memory {
             Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false },
             None => match base.storage_within(address, key, wait) {
                 Some(value) => SlotResolution {
-                    value: value.add(view.delta),
+                    value: whole(value.add(view.delta)),
                     blocker: view.blocker,
                     absolute_blocker: view.absolute_blocker,
                     missing: false,

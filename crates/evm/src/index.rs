@@ -1,5 +1,5 @@
 use std::hash::BuildHasher;
-use u256::U256;
+use u256::{slot::whole, U256};
 
 use crate::journal::Slot;
 
@@ -23,6 +23,7 @@ impl SlotIndex {
         let mask = self.cells.len() - 1;
         let tag = self.keys.hash_one(key.0) >> 32;
         let mut at = tag as usize & mask;
+        let key = whole(key);
         loop {
             let cell = self.cells[at];
             if cell == 0 {

@@ -1,6 +1,6 @@
 use evm::{Database, Desk, Served};
 use jit::frame::{BROKE, DONE, HELPER_COUNT, REFUSED};
-use u256::{Divisor, Modulus, U256};
+use u256::{slot::whole, Divisor, Modulus, U256};
 
 use crate::engine::Context;
 
@@ -29,7 +29,7 @@ macro_rules! plain {
         unsafe extern "C" fn $name(context: *mut Context, _: u64, _: u64) -> u64 {
             unsafe {
                 let ($a, $b, $c) = (argument(context, 0), argument(context, 1), argument(context, 2));
-                (*context).result = $value;
+                (*context).result = whole($value);
             }
             DONE
         }
@@ -54,7 +54,7 @@ macro_rules! known {
         unsafe extern "C" fn $name(context: *mut Context, record: u64, _: u64) -> u64 {
             unsafe {
                 let ($a, $b, $by) = (argument(context, 0), argument(context, 1), &*(record as *const $record));
-                (*context).result = $value;
+                (*context).result = whole($value);
             }
             DONE
         }

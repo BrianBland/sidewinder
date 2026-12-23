@@ -1061,7 +1061,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                         gas_limit,
                         target,
                         code_address,
-                        value,
+                        value: slot::whole(value),
                         input_offset: input_start,
                         input_len,
                         return_offset: output_start,
