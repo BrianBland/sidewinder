@@ -3386,6 +3386,23 @@ fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
 }
 
 #[test]
+fn a_run_stays_in_doubt_until_its_check_has_ended() {
+    use crate::Task;
+    let mut scheduler = crate::Scheduler::new(1);
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 0, incarnation: 0 });
+    assert_eq!(scheduler.finish_execution(0, 0, false, &[]), Task::Wait);
+    assert!(!scheduler.doubted(0));
+    scheduler.doubt(0);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 0, incarnation: 0 });
+    scheduler.doubt(0);
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 0, incarnation: 0 });
+    assert_eq!(scheduler.finish_validation(0, false), Task::Wait);
+    assert!(scheduler.doubted(0));
+    assert_eq!(scheduler.finish_validation(0, false), Task::Wait);
+    assert!(!scheduler.doubted(0));
+}
+
+#[test]
 fn a_run_is_checked_again_only_when_something_it_read_has_changed() {
     use crate::Task;
     let mut scheduler = crate::Scheduler::new(4);

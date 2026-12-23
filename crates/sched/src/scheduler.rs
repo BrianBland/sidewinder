@@ -26,6 +26,7 @@ pub struct Scheduler {
     incarnation: Vec<u32>,
     dependents: Vec<Vec<u32>>,
     doubted: Vec<bool>,
+    checking: Vec<u32>,
     halted: bool,
     resting: bool,
     kept: u32,
@@ -44,7 +45,7 @@ impl Scheduler {
             dependents.push(Vec::new());
             index += 1;
         }
-        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], halted: false, resting: false, kept: 0, owed: 0 }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], checking: vec![0; count as usize], halted: false, resting: false, kept: 0, owed: 0 }
     }
 
     pub fn hold(&mut self) {
@@ -126,7 +127,7 @@ impl Scheduler {
     }
 
     pub fn doubted(&self, tx: u32) -> bool {
-        self.doubted[tx as usize]
+        self.doubted[tx as usize] || self.checking[tx as usize] > 0
     }
 
     pub fn settle(&mut self, tx: u32) {
@@ -171,6 +172,7 @@ impl Scheduler {
 
     fn validate(&mut self, tx: u32) -> Task {
         self.doubted[tx as usize] = false;
+        self.checking[tx as usize] += 1;
         Task::Validate { tx, incarnation: self.incarnation[tx as usize] }
     }
 
@@ -277,6 +279,7 @@ impl Scheduler {
     }
 
     pub fn finish_validation(&mut self, tx: u32, aborted: bool) -> Task {
+        self.checking[tx as usize] -= 1;
         if aborted {
             self.status[tx as usize] = Status::Ready;
             self.incarnation[tx as usize] += 1;
