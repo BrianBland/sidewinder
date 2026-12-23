@@ -43,3 +43,16 @@ premium original value =
 
 abbrev pub clearing : Word → Word → ℕ
 clearing original value = cond (same original empty) 0 (cond (same value empty) 4800 0)
+
+abbrev pub tokens : List ℕ → ℕ
+tokens [] = 0
+tokens (x ∷ xs) = cond (eqb x 0) 1 4 + tokens xs
+
+abbrev pub standard : List ℕ → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ
+standard calldata creation initcode delegation addresses keys authorities =
+    21000 + 4 * tokens calldata + 2400 * addresses + 1900 * keys
+    + cond creation (32000 + cond initcode (2 * ((length calldata + 31) / 32)) 0) 0
+    + cond delegation (25000 * authorities) 0
+
+abbrev pub floor : List ℕ → Bool → ℕ
+floor calldata enabled = cond enabled (21000 + 10 * tokens calldata) 0

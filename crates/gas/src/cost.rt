@@ -119,6 +119,7 @@ pub struct IntrinsicGas {
     pub floor: u64,
 }
 
+#[total]
 pub fn intrinsic_gas(
     spec: &Spec,
     input: &[u8],
@@ -126,7 +127,17 @@ pub fn intrinsic_gas(
     access_list_addresses: u64,
     access_list_slots: u64,
     authorizations: u64,
-) -> IntrinsicGas {
+) -> IntrinsicGas
+    ensures standard {
+        result.standard ≡ min (2 ^ 64 - 1)
+            (specs.standard input.now is_create spec.now.eip3860_initcode spec.now.eip7702_delegation
+             access_list_addresses access_list_slots authorizations)
+    }
+    ensures floor {
+        result.floor ≡ min (2 ^ 64 - 1)
+            (specs.floor input.now spec.now.eip7623_calldata_floor)
+    }
+{
     let mut zero_bytes: u64 = 0;
     let mut index: usize = 0;
     while index < input.len() {
@@ -135,20 +146,34 @@ pub fn intrinsic_gas(
         }
         index += 1;
     }
-    let nonzero_bytes = (input.len() as u64) - zero_bytes;
-    let tokens = zero_bytes + nonzero_bytes * 4;
-    let mut standard = TX_BASE + tokens * TX_TOKEN;
-    if is_create {
-        standard += TX_CREATE;
-        if spec.eip3860_initcode {
-            standard += word_count(input.len() as u64) * INITCODE_WORD;
-        }
+    macro_rules! prices {
+        ($width:ty) => {{
+            let nonzero_bytes = (input.len() as $width) - zero_bytes as $width;
+            let tokens = zero_bytes as $width + nonzero_bytes * 4;
+            let mut standard = TX_BASE as $width + tokens * TX_TOKEN as $width;
+            if is_create {
+                standard += TX_CREATE as $width;
+                if spec.eip3860_initcode {
+                    standard += (word_count(input.len() as u64) * INITCODE_WORD) as $width;
+                }
+            }
+            standard += access_list_addresses as $width * TX_ACCESS_LIST_ADDRESS as $width;
+            standard += access_list_slots as $width * TX_ACCESS_LIST_SLOT as $width;
+            if spec.eip7702_delegation {
+                standard += authorizations as $width * AUTH_EMPTY_ACCOUNT as $width;
+            }
+            let floor = if spec.eip7623_calldata_floor { TX_BASE as $width + tokens * TX_FLOOR_TOKEN as $width } else { 0 };
+            (standard, floor)
+        }};
     }
-    standard += access_list_addresses * TX_ACCESS_LIST_ADDRESS;
-    standard += access_list_slots * TX_ACCESS_LIST_SLOT;
-    if spec.eip7702_delegation {
-        standard += authorizations * AUTH_EMPTY_ACCOUNT;
+    let count_bits = input.len() as u64 | access_list_addresses | access_list_slots | authorizations;
+    if count_bits < 0x1_0000_0000_0000 {
+        let (standard, floor) = prices!(u64);
+        return IntrinsicGas { standard, floor };
     }
-    let floor = if spec.eip7623_calldata_floor { TX_BASE + tokens * TX_FLOOR_TOKEN } else { 0 };
-    IntrinsicGas { standard, floor }
+    let (standard, floor) = prices!(u128);
+    IntrinsicGas {
+        standard: if standard > u64::MAX as u128 { u64::MAX } else { standard as u64 },
+        floor: if floor > u64::MAX as u128 { u64::MAX } else { floor as u64 },
+    }
 }

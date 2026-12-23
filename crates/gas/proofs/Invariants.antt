@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.gas.crate.given use cost-intrinsic_gas-given
+from Rattle.gas.specs use tokens
+from RattleGenerated.Prelude use drop, length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub cost-intrinsic_gas {𝓁} : cost-intrinsic_gas-given {𝓁, _}
+cost-intrinsic_gas = record {
+  loop-index = λ now.
+      (now.index ≤ length now.input.now) × (now.zero_bytes ≤ now.index)
+      × (now.zero_bytes + 4 * (now.index - now.zero_bytes) + tokens (drop now.index now.input.now)
+         ≡ tokens now.input.now);
+  loop-index-measure = λ now. length now.input - now.index;
+}
