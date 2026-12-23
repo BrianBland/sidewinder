@@ -46,9 +46,9 @@ const GLANCE: Duration = Duration::from_micros(200);
 const FILTER_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_FILTERS: usize = 1024;
 const MAX_FEED_EVENTS: usize = 4096;
-const MAX_REMOVED_FEED_BYTES: usize = 64 << 20;
-const MAX_SUBS_PER_CLIENT: usize = 128;
-const MAX_TOTAL_SUBS: usize = 4096;
+const MAX_FEED_BYTES: usize = 128 << 20;
+const MAX_SUBS_PER_CLIENT: usize = 32;
+const MAX_TOTAL_SUBS: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct SyncState {
@@ -174,6 +174,12 @@ enum ChainEvent {
     Removed(Arc<Entry>),
 }
 
+fn event_weight(event: &ChainEvent) -> usize {
+    match event {
+        ChainEvent::Added(entry) | ChainEvent::Removed(entry) => entry.bytes_weight(),
+    }
+}
+
 enum FilterKind {
     Blocks,
     Logs(rpc::LogFilter),
@@ -193,41 +199,72 @@ enum FilterPoll {
 struct FilterStore {
     events: VecDeque<(u64, ChainEvent)>,
     next_seq: u64,
-    removed_bytes: usize,
+    oldest_seq: u64,
+    held_bytes: usize,
+    max_events: usize,
+    max_bytes: usize,
     filters: HashMap<Vec<u8>, FilterEntry>,
 }
 
 impl FilterStore {
     fn new() -> FilterStore {
-        FilterStore { events: VecDeque::new(), next_seq: 0, removed_bytes: 0, filters: HashMap::default() }
+        FilterStore::with_limits(MAX_FEED_EVENTS, MAX_FEED_BYTES)
     }
 
-    fn push_event(&mut self, event: ChainEvent) {
-        if let ChainEvent::Removed(ref entry) = event {
-            self.removed_bytes = self.removed_bytes.saturating_add(entry.bytes_weight());
+    fn with_limits(max_events: usize, max_bytes: usize) -> FilterStore {
+        FilterStore {
+            events: VecDeque::new(),
+            next_seq: 1,
+            oldest_seq: 1,
+            held_bytes: 0,
+            max_events,
+            max_bytes,
+            filters: HashMap::default(),
         }
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.events.push_back((seq, event));
-        while self.events.len() > MAX_FEED_EVENTS || self.removed_bytes > MAX_REMOVED_FEED_BYTES {
-            match self.events.pop_front() {
-                Some((_, ChainEvent::Removed(entry))) => {
-                    self.removed_bytes = self.removed_bytes.saturating_sub(entry.bytes_weight());
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
+    }
+
+    fn clear_ring(&mut self) {
+        self.events.clear();
+        self.held_bytes = 0;
+        self.oldest_seq = self.next_seq;
     }
 
     fn sweep(&mut self, now: Instant) {
         self.filters.retain(|_, entry| now.saturating_duration_since(entry.last_poll) < FILTER_TIMEOUT);
+        if self.filters.is_empty() {
+            self.clear_ring();
+        }
+    }
+
+    fn push_event(&mut self, event: ChainEvent, now: Instant) {
+        self.sweep(now);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.filters.is_empty() {
+            self.oldest_seq = self.next_seq;
+            return;
+        }
+        let weight = event_weight(&event);
+        self.held_bytes = self.held_bytes.saturating_add(weight);
+        self.events.push_back((seq, event));
+        while self.events.len() > self.max_events || self.held_bytes > self.max_bytes {
+            match self.events.pop_front() {
+                Some((evicted_seq, evicted)) => {
+                    self.held_bytes = self.held_bytes.saturating_sub(event_weight(&evicted));
+                    self.oldest_seq = evicted_seq + 1;
+                }
+                None => break,
+            }
+        }
     }
 
     fn install(&mut self, kind: FilterKind, now: Instant) -> Result<Vec<u8>, Refusal> {
         self.sweep(now);
         if self.filters.len() >= MAX_FILTERS {
             return refuse(LIMIT_EXCEEDED, "too many filters");
+        }
+        if self.filters.is_empty() {
+            self.oldest_seq = self.next_seq;
         }
         let id = random_hex_id();
         self.filters.insert(id.clone(), FilterEntry { kind, cursor: self.next_seq, last_poll: now });
@@ -236,21 +273,41 @@ impl FilterStore {
 
     fn uninstall(&mut self, id: &[u8], now: Instant) -> bool {
         self.sweep(now);
-        self.filters.remove(id).is_some()
+        let removed = self.filters.remove(id).is_some();
+        if self.filters.is_empty() {
+            self.clear_ring();
+        }
+        removed
     }
 
-    fn take_changes(&mut self, id: &[u8], now: Instant) -> Result<FilterPoll, Refusal> {
+    fn peek_changes(&mut self, id: &[u8], now: Instant) -> Result<(u64, FilterPoll), Refusal> {
         self.sweep(now);
         let Some(entry) = self.filters.get_mut(id) else {
             return refuse(SERVER_ERROR, "filter not found");
         };
+        if entry.cursor < self.oldest_seq {
+            self.filters.remove(id);
+            if self.filters.is_empty() {
+                self.clear_ring();
+            }
+            return refuse(SERVER_ERROR, "filter not found");
+        }
         entry.last_poll = now;
         let from = entry.cursor;
-        entry.cursor = self.next_seq;
+        let to = self.next_seq;
         let events: Vec<ChainEvent> = self.events.iter().filter(|(seq, _)| *seq >= from).map(|(_, ev)| ev.clone()).collect();
         match &entry.kind {
-            FilterKind::Blocks => Ok(FilterPoll::Blocks(events)),
-            FilterKind::Logs(filter) => Ok(FilterPoll::Logs { filter: filter.clone(), events }),
+            FilterKind::Blocks => Ok((to, FilterPoll::Blocks(events))),
+            FilterKind::Logs(filter) => Ok((to, FilterPoll::Logs { filter: filter.clone(), events })),
+        }
+    }
+
+    fn commit_changes(&mut self, id: &[u8], new_cursor: u64, now: Instant) {
+        if let Some(entry) = self.filters.get_mut(id) {
+            if new_cursor > entry.cursor {
+                entry.cursor = new_cursor;
+            }
+            entry.last_poll = now;
         }
     }
 
@@ -267,26 +324,124 @@ impl FilterStore {
     }
 }
 
+fn render_filter_changes(poll: FilterPoll, most_logs: usize, most_bytes: usize) -> Result<Vec<u8>, Refusal> {
+    let mut out = Writer::new();
+    out.begin_array();
+    match poll {
+        FilterPoll::Blocks(events) => {
+            for event in events {
+                if let ChainEvent::Added(entry) = event {
+                    out.hex_bytes(entry.hash().as_slice());
+                    if out.as_slice().len() > most_bytes {
+                        return refuse(LIMIT_EXCEEDED, "response too large");
+                    }
+                }
+            }
+        }
+        FilterPoll::Logs { filter, events } => {
+            let probe = rpc::BloomProbe::new(&filter);
+            let mut emitted: usize = 0;
+            for event in events {
+                let (entry, removed) = match event {
+                    ChainEvent::Added(entry) => (entry, false),
+                    ChainEvent::Removed(entry) => (entry, true),
+                };
+                let number = entry.number();
+                if matches!(filter.from_block, Some(BlockTag::Number(from)) if number < from) {
+                    continue;
+                }
+                if matches!(filter.to_block, Some(BlockTag::Number(to)) if number > to) {
+                    continue;
+                }
+                entry.write_matching_logs(&filter, &probe, removed, &mut emitted, most_logs, most_bytes, &mut out)?;
+            }
+        }
+    }
+    out.end_array();
+    Ok(out.into_bytes())
+}
+
+struct SubFeedState {
+    events: VecDeque<(u64, ChainEvent)>,
+    next_seq: u64,
+    held_bytes: usize,
+    overflowed: bool,
+}
+
 struct SubFeed {
-    events: Mutex<VecDeque<ChainEvent>>,
+    state: Mutex<SubFeedState>,
     active: AtomicUsize,
+    max_events: usize,
+    max_bytes: usize,
 }
 
 impl SubFeed {
     fn new() -> Arc<SubFeed> {
-        Arc::new(SubFeed { events: Mutex::new(VecDeque::new()), active: AtomicUsize::new(0) })
+        SubFeed::with_limits(MAX_FEED_EVENTS, MAX_FEED_BYTES)
+    }
+
+    fn with_limits(max_events: usize, max_bytes: usize) -> Arc<SubFeed> {
+        Arc::new(SubFeed {
+            state: Mutex::new(SubFeedState {
+                events: VecDeque::new(),
+                next_seq: 1,
+                held_bytes: 0,
+                overflowed: false,
+            }),
+            active: AtomicUsize::new(0),
+            max_events,
+            max_bytes,
+        })
+    }
+
+    fn next_seq(&self) -> u64 {
+        hold(&self.state).next_seq
     }
 
     fn push(&self, event: ChainEvent) -> bool {
         if self.active.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let mut queue = hold(&self.events);
-        while queue.len() >= MAX_FEED_EVENTS {
-            let _ = queue.pop_front();
+        let mut state = hold(&self.state);
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let weight = event_weight(&event);
+        if state.events.len() >= self.max_events || state.held_bytes.saturating_add(weight) > self.max_bytes {
+            state.events.clear();
+            state.held_bytes = 0;
+            state.overflowed = true;
+            return true;
         }
-        queue.push_back(event);
+        state.held_bytes = state.held_bytes.saturating_add(weight);
+        state.events.push_back((seq, event));
         true
+    }
+
+    fn drain_into(&self, target: &mut VecDeque<(u64, ChainEvent)>, target_bytes: &mut usize) -> bool {
+        let mut state = hold(&self.state);
+        let mut overflowed = std::mem::replace(&mut state.overflowed, false);
+        if overflowed {
+            state.events.clear();
+            state.held_bytes = 0;
+            target.clear();
+            *target_bytes = 0;
+            return true;
+        }
+        for (seq, event) in state.events.drain(..) {
+            let weight = event_weight(&event);
+            if target.len() >= self.max_events || target_bytes.saturating_add(weight) > self.max_bytes {
+                overflowed = true;
+                break;
+            }
+            *target_bytes = target_bytes.saturating_add(weight);
+            target.push_back((seq, event));
+        }
+        state.held_bytes = 0;
+        if overflowed {
+            target.clear();
+            *target_bytes = 0;
+        }
+        overflowed
     }
 }
 
@@ -707,41 +862,11 @@ impl Worker {
             Request::NewBlockFilter => Answer::Text(hold(&self.shared.filters).install(FilterKind::Blocks, Instant::now())?),
             Request::UninstallFilter(id) => Answer::Plain(Reply::Flag(hold(&self.shared.filters).uninstall(id.as_slice(), Instant::now()))),
             Request::GetFilterChanges(id) => {
-                let poll = hold(&self.shared.filters).take_changes(id.as_slice(), Instant::now())?;
-                let mut out = Writer::new();
-                out.begin_array();
-                match poll {
-                    FilterPoll::Blocks(events) => {
-                        for event in events {
-                            if let ChainEvent::Added(entry) = event {
-                                out.hex_bytes(entry.hash().as_slice());
-                                if out.as_slice().len() > self.shared.most_bytes {
-                                    return Ok(refuse(LIMIT_EXCEEDED, "response too large")?);
-                                }
-                            }
-                        }
-                    }
-                    FilterPoll::Logs { filter, events } => {
-                        let probe = rpc::BloomProbe::new(&filter);
-                        let mut emitted: usize = 0;
-                        for event in events {
-                            let (entry, removed) = match event {
-                                ChainEvent::Added(entry) => (entry, false),
-                                ChainEvent::Removed(entry) => (entry, true),
-                            };
-                            let number = entry.number();
-                            if matches!(filter.from_block, Some(BlockTag::Number(from)) if number < from) {
-                                continue;
-                            }
-                            if matches!(filter.to_block, Some(BlockTag::Number(to)) if number > to) {
-                                continue;
-                            }
-                            entry.write_matching_logs(&filter, &probe, removed, &mut emitted, MOST_LOGS, self.shared.most_bytes, &mut out)?;
-                        }
-                    }
-                }
-                out.end_array();
-                Answer::Json(out.into_bytes())
+                let now = Instant::now();
+                let (new_cursor, poll) = hold(&self.shared.filters).peek_changes(id.as_slice(), now)?;
+                let rendered = render_filter_changes(poll, MOST_LOGS, self.shared.most_bytes)?;
+                hold(&self.shared.filters).commit_changes(id.as_slice(), new_cursor, Instant::now());
+                Answer::Json(rendered)
             }
             Request::GetFilterLogs(id) => {
                 let filter = hold(&self.shared.filters).logs_criteria(id.as_slice(), Instant::now())?;
@@ -845,10 +970,56 @@ enum SubKind {
 }
 
 struct Subscription {
+    serial: u64,
+    first_seq: u64,
     id: Vec<u8>,
     client: u64,
     kind: SubKind,
     ready: bool,
+}
+
+struct CurrentEvent {
+    seq: u64,
+    event: ChainEvent,
+    header_json: Option<Arc<Vec<u8>>>,
+    log_locs: Vec<(u32, u32)>,
+    logs_cache: Vec<Option<Arc<Vec<u8>>>>,
+    last_sub_serial: u64,
+    cur_sub_serial: u64,
+    next_log_index: usize,
+}
+
+impl CurrentEvent {
+    fn new(seq: u64, event: ChainEvent) -> CurrentEvent {
+        CurrentEvent {
+            seq,
+            event,
+            header_json: None,
+            log_locs: Vec::new(),
+            logs_cache: Vec::new(),
+            last_sub_serial: 0,
+            cur_sub_serial: 0,
+            next_log_index: 0,
+        }
+    }
+
+    fn ensure_logs_ready(&mut self, entry: &Entry) {
+        if self.log_locs.is_empty() {
+            self.log_locs = entry.log_locations();
+            if !self.log_locs.is_empty() {
+                self.logs_cache = vec![None; self.log_locs.len()];
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn cache_bytes(&self) -> usize {
+        let header = self.header_json.as_ref().map_or(0, |b| b.len());
+        let locs = self.log_locs.len() * size_of::<(u32, u32)>();
+        let slots = self.logs_cache.len() * size_of::<Option<Arc<Vec<u8>>>>();
+        let rendered: usize = self.logs_cache.iter().filter_map(|item| item.as_ref()).map(|b| b.len()).sum();
+        header + locs + slots + rendered
+    }
 }
 
 struct RpcDesk {
@@ -857,7 +1028,11 @@ struct RpcDesk {
     completed: Arc<CompletedQueue>,
     sub_feed: Arc<SubFeed>,
     subscriptions: Vec<Subscription>,
-    pushes: VecDeque<(u64, Vec<Chunk>)>,
+    next_serial: u64,
+    pending_events: VecDeque<(u64, ChainEvent)>,
+    pending_event_bytes: usize,
+    current: Option<CurrentEvent>,
+    clients_to_drop: VecDeque<u64>,
     max_batch_calls: usize,
 }
 
@@ -876,62 +1051,129 @@ impl RpcDesk {
         crate::metrics::rpc_ws_subscriptions(count);
     }
 
-    fn drain_events(&mut self) {
-        let events: Vec<ChainEvent> = {
-            let mut queue = hold(&self.sub_feed.events);
-            if queue.is_empty() {
-                return;
-            }
-            queue.drain(..).collect()
-        };
+    fn clear_delivery(&mut self) {
+        self.current = None;
+        self.pending_events.clear();
+        self.pending_event_bytes = 0;
+    }
+
+    fn pull_sub_events(&mut self) {
         if self.subscriptions.is_empty() {
+            let _ = self.sub_feed.drain_into(&mut self.pending_events, &mut self.pending_event_bytes);
+            self.clear_delivery();
             return;
         }
-        for event in events {
-            match event {
-                ChainEvent::Added(entry) => {
-                    let mut header_arc: Option<Arc<Vec<u8>>> = None;
-                    for sub in self.subscriptions.iter() {
-                        if !sub.ready {
-                            continue;
-                        }
-                        match &sub.kind {
-                            SubKind::NewHeads => {
-                                let rendered = header_arc.get_or_insert_with(|| {
-                                    let mut w = Writer::new();
-                                    entry.render_header(&mut w);
-                                    Arc::new(w.into_bytes())
-                                });
-                                let chunks = vec![
-                                    Chunk::Owned(sub_notification_prefix(sub.id.as_slice())),
-                                    Chunk::Shared(Arc::clone(rendered)),
-                                    Chunk::Owned(b"}}".to_vec()),
-                                ];
-                                self.pushes.push_back((sub.client, chunks));
-                            }
-                            SubKind::Logs { filter, probe } => {
-                                for log_json in entry.matching_logs(filter, probe, false) {
-                                    let mut msg = sub_notification_prefix(sub.id.as_slice());
-                                    msg.extend_from_slice(log_json.as_slice());
-                                    msg.extend_from_slice(b"}}");
-                                    self.pushes.push_back((sub.client, vec![Chunk::Owned(msg)]));
-                                }
-                            }
-                        }
-                    }
+        let overflowed = self.sub_feed.drain_into(&mut self.pending_events, &mut self.pending_event_bytes);
+        if overflowed {
+            self.clear_delivery();
+            for sub in self.subscriptions.iter() {
+                if !self.clients_to_drop.contains(&sub.client) {
+                    self.clients_to_drop.push_back(sub.client);
                 }
-                ChainEvent::Removed(entry) => {
-                    for sub in self.subscriptions.iter() {
-                        if !sub.ready {
-                            continue;
+            }
+            self.subscriptions.clear();
+            self.sync_sub_count();
+        }
+    }
+
+    fn next_delivery(&mut self) -> Option<(u64, Vec<Chunk>)> {
+        loop {
+            if self.subscriptions.is_empty() {
+                self.clear_delivery();
+                return None;
+            }
+            if self.current.is_none() {
+                let Some((seq, event)) = self.pending_events.pop_front() else {
+                    return None;
+                };
+                self.pending_event_bytes = self.pending_event_bytes.saturating_sub(event_weight(&event));
+                self.current = Some(CurrentEvent::new(seq, event));
+            }
+            let current = self.current.as_mut().unwrap();
+            let next_pos = self.subscriptions.iter().position(|sub| sub.serial > current.last_sub_serial);
+            let Some(pos) = next_pos else {
+                self.current = None;
+                continue;
+            };
+            let sub = &self.subscriptions[pos];
+            if sub.serial != current.cur_sub_serial {
+                current.cur_sub_serial = sub.serial;
+                current.next_log_index = 0;
+            }
+            if !sub.ready || current.seq < sub.first_seq {
+                current.last_sub_serial = sub.serial;
+                current.cur_sub_serial = 0;
+                current.next_log_index = 0;
+                continue;
+            }
+            match (&current.event, &sub.kind) {
+                (ChainEvent::Added(entry), SubKind::NewHeads) => {
+                    let rendered = current.header_json.get_or_insert_with(|| {
+                        let mut w = Writer::new();
+                        entry.render_header(&mut w);
+                        Arc::new(w.into_bytes())
+                    });
+                    let chunks = vec![
+                        Chunk::Owned(sub_notification_prefix(sub.id.as_slice())),
+                        Chunk::Shared(Arc::clone(rendered)),
+                        Chunk::Owned(b"}}".to_vec()),
+                    ];
+                    let client = sub.client;
+                    current.last_sub_serial = sub.serial;
+                    current.cur_sub_serial = 0;
+                    current.next_log_index = 0;
+                    return Some((client, chunks));
+                }
+                (ChainEvent::Removed(_), SubKind::NewHeads) => {
+                    current.last_sub_serial = sub.serial;
+                    current.cur_sub_serial = 0;
+                    current.next_log_index = 0;
+                }
+                (ChainEvent::Added(entry) | ChainEvent::Removed(entry), SubKind::Logs { filter, probe }) => {
+                    let entry = Arc::clone(entry);
+                    let removed = matches!(current.event, ChainEvent::Removed(_));
+                    if current.next_log_index == 0 && !entry.bloom_may_match(probe) {
+                        current.last_sub_serial = sub.serial;
+                        current.cur_sub_serial = 0;
+                        current.next_log_index = 0;
+                        continue;
+                    }
+                    current.ensure_logs_ready(entry.as_ref());
+                    let mut found: Option<usize> = None;
+                    let mut idx = current.next_log_index;
+                    while idx < current.log_locs.len() {
+                        let (tx_idx, log_in_tx) = current.log_locs[idx];
+                        if entry.log_matches_at(tx_idx as usize, log_in_tx as usize, filter) {
+                            found = Some(idx);
+                            break;
                         }
-                        if let SubKind::Logs { filter, probe } = &sub.kind {
-                            for log_json in entry.matching_logs(filter, probe, true) {
-                                let mut msg = sub_notification_prefix(sub.id.as_slice());
-                                msg.extend_from_slice(log_json.as_slice());
-                                msg.extend_from_slice(b"}}");
-                                self.pushes.push_back((sub.client, vec![Chunk::Owned(msg)]));
+                        idx += 1;
+                    }
+                    match found {
+                        Some(log_idx) => {
+                            let (tx_idx, log_in_tx) = current.log_locs[log_idx];
+                            let cached = current.logs_cache[log_idx].get_or_insert_with(|| {
+                                Arc::new(entry.render_log_at(tx_idx as usize, log_in_tx as usize, log_idx as u64, removed))
+                            });
+                            let chunks = vec![
+                                Chunk::Owned(sub_notification_prefix(sub.id.as_slice())),
+                                Chunk::Shared(Arc::clone(cached)),
+                                Chunk::Owned(b"}}".to_vec()),
+                            ];
+                            let client = sub.client;
+                            if log_idx + 1 >= current.log_locs.len() {
+                                current.last_sub_serial = sub.serial;
+                                current.cur_sub_serial = 0;
+                                current.next_log_index = 0;
+                            } else {
+                                current.next_log_index = log_idx + 1;
                             }
+                            return Some((client, chunks));
+                        }
+                        None => {
+                            current.last_sub_serial = sub.serial;
+                            current.cur_sub_serial = 0;
+                            current.next_log_index = 0;
                         }
                     }
                 }
@@ -956,7 +1198,10 @@ impl RpcDesk {
             return Err((LIMIT_EXCEEDED, b"too many subscriptions"));
         }
         let id = random_hex_id();
-        self.subscriptions.push(Subscription { id: id.clone(), client, kind: sub_kind, ready });
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        let first_seq = if ready { self.sub_feed.next_seq() } else { u64::MAX };
+        self.subscriptions.push(Subscription { serial, first_seq, id: id.clone(), client, kind: sub_kind, ready });
         self.sync_sub_count();
         Ok(id)
     }
@@ -967,16 +1212,39 @@ impl RpcDesk {
         let removed = self.subscriptions.len() < before;
         if removed {
             self.sync_sub_count();
+            if self.subscriptions.is_empty() {
+                self.clear_delivery();
+            }
         }
         removed
     }
 
+    fn remove_client_subs(&mut self, client: u64) {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|sub| sub.client != client);
+        if self.subscriptions.len() != before {
+            self.sync_sub_count();
+            if self.subscriptions.is_empty() {
+                self.clear_delivery();
+            }
+        }
+        self.clients_to_drop.retain(|c| *c != client);
+    }
+
     fn activate_client(&mut self, client: u64) {
+        let seq = self.sub_feed.next_seq();
         for sub in self.subscriptions.iter_mut() {
-            if sub.client == client {
+            if sub.client == client && !sub.ready {
+                sub.first_seq = seq;
                 sub.ready = true;
             }
         }
+    }
+
+    #[cfg(test)]
+    fn desk_held_bytes(&self) -> usize {
+        self.current.as_ref().map_or(0, |cur| cur.cache_bytes())
+            + self.pending_events.len() * size_of::<(u64, ChainEvent)>()
     }
 }
 
@@ -1003,7 +1271,7 @@ impl Desk for RpcDesk {
         let mut decoded = rpc::decode_body_with_limit(scope, body, self.max_batch_calls);
         let touches_subs = decoded.calls.iter().any(|call| matches!(call, Call::Open { request: Request::Subscribe(_) | Request::Unsubscribe(_), .. }));
         if touches_subs {
-            self.drain_events();
+            self.pull_sub_events();
             let has_async = decoded.calls.iter().any(|call| matches!(call, Call::Open { request, .. } if !matches!(request, Request::Subscribe(_) | Request::Unsubscribe(_))));
             for call in decoded.calls.iter_mut() {
                 let replacement = match call {
@@ -1058,13 +1326,23 @@ impl Desk for RpcDesk {
     }
 
     fn push(&mut self) -> Option<(u64, Vec<Chunk>)> {
-        self.pushes.pop_front()
+        self.next_delivery()
+    }
+
+    fn drop_slow_client(&mut self) -> Option<u64> {
+        self.clients_to_drop.pop_front()
+    }
+
+    fn has_subscriptions(&self, client: u64) -> bool {
+        self.subscriptions.iter().any(|sub| sub.client == client)
     }
 
     fn work(&mut self) -> bool {
         self.completed.bell.quiet();
-        self.drain_events();
-        !hold(&self.completed.items).is_empty() || !self.pushes.is_empty()
+        self.pull_sub_events();
+        !hold(&self.completed.items).is_empty()
+            || !self.clients_to_drop.is_empty()
+            || (!self.subscriptions.is_empty() && (self.current.is_some() || !self.pending_events.is_empty()))
     }
 
     fn bell(&self) -> Option<i32> {
@@ -1072,17 +1350,12 @@ impl Desk for RpcDesk {
     }
 
     fn closed(&mut self, client: u64) {
-        let before = self.subscriptions.len();
-        self.subscriptions.retain(|sub| sub.client != client);
-        if self.subscriptions.len() != before {
-            self.sync_sub_count();
-        }
-        self.pushes.retain(|(c, _)| *c != client);
+        self.remove_client_subs(client);
     }
 
     fn slow_reader_dropped(&mut self, client: u64) {
         crate::metrics::rpc_ws_slow_drop();
-        self.pushes.retain(|(c, _)| *c != client);
+        self.remove_client_subs(client);
     }
 }
 
@@ -1175,7 +1448,7 @@ impl Updater {
     }
 
     fn publish_event(&self, event: ChainEvent) {
-        hold(&self.shared.filters).push_event(event.clone());
+        hold(&self.shared.filters).push_event(event.clone(), Instant::now());
         if self.sub_feed.push(event) {
             self.completed.bell.ring();
         }
@@ -1356,7 +1629,11 @@ impl RpcService {
             completed: Arc::clone(&completed),
             sub_feed,
             subscriptions: Vec::new(),
-            pushes: VecDeque::new(),
+            next_serial: 1,
+            pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
+            current: None,
+            clients_to_drop: VecDeque::new(),
             max_batch_calls: config.max_batch_calls.max(1),
         };
         let io_stopping = Arc::clone(&stopping);
@@ -1424,5 +1701,249 @@ impl RpcService {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_entry(number: u64, log_count: usize, log_data_len: usize) -> Arc<Entry> {
+        let mut logs: Vec<evm::Log> = Vec::with_capacity(log_count);
+        for i in 0..log_count {
+            let mut topic0 = [0u8; 32];
+            topic0[0] = 0x11;
+            topic0[24..32].copy_from_slice(&(i as u64).to_be_bytes());
+            logs.push(evm::Log {
+                address: [0xaa; 20],
+                topics: [topic0, [0u8; 32], [0u8; 32], [0u8; 32]],
+                topic_count: 1,
+                data: vec![0xcd; log_data_len],
+            });
+        }
+        let bloom = executor::bloom_of(logs.as_slice());
+        let mut header = Vec::with_capacity(600);
+        let mark = rlp::begin_list(&mut header);
+        rlp::encode_bytes(&mut header, &[0u8; 32]);
+        rlp::encode_bytes(&mut header, &[0u8; 32]);
+        rlp::encode_bytes(&mut header, &[0u8; 20]);
+        rlp::encode_bytes(&mut header, &[0u8; 32]);
+        rlp::encode_bytes(&mut header, if log_count == 0 { coil::EMPTY_STORAGE_ROOT.as_slice() } else { &[1u8; 32] });
+        rlp::encode_bytes(&mut header, &[0u8; 32]);
+        rlp::encode_bytes(&mut header, &bloom);
+        rlp::encode_u64(&mut header, 0);
+        rlp::encode_u64(&mut header, number);
+        rlp::encode_u64(&mut header, 30_000_000);
+        rlp::encode_u64(&mut header, 100_000);
+        rlp::encode_u64(&mut header, 1_740_000_000 + number);
+        rlp::encode_bytes(&mut header, &[]);
+        rlp::encode_bytes(&mut header, &[0u8; 32]);
+        rlp::encode_bytes(&mut header, &[0u8; 8]);
+        rlp::encode_u64(&mut header, 1);
+        rlp::end_list(&mut header, mark);
+        let hash = keccak::keccak256(header.as_slice());
+        let mut history = History::new(8, 256 << 20);
+        let (txs, tx_hashes, receipts) = if log_count == 0 {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                vec![vec![0x02, 0xc0]],
+                vec![[0x33; 32]],
+                vec![Receipt {
+                    type_byte: 2,
+                    success: true,
+                    gas_used: 100_000,
+                    cumulative_gas_used: 100_000,
+                    logs,
+                    deposit_nonce: None,
+                    deposit_receipt_version: None,
+                }],
+            )
+        };
+        let (_, added) = history.insert(number, hash, header, txs, tx_hashes, receipts, None);
+        added.expect("test entry")
+    }
+
+    fn test_desk(sub_feed: Arc<SubFeed>) -> RpcDesk {
+        let bell = front::Bell::new().expect("bell");
+        RpcDesk {
+            queue: WorkQueue::new(16),
+            forwards: None,
+            completed: Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell }),
+            sub_feed,
+            subscriptions: Vec::new(),
+            next_serial: 1,
+            pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
+            current: None,
+            clients_to_drop: VecDeque::new(),
+            max_batch_calls: 100,
+        }
+    }
+
+    fn all_logs_kind() -> SubscriptionKind {
+        SubscriptionKind::Logs(rpc::LogFilter {
+            block_hash: None,
+            from_block: None,
+            to_block: None,
+            addresses: Vec::new(),
+            topics: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn lazy_delivery_32_all_log_subs_over_4000_logs_stays_under_few_mb() {
+        let sub_feed = SubFeed::new();
+        let mut desk = test_desk(Arc::clone(&sub_feed));
+        let mut sub_ids: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..32 {
+            sub_ids.push(desk.subscribe(1, all_logs_kind(), true).unwrap());
+        }
+        assert!(desk.subscribe(1, all_logs_kind(), true).is_err());
+
+        let entry = test_entry(1, 4000, 64);
+        assert!(sub_feed.push(ChainEvent::Added(entry)));
+        assert!(desk.work());
+
+        let mut delivered: usize = 0;
+        let mut peak_bytes: usize = 0;
+        let mut first_log_ptr: Option<*const Vec<u8>> = None;
+        let mut second_sub_shared = false;
+        let mut unsubbed_midway = false;
+        while let Some((client, chunks)) = desk.push() {
+            assert_eq!(client, 1);
+            assert_eq!(chunks.len(), 3);
+            if delivered == 0 {
+                if let Chunk::Shared(arc) = &chunks[1] {
+                    first_log_ptr = Some(Arc::as_ptr(arc));
+                }
+            } else if delivered == 4000 {
+                if let Chunk::Shared(arc) = &chunks[1] {
+                    second_sub_shared = Some(Arc::as_ptr(arc)) == first_log_ptr;
+                }
+            }
+            delivered += 1;
+            let bytes = desk.desk_held_bytes();
+            if bytes > peak_bytes {
+                peak_bytes = bytes;
+            }
+            if delivered == 6000 && !unsubbed_midway {
+                assert!(desk.unsubscribe(1, sub_ids[1].as_slice()));
+                unsubbed_midway = true;
+            }
+        }
+        assert!(second_sub_shared);
+        assert_eq!(delivered, 6000 + 30 * 4000);
+        assert!(peak_bytes < 4 * 1024 * 1024, "peak desk bytes {} exceeded 4 MB", peak_bytes);
+        assert_eq!(desk.desk_held_bytes(), 0);
+        assert!(!desk.work());
+    }
+
+    #[test]
+    fn total_subscription_cap_is_1024() {
+        let sub_feed = SubFeed::new();
+        let mut desk = test_desk(sub_feed);
+        for client in 1u64..=32 {
+            for _ in 0..32 {
+                assert!(desk.subscribe(client, SubscriptionKind::NewHeads, true).is_ok());
+            }
+        }
+        assert_eq!(desk.subscriptions.len(), 1024);
+        assert!(desk.subscribe(33, SubscriptionKind::NewHeads, true).is_err());
+    }
+
+    #[test]
+    fn filter_store_skips_when_empty_clears_on_last_and_caps_all_events() {
+        let now = Instant::now();
+        let mut store = FilterStore::new();
+        for n in 1..=5 {
+            store.push_event(ChainEvent::Added(test_entry(n, 2, 32)), now);
+        }
+        assert!(store.events.is_empty());
+        assert_eq!(store.held_bytes, 0);
+
+        let id = store.install(FilterKind::Blocks, now).unwrap();
+        for n in 6..=8 {
+            store.push_event(ChainEvent::Added(test_entry(n, 2, 32)), now);
+        }
+        assert_eq!(store.events.len(), 3);
+        assert!(store.held_bytes > 0);
+        assert!(store.uninstall(id.as_slice(), now));
+        assert!(store.events.is_empty());
+        assert_eq!(store.held_bytes, 0);
+
+        let sample = test_entry(10, 100, 1024);
+        let single_weight = sample.bytes_weight();
+        let mut bounded = FilterStore::with_limits(4096, single_weight * 2);
+        let _keep = bounded.install(FilterKind::Blocks, now).unwrap();
+        for n in 10..15 {
+            bounded.push_event(ChainEvent::Added(test_entry(n, 100, 1024)), now);
+        }
+        assert!(bounded.held_bytes <= single_weight * 2);
+        assert!(bounded.events.len() <= 2);
+    }
+
+    #[test]
+    fn filter_overtaken_by_ring_returns_not_found_and_removes_filter() {
+        let now = Instant::now();
+        let mut store = FilterStore::with_limits(4, MAX_FEED_BYTES);
+        let id = store.install(FilterKind::Blocks, now).unwrap();
+        for n in 1..=6 {
+            store.push_event(ChainEvent::Added(test_entry(n, 0, 0)), now);
+        }
+        let err = store.peek_changes(id.as_slice(), now).err().expect("overtaken filter must error");
+        assert_eq!(err.code, SERVER_ERROR);
+        assert_eq!(err.message, "filter not found");
+        assert!(store.filters.is_empty());
+        assert!(store.events.is_empty());
+    }
+
+    #[test]
+    fn filter_cursor_does_not_move_when_answer_is_refused_for_size() {
+        let now = Instant::now();
+        let mut store = FilterStore::new();
+        let filter = rpc::LogFilter {
+            block_hash: None,
+            from_block: None,
+            to_block: None,
+            addresses: Vec::new(),
+            topics: Vec::new(),
+        };
+        let id = store.install(FilterKind::Logs(filter), now).unwrap();
+        store.push_event(ChainEvent::Added(test_entry(1, 10, 64)), now);
+
+        let (_, poll) = store.peek_changes(id.as_slice(), now).unwrap();
+        let err = render_filter_changes(poll, MOST_LOGS, 128).err().expect("small byte limit must refuse");
+        assert_eq!(err.code, LIMIT_EXCEEDED);
+
+        let (new_cursor, poll_again) = store.peek_changes(id.as_slice(), now).unwrap();
+        let ok = render_filter_changes(poll_again, MOST_LOGS, 1024 * 1024).unwrap();
+        let doc = json::Document::parse(ok.as_slice()).unwrap();
+        assert_eq!(doc.root().len(), 10);
+        store.commit_changes(id.as_slice(), new_cursor, now);
+
+        let (_, empty_poll) = store.peek_changes(id.as_slice(), now).unwrap();
+        let empty = render_filter_changes(empty_poll, MOST_LOGS, 1024 * 1024).unwrap();
+        assert_eq!(empty.as_slice(), b"[]");
+    }
+
+    #[test]
+    fn sub_feed_overflow_drops_all_subscribed_clients() {
+        let sub_feed = SubFeed::with_limits(4, MAX_FEED_BYTES);
+        let mut desk = test_desk(Arc::clone(&sub_feed));
+        let _ = desk.subscribe(10, SubscriptionKind::NewHeads, true).unwrap();
+        let _ = desk.subscribe(20, SubscriptionKind::NewHeads, true).unwrap();
+        for n in 1..=6 {
+            assert!(sub_feed.push(ChainEvent::Added(test_entry(n, 0, 0))));
+        }
+        assert!(desk.work());
+        let mut dropped = Vec::new();
+        while let Some(client) = desk.drop_slow_client() {
+            dropped.push(client);
+            desk.slow_reader_dropped(client);
+        }
+        assert_eq!(dropped, vec![10, 20]);
+        assert!(desk.subscriptions.is_empty());
+        assert!(!desk.work());
     }
 }

@@ -238,6 +238,14 @@ pub trait Desk {
     fn closed(&mut self, _client: u64) {}
 
     fn slow_reader_dropped(&mut self, _client: u64) {}
+
+    fn drop_slow_client(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn has_subscriptions(&self, _client: u64) -> bool {
+        false
+    }
 }
 
 pub struct Direct<'a, H> {
@@ -412,6 +420,9 @@ pub struct Connection {
     closing: bool,
     submitted: usize,
     served: u64,
+    drained: u64,
+    client_frames: u64,
+    outbound_has_data: bool,
     websocket: bool,
     ws_close_sent: bool,
     ws_frag_opcode: Option<u8>,
@@ -435,6 +446,9 @@ impl Connection {
             closing: false,
             submitted: 0,
             served: 0,
+            drained: 0,
+            client_frames: 0,
+            outbound_has_data: false,
             websocket: false,
             ws_close_sent: false,
             ws_frag_opcode: None,
@@ -450,9 +464,12 @@ impl Connection {
         self.websocket
     }
 
-    fn enqueue(&mut self, chunk: Chunk) {
+    fn enqueue_raw(&mut self, chunk: Chunk, counts_as_data: bool) {
         if chunk.bytes().is_empty() {
             return;
+        }
+        if counts_as_data {
+            self.outbound_has_data = true;
         }
         self.unsent += chunk.bytes().len();
         if chunk.bytes().len() <= COPY_LIMIT {
@@ -464,6 +481,19 @@ impl Connection {
             }
         }
         self.outbound.push_back(chunk);
+    }
+
+    fn enqueue(&mut self, chunk: Chunk) {
+        self.enqueue_raw(chunk, true);
+    }
+
+    pub fn ping_ws(&mut self) {
+        if !self.websocket || self.closing {
+            return;
+        }
+        let mut frame: Vec<u8> = Vec::with_capacity(2);
+        ws::write_control_frame(&mut frame, ws::OPCODE_PING, &[]);
+        self.enqueue_raw(Chunk::Owned(frame), false);
     }
 
     fn enqueue_ws_text(&mut self, body: Vec<Chunk>, length: usize) {
@@ -515,7 +545,6 @@ impl Connection {
             return false;
         }
         self.enqueue_ws_text(body, length);
-        self.served += 1;
         true
     }
 
@@ -574,6 +603,7 @@ impl Connection {
             let start = *position + frame.payload_start;
             let end = *position + frame.payload_end;
             *position += frame.total_len;
+            self.client_frames += 1;
             if frame.opcode == ws::OPCODE_PING {
                 let mut payload: Vec<u8> = Vec::with_capacity(end - start);
                 ws::unmask_into(&self.inbound[start..end], frame.mask, &mut payload);
@@ -762,6 +792,10 @@ impl Connection {
         if done {
             let _ = self.outbound.pop_front();
             self.sent = 0;
+            if self.outbound.is_empty() && self.outbound_has_data {
+                self.drained += 1;
+                self.outbound_has_data = false;
+            }
         }
     }
 
@@ -771,6 +805,14 @@ impl Connection {
 
     pub fn served(&self) -> u64 {
         self.served
+    }
+
+    pub fn drained(&self) -> u64 {
+        self.drained
+    }
+
+    pub fn client_frames(&self) -> u64 {
+        self.client_frames
     }
 
     pub fn held_bytes(&self) -> usize {

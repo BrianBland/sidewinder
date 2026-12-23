@@ -761,3 +761,343 @@ fn slow_websocket_reader_overflow_drops_only_that_client() {
     let _ = sys::file::close(fast);
     server.shutdown();
 }
+
+struct LazyFanoutDesk {
+    ws_client: Option<u64>,
+    remaining: usize,
+    pushed: usize,
+    http_calls: usize,
+}
+
+impl rpc::Desk for LazyFanoutDesk {
+    fn submit_transport(&mut self, client: u64, scope: Scope, websocket: bool, body: &[u8]) -> rpc::Submitted {
+        if websocket {
+            self.ws_client = Some(client);
+            return rpc::Submitted::Now(vec![rpc::Chunk::Owned(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}".to_vec())]);
+        }
+        self.http_calls += 1;
+        let mut handler = Fixed { calls: 0 };
+        let mut out: Vec<u8> = Vec::new();
+        rpc::handle_body(&mut handler, scope, body, &mut out);
+        rpc::Submitted::Now(vec![rpc::Chunk::Owned(out)])
+    }
+
+    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> rpc::Submitted {
+        self.submit_transport(client, scope, false, body)
+    }
+
+    fn push(&mut self) -> Option<(u64, Vec<rpc::Chunk>)> {
+        let client = self.ws_client?;
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        self.pushed += 1;
+        Some((client, vec![rpc::Chunk::Owned(b"{\"jsonrpc\":\"2.0\",\"method\":\"eth_subscription\",\"params\":{\"subscription\":\"0x1\",\"result\":{}}}".to_vec())]))
+    }
+
+    fn work(&mut self) -> bool {
+        self.ws_client.is_some() && self.remaining > 0
+    }
+}
+
+#[test]
+fn http_request_is_answered_while_large_ws_push_fanout_is_in_progress() {
+    let mut server = Server::new(8);
+    let policy = Policy::public(http::DEFAULT_LIMITS);
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    let port = server.port(endpoint).unwrap();
+    let mut desk = LazyFanoutDesk { ws_client: None, remaining: 5000, pushed: 0, http_calls: 0 };
+
+    let ws = connect(port);
+    let http_client = connect(port);
+    ws_handshake(ws, b"/", None);
+    let sub = ws_mask_frame(rpc::ws::OPCODE_TEXT, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"logs\"]}");
+    assert!(sys::file::write(ws, sub.as_slice()).unwrap() == sub.len());
+
+    server.poll_desk(&mut desk, 50).unwrap();
+    server.poll_desk(&mut desk, 50).unwrap();
+    assert!(desk.ws_client.is_some());
+    assert!(desk.pushed > 0 && desk.pushed <= 256);
+    assert!(desk.remaining > 4500);
+
+    let mut req: Vec<u8> = Vec::new();
+    post(&mut req, b"eth_chainId", 77, None);
+    assert!(sys::file::write(http_client, req.as_slice()).unwrap() == req.len());
+
+    let mut scratch = [0u8; 4096];
+    let mut got_http = false;
+    let mut turns = 0;
+    while turns < 5 && !got_http {
+        server.poll_desk(&mut desk, 20).unwrap();
+        while let Ok(n) = sys::net::recv(ws, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+        }
+        if let Ok(n) = sys::net::recv(http_client, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n > 0 {
+                let parsed = http::parse_response(&scratch[0..n], &http::DEFAULT_LIMITS).unwrap().unwrap();
+                assert!(parsed.status == 200);
+                assert!(quantity_result(parsed.body.of(&scratch[0..n]), 77) == CHAIN_ID);
+                got_http = true;
+            }
+        }
+        turns += 1;
+    }
+    assert!(got_http);
+    assert!(desk.remaining > 4000);
+
+    let _ = sys::file::close(ws);
+    let _ = sys::file::close(http_client);
+    server.shutdown();
+}
+
+struct BigHttpDesk {
+    big_once: bool,
+}
+
+impl rpc::Desk for BigHttpDesk {
+    fn submit(&mut self, _client: u64, _scope: Scope, _body: &[u8]) -> rpc::Submitted {
+        if self.big_once {
+            self.big_once = false;
+            return rpc::Submitted::Now(vec![rpc::Chunk::Owned(vec![b' '; 2 * 1024 * 1024])]);
+        }
+        rpc::Submitted::Now(vec![rpc::Chunk::Owned(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x2105\"}".to_vec())])
+    }
+}
+
+#[test]
+fn http_client_pipelining_answers_beyond_patience_stays_connected() {
+    let mut server = Server::new(8);
+    let mut policy = Policy::public(http::DEFAULT_LIMITS);
+    policy.max_response_bytes = 8 * 1024 * 1024;
+    let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
+    server.set_patience(endpoint, 120);
+    let port = server.port(endpoint).unwrap();
+    let mut desk = BigHttpDesk { big_once: true };
+
+    let client = sys::net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
+    let _ = sys::net::setsockopt_i32(client, sys::numbers::SOL_SOCKET, sys::numbers::SO_RCVBUF, 4096);
+    sys::net::connect(client, &sys::net::sockaddr_in([127, 0, 0, 1], port)).unwrap();
+    let mut first: Vec<u8> = Vec::new();
+    post(&mut first, b"eth_chainId", 1, None);
+    assert!(sys::file::write(client, first.as_slice()).unwrap() == first.len());
+    let mut round = 0;
+    while round < 4 {
+        server.poll_desk(&mut desk, 10).unwrap();
+        round += 1;
+    }
+    assert!(server.connection_count() == 1);
+
+    let mut small: Vec<u8> = Vec::new();
+    post(&mut small, b"eth_chainId", 2, None);
+    let mut step = 0;
+    while step < 8 {
+        assert!(sys::file::write(client, small.as_slice()).unwrap() == small.len());
+        let until = sys::time::monotonic_nanos() + 35_000_000;
+        while sys::time::monotonic_nanos() < until {
+            server.poll_desk(&mut desk, 5).unwrap();
+        }
+        assert!(server.connection_count() == 1);
+        step += 1;
+    }
+
+    let _ = sys::file::close(client);
+    server.shutdown();
+}
+
+struct PingDesk {
+    subscribed: Vec<u64>,
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut start: usize = 0;
+    while start + needle.len() <= haystack.len() {
+        if &haystack[start..start + needle.len()] == needle {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+fn shift_left(buf: &mut Vec<u8>, count: usize) {
+    let mut rest: Vec<u8> = Vec::with_capacity(buf.len() - count);
+    rest.extend_from_slice(&buf[count..]);
+    *buf = rest;
+}
+
+impl rpc::Desk for PingDesk {
+    fn submit_transport(&mut self, client: u64, scope: Scope, websocket: bool, body: &[u8]) -> rpc::Submitted {
+        if websocket && has_bytes(body, b"eth_subscribe") {
+            self.subscribed.push(client);
+            return rpc::Submitted::Now(vec![rpc::Chunk::Owned(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xsub\"}".to_vec())]);
+        }
+        let mut handler = Fixed { calls: 0 };
+        let mut out: Vec<u8> = Vec::new();
+        rpc::handle_body(&mut handler, scope, body, &mut out);
+        rpc::Submitted::Now(vec![rpc::Chunk::Owned(out)])
+    }
+
+    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> rpc::Submitted {
+        self.submit_transport(client, scope, false, body)
+    }
+
+    fn has_subscriptions(&self, client: u64) -> bool {
+        let mut index: usize = 0;
+        while index < self.subscribed.len() {
+            if self.subscribed[index] == client {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn closed(&mut self, client: u64) {
+        let mut kept: Vec<u64> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.subscribed.len() {
+            if self.subscribed[index] != client {
+                kept.push(self.subscribed[index]);
+            }
+            index += 1;
+        }
+        self.subscribed = kept;
+    }
+}
+
+#[test]
+fn quiet_subscribed_ws_gets_pinged_and_unanswered_or_unsubscribed_closes() {
+    let mut server = Server::new(8);
+    let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(http::DEFAULT_LIMITS)).unwrap();
+    server.set_patience(endpoint, 200);
+    let port = server.port(endpoint).unwrap();
+    let mut desk = PingDesk { subscribed: Vec::new() };
+
+    let alive_sub = connect(port);
+    let dead_sub = connect(port);
+    let unsub = connect(port);
+    ws_handshake(alive_sub, b"/alive", None);
+    ws_handshake(dead_sub, b"/dead", None);
+    ws_handshake(unsub, b"/unsub", None);
+    let sub_req = ws_mask_frame(rpc::ws::OPCODE_TEXT, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"logs\"]}");
+    assert!(sys::file::write(alive_sub, sub_req.as_slice()).unwrap() == sub_req.len());
+    assert!(sys::file::write(dead_sub, sub_req.as_slice()).unwrap() == sub_req.len());
+
+    let mut rounds = 0;
+    while rounds < 6 {
+        server.poll_desk(&mut desk, 5).unwrap();
+        rounds += 1;
+    }
+    assert!(server.connection_count() == 3);
+    assert!(desk.subscribed.len() == 2);
+
+    let mut alive_buf: Vec<u8> = Vec::new();
+    let mut dead_buf: Vec<u8> = Vec::new();
+    let mut unsub_buf: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 4096];
+    for (fd, buf) in [(alive_sub, &mut alive_buf), (dead_sub, &mut dead_buf), (unsub, &mut unsub_buf)] {
+        while let Ok(n) = sys::net::recv(fd, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&scratch[0..n]);
+        }
+        let resp = http::parse_response(buf.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
+        assert!(resp.status == 101);
+        shift_left(buf, resp.total_len);
+    }
+    for buf in [&mut alive_buf, &mut dead_buf] {
+        if let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(buf.as_slice(), 4096, false) {
+            assert!(frame.opcode == rpc::ws::OPCODE_TEXT);
+            shift_left(buf, frame.total_len);
+        }
+    }
+
+    let mut alive_pings: usize = 0;
+    let mut dead_pings: usize = 0;
+    let mut unsub_pings: usize = 0;
+    let until = sys::time::monotonic_nanos() + 450_000_000;
+    while sys::time::monotonic_nanos() < until {
+        server.poll_desk(&mut desk, 5).unwrap();
+        while let Ok(n) = sys::net::recv(alive_sub, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+            alive_buf.extend_from_slice(&scratch[0..n]);
+        }
+        while let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(alive_buf.as_slice(), 4096, false) {
+            let mut payload: Vec<u8> = Vec::new();
+            payload.extend_from_slice(&alive_buf[frame.payload_start..frame.payload_end]);
+            shift_left(&mut alive_buf, frame.total_len);
+            if frame.opcode == rpc::ws::OPCODE_PING {
+                alive_pings += 1;
+                let pong = ws_mask_frame(rpc::ws::OPCODE_PONG, payload.as_slice());
+                assert!(sys::file::write(alive_sub, pong.as_slice()).unwrap() == pong.len());
+            }
+        }
+        while let Ok(n) = sys::net::recv(dead_sub, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+            dead_buf.extend_from_slice(&scratch[0..n]);
+        }
+        while let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(dead_buf.as_slice(), 4096, false) {
+            shift_left(&mut dead_buf, frame.total_len);
+            if frame.opcode == rpc::ws::OPCODE_PING {
+                dead_pings += 1;
+            }
+        }
+        while let Ok(n) = sys::net::recv(unsub, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+            unsub_buf.extend_from_slice(&scratch[0..n]);
+        }
+        while let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(unsub_buf.as_slice(), 4096, false) {
+            shift_left(&mut unsub_buf, frame.total_len);
+            if frame.opcode == rpc::ws::OPCODE_PING {
+                unsub_pings += 1;
+            }
+        }
+    }
+
+    assert!(alive_pings >= 2);
+    assert!(dead_pings == 1);
+    assert!(unsub_pings == 0);
+    assert!(server.connection_count() == 1);
+    assert!(desk.subscribed.len() == 1);
+
+    let call = ws_mask_frame(rpc::ws::OPCODE_TEXT, b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"eth_chainId\",\"params\":[]}");
+    assert!(sys::file::write(alive_sub, call.as_slice()).unwrap() == call.len());
+    let mut got_reply = false;
+    let mut tries = 0;
+    while tries < 10 && !got_reply {
+        server.poll_desk(&mut desk, 10).unwrap();
+        while let Ok(n) = sys::net::recv(alive_sub, &mut scratch, sys::numbers::MSG_DONTWAIT) {
+            if n == 0 {
+                break;
+            }
+            alive_buf.extend_from_slice(&scratch[0..n]);
+        }
+        if let rpc::ws::FrameStep::Frame(frame) = rpc::ws::parse_frame(alive_buf.as_slice(), 4096, false) {
+            if frame.opcode == rpc::ws::OPCODE_TEXT {
+                assert!(quantity_result(&alive_buf[frame.payload_start..frame.payload_end], 9) == CHAIN_ID);
+                got_reply = true;
+            }
+            shift_left(&mut alive_buf, frame.total_len);
+        }
+        tries += 1;
+    }
+    assert!(got_reply);
+
+    let _ = sys::file::close(alive_sub);
+    let _ = sys::file::close(dead_sub);
+    let _ = sys::file::close(unsub);
+    server.shutdown();
+}

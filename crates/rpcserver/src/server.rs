@@ -26,6 +26,8 @@ const SETTLED_NANOS: u64 = 200_000_000;
 const UNREAD_ANSWER_NANOS: u64 = 30_000_000_000;
 const UNFINISHED_SPARE_BYTES: usize = 16 * 1024 * 1024;
 const ACCEPT_REST_NANOS: u64 = 100_000_000;
+const MAX_PUSHES_PER_TURN: usize = 64;
+const PUSH_BUDGET_NANOS: u64 = 2_000_000;
 
 struct Endpoint {
     fd: i32,
@@ -42,6 +44,9 @@ struct Slot {
     failed: bool,
     stage: Stage,
     served: u64,
+    drained: u64,
+    client_frames: u64,
+    ping_sent: bool,
     since_nanos: u64,
     moved: u64,
 }
@@ -80,9 +85,41 @@ impl Slot {
 
     fn overdue(&mut self, now: u64, allowance: u64) -> bool {
         let stage = self.stage_now();
-        if stage != self.stage || (stage != Stage::Sending && self.connection.served() != self.served) {
+        if !self.connection.is_websocket() {
+            if stage != self.stage || self.connection.served() != self.served {
+                self.stage = stage;
+                self.served = self.connection.served();
+                self.since_nanos = now;
+                self.moved = 0;
+                return false;
+            }
+            return allowance > 0 && stage != Stage::Working && self.slowness(now) >= allowance;
+        }
+        let frames = self.connection.client_frames();
+        let drained = self.connection.drained();
+        let served = self.connection.served();
+        if frames != self.client_frames {
+            self.client_frames = frames;
+            self.served = served;
+            self.drained = drained;
             self.stage = stage;
-            self.served = self.connection.served();
+            self.since_nanos = now;
+            self.moved = 0;
+            self.ping_sent = false;
+            return false;
+        }
+        if self.ping_sent {
+            return allowance > 0 && stage != Stage::Working && self.slowness(now) >= allowance;
+        }
+        let progressed = if stage == Stage::Sending {
+            stage != self.stage || drained != self.drained
+        } else {
+            stage != self.stage || drained != self.drained || served != self.served
+        };
+        if progressed {
+            self.stage = stage;
+            self.served = served;
+            self.drained = drained;
             self.since_nanos = now;
             self.moved = 0;
             return false;
@@ -245,6 +282,9 @@ impl Server {
                 failed: false,
                 stage: Stage::Idle,
                 served: 0,
+                drained: 0,
+                client_frames: 0,
+                ping_sent: false,
                 since_nanos: now_mono(),
                 moved: 0,
             });
@@ -344,7 +384,7 @@ impl Server {
         }
     }
 
-    fn evict(&mut self) {
+    fn evict<D: Desk>(&mut self, desk: &D) {
         let now = now_mono();
         let mut held: usize = 0;
         let mut index: usize = 0;
@@ -352,6 +392,17 @@ impl Server {
             let patience = self.endpoints[self.slots[index].endpoint].patience_nanos;
             if self.slots[index].overdue(now, patience) {
                 self.slots[index].failed = true;
+            } else if patience > 0
+                && !self.slots[index].failed
+                && self.slots[index].connection.is_websocket()
+                && !self.slots[index].ping_sent
+                && self.slots[index].stage == Stage::Idle
+                && self.slots[index].slowness(now) >= patience / 2
+                && desk.has_subscriptions(self.slots[index].connection.client())
+            {
+                self.slots[index].connection.ping_ws();
+                self.slots[index].ping_sent = true;
+                self.write_ready(index);
             }
             if !self.slots[index].failed {
                 held += self.slots[index].connection.held_bytes();
@@ -407,7 +458,7 @@ impl Server {
         self.poll_desk(&mut Direct { handler }, timeout_millis)
     }
 
-    fn settle<D: Desk>(&mut self, desk: &mut D) {
+    fn settle<D: Desk>(&mut self, desk: &mut D) -> bool {
         let now = now_seconds();
         loop {
             let (client, body) = match desk.settle() {
@@ -426,10 +477,27 @@ impl Server {
             self.flush(desk, index, now);
         }
         loop {
+            let client = match desk.drop_slow_client() {
+                Some(client) => client,
+                None => break,
+            };
+            let mut index: usize = 0;
+            while index < self.slots.len() && self.slots[index].connection.client() != client {
+                index += 1;
+            }
+            if index < self.slots.len() && !self.slots[index].failed {
+                self.slots[index].failed = true;
+                desk.slow_reader_dropped(client);
+            }
+        }
+        let started = now_mono();
+        let mut pushed: usize = 0;
+        while pushed < MAX_PUSHES_PER_TURN && now_mono().saturating_sub(started) < PUSH_BUDGET_NANOS {
             let (client, body) = match desk.push() {
                 Some(pushed) => pushed,
-                None => return,
+                None => return false,
             };
+            pushed += 1;
             let mut index: usize = 0;
             while index < self.slots.len() && self.slots[index].connection.client() != client {
                 index += 1;
@@ -451,6 +519,7 @@ impl Server {
                 self.write_ready(index);
             }
         }
+        true
     }
 
     fn sweep<D: Desk>(&mut self, desk: &mut D, entries: &[u64], endpoint_count: usize, slot_count: usize) {
@@ -503,7 +572,9 @@ impl Server {
             Some(fd) => entries.push(os::poll_entry(fd, os::POLLIN)),
             None => {}
         }
-        let ready = match os::poll(entries.as_mut_slice(), timeout_millis) {
+        let pending_work = desk.work();
+        let wait = if pending_work { 0 } else { timeout_millis };
+        let ready = match os::poll(entries.as_mut_slice(), wait) {
             Ok(ready) => ready,
             Err(errno) => {
                 if errno.0 == EINTR {
@@ -518,9 +589,11 @@ impl Server {
         let mut worked = false;
         while desk.work() {
             worked = true;
-            self.settle(desk);
+            if self.settle(desk) {
+                break;
+            }
         }
-        self.evict();
+        self.evict(desk);
         self.reap(desk);
         if ready == 0 && !worked {
             return Ok(0);

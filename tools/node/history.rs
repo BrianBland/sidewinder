@@ -82,25 +82,35 @@ impl Entry {
         rpc::write_header(out, &header, &self.hash, self.timestamp_millis);
     }
 
-    pub fn matching_logs(&self, filter: &rpc::LogFilter, probe: &rpc::BloomProbe, removed: bool) -> Vec<Vec<u8>> {
+    pub fn bloom_may_match(&self, probe: &rpc::BloomProbe) -> bool {
         let header = self.header();
-        if !probe.may_match(&header.logs_bloom) {
-            return Vec::new();
-        }
-        let mut rendered: Vec<Vec<u8>> = Vec::new();
-        let mut log_index: u64 = 0;
-        for (index, receipt) in self.receipts.iter().enumerate() {
-            let placement = self.placement(&header, index);
-            for log in receipt.logs.iter() {
-                if rpc::log_matches_filter(log, filter) {
-                    let mut out = Writer::new();
-                    rpc::write_log_with_removed(&mut out, log, &placement, &self.tx_hashes[index], log_index, removed);
-                    rendered.push(out.into_bytes());
-                }
-                log_index += 1;
+        probe.may_match(&header.logs_bloom)
+    }
+
+    pub fn total_logs(&self) -> usize {
+        self.receipts.iter().map(|receipt| receipt.logs.len()).sum()
+    }
+
+    pub fn log_locations(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(self.total_logs());
+        for (tx_index, receipt) in self.receipts.iter().enumerate() {
+            for log_in_tx in 0..receipt.logs.len() {
+                out.push((tx_index as u32, log_in_tx as u32));
             }
         }
-        rendered
+        out
+    }
+
+    pub fn log_matches_at(&self, tx_index: usize, log_in_tx: usize, filter: &rpc::LogFilter) -> bool {
+        rpc::log_matches_filter(&self.receipts[tx_index].logs[log_in_tx], filter)
+    }
+
+    pub fn render_log_at(&self, tx_index: usize, log_in_tx: usize, log_index: u64, removed: bool) -> Vec<u8> {
+        let header = self.header();
+        let placement = self.placement(&header, tx_index);
+        let mut out = Writer::new();
+        rpc::write_log_with_removed(&mut out, &self.receipts[tx_index].logs[log_in_tx], &placement, &self.tx_hashes[tx_index], log_index, removed);
+        out.into_bytes()
     }
 
     pub fn write_matching_logs(
@@ -264,6 +274,7 @@ pub struct History {
     held: usize,
 }
 
+#[derive(Debug)]
 pub struct Refusal {
     pub code: i32,
     pub message: String,

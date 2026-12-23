@@ -36,8 +36,8 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `eth_getLogs` | history, at most 10,000 blocks and 10,000 logs a query. Header blooms skip blocks |
 | `eth_feeHistory` | history, at most 1,024 blocks |
 | `eth_sendRawTransaction` | forwarded to the sequencer, whose answer or error is returned. There is no local pool |
-| `eth_subscribe` `eth_unsubscribe` | live pushes over WebSocket (`newHeads`, `logs` with address and topic filters). Reorgs push the new branch headers and removed logs with `"removed": true` |
-| `eth_newFilter` `eth_newBlockFilter` `eth_getFilterChanges` `eth_getFilterLogs` `eth_uninstallFilter` | bounded in-memory filters (1,024 at most), forgotten after 5 minutes without a poll |
+| `eth_subscribe` `eth_unsubscribe` | live pushes over WebSocket (`newHeads`, `logs` with address and topic filters; at most 32 per connection and 1,024 in total). Reorgs push the new branch headers and removed logs with `"removed": true` |
+| `eth_newFilter` `eth_newBlockFilter` `eth_getFilterChanges` `eth_getFilterLogs` `eth_uninstallFilter` | bounded in-memory filters (1,024 at most), forgotten after 5 minutes without a poll. Events are kept in a 4,096-event / 128 MiB ring only while at least one filter exists; a filter overtaken by the ring is removed and `eth_getFilterChanges` returns `-32000` `filter not found`. A size refusal does not advance the filter cursor |
 
 Not served: `eth_getProof` (the trie belongs to the block thread and a proof would have to stop it), `debug_*`, `trace_*`.
 
@@ -81,8 +81,9 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - Supports text and binary frames, fragmentation, interleaved ping/pong, close handshake, client masking and UTF-8 validation; protocol violations close with RFC 6455 codes (`1002`, `1007`, `1009`). Existing body, batch, response, idle and connection limits apply to messages and batches.
 - `--rpc-cors` controls browser `Origin` headers on upgrade: requests without an `Origin` header are accepted, `*` allows any origin, a configured origin requires an exact match, and with no `--rpc-cors` a foreign `Origin` is refused with 403.
 - The private SHA-1 routine in `crates/rpc/src/ws.rs` exists solely to compute the RFC 6455 `Sec-WebSocket-Accept` header and must not be used for security.
-- The block thread does no per-subscriber work: it sends one block update to the updater, which shares one `Arc` entry with filters and the I/O thread. Without `--rpc-listen` there is no cost.
-- Each WebSocket connection has a bounded outbound push queue (4 MiB). When a slow reader overflows it, that connection is closed without affecting other clients or the block thread and `sidewinder_rpc_ws_slow_drops_total` is incremented. Active subscriptions are exposed in `sidewinder_rpc_ws_subscriptions`.
+- The block thread does no per-subscriber work: it sends one block update to the updater, which shares one `Arc` entry with filters and the I/O thread. Without `--rpc-listen` there is no cost. Subscriptions are delivered lazily (at most 32 per connection, 1,024 total), rendering each header and matching log at most once per event as shared `Arc` bytes and bounding push work per poll turn so other connections stay responsive.
+- Each WebSocket connection has a bounded outbound push queue (4 MiB), and the subscription event queue is bounded to 4,096 events / 128 MiB. When a slow reader overflows its queue, or when the subscription feed overflows, affected connections are closed without silent gaps and counted in `sidewinder_rpc_ws_slow_drops_total`. Active subscriptions are exposed in `sidewinder_rpc_ws_subscriptions`.
+- Idle timeout: a WebSocket with at least one subscription receives a server Ping after half of `--rpc-idle-timeout`; a Pong or any client frame resets the timer, and without an answer the connection closes at the full timeout. A WebSocket without subscriptions times out without a Ping.
 
 ## Clients
 - 256 connections. At the limit a new one replaces the client that has been silent longest, or is closed if none has been silent for 200 ms. A client that does not read its answer counts as silent after 30 s.
