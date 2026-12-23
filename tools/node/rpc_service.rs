@@ -11,9 +11,11 @@ use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, 
 use json::Writer;
 use keyed::HashMap;
 use node::ExecHeader;
-use rpc::{BlockTag, Call, Chunk, Desk, Reply, Request, Scope, Submitted, SubscriptionKind};
+use rootd::Lookout;
+use rpc::{BlockTag, Call, Chunk, Desk, ProofKey, Reply, Request, Scope, Submitted, SubscriptionKind};
 use u256::U256;
 
+use crate::berth::{Berth, Berths};
 use crate::history::{self, Entry, Found, History, Marks, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
@@ -38,6 +40,9 @@ const WORKER_CODE_CACHE_BYTES: usize = 64 << 20;
 const HASHES_KEPT: usize = 1100;
 const HASHES_SEEN: u64 = 256;
 const FRESH_VIEWS: usize = 8;
+const PROOF_PATIENCE: Duration = Duration::from_secs(2);
+const PROOF_RESTS: u32 = 200;
+const PROOF_PAUSE: Duration = Duration::from_micros(300);
 const UPDATER_NICE: i32 = 5;
 const SERVING_NICE: i32 = 10;
 const LONGEST_WAIT: Duration = Duration::from_millis(5);
@@ -559,12 +564,14 @@ struct Published {
 struct Shared {
     chain: &'static chainspec::ChainConfig,
     reader: TailReader,
+    lookout: Lookout,
     published: RwLock<Arc<Published>>,
     history: RwLock<History>,
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
     block_running: AtomicBool,
+    berths: Berths,
 }
 
 impl Shared {
@@ -675,11 +682,19 @@ struct Worker {
     shared: Arc<Shared>,
     codes: node::CodeCache,
     turn_ends: Option<Instant>,
+    berth: Berth,
 }
 
 impl Worker {
     fn new(shared: Arc<Shared>) -> Worker {
-        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None }
+        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None, berth: Berth::new() }
+    }
+
+    fn rest(&self, left: &Cell<u32>) {
+        while left.get() > 0 && self.shared.block_running.load(Ordering::Relaxed) {
+            left.set(left.get() - 1);
+            std::thread::sleep(GLANCE);
+        }
     }
 
     fn give_way(&mut self) {
@@ -791,6 +806,23 @@ impl Worker {
         Ok(self.shared.account(view, address)?)
     }
 
+    fn prove(&mut self, view: &Published, address: &Address, keys: &[ProofKey], tag: BlockTag) -> Result<Answer, Trouble> {
+        self.state_at(view, tag)?;
+        let Some(head) = view.header.as_ref() else { return Ok(refuse(SERVER_ERROR, "the head block is not loaded yet")?) };
+        let slots: Vec<[u8; 32]> = keys.iter().map(|key| key.slot).collect();
+        self.shared.berths.look();
+        self.berth.shift(&self.shared.berths);
+        let shared = &self.shared;
+        let rests = Cell::new(PROOF_RESTS);
+        let proof = shared.reader.prove(&view.state, &shared.lookout, &head.state_root, address, slots.as_slice(), &|| shared.checkpoint(), &|| self.rest(&rests))?;
+        let (balance, nonce, code_hash, storage_hash) = proof.account.map_or(([0; 32], 0, [0; 32], [0; 32]), |account| (account.balance.to_be_bytes(), account.nonce, account.code_hash, account.storage_root));
+        let facts = rpc::ProofFacts { address: *address, nodes: proof.nodes.as_slice(), balance, nonce, code_hash, storage_hash };
+        let slots: Vec<rpc::SlotFacts> = keys.iter().zip(proof.slots.iter()).map(|(key, slot)| rpc::SlotFacts { key: *key, value: slot.value.to_be_bytes(), nodes: slot.nodes.as_slice() }).collect();
+        let mut out = Writer::new();
+        rpc::write_proof(&mut out, &facts, slots.as_slice());
+        Ok(Answer::Json(out.into_bytes()))
+    }
+
     fn forward(&self, raw: &[u8], deadline: Instant) -> Result<Answer, Trouble> {
         let Some(sequencer) = self.shared.sequencer.as_ref() else { return Ok(refuse(SERVER_ERROR, "no sequencer is configured")?) };
         match types::decode(raw) {
@@ -800,12 +832,16 @@ impl Worker {
     }
 
     fn answer(&mut self, request: &Request, deadline: Instant) -> Answer {
-        for _ in 0..FRESH_VIEWS {
+        let began = Instant::now();
+        let mut stale = 0;
+        while stale < FRESH_VIEWS {
             let view = self.shared.published();
             match self.attempt(&view, request, deadline) {
                 Ok(answer) => return answer,
                 Err(Trouble::Refusal(refusal)) => return Answer::Refused(refusal),
-                Err(Trouble::Fault(Fault::Stale)) => continue,
+                Err(Trouble::Fault(Fault::Stale)) => stale += 1,
+                Err(Trouble::Fault(Fault::Moved)) if began.elapsed() < PROOF_PATIENCE => std::thread::sleep(PROOF_PAUSE),
+                Err(Trouble::Fault(Fault::Moved)) => break,
                 Err(Trouble::Fault(Fault::Failed)) => return Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state read failed" }),
             }
         }
@@ -855,6 +891,7 @@ impl Worker {
                 self.state_at(view, *tag)?;
                 Answer::Data(self.shared.slot(view, address, slot)?.to_be_bytes().to_vec())
             }
+            Request::Proof { address, keys, tag } => self.prove(view, address, keys.as_slice(), *tag)?,
             Request::Call { request, tag } => self.simulate(view, request, *tag, false)?,
             Request::EstimateGas { request, tag } => self.simulate(view, request, *tag, true)?,
             Request::SendRawTransaction(raw) => self.forward(raw.as_slice(), deadline)?,
@@ -1520,6 +1557,7 @@ impl Updater {
                 }
                 Update::Checkpoint(coil::CheckpointEvent::Finished { lsn }) => {
                     self.tail.settle(lsn);
+                    self.shared.lookout.refresh();
                     self.change(|_| {});
                 }
                 Update::Shutdown => return,
@@ -1544,7 +1582,7 @@ fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandl
 }
 
 impl RpcService {
-    pub fn start(store: &mut coil::Store, chain: &'static chainspec::ChainConfig, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
+    pub fn start(store: &mut coil::Store, lookout: Lookout, chain: &'static chainspec::ChainConfig, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
         let sequencer = if config.sequencer_url.is_empty() { None } else { Some(Sequencer::parse(config.sequencer_url.as_str())?) };
         store.checkpoint().map_err(|error| format!("rpc checkpoint {:?}", error))?;
         let (snapshot, checkpoint) = store.snapshot().map_err(|error| format!("rpc snapshot {:?}", error))?;
@@ -1569,12 +1607,14 @@ impl RpcService {
         let shared = Arc::new(Shared {
             chain,
             reader: TailReader::new(snapshot),
+            lookout,
             published: RwLock::new(Arc::new(published)),
             history: RwLock::new(history),
             filters: Mutex::new(FilterStore::new()),
             sequencer,
             most_bytes: config.max_response_bytes,
             block_running: AtomicBool::new(false),
+            berths: Berths::beside_this_thread(),
         });
 
         let mut server = rpcserver::Server::new(config.max_connections);
@@ -1636,11 +1676,13 @@ impl RpcService {
             clients_to_drop: VecDeque::new(),
             max_batch_calls: config.max_batch_calls.max(1),
         };
-        let io_stopping = Arc::clone(&stopping);
+        let (io_shared, io_stopping) = (Arc::clone(&shared), Arc::clone(&stopping));
         threads.push(spawn(String::from("rpc-io"), move || {
             let _ = sysraw::thread::set_nice(0, SERVING_NICE);
             crate::halt::survive(Box::new(move |reason| failing.give_up(reason)));
+            let mut berth = Berth::new();
             while !io_stopping.load(Ordering::Acquire) {
+                berth.shift(&io_shared.berths);
                 let _ = server.poll_desk(&mut desk, 200);
             }
             server.shutdown();

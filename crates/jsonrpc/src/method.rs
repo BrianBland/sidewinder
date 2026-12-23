@@ -18,6 +18,7 @@ pub enum Method {
     EthGetTransactionCount,
     EthGetCode,
     EthGetStorageAt,
+    EthGetProof,
     EthCall,
     EthEstimateGas,
     EthGetTransactionReceipt,
@@ -50,7 +51,7 @@ pub enum Method {
     EngineNewPayloadV4,
 }
 
-pub const METHODS: [Method; 40] = [
+pub const METHODS: [Method; 41] = [
     Method::Web3ClientVersion,
     Method::EthChainId,
     Method::EthBlockNumber,
@@ -61,6 +62,7 @@ pub const METHODS: [Method; 40] = [
     Method::EthGetTransactionCount,
     Method::EthGetCode,
     Method::EthGetStorageAt,
+    Method::EthGetProof,
     Method::EthCall,
     Method::EthEstimateGas,
     Method::EthGetTransactionReceipt,
@@ -120,6 +122,7 @@ impl Method {
             Method::EthGetTransactionCount => b"eth_getTransactionCount",
             Method::EthGetCode => b"eth_getCode",
             Method::EthGetStorageAt => b"eth_getStorageAt",
+            Method::EthGetProof => b"eth_getProof",
             Method::EthCall => b"eth_call",
             Method::EthEstimateGas => b"eth_estimateGas",
             Method::EthGetTransactionReceipt => b"eth_getTransactionReceipt",
@@ -165,6 +168,7 @@ impl Method {
             Method::EthGetTransactionCount => Namespace::Eth,
             Method::EthGetCode => Namespace::Eth,
             Method::EthGetStorageAt => Namespace::Eth,
+            Method::EthGetProof => Namespace::Eth,
             Method::EthCall => Namespace::Eth,
             Method::EthEstimateGas => Namespace::Eth,
             Method::EthGetTransactionReceipt => Namespace::Eth,

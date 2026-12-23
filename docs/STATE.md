@@ -67,7 +67,7 @@ Details: [NET.md](NET.md).
 ## Does not work yet
 
 ### The node
-- JSON-RPC has no `eth_getProof` and no historical state. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
+- JSON-RPC has no historical state, so also no `eth_getProof` for older blocks. Blocks, logs and receipts are kept in memory from the block the node started at, and are gone after a restart.
 - Sync from genesis has not reached the tip of either network. From genesis Base Sepolia has crossed the Canyon and Ecotone transitions (blocks 2,106,456 and 6,383,256), not yet Fjord (block 10,615,056). Base mainnet has not reached Canyon.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.

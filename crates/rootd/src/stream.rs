@@ -542,7 +542,7 @@ impl RootState {
                 return Err(Error::Corrupt);
             }
             if count as u64 != after.count {
-                self.storage.put(key, TrieState { depth: after.depth, id: after.id, count: count as u64 });
+                self.storage.put(key, TrieState { depth: after.depth, id: after.id, count: count as u64 }, self.place(after.id));
             }
         }
         Ok(root)

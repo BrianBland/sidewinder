@@ -1,3 +1,4 @@
+use crate::eth::ProofKey;
 use json::Writer;
 use types::{Header, Transaction, TxType};
 use u256::U256;
@@ -177,6 +178,64 @@ pub fn write_quantity_word(writer: &mut Writer, word: &[u8; 32]) {
     }
     quoted[count] = b'"';
     writer.raw(&quoted[0..count + 1]);
+}
+
+pub struct SlotFacts<'a> {
+    pub key: ProofKey,
+    pub value: [u8; 32],
+    pub nodes: &'a [Vec<u8>],
+}
+
+pub struct ProofFacts<'a> {
+    pub address: [u8; 20],
+    pub nodes: &'a [Vec<u8>],
+    pub balance: [u8; 32],
+    pub nonce: u64,
+    pub code_hash: [u8; 32],
+    pub storage_hash: [u8; 32],
+}
+
+fn write_nodes(writer: &mut Writer, nodes: &[Vec<u8>]) {
+    writer.begin_array();
+    let mut index: usize = 0;
+    while index < nodes.len() {
+        writer.hex_bytes(nodes[index].as_slice());
+        index += 1;
+    }
+    writer.end_array();
+}
+
+pub fn write_proof(writer: &mut Writer, facts: &ProofFacts, slots: &[SlotFacts]) {
+    writer.begin_object();
+    field_hex(writer, b"address", facts.address.as_slice());
+    writer.key(b"accountProof");
+    write_nodes(writer, facts.nodes);
+    writer.key(b"balance");
+    write_quantity_word(writer, &facts.balance);
+    field_hex(writer, b"codeHash", facts.code_hash.as_slice());
+    field_u64(writer, b"nonce", facts.nonce);
+    field_hex(writer, b"storageHash", facts.storage_hash.as_slice());
+    writer.key(b"storageProof");
+    writer.begin_array();
+    let mut index: usize = 0;
+    while index < slots.len() {
+        let slot = &slots[index];
+        writer.begin_object();
+        writer.key(b"key");
+        if slot.key.full {
+            writer.hex_bytes(slot.key.slot.as_slice());
+        } else {
+            write_quantity_word(writer, &slot.key.slot);
+        }
+        writer.key(b"value");
+        write_quantity_word(writer, &slot.value);
+        writer.key(b"proof");
+        write_nodes(writer, slot.nodes);
+        writer.end_object();
+        index += 1;
+    }
+    writer.end_array();
+    writer.end_object();
 }
 
 fn quantity_u256(writer: &mut Writer, value: U256) {

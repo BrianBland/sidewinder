@@ -1,12 +1,17 @@
 use crate::codec::{checksum, get_u64, put_u64, wide_sum};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use sysraw::{HugeArena, PageBacking};
 
 pub const MAX_DEPTH: usize = 8;
 pub const REF_SIZE: usize = 32;
 pub const TAG_EMPTY: u8 = 0;
 pub const TAG_HASH: u8 = 32;
+pub const FANOUT: usize = 16;
+pub const FANOUT_BYTES: usize = FANOUT * REF_SIZE;
+const PLACE_ALIGN: usize = 64;
 const SNAPSHOT_MAGIC: u64 = 0x3154_4e4f_5246_4f43;
 const SNAPSHOT_HEADER: usize = 48;
 const CHUNK: usize = 1 << 20;
@@ -63,8 +68,59 @@ impl<'a> TrieRead<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub depth: usize,
+    base: usize,
+}
+
+impl Place {
+    pub fn pack(&self) -> u64 {
+        (self.base | self.depth) as u64
+    }
+
+    pub fn unpack(packed: u64) -> Option<Place> {
+        let depth = packed as usize % PLACE_ALIGN;
+        if depth == 0 || depth > MAX_DEPTH {
+            return None;
+        }
+        Some(Place { depth, base: packed as usize - depth })
+    }
+}
+
+pub struct Window {
+    arena: Arc<HugeArena>,
+}
+
+impl Window {
+    fn copy(&self, at: usize, out: &mut [u8]) {
+        let words = unsafe { self.arena.words() };
+        let mut index = 0usize;
+        while index * 8 < out.len() {
+            let word = words[at / 8 + index].load(Ordering::Relaxed).to_le_bytes();
+            out[index * 8..index * 8 + 8].copy_from_slice(word.as_slice());
+            index += 1;
+        }
+    }
+
+    pub fn children(&self, place: &Place, depth: usize, index: usize, tags: &mut [u8; FANOUT], refs: &mut [u8; FANOUT_BYTES]) {
+        let shape = layout(place.depth, place.base);
+        self.copy(shape.tags[depth + 1] + index * FANOUT, tags.as_mut_slice());
+        self.copy(shape.refs[depth + 1] + index * FANOUT_BYTES, refs.as_mut_slice());
+    }
+
+    pub fn top(&self, place: &Place) -> (u8, [u8; REF_SIZE]) {
+        let shape = layout(place.depth, place.base);
+        let mut tag = [0u8; 8];
+        let mut reference = [0u8; REF_SIZE];
+        self.copy(shape.tags[0], tag.as_mut_slice());
+        self.copy(shape.refs[0], reference.as_mut_slice());
+        (tag[0], reference)
+    }
+}
+
 pub struct Frontier {
-    arena: HugeArena,
+    arena: Arc<HugeArena>,
     used: usize,
     tries: Vec<Layout>,
     touched: Vec<u64>,
@@ -107,7 +163,7 @@ fn layout(depth: usize, base: usize) -> Layout {
 
 impl Frontier {
     pub fn new(capacity: usize, backing: PageBacking) -> Result<Frontier, Error> {
-        let arena = io(HugeArena::starting_at(capacity, backing))?;
+        let arena = Arc::new(io(HugeArena::starting_at(capacity, backing))?);
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
         Ok(Frontier { arena, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0 })
@@ -155,8 +211,25 @@ impl Frontier {
         unsafe { self.arena.as_slice() }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        unsafe { self.arena.as_mut_slice() }
+    fn unshared(&mut self) -> Result<&mut [u8], Error> {
+        match Arc::get_mut(&mut self.arena) {
+            Some(arena) => Ok(unsafe { arena.as_mut_slice() }),
+            None => Err(Error::Lent),
+        }
+    }
+
+    pub fn window(&self) -> Window {
+        Window { arena: Arc::clone(&self.arena) }
+    }
+
+    pub fn place(&self, trie: u32) -> Place {
+        let shape = &self.tries[trie as usize];
+        Place { depth: shape.depth, base: shape.base }
+    }
+
+    fn write_word(&mut self, at: usize, value: u64) {
+        let words = unsafe { self.arena.words() };
+        words[at / 8].store(value, Ordering::Relaxed);
     }
 
     pub fn tag(&self, trie: u32, depth: usize, index: usize) -> u8 {
@@ -194,10 +267,17 @@ impl Frontier {
         let shape = self.tries[trie as usize];
         let len = if tag as usize > REF_SIZE { REF_SIZE } else { tag as usize };
         let at = shape.refs[depth] + index * REF_SIZE;
-        let bytes = self.bytes_mut();
-        bytes[at..at + len].copy_from_slice(&reference[0..len]);
-        bytes[at + len..at + REF_SIZE].fill(0);
-        bytes[shape.tags[depth] + index] = tag;
+        let mut padded = [0u8; REF_SIZE];
+        padded[0..len].copy_from_slice(&reference[0..len]);
+        let mut word = 0usize;
+        while word < REF_SIZE / 8 {
+            self.write_word(at + word * 8, get_u64(padded.as_slice(), word * 8));
+            word += 1;
+        }
+        let tag_at = shape.tags[depth] + index;
+        let shift = (tag_at % 8 * 8) as u32;
+        let others = get_u64(self.bytes(), tag_at / 8 * 8) & !(0xffu64 << shift);
+        self.write_word(tag_at, others | (tag as u64) << shift);
         self.touch(at, REF_SIZE);
         self.touch(shape.tags[depth] + index, 1);
     }
@@ -213,7 +293,7 @@ impl Frontier {
             if word & bit != 0 {
                 return;
             }
-            put_u64(self.bytes_mut(), at, word | bit);
+            self.write_word(at, word | bit);
             self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
             if level == 0 {
                 return;
@@ -285,7 +365,7 @@ impl Frontier {
         while index < nodes.len() {
             let at = base + (nodes[index] / 64) * 8;
             let word = get_u64(self.bytes(), at) & !(1u64 << (nodes[index] % 64) as u32);
-            put_u64(self.bytes_mut(), at, word);
+            self.write_word(at, word);
             self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
             index += 1;
         }
@@ -295,7 +375,11 @@ impl Frontier {
         let shape = self.tries[trie as usize];
         let words = ((1usize << (4 * depth)) + 63) / 64;
         let at = shape.dirty[depth];
-        self.bytes_mut()[at..at + words * 8].fill(0);
+        let mut word = 0usize;
+        while word < words {
+            self.write_word(at + word * 8, 0);
+            word += 1;
+        }
         self.touch(at, words * 8);
     }
 
@@ -471,7 +555,7 @@ impl Frontier {
         let per = lane_span(end);
         let mut sums: Vec<u64> = Vec::new();
         sums.resize(end / PAGE, 0u64);
-        let bytes = &mut frontier.bytes_mut()[0..end];
+        let bytes = &mut frontier.unshared()?[0..end];
         let lanes: Vec<Result<u64, Error>> = std::thread::scope(|scope| {
             let handles: Vec<_> = bytes
                 .chunks_mut(per)
@@ -623,7 +707,7 @@ impl Frontier {
         }
         let payload_at = head.len() as u64;
         let per = lane_span(used);
-        let bytes = &mut frontier.bytes_mut()[0..used];
+        let bytes = &mut frontier.unshared()?[0..used];
         let lanes: Vec<Result<Vec<u64>, Error>> = std::thread::scope(|scope| {
             let handles: Vec<_> = bytes
                 .chunks_mut(per)

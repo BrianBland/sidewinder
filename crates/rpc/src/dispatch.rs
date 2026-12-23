@@ -17,6 +17,7 @@ use crate::eth::BlockTag;
 use crate::eth::CallRequest;
 use crate::eth::FeeHistoryRequest;
 use crate::eth::LogFilter;
+use crate::eth::ProofKey;
 use crate::eth::SubscriptionKind;
 
 pub const MAX_BATCH_CALLS: usize = 1024;
@@ -44,6 +45,7 @@ pub enum Request<'a> {
     TransactionCount { address: [u8; 20], tag: BlockTag },
     Code { address: [u8; 20], tag: BlockTag },
     StorageAt { address: [u8; 20], slot: [u8; 32], tag: BlockTag },
+    Proof { address: [u8; 20], keys: Vec<ProofKey>, tag: BlockTag },
     Call { request: CallRequest, tag: BlockTag },
     EstimateGas { request: CallRequest, tag: BlockTag },
     TransactionReceipt([u8; 32]),
@@ -186,6 +188,10 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
             let (address, slot, tag) = eth::storage_at(call)?;
             Ok(Request::StorageAt { address, slot, tag })
         }
+        Method::EthGetProof => {
+            let (address, keys, tag) = eth::proof_at(call)?;
+            Ok(Request::Proof { address, keys, tag })
+        }
         Method::EthCall => {
             let (request, tag) = eth::call_at(call)?;
             Ok(Request::Call { request, tag })
@@ -309,6 +315,7 @@ fn detached(request: Request) -> Request<'static> {
         Request::TransactionCount { address, tag } => Request::TransactionCount { address, tag },
         Request::Code { address, tag } => Request::Code { address, tag },
         Request::StorageAt { address, slot, tag } => Request::StorageAt { address, slot, tag },
+        Request::Proof { address, keys, tag } => Request::Proof { address, keys, tag },
         Request::Call { request, tag } => Request::Call { request, tag },
         Request::EstimateGas { request, tag } => Request::EstimateGas { request, tag },
         Request::TransactionReceipt(hash) => Request::TransactionReceipt(hash),

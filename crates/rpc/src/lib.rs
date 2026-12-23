@@ -11,6 +11,10 @@ mod eth_tests;
 #[cfg(test)]
 mod eth_vectors;
 #[cfg(test)]
+mod proof_tests;
+#[cfg(test)]
+mod proof_vectors;
+#[cfg(test)]
 mod vectors;
 #[cfg(test)]
 mod ws_tests;
@@ -55,6 +59,8 @@ pub use eth::SubscriptionKind;
 pub use eth::MAX_FEE_HISTORY_PERCENTILES;
 pub use eth::MAX_FILTER_ADDRESSES;
 pub use eth::MAX_FILTER_TOPICS;
+pub use eth::MAX_PROOF_KEYS;
+pub use eth::ProofKey;
 pub use eth::PERCENTILE_SCALE;
 pub use render::block_size;
 pub use render::create_address;
@@ -66,6 +72,7 @@ pub use render::write_header;
 pub use render::write_header_fields;
 pub use render::write_log;
 pub use render::write_log_with_removed;
+pub use render::write_proof;
 pub use render::write_quantity_word;
 pub use render::write_receipt;
 pub use render::write_transaction;
@@ -73,4 +80,6 @@ pub use render::Body;
 pub use render::DepositFacts;
 pub use render::OpReceiptFacts;
 pub use render::Placement;
+pub use render::ProofFacts;
+pub use render::SlotFacts;
 pub use render::ReceiptFacts;

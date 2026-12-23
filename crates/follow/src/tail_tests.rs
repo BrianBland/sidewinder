@@ -5,6 +5,7 @@ use std::sync::{mpsc, Arc, RwLock};
 
 use coil::io::path;
 use coil::{BlockInfo, ChangeSet, CheckpointEvent, Store};
+use rootd::{Lookout, RootState};
 use evm::{AccountDiff, AccountInfo, Address, Bytecode, StateDiff, B256, KECCAK_EMPTY};
 use sys::numbers::AT_FDCWD;
 use sysraw::PageBacking;
@@ -15,12 +16,18 @@ use crate::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, V
 
 const ADDRESSES: u64 = 24;
 const SLOTS: u64 = 40;
+const HEAVY_SLOTS: u64 = 900;
 
 type Contract = (AccountInfo, BTreeMap<u64, U256>);
 
 #[derive(Clone, Default)]
 struct World {
+    root: B256,
     accounts: BTreeMap<u64, Contract>,
+}
+
+fn slots_of(index: u64) -> u64 {
+    if index == 0 { HEAVY_SLOTS } else { SLOTS }
 }
 
 struct Dice(u64);
@@ -73,9 +80,9 @@ fn roll_block(world: &mut World, dice: &mut Dice, serial: u64) -> StateDiff {
             diff.code.push((info.code_hash, Rc::new(Bytecode::new(code.as_slice()))));
         }
         let mut storage: Vec<(U256, U256)> = Vec::new();
-        let base = dice.below(SLOTS);
-        for slot in 0..dice.below(6) {
-            let slot = (base + slot * 3) % SLOTS;
+        let base = dice.below(slots_of(index));
+        for slot in 0..dice.below(if index == 0 { 60 } else { 6 }) {
+            let slot = (base + slot * 3) % slots_of(index);
             let value = if dice.below(4) == 0 { U256::ZERO } else { U256::from_u64(serial * 10_000 + slot + 1) };
             storage.push((U256::from_u64(slot), value));
             slots.insert(slot, value);
@@ -121,6 +128,44 @@ fn compare(reader: &TailReader, shared: &RwLock<Published>, dice: &mut Dice) -> 
     Ok(())
 }
 
+fn root_config() -> rootd::Config {
+    let mut config = rootd::Config::new();
+    (config.account_leaves, config.storage_leaves) = (1, 1);
+    config.arena_bytes = 64 << 20;
+    config.backing = PageBacking::Base;
+    config
+}
+
+fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dice: &mut Dice, deep: &AtomicU64) -> Result<(), Fault> {
+    let (view, world) = shared.read().unwrap().clone();
+    let latest = || Arc::clone(shared.read().unwrap().0.checkpoint());
+    let index = if dice.below(3) == 0 { 0 } else { dice.below(ADDRESSES + 6) };
+    let address = address_of(index);
+    let slots: Vec<u64> = (0..dice.below(5)).map(|_| dice.below(slots_of(index) + 6)).collect();
+    let words: Vec<B256> = slots.iter().map(|slot| U256::from_u64(*slot).to_be_bytes()).collect();
+    let proof = reader.prove(&view, lookout, &world.root, &address, words.as_slice(), &latest, &|| {})?;
+    let nodes: Vec<&[u8]> = proof.nodes.iter().map(|node| node.as_slice()).collect();
+    let leaf = trie::verify_account_proof(&world.root, &address, nodes.as_slice()).unwrap();
+    let known = world.accounts.get(&index);
+    assert_eq!(leaf.is_some(), known.is_some());
+    assert_eq!(proof.account.is_some(), known.is_some());
+    assert_eq!(proof.slots.len(), slots.len());
+    let (Some(leaf), Some(account), Some((info, values))) = (leaf, proof.account, known) else {
+        assert!(proof.slots.iter().all(|slot| slot.value.is_zero() && slot.nodes.is_empty()));
+        return Ok(());
+    };
+    assert_eq!((leaf.balance, leaf.nonce, leaf.code_hash), (info.balance.to_be_bytes(), info.nonce, info.code_hash));
+    assert_eq!((account.balance, account.nonce, account.code_hash, account.storage_root), (info.balance, info.nonce, info.code_hash, leaf.storage_root));
+    for ((slot, word), proof) in slots.iter().zip(words.iter()).zip(proof.slots.iter()) {
+        let nodes: Vec<&[u8]> = proof.nodes.iter().map(|node| node.as_slice()).collect();
+        let value = trie::verify_storage_proof(&leaf.storage_root, word, nodes.as_slice()).unwrap();
+        assert_eq!(value, proof.value.to_be_bytes());
+        assert_eq!(proof.value, values.get(slot).copied().unwrap_or(U256::ZERO));
+        deep.fetch_add((nodes.len() > 2) as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 fn small_config() -> coil::Config {
     let mut config = coil::Config::new();
     config.pool_pages = 2048;
@@ -156,13 +201,16 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     let mut hashes: Vec<B256> = vec![block_hash(0)];
     let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
     let mut changes = ChangeSet::new();
+    let mut roots = RootState::empty(root_config()).unwrap();
+    worlds[0].root = roots.root();
+    let lookout = Arc::new(roots.lookout());
     store.commit(&BlockInfo { number: 0, hash: hashes[0], parent_hash: [0u8; 32] }, &mut changes).unwrap();
     store.checkpoint().unwrap();
 
     let (snapshot, checkpoint) = store.snapshot().unwrap();
     let reader = Arc::new(TailReader::new(snapshot));
     let mut tail = Tail::new(checkpoint);
-    let shared: Arc<RwLock<Published>> = Arc::new(RwLock::new((tail.view(), Arc::new(World::default()))));
+    let shared: Arc<RwLock<Published>> = Arc::new(RwLock::new((tail.view(), Arc::new(worlds[0].clone()))));
     let (sender, updates) = mpsc::channel::<Update>();
     let hook = sender.clone();
     store.set_checkpoint_hook(Some(Arc::new(move |event| {
@@ -172,8 +220,9 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     let turned = Arc::new(AtomicU64::new(0));
     let updater = {
         let (shared, reader, turned) = (Arc::clone(&shared), Arc::clone(&reader), Arc::clone(&turned));
+        let first = Arc::new(worlds[0].clone());
         std::thread::spawn(move || {
-            let mut world = Arc::new(World::default());
+            let mut world = first;
             let mut dice = Dice(77);
             while let Ok(update) = updates.recv() {
                 if dice.below(8) == 0 {
@@ -202,6 +251,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let (exact, stale) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (proved, moved, deep) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let mut readers = Vec::new();
     for seed in 1..5u64 {
         let (reader, shared, stop, exact, stale) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&exact), Arc::clone(&stale));
@@ -211,7 +261,22 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                 match compare(&reader, &shared, &mut dice) {
                     Ok(()) => exact.fetch_add(1, Ordering::Relaxed),
                     Err(Fault::Stale) => stale.fetch_add(1, Ordering::Relaxed),
-                    Err(Fault::Failed) => panic!("a read failed"),
+                    Err(Fault::Moved | Fault::Failed) => panic!("a read failed"),
+                };
+            }
+        }));
+    }
+
+    for seed in 5..8u64 {
+        let (reader, shared, stop, lookout) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&lookout));
+        let (proved, moved, deep) = (Arc::clone(&proved), Arc::clone(&moved), Arc::clone(&deep));
+        readers.push(std::thread::spawn(move || {
+            let mut dice = Dice(seed * 0x1234_5677);
+            while !stop.load(Ordering::Acquire) {
+                match prove(&reader, &shared, &lookout, &mut dice, &deep) {
+                    Ok(()) => proved.fetch_add(1, Ordering::Relaxed),
+                    Err(Fault::Stale | Fault::Moved) => moved.fetch_add(1, Ordering::Relaxed),
+                    Err(Fault::Failed) => panic!("a proof failed"),
                 };
             }
         }));
@@ -219,13 +284,15 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
 
     let mut rewinds: u64 = 0;
     let mut serial: u64 = 0;
-    let covered = || turned.load(Ordering::Relaxed) > 10 && exact.load(Ordering::Relaxed) > 1000;
+    let proofs = || proved.load(Ordering::Relaxed) > 1000 && moved.load(Ordering::Relaxed) > 100 && deep.load(Ordering::Relaxed) > 100;
+    let covered = || turned.load(Ordering::Relaxed) > 10 && exact.load(Ordering::Relaxed) > 1000 && proofs();
     while serial < 600 || (serial < 20_000 && !covered()) {
         serial += 1;
         let number = worlds.len() as u64;
         let mut world = worlds.last().unwrap().clone();
         let diff = roll_block(&mut world, &mut dice, serial);
         changes_from_diff(&diff, &mut changes);
+        world.root = roots.apply(&mut store, &mut changes, number).unwrap();
         let info = BlockInfo { number, hash: block_hash(serial), parent_hash: *hashes.last().unwrap() };
         store.commit(&info, &mut changes).unwrap();
         store.checkpoint_copy(2048).unwrap();
@@ -238,6 +305,10 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
             store.undo_changes(depth, &mut changes).unwrap();
             let mut undone = UndoneChanges::new();
             undone.add(&changes);
+            if depth > 0 {
+                let root = roots.apply(&mut store, &mut changes, number - depth as u64).unwrap();
+                assert_eq!(root, worlds[worlds.len() - 1 - depth].root);
+            }
             for _ in 0..depth {
                 store.unwind().unwrap();
                 worlds.pop();
@@ -255,8 +326,9 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     drop(sender);
     updater.join().unwrap();
     assert!(covered() && rewinds > 30);
-    for _ in 0..50 {
+    for _ in 0..200 {
         compare(&reader, &shared, &mut dice).unwrap();
+        prove(&reader, &shared, &lookout, &mut dice, &deep).unwrap();
     }
     stop.store(true, Ordering::Release);
     for handle in readers {
@@ -264,6 +336,76 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     }
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
+    let prefix = format!("/tmp/follow-{tag}-{}", sys::thread::getpid()).into_bytes();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.checkpoint_background = false;
+    config.checkpoint_blocks = 1 << 20;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let mut root_config = root_config();
+    (root_config.account_leaves, root_config.storage_leaves) = (account_leaves, storage_leaves);
+    let mut roots = RootState::empty(root_config).unwrap();
+    let lookout = roots.lookout();
+    store.commit(&BlockInfo { number: 0, hash: block_hash(0), parent_hash: [0u8; 32] }, &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let (snapshot, checkpoint) = store.snapshot().unwrap();
+    let reader = TailReader::new(snapshot);
+    let mut tail = Tail::new(checkpoint);
+    let mut dice = Dice(0x1357_9bdf);
+    let mut worlds: Vec<World> = vec![World::default()];
+    let deep = AtomicU64::new(0);
+    for serial in 1..=250u64 {
+        let mut world = worlds.last().unwrap().clone();
+        let diff = roll_block(&mut world, &mut dice, serial);
+        changes_from_diff(&diff, &mut changes);
+        let number = worlds.len() as u64;
+        world.root = roots.apply(&mut store, &mut changes, number).unwrap();
+        store.commit(&BlockInfo { number, hash: block_hash(serial), parent_hash: store.head().hash }, &mut changes).unwrap();
+        tail.push(store.lsn(), Layer::of_block(store.lsn(), BlockChanges::new(diff)));
+        worlds.push(world);
+        if serial % 30 == 0 {
+            let first = store.lsn() + 1;
+            store.undo_changes(4, &mut changes).unwrap();
+            let mut undone = UndoneChanges::new();
+            undone.add(&changes);
+            roots.apply(&mut store, &mut changes, number - 4).unwrap();
+            for _ in 0..4 {
+                store.unwind().unwrap();
+                worlds.pop();
+            }
+            tail.push(first, Layer::of_rewind(store.lsn(), undone));
+        }
+        if serial % 47 == 0 {
+            store.checkpoint().unwrap();
+            tail.rebase(Arc::new(store.snapshot().unwrap().1));
+        }
+        let shared = RwLock::new((tail.view(), Arc::new(worlds.last().unwrap().clone())));
+        for _ in 0..40 {
+            prove(&reader, &shared, &lookout, &mut dice, &deep).unwrap();
+        }
+    }
+    assert!(deep.load(Ordering::Relaxed) > 1000);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn every_proof_holds_with_blocks_and_rewinds_above_the_checkpoint() {
+    every_proof_holds("alone", 1, 1);
+}
+
+#[test]
+fn every_proof_holds_when_accounts_share_a_subtrie() {
+    every_proof_holds("shared", 16, 8);
+}
+
+#[test]
+fn every_proof_holds_when_nothing_is_tracked() {
+    every_proof_holds("plain", 1 << 20, 1 << 20);
 }
 
 #[test]

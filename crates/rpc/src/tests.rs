@@ -98,6 +98,7 @@ impl Handler for Node {
             Request::TransactionCount { address: _, tag: _ } => Reply::Word([0u8; 32]),
             Request::Code { address: _, tag: _ } => Reply::Data(b"\x60\x00"),
             Request::StorageAt { address: _, slot: _, tag: _ } => Reply::Word([0u8; 32]),
+            Request::Proof { address: _, keys: _, tag: _ } => Reply::Null,
             Request::TransactionReceipt(_) => Reply::Null,
             Request::TransactionByHash(_) => Reply::Null,
             Request::GetLogs(_) => Reply::Json(b"[]"),

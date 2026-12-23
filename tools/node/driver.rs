@@ -1,6 +1,7 @@
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("sidewinder runs on x86-64 Linux only: its store uses io_uring and its JIT emits x86-64 code");
 
+mod berth;
 mod engine;
 mod guide;
 mod halt;
@@ -2479,7 +2480,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         };
         let init_rlp = rlp_encode_header(&init_header, &coil::EMPTY_STORAGE_ROOT);
         let initial = rpc_service::InitialBlock { number: anchor_number, hash: anchor_hash, header: Some(init_header), header_rlp: Some(init_rlp), hashes: init_hashes.clone() };
-        let svc = rpc_service::RpcService::start(&mut store, chain, initial, serving).expect("replay rpc");
+        let svc = rpc_service::RpcService::start(&mut store, roots.lookout(), chain, initial, serving).expect("replay rpc");
         println!("I\trpc\tport\t{}", svc.port());
         Some(svc)
     } else {
@@ -3237,7 +3238,7 @@ fn main() {
             hashes: run.hashes.clone(),
         };
         let ip = serving.listen_ip;
-        let svc = rpc_service::RpcService::start(&mut run.store, chain, initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
+        let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), chain, initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
         svc
     });

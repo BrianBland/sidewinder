@@ -2160,6 +2160,7 @@ impl<'r> Handler for Engine<'r> {
             | Request::TransactionCount { .. }
             | Request::Code { .. }
             | Request::StorageAt { .. }
+            | Request::Proof { .. }
             | Request::TransactionReceipt(_)
             | Request::TransactionByHash(_)
             | Request::BlockTransactionCountByNumber(_)

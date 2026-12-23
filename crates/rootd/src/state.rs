@@ -3,10 +3,12 @@ use crate::subtrie::{
     root_of_ref, small_id, slot_floor, Fold, Sub, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH,
 };
 use crate::lanes::{join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, AccountMerge, AccountOverlay, AccountWork, Batch, Done, Lane, SlotMerge, SlotWork, TrieDone, TrieWork, MODE_DELETE, MODE_INHERIT, MODE_SET};
+use crate::lookout::Lookout;
 use crate::memo::{range_id, Leaf, Memo, MemoKey, Seen};
 use crate::pool::Pool;
 use crate::spill::{open_direct, Spill};
 use crate::stream::Stream;
+use coil::frontier::Place;
 use coil::view::Miss;
 use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
@@ -15,7 +17,8 @@ use coil::io::{path, read_full, write_all};
 use coil::{AccountValue, ChangeSet, Frontier, Lull, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 use sysraw::PageBacking;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
@@ -1114,6 +1117,7 @@ pub struct RootState {
     pub(crate) config: Config,
     core: Core,
     pub(crate) accounts: TrieState,
+    accounts_sign: Arc<AtomicU64>,
     pub(crate) storage: Table,
     overlay: Vec<AccountOverlay>,
     pub(crate) root: [u8; 32],
@@ -1209,6 +1213,7 @@ impl RootState {
                 pool: None,
             },
             accounts: TrieState::untracked(),
+            accounts_sign: Arc::new(AtomicU64::new(0)),
             storage: Table::new(),
             overlay: Vec::new(),
             root: EMPTY_ROOT,
@@ -1235,11 +1240,11 @@ impl RootState {
     pub fn build_accounts(&mut self, store: &mut Store, block: u64) -> Result<[u8; 32], Error> {
         self.poisoned = true;
         self.core.release(self.accounts);
-        self.accounts = TrieState::untracked();
+        self.track_accounts(TrieState::untracked());
         let mut nothing: Vec<AccountOverlay> = Vec::new();
         let mut source = Source::Accounts(nothing.as_mut_slice());
         let (root, state) = self.core.build_trie(store, &mut source, self.config.account_leaves, self.config.account_hint)?;
-        self.accounts = state;
+        self.track_accounts(state);
         self.root = root;
         self.block = block;
         self.poisoned = false;
@@ -1277,7 +1282,7 @@ impl RootState {
                 if state.depth > 0 {
                     out.tracked += 1;
                     self.core.small_memo.remove(&key);
-                    self.storage.put(&key, state);
+                    self.storage.put(&key, state, self.core.frontier.place(state.id));
                 }
                 index += 1;
             }
@@ -1318,11 +1323,25 @@ impl RootState {
                     self.core.release(old);
                 }
                 self.core.small_memo.remove(&key);
-                self.storage.put(&key, TrieState { depth: state.depth, id, count: state.count });
+                self.storage.put(&key, TrieState { depth: state.depth, id, count: state.count }, self.core.frontier.place(id));
             }
             slot += 1;
         }
         Ok(())
+    }
+
+    pub(crate) fn place(&self, id: u32) -> Place {
+        self.core.frontier.place(id)
+    }
+
+    fn track_accounts(&mut self, state: TrieState) {
+        self.accounts = state;
+        let packed = if state.depth > 0 { self.core.frontier.place(state.id).pack() } else { 0 };
+        self.accounts_sign.store(packed, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn lookout(&self) -> Lookout {
+        Lookout::new(self.core.frontier.window(), self.storage.signs(), Arc::clone(&self.accounts_sign))
     }
 
     pub fn root(&self) -> [u8; 32] {
@@ -1370,7 +1389,7 @@ impl RootState {
         let (root, fresh) = self.core.build_trie(store, &mut source, self.config.storage_leaves, 0)?;
         if fresh.depth > 0 {
             self.core.small_memo.remove(account_key);
-            self.storage.put(account_key, fresh);
+            self.storage.put(account_key, fresh, self.core.frontier.place(fresh.id));
         }
         Ok(root)
     }
@@ -1525,7 +1544,7 @@ impl RootState {
         self.core.stats.storage_nanos += stored_at - prefetched;
         let (root, fresh) = self.update_accounts(store, overlay)?;
         self.core.stats.account_nanos += sys::time::monotonic_nanos() - stored_at;
-        self.accounts = fresh;
+        self.track_accounts(fresh);
         index = 0;
         while index < overlay.len() {
             if overlay[index].orphan {
@@ -1540,7 +1559,7 @@ impl RootState {
         let key = overlay[at].key;
         if fresh.depth > 0 {
             self.core.small_memo.remove(&key);
-            self.storage.put(&key, fresh);
+            self.storage.put(&key, fresh, self.core.frontier.place(fresh.id));
         } else if state.depth > 0 {
             self.storage.remove(&key);
         }
@@ -2329,6 +2348,7 @@ impl RootState {
         if state.accounts.depth > 0 && !state.owns(state.accounts.depth, state.accounts.id as u64, tries) {
             return Err(Error::Corrupt);
         }
+        state.track_accounts(state.accounts);
         let table_count = get_u64(bytes, 88) as usize;
         let free_count = get_u64(bytes, 96) as usize;
         let mut at = SIDECAR_FIXED;
@@ -2342,7 +2362,7 @@ impl RootState {
             if depth == 0 || !state.owns(depth, id, tries) {
                 return Err(Error::Corrupt);
             }
-            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes, at + 40) });
+            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes, at + 40) }, state.core.frontier.place(id as u32));
             at += TABLE_ENTRY;
             index += 1;
         }

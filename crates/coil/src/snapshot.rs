@@ -2,13 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::code::CodeStore;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word};
+use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, key32};
 use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_SEGMENT, Error, io, path, read_full};
 use crate::page;
-use crate::segment::Segment;
-use crate::store::blob_find;
+use crate::segment::{Segment, full_key};
+use crate::store::{blob_entry, blob_find};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_RDONLY};
 use u256::U256;
+
+const LONGEST_CHAIN: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Glance<T> {
@@ -201,7 +203,7 @@ impl Snapshot {
         let mut buf = [0u8; PAGE_SIZE];
         let mut hops: usize = 0;
         loop {
-            if hops > 1024 {
+            if hops > LONGEST_CHAIN {
                 return Ok(Glance::Superseded);
             }
             hops += 1;
@@ -221,6 +223,100 @@ impl Snapshot {
             }
             return Ok(Glance::Ready(false));
         }
+    }
+
+    fn scan<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Error>>(&self, state: &CheckpointState, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<Glance<()>, Error> {
+        let first = segment.bucket(start);
+        let last = segment.last_bucket(end);
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut bucket = first;
+        while bucket <= last {
+            let mut id = segment.base + bucket;
+            let mut hops: usize = 0;
+            while id != 0 {
+                if hops > LONGEST_CHAIN || !self.load_page(state, segment, id, &mut buf)? {
+                    return Ok(Glance::Superseded);
+                }
+                hops += 1;
+                let bytes = buf.as_slice();
+                let mut index = if bucket == first { page::search(bytes, &start[segment.skip()..32]).1 } else { 0 };
+                while index < page::count(bytes) {
+                    let key = full_key(segment, bucket, page::key_at(bytes, index));
+                    if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) || !visit(&key, page::value_at(bytes, index))? {
+                        return Ok(Glance::Ready(()));
+                    }
+                    index += 1;
+                }
+                id = page::next(bytes);
+            }
+            bucket += 1;
+        }
+        Ok(Glance::Ready(()))
+    }
+
+    pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<Glance<Vec<([u8; 32], AccountValue)>>, Error> {
+        let mut out: Vec<([u8; 32], AccountValue)> = Vec::new();
+        let done = self.scan(state, &state.accounts, start, end, |key, bytes| match decode_account(bytes) {
+            Some((value, _)) => {
+                out.push((*key, value));
+                Ok(true)
+            }
+            None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+        })?;
+        Ok(match done {
+            Glance::Ready(()) => Glance::Ready(out),
+            Glance::Superseded => Glance::Superseded,
+        })
+    }
+
+    pub fn slots_between(&self, state: &CheckpointState, account_key: &[u8; 32], ranges: &[([u8; 32], Option<[u8; 32]>)], most: usize) -> Result<Glance<Vec<Vec<([u8; 32], U256)>>>, Error> {
+        let mut out: Vec<Vec<([u8; 32], U256)>> = Vec::with_capacity(ranges.len());
+        let locator = match self.account_located(state, account_key)? {
+            Glance::Superseded => return Ok(Glance::Superseded),
+            Glance::Ready(Some((_, locator))) => locator,
+            Glance::Ready(None) => Locator::none(),
+        };
+        let word = |bytes: &[u8]| match decode_word(bytes) {
+            Some(word) => Ok(word),
+            None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+        };
+        let mut blob: Vec<u8> = Vec::new();
+        if locator.kind == LOCATOR_SMALL {
+            match self.find(state, &state.small, account_key, &mut blob)? {
+                Glance::Superseded => return Ok(Glance::Superseded),
+                Glance::Ready(true) => {}
+                Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            }
+        }
+        for (start, end) in ranges.iter() {
+            let mut slots: Vec<([u8; 32], U256)> = Vec::new();
+            let mut at = 0usize;
+            while at < blob.len() {
+                let (key, value, next) = match blob_entry(blob.as_slice(), at) {
+                    Some(entry) => entry,
+                    None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+                };
+                at = next;
+                if compare(key, start.as_slice()) >= 0 && !end.as_ref().is_some_and(|end| compare(key, end.as_slice()) >= 0) {
+                    slots.push((key32(key), word(value)?));
+                }
+            }
+            if locator.kind == LOCATOR_EXTENT {
+                let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+                let done = self.scan(state, &segment, start, end.as_ref(), |key, bytes| {
+                    slots.push((*key, word(bytes)?));
+                    Ok(slots.len() <= most)
+                })?;
+                if done == Glance::Superseded {
+                    return Ok(Glance::Superseded);
+                }
+            }
+            if slots.len() > most {
+                return Err(Error::TooLarge);
+            }
+            out.push(slots);
+        }
+        Ok(Glance::Ready(out))
     }
 
     pub fn account_located(&self, state: &CheckpointState, key: &[u8; 32]) -> Result<Glance<Option<(AccountValue, Locator)>>, Error> {

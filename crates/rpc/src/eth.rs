@@ -144,6 +144,50 @@ pub fn storage_at(call: &Call) -> Result<([u8; 20], [u8; 32], BlockTag), i32> {
     Ok((fixed::<20>(params.index(0))?, word_param(params.index(1))?, tag_param(params.index(2))?))
 }
 
+pub const MAX_PROOF_KEYS: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProofKey {
+    pub slot: [u8; 32],
+    pub full: bool,
+}
+
+fn proof_key(value: Value) -> Result<ProofKey, i32> {
+    let raw = match value.as_str_raw() {
+        Some(raw) => raw,
+        None => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    let digits = if hex::has_prefix(raw) { &raw[2..] } else { raw };
+    if digits.len() > 64 {
+        return Err(jsonrpc::INVALID_PARAMS);
+    }
+    let mut padded = [b'0'; 64];
+    padded[64 - digits.len()..64].copy_from_slice(digits);
+    let mut slot = [0u8; 32];
+    match hex::decode_to_slice(&padded, &mut slot) {
+        Ok(()) => Ok(ProofKey { slot, full: digits.len() > 62 }),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
+pub fn proof_at(call: &Call) -> Result<([u8; 20], Vec<ProofKey>, BlockTag), i32> {
+    let params = params(call, 2, 3)?;
+    let address = fixed::<20>(params.index(0))?;
+    let list = match params.index(1) {
+        Some(list) if list.kind() == Kind::Array && list.len() <= MAX_PROOF_KEYS => list,
+        _ => return Err(jsonrpc::INVALID_PARAMS),
+    };
+    let mut keys: Vec<ProofKey> = Vec::with_capacity(list.len());
+    let mut cursor = list.iter_array();
+    loop {
+        match cursor.next() {
+            Some(item) => keys.push(proof_key(item)?),
+            None => break,
+        }
+    }
+    Ok((address, keys, block_id(params.index(2))?))
+}
+
 pub fn transaction_hash(call: &Call) -> Result<[u8; 32], i32> {
     let params = params(call, 1, 1)?;
     fixed::<32>(params.index(0))
@@ -323,7 +367,10 @@ pub fn tx_by_block_hash_and_index(call: &Call) -> Result<([u8; 32], u64), i32> {
 
 pub fn block_id_only(call: &Call) -> Result<BlockTag, i32> {
     let params = params(call, 1, 1)?;
-    let value = params.index(0);
+    block_id(params.index(0))
+}
+
+fn block_id(value: Option<Value>) -> Result<BlockTag, i32> {
     if let Some(value) = value {
         if let Some(raw) = value.as_str_raw() {
             if raw.len() == 66 && hex::has_prefix(raw) {

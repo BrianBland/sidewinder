@@ -1,6 +1,7 @@
 use crate::errno::{Errno, check, check_unit};
 use crate::numbers::*;
 use crate::raw;
+use std::sync::atomic::AtomicU64;
 
 pub const PAGE_4K: usize = 1 << 12;
 pub const PAGE_2M: usize = 1 << 21;
@@ -215,6 +216,10 @@ impl HugeArena {
 
     pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { self.mapping.as_mut_slice() }
+    }
+
+    pub unsafe fn words(&self) -> &[AtomicU64] {
+        unsafe { std::slice::from_raw_parts(self.mapping.address as *const AtomicU64, self.mapping.len / 8) }
     }
 
     pub fn populate(&self) -> Result<(), Errno> {

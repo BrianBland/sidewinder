@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use coil::snapshot::Glance;
 use coil::{AccountValue, ChangeSet, CheckpointState, Snapshot};
 use evm::{AccountDiff, AccountInfo, Address, StateDiff, B256};
 use keyed::HashMap;
+use rootd::subtrie::{encode_account_leaf, encode_slot_leaf, prefix_end, prefix_start};
+use rootd::{Climb, Hang, Lookout, Trodden, Twig};
 use u256::U256;
 
 const CACHE_ENTRIES: usize = 65_536;
@@ -13,6 +16,7 @@ const PAUSE_MICROS: u64 = 200;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
     Stale,
+    Moved,
     Failed,
 }
 
@@ -375,5 +379,218 @@ impl TailReader {
             Ok(true) => Ok(out),
             _ => Err(Fault::Failed),
         }
+    }
+}
+
+const MOST_UNTRACKED: usize = 1 << 16;
+const RANGES_AT_ONCE: usize = 64;
+
+pub struct SlotProof {
+    pub value: U256,
+    pub nodes: Vec<Vec<u8>>,
+}
+
+pub struct AccountProof {
+    pub account: Option<AccountValue>,
+    pub nodes: Vec<Vec<u8>>,
+    pub slots: Vec<SlotProof>,
+}
+
+struct Rewritten {
+    wiped: bool,
+    slots: BTreeMap<B256, U256>,
+}
+
+type Range = (B256, Option<B256>);
+
+fn range_of(hang: &Hang) -> Range {
+    (prefix_start(hang.prefix, hang.depth), prefix_end(hang.prefix, hang.depth))
+}
+
+fn within(range: &Range, key: &B256) -> bool {
+    *key >= range.0 && range.1.is_none_or(|end| *key < end)
+}
+
+impl View {
+    fn rewritten(&self, account_key: &B256) -> Option<Rewritten> {
+        let mut found: Option<Rewritten> = None;
+        for layer in self.layers.iter() {
+            let Some(holding) = layer.accounts.get(account_key).filter(|holding| holding.wiped || !holding.slots.is_empty()) else { continue };
+            let over = found.get_or_insert(Rewritten { wiped: false, slots: BTreeMap::new() });
+            if holding.wiped {
+                over.wiped = true;
+                over.slots.clear();
+            }
+            for (slot, value) in holding.slots.iter() {
+                over.slots.insert(*slot, *value);
+            }
+        }
+        found
+    }
+
+    fn accounts_in(&self, range: &Range) -> Vec<(B256, Option<Option<AccountInfo>>, bool)> {
+        let mut found: BTreeMap<B256, (Option<Option<AccountInfo>>, bool)> = BTreeMap::new();
+        for layer in self.layers.iter() {
+            for (key, holding) in layer.accounts.iter() {
+                if within(range, key) {
+                    let entry = found.entry(*key).or_insert((None, false));
+                    entry.0 = holding.info.or(entry.0);
+                    entry.1 = entry.1 || holding.wiped || !holding.slots.is_empty();
+                }
+            }
+        }
+        found.into_iter().map(|(key, (info, storage))| (key, info, storage)).collect()
+    }
+}
+
+fn slot_leaves(slots: Vec<(B256, U256)>) -> Vec<(B256, Vec<u8>)> {
+    let mut leaves: Vec<(B256, Vec<u8>)> = Vec::with_capacity(slots.len());
+    for (key, value) in slots {
+        let mut encoded = Vec::new();
+        encode_slot_leaf(&mut encoded, value);
+        leaves.push((key, encoded));
+    }
+    leaves
+}
+
+impl TailReader {
+    fn slot_ranges<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, over: Option<&Rewritten>, ranges: &[Range], latest: &L, rest: &R) -> Result<Vec<Vec<(B256, U256)>>, Fault> {
+        let mut out: Vec<Vec<(B256, U256)>> = Vec::with_capacity(ranges.len());
+        for some in ranges.chunks(RANGES_AT_ONCE) {
+            rest();
+            if over.is_some_and(|over| over.wiped) {
+                out.resize(out.len() + some.len(), Vec::new());
+            } else {
+                out.extend(self.below(view, latest, |checkpoint| self.snapshot.slots_between(checkpoint, account_key, some, MOST_UNTRACKED))?);
+            }
+        }
+        let Some(over) = over else { return Ok(out) };
+        for (range, slots) in ranges.iter().zip(out.iter_mut()) {
+            let mut merged: BTreeMap<B256, U256> = std::mem::take(slots).into_iter().collect();
+            for (key, value) in over.slots.range(range.0..).take_while(|(key, _)| within(range, key)) {
+                if value.is_zero() {
+                    merged.remove(key);
+                } else {
+                    merged.insert(*key, *value);
+                }
+            }
+            *slots = merged.into_iter().collect();
+        }
+        Ok(out)
+    }
+
+    fn whole_storage<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, latest: &L, rest: &R) -> Result<Vec<(B256, U256)>, Fault> {
+        let over = view.rewritten(account_key);
+        let whole: [Range; 1] = [([0u8; 32], None)];
+        Ok(self.slot_ranges(view, account_key, over.as_ref(), &whole, latest, rest)?.pop().unwrap_or_default())
+    }
+
+    pub fn prove<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, state_root: &B256, address: &Address, slots: &[B256], latest: &L, rest: &R) -> Result<AccountProof, Fault> {
+        let key = keccak::keccak256_20(address);
+        let trunk = lookout.climb(lookout.accounts(), state_root, &key, &mut Trodden::new()).ok_or(Fault::Moved)?;
+        let slot_keys: Vec<B256> = slots.iter().map(keccak::keccak256_32).collect();
+        let place = lookout.storage(&key);
+        let claimed = place.as_ref().map(|place| lookout.root(place));
+        let mut climbs: Vec<Climb> = Vec::with_capacity(slots.len());
+        let mut trodden = Trodden::new();
+        if let Some(root) = &claimed {
+            for slot in slot_keys.iter() {
+                climbs.push(lookout.climb(place, root, slot, &mut trodden).ok_or(Fault::Moved)?);
+            }
+        }
+        let mut nodes = trunk.nodes;
+        let Some(hang) = trunk.hang else { return Ok(AccountProof::absent(nodes, slots.len())) };
+        let range = range_of(&hang);
+        let changed = view.accounts_in(&range);
+        let mut roots: Vec<Option<B256>> = Vec::with_capacity(changed.len());
+        for (other, _, storage) in changed.iter() {
+            roots.push(if *storage { lookout.storage(other).map(|place| lookout.root(&place)) } else { None });
+        }
+
+        rest();
+        let kept = self.below(view, latest, |checkpoint| self.snapshot.accounts_between(checkpoint, &range.0, range.1.as_ref()))?;
+        let mut accounts: BTreeMap<B256, AccountValue> = kept.into_iter().collect();
+        for ((other, info, storage), root) in changed.iter().zip(roots.into_iter()) {
+            if let Some(None) = info {
+                accounts.remove(other);
+                continue;
+            }
+            let value = accounts.entry(*other).or_insert(AccountValue::empty());
+            if let Some(Some(info)) = info {
+                (value.balance, value.nonce, value.code_hash) = (info.balance, info.nonce, info.code_hash);
+            }
+            if *storage {
+                value.storage_root = match root {
+                    Some(root) => root,
+                    None => Twig::grow(slot_leaves(self.whole_storage(view, other, latest, rest)?), 0).root().ok_or(Fault::Failed)?,
+                };
+            }
+        }
+        let account = accounts.get(&key).copied();
+        let mut leaves: Vec<(B256, Vec<u8>)> = Vec::with_capacity(accounts.len());
+        for (other, value) in accounts.iter() {
+            let mut encoded = Vec::new();
+            encode_account_leaf(&mut encoded, value);
+            leaves.push((*other, encoded));
+        }
+        let twig = Twig::grow(leaves, hang.from);
+        if !hang.holds(&twig) {
+            return Err(Fault::Moved);
+        }
+        twig.collect(&key, &mut nodes);
+        let Some(account) = account else { return Ok(AccountProof::absent(nodes, slots.len())) };
+        if claimed.is_some_and(|root| root != account.storage_root) {
+            return Err(Fault::Moved);
+        }
+        if claimed.is_none() {
+            for slot in slot_keys.iter() {
+                climbs.push(lookout.climb(None, &account.storage_root, slot, &mut trodden).ok_or(Fault::Moved)?);
+            }
+        }
+        let slots = self.prove_slots(view, &key, slot_keys.as_slice(), climbs, latest, rest)?;
+        Ok(AccountProof { account: Some(account), nodes, slots })
+    }
+
+    fn prove_slots<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, slot_keys: &[B256], climbs: Vec<Climb>, latest: &L, rest: &R) -> Result<Vec<SlotProof>, Fault> {
+        let mut hangs: BTreeMap<(usize, usize), Hang> = BTreeMap::new();
+        for climb in climbs.iter() {
+            if let Some(hang) = climb.hang {
+                hangs.insert((hang.depth, hang.prefix), hang);
+            }
+        }
+        let ranges: Vec<Range> = hangs.values().map(range_of).collect();
+        let over = if ranges.is_empty() { None } else { view.rewritten(account_key) };
+        let found = self.slot_ranges(view, account_key, over.as_ref(), ranges.as_slice(), latest, rest)?;
+        let mut twigs: BTreeMap<(usize, usize), (Twig, BTreeMap<B256, U256>)> = BTreeMap::new();
+        for ((at, hang), slots) in hangs.iter().zip(found.into_iter()) {
+            rest();
+            let values: BTreeMap<B256, U256> = slots.iter().copied().collect();
+            let twig = Twig::grow(slot_leaves(slots), hang.from);
+            if !hang.holds(&twig) {
+                return Err(Fault::Failed);
+            }
+            twigs.insert(*at, (twig, values));
+        }
+        let mut out: Vec<SlotProof> = Vec::with_capacity(climbs.len());
+        for (climb, key) in climbs.into_iter().zip(slot_keys.iter()) {
+            rest();
+            let mut proof = SlotProof { value: U256::ZERO, nodes: climb.nodes };
+            if let Some((twig, values)) = climb.hang.and_then(|hang| twigs.get(&(hang.depth, hang.prefix))) {
+                twig.collect(key, &mut proof.nodes);
+                proof.value = values.get(key).copied().unwrap_or(U256::ZERO);
+            }
+            out.push(proof);
+        }
+        Ok(out)
+    }
+}
+
+impl AccountProof {
+    fn absent(nodes: Vec<Vec<u8>>, slots: usize) -> AccountProof {
+        let mut proof = AccountProof { account: None, nodes, slots: Vec::with_capacity(slots) };
+        while proof.slots.len() < slots {
+            proof.slots.push(SlotProof { value: U256::ZERO, nodes: Vec::new() });
+        }
+        proof
     }
 }

@@ -15,6 +15,7 @@ pub const WORDS: &[&[u8]] = &[
     b"\"eth_getBlockByNumber\"",
     b"\"eth_getBlockByHash\"",
     b"\"eth_getStorageAt\"",
+    b"\"eth_getProof\"",
     b"\"eth_getTransactionReceipt\"",
     b"\"eth_getLogs\"",
     b"\"eth_feeHistory\"",
@@ -127,6 +128,11 @@ impl rpc::Handler for Answers {
                 self.digest.bytes(slot);
                 self.digest.text(tag);
                 rpc::Reply::Word(*slot)
+            }
+            rpc::Request::Proof { address, keys, tag } => {
+                self.digest.bytes(address);
+                self.digest.text(&(keys, tag));
+                rpc::Reply::Quantity(keys.len() as u64)
             }
             rpc::Request::BlockByNumber { tag, full } => {
                 self.digest.text(&(tag, full));
@@ -436,6 +442,7 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
     bodies.push(call("eth_sendRawTransaction", "[\"0x02c0\"]"));
     bodies.push(call("eth_getBlockByNumber", "[\"0x10\",true]"));
     bodies.push(call("eth_getStorageAt", &format!("[{address},\"0x0\",{{\"blockHash\":{hash},\"requireCanonical\":true}}]")));
+    bodies.push(call("eth_getProof", &format!("[{address},[\"0x\",\"0x1\",{hash}],\"latest\"]")));
     bodies.push(call("eth_getLogs", &format!("[{{\"fromBlock\":\"0x1\",\"toBlock\":\"latest\",\"address\":[{address}],\"topics\":[{hash},null,[{hash}]]}}]")));
     bodies.push(call("eth_getLogs", &format!("[{{\"blockHash\":{hash}}}]")));
     bodies.push(call("eth_feeHistory", "[\"0x4\",\"latest\",[10,25.5,99.95]]"));
