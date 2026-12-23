@@ -184,6 +184,7 @@ def arguments():
     parser.add_argument("--rpc", default=default_rpc)
     parser.add_argument("--anchor", type=int, default=None)
     parser.add_argument("--count", type=int, default=2000)
+    parser.add_argument("--stride", type=int)
     parser.add_argument("--until", type=int, default=0)
     parser.add_argument("--driver", default="")
     parser.add_argument("--duration", type=int, default=600)
@@ -336,6 +337,8 @@ def plan(args, driver):
     if args.genesis:
         command += ["--genesis", os.path.expanduser(args.genesis), "--datadir", os.path.expanduser(args.datadir),
                     "--pool-gb", str(args.pool_gb), "--arena-gb", str(args.arena_gb), "--persist-every", str(args.persist_every)]
+    if args.stride is not None:
+        command += ["--stride", str(args.stride)]
     if args.until:
         command += ["--until", str(args.until)]
     if args.quiet:

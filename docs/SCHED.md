@@ -15,6 +15,12 @@ finish()                                        receipts root over leaves hashed
 ```
 The serial journal is the only authority for the output. `commit` accepts a speculation only if every value it read equals the committed state, so a scheduler bug costs time, not correctness.
 
+## Executing a stride
+
+During distant genesis backfill the driver can reuse the same committed base for a sequence of blocks (NODE.md). Each block still has its own environment, system calls, deposits, scheduler, transaction ordering, fee settlement and receipt checks. Between blocks the driver folds the journal's final diff into a map keyed by address and plain slot. Both the serving thread and the borrowed worker lens read that map first. A lens holds an immutable reference only for the current block. New code is available by hash, and BLOCKHASH sees earlier blocks in the same stride.
+
+A deletion shadows the account and all its storage. Recreating the account retains that barrier, including for slots no block has written since the wipe. A recreation over nonempty storage in coil goes through the single-block path because coil needs a separate deletion record. At the stride boundary the last value of each surviving write goes through the usual change conversion. Rootd fills in storage roots once for the combined state before the header comparison. The lookahead workers still only warm reads.
+
 ## Executor and evm hooks
 - `evm::Journal::{set_balance,set_nonce,set_code}` mark the field observed in the read set. Every written field is therefore validated, and "settled value differs from value loaded" is a sound write test. This is the only evm change (3 lines in `journal.rs`).
 - `executor::execute_with_fees(.., defer_fee_credits)`: with deferral the four fee credits (coinbase tip, L1 fee vault, base fee vault, operator fee vault) are returned as `FeeCredits` and not applied. `credit_fees` applies them.
