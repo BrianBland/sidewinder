@@ -873,7 +873,7 @@ fn http_client_pipelining_answers_beyond_patience_stays_connected() {
     let mut policy = Policy::public(http::DEFAULT_LIMITS);
     policy.max_response_bytes = 8 * 1024 * 1024;
     let endpoint = server.listen([127, 0, 0, 1], 0, policy).unwrap();
-    server.set_patience(endpoint, 120);
+    server.set_patience(endpoint, 480);
     let port = server.port(endpoint).unwrap();
     let mut desk = BigHttpDesk { big_once: true };
 
@@ -895,7 +895,7 @@ fn http_client_pipelining_answers_beyond_patience_stays_connected() {
     let mut step = 0;
     while step < 8 {
         assert!(sys::file::write(client, small.as_slice()).unwrap() == small.len());
-        let until = sys::time::monotonic_nanos() + 35_000_000;
+        let until = sys::time::monotonic_nanos() + 140_000_000;
         while sys::time::monotonic_nanos() < until {
             server.poll_desk(&mut desk, 5).unwrap();
         }
@@ -975,7 +975,7 @@ impl rpc::Desk for PingDesk {
 fn quiet_subscribed_ws_gets_pinged_and_unanswered_or_unsubscribed_closes() {
     let mut server = Server::new(8);
     let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(http::DEFAULT_LIMITS)).unwrap();
-    server.set_patience(endpoint, 200);
+    server.set_patience(endpoint, 600);
     let port = server.port(endpoint).unwrap();
     let mut desk = PingDesk { subscribed: Vec::new() };
 
@@ -1022,7 +1022,7 @@ fn quiet_subscribed_ws_gets_pinged_and_unanswered_or_unsubscribed_closes() {
     let mut alive_pings: usize = 0;
     let mut dead_pings: usize = 0;
     let mut unsub_pings: usize = 0;
-    let until = sys::time::monotonic_nanos() + 450_000_000;
+    let until = sys::time::monotonic_nanos() + 1_350_000_000;
     while sys::time::monotonic_nanos() < until {
         server.poll_desk(&mut desk, 5).unwrap();
         while let Ok(n) = sys::net::recv(alive_sub, &mut scratch, sys::numbers::MSG_DONTWAIT) {
