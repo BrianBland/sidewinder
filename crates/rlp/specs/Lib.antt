@@ -1,0 +1,74 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_or
+
+pub mod Lemmas
+
+mutual
+  pub data Item : Type 0 where
+    bytes : List ℕ → Item
+    list : Items → Item
+
+  pub data Items : Type 0 where
+    nil : Items
+    cons : Item → Items → Items
+
+abbrev pub all_bytes : List ℕ → Type 0
+all_bytes [] = ⊤
+all_bytes (x ∷ rest) = (x < 256) × all_bytes rest
+
+abbrev pub no_leading_zero : List ℕ → Type 0
+no_leading_zero [] = ⊤
+no_leading_zero (x ∷ _) = x ≢ 0
+
+pub record IsBigEndian (n : ℕ) (digits : List ℕ) : Type 0 where
+  pub value : of_big_endian digits ≡ n
+  pub digit : all_bytes digits
+  pub shortest : no_leading_zero digits
+
+abbrev pub byte_count : ℕ → ℕ
+byte_count zero = 0
+byte_count (suc n) = log2 (suc n) / 8 + 1
+
+unfoldable pub scalar : ℕ → List ℕ
+scalar n = big_endian (byte_count n) n
+
+abbrev pub header : (base size : ℕ) → List ℕ
+header base size = cond (ltb size 56) [ base + size ] ((base + 55 + length (scalar size)) ∷ scalar size)
+
+abbrev pub prefixed : (base : ℕ) → List ℕ → List ℕ
+prefixed base payload = header base (length payload) ++ payload
+
+abbrev pub string : List ℕ → List ℕ
+string x = cond (eqb (length x) 1 && ltb (get_or x 0 0) 128) x (prefixed 128 x)
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed [] = []
+trimmed (x ∷ rest) = cond (eqb x 0) (trimmed rest) (x ∷ rest)
+
+abbrev pub sequence : List ℕ → List ℕ
+sequence payload = prefixed 192 payload
+
+abbrev pub frame : Bool → List ℕ → List ℕ
+frame true payload = sequence payload
+frame false payload = string payload
+
+abbrev mutual
+  pub rlp : Item → List ℕ
+  rlp (bytes x) = string x
+  rlp (list xs) = sequence (joined xs)
+
+  pub joined : Items → List ℕ
+  joined nil = []
+  joined (cons x xs) = rlp x ++ joined xs
+
+abbrev mutual
+  pub Fits : Item → Type 0
+  Fits (bytes x) = all_bytes x × (length x < 2 ^ 64)
+  Fits (list xs) = AllFit xs × (length (joined xs) < 2 ^ 64)
+
+  pub AllFit : Items → Type 0
+  AllFit nil = ⊤
+  AllFit (cons x xs) = Fits x × AllFit xs

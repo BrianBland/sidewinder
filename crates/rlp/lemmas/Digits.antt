@@ -1,0 +1,144 @@
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use IsBigEndian, all_bytes, byte_count, no_leading_zero, scalar
+from RattleGenerated.Prelude use List, [], drop, inl, inr, length, refl, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Nat use add-mul-div_right, div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-le-mul_right, pow-add, pow-succ'
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub wide-suc : (k : ℕ) → 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k)
+wide-suc k =
+    let split : 8 * suc k ≡ 8 + 8 * k = omega in ap (λ n. 2 ^ n) split ∙ pow-add 2 8 (8 * k)
+
+pub wide-is : (k : ℕ) → 256 ^ k ≡ 2 ^ (8 * k)
+wide-is zero = refl
+wide-is (suc k) = pow-succ' 256 k ∙ ap (λ n. 256 * n) (wide-is k) ∙ sym (wide-suc k)
+
+pub length-big_endian : (k n : ℕ) → length (big_endian k n) ≡ k
+length-big_endian zero _ = refl
+length-big_endian (suc k) n = ap suc (length-big_endian k n)
+
+pub bytes-big_endian : (k n : ℕ) → all_bytes (big_endian k n)
+bytes-big_endian zero _ = tt
+bytes-big_endian (suc k) n = (omega, bytes-big_endian k n)
+
+pub drop-big_endian : (k m n : ℕ) → drop k (big_endian (k + m) n) ≡ big_endian m n
+drop-big_endian zero m n = ap (λ it. big_endian it n) omega
+drop-big_endian (suc k) m n =
+    let next : suc k + m ≡ suc (k + m) = omega in
+    ap (λ it. drop (suc k) (big_endian it n)) next ∙ drop-big_endian k m n
+
+pub big_endian-low : (k c r : ℕ) → big_endian k (c * 2 ^ (8 * k) + r) ≡ big_endian k r
+big_endian-low zero _ _ = refl
+big_endian-low (suc k) c r = grind only (whole, top, big_endian-low k (c * 256) r)
+  where
+    whole : c * 2 ^ (8 * suc k) + r ≡ c * 256 * 2 ^ (8 * k) + r
+    whole = rw (wide-suc k) grind_qf
+    top : (c * 256 * 2 ^ (8 * k) + r) / 2 ^ (8 * k) % 256 ≡ r / 2 ^ (8 * k) % 256
+    top = let quotient : (r + c * 256 * 2 ^ (8 * k)) / 2 ^ (8 * k) ≡ r / 2 ^ (8 * k) + c * 256
+              = add-mul-div_right r (c * 256) (two-pow-pos (8 * k)) in
+        grind (quotient)
+
+pub below : (digits : List ℕ) → all_bytes digits → of_big_endian digits < 2 ^ (8 * length digits)
+below [] _ = omega
+below (x ∷ rest) each = rw (wide-suc (length rest), wide-is (length rest)) (
+    omega (below rest each.1, mul-le-mul_right (2 ^ (8 * length rest)) each.0))
+
+pub digits_back : (digits : List ℕ) → all_bytes digits → big_endian (length digits) (of_big_endian digits) ≡ digits
+digits_back [] _ = refl
+digits_back (x ∷ rest) each = rw (wide-is (length rest)) (
+    grind only (top, big_endian-low (length rest) x (of_big_endian rest), digits_back rest each.1))
+  where
+    top : (x * 2 ^ (8 * length rest) + of_big_endian rest) / 2 ^ (8 * length rest) % 256 ≡ x
+    top = let quotient : (of_big_endian rest + x * 2 ^ (8 * length rest)) / 2 ^ (8 * length rest)
+              ≡ of_big_endian rest / 2 ^ (8 * length rest) + x
+              = add-mul-div_right (of_big_endian rest) x (two-pow-pos (8 * length rest)) in
+        let small : of_big_endian rest / 2 ^ (8 * length rest) ≡ 0 = div-eq_of_lt (below rest each.1) in
+        grind (quotient, small, each.0)
+
+pub byte_count-high : (n : ℕ) → n < 2 ^ (8 * byte_count n)
+byte_count-high zero = omega
+byte_count-high (suc n) = omega (lt-log2_self (suc n),
+    two-pow-le-two-pow (suc (log2 (suc n))) (8 * (log2 (suc n) / 8 + 1)) omega)
+
+pub byte_count-low : (n k : ℕ) → byte_count n ≡ suc k → 2 ^ (8 * k) ≤ n
+byte_count-low zero k same = absurd omega
+byte_count-low (suc n) k same = omega (log2_self-le (suc n) omega,
+    two-pow-le-two-pow (8 * k) (log2 (suc n)) omega)
+
+pub byte_count-unique : (n k : ℕ) → 2 ^ (8 * k) ≤ n → n < 2 ^ (8 * suc k) → byte_count n ≡ suc k
+byte_count-unique n k low high = by_count (byte_count n) refl
+  where
+    by_count : (c : ℕ) → byte_count n ≡ c → c ≡ suc k
+    by_count zero same = absurd (omega (byte_count-high n, ap (λ c. 2 ^ (8 * c)) same, two-pow-pos (8 * k), low))
+    by_count (suc c) same =
+        let over : n < 2 ^ (8 * suc c) = subst (λ c. n < 2 ^ (8 * c)) same (byte_count-high n) in
+        let under : 2 ^ (8 * c) ≤ n = byte_count-low n c same in
+        let order : (c < k) ⊎ ((c ≡ k) ⊎ (k < c)) = omega in
+        elim order [
+            inl less ↦ absurd (omega (over, low, two-pow-le-two-pow (8 * suc c) (8 * k) omega))
+          | inr (inl equal) ↦ ap suc equal
+          | inr (inr more) ↦ absurd (omega (under, high, two-pow-le-two-pow (8 * suc k) (8 * c) omega))
+        ]
+
+pub byte_count-most : (n k : ℕ) → n < 2 ^ (8 * k) → byte_count n ≤ k
+byte_count-most n k high = by_count (byte_count n) refl
+  where
+    by_count : (c : ℕ) → byte_count n ≡ c → c ≤ k
+    by_count zero _ = omega
+    by_count (suc c) same =
+        let order : (suc c ≤ k) ⊎ (k ≤ c) = omega in
+        elim order [
+            inl fits ↦ fits
+          | inr more ↦ absurd (omega (byte_count-low n c same, high, two-pow-le-two-pow (8 * k) (8 * c) omega))
+        ]
+
+pub length-scalar : (n : ℕ) → length (scalar n) ≡ byte_count n
+unfolding scalar
+length-scalar n = length-big_endian (byte_count n) n
+
+pub first-low : (x : ℕ) (rest : List ℕ) → x ≢ 0 → 2 ^ (8 * length rest) ≤ of_big_endian (x ∷ rest)
+first-low zero rest some = absurd (some refl)
+first-low (suc x) rest _ = rw (wide-is (length rest)) (grind)
+
+pub scalar_back : (digits : List ℕ) → all_bytes digits → no_leading_zero digits → scalar (of_big_endian digits) ≡ digits
+unfolding scalar
+scalar_back [] _ _ = refl
+scalar_back (x ∷ rest) each some =
+    ap (λ c. big_endian c (of_big_endian (x ∷ rest)))
+        (byte_count-unique _ (length rest) (first-low x rest some) (below (x ∷ rest) each))
+    ∙ digits_back (x ∷ rest) each
+
+pub top-below : (k n : ℕ) → n < 2 ^ (8 * suc k) → n / 2 ^ (8 * k) < 256
+top-below k n small = (div-lt_iff_lt-mul (two-pow-pos (8 * k))).1 (omega (small, wide-suc k))
+
+pub value-big_endian : (k n : ℕ) → n < 2 ^ (8 * k) → of_big_endian (big_endian k n) ≡ n
+value-big_endian zero n small = omega
+value-big_endian (suc k) n small = rw (length-big_endian k n, wide-is k) (
+    let split : n / 2 ^ (8 * k) * 2 ^ (8 * k) + n % 2 ^ (8 * k) ≡ n = div-add-mod' n (2 ^ (8 * k)) in
+    let low : big_endian k n ≡ big_endian k (n % 2 ^ (8 * k))
+          = ap (big_endian k) (sym split) ∙ big_endian-low k (n / 2 ^ (8 * k)) (n % 2 ^ (8 * k)) in
+    let rest : of_big_endian (big_endian k (n % 2 ^ (8 * k))) ≡ n % 2 ^ (8 * k)
+          = value-big_endian k (n % 2 ^ (8 * k)) (mod-lt n (two-pow-pos (8 * k))) in
+    let top : n / 2 ^ (8 * k) % 256 ≡ n / 2 ^ (8 * k) = mod-eq_of_lt (top-below k n small) in
+    rw (top, low, rest) split)
+
+pub first-some : (c n : ℕ) → byte_count n ≡ c → no_leading_zero (big_endian c n)
+first-some zero _ _ = tt
+first-some (suc c) n same =
+    let high : n < 2 ^ (8 * suc c) = subst (λ c. n < 2 ^ (8 * c)) same (byte_count-high n) in
+    let top : n / 2 ^ (8 * c) % 256 ≡ n / 2 ^ (8 * c) = mod-eq_of_lt (top-below c n high) in
+    let some : 1 ≤ n / 2 ^ (8 * c)
+          = (le-div_iff_mul-le (two-pow-pos (8 * c))).1 (omega (byte_count-low n c same)) in
+    λ none. omega (top, some, none)
+
+pub scalar_is : (n : ℕ) → IsBigEndian n (scalar n)
+unfolding scalar
+scalar_is n = record {
+  value = value-big_endian (byte_count n) n (byte_count-high n);
+  digit = bytes-big_endian (byte_count n) n;
+  shortest = first-some (byte_count n) n refl;
+}
+
+pub scalar_only : (n : ℕ) (digits : List ℕ) → IsBigEndian n digits → digits ≡ scalar n
+scalar_only n digits it = sym (scalar_back digits it.digit it.shortest) ∙ ap scalar it.value
