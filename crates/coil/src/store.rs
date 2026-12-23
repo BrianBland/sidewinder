@@ -995,12 +995,9 @@ impl Store {
         };
         let blob = need(meta_blob(source.as_slice()), CORRUPT_BASE)?;
         match read_whole(prefix, b".base".as_slice())? {
-            Some(pinned) => {
-                if pinned != source {
-                    return Err(Error::Corrupt(CORRUPT_BASE));
-                }
-            }
-            None => {
+            Some(pinned) if pinned == source => {}
+            Some(pinned) if meta_blob(pinned.as_slice()).is_some() || has_meta(prefix)? => return Err(Error::Corrupt(CORRUPT_BASE)),
+            _ => {
                 if has_meta(prefix)? {
                     return Err(Error::Exists);
                 }

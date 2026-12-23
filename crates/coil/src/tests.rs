@@ -1476,6 +1476,31 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
 }
 
 #[test]
+fn an_overlay_starts_after_a_power_cut_while_its_first_file_was_written() {
+    let base = fresh_prefix();
+    let mut store = Store::create(base.as_slice(), small_config()).unwrap();
+    let mut changes = ChangeSet::new();
+    let address = [3u8; 20];
+    changes.set_account(&address, &AccountValue::empty());
+    changes.set_slot(&address, &ZERO, U256::ONE);
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let name = |prefix: &[u8], suffix: &str| format!("{}{}", std::str::from_utf8(prefix).unwrap(), suffix);
+    let whole = std::fs::read(name(&base, ".meta")).unwrap();
+    for left in [0, 40, whole.len() - 1] {
+        let top = fresh_prefix();
+        std::fs::write(name(&top, ".base"), &whole[..left]).unwrap();
+        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), small_config()).unwrap();
+        assert_eq!(store.storage(&address, &ZERO).unwrap(), U256::ONE);
+        drop(store);
+        assert_eq!(std::fs::read(name(&top, ".base")).unwrap(), whole);
+        remove_files(top.as_slice());
+    }
+    remove_files(base.as_slice());
+}
+
+#[test]
 fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faults() {
     let base = prefix(950);
     let top = prefix(951);
