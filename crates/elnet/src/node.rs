@@ -1,3 +1,6 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
 use crate::ballot::Ballot;
 use crate::ballot::Outcome;
 use crate::chain::Fault;
@@ -27,6 +30,7 @@ use ethwire::ForkId;
 use rlpx::p2p;
 use sys::numbers::*;
 
+const ATTEND_MS: i32 = 2;
 const READ_CHUNK_BYTES: usize = 65536;
 const MAX_READ_PER_POLL: usize = 4 * 1024 * 1024;
 const MAX_BACKOFF_STEPS: u32 = 16;
@@ -906,6 +910,26 @@ impl Node {
             Some(scheduler) => scheduler.take_blocks(),
             None => Vec::new(),
         }
+    }
+
+    pub fn attend(&mut self, done: &AtomicBool, room: usize) -> (Vec<Block>, Option<sys::Errno>) {
+        let mut taken: Vec<Block> = Vec::new();
+        let mut bytes: usize = 0;
+        let mut failed: Option<sys::Errno> = None;
+        while !done.load(Ordering::Acquire) {
+            if let Err(errno) = self.poll(ATTEND_MS) {
+                failed = Some(errno);
+                std::thread::sleep(std::time::Duration::from_millis(ATTEND_MS as u64));
+            }
+            for block in self.take_blocks() {
+                bytes += block.header.len() + block.body.len();
+                taken.push(block);
+            }
+            if bytes >= room {
+                self.set_emit_ceiling(0);
+            }
+        }
+        (taken, failed)
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {

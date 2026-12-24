@@ -219,6 +219,42 @@ fn tampered_payloads_fail_validation() {
     assert!(chain::parse_header(&header.as_slice()[0..header.len() - 1]).is_err());
 }
 
+fn attend_for(client: &mut Node, servers: &mut Vec<Node>, millis: u64, room: usize) -> Vec<Block> {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let line = scope.spawn(|| client.attend(&done, room));
+        let start = now();
+        while now() - start < millis {
+            for server in servers.iter_mut() {
+                server.poll(1).unwrap();
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let (blocks, failed) = line.join().unwrap();
+        assert!(failed.is_none());
+        blocks
+    })
+}
+
+#[test]
+fn a_thread_that_attends_the_node_brings_blocks_until_they_fill_the_room() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server(41));
+    let mut client = Node::new(config(42)).unwrap();
+    connect(&mut client, &servers[0]);
+    client.start_backfill(first_number(), last_number(), Some(last_hash()));
+    let mut blocks = attend_for(&mut client, &mut servers, 500, 0);
+    assert!(blocks.len() == 0);
+    client.set_emit_ceiling(u64::MAX);
+    let start = now();
+    while blocks.len() < BLOCKS.len() {
+        assert!(now() - start < DEADLINE_MS);
+        blocks.extend(attend_for(&mut client, &mut servers, 20, usize::MAX));
+    }
+    assert!(client.is_done());
+    assert_blocks_match(&blocks);
+}
+
 #[test]
 fn backfill_over_loopback_adopts_peer_fork_id() {
     let mut servers: Vec<Node> = Vec::new();

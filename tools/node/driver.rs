@@ -1099,6 +1099,13 @@ fn coil_finish(run: &mut CoilRun) {
     }
 }
 
+fn poll_failed(told_at: &mut u64, error: sys::Errno) {
+    if now_ns() - *told_at > 10_000_000_000 {
+        *told_at = now_ns();
+        println!("E\tnetwork_poll\t{}", halt::explain(&format!("Io({})", error.0)));
+    }
+}
+
 struct WarmJob {
     number: u64,
     header: ExecHeader,
@@ -3821,6 +3828,7 @@ fn main() {
     let mut contradicted: Option<(u64, B256)> = None;
     let mut halted: Option<String> = None;
     let mut poll_failed_at = 0u64;
+    let mut arrived: Vec<elnet::Block> = Vec::new();
     let mut last_report = started;
     loop {
         let mut sieved = 0usize;
@@ -3868,10 +3876,7 @@ fn main() {
             persist_step(run);
         }
         net.poll(if pending.is_empty() && sieved == 0 { if trickling || keeper.building() { 1 } else if reactor.is_some() { 5 } else { 20 } } else { 0 }).unwrap_or_else(|error| {
-            if now_ns() - poll_failed_at > 10_000_000_000 {
-                poll_failed_at = now_ns();
-                println!("E\tnetwork_poll\t{}", halt::explain(&format!("Io({})", error.0)));
-            }
+            poll_failed(&mut poll_failed_at, error);
             std::thread::sleep(std::time::Duration::from_millis(100));
         });
         if let Some(reactor) = reactor.as_mut() {
@@ -3962,7 +3967,7 @@ fn main() {
         }
         net.set_emit_ceiling(next_number + if pending.fetched_bytes() > PENDING_BYTES { 0 } else { fetch_ahead });
         pending.shed(PENDING_BYTES, next_number.max(guide.last()), &mut recovery);
-        for block in net.take_blocks() {
+        for block in std::mem::replace(&mut arrived, Vec::new()).into_iter().chain(net.take_blocks()) {
             fetched += 1;
             let parent_hash = match node::parse_header(block.header.as_slice()) {
                 Some(header) => header.parent_hash,
@@ -4106,7 +4111,22 @@ fn main() {
                                 svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record(), olds);
                             }
                         };
-                        let (checked, stop) = stride::execute(run, chain, &inputs, &mut prepare, &mut committed);
+                        let room = PENDING_BYTES.saturating_sub(pending.fetched_bytes());
+                        let finished = std::sync::atomic::AtomicBool::new(false);
+                        let (checked, stop) = std::thread::scope(|scope| {
+                            let (net, seen) = (&mut net, &finished);
+                            let line = std::thread::Builder::new().name("net".to_string()).spawn_scoped(scope, move || net.attend(seen, room));
+                            let result = stride::execute(run, chain, &inputs, &mut prepare, &mut committed);
+                            finished.store(true, std::sync::atomic::Ordering::Release);
+                            if let Ok(line) = line {
+                                let (blocks, failed) = line.join().expect("network thread");
+                                arrived = blocks;
+                                if let Some(error) = failed {
+                                    poll_failed(&mut poll_failed_at, error);
+                                }
+                            }
+                            result
+                        });
                         exec_nanos += now_ns() - began;
                         warm_strides = run.store.stats().page_evictions > evictions;
                         strided += checked.len() as u64;
