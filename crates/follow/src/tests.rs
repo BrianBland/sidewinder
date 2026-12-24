@@ -648,6 +648,46 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn a_cold_check_of_relaid_accounts_asks_for_the_next_accounts_pages_ahead() {
+    let prefix = prefix(31);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let mut accounts = Vec::new();
+    let mut slots = Vec::new();
+    for slot in 0..300u64 {
+        slots.push((slot, slot + 1));
+    }
+    for owner in 0..60u8 {
+        accounts.push(account([0x40 + owner; 20], 1, 1, KECCAK_EMPTY, slots.as_slice()));
+    }
+    let diff = StateDiff { accounts, destroyed: vec![], code: vec![] };
+    model.apply(&diff);
+    let expected = model.root();
+    assert_eq!(step(&mut store, &mut roots, &diff, 1, &expected), Ok(expected));
+    store.checkpoint().unwrap();
+    drop(roots);
+    drop(store);
+    let keys: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
+    let mut plain = Store::open(prefix.as_slice(), store_config()).unwrap();
+    assert!(matches!(crate::verify_storage_roots(&mut plain, keys.as_slice()), Ok(Ok(18_000))));
+    let one_by_one = plain.stats().page_misses;
+    drop(plain);
+    let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
+    let mut check = crate::RelaidCheck::new();
+    check.add(keys.as_slice());
+    while check.waiting() > 0 {
+        assert!(matches!(check.step(&mut store, 100), Ok(None)));
+    }
+    assert_eq!((check.accounts, check.slots), (60, 18_000));
+    let ahead = store.stats().page_misses;
+    assert!(one_by_one >= 60 && ahead * 10 < one_by_one, "{ahead} of {one_by_one}");
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn roots_of(model: &Model, address: &Address) -> [u8; 32] {
     let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
     for (slot, value) in model.accounts.get(address).unwrap().1.iter() {

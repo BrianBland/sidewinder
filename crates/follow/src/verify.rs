@@ -44,8 +44,16 @@ pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key
     Ok((if slots == 0 { EMPTY_STORAGE_ROOT } else { builder.root() }, slots))
 }
 
+const AHEAD: usize = 128;
+const AHEAD_PAGES: u64 = 256;
+
+struct Due {
+    key: [u8; 32],
+    asked: bool,
+}
+
 pub struct RelaidCheck {
-    due: VecDeque<[u8; 32]>,
+    due: VecDeque<Due>,
     builder: HashBuilder,
     leaf: Vec<u8>,
     begun: Option<(u64, [u8; 32], u64)>,
@@ -59,18 +67,28 @@ impl RelaidCheck {
     }
 
     pub fn add(&mut self, keys: &[[u8; 32]]) {
-        self.due.extend(keys.iter().copied());
+        self.due.extend(keys.iter().map(|key| Due { key: *key, asked: false }));
     }
 
     pub fn waiting(&self) -> usize {
         self.due.len()
     }
 
+    fn look_ahead(&mut self, store: &mut Store) -> Result<(), Error> {
+        for due in self.due.iter_mut().take(AHEAD) {
+            if !due.asked {
+                due.asked = store.try_prefetch_range(Some(&due.key), &[0u8; 32], None, AHEAD_PAGES)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn step(&mut self, store: &mut Store, limit: u64) -> Result<Option<StorageMismatch>, Error> {
         let mut left = limit;
         while left > 0 {
+            self.look_ahead(store)?;
             let key = match self.due.front() {
-                Some(key) => *key,
+                Some(due) => due.key,
                 None => return Ok(None),
             };
             let lsn = store.lsn();
