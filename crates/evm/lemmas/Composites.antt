@@ -1,0 +1,121 @@
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.evm.specs use
+    Account, HasSlot, World, holds, on_slot, run, slot_at_place, slot_in, sstore, step, store, touch, u32, unchanged,
+    unless, warm_slot, warmed, with_slot
+from Rattle.evm.specs.Lemmas.Grown use at_adjust, changed_all, changed_length, changed_next, changed_to
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use SlotWarmed
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, cond, eqb, false, length, refl, true, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, sym, ◌∙◌
+
+pub u32_small : (i : ℕ) → i < 2 ^ 32 → u32 i ≡ i
+u32_small i small = grind
+
+pub opened : (i j : ℕ) (w : World) (s : Slot)
+    → slot_at_place i j w ≡ Some s
+    → (a : Account) × (get_elem? w.accounts i ≡ Some a) × (get_elem? a.slots j ≡ Some s)
+opened i j w s there = go (get_elem? w.accounts i) refl there
+  where
+    go : (o : Option Account)
+        → get_elem? w.accounts i ≡ o
+        → slot_in j o ≡ Some s
+        → (a : Account) × (get_elem? w.accounts i ≡ Some a) × (get_elem? a.slots j ≡ Some s)
+    go None _ e = absurd (grind only e)
+    go (Some a) found e = (a, found, e)
+
+pub placed : (i j : ℕ) (w : World) (a : Account) (s : Slot)
+    → get_elem? w.accounts i ≡ Some a
+    → get_elem? a.slots j ≡ Some s
+    → slot_at_place i j w ≡ Some s
+placed i j w a s found there = ap (slot_in j) found ∙ there
+
+pub slot_after : (i j : ℕ) (f : Slot → Slot) (note : Slot → List Undo) (w : World) (s : Slot)
+    → slot_at_place i j w ≡ Some s
+    → slot_at_place i j (on_slot i j f note w) ≡ Some (f s)
+slot_after i j f note w s there =
+    let at = opened i j w s there in
+    placed i j (on_slot i j f note w) (with_slot j f at.0) (f s) (at_adjust i (with_slot j f) w.accounts at.0 at.1)
+      (at_adjust j f at.0.slots s at.2)
+
+pub seen_warmed : (i j : ℕ) (w v : World) (a : Account) (s t : Slot)
+    → v ≡ step (warm_slot i j) w
+    → get_elem? v.accounts i ≡ Some a
+    → get_elem? a.slots j ≡ Some t
+    → slot_at_place i j w ≡ Some s
+    → t ≡ warmed (u32 w.tx) s
+seen_warmed i j w v a s t is found there before =
+    some-injective _ _
+      (sym (placed i j v a t found there) ∙ ap (slot_at_place i j) is ∙ 
+        slot_after i j (warmed (u32 w.tx)) (λ s. unless (eqb s.accessed_tx (u32 w.tx)) (SlotWarmed (u32 i) (u32 j))) w s before)
+
+pub warmed_present : (now : ℕ) (s : Slot) → (warmed now s).present ≡ s.present
+warmed_present now s = go (eqb s.accessed_tx now)
+  where
+    go : (warm : Bool) → (cond warm s (record s { accessed_tx = now; original = s.present })).present ≡ s.present
+    go true = refl
+    go false = refl
+
+pub warmed_original : (now : ℕ) (s : Slot)
+    → (warmed now s).original ≡ cond (eqb s.accessed_tx now) s.original s.present
+warmed_original now s = go (eqb s.accessed_tx now)
+  where
+    go : (warm : Bool)
+        → (cond warm s (record s { accessed_tx = now; original = s.present })).original ≡ cond warm s.original s.present
+    go true = refl
+    go false = refl
+
+pub slot_exists : (i j : ℕ) (w : World) → HasSlot i j w → (s : Slot) × (slot_at_place i j w ≡ Some s)
+slot_exists i j w (a , found , below) =
+    let there = has_some a.slots j below in (there.0, placed i j w a there.0 found there.1)
+
+pub compared : (i j : ℕ) (word : U256) (w v : World) (a : Account) (t : Slot)
+    → HasSlot i j w
+    → v ≡ step (warm_slot i j) w
+    → get_elem? v.accounts i ≡ Some a
+    → get_elem? a.slots j ≡ Some t
+    → unchanged i j word w ≡ same t.present.field-0 word.field-0
+compared i j word w v a t has is found there =
+    let before = slot_exists i j w has in
+    ap (holds word) before.1
+      ∙ ap (λ it. same it.field-0 word.field-0)
+          (sym (ap (λ it. it.present) (seen_warmed i j w v a before.0 t is found there before.1)
+            ∙ warmed_present (u32 w.tx) before.0))
+
+pub stored_run : (i j : ℕ) (word : U256) (tag : ℕ) (idle : Bool) (w warm touched after : World)
+    → unchanged i j word w ≡ idle
+    → warm ≡ step (warm_slot i j) w
+    → touched ≡ cond idle warm (step (touch i) warm)
+    → after ≡ step (store i j word tag) touched
+    → after ≡ run (sstore i j word tag (unchanged i j word w)) w
+stored_run i j word tag idle w warm touched after same_word first second third =
+    third ∙ ap (step (store i j word tag)) second ∙ shape idle
+      ∙ ap (λ it. run (sstore i j word tag it) w) (sym same_word)
+  where
+    shape : (idle : Bool)
+        → step (store i j word tag) (cond idle warm (step (touch i) warm)) ≡ run (sstore i j word tag idle) w
+    shape true = ap (step (store i j word tag)) first
+    shape false = ap (λ it. step (store i j word tag) (step (touch i) it)) first
+
+pub mapped_next : {A : Type 0} (f : A → A) (n next : ℕ) (xs before after : List A) (x : A)
+    → before ≡ changed_to f n xs
+    → get_elem? before n ≡ Some x
+    → after ≡ set before n (f x)
+    → next ≡ n + 1
+    → after ≡ changed_to f next xs
+mapped_next f n next xs before after x so_far found written is =
+    written ∙ ap (λ it. set it n (f x)) so_far ∙ changed_next f n xs x (sym (ap (λ it. get_elem? it n) so_far) ∙ found)
+      ∙ ap (λ it. changed_to f it xs) omega
+
+pub mapped_done : {A : Type 0} (f : A → A) (n : ℕ) (xs after : List A)
+    → after ≡ changed_to f n xs
+    → length after ≤ n
+    → after ≡ map f xs
+mapped_done f n xs after so_far short =
+    so_far ∙ changed_all f n xs
+      (let same_length : length after ≡ length xs = ap length so_far ∙ changed_length f n xs in omega only (same_length, short))

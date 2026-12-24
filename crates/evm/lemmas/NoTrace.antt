@@ -1,10 +1,13 @@
 from Rattle.evm.specs use
-    Acts, AllReach, Base, Possible, Same, World, act, call, done, leave, revert, rewind, run, step, u32
+    Acts, AllReach, Allowed, Base, Begins, Op, Possible, Same, World, act, call, done, leave, new_world, next_tx,
+    revert, rewind, run, step, u32
 from Rattle.evm.specs.Lemmas.Alike use Alike, alike_refl, alike_trans
-from Rattle.evm.specs.Lemmas.Steps use Back, Small, again, rewind_small, step_back, step_small
+from Rattle.evm.specs.Lemmas.Steps use Back, Small, again, next_tx_small, rewind_small, step_back, step_small
+from Rattle.evm.specs.Lemmas.Composites use u32_small
+from Rattle.evm.specs.Lemmas.Stamps use Stamped, next_tx_fresh, revert_stamped, step_stamped
 from Rattle.evm.specs.Lemmas.Sight use same_of_alike
 from Rattle.evm.specs.Lemmas.Undoing use all_reach_alike, all_reach_append, rewind_alike, rewind_append
-from RattleGenerated.Prelude use Bool, [], drop, false, length, refl, take, true, ⊤, ◌++◌, ◌<◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, [], drop, false, length, refl, take, true, ◌++◌, ◌<◌, ◌^◌, ◌≡◌
 from native.List use drop_left, take_left
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
@@ -77,33 +80,66 @@ leave_back _ true _ _ p = p
 leave_back base false w v p = revert_back base w v p
 
 pub record Fit (w : World) : Type 0 where
-  pub started : 0 < u32 w.tx
+  pub started : 0 < w.tx
+  pub bounded : w.tx < 2 ^ 32
   pub small : Small w
+  pub stamped : Stamped w
+
+pub now_positive : (w : World) → Fit w → 0 < u32 w.tx
+now_positive w fit = subst (λ tx. 0 < tx) (sym (u32_small w.tx fit.bounded)) fit.started
 
 pub leave_small : (success : Bool) (w v : World) → Small v → Small (leave success w v)
 leave_small true _ _ small = small
 leave_small false w v small = again (rewind (drop (length w.undo) v.undo) v) _ refl refl (rewind_small (drop (length w.undo) v.undo) v small)
 
-pub fits_on : (base : Base) (w v : World) → Fit w → Back base w v → Small v → Fit v
-fits_on _ w v fit p small = record { started = subst (λ tx. 0 < u32 tx) (sym p.tx) fit.started; small = small }
+pub leave_stamped : (success : Bool) (w v : World) → Stamped v → Stamped (leave success w v)
+leave_stamped true _ _ fine = fine
+leave_stamped false w v fine = revert_stamped (length w.undo) (length w.logs) v fine
+
+pub fits_on : (base : Base) (w v : World) → Fit w → Back base w v → Small v → Stamped v → Fit v
+fits_on _ w v fit p small stamped = record {
+    started = subst (λ tx. 0 < tx) (sym p.tx) fit.started;
+    bounded = subst (λ tx. tx < 2 ^ 32) (sym p.tx) fit.bounded;
+    small = small;
+    stamped = stamped
+}
+
+pub step_fits : (base : Base) (op : Op) (w : World) → Fit w → Allowed base op w → Back base w (step op w) × Fit (step op w)
+step_fits base op w fit allowed =
+    let one = step_back base op w (now_positive w fit) fit.small allowed in
+    (one, fits_on base w (step op w) fit one (step_small base op w fit.small allowed) (step_stamped op w fit.stamped))
 
 pub run_back : (base : Base) (acts : Acts) (w : World)
     → Fit w
     → Possible base acts w
-    → Back base w (run acts w) × Small (run acts w)
-run_back base done w fit _ = (back_refl base w, fit.small)
+    → Back base w (run acts w) × Fit (run acts w)
+run_back base done w fit _ = (back_refl base w, fit)
 run_back base (act op rest) w fit possible =
-    let one = step_back base op w fit.started fit.small possible.0 in
-    let small = step_small base op w fit.small possible.0 in
-    let then = run_back base rest (step op w) (fits_on base w (step op w) fit one small) possible.1 in
-    (back_trans base w (step op w) (run rest (step op w)) fit.started one then.0, then.1)
+    let one = step_fits base op w fit possible.0 in
+    let then = run_back base rest (step op w) one.1 possible.1 in
+    (back_trans base w (step op w) (run rest (step op w)) (now_positive w fit) one.0 then.0, then.1)
 run_back base (call inner success rest) w fit possible =
     let inside = run_back base inner w fit possible.0 in
     let after : World = leave success w (run inner w) in
     let one = leave_back base success w (run inner w) inside.0 in
-    let small = leave_small success w (run inner w) inside.1 in
-    let then = run_back base rest after (fits_on base w after fit one small) possible.1 in
-    (back_trans base w after (run rest after) fit.started one then.0, then.1)
+    let small = leave_small success w (run inner w) inside.1.small in
+    let stamped = leave_stamped success w (run inner w) inside.1.stamped in
+    let then = run_back base rest after (fits_on base w after fit one small stamped) possible.1 in
+    (back_trans base w after (run rest after) (now_positive w fit) one then.0, then.1)
+
+pub new_world_fits : Fit new_world
+new_world_fits = record {
+    started = omega;
+    bounded = omega;
+    small = record { accounts = omega; slots = tt; fleeting = omega };
+    stamped = record { accounts = tt; undo = tt }
+}
+
+pub next_tx_begins : (w : World) → Fit w → Begins (next_tx w) × Fit (next_tx w)
+next_tx_begins w fit =
+    let fresh = next_tx_fresh w fit.bounded fit.stamped in
+    (fresh.0,
+      record { started = fresh.2; bounded = fresh.3; small = next_tx_small w fit.small; stamped = fresh.1 })
 
 pub no_trace : (base : Base) (acts : Acts) (w : World)
     → Fit w

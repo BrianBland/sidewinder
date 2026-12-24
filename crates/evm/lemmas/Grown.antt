@@ -1,8 +1,9 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.evm.specs use adjust, find_by, or_else
 from RattleGenerated.Prelude use
-    Bool, List, Option, Some, [], cond, false, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
-from native.List use get_elem?, set
+    Bool, List, Option, Some, ℕ, [], cond, false, refl, take, true, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, get_elem?, length, set
+from std.List use map
 from std.Path use ap
 
 mod _ {A : Type 0} where
@@ -130,6 +131,20 @@ mod _ {A : Type 0} (P : A → Type 0) where
   every_adjust zero _ (x ∷ _) each all = (each x refl all.0, all.1)
   every_adjust (suc i) f (_ ∷ xs) each all = (all.0, every_adjust i f xs each all.1)
 
+  pub every_append : (xs ys : List A) → Every xs → Every ys → Every (xs ++ ys)
+  every_append [] _ _ more = more
+  every_append (_ ∷ xs) ys all more = (all.0, every_append xs ys all.1 more)
+
+  pub every_take : (n : ℕ) (xs : List A) → Every xs → Every (take n xs)
+  every_take zero _ _ = tt
+  every_take (suc _) [] _ = tt
+  every_take (suc n) (_ ∷ xs) all = (all.0, every_take n xs all.1)
+
+  pub every_drop : (n : ℕ) (xs : List A) → Every xs → Every (drop n xs)
+  every_drop zero _ all = all
+  every_drop (suc _) [] _ = tt
+  every_drop (suc n) (_ ∷ xs) all = every_drop n xs all.1
+
   pub every_push : (xs : List A) (x : A) → Every xs → P x → Every (xs ++ [ x ])
   every_push [] _ _ new = (new, tt)
   every_push (_ ∷ xs) x all new = (all.0, every_push xs x all.1 new)
@@ -166,3 +181,40 @@ mod _ {A : Type 0} (R : A → A → Type 0) (P : A → Type 0) (S : A → A → 
   find_grown none both tests extra (x ∷ xs) (y ∷ ys) grown =
       hit_both (test x) (test y) x y (find_by test xs) (find_by test ys) (tests x y grown.0) (both x y grown.0)
         (find_grown none both tests extra xs ys grown.1)
+
+mod _ {A : Type 0} (f : A → A) where
+  abbrev pub changed_to : ℕ → List A → List A
+  changed_to _ [] = []
+  changed_to zero (x ∷ xs) = x ∷ xs
+  changed_to (suc n) (x ∷ xs) = f x ∷ changed_to n xs
+
+  pub changed_none : (xs : List A) → changed_to 0 xs ≡ xs
+  changed_none [] = refl
+  changed_none (_ ∷ _) = refl
+
+  pub changed_all : (n : ℕ) (xs : List A) → length xs ≤ n → changed_to n xs ≡ map f xs
+  changed_all _ [] _ = refl
+  changed_all zero (_ ∷ _) short = absurd (omega only short)
+  changed_all (suc n) (x ∷ xs) short = ap (λ rest. f x ∷ rest) (changed_all n xs (omega only short))
+
+  pub changed_length : (n : ℕ) (xs : List A) → length (changed_to n xs) ≡ length xs
+  changed_length _ [] = refl
+  changed_length zero (_ ∷ _) = refl
+  changed_length (suc n) (_ ∷ xs) = ap suc (changed_length n xs)
+
+  pub changed_next : (n : ℕ) (xs : List A) (x : A)
+      → get_elem? (changed_to n xs) n ≡ Some x
+      → set (changed_to n xs) n (f x) ≡ changed_to (suc n) xs
+  changed_next _ [] _ found = absurd (grind only found)
+  changed_next zero (y ∷ []) x found = grind only found
+  changed_next zero (y ∷ z ∷ xs) x found = grind only found
+  changed_next (suc n) (y ∷ xs) x found = ap (λ rest. f y ∷ rest) (changed_next n xs x found)
+
+mod _ {A : Type 0} (P Q : A → Type 0) where
+  pub every_map : (f : A → A) → ((x : A) → P x → Q (f x)) → (xs : List A) → Every P xs → Every Q (map f xs)
+  every_map _ _ [] _ = tt
+  every_map f each (x ∷ xs) all = (each x all.0, every_map f each xs all.1)
+
+  pub every_weaken : ((x : A) → P x → Q x) → (xs : List A) → Every P xs → Every Q xs
+  every_weaken _ [] _ = tt
+  every_weaken weaker (x ∷ xs) all = (weaker x all.0, every_weaken weaker xs all.1)

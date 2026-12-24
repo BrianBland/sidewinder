@@ -3,17 +3,25 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.evm.crate.needs use
+    journal-world-cool-loop-at-preserved-goal, journal-world-cool-returns-goal,
+    journal-world-impl-World-open_contract-create-allowed-goal,
+    journal-world-impl-World-open_contract-set_nonce-allowed-goal,
     journal-world-impl-World-revert-loop-self-preserved-goal, journal-world-impl-World-revert-returns-goal,
-    journal-world-impl-World-take_back-returns-in-Created-goal
-from Rattle.evm.specs.Lemmas.Grown use adjust_at
+    journal-world-impl-World-sload-returns-clause-seen-goal, journal-world-impl-World-sstore-returns-clause-seen-goal,
+    journal-world-impl-World-sstore-returns-clause-step-goal, journal-world-impl-World-take_back-returns-in-Created-goal,
+    journal-world-unstamp-loop-at-preserved-goal, journal-world-unstamp-returns-goal
+from Rattle.evm.specs use cooled, slot_at_place, step, touch, u32, unchanged, unstamped
+from Rattle.evm.specs.Lemmas.Composites use
+    compared, mapped_done, mapped_next, seen_warmed, stored_run, warmed_original, warmed_present
+from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
 from Rattle.evm.specs.Lemmas.Reverting use one_unit, popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
-from RattleGenerated.Prelude use inl, inr
-from native.List use take_of_length-le
+from RattleGenerated.Prelude use Some, false, inl, inr, length, true, ◌≡◌, ◌≤◌
+from native.List use get_elem?, take_of_length-le
 from std.List use append-nil
-from std.Path use sym, ◌∙◌
+from std.Path use ap, sym, ◌∙◌
 
-pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil)
+pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none)
 
 pub journal-world-impl-World-take_back-returns-in-Created {𝓁} : journal-world-impl-World-take_back-returns-in-Created-goal {𝓁}
 journal-world-impl-World-take_back-returns-in-Created known = grind (adjust_at, take_of_length-le, one_unit)
@@ -33,3 +41,78 @@ pub journal-world-impl-World-revert-returns {𝓁} : journal-world-impl-World-re
 journal-world-impl-World-revert-returns known =
     grind only (known.end-self, known.truncate.ensures.keeps, known.loop-self.invariant, known.loop-self-test.is, known.len.ensures.value,
       revert_done known.args.checkpoint.undo_len known.args.checkpoint.logs_len known.loop-self.self)
+
+pub journal-world-impl-World-open_contract-create-allowed {𝓁} : journal-world-impl-World-open_contract-create-allowed-goal {𝓁}
+journal-world-impl-World-open_contract-create-allowed known = grind (adjust_length)
+
+pub journal-world-impl-World-open_contract-set_nonce-allowed {𝓁} : journal-world-impl-World-open_contract-set_nonce-allowed-goal {𝓁}
+journal-world-impl-World-open_contract-set_nonce-allowed known = grind (adjust_length)
+
+pub journal-world-cool-loop-at-preserved {𝓁} : journal-world-cool-loop-at-preserved-goal {𝓁}
+journal-world-cool-loop-at-preserved known =
+    mapped_next cooled known.loop-at.at known.at.result known.args.slots.old known.loop-at.slots known.borrow-deref_mut.new
+      known.element-value.value known.loop-at.invariant (grind only (known.element-value.is, known.deref_mut.ensures.before))
+      (grind only (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after)) known.at.is
+
+pub journal-world-cool-returns {𝓁} : journal-world-cool-returns-goal {𝓁}
+journal-world-cool-returns known =
+    known.end-slots
+      ∙ mapped_done cooled known.loop-at.at known.args.slots.old known.loop-at.slots known.loop-at.invariant
+          (grind only (known.loop-at-test.is, known.len.ensures.value))
+
+pub journal-world-unstamp-loop-at-preserved {𝓁} : journal-world-unstamp-loop-at-preserved-goal {𝓁}
+journal-world-unstamp-loop-at-preserved known =
+    mapped_next unstamped known.loop-at.at known.at.result known.args.accounts.old known.loop-at.accounts
+      known.borrow-deref_mut.new known.element-value.value known.loop-at.invariant
+      (grind only (known.element-value.is, known.deref_mut.ensures.before))
+      (grind only (known.end-value, known.end-item, known.cool.ensures.value, known.deref_mut.ensures.before, known.deref_mut.ensures.after))
+      known.at.is
+
+pub journal-world-unstamp-returns {𝓁} : journal-world-unstamp-returns-goal {𝓁}
+journal-world-unstamp-returns known =
+    known.end-accounts
+      ∙ mapped_done unstamped known.loop-at.at known.args.accounts.old known.loop-at.accounts known.loop-at.invariant
+          (grind only (known.loop-at-test.is, known.len.ensures.value))
+
+pub journal-world-impl-World-sload-returns-clause-seen {𝓁} : journal-world-impl-World-sload-returns-clause-seen-goal {𝓁}
+journal-world-impl-World-sload-returns-clause-seen known s before =
+    let there =
+      seen_warmed known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new known.element-value.value
+        s known.element-value-2.value known.warm_slot-cold.ensures.step
+        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+        before
+    in
+    grind only (ap (λ it. it.present) there, warmed_present (u32 known.args.self.old.tx) s, known.warm_slot-cold.ensures.cold s before)
+
+pub journal-world-impl-World-sstore-returns-clause-seen {𝓁} : journal-world-impl-World-sstore-returns-clause-seen-goal {𝓁}
+journal-world-impl-World-sstore-returns-clause-seen known s before =
+    let there =
+      seen_warmed known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new known.element-value.value
+        s known.element-value-2.value known.warm_slot-cold.ensures.step
+        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+        before
+    in
+    (ap (λ it. it.present) there ∙ warmed_present (u32 known.args.self.old.tx) s,
+      known.warm_slot-cold.ensures.cold s before,
+      ap (λ it. it.original) there ∙ warmed_original (u32 known.args.self.old.tx) s)
+
+pub journal-world-impl-World-sstore-returns-clause-step {𝓁} : journal-world-impl-World-sstore-returns-clause-step-goal {𝓁}
+journal-world-impl-World-sstore-returns-clause-step known =
+    let i = known.args.account in
+    let j = known.args.slot in
+    let word = known.args.value in
+    let same_word =
+      compared i j word known.args.self.old known.borrow-warm_slot.new known.element-value.value known.element-value-2.value
+        known.warm_slot-cold.ensures.allowed known.warm_slot-cold.ensures.step
+        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+    in
+    elim known.if-not-same_word.branch [
+      inl way ↦
+        stored_run i j word known.args.tag false known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
+          known.args.self.new (same_word ∙ sym known.same_word.ensures.value ∙ way.if-not-same_word.is)
+          known.warm_slot-cold.ensures.step (way.self-is ∙ way.touch.ensures.step) known.store.ensures.step
+      | inr way ↦
+        stored_run i j word known.args.tag true known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
+          known.args.self.new (same_word ∙ sym known.same_word.ensures.value ∙ way.if-not-same_word.is)
+          known.warm_slot-cold.ensures.step way.self-is known.store.ensures.step
+    ]

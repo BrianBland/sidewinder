@@ -1,0 +1,214 @@
+from Rattle.evm.specs use
+    Account, Begins, Op, World, adjust, cooled, create, destroy, emit, fresh_account, fresh_slot, load_account,
+    load_code, load_slot, load_transient, next_tx, noted, on_account, revert, rewind, set_balance, set_code, set_nonce,
+    set_tag, step, store, store_transient, touch, u32, undone, unless, unstamped, warm_account, warm_slot, warmed,
+    with_slot
+from Rattle.evm.specs.Lemmas.Grown use
+    Every, every_adjust, every_append, every_at, every_drop, every_push, every_take, every_weaken
+from Rattle.evm.specs.Lemmas.Composites use opened, u32_small
+from Rattle.evm.specs.Lemmas.Undoing use rewind_tx
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, ltb, refl, take, true, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.List use map
+from std.Path use subst, sym
+
+abbrev pub SlotStamped : ℕ → Slot → Type 0
+SlotStamped tx s = s.accessed_tx ≤ tx
+
+abbrev pub AccountStamped : ℕ → Account → Type 0
+AccountStamped tx a = (a.warm_tx ≤ tx) × (a.created_tx ≤ tx) × Every (SlotStamped tx) a.slots
+
+abbrev pub EntryStamped : ℕ → Undo → Type 0
+EntryStamped tx (Created _ created _ _) = created ≤ tx
+EntryStamped _ _ = ⊤
+
+pub record Stamped (w : World) : Type 0 where
+  pub accounts : Every (AccountStamped w.tx) w.accounts
+  pub undo : Every (EntryStamped w.tx) w.undo
+
+pub unless_stamped : (tx : ℕ) (idle : Bool) (entry : Undo) → EntryStamped tx entry → Every (EntryStamped tx) (unless idle entry)
+unless_stamped _ true _ _ = tt
+unless_stamped _ false _ fine = (fine, tt)
+
+pub noted_stamped : {A : Type 0} (tx : ℕ) (note : A → List Undo) (place : Option A)
+    → ((x : A) → place ≡ Some x → Every (EntryStamped tx) (note x))
+    → Every (EntryStamped tx) (noted note place)
+noted_stamped _ _ None _ = tt
+noted_stamped _ _ (Some x) each = each x refl
+
+pub changed_stamped : (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → AccountStamped w.tx a → AccountStamped w.tx (f a))
+    → Every (AccountStamped w.tx) w.accounts
+    → Every (AccountStamped w.tx) (adjust i f w.accounts)
+changed_stamped i f w each all = every_adjust _ i f w.accounts (λ a _ fine. each a fine) all
+
+pub slot_stamped : (j : ℕ) (f : Slot → Slot) (tx : ℕ) (a : Account)
+    → ((s : Slot) → SlotStamped tx s → SlotStamped tx (f s))
+    → AccountStamped tx a
+    → AccountStamped tx (with_slot j f a)
+slot_stamped j f tx a each fine = (fine.0, fine.1, every_adjust _ j f a.slots (λ s _ it. each s it) fine.2)
+
+pub warmed_stamped : (tx : ℕ) (s : Slot) → SlotStamped tx s → SlotStamped tx (warmed (u32 tx) s)
+warmed_stamped tx s fine = go (eqb s.accessed_tx (u32 tx))
+  where
+    low : u32 tx ≤ tx
+    low = grind
+    go : (warm : Bool) → SlotStamped tx (cond warm s (record s { accessed_tx = u32 tx; original = s.present }))
+    go true = fine
+    go false = low
+
+pub kept_stamped : (tx : ℕ) (cleared : Bool) (count : ℕ) (slots : List Slot)
+    → Every (SlotStamped tx) slots
+    → Every (SlotStamped tx) (cond cleared slots (take count slots))
+kept_stamped _ true _ _ all = all
+kept_stamped _ false count slots all = every_take _ count slots all
+
+pub undone_stamped : (entry : Undo) (w : World)
+    → EntryStamped w.tx entry
+    → Every (AccountStamped w.tx) w.accounts
+    → Every (AccountStamped w.tx) (undone entry w).accounts
+undone_stamped (AccountWarmed i) w _ = changed_stamped i _ w (λ _ fine. (omega, fine.1, fine.2))
+undone_stamped (SlotWarmed i j) w _ = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ _. omega))
+undone_stamped (Balance i _) w _ = changed_stamped i _ w (λ _ fine. fine)
+undone_stamped (Nonce i _) w _ = changed_stamped i _ w (λ _ fine. fine)
+undone_stamped (Code i _) w _ = changed_stamped i _ w (λ _ fine. fine)
+undone_stamped (Storage i j _ _) w _ = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ fine. fine))
+undone_stamped (Transient _ _) _ _ = λ all. all
+undone_stamped (Touched i) w _ = changed_stamped i _ w (λ _ fine. fine)
+undone_stamped (Created i _ cleared count) w early =
+    changed_stamped i _ w (λ a fine. (fine.0, early, kept_stamped w.tx cleared count a.slots fine.2))
+undone_stamped (Destroyed i) w _ = changed_stamped i _ w (λ _ fine. fine)
+
+pub noting_stamped : (i : ℕ) (f : Account → Account) (note : Account → List Undo) (w : World)
+    → ((a : Account) → AccountStamped w.tx a → AccountStamped w.tx (f a))
+    → ((a : Account) → AccountStamped w.tx a → Every (EntryStamped w.tx) (note a))
+    → Stamped w
+    → Stamped (on_account i f note w)
+noting_stamped i f note w each notes fine = record {
+    accounts = changed_stamped i f w each fine.accounts;
+    undo =
+      every_append _ w.undo (noted note (get_elem? w.accounts i)) fine.undo
+        (noted_stamped w.tx note (get_elem? w.accounts i)
+          (λ a found. notes a (every_at _ i w.accounts a fine.accounts found)))
+}
+
+pub step_stamped : (op : Op) (w : World) → Stamped w → Stamped (step op w)
+step_stamped (touch i) w = noting_stamped i _ _ w (λ _ it. it) (λ a _. unless_stamped w.tx a.touched _ tt)
+step_stamped (set_balance i _) w = noting_stamped i _ _ w (λ _ it. it) (λ _ _. unless_stamped w.tx _ _ tt)
+step_stamped (set_nonce i _) w = noting_stamped i _ _ w (λ _ it. it) (λ _ _. unless_stamped w.tx _ _ tt)
+step_stamped (set_code i _ _) w = noting_stamped i _ _ w (λ _ it. it) (λ _ _. (tt, tt))
+step_stamped (warm_account i) w =
+    noting_stamped i _ _ w (λ _ it. (omega, it.1, it.2)) (λ _ _. unless_stamped w.tx _ _ tt)
+step_stamped (warm_slot i j) w =
+    noting_stamped i _ _ w (λ a. slot_stamped j _ w.tx a (warmed_stamped w.tx))
+      (λ a _. noted_stamped w.tx _ (get_elem? a.slots j) (λ _ _. unless_stamped w.tx _ _ tt))
+step_stamped (store i j _ _) w =
+    noting_stamped i _ _ w (λ a. slot_stamped j _ w.tx a (λ _ it. it))
+      (λ a _. noted_stamped w.tx _ (get_elem? a.slots j) (λ _ _. unless_stamped w.tx _ _ tt))
+step_stamped (store_transient p _) w = λ fine. record {
+    accounts = fine.accounts;
+    undo =
+      every_append _ w.undo _ fine.undo
+        (noted_stamped w.tx _ (get_elem? w.fleeting p) (λ _ _. unless_stamped w.tx _ _ tt))
+}
+step_stamped (create i) w = noting_stamped i _ _ w (λ _ it. (it.0, omega, it.2)) (λ _ it. (it.1, tt))
+step_stamped (destroy i) w = noting_stamped i _ _ w (λ _ it. it) (λ a _. unless_stamped w.tx a.destroyed _ tt)
+step_stamped (emit _) w = λ fine. record { accounts = fine.accounts; undo = fine.undo }
+step_stamped (load_account address loaded read) w = λ fine. record {
+    accounts = every_push _ w.accounts (fresh_account address loaded read) fine.accounts (omega, omega, tt);
+    undo = fine.undo
+}
+step_stamped (load_code i _) w = λ fine.
+    record { accounts = changed_stamped i _ w (λ _ it. it) fine.accounts; undo = fine.undo }
+step_stamped (load_slot i key word from_base) w = λ fine. record {
+    accounts =
+      changed_stamped i _ w (λ a it. (it.0, it.1, every_push _ a.slots (fresh_slot key word from_base) it.2 omega))
+        fine.accounts;
+    undo = fine.undo
+}
+step_stamped (load_transient _ _) w = λ fine. record { accounts = fine.accounts; undo = fine.undo }
+step_stamped (set_tag i j _) w = λ fine.
+    record { accounts = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ it. it)) fine.accounts; undo = fine.undo }
+
+pub rewind_stamped : (entries : List Undo) (w : World)
+    → Every (EntryStamped w.tx) entries
+    → Every (AccountStamped w.tx) w.accounts
+    → Every (AccountStamped w.tx) (rewind entries w).accounts
+rewind_stamped [] _ _ all = all
+rewind_stamped (entry ∷ rest) w early all =
+    let there = rewind_stamped rest w early.1 all in
+    subst (λ tx. Every (AccountStamped tx) (undone entry (rewind rest w)).accounts) (rewind_tx rest w)
+      (undone_stamped entry (rewind rest w) (subst (λ tx. EntryStamped tx entry) (sym (rewind_tx rest w)) early.0)
+        (subst (λ tx. Every (AccountStamped tx) (rewind rest w).accounts) (sym (rewind_tx rest w)) there))
+
+pub revert_stamped : (undos logs : ℕ) (w : World) → Stamped w → Stamped (revert undos logs w)
+revert_stamped undos logs w fine =
+    let entries : List Undo = drop undos w.undo in
+    record {
+      accounts =
+        subst (λ tx. Every (AccountStamped tx) (rewind entries w).accounts) (sym (rewind_tx entries w))
+          (rewind_stamped entries w (every_drop _ undos w.undo fine.undo) fine.accounts);
+      undo =
+        subst (λ tx. Every (EntryStamped tx) (take undos w.undo)) (sym (rewind_tx entries w))
+          (every_take _ undos w.undo fine.undo)
+    }
+
+pub later_account : (tx : ℕ) (a : Account) → AccountStamped tx a → AccountStamped (tx + 1) a
+later_account tx a fine =
+    (omega only fine.0, omega only fine.1, every_weaken _ _ (λ s early. omega only early) a.slots fine.2)
+
+pub reset_account : (a : Account) → AccountStamped 0 (unstamped a)
+reset_account a = (omega, omega, zeros a.slots)
+  where
+    zeros : (slots : List Slot) → Every (SlotStamped 0) (map cooled slots)
+    zeros [] = tt
+    zeros (_ ∷ rest) = (omega, zeros rest)
+
+pub reset_accounts : (accounts : List Account) → Every (AccountStamped 0) (map unstamped accounts)
+reset_accounts [] = tt
+reset_accounts (a ∷ rest) = (reset_account a, reset_accounts rest)
+
+pub from_zero : (a : Account) → AccountStamped 0 a → AccountStamped 1 a
+from_zero = later_account 0
+
+pub all_older : (tx : ℕ) (w : World) → w.undo ≡ [] → w.fleeting ≡ [] → tx < w.tx → w.tx < 2 ^ 32
+    → Every (AccountStamped tx) w.accounts
+    → Begins w
+all_older tx w undo fleeting older small all = record {
+    undo = undo;
+    fleeting = fleeting;
+    cold = λ i a found. differs a.warm_tx w.tx (omega only ((every_at _ i w.accounts a all found).0, older));
+    not_created = λ i a found. differs a.created_tx w.tx (omega only ((every_at _ i w.accounts a all found).1, older));
+    cold_slots = λ i j s there.
+      let at = opened i j w s there in
+      let early : s.accessed_tx ≤ tx = every_at _ j at.0.slots s (every_at _ i w.accounts at.0 all at.1).2 at.2 in
+      differs s.accessed_tx (u32 w.tx) (subst (λ now. s.accessed_tx < now) (sym (u32_small w.tx small)) (omega only (early, older)))
+}
+  where
+    differs : (a b : ℕ) → a < b → eqb a b ≡ false
+    differs a b less = grind
+
+pub next_tx_fresh : (w : World) → w.tx < 2 ^ 32 → Stamped w
+    → Begins (next_tx w) × Stamped (next_tx w) × (0 < (next_tx w).tx) × ((next_tx w).tx < 2 ^ 32)
+next_tx_fresh w small fine = go (ltb w.tx (2 ^ 32 - 1)) refl
+  where
+    more : World
+    more = record w { undo = []; fleeting = []; tx = w.tx + 1 }
+    again : World
+    again = record w { accounts = map unstamped w.accounts; undo = []; fleeting = []; tx = 1 }
+    go : (room : Bool) → ltb w.tx (2 ^ 32 - 1) ≡ room
+        → Begins (cond room more again) × Stamped (cond room more again) × (0 < (cond room more again).tx)
+          × ((cond room more again).tx < 2 ^ 32)
+    go true e =
+        let below : w.tx + 1 < 2 ^ 32 = grind only e in
+        (all_older w.tx more refl refl omega below fine.accounts,
+          record { accounts = every_weaken _ _ (later_account w.tx) w.accounts fine.accounts; undo = tt }, omega, below)
+    go false _ =
+        (all_older 0 again refl refl omega omega (reset_accounts w.accounts),
+          record { accounts = every_weaken _ _ from_zero (map unstamped w.accounts) (reset_accounts w.accounts); undo = tt },
+          omega, omega)

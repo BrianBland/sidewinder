@@ -1,13 +1,26 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.evm.crate.given use journal-world-impl-World-revert-given
-from Rattle.evm.specs use revert
-from RattleGenerated.Prelude use ◌≡◌
+from Rattle.evm.crate.given use journal-world-cool-given, journal-world-impl-World-revert-given, journal-world-unstamp-given
+from Rattle.evm.specs use cooled, revert, unstamped
+from Rattle.evm.specs.Lemmas.Grown use changed_to
+from RattleGenerated.Prelude use length, ◌-◌, ◌≡◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
     loop-self = λ now.
       revert now.checkpoint.undo_len now.checkpoint.logs_len now.self.old
         ≡ revert now.checkpoint.undo_len now.checkpoint.logs_len now.args.self.old
+}
+
+abbrev pub journal-world-cool {𝓁} : journal-world-cool-given {𝓁, _}
+journal-world-cool = record {
+    loop-at = λ now. now.slots.old ≡ changed_to cooled now.at now.args.slots.old;
+    loop-at-measure = λ now. length now.slots - now.at
+}
+
+abbrev pub journal-world-unstamp {𝓁} : journal-world-unstamp-given {𝓁, _}
+journal-world-unstamp = record {
+    loop-at = λ now. now.accounts.old ≡ changed_to unstamped now.at now.args.accounts.old;
+    loop-at-measure = λ now. length now.accounts - now.at
 }

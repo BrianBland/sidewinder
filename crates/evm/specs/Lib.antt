@@ -6,9 +6,10 @@ from Rattle.evm.types.journal-Undo use
 from Rattle.gas.specs use same
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌^◌,
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌,
     ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
+from std.List use map
 
 pub mod Lemmas
 
@@ -186,6 +187,34 @@ rewind (entry ∷ rest) w = undone entry (rewind rest w)
 abbrev pub revert : ℕ → ℕ → World → World
 revert undos logs w = record (rewind (drop undos w.undo) w) { undo = take undos w.undo; logs = take logs w.logs }
 
+abbrev pub cooled : Slot → Slot
+cooled s = record s { accessed_tx = 0 }
+
+abbrev pub unstamped : Account → Account
+unstamped a = record a { warm_tx = 0; created_tx = 0; slots = map cooled a.slots }
+
+abbrev pub next_tx : World → World
+next_tx w =
+    cond (ltb w.tx (2 ^ 32 - 1)) (record w { undo = []; fleeting = []; tx = w.tx + 1 })
+      (record w { accounts = map unstamped w.accounts; undo = []; fleeting = []; tx = 1 })
+
+abbrev pub new_world : World
+new_world = record { accounts = []; undo = []; logs = []; fleeting = []; tx = 1 }
+
+abbrev pub slot_in : ℕ → Option Account → Option Slot
+slot_in _ None = None
+slot_in j (Some a) = get_elem? a.slots j
+
+abbrev pub slot_at_place : ℕ → ℕ → World → Option Slot
+slot_at_place i j w = slot_in j (get_elem? w.accounts i)
+
+pub record Begins (w : World) : Type 0 where
+  pub undo : w.undo ≡ []
+  pub fleeting : w.fleeting ≡ []
+  pub cold : (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → eqb a.warm_tx w.tx ≡ false
+  pub not_created : (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → eqb a.created_tx w.tx ≡ false
+  pub cold_slots : (i j : ℕ) (s : Slot) → slot_at_place i j w ≡ Some s → eqb s.accessed_tx (u32 w.tx) ≡ false
+
 abbrev pub HasAccount : ℕ → World → Type 0
 HasAccount i w = i < length w.accounts
 
@@ -204,13 +233,6 @@ Reaches (Touched i) w = HasAccount i w
 Reaches (Created i _ _ count) w =
     (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.storage_cleared ≡ true) × (count ≤ length a.slots)
 Reaches (Destroyed i) w = HasAccount i w
-
-abbrev pub slot_at_place : ℕ → ℕ → World → Option Slot
-slot_at_place i j w = or_none (get_elem? w.accounts i)
-  where
-    or_none : Option Account → Option Slot
-    or_none None = None
-    or_none (Some a) = get_elem? a.slots j
 
 abbrev pub AllReach : List Undo → World → Type 0
 AllReach [] _ = ⊤
@@ -256,6 +278,43 @@ abbrev pub run : Acts → World → World
 run done w = w
 run (act op rest) w = run rest (step op w)
 run (call inner success rest) w = run rest (leave success w (run inner w))
+
+abbrev pub then : Acts → Acts → Acts
+then done rest = rest
+then (act op first) rest = act op (then first rest)
+then (call inner success first) rest = call inner success (then first rest)
+
+abbrev pub holds : U256 → Option Slot → Bool
+holds _ None = true
+holds v (Some s) = same s.present.field-0 v.field-0
+
+abbrev pub unchanged : ℕ → ℕ → U256 → World → Bool
+unchanged i j v w = holds v (slot_at_place i j w)
+
+abbrev pub sstore : ℕ → ℕ → U256 → ℕ → Bool → Acts
+sstore i j v tag idle =
+    act (warm_slot i j) (then (cond idle done (act (touch i) done)) (act (store i j v tag) done))
+
+abbrev pub open_contract : ℕ → Acts
+open_contract i = act (touch i) (act (create i) (act (set_nonce i 1) done))
+
+abbrev pub transfer : ℕ → ℕ → U256 → U256 → Acts
+transfer from_place to_place left gained =
+    act (touch from_place)
+      (act (set_balance from_place left) (act (touch to_place) (act (set_balance to_place gained) done)))
+
+abbrev pub created_in : ℕ → Option Account → Bool
+created_in _ None = false
+created_in tx (Some a) = eqb a.created_tx tx
+
+abbrev pub created_now : ℕ → World → Bool
+created_now i w = created_in w.tx (get_elem? w.accounts i)
+
+abbrev pub selfdestruct : ℕ → ℕ → U256 → Bool → Acts
+selfdestruct i heir gained gone =
+    act (touch heir)
+      (then (cond (eqb i heir) done (transfer i heir zero_word gained))
+        (cond gone (act (touch i) (act (set_balance i zero_word) (act (destroy i) done))) done))
 
 abbrev pub Possible : Base → Acts → World → Type 0
 Possible _ done _ = ⊤

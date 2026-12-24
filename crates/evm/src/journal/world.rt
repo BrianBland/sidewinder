@@ -3,11 +3,12 @@
 use std::rc::Rc;
 use u256::U256;
 
-use super::{Account, Checkpoint, Fleeting, Slot, Undo};
+use super::{Account, Checkpoint, Fleeting, Slot, SstoreState, Undo};
 use crate::index::SlotIndex;
 use crate::types::{AccountInfo, Address, Bytecode, Log, B256, KECCAK_EMPTY};
 
 ghost { from native.List use get_elem? };
+ghost { from std.List use map };
 
 pub(super) struct World {
     accounts: Vec<Account>,
@@ -18,7 +19,9 @@ pub(super) struct World {
 }
 
 impl World {
-    pub(super) fn new() -> World {
+    pub(super) fn new() -> World
+        ensures { result ≡ specs.new_world }
+    {
         World { accounts: Vec::new(), undo: Vec::new(), logs: Vec::new(), fleeting: Vec::new(), tx: 1 }
     }
 
@@ -290,6 +293,79 @@ impl World {
     }
 
     #[inline(always)]
+    pub(super) fn sload(&mut self, account: usize, slot: usize) -> (U256, bool)
+        ensures step { self.new ≡ specs.step (specs.warm_slot account slot) self.old }
+        ensures seen {
+            (s : _) → specs.slot_at_place account slot self.old ≡ Some s
+              → result ≡ (s.present, not (eqb s.accessed_tx (specs.u32 self.old.tx)))
+        }
+        ensures allowed { specs.HasSlot account slot self.old }
+    {
+        let cold = self.warm_slot(account, slot);
+        (self.accounts[account].slots[slot].present, cold)
+    }
+
+    #[inline(always)]
+    pub(super) fn sstore(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState
+        ensures step {
+            self.new ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old)) self.old
+        }
+        ensures seen {
+            (s : _) → specs.slot_at_place account slot self.old ≡ Some s
+              → (result.present ≡ s.present) × (result.cold ≡ not (eqb s.accessed_tx (specs.u32 self.old.tx)))
+                × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.tx)) s.original s.present)
+        }
+        ensures allowed { specs.HasSlot account slot self.old }
+    {
+        let cold = self.warm_slot(account, slot);
+        let item = &self.accounts[account].slots[slot];
+        let original = item.original;
+        let present = item.present;
+        if !gas::same_word(present, value) {
+            self.touch(account);
+        }
+        self.store(account, slot, value, tag);
+        SstoreState { original, present, cold }
+    }
+
+    pub(super) fn open_contract(&mut self, account: usize)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures { self.new ≡ specs.run (specs.open_contract account) self.old }
+    {
+        self.touch(account);
+        self.create(account);
+        self.set_nonce(account, 1);
+    }
+
+    #[inline(always)]
+    pub(super) fn transfer(&mut self, from: usize, to: usize, left: U256, gained: U256)
+        ensures { self.new ≡ specs.run (specs.transfer from to left gained) self.old }
+    {
+        self.touch(from);
+        self.set_balance(from, left);
+        self.touch(to);
+        self.set_balance(to, gained);
+    }
+
+    pub(super) fn selfdestruct(&mut self, account: usize, heir: usize, gained: U256, always: bool)
+        ensures {
+            self.new
+              ≡ specs.run (specs.selfdestruct account heir gained (always || specs.created_now account self.old)) self.old
+        }
+    {
+        let gone = always || self.accounts[account].created_tx == self.tx;
+        self.touch(heir);
+        if account != heir {
+            self.transfer(account, heir, U256([0, 0, 0, 0]), gained);
+        }
+        if gone {
+            self.touch(account);
+            self.set_balance(account, U256([0, 0, 0, 0]));
+            self.destroy(account);
+        }
+    }
+
+    #[inline(always)]
     #[total]
     pub(super) fn checkpoint(&self) -> Checkpoint
         ensures undo { result.undo_len ≡ length self.now.undo }
@@ -382,25 +458,46 @@ impl World {
     }
 
     #[inline]
-    pub(super) fn next_tx(&mut self) {
+    pub(super) fn next_tx(&mut self)
+        ensures { self.new ≡ specs.next_tx self.old }
+    {
         self.undo.clear();
         self.fleeting.clear();
-        if self.tx < u32::MAX as u64 {
+        if self.tx < 0xffff_ffff {
             self.tx += 1;
             return;
         }
-        for item in self.accounts.iter_mut() {
-            item.warm_tx = 0;
-            item.created_tx = 0;
-            for slot in item.slots.iter_mut() {
-                slot.accessed_tx = 0;
-            }
-        }
+        unstamp(&mut self.accounts);
         self.tx = 1;
     }
 
     #[cfg(test)]
     pub(super) fn renumber(&mut self, tx: u64) {
         self.tx = tx;
+    }
+}
+
+#[total]
+fn cool(slots: &mut Vec<Slot>)
+    ensures { slots.new ≡ map specs.cooled slots.old }
+{
+    let mut at = 0usize;
+    while at < slots.len() {
+        slots[at].accessed_tx = 0;
+        at += 1;
+    }
+}
+
+#[total]
+fn unstamp(accounts: &mut Vec<Account>)
+    ensures { accounts.new ≡ map specs.unstamped accounts.old }
+{
+    let mut at = 0usize;
+    while at < accounts.len() {
+        let item = &mut accounts[at];
+        item.warm_tx = 0;
+        item.created_tx = 0;
+        cool(&mut item.slots);
+        at += 1;
     }
 }

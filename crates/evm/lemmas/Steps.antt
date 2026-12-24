@@ -1,18 +1,18 @@
-from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.evm.specs use
-    Account, AllReach, Allowed, Base, HasAccount, HasSlot, Op, Reaches, World, account_at, adjust, create, destroy,
-    emit, fresh_account, fresh_slot, fresh_transient, load_account, load_code, load_slot, load_transient, noted,
-    on_account, on_slot, on_transient, or_else, rewind, set_balance, set_code, set_nonce, set_tag, slot_at, step, store,
-    store_transient, stored, touch, transient_at, u32, undone, unless, warm_account, warm_slot, warmed, with_balance,
-    with_code, with_nonce, with_slot
+    Account, AllReach, Allowed, Base, HasAccount, HasSlot, Op, Reaches, World, account_at, adjust, cooled, create,
+    destroy, emit, fresh_account, fresh_slot, fresh_transient, load_account, load_code, load_slot, load_transient,
+    next_tx, noted, on_account, on_slot, on_transient, or_else, rewind, set_balance, set_code, set_nonce, set_tag,
+    slot_at, step, store, store_transient, stored, touch, transient_at, u32, undone, unless, unstamped, warm_account,
+    warm_slot, warmed, with_balance, with_code, with_nonce, with_slot
 from Rattle.evm.specs.Lemmas.Alike use
     AccountAlike, AccountsAlike, Alike, SlotAlike, SlotsAlike, TransientsAlike, account_look, account_refl, slot_look,
     slot_refl, slots_refl
 from Rattle.evm.specs.Lemmas.Grown use
-    Every, adjust_length, adjust_twice, at_adjust, every_adjust, every_at, every_push, grown_push, grown_refl,
-    grown_self
+    Every, adjust_length, adjust_twice, at_adjust, every_adjust, every_at, every_map, every_push, grown_push,
+    grown_refl, grown_self
+from Rattle.evm.specs.Lemmas.Composites use u32_small
 from Rattle.evm.specs.Lemmas.Undoing use zero_is_cold
 from Rattle.evm.types use
     journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode,
@@ -22,9 +22,10 @@ from Rattle.evm.types.journal-Undo use
 from Rattle.gas.specs use same
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, Some, [], cond, eqb, false, length, refl, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
-from native.List use get_elem?, length-append, length-take, take-length
-from std.List use append-nil
+    Bool, List, Some, ℕ, [], cond, eqb, false, length, ltb, refl, take, true, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≤◌
+from native.List use get_elem?, length-append, length-map, length-take, take-length
+from std.List use append-nil, map
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -36,9 +37,6 @@ pub record Back (base : Base) (w v : World) : Type 0 where
   pub written : List Log
   pub logs : v.logs ≡ w.logs ++ written
   pub tx : v.tx ≡ w.tx
-
-pub u32_small : (i : ℕ) → i < 2 ^ 32 → u32 i ≡ i
-u32_small i small = grind
 
 pub same_words : (a b : U256) → same a.field-0 b.field-0 ≡ true → a ≡ b
 same_words a b e =
@@ -597,3 +595,19 @@ step_small _ (load_transient address key) w small allowed = record {
     fleeting = omega only (length-append w.fleeting [ fresh_transient address key ], allowed)
 }
 step_small _ (set_tag i j _) w small _ = smaller i _ w (same_count j _) small
+
+pub next_tx_small : (w : World) → Small w → Small (next_tx w)
+next_tx_small w small = go (ltb w.tx (2 ^ 32 - 1))
+  where
+    more : World
+    more = record w { undo = []; fleeting = []; tx = w.tx + 1 }
+    again_from_one : World
+    again_from_one = record w { accounts = map unstamped w.accounts; undo = []; fleeting = []; tx = 1 }
+    go : (room : Bool) → Small (cond room more again_from_one)
+    go true = record { accounts = small.accounts; slots = small.slots; fleeting = omega }
+    go false = record {
+        accounts = omega only (length-map w.accounts unstamped, small.accounts);
+        slots =
+          every_map _ _ unstamped (λ a fits. omega only (length-map a.slots cooled, fits)) w.accounts small.slots;
+        fleeting = omega
+    }

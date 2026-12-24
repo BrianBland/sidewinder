@@ -811,8 +811,9 @@ impl<D: Database> Journal<D> {
         if from == to {
             return true;
         }
-        self.debit(from, amount);
-        self.credit(to, amount);
+        let left = self.world.account(from).info.balance.sub(amount);
+        let gained = whole(self.world.account(to).info.balance.add(amount));
+        self.world.transfer(from, to, left, gained);
         true
     }
 
@@ -870,9 +871,8 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn mark_created(&mut self, account: usize) {
-        self.touch(account);
-        self.world.create(account);
-        self.set_nonce(account, 1);
+        self.world.open_contract(account);
+        self.observe(account, FIELD_NONCE);
     }
 
     #[inline]
@@ -922,11 +922,11 @@ impl<D: Database> Journal<D> {
 
     #[inline]
     pub fn sload_at(&mut self, account: usize, slot: usize) -> (U256, bool) {
-        let cold = self.warm_slot_at(account, slot);
+        let loaded = self.world.sload(account, slot);
         if self.tracing {
             self.observe_slot(account, slot);
         }
-        (self.world.account(account).slots[slot].present, cold)
+        loaded
     }
 
     #[inline(never)]
@@ -971,15 +971,8 @@ impl<D: Database> Journal<D> {
         if self.tracing {
             return self.store_concrete(account, slot, value);
         }
-        let cold = self.warm_slot_at(account, slot);
-        let original = self.world.account(account).slots[slot].original;
-        let present = self.world.account(account).slots[slot].present;
-        if !gas::same_word(present, value) {
-            self.touch(account);
-        }
         let tag = self.world.account(account).slots[slot].tag;
-        self.world.store(account, slot, value, tag);
-        SstoreState { original, present, cold }
+        self.world.sstore(account, slot, value, tag)
     }
 
     #[inline(never)]
@@ -990,15 +983,9 @@ impl<D: Database> Journal<D> {
         self.store_at(account, slot, value, overwritten(symbol))
     }
 
+    #[inline(always)]
     fn store_at(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState {
-        let cold = self.warm_slot_at(account, slot);
-        let original = self.world.account(account).slots[slot].original;
-        let present = self.world.account(account).slots[slot].present;
-        if !gas::same_word(present, value) {
-            self.touch(account);
-        }
-        self.world.store(account, slot, value, tag);
-        SstoreState { original, present, cold }
+        self.world.sstore(account, slot, value, tag)
     }
 
     pub fn symbols(&self) -> &[Symbol] {
@@ -1131,15 +1118,8 @@ impl<D: Database> Journal<D> {
 
     pub fn selfdestruct(&mut self, account: usize, beneficiary: usize, always: bool) {
         let balance = self.balance(account);
-        self.touch(beneficiary);
-        if account != beneficiary {
-            self.set_balance(account, U256::ZERO);
-            self.credit(beneficiary, balance);
-        }
-        if always || self.world.account(account).created_tx == self.world.tx() {
-            self.set_balance(account, U256::ZERO);
-            self.world.destroy(account);
-        }
+        let gained = whole(self.world.account(beneficiary).info.balance.add(balance));
+        self.world.selfdestruct(account, beneficiary, gained, always);
     }
 
     pub fn written_since(&self, checkpoint: Checkpoint, out: &mut Vec<(Address, U256, U256, U256)>) {
