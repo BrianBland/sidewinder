@@ -958,8 +958,9 @@ impl Store {
         if read_whole(prefix, b".base".as_slice())?.is_some() {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
-        if !has_meta(prefix)? {
-            return Err(Error::Missing);
+        match read_whole(prefix, b".meta".as_slice())? {
+            Some(bytes) if bytes.len() > 0 => current(bytes.as_slice())?,
+            _ => return Err(Error::Missing),
         }
         Store::open_with(prefix, config, None)
     }

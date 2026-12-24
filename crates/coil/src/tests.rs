@@ -5978,3 +5978,33 @@ fn a_store_opened_again_lays_its_segments_as_one_that_stayed_open() {
         }
     }
 }
+
+#[test]
+fn a_store_of_the_format_before_is_refused_whole_and_as_a_base() {
+    let before = fresh_prefix();
+    let top = fresh_prefix();
+    remove_files(before.as_slice());
+    remove_files(top.as_slice());
+    let name = |prefix: &[u8], suffix: &str| format!("{}{}", std::str::from_utf8(prefix).unwrap(), suffix);
+    let mut meta = Vec::new();
+    meta.extend_from_slice(0x3141_5445_4d4c_4f43u64.to_le_bytes().as_slice());
+    meta.resize(24 + 160, 0);
+    std::fs::write(name(&before, ".meta"), &meta).unwrap();
+    assert!(matches!(Store::open(before.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
+    assert!(matches!(Store::open_overlay(before.as_slice(), top.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
+    assert!(matches!(Store::index_code(before.as_slice()), Err(Error::OldStoreSyncOrImportAgain)));
+    assert!(matches!(Store::create(before.as_slice(), small_config()), Err(Error::Exists)));
+    assert_eq!(std::fs::read(name(&before, ".meta")).unwrap(), meta);
+    for suffix in [".pages", ".dwb", ".journal", ".code", ".cidx"] {
+        assert!(std::fs::metadata(name(&before, suffix)).is_err(), "{}", suffix);
+    }
+    for suffix in [".meta", ".pages", ".dwb", ".journal", ".code", ".base", ".cover"] {
+        assert!(std::fs::metadata(name(&top, suffix)).is_err(), "{}", suffix);
+    }
+    let mut store = Store::create(top.as_slice(), small_config()).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    drop(Store::open(top.as_slice(), small_config()).unwrap());
+    remove_files(before.as_slice());
+    remove_files(top.as_slice());
+}

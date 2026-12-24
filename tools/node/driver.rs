@@ -724,7 +724,10 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     config.backing = sysraw::PageBacking::Transparent;
     config.till = true;
     let started = now_ns();
-    let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).unwrap_or_else(|error| halt::stop(&format!("coil overlay cannot be opened: {:?}", error)));
+    let mut store = coil::Store::open_overlay(snapshot.as_bytes(), overlay.as_bytes(), config).unwrap_or_else(|error| match error {
+        coil::Error::OldStoreSyncOrImportAgain => halt::stop(&format!("the store at {} is in a format this version does not read: sync again, or import again", snapshot)),
+        other => halt::stop(&format!("coil overlay cannot be opened: {:?}", other)),
+    });
     store.record_relaid(true);
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
