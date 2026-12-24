@@ -6098,3 +6098,164 @@ fn a_store_of_the_format_before_is_refused_whole_and_as_a_base() {
     remove_files(before.as_slice());
     remove_files(top.as_slice());
 }
+
+#[test]
+fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
+    let mut path = prefix(1813);
+    path.push(0);
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
+    let mut pool = crate::pool::Pool::new(fd, 512, 8, PageBacking::Base, false).unwrap();
+    for page in 1..=400u64 {
+        let frame = pool.create(page).unwrap();
+        crate::page::init(pool.raw_mut(frame), crate::page::KIND_SLOT, 0, page);
+        assert!(crate::page::insert(pool.raw_mut(frame), 0, &[page as u8; 32], &[page as u8; 8]));
+        crate::page::seal(pool.raw_mut(frame));
+    }
+    let mut frames = Vec::new();
+    pool.collect_dirty(&mut frames);
+    pool.write_frames(fd, frames.as_slice(), None).unwrap();
+    pool.clean(frames.as_slice());
+    let mut rng = Rng(1813);
+    let mut ids: Vec<u64> = (1..=400).collect();
+    for round in 0..40u64 {
+        for page in 1..=400u64 {
+            if rng.below(3) == 0 {
+                pool.discard(page).unwrap();
+            }
+        }
+        let written = 1 + rng.below(400);
+        let frame = pool.fetch(written).unwrap();
+        crate::page::set_lsn(pool.page_mut(frame), 2 + round);
+        crate::page::seal(pool.page_mut(frame));
+        for at in 0..256usize {
+            let other = at + rng.below((ids.len() - at) as u64) as usize;
+            ids.swap(at, other);
+        }
+        let mut before = Vec::new();
+        pool.resident(&mut before);
+        let count = 1 + rng.below(256) as usize;
+        let mut together = vec![0u8; count * PAGE_SIZE];
+        assert!(pool.read_each(&ids[..count], &mut together).unwrap());
+        let mut after = Vec::new();
+        pool.resident(&mut after);
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(before, after);
+        for (id, bytes) in ids[..count].iter().zip(together.chunks_exact(PAGE_SIZE)) {
+            let mut alone = vec![0u8; PAGE_SIZE];
+            assert!(pool.read_run(*id, 1, &mut alone).unwrap());
+            assert!(bytes == alone, "page {id}");
+        }
+    }
+    pool.discard(7).unwrap();
+    assert_eq!(sys::file::pwrite(fd, &[0xffu8; 64], 7 * PAGE_SIZE as u64 + 2048), Ok(64));
+    assert!(!pool.read_each(&[6, 7, 8], &mut vec![0u8; 3 * PAGE_SIZE]).unwrap());
+    drop(pool);
+    let _ = sys::file::close(fd);
+    let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
+}
+
+#[test]
+fn neighbouring_pages_are_written_in_runs() {
+    use crate::store::run_of;
+    assert_eq!(run_of(&[5, 6, 7, 9, 10], 64), 3);
+    assert_eq!(run_of(&[5, 6, 7, 8, 9], 4), 4);
+    assert_eq!(run_of(&[9], 64), 1);
+    assert_eq!(run_of(&[u64::MAX - 1, u64::MAX], 64), 2);
+    assert_eq!(run_of(&[4, 6], 64), 1);
+}
+
+#[test]
+fn contracts_that_one_stride_lays_out_anew_hold_every_slot() {
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 4096;
+    config.ring_entries = 256;
+    let mut store = Store::create(&path, config).unwrap();
+    store.share_strides(4, 16);
+    let mut rng = Rng(0xa9e4);
+    let address = |index: u64| -> [u8; 20] {
+        let mut address = [0x3bu8; 20];
+        address[0..8].copy_from_slice(&index.to_le_bytes());
+        address
+    };
+    let mut held = BTreeMap::new();
+    let mut changes = ChangeSet::new();
+    for (round, slots) in [0..300u64, 300..420, 420..600].into_iter().enumerate() {
+        for owners in (0..200u64).step_by(20) {
+            changes.clear();
+            for owner in owners..owners + 20 {
+                if round == 0 {
+                    changes.set_account(&address(owner), &random_account(&mut rng, true));
+                }
+                for slot in slots.clone() {
+                    let value = rng.word();
+                    held.insert((owner, slot), value);
+                    changes.set_slot(&address(owner), &sieve_slot(slot), value);
+                }
+            }
+            let end = stride_after(&store, 5);
+            store.commit_stride(&end, &mut changes).unwrap();
+            store.checkpoint().unwrap();
+        }
+        let after = store.stats();
+        if round > 0 {
+            assert!(after.rebuilds >= 100 && after.page_reads > 1000, "{} rebuilds, {} reads", after.rebuilds, after.page_reads);
+        }
+        drop(store);
+        store = Store::open(&path, config).unwrap();
+        store.share_strides(4, 16);
+    }
+    for ((owner, slot), value) in held {
+        assert_eq!(store.storage(&address(owner), &sieve_slot(slot)).unwrap(), value);
+    }
+    drop(store);
+    remove_files(&path);
+}
+
+#[test]
+fn a_front_asks_for_the_overflow_pages_before_it_reaches_them() {
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 4096;
+    config.ring_entries = 256;
+    let mut store = Store::create(&path, config).unwrap();
+    store.share_strides(4, 16);
+    let mut rng = Rng(0x71de);
+    let address = [0x3cu8; 20];
+    let mut held = BTreeMap::new();
+    let mut changes = ChangeSet::new();
+    changes.set_account(&address, &random_account(&mut rng, true));
+    let (mut read, mut alone, mut steps, mut chained) = (0, 0, 0, 0);
+    for round in 0..60u64 {
+        for _ in 0..1500 {
+            let (slot, value) = (rng.below(1 << 40), rng.word());
+            held.insert(slot, value);
+            changes.set_slot(&address, &sieve_slot(slot), value);
+        }
+        let end = stride_after(&store, 5);
+        let before = store.stats();
+        store.commit_stride(&end, &mut changes).unwrap();
+        let after = store.stats();
+        if round >= 20 {
+            read += after.page_reads - before.page_reads;
+            alone += after.page_misses - before.page_misses;
+            steps += after.front_steps - before.front_steps;
+            chained += after.overflow_pages - before.overflow_pages;
+        }
+        changes.clear();
+        store.checkpoint().unwrap();
+        if round % 2 == 1 {
+            drop(store);
+            store = Store::open(&path, config).unwrap();
+            store.share_strides(4, 16);
+        }
+    }
+    assert!(steps > 1000 && read > 2000, "{} steps, {} read", steps, read);
+    assert_eq!(alone, 0, "of {} pages read, {} were read alone", read, alone);
+    for (slot, value) in held {
+        assert_eq!(store.storage(&address, &sieve_slot(slot)).unwrap(), value);
+    }
+    drop(store);
+    remove_files(&path);
+}

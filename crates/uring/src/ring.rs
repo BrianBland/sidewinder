@@ -351,6 +351,12 @@ impl Ring {
     pub fn unregister_eventfd(&self) -> Result<(), Errno> {
         unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_UNREGISTER_EVENTFD, 0, 0) }
     }
+
+    pub fn most_workers(&self, bounded: u32, unbounded: u32) -> Result<(u32, u32), Errno> {
+        let mut most = [bounded, unbounded];
+        unsafe { sysraw::ioring::io_uring_register(self.fd, IORING_REGISTER_IOWQ_MAX_WORKERS, most.as_mut_ptr() as usize, 2) }?;
+        Ok((most[0], most[1]))
+    }
 }
 
 impl Drop for Ring {

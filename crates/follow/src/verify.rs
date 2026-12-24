@@ -46,6 +46,7 @@ pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key
 
 const AHEAD: usize = 128;
 const AHEAD_PAGES: u64 = 256;
+const MOST_SLOTS: u64 = 1 << 16;
 
 struct Due {
     key: [u8; 32],
@@ -54,20 +55,37 @@ struct Due {
 
 pub struct RelaidCheck {
     due: VecDeque<Due>,
+    queued: keyed::HashSet<[u8; 32]>,
+    turn: u64,
     builder: HashBuilder,
     leaf: Vec<u8>,
     begun: Option<(u64, [u8; 32], u64)>,
     pub accounts: u64,
     pub slots: u64,
+    pub passed: u64,
+    pub most: u64,
 }
 
 impl RelaidCheck {
     pub fn new() -> RelaidCheck {
-        RelaidCheck { due: VecDeque::new(), builder: HashBuilder::new(), leaf: Vec::with_capacity(34), begun: None, accounts: 0, slots: 0 }
+        RelaidCheck { due: VecDeque::new(), queued: keyed::HashSet::default(), turn: 0, builder: HashBuilder::new(), leaf: Vec::with_capacity(34), begun: None, accounts: 0, slots: 0, passed: 0, most: MOST_SLOTS }
     }
 
-    pub fn add(&mut self, keys: &[[u8; 32]]) {
-        self.due.extend(keys.iter().map(|key| Due { key: *key, asked: false }));
+    pub fn add(&mut self, keys: &[[u8; 32]], one_in: u64) {
+        for key in keys {
+            self.turn += 1;
+            if self.turn % one_in != 0 {
+                self.passed += 1;
+            } else if self.queued.insert(*key) {
+                self.due.push_back(Due { key: *key, asked: false });
+            }
+        }
+    }
+
+    fn done(&mut self) {
+        if let Some(due) = self.due.pop_front() {
+            self.queued.remove(&due.key);
+        }
     }
 
     pub fn waiting(&self) -> usize {
@@ -95,6 +113,16 @@ impl RelaidCheck {
             let (from, before) = match self.begun {
                 Some((seen, from, before)) if seen == lsn => (from, before),
                 _ => {
+                    match store.most_slots(&key) {
+                        Ok(slots) if slots <= self.most => {}
+                        Ok(_) => {
+                            self.done();
+                            self.passed += 1;
+                            continue;
+                        }
+                        Err(Error::PoolFull) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
                     self.builder.reset();
                     ([0u8; 32], 0)
                 }
@@ -136,7 +164,7 @@ impl RelaidCheck {
                 Err(Error::PoolFull) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            self.due.pop_front();
+            self.done();
             self.accounts += 1;
             self.slots += slots;
             if computed != stored {

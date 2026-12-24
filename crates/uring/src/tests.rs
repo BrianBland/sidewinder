@@ -365,6 +365,19 @@ fn eventfd_counts_completions() {
 }
 
 #[test]
+fn a_ring_keeps_the_limits_of_its_workers() {
+    std::thread::spawn(|| {
+        let ring = Ring::new(Config::new(4)).unwrap();
+        let (bounded, unbounded) = ring.most_workers(1, 0).unwrap();
+        assert!(bounded > 1 && unbounded > 1);
+        assert_eq!(ring.most_workers(0, 3), Ok((1, unbounded)));
+        assert_eq!(ring.most_workers(0, 0), Ok((1, 3)));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn loopback_tcp_through_the_ring() {
     let mut ring = Ring::new(Config::new(8)).unwrap();
     let listener = net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();

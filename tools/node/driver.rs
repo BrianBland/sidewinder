@@ -1785,6 +1785,8 @@ fn print_run_stats(run: &CoilRun) {
     println!("F\tcoil_reads\taccounts={} storage={} code={}", run.account_reads, run.storage_reads, run.code_reads);
     println!("F\tcode_cache\tentries={} hits={} misses={}", run.codes.len(), run.codes.hits, run.codes.misses);
     println!("F\tcoil_root_commit_ms\t{}", run.commit_nanos / 1_000_000);
+    let stats = run.store.stats();
+    println!("F\tcoil_commit\troot_ms={} ready_ms={} record_ms={} apply_ms={} relaid_ms={} relaid_passed={}", run.root_nanos / 1_000_000, stats.ready_nanos / 1_000_000, stats.record_nanos / 1_000_000, stats.apply_nanos / 1_000_000, run.relaid_nanos / 1_000_000, run.relaid.passed);
     let rs = run.roots.stats();
     println!("F\tsettle_ms\texec={} rootd={}", run.exec_settle_nanos / 1_000_000, run.root_settle_nanos / 1_000_000);
     println!("F\texec_misses\taccount_present={} account_absent={} slot_nonzero={} slot_zero={} code={}", run.miss_kinds[0], run.miss_kinds[1], run.miss_kinds[2], run.miss_kinds[3], run.miss_kinds[4]);
@@ -2062,6 +2064,7 @@ fn relaid_settle(run: &mut CoilRun) -> Result<(), String> {
 const RELAID_IDLE_SLOTS: u64 = 512;
 const RELAID_BEHIND_SLOTS: u64 = 4096;
 const RELAID_CEILING: usize = 256;
+const RELAID_ONE_IN: u64 = 8;
 
 const PREWARM_MIN_TXS: usize = 4;
 
@@ -2533,7 +2536,7 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: Matc
     run.commit_split = [stats.settle_nanos - before[0], stats.start_nanos - before[1], stats.record_nanos - before[2], stats.apply_nanos - before[3]];
     let (keys, segments) = run.store.take_relaid();
     run.relaid_segments += segments;
-    run.relaid.add(keys.as_slice());
+    run.relaid.add(keys.as_slice(), if earlier.is_empty() { 1 } else { RELAID_ONE_IN });
     if run.relaid.waiting() > RELAID_CEILING {
         relaid_step(run, RELAID_BEHIND_SLOTS)?;
     }
@@ -4494,7 +4497,7 @@ fn main() {
                     None => (0, coil::scrub::ScrubStep::default()),
                 };
                 report_engine();
-                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads).unwrap();
+                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}\trelaid_passed={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads, run.relaid.passed).unwrap();
             }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();

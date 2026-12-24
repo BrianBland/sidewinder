@@ -1041,6 +1041,33 @@ impl Pool {
         Ok(true)
     }
 
+    pub fn read_each(&mut self, ids: &[u64], out: &mut [u8]) -> Result<bool, Error> {
+        let mut brought = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.lookup(*id).is_none() {
+                if self.prefetch(*id).is_err() {
+                    break;
+                }
+                brought.push(*id);
+            }
+        }
+        let mut whole = true;
+        for (id, room) in ids.iter().zip(out.chunks_exact_mut(PAGE_SIZE)) {
+            if let Some(frame) = self.lookup(*id) {
+                self.settle(frame)?;
+            }
+            whole = whole && self.read_run(*id, 1, room)?;
+        }
+        for id in brought {
+            if let Some(frame) = self.lookup(id) {
+                self.drop_frame(frame);
+                self.mark(frame, SPARE);
+                self.spare.push(frame as u32);
+            }
+        }
+        Ok(whole)
+    }
+
     pub fn peek(&mut self, page: u64) -> Option<usize> {
         match self.lookup(page) {
             Some(frame) => {

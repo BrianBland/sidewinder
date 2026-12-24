@@ -566,6 +566,7 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     let mut seed = 0x7e1a1du64;
     let mut relaid_total = 0usize;
     let mut check = crate::RelaidCheck::new();
+    let mut asked = 0u64;
     let mut number = 1u64;
     while number <= 160 {
         let mut accounts = Vec::new();
@@ -603,7 +604,9 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         let (relaid, _) = store.take_relaid();
         relaid_total += relaid.len();
         assert!(matches!(crate::verify_storage_roots(&mut store, relaid.as_slice()), Ok(Ok(_))));
-        check.add(relaid.as_slice());
+        let waiting = check.waiting();
+        check.add(relaid.as_slice(), 1);
+        asked += (check.waiting() - waiting) as u64;
         assert!(matches!(check.step(&mut store, 5), Ok(None)));
         number += 1;
     }
@@ -612,7 +615,7 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
     while check.waiting() > 0 {
         assert!(matches!(check.step(&mut store, 7), Ok(None)));
     }
-    assert_eq!(check.accounts, relaid_total as u64);
+    assert_eq!(check.accounts, asked);
     let all: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
     let mut slots = 0u64;
     for (_, (_, storage)) in model.accounts.iter() {
@@ -634,7 +637,7 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         }
         _ => panic!("corrupted storage verified"),
     }
-    check.add(&[key]);
+    check.add(&[key], 1);
     let mut steps = 0u64;
     let mismatch = loop {
         steps += 1;
@@ -663,6 +666,10 @@ fn a_cold_check_of_relaid_accounts_asks_for_the_next_accounts_pages_ahead() {
     for owner in 0..60u8 {
         accounts.push(account([0x40 + owner; 20], 1, 1, KECCAK_EMPTY, slots.as_slice()));
     }
+    let keys: Vec<[u8; 32]> = accounts.iter().map(|owner| keccak::keccak256(owner.address.as_slice())).collect();
+    let many: Vec<(u64, u64)> = (0..3000u64).map(|slot| (slot, slot + 1)).collect();
+    accounts.insert(0, account([0x3f; 20], 1, 1, KECCAK_EMPTY, many.as_slice()));
+    let large = keccak::keccak256([0x3f; 20].as_slice());
     let diff = StateDiff { accounts, destroyed: vec![], code: vec![] };
     model.apply(&diff);
     let expected = model.root();
@@ -670,20 +677,30 @@ fn a_cold_check_of_relaid_accounts_asks_for_the_next_accounts_pages_ahead() {
     store.checkpoint().unwrap();
     drop(roots);
     drop(store);
-    let keys: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
     let mut plain = Store::open(prefix.as_slice(), store_config()).unwrap();
     assert!(matches!(crate::verify_storage_roots(&mut plain, keys.as_slice()), Ok(Ok(18_000))));
     let one_by_one = plain.stats().page_misses;
     drop(plain);
     let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
     let mut check = crate::RelaidCheck::new();
-    check.add(keys.as_slice());
+    check.add(keys.as_slice(), 1);
+    check.add(&keys[20..40], 1);
+    assert_eq!(check.waiting(), 60);
     while check.waiting() > 0 {
         assert!(matches!(check.step(&mut store, 100), Ok(None)));
     }
-    assert_eq!((check.accounts, check.slots), (60, 18_000));
+    assert_eq!((check.accounts, check.slots, check.passed), (60, 18_000, 0));
     let ahead = store.stats().page_misses;
     assert!(one_by_one >= 60 && ahead * 10 < one_by_one, "{ahead} of {one_by_one}");
+    check.add(keys.as_slice(), 8);
+    assert_eq!((check.waiting(), check.passed), (7, 53));
+    while check.waiting() > 0 {
+        assert!(matches!(check.step(&mut store, 1000), Ok(None)));
+    }
+    check.most = 1000;
+    check.add(&[large], 1);
+    assert!(matches!(check.step(&mut store, 1), Ok(None)));
+    assert_eq!((check.waiting(), check.passed, check.accounts, check.slots), (0, 54, 67, 20_100));
     drop(store);
     remove_files(prefix.as_slice());
 }

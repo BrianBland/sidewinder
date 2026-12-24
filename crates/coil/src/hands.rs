@@ -376,7 +376,7 @@ pub(crate) fn starts_of(bytes: &[u8]) -> Option<Vec<usize>> {
 
 pub(crate) enum Progress {
     Whole,
-    Slots { bytes: u64, rest: Vec<usize> },
+    Slots { extent: Segment, bytes: u64, rest: Vec<usize> },
     Located(Locator),
 }
 
@@ -507,7 +507,7 @@ impl<'a> Editor<'a> {
             let extent = old.segment();
             let (mut bytes, mut rest) = (old.bytes, Vec::new());
             self.extent(tally, account, &extent, &mut bytes, &mut rest, slots)?;
-            return Ok(if rest.is_empty() && !misshapen(&extent, bytes) { Progress::Located(Locator { bytes, ..old }) } else { Progress::Slots { bytes, rest } });
+            return Ok(if rest.is_empty() && !misshapen(&extent, bytes) { Progress::Located(Locator { bytes, ..old }) } else { Progress::Slots { extent, bytes, rest } });
         }
         let blob = if old.kind == LOCATOR_SMALL {
             match self.read.small(account) {

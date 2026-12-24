@@ -47,7 +47,10 @@ const POOLED_SHARE: u64 = 64;
 const TOGETHER_BYTES: usize = 4096;
 const REPLAY_HANDS: usize = 8;
 const HURRY: u64 = 16;
-const AHEAD: u64 = 32;
+const AHEAD: u64 = 512;
+const PORTION: u64 = 32;
+const ORDERS_AHEAD: usize = 64;
+const PAGES_AHEAD: u32 = 384;
 pub const MAX_BITS: u8 = 32;
 pub const SCRATCH_PAGES: usize = 257;
 pub const MAX_STRIDE: u64 = 4096;
@@ -327,6 +330,7 @@ pub struct Pace {
 
 const UNPACED: Pace = Pace { bytes_per_second: 0, depth: 0 };
 const SEQUENTIAL_RUN: usize = 256;
+const IN_PLACE_RUN: usize = 64;
 const SEQUENTIAL_DEPTH: usize = 8;
 const WRITER_RING: u32 = 256;
 
@@ -344,7 +348,7 @@ impl Snapshot {
                 self.lull.wait(&self.hurry);
             }
             while issued < ids.len() && inflight < depth && self.lull.open(&self.hurry) {
-                let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { 1 };
+                let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { run_of(&ids[issued..], IN_PLACE_RUN) };
                 let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
                 let data = self.staging[self.base + issued * PAGE_SIZE..self.base + (issued + pages) * PAGE_SIZE].as_ptr();
                 let sqe = Sqe::write(fd, data, (pages * PAGE_SIZE) as u32, offset, pages as u64);
@@ -385,6 +389,19 @@ impl Snapshot {
         self.lull.wait(&self.hurry);
         io(sys::file::fsync(fd))
     }
+}
+
+pub(crate) fn run_of(ids: &[u64], most: usize) -> usize {
+    let most = most.min(ids.len());
+    (1..most).find(|at| ids[*at] != ids[0] + *at as u64).unwrap_or(most)
+}
+
+fn lengthen(fd: i32, pages: u64) -> Result<(), Error> {
+    let bytes = pages * PAGE_SIZE as u64;
+    if io(sysraw::file::size(fd))? < bytes {
+        io(sys::file::ftruncate(fd, bytes))?;
+    }
+    Ok(())
 }
 
 fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
@@ -464,6 +481,7 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
     let head_sum = checksum(&snapshot.head[0..40]);
     put_u64(snapshot.head.as_mut_slice(), 40, head_sum);
     let mut ring = io(Ring::new(RingConfig::new(WRITER_RING)))?;
+    let _ = ring.most_workers(1, 0);
     let fault = snapshot.fault;
     let images = if fault == FAULT_IMAGES { count / 2 } else { count };
     snapshot.write(&mut ring, snapshot.images, &snapshot.ids[0..images], true)?;
@@ -485,6 +503,7 @@ fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
         _ => None,
     };
     let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
+    lengthen(snapshot.pages, snapshot.ids[0..in_place].last().map_or(0, |last| last + 1))?;
     snapshot.write(&mut ring, snapshot.pages, &snapshot.ids[0..in_place], false)?;
     if fault == FAULT_IN_PLACE {
         if count > 0 {
@@ -2489,10 +2508,12 @@ impl Store {
         if *bytes > FILL_GROW * segment.buckets() {
             steps *= HURRY;
         }
+        let ahead = AHEAD.min(self.pool.frames() as u64 / 8);
         let mut done = 0u64;
         while steps > 0 && !segment.settled() {
-            if done % AHEAD == 0 {
-                self.summon(segment, if steps < AHEAD { steps } else { AHEAD });
+            if done % PORTION == 0 {
+                self.summon(segment, steps.min(ahead));
+                self.whole_chains(segment, steps.min(PORTION))?;
             }
             let step = segment::advance(&mut self.pool, &mut self.alloc, &mut self.sweep, segment, lsn)?;
             *bytes = bytes.wrapping_sub(step.shorter as u64);
@@ -2506,15 +2527,44 @@ impl Store {
                 self.sieve.arrive(owner);
             }
         }
-        self.summon(segment, if done < AHEAD { done } else { AHEAD });
+        self.summon(segment, done.min(ahead));
+        Ok(())
+    }
+
+    fn whole_chains(&mut self, segment: &Segment, steps: u64) -> Result<(), Error> {
+        let (first, count) = segment.coming(steps);
+        let mut wanted: Vec<u64> = (first..first + count).collect();
+        while !wanted.is_empty() {
+            let mut behind = Vec::new();
+            for id in wanted {
+                let frame = self.pool.fetch(id)?;
+                let next = page::next(self.pool.page(frame));
+                if next != 0 {
+                    if self.pool.prefetch(next).is_err() {
+                        return Ok(());
+                    }
+                    behind.push(next);
+                }
+            }
+            wanted = behind;
+        }
         Ok(())
     }
 
     fn summon(&mut self, segment: &Segment, steps: u64) {
         let (first, count) = segment.coming(steps);
-        let mut id = first;
-        while id < first + count && self.pool.prefetch(id).is_ok() {
-            id += 1;
+        self.ask_with_chains(first, count);
+    }
+
+    fn ask_with_chains(&mut self, first: u64, count: u64) {
+        for id in first..first + count {
+            let mut wanted = id;
+            while let Some(frame) = if wanted == 0 { None } else { self.pool.standing(wanted) } {
+                wanted = page::next(self.pool.page(frame));
+            }
+            if wanted != 0 && self.pool.prefetch(wanted).is_err() {
+                return;
+            }
         }
     }
 
@@ -2641,7 +2691,7 @@ impl Store {
         }
         let locator = match progress {
             Progress::Located(locator) => locator,
-            Progress::Slots { bytes, rest } => self.apply_rest(&key, old_locator.segment(), bytes, old_locator.bytes, rest.as_slice(), record, lsn)?,
+            Progress::Slots { bytes, rest, .. } => self.apply_rest(&key, old_locator.segment(), bytes, old_locator.bytes, rest.as_slice(), record, lsn)?,
             Progress::Whole if count > 0 => self.apply_slots(&key, old_locator, section.slots, lsn)?,
             Progress::Whole => old_locator,
         };
@@ -2675,6 +2725,10 @@ impl Store {
         self.account_bytes = self.account_bytes + result.added as u64 - result.removed as u64;
         self.sieve.insert(&ACCOUNTS, &key, !result.existed);
         Ok(())
+    }
+
+    pub fn most_slots(&mut self, account: &[u8; 32]) -> Result<u64, Error> {
+        Ok(self.read_account(account)?.map_or(0, |(_, locator)| locator.bytes / SLOT_LEAST_BYTES))
     }
 
     fn sieved_locator(&mut self, account: &[u8; 32]) -> Result<(Locator, u8, u64), Error> {
@@ -2861,10 +2915,31 @@ impl Store {
             self.fetch_all(&mut away)?;
             (orders, left) = left.into_iter().partition(|order| matches!(order.progress, Progress::Whole));
         }
-        for order in left {
-            self.apply_section(record, &mut Reader::new(record, order.start), order.progress, lsn)?;
+        let (mut asked, mut followed) = (0usize, 0usize);
+        for at in 0..left.len() {
+            self.pool.drain(0)?;
+            while asked < left.len().min(at + ORDERS_AHEAD) && self.pool.reads_inflight() < PAGES_AHEAD {
+                self.look_over(&left[asked].progress);
+                asked += 1;
+            }
+            while followed < asked.min(at + ORDERS_AHEAD / 2) {
+                self.look_over(&left[followed].progress);
+                followed += 1;
+            }
+            let progress = std::mem::replace(&mut left[at].progress, Progress::Whole);
+            self.apply_section(record, &mut Reader::new(record, left[at].start), progress, lsn)?;
         }
         self.maintain(lsn)
+    }
+
+    fn look_over(&mut self, progress: &Progress) {
+        let Progress::Slots { extent, bytes, .. } = progress else { return };
+        if !extent.settled() {
+            self.summon(extent, PORTION);
+        } else if misshapen(extent, *bytes) {
+            let count = if self.pooled(extent.size) { extent.buckets() } else { PORTION.min(extent.buckets()) };
+            self.ask_with_chains(extent.base + extent.buckets() - count, count);
+        }
     }
 
     fn apply_record(&mut self, bytes: &[u8], lsn: u64) -> Result<(), Error> {
@@ -2965,6 +3040,7 @@ impl Store {
     }
 
     fn commit_inner(&mut self, skipped: u16, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
+        let entered = sys::time::monotonic_nanos();
         self.settle_late();
         while self.pending.len() > 0 {
             self.prefetch_poll(true)?;
@@ -2986,6 +3062,7 @@ impl Store {
         } else {
             self.apply_record(out.as_slice(), lsn)?;
         }
+        self.pool.stats.ready_nanos += began - entered;
         self.pool.stats.record_nanos += recorded - began;
         self.pool.stats.apply_nanos += sys::time::monotonic_nanos() - recorded;
         self.adopt(out.as_slice());
@@ -3564,31 +3641,31 @@ impl Store {
         let mut sower = Sower::new(build.filter);
         let mut done = 0usize;
         while done < limit || (completed > 0 && !build.overflow.is_empty()) {
-            let (first, count, chained) = match build.overflow.pop() {
-                Some((id, bucket)) => (id, 1usize, Some(bucket)),
-                None => {
-                    if build.bucket >= buckets {
-                        break;
-                    }
-                    let left = (buckets - build.bucket) as usize;
-                    let room = limit - done;
-                    (segment.base + build.bucket, if left < room { left } else { room }, None)
-                }
-            };
+            let chained = build.overflow.len().min(if completed > 0 { SCRATCH_PAGES - 1 } else { limit - done });
+            let chain = build.overflow.split_off(build.overflow.len() - chained);
+            let count = if chained > 0 { chained } else { ((buckets - build.bucket) as usize).min(limit - done) };
+            if count == 0 {
+                break;
+            }
             let scratch = unsafe { self.scratch.as_mut_slice() };
-            if !self.pool.read_run(first, count, &mut scratch[0..count * PAGE_SIZE])? {
+            let room = &mut scratch[0..count * PAGE_SIZE];
+            let read = if chained > 0 {
+                let ids: Vec<u64> = chain.iter().map(|(id, _)| *id).collect();
+                self.pool.read_each(&ids, room)?
+            } else {
+                self.pool.read_run(segment.base + build.bucket, count, room)?
+            };
+            if !read {
                 self.sieve.forget(&account);
                 return Ok(done);
             }
-            let mut index = 0usize;
-            while index < count {
-                let bytes = &scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
+            for (index, bytes) in room.chunks_exact(PAGE_SIZE).enumerate() {
                 if page::kind(bytes) != kind || page::skip(bytes) != segment.skip() {
                     self.sieve.forget(&account);
                     return Ok(done);
                 }
-                let bucket = match chained {
-                    Some(bucket) => bucket,
+                let bucket = match chain.get(index) {
+                    Some((_, bucket)) => *bucket,
                     None => build.bucket + index as u64,
                 };
                 sower.page(&segment, bucket, bytes);
@@ -3596,9 +3673,8 @@ impl Store {
                 if next != 0 {
                     build.overflow.push((next, bucket));
                 }
-                index += 1;
             }
-            if chained.is_none() {
+            if chained == 0 {
                 build.bucket += count as u64;
             }
             done += count;

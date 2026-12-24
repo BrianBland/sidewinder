@@ -67,6 +67,7 @@ pub struct Stats {
     pub start_copy_nanos: u64,
     pub checkpoint_join_nanos: u64,
     pub start_nanos: u64,
+    pub ready_nanos: u64,
     pub record_nanos: u64,
     pub apply_nanos: u64,
 }
@@ -110,6 +111,7 @@ impl Stats {
             start_copy_nanos: 0,
             checkpoint_join_nanos: 0,
             start_nanos: 0,
+            ready_nanos: 0,
             record_nanos: 0,
             apply_nanos: 0,
         }
