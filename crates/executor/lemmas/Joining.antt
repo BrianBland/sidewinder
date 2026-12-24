@@ -1,0 +1,72 @@
+from Rattle.evm.specs use Base, World, is_some
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, types-AccountInfo as AccountInfo
+from Rattle.executor.specs use Agrees, Reads, Stands, blank, eq_list, eq_list_same, hollow, shown
+from Rattle.executor.specs.Joining use
+    Asks, Backed, Balance, Bytes, Code, Covers, Empty, Ends, Exists, Flag, Heard, Kept_block, Kept_run, Nonce, Number, Play, Question, Reply, Word, found_by, played, reply, serial
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, inl, inr, leb, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+the : (A : Type 0) → A → A
+the _ x = x
+
+hollowed : (it : AccountInfo) → value it.balance ≡ value (shown None).balance → it.nonce ≡ (shown None).nonce → it.code_hash ≡ (shown None).code_hash
+    → blank it ≡ true
+hollowed it balance nonce code =
+    ap (λ n. eqb n 0 && eqb (value it.balance) 0 && eq_list it.code_hash (shown None).code_hash) nonce
+      ∙ ap (λ n. eqb n 0 && eq_list it.code_hash (shown None).code_hash) balance
+      ∙ ap (λ c. eq_list c (shown None).code_hash) code ∙ eq_list_same (shown None).code_hash
+
+-- Two accounts that agree in balance, nonce and code, and in whether they are there and empty, are both there or neither is.
+pub same_presence : (seen now : Option AccountInfo) → hollow seen ≡ hollow now → value (shown seen).balance ≡ value (shown now).balance
+    → (shown seen).nonce ≡ (shown now).nonce → (shown seen).code_hash ≡ (shown now).code_hash → is_some seen ≡ is_some now
+same_presence None None _ _ _ _ = refl
+same_presence (Some _) (Some _) _ _ _ _ = refl
+same_presence None (Some it) same_ balance nonce code = absurd (grind only (same_, hollowed it (sym balance) (sym nonce) (sym code)))
+same_presence (Some it) None same_ balance nonce code = absurd (grind only (same_, hollowed it balance nonce code))
+
+-- An answer that has its record is the one that the state would give now, if the record agrees.
+pub same_reply : (base : Base) (w : World) (reads : ReadSet) (q : Question) (said : Reply) → Backed reads q said → Stands base w reads
+    → said ≡ reply (found_by base w) q
+same_reply base w reads (Balance a) said (i, r, there, at, (was, mark)) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    was ∙ ap Number (it.2 mark)
+same_reply base w reads (Nonce a) said (i, r, there, at, (was, mark)) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    was ∙ ap Number (it.3 mark)
+same_reply base w reads (Code a) said (i, r, there, at, (was, mark)) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    was ∙ ap Bytes (it.4 mark)
+same_reply base w reads (Empty a) said (i, r, there, at, (was, mark)) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    was ∙ ap Flag (it.1 mark)
+same_reply base w reads (Exists a) said (i, r, there, at, (was, one, two, four)) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    was ∙ ap Flag (same_presence r.info ((found_by base w).info a) it.0 (it.2 one) (it.3 two) (it.4 four))
+same_reply base w reads (Covers a amount) said (i, r, there, at, how) (accounts, _) =
+    let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
+    elim how [
+        inl (was, up) ↦ was ∙ ap Flag (the (true ≡ leb amount (value (shown ((found_by base w).info a)).balance)) (grind_qf (up, it.5)))
+      | inr (was, mark) ↦ was ∙ ap (λ v. Flag (leb amount v)) (it.2 mark)
+    ]
+same_reply base w reads (Word a key) said (v, was, (i, r, there, at, slot, is)) (_, words) =
+    let it = subst (λ k. value ((found_by base w).word a k) ≡ value r.value) slot (subst (λ x. value ((found_by base w).word x r.slot.field-0) ≡ value r.value) at (words i r there)) in
+    was ∙ ap Number (ap value (sym is) ∙ sym it)
+
+-- A run whose records agree ended as the state would have it end now.
+pub same_run : {O : Type 0} (p : Play O) (o : O) (base : Base) (w : World) (reads : ReadSet) → Heard reads p o → Stands base w reads
+    → o ≡ played p (found_by base w)
+same_run (Ends _) o _ _ _ is _ = is
+same_run (Asks q next) o base w reads (said, backed, more) stands =
+    same_run (next said) o base w reads more stands
+      ∙ ap (λ a. played (next a) (found_by base w)) (same_reply base w reads q said backed stands)
+
+-- A block of kept runs is the block run one transaction after another.
+pub same_block : {O : Type 0} (leave : O → Base → Base) (ps : List (Play O)) (os : List O) (s : Base) → Kept_block leave ps os s → os ≡ serial leave ps s
+same_block leave [] os s is = is
+same_block leave (p ∷ rest) [] s bad = absurd bad
+same_block leave (p ∷ rest) (o ∷ os) s (kept, more) =
+    let one : o ≡ played p s = same_run p o kept.base kept.held kept.reads kept.heard kept.stands ∙ ap (played p) (sym kept.turn) in
+    ap (λ l. o ∷ l) (same_block leave rest os (leave o s) more) ∙ ap (λ x. x ∷ serial leave rest (leave x s)) one

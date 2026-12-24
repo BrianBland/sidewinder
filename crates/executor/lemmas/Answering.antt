@@ -1,0 +1,100 @@
+from Rattle.evm.specs use Account, Filed_slots, Floored, Grows, Looked, Recorded, Stronger, Told, World, floor_in, is_some, record_in, record_of, rewind, same
+from Rattle.evm.specs.Lemmas.Filing use same_self
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-Slot as Slot
+from Rattle.executor.specs use blank, shown
+from Rattle.executor.specs.Joining use Backed, Balance, Bytes, Code, Covers, Empty, Exists, Flag, Marked, Nonce, Number, Question, Reply, Word
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, None, Option, Some, bit_and, cond, inl, inr, leb, length, true, ℕ, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop-length, get_elem?
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+record_found : (reads : ReadSet) (a : Account) (r : AccountRead) → get_elem? reads.accounts a.read_index ≡ Some r → r.address ≡ a.address → record_of reads a ≡ Some r
+record_found reads a r there at =
+    ap (λ o. record_in o a.address) there
+      ∙ ap (λ b. cond b (Some r) None) (ap (λ x. same x a.address) at ∙ same_self a.address)
+
+-- The record of an account that the journal holds has the address, the answer that came, and the marks that a caller was told of.
+pub marked : (fields i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told fields i w reads
+    → Marked reads a.address (λ r. (r.info ≡ a.db_info) × ((field : ℕ) → Looked fields field → Looked r.fields field))
+marked fields i w reads a recorded here told =
+    let (r, there, at, info) = recorded.accounts i a here in
+    (a.read_index, r, there, at, (info, told a r here (record_found reads a r there at)))
+
+-- What the journal is told of the state below is backed: a balance, a nonce, a code hash, whether the account is empty.
+pub told_balance : (i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 1 i w reads
+    → Backed reads (Balance a.address) (Number (value (shown a.db_info).balance))
+told_balance i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 1 i w reads a recorded here told in
+    (k, r, there, at, (ap (λ x. Number (value (shown x).balance)) (sym info), marks 1 grind))
+
+pub told_nonce : (i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 2 i w reads
+    → Backed reads (Nonce a.address) (Number (shown a.db_info).nonce)
+told_nonce i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 2 i w reads a recorded here told in
+    (k, r, there, at, (ap (λ x. Number (shown x).nonce) (sym info), marks 2 grind))
+
+pub told_code : (i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 4 i w reads
+    → Backed reads (Code a.address) (Bytes (shown a.db_info).code_hash)
+told_code i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 4 i w reads a recorded here told in
+    (k, r, there, at, (ap (λ x. Bytes (shown x).code_hash) (sym info), marks 4 grind))
+
+pub told_empty : (i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 8 i w reads
+    → Backed reads (Empty a.address) (Flag (blank (shown a.db_info)))
+told_empty i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 8 i w reads a recorded here told in
+    (k, r, there, at, (ap (λ x. Flag (blank (shown x))) (sym info), marks 8 grind))
+
+pub told_exists : (i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 7 i w reads
+    → Backed reads (Exists a.address) (Flag (is_some a.db_info))
+told_exists i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 7 i w reads a recorded here told in
+    (k, r, there, at, (ap (λ x. Flag (is_some x)) (sym info), marks 1 grind, marks 2 grind, marks 4 grind))
+
+-- A balance that was compared with an amount: when it suffices, the floor is the least balance below from which it does;
+-- when it does not, the balance itself is marked.
+pub told_enough : (amount i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Floored amount i w reads
+    → Backed reads (Covers a.address (floor_in amount (Some a))) (Flag true)
+told_enough amount i w reads a recorded here floored =
+    let (r, there, at, info) = recorded.accounts i a here in
+    (a.read_index, r, there, at, inl (refl, floored a r here (record_found reads a r there at)))
+
+pub told_short : (amount i : ℕ) (w : World) (reads : ReadSet) (a : Account) → Recorded reads w → get_elem? w.accounts i ≡ Some a → Told 1 i w reads
+    → Backed reads (Covers a.address amount) (Flag (leb amount (value (shown a.db_info).balance)))
+told_short amount i w reads a recorded here told =
+    let (k, r, there, at, (info, marks)) = marked 1 i w reads a recorded here told in
+    (k, r, there, at, inr (ap (λ x. Flag (leb amount (value (shown x).balance))) (sym info), marks 1 grind))
+
+-- A slot that the journal holds is backed, unless it lies over storage that was wiped.
+pub told_word : (w : World) (reads : ReadSet) (i j : ℕ) (a : Account) (s : Slot) → Recorded reads w
+    → get_elem? w.accounts i ≡ Some a → get_elem? a.slots j ≡ Some s
+    → (a.storage_cleared ≡ true) ⊎ Backed reads (Word a.address s.key.field-0) (Number (value s.db_value))
+told_word w reads i j a s recorded here slot =
+    elim (current i j a s here slot) [ inl wiped ↦ inl wiped | inr has ↦ inr (s.db_value, refl, has) ]
+  where
+    current : Filed_slots reads w
+    current = subst (λ u. Filed_slots reads (rewind u w)) (drop-length w.undo) (recorded.slots (length w.undo))
+
+grown : {old new : ReadSet} (a : List ℕ) (P : AccountRead → Type 0) → Grows old new → ((r s : AccountRead) → Stronger r s → P r → P s) → Marked old a P → Marked new a P
+grown a P more keeps (i, r, there, at, it) =
+    let (s, here, stronger) = more.accounts i r there in
+    (i, s, here, stronger.0 ∙ at, keeps r s stronger it)
+
+-- What was backed at one moment of a run stays backed until its end.
+pub stays : (old new : ReadSet) → Grows old new → (q : Question) (said : Reply) → Backed old q said → Backed new q said
+stays old new more (Balance a) said it =
+    grown a _ more (λ r s (_, info, _, marks, _) (was, looked). (was ∙ ap (λ x. Number (value (shown x).balance)) (sym info), marks 1 looked)) it
+stays old new more (Nonce a) said it =
+    grown a _ more (λ r s (_, info, _, marks, _) (was, looked). (was ∙ ap (λ x. Number (shown x).nonce) (sym info), marks 2 looked)) it
+stays old new more (Code a) said it =
+    grown a _ more (λ r s (_, info, _, marks, _) (was, looked). (was ∙ ap (λ x. Bytes (shown x).code_hash) (sym info), marks 4 looked)) it
+stays old new more (Empty a) said it =
+    grown a _ more (λ r s (_, info, _, marks, _) (was, looked). (was ∙ ap (λ x. Flag (blank (shown x))) (sym info), marks 8 looked)) it
+stays old new more (Exists a) said it =
+    grown a _ more (λ r s (_, info, _, marks, _) (was, one, two, four). (was ∙ ap (λ x. Flag (is_some x)) (sym info), marks 1 one, marks 2 two, marks 4 four)) it
+stays old new more (Covers a amount) said it =
+    grown a _ more (λ r s (_, info, _, marks, floor) how. elim how [
+        inl (was, up) ↦ inl (was, omega (up, floor))
+      | inr (was, looked) ↦ inr (was ∙ ap (λ x. Flag (leb amount (value (shown x).balance))) (sym info), marks 1 looked)
+    ]) it
+stays old new more (Word a key) said (v, was, (i, r, there, at, slot, is)) = (v, was, (i, r, more.storage i r there, at, slot, is))
