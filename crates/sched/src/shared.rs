@@ -29,13 +29,18 @@ use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
 use evm::FIELD_NONCE;
 use evm::FIELD_LIVE;
-use executor::account_read_holds;
 use executor::AccountWrite;
 use executor::SlotDelta;
 use executor::SlotGuard;
 use u256::slot::whole;
 use u256::U256;
 
+use crate::checking::check_reads;
+use crate::checking::{blocking, witness};
+use crate::checking::AccountResolution;
+use crate::checking::Check;
+use crate::checking::SlotResolution;
+use crate::checking::Standing;
 use crate::engine::Board;
 use crate::ledger::Reads;
 use crate::scouts::Mission;
@@ -79,39 +84,6 @@ pub fn shard_of(address: &Address) -> usize {
         ^ ((address[18] as usize) << 3)
         ^ ((address[19] as usize) << 4);
     (mixed ^ (mixed >> 6)) % SHARD_COUNT
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Conflict {
-    pub address: Address,
-    pub slot: Option<U256>,
-    pub fields: u8,
-    pub rewritten: bool,
-    pub guard: bool,
-    pub tainted: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Check {
-    Holds,
-    Fails(Conflict),
-    Blocked(u32, Conflict),
-}
-
-pub struct AccountResolution {
-    pub info: Option<AccountInfo>,
-    pub estimates: u8,
-    pub blocker: u32,
-    pub missing: bool,
-    pub from_base: bool,
-}
-
-pub struct SlotResolution {
-    pub value: U256,
-    pub blocker: Option<u32>,
-    pub absolute_blocker: Option<u32>,
-    pub missing: bool,
-    pub from_base: bool,
 }
 
 struct Written {
@@ -449,88 +421,33 @@ impl Memory {
     }
 
     pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check {
-        let mut check = Wait::patient();
-        check.checking = true;
-        let mut index: usize = 0;
-        while index < reads.accounts.len() {
-            let read = &reads.accounts[index];
-            let now = self.resolve_account(base, &read.address, tx, &mut check);
-            let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false, tainted: false };
-            if (now.estimates & blocking(read, &now.info)) != 0 {
-                return Check::Blocked(now.blocker, conflict);
-            }
-            if !only_blockers && !now.missing && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
-                let mut conflict = conflict;
-                conflict.fields = changed_fields(&read.info, &now.info, read.fields);
-                return Check::Fails(conflict);
-            }
-            index += 1;
-        }
-        index = 0;
-        while index < reads.storage.len() {
-            let read = &reads.storage[index];
-            let now = self.resolve_slot(base, &read.address, &read.slot, tx, &mut check);
-            let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false, tainted: false };
-            match now.blocker {
-                Some(blocker) => return Check::Blocked(blocker, conflict),
-                None => {}
-            }
-            if !only_blockers && !now.missing && now.value != read.value {
-                return Check::Fails(conflict);
-            }
-            index += 1;
-        }
-        for guard in guards.iter() {
-            let now = self.resolve_slot(base, &guard.address, &guard.key, tx, &mut check);
-            let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true, tainted: false };
-            match now.absolute_blocker {
-                Some(blocker) => return Check::Blocked(blocker, conflict),
-                None => {}
-            }
-            if !only_blockers && !now.missing && !guard.predicate.holds_for(now.value) {
-                return Check::Fails(conflict);
-            }
-        }
-        Check::Holds
+        let mut wait = Wait::patient();
+        wait.checking = true;
+        check_reads(&mut Present { memory: self, base, tx, wait }, reads, guards, only_blockers)
     }
 }
 
-fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> u8 {
-    let (before, after) = match (seen, now) {
-        (Some(before), Some(after)) => (before, after),
-        _ => return fields,
-    };
-    let mut changed: u8 = 0;
-    if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
-        changed |= FIELD_BALANCE;
-    }
-    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
-        changed |= FIELD_NONCE;
-    }
-    if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
-        changed |= FIELD_CODE;
-    }
-    if changed == 0 {
-        fields
-    } else {
-        changed
-    }
+struct Present<'a, S> {
+    memory: &'a Memory,
+    base: &'a S,
+    tx: u32,
+    wait: Wait,
 }
 
-fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8 {
-    match info {
-        Some(info) if read.floor.is_zero() && info.has_code() => FIELD_CODE,
-        Some(info) if read.floor.is_zero() && info.nonce != 0 => FIELD_NONCE,
-        _ => FIELD_ALL,
+impl<S: StateReader> Standing for Present<'_, S> {
+    #[inline(always)]
+    fn account(&mut self, address: &Address) -> AccountResolution {
+        self.memory.resolve_account(self.base, address, self.tx, &mut self.wait)
+    }
+
+    #[inline(always)]
+    fn slot(&mut self, address: &Address, key: &U256) -> SlotResolution {
+        self.memory.resolve_slot(self.base, address, key, self.tx, &mut self.wait)
     }
 }
 
 fn watched(read: &AccountRead) -> u8 {
     if (read.fields & FIELD_LIVE) != 0 { read.fields | witness(read, &read.info) } else { read.fields }
-}
-
-fn blocking(read: &AccountRead, info: &Option<AccountInfo>) -> u8 {
-    if (read.fields & FIELD_LIVE) != 0 && witness(read, info) == FIELD_ALL { FIELD_ALL } else { read.fields }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -1,5 +1,6 @@
 mod block;
 mod cast;
+mod checking;
 mod climbers;
 mod credits;
 mod crew;
@@ -37,7 +38,8 @@ pub use memory::{AccountShard, Location, SlotShard, SlotView};
 pub use view::{compose, AccountView};
 pub use scheduler::{Scheduler, Status, Task};
 pub use scouts::{Mission, ScoutStats};
-pub use shared::{Check, Conflict, Memory, View};
+pub use checking::{Check, Conflict};
+pub use shared::{Memory, View};
 pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
 pub use stride::{execute_stride, Plan, Stride, StrideError, STRIDE_TRANSACTIONS};

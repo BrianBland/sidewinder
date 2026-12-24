@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use evm::AccountInfo;
+use evm::AccountRead;
+use evm::Address;
+use evm::ReadSet;
+use evm::FIELD_ALL;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_LIVE;
+use evm::FIELD_NONCE;
+use executor::account_read_holds;
+use executor::guard_holds;
+use executor::SlotGuard;
+use u256::U256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Conflict {
+    pub address: Address,
+    pub slot: Option<U256>,
+    pub fields: u8,
+    pub rewritten: bool,
+    pub guard: bool,
+    pub tainted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Check {
+    Holds,
+    Fails(Conflict),
+    Blocked(u32, Conflict),
+}
+
+pub struct AccountResolution {
+    pub info: Option<AccountInfo>,
+    pub estimates: u8,
+    pub blocker: u32,
+    pub missing: bool,
+    pub from_base: bool,
+}
+
+pub struct SlotResolution {
+    pub value: U256,
+    pub blocker: Option<u32>,
+    pub absolute_blocker: Option<u32>,
+    pub missing: bool,
+    pub from_base: bool,
+}
+
+pub(crate) trait Standing {
+    ghost state: { Self → Option specs.Answers } = { λ _. None };
+
+    fn account(&mut self, address: &Address) -> AccountResolution
+        ensures { (it : specs.Answers) → state self.old ≡ Some it → (result ≡ it.account address.now) × (state self.new ≡ Some it) };
+    fn slot(&mut self, address: &Address, key: &U256) -> SlotResolution
+        ensures {
+            (it : specs.Answers) → state self.old ≡ Some it → (result ≡ it.slot address.now key.now.field-0) × (state self.new ≡ Some it)
+        };
+}
+
+fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> u8 {
+    let (before, after) = match (seen, now) {
+        (Some(before), Some(after)) => (before, after),
+        _ => return fields,
+    };
+    let mut changed: u8 = 0;
+    if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
+        changed |= FIELD_BALANCE;
+    }
+    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
+        changed |= FIELD_NONCE;
+    }
+    if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
+        changed |= FIELD_CODE;
+    }
+    if changed == 0 {
+        fields
+    } else {
+        changed
+    }
+}
+
+pub(crate) fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8
+    ensures { result ≡ 7 ⊎ result ≡ 4 ⊎ result ≡ 2 }
+{
+    match info {
+        Some(info) if read.floor.is_zero() && info.has_code() => FIELD_CODE,
+        Some(info) if read.floor.is_zero() && info.nonce != 0 => FIELD_NONCE,
+        _ => FIELD_ALL,
+    }
+}
+
+pub(crate) fn blocking(read: &AccountRead, info: &Option<AccountInfo>) -> u8
+    ensures { bit_and result (bit_and read.now.fields 7) ≡ bit_and read.now.fields 7 }
+{
+    if (read.fields & FIELD_LIVE) != 0 && witness(read, info) == FIELD_ALL { FIELD_ALL } else { read.fields }
+}
+
+#[inline(always)]
+pub(crate) fn check_reads<S: Standing>(standing: &mut S, reads: &ReadSet, guards: &[SlotGuard], only_blockers: bool) -> Check
+    ensures holds {
+        (it : specs.Answers) → S-Standing.state standing.old ≡ Some it → result ≡ types.checking-Check.Holds
+          → specs.Every_one (λ r. specs.AccountStands only_blockers r (it.account r.address)) reads.now.accounts
+            × specs.Every_one (λ r. specs.SlotStands only_blockers r (it.slot r.address r.slot.field-0)) reads.now.storage
+            × specs.Every_one (λ g. specs.GuardStands only_blockers g (it.slot g.address g.key.field-0)) guards.now
+    }
+    ensures fails {
+        (it : specs.Answers) (c : _) → S-Standing.state standing.old ≡ Some it → result ≡ types.checking-Check.Fails c → specs.Broken it reads.now guards.now
+    }
+    ensures blocked {
+        (it : specs.Answers) (tx : ℕ) (c : _) → S-Standing.state standing.old ≡ Some it → result ≡ types.checking-Check.Blocked tx c
+          → specs.Waits it tx reads.now guards.now
+    }
+{
+    let mut index: usize = 0;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        let now = standing.account(&read.address);
+        let conflict = Conflict { address: read.address, slot: None, fields: read.fields, rewritten: false, guard: false, tainted: false };
+        if (now.estimates & blocking(read, &now.info)) != 0 {
+            return Check::Blocked(now.blocker, conflict);
+        }
+        if !only_blockers && !now.missing && !account_read_holds(&read.info, &now.info, read.fields, read.floor) {
+            let mut conflict = conflict;
+            conflict.fields = changed_fields(&read.info, &now.info, read.fields);
+            return Check::Fails(conflict);
+        }
+        index += 1;
+    }
+    let mut next: usize = 0;
+    while next < reads.storage.len() {
+        let read = &reads.storage[next];
+        let now = standing.slot(&read.address, &read.slot);
+        let conflict = Conflict { address: read.address, slot: Some(read.slot), fields: 0, rewritten: false, guard: false, tainted: false };
+        match now.blocker {
+            Some(blocker) => return Check::Blocked(blocker, conflict),
+            None => {}
+        }
+        if !only_blockers && !now.missing && !now.value.eq(read.value) {
+            return Check::Fails(conflict);
+        }
+        next += 1;
+    }
+    let mut at: usize = 0;
+    while at < guards.len() {
+        let guard = &guards[at];
+        let now = standing.slot(&guard.address, &guard.key);
+        let conflict = Conflict { address: guard.address, slot: Some(guard.key), fields: 0, rewritten: false, guard: true, tainted: false };
+        match now.absolute_blocker {
+            Some(blocker) => return Check::Blocked(blocker, conflict),
+            None => {}
+        }
+        if !only_blockers && !now.missing && !guard_holds(&guard.predicate, now.value) {
+            return Check::Fails(conflict);
+        }
+        at += 1;
+    }
+    Check::Holds
+}

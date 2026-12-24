@@ -27,8 +27,6 @@ use crate::applying::code_at;
 use crate::applying::known_account;
 use crate::applying::known_slot;
 use crate::applying::opens;
-use crate::holding::account_read_holds;
-use crate::holding::guard_holds;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
 use crate::transaction::execute_with_fees;
@@ -283,28 +281,6 @@ pub fn fold_symbols<D: Database>(
     (guards, deltas)
 }
 
-pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) -> bool {
-    let mut cached: Option<(Address, Option<usize>)> = None;
-    for guard in guards.iter() {
-        let account = match cached {
-            Some((address, found)) if address == guard.address => found,
-            _ => {
-                let found = journal.held_account(&guard.address);
-                cached = Some((guard.address, found));
-                found
-            }
-        };
-        let value = match account.and_then(|account| journal.peek_slot(account, guard.key)) {
-            Some(value) => value,
-            None => journal.db_storage(&guard.address, &guard.key),
-        };
-        if !guard_holds(&guard.predicate, value) {
-            return false;
-        }
-    }
-    true
-}
-
 pub fn apply_deltas<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) {
     for delta in deltas.iter() {
         let account = journal.load_account(&delta.address);
@@ -326,67 +302,6 @@ pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas:
         };
         journal.commit_delta(account, delta.key, delta.delta);
     }
-}
-
-pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool {
-    reads_hold_checked(journal, reads, false)
-}
-
-pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &ReadSet, same_base: bool) -> bool {
-    let mut index: usize = 0;
-    while index < reads.accounts.len() {
-        let read = &reads.accounts[index];
-        match journal.peek_account_info(&read.address) {
-            Some(now) => {
-                if !account_read_holds(&read.info, &now, read.fields, read.floor) {
-                    return false;
-                }
-            }
-            None => {
-                let now = if same_base && read.from_base {
-                    journal.db_basic_since(&read.address, read.info)
-                } else {
-                    journal.db_basic(&read.address)
-                };
-                if !account_read_holds(&read.info, &now, read.fields, read.floor) {
-                    return false;
-                }
-            }
-        }
-        index += 1;
-    }
-    let mut cached: Option<(Address, Option<usize>)> = None;
-    index = 0;
-    while index < reads.storage.len() {
-        let read = &reads.storage[index];
-        let account = match cached {
-            Some((address, found)) if address == read.address => found,
-            _ => {
-                let found = journal.held_account(&read.address);
-                cached = Some((read.address, found));
-                found
-            }
-        };
-        match account.and_then(|account| journal.peek_slot(account, read.slot)) {
-            Some(value) => {
-                if value != read.value {
-                    return false;
-                }
-            }
-            None => {
-                let value = if same_base && read.from_base {
-                    journal.db_storage_since(&read.address, &read.slot, read.value)
-                } else {
-                    journal.db_storage(&read.address, &read.slot)
-                };
-                if value != read.value {
-                    return false;
-                }
-            }
-        }
-        index += 1;
-    }
-    true
 }
 
 pub(crate) fn apply_writes_commit<D: Database>(

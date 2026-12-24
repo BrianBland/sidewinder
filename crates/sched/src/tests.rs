@@ -1546,7 +1546,7 @@ fn a_contract_exists_whatever_an_aborted_writer_does_to_its_balance() {
         for (fields, floor, blocks) in [(evm::FIELD_LIVE, 0, !exists), (evm::FIELD_LIVE | evm::FIELD_CODE, 0, !exists), (evm::FIELD_LIVE, 1, true), (evm::FIELD_BALANCE, 0, true)] {
             let read = evm::AccountRead { address, info: Some(info), fields, floor: U256::from_u64(floor), from_base: true };
             let reads = evm::ReadSet { accounts: vec![read], storage: Vec::new() };
-            assert_eq!(matches!(memory.check(&state, &reads, &[], 2, true), crate::shared::Check::Blocked(1, _)), blocks, "{tag} {fields} {floor}");
+            assert_eq!(matches!(memory.check(&state, &reads, &[], 2, true), crate::checking::Check::Blocked(1, _)), blocks, "{tag} {fields} {floor}");
             let mut view = crate::shared::View::new(&memory, &state);
             view.begin(2);
             let _ = evm::Database::basic(&mut view, &address);
@@ -1590,20 +1590,20 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
         storage: vec![evm::StorageRead { address: pool, slot: key, value: U256::from_u64(105), from_base: false }],
     };
     let guards = [guard];
-    assert_eq!(memory.check(&state, &empty, &guards, 4, false), crate::shared::Check::Holds);
+    assert_eq!(memory.check(&state, &empty, &guards, 4, false), crate::checking::Check::Holds);
     let mut view = crate::shared::View::new(&memory, &state);
     view.begin(4);
     assert_eq!(evm::Database::storage(&mut view, &pool, &key), U256::from_u64(105));
     assert_eq!(view.blocker(&empty), None);
     assert_eq!(view.blocker(&exact), Some(2));
     let blocked_exact = match memory.check(&state, &exact, &[], 4, false) {
-        crate::shared::Check::Blocked(blocker, _) => blocker,
+        crate::checking::Check::Blocked(blocker, _) => blocker,
         _ => 0,
     };
     assert_eq!(blocked_exact, 2);
     let breaking = executor::SlotGuard { predicate: evm::Predicate { operand: U256::from_u64(200), ..guard.predicate }, ..guard };
     let failed = match memory.check(&state, &empty, &[breaking], 4, false) {
-        crate::shared::Check::Fails(_) => true,
+        crate::checking::Check::Fails(_) => true,
         _ => false,
     };
     assert!(failed);
@@ -1619,7 +1619,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
     let _ = memory.mark(1, absolute.as_slice());
     let blocked_guard = match memory.check(&state, &empty, &guards, 4, false) {
-        crate::shared::Check::Blocked(blocker, _) => blocker,
+        crate::checking::Check::Blocked(blocker, _) => blocker,
         _ => 0,
     };
     assert_eq!(blocked_guard, 1);
@@ -1629,7 +1629,7 @@ fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_abso
     let _ = wiped.record(1, 0, &[clear], &[], &[], &[delta], &mut cleared);
     let _ = wiped.mark(1, cleared.as_slice());
     let blocked_by_clear = match wiped.check(&state, &empty, &guards, 4, false) {
-        crate::shared::Check::Blocked(blocker, _) => blocker,
+        crate::checking::Check::Blocked(blocker, _) => blocker,
         _ => 0,
     };
     assert_eq!(blocked_by_clear, 1);

@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reads ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.executor.crate.needs use
+    holding-reads_hold_checked-loop-at-init-goal, holding-reads_hold_checked-loop-index-preserved-goal, holding-word_now-returns-clause-found-goal,
+    holding-word_now-returns-in-Some-clause-found-goal
+from Rattle.evm.specs use now_info, now_word, or_else
+from Rattle.executor.specs use Agrees, Same_account, Up_to
+from Rattle.executor.specs.Lemmas.Reading use all_seen, one_more, word_below, word_held
+from RattleGenerated.Prelude use inl, inr, ◌≡◌, ◌<◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub holding-word_now-returns-in-Some-clause-found {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-in-Some-clause-found-goal {𝓁}
+holding-word_now-returns-in-Some-clause-found generics known it held at _ =
+    (ap (or_else (it.now.word known.args.address.now known.args.slot.field-0)) (sym known.in-Some-peek_slot.is)
+        ∙ word_held it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0 known.in-Some.field-0 known.peek_slot.result
+            (sym at ∙ known.in-Some.is) (known.peek_slot.ensures.seen it.now),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ held)
+
+pub holding-word_now-returns-clause-found {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-clause-found-goal {𝓁}
+holding-word_now-returns-clause-found generics known it held at since =
+    elim known.match-since.branch [
+        inl way ↦
+          let read = way.db_storage_since.ensures.read it held (since way.in-Some-since.field-0 way.in-Some-since.is) in
+          (way.value-is ∙ read.0 ∙ below, read.1)
+      | inr way ↦
+          let read = way.db_storage.ensures.read it held in
+          (way.value-is ∙ read.0 ∙ below, read.1)
+    ]
+  where
+    below : it.now.word known.args.address.now known.args.slot.field-0 ≡ now_word it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0
+    below = elim known.after-match-account.branch [
+        inl way ↦ ap (or_else (it.now.word known.args.address.now known.args.slot.field-0)) (sym way.in-None-peek_slot.is)
+          ∙ word_held it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0 way.in-Some.field-0 way.peek_slot.result
+              (sym at ∙ way.in-Some.is) (way.peek_slot.ensures.seen it.now)
+      | inr way ↦ word_below it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0 (sym at ∙ way.in-None.is)
+    ]
+
+pub holding-reads_hold_checked-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-index-preserved-goal {𝓁}
+holding-reads_hold_checked-loop-index-preserved generics known =
+    (known.account_now-now.ensures.world ∙ known.loop-index.invariant.0, λ it held below.
+      let before = known.loop-index.invariant.1 it held below in
+      let read = known.element-value.value in
+      let there = ap (λ l. get_elem? l known.loop-index.index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+      let now = known.account_now-now.ensures.found it before.1 (λ based from_base. (below based).accounts known.loop-index.index read there from_base) in
+      let shown_ = now.0 ∙ ap (λ w. now_info it.now w read.address) known.loop-index.invariant.0 in
+      (subst (λ n. Up_to (Same_account it.now known.args.journal.old.world) n known.args.reads.now.accounts) (sym known.index.is)
+          (one_more (Same_account it.now known.args.journal.old.world) known.loop-index.index known.args.reads.now.accounts read there
+            (subst (λ o. Agrees read.info o read.fields read.floor) shown_ (known.account_read_holds.ensures.sound known.if-not-account_read_holds.is)) before.0),
+        now.1))
+
+pub holding-reads_hold_checked-loop-at-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-at-init-goal {𝓁}
+holding-reads_hold_checked-loop-at-init generics known =
+    (known.loop-index.invariant.0, λ _ bad. absurd (grind only bad), λ it held below.
+      let before = known.loop-index.invariant.1 it held below in
+      (all_seen (Same_account it.now known.args.journal.old.world) known.loop-index.index known.args.reads.now.accounts
+          (grind_qf (known.len.ensures.value, known.loop-index-test.is)) before.0,
+        λ _ _ under. absurd (omega under), before.1))

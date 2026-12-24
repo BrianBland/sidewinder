@@ -10,6 +10,8 @@ from RattleGenerated.Prelude use
 pub mod Lemmas
 pub mod Scheduling
 pub mod Working
+pub mod Checking
+pub from Rattle.sched.specs.Checking use *
 
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 256

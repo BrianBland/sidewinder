@@ -1,7 +1,12 @@
 #![dialect(Rust)]
 
 use evm::AccountInfo;
+use evm::AccountRead;
+use evm::Address;
+use evm::Database;
+use evm::Journal;
 use evm::Predicate;
+use evm::ReadSet;
 use evm::Test;
 use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
@@ -9,6 +14,8 @@ use evm::FIELD_LIVE;
 use evm::FIELD_NONCE;
 use evm::KECCAK_EMPTY;
 use u256::U256;
+
+use crate::speculative::SlotGuard;
 
 #[total]
 #[inline(always)]
@@ -67,7 +74,7 @@ pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>,
 
 #[total]
 #[inline]
-pub(crate) fn guard_holds(guard: &Predicate, slot: U256) -> bool
+pub fn guard_holds(guard: &Predicate, slot: U256) -> bool
     ensures sound { result ≡ true → specs.Upheld guard.now (specs.value slot) }
     ensures complete { specs.Upheld guard.now (specs.value slot) → result ≡ true }
 {
@@ -80,4 +87,127 @@ pub(crate) fn guard_holds(guard: &Predicate, slot: U256) -> bool
         Test::IsZero => left.is_zero(),
     };
     outcome == guard.holds
+}
+
+#[inline(always)]
+fn account_now<D: Database>(journal: &mut Journal<D>, read: &AccountRead, same_base: bool) -> Option<AccountInfo>
+    ensures world { journal.new.world ≡ journal.old.world }
+    ensures found {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → (same_base ≡ true → read.now.from_base ≡ true → read.now.info ≡ it.beneath.info read.now.address)
+          → (result ≡ specs.now_info it.now journal.old.world read.now.address) × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    if let Some(now) = journal.peek_account_info(&read.address) {
+        return now;
+    }
+    if same_base && read.from_base {
+        journal.db_basic_since(&read.address, read.info)
+    } else {
+        journal.db_basic(&read.address)
+    }
+}
+
+#[inline(always)]
+fn place_of<D: Database>(journal: &Journal<D>, cached: &mut Option<(Address, Option<usize>)>, address: &Address) -> Option<usize>
+    ensures found {
+        specs.Places journal.now.world cached.old
+          → (result ≡ specs.account_place address.now journal.now.world) × specs.Places journal.now.world cached.new
+    }
+{
+    if let Some((known, place)) = *cached {
+        if same_bytes(&known, address) {
+            return place;
+        }
+    }
+    let place = journal.held_account(address);
+    *cached = Some((*address, place));
+    place
+}
+
+#[inline(always)]
+fn word_now<D: Database>(journal: &mut Journal<D>, account: Option<usize>, address: &Address, slot: U256, since: Option<U256>) -> U256
+    ensures world { journal.new.world ≡ journal.old.world }
+    ensures found {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → account ≡ specs.account_place address.now journal.old.world
+          → ((known : _) → since ≡ Some known → known ≡ it.beneath.word address.now slot.field-0)
+          → (result ≡ specs.now_word it.now journal.old.world address.now slot.field-0) × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    if let Some(account) = account {
+        if let Some(value) = journal.peek_slot(account, slot) {
+            return value;
+        }
+    }
+    match since {
+        Some(known) => journal.db_storage_since(address, &slot, known),
+        None => journal.db_storage(address, &slot),
+    }
+}
+
+pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool
+    ensures {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → (result ≡ true → specs.Stands it.now journal.old.world reads.now)
+            × (specs.Stands it.now journal.old.world reads.now → result ≡ true)
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    reads_hold_checked(journal, reads, false)
+}
+
+pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &ReadSet, same_base: bool) -> bool
+    ensures world { journal.new.world ≡ journal.old.world }
+    ensures holds {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → (same_base ≡ true → specs.Beneath it.beneath reads.now)
+          → (result ≡ true → specs.Stands it.now journal.old.world reads.now)
+            × (specs.Stands it.now journal.old.world reads.now → result ≡ true)
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut index: usize = 0;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        let now = account_now(journal, read, same_base);
+        if !account_read_holds(&read.info, &now, read.fields, read.floor) {
+            return false;
+        }
+        index += 1;
+    }
+    let mut cached: Option<(Address, Option<usize>)> = None;
+    let mut at: usize = 0;
+    while at < reads.storage.len() {
+        let read = &reads.storage[at];
+        let account = place_of(journal, &mut cached, &read.address);
+        let since = if same_base && read.from_base { Some(read.value) } else { None };
+        let value = word_now(journal, account, &read.address, read.slot, since);
+        if !value.eq(read.value) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) -> bool
+    ensures {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → (result ≡ true → specs.Every_one (specs.Guarded it.now journal.old.world) guards.now)
+            × (specs.Every_one (specs.Guarded it.now journal.old.world) guards.now → result ≡ true)
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut cached: Option<(Address, Option<usize>)> = None;
+    let mut index: usize = 0;
+    while index < guards.len() {
+        let guard = &guards[index];
+        let account = place_of(journal, &mut cached, &guard.address);
+        let value = word_now(journal, account, &guard.address, guard.key, None);
+        if !guard_holds(&guard.predicate, value) {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }

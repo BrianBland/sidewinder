@@ -2,10 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
+    checking-check_reads-given,
     scheduler-impl-Scheduler-new-given, scheduler-impl-Scheduler-resume_after-given,
     scheduler-impl-Scheduler-settle_kept-given, scheduler-impl-Scheduler-next_task-given,
     scheduler-impl-Scheduler-doubt_all-given, scheduler-impl-Scheduler-resume-given,
     timeline-impl-Timeline-credited-given, timeline-impl-Timeline-lower_bound-given, timeline-impl-Timeline-resolve-given
+from Rattle.executor.specs use Every_one, Up_to
+from Rattle.sched.specs.Checking use AccountStands, Answers, GuardStands, SlotStands
 from Rattle.sched.specs.Scheduling use
     Fit, Resting, Skipped, Tame, all_below, doubt_all, doubt_span, moved_to, rested, resume, settle_span, wake_all
 from Rattle.sched.types.scheduler-Status use Ready
@@ -97,4 +100,20 @@ scheduler-impl-Scheduler-next_task = record {
     × (now.self.old ≡ moved_to now.self.old.validation_index now.self.old.execution_index now.args.self.old);
   loop-self-measure = λ now.
     (now.self.count - now.self.validation_index) + (now.self.count - now.self.execution_index);
+}
+
+abbrev pub checking-check_reads {𝓁} : (g : _) → checking-check_reads-given {𝓁, _} g
+checking-check_reads g = record {
+  loop-index = λ now. (it : Answers) → g.S-Standing.state now.args.standing.old ≡ Some it
+    → Up_to (λ r. AccountStands now.args.only_blockers r (it.account r.address)) now.index now.args.reads.now.accounts
+      × (g.S-Standing.state now.standing.old ≡ Some it);
+  loop-next = λ now. (it : Answers) → g.S-Standing.state now.args.standing.old ≡ Some it
+    → Every_one (λ r. AccountStands now.args.only_blockers r (it.account r.address)) now.args.reads.now.accounts
+      × Up_to (λ r. SlotStands now.args.only_blockers r (it.slot r.address r.slot.field-0)) now.next now.args.reads.now.storage
+      × (g.S-Standing.state now.standing.old ≡ Some it);
+  loop-at = λ now. (it : Answers) → g.S-Standing.state now.args.standing.old ≡ Some it
+    → Every_one (λ r. AccountStands now.args.only_blockers r (it.account r.address)) now.args.reads.now.accounts
+      × Every_one (λ r. SlotStands now.args.only_blockers r (it.slot r.address r.slot.field-0)) now.args.reads.now.storage
+      × Up_to (λ q. GuardStands now.args.only_blockers q (it.slot q.address q.key.field-0)) now.at now.args.guards.now
+      × (g.S-Standing.state now.standing.old ≡ Some it);
 }

@@ -1,0 +1,45 @@
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead
+from Rattle.executor.specs use Agrees, Upheld
+pub from Rattle.executor.specs use Every_one
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
+from Rattle.sched.types use checking-AccountResolution as AccountResolution, checking-SlotResolution as SlotResolution
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use Bool, List, None, Some, bit_and, false, ℕ, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+
+-- What the block's memory says a transaction at this place would read now. An answer may be missing (the state below has not
+-- brought it yet), or rest on a write whose transaction is to run again.
+pub record Answers : Type 0 where
+  pub account : List ℕ → AccountResolution
+  pub slot : List ℕ → List ℕ → SlotResolution
+
+-- Nothing that the run looked at waits for a transaction to run again, and unless only that was asked, the record agrees
+-- with the answer or the answer is missing.
+abbrev pub AccountStands : Bool → AccountRead → AccountResolution → Type 0
+AccountStands only r now =
+    (bit_and now.estimates (bit_and r.fields 7) ≡ 0)
+    × (only ≡ false → now.missing ≡ false → Agrees r.info now.info r.fields r.floor)
+
+abbrev pub SlotStands : Bool → StorageRead → SlotResolution → Type 0
+SlotStands only r now = (now.blocker ≡ None) × (only ≡ false → now.missing ≡ false → value now.value ≡ value r.value)
+
+abbrev pub GuardStands : Bool → SlotGuard → SlotResolution → Type 0
+GuardStands only g now = (now.absolute_blocker ≡ None) × (only ≡ false → now.missing ≡ false → Upheld g.predicate (value now.value))
+
+-- Some record does not agree with an answer that is there.
+abbrev pub Broken : Answers → ReadSet → List SlotGuard → Type 0
+Broken it reads guards =
+    ((i : ℕ) × (r : AccountRead) × (get_elem? reads.accounts i ≡ Some r) × ((it.account r.address).missing ≡ false)
+      × (Agrees r.info (it.account r.address).info r.fields r.floor → ⊥))
+    ⊎ ((i : ℕ) × (r : StorageRead) × (get_elem? reads.storage i ≡ Some r) × ((it.slot r.address r.slot.field-0).missing ≡ false)
+      × (value (it.slot r.address r.slot.field-0).value ≢ value r.value))
+    ⊎ ((i : ℕ) × (g : SlotGuard) × (get_elem? guards i ≡ Some g) × ((it.slot g.address g.key.field-0).missing ≡ false)
+      × (Upheld g.predicate (value (it.slot g.address g.key.field-0).value) → ⊥))
+
+-- Some answer rests on a write of this transaction, which is to run again.
+abbrev pub Waits : Answers → ℕ → ReadSet → List SlotGuard → Type 0
+Waits it tx reads guards =
+    ((i : ℕ) × (r : AccountRead) × (get_elem? reads.accounts i ≡ Some r) × ((it.account r.address).estimates ≢ 0)
+      × ((it.account r.address).blocker ≡ tx))
+    ⊎ ((i : ℕ) × (r : StorageRead) × (get_elem? reads.storage i ≡ Some r) × ((it.slot r.address r.slot.field-0).blocker ≡ Some tx))
+    ⊎ ((i : ℕ) × (g : SlotGuard) × (get_elem? guards i ≡ Some g) × ((it.slot g.address g.key.field-0).absolute_blocker ≡ Some tx))

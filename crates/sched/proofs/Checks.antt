@@ -1,0 +1,69 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Checks ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sched.crate.needs use
+    checking-blocking-returns-goal, checking-check_reads-loop-at-init-goal, checking-check_reads-loop-index-preserved-goal, checking-check_reads-loop-next-init-goal,
+    checking-check_reads-returns-clause-holds-goal
+from Rattle.executor.specs use Agrees, Up_to
+from Rattle.executor.specs.Lemmas.Reading use all_seen, one_more
+from Rattle.sched.specs.Checking use AccountStands, GuardStands, SlotStands
+from Rattle.sched.types use checking-AccountResolution as AccountResolution
+from RattleGenerated.Prelude use Bool, List, Some, bit_and, false, inl, inr, length, ℕ, ◌≡◌, ◌≤◌
+from native.Bits use bit_and-zero, bit_and_assoc, bit_and_comm, bit_and_left_comm, bit_and_self
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub checking-blocking-returns {𝓁} : checking-blocking-returns-goal {𝓁}
+checking-blocking-returns known =
+    let fields = known.args.read.now.fields in
+    elim known.after-if-fields-ne0.branch [
+        inl way ↦ ap (λ b. bit_and b (bit_and fields 7)) way.value-is ∙ bit_and_left_comm 7 fields 7 ∙ ap (bit_and fields) (bit_and_self 7)
+      | inr way ↦ ap (λ b. bit_and b (bit_and fields 7)) way.value-is ∙ sym (bit_and_assoc fields fields 7) ∙ ap (λ b. bit_and b 7) (bit_and_self fields)
+    ]
+
+-- What does not meet the wider mask does not meet the narrower one.
+clear : (estimates mask part : ℕ) → bit_and mask part ≡ part → bit_and estimates mask ≡ 0 → bit_and estimates part ≡ 0
+clear estimates mask part within none =
+    ap (bit_and estimates) (sym within) ∙ sym (bit_and_assoc estimates mask part) ∙ ap (λ b. bit_and b part) none ∙ bit_and_comm 0 part ∙ bit_and-zero part
+
+pub checking-check_reads-loop-index-preserved {𝓁} : checking-check_reads-loop-index-preserved-goal {𝓁}
+checking-check_reads-loop-index-preserved generics known it held =
+    let before = known.loop-index.invariant it held in
+    let read = known.element-value.value in
+    let there = ap (λ l. get_elem? l known.loop-index.index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let now = known.account-now.ensures.value it before.1 in
+    let agreed : known.args.only_blockers ≡ false → known.account-now.result.missing ≡ false
+        → Agrees read.info known.account-now.result.info read.fields read.floor
+      = λ all given_. elim known.not-then-not-only_blockers.branch [
+          inl way ↦ absurd (grind only (all, way.if-not-only_blockers.is))
+        | inr (inl way) ↦ absurd (grind only (given_, way.if-not-missing.is))
+        | inr (inr way) ↦ way.account_read_holds.ensures.sound way.if-not-account_read_holds.is
+      ] in
+    (subst (λ n. Up_to (λ r. AccountStands known.args.only_blockers r (it.account r.address)) n known.args.reads.now.accounts) (sym known.index.is)
+        (one_more (λ r. AccountStands known.args.only_blockers r (it.account r.address)) known.loop-index.index known.args.reads.now.accounts read there
+          (subst (AccountStands known.args.only_blockers read) now.0
+            (clear known.account-now.result.estimates known.blocking.result (bit_and read.fields 7) known.blocking.ensures.value known.if-estimates-ne0.is, agreed))
+          before.0),
+      now.1)
+
+pub checking-check_reads-loop-next-init {𝓁} : checking-check_reads-loop-next-init-goal {𝓁}
+checking-check_reads-loop-next-init generics known it held =
+    let before = known.loop-index.invariant it held in
+    (all_seen (λ r. AccountStands known.args.only_blockers r (it.account r.address)) known.loop-index.index known.args.reads.now.accounts
+        (grind_qf (known.len.ensures.value, known.loop-index-test.is)) before.0,
+      λ _ _ under. absurd (omega under), before.1)
+
+pub checking-check_reads-loop-at-init {𝓁} : checking-check_reads-loop-at-init-goal {𝓁}
+checking-check_reads-loop-at-init generics known it held =
+    let before = known.loop-next.invariant it held in
+    (before.0,
+      all_seen (λ r. SlotStands known.args.only_blockers r (it.slot r.address r.slot.field-0)) known.loop-next.next known.args.reads.now.storage
+        (grind_qf (known.len-2.ensures.value, known.loop-next-test.is)) before.1,
+      λ _ _ under. absurd (omega under), before.2)
+
+pub checking-check_reads-returns-clause-holds {𝓁} : checking-check_reads-returns-clause-holds-goal {𝓁}
+checking-check_reads-returns-clause-holds generics known it held _ =
+    let before = known.loop-at.invariant it held in
+    (before.0, before.1,
+      all_seen (λ q. GuardStands known.args.only_blockers q (it.slot q.address q.key.field-0)) known.loop-at.at known.args.guards.now
+        (grind_qf (known.len-3.ensures.value, known.loop-at-test.is)) before.2)

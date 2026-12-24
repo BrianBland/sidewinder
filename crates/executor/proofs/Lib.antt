@@ -1,6 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Reads
+
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.executor.crate.needs use sealing-seal_all-loop-unsealed-preserved-goal, sealing-seal_all-returns-goal

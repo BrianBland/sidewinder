@@ -3,10 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
-    applying-code_at-given, applying-known_account-given, holding-same_bytes-given, listing-apply_authorizations-given,
+    applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
     posting-apply_credits_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
 from Rattle.evm.specs.Lemmas.Finishing use Underway
 from Rattle.executor.specs use BaseTrue, Shared, credited, named_in
+from Rattle.executor.specs use Every_one, Guarded, Places, Same_account, Same_slot, Beneath, Up_to
 from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
 from Rattle.executor.specs use
     Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
@@ -21,6 +22,34 @@ holding-same_bytes g = record {
     (now.i ≤ length now.left.now)
     × (cond now.same (eq_list (drop now.i now.left.now) (drop now.i now.right.now)) false ≡ eq_list now.left.now now.right.now);
   loop-i-measure = λ now. length now.left - now.i;
+}
+
+abbrev pub holding-reads_hold_checked {𝓁} : ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-reads_hold_checked-given {𝓁, _} g
+holding-reads_hold_checked g = record {
+  loop-index = λ now.
+    (now.journal.old.world ≡ now.args.journal.old.world)
+    × ((it : Behind) → g.D-Database.state now.args.journal.old.db ≡ Some it
+        → (now.args.same_base ≡ true → Beneath it.beneath now.args.reads.now)
+        → Up_to (Same_account it.now now.args.journal.old.world) now.index now.args.reads.now.accounts
+          × (g.D-Database.state now.journal.old.db ≡ Some it));
+  loop-at = λ now.
+    (now.journal.old.world ≡ now.args.journal.old.world)
+    × Places now.args.journal.old.world now.cached
+    × ((it : Behind) → g.D-Database.state now.args.journal.old.db ≡ Some it
+        → (now.args.same_base ≡ true → Beneath it.beneath now.args.reads.now)
+        → Every_one (Same_account it.now now.args.journal.old.world) now.args.reads.now.accounts
+          × Up_to (Same_slot it.now now.args.journal.old.world) now.at now.args.reads.now.storage
+          × (g.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub holding-guards_hold {𝓁} : ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-guards_hold-given {𝓁, _} g
+holding-guards_hold g = record {
+  loop-index = λ now.
+    (now.journal.old.world ≡ now.args.journal.old.world)
+    × Places now.args.journal.old.world now.cached
+    × ((it : Behind) → g.D-Database.state now.args.journal.old.db ≡ Some it
+        → Up_to (Guarded it.now now.args.journal.old.world) now.index now.args.guards.now
+          × (g.D-Database.state now.journal.old.db ≡ Some it));
 }
 
 abbrev pub applying-known_account {𝓁} : applying-known_account-given {𝓁, _}

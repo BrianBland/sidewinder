@@ -1,11 +1,16 @@
 from Prim.Native.Nat use suc, zero
-from Rattle.evm.types use journal-Predicate as Predicate, journal-Test, types-AccountInfo as AccountInfo
+from Rattle.evm.types use
+    journal-AccountRead as AccountRead, journal-Predicate as Predicate, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead,
+    journal-Test, types-AccountInfo as AccountInfo
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
 from Rattle.evm.types.journal-Test use Eq, Gt, IsZero, Lt
-from Rattle.evm.specs use empty_info
+from Rattle.evm.specs use Base, World, account_place, empty_info
+pub from Rattle.evm.specs use now_info, now_word
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, refl, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+    Bool, List, None, Option, Some, [], bit_and, refl, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+from native.List use get_elem?
 
 abbrev pub eq_list : List ℕ → List ℕ → Bool
 eq_list [] [] = true
@@ -51,6 +56,35 @@ outcome guard slot =
 
 abbrev pub Upheld : Predicate → ℕ → Type 0
 Upheld guard slot = outcome guard slot ≡ guard.holds
+
+-- The marked reads were answered from this state.
+pub record Beneath (b : Base) (reads : ReadSet) : Type 0 where
+  pub accounts : (i : ℕ) (r : AccountRead) → get_elem? reads.accounts i ≡ Some r → r.from_base ≡ true → r.info ≡ b.info r.address
+  pub storage : (i : ℕ) (r : StorageRead) → get_elem? reads.storage i ≡ Some r → r.from_base ≡ true
+      → r.value ≡ b.word r.address r.slot.field-0
+
+abbrev pub Same_account : Base → World → AccountRead → Type 0
+Same_account base w r = Agrees r.info (now_info base w r.address) r.fields r.floor
+
+abbrev pub Same_slot : Base → World → StorageRead → Type 0
+Same_slot base w r = value (now_word base w r.address r.slot.field-0) ≡ value r.value
+
+abbrev pub Up_to : {A : Type 0} → (A → Type 0) → ℕ → List A → Type 0
+Up_to {A} P n l = (i : ℕ) (x : A) → i < n → get_elem? l i ≡ Some x → P x
+
+abbrev pub Every_one : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every_one {A} P l = (i : ℕ) (x : A) → get_elem? l i ≡ Some x → P x
+
+-- Each record of a run agrees with what a run that starts now would read in its place.
+abbrev pub Stands : Base → World → ReadSet → Type 0
+Stands base w reads = Every_one (Same_account base w) reads.accounts × Every_one (Same_slot base w) reads.storage
+
+-- What is remembered of the last account looked up.
+abbrev pub Places : World → Option (List ℕ × Option ℕ) → Type 0
+Places w cached = (it : List ℕ × Option ℕ) → cached ≡ Some it → it.1 ≡ account_place it.0 w
+
+abbrev pub Guarded : Base → World → SlotGuard → Type 0
+Guarded base w g = Upheld g.predicate (value (now_word base w g.address g.key.field-0))
 
 pub eq_list_same : (xs : List ℕ) → eq_list xs xs ≡ true
 eq_list_same [] = refl

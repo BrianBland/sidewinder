@@ -1,0 +1,45 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use Account, Base, World, account_of, account_place, fresh_account, is_account, now_word, or_else, slot_of
+from Rattle.evm.specs.Lemmas.Effects use seen_at
+from Rattle.evm.specs.Lemmas.Filing use is_account_only, is_account_yes, none_by, place_there
+from Rattle.executor.specs use Every_one, Up_to
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, [], None, Option, Some, ℕ, inl, inr, length, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The slot of an account that the journal holds.
+pub word_held : (base : Base) (w : World) (address key : List ℕ) (place : ℕ) (result : Option U256)
+    → account_place address w ≡ Some place
+    → ((a : Account) → get_elem? w.accounts place ≡ Some a → or_else (base.word a.address key) result ≡ (slot_of base a key).present)
+    → or_else (base.word address key) result ≡ now_word base w address key
+word_held base w address key place result at seen =
+    let named = place_there (λ a. a.address) address _ (is_account_yes address) (is_account_only address) w.accounts place at in
+    let a : Account = named.0 in
+    let there = named.1 in
+    let same_ : account_of base w address ≡ a = seen_at base w address place a at there in
+    ap (λ t. or_else (base.word t key) result) (sym named.2) ∙ seen a there ∙ sym (ap (λ t. (slot_of base t key).present) same_)
+
+pub word_below : (base : Base) (w : World) (address key : List ℕ) → account_place address w ≡ None
+    → base.word address key ≡ now_word base w address key
+word_below base w address key none =
+    sym (ap (λ o. (slot_of base (or_else (fresh_account address (base.info address) 0) o) key).present) (none_by (is_account address) w.accounts none))
+
+pub one_more : {A : Type 0} (P : A → Type 0) (n : ℕ) (l : List A) (x : A) → get_elem? l n ≡ Some x → P x → Up_to P n l → Up_to P (n + 1) l
+one_more P n l x there holds before i y under found =
+    elim (split i n under) [
+        inl less ↦ before i y less found
+      | inr e ↦ subst P (some-injective _ _ (sym there ∙ ap (get_elem? l) (sym e) ∙ found)) holds
+    ]
+  where
+    split : (i n : ℕ) → i < n + 1 → (i < n) ⊎ (i ≡ n)
+    split i n under = grind_qf (under)
+
+pub in_reach : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → i < length l
+in_reach [] _ _ found = absurd (grind only found)
+in_reach (_ ∷ _) zero _ _ = omega
+in_reach (_ ∷ rest) (suc i) x found = omega only (in_reach rest i x found)
+
+pub all_seen : {A : Type 0} (P : A → Type 0) (n : ℕ) (l : List A) → length l ≤ n → Up_to P n l → Every_one P l
+all_seen P n l past up i x found = up i x (omega (past, in_reach l i x found)) found
