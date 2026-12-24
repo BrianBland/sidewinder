@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc, zero
 pub from Rattle.sched.specs.Scheduling use *
-from Rattle.sched.types use credits-Credits as Credits, timeline-Entry as Entry, timeline-Resolved as Resolved
+from Rattle.sched.types use cell-Cell as Cell, credits-Credits as Credits, timeline-Entry as Entry, timeline-Resolved as Resolved, view-AccountView as AccountView
 pub from Rattle.executor.specs use blank, shown
 pub from Rattle.u256.specs use of_big_endian, value
 from Rattle.u256.types use U256
@@ -88,9 +88,9 @@ start_of None = 0
 start_of (Some e) = e.tx
 
 -- A balance after the first t transactions of a block: each one may set it, and then has its credits paid.
-abbrev pub balance_at : ℕ → List Entry → List Entry → ℕ → ℕ
+abbrev pub balance_at : ℕ → List Entry → (ℕ → ℕ) → ℕ → ℕ
 balance_at base _ _ zero = plus base 0
-balance_at base set paid (suc t) = plus (or_entry (balance_at base set paid t) (of t set)) (or_entry 0 (of t paid))
+balance_at base set paid (suc t) = plus (or_entry (balance_at base set paid t) (of t set)) (paid t)
 
 abbrev pub nonce_seen : Option Entry → Option ℕ → Type 0
 nonce_seen None seen = seen ≡ None
@@ -107,3 +107,16 @@ paid_by c t = cond c.promoted (paid_to c.chunks t) (or_entry 0 (of t c.small.ent
 -- Before the list is packed there are no chunks.
 abbrev pub Packed : Credits → Type 0
 Packed c = (c.promoted ≡ false → (c.chunks ≡ []) × Ordered c.small.entries) × (c.promoted ≡ true → Rising 0 c.chunks)
+
+abbrev pub Sound_cell : Cell → Type 0
+Sound_cell c = Ordered c.balance.entries × Packed c.credit × Ordered c.nonce.entries × Ordered c.code.entries × Ordered c.cleared.entries
+
+-- What transaction `tx` finds of an account in the memory of its block: the balance after each earlier transaction has set
+-- it and had its credits paid, in block order, and the last nonce and the last code before it.
+pub record Seen (c : Cell) (tx : ℕ) (view : AccountView) : Type 0 where
+  pub balance : (base : ℕ) → plus (or_value base view.balance) (value view.credit) ≡ balance_at base c.balance.entries (paid_by c.credit) tx
+  pub nonce : nonce_seen (latest (before tx c.nonce.entries)) view.nonce
+  pub code : code_seen (latest (before tx c.code.entries)) view.code
+  -- If it finds nothing at all, no earlier transaction has touched the account.
+  pub unwritten : view.written ≡ false → (before tx c.balance.entries ≡ []) × (before tx c.nonce.entries ≡ []) × (before tx c.code.entries ≡ [])
+      × ((base : ℕ) → balance_at base c.balance.entries (paid_by c.credit) tx ≡ plus base 0)

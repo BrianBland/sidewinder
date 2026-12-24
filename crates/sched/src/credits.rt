@@ -197,6 +197,7 @@ impl Credits {
 
     pub fn range(&self, from: u32, to: u32) -> Credited
         ensures sum { specs.Packed self.now → specs.value result.sum ≡ specs.sum_from (specs.paid_by self.now) from (to - from) }
+        ensures none { specs.Packed self.now → result.any ≡ false → specs.value result.sum ≡ 0 }
         total_if { ⊤ }
         panics_only_if { ¬ (specs.Packed self.now) }
     {

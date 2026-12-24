@@ -149,7 +149,8 @@ credits-impl-Credits-promote = record {
 abbrev pub credits-impl-Credits-range {𝓁} : credits-impl-Credits-range-given {𝓁, _}
 credits-impl-Credits-range = record {
   loop-position = λ now.
-    Rising 0 now.self.now.chunks → value now.credited.sum ≡ sum_from (paid_to (take now.position now.self.now.chunks)) now.from (now.to - now.from);
+    (Rising 0 now.self.now.chunks → value now.credited.sum ≡ sum_from (paid_to (take now.position now.self.now.chunks)) now.from (now.to - now.from))
+    × (now.credited.any ≡ false → value now.credited.sum ≡ 0);
   loop-bits = λ now.
     (now.bits < 2 ^ 64)
     × (Rising 0 now.self.now.chunks → (sum_mod (value now.credited.sum) (sum_from (held_in now.bits now.chunk.now.values) 0 64)

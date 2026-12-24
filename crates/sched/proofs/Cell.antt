@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Cell ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sched.crate.needs use cell-impl-Cell-view-returns-goal
+from Rattle.sched.specs use before, code_seen, nonce_seen, latest, or_entry, paid_by, plus, start_of
+from Rattle.sched.specs.Crediting use sum_from
+from Rattle.sched.specs.Lemmas.View use balance_split
+from Rattle.sched.types use timeline-Entry as Entry
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, None, [], false, refl, ℕ, ◌-◌, ◌∷◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+none_there : (l : List Entry) → latest l ≡ None → l ≡ []
+none_there [] _ = refl
+none_there (_ ∷ []) bad = absurd (grind only bad)
+none_there (_ ∷ y ∷ l) bad = absurd (grind only (none_there (y ∷ l) bad))
+
+pub cell-impl-Cell-view-returns {𝓁} : cell-impl-Cell-view-returns-goal {𝓁}
+cell-impl-Cell-view-returns known (set_sorted, packed, nonce_sorted, code_sorted, _) = record {
+    balance = known.view_of.ensures.balance tx set paid set_sorted held sum none;
+    nonce = subst (λ e. nonce_seen e known.view_of.result.nonce) (known.below.ensures.value nonce_sorted) known.view_of.ensures.nonce;
+    code = subst (λ e. code_seen e known.view_of.result.code) (known.below-2.ensures.value code_sorted) known.view_of.ensures.code;
+    unwritten = λ no.
+      let (no_balance, no_credit, no_nonce, no_code) = known.view_of.ensures.written no in
+      let empty : before tx set ≡ [] = none_there (before tx set) (sym held ∙ no_balance) in
+      (empty, none_there (before tx known.args.self.now.nonce.entries) (sym (known.below.ensures.value nonce_sorted) ∙ no_nonce),
+        none_there (before tx known.args.self.now.code.entries) (sym (known.below-2.ensures.value code_sorted) ∙ no_code),
+        λ base. balance_split base set paid tx set_sorted
+          ∙ ap (λ l. plus (or_entry base (latest l)) (sum_from paid (start_of (latest l)) (tx - start_of (latest l)))) empty
+          ∙ ap (plus base) (sym (ap (λ b. sum_from paid (start_of b) (tx - start_of b)) no_balance) ∙ sym sum ∙ none no_credit))
+  }
+  where
+    tx : ℕ
+    tx = known.args.tx
+    set : List Entry
+    set = known.args.self.now.balance.entries
+    paid : ℕ → ℕ
+    paid = paid_by known.args.self.now.credit
+    held : known.below-balance.result ≡ latest (before tx set)
+    held = known.below-balance.ensures.value set_sorted
+    sum : value known.range-credited.result.sum ≡ sum_from paid (start_of known.below-balance.result) (tx - start_of known.below-balance.result)
+    sum = known.range-credited.ensures.sum packed ∙ ap (λ from. sum_from paid from (tx - from)) known.credits_from.ensures.value
+    none : known.range-credited.result.any ≡ false → value known.range-credited.result.sum ≡ 0
+    none = known.range-credited.ensures.none packed

@@ -1,5 +1,6 @@
 mod block;
 mod cast;
+mod cell;
 mod checking;
 mod climbers;
 mod credits;

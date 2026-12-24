@@ -441,11 +441,11 @@ credits-impl-Credits-range-returns-then-not-promoted-clause-sum known packed =
       ∙ sym (ap (λ b. sum_from (λ t. cond b (paid_to known.args.self.now.chunks t) (or_entry 0 (of t known.args.self.now.small.entries))) known.args.from (known.args.to - known.args.from)) known.if-not-promoted.is)
 
 pub credits-impl-Credits-range-loop-position-init {𝓁} : credits-impl-Credits-range-loop-position-init-goal {𝓁}
-credits-impl-Credits-range-loop-position-init known up =
-    sym (window_first known.args.self.now.chunks known.match-find.position known.args.from (known.args.to - known.args.from) early)
+credits-impl-Credits-range-loop-position-init known =
+    (λ up. sym (window_first known.args.self.now.chunks known.match-find.position known.args.from (known.args.to - known.args.from) (early up)), λ _. refl)
   where
-    early : (i : ℕ) (c : Chunk) → i < known.match-find.position → get_elem? known.args.self.now.chunks i ≡ Some c → c.base + 64 ≤ known.args.from
-    early i c less there =
+    early : Rising 0 known.args.self.now.chunks → (i : ℕ) (c : Chunk) → i < known.match-find.position → get_elem? known.args.self.now.chunks i ≡ Some c → c.base + 64 ≤ known.args.from
+    early up i c less there =
         let sound = (rising_at 0 known.args.self.now.chunks i c up there).1 in
         elim known.match-find.branch [
             inl way ↦
@@ -460,9 +460,9 @@ pub credits-impl-Credits-range-loop-bits-init {𝓁} : credits-impl-Credits-rang
 credits-impl-Credits-range-loop-bits-init known =
     (known.present.range, λ up. (
       window_more known.args.self.now.chunks known.loop-position.position known.element-value-2.value known.args.from (known.args.to - known.args.from) (value known.loop-position.credited-sum) _ _ there
-          (known.loop-position.invariant up) here_ refl
+          (known.loop-position.invariant.0 up) here_ refl
         ∙ ap (λ n. sum_from (paid_to (take n known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)) (the (suc known.loop-position.position ≡ known.loop-position.position + 1) omega),
-      bounded known.loop-position.credited-sum (known.loop-position.invariant up)))
+      bounded known.loop-position.credited-sum (known.loop-position.invariant.0 up)))
   where
     c : Chunk
     c = known.element-value-2.value
@@ -509,13 +509,13 @@ credits-impl-Credits-range-loop-bits-preserved known =
     turn s v after rest whole one two = omega (one, two)
 
 pub credits-impl-Credits-range-loop-position-preserved {𝓁} : credits-impl-Credits-range-loop-position-preserved-goal {𝓁}
-credits-impl-Credits-range-loop-position-preserved known up =
+credits-impl-Credits-range-loop-position-preserved known = (λ up.
     let sound = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up there).1 in
     let more : (after here : ℕ) → here ≡ sum_from (paid_in known.element-value-2.value) known.args.from (known.args.to - known.args.from) → after ≡ sum_mod (value known.loop-position.credited-sum) here
         → after ≡ sum_from (paid_to (take known.position.result known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)
       = λ after here one is.
         window_more known.args.self.now.chunks known.loop-position.position known.element-value-2.value known.args.from (known.args.to - known.args.from) (value known.loop-position.credited-sum) here after there
-            (known.loop-position.invariant up) one is
+            (known.loop-position.invariant.0 up) one is
           ∙ ap (λ n. sum_from (paid_to (take n known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)) (the (suc known.loop-position.position ≡ known.position.result) (omega (known.position.is))) in
     elim known.if-present-ne0.branch [
         inl way ↦ ap value way.credited-sum-is ∙ elim way.if-present-present.branch [
@@ -531,8 +531,12 @@ credits-impl-Credits-range-loop-position-preserved known up =
         ]
       | inr way ↦ more _ 0
           (sym (ap (λ n. sum_from (held_in n known.element-value-2.value.values) 0 64) way.if-present-ne0.is ∙ no_amounts known.element-value-2.value.values) ∙ here_)
-          (ap value way.credited-sum-is ∙ plain known.loop-position.credited-sum (bounded known.loop-position.credited-sum (known.loop-position.invariant up)))
-    ]
+          (ap value way.credited-sum-is ∙ plain known.loop-position.credited-sum (bounded known.loop-position.credited-sum (known.loop-position.invariant.0 up)))
+    ],
+    λ none. elim known.if-present-ne0.branch [
+        inl way ↦ absurd (grind only (none, way.credited-any-is))
+      | inr way ↦ ap value way.credited-sum-is ∙ known.loop-position.invariant.1 (sym way.credited-any-is ∙ none)
+    ])
   where
     c : Chunk
     c = known.element-value-2.value
@@ -562,7 +566,7 @@ credits-impl-Credits-range-loop-position-preserved known up =
 pub credits-impl-Credits-range-returns-clause-sum {𝓁} : credits-impl-Credits-range-returns-clause-sum-goal {𝓁}
 credits-impl-Credits-range-returns-clause-sum known packed =
     let up = packed.1 known.if-not-promoted.is in
-    known.loop-position.invariant up
+    known.loop-position.invariant.0 up
       ∙ window_last known.args.self.now.chunks known.loop-position.position known.args.from (known.args.to - known.args.from) known.args.to (omega (known.if-from-to.is)) (late up)
       ∙ sym (ap (λ b. sum_from (λ t. cond b (paid_to known.args.self.now.chunks t) (or_entry 0 (of t known.args.self.now.small.entries))) known.args.from (known.args.to - known.args.from)) known.if-not-promoted.is)
   where

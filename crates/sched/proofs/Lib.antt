@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Checks
+pub mod Cell
 pub mod Credits
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
@@ -229,8 +230,8 @@ timeline-impl-Timeline-sweep-returns-clause-swept known sorted =
     grind (kept)
 
 pub view-view_of-returns-clause-balance {𝓁} : view-view_of-returns-clause-balance-goal {𝓁}
-view-view_of-returns-clause-balance known t set paid set_sorted paid_sorted held sum none base =
-    let split = balance_split base set paid t set_sorted paid_sorted in
+view-view_of-returns-clause-balance known t set paid sorted held sum none base =
+    let split = balance_split base set paid t sorted in
     grind (split, held, sum, none)
 
 pub timeline-impl-Timeline-credited-loop-position-init {𝓁} : timeline-impl-Timeline-credited-loop-position-init-goal {𝓁}

@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+use crate::credits::Credits;
+use crate::timeline::Timeline;
+use crate::view::credits_from;
+use crate::view::view_of;
+use crate::view::AccountView;
+
+pub struct Cell {
+    pub balance: Timeline,
+    pub credit: Credits,
+    pub nonce: Timeline,
+    pub code: Timeline,
+    pub cleared: Timeline,
+}
+
+impl Cell {
+    pub fn new() -> Cell
+        ensures sound { specs.Sound_cell result }
+        ensures none { result.balance.entries ≡ [] × ((t : ℕ) → specs.paid_by result.credit t ≡ 0) × result.nonce.entries ≡ [] × result.code.entries ≡ [] }
+    {
+        Cell { balance: Timeline::new(), credit: Credits::new(), nonce: Timeline::new(), code: Timeline::new(), cleared: Timeline::new() }
+    }
+
+    #[inline(always)]
+    pub fn view(&self, tx: u32) -> AccountView
+        ensures { specs.Sound_cell self.now → specs.Seen self.now tx result }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Sound_cell self.now) }
+    {
+        let balance = self.balance.below(tx);
+        let credited = self.credit.range(credits_from(&balance), tx);
+        view_of(&balance, &credited, &self.nonce.below(tx), &self.code.below(tx))
+    }
+}

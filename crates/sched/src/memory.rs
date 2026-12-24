@@ -10,13 +10,12 @@ use u256::U256;
 use crate::cast::Cast;
 use crate::climbers::Climb;
 use crate::climbers::Climber;
-use crate::credits::Credits;
+use crate::cell::Cell;
 use crate::timeline::Resolved;
+use crate::timeline::Timeline;
 use crate::versions::Entry;
 use crate::versions::Landed;
 use crate::versions::Versions;
-use crate::view::credits_from;
-use crate::view::view_of;
 use crate::view::AccountView;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,14 +39,6 @@ pub fn location_address(location: &Location) -> Address {
     }
 }
 
-pub struct AccountCell {
-    balance: Versions,
-    credit: Credits,
-    nonce: Versions,
-    code: Versions,
-    cleared: Versions,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SlotView {
     pub value: Option<U256>,
@@ -57,21 +48,11 @@ pub struct SlotView {
 }
 
 pub struct AccountShard {
-    accounts: HashMap<Address, AccountCell>,
+    accounts: HashMap<Address, Cell>,
 }
 
 pub struct SlotShard {
     slots: HashMap<(Address, [u64; 4]), Versions>,
-}
-
-fn new_cell() -> AccountCell {
-    AccountCell {
-        balance: Versions::new(),
-        credit: Credits::new(),
-        nonce: Versions::new(),
-        code: Versions::new(),
-        cleared: Versions::new(),
-    }
 }
 
 impl AccountShard {
@@ -88,14 +69,13 @@ impl AccountShard {
             Some(cell) => cell,
             None => return None,
         };
-        let balance = cell.balance.below(tx);
-        let credited = cell.credit.range(credits_from(&balance), tx);
-        Some(view_of(&balance, &credited, &cell.nonce.below(tx), &cell.code.below(tx)))
+        Some(cell.view(tx))
     }
 
     pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>, changed: &mut dyn FnMut(Location)) {
         let address = write.address;
-        let cell = self.accounts.entry(address).or_insert_with(new_cell);
+        let cell = self.accounts.entry(address).or_insert_with(Cell::new);
+        let entry = |value: U256| Entry { tx, round, estimate: false, delta: false, value, start: None };
         let mut place = |location: Location, fresh: bool| {
             locations.push(location);
             if fresh {
@@ -103,25 +83,25 @@ impl AccountShard {
             }
         };
         if let Some(balance) = write.balance {
-            place(Location::Balance(address), cell.balance.put(tx, round, balance));
+            place(Location::Balance(address), cell.balance.insert(entry(balance)));
         }
         if let Some(nonce) = write.nonce {
-            place(Location::Nonce(address), cell.nonce.put(tx, round, U256::from_u64(nonce)));
+            place(Location::Nonce(address), cell.nonce.insert(entry(U256::from_u64(nonce))));
         }
         if let Some(code) = &write.code {
-            place(Location::Code(address), cell.code.put(tx, round, U256::from_be_bytes(code)));
+            place(Location::Code(address), cell.code.insert(entry(U256::from_be_bytes(code))));
         }
         if write.cleared {
-            place(Location::Cleared(address), cell.cleared.put(tx, round, U256::ZERO));
+            place(Location::Cleared(address), cell.cleared.insert(entry(U256::ZERO)));
         }
     }
 
     pub fn credit(&mut self, tx: u32, round: u32, address: &Address, amount: U256, locations: &mut Vec<Location>) -> bool {
         locations.push(Location::Credit(*address));
-        self.accounts.entry(*address).or_insert_with(new_cell).credit.put(tx, round, amount)
+        self.accounts.entry(*address).or_insert_with(Cell::new).credit.put(tx, round, amount)
     }
 
-    fn versions(&mut self, location: &Location) -> Option<&mut Versions> {
+    fn timeline(&mut self, location: &Location) -> Option<&mut Timeline> {
         let cell = self.accounts.get_mut(&location_address(location))?;
         match location {
             Location::Balance(_) => Some(&mut cell.balance),
@@ -136,14 +116,14 @@ impl AccountShard {
         if let Location::Credit(address) = location {
             return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.mark(tx));
         }
-        self.versions(location).is_some_and(|versions| versions.mark(tx))
+        self.timeline(location).is_some_and(|timeline| timeline.mark(tx))
     }
 
     pub fn sweep(&mut self, tx: u32, round: u32, location: &Location) -> bool {
         if let Location::Credit(address) = location {
             return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.sweep(tx, round));
         }
-        self.versions(location).is_some_and(|versions| versions.sweep(tx, round))
+        self.timeline(location).is_some_and(|timeline| timeline.sweep(tx, round))
     }
 }
 

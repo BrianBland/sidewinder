@@ -2,10 +2,12 @@ from Prim.Native.Nat use suc, zero
 from Rattle.sched.specs use From, Ordered, balance_at, before, latest, of, or_entry, plus, since, start_of, total
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.sched.specs.Lemmas.Timeline use from_less, since_snoc
+from Rattle.sched.specs.Crediting use sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.Credits use sum_split
 from Rattle.sched.types use timeline-Entry as Entry
 from Rattle.u256.specs use value
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use elements, get_elem?, lengths
 from std.Path use ap, sym, ◌∙◌
 
@@ -70,47 +72,42 @@ start_early t [] _ = omega
 start_early t (x ∷ []) low = omega only (low.0)
 start_early t (_ ∷ y ∷ es) low = start_early t (y ∷ es) low.1
 
-pub owed_step : (from t : ℕ) (paid : List Entry) → Ordered paid → from ≤ t
-    → total (since from (before (suc t) paid)) ≡ plus (total (since from (before t paid))) (or_entry 0 (of t paid))
-owed_step from t paid sorted near = go (of t paid) refl
-  where
-    go : (seen : Option Entry) → of t paid ≡ seen
-        → total (since from (before (suc t) paid)) ≡ plus (total (since from (before t paid))) (or_entry 0 seen)
-    go None at = grind (before_same t paid at, total_small (since from (before t paid)))
-    go (Some e) at =
-        let is : e.tx ≡ t = of_is t paid e at in
-        let late : from ≤ e.tx = omega only (is, near) in
-        ap (λ (it : List Entry). total (since from it)) (before_more t 0 paid e sorted at)
-        ∙ ap (λ (it : List Entry). total it) (since_snoc from (before t paid) e late)
-        ∙ total_snoc (since from (before t paid)) e
+the : (A : Type 0) → A → A
+the _ a = a
 
-pub balance_split : (base : ℕ) (set paid : List Entry) (t : ℕ) → Ordered set → Ordered paid
+pub balance_split : (base : ℕ) (set : List Entry) (paid : ℕ → ℕ) (t : ℕ) → Ordered set
     → balance_at base set paid t
-      ≡ plus (or_entry base (latest (before t set))) (total (since (start_of (latest (before t set))) (before t paid)))
-balance_split base set paid zero set_sorted paid_sorted =
-    grind (before_low 0 0 set set_sorted omega, before_low 0 0 paid paid_sorted omega)
-balance_split base set paid (suc t) set_sorted paid_sorted =
-    go (balance_split base set paid t set_sorted paid_sorted) (of t set) refl
+      ≡ plus (or_entry base (latest (before t set))) (sum_from paid (start_of (latest (before t set))) (t - start_of (latest (before t set))))
+balance_split base set paid zero sorted = grind (before_low 0 0 set sorted omega)
+balance_split base set paid (suc t) sorted = go (balance_split base set paid t sorted) (of t set) refl
   where
-    go : balance_at base set paid t
-          ≡ plus (or_entry base (latest (before t set))) (total (since (start_of (latest (before t set))) (before t paid)))
+    from : ℕ
+    from = start_of (latest (before t set))
+    low : from ≤ t
+    low = start_early t (before t set) (before_early t set)
+    one_more : (from : ℕ) → from ≤ t → sum_from paid from (suc t - from) ≡ plus (sum_from paid from (t - from)) (paid t)
+    one_more from low =
+        ap (sum_from paid from) (the (suc t - from ≡ (t - from) + 1) (omega only low)) ∙ sum_split paid from (t - from) 1
+          ∙ ap (λ k. sum_mod (sum_from paid from (t - from)) (sum_mod (paid k) 0)) (the (from + (t - from) ≡ t) (omega only low))
+          ∙ the (sum_mod (sum_from paid from (t - from)) (sum_mod (paid t) 0) ≡ plus (sum_from paid from (t - from)) (paid t)) omega
+    only : (v p : ℕ) → plus v p ≡ plus v (sum_mod p 0)
+    only v p = omega
+    go : balance_at base set paid t ≡ plus (or_entry base (latest (before t set))) (sum_from paid from (t - from))
         → (seen : Option Entry) → of t set ≡ seen
-        → plus (or_entry (balance_at base set paid t) seen) (or_entry 0 (of t paid))
+        → plus (or_entry (balance_at base set paid t) seen) (paid t)
           ≡ plus (or_entry base (latest (before (suc t) set)))
-              (total (since (start_of (latest (before (suc t) set))) (before (suc t) paid)))
+              (sum_from paid (start_of (latest (before (suc t) set))) (suc t - start_of (latest (before (suc t) set))))
     go held None at =
-        let same = before_same t set at in
-        let from = start_of (latest (before t set)) in
-        let step = owed_step from t paid paid_sorted (start_early t (before t set) (before_early t set)) in
-        let shift = plus_assoc (or_entry base (latest (before t set))) (total (since from (before t paid))) (or_entry 0 (of t paid)) in
-        grind only (same, held, step, shift)
-    go held (Some e) at =
+        ap (λ h. plus h (paid t)) held ∙ plus_assoc (or_entry base (latest (before t set))) (sum_from paid from (t - from)) (paid t)
+          ∙ ap (plus (or_entry base (latest (before t set)))) (sym (one_more from low))
+          ∙ ap (λ l. plus (or_entry base (latest l)) (sum_from paid (start_of (latest l)) (suc t - start_of (latest l)))) (sym (before_same t set at))
+    go _ (Some e) at =
         let is : e.tx ≡ t = of_is t set e at in
-        let more = before_more t 0 set e set_sorted at in
-        let last = latest_snoc (before t set) e in
-        let step = owed_step t t paid paid_sorted (omega) in
-        let gone = since_all t paid in
-        grind (is, more, last, step, gone)
+        let last : latest (before (suc t) set) ≡ Some e = ap latest (before_more t 0 set e sorted at) ∙ latest_snoc (before t set) e in
+        only (value e.value) (paid t)
+          ∙ ap (plus (value e.value)) (ap (sum_from paid t) (the (1 ≡ suc t - t) omega))
+          ∙ ap (λ m. plus (value e.value) (sum_from paid m (suc t - m))) (sym is)
+          ∙ ap (λ l. plus (or_entry base l) (sum_from paid (start_of l) (suc t - start_of l))) (sym last)
 
 pub since_early : (t : ℕ) (es : List Entry) (k : ℕ)
     → ((i : ℕ) (e : Entry) → i < k → get_elem? es i ≡ Some e → e.tx < t) → since t (take k es) ≡ []

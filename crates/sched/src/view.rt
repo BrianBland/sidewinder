@@ -37,9 +37,9 @@ pub(crate) fn credits_from(balance: &Option<Entry>) -> u32
 #[inline(always)]
 pub(crate) fn view_of(balance: &Option<Entry>, credited: &Credited, nonce: &Option<Entry>, code: &Option<Entry>) -> AccountView
     ensures balance {
-        (t : ℕ) (set paid : List types.timeline-Entry) → specs.Ordered set → specs.Ordered paid
+        (t : ℕ) (set : List types.timeline-Entry) (paid : ℕ → ℕ) → specs.Ordered set
           → balance.now ≡ specs.latest (specs.before t set)
-          → specs.value credited.now.sum ≡ specs.total (specs.since (specs.start_of balance.now) (specs.before t paid))
+          → specs.value credited.now.sum ≡ specs.sum_from paid (specs.start_of balance.now) (t - specs.start_of balance.now)
           → (credited.now.any ≡ false → specs.value credited.now.sum ≡ 0)
           → (base : ℕ) → specs.plus (specs.or_value base result.balance) (specs.value result.credit) ≡ specs.balance_at base set paid t
     }
