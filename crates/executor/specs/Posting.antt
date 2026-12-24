@@ -112,9 +112,13 @@ leave o b = record {
     word = λ a key. cond (vacant (changed_sheet o a (b.sheet a))) 0 (changed_word o a key (b.word a key))
 }
 
+-- An account that is not there has nothing.
+abbrev pub Stood : Sheet → Type 0
+Stood s = s.there ≡ false → s ≡ no_sheet
+
 -- EIP-161: no account is there and empty, and what is not there has no storage.
 abbrev pub Neat : Books → Type 0
-Neat b = (a : List ℕ) → vacant (b.sheet a) ≡ true → (b.sheet a ≡ no_sheet) × ((key : List ℕ) → b.word a key ≡ 0)
+Neat b = (a : List ℕ) → (vacant (b.sheet a) ≡ true → (b.sheet a ≡ no_sheet) × ((key : List ℕ) → b.word a key ≡ 0)) × Stood (b.sheet a)
 
 -- EIP-684 and EIP-7610: a contract opens only where no storage is.
 abbrev pub Opens : List AccountWrite → Books → Type 0

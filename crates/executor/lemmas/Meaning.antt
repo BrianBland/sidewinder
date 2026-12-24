@@ -1,0 +1,492 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use Account, minus, or_else, plus, same, u32
+from Rattle.evm.types use journal-Predicate as Predicate, journal-StorageRead as StorageRead, journal-Symbol as Symbol
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self
+from Rattle.executor.specs.Applying use born
+from Rattle.executor.specs.Folding use
+    Among, Fits, Fold_all, Fold_one, Folded, Folds, Freed, Meant, Sorted, Summed, Told, but, guards_of, is_idle, is_nil, is_none, is_open, is_summed, present_in, reads_it, slot_there, sum_of,
+    unwritten, writes_it
+from Rattle.executor.specs.Posting use
+    Books, Left, Neat, Sheet, Stood, fees_paid, or_number, paid_in_all, sheet_written, add_deltas, all_left, changed_sheet, changed_word, leave, no_sheet, one_sheet, one_words, stirred, vacant, words_written, write_sheets, write_words
+from Rattle.executor.specs.Lemmas.Carrying use or_deep, or_no
+from Rattle.executor.specs.Lemmas.Leaving use blind_fees, blind_paid, stood, there_then
+from Rattle.executor.specs.Lemmas.Writing use Blind, blind_writes, one_delta
+from Rattle.executor.specs.Lemmas.Folding use append_nil
+from Rattle.executor.specs.Paying use credited, named_in
+from Rattle.executor.specs.Fees use vault_delta
+from Rattle.executor.types use
+    fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotGuard as SlotGuard,
+    speculative-SlotWrite as SlotWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, fun_ext, subst, sym, ◌∙◌
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ is = (refl, is)
+both_true false _ bad = absurd (grind only bad)
+
+here : {A : Type 0} {x : A} {rest : List A} → Among x (x ∷ rest)
+here = (zero, refl)
+
+further : {A : Type 0} {x y : A} {rest : List A} → Among x rest → Among x (y ∷ rest)
+further (i, at) = (suc i, at)
+
+in_left : {A : Type 0} {x : A} (xs ys : List A) → Among x xs → Among x (xs ++ ys)
+in_left [] _ (_, bad) = absurd (grind only bad)
+in_left (_ ∷ _) _ (zero, at) = (zero, at)
+in_left (_ ∷ xs) ys (suc i, at) = further (in_left xs ys (i, at))
+
+in_right : {A : Type 0} {x : A} (xs ys : List A) → Among x ys → Among x (xs ++ ys)
+in_right [] _ at = at
+in_right (_ ∷ xs) ys at = further (in_right xs ys at)
+
+in_reach : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+in_reach [] _ _ bad = absurd (grind only bad)
+in_reach (_ ∷ _) zero _ _ = grind only refl
+in_reach (_ ∷ xs) (suc i) x at = let less = in_reach xs i x at in grind only less
+
+same_books : (one two : Books) → ((a : List ℕ) → one.sheet a ≡ two.sheet a) → ((a key : List ℕ) → one.word a key ≡ two.word a key) → one ≡ two
+same_books one two sheets words =
+    ap (λ f. record one { sheet = f }) (fun_ext sheets) ∙ ap (λ f. record two { word = f }) (fun_ext (λ a. fun_ext (words a)))
+
+-- What a test leaves in a list, or takes out.
+left_in : {A : Type 0} (test : A → Bool) (xs : List A) (x : A) → Among x xs → Among x (but test xs) ⊎ (test x ≡ true)
+left_in _ [] _ (_, bad) = absurd (grind only bad)
+left_in test (y ∷ rest) x (zero, at) = go (test y) refl
+  where
+    is : y ≡ x
+    is = some-injective _ _ at
+    go : (b : Bool) → test y ≡ b → Among x (cond (test y) (but test rest) (y ∷ but test rest)) ⊎ (test x ≡ true)
+    go true e = inr (ap test (sym is) ∙ e)
+    go false e = inl (subst (λ b. Among x (cond b (but test rest) (y ∷ but test rest))) (sym e) (subst (λ z. Among x (z ∷ but test rest)) (sym is) here))
+left_in {A} test (y ∷ rest) x (suc i, at) = go (test y) (left_in test rest x (i, at))
+  where
+    go : (b : Bool) → Among x (but test rest) ⊎ (test x ≡ true) → Among x (cond b (but test rest) (y ∷ but test rest)) ⊎ (test x ≡ true)
+    go true it = it
+    go false (inl it) = inl (further it)
+    go false (inr it) = inr it
+
+guard_made : (all : List Predicate) (p : Predicate) (address : List ℕ) (key : U256) → Among p all
+    → Among (record { address = address; key = key; predicate = p }) (guards_of all p.symbol address key)
+guard_made [] _ _ _ (_, bad) = absurd (grind only bad)
+guard_made (q ∷ rest) p address key (zero, at) =
+    subst (λ (q : Predicate). Among one (cond (eqb q.symbol p.symbol) (record { address = address; key = key; predicate = q } ∷ guards_of rest p.symbol address key)
+        (guards_of rest p.symbol address key))) (sym (some-injective _ _ at))
+      (subst (λ b. Among one (cond b (one ∷ guards_of rest p.symbol address key) (guards_of rest p.symbol address key))) (sym (self p.symbol)) here)
+  where
+    one : SlotGuard
+    one = record { address = address; key = key; predicate = p }
+    self : (n : ℕ) → eqb n n ≡ true
+    self n = grind
+guard_made (q ∷ rest) p address key (suc i, at) = go (eqb q.symbol p.symbol) (guard_made rest p address key (i, at))
+  where
+    go : (b : Bool) {one : SlotGuard} {more : List SlotGuard} {it : SlotGuard} → Among it more → Among it (cond b (one ∷ more) more)
+    go true it = further it
+    go false it = it
+
+mod _ (accounts : List Account) (predicates : List Predicate) (symbols : List Symbol) (start : Folded) where
+  -- A read that is gone was one of an open word.
+  pub reads_left : (n : ℕ) (b : Folded) → Fold_all accounts predicates symbols start n b → (r : StorageRead) → Among r start.reads
+      → Among r b.reads ⊎ Freed accounts symbols r.address r.slot.field-0
+  reads_left zero b is r at = inl (subst (λ f. Among r f.reads) (sym is) at)
+  reads_left (suc n) b (s, a, there, before, one) r at = go (is_open accounts s) refl one (reads_left n a before r at)
+    where
+      go : (o : Bool) → is_open accounts s ≡ o → cond o (Folds accounts predicates n s a b) (b ≡ a)
+          → Among r a.reads ⊎ Freed accounts symbols r.address r.slot.field-0 → Among r b.reads ⊎ Freed accounts symbols r.address r.slot.field-0
+      go _ _ _ (inr freed) = inr freed
+      go false _ is (inl it) = inl (subst (λ f. Among r f.reads) (sym is) it)
+      go true e step (inl it) = elim (left_in (reads_it s.address s.key.field-0) a.reads r it) [
+          inl kept ↦ inl (subst (Among r) (sym step.reads) kept)
+          | inr gone ↦
+            let named = both_true (same r.address s.address) (same r.slot.field-0 s.key.field-0) gone in
+            inr (n, s, there, e, sym (same_lists r.address s.address named.0), sym (same_lists r.slot.field-0 s.key.field-0 named.1))
+        ]
+
+  -- Each test of an open word is a guard.
+  pub guards_made : (n : ℕ) (b : Folded) → Fold_all accounts predicates symbols start n b → (i : ℕ) (s : Symbol) (p : Predicate)
+      → i < n → get_elem? symbols i ≡ Some s → is_open accounts s ≡ true → Among p predicates → p.symbol ≡ u32 (suc i)
+      → Among (record { address = s.address; key = s.key; predicate = p }) b.guards
+  guards_made zero _ _ _ _ _ bad _ _ _ _ = absurd (omega only bad)
+  guards_made (suc n) b (t, a, there, before, one) i s p under at is_free among tag =
+      pick (eqb i n) refl (λ less. guards_made n a before i s p less at is_free among tag)
+    where
+      it : SlotGuard
+      it = record { address = s.address; key = s.key; predicate = p }
+      earlier : (o : Bool) → cond o (Folds accounts predicates n t a b) (b ≡ a) → Among it a.guards → Among it b.guards
+      earlier true step was = subst (Among it) (sym step.guards) (in_left a.guards (guards_of predicates (u32 (suc n)) t.address t.key) was)
+      earlier false is was = subst (λ f. Among it f.guards) (sym is) was
+      pick : (b_ : Bool) → eqb i n ≡ b_ → (i < n → Among it a.guards) → Among it b.guards
+      pick true e _ =
+          let last : i ≡ n = grind only e in
+          let is : t ≡ s = some-injective _ _ (sym there ∙ ap (get_elem? symbols) (sym last) ∙ at) in
+          let step : Folds accounts predicates n t a b = subst (λ o. cond o (Folds accounts predicates n t a b) (b ≡ a)) (ap (is_open accounts) is ∙ is_free) one in
+          subst (Among it) (sym step.guards)
+            (in_right a.guards (guards_of predicates (u32 (suc n)) t.address t.key)
+              (subst (λ t. Among it (guards_of predicates (u32 (suc n)) t.address t.key)) (sym is)
+                (subst (λ m. Among it (guards_of predicates m s.address s.key)) (tag ∙ ap (λ i. u32 (suc i)) last) (guard_made predicates p s.address s.key among))))
+      pick false e deep =
+          let less : i < n = grind only (e, under) in
+          earlier (is_open accounts t) one (deep less)
+
+-- Taking a slot out of the writes changes no sheet.
+sheets_unwritten : (address key : List ℕ) (writes : List AccountWrite) (a : List ℕ) (s : Sheet)
+    → write_sheets (map (unwritten address key) writes) a s ≡ write_sheets writes a s
+sheets_unwritten _ _ [] _ _ = refl
+sheets_unwritten address key (w ∷ rest) a s =
+    ap (write_sheets (map (unwritten address key) rest) a) (go (same w.address address)) ∙ sheets_unwritten address key rest a (one_sheet w a s)
+  where
+    go : (b : Bool) → one_sheet (cond b (record w { storage = but (writes_it key) w.storage }) w) a s ≡ one_sheet w a s
+    go true = refl
+    go false = refl
+
+is_none_so : {A : Type 0} (o : Option A) → is_none o ≡ true → o ≡ None
+is_none_so None _ = refl
+is_none_so (Some _) bad = absurd (grind only bad)
+
+is_nil_so : {A : Type 0} (l : List A) → is_nil l ≡ true → l ≡ []
+is_nil_so [] _ = refl
+is_nil_so (_ ∷ _) bad = absurd (grind only bad)
+
+is_off : (b : Bool) → not b ≡ true → b ≡ false
+is_off true bad = absurd (grind only bad)
+is_off false _ = refl
+
+idle_parts : (w : AccountWrite) → is_idle w ≡ true
+    → (w.cleared ≡ false) × (w.storage ≡ []) × (w.balance ≡ None) × (w.nonce ≡ None) × (w.code ≡ None)
+idle_parts w idle =
+    let four = both_true (not w.cleared && is_nil w.storage && is_none w.balance && is_none w.nonce) (is_none w.code) idle in
+    let three = both_true (not w.cleared && is_nil w.storage && is_none w.balance) (is_none w.nonce) four.0 in
+    let two = both_true (not w.cleared && is_nil w.storage) (is_none w.balance) three.0 in
+    let one = both_true (not w.cleared) (is_nil w.storage) two.0 in
+    (is_off w.cleared one.0, is_nil_so w.storage one.1, is_none_so w.balance two.1, is_none_so w.nonce three.1, is_none_so w.code four.1)
+
+idle_sheet : (w : AccountWrite) → is_idle w ≡ true → (a : List ℕ) (s : Sheet) → one_sheet w a s ≡ stirred (same w.address a) s
+idle_sheet w idle a s = go (same w.address a)
+  where
+    or_yes : (b : Bool) → true ≡ b || true
+    or_yes true = refl
+    or_yes false = refl
+    go : (hit : Bool) → cond hit (sheet_written w s) s ≡ stirred hit s
+    go true =
+        let p = idle_parts w idle in
+        λ i. record { balance = or_number s.balance (p.2 i); nonce = or_else s.nonce (p.3 i); code_hash = or_else s.code_hash (p.4 i); there = or_yes s.there i }
+    go false = ap (λ b. record s { there = b }) (or_no s.there)
+
+idle_words : (w : AccountWrite) → is_idle w ≡ true → (a key : List ℕ) (held : ℕ) → one_words w a key held ≡ held
+idle_words w idle a key held =
+    let p = idle_parts w idle in
+    ap (λ l. cond (same w.address a) (words_written l key (cond (born w) 0 held)) held) p.1
+      ∙ ap (λ c. cond (same w.address a) (cond (c && elim w.nonce [ None ↦ false | Some n ↦ not (eqb n 0) ]) 0 held) held) p.0 ∙ go (same w.address a)
+  where
+    go : (hit : Bool) → cond hit held held ≡ held
+    go true = refl
+    go false = refl
+
+-- Without the writes that change nothing, a sheet can only miss the mark that says it was used.
+pub sheets_dropped : (writes : List AccountWrite) (a : List ℕ) (s : Sheet)
+    → (b : Bool) × (write_sheets writes a s ≡ stirred b (write_sheets (but is_idle writes) a s))
+sheets_dropped [] _ s = (false, ap (λ b. record s { there = b }) (or_no s.there))
+sheets_dropped (w ∷ rest) a s = go (is_idle w) refl (sheets_dropped rest a s) (sheets_dropped rest a (one_sheet w a s))
+  where
+    go : (idle : Bool) → is_idle w ≡ idle
+        → (b : Bool) × (write_sheets rest a s ≡ stirred b (write_sheets (but is_idle rest) a s))
+        → (b : Bool) × (write_sheets rest a (one_sheet w a s) ≡ stirred b (write_sheets (but is_idle rest) a (one_sheet w a s)))
+        → (b : Bool) × (write_sheets rest a (one_sheet w a s) ≡ stirred b (write_sheets (cond idle (but is_idle rest) (w ∷ but is_idle rest)) a s))
+    go true e (b, is) _ =
+        let hit = same w.address a in
+        let last = write_sheets (but is_idle rest) a s in
+        (b || hit,
+          ap (write_sheets rest a) (idle_sheet w e a s) ∙ blind_writes rest a hit s ∙ ap (stirred hit) is ∙ ap (λ t. record last { there = t }) (or_deep last.there b hit))
+    go false _ _ it = it
+
+pub words_dropped : (writes : List AccountWrite) (a key : List ℕ) (held : ℕ) → write_words (but is_idle writes) a key held ≡ write_words writes a key held
+words_dropped [] _ _ _ = refl
+words_dropped (w ∷ rest) a key held = go (is_idle w) refl (λ h. words_dropped rest a key h)
+  where
+    go : (idle : Bool) → is_idle w ≡ idle → ((h : ℕ) → write_words (but is_idle rest) a key h ≡ write_words rest a key h)
+        → write_words (cond idle (but is_idle rest) (w ∷ but is_idle rest)) a key held ≡ write_words rest a key (one_words w a key held)
+    go true e more = more held ∙ ap (write_words rest a key) (sym (idle_words w e a key held))
+    go false _ more = more (one_words w a key held)
+
+-- A slot that is taken out keeps its word, and the others are written as before.
+slot_out : (key : List ℕ) (all : List SlotWrite) (held : ℕ) → words_written (but (writes_it key) all) key held ≡ held
+slot_out _ [] _ = refl
+slot_out key (s ∷ rest) held = go (same s.key.field-0 key) refl (slot_out key rest held)
+  where
+    go : (hit : Bool) → same s.key.field-0 key ≡ hit → words_written (but (writes_it key) rest) key held ≡ held
+        → words_written (cond hit (but (writes_it key) rest) (s ∷ but (writes_it key) rest)) key held ≡ held
+    go true _ more = more
+    go false e more = ap (λ b. words_written (but (writes_it key) rest) key (cond b (value s.value) held)) e ∙ more
+
+slot_other : (key other : List ℕ) → same key other ≡ false → (all : List SlotWrite) (held : ℕ)
+    → words_written (but (writes_it key) all) other held ≡ words_written all other held
+slot_other _ _ _ [] _ = refl
+slot_other key other apart (s ∷ rest) held = go (same s.key.field-0 key) refl (λ h. slot_other key other apart rest h)
+  where
+    go : (hit : Bool) → same s.key.field-0 key ≡ hit → ((h : ℕ) → words_written (but (writes_it key) rest) other h ≡ words_written rest other h)
+        → words_written (cond hit (but (writes_it key) rest) (s ∷ but (writes_it key) rest)) other held
+          ≡ words_written rest other (cond (same s.key.field-0 other) (value s.value) held)
+    go true e more =
+        more held ∙ ap (λ b. words_written rest other (cond b (value s.value) held)) (sym (ap (λ k. same k other) (same_lists s.key.field-0 key e) ∙ apart))
+    go false _ more = more (cond (same s.key.field-0 other) (value s.value) held)
+
+words_other : (address key a other : List ℕ) → same address a && same key other ≡ false → (writes : List AccountWrite) (held : ℕ)
+    → write_words (map (unwritten address key) writes) a other held ≡ write_words writes a other held
+words_other _ _ _ _ _ [] _ = refl
+words_other address key a other apart (w ∷ rest) held =
+    ap (write_words (map (unwritten address key) rest) a other) (go (same w.address address) refl) ∙ words_other address key a other apart rest (one_words w a other held)
+  where
+    go : (hit : Bool) → same w.address address ≡ hit
+        → one_words (cond hit (record w { storage = but (writes_it key) w.storage }) w) a other held ≡ one_words w a other held
+    go false _ = refl
+    go true e = deep (same w.address a) refl
+      where
+        deep : (at : Bool) → same w.address a ≡ at
+            → cond at (words_written (but (writes_it key) w.storage) other (cond (born w) 0 held)) held ≡ cond at (words_written w.storage other (cond (born w) 0 held)) held
+        deep false _ = refl
+        deep true at =
+            slot_other key other (sym (ap (λ b. b && same key other) (ap (λ x. same x a) (sym (same_lists w.address address e)) ∙ at)) ∙ apart) w.storage (cond (born w) 0 held)
+
+words_out : (address key : List ℕ) (writes : List AccountWrite) → ((w : AccountWrite) → Among w writes → w.address ≡ address → w.cleared ≡ false) → (held : ℕ)
+    → write_words (map (unwritten address key) writes) address key held ≡ held
+words_out _ _ [] _ _ = refl
+words_out address key (w ∷ rest) plain held =
+    ap (write_words (map (unwritten address key) rest) address key) (go (same w.address address) refl) ∙ words_out address key rest (λ x at. plain x (further at)) held
+  where
+    go : (hit : Bool) → same w.address address ≡ hit
+        → one_words (cond hit (record w { storage = but (writes_it key) w.storage }) w) address key held ≡ held
+    go false e = ap (λ b. cond b (words_written w.storage key (cond (born w) 0 held)) held) e
+    go true e =
+        ap (λ b. cond b (words_written (but (writes_it key) w.storage) key (cond (born w) 0 held)) held) e ∙ slot_out key w.storage (cond (born w) 0 held)
+          ∙ ap (λ c. cond (c && elim w.nonce [ None ↦ false | Some n ↦ not (eqb n 0) ]) 0 held) (plain w here (same_lists w.address address e))
+
+deltas_more : (ds : List SlotDelta) (d : SlotDelta) (a key : List ℕ) (held : ℕ) → add_deltas (ds ++ [ d ]) a key held ≡ one_delta d a key (add_deltas ds a key held)
+deltas_more [] _ _ _ _ = refl
+deltas_more (x ∷ ds) d a key held = deltas_more ds d a key (one_delta x a key held)
+
+unwritten_among : (address key : List ℕ) (writes : List AccountWrite) (w : AccountWrite) → Among w (map (unwritten address key) writes)
+    → (x : AccountWrite) × Among x writes × (x.address ≡ w.address) × (x.cleared ≡ w.cleared)
+unwritten_among _ _ [] _ (_, bad) = absurd (grind only bad)
+unwritten_among address key (x ∷ rest) w (zero, at) =
+    let is = some-injective _ _ at in
+    (x, here, sym (go (same x.address address)).0 ∙ ap (λ w. w.address) is, sym (go (same x.address address)).1 ∙ ap (λ w. w.cleared) is)
+  where
+    go : (b : Bool) → ((cond b (record x { storage = but (writes_it key) x.storage }) x).address ≡ x.address)
+        × ((cond b (record x { storage = but (writes_it key) x.storage }) x).cleared ≡ x.cleared)
+    go true = (refl, refl)
+    go false = (refl, refl)
+unwritten_among address key (_ ∷ rest) w (suc i, at) =
+    let (x, among, one, two) = unwritten_among address key rest w (i, at) in (x, further among, one, two)
+
+mod _ (accounts : List Account) (predicates : List Predicate) (symbols : List Symbol) (start : Folded) (none : start.deltas ≡ [])
+    (sorted : Sorted accounts symbols start.writes) where
+  pub sheets_same : (n : ℕ) (b : Folded) → Fold_all accounts predicates symbols start n b → (a : List ℕ) (s : Sheet)
+      → write_sheets b.writes a s ≡ write_sheets start.writes a s
+  sheets_same zero _ is a s = ap (λ f. write_sheets f.writes a s) is
+  sheets_same (suc n) b (t, before, _, more, one) a s = go (is_open accounts t) one ∙ sheets_same n before more a s
+    where
+      deep : (o : Bool) → is_summed accounts n t ≡ o → Folds accounts predicates n t before b → write_sheets b.writes a s ≡ write_sheets before.writes a s
+      deep true e step = ap (λ w. write_sheets w a s) (step.summed e).0 ∙ sheets_unwritten t.address t.key.field-0 before.writes a s
+      deep false e step = ap (λ w. write_sheets w a s) (step.apart e).0
+      go : (o : Bool) → cond o (Folds accounts predicates n t before b) (b ≡ before) → write_sheets b.writes a s ≡ write_sheets before.writes a s
+      go true step = deep (is_summed accounts n t) refl step
+      go false is = ap (λ f. write_sheets f.writes a s) is
+
+  Plain : Folded → Type 0
+  Plain b = (i : ℕ) (s : Symbol) (w : AccountWrite) → get_elem? symbols i ≡ Some s → is_open accounts s ≡ true → Among w b.writes → w.address ≡ s.address → w.cleared ≡ false
+
+  plain_stays : (n : ℕ) (b : Folded) → Fold_all accounts predicates symbols start n b → Plain b
+  unfolding Plain
+  plain_stays zero b is i s w there is_free among named = sorted.plain i s among.0 w there is_free (sym (ap (λ f. get_elem? f.writes among.0) is) ∙ among.1) named
+  plain_stays (suc n) b (t, before, _, more, one) i s w there is_free among named =
+      go (is_open accounts t) one (λ x at. plain_stays n before more i s x there is_free at)
+    where
+      deep : (o : Bool) → is_summed accounts n t ≡ o → Folds accounts predicates n t before b
+          → ((x : AccountWrite) → Among x before.writes → x.address ≡ s.address → x.cleared ≡ false) → w.cleared ≡ false
+      deep true e step was =
+          let (x, at, same_address, same_cleared) = unwritten_among t.address t.key.field-0 before.writes w (subst (Among w) (step.summed e).0 among) in
+          sym same_cleared ∙ was x at (same_address ∙ named)
+      deep false e step was = was w (subst (Among w) (step.apart e).0 among) named
+      go : (o : Bool) → cond o (Folds accounts predicates n t before b) (b ≡ before)
+          → ((x : AccountWrite) → Among x before.writes → x.address ≡ s.address → x.cleared ≡ false) → w.cleared ≡ false
+      go true step was = deep (is_summed accounts n t) refl step was
+      go false is was = was w (subst (λ f. Among w f.writes) is among) named
+
+  -- After the first symbols a word is written as before, or it is the sum of the one symbol that stands for its slot.
+  pub data Now (n : ℕ) (b : Folded) (a key : List ℕ) : Type 0 where
+    As_before : ((h : ℕ) → add_deltas b.deltas a key h ≡ h) → ((h : ℕ) → write_words b.writes a key h ≡ write_words start.writes a key h)
+        → ((i : ℕ) (s : Symbol) → i < n → Summed accounts symbols a key i s → ⊥) → Now n b a key
+    A_sum : (i : ℕ) (s : Symbol) → i < n → Summed accounts symbols a key i s
+        → ((h : ℕ) → h < 2 ^ 256 → add_deltas b.deltas a key h ≡ plus h (sum_of accounts s)) → ((h : ℕ) → write_words b.writes a key h ≡ h) → Now n b a key
+
+  pub now_after : (n : ℕ) (b : Folded) → Fold_all accounts predicates symbols start n b → (a key : List ℕ) → Now n b a key
+  unfolding Plain
+  now_after zero b is a key =
+      As_before (λ h. ap (λ f. add_deltas f.deltas a key h) is ∙ ap (λ d. add_deltas d a key h) none) (λ h. ap (λ f. write_words f.writes a key h) is)
+        (λ _ _ bad _. absurd (omega only bad))
+  now_after (suc n) b (t, before, there, more, one) a key = go (is_open accounts t) refl one (now_after n before more a key)
+    where
+      -- Nothing changes for this word, and the symbol is not for it.
+      passes : ((h : ℕ) → add_deltas b.deltas a key h ≡ add_deltas before.deltas a key h) → ((h : ℕ) → write_words b.writes a key h ≡ write_words before.writes a key h)
+          → (Summed accounts symbols a key n t → ⊥) → Now n before a key → Now (suc n) b a key
+      passes deltas writes not_it (As_before one two three) =
+          As_before (λ h. deltas h ∙ one h) (λ h. writes h ∙ two h) (λ i s under it. last i s under it (eqb i n) refl)
+        where
+          last : (i : ℕ) (s : Symbol) → i < suc n → Summed accounts symbols a key i s → (e : Bool) → eqb i n ≡ e → ⊥
+          last i s under it true e =
+              let i_is : i ≡ n = grind only e in
+              let s_is : s ≡ t = some-injective _ _ (sym it.0 ∙ ap (get_elem? symbols) i_is ∙ there) in
+              not_it (subst (λ s. Summed accounts symbols a key n s) s_is (subst (λ i. Summed accounts symbols a key i s) i_is it))
+          last i s under it false e = three i s (grind only (e, under)) it
+      passes deltas writes _ (A_sum i s under it one two) = A_sum i s (omega only under) it (λ h small. deltas h ∙ one h small) (λ h. writes h ∙ two h)
+      pushed : (d : U256) → value d ≡ sum_of accounts t
+          → b.deltas ≡ cond (eqb (value d) 0) before.deltas (before.deltas ++ [ record { address = t.address; key = t.key; delta = d } ])
+          → (h : ℕ) → (zero_ : Bool) → eqb (value d) 0 ≡ zero_
+          → add_deltas b.deltas a key h ≡ cond zero_ (add_deltas before.deltas a key h) (cond (same t.address a && same t.key.field-0 key) (plus (add_deltas before.deltas a key h) (value d)) (add_deltas before.deltas a key h))
+      pushed d _ is h true e = ap (λ l. add_deltas l a key h) (is ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = t.address; key = t.key; delta = d } ])) e)
+      pushed d _ is h false e =
+          ap (λ l. add_deltas l a key h) (is ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = t.address; key = t.key; delta = d } ])) e)
+            ∙ deltas_more before.deltas (record { address = t.address; key = t.key; delta = d }) a key h
+      plus_none : (h d : ℕ) → h < 2 ^ 256 → eqb d 0 ≡ true → h ≡ plus h d
+      plus_none h d small is = let zero_d : d ≡ 0 = grind only is in omega only (small, zero_d)
+      either : (b : Bool) (n : ℕ) → cond b n n ≡ n
+      either true _ = refl
+      either false _ = refl
+      summed : is_open accounts t ≡ true → is_summed accounts n t ≡ true → Folds accounts predicates n t before b → (hit : Bool) → same t.address a && same t.key.field-0 key ≡ hit
+          → Now n before a key → Now (suc n) b a key
+      summed is_free e step false miss was =
+          let (writes, (d, right, deltas)) = step.summed e in
+          passes
+            (λ h. pushed d right deltas h (eqb (value d) 0) refl
+              ∙ ap (λ b. cond (eqb (value d) 0) (add_deltas before.deltas a key h) (cond b (plus (add_deltas before.deltas a key h) (value d)) (add_deltas before.deltas a key h))) miss
+              ∙ either (eqb (value d) 0) (add_deltas before.deltas a key h))
+            (λ h. ap (λ w. write_words w a key h) writes ∙ words_other t.address t.key.field-0 a key miss before.writes h)
+            (λ it. absurd (grind only (sym (ap (λ x. same x a && same t.key.field-0 key) it.3 ∙ ap (λ k. same a a && same k key) it.4 ∙ ap (λ b. b && same key key) (same_self a) ∙ same_self key) ∙ miss)))
+            was
+      summed is_free e step true hit (A_sum i s under it _ _) =
+          let named = both_true (same t.address a) (same t.key.field-0 key) hit in
+          absurd (omega only (under, sorted.once a key i n s t it (there, is_free, e, same_lists t.address a named.0, same_lists t.key.field-0 key named.1)))
+      summed is_free e step true hit (As_before one two _) =
+          let named = both_true (same t.address a) (same t.key.field-0 key) hit in
+          let address_is = same_lists t.address a named.0 in
+          let key_is = same_lists t.key.field-0 key named.1 in
+          let (writes, (d, right, deltas)) = step.summed e in
+          let total : (h : ℕ) → h < 2 ^ 256 → add_deltas b.deltas a key h ≡ plus h (sum_of accounts t) = λ h small.
+            finish d h small (eqb (value d) 0) refl (pushed d right deltas h (eqb (value d) 0) refl) ∙ ap (plus h) right in
+          A_sum n t (omega only refl) (there, is_free, e, address_is, key_is) total
+            (λ h. ap (λ w. write_words w a key h) writes
+              ∙ subst (λ a. write_words (map (unwritten t.address t.key.field-0) before.writes) a key h ≡ h) address_is
+                  (subst (λ k. write_words (map (unwritten t.address t.key.field-0) before.writes) t.address k h ≡ h) key_is
+                    (words_out t.address t.key.field-0 before.writes plain h)))
+        where
+          plain : (w : AccountWrite) → Among w before.writes → w.address ≡ t.address → w.cleared ≡ false
+          plain w = plain_stays n before more n t w there is_free
+          finish : (d : U256) (h : ℕ) → h < 2 ^ 256 → (zero_ : Bool) → eqb (value d) 0 ≡ zero_
+              → add_deltas b.deltas a key h ≡ cond zero_ (add_deltas before.deltas a key h) (cond (same t.address a && same t.key.field-0 key) (plus (add_deltas before.deltas a key h) (value d)) (add_deltas before.deltas a key h))
+              → add_deltas b.deltas a key h ≡ plus h (value d)
+          finish d h small true e is = is ∙ one h ∙ plus_none h (value d) small e
+          finish d h small false e is = is ∙ ap (λ b. cond b (plus (add_deltas before.deltas a key h) (value d)) (add_deltas before.deltas a key h)) hit ∙ ap (λ m. plus m (value d)) (one h)
+      go : (o : Bool) → is_open accounts t ≡ o → cond o (Folds accounts predicates n t before b) (b ≡ before) → Now n before a key → Now (suc n) b a key
+      go false shut is was =
+          passes (λ h. ap (λ f. add_deltas f.deltas a key h) is) (λ h. ap (λ f. write_words f.writes a key h) is) (λ it. absurd (grind only (sym shut ∙ it.1))) was
+      go true is_free step was = deep (is_summed accounts n t) refl
+        where
+          deep : (o : Bool) → is_summed accounts n t ≡ o → Now (suc n) b a key
+          deep false e =
+              passes (λ h. ap (λ l. add_deltas l a key h) (step.apart e).1) (λ h. ap (λ l. write_words l a key h) (step.apart e).0) (λ it. absurd (grind only (sym e ∙ it.2))) was
+          deep true e = summed is_free e step (same t.address a && same t.key.field-0 key) refl was
+
+  -- What the code hands back at the end: idle writes go if anything was left open.
+  at_end : (b : Folded) → (a : List ℕ) (s : Sheet)
+      → (m : Bool) × (write_sheets b.writes a s ≡ stirred m (write_sheets (cond (is_nil b.deltas) b.writes (but is_idle b.writes)) a s))
+  at_end b a s = go (is_nil b.deltas)
+    where
+      go : (e : Bool) → (m : Bool) × (write_sheets b.writes a s ≡ stirred m (write_sheets (cond e b.writes (but is_idle b.writes)) a s))
+      go true = (false, ap (λ t. record (write_sheets b.writes a s) { there = t }) (or_no (write_sheets b.writes a s).there))
+      go false = sheets_dropped b.writes a s
+
+  words_at_end : (b : Folded) (a key : List ℕ) (held : ℕ) → write_words (cond (is_nil b.deltas) b.writes (but is_idle b.writes)) a key held ≡ write_words b.writes a key held
+  words_at_end b a key held = go (is_nil b.deltas)
+    where
+      go : (e : Bool) → write_words (cond e b.writes (but is_idle b.writes)) a key held ≡ write_words b.writes a key held
+      go true = refl
+      go false = words_dropped b.writes a key held
+
+  pub words_meant : (b : Folded) → Fold_all accounts predicates symbols start (length symbols) b → (a key : List ℕ) (held : ℕ) → held < 2 ^ 256
+      → Meant accounts symbols start.writes a key held (add_deltas b.deltas a key (write_words (cond (is_nil b.deltas) b.writes (but is_idle b.writes)) a key held))
+  words_meant b is a key held small = go (now_after (length symbols) b is a key)
+    where
+      go : Now (length symbols) b a key
+          → Meant accounts symbols start.writes a key held (add_deltas b.deltas a key (write_words (cond (is_nil b.deltas) b.writes (but is_idle b.writes)) a key held))
+      go (As_before one two none_there) =
+          inl (λ i s it. none_there i s (in_reach symbols i s it.0) it, one _ ∙ words_at_end b a key held ∙ two held)
+      go (A_sum i s _ it one two) = inr (i, s, it, ap (add_deltas b.deltas a key) (words_at_end b a key held ∙ two held) ∙ one held small)
+
+  -- A state cannot tell the folded run from the run as it was, if at each open word the run wrote what the sum gives.
+  pub leaves_same : (b : Folded) → Fold_all accounts predicates symbols start (length symbols) b
+      → (credits : List (List ℕ × U256)) (coinbase : List ℕ) (fees : Option FeeCredits) (at : Books) → Neat at → ((a key : List ℕ) → at.word a key < 2 ^ 256)
+      → Fits accounts symbols start.writes at
+      → leave (record { writes = cond (is_nil b.deltas) b.writes (but is_idle b.writes); deltas = b.deltas; credits = credits; coinbase = coinbase; fees = fees }) at
+        ≡ leave (record { writes = start.writes; deltas = []; credits = credits; coinbase = coinbase; fees = fees }) at
+  leaves_same b is credits coinbase fees at neat small fits =
+      same_books (leave o at) (leave u at) (λ a. closed_same (after a) (before a) (stir a).0 (stir a).1 (stood o a (at.sheet a) (neat a).1)) (λ a key. ap (λ v. cond v 0 (changed_word o a key (at.word a key))) (sym (ap vacant (stir a).1))
+        ∙ ap (cond (vacant (before a)) 0) (word_same a key (words_meant b is a key (at.word a key) (small a key))))
+    where
+      o : Left
+      o = record { writes = cond (is_nil b.deltas) b.writes (but is_idle b.writes); deltas = b.deltas; credits = credits; coinbase = coinbase; fees = fees }
+      u : Left
+      u = record { writes = start.writes; deltas = []; credits = credits; coinbase = coinbase; fees = fees }
+      after : List ℕ → Sheet
+      after a = changed_sheet o a (at.sheet a)
+      before : List ℕ → Sheet
+      before a = changed_sheet u a (at.sheet a)
+      stir : (a : List ℕ) → (m : Bool) × (before a ≡ stirred m (after a))
+      stir a =
+          let (m, one) = at_end b a (at.sheet a) in
+          let paid : Sheet → Sheet = paid_in_all (named_in credits a) (credited credits a) in
+          (m, ap (λ s. fees_paid coinbase fees a (paid s)) (sym (sheets_same (length symbols) b is a (at.sheet a)) ∙ one)
+            ∙ ap (fees_paid coinbase fees a) (blind_paid (named_in credits a) (credited credits a) m (write_sheets o.writes a (at.sheet a)))
+            ∙ blind_fees coinbase fees a m (paid (write_sheets o.writes a (at.sheet a))))
+      closed_same : (x y : Sheet) (m : Bool) → y ≡ stirred m x → Stood x → cond (vacant x) no_sheet x ≡ cond (vacant y) no_sheet y
+      closed_same x y m is full = go (vacant x) refl ∙ ap (λ s. cond (vacant s) no_sheet s) (sym is)
+        where
+          go : (v : Bool) → vacant x ≡ v → cond (vacant x) no_sheet x ≡ cond (vacant x) no_sheet (stirred m x)
+          go true e = ap (λ v. cond v no_sheet x) e ∙ sym (ap (λ v. cond v no_sheet (stirred m x)) e)
+          go false e = ap (λ t. cond (vacant x) no_sheet (record x { there = t })) (there_then x full e ∙ sym (ap (λ t. t || m) (there_then x full e)))
+      word_same : (a key : List ℕ) → Meant accounts symbols start.writes a key (at.word a key) (changed_word o a key (at.word a key))
+          → changed_word o a key (at.word a key) ≡ write_words start.writes a key (at.word a key)
+      word_same a key (inl (_, is)) = is
+      word_same a key (inr (i, s, it, is)) = is ∙ sym (fits a key i s it)
+
+-- Where the run ran, the word was the one that the symbol tells, and the slot holds what was written: then all fits.
+pub home_fits : (accounts : List Account) (symbols : List Symbol) (writes : List AccountWrite) (at : Books)
+    → ((a key : List ℕ) (i : ℕ) (s : Symbol) → Summed accounts symbols a key i s
+      → (at.word a key ≡ value s.value) × (write_words writes a key (at.word a key) ≡ value (present_in (slot_there accounts s))))
+    → ((a key : List ℕ) → at.word a key < 2 ^ 256)
+    → ((a key : List ℕ) (i : ℕ) (s : Symbol) → Summed accounts symbols a key i s → value (present_in (slot_there accounts s)) < 2 ^ 256)
+    → Fits accounts symbols writes at
+home_fits accounts symbols writes at home small size a key i s it =
+    let (was, now) = home a key i s it in
+    now ∙ sym (ap (λ h. plus h (sum_of accounts s)) was
+      ∙ there_and_back (value s.value) (value (present_in (slot_there accounts s))) (subst (λ n. n < 2 ^ 256) was (small a key)) (size a key i s it))
+  where
+    there_and_back : (h p : ℕ) → h < 2 ^ 256 → p < 2 ^ 256 → plus h (minus p h) ≡ p
+    there_and_back h p one two = omega only (one, two)
+
+pub told : (accounts : List Account) (predicates : List Predicate) (symbols : List Symbol) (reads : List StorageRead) (writes : List AccountWrite) (b : Folded)
+    → Fold_all accounts predicates symbols (record { reads = reads; writes = writes; guards = []; deltas = [] }) (length symbols) b
+    → Told accounts predicates symbols reads writes b.reads (cond (is_nil b.deltas) b.writes (but is_idle b.writes)) b.guards b.deltas
+told accounts predicates symbols reads writes b is =
+    let start : Folded = record { reads = reads; writes = writes; guards = []; deltas = [] } in
+    record {
+      steps = (b, is, refl, refl, refl, refl);
+      read = reads_left accounts predicates symbols start (length symbols) b is;
+      guarded = λ i s p at. guards_made accounts predicates symbols start (length symbols) b is i s p (in_reach symbols i s at) at;
+      words = λ sorted. words_meant accounts predicates symbols start refl sorted b is;
+      leaves = λ sorted. leaves_same accounts predicates symbols start refl sorted b is
+    }

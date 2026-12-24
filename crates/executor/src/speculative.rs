@@ -23,6 +23,7 @@ use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
 use u256::U256;
 
+use crate::folding::fold_symbols;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
 use crate::transaction::execute_with_fees;
@@ -231,52 +232,6 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
         }
     }
     changes
-}
-
-pub fn fold_symbols<D: Database>(
-    journal: &Journal<D>,
-    writes: &mut Vec<AccountWrite>,
-    reads: &mut ReadSet,
-) -> (Vec<SlotGuard>, Vec<SlotDelta>) {
-    let mut guards: Vec<SlotGuard> = Vec::new();
-    let mut deltas: Vec<SlotDelta> = Vec::new();
-    let symbols = journal.symbols();
-    let predicates = journal.predicates();
-    let mut index: usize = 0;
-    while index < symbols.len() {
-        let symbol = symbols[index];
-        let id = (index + 1) as u32;
-        let account = journal.account(symbol.account);
-        index += 1;
-        if symbol.pinned || account.storage_cleared {
-            continue;
-        }
-        reads.storage.retain(|read| !(read.address == symbol.address && read.slot == symbol.key));
-        for predicate in predicates.iter() {
-            if predicate.symbol == id {
-                guards.push(SlotGuard { address: symbol.address, key: symbol.key, predicate: *predicate });
-            }
-        }
-        let slot = &account.slots[symbol.slot];
-        if slot.tag != id {
-            continue;
-        }
-        for write in writes.iter_mut() {
-            if write.address == symbol.address {
-                write.storage.retain(|slot| slot.key != symbol.key);
-            }
-        }
-        let delta = slot.present.sub(symbol.value);
-        if !delta.is_zero() {
-            deltas.push(SlotDelta { address: symbol.address, key: symbol.key, delta });
-        }
-    }
-    if deltas.len() != 0 {
-        writes.retain(|write| {
-            write.cleared || write.storage.len() != 0 || write.balance.is_some() || write.nonce.is_some() || write.code.is_some()
-        });
-    }
-    (guards, deltas)
 }
 
 pub fn scout<D: Database, N: NativeSet>(

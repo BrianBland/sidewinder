@@ -24,3 +24,5 @@ pub from Rattle.executor.specs.Running use *
 pub mod Joining
 pub mod Posting
 pub from Rattle.executor.specs.Posting use *
+pub mod Folding
+pub from Rattle.executor.specs.Folding use *

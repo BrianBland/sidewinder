@@ -1227,11 +1227,15 @@ impl<D: Database> Journal<D> {
         self.world.sstore(account, slot, value, tag)
     }
 
-    pub fn symbols(&self) -> &[Symbol] {
+    pub fn symbols(&self) -> &[Symbol]
+        ensures { result.now ≡ self.now.symbols }
+    {
         self.symbols.as_slice()
     }
 
-    pub fn predicates(&self) -> &[Predicate] {
+    pub fn predicates(&self) -> &[Predicate]
+        ensures { result.now ≡ self.now.predicates }
+    {
         self.predicates.as_slice()
     }
 

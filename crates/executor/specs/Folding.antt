@@ -1,0 +1,152 @@
+from Rattle.evm.specs use Account, minus, plus, same, slot_in, u32, zero_word
+from Rattle.evm.types use
+    journal-Predicate as Predicate, journal-Slot as Slot, journal-StorageRead as StorageRead, journal-Symbol as Symbol
+from Rattle.executor.specs.Posting use Books, Neat, add_deltas, leave, write_words
+from Rattle.executor.types use
+    fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotGuard as SlotGuard, speculative-SlotWrite as SlotWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+
+-- A word that a run read is open if the run only tested it and added to it. The journal keeps such words as symbols, and
+-- each test as a predicate on the word that was there. Symbol number i has the tag i + 1.
+
+abbrev pub but : {A : Type 0} → (A → Bool) → List A → List A
+but _ [] = []
+but test (x ∷ rest) = cond (test x) (but test rest) (x ∷ but test rest)
+
+abbrev pub cleared_in : Option Account → Bool
+cleared_in None = true
+cleared_in (Some a) = a.storage_cleared
+
+abbrev pub is_open : List Account → Symbol → Bool
+is_open accounts s = not s.pinned && not (cleared_in (get_elem? accounts s.account))
+
+abbrev pub tag_in : Option Slot → ℕ
+tag_in None = 0
+tag_in (Some s) = s.tag
+
+abbrev pub present_in : Option Slot → U256
+present_in None = zero_word
+present_in (Some s) = s.present
+
+abbrev pub slot_there : List Account → Symbol → Option Slot
+slot_there accounts s = slot_in s.slot (get_elem? accounts s.account)
+
+-- The slot holds the word that was read, with something added.
+abbrev pub is_summed : List Account → ℕ → Symbol → Bool
+is_summed accounts n s = eqb (tag_in (slot_there accounts s)) (u32 (suc n))
+
+abbrev pub sum_of : List Account → Symbol → ℕ
+sum_of accounts s = minus (value (present_in (slot_there accounts s))) (value s.value)
+
+abbrev pub reads_it : List ℕ → List ℕ → StorageRead → Bool
+reads_it address key r = same r.address address && same r.slot.field-0 key
+
+abbrev pub writes_it : List ℕ → SlotWrite → Bool
+writes_it key s = same s.key.field-0 key
+
+abbrev pub unwritten : List ℕ → List ℕ → AccountWrite → AccountWrite
+unwritten address key w = cond (same w.address address) (record w { storage = but (writes_it key) w.storage }) w
+
+abbrev pub guards_of : List Predicate → ℕ → List ℕ → U256 → List SlotGuard
+guards_of [] _ _ _ = []
+guards_of (p ∷ rest) id address key =
+    cond (eqb p.symbol id) (record { address = address; key = key; predicate = p } ∷ guards_of rest id address key) (guards_of rest id address key)
+
+pub record Folded : Type 0 where
+  pub reads : List StorageRead
+  pub writes : List AccountWrite
+  pub guards : List SlotGuard
+  pub deltas : List SlotDelta
+
+-- One symbol: the read of an open word is dropped and its tests become guards. If the slot holds the word with something
+-- added, the write of the slot becomes that sum.
+pub record Folds (accounts : List Account) (predicates : List Predicate) (n : ℕ) (s : Symbol) (a b : Folded) : Type 0 where
+  pub reads : b.reads ≡ but (reads_it s.address s.key.field-0) a.reads
+  pub guards : b.guards ≡ a.guards ++ guards_of predicates (u32 (suc n)) s.address s.key
+  pub apart : is_summed accounts n s ≡ false → (b.writes ≡ a.writes) × (b.deltas ≡ a.deltas)
+  pub summed : is_summed accounts n s ≡ true
+      → (b.writes ≡ map (unwritten s.address s.key.field-0) a.writes)
+        × ((d : U256) × (value d ≡ sum_of accounts s)
+          × (b.deltas ≡ cond (eqb (value d) 0) a.deltas (a.deltas ++ [ record { address = s.address; key = s.key; delta = d } ])))
+
+abbrev pub Fold_one : List Account → List Predicate → ℕ → Symbol → Folded → Folded → Type 0
+Fold_one accounts predicates n s a b = cond (is_open accounts s) (Folds accounts predicates n s a b) (b ≡ a)
+
+abbrev pub Fold_all : List Account → List Predicate → List Symbol → Folded → ℕ → Folded → Type 0
+Fold_all _ _ _ start zero b = b ≡ start
+Fold_all accounts predicates symbols start (suc n) b =
+    (s : Symbol) × (a : Folded) × (get_elem? symbols n ≡ Some s) × Fold_all accounts predicates symbols start n a × Fold_one accounts predicates n s a b
+
+abbrev pub is_nil : {A : Type 0} → List A → Bool
+is_nil [] = true
+is_nil (_ ∷ _) = false
+
+abbrev pub is_none : {A : Type 0} → Option A → Bool
+is_none None = true
+is_none (Some _) = false
+
+-- A write that changes nothing.
+abbrev pub is_idle : AccountWrite → Bool
+is_idle w = not w.cleared && is_nil w.storage && is_none w.balance && is_none w.nonce && is_none w.code
+
+-- What all of this means.
+
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among x all = (i : ℕ) × (get_elem? all i ≡ Some x)
+
+-- The word at an address and a key is open: some symbol says so.
+abbrev pub Freed : List Account → List Symbol → List ℕ → List ℕ → Type 0
+Freed accounts symbols a key =
+    (i : ℕ) × (s : Symbol) × (get_elem? symbols i ≡ Some s) × (is_open accounts s ≡ true) × (s.address ≡ a) × (s.key.field-0 ≡ key)
+
+-- The slot holds what the state had when the run started, plus `sum_of`.
+abbrev pub Summed : List Account → List Symbol → List ℕ → List ℕ → ℕ → Symbol → Type 0
+Summed accounts symbols a key i s =
+    (get_elem? symbols i ≡ Some s) × (is_open accounts s ≡ true) × (is_summed accounts i s ≡ true) × (s.address ≡ a) × (s.key.field-0 ≡ key)
+
+-- No two symbols stand for one slot, and an account with an open word is none whose storage was cleared.
+pub record Sorted (accounts : List Account) (symbols : List Symbol) (writes : List AccountWrite) : Type 0 where
+  pub once : (a key : List ℕ) (i j : ℕ) (s t : Symbol) → Summed accounts symbols a key i s → Summed accounts symbols a key j t → i ≡ j
+  pub plain : (i : ℕ) (s : Symbol) (j : ℕ) (w : AccountWrite) → get_elem? symbols i ≡ Some s → is_open accounts s ≡ true → get_elem? writes j ≡ Some w
+      → w.address ≡ s.address → w.cleared ≡ false
+
+-- What the folded run writes into a word: what it wrote before, or, at an open word that it added to, the word that is
+-- there plus the sum, modulo 2^256.
+abbrev pub Meant : List Account → List Symbol → List AccountWrite → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Meant accounts symbols writes a key held then =
+    (((i : ℕ) (s : Symbol) → Summed accounts symbols a key i s → ⊥) × (then ≡ write_words writes a key held))
+      ⊎ ((i : ℕ) × (s : Symbol) × Summed accounts symbols a key i s × (then ≡ plus held (sum_of accounts s)))
+
+-- In this state the run, not folded, writes the same as the sum gives.
+abbrev pub Fits : List Account → List Symbol → List AccountWrite → Books → Type 0
+Fits accounts symbols writes b =
+    (a key : List ℕ) (i : ℕ) (s : Symbol) → Summed accounts symbols a key i s
+      → write_words writes a key (b.word a key) ≡ plus (b.word a key) (sum_of accounts s)
+
+-- The whole of it, for a run that read `reads` and wrote `writes`, and was made into the last four.
+pub record Told (accounts : List Account) (predicates : List Predicate) (symbols : List Symbol) (reads : List StorageRead) (writes : List AccountWrite)
+    (reads_left : List StorageRead) (writes_left : List AccountWrite) (guards : List SlotGuard) (deltas : List SlotDelta) : Type 0 where
+  -- Step by step.
+  pub steps : (all : Folded)
+      × Fold_all accounts predicates symbols (record { reads = reads; writes = writes; guards = []; deltas = [] }) (length symbols) all
+      × (reads_left ≡ all.reads) × (guards ≡ all.guards) × (deltas ≡ all.deltas)
+      × (writes_left ≡ cond (is_nil all.deltas) all.writes (but is_idle all.writes))
+  -- No read is lost, except those of open words.
+  pub read : (r : StorageRead) → Among r reads → Among r reads_left ⊎ Freed accounts symbols r.address r.slot.field-0
+  -- Every test of an open word is a guard.
+  pub guarded : (i : ℕ) (s : Symbol) (p : Predicate) → get_elem? symbols i ≡ Some s → is_open accounts s ≡ true → Among p predicates → p.symbol ≡ u32 (suc i)
+      → Among (record { address = s.address; key = s.key; predicate = p }) guards
+  -- In every state, what is written.
+  pub words : Sorted accounts symbols writes → (a key : List ℕ) (held : ℕ) → held < 2 ^ 256
+      → Meant accounts symbols writes a key held (add_deltas deltas a key (write_words writes_left a key held))
+  -- A state in which the run as it was writes the same sums cannot tell the two apart.
+  pub leaves : Sorted accounts symbols writes → (credits : List (List ℕ × U256)) (coinbase : List ℕ) (fees : Option FeeCredits) (at : Books) → Neat at
+      → ((a key : List ℕ) → at.word a key < 2 ^ 256) → Fits accounts symbols writes at
+      → leave (record { writes = writes_left; deltas = deltas; credits = credits; coinbase = coinbase; fees = fees }) at
+        ≡ leave (record { writes = writes; deltas = []; credits = credits; coinbase = coinbase; fees = fees }) at

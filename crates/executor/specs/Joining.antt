@@ -1,14 +1,17 @@
-from Rattle.evm.specs use Base, HasRead, World, is_some, now_info, now_word
+from Rattle.evm.specs use Base, HasRead, World, is_some
 from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet
-from Rattle.executor.specs.Holding use Reads, Stands, blank, shown
+from Rattle.executor.specs.Holding use Every_one, Guarded, Reads, Stands, Upheld, blank, shown
+from Rattle.executor.specs.Posting use Books, Left, Neat, books, leave, vacant
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
-from RattleGenerated.Prelude use Bool, List, Some, leb, true, ℕ, [], ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, Some, leb, true, ⊤, ℕ, [], ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
 -- A block, one transaction after another, and the same block made of runs that were kept because their reads still hold.
 -- What is assumed of the interpreter is the type `Play`: what a transaction does is decided by the transaction and by the
--- answers to its questions, asked one after another, and by nothing else. What the transaction itself wrote before is no
+-- answers to its questions, asked one after another, and by nothing else; and `Heard`: a word that it left open changes
+-- nothing but the sum that is written there, as long as the guards hold. What the transaction itself wrote before is no
 -- question: the journal answers that from what the run did so far.
 
 pub data Question : Type 0 where
@@ -29,22 +32,19 @@ pub data Play (O : Type 0) : Type 0 where
   Ends : O → Play O
   Asks : Question → (Reply → Play O) → Play O
 
-abbrev pub reply : Base → Question → Reply
-reply s (Balance a) = Number (value (shown (s.info a)).balance)
-reply s (Nonce a) = Number (shown (s.info a)).nonce
-reply s (Code a) = Bytes (shown (s.info a)).code_hash
-reply s (Empty a) = Flag (blank (shown (s.info a)))
-reply s (Exists a) = Flag (is_some (s.info a))
-reply s (Covers a amount) = Flag (leb amount (value (shown (s.info a)).balance))
-reply s (Word a key) = Number (value (s.word a key))
+-- What a state in plain numbers answers.
+abbrev pub answer : Books → Question → Reply
+answer b (Balance a) = Number (b.sheet a).balance
+answer b (Nonce a) = Number (b.sheet a).nonce
+answer b (Code a) = Bytes (b.sheet a).code_hash
+answer b (Empty a) = Flag (vacant (b.sheet a))
+answer b (Exists a) = Flag (b.sheet a).there
+answer b (Covers a amount) = Flag (leb amount (b.sheet a).balance)
+answer b (Word a key) = Number (b.word a key)
 
-abbrev pub played : {O : Type 0} → Play O → Base → O
+abbrev pub played : {O : Type 0} → Play O → Books → O
 played (Ends o) _ = o
-played (Asks q next) s = played (next (reply s q)) s
-
--- The state that a run finds: what the journal holds, or else what is below it.
-abbrev pub found_by : Base → World → Base
-found_by base w = record base { info = now_info base w; word = now_word base w }
+played (Asks q next) b = played (next (answer b q)) b
 
 abbrev pub Marked : ReadSet → List ℕ → (AccountRead → Type 0) → Type 0
 Marked reads a P = (i : ℕ) × (r : AccountRead) × (get_elem? reads.accounts i ≡ Some r) × (r.address ≡ a) × P r
@@ -62,28 +62,54 @@ Backed reads (Covers a amount) said =
       ⊎ ((said ≡ Flag (leb amount (value (shown r.info).balance))) × Reads r.fields 1))
 Backed reads (Word a key) said = (v : U256) × (said ≡ Number (value v)) × HasRead reads a key v
 
--- A run that ended with `o`: each question had some answer, from whatever state was there at that moment, and the answer
--- has its record. The answers need not come from one state.
-abbrev pub Heard : {O : Type 0} → ReadSet → Play O → O → Type 0
-Heard _ (Ends end) o = o ≡ end
-Heard reads (Asks q next) o = (said : Reply) × Backed reads q said × Heard reads (next said) o
+-- How a run ends: what it leaves to be written, and what else it says (its receipt).
+abbrev pub End : Type 0 → Type 0
+End R = Left × R
 
--- One transaction after another: each finds what the ones before it left.
-abbrev pub serial : {O : Type 0} → (O → Base → Base) → List (Play O) → Base → List O
-serial _ [] _ = []
-serial leave (p ∷ rest) s = played p s ∷ serial leave rest (leave (played p s) s)
+-- Two ends that a state cannot tell apart: a word that is written, and the same word as a sum onto what is there.
+abbrev pub Alike : {R : Type 0} → End R → End R → Books → Type 0
+Alike one two b = (leave one.0 b ≡ leave two.0 b) × (one.1 ≡ two.1)
 
--- A run that was kept: its answers have their records, and when its turn came each record agreed with the state that the
--- kept runs before it had left.
-pub record Kept_run {O : Type 0} (p : Play O) (o : O) (s : Base) : Type 0 where
+-- What is known of the words that were left open: address, key and value.
+abbrev pub Found : List (List ℕ × List ℕ × ℕ) → Books → Type 0
+Found [] _ = ⊤
+Found (w ∷ rest) b = (b.word w.0 w.1 ≡ w.2) × Found rest b
+
+abbrev pub Allowed : List SlotGuard → List ℕ → List ℕ → ℕ → Type 0
+Allowed guards a key n = (i : ℕ) (g : SlotGuard) → get_elem? guards i ≡ Some g → g.address ≡ a → g.key.field-0 ≡ key → Upheld g.predicate n
+
+-- A run that ended with `o`. Each question had some answer, from whatever state was there at that moment, and either the
+-- answer has its record, or it is a word that was left open: then the run goes on for every word that the guards allow,
+-- and ends in a way that a state with this word cannot tell from `o`. The answers need not come from one state.
+abbrev pub Heard : {R : Type 0} → ReadSet → List SlotGuard → List (List ℕ × List ℕ × ℕ) → Play (End R) → End R → Type 0
+Heard _ _ loose (Ends end) o = (b : Books) → Neat b → Found loose b → Alike o end b
+Heard reads guards loose (Asks q next) o =
+    ((said : Reply) × Backed reads q said × Heard reads guards loose (next said) o)
+      ⊎ ((a : List ℕ) × (key : List ℕ) × (q ≡ Word a key)
+          × ((n : ℕ) → Allowed guards a key n → Heard reads guards ((a, key, n) ∷ loose) (next (Number n)) o))
+
+-- One transaction after another: each finds what the ones before it left. All that they say, and the state at the end.
+abbrev pub serial : {R : Type 0} → List (Play (End R)) → Books → List R × Books
+serial [] b = ([], b)
+serial (p ∷ rest) b = let o = played p b in let more = serial rest (leave o.0 b) in (o.1 ∷ more.0, more.1)
+
+abbrev pub in_turn : {R : Type 0} → List (End R) → Books → List R × Books
+in_turn [] b = ([], b)
+in_turn (o ∷ rest) b = let more = in_turn rest (leave o.0 b) in (o.1 ∷ more.0, more.1)
+
+-- A run that was kept: when its turn came each record agreed with the state that the kept runs before it had left, and
+-- each guard held in it.
+pub record Kept_run {R : Type 0} (p : Play (End R)) (o : End R) (b : Books) : Type 0 where
   pub reads : ReadSet
-  pub heard : Heard reads p o
+  pub guards : List SlotGuard
+  pub heard : Heard reads guards [] p o
   pub base : Base
   pub held : World
-  pub turn : s ≡ found_by base held
+  pub turn : b ≡ books base held
   pub stands : Stands base held reads
+  pub upheld : Every_one (Guarded base held) guards
 
-abbrev pub Kept_block : {O : Type 0} → (O → Base → Base) → List (Play O) → List O → Base → Type 0
-Kept_block _ [] os _ = os ≡ []
-Kept_block _ (_ ∷ _) [] _ = ⊥
-Kept_block leave (p ∷ rest) (o ∷ os) s = Kept_run p o s × Kept_block leave rest os (leave o s)
+abbrev pub Kept_block : {R : Type 0} → List (Play (End R)) → List (End R) → Books → Type 0
+Kept_block [] os _ = os ≡ []
+Kept_block (_ ∷ _) [] _ = ⊥
+Kept_block (p ∷ rest) (o ∷ os) b = Kept_run p o b × Kept_block rest os (leave o.0 b)

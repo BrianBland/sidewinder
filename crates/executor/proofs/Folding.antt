@@ -1,0 +1,226 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Folding ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.executor.crate.closures use folding-drop_idle-closure-1-FnMut-members, folding-forget-closure-1-FnMut-members, folding-unwrite-closure-1-FnMut-members
+from Rattle.executor.crate.needs use
+    folding-fold_symbols-loop-index-preserved-goal, folding-fold_symbols-returns-clause-folded-goal,
+    folding-drop_idle-returns-goal, folding-forget-returns-goal, folding-guard_all-loop-index-preserved-goal, folding-guard_all-returns-goal,
+    folding-unwrite-loop-index-preserved-goal, folding-unwrite-returns-goal
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.evm.specs use Account, minus, slot_in, u32
+from Rattle.evm.types use journal-Predicate as Predicate, journal-Symbol as Symbol
+from Rattle.u256.specs use value
+from Rattle.executor.specs use
+    Fold_all, Fold_one, Folded, Folds, Told, cleared_in, is_nil, is_open, is_summed, present_in, slot_there, tag_in, but, guards_of, is_idle, reads_it, same, unwritten, writes_it
+from Rattle.executor.specs.Lemmas.Folding use append_deep, append_nil, guards_next, kept_but, map_at, map_done, map_length, map_next
+from Rattle.executor.specs.Lemmas.Meaning use told
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite, speculative-SlotGuard as SlotGuard
+from Rattle.evm.specs.Lemmas.Filing use took_all
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, not, refl, take, true, ⊤, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+yes_eqb : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+yes_eqb a b is = grind
+
+no_eqb : (a b : ℕ) → ¬ (a ≡ b) → eqb a b ≡ false
+no_eqb a b isnt = grind
+
+and_no : (b : Bool) → b && false ≡ false
+and_no true = refl
+and_no false = refl
+
+some_left : {A : Type 0} (l : List A) → ¬ (length l ≡ 0) → is_nil l ≡ false
+some_left [] none = absurd (none refl)
+some_left (_ ∷ _) _ = refl
+
+none_left : {A : Type 0} (l : List A) → length l ≡ 0 → is_nil l ≡ true
+none_left [] _ = refl
+none_left (_ ∷ _) bad = absurd (omega only bad)
+
+pub folding-forget-returns {𝓁} : folding-forget-returns-goal {𝓁}
+folding-forget-returns known =
+    kept_but ((folding-forget-closure-1-FnMut-members {𝓁} record {}).post) (reads_it known.args.address.now known.args.key.now.field-0)
+      (λ s. (s.address ≡ known.args.address) × (s.key ≡ known.args.key))
+      (λ s next x b holds gave.
+        (gave.lower.0 ∙ ap (λ a. not (same x.address a.now && same x.slot.field-0 s.key.now.field-0)) holds.0
+            ∙ ap (λ k. not (same x.address known.args.address.now && same x.slot.field-0 k.now.field-0)) holds.1,
+          (gave.lower.1.0 ∙ holds.0, gave.lower.1.1 ∙ holds.1)))
+      _ (refl, refl) known.args.reads.old known.args.reads.new known.retain.ensures.value
+
+pub folding-drop_idle-returns {𝓁} : folding-drop_idle-returns-goal {𝓁}
+folding-drop_idle-returns known =
+    kept_but ((folding-drop_idle-closure-1-FnMut-members {𝓁} record {}).post) is_idle (λ _. ⊤) (λ _ _ _ _ _ gave. (gave.lower, tt)) _ tt known.args.writes.old known.args.writes.new
+      known.retain.ensures.value
+
+pub folding-guard_all-loop-index-preserved {𝓁} : folding-guard_all-loop-index-preserved-goal {𝓁}
+folding-guard_all-loop-index-preserved known =
+    let n = known.loop-index.index in
+    let all = known.args.predicates.now in
+    let s = known.args.symbol.now in
+    let p = known.element-predicates.value in
+    let old = known.args.guards.old in
+    let next : suc n ≡ known.index.result = omega only known.index.is in
+    let one : SlotGuard = record { address = s.address; key = s.key; predicate = p } in
+    let step : known.if-symbol-id.guards ≡ known.loop-index.guards ++ cond (eqb p.symbol known.args.id) [ one ] [] =
+      elim known.if-symbol-id.branch [
+        inl way ↦ way.guards-is ∙ way.push.ensures.value ∙ ap (λ b. known.loop-index.guards ++ cond b [ one ] []) (sym (yes_eqb p.symbol known.args.id way.if-symbol-id.is))
+        | inr way ↦ way.guards-is ∙ sym (append_nil known.loop-index.guards) ∙ ap (λ b. known.loop-index.guards ++ cond b [ one ] []) (sym (no_eqb p.symbol known.args.id way.if-symbol-id.is))
+      ] in
+    (omega only (known.index.is, known.check_bound.ensures.value),
+      step ∙ ap (λ l. l ++ cond (eqb p.symbol known.args.id) [ one ] []) known.loop-index.invariant.1
+        ∙ append_deep old (guards_of (take n all) known.args.id s.address s.key) (cond (eqb p.symbol known.args.id) [ one ] [])
+        ∙ ap (λ l. old ++ l) (guards_next n all p known.args.id s.address s.key known.element-predicates.is)
+        ∙ ap (λ m. old ++ guards_of (take m all) known.args.id s.address s.key) next)
+
+pub folding-guard_all-returns {𝓁} : folding-guard_all-returns-goal {𝓁}
+folding-guard_all-returns known =
+    known.end-guards ∙ known.loop-index.invariant.1
+      ∙ ap (λ l. known.args.guards.old ++ guards_of l known.args.id known.args.symbol.now.address known.args.symbol.now.key)
+          (took_all known.loop-index.index known.args.predicates.now (omega only (known.loop-index-test.is, known.len.ensures.value)))
+
+pub folding-unwrite-loop-index-preserved {𝓁} : folding-unwrite-loop-index-preserved-goal {𝓁}
+folding-unwrite-loop-index-preserved known =
+    let n = known.loop-index.index in
+    let all = known.args.writes.old in
+    let w = known.element-value.value in
+    let address = known.args.address.now in
+    let key = known.args.key.now.field-0 in
+    let f = unwritten address key in
+    let next : suc n ≡ known.index.result = omega only known.index.is in
+    let before : known.deref_mut.result.old ≡ map f (take n all) ++ drop n all = known.deref_mut.ensures.before ∙ known.loop-index.invariant.1 in
+    let there : get_elem? all n ≡ Some w = sym (map_at f n all) ∙ ap (λ l. get_elem? l n) (sym before) ∙ known.element-value.is in
+    let changed : known.borrow-write.new ≡ f w = elim known.if-same_address.branch [
+        inl way ↦
+          way.end-write
+            ∙ ap (λ l. record w { storage = l })
+                (kept_but ((folding-unwrite-closure-1-FnMut-members {𝓁} record {}).post) (writes_it key) (λ s. s.key ≡ known.args.key)
+                  (λ s next x b holds gave. (gave.lower.0 ∙ ap (λ k. not (same x.key.field-0 k.now.field-0)) holds, gave.lower.1 ∙ holds))
+                  _ refl w.storage way.borrow-retain.new way.retain.ensures.value)
+            ∙ ap (λ b. cond b (record w { storage = but (writes_it key) w.storage }) w) (sym (sym known.same_address.ensures.value ∙ way.if-same_address.is))
+        | inr way ↦
+          way.end-write ∙ ap (λ b. cond b (record w { storage = but (writes_it key) w.storage }) w) (sym (sym known.same_address.ensures.value ∙ way.if-same_address.is))
+      ] in
+    (omega only (known.index.is, known.check_bound.ensures.value, ap length before, map_length f n all),
+      sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l n known.borrow-write.new) before ∙ ap (set (map f (take n all) ++ drop n all) n) changed
+        ∙ map_next f n all w there ∙ ap (λ m. map f (take m all) ++ drop m all) next)
+
+pub folding-unwrite-returns {𝓁} : folding-unwrite-returns-goal {𝓁}
+folding-unwrite-returns known =
+    let n = known.loop-index.index in
+    let all = known.args.writes.old in
+    let f = unwritten known.args.address.now known.args.key.now.field-0 in
+    known.end-writes ∙ known.loop-index.invariant.1
+      ∙ map_done f n all (omega only (known.loop-index-test.is, known.len.ensures.value, ap length known.loop-index.invariant.1, map_length f n all))
+
+pub folding-fold_symbols-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-loop-index-preserved-goal {𝓁}
+folding-fold_symbols-loop-index-preserved generics known =
+    let next : suc n ≡ known.index.result = omega only known.index.is in
+    (omega only (known.index.is, known.check_bound.ensures.value, ap length listed_is),
+      known.loop-index.invariant.1,
+      subst (λ m. Fold_all accounts predicates symbols start m after) next (s, before, there, known.loop-index.invariant.2, one))
+  where
+    n : ℕ
+    n = known.loop-index.index
+    s : Symbol
+    s = known.element-symbols.value
+    accounts : List Account
+    accounts = known.args.journal.now.world.accounts
+    predicates : List Predicate
+    predicates = known.args.journal.now.predicates
+    symbols : List Symbol
+    symbols = known.args.journal.now.symbols
+    listed_is : known.symbols-symbols.result.now ≡ symbols
+    listed_is = known.symbols-symbols.ensures.value
+    there : get_elem? symbols n ≡ Some s
+    there = ap (λ l. get_elem? l n) (sym listed_is) ∙ known.element-symbols.is
+    start : Folded
+    start = record { reads = known.args.reads.old.storage; writes = known.args.writes.old; guards = []; deltas = [] }
+    before : Folded
+    before = record { reads = known.loop-index.reads-storage; writes = known.loop-index.writes; guards = known.loop-index.guards; deltas = known.loop-index.deltas }
+    after : Folded
+    after = record {
+        reads = known.after-if-not-pinned.reads-storage; writes = known.after-if-not-pinned.writes; guards = known.after-if-not-pinned.guards;
+        deltas = known.after-if-not-pinned.deltas
+      }
+    a : Account
+    a = known.account-account.result.now
+    a_there : get_elem? accounts s.account ≡ Some a
+    a_there = known.account-account.ensures.value
+    id_is : known.id.result ≡ u32 (suc n)
+    id_is = known.id.is ∙ ap u32 (known.index.is ∙ omega)
+    one : Fold_one accounts predicates n s before after
+    one = elim known.after-if-not-pinned.branch [
+        inl way ↦
+          let open_ : is_open accounts s ≡ true =
+            ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) way.if-not-pinned.is ∙ ap (λ o. not (cleared_in o)) a_there
+              ∙ ap (λ a. not a.storage_cleared) known.fields_of-account.is ∙ ap not way.if-not-storage_cleared.is in
+          let x = way.element-value.value in
+          let slot_is : slot_there accounts s ≡ Some x =
+            ap (slot_in s.slot) (a_there ∙ ap Some known.fields_of-account.is) ∙ ap (λ l. get_elem? l s.slot) (sym way.deref.ensures.value) ∙ way.element-value.is in
+          let tagged : (b : Bool) → eqb x.tag known.id.result ≡ b → is_summed accounts n s ≡ b =
+            λ b is. ap (λ o. eqb (tag_in o) (u32 (suc n))) slot_is ∙ ap (eqb x.tag) (sym id_is) ∙ is in
+          subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym open_)
+            (record {
+              reads = way.reads-storage-is ∙ way.forget.ensures.value;
+              guards = way.guards-is ∙ way.guard_all.ensures.value
+                ∙ ap (λ l. before.guards ++ guards_of l known.id.result s.address s.key) way.predicates.ensures.value
+                ∙ ap (λ i. before.guards ++ guards_of predicates i s.address s.key) id_is;
+              apart = λ no. elim way.if-tag-id.branch [
+                  inl deep ↦ absurd (grind only (sym (tagged true (yes_eqb x.tag known.id.result deep.if-tag-id.is)) ∙ no))
+                  | inr deep ↦ (way.writes-is ∙ deep.writes-is, way.deltas-is ∙ deep.deltas-is)
+                ];
+              summed = λ yes. elim way.if-tag-id.branch [
+                  inl deep ↦
+                    let d = deep.sub-delta.result in
+                    (way.writes-is ∙ deep.writes-is ∙ deep.unwrite.ensures.value,
+                      (d,
+                      deep.sub-delta.ensures.value ∙ ap (λ o. minus (value (present_in o)) (value s.value)) (sym slot_is),
+                      way.deltas-is ∙ deep.deltas-is ∙ elim deep.if-not-is_zero.branch [
+                        inl more ↦
+                          more.deltas-is ∙ more.push.ensures.value
+                            ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
+                                (sym (sym deep.is_zero.ensures.value ∙ more.if-not-is_zero.is))
+                        | inr none ↦
+                          none.deltas-is
+                            ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
+                                (sym (sym deep.is_zero.ensures.value ∙ none.if-not-is_zero.is))
+                      ]))
+                  | inr deep ↦ absurd (grind only (sym (tagged false (no_eqb x.tag known.id.result deep.if-tag-id.is)) ∙ yes))
+                ]
+            })
+        | inr way ↦
+          let shut : is_open accounts s ≡ false = elim way.not-then-not-pinned.branch [
+              inl deep ↦ ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) deep.if-not-pinned.is
+              | inr deep ↦
+                ap (λ o. not s.pinned && not (cleared_in o)) (a_there ∙ ap Some known.fields_of-account.is)
+                  ∙ ap (λ c. not s.pinned && not c) deep.if-not-storage_cleared.is ∙ and_no (not s.pinned)
+            ] in
+          subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym shut)
+            (λ i. record { reads = way.reads-storage-is i; writes = way.writes-is i; guards = way.guards-is i; deltas = way.deltas-is i })
+      ]
+
+pub folding-fold_symbols-returns-clause-folded {𝓁} : ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-returns-clause-folded-goal {𝓁}
+folding-fold_symbols-returns-clause-folded generics known =
+    let symbols = known.args.journal.now.symbols in
+    let deltas = known.loop-index.deltas in
+    let last : known.loop-index.index ≡ length symbols =
+      omega only (known.loop-index-test.is, known.len.ensures.value, ap length known.symbols-symbols.ensures.value, known.loop-index.invariant.0) in
+    let end : Folded = record { reads = known.loop-index.reads-storage; writes = known.loop-index.writes; guards = known.loop-index.guards; deltas = deltas } in
+    let accounts = known.args.journal.now.world.accounts in
+    let predicates = known.args.journal.now.predicates in
+    let writes_is : known.args.writes.new ≡ cond (is_nil deltas) known.loop-index.writes (but is_idle known.loop-index.writes) = elim known.if-len-ne0.branch [
+        inl way ↦
+          way.drop_idle.ensures.value
+            ∙ ap (λ b. cond b known.loop-index.writes (but is_idle known.loop-index.writes)) (sym (some_left deltas (λ none. way.if-len-ne0.is (known.len-2.ensures.value ∙ none))))
+        | inr way ↦
+          way.end-writes ∙ ap (λ b. cond b known.loop-index.writes (but is_idle known.loop-index.writes)) (sym (none_left deltas (sym known.len-2.ensures.value ∙ way.if-len-ne0.is)))
+      ] in
+    subst (λ r. Told accounts predicates symbols known.args.reads.old.storage known.args.writes.old r known.args.writes.new end.guards deltas) (sym (ap (λ r. r.storage) known.end-reads))
+      (subst (λ w. Told accounts predicates symbols known.args.reads.old.storage known.args.writes.old end.reads w end.guards deltas) (sym writes_is)
+        (told accounts predicates symbols known.args.reads.old.storage known.args.writes.old end
+          (subst (λ m. Fold_all accounts predicates symbols (record { reads = known.args.reads.old.storage; writes = known.args.writes.old; guards = []; deltas = [] }) m end) last
+            known.loop-index.invariant.2)))

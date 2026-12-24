@@ -1,13 +1,30 @@
-from Rattle.evm.specs use Base, World, is_some
+from Rattle.evm.specs use Base, World, is_some, now_info, now_word, same
 from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, types-AccountInfo as AccountInfo
-from Rattle.executor.specs use Agrees, Reads, Stands, blank, eq_list, eq_list_same, hollow, shown
+from Rattle.executor.specs use Agrees, Every_one, Guarded, Reads, Stands, Upheld, blank, eq_list, eq_list_same, hollow, shown
 from Rattle.executor.specs.Joining use
-    Asks, Backed, Balance, Bytes, Code, Covers, Empty, Ends, Exists, Flag, Heard, Kept_block, Kept_run, Nonce, Number, Play, Question, Reply, Word, found_by, played, reply, serial
+    Alike, Allowed, Asks, Backed, Balance, Bytes, Code, Covers, Empty, End, Ends, Exists, Flag, Found, Heard, Kept_block, Kept_run, Nonce, Number, Play,
+    Question, Reply, Word, answer, in_turn, played, serial
+from Rattle.executor.specs.Lemmas.Leaving use neat_left
+from Rattle.executor.specs.Posting use Books, Neat, books, leave, sheet_in, vacant
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, inl, inr, leb, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The state that a run finds: what the journal holds, or else what is below it.
+abbrev found_by : Base → World → Base
+found_by base w = record base { info = now_info base w; word = now_word base w }
+
+abbrev reply : Base → Question → Reply
+reply s (Balance a) = Number (value (shown (s.info a)).balance)
+reply s (Nonce a) = Number (shown (s.info a)).nonce
+reply s (Code a) = Bytes (shown (s.info a)).code_hash
+reply s (Empty a) = Flag (blank (shown (s.info a)))
+reply s (Exists a) = Flag (is_some (s.info a))
+reply s (Covers a amount) = Flag (leb amount (value (shown (s.info a)).balance))
+reply s (Word a key) = Number (value (s.word a key))
 
 the : (A : Type 0) → A → A
 the _ x = x
@@ -28,7 +45,7 @@ same_presence None (Some it) same_ balance nonce code = absurd (grind only (same
 same_presence (Some it) None same_ balance nonce code = absurd (grind only (same_, hollowed it balance nonce code))
 
 -- An answer that has its record is the one that the state would give now, if the record agrees.
-pub same_reply : (base : Base) (w : World) (reads : ReadSet) (q : Question) (said : Reply) → Backed reads q said → Stands base w reads
+same_reply : (base : Base) (w : World) (reads : ReadSet) (q : Question) (said : Reply) → Backed reads q said → Stands base w reads
     → said ≡ reply (found_by base w) q
 same_reply base w reads (Balance a) said (i, r, there, at, (was, mark)) (accounts, _) =
     let it = subst (λ x. Agrees r.info ((found_by base w).info x) r.fields r.floor) at (accounts i r there) in
@@ -55,18 +72,56 @@ same_reply base w reads (Word a key) said (v, was, (i, r, there, at, slot, is)) 
     let it = subst (λ k. value ((found_by base w).word a k) ≡ value r.value) slot (subst (λ x. value ((found_by base w).word x r.slot.field-0) ≡ value r.value) at (words i r there)) in
     was ∙ ap Number (ap value (sym is) ∙ sym it)
 
--- A run whose records agree ended as the state would have it end now.
-pub same_run : {O : Type 0} (p : Play O) (o : O) (base : Base) (w : World) (reads : ReadSet) → Heard reads p o → Stands base w reads
-    → o ≡ played p (found_by base w)
-same_run (Ends _) o _ _ _ is _ = is
-same_run (Asks q next) o base w reads (said, backed, more) stands =
-    same_run (next said) o base w reads more stands
-      ∙ ap (λ a. played (next a) (found_by base w)) (same_reply base w reads q said backed stands)
+sheet_shown : (o : Option AccountInfo) → sheet_in o ≡ record {
+    balance = value (shown o).balance; nonce = (shown o).nonce; code_hash = (shown o).code_hash; there = is_some o
+  }
+sheet_shown None = refl
+sheet_shown (Some _) = refl
 
--- A block of kept runs is the block run one transaction after another.
-pub same_block : {O : Type 0} (leave : O → Base → Base) (ps : List (Play O)) (os : List O) (s : Base) → Kept_block leave ps os s → os ≡ serial leave ps s
-same_block leave [] os s is = is
-same_block leave (p ∷ rest) [] s bad = absurd bad
-same_block leave (p ∷ rest) (o ∷ os) s (kept, more) =
-    let one : o ≡ played p s = same_run p o kept.base kept.held kept.reads kept.heard kept.stands ∙ ap (played p) (sym kept.turn) in
-    ap (λ l. o ∷ l) (same_block leave rest os (leave o s) more) ∙ ap (λ x. x ∷ serial leave rest (leave x s)) one
+list_is_same : (a b : List ℕ) → eq_list a b ≡ same a b
+list_is_same [] [] = refl
+list_is_same [] (_ ∷ _) = refl
+list_is_same (_ ∷ _) [] = refl
+list_is_same (x ∷ a) (y ∷ b) = ap (λ h. eqb x y && h) (list_is_same a b)
+
+-- The state in plain numbers gives the same answers.
+in_numbers : (base : Base) (w : World) (q : Question) → reply (found_by base w) q ≡ answer (books base w) q
+in_numbers base w (Balance a) = ap (λ s. Number s.balance) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Nonce a) = ap (λ s. Number s.nonce) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Code a) = ap (λ s. Bytes s.code_hash) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Empty a) =
+    ap (λ h. Flag (eqb (shown (now_info base w a)).nonce 0 && eqb (value (shown (now_info base w a)).balance) 0 && h))
+      (list_is_same (shown (now_info base w a)).code_hash (shown None).code_hash)
+      ∙ ap (λ s. Flag (vacant s)) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Exists a) = ap (λ s. Flag s.there) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Covers a amount) = ap (λ s. Flag (leb amount s.balance)) (sym (sheet_shown (now_info base w a)))
+in_numbers base w (Word a key) = refl
+
+-- A run whose records agree and whose guards hold ended as the state would have it end now.
+pub same_run : {R : Type 0} (p : Play (End R)) (o : End R) (base : Base) (w : World) (reads : ReadSet) (guards : List SlotGuard)
+    (loose : List (List ℕ × List ℕ × ℕ))
+    → Heard reads guards loose p o → Stands base w reads → Every_one (Guarded base w) guards → Neat (books base w) → Found loose (books base w)
+    → Alike o (played p (books base w)) (books base w)
+same_run (Ends _) o base w _ _ _ is _ _ neat found = is (books base w) neat found
+same_run (Asks q next) o base w reads guards loose (inl (said, backed, more)) stands upheld neat found =
+    subst (λ a. Alike o (played (next a) (books base w)) (books base w)) (same_reply base w reads q said backed stands ∙ in_numbers base w q)
+      (same_run (next said) o base w reads guards loose more stands upheld neat found)
+same_run (Asks q next) o base w reads guards loose (inr (a, key, is, more)) stands upheld neat found =
+    let n = (books base w).word a key in
+    let allowed : Allowed guards a key n = λ i g there at slot.
+      subst (λ k. Upheld g.predicate ((books base w).word a k)) slot
+        (subst (λ x. Upheld g.predicate ((books base w).word x g.key.field-0)) at (upheld i g there)) in
+    subst (λ q. Alike o (played (next (answer (books base w) q)) (books base w)) (books base w)) (sym is)
+      (same_run (next (Number n)) o base w reads guards ((a, key, n) ∷ loose) (more n allowed) stands upheld neat (refl, found))
+
+-- A block of kept runs is the block run one transaction after another: the same receipts, and the same state at the end.
+pub same_block : {R : Type 0} (ps : List (Play (End R))) (os : List (End R)) (b : Books) → Neat b → Kept_block ps os b → in_turn os b ≡ serial ps b
+same_block [] os b _ is = ap (λ l. in_turn l b) is
+same_block (p ∷ rest) [] b _ bad = absurd bad
+same_block (p ∷ rest) (o ∷ os) b neat (kept, more) =
+    let one : Alike o (played p b) b =
+      subst (λ b. Alike o (played p b) b) (sym kept.turn)
+        (same_run p o kept.base kept.held kept.reads kept.guards [] kept.heard kept.stands kept.upheld (subst Neat kept.turn neat) tt) in
+    ap (λ m. (o.1 ∷ m.0, m.1)) (same_block rest os (leave o.0 b) (neat_left o.0 b neat) more)
+      ∙ ap (λ c. (o.1 ∷ (serial rest c).0, (serial rest c).1)) one.0
+      ∙ ap (λ r. (r ∷ (serial rest (leave (played p b).0 b)).0, (serial rest (leave (played p b).0 b)).1)) one.1

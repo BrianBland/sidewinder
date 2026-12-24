@@ -1,0 +1,79 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.types use journal-Predicate as Predicate
+from Rattle.executor.specs.Folding use but, guards_of
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
+from Rattle.alloc.specs.Vec use Retains
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, not, refl, take, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from RattleOwnership.References use RefValue
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ l. x ∷ l) (append_nil xs)
+
+pub append_deep : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_deep [] _ _ = refl
+append_deep (x ∷ xs) ys zs = ap (λ l. x ∷ l) (append_deep xs ys zs)
+
+-- What a closure that tests each element keeps, while what it holds stays the same.
+pub kept_but {𝓁} : {State A : Type 0} (gives : State → RefValue A → Bool → State → Type 𝓁) (test : A → Bool) (fixed : State → Type 0)
+    → ((s next : State) (x : A) (b : Bool) → fixed s → gives s (record { now = x }) b next → (b ≡ not (test x)) × fixed next)
+    → (s : State) → fixed s → (old new : List A)
+    → Retains gives s old new
+    → new ≡ but test old
+kept_but _ _ _ _ _ _ [] _ none = none.lower
+kept_but gives test fixed says s holds (x ∷ rest) new (b, next, later, gave, more, is) =
+    let one = says s next x b holds gave in
+    is ∙ ap (λ b. cond b (x ∷ later) later) one.0 ∙ go (test x)
+      ∙ ap (λ l. cond (test x) l (x ∷ l)) (kept_but gives test fixed says next one.1 rest later more)
+  where
+    go : (b : Bool) → cond (not b) (x ∷ later) later ≡ cond b later (x ∷ later)
+    go true = refl
+    go false = refl
+
+pub guards_next : (n : ℕ) (all : List Predicate) (p : Predicate) (id : ℕ) (address : List ℕ) (key : U256) → get_elem? all n ≡ Some p
+    → guards_of (take n all) id address key ++ cond (eqb p.symbol id) [ record { address = address; key = key; predicate = p } ] []
+      ≡ guards_of (take (suc n) all) id address key
+guards_next _ [] _ _ _ _ bad = absurd (grind only bad)
+guards_next zero (x ∷ _) p id address key is =
+    ap (λ (p : Predicate). cond (eqb p.symbol id) [ record { address = address; key = key; predicate = p } ] []) (sym (some-injective _ _ is)) ∙ go (eqb x.symbol id)
+  where
+    go : (b : Bool) {one : SlotGuard} → cond b [ one ] [] ≡ cond b [ one ] []
+    go _ = refl
+guards_next (suc n) (x ∷ rest) p id address key is = go (eqb x.symbol id) (guards_next n rest p id address key is)
+  where
+    go : (b : Bool) {one : SlotGuard} {a c d : List SlotGuard} → a ++ c ≡ d → cond b (one ∷ a) a ++ c ≡ cond b (one ∷ d) d
+    go true {one} e = ap (λ l. one ∷ l) e
+    go false e = e
+
+-- A list of which the first elements are changed, and one more.
+pub map_next : {A : Type 0} (f : A → A) (n : ℕ) (all : List A) (x : A) → get_elem? all n ≡ Some x
+    → set (map f (take n all) ++ drop n all) n (f x) ≡ map f (take (suc n) all) ++ drop (suc n) all
+map_next _ _ [] _ bad = absurd (grind only bad)
+map_next f zero (y ∷ rest) x is = ap (λ z. f z ∷ rest) (sym (some-injective _ _ is))
+map_next f (suc n) (y ∷ rest) x is = ap (λ l. f y ∷ l) (map_next f n rest x is)
+
+pub map_at : {A : Type 0} (f : A → A) (n : ℕ) (all : List A) → get_elem? (map f (take n all) ++ drop n all) n ≡ get_elem? all n
+map_at _ _ [] = grind
+map_at _ zero (_ ∷ _) = refl
+map_at f (suc n) (_ ∷ rest) = map_at f n rest
+
+pub map_length : {A : Type 0} (f : A → A) (n : ℕ) (all : List A) → length (map f (take n all) ++ drop n all) ≡ length all
+map_length _ _ [] = grind
+map_length _ zero (_ ∷ _) = refl
+map_length f (suc n) (_ ∷ rest) = ap suc (map_length f n rest)
+
+pub map_done : {A : Type 0} (f : A → A) (n : ℕ) (all : List A) → length all ≤ n → map f (take n all) ++ drop n all ≡ map f all
+map_done _ _ [] _ = grind
+map_done _ zero (_ ∷ _) bad = absurd (omega only bad)
+map_done f (suc n) (x ∷ rest) under = ap (λ l. f x ∷ l) (map_done f n rest (omega only under))
+
+pub set_same : {A : Type 0} (n : ℕ) (all : List A) (x : A) → get_elem? all n ≡ Some x → set all n x ≡ all
+set_same _ [] _ bad = absurd (grind only bad)
+set_same zero (y ∷ rest) x is = ap (λ z. z ∷ rest) (sym (some-injective _ _ is))
+set_same (suc n) (y ∷ rest) x is = ap (λ l. y ∷ l) (set_same n rest x is)

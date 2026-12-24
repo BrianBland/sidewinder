@@ -4,18 +4,19 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
     applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
-    posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+    folding-fold_symbols-given, folding-guard_all-given, folding-unwrite-given, posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
 from Rattle.evm.specs.Lemmas.Finishing use Underway
 from Rattle.executor.specs use
-    BaseTrue, Once, Opens, Posted, Right, account_place, Shared, SlotsTrue, StartsTrue, Supplied, add_deltas, books, credited, named_in, one_slots, write_sheets, write_words
+    BaseTrue, Fold_all, guards_of, unwritten, Once, Opens, Posted, Right, account_place, Shared, SlotsTrue, StartsTrue, Supplied, add_deltas, books, credited, named_in, one_slots, write_sheets, write_words
 from Rattle.executor.specs use Every_one, Guarded, Places, Same_account, Same_slot, Beneath, Up_to
 from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
 from Rattle.executor.specs use
     Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
     Led, empty_code_hash, entry_item, eq_list, joined, strings
 from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
-from RattleGenerated.Prelude use List, Some, cond, drop, false, length, take, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], cond, drop, false, length, take, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
+from std.List use map
 
 abbrev pub holding-same_bytes {𝓁} : (g : _) → holding-same_bytes-given {𝓁, _} g
 holding-same_bytes g = record {
@@ -185,4 +186,28 @@ posting-apply_deltas_commit generics = record {
         → Posted it.now store (λ _ s. s) (add_deltas (take now.index now.args.deltas.now)) now.args.journal.old.world now.journal.old.world
           × (generics.D-Database.state now.journal.old.db ≡ Some it)
           × ((c : _) → now.cached ≡ Some c → account_place c.0 now.journal.old.world ≡ Some c.1));
+}
+
+abbrev pub folding-guard_all {𝓁} : folding-guard_all-given {𝓁, _}
+folding-guard_all = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.predicates.now)
+    × (now.guards.old ≡ now.args.guards.old ++ guards_of (take now.index now.args.predicates.now) now.args.id now.args.symbol.now.address now.args.symbol.now.key);
+}
+
+abbrev pub folding-unwrite {𝓁} : folding-unwrite-given {𝓁, _}
+folding-unwrite = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.writes.old)
+    × (now.writes.old ≡ map (unwritten now.args.address.now now.args.key.now.field-0) (take now.index now.args.writes.old) ++ drop now.index now.args.writes.old);
+}
+
+abbrev pub folding-fold_symbols {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → folding-fold_symbols-given {𝓁, _} generics
+folding-fold_symbols generics = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.journal.now.symbols)
+    × (now.reads.old.accounts ≡ now.args.reads.old.accounts)
+    × Fold_all now.args.journal.now.world.accounts now.args.journal.now.predicates now.args.journal.now.symbols
+        (record { reads = now.args.reads.old.storage; writes = now.args.writes.old; guards = []; deltas = [] }) now.index
+        (record { reads = now.reads.old.storage; writes = now.writes.old; guards = now.guards; deltas = now.deltas });
 }
