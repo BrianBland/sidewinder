@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keyed.crate.given use
+    places-impl-Places-clear-given, places-impl-Places-next-given, places-impl-Places-widen-given, places-put-given
+from Rattle.keyed.specs use free, home, left, path, ring, zeros
+from Rattle.keyed.specs.Lemmas.Walking use Refilling
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌-◌, ◌<◌, ◌≡◌
+
+abbrev pub places-put {𝓁} : places-put-given {𝓁, _}
+places-put = record {
+    loop-cells = λ now. (now.at < length now.cells.old) × (now.mask ≡ length now.cells.old - 1)
+      × (free now.at now.cells.old ≡ free (home now.cell now.cells.old) now.cells.old);
+    loop-cells-measure = λ now. length (path (ring now.at now.cells))
+}
+
+abbrev pub places-impl-Places-next {𝓁} : places-impl-Places-next-given {𝓁, _}
+places-impl-Places-next = record {
+    loop-at = λ now. left now.self.now now.tag now.at.old ≡ left now.self.now now.tag now.args.at.old;
+    loop-at-measure = λ now. length (path (ring now.at now.self.cells))
+}
+
+abbrev pub places-impl-Places-widen {𝓁} : places-impl-Places-widen-given {𝓁, _}
+places-impl-Places-widen = record {
+    loop-at = λ now. Refilling now.self.old.cells now.fresh now.at;
+    loop-at-measure = λ now. length now.self.cells - now.at
+}
+
+abbrev pub places-impl-Places-clear {𝓁} : places-impl-Places-clear-given {𝓁, _}
+places-impl-Places-clear = record {
+    loop-at = λ now. (now.self.old.cells ≡ zeros now.at ++ drop now.at now.args.self.old.cells)
+      × (length now.self.old.cells ≡ length now.args.self.old.cells);
+    loop-at-measure = λ now. length now.self.cells - now.at
+}

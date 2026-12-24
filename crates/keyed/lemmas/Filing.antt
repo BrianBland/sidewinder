@@ -1,0 +1,319 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keyed.specs use Filed, Has, filled, free, home, path, placed, refill, ring, tag_of, zeros
+from Rattle.keyed.specs.Lemmas.Ring use at_bound, has_zero, into_ring, less_or
+from RattleGenerated.Prelude use
+    List, Some, ℕ, [], drop, inl, inr, length, refl, take, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use suc-add, zero-add
+from native.List use get_elem?, length-append, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub length_set : (xs : List ℕ) (k c : ℕ) → length (set xs k c) ≡ length xs
+length_set [] _ _ = refl
+length_set (_ ∷ _) zero _ = refl
+length_set (_ ∷ xs) (suc k) c = ap suc (length_set xs k c)
+
+set_left : (xs ys : List ℕ) (k c : ℕ) → k < length xs → set (xs ++ ys) k c ≡ set xs k c ++ ys
+set_left [] _ _ _ below = absurd (omega only below)
+set_left (_ ∷ _) _ zero _ _ = refl
+set_left (x ∷ xs) ys (suc k) c below = ap (λ rest. x ∷ rest) (set_left xs ys k c (omega only below))
+
+set_right : (xs ys : List ℕ) (k c : ℕ) → set (xs ++ ys) (length xs + k) c ≡ xs ++ set ys k c
+set_right [] ys k c = ap (λ n. set ys n c) (zero-add k)
+set_right (x ∷ xs) ys k c = ap (λ n. set (x ∷ (xs ++ ys)) n c) (suc-add (length xs) k) ∙ ap (λ rest. x ∷ rest) (set_right xs ys k c)
+
+drop_in : (a k c : ℕ) (xs : List ℕ) → drop a (set xs (a + k) c) ≡ set (drop a xs) k c
+drop_in zero k c xs = ap (λ n. set xs n c) (zero-add k)
+drop_in (suc _) _ _ [] = refl
+drop_in (suc a) k c (x ∷ xs) = ap (λ n. drop (suc a) (set (x ∷ xs) n c)) (suc-add a k) ∙ drop_in a k c xs
+
+drop_out : (a j c : ℕ) (xs : List ℕ) → j < a → drop a (set xs j c) ≡ drop a xs
+drop_out zero _ _ _ below = absurd (omega only below)
+drop_out (suc _) _ _ [] _ = refl
+drop_out (suc _) zero _ (_ ∷ _) _ = refl
+drop_out (suc a) (suc j) c (_ ∷ xs) below = drop_out a j c xs (omega only below)
+
+take_in : (a j c : ℕ) (xs : List ℕ) → j < a → take a (set xs j c) ≡ set (take a xs) j c
+take_in zero _ _ _ below = absurd (omega only below)
+take_in (suc _) _ _ [] _ = refl
+take_in (suc _) zero _ (_ ∷ _) _ = refl
+take_in (suc a) (suc j) c (x ∷ xs) below = ap (λ rest. x ∷ rest) (take_in a j c xs (omega only below))
+
+take_out : (a j c : ℕ) (xs : List ℕ) → a ≤ j → take a (set xs j c) ≡ take a xs
+take_out zero _ _ _ _ = refl
+take_out (suc _) _ _ [] _ = refl
+take_out (suc _) zero _ (_ ∷ _) above = absurd (omega only above)
+take_out (suc a) (suc j) c (x ∷ xs) above = ap (λ rest. x ∷ rest) (take_out a j c xs (omega only above))
+
+pub length_drop : (a : ℕ) (xs : List ℕ) → a ≤ length xs → length (drop a xs) + a ≡ length xs
+length_drop zero _ _ = omega
+length_drop (suc _) [] below = absurd (omega only below)
+length_drop (suc a) (_ ∷ xs) below = omega only (length_drop a xs (omega only below))
+
+at_left : (xs ys : List ℕ) (k : ℕ) → k < length xs → get_elem? (xs ++ ys) k ≡ get_elem? xs k
+at_left [] _ _ below = absurd (omega only below)
+at_left (_ ∷ _) _ zero _ = refl
+at_left (_ ∷ xs) ys (suc k) below = at_left xs ys k (omega only below)
+
+at_right : (xs ys : List ℕ) (k : ℕ) → get_elem? (xs ++ ys) (length xs + k) ≡ get_elem? ys k
+at_right [] ys k = ap (get_elem? ys) (zero-add k)
+at_right (x ∷ xs) ys k = ap (get_elem? (x ∷ (xs ++ ys))) (suc-add (length xs) k) ∙ at_right xs ys k
+
+at_drop : (a k : ℕ) (xs : List ℕ) → get_elem? (drop a xs) k ≡ get_elem? xs (a + k)
+at_drop zero k xs = ap (get_elem? xs) (sym (zero-add k))
+at_drop (suc _) _ [] = grind
+at_drop (suc a) k (x ∷ xs) = at_drop a k xs ∙ ap (get_elem? (x ∷ xs)) (sym (suc-add a k))
+
+at_take : (a k : ℕ) (xs : List ℕ) → k < a → get_elem? (take a xs) k ≡ get_elem? xs k
+at_take zero _ _ below = absurd (omega only below)
+at_take (suc _) _ [] _ = refl
+at_take (suc _) zero (_ ∷ _) _ = refl
+at_take (suc a) (suc k) (_ ∷ xs) below = at_take a k xs (omega only below)
+
+data Turn (at k size : ℕ) : Type 0 where
+  ahead : at + k < size → (at + k) % size ≡ at + k → Turn at k size
+  around : (j : ℕ) → j < at → at + k ≡ size + j → (at + k) % size ≡ j → Turn at k size
+
+turn : (at k size : ℕ) → at < size → k < size → Turn at k size
+turn at k size a b =
+    elim (less_or (at + k) size) [
+      inl more ↦ ahead more (grind)
+      | inr over ↦ around (at + k - size) (omega) (omega) (grind)
+    ]
+
+pub ring_put : (at k c : ℕ) (cells : List ℕ)
+    → at < length cells
+    → k < length cells
+    → set (ring at cells) k c ≡ ring at (set cells ((at + k) % length cells) c)
+ring_put at k c cells a b = go (turn at k (length cells) a b)
+  where
+    size : length (drop at cells) + at ≡ length cells
+    size = length_drop at cells (omega only a)
+    go : Turn at k (length cells) → set (ring at cells) k c ≡ ring at (set cells ((at + k) % length cells) c)
+    go (ahead more is) =
+        set_left (drop at cells) (take at cells) k c (omega only (size, more))
+          ∙ sym (ap (λ after. after ++ take at cells) (drop_in at k c cells)
+            ∙ refl)
+          ∙ ap (λ before. drop at (set cells (at + k) c) ++ before) (sym (take_out at (at + k) c cells (omega)))
+          ∙ ap (λ j. ring at (set cells j c)) (sym is)
+    go (around j before same is) =
+        ap (λ n. set (ring at cells) n c) (omega only (size, same))
+          ∙ set_right (drop at cells) (take at cells) j c
+          ∙ ap (λ front. drop at cells ++ front) (sym (take_in at j c cells before))
+          ∙ ap (λ after. after ++ take at (set cells j c)) (sym (drop_out at j c cells before))
+          ∙ ap (λ j. ring at (set cells j c)) (sym is)
+
+pub ring_at : (at k : ℕ) (cells : List ℕ)
+    → at < length cells
+    → k < length cells
+    → get_elem? (ring at cells) k ≡ get_elem? cells ((at + k) % length cells)
+ring_at at k cells a b = go (turn at k (length cells) a b)
+  where
+    size : length (drop at cells) + at ≡ length cells
+    size = length_drop at cells (omega only a)
+    go : Turn at k (length cells) → get_elem? (ring at cells) k ≡ get_elem? cells ((at + k) % length cells)
+    go (ahead more is) =
+        at_left (drop at cells) (take at cells) k (omega only (size, more))
+          ∙ at_drop at k cells
+          ∙ ap (get_elem? cells) (sym is)
+    go (around j before same is) =
+        ap (get_elem? (ring at cells)) (omega only (size, same))
+          ∙ at_right (drop at cells) (take at cells) j
+          ∙ at_take at j cells before
+          ∙ ap (get_elem? cells) (sym is)
+
+pub path_end : (xs : List ℕ) → Has 0 xs → get_elem? xs (length (path xs)) ≡ Some 0
+path_end [] found = absurd found
+path_end (zero ∷ _) _ = refl
+path_end (suc _ ∷ _) (inl never) = absurd (omega only never)
+path_end (suc _ ∷ xs) (inr there) = path_end xs there
+
+pub path_more : (xs : List ℕ) (k c x : ℕ) → get_elem? xs k ≡ Some 0 → Has x (path xs) → Has x (path (set xs k c))
+path_more [] _ _ _ _ found = absurd found
+path_more (zero ∷ _) _ _ _ _ found = absurd found
+path_more (suc _ ∷ _) zero _ _ empty _ = absurd (grind only empty)
+path_more (suc _ ∷ _) (suc _) _ _ _ (inl here) = inl here
+path_more (suc _ ∷ xs) (suc k) c x empty (inr there) = inr (path_more xs k c x empty there)
+
+pub path_reaches : (xs : List ℕ) (c : ℕ) → c ≢ 0 → Has 0 xs → Has c (path (set xs (length (path xs)) c))
+path_reaches [] _ _ found = absurd found
+path_reaches (zero ∷ _) zero some _ = absurd (some refl)
+path_reaches (zero ∷ _) (suc _) _ _ = inl refl
+path_reaches (suc _ ∷ _) _ _ (inl never) = absurd (omega only never)
+path_reaches (suc _ ∷ xs) c some (inr there) = inr (path_reaches xs c some there)
+
+pub has_set : (xs : List ℕ) (k c x : ℕ) → Has x (set xs k c) → (x ≡ c) ⊎ Has x xs
+has_set [] _ _ _ found = absurd found
+has_set (_ ∷ _) zero _ _ (inl here) = inl (sym here)
+has_set (_ ∷ _) zero _ _ (inr there) = inr (inr there)
+has_set (_ ∷ _) (suc _) _ _ (inl here) = inr (inl here)
+has_set (_ ∷ xs) (suc k) c x (inr there) = elim (has_set xs k c x there) [ inl new ↦ inl new | inr old ↦ inr (inr old) ]
+
+pub set_has : (xs : List ℕ) (k c : ℕ) → k < length xs → Has c (set xs k c)
+set_has [] _ _ below = absurd (omega only below)
+set_has (_ ∷ _) zero _ _ = inl refl
+set_has (_ ∷ xs) (suc k) c below = inr (set_has xs k c (omega only below))
+
+pub set_keeps : (xs : List ℕ) (k c x : ℕ) → get_elem? xs k ≡ Some 0 → x ≢ 0 → Has x xs → Has x (set xs k c)
+set_keeps [] _ _ _ _ _ found = absurd found
+set_keeps (zero ∷ _) zero _ _ _ some (inl here) = absurd (some (sym here))
+set_keeps (suc _ ∷ _) zero _ _ empty _ (inl _) = absurd (grind only empty)
+set_keeps (_ ∷ _) zero _ _ _ _ (inr there) = inr there
+set_keeps (_ ∷ _) (suc _) _ _ _ _ (inl here) = inl here
+set_keeps (_ ∷ xs) (suc k) c x empty some (inr there) = inr (set_keeps xs k c x empty some there)
+
+pub filled_set : (xs : List ℕ) (k c : ℕ) → get_elem? xs k ≡ Some 0 → c ≢ 0 → filled (set xs k c) ≡ suc (filled xs)
+filled_set [] _ _ empty _ = absurd (grind only empty)
+filled_set (suc _ ∷ _) zero _ empty _ = absurd (grind only empty)
+filled_set (zero ∷ _) zero zero _ some = absurd (some refl)
+filled_set (zero ∷ _) zero (suc _) _ _ = refl
+filled_set (zero ∷ xs) (suc k) c empty some = filled_set xs k c empty some
+filled_set (suc _ ∷ xs) (suc k) c empty some = ap suc (filled_set xs k c empty some)
+
+pub path_length : (xs : List ℕ) → length (path xs) ≤ length xs
+path_length [] = omega
+path_length (zero ∷ _) = omega
+path_length (suc _ ∷ xs) = omega only (path_length xs)
+
+pub length_ring : (at : ℕ) (cells : List ℕ) → at < length cells → length (ring at cells) ≡ length cells
+length_ring at cells below =
+    omega only (length-append (drop at cells) (take at cells), length_drop at cells (omega only below), front at cells (omega only below))
+  where
+    front : (a : ℕ) (xs : List ℕ) → a ≤ length xs → length (take a xs) ≡ a
+    front zero _ _ = refl
+    front (suc _) [] short = absurd (omega only short)
+    front (suc a) (_ ∷ xs) short = ap suc (front a xs (omega only short))
+
+pub free_is_free : (at : ℕ) (cells : List ℕ)
+    → at < length cells
+    → Has 0 cells
+    → (length (path (ring at cells)) < length cells) × (get_elem? cells (free at cells) ≡ Some 0)
+free_is_free at cells below zero_in =
+    let empty = path_end (ring at cells) (into_ring 0 at cells zero_in) in
+    let short : length (path (ring at cells)) < length cells
+          = omega only (at_bound (ring at cells) _ 0 empty, length_ring at cells below) in
+    (short, sym (ring_at at (length (path (ring at cells))) cells below short) ∙ empty)
+
+pub record Unturned (at z size : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub below : steps < size
+  pub lands : (at + steps) % size ≡ z
+
+unturn : (at z size : ℕ) → at < size → z < size → Unturned at z size
+unturn at z size a b =
+    elim (less_or z at) [
+      inl before ↦ record { steps = z + size - at; below = omega; lands = grind }
+      | inr after ↦ record { steps = z - at; below = omega; lands = grind }
+    ]
+
+mod _ (c : ℕ) (cells : List ℕ) (some : c ≢ 0) (zero_in : Has 0 cells) where
+  roomy : (xs : List ℕ) → Has 0 xs → 0 < length xs
+  roomy [] found = absurd found
+  roomy (_ ∷ _) _ = omega
+
+  mod_below : (a b : ℕ) → 0 < b → a % b < b
+  mod_below a b some_b = grind
+
+  pub home_below : (x : ℕ) → home x cells < length cells
+  home_below x = mod_below (tag_of x) (length cells) (roomy cells zero_in)
+
+  spot : (length (path (ring (home c cells) cells)) < length cells)
+      × (get_elem? cells (free (home c cells) cells) ≡ Some 0)
+  spot = free_is_free (home c cells) cells (home_below c) zero_in
+
+  pub placed_length : length (placed c cells) ≡ length cells
+  placed_length = length_set cells (free (home c cells) cells) c
+
+  pub placed_filled : filled (placed c cells) ≡ suc (filled cells)
+  placed_filled = filled_set cells (free (home c cells) cells) c spot.1 some
+
+  pub placed_new : Has c (placed c cells)
+  placed_new = set_has cells (free (home c cells) cells) c (at_bound cells _ 0 spot.1)
+
+  pub placed_old : (x : ℕ) → x ≢ 0 → Has x cells → Has x (placed c cells)
+  placed_old x real found = set_keeps cells (free (home c cells) cells) c x spot.1 real found
+
+  pub placed_either : (x : ℕ) → Has x (placed c cells) → (x ≡ c) ⊎ Has x cells
+  placed_either x found = has_set cells (free (home c cells) cells) c x found
+
+  pub placed_filed : Filed cells → Filed (placed c cells)
+  placed_filed filed x found real = subst (λ n. Has x (path (ring (tag_of x % n) (placed c cells)))) (sym placed_length) (go (placed_either x found))
+    where
+      z : ℕ
+      z = free (home c cells) cells
+      moved : (k at : ℕ) → at < length cells → k < length cells → (at + k) % length cells ≡ z
+          → set (ring at cells) k c ≡ ring at (placed c cells)
+      moved k at a b same = ring_put at k c cells a b ∙ ap (λ j. ring at (set cells j c)) same
+      go : (x ≡ c) ⊎ Has x cells → Has x (path (ring (home x cells) (placed c cells)))
+      go (inl same) =
+          subst (λ y. Has y (path (ring (home y cells) (placed c cells)))) (sym same)
+            (subst (λ r. Has c (path r)) (moved (length (path (ring (home c cells) cells))) (home c cells) (home_below c) spot.0 refl)
+              (path_reaches (ring (home c cells) cells) c some (into_ring 0 (home c cells) cells zero_in)))
+      go (inr old) =
+          let at : ℕ = home x cells in
+          let k = unturn at z (length cells) (home_below x) (at_bound cells _ 0 spot.1) in
+          subst (λ r. Has x (path r)) (moved k.steps at (home_below x) k.below k.lands)
+            (path_more (ring at cells) k.steps c x
+              (ring_at at k.steps cells (home_below x) k.below ∙ ap (get_elem? cells) k.lands ∙ spot.1) (filed x old real))
+
+pub record Refilled (old fresh out : List ℕ) : Type 0 where
+  pub size : length out ≡ length fresh
+  pub count : filled out ≡ filled fresh + filled old
+  pub filed : Filed out
+  pub only : (x : ℕ) → Has x out → x ≢ 0 → Has x fresh ⊎ Has x old
+  pub kept : (x : ℕ) → x ≢ 0 → Has x fresh ⊎ Has x old → Has x out
+
+pub refilled : (old fresh : List ℕ) → filled fresh + filled old < length fresh → Filed fresh → Refilled old fresh (refill old fresh)
+refilled [] fresh _ filed = record {
+    size = refl;
+    count = omega;
+    filed = filed;
+    only = λ _ found _. inl found;
+    kept = λ _ _. elim [ inl found ↦ found | inr never ↦ absurd never ]
+}
+refilled (zero ∷ rest) fresh room filed =
+    let then = refilled rest fresh room filed in
+    record {
+      size = then.size;
+      count = then.count;
+      filed = then.filed;
+      only = λ x found real. elim (then.only x found real) [ inl new ↦ inl new | inr old ↦ inr (inr old) ];
+      kept = λ x real. elim [
+        inl new ↦ then.kept x real (inl new)
+        | inr (inl here) ↦ absurd (real (sym here))
+        | inr (inr old) ↦ then.kept x real (inr old)
+      ]
+    }
+refilled (suc n ∷ rest) fresh room filed =
+    let c : ℕ = suc n in
+    let some : c ≢ 0 = λ e. absurd (omega only e) in
+    let zero_in = has_zero fresh (omega only room) in
+    let size = placed_length c fresh some zero_in in
+    let count = placed_filled c fresh some zero_in in
+    let then = refilled rest (placed c fresh) (omega only (room, size, count)) (placed_filed c fresh some zero_in filed) in
+    record {
+      size = then.size ∙ size;
+      count = omega only (then.count, count);
+      filed = then.filed;
+      only = λ x found real. elim (then.only x found real) [
+        inl new ↦ elim (placed_either c fresh some zero_in x new) [ inl same ↦ inr (inl (sym same)) | inr was ↦ inl was ]
+        | inr old ↦ inr (inr old)
+      ];
+      kept = λ x real. elim [
+        inl new ↦ then.kept x real (inl (placed_old c fresh some zero_in x real new))
+        | inr (inl here) ↦ then.kept x real (inl (subst (λ y. Has y (placed c fresh)) here (placed_new c fresh some zero_in)))
+        | inr (inr old) ↦ then.kept x real (inr old)
+      ]
+    }
+
+pub zeros_length : (n : ℕ) → length (zeros n) ≡ n
+zeros_length zero = refl
+zeros_length (suc n) = ap suc (zeros_length n)
+
+pub zeros_filled : (n : ℕ) → filled (zeros n) ≡ 0
+zeros_filled zero = refl
+zeros_filled (suc n) = zeros_filled n
+
+pub zeros_only : (n x : ℕ) → Has x (zeros n) → x ≡ 0
+zeros_only zero _ found = absurd found
+zeros_only (suc _) _ (inl here) = sym here
+zeros_only (suc n) x (inr there) = zeros_only n x there

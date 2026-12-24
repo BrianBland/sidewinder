@@ -2,7 +2,7 @@ use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 
-use crate::Keyed;
+use crate::{Keyed, Places};
 
 const SEEDS: [(u64, u64); 3] = [(0, 0), (0x4528_21e6_38d0_1377, 0x1319_8a2e_0370_7344), (u64::MAX, 0xa409_3822_299f_31d0)];
 
@@ -113,4 +113,58 @@ fn collisions_under_one_seed_do_not_carry_to_another() {
 fn maps_of_one_process_share_a_seed() {
     assert_eq!(Keyed::default(), Keyed::default());
     assert!(Keyed::default() != Keyed::from_seed(0, 0));
+}
+
+fn places_of(places: &Places, tag: u32) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut at = places.first(tag);
+    while let Some(place) = places.next(tag, &mut at) {
+        found.push(place);
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn places_are_found_under_their_tag_and_only_there() {
+    let mut places = Places::new();
+    let mut tags: Vec<u32> = Vec::new();
+    assert!(places_of(&places, 7).is_empty());
+    for turn in 0u32..3 {
+        for n in 0u32..1500 {
+            let tag = if n % 3 == 0 { (n % 40).wrapping_sub(20) } else { n.wrapping_mul(0x9e37_79b9) ^ turn };
+            places.push(tag);
+            tags.push(tag);
+            assert_eq!(places.count(), tags.len());
+            let wanted: Vec<usize> = (0..tags.len()).filter(|at| tags[*at] == tag).collect();
+            assert_eq!(places_of(&places, tag), wanted);
+        }
+        for tag in tags.iter() {
+            assert!(!places_of(&places, *tag).is_empty());
+        }
+        assert!(places_of(&places, 0x7fff_1234).is_empty());
+        places.clear();
+        assert_eq!(places.count(), 0);
+        assert!(places_of(&places, tags[1]).is_empty());
+        tags.clear();
+    }
+}
+
+#[test]
+fn tags_depend_on_every_part_of_a_key() {
+    let keyed = Keyed::from_seed(3, 0x1319_8a2e_0370_7344);
+    let address = [7u8; 20];
+    let key = [1u64, 2, 3, 4];
+    for at in 0usize..20 {
+        let mut other = address;
+        other[at] ^= 1;
+        assert!(keyed.tag_of_address(&other) != keyed.tag_of_address(&address));
+        assert!(keyed.tag_of_both(&other, &key) != keyed.tag_of_both(&address, &key));
+    }
+    for at in 0usize..4 {
+        let mut other = key;
+        other[at] ^= 1;
+        assert!(keyed.tag_of_key(&other) != keyed.tag_of_key(&key));
+        assert!(keyed.tag_of_both(&address, &other) != keyed.tag_of_both(&address, &key));
+    }
 }

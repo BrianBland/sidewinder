@@ -1,0 +1,109 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keyed.specs use Has, filled, path, ring
+from RattleGenerated.Prelude use
+    List, Some, ℕ, [], drop, inl, inr, length, refl, take, ◌%◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+less_or _ zero = inr omega
+less_or zero (suc _) = inl omega
+less_or (suc a) (suc b) = elim (less_or a b) [ inl below ↦ inl (omega only below) | inr above ↦ inr (omega only above) ]
+
+pub has_left : (x : ℕ) (xs ys : List ℕ) → Has x xs → Has x (xs ++ ys)
+has_left _ [] _ found = absurd found
+has_left _ (_ ∷ _) _ (inl here) = inl here
+has_left x (_ ∷ xs) ys (inr there) = inr (has_left x xs ys there)
+
+pub has_right : (x : ℕ) (xs ys : List ℕ) → Has x ys → Has x (xs ++ ys)
+has_right _ [] _ found = found
+has_right x (_ ∷ xs) ys found = inr (has_right x xs ys found)
+
+pub has_either : (x : ℕ) (xs ys : List ℕ) → Has x (xs ++ ys) → Has x xs ⊎ Has x ys
+has_either _ [] _ found = inr found
+has_either _ (_ ∷ _) _ (inl here) = inl (inl here)
+has_either x (_ ∷ xs) ys (inr there) = elim (has_either x xs ys there) [ inl left ↦ inl (inr left) | inr right ↦ inr right ]
+
+pub into_ring : (x at : ℕ) (cells : List ℕ) → Has x cells → Has x (ring at cells)
+into_ring x at cells found =
+    elim (has_either x (take at cells) (drop at cells) (subst (Has x) (sym (take-append-drop at cells)) found)) [
+      inl before ↦ has_right x (drop at cells) (take at cells) before
+      | inr after ↦ has_left x (drop at cells) (take at cells) after
+    ]
+
+pub from_ring : (x at : ℕ) (cells : List ℕ) → Has x (ring at cells) → Has x cells
+from_ring x at cells found =
+    subst (Has x) (take-append-drop at cells)
+      (elim (has_either x (drop at cells) (take at cells) found) [
+        inl after ↦ has_right x (take at cells) (drop at cells) after
+        | inr before ↦ has_left x (take at cells) (drop at cells) before
+      ])
+
+pub in_path : (x : ℕ) (xs : List ℕ) → Has x (path xs) → Has x xs × (x ≢ 0)
+in_path _ [] found = absurd found
+in_path x (zero ∷ _) found = absurd found
+in_path x (suc n ∷ _) (inl here) = (inl here, λ none. absurd (omega only (here, none)))
+in_path x (suc _ ∷ xs) (inr there) = let rest = in_path x xs there in (inr rest.0, rest.1)
+
+pub has_zero : (xs : List ℕ) → filled xs < length xs → Has 0 xs
+has_zero [] short = absurd (omega only short)
+has_zero (zero ∷ _) _ = inl refl
+has_zero (suc _ ∷ xs) short = inr (has_zero xs (omega only short))
+
+pub path_stops : (xs ys : List ℕ) → Has 0 xs → path (xs ++ ys) ≡ path xs
+path_stops [] _ found = absurd found
+path_stops (zero ∷ _) _ _ = refl
+path_stops (suc _ ∷ _) _ (inl never) = absurd (omega only never)
+path_stops (suc n ∷ xs) ys (inr there) = ap (λ rest. suc n ∷ rest) (path_stops xs ys there)
+
+pub drop_at : (at x : ℕ) (xs : List ℕ) → get_elem? xs at ≡ Some x → drop at xs ≡ x ∷ drop (suc at) xs
+drop_at _ _ [] found = absurd (grind only found)
+drop_at zero x (y ∷ xs) found = grind only found
+drop_at (suc at) x (_ ∷ xs) found = drop_at at x xs found
+
+pub take_at : (at x : ℕ) (xs : List ℕ) → get_elem? xs at ≡ Some x → take (suc at) xs ≡ take at xs ++ [ x ]
+take_at _ _ [] found = absurd (grind only found)
+take_at zero x (y ∷ xs) found = grind only found
+take_at (suc at) x (y ∷ xs) found = ap (λ rest. y ∷ rest) (take_at at x xs found)
+
+pub drop_all : (n : ℕ) (xs : List ℕ) → length xs ≤ n → drop n xs ≡ []
+drop_all zero [] _ = refl
+drop_all (suc _) [] _ = refl
+drop_all zero (_ ∷ _) short = absurd (omega only short)
+drop_all (suc n) (_ ∷ xs) short = drop_all n xs (omega only short)
+
+pub take_all : (n : ℕ) (xs : List ℕ) → length xs ≤ n → take n xs ≡ xs
+take_all zero [] _ = refl
+take_all (suc _) [] _ = refl
+take_all zero (_ ∷ _) short = absurd (omega only short)
+take_all (suc n) (x ∷ xs) short = ap (λ rest. x ∷ rest) (take_all n xs (omega only short))
+
+pub at_bound : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → i < length xs
+at_bound [] _ _ found = absurd (grind only found)
+at_bound (_ ∷ _) zero _ _ = omega
+at_bound (_ ∷ rest) (suc i) x found = omega only (at_bound rest i x found)
+
+pub ring_step : (at x : ℕ) (cells : List ℕ)
+    → get_elem? cells at ≡ Some x
+    → (rest : List ℕ) × (ring at cells ≡ x ∷ rest) × (ring ((suc at) % length cells) cells ≡ rest ++ [ x ])
+ring_step at x cells found = (rest, ap (λ after. after ++ take at cells) (drop_at at x cells found), turned (less_or (suc at) (length cells)))
+  where
+    rest : List ℕ
+    rest = drop (suc at) cells ++ take at cells
+    below : at < length cells
+    below = at_bound cells at x found
+    ahead : drop (suc at) cells ++ take (suc at) cells ≡ rest ++ [ x ]
+    ahead = ap (λ before. drop (suc at) cells ++ before) (take_at at x cells found)
+        ∙ sym (append_assoc (drop (suc at) cells) (take at cells) [ x ])
+    mod_small : (a b : ℕ) → a < b → a % b ≡ a
+    mod_small a b small = grind
+    wraps : (a b : ℕ) → a ≡ b → a % b ≡ 0
+    wraps a b same = grind
+    turned : (suc at < length cells) ⊎ (length cells ≤ suc at) → ring ((suc at) % length cells) cells ≡ rest ++ [ x ]
+    turned (inl more) = ap (λ a. ring a cells) (mod_small (suc at) (length cells) more) ∙ ahead
+    turned (inr last) =
+        ap (λ a. ring a cells) (wraps (suc at) (length cells) (omega only (below, last)))
+          ∙ append-nil cells
+          ∙ sym (ap (λ after. after ++ take (suc at) cells) (drop_all (suc at) cells last) ∙ take_all (suc at) cells last)
+          ∙ ahead

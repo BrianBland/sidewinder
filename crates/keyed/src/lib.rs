@@ -3,8 +3,11 @@ use std::hash::Hasher;
 use std::hash::RandomState;
 use std::sync::OnceLock;
 
+mod places;
 #[cfg(test)]
 mod tests;
+
+pub use places::Places;
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, Keyed>;
 pub type HashSet<K> = std::collections::HashSet<K, Keyed>;

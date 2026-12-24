@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+use crate::Keyed;
+
+ghost { from native.List use get_elem? };
+
+#[inline(always)]
+#[total]
+fn fold(left: u64, right: u64) -> u64
+    ensures { result ≡ specs.folded left right }
+{
+    let product = (left as u128) * (right as u128);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+#[inline(always)]
+fn word(bytes: &[u8; 20], at: usize) -> u64
+    total_if { ⊤ }
+    panics_only_if { 12 < at }
+    ensures { result ≡ specs.word bytes.now at }
+{
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+impl Keyed {
+    #[inline(always)]
+    #[total]
+    pub fn tag_of_key(&self, key: &[u64; 4]) -> u32
+        ensures { result ≡ specs.key_tag self.now key.now }
+    {
+        let low = fold(key[0] ^ self.state, key[1] ^ self.key);
+        let high = fold(key[2] ^ low, key[3] ^ self.key);
+        (fold(high, self.key) >> 32) as u32
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn tag_of_address(&self, address: &[u8; 20]) -> u32
+        ensures { result ≡ specs.address_tag self.now address.now }
+    {
+        let low = fold(word(address, 0) ^ self.state, word(address, 8) ^ self.key);
+        let high = fold(word(address, 12) ^ low, self.key);
+        (fold(high, self.key) >> 32) as u32
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn tag_of_both(&self, address: &[u8; 20], key: &[u64; 4]) -> u32
+        ensures { result ≡ specs.both_tag self.now address.now key.now }
+    {
+        let low = fold(word(address, 0) ^ self.state, word(address, 8) ^ self.key);
+        let high = fold(word(address, 12) ^ low, self.key);
+        let first = fold(key[0] ^ high, key[1] ^ self.key);
+        let second = fold(key[2] ^ first, key[3] ^ self.key);
+        (fold(second, self.key) >> 32) as u32
+    }
+}
+
+#[inline(always)]
+#[total]
+fn put(cells: &mut Vec<u64>, cell: u64)
+    requires { specs.Has 0 cells.old × specs.Power (length cells.old) }
+    ensures { cells.new ≡ specs.placed cell cells.old }
+{
+    let mask = cells.len() - 1;
+    let mut at = (cell >> 32) as usize & mask;
+    while cells[at] != 0 {
+        at = (at + 1) & mask;
+    }
+    cells[at] = cell;
+}
+
+pub struct Places {
+    cells: Vec<u64>,
+    used: usize,
+    keys: Keyed,
+    ghost sound: { specs.Sound cells used },
+}
+
+impl Places {
+    pub fn new() -> Places
+        ensures { specs.tags result ≡ [] }
+    {
+        Places { cells: Vec::new(), used: 0, keys: Keyed::default() }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn keys(&self) -> &Keyed
+        ensures { result.now ≡ self.now.keys }
+    {
+        &self.keys
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn count(&self) -> usize
+        ensures { result ≡ length (specs.tags self.now) }
+    {
+        self.used
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn first(&self, tag: u32) -> usize
+        ensures complete {
+            (place : _) → get_elem? (specs.tags self.now) place ≡ Some tag → specs.Has place (specs.left self.now tag result)
+        }
+    {
+        tag as usize & self.cells.len().wrapping_sub(1)
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn next(&self, tag: u32, at: &mut usize) -> Option<usize>
+        ensures goes_on {
+            specs.left self.now tag at.old
+              ≡ elim result [ Some place ↦ place ∷ specs.left self.now tag at.new | None ↦ [] ]
+        }
+        ensures right { (place : _) → result ≡ Some place → get_elem? (specs.tags self.now) place ≡ Some tag }
+    {
+        while *at < self.cells.len() {
+            let cell = self.cells[*at];
+            if cell == 0 {
+                return None;
+            }
+            *at = (*at + 1) & (self.cells.len() - 1);
+            if cell >> 32 == tag as u64 {
+                return Some((cell as u32 as usize).wrapping_sub(1));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn push(&mut self, tag: u32)
+        total_if { length (specs.tags self.old) + 1 < 2 ^ 32 }
+        panics_only_if { 2 ^ 32 ≤ length (specs.tags self.old) + 1 }
+        ensures tags { specs.tags self.new ≡ specs.tags self.old ++ [ tag ] }
+        ensures keys { self.new.keys ≡ self.old.keys }
+        ensures room { length (specs.tags self.old) + 1 < 2 ^ 32 }
+    {
+        assert!((self.used as u64) + 1 < 1 << 32);
+        if (self.used + 1) * 2 > self.cells.len() {
+            self.widen();
+        }
+        prove! { specs.Ready args.self.old self.old };
+        put(&mut self.cells, ((tag as u64) << 32) | (self.used as u64 + 1));
+        self.used += 1;
+    }
+
+    #[total]
+    fn widen(&mut self)
+        requires { length self.old.cells ≤ 2 ^ 33 }
+        ensures cells { self.new.cells ≡ specs.widened self.old.cells }
+        ensures used { self.new.used ≡ self.old.used }
+        ensures keys { self.new.keys ≡ self.old.keys }
+    {
+        let room = if self.cells.len() * 2 < 8 { 8 } else { self.cells.len() * 2 };
+        let mut fresh: Vec<u64> = vec![0; room];
+        let mut at = 0usize;
+        while at < self.cells.len() {
+            let cell = self.cells[at];
+            if cell != 0 {
+                put(&mut fresh, cell);
+            }
+            at += 1;
+        }
+        self.cells = fresh;
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures tags { specs.tags self.new ≡ [] }
+        ensures keys { self.new.keys ≡ self.old.keys }
+    {
+        let mut at = 0usize;
+        while at < self.cells.len() {
+            self.cells[at] = 0;
+            at += 1;
+        }
+        self.used = 0;
+    }
+}

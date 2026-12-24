@@ -1,0 +1,139 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.keyed.types use Keyed, places-Places as Places
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, [], bit_xor, cond, drop, eqb, false, length, ltb, take, true, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, set
+
+pub mod Lemmas
+
+abbrev pub entry : (tag place : ℕ) → ℕ
+entry tag place = tag * 2 ^ 32 + (place + 1)
+
+abbrev pub tag_of : ℕ → ℕ
+tag_of cell = cell / 2 ^ 32
+
+abbrev pub number_of : ℕ → ℕ
+number_of cell = cell % 2 ^ 32
+
+abbrev pub vacant : ℕ → Bool
+vacant zero = true
+vacant (suc _) = false
+
+abbrev pub Has : ℕ → List ℕ → Type 0
+Has _ [] = ⊥
+Has x (cell ∷ rest) = (cell ≡ x) ⊎ Has x rest
+
+abbrev pub filled : List ℕ → ℕ
+filled [] = 0
+filled (cell ∷ rest) = cond (vacant cell) (filled rest) (suc (filled rest))
+
+abbrev pub ring : (at : ℕ) → List ℕ → List ℕ
+ring at cells = drop at cells ++ take at cells
+
+abbrev pub path : List ℕ → List ℕ
+path [] = []
+path (cell ∷ rest) = cond (vacant cell) [] (cell ∷ path rest)
+
+abbrev pub home : (cell : ℕ) → List ℕ → ℕ
+home cell cells = tag_of cell % length cells
+
+abbrev pub free : (at : ℕ) → List ℕ → ℕ
+free at cells = (at + length (path (ring at cells))) % length cells
+
+abbrev pub placed : (cell : ℕ) → List ℕ → List ℕ
+placed cell cells = set cells (free (home cell cells) cells) cell
+
+abbrev pub refill : (old fresh : List ℕ) → List ℕ
+refill [] fresh = fresh
+refill (cell ∷ rest) fresh = cond (vacant cell) (refill rest fresh) (refill rest (placed cell fresh))
+
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+abbrev pub widened : List ℕ → List ℕ
+widened cells = refill cells (zeros (cond (ltb (length cells * 2) 8) 8 (length cells * 2)))
+
+abbrev pub Filed : List ℕ → Type 0
+Filed cells = (cell : ℕ) → Has cell cells → cell ≢ 0 → Has cell (path (ring (home cell cells) cells))
+
+pub record Numbered (cells : List ℕ) (used : ℕ) : Type 0 where
+  pub bounds : (cell : ℕ) → Has cell cells → cell ≢ 0 → (1 ≤ number_of cell) × (number_of cell ≤ used)
+  pub unique : (one other : ℕ)
+      → Has one cells → Has other cells → one ≢ 0 → other ≢ 0
+      → number_of one ≡ number_of other
+      → one ≡ other
+  pub present : (place : ℕ) → place < used → (cell : ℕ) × Has cell cells × (number_of cell ≡ place + 1)
+
+abbrev pub Power : ℕ → Type 0
+Power size = (size ≡ 0) ⊎ ((k : ℕ) × (size ≡ 2 ^ k))
+
+pub record Sound (cells : List ℕ) (used : ℕ) : Type 0 where
+  pub power : Power (length cells)
+  pub wide : length cells ≤ 2 ^ 34
+  pub room : 2 * used ≤ length cells
+  pub bounded : used < 2 ^ 32
+  pub count : filled cells ≡ used
+  pub filed : Filed cells
+  pub numbered : Numbered cells used
+
+abbrev pub tag_at : (place : ℕ) → List ℕ → ℕ
+tag_at _ [] = 0
+tag_at place (cell ∷ rest) = cond (eqb (number_of cell) (place + 1)) (tag_of cell) (tag_at place rest)
+
+abbrev pub tags_in : (count : ℕ) → List ℕ → List ℕ
+tags_in zero _ = []
+tags_in (suc n) cells = tags_in n cells ++ [ tag_at n cells ]
+
+abbrev pub tags : Places → List ℕ
+tags it = tags_in it.used it.cells
+
+pub record Ready (before now : Places) : Type 0 where
+  pub sound : Sound now.cells now.used
+  pub tags : tags now ≡ tags before
+  pub used : now.used ≡ before.used
+  pub keys : now.keys ≡ before.keys
+  pub room : 2 * (now.used + 1) ≤ length now.cells
+  pub few : now.used + 1 < 2 ^ 32
+
+abbrev pub tagged : (tag : ℕ) → List ℕ → List ℕ
+tagged _ [] = []
+tagged tag (cell ∷ rest) = cond (eqb (tag_of cell) tag) ((number_of cell - 1) ∷ tagged tag rest) (tagged tag rest)
+
+abbrev pub left : Places → (tag at : ℕ) → List ℕ
+left it tag at = cond (ltb at (length it.cells)) (tagged tag (path (ring at it.cells))) []
+
+abbrev pub folded : (left right : ℕ) → ℕ
+folded left right = bit_xor (left * right % 2 ^ 64) (left * right / 2 ^ 64)
+
+abbrev pub word : List ℕ → (at : ℕ) → ℕ
+word bytes at =
+    of_little_endian [
+      get_or bytes at 0, get_or bytes (at + 1) 0, get_or bytes (at + 2) 0, get_or bytes (at + 3) 0,
+      get_or bytes (at + 4) 0, get_or bytes (at + 5) 0, get_or bytes (at + 6) 0, get_or bytes (at + 7) 0
+    ]
+
+abbrev pub two_words : Keyed → (state left right : ℕ) → ℕ
+two_words keys state left right = folded (bit_xor left state) (bit_xor right keys.key)
+
+abbrev pub finished : Keyed → (state : ℕ) → ℕ
+finished keys state = folded state keys.key / 2 ^ 32
+
+abbrev pub after_key : Keyed → (state : ℕ) → List ℕ → ℕ
+after_key keys state key =
+    two_words keys (two_words keys state (get_or key 0 0) (get_or key 1 0)) (get_or key 2 0) (get_or key 3 0)
+
+abbrev pub after_address : Keyed → List ℕ → ℕ
+after_address keys address =
+    folded (bit_xor (word address 12) (two_words keys keys.state (word address 0) (word address 8))) keys.key
+
+abbrev pub key_tag : Keyed → List ℕ → ℕ
+key_tag keys key = finished keys (after_key keys keys.state key)
+
+abbrev pub address_tag : Keyed → List ℕ → ℕ
+address_tag keys address = finished keys (after_address keys address)
+
+abbrev pub both_tag : Keyed → (address key : List ℕ) → ℕ
+both_tag keys address key = finished keys (after_key keys (after_address keys address) key)

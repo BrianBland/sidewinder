@@ -1,0 +1,250 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.keyed.crate.needs use
+    places-impl-Places-clear-invariant_of-self-goal, places-impl-Places-clear-loop-at-preserved-goal,
+    places-impl-Places-first-returns-clause-complete-goal, places-impl-Places-next-loop-at-preserved-goal,
+    places-impl-Places-next-loop-at-smaller-goal, places-impl-Places-next-returns-then-cell-eq0-clause-goes_on-goal,
+    places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on-goal,
+    places-impl-Places-next-returns-then-shr-truncating_cast-clause-right-goal,
+    places-impl-Places-push-invariant_of-self-goal, places-impl-Places-push-prove-goal,
+    places-impl-Places-push-put-requires-goal, places-impl-Places-push-returns-clause-tags-goal,
+    places-impl-Places-widen-invariant_of-self-goal, places-impl-Places-widen-loop-at-init-goal,
+    places-impl-Places-widen-loop-at-preserved-goal, places-impl-Places-widen-put-requires-goal,
+    places-put-loop-cells-init-goal, places-put-loop-cells-preserved-goal, places-put-loop-cells-smaller-goal,
+    places-put-returns-goal
+from Rattle.keyed.specs use
+    Has, Power, Sound, entry, free, home, left, number_of, path, placed, ring, tag_of, tags, tags_in, zeros
+from Rattle.keyed.specs.Lemmas.Filing use length_set
+from Rattle.keyed.specs.Lemmas.Finding use complete, rightful, sound_push, sound_widened, tags_length
+from Rattle.keyed.specs.Lemmas.Ring use at_bound
+from Rattle.keyed.specs.Lemmas.Walking use
+    Refilling, cell_is, cleared, clearing, emptied, fewer, free_here, free_next, got, has_room, left_end, left_step,
+    masked, numbered_at, ready_same, ready_wide, refilling_cell, refilling_done, refilling_start, refilling_zero,
+    refilling_zero_in, roomy, zeros_replicate
+from RattleGenerated.Prelude use
+    Some, ℕ, [], bit_and, cond, drop, eqb, false, inl, inr, length, true, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≢◌
+from RattleLanguage.Target use address_space
+from native.List use get_elem?, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, tags_length, got)
+
+pub places-put-loop-cells-init {𝓁} : places-put-loop-cells-init-goal {𝓁}
+places-put-loop-cells-init known =
+    let size : 0 < length known.args.cells.old = roomy known.args.cells.old known.requires.0 in
+    let high : known.args.cell / 2 ^ 32 % address_space known.target ≡ tag_of known.args.cell
+          = mod-eq_of_lt (grind only (known.target-width, known.ranges.cell)) in
+    let at : known.at.result ≡ home known.args.cell known.args.cells.old
+          = known.at.is
+            ∙ ap (λ t. bit_and t known.mask.result) high
+            ∙ ap (bit_and (tag_of known.args.cell)) (known.mask.is ∙ ap (λ n. n - 1) known.len.ensures.value)
+            ∙ masked (tag_of known.args.cell) (length known.args.cells.old) known.requires.1 size in
+    (grind only (at, size), grind only (known.mask.is, known.len.ensures.value), ap (λ a. free a known.args.cells.old) at)
+
+pub places-put-loop-cells-preserved {𝓁} : places-put-loop-cells-preserved-goal {𝓁}
+places-put-loop-cells-preserved known =
+    let cells = known.args.cells.old in
+    let size : 0 < length cells = roomy cells known.requires.0 in
+    let found : get_elem? cells known.loop-cells.at ≡ Some known.element-value.value = grind in
+    let at : bit_and (known.loop-cells.at + 1) known.mask.result ≡ (known.loop-cells.at + 1) % length cells
+          = ap (bit_and (known.loop-cells.at + 1)) (known.loop-cells.invariant.1) ∙ masked _ (length cells) known.requires.1 size in
+    (grind only (at, size), known.loop-cells.invariant.1,
+      ap (λ a. free a cells) at
+        ∙ free_next known.loop-cells.at known.element-value.value cells found known.loop-cells-test.is known.requires.0
+        ∙ known.loop-cells.invariant.2)
+
+pub places-put-loop-cells-smaller {𝓁} : places-put-loop-cells-smaller-goal {𝓁}
+places-put-loop-cells-smaller known =
+    let cells = known.args.cells.old in
+    let size : 0 < length cells = roomy cells known.requires.0 in
+    let found : get_elem? cells known.loop-cells.at ≡ Some known.element-value.value = grind in
+    let at : bit_and (known.loop-cells.at + 1) known.mask.result ≡ (known.loop-cells.at + 1) % length cells
+          = ap (bit_and (known.loop-cells.at + 1)) (known.loop-cells.invariant.1) ∙ masked _ (length cells) known.requires.1 size in
+    omega only (ap (λ a. length (path (ring a cells))) at,
+      fewer known.loop-cells.at known.element-value.value cells found known.loop-cells-test.is known.requires.0)
+
+pub places-put-returns {𝓁} : places-put-returns-goal {𝓁}
+places-put-returns known =
+    let cells = known.args.cells.old in
+    let found : get_elem? cells known.loop-cells.at ≡ Some 0 = grind in
+    let at : known.loop-cells.at ≡ free (home known.args.cell cells) cells
+          = sym (free_here known.loop-cells.at cells found) ∙ known.loop-cells.invariant.2 in
+    subst (λ a. known.args.cells.new ≡ set cells a known.args.cell) at (grind)
+
+pub places-impl-Places-first-returns-clause-complete {𝓁} : places-impl-Places-first-returns-clause-complete-goal {𝓁}
+places-impl-Places-first-returns-clause-complete known place found =
+    let it = known.args.self.now in
+    let sound : Sound it.cells it.used = known.ranges.self-invariant.sound in
+    let some : 0 < length it.cells = omega only (at_bound (tags it) place _ found, tags_length it.used it.cells, sound.room) in
+    let low : known.wrapping_sub.result ≡ length it.cells - 1
+          = grind only (some, known.wrapping_sub.ensures.exact, known.len.ensures.value) in
+    subst (λ a. Has place (left it known.args.tag a))
+      (sym (ap (bit_and known.args.tag) low ∙ masked known.args.tag (length it.cells) sound.power some))
+      (complete it known.args.tag place sound found)
+
+pub places-impl-Places-next-returns-then-cell-eq0-clause-goes_on {𝓁} : places-impl-Places-next-returns-then-cell-eq0-clause-goes_on-goal {𝓁}
+places-impl-Places-next-returns-then-cell-eq0-clause-goes_on known =
+    let it = known.args.self.now in
+    let found : get_elem? it.cells known.loop-at.at ≡ Some 0 = grind in
+    sym known.loop-at.invariant ∙ left_end it known.args.tag known.loop-at.at found
+
+next_at : (size at low : ℕ) → Power size → low ≡ size → 0 < size → bit_and (at + 1) (low - 1) ≡ (at + 1) % size
+next_at size at low power same some = ap (λ n. bit_and (at + 1) (n - 1)) same ∙ masked (at + 1) size power some
+
+pub places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on {𝓁}
+    : places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on-goal {𝓁}
+places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on known =
+    let it = known.args.self.now in
+    let tag = known.args.tag in
+    let cell = known.element-value.value in
+    let sound : Sound it.cells it.used = known.ranges.self-invariant.sound in
+    let found : get_elem? it.cells known.loop-at.at ≡ Some cell = grind in
+    let moved : known.args.at.new ≡ (known.loop-at.at + 1) % length it.cells
+          = known.end-at
+            ∙ next_at (length it.cells) known.loop-at.at known.len-2.result sound.power known.len-2.ensures.value
+              (omega only (at_bound it.cells _ _ found)) in
+    let some = numbered_at it known.loop-at.at cell sound found known.if-cell-eq0.is in
+    let place : number_of cell - 1 ≡ known.wrapping_sub.result = sym (grind only (some, known.wrapping_sub.ensures.exact)) in
+    sym known.loop-at.invariant
+      ∙ left_step it tag known.loop-at.at cell sound found known.if-cell-eq0.is
+      ∙ ap
+        (λ hit.
+          cond hit ((number_of cell - 1) ∷ left it tag ((known.loop-at.at + 1) % length it.cells))
+            (left it tag ((known.loop-at.at + 1) % length it.cells)))
+        (hits (tag_of cell) tag known.if-shr-truncating_cast.is)
+      ∙ ap (λ p. p ∷ left it tag ((known.loop-at.at + 1) % length it.cells)) place
+      ∙ ap (λ a. known.wrapping_sub.result ∷ left it tag a) (sym moved)
+  where
+    hits : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+    hits a b same = grind
+
+pub places-impl-Places-next-returns-then-shr-truncating_cast-clause-right {𝓁}
+    : places-impl-Places-next-returns-then-shr-truncating_cast-clause-right-goal {𝓁}
+places-impl-Places-next-returns-then-shr-truncating_cast-clause-right known place same =
+    let it = known.args.self.now in
+    let tag = known.args.tag in
+    let sound : Sound it.cells it.used = known.ranges.self-invariant.sound in
+    let all = places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on known in
+    let is : known.wrapping_sub.result ≡ place = grind only same in
+    rightful it tag known.args.at.old place sound (subst (Has place) (sym all) (inl is))
+
+pub places-impl-Places-next-loop-at-preserved {𝓁} : places-impl-Places-next-loop-at-preserved-goal {𝓁}
+places-impl-Places-next-loop-at-preserved known =
+    let it = known.args.self.now in
+    let tag = known.args.tag in
+    let cell = known.element-value.value in
+    let sound : Sound it.cells it.used = known.ranges.self-invariant.sound in
+    let found : get_elem? it.cells known.loop-at.at ≡ Some cell = grind in
+    ap (left it tag)
+        (next_at (length it.cells) known.loop-at.at known.len-2.result sound.power known.len-2.ensures.value
+          (omega only (at_bound it.cells _ _ found)))
+      ∙ sym (left_step it tag known.loop-at.at cell sound found known.if-cell-eq0.is
+        ∙ ap
+          (λ hit.
+            cond hit ((number_of cell - 1) ∷ left it tag ((known.loop-at.at + 1) % length it.cells))
+              (left it tag ((known.loop-at.at + 1) % length it.cells)))
+          (misses (tag_of cell) tag known.if-shr-truncating_cast.is))
+      ∙ known.loop-at.invariant
+  where
+    misses : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+    misses a b differs = grind
+
+pub places-impl-Places-next-loop-at-smaller {𝓁} : places-impl-Places-next-loop-at-smaller-goal {𝓁}
+places-impl-Places-next-loop-at-smaller known =
+    let it = known.args.self.now in
+    let cell = known.element-value.value in
+    let sound : Sound it.cells it.used = known.ranges.self-invariant.sound in
+    let found : get_elem? it.cells known.loop-at.at ≡ Some cell = grind in
+    let size : 0 < length it.cells = omega only (at_bound it.cells _ _ found) in
+    omega only (
+      ap (λ a. length (path (ring a it.cells)))
+        (next_at (length it.cells) known.loop-at.at known.len-2.result sound.power known.len-2.ensures.value size),
+      fewer known.loop-at.at cell it.cells found known.if-cell-eq0.is (has_room it.cells it.used sound size))
+
+
+pub places-impl-Places-push-prove {𝓁} : places-impl-Places-push-prove-goal {𝓁}
+places-impl-Places-push-prove known =
+    let old = known.args.self.old in
+    let few : old.used + 1 < 2 ^ 32 = grind only known.assert!if-add-shl.is in
+    elim known.if-mul-len.branch [
+      inl way ↦
+        ready_wide old known.if-mul-len.self known.ranges.self-invariant.sound (ap (λ p. p.cells) way.self-is ∙ way.widen.ensures.cells)
+          (ap (λ p. p.used) way.self-is ∙ way.widen.ensures.used) (ap (λ p. p.keys) way.self-is ∙ way.widen.ensures.keys)
+          (omega only (way.if-mul-len.is, known.len.ensures.value)) few
+      | inr way ↦
+        ready_same old known.if-mul-len.self known.ranges.self-invariant.sound way.self-is
+          (omega only (way.if-mul-len.is, known.len.ensures.value)) few
+    ]
+
+pub places-impl-Places-push-put-requires {𝓁} : places-impl-Places-push-put-requires-goal {𝓁}
+places-impl-Places-push-put-requires known =
+    let ready = known.prove in
+    (has_room known.if-mul-len.self.cells known.if-mul-len.self.used ready.sound (omega only ready.room), ready.sound.power)
+
+pub places-impl-Places-push-invariant_of-self {𝓁} : places-impl-Places-push-invariant_of-self-goal {𝓁}
+places-impl-Places-push-invariant_of-self known =
+    let ready = known.prove in
+    let now = known.if-mul-len.self in
+    let made : known.borrow-put.new ≡ placed (entry known.args.tag now.used) now.cells
+          = known.put.ensures.value ∙ ap (λ c. placed c now.cells) (cell_is known.args.tag now.used known.ranges.tag ready.few) in
+    record { sound = subst (λ c. Sound c (now.used + 1)) (sym made) (sound_push now.cells now.used known.args.tag ready.sound ready.room ready.few).0 }
+
+pub places-impl-Places-push-returns-clause-tags {𝓁} : places-impl-Places-push-returns-clause-tags-goal {𝓁}
+places-impl-Places-push-returns-clause-tags known =
+    let ready = known.prove in
+    let now = known.if-mul-len.self in
+    let made : known.borrow-put.new ≡ placed (entry known.args.tag now.used) now.cells
+          = known.put.ensures.value ∙ ap (λ c. placed c now.cells) (cell_is known.args.tag now.used known.ranges.tag ready.few) in
+    ap (λ p. tags p) known.end-self
+      ∙ ap (tags_in (now.used + 1)) made
+      ∙ (sound_push now.cells now.used known.args.tag ready.sound ready.room ready.few).1
+      ∙ ap (λ front. front ++ [ known.args.tag ]) ready.tags
+
+pub places-impl-Places-widen-loop-at-init {𝓁} : places-impl-Places-widen-loop-at-init-goal {𝓁}
+places-impl-Places-widen-loop-at-init known =
+    refilling_start known.args.self.old.cells _ known.args.self.old.used known.if-mul-lt8.room known.ranges.self-invariant.sound (grind) (grind (zeros_replicate))
+
+pub places-impl-Places-widen-put-requires {𝓁} : places-impl-Places-widen-put-requires-goal {𝓁}
+places-impl-Places-widen-put-requires known =
+    (refilling_zero_in known.args.self.old.cells known.loop-at.fresh known.loop-at.at known.loop-at.invariant, known.loop-at.invariant.power)
+
+pub places-impl-Places-widen-loop-at-preserved {𝓁} : places-impl-Places-widen-loop-at-preserved-goal {𝓁}
+places-impl-Places-widen-loop-at-preserved known =
+    let cells = known.args.self.old.cells in
+    let at = known.loop-at.at in
+    let found : get_elem? cells at ≡ Some known.element-value.value = grind in
+    subst (Refilling cells known.if-cell-ne0.fresh) (sym known.at.is)
+      (elim known.if-cell-ne0.branch [
+        inl way ↦
+          subst (λ f. Refilling cells f (at + 1)) (sym (way.fresh-is ∙ way.put.ensures.value))
+            (refilling_cell cells known.loop-at.fresh at known.element-value.value found way.if-cell-ne0.is known.loop-at.invariant)
+        | inr way ↦
+          subst (λ f. Refilling cells f (at + 1)) (sym way.fresh-is)
+            (refilling_zero cells known.loop-at.fresh at (found ∙ ap Some way.if-cell-ne0.is) known.loop-at.invariant)
+      ])
+
+pub places-impl-Places-widen-invariant_of-self {𝓁} : places-impl-Places-widen-invariant_of-self-goal {𝓁}
+places-impl-Places-widen-invariant_of-self known =
+    let old = known.args.self.old in
+    let made = refilling_done old.cells known.loop-at.fresh known.loop-at.at (omega only (known.loop-at-test.is, known.len-2.ensures.value)) known.loop-at.invariant in
+    record { sound = subst (λ c. Sound c old.used) (sym made) (sound_widened old.cells old.used known.ranges.self-invariant.sound known.requires).0 }
+
+pub places-impl-Places-clear-loop-at-preserved {𝓁} : places-impl-Places-clear-loop-at-preserved-goal {𝓁}
+places-impl-Places-clear-loop-at-preserved known =
+    let old = known.args.self.old.cells in
+    let cells = known.loop-at.self-cells in
+    let at = known.loop-at.at in
+    let made : known.borrow-deref_mut.new ≡ set cells at 0 = grind in
+    (made
+      ∙ clearing old cells at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len.ensures.value, known.loop-at.invariant.1))
+      ∙ ap (λ n. zeros n ++ drop n old) (sym known.at.is), ap length made ∙ length_set cells at 0 ∙ known.loop-at.invariant.1)
+
+pub places-impl-Places-clear-invariant_of-self {𝓁} : places-impl-Places-clear-invariant_of-self-goal {𝓁}
+places-impl-Places-clear-invariant_of-self known =
+    let old = known.args.self.old in
+    let made = cleared old.cells known.loop-at.self-cells known.loop-at.at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len.ensures.value)) known.loop-at.invariant.1 in
+    record { sound = emptied old.cells known.loop-at.self-cells old.used known.ranges.self-invariant.sound made }

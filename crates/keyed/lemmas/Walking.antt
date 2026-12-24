@@ -1,0 +1,283 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keyed.specs use
+    Has, Power, Ready, Sound, entry, filled, free, left, number_of, path, placed, refill, ring, tag_of, tagged, tags,
+    tags_in, widened, zeros
+from Rattle.keyed.specs.Lemmas.Filing use placed_filled, placed_length, zeros_filled, zeros_length
+from Rattle.keyed.specs.Lemmas.Finding use path_next, path_none, sound_nothing, sound_widened
+from Rattle.keyed.specs.Lemmas.Ring use at_bound, drop_all, drop_at, has_zero
+from Rattle.keyed.types use places-Places as Places
+from RattleGenerated.Prelude use
+    Bool, List, Some, ℕ, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, length, ltb, refl, true, ◌%◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or, two-pow-pos
+from native.List use get_elem?, get_or, length-append, replicate, set
+from native.Nat use mod-add-mod
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub masked : (n size : ℕ) → Power size → 0 < size → bit_and n (size - 1) ≡ n % size
+masked _ _ (inl none) some = absurd (omega only (none, some))
+masked n size (inr (k, is)) _ = ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one k n ∙ sym (ap (λ s. n % s) is)
+
+pub masked_low : (n : ℕ) → n < 2 ^ 32 → bit_and n (2 ^ 64 - 1) ≡ n
+masked_low n small = bit_and-two-pow-sub-one 64 n ∙ grind
+
+pub has_room : (cells : List ℕ) (used : ℕ) → Sound cells used → 0 < length cells → Has 0 cells
+has_room cells used it some = has_zero cells (omega only (it.count, it.room, some))
+
+pub roomy : (cells : List ℕ) → Has 0 cells → 0 < length cells
+roomy [] found = absurd found
+roomy (_ ∷ _) _ = omega
+
+pub steps_left : (cells : List ℕ) (at : ℕ) → ℕ
+steps_left cells at = length (path (ring at cells))
+
+pub fewer : (at cell : ℕ) (cells : List ℕ)
+    → get_elem? cells at ≡ Some cell
+    → cell ≢ 0
+    → Has 0 cells
+    → length (path (ring at cells)) ≡ suc (length (path (ring ((at + 1) % length cells) cells)))
+fewer at cell cells found is_real zero_in = ap length (path_next at cell cells found is_real zero_in)
+
+pub free_next : (at cell : ℕ) (cells : List ℕ)
+    → get_elem? cells at ≡ Some cell
+    → cell ≢ 0
+    → Has 0 cells
+    → free ((at + 1) % length cells) cells ≡ free at cells
+free_next at cell cells found is_real zero_in =
+    turns at (length (path (ring ((at + 1) % length cells) cells))) (length cells) (roomy cells zero_in)
+      ∙ ap (λ n. (at + n) % length cells) (sym (fewer at cell cells found is_real zero_in))
+  where
+    turns : (a n size : ℕ) → 0 < size → ((a + 1) % size + n) % size ≡ (a + suc n) % size
+    turns a n size _ = mod-add-mod (a + 1) size n ∙ ap (λ x. x % size) (moved a n)
+      where
+        moved : (a n : ℕ) → a + 1 + n ≡ a + suc n
+        moved a n = omega
+
+pub free_here : (at : ℕ) (cells : List ℕ) → get_elem? cells at ≡ Some 0 → free at cells ≡ at
+free_here at cells found =
+    ap (λ rest. (at + length rest) % length cells) (path_none at cells found) ∙ small at (length cells) (at_bound cells at 0 found)
+  where
+    small : (a b : ℕ) → a < b → (a + 0) % b ≡ a
+    small a b below = grind
+
+inside : (at size : ℕ) (rest : List ℕ) → at < size → cond (ltb at size) rest [] ≡ rest
+inside at size rest below = grind
+
+pub left_end : (it : Places) (tag at : ℕ) → get_elem? it.cells at ≡ Some 0 → left it tag at ≡ []
+left_end it tag at found =
+    inside at (length it.cells) _ (at_bound it.cells at 0 found) ∙ ap (tagged tag) (path_none at it.cells found)
+
+pub left_beyond : (it : Places) (tag at : ℕ) → length it.cells ≤ at → left it tag at ≡ []
+left_beyond it tag at beyond = outside at (length it.cells) _ beyond
+  where
+    outside : (at size : ℕ) (rest : List ℕ) → size ≤ at → cond (ltb at size) rest [] ≡ []
+    outside at size rest past = grind
+
+pub left_step : (it : Places) (tag at cell : ℕ)
+    → Sound it.cells it.used
+    → get_elem? it.cells at ≡ Some cell
+    → cell ≢ 0
+    → left it tag at
+      ≡ cond (eqb (tag_of cell) tag) ((number_of cell - 1) ∷ left it tag ((at + 1) % length it.cells))
+        (left it tag ((at + 1) % length it.cells))
+left_step it tag at cell sound found is_real =
+    inside at (length it.cells) _ below
+      ∙ ap (tagged tag) (path_next at cell it.cells found is_real (has_room it.cells it.used sound (omega only below)))
+      ∙ ap (λ rest. cond (eqb (tag_of cell) tag) ((number_of cell - 1) ∷ rest) rest)
+        (sym (inside ((at + 1) % length it.cells) (length it.cells) _ (wraps (at + 1) (length it.cells) (omega only below))))
+  where
+    below : at < length it.cells
+    below = at_bound it.cells at cell found
+    wraps : (a b : ℕ) → 0 < b → a % b < b
+    wraps a b some = grind
+
+pub has_at : (cells : List ℕ) (at cell : ℕ) → get_elem? cells at ≡ Some cell → Has cell cells
+has_at [] _ _ found = absurd (grind only found)
+has_at (_ ∷ _) zero _ found = inl (grind only found)
+has_at (_ ∷ rest) (suc at) cell found = inr (has_at rest at cell found)
+
+pub numbered_at : (it : Places) (at cell : ℕ)
+    → Sound it.cells it.used
+    → get_elem? it.cells at ≡ Some cell
+    → cell ≢ 0
+    → 1 ≤ number_of cell
+numbered_at it at cell sound found is_real = (sound.numbered.bounds cell (has_at it.cells at cell found) is_real).0
+
+pub record Refilling (cells fresh : List ℕ) (at : ℕ) : Type 0 where
+  pub same : refill (drop at cells) fresh ≡ widened cells
+  pub room : filled fresh + filled (drop at cells) < length fresh
+  pub power : Power (length fresh)
+
+pub refilling_zero : (cells fresh : List ℕ) (at : ℕ)
+    → get_elem? cells at ≡ Some 0
+    → Refilling cells fresh at
+    → Refilling cells fresh (at + 1)
+refilling_zero cells fresh at found it =
+    subst (Refilling cells fresh) one_more
+      record {
+        same = ap (λ rest. refill rest fresh) (sym (drop_at at 0 cells found)) ∙ it.same;
+        room = omega only (it.room, ap filled (drop_at at 0 cells found));
+        power = it.power
+      }
+  where
+    one_more : suc at ≡ at + 1
+    one_more = omega
+
+pub refilling_cell : (cells fresh : List ℕ) (at cell : ℕ)
+    → get_elem? cells at ≡ Some cell
+    → cell ≢ 0
+    → Refilling cells fresh at
+    → Refilling cells (placed cell fresh) (at + 1)
+refilling_cell _ _ _ zero _ is_real _ = absurd (is_real refl)
+refilling_cell cells fresh at (suc n) found is_real it =
+    subst (Refilling cells (placed (suc n) fresh)) one_more
+      record {
+        same = ap (λ rest. refill rest fresh) (sym opened) ∙ it.same;
+        room = omega only (it.room, ap filled opened, size, placed_filled (suc n) fresh is_real zero_in);
+        power = elim it.power [ inl none ↦ inl (size ∙ none) | inr two ↦ inr (two.0, size ∙ two.1) ]
+      }
+  where
+    one_more : suc at ≡ at + 1
+    one_more = omega
+    opened : drop at cells ≡ suc n ∷ drop (suc at) cells
+    opened = drop_at at (suc n) cells found
+    zero_in : Has 0 fresh
+    zero_in = has_zero fresh (omega only it.room)
+    size : length (placed (suc n) fresh) ≡ length fresh
+    size = placed_length (suc n) fresh is_real zero_in
+
+pub refilling_zero_in : (cells fresh : List ℕ) (at : ℕ) → Refilling cells fresh at → Has 0 fresh
+refilling_zero_in cells fresh at it = has_zero fresh (omega only it.room)
+
+pub refilling_done : (cells fresh : List ℕ) (at : ℕ) → length cells ≤ at → Refilling cells fresh at → fresh ≡ widened cells
+refilling_done cells fresh at past it = sym (ap (λ rest. refill rest fresh) (drop_all at cells past)) ∙ it.same
+
+pub refilling_start : (cells fresh : List ℕ) (used n : ℕ)
+    → Sound cells used
+    → n ≡ cond (ltb (length cells * 2) 8) 8 (length cells * 2)
+    → fresh ≡ zeros n
+    → Refilling cells fresh 0
+refilling_start cells fresh used n it is made =
+    subst (λ f. Refilling cells f 0) (sym made)
+      record {
+        same = ap (λ m. refill cells (zeros m)) is;
+        room = omega only (zeros_filled n, zeros_length n, it.count, it.room, sizes (length cells) n is);
+        power = subst Power (sym (zeros_length n ∙ is)) (powered it.power (ltb (length cells * 2) 8) refl)
+      }
+  where
+    sizes : (size n : ℕ) → n ≡ cond (ltb (size * 2) 8) 8 (size * 2) → (8 ≤ n) × (size * 2 ≤ n)
+    sizes size n is = grind
+    powered : Power (length cells) → (few : Bool) → ltb (length cells * 2) 8 ≡ few → Power (cond few 8 (length cells * 2))
+    powered _ true _ = inr (3, refl)
+    powered (inl none) false e = absurd (grind only (none, e))
+    powered (inr (k, two)) false _ = inr (suc k, grind)
+
+pub got : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → get_or xs i 0 ≡ x
+got [] _ _ found = absurd (grind only found)
+got (_ ∷ _) zero _ found = grind only found
+got (_ ∷ rest) (suc i) x found = got rest i x found
+
+pub cell_is : (tag used : ℕ) → tag < 2 ^ 32 → used + 1 < 2 ^ 32
+    → bit_or (tag * 2 ^ 32 % 2 ^ 64) (used + 1) ≡ entry tag used
+cell_is tag used small few = ap (λ high. bit_or high (used + 1)) (fits tag small) ∙ mul-two-pow-bit_or 32 tag (used + 1) few
+  where
+    fits : (t : ℕ) → t < 2 ^ 32 → t * 2 ^ 32 % 2 ^ 64 ≡ t * 2 ^ 32
+    fits t below = grind
+
+pub first_place : (tag size low : ℕ) → tag < 2 ^ 32 → Power size
+    → (size ≡ 0 → low ≡ 2 ^ 64 - 1)
+    → (0 < size → low ≡ size - 1)
+    → bit_and tag low ≡ tag % size
+first_place tag size low small (inl none) empty _ =
+    ap (bit_and tag) (empty none) ∙ masked_low tag small ∙ sym (ap (λ s. tag % s) none ∙ by_zero tag)
+  where
+    by_zero : (n : ℕ) → n % 0 ≡ n
+    by_zero n = grind
+first_place tag size low _ (inr power) _ full =
+    ap (bit_and tag) (full (some size power)) ∙ masked tag size (inr power) (some size power)
+  where
+    some : (size : ℕ) → (k : ℕ) × (size ≡ 2 ^ k) → 0 < size
+    some size (k, is) = subst (λ n. 0 < n) (sym is) (two-pow-pos k)
+
+pub zeros_more : (n : ℕ) → zeros n ++ [ 0 ] ≡ zeros (n + 1)
+zeros_more n = snoc n ∙ ap zeros (one n)
+  where
+    one : (n : ℕ) → suc n ≡ n + 1
+    one n = omega
+    snoc : (n : ℕ) → zeros n ++ [ 0 ] ≡ zeros (suc n)
+    snoc zero = refl
+    snoc (suc n) = ap (λ rest. 0 ∷ rest) (snoc n)
+
+pub clearing : (old cells : List ℕ) (at : ℕ)
+    → cells ≡ zeros at ++ drop at old
+    → at < length old
+    → set cells at 0 ≡ zeros (at + 1) ++ drop (at + 1) old
+clearing old cells at is below = ap (λ c. set c at 0) is ∙ go old at below ∙ ap (λ n. zeros n ++ drop n old) (one at)
+  where
+    one : (n : ℕ) → suc n ≡ n + 1
+    one n = omega
+    go : (old : List ℕ) (at : ℕ) → at < length old → set (zeros at ++ drop at old) at 0 ≡ zeros (suc at) ++ drop (suc at) old
+    go [] _ below = absurd (omega only below)
+    go (_ ∷ _) zero _ = refl
+    go (_ ∷ rest) (suc at) below = ap (λ rest. 0 ∷ rest) (go rest at (omega only below))
+
+pub cleared : (old cells : List ℕ) (at : ℕ) → cells ≡ zeros at ++ drop at old → length cells ≤ at → length cells ≡ length old → cells ≡ zeros (length old)
+cleared old cells at is past size = is ∙ ap (λ rest. zeros at ++ rest) (drop_all at old (omega only (past, size))) ∙ append-nil (zeros at) ∙ ap zeros same
+  where
+    longer : length (zeros at ++ drop at old) ≡ at + length (drop at old)
+    longer = length-append (zeros at) (drop at old) ∙ ap (λ n. n + length (drop at old)) (zeros_length at)
+    same : at ≡ length old
+    same = omega only (ap length is, longer, past, size)
+
+pub ready_wide : (old now : Places)
+    → Sound old.cells old.used
+    → now.cells ≡ widened old.cells
+    → now.used ≡ old.used
+    → now.keys ≡ old.keys
+    → length old.cells < 2 * (old.used + 1)
+    → old.used + 1 < 2 ^ 32
+    → Ready old now
+ready_wide old now sound cells used keys narrow few =
+    let wide = sound_widened old.cells old.used sound (omega only (narrow, few)) in
+    record {
+      sound = subst (Sound now.cells) (sym used) (subst (λ c. Sound c old.used) (sym cells) wide.0);
+      tags = ap (λ n. tags_in n now.cells) used ∙ ap (tags_in old.used) cells ∙ wide.1;
+      used = used;
+      keys = keys;
+      room = omega only (used, ap length cells, wide.2, wide.3, sound.room, bigger);
+      few = omega only (used, few)
+    }
+  where
+    bigger : 2 * (old.used + 1) ≤ length (widened old.cells)
+    bigger = more sound.power (sound_widened old.cells old.used sound (omega only (narrow, few)))
+      where
+        more : Power (length old.cells) → Sound (widened old.cells) old.used
+            × (tags_in old.used (widened old.cells) ≡ tags_in old.used old.cells)
+            × (length old.cells * 2 ≤ length (widened old.cells))
+            × (8 ≤ length (widened old.cells))
+            → 2 * (old.used + 1) ≤ length (widened old.cells)
+        more (inl none) it = omega only (none, it.3, sound.room)
+        more (inr (zero, is)) it = omega only (is, it.3, sound.room)
+        more (inr (suc k, is)) it = omega only (is, it.2, it.3, sound.room, two-pow-pos k)
+
+pub ready_same : (old now : Places)
+    → Sound old.cells old.used
+    → now ≡ old
+    → 2 * (old.used + 1) ≤ length old.cells
+    → old.used + 1 < 2 ^ 32
+    → Ready old now
+ready_same old now sound same room few =
+    subst (Ready old) (sym same)
+      record { sound = sound; tags = refl; used = refl; keys = refl; room = room; few = few }
+
+pub emptied : (old cells : List ℕ) (used : ℕ)
+    → Sound old used
+    → cells ≡ zeros (length old)
+    → Sound cells 0
+emptied old cells used sound is = subst (λ c. Sound c 0) (sym is) (sound_nothing (length old) sound.power sound.wide)
+
+pub zeros_replicate : (n : ℕ) → replicate n 0 ≡ zeros n
+unfolding replicate
+zeros_replicate zero = refl
+zeros_replicate (suc n) = ap (λ rest. 0 ∷ rest) (zeros_replicate n)

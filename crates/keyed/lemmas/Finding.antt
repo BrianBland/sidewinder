@@ -1,0 +1,338 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keyed.specs use
+    Has, Power, Sound, entry, left, number_of, path, placed, refill, ring, tag_at, tag_of, tagged, tags, tags_in,
+    widened, zeros
+from Rattle.keyed.specs.Lemmas.Filing use
+    Refilled, home_below, placed_either, placed_filed, placed_filled, placed_length, placed_new, placed_old, refilled,
+    zeros_filled, zeros_length, zeros_only
+from Rattle.keyed.specs.Lemmas.Ring use
+    at_bound, from_ring, has_zero, in_path, into_ring, less_or, path_stops, ring_step
+from Rattle.keyed.types use places-Places as Places
+from RattleGenerated.Prelude use
+    Bool, List, Some, ℕ, [], cond, eqb, false, inl, inr, length, ltb, refl, true, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub entry_tag : (tag place : ℕ) → place + 1 < 2 ^ 32 → tag_of (entry tag place) ≡ tag
+entry_tag tag place small = grind
+
+pub entry_number : (tag place : ℕ) → place + 1 < 2 ^ 32 → number_of (entry tag place) ≡ place + 1
+entry_number tag place small = grind
+
+pub entry_some : (tag place : ℕ) → entry tag place ≢ 0
+entry_some tag place none = absurd (omega only none)
+
+pub real : (cell : ℕ) → 1 ≤ number_of cell → cell ≢ 0
+real cell some none = absurd (grind only (some, none))
+
+abbrev pub Unique : List ℕ → Type 0
+Unique cells =
+    (one other : ℕ) → Has one cells → Has other cells → one ≢ 0 → other ≢ 0 → number_of one ≡ number_of other → one ≡ other
+
+pub tag_there : (place cell : ℕ) (cells : List ℕ)
+    → Unique cells
+    → Has cell cells
+    → number_of cell ≡ place + 1
+    → tag_at place cells ≡ tag_of cell
+tag_there _ _ [] _ found _ = absurd found
+tag_there place cell (first ∷ rest) unique found number = go (eqb (number_of first) (place + 1)) refl found λ there. tag_there place cell rest (λ a b x y. unique a b (inr x) (inr y)) there number
+  where
+    is_real : (x : ℕ) → number_of x ≡ place + 1 → x ≢ 0
+    is_real x same = real x (omega only same)
+    go : (hit : Bool) → eqb (number_of first) (place + 1) ≡ hit → Has cell (first ∷ rest)
+        → (Has cell rest → tag_at place rest ≡ tag_of cell)
+        → tag_at place (first ∷ rest) ≡ tag_of cell
+    go true e _ _ =
+        let here : number_of first ≡ place + 1 = grind only e in
+        ap (λ hit. cond hit (tag_of first) (tag_at place rest)) e
+          ∙ ap tag_of (unique first cell (inl refl) found (is_real first here) (is_real cell number) (here ∙ sym number))
+    go false e (inl same) _ = absurd (grind only (e, same, number))
+    go false e (inr there) deeper =
+        ap (λ hit. cond hit (tag_of first) (tag_at place rest)) e
+          ∙ deeper there
+
+pub tags_same : (count : ℕ) (one other : List ℕ)
+    → ((place : ℕ) → place < count → tag_at place one ≡ tag_at place other)
+    → tags_in count one ≡ tags_in count other
+tags_same zero _ _ _ = refl
+tags_same (suc n) one other same =
+    ap (λ front. front ++ [ tag_at n one ]) (tags_same n one other λ place below. same place (omega only below))
+      ∙ ap (λ last. tags_in n other ++ [ last ]) (same n (omega))
+
+pub tags_length : (count : ℕ) (cells : List ℕ) → length (tags_in count cells) ≡ count
+tags_length zero _ = refl
+tags_length (suc n) cells = snoc_length (tags_in n cells) (tag_at n cells) ∙ ap suc (tags_length n cells)
+  where
+    snoc_length : (xs : List ℕ) (x : ℕ) → length (xs ++ [ x ]) ≡ suc (length xs)
+    snoc_length [] _ = refl
+    snoc_length (_ ∷ xs) x = ap suc (snoc_length xs x)
+
+pub sound_push : (cells : List ℕ) (used tag : ℕ)
+    → Sound cells used
+    → 2 * (used + 1) ≤ length cells
+    → used + 1 < 2 ^ 32
+    → Sound (placed (entry tag used) cells) (used + 1)
+      × (tags_in (used + 1) (placed (entry tag used) cells) ≡ tags_in used cells ++ [ tag ])
+sound_push cells used tag it room small = (sound, tags_are)
+  where
+    c : ℕ
+    c = entry tag used
+    out : List ℕ
+    out = placed c cells
+    some : c ≢ 0
+    some = entry_some tag used
+    zero_in : Has 0 cells
+    zero_in = has_zero cells (omega only (it.count, room))
+    size : length out ≡ length cells
+    size = placed_length c cells some zero_in
+    either : (x : ℕ) → Has x out → (x ≡ c) ⊎ Has x cells
+    either = placed_either c cells some zero_in
+    number : number_of c ≡ used + 1
+    number = entry_number tag used small
+    unique : Unique out
+    unique one other a b x y same = go (either one a) (either other b)
+      where
+        clash : (old : ℕ) → Has old cells → old ≢ 0 → number_of old ≢ number_of c
+        clash old found is_real e = absurd (omega only ((it.numbered.bounds old found is_real).1, number, e))
+        go : (one ≡ c) ⊎ Has one cells → (other ≡ c) ⊎ Has other cells → one ≡ other
+        go (inl p) (inl q) = p ∙ sym q
+        go (inl p) (inr q) = absurd (clash other q y (sym same ∙ ap number_of p))
+        go (inr p) (inl q) = absurd (clash one p x (same ∙ ap number_of q))
+        go (inr p) (inr q) = it.numbered.unique one other p q x y same
+    kept : (x : ℕ) → x ≢ 0 → Has x cells → Has x out
+    kept = placed_old c cells some zero_in
+    sound : Sound out (used + 1)
+    sound = record {
+        power = elim it.power [ inl none ↦ inl (size ∙ none) | inr two ↦ inr (two.0, size ∙ two.1) ];
+        wide = omega only (size, it.wide);
+        room = omega only (size, room);
+        bounded = small;
+        count = omega only (placed_filled c cells some zero_in, it.count);
+        filed = placed_filed c cells some zero_in it.filed;
+        numbered = record {
+          bounds = λ x found is_real. elim (either x found) [
+            inl same ↦ omega only (ap number_of same, number)
+            | inr old ↦ omega only (it.numbered.bounds x old is_real)
+          ];
+          unique = unique;
+          present = λ place below. elim (less_or place used) [
+            inl old ↦
+              let there = it.numbered.present place old in
+              (there.0, kept there.0 (real there.0 (omega only there.2)) there.1, there.2)
+            | inr new ↦ (c, placed_new c cells some zero_in, omega only (number, new, below))
+          ]
+        }
+    }
+    same_tag : (place : ℕ) → place < used → tag_at place out ≡ tag_at place cells
+    same_tag place below =
+        let there = it.numbered.present place below in
+        tag_there place there.0 out unique (kept there.0 (real there.0 (omega only there.2)) there.1) there.2
+          ∙ sym (tag_there place there.0 cells it.numbered.unique there.1 there.2)
+    one_more : used + 1 ≡ suc used
+    one_more = omega
+    tags_are : tags_in (used + 1) out ≡ tags_in used cells ++ [ tag ]
+    tags_are =
+        ap (λ n. tags_in n out) one_more
+          ∙ ap (λ last. tags_in used out ++ [ last ])
+            (tag_there used c out unique (placed_new c cells some zero_in) number ∙ entry_tag tag used small)
+          ∙ ap (λ front. front ++ [ tag ]) (tags_same used out cells same_tag)
+
+pub sound_widened : (cells : List ℕ) (used : ℕ)
+    → Sound cells used
+    → length cells ≤ 2 ^ 33
+    → Sound (widened cells) used
+      × (tags_in used (widened cells) ≡ tags_in used cells)
+      × (length cells * 2 ≤ length (widened cells))
+      × (8 ≤ length (widened cells))
+sound_widened cells used it narrow = go (ltb (length cells * 2) 8) refl
+  where
+    from_zeros : (n : ℕ) → length cells * 2 ≤ n → 8 ≤ n → n ≤ 2 ^ 34 → ((k : ℕ) × (n ≡ 2 ^ k)) → widened cells ≡ refill cells (zeros n)
+        → Sound (widened cells) used
+          × (tags_in used (widened cells) ≡ tags_in used cells)
+          × (length cells * 2 ≤ length (widened cells))
+          × (8 ≤ length (widened cells))
+    from_zeros n double eight fits power is = subst Wanted (sym is) (sound, tags_same used out cells same_tag, omega only (size, double), omega only (size, eight))
+      where
+        Wanted : List ℕ → Type 0
+        Wanted made = Sound made used × (tags_in used made ≡ tags_in used cells) × (length cells * 2 ≤ length made) × (8 ≤ length made)
+        out : List ℕ
+        out = refill cells (zeros n)
+        then : Refilled cells (zeros n) out
+        then = refilled cells (zeros n) (omega only (zeros_filled n, zeros_length n, it.count, it.room, double, eight))
+          λ x found is_real. absurd (is_real (zeros_only n x found))
+        size : length out ≡ n
+        size = then.size ∙ zeros_length n
+        old : (x : ℕ) → Has x out → x ≢ 0 → Has x cells
+        old x found is_real = elim (then.only x found is_real) [ inl none ↦ absurd (is_real (zeros_only n x none)) | inr there ↦ there ]
+        kept : (x : ℕ) → x ≢ 0 → Has x cells → Has x out
+        kept x is_real found = then.kept x is_real (inr found)
+        unique : Unique out
+        unique one other a b x y = it.numbered.unique one other (old one a x) (old other b y) x y
+        sound : Sound out used
+        sound = record {
+            power = inr (power.0, size ∙ power.1);
+            wide = omega only (size, fits);
+            room = omega only (size, it.room, double);
+            bounded = it.bounded;
+            count = omega only (then.count, zeros_filled n, it.count);
+            filed = then.filed;
+            numbered = record {
+              bounds = λ x found is_real. it.numbered.bounds x (old x found is_real) is_real;
+              unique = unique;
+              present = λ place below.
+                let there = it.numbered.present place below in
+                (there.0, kept there.0 (real there.0 (omega only there.2)) there.1, there.2)
+            }
+        }
+        same_tag : (place : ℕ) → place < used → tag_at place out ≡ tag_at place cells
+        same_tag place below =
+            let there = it.numbered.present place below in
+            tag_there place there.0 out unique (kept there.0 (real there.0 (omega only there.2)) there.1) there.2
+              ∙ sym (tag_there place there.0 cells it.numbered.unique there.1 there.2)
+    doubled : Power (length cells) → 8 ≤ length cells * 2 → (k : ℕ) × (length cells * 2 ≡ 2 ^ k)
+    doubled (inl none) wide = absurd (omega only (none, wide))
+    doubled (inr (k, is)) _ = (suc k, grind)
+    go : (few : Bool) → ltb (length cells * 2) 8 ≡ few
+        → Sound (widened cells) used
+          × (tags_in used (widened cells) ≡ tags_in used cells)
+          × (length cells * 2 ≤ length (widened cells))
+          × (8 ≤ length (widened cells))
+    go true e = from_zeros 8 (grind only e) (omega) (omega) (3, refl) (ap (λ few. refill cells (zeros (cond few 8 (length cells * 2)))) e)
+    go false e =
+        from_zeros (length cells * 2) (omega) (grind only e) (omega only narrow) (doubled it.power (grind only e))
+          (ap (λ few. refill cells (zeros (cond few 8 (length cells * 2)))) e)
+
+pub sound_nothing : (n : ℕ) → Power n → n ≤ 2 ^ 34 → Sound (zeros n) 0
+sound_nothing n power fits = record {
+    power = elim power [ inl none ↦ inl (zeros_length n ∙ none) | inr two ↦ inr (two.0, zeros_length n ∙ two.1) ];
+    wide = omega only (zeros_length n, fits);
+    room = omega;
+    bounded = omega;
+    count = zeros_filled n;
+    filed = λ x found is_real. absurd (is_real (zeros_only n x found));
+    numbered = record {
+      bounds = λ x found is_real. absurd (is_real (zeros_only n x found));
+      unique = λ one _ found _ is_real _ _. absurd (is_real (zeros_only n one found));
+      present = λ _ below. absurd (omega only below)
+    }
+}
+
+pub path_next : (at cell : ℕ) (cells : List ℕ)
+    → get_elem? cells at ≡ Some cell
+    → cell ≢ 0
+    → Has 0 cells
+    → path (ring at cells) ≡ cell ∷ path (ring ((at + 1) % length cells) cells)
+path_next at zero _ _ is_real _ = absurd (is_real refl)
+path_next at (suc n) cells found is_real zero_in =
+    let step = ring_step at (suc n) cells found in
+    let there : Has 0 step.0 = not_first (subst (Has 0) step.1 (around at 0 cells zero_in)) in
+    ap path step.1
+      ∙ ap (λ rest. suc n ∷ rest)
+        (sym (path_stops step.0 [ suc n ] there) ∙ sym (ap path (ap (λ a. ring (a % length cells) cells) (omega) ∙ step.2)))
+  where
+    around : (at x : ℕ) (cells : List ℕ) → Has x cells → Has x (ring at cells)
+    around at x cells = into_ring x at cells
+    not_first : {rest : List ℕ} → Has 0 (suc n ∷ rest) → Has 0 rest
+    not_first (inl never) = absurd (omega only never)
+    not_first (inr there) = there
+
+pub path_none : (at : ℕ) (cells : List ℕ) → get_elem? cells at ≡ Some 0 → path (ring at cells) ≡ []
+path_none at cells found = ap path (ring_step at 0 cells found).1
+
+pub in_tagged : (tag cell : ℕ) (cells : List ℕ) → Has cell cells → tag_of cell ≡ tag → Has (number_of cell - 1) (tagged tag cells)
+in_tagged _ _ [] found _ = absurd found
+in_tagged tag cell (first ∷ rest) found same = go (eqb (tag_of first) tag) refl (λ there. in_tagged tag cell rest there same) found
+  where
+    go : (hit : Bool) → eqb (tag_of first) tag ≡ hit → (Has cell rest → Has (number_of cell - 1) (tagged tag rest))
+        → Has cell (first ∷ rest) → Has (number_of cell - 1) (tagged tag (first ∷ rest))
+    go true e _ (inl here) =
+        subst (Has (number_of cell - 1)) (sym (ap (λ hit. cond hit ((number_of first - 1) ∷ tagged tag rest) (tagged tag rest)) e))
+          (inl (ap (λ x. number_of x - 1) here))
+    go false e _ (inl here) = absurd (grind only (e, here, same))
+    go true e deeper (inr there) =
+        subst (Has (number_of cell - 1)) (sym (ap (λ hit. cond hit ((number_of first - 1) ∷ tagged tag rest) (tagged tag rest)) e))
+          (inr (deeper there))
+    go false e deeper (inr there) =
+        subst (Has (number_of cell - 1)) (sym (ap (λ hit. cond hit ((number_of first - 1) ∷ tagged tag rest) (tagged tag rest)) e))
+          (deeper there)
+
+pub from_tagged : (tag place : ℕ) (cells : List ℕ) → Has place (tagged tag cells)
+    → (cell : ℕ) × Has cell cells × (tag_of cell ≡ tag) × (number_of cell - 1 ≡ place)
+from_tagged _ _ [] found = absurd found
+from_tagged tag place (first ∷ rest) found =
+    go (eqb (tag_of first) tag) refl λ there. let it = from_tagged tag place rest there in (it.0, inr it.1, it.2, it.3)
+  where
+    go : (hit : Bool) → eqb (tag_of first) tag ≡ hit
+        → (Has place (tagged tag rest) → (cell : ℕ) × Has cell (first ∷ rest) × (tag_of cell ≡ tag) × (number_of cell - 1 ≡ place))
+        → (cell : ℕ) × Has cell (first ∷ rest) × (tag_of cell ≡ tag) × (number_of cell - 1 ≡ place)
+    go true e deeper =
+        elim (subst (Has place) (ap (λ hit. cond hit ((number_of first - 1) ∷ tagged tag rest) (tagged tag rest)) e) found) [
+          inl here ↦ (first, inl refl, grind only e, here)
+          | inr there ↦ deeper there
+        ]
+    go false e deeper = deeper (subst (Has place) (ap (λ hit. cond hit ((number_of first - 1) ∷ tagged tag rest) (tagged tag rest)) e) found)
+
+pub tag_got : (count place : ℕ) (cells : List ℕ) → place < count → get_elem? (tags_in count cells) place ≡ Some (tag_at place cells)
+tag_got zero _ _ below = absurd (omega only below)
+tag_got (suc n) place cells below =
+    elim (less_or place n) [
+      inl before ↦ front (tags_in n cells) (tag_at n cells) place (omega only (before, tags_length n cells)) ∙ tag_got n place cells before
+      | inr last ↦
+        let same : place ≡ n = omega only (last, below) in
+        subst (λ p. get_elem? (tags_in n cells ++ [ tag_at n cells ]) p ≡ Some (tag_at p cells)) (sym same)
+          (ap (get_elem? (tags_in n cells ++ [ tag_at n cells ])) (sym (tags_length n cells))
+            ∙ back (tags_in n cells) (tag_at n cells))
+    ]
+  where
+    front : (xs : List ℕ) (x i : ℕ) → i < length xs → get_elem? (xs ++ [ x ]) i ≡ get_elem? xs i
+    front [] _ _ short = absurd (omega only short)
+    front (_ ∷ _) _ zero _ = refl
+    front (_ ∷ xs) x (suc i) short = front xs x i (omega only short)
+    back : (xs : List ℕ) (x : ℕ) → get_elem? (xs ++ [ x ]) (length xs) ≡ Some x
+    back [] _ = refl
+    back (_ ∷ xs) x = back xs x
+
+pub complete : (it : Places) (tag place : ℕ)
+    → Sound it.cells it.used
+    → get_elem? (tags it) place ≡ Some tag
+    → Has place (left it tag (tag % length it.cells))
+complete it tag place sound got =
+    let below : place < it.used = omega only (at_bound (tags it) place tag got, tags_length it.used it.cells) in
+    let there = sound.numbered.present place below in
+    let is_real = real there.0 (omega only there.2) in
+    let its_tag : tag_of there.0 ≡ tag
+          = sym (tag_there place there.0 it.cells sound.numbered.unique there.1 there.2)
+            ∙ some_same (sym (tag_got it.used place it.cells below) ∙ got) in
+    let zero_in = has_zero it.cells (omega only (sound.count, sound.room, below)) in
+    let inside : tag % length it.cells < length it.cells
+          = subst (λ t. t % length it.cells < length it.cells) its_tag (home_below there.0 it.cells is_real zero_in there.0) in
+    let path_has : Has there.0 (path (ring (tag % length it.cells) it.cells))
+          = subst (λ t. Has there.0 (path (ring (t % length it.cells) it.cells))) its_tag (sound.filed there.0 there.1 is_real) in
+    subst (Has place) (sym (opened (length it.cells) (tag % length it.cells) _ inside))
+      (subst (λ p. Has p (tagged tag (path (ring (tag % length it.cells) it.cells)))) (omega only there.2)
+        (in_tagged tag there.0 _ path_has its_tag))
+  where
+    some_same : {a b : ℕ} → Some a ≡ Some b → a ≡ b
+    some_same same = grind only same
+    opened : (size at : ℕ) (rest : List ℕ) → at < size → cond (ltb at size) rest [] ≡ rest
+    opened size at rest below = grind
+
+pub rightful : (it : Places) (tag at place : ℕ)
+    → Sound it.cells it.used
+    → Has place (left it tag at)
+    → get_elem? (tags it) place ≡ Some tag
+rightful it tag at place sound found = go (ltb at (length it.cells)) refl
+  where
+    go : (inside : Bool) → ltb at (length it.cells) ≡ inside → get_elem? (tags it) place ≡ Some tag
+    go false e =
+        absurd (subst (Has place) (ap (λ inside. cond inside (tagged tag (path (ring at it.cells))) []) e) found)
+    go true e =
+        let there =
+          from_tagged tag place _ (subst (Has place) (ap (λ inside. cond inside (tagged tag (path (ring at it.cells))) []) e) found) in
+        let held = in_path there.0 _ there.1 in
+        let inner = from_ring there.0 at it.cells held.0 in
+        let bounds = sound.numbered.bounds there.0 inner held.1 in
+        let number : number_of there.0 ≡ place + 1 = omega only (there.3, bounds) in
+        tag_got it.used place it.cells (omega only (number, bounds))
+          ∙ ap Some (tag_there place there.0 it.cells sound.numbered.unique inner number ∙ there.2)
