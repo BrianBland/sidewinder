@@ -4,11 +4,13 @@ use keyed::HashMap;
 use coil::AccountValue;
 use coil::BlockInfo;
 use coil::ChangeSet;
+use coil::Glance;
 use coil::Store;
 use u256::U256;
 
 type Slots = BTreeMap<([u8; 32], [u8; 32]), U256>;
 type Accounts = BTreeMap<[u8; 32], AccountValue>;
+type Names = HashMap<[u8; 32], [u8; 32]>;
 
 struct Rng(u64);
 
@@ -32,9 +34,30 @@ impl Rng {
         key
     }
 
+    fn account(&mut self, names: &mut Names) -> [u8; 32] {
+        let mut name = [0u8; 32];
+        name[..20].copy_from_slice(&self.key()[..20]);
+        let key = keccak::keccak256_20(&address(&name));
+        names.insert(key, name);
+        key
+    }
+
+    fn slot(&mut self, names: &mut Names) -> [u8; 32] {
+        let name = self.key();
+        let key = keccak::keccak256_32(&name);
+        names.insert(key, name);
+        key
+    }
+
     fn word(&mut self) -> U256 {
         U256([self.next() | 1, if self.below(2) == 0 { 0 } else { self.next() }, 0, 0])
     }
+}
+
+fn address(name: &[u8; 32]) -> [u8; 20] {
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&name[..20]);
+    address
 }
 
 struct Options {
@@ -81,7 +104,75 @@ fn commit(store: &mut Store, number: u64, parent: u64, changes: &mut ChangeSet) 
 fn open(options: &Options, base: &str, top: &str, rng: &mut Rng) -> Store {
     let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
     store.share_strides(options.hands, 1 + rng.below(80) as usize);
+    if options.sieve {
+        if let Ok(Some(image)) = coil::sieve::read_image(top.as_bytes()) {
+            store.restore_sieve(image);
+        }
+        store.restore_values().unwrap();
+    }
     store
+}
+
+#[derive(Default)]
+struct Sieved {
+    built: u64,
+    answered: u64,
+    restored: u64,
+}
+
+impl Sieved {
+    fn close(&mut self, mut store: Store, saved: bool) {
+        let stats = store.sieve_stats();
+        self.built += stats.built;
+        self.answered += stats.answered;
+        if saved && stats.filters > 0 {
+            self.restored += store.save_sieve().unwrap() as u64;
+            store.save_values().unwrap();
+        }
+    }
+}
+
+struct Reads {
+    slots: Vec<([u8; 32], [u8; 32], U256)>,
+    accounts: Vec<([u8; 32], Option<AccountValue>)>,
+}
+
+impl Reads {
+    fn agree(&self, store: &mut Store, names: &Names, lend: bool, block: u64) -> bool {
+        let lens = if lend { store.lend() } else { None };
+        let mut ok = true;
+        for (key, want) in self.accounts.iter() {
+            let address = address(&names[key]);
+            let mut got = lens.as_ref().and_then(|lens| if let Glance::Held(value) = lens.account(1, &address) { Some(value) } else { None });
+            while got.is_none() {
+                got = store.poke_account(&address).unwrap();
+                if got.is_none() {
+                    store.prefetch_poll(true).unwrap();
+                }
+            }
+            if got != Some(*want) {
+                println!("block {} account {:02x?} read as the node reads it differs", block, &key[..4]);
+                ok = false;
+            }
+        }
+        for (account, slot, want) in self.slots.iter() {
+            let (address, name) = (address(&names[account]), names[slot]);
+            let mut got = lens.as_ref().and_then(|lens| if let Glance::Held(value) = lens.slot(2, &address, &name) { Some(value) } else { None });
+            while got.is_none() {
+                got = store.poke_storage(&address, &name).unwrap();
+                if got.is_none() {
+                    store.prefetch_poll(true).unwrap();
+                }
+            }
+            if got != Some(*want) {
+                println!("block {} account {:02x?} slot {:02x?} read as the node reads it differs", block, &account[..4], &slot[..4]);
+                ok = false;
+            }
+        }
+        drop(lens);
+        store.recall().unwrap();
+        ok
+    }
 }
 
 fn config(options: &Options, overlay: bool) -> coil::Config {
@@ -90,14 +181,15 @@ fn config(options: &Options, overlay: bool) -> coil::Config {
     config.backing = sysraw::PageBacking::Transparent;
     config.account_bits = options.account_bits;
     config.small_bits = options.small_bits;
-    config.hot_account_sets = 1 << 10;
-    config.hot_slot_sets = 1 << 12;
+    config.hot_account_sets = if options.sieve { 1 << 5 } else { 1 << 10 };
+    config.hot_slot_sets = if options.sieve { 1 << 5 } else { 1 << 12 };
     config.undo_blocks = 64;
     config.wal_segment_bytes = 4 << 20;
     config.checkpoint_dirty_pages = 512;
     config.checkpoint_background = true;
     if overlay && options.sieve {
-        config.sieve_bytes = 1 << 20;
+        config.sieve_bytes = [1 << 20, 1 << 16, 30_000][(options.seed / 4 % 3) as usize];
+        config.sieve_heat = 1 + (options.seed / 2 % 3) as u32;
     }
     config
 }
@@ -221,7 +313,8 @@ fn run(options: &Options) -> u64 {
     let mut rng = Rng(options.seed.wrapping_mul(2654435761) | 1);
     let mut accounts: Accounts = BTreeMap::new();
     let mut slots: Slots = BTreeMap::new();
-    let mut keys: Vec<[u8; 32]> = (0..options.accounts).map(|_| rng.key()).collect();
+    let mut names = Names::default();
+    let mut keys: Vec<[u8; 32]> = (0..options.accounts).map(|_| rng.account(&mut names)).collect();
     let growers: Vec<[u8; 32]> = keys[..6].to_vec();
     let targets = [300u64, 900, 2500, 7500, 12000, 20000];
     let mut changes = ChangeSet::new();
@@ -235,7 +328,7 @@ fn run(options: &Options) -> u64 {
             accounts.insert(*account, value);
             let count = if growers.contains(account) { 1 + rng.below(5) } else { rng.below(4) + if rng.below(10) == 0 { rng.below(200) } else { 0 } };
             for _ in 0..count {
-                let slot = rng.key();
+                let slot = rng.slot(&mut names);
                 let word = rng.word();
                 changes.set_slot_hashed(account, &slot, word);
                 slots.insert((*account, slot), word);
@@ -260,6 +353,7 @@ fn run(options: &Options) -> u64 {
     let mut cuts_moving = 0u64;
     let mut strides = 0u64;
     let mut scrub = ScrubCheck { held: None, visits: 0, aborts: 0, bad: 0 };
+    let mut sieved = Sieved::default();
     let mut block = 0u64;
     while block < options.blocks && failures < 4 {
         if options.trickle {
@@ -285,19 +379,20 @@ fn run(options: &Options) -> u64 {
             }
             let have = slots_of(&slots, grower);
             let adds = if (have.len() as u64) < targets[index] { 1 + rng.below(1 + targets[index] / 60) } else { rng.below(10) };
-            let edits = if (have.len() as u64) >= targets[index] { rng.below(12) } else { rng.below(3) };
+            let shrinks = index < 4 && rng.below(120) == 0;
+            let edits = if shrinks { have.len() as u64 * 2 } else if (have.len() as u64) >= targets[index] { rng.below(12) } else { rng.below(3) };
             changes.set_account_hashed(grower, &accounts[grower]);
             for _ in 0..adds {
-                let slot = rng.key();
+                let slot = rng.slot(&mut names);
                 let word = rng.word();
                 before_slots.entry((*grower, slot)).or_insert(slots.get(&(*grower, slot)).copied());
                 changes.set_slot_hashed(grower, &slot, word);
                 slots.insert((*grower, slot), word);
             }
-            for _ in 0..edits.min(have.len() as u64) {
+            for _ in 0..if have.is_empty() { 0 } else { edits } {
                 let slot = have[rng.below(have.len() as u64) as usize].0;
                 before_slots.entry((*grower, slot)).or_insert(slots.get(&(*grower, slot)).copied());
-                if block % 2 == 0 {
+                if block % 2 == 0 || shrinks {
                     changes.set_slot_hashed(grower, &slot, U256::ZERO);
                     slots.remove(&(*grower, slot));
                 } else {
@@ -320,7 +415,7 @@ fn run(options: &Options) -> u64 {
                 let (slot, word) = if !existing.is_empty() && rng.below(2) == 0 {
                     (existing[rng.below(existing.len() as u64) as usize].0, U256::ZERO)
                 } else {
-                    (rng.key(), rng.word())
+                    (rng.slot(&mut names), rng.word())
                 };
                 before_slots.entry((account, slot)).or_insert(slots.get(&(account, slot)).copied());
                 changes.set_slot_hashed(&account, &slot, word);
@@ -333,12 +428,23 @@ fn run(options: &Options) -> u64 {
             touched.push(account);
         }
         if rng.below(200) == 0 {
-            let account = rng.key();
+            let account = rng.account(&mut names);
             let value = AccountValue { nonce: 0, balance: U256([1, 0, 0, 0]), code_hash: rng.key(), storage_root: rng.key() };
             before_accounts.insert(account, None);
             changes.set_account_hashed(&account, &value);
             accounts.insert(account, value);
             keys.push(account);
+        }
+        let mut reads = Reads {
+            slots: before_slots.iter().map(|(key, value)| (key.0, key.1, value.unwrap_or(U256::ZERO))).collect(),
+            accounts: before_accounts.iter().map(|(key, value)| (*key, *value)).collect(),
+        };
+        reads.accounts.push((rng.account(&mut names), None));
+        for account in touched.iter() {
+            reads.slots.push((*account, rng.slot(&mut names), U256::ZERO));
+        }
+        if !reads.agree(&mut store, &names, options.hands > 0 && rng.below(2) == 0, block) {
+            failures += 1;
         }
         let mut encoded = Vec::new();
         changes.encode(&mut encoded);
@@ -353,6 +459,9 @@ fn run(options: &Options) -> u64 {
         if history.len() > 60 {
             history.remove(0);
         }
+        if options.sieve && rng.below(100) < [0, 5, 50][(options.seed % 3) as usize] {
+            if rng.below(2) == 0 { store.sieve_backfill() } else { store.sieve_step(1 + rng.below(32) as usize) }.unwrap();
+        }
         if options.scrub && scrub.step(&mut store, &accounts, &slots) > 0 {
             failures += 1;
             scrub.bad = 0;
@@ -362,10 +471,11 @@ fn run(options: &Options) -> u64 {
         }
         if options.unwind && history.len() > 5 && rng.below(300) == 0 {
             let depth = 1 + rng.below(history.len() as u64 - 1) as usize;
-            if rng.below(2) == 0 {
+            let clean = rng.below(2) == 0;
+            if clean {
                 store.sync().unwrap();
             }
-            drop(store);
+            sieved.close(store, clean);
             store = open(options, &base, &top, &mut rng);
             scrub.held = None;
             let from = history.len() - depth;
@@ -402,7 +512,7 @@ fn run(options: &Options) -> u64 {
                 println!("cut at stage {} of block {} gave {:?}", stage, block, cut);
                 failures += 1;
             }
-            drop(store);
+            sieved.close(store, false);
             store = open(options, &base, &top, &mut rng);
             scrub.held = None;
             let all: Vec<[u8; 32]> = accounts.keys().copied().collect();
@@ -411,9 +521,9 @@ fn run(options: &Options) -> u64 {
             }
             cuts += 1;
         }
-        if options.reopen && block % 1000 == 999 {
+        if options.reopen && (block % 1000 == 999 || rng.below(400) == 0) {
             store.sync().unwrap();
-            drop(store);
+            sieved.close(store, true);
             store = open(options, &base, &top, &mut rng);
             scrub.held = None;
         }
@@ -423,8 +533,13 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
-    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
-    drop(store);
+    let passes = store.scrub_passes();
+    sieved.close(store, false);
+    if options.sieve && options.seed % 3 != 0 && sieved.answered == 0 {
+        println!("no filter ever answered");
+        failures += 1;
+    }
+    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} filters {} restored {} answers {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, sieved.built, sieved.restored, sieved.answered, failures);
     remove(&base);
     remove(&top);
     failures
