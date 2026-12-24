@@ -62,12 +62,12 @@ fn fold(left: u64, right: u64) -> u64 {
 
 #[inline(always)]
 fn word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
 #[inline(always)]
 fn half(bytes: &[u8], at: usize) -> u64 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as u64
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as u64
 }
 
 impl Folded {
@@ -80,11 +80,9 @@ impl Folded {
     fn one(&mut self, value: u64) {
         self.state = fold(value ^ self.state, self.key);
     }
-}
 
-impl Hasher for Folded {
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
+    #[inline(never)]
+    fn other(&mut self, bytes: &[u8]) {
         let length = bytes.len();
         let mut at: usize = 0;
         while length - at > 16 {
@@ -99,6 +97,24 @@ impl Hasher for Folded {
         } else if rest > 0 {
             let packed = (bytes[at] as u64) | ((bytes[at + rest / 2] as u64) << 8) | ((bytes[length - 1] as u64) << 16);
             self.one(packed);
+        }
+    }
+}
+
+impl Hasher for Folded {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        match bytes.len() {
+            20 => {
+                self.pair(word(bytes, 0), word(bytes, 8));
+                let tail = half(bytes, 16);
+                self.pair(tail, tail);
+            }
+            32 => {
+                self.pair(word(bytes, 0), word(bytes, 8));
+                self.pair(word(bytes, 16), word(bytes, 24));
+            }
+            _ => self.other(bytes),
         }
     }
 
