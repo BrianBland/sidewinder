@@ -1,0 +1,351 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Keyed {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_drop, drop_next
+from Rattle.page.specs use less, span
+from Rattle.page.specs.Lemmas.Order use less-itself, less-trans
+from Rattle.record.crate.contracts {𝓁} use keytable-KEYS-value
+from Rattle.record.crate.needs use
+    coded-coded_entry-returns-clause-some-goal, coded-coded_entry-returns-in_err-key-clause-none-goal,
+    coded-coded_entry-returns-in_err-value-clause-none-goal, coded-coded_entry-returns-then-code-eq255-clause-some-goal,
+    coded-coded_entry-returns-then-truncating_cast-ge254-clause-none-goal, coded-coded_search-loop-at-preserved-goal,
+    coded-coded_search-returns-goal, coded-coded_search-returns-in_err-code-goal, coded-coded_search-returns-then-code-wanted-2-goal,
+    coded-coded_search-returns-then-code-wanted-goal, coded-coded_search-returns-then-order-eq0-goal,
+    coded-coded_search-returns-then-order-gt0-goal, coded-value_at-returns-clause-some-goal,
+    coded-value_at-returns-then-len-add-clause-none-goal
+from Rattle.record.crate.proofs.Blobs use order-less, order-more, order-same
+from Rattle.record.crate.proofs.Extents use between, length-span
+from Rattle.record.crate.proofs.Loops use Seeking
+from Rattle.record.crate.proofs.Merging use Above, Rising, ascending, held-above, held-here, held-other, higher, rising
+from Rattle.record.crate.proofs.Runs use room, short-ahead
+from Rattle.record.crate.proofs.Slots use short-only, slot-only
+from Rattle.record.specs use Coded, Entry, IsCoded, IsCodedBlob, IsEntry, IsSlot, coded_bytes, each, given, held, joined, keys, plain, slot_bytes
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-drop
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes behind the code.
+abbrev tail : Coded → List ℕ
+tail it = given (eqb it.0 255) it.1 ++ (length it.2 ∷ it.2)
+
+plain-code : (c : ℕ) (k : List ℕ) → c ≡ 255 → given (eqb c 255) k ≡ k
+plain-code c k is = ap (λ n. given (eqb n 255) k) is
+
+not-plain : (c : ℕ) → c ≢ 255 → eqb c 255 ≡ false
+not-plain c other = grind
+
+table-code : (c : ℕ) (k : List ℕ) → c ≢ 255 → given (eqb c 255) k ≡ []
+table-code c k other = ap (λ t. given t k) (not-plain c other)
+
+three_ways : (c : ℕ) → (c ≡ 255) ⊎ ((c < 255) ⊎ (255 < c))
+three_ways c = omega
+
+whether : (c : ℕ) → (c ≡ 255) ⊎ (c ≢ 255)
+whether c = elim (three_ways c) [
+  | inl is ↦ inl is
+  | inr (inl low) ↦ inr (λ is. omega (is, low))
+  | inr (inr high) ↦ inr (λ is. omega (is, high))
+]
+
+-- A code that stands at a place, and what follows it.
+opening : (b : List ℕ) (at c : ℕ) (it : Coded) (rest : List ℕ) → get_elem? b at ≡ some c → drop at b ≡ coded_bytes it ++ rest
+    → (it.0 ≡ c) × (drop (at + 1) b ≡ tail it ++ rest)
+opening b at c it rest here there =
+    let same : c ∷ drop (at + 1) b ≡ it.0 ∷ (tail it ++ rest) = sym (drop_next b at here) ∙ there in
+    (grind only same, grind only same)
+
+closing : (b : List ℕ) (at next c : ℕ) (k v : List ℕ) → get_elem? b at ≡ some c → drop (at + 1) b ≡ tail (c, k, v) ++ drop next b
+    → drop at b ≡ coded_bytes (c, k, v) ++ drop next b
+closing b at next c k v here there = drop_next b at here ∙ ap (λ l. c ∷ l) there
+
+slot-of : (it : Coded) → IsEntry it → IsSlot (it.1, it.2)
+slot-of it is = is.1
+
+entry : (it : Coded) → IsCoded it → IsEntry it
+entry it is = (elim is.0 [ | inl way ↦ inl way.0 | inr table ↦ inr table ], is.1)
+
+keyed : (it : Coded) → IsEntry it → it.0 ≢ 255 → get_elem? keys it.0 ≡ some it.1
+keyed it is other = elim is.0 [
+  | inl way ↦ absurd (other way)
+  | inr table ↦ table
+]
+
+-- A key that is written out has no code.
+unlisted : (it : Coded) → IsCoded it → it.0 ≡ 255 → (code : ℕ) → get_elem? keys code ≢ some it.1
+unlisted it is way = elim is.0 [
+  | inl out ↦ out.1
+  | inr table ↦ absurd (omega (at_bound keys it.0 table, way))
+]
+
+only-plain : (c d : ℕ) (k v l w x y : List ℕ) → c ≡ 255 → c ≡ d → IsSlot (k, v) → IsSlot (l, w)
+    → tail (c, k, v) ++ x ≡ tail (d, l, w) ++ y → (◌≡◌ {A = Coded} (c, k, v) (d, l, w)) × (x ≡ y)
+only-plain c d k v l w x y way codes one two same =
+    let left : tail (c, k, v) ≡ slot_bytes (k, v) = ap (λ t. t ++ (length v ∷ v)) (plain-code c k way) in
+    let right : tail (d, l, w) ≡ slot_bytes (l, w) = ap (λ t. t ++ (length w ∷ w)) (plain-code d l (sym codes ∙ way)) in
+    let both = slot-only (k, v) (l, w) x y one two (ap (λ t. t ++ x) (sym left) ∙ same ∙ ap (λ t. t ++ y) right) in
+    (grind only (codes, both.0), both.1)
+
+only-table : (c d : ℕ) (k v l w x y : List ℕ) → c ≢ 255 → c ≡ d → get_elem? keys c ≡ some k → get_elem? keys d ≡ some l
+    → tail (c, k, v) ++ x ≡ tail (d, l, w) ++ y → (◌≡◌ {A = Coded} (c, k, v) (d, l, w)) × (x ≡ y)
+only-table c d k v l w x y other codes one two same =
+    let left : tail (c, k, v) ≡ length v ∷ v = ap (λ t. t ++ (length v ∷ v)) (table-code c k other) in
+    let right : tail (d, l, w) ≡ length w ∷ w = ap (λ t. t ++ (length w ∷ w)) (table-code d l (λ is. other (codes ∙ is))) in
+    let both = short-only v w x y (ap (λ t. t ++ x) (sym left) ∙ same ∙ ap (λ t. t ++ y) right) in
+    let key : k ≡ l = some_inj.0 (sym one ∙ ap (get_elem? keys) codes ∙ two) in
+    (grind only (codes, key, both.0), both.1)
+
+-- A coded slot is read in one way.
+pub only : (e f : Coded) (x y : List ℕ) → IsEntry e → IsEntry f → coded_bytes e ++ x ≡ coded_bytes f ++ y → (e ≡ f) × (x ≡ y)
+only (c, k, v) (d, l, w) x y one two same =
+    let codes : c ≡ d = grind only same in
+    let tails : tail (c, k, v) ++ x ≡ tail (d, l, w) ++ y = grind only same in
+    elim (whether c) [
+      | inl way ↦ only-plain c d k v l w x y way codes (slot-of (c, k, v) one) (slot-of (d, l, w) two) tails
+      | inr other ↦ only-table c d k v l w x y other codes (keyed (c, k, v) one other) (keyed (d, l, w) two (λ is. other (codes ∙ is))) tails
+    ]
+
+first_coded : (b : List ℕ) (at : ℕ) (rest : List Coded) → at < length b → drop at b ≡ joined coded_bytes rest → each IsCoded rest
+    → (it : Coded) × (more : List Coded) × (rest ≡ it ∷ more) × (drop at b ≡ coded_bytes it ++ joined coded_bytes more) × IsCoded it × each IsCoded more
+unfolding joined
+first_coded b at [] under is _ = absurd (omega (under, sym (length-drop at b) ∙ ap length is))
+first_coded b at (it ∷ more) _ is all = (it, more, refl, is, all.0, all.1)
+
+none_coded : (b : List ℕ) (at : ℕ) (rest : List Coded) → length b ≤ at → drop at b ≡ joined coded_bytes rest → rest ≡ []
+unfolding joined
+none_coded b at [] _ _ = refl
+none_coded b at (it ∷ more) past is =
+    let size = sym (length-drop at b) ∙ ap length is in
+    absurd (omega (past, size))
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true _ _ = refl
+and-left false _ both = both
+
+and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true _ both = both
+and-right false _ both = absurd (grind both)
+
+abbrev every : (ℕ → Bool) → ℕ → Bool
+every _ zero = true
+every f (suc n) = f n && every f n
+
+every-below : (f : ℕ → Bool) (n i : ℕ) → every f n ≡ true → i < n → f i ≡ true
+every-below f zero _ _ less = absurd (omega less)
+every-below f (suc n) i all less =
+    by_place (every-below f n i (and-right (f n) (every f n) all)) (split less)
+  where
+    split : i < suc n → (i ≡ n) ⊎ (i < n)
+    split less = omega less
+    by_place : (i < n → f i ≡ true) → (i ≡ n) ⊎ (i < n) → f i ≡ true
+    by_place _ (inl is) = ap f is ∙ and-left (f n) (every f n) all
+    by_place before (inr less) = before less
+
+abbrev key_at : ℕ → List ℕ
+key_at code = get_or keys code []
+
+abbrev steps : ℕ → Bool
+steps code = less (key_at code) (key_at (suc code))
+
+stepped : every steps 253 ≡ true
+stepped = refl
+
+far : (i d : ℕ) → i + suc d < 254 → less (key_at i) (key_at (i + suc d)) ≡ true
+far i zero under =
+    let next : i + suc zero ≡ suc i = omega in
+    ap (λ n. less (key_at i) (key_at n)) next ∙ every-below steps 253 i stepped (omega under)
+far i (suc d) under =
+    let next : suc (i + suc d) ≡ i + suc (suc d) = omega in
+    less-trans (key_at i) (key_at (i + suc d)) (key_at (i + suc (suc d))) (far i d (omega under))
+      (ap (λ n. less (key_at (i + suc d)) (key_at n)) (sym next) ∙ every-below steps 253 (i + suc d) stepped (omega under))
+
+-- The codes stand in the order of their keys.
+pub table-rises : (i j : ℕ) (a b : List ℕ) → i < j → get_elem? keys i ≡ some a → get_elem? keys j ≡ some b → less a b ≡ true
+table-rises i j a b under one two =
+    let small : j < 254 = at_bound keys j two in
+    let low : i < 254 = omega (under, small) in
+    let first : key_at i ≡ a = grind (get_elem?-eq-get_or keys [] low, one) in
+    let second : key_at j ≡ b = grind (get_elem?-eq-get_or keys [] small, two) in
+    let place : i + suc (j - i - 1) ≡ j = omega under in
+    ap (λ k. less k b) (sym first) ∙ ap (less (key_at i)) (sym second) ∙ ap (λ n. less (key_at i) (key_at n)) (sym place)
+      ∙ far i (j - i - 1) (omega (under, small))
+
+same-table : keytable-KEYS-value ≡ keys
+same-table = refl
+
+pub coded-value_at-returns-clause-some : coded-value_at-returns-clause-some-goal {𝓁}
+coded-value_at-returns-clause-some known value next got =
+    let b = known.args.blob.now in let at = known.args.at in let n = known.len-2.result in
+    let same = some_inj.0 got in
+    let fits : at + 1 + n ≤ length b = known.checked_subslice.ensures.fits.1 in
+    let value_is : known.checked_subslice.result.now ≡ span b (at + 1) n = known.checked_subslice.ensures.picks ∙ between b (at + 1) n (at + 1 + n) refl in
+    let size : length known.checked_subslice.result.now ≡ n = ap length value_is ∙ length-span b (at + 1) n fits in
+    let whole = short-ahead b known.checked_subslice.result.now at (known.element-blob.is ∙ ap some (sym known.len-2.is ∙ sym size)) (value_is ∙ ap (span b (at + 1)) (sym size)) in
+    subst (λ it. (0 < length it.0.now) × (length it.0.now ≤ 32) × (at < it.1) × (drop at b ≡ (length it.0.now ∷ it.0.now) ++ drop it.1 b) × (it.1 ≤ length b)) same
+      (omega (size, known.if-len-eq0.is), omega (size, known.if-len-gt32.is), omega,
+       whole ∙ ap (λ i. (length known.checked_subslice.result.now ∷ known.checked_subslice.result.now) ++ drop (at + 1 + i) b) size, fits)
+
+pub coded-value_at-returns-then-len-add-clause-none : coded-value_at-returns-then-len-add-clause-none-goal {𝓁}
+coded-value_at-returns-then-len-add-clause-none known _ value rest some_there small there =
+    let b = known.args.blob.now in let at = known.args.at in let n = known.len-2.result in
+    let size : n ≡ length value = known.len-2.is ∙ some_inj.0 (sym known.element-blob.is ∙ sym (at_drop b at) ∙ ap (λ l. get_elem? l 0) there) in
+    let fits = room b (length value ∷ value) rest at omega there in
+    absurd (elim known.after-if-len-eq0-2.branch [
+      | inl way ↦ elim way.after-if-len-eq0-3.branch [
+          | inl way ↦ omega (way.if-len-eq0.is, size, some_there)
+          | inr way ↦ omega (way.if-len-gt32.is, size, small)
+        ]
+      | inr way ↦ omega (way.if-len-add.is, way.len-else-len-gt32.ensures.value, size, fits)
+    ])
+
+pub coded-coded_entry-returns-in_err-key-clause-none : coded-coded_entry-returns-in_err-key-clause-none-goal {𝓁}
+coded-coded_entry-returns-in_err-key-clause-none known _ it rest is there =
+    let b = known.args.blob.now in let at = known.args.at in
+    let first = opening b at known.element-blob.value it rest known.element-blob.is there in
+    let way : it.0 ≡ 255 = first.0 ∙ known.if-code-eq255.is in
+    let left : tail it ≡ slot_bytes (it.1, it.2) = ap (λ t. t ++ (length it.2 ∷ it.2)) (plain-code it.0 it.1 way) in
+    known.blob_entry-key.ensures.none known.in_err-key.is (it.1, it.2) rest (slot-of it is) (first.1 ∙ ap (λ t. t ++ rest) left)
+
+pub coded-coded_entry-returns-then-code-eq255-clause-some : coded-coded_entry-returns-then-code-eq255-clause-some-goal {𝓁}
+coded-coded_entry-returns-then-code-eq255-clause-some known code key value next got =
+    let b = known.args.blob.now in let at = known.args.at in let c = known.element-blob.value in let read = known.in_ok-key.field-0 in
+    let same = some_inj.0 got in
+    let found = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
+    let left : tail (c, read.0.now, read.1.now) ≡ slot_bytes (read.0.now, read.1.now) =
+          ap (λ t. t ++ (length read.1.now ∷ read.1.now)) (plain-code c read.0.now known.if-code-eq255.is) in
+    let whole = closing b at read.2 c read.0.now read.1.now known.element-blob.is (found.2 ∙ ap (λ t. t ++ drop read.2 b) (sym left)) in
+    subst (λ it. IsEntry (it.0, it.1.now, it.2.now) × (at < it.3) × (drop at b ≡ coded_bytes (it.0, it.1.now, it.2.now) ++ drop it.3 b) × (it.3 ≤ length b)) same
+      ((inl known.if-code-eq255.is, found.0), omega found.1, whole, found.3)
+
+pub coded-coded_entry-returns-then-truncating_cast-ge254-clause-none : coded-coded_entry-returns-then-truncating_cast-ge254-clause-none-goal {𝓁}
+coded-coded_entry-returns-then-truncating_cast-ge254-clause-none known _ it rest is there =
+    let b = known.args.blob.now in let at = known.args.at in
+    let first = opening b at known.element-blob.value it rest known.element-blob.is there in
+    elim is.0 [
+      | inl way ↦ known.if-code-eq255.is (sym first.0 ∙ way)
+      | inr table ↦ omega (at_bound keys it.0 table, first.0, known.if-truncating_cast-ge254.is)
+    ]
+
+pub coded-coded_entry-returns-in_err-value-clause-none : coded-coded_entry-returns-in_err-value-clause-none-goal {𝓁}
+coded-coded_entry-returns-in_err-value-clause-none known _ it rest is there =
+    let b = known.args.blob.now in let at = known.args.at in
+    let first = opening b at known.element-blob.value it rest known.element-blob.is there in
+    let other : it.0 ≢ 255 = λ way. known.if-code-eq255.is (sym first.0 ∙ way) in
+    let left : tail it ≡ length it.2 ∷ it.2 = ap (λ t. t ++ (length it.2 ∷ it.2)) (table-code it.0 it.1 other) in
+    let slot = slot-of it is in
+    known.value_at-value.ensures.none known.in_err-value.is it.2 rest slot.1 slot.2 (first.1 ∙ ap (λ t. t ++ rest) left)
+
+pub coded-coded_entry-returns-clause-some : coded-coded_entry-returns-clause-some-goal {𝓁}
+coded-coded_entry-returns-clause-some known code key value next got =
+    let b = known.args.blob.now in let at = known.args.at in let c = known.element-blob.value in
+    let read = known.in_ok-value.field-0 in let k = known.as_slice.result.now in
+    let same = some_inj.0 got in
+    let found = known.value_at-value.ensures.some read.0 read.1 known.in_ok-value.is in
+    let key_is : k ≡ known.element-value.value = known.as_slice.ensures.value in
+    let table : get_elem? keys c ≡ some k = ap (λ t. get_elem? t c) (sym same-table) ∙ known.element-value.is ∙ ap some (sym key_is) in
+    let left : tail (c, k, read.0.now) ≡ length read.0.now ∷ read.0.now = ap (λ t. t ++ (length read.0.now ∷ read.0.now)) (table-code c k known.if-code-eq255.is) in
+    let whole = closing b at read.1 c k read.0.now known.element-blob.is (found.3 ∙ ap (λ t. t ++ drop read.1 b) (sym left)) in
+    subst (λ it. IsEntry (it.0, it.1.now, it.2.now) × (at < it.3) × (drop at b ≡ coded_bytes (it.0, it.1.now, it.2.now) ++ drop it.3 b) × (it.3 ≤ length b)) same
+      ((inr table, (ap length key_is ∙ known.ranges-value.value-length, found.0, found.1)), omega found.2, whole, found.4)
+
+apart : (a b : List ℕ) → less a b ≡ true → a ≡ b → ⊥
+apart a b below same = let no : ⊥ = grind only (sym below ∙ ap (less a) (sym same) ∙ less-itself a) in no
+
+-- Where the search stands on a slot: the slot, and what is behind it.
+opened : (b : List ℕ) (slots : List Coded) (key : List ℕ) (at : ℕ) → at < length b → Seeking b slots key at
+    → (it : Coded) × (more : List Coded) × (drop at b ≡ coded_bytes it ++ joined coded_bytes more) × IsCoded it × each IsCoded more
+        × Rising ((it.1, it.2) ∷ plain more) × (held (plain slots) key ≡ held ((it.1, it.2) ∷ plain more) key)
+opened b slots key at under (rest, there, all, sorted, same) =
+    let first = first_coded b at rest under there all in
+    (first.0, first.1, first.3, first.4, first.5, subst (λ l. Rising (plain l)) first.2 (rising (plain rest) sorted), same ∙ ap (λ l. held (plain l) key) first.2)
+
+-- The slot that was read is the one that stands there.
+one-coded : (b : List ℕ) (at next : ℕ) (read it : Coded) (more : List Coded) → drop at b ≡ coded_bytes it ++ joined coded_bytes more → IsCoded it
+    → IsEntry read → drop at b ≡ coded_bytes read ++ drop next b → (it ≡ read) × (drop next b ≡ joined coded_bytes more)
+one-coded b at next read it more there is read_is read_there =
+    let both = only it read (joined coded_bytes more) (drop next b) (entry it is) read_is (sym there ∙ read_there) in (both.0, sym both.1)
+
+pub coded-coded_search-returns-in_err-code : coded-coded_search-returns-in_err-code-goal {𝓁}
+coded-coded_search-returns-in_err-code known slots is =
+    let b = known.args.blob.now in
+    let state = opened b slots known.args.slot_key.now known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    absurd (known.coded_entry-code.ensures.none known.in_err-code.is state.0 _ (entry state.0 state.3) state.2)
+
+pub coded-coded_search-returns-then-order-eq0 : coded-coded_search-returns-then-order-eq0-goal {𝓁}
+coded-coded_search-returns-then-order-eq0 known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-code.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let found = known.coded_entry-code.ensures.some read.0 read.1 read.2 read.3 known.in_ok-code.is in
+    let same = one-coded b known.loop-at.at read.3 (read.0, read.1.now, read.2.now) state.0 state.1 state.2 state.3 found.0 found.2 in
+    let equal : read.1.now ≡ key = order-same _ _ _ known.compare-order.ensures.value known.if-order-eq0.is ∙ known.as_slice.ensures.value in
+    (_, refl, sym (state.6 ∙ ap (λ it. held ((it.1, it.2) ∷ plain state.1) key) same.0 ∙ held-here (read.1.now, read.2.now) (plain state.1) key equal))
+
+pub coded-coded_search-returns-then-order-gt0 : coded-coded_search-returns-then-order-gt0-goal {𝓁}
+coded-coded_search-returns-then-order-gt0 known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-code.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let found = known.coded_entry-code.ensures.some read.0 read.1 read.2 read.3 known.in_ok-code.is in
+    let same = one-coded b known.loop-at.at read.3 (read.0, read.1.now, read.2.now) state.0 state.1 state.2 state.3 found.0 found.2 in
+    let below : less key state.0.1 ≡ true =
+          ap (λ k. less k state.0.1) (sym known.as_slice.ensures.value) ∙ ap (λ it. less known.as_slice.result.now it.1) same.0
+            ∙ order-more _ _ _ known.compare-order.ensures.value known.if-order-gt0.is in
+    (_, refl, sym (state.6 ∙ held-above ((state.0.1, state.0.2) ∷ plain state.1) key (below, higher key state.0.1 (plain state.1) below state.5.0)))
+
+pub coded-coded_search-returns-then-code-wanted : coded-coded_search-returns-then-code-wanted-goal {𝓁}
+coded-coded_search-returns-then-code-wanted known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-code.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let found = known.coded_entry-code.ensures.some read.0 read.1 read.2 read.3 known.in_ok-code.is in
+    let same = one-coded b known.loop-at.at read.3 (read.0, read.1.now, read.2.now) state.0 state.1 state.2 state.3 found.0 found.2 in
+    let table : get_elem? keys read.0 ≡ some read.1.now = keyed (read.0, read.1.now, read.2.now) found.0 known.if-code-eq255.is in
+    let wanted : get_elem? keys known.key_code-wanted.result ≡ some key =
+          known.key_code-wanted.ensures.there (omega (at_bound keys read.0 table, known.if-code-wanted.is)) in
+    let equal : read.1.now ≡ key = some_inj.0 (sym table ∙ ap (get_elem? keys) known.if-code-wanted.is ∙ wanted) in
+    (_, refl, sym (state.6 ∙ ap (λ it. held ((it.1, it.2) ∷ plain state.1) key) same.0 ∙ held-here (read.1.now, read.2.now) (plain state.1) key equal))
+
+pub coded-coded_search-returns-then-code-wanted-2 : coded-coded_search-returns-then-code-wanted-2-goal {𝓁}
+coded-coded_search-returns-then-code-wanted-2 known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-code.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let found = known.coded_entry-code.ensures.some read.0 read.1 read.2 read.3 known.in_ok-code.is in
+    let same = one-coded b known.loop-at.at read.3 (read.0, read.1.now, read.2.now) state.0 state.1 state.2 state.3 found.0 found.2 in
+    let table : get_elem? keys read.0 ≡ some read.1.now = keyed (read.0, read.1.now, read.2.now) found.0 known.if-code-eq255.is in
+    let wanted : get_elem? keys known.key_code-wanted.result ≡ some key =
+          known.key_code-wanted.ensures.there (omega (at_bound keys read.0 table, known.if-code-wanted-else-code-wanted.is)) in
+    let below : less key state.0.1 ≡ true =
+          ap (λ it. less key it.1) same.0 ∙ table-rises known.key_code-wanted.result read.0 key read.1.now known.if-code-wanted-else-code-wanted.is wanted table in
+    (_, refl, sym (state.6 ∙ held-above ((state.0.1, state.0.2) ∷ plain state.1) key (below, higher key state.0.1 (plain state.1) below state.5.0)))
+
+pub coded-coded_search-returns : coded-coded_search-returns-goal {𝓁}
+coded-coded_search-returns known slots is =
+    let state = known.loop-at.invariant slots is in
+    let end = none_coded known.args.blob.now known.loop-at.at state.0 (omega (known.loop-at-test.is, known.len.ensures.value)) state.1 in
+    (_, refl, sym (state.4 ∙ ap (λ l. held (plain l) known.args.slot_key.now) end))
+
+pub coded-coded_search-loop-at-preserved : coded-coded_search-loop-at-preserved-goal {𝓁}
+coded-coded_search-loop-at-preserved known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-code.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let found = known.coded_entry-code.ensures.some read.0 read.1 read.2 read.3 known.in_ok-code.is in
+    let same = one-coded b known.loop-at.at read.3 (read.0, read.1.now, read.2.now) state.0 state.1 state.2 state.3 found.0 found.2 in
+    let differs : read.1.now ≢ key = elim known.if-code-eq255.branch [
+      | inl way ↦ elim way.if-wanted-eq255.branch [
+          | inl both ↦
+              let below : less read.1.now key ≡ true =
+                    ap (less read.1.now) (sym both.as_slice.ensures.value) ∙ order-less _ _ _ both.compare-order.ensures.value both.if-order-eq0.is both.if-order-gt0.is in
+              λ equal. apart read.1.now key below equal
+          | inr one ↦
+              let wanted : get_elem? keys known.key_code-wanted.result ≡ some key =
+                    known.key_code-wanted.ensures.there (omega (one.if-wanted-eq255.is, known.key_code-wanted.range)) in
+              λ equal. unlisted state.0 state.3 (ap (λ it. it.0) same.0 ∙ way.if-code-eq255.is) known.key_code-wanted.result
+                (wanted ∙ ap some (sym (ap (λ it. it.1) same.0 ∙ equal)))
+        ]
+      | inr way ↦ λ equal. way.if-code-wanted.is
+          (sym (known.key_code-wanted.ensures.back read.0 (keyed (read.0, read.1.now, read.2.now) found.0 way.if-code-eq255.is ∙ ap some equal)))
+    ] in
+    (state.1, same.1, state.4, ascending (plain state.1) state.5.1,
+     state.6 ∙ held-other (state.0.1, state.0.2) (plain state.1) key (λ equal. differs (sym (ap (λ it. it.1) same.0) ∙ equal)))

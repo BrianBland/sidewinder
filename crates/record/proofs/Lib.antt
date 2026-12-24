@@ -12,10 +12,12 @@ pub mod Rows
 pub mod Bodies
 pub mod Bytes
 pub mod Closings
+pub mod Codes
 pub mod Forms
 pub mod Heads
 pub mod Inverses
 pub mod Inverts
+pub mod Keyed
 pub mod Extents
 pub mod Loops
 pub mod Merges

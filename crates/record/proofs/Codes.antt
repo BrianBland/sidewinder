@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Codes {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.record.crate.contracts {𝓁} use keytable-KEYS-value, keytable-PLACES-value, keytable-SHIFTS-value
+from Rattle.record.crate.needs use coded-key_code-returns-clause-back-goal
+from Rattle.record.specs use keys
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌,
+    ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Where the lookup of a key goes in `PLACES`.
+abbrev pub spot : List ℕ → ℕ
+spot key = (get_or key 1 0 + (get_or key 2 0 % 2) * 256 + get_or keytable-SHIFTS-value (get_or key 0 0) 0) % 512
+
+abbrev lands : ℕ → Bool
+lands code = eqb (get_or keytable-PLACES-value (spot (get_or keys code [])) 255) code
+
+abbrev all_land : ℕ → Bool
+all_land zero = true
+all_land (suc n) = lands n && all_land n
+
+checked : all_land 254 ≡ true
+checked = refl
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true _ _ = refl
+and-left false _ both = both
+
+and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true _ both = both
+and-right false _ both = absurd (grind both)
+
+lands-below : (n code : ℕ) → all_land n ≡ true → code < n → lands code ≡ true
+lands-below zero _ _ less = absurd (omega less)
+lands-below (suc n) code all less =
+    by_place (lands-below n code (and-right (lands n) (all_land n) all)) (split less)
+  where
+    split : code < suc n → (code ≡ n) ⊎ (code < n)
+    split less = omega less
+    by_place : (code < n → lands code ≡ true) → (code ≡ n) ⊎ (code < n) → lands code ≡ true
+    by_place _ (inl is) = ap lands is ∙ and-left (lands n) (all_land n) all
+    by_place before (inr less) = before less
+
+-- The table of the code is the table of the format.
+pub same-table : keytable-KEYS-value ≡ keys
+same-table = refl
+
+-- Each key of the table is found where the lookup goes.
+pub landed : (code : ℕ) (key : List ℕ) → get_elem? keys code ≡ Some key → get_elem? keytable-PLACES-value (spot key) ≡ Some code
+landed code key here =
+    let small : code < 254 = at_bound keys code here in
+    let there : get_or keys code [] ≡ key = grind (get_elem?-eq-get_or keys [] small, here) in
+    let found : lands code ≡ true = lands-below 254 code checked small in
+    let under : spot key < 512 = omega in
+    grind (get_elem?-eq-get_or keytable-PLACES-value 255 under, found, there)
+
+pub coded-key_code-returns-clause-back : coded-key_code-returns-clause-back-goal {𝓁}
+coded-key_code-returns-clause-back known code here =
+    let key = known.args.key.now in
+    let small : code < 254 = at_bound keys code here in
+    let one : get_or key 0 0 ≡ known.element-key.value = grind (get_elem?-eq-get_or key 0 {n = 0} (omega known.ranges.key-length), known.element-key.is) in
+    let two : get_or key 1 0 ≡ known.element-key-2.value = grind (get_elem?-eq-get_or key 0 {n = 1} (omega known.ranges.key-length), known.element-key-2.is) in
+    let three : get_or key 2 0 ≡ known.element-key-3.value = grind (get_elem?-eq-get_or key 0 {n = 2} (omega known.ranges.key-length), known.element-key-3.is) in
+    let shift : get_or keytable-SHIFTS-value known.element-key.value 0 ≡ known.element-value.value =
+          grind (get_elem?-eq-get_or keytable-SHIFTS-value 0 {n = known.element-key.value} (omega known.ranges-key.value), known.element-value.is) in
+    let place : spot key ≡ (known.fold.result + known.shift.result) % 512 = grind only (one, two, three, shift, known.fold.is, known.shift.is) in
+    let is : known.element-value-2.value ≡ code = grind only (landed code key here, place, known.element-value-2.is) in
+    elim known.after-if-truncating_cast-lt254.branch [
+      | inl way ↦ way.value-is ∙ is
+      | inr way ↦ elim way.not-then-truncating_cast-lt254.branch [
+          | inl way ↦ absurd (omega (way.if-truncating_cast-lt254.is, is, small))
+          | inr way ↦
+              let held : get_elem? keys known.element-value-2.value ≡ Some way.element-value-3.value = subst (λ t. get_elem? t known.element-value-2.value ≡ Some way.element-value-3.value) same-table way.element-value-3.is in
+              let equal : key ≡ way.element-value-3.value = grind only (held, here, is) in
+              absurd (grind only (way.same.ensures.value, way.if-same.is, equal))
+        ]
+    ]

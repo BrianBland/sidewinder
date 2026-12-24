@@ -9,7 +9,10 @@ from RattleGenerated.Prelude use
 pub from Rattle.page.specs use Ascending, Entry, digits, held, less, little, narrow_sum, number, span, splice
 pub from Rattle.rlp.specs use scalar, trimmed
 
+pub mod Keys
 pub mod Lemmas
+
+pub from Rattle.record.specs.Keys use keys
 
 -- A 256-bit word as a number. In the store a word is its bytes from the highest one that isn't zero on: the
 -- scalar of the Yellow Paper, appendix B.
@@ -88,6 +91,30 @@ joined f (it ∷ rest) = f it ++ joined f rest
 -- A blob is a sorted map from slots to values.
 abbrev pub IsBlob : List ℕ → List Entry → Type 0
 IsBlob bytes slots = (bytes ≡ joined slot_bytes slots) × each IsSlot slots × Ascending slots
+
+-- docs/STORE.md, "small value": a slot behind the code of its key. A code below 254 is the place of the key in the
+-- table and stands for it; 255 says that the key follows.
+abbrev pub Coded : Type 0
+Coded = ℕ × List ℕ × List ℕ
+
+abbrev pub coded_bytes : Coded → List ℕ
+coded_bytes it = it.0 ∷ (given (eqb it.0 255) it.1 ++ (length it.2 ∷ it.2))
+
+-- What a reader takes: a code of the table with its key, or 255 with any key.
+abbrev pub IsEntry : Coded → Type 0
+IsEntry it = ((it.0 ≡ 255) ⊎ (get_elem? keys it.0 ≡ Some it.1)) × IsSlot (it.1, it.2)
+
+-- What a writer leaves: a key of the table is never written out.
+abbrev pub IsCoded : Coded → Type 0
+IsCoded it = (((it.0 ≡ 255) × ((code : ℕ) → get_elem? keys code ≢ Some it.1)) ⊎ (get_elem? keys it.0 ≡ Some it.1)) × IsSlot (it.1, it.2)
+
+abbrev pub plain : List Coded → List Entry
+plain [] = []
+plain (it ∷ rest) = (it.1, it.2) ∷ plain rest
+
+-- A coded blob is the same sorted map, each slot behind its code.
+abbrev pub IsCodedBlob : List ℕ → List Coded → Type 0
+IsCodedBlob bytes slots = (bytes ≡ joined coded_bytes slots) × each IsCoded slots × Ascending (plain slots)
 
 -- docs/STORE.md, "slots" of a section: key, old value and new value, each value behind its length.
 abbrev pub Change : Type 0

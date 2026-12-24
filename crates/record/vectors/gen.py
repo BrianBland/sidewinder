@@ -415,6 +415,11 @@ def main():
         out.append("    (%d, &[%s])," % (code_of[key], steps))
     out += ["];", "", "pub const PLAIN: &[u8] = &[", rows([code_of[key] for key in sorted(plain)], 24, "%d"), "];", ""]
     open(os.path.join(root, "src", "vectors.rs"), "w").write("\n".join(out))
+    out = ["from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌", "", "abbrev pub keys : List (List ℕ)", "keys ="]
+    for code, key in enumerate(keys):
+        out.append("    %s(%s ∷ [])" % ("∷ " if code else "", " ∷ ".join("0x%02x" % byte for byte in key)))
+    out += ["    ∷ []", ""]
+    open(os.path.join(root, "specs", "Keys.antt"), "w").write("\n".join(out))
 
 
 main()

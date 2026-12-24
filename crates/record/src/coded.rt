@@ -7,44 +7,80 @@ use page::bytes::{compare, key32};
 
 pub const CODE_PLAIN: u8 = 0xff;
 
-pub fn key_code(key: &[u8; 32]) -> u8 {
+ghost { from native.List use get_elem? as item_at };
+
+#[total]
+pub fn key_code(key: &[u8; 32]) -> u8
+    ensures there { result < 255 → item_at specs.keys result ≡ Some key.now }
+    ensures back { (code : ℕ) → item_at specs.keys code ≡ Some key.now → result ≡ code }
+{
     let shift = SHIFTS[key[0] as usize] as usize;
-    let fold = key[1] as usize | (key[2] as usize & 1) << 8;
-    let code = PLACES[(fold + shift) & 511];
+    let fold = key[1] as usize + (key[2] as usize % 2) * 256;
+    let code = PLACES[(fold + shift) % 512];
     if (code as usize) < KEY_COUNT && same(key, &KEYS[code as usize]) { code } else { CODE_PLAIN }
 }
 
-pub fn code_key(code: u8) -> Option<&'static [u8; 32]> {
+#[total]
+pub fn code_key(code: u8) -> Option<&'static [u8; 32]>
+    ensures some { (key : _) → result ≡ Some key → item_at specs.keys code ≡ Some key.now }
+    ensures none { result ≡ None → 254 ≤ code }
+{
     if (code as usize) < KEY_COUNT { Some(&KEYS[code as usize]) } else { None }
 }
 
-pub fn coded_entry<'a>(blob: &'a [u8], at: usize) -> Option<(u8, &'a [u8], &'a [u8], usize)> {
+#[total]
+pub fn value_at(blob: &[u8], at: usize) -> Option<(&[u8], usize)>
+    ensures some {
+        (value : _) (next : _) → result ≡ Some (value, next)
+            → (0 < length value.now) × (length value.now ≤ 32) × (at < next)
+                × (drop at blob.now ≡ (length value.now ∷ value.now) ++ drop next blob.now) × (next ≤ length blob.now)
+    }
+    ensures none {
+        result ≡ None → (value : List ℕ) (rest : List ℕ) → 0 < length value → length value ≤ 32
+            → drop at blob.now ≡ (length value ∷ value) ++ rest → ⊥
+    }
+{
+    if blob.len() <= at {
+        return None;
+    }
+    let len = blob[at] as usize;
+    if len == 0 || len > 32 || blob.len() < at + 1 + len {
+        return None;
+    }
+    Some((&blob[at + 1..at + 1 + len], at + 1 + len))
+}
+
+#[total]
+pub fn coded_entry<'a>(blob: &'a [u8], at: usize) -> Option<(u8, &'a [u8], &'a [u8], usize)>
+    ensures some {
+        (code : _) (key : _) (value : _) (next : _) → result ≡ Some (code, key, value, next)
+            → specs.IsEntry (code, key.now, value.now) × (at < next)
+                × (drop at blob.now ≡ specs.coded_bytes (code, key.now, value.now) ++ drop next blob.now) × (next ≤ length blob.now)
+    }
+    ensures none { result ≡ None → (it : _) (rest : _) → specs.IsEntry it → drop at blob.now ≡ specs.coded_bytes it ++ rest → ⊥ }
+{
     if blob.len() <= at {
         return None;
     }
     let code = blob[at];
-    let (key, from): (&'a [u8], usize) = if code == CODE_PLAIN {
-        if blob.len() < at + 33 {
-            return None;
-        }
-        (&blob[at + 1..at + 33], at + 33)
-    } else {
-        if code as usize >= KEY_COUNT {
-            return None;
-        }
-        (KEYS[code as usize].as_slice(), at + 1)
-    };
-    if blob.len() <= from {
+    if code == CODE_PLAIN {
+        let (key, value, next) = blob_entry(blob, at + 1)?;
+        return Some((code, key, value, next));
+    }
+    if code as usize >= KEY_COUNT {
         return None;
     }
-    let len = blob[from] as usize;
-    if len == 0 || len > 32 || blob.len() < from + 1 + len {
-        return None;
-    }
-    Some((code, key, &blob[from + 1..from + 1 + len], from + 1 + len))
+    let (value, next) = value_at(blob, at + 1)?;
+    Some((code, KEYS[code as usize].as_slice(), value, next))
 }
 
-pub fn coded_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>> {
+#[total]
+pub fn coded_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>>
+    ensures {
+        (slots : _) → specs.IsCodedBlob blob.now slots
+            → (found : _) × (result ≡ Some found) × (specs.mapped found (λ it. it.now) ≡ specs.held (specs.plain slots) slot_key.now)
+    }
+{
     let wanted = key_code(slot_key);
     let mut at = 0usize;
     while at < blob.len() {
