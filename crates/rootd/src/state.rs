@@ -2766,13 +2766,17 @@ impl RootState {
         self.unreached.len()
     }
 
+    fn slots_held(&self, account_key: &[u8; 32], id: u32, depth: usize, prefix: usize) -> bool {
+        if depth == 0 {
+            return self.core.small_memo.held(account_key).is_some();
+        }
+        self.core.storage_shelf.held(&self.core.memo_key(id, depth, prefix)).is_some()
+    }
+
     fn hint_slot(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32], slot_key: &[u8; 32]) {
-        let depth = match self.storage.get(account_key) {
-            Some(state) => state.depth,
-            None => 0,
-        };
+        let (depth, id) = self.storage.get(account_key).map_or((0, 0), |state| (state.depth, state.id));
         let prefix = prefix_of(slot_key, depth);
-        if self.hinted_slots.contains(&(*account_key, prefix)) {
+        if self.hinted_slots.contains(&(*account_key, prefix)) || self.slots_held(account_key, id, depth, prefix) {
             return;
         }
         let end = prefix_end(prefix, depth);
@@ -2801,7 +2805,7 @@ impl RootState {
             }
             if account_depth > 0 {
                 let prefix = prefix_of(account_key, account_depth);
-                if self.hinted_accounts.insert(prefix) {
+                if self.core.account_shelf.held(&self.core.memo_key(self.accounts.id, account_depth, prefix)).is_none() && self.hinted_accounts.insert(prefix) {
                     let end = prefix_end(prefix, account_depth);
                     let _ = store.try_prefetch_range(None, &prefix_start(prefix, account_depth), end.as_ref(), PREFETCH_PAGES);
                     self.core.stats.hinted_ranges += 1;
@@ -2816,9 +2820,6 @@ impl RootState {
             Some(state) => (state.depth, state.id),
             None => (0, 0),
         };
-        if depth == 0 && self.core.small_memo.held(&entry.key).is_some() {
-            return true;
-        }
         let mut at = entry.slot_start;
         while at < entry.slot_end {
             let prefix = prefix_of(&slots[at].slot_key, depth);
@@ -2826,7 +2827,7 @@ impl RootState {
             while at < entry.slot_end && prefix_of(&slots[at].slot_key, depth) == prefix {
                 at += 1;
             }
-            if depth > 0 && self.core.storage_shelf.held(&self.core.memo_key(id, depth, prefix)).is_some() {
+            if self.slots_held(&entry.key, id, depth, prefix) {
                 continue;
             }
             let end = prefix_end(prefix, depth);

@@ -54,6 +54,10 @@ use u256::U256;
 
 use guide::{Guide, Shelf, Stop, View};
 
+fn hints_writes(every: u64, head: u64) -> bool {
+    every == 1 || every > 1 && (head / every) % 2 == 0
+}
+
 fn scrub_on(run: &CoilRun, number: u64) -> bool {
     run.scrub_pages > 0 && (run.scrub_alternate == 0 || (number / run.scrub_alternate) % 2 == 0)
 }
@@ -429,7 +433,8 @@ struct CoilRun {
     sieve_step: usize,
     sieve_nanos: u64,
     sieve_toggle_s: u64,
-    root_hints: bool,
+    root_hints: u64,
+    root_reads: u64,
     parallel_toggle_s: u64,
     patience: u32,
     patience_toggle_s: u64,
@@ -832,7 +837,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         sieve_step: 16,
         sieve_nanos: 0,
         sieve_toggle_s: 0,
-        root_hints: true,
+        root_hints: 1,
+        root_reads: 0,
         parallel_toggle_s: 0,
         patience: 0,
         patience_toggle_s: 0,
@@ -2070,18 +2076,19 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     let io_lag = lag as f64 * nanos / ticks / 1e6;
     let delays = run_delays();
     let faults = (major_faults("/proc/thread-self/stat"), major_faults("/proc/self/stat"));
-    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\tafter\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[6]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, run.block_work[4], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting());
+    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\tafter\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}\theeds\t{}\troot_reads\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[6]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, run.block_work[4], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting(), hints_writes(run.root_hints, number.saturating_sub(1)) as u8, run.root_reads);
     run.faults = faults;
     run.run_delays = delays;
     line
 }
 
 fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>, follow::CoilSource<'a>) -> (R, follow::CoilSource<'a>)) -> Result<R, Stop> {
+    let heeds_writes = hints_writes(run.root_hints, run.store.head().number);
     let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
     if let Some(beside) = &run.beside {
         source = source.with_beside(beside.clone());
-    } else if run.root_hints {
-        source = source.with_hints(&mut run.roots);
+    } else if run.root_hints > 0 {
+        source = source.with_hints(&mut run.roots, heeds_writes);
     }
     let (result, mut source) = execute(&run.crew, source);
     source.finish();
@@ -2407,7 +2414,13 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     }
     let (prior, mut applied) = match sealed {
         Some((prior, root)) => (prior, Ok(root)),
-        None => (run.roots.root(), run.roots.apply(&mut run.store, &mut run.changes, header.number)),
+        None => {
+            let prior = run.roots.root();
+            let asked = run.store.stats().page_misses;
+            let applied = run.roots.apply(&mut run.store, &mut run.changes, header.number);
+            run.root_reads = run.store.stats().page_misses - asked;
+            (prior, applied)
+        }
     };
     let mut corrected: Option<evm::StateDiff> = None;
     if let Ok(root) = applied {
@@ -3131,7 +3144,7 @@ fn main() {
     let mut memory_mb: u64 = 0;
     let mut memo_leaves: usize = 1 << 21;
     let mut root_lanes: usize = 8;
-    let mut root_hints = true;
+    let mut root_hints: u64 = 1;
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
@@ -3257,7 +3270,7 @@ fn main() {
             "--arena-mb" => arena_mb = value().parse().expect("arena mb"),
             "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
-            "--root-hints" => root_hints = value() == "1",
+            "--root-hints" => root_hints = value().parse().expect("root hints"),
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,

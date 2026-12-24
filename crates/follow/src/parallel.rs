@@ -22,6 +22,7 @@ use sched::Parked;
 use sched::Crew;
 use sched::OwnedNatives;
 use sched::Source;
+use sched::Touch;
 use u256::U256;
 
 pub struct CoilSource<'a> {
@@ -43,9 +44,10 @@ pub struct CoilSource<'a> {
     last_poll: u64,
     roots: Option<&'a mut rootd::RootState>,
     beside: Option<Arc<crate::Beside>>,
-    touched: Vec<([u8; 32], Option<[u8; 32]>)>,
+    touched: Vec<Touch>,
     hinted: usize,
     landings: u64,
+    heeds_writes: bool,
 }
 
 const HINT_SLICE: usize = 4;
@@ -59,10 +61,11 @@ pub const MISS_SLOT_ZERO: u8 = 3;
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
         let landings = store.landings();
-        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), waiting: keyed::HashSet::default(), last_poll: 0, roots: None, beside: None, touched: Vec::new(), hinted: 0, landings }
+        CoilSource { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, deferred: 0, waits: 0, wait_nanos: 0, inflight_at_wait: 0, polls: 0, inflight_nanos: 0, polled_nanos: 0, missed: Vec::new(), waiting: keyed::HashSet::default(), last_poll: 0, roots: None, beside: None, touched: Vec::new(), hinted: 0, landings, heeds_writes: false }
     }
 
-    pub fn with_hints(mut self, roots: &'a mut rootd::RootState) -> CoilSource<'a> {
+    pub fn with_hints(mut self, roots: &'a mut rootd::RootState, heeds_writes: bool) -> CoilSource<'a> {
+        self.heeds_writes = heeds_writes;
         self.store.record_touches(true);
         self.roots = Some(roots);
         self
@@ -231,6 +234,14 @@ impl<'a> Source for CoilSource<'a> {
             self.wait_nanos += sys::time::monotonic_nanos() - began;
         }
         self.store.landings() != self.landings || self.store.reads_inflight() == 0
+    }
+
+    fn heeds_writes(&self) -> bool {
+        self.heeds_writes
+    }
+
+    fn written(&mut self, touches: &mut Vec<Touch>) {
+        self.touched.append(touches);
     }
 
     fn chores(&mut self) -> bool {

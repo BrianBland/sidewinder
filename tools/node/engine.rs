@@ -238,6 +238,14 @@ impl<'a> sched::Source for Watched<'a> {
         self.inner.landed(tokens)
     }
 
+    fn heeds_writes(&self) -> bool {
+        self.inner.heeds_writes()
+    }
+
+    fn written(&mut self, touches: &mut Vec<follow::Touch>) {
+        self.inner.written(touches);
+    }
+
     fn chores(&mut self) -> bool {
         self.inner.chores()
     }
@@ -373,6 +381,12 @@ impl<D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> builder:
     }
 }
 
+fn touches_of(speculation: &executor::Speculation) -> Vec<follow::Touch> {
+    let mut touches: Vec<follow::Touch> = Vec::new();
+    follow::root_touches(speculation, &mut touches);
+    touches
+}
+
 struct RootsWarm<'a, 'b, P> {
     inner: Preemptible<P>,
     source: &'a std::cell::RefCell<Watched<'b>>,
@@ -389,7 +403,7 @@ impl<'a, 'b, D: evm::Database, M: evm::NativeSet, P: builder::Speculator<D, M>> 
 
     fn speculate(&self, executor: &mut executor::BlockExecutor<'_, D, M>, transactions: &[&[u8]], senders: &[Address], stats: &mut builder::SpeculationStats) -> Vec<Option<executor::Speculation>> {
         let speculations = self.inner.speculate(executor, transactions, senders, stats);
-        let touches: Vec<Option<Vec<follow::Touch>>> = speculations.iter().map(|speculation| speculation.as_ref().map(follow::root_touches)).collect();
+        let touches: Vec<Option<Vec<follow::Touch>>> = speculations.iter().map(|speculation| speculation.as_ref().map(touches_of)).collect();
         let ready = touches.iter().flatten().count();
         let since = crate::now_ns();
         let warm: Vec<bool> = loop {
@@ -1900,7 +1914,7 @@ impl<'r> Engine<'r> {
         let covered = {
             let entries = self.stash.entries.borrow();
             for speculation in entries.values() {
-                touches.extend(follow::root_touches(speculation));
+                follow::root_touches(speculation, &mut touches);
             }
             entries.len()
         };

@@ -29,7 +29,7 @@ pub use cast::{purpose_of, Cast};
 pub use climbers::{Climb, Climber, Climbers, Steps};
 pub use crew::Crew;
 pub use engine::{speculate_all, speculate_served, Report, Serve, Settler, Unserved};
-pub use park::{AheadStats, Fetch, Lens, ParkStats, Sight, Parked, Server, Settled, Source, Warm};
+pub use park::{root_touches, AheadStats, Fetch, Lens, ParkStats, Parked, Server, Settled, Sight, Source, Touch, Warm};
 pub use memory::{AccountShard, Location, SlotShard, SlotView};
 pub use view::{compose, AccountView};
 pub use scheduler::{Scheduler, Status, Task};

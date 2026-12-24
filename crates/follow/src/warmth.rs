@@ -1,13 +1,11 @@
 use coil::view::Miss;
 use coil::Store;
-use executor::Speculation;
 use keyed::HashSet;
 use rootd::subtrie::prefix_end;
 use rootd::subtrie::prefix_of;
 use rootd::subtrie::prefix_start;
 use rootd::RootState;
-
-pub type Touch = ([u8; 32], Option<[u8; 32]>);
+use sched::Touch;
 
 const RANGE_PAGES: u64 = 64;
 
@@ -95,22 +93,4 @@ impl Warmth {
             }
         }
     }
-}
-
-pub fn root_touches(speculation: &Speculation) -> Vec<Touch> {
-    let mut touches: Vec<Touch> = Vec::new();
-    for write in speculation.writes.iter() {
-        let key = keccak::keccak256(&write.address);
-        touches.push((key, None));
-        for slot in write.storage.iter() {
-            touches.push((key, Some(keccak::keccak256(&slot.key.to_be_bytes()))));
-        }
-    }
-    for (address, _) in speculation.credits.iter() {
-        touches.push((keccak::keccak256(address), None));
-    }
-    for delta in speculation.deltas.iter() {
-        touches.push((keccak::keccak256(&delta.address), Some(keccak::keccak256(&delta.key.to_be_bytes()))));
-    }
-    touches
 }

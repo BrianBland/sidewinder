@@ -1020,6 +1020,30 @@ fn hinted_touches_load_every_page_the_root_reads() {
 }
 
 #[test]
+fn a_hint_reads_nothing_for_cells_that_two_blocks_in_a_row_left_in_memory() {
+    let mut harness = Harness::with_config(486, 0x3e30_0005, root_config(1, 8));
+    for _ in 0..6 {
+        harness.block(200, 4, 0, 40, 400, 0);
+    }
+    let mut changes = harness.changes(0, 0, 0, 0, 90, 0);
+    let slots: Vec<([u8; 32], [u8; 32])> = changes.slots.iter().map(|change| (change.account_key, change.slot_key)).collect();
+    let touches: Vec<([u8; 32], Option<[u8; 32]>)> = slots.iter().map(|(account, slot)| (*account, Some(*slot))).collect();
+    harness.commit(&mut changes);
+    for round in 1..3 {
+        let mut again = ChangeSet::new();
+        for (account, slot) in slots.iter() {
+            again.set_slot_hashed(account, slot, U256::from_u64(round));
+            harness.model.slots.insert((*account, *slot), U256::from_u64(round));
+        }
+        harness.commit(&mut again);
+    }
+    let before = harness.state.stats().hinted_ranges;
+    harness.state.hint(&mut harness.store, touches.as_slice());
+    assert_eq!(harness.state.stats().hinted_ranges, before);
+    harness.finish();
+}
+
+#[test]
 fn lifecycle_three_levels() {
     let mut harness = Harness::new(3, 0x51de_0003, 1, 1);
     let mut round = 0u64;

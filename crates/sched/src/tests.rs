@@ -2083,6 +2083,113 @@ impl<'a> Source for LendingSource<'a> {
     }
 }
 
+struct Heeding<S> {
+    inner: S,
+    touches: HashSet<crate::Touch>,
+}
+
+impl<S: Source> Source for Heeding<S> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.inner.storage(address, slot)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.inner.progress(wait)
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        self.inner.lend()
+    }
+
+    fn starving(&mut self) -> bool {
+        self.inner.starving()
+    }
+
+    fn recall(&mut self) {
+        self.inner.recall();
+    }
+
+    fn heeds_writes(&self) -> bool {
+        true
+    }
+
+    fn written(&mut self, touches: &mut Vec<crate::Touch>) {
+        self.touches.extend(touches.drain(..));
+    }
+}
+
+fn heard<S: Source>(stage: &Stage, source: S, workers: usize) -> (BlockOutput, crate::Report, HashSet<crate::Touch>) {
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.gas_limit = 1 << 40;
+    input.senders = Senders::Known(stage.senders.as_slice());
+    let source = RefCell::new(Heeding { inner: source, touches: HashSet::default() });
+    let parked = Parked::new();
+    crate::Serve::keep_habit(&mut crate::Server { parked: &parked, source: &source }, crate::Habit { wait: 64, ..crate::Habit::new() });
+    let (output, report) = execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &NoNatives, &SharedNatives { natives: &NoNatives }, &input, workers, 0).map_err(|error| error.transaction_index).unwrap();
+    (output, report, source.into_inner().touches)
+}
+
+fn silent(output: &BlockOutput, touches: &HashSet<crate::Touch>, address: &Address) -> usize {
+    let account = output.state.accounts.iter().find(|account| account.address == *address).unwrap();
+    let key = keccak::keccak256(address);
+    assert!(account.storage.iter().count() > 0);
+    account.storage.iter().filter(|(slot, _)| !touches.contains(&(key, Some(keccak::keccak256(&slot.to_be_bytes()))))).count()
+}
+
+const COUNT_THEN_WRITE_CALLERS_SLOT: [u8; 16] = [0x61, 0x20, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x33, 0x33, 0x55, 0x00];
+const HISTORY: Address = [0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35];
+
+#[test]
+fn a_source_that_heeds_writes_hears_of_what_workers_and_the_block_itself_write() {
+    let target: Address = [0xd1; 20];
+    for workers in [1usize, 4] {
+        let mut stage = stage(&[(target, COUNT_THEN_WRITE_CALLERS_SLOT.to_vec(), Vec::new())], &[]);
+        let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+        for index in 0..60u8 {
+            let sender: Address = [0x20 + index; 20];
+            stage.state.accounts.insert(sender, Some(AccountInfo { balance: U256::from_u64(1_000_000_000_000_000_000), nonce: 0, code_hash: KECCAK_EMPTY }));
+            stage.state.storage.insert((target, U256::from_be_slice(&sender).0), U256::ZERO);
+            stage.raws.push(call_tx(0, max_fee, &target, U256::ZERO, 4_000_000, &[]));
+            stage.senders.push(sender);
+        }
+        let (output, report, touches) = heard(&stage, JitterSource::new(&stage.state, 7), workers);
+        assert_eq!((report.fallbacks, report.led), (0, 0));
+        assert_eq!(silent(&output, &touches, &target), 0);
+        assert_eq!(silent(&output, &touches, &HISTORY), 0);
+        assert!(stage.senders[1..].iter().all(|sender| touches.contains(&(keccak::keccak256(sender), None))));
+    }
+}
+
+#[test]
+fn a_source_that_heeds_writes_hears_of_a_transfer_before_a_slower_transaction_ends() {
+    let target: Address = [0xd1; 20];
+    let mut stage = stage(&[(target, COUNT_THEN_WRITE_CALLERS_SLOT.to_vec(), Vec::new())], &[]);
+    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
+    for (from, to, gas) in [([0x21; 20], [0x22; 20], 21_000), ([0x23; 20], target, 4_000_000)] {
+        stage.state.accounts.insert(from, Some(AccountInfo { balance: U256::from_u64(1_000_000_000_000_000_000), nonce: 0, code_hash: KECCAK_EMPTY }));
+        stage.state.accounts.entry(to).or_insert(None);
+        stage.raws.push(call_tx(0, max_fee, &to, U256::ZERO, gas, &[]));
+        stage.senders.push(from);
+    }
+    let source = LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 };
+    let (_, report, touches) = heard(&stage, source, 2);
+    assert!(report.fallbacks == 0 && report.led > 0);
+    assert!(touches.contains(&(keccak::keccak256(&[0x21; 20]), None)));
+}
+
 #[test]
 fn a_reader_releases_the_lens_between_blocks_and_bypasses_cells_on_hits() {
     let parked = Parked::new();

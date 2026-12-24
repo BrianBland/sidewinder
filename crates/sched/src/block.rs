@@ -141,6 +141,7 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     let mut server = Server { parked, source };
     run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         server.probe(probing);
+        server.report(overlay);
         let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
         let (speculations, report) =
             speculate_served(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server), if probing { None } else { Some(&mut front) });
@@ -277,11 +278,14 @@ impl<S: Source, L: Lanes> Settler for Front<'_, S, L> {
             let mut locations: Vec<Location> = Vec::new();
             memory.record(tx + 1, 0, changes.writes.as_slice(), &[], changes.credits.as_slice(), &[], &mut locations);
         }
+        self.glance.report(&changes);
         Direct::Done
     }
 
     fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes> {
-        self.executor.carry_out(self.transactions[tx as usize], sender, true)
+        let changes = self.executor.carry_out(self.transactions[tx as usize], sender, true)?;
+        self.glance.report(&changes);
+        Some(changes)
     }
 
     fn leads(&mut self, tx: u32) -> bool {
@@ -297,6 +301,9 @@ impl<S: Source, L: Lanes> Settler for Front<'_, S, L> {
         let (speculation, mut view) = executor::speculate(&mut self.machine, self.context, &self.lane, view, raw, sender);
         view.swap_codes(&mut self.codes);
         let whole = view.missing == 0 && !self.lane.tainted() && view.blocker(&speculation.reads).is_none();
+        if whole {
+            self.glance.wrote(&speculation);
+        }
         whole.then_some(speculation)
     }
 }
@@ -326,6 +333,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
             None => Arc::new(Vec::new()),
         };
         server.probe(probing);
+        server.report(overlay);
         let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
         let (speculations, report) =
             crew.speculate(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server, if probing { None } else { Some(&mut front) });

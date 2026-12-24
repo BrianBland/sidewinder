@@ -319,6 +319,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             continue;
         }
         let tainted = lane.tainted() || view.missing != 0;
+        shared.base.wrote(&speculation);
         let credits = credits_of(&speculation);
         let reads = shared.board.memory.reads_of(&speculation.reads, speculation.guards.as_slice());
         let mut locations: Vec<Location> = Vec::new();

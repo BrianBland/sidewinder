@@ -21,6 +21,7 @@ use evm::Spec;
 use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::Speculation;
 use u256::U256;
 
 pub struct Wait {
@@ -94,6 +95,7 @@ pub trait StateReader {
         None
     }
     fn foreseen(&self, _vision: &Vision) {}
+    fn wrote(&self, _speculation: &Speculation) {}
     fn hint(&self, _address: &Address) -> bool {
         false
     }

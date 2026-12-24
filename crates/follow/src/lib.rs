@@ -36,5 +36,6 @@ pub use probe::ProbeBacking;
 pub use reseal::{diff_with, reseal_changes, retreat_changes};
 pub use scrub::{ScrubFinding, Scrubber};
 pub use tail::{AccountProof, BlockChanges, Fault, Layer, SlotProof, Tail, TailReader, UndoneChanges, View};
-pub use warmth::{root_touches, Touch, Warmth};
+pub use sched::{root_touches, Touch};
+pub use warmth::Warmth;
 pub use verify::{storage_root_of, verify_storage_roots, RelaidCheck, StorageMismatch};

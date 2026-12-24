@@ -19,8 +19,11 @@ use evm::FrozenCode;
 use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::AccountWrite;
 use executor::BlockInput;
+use executor::Changes;
 use executor::Senders;
+use executor::Speculation;
 use u256::U256;
 
 use crate::climbers::Climbers;
@@ -81,6 +84,22 @@ fn read_lens(lens: &dyn Lens, shard: usize, key: &Key) -> Option<Value> {
     }
 }
 
+pub type Touch = ([u8; 32], Option<[u8; 32]>);
+
+fn touches_of(writes: &[AccountWrite], touches: &mut Vec<Touch>) {
+    for write in writes {
+        let key = keccak::keccak256(&write.address);
+        touches.push((key, None));
+        touches.extend(write.storage.iter().map(|slot| (key, Some(keccak::keccak256(&slot.key.to_be_bytes())))));
+    }
+}
+
+pub fn root_touches(speculation: &Speculation, touches: &mut Vec<Touch>) {
+    touches_of(speculation.writes.as_slice(), touches);
+    touches.extend(speculation.credits.iter().map(|(address, _)| (keccak::keccak256(address), None)));
+    touches.extend(speculation.deltas.iter().map(|delta| (keccak::keccak256(&delta.address), Some(keccak::keccak256(&delta.key.to_be_bytes())))));
+}
+
 pub trait Source {
     fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>>;
     fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>>;
@@ -95,6 +114,12 @@ pub trait Source {
     fn chores(&mut self) -> bool {
         false
     }
+
+    fn heeds_writes(&self) -> bool {
+        false
+    }
+
+    fn written(&mut self, _touches: &mut Vec<Touch>) {}
 
     fn lend(&mut self) -> Option<Arc<dyn Lens>> {
         None
@@ -358,6 +383,9 @@ pub struct Parked {
     park_nanos: AtomicU64,
     cutoff: AtomicU64,
     ahead: AtomicBool,
+    heeding: AtomicBool,
+    touches: Mutex<Vec<Touch>>,
+    unhashed: Mutex<Vec<(Address, Option<U256>)>>,
     ahead_runs: AtomicU64,
     ahead_work: AtomicU64,
     ahead_guesses: AtomicU64,
@@ -504,6 +532,9 @@ impl Parked {
             park_nanos: AtomicU64::new(0),
             cutoff: AtomicU64::new(0),
             ahead: AtomicBool::new(false),
+            heeding: AtomicBool::new(false),
+            touches: Mutex::new(Vec::new()),
+            unhashed: Mutex::new(Vec::new()),
             ahead_runs: AtomicU64::new(0),
             ahead_work: AtomicU64::new(0),
             ahead_guesses: AtomicU64::new(0),
@@ -1142,6 +1173,7 @@ impl Parked {
         let mut chores = false;
         let mut seen = u64::MAX;
         self.lend(&mut *source.borrow_mut());
+        self.heeding.store(source.borrow().heeds_writes(), Ordering::Release);
         loop {
             let rest = waiting.len() == 0 && hopeful.len() == 0 && hints.len() == 0 && !chores;
             let mut calm = rest;
@@ -1227,8 +1259,19 @@ impl Parked {
                 }
             }
             if !urgent {
+                if self.heeding.load(Ordering::Relaxed) {
+                    let mut touches = locked(&self.touches);
+                    let mut unhashed = locked(&self.unhashed);
+                    let left = unhashed.len().saturating_sub(HINT_SLICE);
+                    touches.extend(unhashed.drain(left..).map(|(address, slot)| (keccak::keccak256(&address), slot.map(|slot| keccak::keccak256(&slot.to_be_bytes())))));
+                    source.written(&mut *touches);
+                }
                 chores = source.chores();
             }
+        }
+        if self.heeding.swap(false, Ordering::AcqRel) {
+            source.borrow_mut().written(&mut *locked(&self.touches));
+            locked(&self.unhashed).clear();
         }
         self.recall(&mut *source.borrow_mut());
         for key in hints.iter() {
@@ -1440,6 +1483,14 @@ impl StateReader for Parked {
         }
     }
 
+    fn wrote(&self, speculation: &Speculation) {
+        if self.heeding.load(Ordering::Acquire) {
+            let mut touches: Vec<Touch> = Vec::new();
+            root_touches(speculation, &mut touches);
+            locked(&self.touches).append(&mut touches);
+        }
+    }
+
     fn executed(&self) {
         fence(Ordering::SeqCst);
         if self.resting.load(Ordering::Relaxed) {
@@ -1568,6 +1619,18 @@ pub struct Server<'a, S> {
     pub source: &'a RefCell<S>,
 }
 
+impl<'a, S: Source> Server<'a, S> {
+    pub(crate) fn report(&mut self, writes: &[AccountWrite]) {
+        let mut source = self.source.borrow_mut();
+        if source.heeds_writes() {
+            let mut touches: Vec<Touch> = Vec::new();
+            touches_of(writes, &mut touches);
+            source.written(&mut touches);
+            self.parked.heeding.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl<'a, S: Source> Serve for Server<'a, S> {
     fn serve(&mut self, workers: u32, idle: &mut dyn FnMut(bool) -> bool) {
         self.parked.serve(self.source, workers, idle);
@@ -1604,6 +1667,17 @@ pub struct Glance<'a, S> {
 }
 
 impl<'a, S: Source> Glance<'a, S> {
+    pub(crate) fn report(&self, changes: &Changes) {
+        if self.parked.heeding.load(Ordering::Relaxed) {
+            let mut unhashed = locked(&self.parked.unhashed);
+            unhashed.extend(changes.credits.iter().map(|(address, _)| (*address, None)));
+            for write in changes.writes.iter() {
+                unhashed.push((write.address, None));
+                unhashed.extend(write.storage.iter().map(|slot| (write.address, Some(slot.key))));
+            }
+        }
+    }
+
     pub(crate) fn get(&self, key: Key) -> Option<Value> {
         let shard = shard_of_key(&key);
         if let Look::Found(value) = locked(&self.parked.shards[shard]).resolve(shard, &key) {
@@ -1621,6 +1695,10 @@ impl<'a, S: Source> Glance<'a, S> {
 }
 
 impl<'a, S: Source> StateReader for Glance<'a, S> {
+    fn wrote(&self, speculation: &Speculation) {
+        self.parked.wrote(speculation);
+    }
+
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         match self.get(Key::Account(*address)) {
             Some(Value::Account(value)) => value,
