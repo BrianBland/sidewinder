@@ -9,6 +9,7 @@ pub const ACCOUNT_MAX: usize = 117;
 pub const LOCATOR_NONE: u8 = 0;
 pub const LOCATOR_SMALL: u8 = 1;
 pub const LOCATOR_EXTENT: u8 = 2;
+pub const LOCATOR_INLINE: u8 = 3;
 
 pub const EMPTY_CODE_HASH: [u8; 32] = [
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
@@ -61,7 +62,7 @@ impl Locator {
 }
 
 #[total]
-fn same(left: &[u8; 32], right: &[u8; 32]) -> bool
+pub fn same(left: &[u8; 32], right: &[u8; 32]) -> bool
     ensures { (result ≡ true × left.now ≡ right.now) ⊎ (result ≡ false × (left.now ≡ right.now → ⊥)) }
 {
     read_u64(left, 0) == read_u64(right, 0)
@@ -173,7 +174,7 @@ pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)>
     let has_code = head & 1 != 0;
     let has_root = (head >> 1) & 1 != 0;
     let balance_len = bytes[1] as usize;
-    if nonce_len > 8 || balance_len > 32 || kind > LOCATOR_EXTENT {
+    if nonce_len > 8 || balance_len > 32 || kind > LOCATOR_INLINE {
         return None;
     }
     let balance_at = 2 + nonce_len;

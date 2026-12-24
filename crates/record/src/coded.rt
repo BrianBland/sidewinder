@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+use crate::account::same;
+use crate::blob::{blob_entry, blob_push};
+use crate::keytable::{KEY_COUNT, KEYS, PLACES, SHIFTS};
+use page::bytes::{compare, key32};
+
+pub const CODE_PLAIN: u8 = 0xff;
+
+pub fn key_code(key: &[u8; 32]) -> u8 {
+    let shift = SHIFTS[key[0] as usize] as usize;
+    let fold = key[1] as usize | (key[2] as usize & 1) << 8;
+    let code = PLACES[(fold + shift) & 511];
+    if (code as usize) < KEY_COUNT && same(key, &KEYS[code as usize]) { code } else { CODE_PLAIN }
+}
+
+pub fn code_key(code: u8) -> Option<&'static [u8; 32]> {
+    if (code as usize) < KEY_COUNT { Some(&KEYS[code as usize]) } else { None }
+}
+
+pub fn coded_entry<'a>(blob: &'a [u8], at: usize) -> Option<(u8, &'a [u8], &'a [u8], usize)> {
+    if blob.len() <= at {
+        return None;
+    }
+    let code = blob[at];
+    let (key, from): (&'a [u8], usize) = if code == CODE_PLAIN {
+        if blob.len() < at + 33 {
+            return None;
+        }
+        (&blob[at + 1..at + 33], at + 33)
+    } else {
+        if code as usize >= KEY_COUNT {
+            return None;
+        }
+        (KEYS[code as usize].as_slice(), at + 1)
+    };
+    if blob.len() <= from {
+        return None;
+    }
+    let len = blob[from] as usize;
+    if len == 0 || len > 32 || blob.len() < from + 1 + len {
+        return None;
+    }
+    Some((code, key, &blob[from + 1..from + 1 + len], from + 1 + len))
+}
+
+pub fn coded_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>> {
+    let wanted = key_code(slot_key);
+    let mut at = 0usize;
+    while at < blob.len() {
+        let (code, key, value, next) = coded_entry(blob, at)?;
+        if code == CODE_PLAIN {
+            if wanted == CODE_PLAIN {
+                let order = compare(key, slot_key.as_slice());
+                if order == 0 {
+                    return Some(Some(value));
+                }
+                if order > 0 {
+                    return Some(None);
+                }
+            }
+        } else if code == wanted {
+            return Some(Some(value));
+        } else if code > wanted {
+            return Some(None);
+        }
+        at = next;
+    }
+    Some(None)
+}
+
+pub fn coded_push(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    let code = key_code(&key32(key));
+    out.push(code);
+    if code == CODE_PLAIN {
+        out.extend_from_slice(key);
+    }
+    out.push(value.len() as u8);
+    out.extend_from_slice(value);
+}
+
+pub fn pack(plain: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < plain.len() {
+        let (key, value, next) = blob_entry(plain, at)?;
+        coded_push(out, key, value);
+        count += 1;
+        at = next;
+    }
+    Some(count)
+}
+
+pub fn unpack(coded: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < coded.len() {
+        let (code, key, value, next) = coded_entry(coded, at)?;
+        if code == CODE_PLAIN && key_code(&key32(key)) != CODE_PLAIN {
+            return None;
+        }
+        blob_push(out, key, value);
+        count += 1;
+        at = next;
+    }
+    Some(count)
+}

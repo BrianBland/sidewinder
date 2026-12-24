@@ -54,7 +54,7 @@ Stands true _ _ = ⊤
 Stands false hash empty = hash ≡ empty
 
 abbrev pub IsLocator : Locator → Type 0
-IsLocator it = ((it.kind < 2) × (it.bits ≡ 0) × (it.base ≡ 0) × (it.count ≡ 0))
+IsLocator it = (((it.kind ≤ 3) × (it.kind ≢ 2)) × (it.bits ≡ 0) × (it.base ≡ 0) × (it.count ≡ 0))
     ⊎ ((it.kind ≡ 2) × (it.bits ≤ 40) × (it.base < 2 ^ 40) × (it.count < 2 ^ 40))
 
 -- What is written: a hash is left out when it is the empty one.

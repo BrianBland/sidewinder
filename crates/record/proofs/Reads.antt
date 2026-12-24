@@ -49,8 +49,8 @@ chosen : (g : Bool) (b hash empty : List ℕ) (at : ℕ) → Stands g hash empty
 chosen true b hash empty at _ is = is
 chosen false b hash empty at same _ = sym same
 
-kind-most : (it : Locator) → IsLocator it → it.kind ≤ 2
-kind-most it (inl less) = omega less.0
+kind-most : (it : Locator) → IsLocator it → it.kind ≤ 3
+kind-most it (inl less) = less.0.0
 kind-most it (inr more) = omega more.0
 
 -- What the reader has found out when it reads the bytes of an account.
@@ -58,7 +58,7 @@ pub record Agreed (b : List ℕ) (empty_code empty_root : List ℕ) (n l k : ℕ
   pub few : n ≤ 8
   pub narrow : l ≤ 32
   pub kind : k ≡ at.kind
-  pub small : k ≤ 2
+  pub small : k ≤ 3
   pub size : length b ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0
   pub nonce : span b 2 n ≡ scalar it.0
   pub balance : span b (2 + n) l ≡ scalar it.1
@@ -192,14 +192,14 @@ pub placed-extent : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k
 placed-extent b at k it (inl (_, _, same, _, _)) _ = same
 placed-extent b at k it (inr (other, _, _, _, _)) two = absurd (other two)
 
-pub placed-fine : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k it → k ≤ 2 → it.bits ≤ 40 → IsLocator it
+pub placed-fine : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k it → k ≤ 3 → it.bits ≤ 40 → IsLocator it
 placed-fine b at k it (inl (_, kind, _, base, count)) _ bits = inr (kind, bits, base, count)
 placed-fine b at k it (inr (other, kind, bits, base, count)) small _ =
-    inl ((let less : it.kind < 2 = omega (other, kind, small) in less), bits, base, count)
+    inl (((let most : it.kind ≤ 3 = omega (kind, small) in most), (λ two. other (sym kind ∙ two))), bits, base, count)
 
 pub placed-same : (b : List ℕ) (at k : ℕ) (it found : Locator) → Placed b at k found → IsLocator it → k ≡ it.kind
     → (k ≡ 2 → span b at 11 ≡ extent it) → (found.kind ≡ it.kind) × (found.bits ≡ it.bits) × (found.base ≡ it.base) × (found.count ≡ it.count)
-placed-same b at k it found (inl (two, kind, same, base, count)) (inl (less, _, _, _)) k_is _ = absurd omega
+placed-same b at k it found (inl (two, kind, same, base, count)) (inl (less, _, _, _)) k_is _ = absurd (less.1 (sym k_is ∙ two))
 placed-same b at k it found (inl (two, kind, same, base, count)) (inr (_, _, base2, count2)) k_is is =
     let all = extent-only found it base base2 count count2 (sym same ∙ is two) in (kind ∙ sym two ∙ k_is, all.0, all.1, all.2)
 placed-same b at k it found (inr (other, kind, bits, base, count)) (inl (_, bits2, base2, count2)) k_is _ =

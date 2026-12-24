@@ -1,16 +1,20 @@
 use crate::account::{
-    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, decode_account,
-    encode_account,
+    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator,
+    decode_account, encode_account,
 };
 use crate::blob::{SlotIter, blob_entry, blob_push, blob_search, merge_blob};
+use crate::coded::{CODE_PLAIN, code_key, coded_entry, coded_push, coded_search, key_code, pack, unpack};
 use crate::frame::{
     BODY_FIXED, KIND_APPLY, KIND_UNWIND, MAX_BODY, RECORD_HEADER, RECORD_MAGIC, begin, block, body, code_count, finish, hash, header_body_len, kind,
     lsn, padded_len, parent, push_short, section_count, set_counts, set_skipped, skipped, valid, whole,
 };
 use crate::invert::{FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, invert};
+use crate::keytable::{KEY_COUNT, KEYS};
 use crate::number::{append, get_u32, push_u32, push_u64, put_u32};
 use crate::read::Reader;
+use crate::vectors::{PLAIN, RULES};
 use crate::word::{decode_word, encode_word};
+use keccak::keccak256;
 use u256::U256;
 
 fn next(state: &mut u64) -> u64 {
@@ -70,7 +74,8 @@ fn only_whole_shortest_accounts_are_read() {
     }
     assert!(decode_account(&[0x10u8, 0, 0]).is_none());
     assert!(decode_account(&[0u8, 1, 0]).is_none());
-    assert!(decode_account(&[0x0cu8, 0]).is_none());
+    assert!(decode_account(&[0x0cu8, 0]) == Some((AccountValue::empty(), Locator { kind: LOCATOR_INLINE, bits: 0, base: 0, count: 0 })));
+    assert!(decode_account(&[0x0cu8, 0, 0]).is_none());
     assert!(decode_account(&[0x90u8, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]).is_none());
     let mut wide = [0u8; 13];
     wide[0] = LOCATOR_EXTENT << 2;
@@ -105,7 +110,7 @@ fn random_accounts_and_words_come_back() {
         let nonce = next(&mut state) >> shift;
         let code_hash = if round % 2 == 0 { EMPTY_CODE_HASH } else { [next(&mut state) as u8; 32] };
         let storage_root = if round % 3 == 0 { EMPTY_STORAGE_ROOT } else { [next(&mut state) as u8; 32] };
-        let mut locator = Locator { kind: (next(&mut state) % 3) as u8, bits: 0, base: 0, count: 0 };
+        let mut locator = Locator { kind: (next(&mut state) % 4) as u8, bits: 0, base: 0, count: 0 };
         if locator.kind == LOCATOR_EXTENT {
             locator.bits = (next(&mut state) % 41) as u8;
             locator.base = next(&mut state) >> 24;
@@ -432,4 +437,193 @@ fn the_inverse_of_a_broken_body_is_none() {
     let mut short = record.clone();
     put_u32(&mut short, 8, 40);
     assert!(invert(&short, &mut out).is_none());
+}
+
+fn slot_of(steps: &[(u8, u64, &str)]) -> U256 {
+    let mut slot = U256::ZERO;
+    for &(step, number, text) in steps {
+        slot = match step {
+            0 => U256::from_u64(number),
+            1 => U256::from_be_bytes(&keccak256(text.as_bytes())),
+            2 => {
+                let mut word = [0u8; 32];
+                let mut i = 0;
+                while i < 32 {
+                    word[i] = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+                    i += 1;
+                }
+                U256::from_be_bytes(&word)
+            }
+            3 => slot.sub(U256::from_u64(1)),
+            4 => U256::from_be_bytes(&keccak256(&slot.to_be_bytes())),
+            5 => {
+                let mut word = slot.to_be_bytes();
+                word[31] = 0;
+                U256::from_be_bytes(&word)
+            }
+            6 => slot.add(U256::from_u64(number)),
+            7 => {
+                let mut both = [0u8; 64];
+                both[0..32].copy_from_slice(&U256::from_u64(number).to_be_bytes());
+                both[32..64].copy_from_slice(&slot.to_be_bytes());
+                U256::from_be_bytes(&keccak256(&both))
+            }
+            _ => panic!(),
+        };
+    }
+    slot
+}
+
+#[test]
+fn the_keys_of_the_table_follow_from_their_rules() {
+    let mut seen = [false; KEY_COUNT];
+    for &(code, steps) in RULES {
+        assert!(keccak256(&slot_of(steps).to_be_bytes()) == KEYS[code as usize] && !seen[code as usize]);
+        seen[code as usize] = true;
+    }
+    for &code in PLAIN {
+        assert!(!seen[code as usize]);
+        seen[code as usize] = true;
+    }
+    assert!(seen.iter().all(|it| *it) && RULES.len() == 131 && PLAIN.len() == 123);
+    assert!(slot_of(RULES.iter().find(|it| it.1.len() == 1 && it.1[0] == (0, 0, "")).unwrap().1) == U256::ZERO);
+    let zero = key_code(&keccak256(&[0u8; 32]));
+    assert!(zero != CODE_PLAIN && RULES.iter().any(|it| it.0 == zero && it.1.len() == 1 && it.1[0] == (0, 0, "")));
+    let proxy = U256::from_be_bytes(&keccak256(b"eip1967.proxy.implementation")).sub(U256::from_u64(1));
+    assert!(key_code(&keccak256(&proxy.to_be_bytes())) != CODE_PLAIN);
+}
+
+#[test]
+fn every_key_of_the_table_has_its_code_and_no_other_key_has_one() {
+    let mut state = 0x0bad_cafe_1234_5678u64;
+    let mut code = 0usize;
+    while code < KEY_COUNT {
+        assert!(code + 1 == KEY_COUNT || KEYS[code] < KEYS[code + 1]);
+        assert!(key_code(&KEYS[code]) == code as u8 && code_key(code as u8) == Some(&KEYS[code]));
+        let mut bit = 0usize;
+        while bit < 256 {
+            let mut near = KEYS[code];
+            near[bit / 8] ^= 1 << (bit % 8);
+            assert!(key_code(&near) == CODE_PLAIN);
+            bit += 1;
+        }
+        code += 1;
+    }
+    assert!(code_key(KEY_COUNT as u8).is_none() && code_key(CODE_PLAIN).is_none());
+    let mut round = 0;
+    while round < 200_000 {
+        let mut key = [0u8; 32];
+        for chunk in key.chunks_mut(8) {
+            chunk.copy_from_slice(&next(&mut state).to_le_bytes());
+        }
+        assert!(key_code(&key) == CODE_PLAIN);
+        round += 1;
+    }
+}
+
+fn some_key(state: &mut u64) -> [u8; 32] {
+    let word = next(state);
+    let mut key = KEYS[(word >> 8) as usize % KEY_COUNT];
+    if word % 16 < 5 {
+        key[(word >> 24) as usize % 32] ^= 1 << ((word >> 32) % 8);
+    }
+    if word % 16 == 5 {
+        for chunk in key.chunks_mut(8) {
+            chunk.copy_from_slice(&next(state).to_le_bytes());
+        }
+    }
+    key
+}
+
+#[test]
+fn a_coded_blob_answers_as_the_plain_one() {
+    let mut state = 0x2468_ace0_1357_9bdfu64;
+    let mut round = 0;
+    while round < 2000 {
+        let mut slots: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        let count = next(&mut state) % 65;
+        while (slots.len() as u64) < count {
+            let key = some_key(&mut state);
+            if slots.iter().all(|it| it.0 != key) {
+                slots.push((key, some_value(&mut state)));
+            }
+        }
+        slots.sort();
+        let mut plain = Vec::new();
+        let mut coded = vec![0x77u8; 3];
+        let mut direct = Vec::new();
+        let mut coded_keys = 0usize;
+        for (key, value) in slots.iter() {
+            blob_push(&mut plain, key, value);
+            coded_push(&mut direct, key, value);
+            coded_keys += (key_code(key) != CODE_PLAIN) as usize;
+        }
+        assert!(pack(&plain, &mut coded) == Some(slots.len()) && coded[0..3] == [0x77u8; 3] && coded[3..] == direct[..]);
+        assert!(direct.len() + 31 * coded_keys == plain.len() + slots.len() - coded_keys);
+        let mut back = vec![0x66u8; 2];
+        assert!(unpack(&direct, &mut back) == Some(slots.len()) && back[0..2] == [0x66u8; 2] && back[2..] == plain[..]);
+        let mut at = 0usize;
+        for (key, value) in slots.iter() {
+            let (code, found_key, found, next_at) = coded_entry(&direct, at).unwrap();
+            assert!(code == key_code(key) && found_key == key.as_slice() && found == value.as_slice());
+            at = next_at;
+        }
+        assert!(at == direct.len() && coded_entry(&direct, at).is_none());
+        let mut probe = 0;
+        while probe < 200 {
+            let key = if probe < slots.len() { slots[probe].0 } else { some_key(&mut state) };
+            let found = coded_search(&direct, &key);
+            assert!(found.is_some() && found == blob_search(&plain, &key));
+            assert!(probe >= slots.len() || found == Some(Some(slots[probe].1.as_slice())));
+            probe += 1;
+        }
+        round += 1;
+    }
+}
+
+#[test]
+fn a_coded_slot_is_laid_out_as_documented() {
+    let zero = keccak256(&[0u8; 32]);
+    let other = [0x80u8; 32];
+    let mut blob = Vec::new();
+    coded_push(&mut blob, &zero, &[7u8, 8]);
+    coded_push(&mut blob, &other, &[9u8]);
+    let mut expected = vec![key_code(&zero), 2, 7, 8, 0xff];
+    expected.extend_from_slice(&other);
+    expected.extend_from_slice(&[1u8, 9]);
+    assert!(key_code(&zero) < 254 && KEYS[key_code(&zero) as usize] == zero && blob == expected);
+}
+
+#[test]
+fn a_broken_coded_blob_is_refused() {
+    let mut blob = Vec::new();
+    coded_push(&mut blob, &KEYS[3], &[7u8, 8]);
+    let first = blob.len();
+    let mut far = KEYS[200];
+    far[31] ^= 1;
+    coded_push(&mut blob, &far, &[9u8; 32]);
+    coded_push(&mut blob, &KEYS[253], &[1u8]);
+    let whole = blob.len();
+    let mut len = 1;
+    while len < whole {
+        let cut = &blob[0..len];
+        let fine = len == first || len == whole - 3;
+        assert!(unpack(cut, &mut Vec::new()).is_some() == fine);
+        assert!(coded_search(cut, &KEYS[253]).is_some() == fine);
+        assert!(len < first || coded_search(cut, &KEYS[3]) == Some(Some([7u8, 8].as_slice())));
+        len += 1;
+    }
+    assert!(coded_entry(&blob, usize::MAX).is_none() && coded_entry(&blob, whole).is_none());
+    let mut bad = blob.clone();
+    bad[0] = 0xfe;
+    assert!(coded_entry(&bad, 0).is_none() && unpack(&bad, &mut Vec::new()).is_none() && coded_search(&bad, &far).is_none());
+    bad[0] = 3;
+    bad[1] = 0;
+    assert!(coded_entry(&bad, 0).is_none());
+    bad[1] = 33;
+    assert!(coded_entry(&bad, 0).is_none());
+    let mut long = vec![CODE_PLAIN];
+    long.extend_from_slice(&KEYS[9]);
+    long.extend_from_slice(&[1u8, 5]);
+    assert!(coded_entry(&long, 0).is_some() && unpack(&long, &mut Vec::new()).is_none());
 }

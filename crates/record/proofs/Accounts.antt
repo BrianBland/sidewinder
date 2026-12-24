@@ -9,7 +9,7 @@ from Rattle.record.crate.needs use
     account-decode_account-returns-clause-sound-goal,
     account-decode_account-returns-then-bits-gt40-clause-complete-goal,
     account-decode_account-returns-then-bytes-eq0-clause-complete-goal,
-    account-decode_account-returns-then-kind-gt2-clause-complete-goal,
+    account-decode_account-returns-then-kind-gt3-clause-complete-goal,
     account-encode_account-returns-clause-rest-goal, account-encode_account-returns-goal, account-head-returns-goal,
     account-read_extent-returns-clause-small-goal, account-read_extent-returns-goal, account-same-returns-goal
 from Rattle.record.crate.proofs.Extents use between, five, length-span, span-add, span-next, span-whole
@@ -230,8 +230,8 @@ bits-most it (inr more) = more.1
 place : (r e c n l : ℕ) (cw rw : ℕ) → c ≡ 2 + n + l → r ≡ c + cw → e ≡ r + rw → (r ≡ 2 + n + l + cw) × (e ≡ 2 + n + l + cw + rw)
 place r e c n l cw rw one two three = (omega (one, two), omega (one, two, three))
 
-pub account-decode_account-returns-then-kind-gt2-clause-complete {𝓁} : account-decode_account-returns-then-kind-gt2-clause-complete-goal {𝓁}
-account-decode_account-returns-then-kind-gt2-clause-complete known account at code root fine placed code_stands root_stands is =
+pub account-decode_account-returns-then-kind-gt3-clause-complete {𝓁} : account-decode_account-returns-then-kind-gt3-clause-complete-goal {𝓁}
+account-decode_account-returns-then-kind-gt3-clause-complete known account at code root fine placed code_stands root_stands is =
     let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
     let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
     let c = known.has_code.result in let r = known.has_root.result in
@@ -242,7 +242,7 @@ account-decode_account-returns-then-kind-gt2-clause-complete known account at co
           | inl way ↦ omega (it.few, way.if-nonce_len-gt8.is)
           | inr way ↦ omega (it.narrow, way.if-balance_len-gt32.is)
         ]
-      | inr way ↦ omega (it.small, way.if-kind-gt2.is)
+      | inr way ↦ omega (it.small, way.if-kind-gt3.is)
     ])
 
 pub account-decode_account-returns-then-bytes-eq0-clause-complete {𝓁} : account-decode_account-returns-then-bytes-eq0-clause-complete-goal {𝓁}
@@ -418,6 +418,6 @@ account-decode_account-returns-clause-sound known value at got =
     subst (λ p. IsAccount (account p.0) × IsLocator p.1 × (code : _) × (root : _) × Stands code p.0.code_hash empty_code
             × Stands root p.0.storage_root empty_root × (b ≡ account_form code root (account p.0) p.1)) (some_inj.0 got)
       ((known.short_be.range, wide, known.ranges-if-has_code-2.value-code_hash-length, known.ranges-if-has_root-2.value-storage_root-length),
-       placed-fine b _ k loc found known.if-kind-gt2.is known.if-bits-gt40.is, c, r,
+       placed-fine b _ k loc found known.if-kind-gt3.is known.if-bits-gt40.is, c, r,
        subst (λ x. Stands c x empty_code) (sym code_is) (stands-chosen c _ _),
        subst (λ x. Stands r x empty_root) (sym hash_is) (stands-chosen r _ _), form)
