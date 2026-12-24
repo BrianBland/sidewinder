@@ -1,0 +1,109 @@
+from RattleGenerated.Prelude use
+    Bool, cond, false, inl, inr, leb, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use mod-add-div, mod-lt, mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul-mod
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub wide_law : (d v : ℕ) → 2 ^ 255 ≤ d → d < 2 ^ 256 → v ≡ (2 ^ 512 - 1) / d - 2 ^ 256
+    → (rem : ℕ) × (rem < d) × (rem + d * v + 2 ^ 256 * d + 1 ≡ 2 ^ 512)
+wide_law d v low high is =
+    let whole = (2 ^ 512 - 1) / d in
+    let split = mod-add-div (2 ^ 512 - 1) d in
+    let small : (2 ^ 512 - 1) % d < d = mod-lt (2 ^ 512 - 1) omega in
+    let sides : (whole < 2 ^ 256) ⊎ (2 ^ 256 ≤ whole) = omega in
+    let big : 2 ^ 256 ≤ whole = elim sides [
+      | inl less ↦
+          let most : whole ≤ 2 ^ 256 - 1 = omega in
+          absurd (omega (split, small, mul-le-mul_left d most))
+      | inr more ↦ more
+    ] in
+    let sum : whole ≡ v + 2 ^ 256 = omega in
+    let law = ap (λ count. d * count) sum in
+    ((2 ^ 512 - 1) % d, small, omega (split, law))
+
+pub wide_estimate : (d u1 u0 v top low : ℕ) → 2 ^ 255 ≤ d → d < 2 ^ 256 → u1 < d → u0 < 2 ^ 256 → low < 2 ^ 256
+    → v ≡ (2 ^ 512 - 1) / d - 2 ^ 256 → v * u1 + u0 ≡ top * 2 ^ 256 + low
+    → ((top + u1 + 1) * d ≤ u1 * 2 ^ 256 + u0 + d)
+        × (low + (top + u1 + 1) * d < u1 * 2 ^ 256 + u0 + 2 ^ 256)
+        × ((u1 * 2 ^ 256 + u0 + d < (top + u1 + 1) * d + 2 ^ 256) ⊎ (u1 * 2 ^ 256 + u0 < (top + u1 + 1) * d + low))
+wide_estimate d u1 u0 v top low dl dh su1 su0 sl is prod =
+    let law = wide_law d v dl dh is in
+    let a = 2 ^ 256 - d in
+    let gap : a + d ≡ 2 ^ 256 = omega in
+    let f2 = ap (λ whole. whole * u1) law.2 in
+    let f3 = ap (λ whole. whole * d) prod in
+    let g1 = ap (λ whole. whole * u0) gap in
+    let g2 = ap (λ whole. whole * low) gap in
+    let g3 = ap (λ whole. d * whole) gap in
+    let g4 = ap (λ whole. a * whole) gap in
+    let k : law.0 + 1 ≤ d = omega law.1 in
+    let b1 = mul-le-mul_right u1 k in
+    let next : u1 + 1 ≤ d = omega in
+    let b2 = mul-le-mul_left d next in
+    let m0 : u0 ≤ 2 ^ 256 - 1 = omega in
+    let b3 = mul-le-mul_left a m0 in
+    let ml : low ≤ 2 ^ 256 - 1 = omega in
+    let b4 = mul-le-mul_left a ml in
+    let sides : (low < a) ⊎ (a ≤ low) = omega in
+    (omega (f2, f3, g1),
+     omega (f2, f3, g1, g2, b4),
+     elim sides [
+       | inl less ↦
+           let room : low + 1 ≤ a = omega in
+           inl (omega (f2, f3, g1, g2, g3, b1, b2, b3, mul-le-mul_left d room))
+       | inr more ↦ inr (omega (f2, f3, g1, g2, g3, g4, b1, b2, b3, mul-le-mul_left a more))
+     ])
+
+wide_wrapped : (x y d : ℕ) → x % 2 ^ 256 ≡ y % 2 ^ 256 → x * d % 2 ^ 256 ≡ y * d % 2 ^ 256
+wide_wrapped x y d same =
+    mul-mod x d (2 ^ 256) ∙ ap (λ low. low * (d % 2 ^ 256) % 2 ^ 256) same ∙ sym (mul-mod y d (2 ^ 256))
+
+pub wide_settle : (d digit rest count u1 u0 : ℕ) → u1 < d → u0 < 2 ^ 256 → digit ≡ count % 2 ^ 256
+    → count * d + rest ≡ u1 * 2 ^ 256 + u0 → rest < d → (digit * d + rest ≡ u1 * 2 ^ 256 + u0) × (rest < d)
+wide_settle d digit rest count u1 u0 su1 su0 is whole small =
+    let sides : (count < 2 ^ 256) ⊎ (2 ^ 256 ≤ count) = omega in
+    let fits : count < 2 ^ 256 = elim sides [
+      | inl less ↦ less
+      | inr more ↦ absurd (omega (mul-le-mul_right d more, whole))
+    ] in
+    let same : digit ≡ count = omega in
+    let product = ap (λ factor. factor * d) same in
+    (omega (product, whole), small)
+
+pub wide_adjust : (much : Bool) (d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest : ℕ)
+    → 2 ^ 255 ≤ d → d < 2 ^ 256 → u1 < d → u0 < 2 ^ 256 → low < 2 ^ 256
+    → ((top + u1 + 1) * d ≤ u1 * 2 ^ 256 + u0 + d)
+        × (low + (top + u1 + 1) * d < u1 * 2 ^ 256 + u0 + 2 ^ 256)
+        × ((u1 * 2 ^ 256 + u0 + d < (top + u1 + 1) * d + 2 ^ 256) ⊎ (u1 * 2 ^ 256 + u0 < (top + u1 + 1) * d + low))
+    → w1 ≡ (top + u1) % 2 ^ 256 → g0 ≡ (w1 + 1) % 2 ^ 256 → m ≡ g0 * d % 2 ^ 256
+    → r0 ≡ (u0 + 2 ^ 256 - m) % 2 ^ 256 → much ≡ ltb low r0 → g1 ≡ (g0 + 2 ^ 256 - cond much 1 0) % 2 ^ 256
+    → add ≡ cond much d 0 → r1 ≡ (r0 + add) % 2 ^ 256
+    → ((d ≤ r1) × (digit ≡ (g1 + 1) % 2 ^ 256) × (rest ≡ (r1 + 2 ^ 256 - d) % 2 ^ 256))
+        ⊎ ((r1 < d) × (digit ≡ g1) × (rest ≡ r1))
+    → (digit * d + rest ≡ u1 * 2 ^ 256 + u0) × (rest < d)
+wide_adjust true d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest dl dh su1 su0 sl est c1 c2 c3 c4 mi c5 ai c6 end =
+    let over : low < r0 = grind in
+    let same : g0 % 2 ^ 256 ≡ (top + u1 + 1) % 2 ^ 256 = omega in
+    let wrapped = c3 ∙ wide_wrapped g0 (top + u1 + 1) d same in
+    elim end [
+      | inl back ↦ elim est.2 [
+          | inl room ↦ wide_settle d digit rest (top + u1 + 1) u1 u0 su1 su0 (omega (back.1, c5, c2, c1))
+              (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, room, over))
+              (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, room, over))
+          | inr under ↦ absurd (omega (wrapped, c4, c6, ai, back.0, est.0, est.1, under, over))
+        ]
+      | inr stay ↦ wide_settle d digit rest (top + u1) u1 u0 su1 su0 (omega (stay.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, stay.0, stay.2, est.0, est.1, over))
+          (omega (stay.0, stay.2))
+    ]
+wide_adjust false d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest dl dh su1 su0 sl est c1 c2 c3 c4 mi c5 ai c6 end =
+    let under : r0 ≤ low = grind in
+    let same : g0 % 2 ^ 256 ≡ (top + u1 + 1) % 2 ^ 256 = omega in
+    let wrapped = c3 ∙ wide_wrapped g0 (top + u1 + 1) d same in
+    elim end [
+      | inl back ↦ wide_settle d digit rest (top + u1 + 2) u1 u0 su1 su0 (omega (back.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, under))
+          (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, under))
+      | inr stay ↦ wide_settle d digit rest (top + u1 + 1) u1 u0 su1 su0 (omega (stay.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, stay.0, stay.2, est.0, est.1, under))
+          (omega (stay.0, stay.2))
+    ]

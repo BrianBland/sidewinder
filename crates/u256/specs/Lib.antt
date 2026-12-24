@@ -96,3 +96,25 @@ sdiv left right =
 -- the left word.
 abbrev pub smod : ℕ → ℕ → ℕ
 smod left right = signed_as (negative left) (remainder (magnitude left) (magnitude right))
+
+-- Yellow Paper H.2, 0x08 ADDMOD: 0 for a zero modulus, else the remainder of the sum. The sum is not cut to
+-- 256 bits first.
+abbrev pub addmod : ℕ → ℕ → ℕ → ℕ
+addmod left right modulus = remainder (left + right) modulus
+
+-- Yellow Paper H.2, 0x09 MULMOD: 0 for a zero modulus, else the remainder of the product. The product is
+-- not cut to 256 bits first.
+abbrev pub mulmod : ℕ → ℕ → ℕ → ℕ
+mulmod left right modulus = remainder (left * right) modulus
+
+abbrev pub limb : List ℕ → ℕ → ℕ
+limb words index = get_or words index 0
+
+-- Möller and Granlund, "Improved division by invariant integers", (2), with 2^256 for the word: a modulus
+-- whose top word is not zero is shifted left until its top bit is set, and the reciprocal of the shifted
+-- modulus goes with it.
+abbrev pub Reduced : (size scaled inverse shift : ℕ) → Type 0
+Reduced size scaled inverse shift =
+    2 ^ 192 ≤ size
+    → (shift < 64) × (scaled ≡ size * 2 ^ shift) × (2 ^ 255 ≤ scaled)
+      × (inverse ≡ (2 ^ 512 - 1) / scaled - 2 ^ 256)

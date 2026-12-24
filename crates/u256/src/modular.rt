@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 use crate::div::{above, quotient_wide};
 use crate::U256;
 
@@ -11,13 +12,27 @@ pub struct Modulus {
 }
 
 #[inline(always)]
-fn raised(limbs: [u64; 4], below: u64, shift: u32) -> U256 {
+#[total]
+fn raised(limbs: [u64; 4], below: u64, shift: u32) -> U256
+    requires { shift ≤ 63 }
+    ensures {
+        specs.value result + 2 ^ 256 * (specs.limb limbs 3 / 2 ^ (64 - shift))
+            ≡ specs.number limbs * 2 ^ shift + below / 2 ^ (64 - shift)
+    }
+{
     let [a, b, c, d] = limbs;
     U256([(a << shift) | above(below, shift), (b << shift) | above(a, shift), (c << shift) | above(b, shift), (d << shift) | above(c, shift)])
 }
 
 impl Modulus {
-    pub fn new(value: U256) -> Modulus {
+    #[total]
+    pub fn new(value: U256) -> Modulus
+        ensures {
+            (result.value ≡ value)
+            × specs.Reduced (specs.value value) (specs.value result.scaled) (specs.value result.inverse)
+                result.shift
+        }
+    {
         if value.0[3] == 0 {
             return Modulus { value, scaled: U256::ZERO, inverse: U256::ZERO, shift: 0 };
         }
@@ -27,13 +42,28 @@ impl Modulus {
         Modulus { value, scaled, inverse: quotient_wide(&[u64::MAX, u64::MAX, u64::MAX, u64::MAX, e, f, g, h], scaled), shift }
     }
 
-    pub fn words(&self) -> [u64; 13] {
+    #[total]
+    pub fn words(&self) -> [u64; 13]
+        ensures {
+            specs.number result
+                ≡ specs.value self.now.value + 2 ^ 256 * specs.value self.now.scaled
+                  + 2 ^ 512 * specs.value self.now.inverse + 2 ^ 768 * self.now.shift
+        }
+    {
         let ([a, b, c, d], [e, f, g, h], [i, j, k, l]) = (self.value.0, self.scaled.0, self.inverse.0);
         [a, b, c, d, e, f, g, h, i, j, k, l, self.shift as u64]
     }
 
     #[inline]
-    pub fn mulmod(&self, left: U256, right: U256) -> U256 {
+    #[total]
+    pub fn mulmod(&self, left: U256, right: U256) -> U256
+        ensures {
+            specs.Reduced (specs.value self.now.value) (specs.value self.now.scaled) (specs.value self.now.inverse)
+                self.now.shift
+            → specs.value result
+                ≡ specs.mulmod (specs.value left) (specs.value right) (specs.value self.now.value)
+        }
+    {
         if self.value.0[3] == 0 {
             return left.mulmod(right, self.value);
         }
@@ -60,7 +90,12 @@ impl Modulus {
 }
 
 impl U256 {
-    pub fn addmod(self, other: U256, modulus: U256) -> U256 {
+    #[total]
+    pub fn addmod(self, other: U256, modulus: U256) -> U256
+        ensures {
+            specs.value result ≡ specs.addmod (specs.value self) (specs.value other) (specs.value modulus)
+        }
+    {
         let left = if self.lt(modulus) { self } else { self.rem(modulus) };
         let right = if other.lt(modulus) { other } else { other.rem(modulus) };
         let (sum, carried) = left.overflowing_add(right);
@@ -71,13 +106,18 @@ impl U256 {
         }
     }
 
-    pub fn mulmod(self, other: U256, modulus: U256) -> U256 {
+    #[total]
+    pub fn mulmod(self, other: U256, modulus: U256) -> U256
+        ensures {
+            specs.value result ≡ specs.mulmod (specs.value self) (specs.value other) (specs.value modulus)
+        }
+    {
         let product = self.mul_full(other);
-        if modulus == U256::MAX {
+        if modulus.eq(U256::MAX) {
             let [a, b, c, d, e, f, g, h] = product.0;
             let (sum, carried) = U256([a, b, c, d]).overflowing_add(U256([e, f, g, h]));
             let folded = if carried { sum.add(U256::ONE) } else { sum };
-            return if folded == U256::MAX { U256::ZERO } else { folded };
+            return if folded.eq(U256::MAX) { U256::ZERO } else { folded };
         }
         product.rem_u256(modulus)
     }

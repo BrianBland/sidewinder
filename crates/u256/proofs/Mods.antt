@@ -1,0 +1,244 @@
+from Rattle.u256.crate.proofs.Divs use mod_unique, remainder_none, remainder_some
+from Rattle.u256.crate.proofs.Limbs use step, stop
+from Rattle.u256.crate.proofs.Longs use unscale, unshift_word
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.crate.proofs.Scale use joined
+from Rattle.u256.crate.proofs.Sums use prefix_small, split
+from Rattle.u256.crate.proofs.Wide use wide_adjust, wide_estimate
+from Rattle.u256.specs use number, remainder
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_or, cond, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use two-pow-pos
+from native.List use get_elem?
+from native.Nat use mod-add-div, mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+joined_at : (x y s up : ℕ) → y < 2 ^ 64 → s < 64 → up ≡ y / 2 ^ (64 - s)
+    → bit_or (x * 2 ^ s % 2 ^ 64) up + 2 ^ 64 * (x / 2 ^ (64 - s)) ≡ x * 2 ^ s + up
+joined_at x y s up ys small upis =
+    subst (λ u. bit_or (x * 2 ^ s % 2 ^ 64) u + 2 ^ 64 * (x / 2 ^ (64 - s)) ≡ x * 2 ^ s + u) (sym upis)
+        (joined x y s ys small)
+
+pub raised_is : (a b c d under s u0 u1 u2 u3 : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → under < 2 ^ 64
+    → s < 64 → u0 ≡ under / 2 ^ (64 - s) → u1 ≡ a / 2 ^ (64 - s) → u2 ≡ b / 2 ^ (64 - s)
+    → u3 ≡ c / 2 ^ (64 - s)
+    → number (bit_or (a * 2 ^ s % 2 ^ 64) u0 ∷ bit_or (b * 2 ^ s % 2 ^ 64) u1
+        ∷ bit_or (c * 2 ^ s % 2 ^ 64) u2 ∷ bit_or (d * 2 ^ s % 2 ^ 64) u3 ∷ [])
+        + 2 ^ 256 * (d / 2 ^ (64 - s))
+      ≡ number (a ∷ b ∷ c ∷ d ∷ []) * 2 ^ s + under / 2 ^ (64 - s)
+raised_is a b c d under s u0 u1 u2 u3 sa sb sc sl small i0 i1 i2 i3 =
+    omega (joined_at a under s u0 sl small i0, joined_at b a s u1 sa small i1,
+        joined_at c b s u2 sb small i2, joined_at d c s u3 sc small i3, i0, i1, i2, i3)
+
+pub is_less : (less : Bool) (a m : ℕ) → less ≡ ltb a m → less ≡ true → a < m
+is_less less a m is on = grind (is, on)
+
+pub not_less : (less : Bool) (a m : ℕ) → less ≡ ltb a m → less ≡ false → m ≤ a
+not_less less a m is off = grind (is, off)
+
+pub is_same : (same : Bool) (a b : ℕ) → same ≡ eqb a b → same ≡ true → a ≡ b
+is_same same a b is on = grind (is, on)
+
+pub not_same : (same : Bool) (a b : ℕ) → same ≡ eqb a b → same ≡ false → (a < b) ⊎ (b < a)
+not_same same a b is off =
+    let differs : a ≢ b = grind (is, off) in
+    let sides : (a ≡ b) ⊎ ((a < b) ⊎ (b < a)) = omega in
+    elim sides [
+      | inl bad ↦ absurd (differs bad)
+      | inr fine ↦ fine
+    ]
+
+pub flag_on : (c : Bool) → c ≡ true → (2 ^ 256 ≤ cond c (2 ^ 256) 0) × (cond c (2 ^ 256) 0 ≤ 2 ^ 256)
+flag_on c on =
+    subst (λ k. (2 ^ 256 ≤ cond k (2 ^ 256) 0) × (cond k (2 ^ 256) 0 ≤ 2 ^ 256)) (sym on) (omega, omega)
+
+pub flag_off : (c : Bool) → c ≡ false → cond c (2 ^ 256) 0 < 1
+flag_off c off = subst (λ k. cond k (2 ^ 256) 0 < 1) (sym off) omega
+
+pub wide_flag : (b : Bool) → cond b (2 ^ 256) 0 ≡ 2 ^ 256 * cond b 1 0
+wide_flag true = refl
+wide_flag false = refl
+
+pub borrow_is : (c : Bool) (x y z : ℕ) → z < 2 ^ 256 → y < 2 ^ 256 → z + y ≡ x + cond c (2 ^ 256) 0
+    → c ≡ ltb x y
+borrow_is true x y z sz sy sum =
+    let less : x < y = omega (sum, sz) in
+    grind less
+borrow_is false x y z sz sy sum =
+    let more : y ≤ x = omega sum in
+    grind more
+
+pub small_rem : (a m : ℕ) → a < m → a ≡ remainder a m
+small_rem a m less = sym (remainder_some a m (omega less) ∙ mod-eq_of_lt less)
+
+pub addmod_law : (a b m l r s t : ℕ) → l ≡ remainder a m → r ≡ remainder b m → m < 2 ^ 256 → s < 2 ^ 256
+    → ((s + 2 ^ 256 ≡ l + r) × (t ≡ (s + 2 ^ 256 - m) % 2 ^ 256))
+      ⊎ (((s ≡ l + r) × (m ≤ s) × (t ≡ (s + 2 ^ 256 - m) % 2 ^ 256)) ⊎ ((s ≡ l + r) × (s < m) × (t ≡ s)))
+    → t ≡ remainder (a + b) m
+addmod_law a b m l r s t lis ris ms ss end =
+    let sides : (m ≡ 0) ⊎ (0 < m) = omega in
+    elim sides [
+      | inl gone ↦
+          let lz = lis ∙ remainder_none a m gone in
+          let rz = ris ∙ remainder_none b m gone in
+          let none : t ≡ 0 = elim end [
+            | inl over ↦ absurd (omega (over.0, lz, rz, ss))
+            | inr rest ↦ elim rest [
+                | inl back ↦ omega (back.0, back.2, lz, rz, gone)
+                | inr stay ↦ absurd (omega (stay.1, gone))
+              ]
+          ] in
+          none ∙ sym (remainder_none (a + b) m gone)
+      | inr more ↦
+          let la = lis ∙ remainder_some a m more in
+          let ra = ris ∙ remainder_some b m more in
+          let sa = mod-add-div a m in
+          let sb = mod-add-div b m in
+          let ua : a % m < m = mod-lt a more in
+          let ub : b % m < m = mod-lt b more in
+          let found : t ≡ (a + b) % m = elim end [
+            | inl over ↦
+                mod_unique (a + b) m (a / m + b / m + 1) t (omega (over.0, over.1, la, ra, sa, sb, ua, ub, ms))
+                    (omega (over.0, over.1, la, ra, ua, ub, ms))
+            | inr rest ↦ elim rest [
+                | inl back ↦
+                    mod_unique (a + b) m (a / m + b / m + 1) t
+                        (omega (back.0, back.1, back.2, la, ra, sa, sb, ss))
+                        (omega (back.0, back.1, back.2, la, ra, ua, ub, ss))
+                | inr stay ↦
+                    mod_unique (a + b) m (a / m + b / m) t (omega (stay.0, stay.2, la, ra, sa, sb))
+                        (omega (stay.1, stay.2))
+              ]
+          ] in
+          found ∙ sym (remainder_some (a + b) m more)
+    ]
+
+pub fold_law : (carried : Bool) (lo hi sv fv t : ℕ) → lo < 2 ^ 256 → hi < 2 ^ 256 → sv < 2 ^ 256
+    → sv + cond carried (2 ^ 256) 0 ≡ lo + hi
+    → ((carried ≡ true) × (fv ≡ (sv + 1) % 2 ^ 256)) ⊎ ((carried ≡ false) × (fv ≡ sv))
+    → ((fv ≡ 2 ^ 256 - 1) × (t ≡ 0)) ⊎ ((fv < 2 ^ 256 - 1) × (t ≡ fv))
+    → t ≡ (lo + 2 ^ 256 * hi) % (2 ^ 256 - 1)
+fold_law true lo hi sv fv t sl sh ss sum fold end = elim fold [
+  | inl on ↦ elim end [
+      | inl top ↦ omega (sum, on.1, top.0, top.1, sl, sh, ss)
+      | inr keep ↦ omega (sum, on.1, keep.0, keep.1, sl, sh, ss)
+    ]
+  | inr off ↦ absurd (grind only (off.0))
+]
+fold_law false lo hi sv fv t sl sh ss sum fold end = elim fold [
+  | inl on ↦ absurd (grind only (on.0))
+  | inr off ↦ elim end [
+      | inl top ↦ omega (sum, off.1, top.0, top.1, sl, sh, ss)
+      | inr keep ↦ omega (sum, off.1, keep.0, keep.1, sl, sh, ss)
+    ]
+]
+
+pub top_limb : (xs : List ℕ) (top : ℕ) → length xs ≡ 4
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64) → get_elem? xs 3 ≡ Some top
+    → (low : ℕ) × (low < 2 ^ 192) × (number xs ≡ low + 2 ^ 192 * top)
+top_limb xs top size small here =
+    let parts = split xs 3 in
+    let rest = ap number (step xs 3 top [] here (stop xs 4 size)) in
+    (number (take 3 xs), omega (prefix_small xs 3 (omega size) small), omega (parts, rest))
+
+pub wide_inverse : (d n v : ℕ) → 2 ^ 255 ≤ d → d < 2 ^ 256 → n + 2 ^ 256 * d + 1 ≡ 2 ^ 512
+    → v ≡ (n / d) % 2 ^ 256 → v ≡ (2 ^ 512 - 1) / d - 2 ^ 256
+wide_inverse d n v low high nis vis =
+    let whole = (2 ^ 512 - 1) / d in
+    let parts = mod-add-div (2 ^ 512 - 1) d in
+    let under : (2 ^ 512 - 1) % d < d = mod-lt (2 ^ 512 - 1) (omega low) in
+    let sides : (whole < 2 ^ 256) ⊎ (2 ^ 256 ≤ whole) = omega in
+    let big : 2 ^ 256 ≤ whole = elim sides [
+      | inl less ↦
+          let most : whole ≤ 2 ^ 256 - 1 = omega less in
+          absurd (omega (parts, under, mul-le-mul_left d most, high))
+      | inr more ↦ more
+    ] in
+    let tops : (whole < 2 ^ 257) ⊎ (2 ^ 257 ≤ whole) = omega in
+    let cap : whole < 2 ^ 257 = elim tops [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (parts, mul-le-mul_left d more, low))
+    ] in
+    let w = whole - 2 ^ 256 in
+    let sum : w + 2 ^ 256 ≡ whole = omega big in
+    let law = ap (λ k. d * k) sum in
+    let floor = floor_unique n d w (omega low) (omega (parts, law, nis)) (omega (parts, law, nis, under)) in
+    omega (floor, vis, cap, sum)
+
+pub prod_small : (l r m p : ℕ) → l < m → r < 2 ^ 256 → p ≡ l * r → p + 1 ≤ m * 2 ^ 256
+prod_small l r m p ls rs pis =
+    let next : l + 1 ≤ m = omega ls in
+    let lift = mul-le-mul_right r next in
+    let most : r ≤ 2 ^ 256 - 1 = omega rs in
+    let cap = mul-le-mul_left m most in
+    omega (lift, cap, pis, ls)
+
+pub spread : (m dsc s p lo4 hi4 d3 h3 low high z : ℕ) → dsc ≡ m * 2 ^ s → dsc < 2 ^ 256
+    → p + 1 ≤ m * 2 ^ 256 → p ≡ lo4 + 2 ^ 256 * hi4 → z ≡ 0
+    → low + 2 ^ 256 * (d3 / 2 ^ (64 - s)) ≡ lo4 * 2 ^ s + z
+    → high + 2 ^ 256 * (h3 / 2 ^ (64 - s)) ≡ hi4 * 2 ^ s + d3 / 2 ^ (64 - s)
+    → (high * 2 ^ 256 + low ≡ p * 2 ^ s) × (high < dsc)
+spread m dsc s p lo4 hi4 d3 h3 low high z dis ds pb pis zis lowis highis =
+    let scale = two-pow-pos s in
+    let lift = mul-le-mul_right (2 ^ s) pb in
+    let wide = ap (λ k. k * 2 ^ 256) dis in
+    let whole = ap (λ k. k * 2 ^ s) pis in
+    let total : high * 2 ^ 256 + low + 2 ^ 512 * (h3 / 2 ^ (64 - s)) ≡ p * 2 ^ s =
+        omega (whole, lowis, highis, zis) in
+    let none : h3 / 2 ^ (64 - s) < 1 = omega (total, lift, wide, ds, scale) in
+    (omega (total, none), omega (total, none, lift, wide, scale))
+
+pub wide_digit : (much : Bool) (d u1 u0 v lo2 hi2 c bv av dg mv r0 addv r1 rest : ℕ)
+    → 2 ^ 255 ≤ d → d < 2 ^ 256 → u1 < d → u0 < 2 ^ 256 → bv < 2 ^ 256
+    → v ≡ (2 ^ 512 - 1) / d - 2 ^ 256 → u1 * v ≡ lo2 + 2 ^ 256 * hi2 → bv + 2 ^ 256 * c ≡ lo2 + u0 → c ≤ 1
+    → av ≡ (hi2 + u1) % 2 ^ 256 → dg ≡ (av + (1 + c)) % 2 ^ 256 → mv ≡ dg * d % 2 ^ 256
+    → r0 ≡ (u0 + 2 ^ 256 - mv) % 2 ^ 256 → much ≡ ltb bv r0 → addv ≡ cond much d 0
+    → r1 ≡ (r0 + addv) % 2 ^ 256
+    → ((d ≤ r1) × (rest ≡ (r1 + 2 ^ 256 - d) % 2 ^ 256)) ⊎ ((r1 < d) × (rest ≡ r1))
+    → rest ≡ (u1 * 2 ^ 256 + u0) % d
+wide_digit much d u1 u0 v lo2 hi2 c bv av dg mv r0 addv r1 rest dl dh su1 su0 sb vis prod sum cs avis dgis mvis
+    r0is muchis addis r1is end =
+    let top = hi2 + c in
+    let product : v * u1 + u0 ≡ top * 2 ^ 256 + bv = omega (prod, sum) in
+    let est = wide_estimate d u1 u0 v top bv dl dh su1 su0 sb vis product in
+    let w1 = (top + u1) % 2 ^ 256 in
+    let g1 = (dg + 2 ^ 256 - cond much 1 0) % 2 ^ 256 in
+    let g0is : dg ≡ (w1 + 1) % 2 ^ 256 = omega (dgis, avis, cs) in
+    elim end [
+      | inl back ↦
+          let r = wide_adjust much d u1 u0 top bv w1 dg mv r0 g1 addv r1 ((g1 + 1) % 2 ^ 256) rest dl dh su1
+              su0 sb est refl g0is mvis r0is muchis refl addis r1is (inl (back.0, refl, back.1)) in
+          mod_unique (u1 * 2 ^ 256 + u0) d ((g1 + 1) % 2 ^ 256) rest r.0 r.1
+      | inr stay ↦
+          let r = wide_adjust much d u1 u0 top bv w1 dg mv r0 g1 addv r1 g1 rest dl dh su1 su0 sb est refl
+              g0is mvis r0is muchis refl addis r1is (inr (stay.0, refl, stay.1)) in
+          mod_unique (u1 * 2 ^ 256 + u0) d g1 rest r.0 r.1
+    ]
+
+pub scaled_mod : (p m s : ℕ) → 0 < m → (p * 2 ^ s) % (m * 2 ^ s) / 2 ^ s ≡ p % m
+scaled_mod p m s some =
+    let scale = two-pow-pos s in
+    let d = m * 2 ^ s in
+    let one : 1 ≤ m = omega some in
+    let more : 0 < d = omega (mul-le-mul_right (2 ^ s) one, scale) in
+    let parts = mod-add-div (p * 2 ^ s) d in
+    let under : (p * 2 ^ s) % d < d = mod-lt (p * 2 ^ s) more in
+    let un = unscale p ((p * 2 ^ s) / d) m ((p * 2 ^ s) % d) s (omega parts) under in
+    mod_unique p m ((p * 2 ^ s) / d) ((p * 2 ^ s) % d / 2 ^ s) un.0 un.1
+
+pub lowered4 : (a b c d s w0 w1 w2 w3 : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → s < 64
+    → w0 ≡ bit_or (a / 2 ^ s) ((b * 2 ^ 1 % 2 ^ 64 * 2 ^ (63 - s)) % 2 ^ 64)
+    → w1 ≡ bit_or (b / 2 ^ s) ((c * 2 ^ 1 % 2 ^ 64 * 2 ^ (63 - s)) % 2 ^ 64)
+    → w2 ≡ bit_or (c / 2 ^ s) ((d * 2 ^ 1 % 2 ^ 64 * 2 ^ (63 - s)) % 2 ^ 64) → w3 ≡ d / 2 ^ s
+    → number (w0 ∷ w1 ∷ w2 ∷ w3 ∷ []) ≡ number (a ∷ b ∷ c ∷ d ∷ []) / 2 ^ s
+lowered4 a b c d s w0 w1 w2 w3 sa sb sc small i0 i1 i2 i3 =
+    let scale = two-pow-pos s in
+    let e0 = unshift_word a b s w0 sa small i0 in
+    let e1 = unshift_word b c s w1 sb small i1 in
+    let e2 = unshift_word c d s w2 sc small i2 in
+    let e3 = mod-add-div d (2 ^ s) in
+    let last = ap (λ k. 2 ^ s * k) i3 in
+    let under : a % 2 ^ s < 2 ^ s = mod-lt a scale in
+    floor_unique (number (a ∷ b ∷ c ∷ d ∷ [])) (2 ^ s) (number (w0 ∷ w1 ∷ w2 ∷ w3 ∷ [])) scale
+        (omega (e0, e1, e2, e3, last)) (omega (e0, e1, e2, e3, last, under))

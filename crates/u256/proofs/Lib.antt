@@ -10,6 +10,7 @@ pub mod Extends
 pub mod Limbs
 pub mod Logs
 pub mod Longs
+pub mod Mods
 pub mod Newton
 pub mod Pairs
 pub mod Powers
@@ -21,6 +22,7 @@ pub mod Shifts
 pub mod Signs
 pub mod Steps
 pub mod Sums
+pub mod Wide
 pub mod Words
 
 from Prim.Native.Nat use suc, zero
@@ -49,6 +51,9 @@ from Rattle.u256.crate.needs use
     div-add_back-loop-index-init-goal, div-add_back-loop-index-preserved-goal, div-add_back-returns-goal,
     div-overflowing_step-loop-index-init-goal, div-overflowing_step-loop-index-preserved-goal,
     div-overflowing_step-returns-goal, div-by_limb-loop-index-init-goal, div-step-loop-index-init-goal,
+    modular-raised-returns-goal, modular-impl-Modulus-new-returns-goal,
+    modular-impl-Modulus-new-returns-then-value-eq0-goal, modular-impl-Modulus-mulmod-returns-goal,
+    modular-impl-U256-addmod-returns-goal, modular-impl-U256-mulmod-returns-then-eq-goal,
     div-by_any-returns-goal, div-impl-U256-split-returns-goal, div-impl-U256-split-returns-then-b-eq0-goal,
     div-impl-U256-split-returns-then-e-eq0-goal, div-quotient_wide-returns-goal, div-rem_wide-returns-goal,
     div-long-loop-index-init-goal, div-long-loop-index-preserved-goal, div-long-loop-position-init-goal,
@@ -56,13 +61,16 @@ from Rattle.u256.crate.needs use
     div-long-loop-index-2-preserved-goal, div-long-returns-goal, div-step-loop-index-preserved-goal, div-step-returns-goal, div-step-returns-then-middle-lower-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
 from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
 from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
-from Rattle.u256.crate.proofs.Scale use limb_at, pair_at, positive, prepare
+from Rattle.u256.crate.proofs.Scale use below, limb_at, normal_top, pair_at, positive, prepare
 from Rattle.u256.crate.proofs.Short use short_init, short_last, short_next, short_ready
 from Rattle.u256.crate.proofs.Steps use
     add_done, add_next, flag_small, kept, lowered, over_done, raised, step_done, step_ready, sub_next, top_two
 from Rattle.u256.crate.proofs.Sums use number_small
 from Rattle.u256.crate.proofs.Divs use
-    div_unique, fits_in, listed4, listed8, low4, mod_unique, or_none, or_some, parts
+    div_unique, fits_in, listed4, listed8, low4, mod_unique, or_none, or_some, parts, remainder_some
+from Rattle.u256.crate.proofs.Mods use
+    addmod_law, borrow_is, flag_off, flag_on, fold_law, is_less, is_same, lowered4, not_less, not_same,
+    prod_small, raised_is, scaled_mod, small_rem, spread, top_limb, wide_digit, wide_flag, wide_inverse
 from Rattle.u256.crate.proofs.Longs use
     blank, copy_next, fill_init, fill_next, long_done, long_next, long_ready, long_start, norm, scaled_is,
     tail_next, tail_zero
@@ -82,7 +90,8 @@ from Rattle.u256.crate.proofs.Products use full_product, low_product
 from Rattle.u256.crate.contracts use reciprocal-SEEDS-value
 from native.Bool use eq_of_all_below
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
-from Rattle.u256.specs use Prepared, byte, clz, number, reciprocal_wide, sar, signed_as, value, wide
+from Rattle.u256.specs use
+    Prepared, byte, clz, limb, number, reciprocal_wide, remainder, sar, signed_as, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -94,8 +103,10 @@ from Rattle.core.specs.Numbers.Bits use of_big_endian
 from native.Bits use
     bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow,
     two-pow-pos
-from native.Nat use div-eq_of_lt, div-le_self, mod-add-div, mod-eq_of_lt, mod-lt
+from native.Nat use div-eq_of_lt, div-le_self, mod-add-div, mod-eq_of_lt, mod-lt, mod-mul-mod, zero-div
 from std.Path use ap, subst, sym, ◌∙◌
+from RattleLanguage.Syntax use u64
+from RattleTyping.Scalars use booleans, converted, exactly, int_sort
 
 pub number_below : (limbs : List ℕ) → length limbs ≡ 4
     → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64) → number limbs < 2 ^ 256
@@ -1441,3 +1452,289 @@ div-impl-U256-split-returns known =
     (λ gone. absurd (omega (gone, facts.0)),
      λ some. subst (λ v. (value known.split_by.result.0 * v + value known.split_by.result.1
                  ≡ value known.args.self) × (value known.split_by.result.1 < v)) same p)
+
+as_word {𝓁} : (b : Bool) → (converted {𝓁} exactly booleans (int_sort u64) b).result ≡ cond b 1 0
+as_word true = refl
+as_word false = refl
+
+pub modular-raised-returns {𝓁} : modular-raised-returns-goal {𝓁}
+modular-raised-returns known =
+    let s = known.args.shift in
+    let a = known.element-limbs.value in
+    let b = known.element-limbs-2.value in
+    let c = known.element-limbs-3.value in
+    let d = known.element-limbs-4.value in
+    let small : s < 64 = omega known.requires in
+    let all = ap number (listed4 known.args.limbs a b c d known.ranges.limbs-length known.element-limbs.is
+        known.element-limbs-2.is known.element-limbs-3.is known.element-limbs-4.is) in
+    let last : limb known.args.limbs 3 ≡ d = at_get known.args.limbs 3 d known.element-limbs-4.is in
+    let law = raised_is a b c d known.args.below s known.above.result known.above-2.result
+        known.above-3.result known.above-4.result (known.ranges.limbs-items 0 a known.element-limbs.is)
+        (known.ranges.limbs-items 1 b known.element-limbs-2.is)
+        (known.ranges.limbs-items 2 c known.element-limbs-3.is) known.ranges.below small
+        known.above.ensures.value known.above-2.ensures.value known.above-3.ensures.value
+        known.above-4.ensures.value in
+    omega (law, ap (λ k. k * 2 ^ s) all, ap (λ k. k / 2 ^ (64 - s)) last)
+
+pub modular-impl-Modulus-new-returns-then-value-eq0 {𝓁} : modular-impl-Modulus-new-returns-then-value-eq0-goal {𝓁}
+modular-impl-Modulus-new-returns-then-value-eq0 known =
+    let t = top_limb known.args.value.field-0 known.element-value-field-0.value
+        known.ranges.value-field-0-length known.ranges.value-field-0-items known.element-value-field-0.is in
+    (refl, λ big. absurd (omega (big, t.1, t.2, known.if-value-eq0.is)))
+
+pub modular-impl-Modulus-new-returns {𝓁} : modular-impl-Modulus-new-returns-goal {𝓁}
+modular-impl-Modulus-new-returns known =
+    let limbs = known.args.value.field-0 in
+    let top = known.element-value-field-0.value in
+    let s = known.shift.result in
+    let t = top_limb limbs top known.ranges.value-field-0-length known.ranges.value-field-0-items
+        known.element-value-field-0.is in
+    let some = positive top known.if-value-eq0.is in
+    let sis : s ≡ known.leading_zeros.result % 64 =
+        known.shift.is ∙ bit_and-two-pow-sub-one 6 known.leading_zeros.result in
+    let small : s < 64 = omega sis in
+    let normal = normal_top top known.leading_zeros.result s some known.ranges-value-field-0.value
+        known.leading_zeros.ensures.value sis in
+    let last : limb limbs 3 ≡ top = at_get limbs 3 top known.element-value-field-0.is in
+    let gone = below top s small normal.1 in
+    let sc = value known.raised-scaled.result in
+    let scaled_is : sc ≡ number limbs * 2 ^ s =
+        omega (known.raised-scaled.ensures.value, ap (λ k. k / 2 ^ (64 - s)) last, gone,
+            zero-div (2 ^ (64 - s))) in
+    let spread_top = ap (λ k. k * 2 ^ s) t.2 in
+    let big : 2 ^ 255 ≤ sc = omega (scaled_is, spread_top, normal.0) in
+    let high = number_small known.raised-scaled.result.field-0 4 known.raised-scaled.range-field-0-length
+        known.raised-scaled.range-field-0-items in
+    let e = known.element-value-field-0-2.value in
+    let f = known.element-value-field-0-3.value in
+    let g = known.element-value-field-0-4.value in
+    let h = known.element-value-field-0-5.value in
+    let flipped = ap number (listed4 known.not-e.result.field-0 e f g h known.not-e.range-field-0-length
+        known.element-value-field-0-2.is known.element-value-field-0-3.is known.element-value-field-0-4.is
+        known.element-value-field-0-5.is) in
+    let full : ℕ = 18446744073709551615 in
+    let n = number (full ∷ full ∷ full ∷ full ∷ e ∷ f ∷ g ∷ h ∷ []) in
+    let nis : n + 2 ^ 256 * sc + 1 ≡ 2 ^ 512 = omega (flipped, known.not-e.ensures.value, high) in
+    (refl, λ wide_top. (small, scaled_is, big,
+        wide_inverse sc n (value known.quotient_wide.result) big (omega high) nis
+            (known.quotient_wide.ensures.value (omega big))))
+
+pub modular-impl-U256-addmod-returns {𝓁} : modular-impl-U256-addmod-returns-goal {𝓁}
+modular-impl-U256-addmod-returns known =
+    let a = value known.args.self in
+    let b = value known.args.other in
+    let m = value known.args.modulus in
+    let lv : value known.if-lt.left ≡ remainder a m = elim known.if-lt.branch [
+      | inl way ↦ ap value way.left-is
+          ∙ small_rem a m (is_less known.lt.result a m known.lt.ensures.value way.if-lt.is)
+      | inr way ↦ ap value way.left-is ∙ way.rem-left.ensures.value
+    ] in
+    let rv : value known.if-lt-2.right ≡ remainder b m = elim known.if-lt-2.branch [
+      | inl way ↦ ap value way.right-is
+          ∙ small_rem b m (is_less known.lt-2.result b m known.lt-2.ensures.value way.if-lt-2.is)
+      | inr way ↦ ap value way.right-is ∙ way.rem-right.ensures.value
+    ] in
+    let sum = known.overflowing_add-sum.ensures.value in
+    let carried = known.overflowing_add-sum.result.1 in
+    let sv = value known.overflowing_add-sum.result.0 in
+    let ss = number_small known.overflowing_add-sum.result.0.field-0 4
+        known.overflowing_add-sum.range-field-0-field-0-length
+        known.overflowing_add-sum.range-field-0-field-0-items in
+    let ms = number_small known.args.modulus.field-0 4 known.ranges.modulus-field-0-length
+        known.ranges.modulus-field-0-items in
+    addmod_law a b m (value known.if-lt.left) (value known.if-lt-2.right) sv
+        (value known.after-if-carried.value) lv rv (omega ms) (omega ss)
+        (elim known.after-if-carried.branch [
+          | inl way ↦
+              let tv = ap value way.value-is ∙ way.sub.ensures.value in
+              elim way.after-if-carried-2.branch [
+                | inl on ↦ inl (omega (sum, flag_on carried on.if-carried.is), tv)
+                | inr off ↦ inr (inl (omega (sum, flag_off carried off.if-carried.is),
+                    not_less off.lt-else-carried.result sv m off.lt-else-carried.ensures.value
+                        off.if-not-lt.is, tv))
+              ]
+          | inr way ↦ inr (inr (omega (sum, flag_off carried way.if-carried.is),
+              is_less way.lt-else-carried.result sv m way.lt-else-carried.ensures.value way.if-not-lt.is,
+              ap value way.value-is))
+        ])
+
+pub modular-impl-U256-mulmod-returns-then-eq {𝓁} : modular-impl-U256-mulmod-returns-then-eq-goal {𝓁}
+modular-impl-U256-mulmod-returns-then-eq known =
+    let a = value known.args.self in
+    let b = value known.args.other in
+    let m = value known.args.modulus in
+    let mis : m ≡ 2 ^ 256 - 1 = omega (is_same known.eq.result m _ known.eq.ensures.value known.if-eq.is) in
+    let x1 = known.element-product-field-0.value in
+    let x2 = known.element-product-field-0-2.value in
+    let x3 = known.element-product-field-0-3.value in
+    let x4 = known.element-product-field-0-4.value in
+    let x5 = known.element-product-field-0-5.value in
+    let x6 = known.element-product-field-0-6.value in
+    let x7 = known.element-product-field-0-7.value in
+    let x8 = known.element-product-field-0-8.value in
+    let listed = ap number (listed8 known.mul_full-product.result.field-0 x1 x2 x3 x4 x5 x6 x7 x8
+        known.mul_full-product.range-field-0-length known.element-product-field-0.is
+        known.element-product-field-0-2.is known.element-product-field-0-3.is
+        known.element-product-field-0-4.is known.element-product-field-0-5.is
+        known.element-product-field-0-6.is known.element-product-field-0-7.is
+        known.element-product-field-0-8.is) in
+    let lo = number (x1 ∷ x2 ∷ x3 ∷ x4 ∷ []) in
+    let hi = number (x5 ∷ x6 ∷ x7 ∷ x8 ∷ []) in
+    let carried = known.overflowing_add-sum.result.1 in
+    let sv = value known.overflowing_add-sum.result.0 in
+    let fv = value known.if-carried.folded in
+    let fs = number_small known.if-carried.folded.field-0 4 known.ranges-if-carried.folded-field-0-length
+        known.ranges-if-carried.folded-field-0-items in
+    let law = fold_law carried lo hi sv fv (value known.if-eq-then-eq.value)
+        (omega (known.ranges-a.a, known.ranges-b.b, known.ranges-c.c, known.ranges-d.d))
+        (omega (known.ranges-e.e, known.ranges-f.f, known.ranges-g.g, known.ranges-h.h))
+        (omega (number_small known.overflowing_add-sum.result.0.field-0 4
+            known.overflowing_add-sum.range-field-0-field-0-length
+            known.overflowing_add-sum.range-field-0-field-0-items))
+        known.overflowing_add-sum.ensures.value
+        (elim known.if-carried.branch [
+          | inl way ↦ inl (way.if-carried.is, omega (ap value way.folded-is, way.add-folded.ensures.value))
+          | inr way ↦ inr (way.if-carried.is, ap value way.folded-is)
+        ])
+        (elim known.if-eq-then-eq.branch [
+          | inl way ↦ inl (omega (is_same known.eq-then-eq.result fv _ known.eq-then-eq.ensures.value
+              way.if-eq-then-eq.is), omega (ap value way.value-is))
+          | inr way ↦ inr (elim (not_same known.eq-then-eq.result fv _ known.eq-then-eq.ensures.value
+              way.if-eq-then-eq.is) [
+                | inl less ↦ omega less
+                | inr more ↦ absurd (omega (more, fs))
+              ], ap value way.value-is)
+        ]) in
+    let whole : lo + 2 ^ 256 * hi ≡ a * b = omega (listed, known.mul_full-product.ensures.value) in
+    law ∙ ap (λ k. k % (2 ^ 256 - 1)) whole ∙ ap (λ k. (a * b) % k) (sym mis)
+        ∙ sym (remainder_some (a * b) m (omega mis))
+
+pub modular-impl-Modulus-mulmod-returns {𝓁} : modular-impl-Modulus-mulmod-returns-goal {𝓁}
+modular-impl-Modulus-mulmod-returns known = λ ready.
+    let me = known.args.self.now in
+    let m = value me.value in
+    let dsc = value me.scaled in
+    let v = value me.inverse in
+    let s = known.shift.result in
+    let a0 = value known.args.left in
+    let rgt = value known.args.right in
+    let lft = value known.if-lt.left in
+    let t = top_limb me.value.field-0 known.element-self-value-field-0.value
+        known.ranges.self-value-field-0-length known.ranges.self-value-field-0-items
+        known.element-self-value-field-0.is in
+    let big : 2 ^ 192 ≤ m = omega (t.2, positive known.element-self-value-field-0.value known.if-value-eq0.is) in
+    let rd = ready big in
+    let same : s ≡ me.shift = omega (known.shift.is ∙ bit_and-two-pow-sub-one 6 me.shift, rd.0) in
+    let small : s < 64 = omega (same, rd.0) in
+    let dis : dsc ≡ m * 2 ^ s = rd.1 ∙ ap (λ k. m * 2 ^ k) (sym same) in
+    let ds = number_small me.scaled.field-0 4 known.ranges.self-scaled-field-0-length
+        known.ranges.self-scaled-field-0-items in
+    let some : 0 < m = omega big in
+    let lv : lft ≡ remainder a0 m = elim known.if-lt.branch [
+      | inl way ↦ ap value way.left-is
+          ∙ small_rem a0 m (is_less known.lt.result a0 m known.lt.ensures.value way.if-lt.is)
+      | inr way ↦ ap value way.left-is ∙ way.rem-left.ensures.value
+    ] in
+    let lis : lft ≡ a0 % m = lv ∙ remainder_some a0 m some in
+    let lsmall : lft < m = omega (lis, mod-lt a0 some) in
+    let rs = number_small known.args.right.field-0 4 known.ranges.right-field-0-length
+        known.ranges.right-field-0-items in
+    let p = wide known.mul_full-a.result in
+    let pis : p ≡ lft * rgt = known.mul_full-a.ensures.value in
+    let pb = prod_small lft rgt m p lsmall (omega rs) pis in
+    let x1 = known.element-value-field-0.value in
+    let x2 = known.element-value-field-0-2.value in
+    let x3 = known.element-value-field-0-3.value in
+    let x4 = known.element-value-field-0-4.value in
+    let x5 = known.element-value-field-0-5.value in
+    let x6 = known.element-value-field-0-6.value in
+    let x7 = known.element-value-field-0-7.value in
+    let x8 = known.element-value-field-0-8.value in
+    let listed = ap number (listed8 known.mul_full-a.result.field-0 x1 x2 x3 x4 x5 x6 x7 x8
+        known.mul_full-a.range-field-0-length known.element-value-field-0.is known.element-value-field-0-2.is
+        known.element-value-field-0-3.is known.element-value-field-0-4.is known.element-value-field-0-5.is
+        known.element-value-field-0-6.is known.element-value-field-0-7.is known.element-value-field-0-8.is) in
+    let lo4 = number (x1 ∷ x2 ∷ x3 ∷ x4 ∷ []) in
+    let hi4 = number (x5 ∷ x6 ∷ x7 ∷ x8 ∷ []) in
+    let psplit : p ≡ lo4 + 2 ^ 256 * hi4 = omega listed in
+    let low = value known.raised-low.result in
+    let high = value known.raised-high.result in
+    let sp = spread m dsc s p lo4 hi4 x4 x8 low high (0 / 2 ^ (64 - s)) dis (omega ds) pb psplit
+        (zero-div (2 ^ (64 - s))) known.raised-low.ensures.value known.raised-high.ensures.value in
+    let y1 = known.element-value-field-0-9.value in
+    let y2 = known.element-value-field-0-10.value in
+    let y3 = known.element-value-field-0-11.value in
+    let y4 = known.element-value-field-0-12.value in
+    let y5 = known.element-value-field-0-13.value in
+    let y6 = known.element-value-field-0-14.value in
+    let y7 = known.element-value-field-0-15.value in
+    let y8 = known.element-value-field-0-16.value in
+    let second = ap number (listed8 known.mul_full-a-2.result.field-0 y1 y2 y3 y4 y5 y6 y7 y8
+        known.mul_full-a-2.range-field-0-length known.element-value-field-0-9.is
+        known.element-value-field-0-10.is known.element-value-field-0-11.is known.element-value-field-0-12.is
+        known.element-value-field-0-13.is known.element-value-field-0-14.is known.element-value-field-0-15.is
+        known.element-value-field-0-16.is) in
+    let lo2 = number (y1 ∷ y2 ∷ y3 ∷ y4 ∷ []) in
+    let hi2 = number (y5 ∷ y6 ∷ y7 ∷ y8 ∷ []) in
+    let prod2 : high * v ≡ lo2 + 2 ^ 256 * hi2 = omega (second, known.mul_full-a-2.ensures.value) in
+    let carried = known.overflowing_add-below.result.1 in
+    let c = cond carried 1 0 in
+    let bv = value known.overflowing_add-below.result.0 in
+    let sum : bv + 2 ^ 256 * c ≡ lo2 + low =
+        omega (known.overflowing_add-below.ensures.value, wide_flag carried) in
+    let dgis : value known.add-digit.result ≡ (value known.add.result + (1 + c)) % 2 ^ 256 =
+        omega (known.add-digit.ensures.value, as_word {𝓁} carried) in
+    let much = known.overflowing_sub-much.result.1 in
+    let r0 = value known.sub-rest.result in
+    let muchis = borrow_is much bv r0 (value known.overflowing_sub-much.result.0)
+        (omega (number_small known.overflowing_sub-much.result.0.field-0 4
+            known.overflowing_sub-much.range-field-0-field-0-length
+            known.overflowing_sub-much.range-field-0-field-0-items))
+        (omega (number_small known.sub-rest.result.field-0 4 known.sub-rest.range-field-0-length
+            known.sub-rest.range-field-0-items))
+        known.overflowing_sub-much.ensures.value in
+    let addis : value known.if-much.value ≡ cond much dsc 0 = elim known.if-much.branch [
+      | inl way ↦ ap value way.value-is ∙ ap (λ k. cond k dsc 0) (sym way.if-much.is)
+      | inr way ↦ ap value way.value-is ∙ ap (λ k. cond k dsc 0) (sym way.if-much.is)
+    ] in
+    let r1 = value known.add-rest.result in
+    let r1s = number_small known.add-rest.result.field-0 4 known.add-rest.range-field-0-length
+        known.add-rest.range-field-0-items in
+    let under = known.overflowing_sub-less.result.1 in
+    let xs = known.if-under.value in
+    let rest = number xs in
+    let underis = borrow_is under r1 dsc (value known.overflowing_sub-less.result.0)
+        (omega (number_small known.overflowing_sub-less.result.0.field-0 4
+            known.overflowing_sub-less.range-field-0-field-0-length
+            known.overflowing_sub-less.range-field-0-field-0-items))
+        (omega ds) known.overflowing_sub-less.ensures.value in
+    let end : ((dsc ≤ r1) × (rest ≡ (r1 + 2 ^ 256 - dsc) % 2 ^ 256)) ⊎ ((r1 < dsc) × (rest ≡ r1)) =
+        elim known.if-under.branch [
+          | inl way ↦ inr (is_less under r1 dsc underis way.if-under.is, ap number way.value-is)
+          | inr way ↦
+              let more = not_less under r1 dsc underis way.if-under.is in
+              inl (more, omega (ap number way.value-is, known.overflowing_sub-less.ensures.value,
+                  flag_off under way.if-under.is, more, r1s))
+        ] in
+    let found = wide_digit much dsc high low v lo2 hi2 c bv (value known.add.result)
+        (value known.add-digit.result) (value known.mul.result) r0 (value known.if-much.value) r1 rest rd.2
+        (omega ds) sp.1
+        (omega (number_small known.raised-low.result.field-0 4 known.raised-low.range-field-0-length
+            known.raised-low.range-field-0-items))
+        (omega (number_small known.overflowing_add-below.result.0.field-0 4
+            known.overflowing_add-below.range-field-0-field-0-length
+            known.overflowing_add-below.range-field-0-field-0-items))
+        rd.3 prod2 sum (flag_small carried) known.add.ensures.value dgis known.mul.ensures.value
+        known.sub-rest.ensures.value muchis addis known.add-rest.ensures.value end in
+    let z1 = known.element-value.value in
+    let z2 = known.element-value-2.value in
+    let z3 = known.element-value-3.value in
+    let z4 = known.element-value-4.value in
+    let xl = ap number (listed4 xs z1 z2 z3 z4 known.ranges-if-under.value-length known.element-value.is
+        known.element-value-2.is known.element-value-3.is known.element-value-4.is) in
+    let down = lowered4 z1 z2 z3 z4 s _ _ _ _ (known.ranges-if-under.value-items 0 z1 known.element-value.is)
+        (known.ranges-if-under.value-items 1 z2 known.element-value-2.is)
+        (known.ranges-if-under.value-items 2 z3 known.element-value-3.is) small refl refl refl refl in
+    down ∙ ap (λ k. k / 2 ^ s) (sym xl ∙ found ∙ ap (λ k. k % dsc) sp.0 ∙ ap (λ k. (p * 2 ^ s) % k) dis)
+        ∙ scaled_mod p m s some ∙ ap (λ k. k % m) pis ∙ ap (λ k. k * rgt % m) lis ∙ mod-mul-mod a0 rgt m
+        ∙ sym (remainder_some (a0 * rgt) m some)
