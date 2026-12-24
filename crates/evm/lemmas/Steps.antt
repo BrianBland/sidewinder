@@ -1,0 +1,599 @@
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.evm.specs use
+    Account, AllReach, Allowed, Base, HasAccount, HasSlot, Op, Reaches, World, account_at, adjust, create, destroy,
+    emit, fresh_account, fresh_slot, fresh_transient, load_account, load_code, load_slot, load_transient, noted,
+    on_account, on_slot, on_transient, or_else, rewind, set_balance, set_code, set_nonce, set_tag, slot_at, step, store,
+    store_transient, stored, touch, transient_at, u32, undone, unless, warm_account, warm_slot, warmed, with_balance,
+    with_code, with_nonce, with_slot
+from Rattle.evm.specs.Lemmas.Alike use
+    AccountAlike, AccountsAlike, Alike, SlotAlike, SlotsAlike, TransientsAlike, account_look, account_refl, slot_look,
+    slot_refl, slots_refl
+from Rattle.evm.specs.Lemmas.Grown use
+    Every, adjust_length, adjust_twice, at_adjust, every_adjust, every_at, every_push, grown_push, grown_refl,
+    grown_self
+from Rattle.evm.specs.Lemmas.Undoing use zero_is_cold
+from Rattle.evm.types use
+    journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode,
+    types-Log as Log
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, length, refl, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length-append, length-take, take-length
+from std.List use append-nil
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub record Back (base : Base) (w v : World) : Type 0 where
+  pub more : List Undo
+  pub undo : v.undo ≡ w.undo ++ more
+  pub reach : AllReach more v
+  pub back : Alike base w (rewind more v)
+  pub written : List Log
+  pub logs : v.logs ≡ w.logs ++ written
+  pub tx : v.tx ≡ w.tx
+
+pub u32_small : (i : ℕ) → i < 2 ^ 32 → u32 i ≡ i
+u32_small i small = grind
+
+pub same_words : (a b : U256) → same a.field-0 b.field-0 ≡ true → a ≡ b
+same_words a b e =
+    ap (λ limbs. let word : U256 = record { field-0 = limbs } in word)
+      (same_if_list_eq eqb a.field-0 b.field-0 e (λ x y h. grind))
+
+pub same_numbers : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+same_numbers a b e = grind
+
+pub accounts_self : (base : Base) (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → AccountAlike base w.tx a (f a))
+    → AccountsAlike base w.tx w.accounts (adjust i f w.accounts)
+accounts_self base i f w each = grown_self _ _ (account_refl base w.tx) i f w.accounts each
+
+pub slots_self : (base : Base) (tx j : ℕ) (f : Slot → Slot) (a : Account)
+    → ((s : Slot) → get_elem? a.slots j ≡ Some s → SlotAlike (u32 tx) s (f s))
+    → AccountAlike base tx a (with_slot j f a)
+slots_self base tx j f a each =
+    record { look = refl; slots = grown_self _ _ (slot_refl (u32 tx)) j f a.slots each }
+
+pub silent_account : (base : Base) (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → AccountAlike base w.tx a (f a))
+    → Back base w (account_at i f w)
+silent_account base i f w each = record {
+    more = [];
+    undo = sym (append-nil w.undo);
+    reach = tt;
+    back = record { accounts = accounts_self base i f w each; fleeting = grown_refl _ _ (λ _. refl) w.fleeting; tx = refl };
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+
+pub noted_account : (base : Base) (i : ℕ) (f back : Account → Account) (note : Account → List Undo) (unchanged : Bool)
+    (entry : Undo) (w : World) (a : Account)
+    → get_elem? w.accounts i ≡ Some a
+    → note a ≡ unless unchanged entry
+    → ((v : World) → undone entry v ≡ account_at i back v)
+    → Reaches entry (on_account i f note w)
+    → (unchanged ≡ true → AccountAlike base w.tx a (f a))
+    → (unchanged ≡ false → AccountAlike base w.tx a (back (f a)))
+    → Back base w (on_account i f note w)
+noted_account base i f back note true entry w a found noting undoing reach silent there = record {
+    more = [];
+    undo = ap (λ entries. w.undo ++ entries) (ap (noted note) found ∙ noting);
+    reach = tt;
+    back = record {
+      accounts =
+        accounts_self base i f w
+          (λ b here. subst (λ it. AccountAlike base w.tx it (f it)) (some-injective _ _ (sym found ∙ here)) (silent refl));
+      fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+      tx = refl
+    };
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+noted_account base i f back note false entry w a found noting undoing reach silent there = record {
+    more = [ entry ];
+    undo = ap (λ entries. w.undo ++ entries) (ap (noted note) found ∙ noting);
+    reach = (tt, reach);
+    back =
+      subst (Alike base w) (sym (undoing (on_account i f note w))) (record {
+        accounts =
+          subst (AccountsAlike base w.tx w.accounts) (sym (adjust_twice i back f w.accounts))
+            (accounts_self base i (λ it. back (f it)) w
+              (λ b here. subst (λ it. AccountAlike base w.tx it (back (f it))) (some-injective _ _ (sym found ∙ here))
+                (there refl)));
+        fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+        tx = refl
+      });
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+
+pub noted_slot : (base : Base) (i j : ℕ) (f back : Slot → Slot) (note : Slot → List Undo) (unchanged : Bool)
+    (entry : Undo) (w : World) (a : Account) (s : Slot)
+    → get_elem? w.accounts i ≡ Some a
+    → get_elem? a.slots j ≡ Some s
+    → note s ≡ unless unchanged entry
+    → ((v : World) → undone entry v ≡ slot_at i j back v)
+    → Reaches entry (on_slot i j f note w)
+    → (unchanged ≡ true → SlotAlike (u32 w.tx) s (f s))
+    → (unchanged ≡ false → SlotAlike (u32 w.tx) s (back (f s)))
+    → Back base w (on_slot i j f note w)
+noted_slot base i j f back note unchanged entry w a s found here noting undoing reach silent there =
+    noted_account base i (with_slot j f) (with_slot j back) (λ it. noted note (get_elem? it.slots j)) unchanged entry w a
+      found (ap (noted note) here ∙ noting) undoing reach
+      (λ e. slots_self base w.tx j f a
+        (λ t at. subst (λ it. SlotAlike (u32 w.tx) it (f it)) (some-injective _ _ (sym here ∙ at)) (silent e)))
+      (λ e. subst (λ slots. AccountAlike base w.tx a (record a { slots = slots })) (sym (adjust_twice j back f a.slots))
+        (slots_self base w.tx j (λ it. back (f it)) a
+          (λ t at. subst (λ it. SlotAlike (u32 w.tx) it (back (f it))) (some-injective _ _ (sym here ∙ at)) (there e))))
+
+pub noted_transient : (base : Base) (p : ℕ) (f back : Fleeting → Fleeting) (note : Fleeting → List Undo)
+    (unchanged : Bool) (entry : Undo) (w : World) (s : Fleeting)
+    → get_elem? w.fleeting p ≡ Some s
+    → note s ≡ unless unchanged entry
+    → ((v : World) → undone entry v ≡ transient_at p back v)
+    → Reaches entry (on_transient p f note w)
+    → (unchanged ≡ true → f s ≡ s)
+    → (unchanged ≡ false → back (f s) ≡ s)
+    → Back base w (on_transient p f note w)
+noted_transient base p f back note true entry w s found noting undoing reach silent there = record {
+    more = [];
+    undo = ap (λ entries. w.undo ++ entries) (ap (noted note) found ∙ noting);
+    reach = tt;
+    back = record {
+      accounts = grown_refl _ _ (account_refl base w.tx) w.accounts;
+      fleeting =
+        grown_self _ _ (λ _. refl) p f w.fleeting
+          (λ t here. subst (λ it. f it ≡ it) (some-injective _ _ (sym found ∙ here)) (silent refl));
+      tx = refl
+    };
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+noted_transient base p f back note false entry w s found noting undoing reach silent there = record {
+    more = [ entry ];
+    undo = ap (λ entries. w.undo ++ entries) (ap (noted note) found ∙ noting);
+    reach = (tt, reach);
+    back =
+      subst (Alike base w) (sym (undoing (on_transient p f note w))) (record {
+        accounts = grown_refl _ _ (account_refl base w.tx) w.accounts;
+        fleeting =
+          subst (TransientsAlike w.fleeting) (sym (adjust_twice p back f w.fleeting))
+            (grown_self _ _ (λ _. refl) p (λ it. back (f it)) w.fleeting
+              (λ t here. subst (λ it. back (f it) ≡ it) (some-injective _ _ (sym found ∙ here)) (there refl)));
+        tx = refl
+      });
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+
+pub record Small (w : World) : Type 0 where
+  pub accounts : length w.accounts ≤ 2 ^ 32
+  pub slots : Every (λ a. length a.slots ≤ 2 ^ 32) w.accounts
+  pub fleeting : length w.fleeting ≤ 2 ^ 32
+
+pub still_there : (i : ℕ) (f : Account → Account) (w : World)
+    → i < length w.accounts
+    → length w.accounts ≤ 2 ^ 32
+    → u32 i < length (adjust i f w.accounts)
+still_there i f w below bound =
+    let same : length (adjust i f w.accounts) ≡ length w.accounts = adjust_length i f w.accounts in
+    subst (λ k. k < length (adjust i f w.accounts)) (sym (u32_small i (omega only (below, bound))))
+      (omega only (same, below))
+
+pub warm_flag : (base : Base) (tx : ℕ) (a : Account) → a.warm_tx ≡ tx → AccountAlike base tx a (record a { warm_tx = tx })
+warm_flag base tx a same = record {
+    look = ap (λ stamp. record (account_look base tx a) { warm = eqb stamp tx }) (sym same);
+    slots = slots_refl base tx a.address a.storage_cleared a.slots
+}
+
+pub cold_flag : (base : Base) (tx : ℕ) (a : Account)
+    → 0 < tx
+    → eqb a.warm_tx tx ≡ false
+    → AccountAlike base tx a (record a { warm_tx = 0 })
+cold_flag base tx a positive cold = record {
+    look = ap (λ flag. record (account_look base tx a) { warm = flag }) (zero_is_cold tx positive ∙ sym cold);
+    slots = slots_refl base tx a.address a.storage_cleared a.slots
+}
+
+pub warmed_alike : (now : ℕ) (s : Slot) → eqb s.accessed_tx now ≡ true → SlotAlike now s (warmed now s)
+warmed_alike now s warm =
+    ap (λ flag. slot_look now (cond flag s (record s { accessed_tx = now; original = s.present }))) warm
+
+pub cooled_alike : (now : ℕ) (s : Slot)
+    → 0 < now
+    → eqb s.accessed_tx now ≡ false
+    → SlotAlike now s (record (warmed now s) { accessed_tx = 0 })
+cooled_alike now s positive cold =
+    ap (λ flag. slot_look now (record (cond flag s (record s { accessed_tx = now; original = s.present })) { accessed_tx = 0 }))
+        cold
+      ∙ ap (λ flag. record {
+          key = s.key; present = s.present; db_value = s.db_value; warm = flag; original = cond flag s.present s.present
+        }) (zero_is_cold now positive)
+      ∙ ap (λ flag. record {
+          key = s.key; present = s.present; db_value = s.db_value; warm = flag; original = cond flag s.original s.present
+        }) (sym cold)
+
+pub account_fits : (i : ℕ) (w : World) → Small w → HasAccount i w → u32 i ≡ i
+account_fits i w small below = u32_small_le i (length w.accounts) below small.accounts
+  where
+    u32_small_le : (i n : ℕ) → i < n → n ≤ 2 ^ 32 → u32 i ≡ i
+    u32_small_le i n below bound = u32_small i (omega only (below, bound))
+
+pub slot_fits : (i j : ℕ) (w : World) (a : Account) → Small w → get_elem? w.accounts i ≡ Some a → j < length a.slots → u32 j ≡ j
+slot_fits i j w a small found below = u32_small j (omega only (below, every_at _ i w.accounts a small.slots found))
+
+pub slot_still_there : (i j : ℕ) (f : Slot → Slot) (note : Slot → List Undo) (w : World) (a : Account)
+    → Small w
+    → get_elem? w.accounts i ≡ Some a
+    → j < length a.slots
+    → HasSlot (u32 i) (u32 j) (on_slot i j f note w)
+slot_still_there i j f note w a small found below =
+    subst (λ k. HasSlot k (u32 j) (on_slot i j f note w)) (sym (account_fits i w small (at_bound w.accounts i found)))
+      (subst (λ k. HasSlot i k (on_slot i j f note w)) (sym (slot_fits i j w a small found below))
+        (with_slot j f a, at_adjust i (with_slot j f) w.accounts a found,
+          subst (λ n. j < n) (sym (adjust_length j f a.slots)) below))
+
+pub account_place : (i : ℕ) (back : Account → Account) (w v : World)
+    → Small w
+    → HasAccount i w
+    → account_at (u32 i) back v ≡ account_at i back v
+account_place i back w v small below = ap (λ k. account_at k back v) (account_fits i w small below)
+
+pub slot_place : (i j : ℕ) (back : Slot → Slot) (w v : World) (a : Account)
+    → Small w
+    → get_elem? w.accounts i ≡ Some a
+    → j < length a.slots
+    → slot_at (u32 i) (u32 j) back v ≡ slot_at i j back v
+slot_place i j back w v a small found below =
+    ap (λ k. slot_at k (u32 j) back v) (account_fits i w small (at_bound w.accounts i found))
+      ∙ ap (λ k. slot_at i k back v) (slot_fits i j w a small found below)
+
+pub flagged : (base : Base) (tx : ℕ) (a b : Account)
+    → account_look base tx b ≡ account_look base tx a
+    → b.slots ≡ a.slots
+    → AccountAlike base tx a b
+flagged base tx a b look slots = record {
+    look = look;
+    slots = subst (SlotsAlike base tx a.address a.storage_cleared a.slots) (sym slots) (slots_refl base tx a.address a.storage_cleared a.slots)
+}
+
+pub touch_back : (base : Base) (i : ℕ) (w : World) → Small w → HasAccount i w → Back base w (step (touch i) w)
+touch_back base i w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (λ b. record b { touched = false }) _ a.touched (Touched (u32 i)) w a there.1 refl
+      (λ v. account_place i (λ b. record b { touched = false }) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. flagged base w.tx a _ (ap (λ flag. record (account_look base w.tx a) { touched = flag }) (sym e)) refl)
+      (λ e. flagged base w.tx a _ (ap (λ flag. record (account_look base w.tx a) { touched = flag }) (sym e)) refl)
+
+pub destroy_back : (base : Base) (i : ℕ) (w : World) → Small w → HasAccount i w → Back base w (step (destroy i) w)
+destroy_back base i w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (λ b. record b { destroyed = false }) _ a.destroyed (Destroyed (u32 i)) w a there.1 refl
+      (λ v. account_place i (λ b. record b { destroyed = false }) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. flagged base w.tx a _ (ap (λ flag. record (account_look base w.tx a) { destroyed = flag }) (sym e)) refl)
+      (λ e. flagged base w.tx a _ (ap (λ flag. record (account_look base w.tx a) { destroyed = flag }) (sym e)) refl)
+
+pub balance_back : (base : Base) (i : ℕ) (amount : U256) (w : World)
+    → Small w
+    → HasAccount i w
+    → Back base w (step (set_balance i amount) w)
+balance_back base i amount w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (with_balance a.info.balance) _ (same a.info.balance.field-0 amount.field-0)
+      (Balance (u32 i) a.info.balance) w a there.1 refl
+      (λ v. account_place i (with_balance a.info.balance) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. flagged base w.tx a _
+        (ap (λ it. account_look base w.tx (with_balance it a)) (sym (same_words a.info.balance amount e))) refl)
+      (λ _. flagged base w.tx a _ refl refl)
+
+pub nonce_back : (base : Base) (i n : ℕ) (w : World)
+    → Small w
+    → HasAccount i w
+    → Back base w (step (set_nonce i n) w)
+nonce_back base i n w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (with_nonce a.info.nonce) _ (eqb a.info.nonce n) (Nonce (u32 i) a.info.nonce) w a there.1 refl
+      (λ v. account_place i (with_nonce a.info.nonce) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. flagged base w.tx a _
+        (ap (λ it. account_look base w.tx (with_nonce it a)) (sym (same_numbers a.info.nonce n e))) refl)
+      (λ _. flagged base w.tx a _ refl refl)
+
+pub code_back : (base : Base) (i : ℕ) (hash : List ℕ) (code : Bytecode) (w : World)
+    → Small w
+    → HasAccount i w
+    → Back base w (step (set_code i hash code) w)
+code_back base i hash code w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (with_code a.info.code_hash a.code) _ false (Code (u32 i) (a.info.code_hash, a.code)) w a
+      there.1 refl
+      (λ v. account_place i (with_code a.info.code_hash a.code) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. absurd (grind only e))
+      (λ _. flagged base w.tx a _ refl refl)
+
+pub warm_account_back : (base : Base) (i : ℕ) (w : World)
+    → 0 < w.tx
+    → Small w
+    → HasAccount i w
+    → Back base w (step (warm_account i) w)
+warm_account_back base i w now small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    noted_account base i _ (λ b. record b { warm_tx = 0 }) _ (eqb a.warm_tx w.tx) (AccountWarmed (u32 i)) w a there.1 refl
+      (λ v. account_place i (λ b. record b { warm_tx = 0 }) w v small allowed)
+      (still_there i _ w allowed small.accounts)
+      (λ e. warm_flag base w.tx a (same_numbers a.warm_tx w.tx e))
+      (cold_flag base w.tx a now)
+
+pub warm_slot_back : (base : Base) (i j : ℕ) (w : World)
+    → 0 < u32 w.tx
+    → Small w
+    → HasSlot i j w
+    → Back base w (step (warm_slot i j) w)
+warm_slot_back base i j w now small (a , found , below) =
+    let there = has_some a.slots j below in
+    let s : Slot = there.0 in
+    noted_slot base i j (warmed (u32 w.tx)) (λ t. record t { accessed_tx = 0 })
+      (λ t. unless (eqb t.accessed_tx (u32 w.tx)) (SlotWarmed (u32 i) (u32 j))) (eqb s.accessed_tx (u32 w.tx))
+      (SlotWarmed (u32 i) (u32 j)) w a s found there.1 refl
+      (λ v. slot_place i j (λ t. record t { accessed_tx = 0 }) w v a small found below)
+      (slot_still_there i j (warmed (u32 w.tx)) (λ t. unless (eqb t.accessed_tx (u32 w.tx)) (SlotWarmed (u32 i) (u32 j)))
+        w a small found below)
+      (warmed_alike (u32 w.tx) s)
+      (cooled_alike (u32 w.tx) s now)
+
+pub store_back : (base : Base) (i j : ℕ) (word : U256) (tag : ℕ) (w : World)
+    → Small w
+    → HasSlot i j w
+    → Back base w (step (store i j word tag) w)
+store_back base i j word tag w small (a , found , below) =
+    let there = has_some a.slots j below in
+    let s : Slot = there.0 in
+    noted_slot base i j (stored word tag) (stored s.present s.tag)
+      (λ t. unless (same t.present.field-0 word.field-0 && eqb t.tag tag) (Storage (u32 i) (u32 j) t.tag t.present))
+      (same s.present.field-0 word.field-0 && eqb s.tag tag) (Storage (u32 i) (u32 j) s.tag s.present) w a s found there.1
+      refl
+      (λ v. slot_place i j (stored s.present s.tag) w v a small found below)
+      (slot_still_there i j (stored word tag)
+        (λ t. unless (same t.present.field-0 word.field-0 && eqb t.tag tag) (Storage (u32 i) (u32 j) t.tag t.present)) w a small found below)
+      (λ e. ap (λ it. slot_look (u32 w.tx) (record s { present = it })) (sym (same_words s.present word (grind only e))))
+      (λ _. refl)
+
+pub transient_back : (base : Base) (p : ℕ) (word : U256) (w : World)
+    → Small w
+    → p < length w.fleeting
+    → Back base w (step (store_transient p word) w)
+transient_back base p word w small below =
+    let there = has_some w.fleeting p below in
+    let s : Fleeting = there.0 in
+    let fits : u32 p ≡ p = u32_small p (omega only (below, small.fleeting)) in
+    noted_transient base p (λ t. record t { present = word }) (λ t. record t { present = s.present })
+      (λ t. unless (same t.present.field-0 word.field-0) (Transient (u32 p) t.present))
+      (same s.present.field-0 word.field-0) (Transient (u32 p) s.present) w s there.1 refl
+      (λ v. ap (λ k. transient_at k (λ t. record t { present = s.present }) v) fits)
+      (subst (λ k. k < length (adjust p (λ t. record t { present = word }) w.fleeting)) (sym fits)
+        (subst (λ n. p < n) (sym (adjust_length p (λ t. record t { present = word }) w.fleeting)) below))
+      (λ e. ap (λ it. record s { present = it }) (sym (same_words s.present word e)))
+      (λ _. refl)
+
+pub all_kept : (cleared : Bool) (slots : List Slot) → cond cleared slots (take (length slots) slots) ≡ slots
+all_kept true _ = refl
+all_kept false slots = take-length slots
+
+pub create_back : (base : Base) (i : ℕ) (w : World) → Small w → HasAccount i w → Back base w (step (create i) w)
+create_back base i w small allowed =
+    let there = has_some w.accounts i allowed in
+    let a : Account = there.0 in
+    let back : Account → Account = λ b. record b {
+        created_tx = a.created_tx;
+        storage_cleared = a.storage_cleared;
+        slots = cond a.storage_cleared b.slots (take (length a.slots) b.slots)
+      }
+    in
+    noted_account base i _ back _ false (Created (u32 i) a.created_tx a.storage_cleared (length a.slots)) w a there.1 refl
+      (λ v. account_place i back w v small allowed)
+      (record a { created_tx = w.tx; storage_cleared = true },
+        ap (λ k. get_elem? (adjust i (λ b. record b { created_tx = w.tx; storage_cleared = true }) w.accounts) k)
+            (account_fits i w small allowed)
+          ∙ at_adjust i (λ b. record b { created_tx = w.tx; storage_cleared = true }) w.accounts a there.1,
+        refl, omega)
+      (λ e. absurd (grind only e))
+      (λ _. flagged base w.tx a _ refl (all_kept a.storage_cleared a.slots))
+
+pub set_tag_back : (base : Base) (i j tag : ℕ) (w : World) → Back base w (step (set_tag i j tag) w)
+set_tag_back base i j tag w =
+    silent_account base i (with_slot j (λ s. record s { tag = tag })) w
+      (λ a _. slots_self base w.tx j (λ s. record s { tag = tag }) a (λ _ _. refl))
+
+pub load_code_back : (base : Base) (i : ℕ) (code : Bytecode) (w : World)
+    → Allowed base (load_code i code) w
+    → Back base w (step (load_code i code) w)
+load_code_back base i code w (a , found , missing , right) =
+    silent_account base i (λ b. record b { code = Some code }) w
+      (λ b here.
+        let same_one : a ≡ b = some-injective _ _ (sym found ∙ here) in
+        subst (λ it. AccountAlike base w.tx it (record it { code = Some code })) same_one
+          (flagged base w.tx a _
+            (ap (λ it. record (account_look base w.tx a) { code = it })
+              (right ∙ sym (ap (or_else (base.code a.info.code_hash)) missing))) refl))
+
+pub load_slot_back : (base : Base) (i : ℕ) (key word : U256) (from_base : Bool) (w : World)
+    → 0 < u32 w.tx
+    → Allowed base (load_slot i key word from_base) w
+    → Back base w (step (load_slot i key word from_base) w)
+load_slot_back base i key word from_base w now (a , found , right , _) =
+    silent_account base i (λ b. record b { slots = b.slots ++ [ fresh_slot key word from_base ] }) w
+      (λ b here.
+        let same_one : a ≡ b = some-injective _ _ (sym found ∙ here) in
+        subst (λ it. AccountAlike base w.tx it (record it { slots = it.slots ++ [ fresh_slot key word from_base ] })) same_one
+          (record {
+            look = refl;
+            slots =
+              grown_push _ _ a.slots a.slots (fresh_slot key word from_base)
+                (slots_refl base w.tx a.address a.storage_cleared a.slots)
+                (ap (λ it. slot_look (u32 w.tx) (fresh_slot key it false)) right)
+          }))
+
+pub silent : (base : Base) (w v : World) (written : List Log)
+    → v.undo ≡ w.undo
+    → v.logs ≡ w.logs ++ written
+    → Alike base w v
+    → Back base w v
+silent base w v written undo logs p = record {
+    more = [];
+    undo = undo ∙ sym (append-nil w.undo);
+    reach = tt;
+    back = p;
+    written = written;
+    logs = logs;
+    tx = p.tx
+}
+
+pub step_back : (base : Base) (op : Op) (w : World)
+    → 0 < u32 w.tx
+    → Small w
+    → Allowed base op w
+    → Back base w (step op w)
+step_back base (touch i) w _ small allowed = touch_back base i w small allowed
+step_back base (set_balance i amount) w _ small allowed = balance_back base i amount w small allowed
+step_back base (set_nonce i n) w _ small allowed = nonce_back base i n w small allowed
+step_back base (set_code i hash code) w _ small allowed = code_back base i hash code w small allowed
+step_back base (warm_account i) w now small allowed = warm_account_back base i w (positive w.tx now) small allowed
+  where
+    positive : (tx : ℕ) → 0 < u32 tx → 0 < tx
+    positive tx now = grind
+step_back base (warm_slot i j) w now small allowed = warm_slot_back base i j w now small allowed
+step_back base (store i j word tag) w _ small allowed = store_back base i j word tag w small allowed
+step_back base (store_transient p word) w _ small allowed = transient_back base p word w small allowed
+step_back base (create i) w _ small allowed = create_back base i w small allowed
+step_back base (destroy i) w _ small allowed = destroy_back base i w small allowed
+step_back base (emit entry) w _ _ _ = 
+    silent base w _ [ entry ] refl refl (record {
+      accounts = grown_refl _ _ (account_refl base w.tx) w.accounts;
+      fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+      tx = refl
+    })
+step_back base (load_account address loaded read) w _ _ allowed =
+    silent base w _ [] refl (sym (append-nil w.logs)) (record {
+      accounts =
+        grown_push _ _ w.accounts w.accounts (fresh_account address loaded read)
+          (grown_refl _ _ (account_refl base w.tx) w.accounts)
+          (flagged base w.tx (fresh_account address (base.info address) 0) (fresh_account address loaded read)
+            (ap (λ it. account_look base w.tx (fresh_account address it 0)) allowed.0) refl);
+      fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+      tx = refl
+    })
+step_back base (load_code i code) w _ _ allowed = load_code_back base i code w allowed
+step_back base (load_slot i key word from_base) w now _ allowed = load_slot_back base i key word from_base w now allowed
+step_back base (load_transient address key) w _ _ _ =
+    silent base w _ [] refl (sym (append-nil w.logs)) (record {
+      accounts = grown_refl _ _ (account_refl base w.tx) w.accounts;
+      fleeting = grown_push _ _ w.fleeting w.fleeting (fresh_transient address key) (grown_refl _ _ (λ _. refl) w.fleeting) refl;
+      tx = refl
+    })
+step_back base (set_tag i j tag) w _ _ _ = set_tag_back base i j tag w
+
+pub smaller : (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → length (f a).slots ≤ length a.slots)
+    → Small w
+    → Small (account_at i f w)
+smaller i f w each small = record {
+    accounts = subst (λ n. n ≤ 2 ^ 32) (sym (adjust_length i f w.accounts)) small.accounts;
+    slots = every_adjust _ i f w.accounts (λ a _ fits. omega only (each a, fits)) small.slots;
+    fleeting = small.fleeting
+}
+
+pub smaller_transient : (p : ℕ) (f : Fleeting → Fleeting) (w : World) → Small w → Small (transient_at p f w)
+smaller_transient p f w small = record {
+    accounts = small.accounts;
+    slots = small.slots;
+    fleeting = subst (λ n. n ≤ 2 ^ 32) (sym (adjust_length p f w.fleeting)) small.fleeting
+}
+
+pub no_longer : (cleared : Bool) (count : ℕ) (slots : List Slot) → length (cond cleared slots (take count slots)) ≤ length slots
+no_longer true _ _ = omega
+no_longer false count slots = omega only (length-take count slots)
+
+pub same_count : (j : ℕ) (f : Slot → Slot) (a : Account) → length (with_slot j f a).slots ≤ length a.slots
+same_count j f a = omega only (adjust_length j f a.slots)
+
+pub undone_small : (entry : Undo) (w : World) → Small w → Small (undone entry w)
+undone_small (AccountWarmed i) w = smaller i _ w (λ _. omega)
+undone_small (SlotWarmed i j) w = smaller i _ w (same_count j _)
+undone_small (Balance i _) w = smaller i _ w (λ _. omega)
+undone_small (Nonce i _) w = smaller i _ w (λ _. omega)
+undone_small (Code i _) w = smaller i _ w (λ _. omega)
+undone_small (Storage i j _ _) w = smaller i _ w (same_count j _)
+undone_small (Transient p _) w = smaller_transient p _ w
+undone_small (Touched i) w = smaller i _ w (λ _. omega)
+undone_small (Created i _ cleared count) w = smaller i _ w (λ a. no_longer cleared count a.slots)
+undone_small (Destroyed i) w = smaller i _ w (λ _. omega)
+
+pub rewind_small : (entries : List Undo) (w : World) → Small w → Small (rewind entries w)
+rewind_small [] _ small = small
+rewind_small (entry ∷ rest) w small = undone_small entry (rewind rest w) (rewind_small rest w small)
+
+pub again : (w v : World) → v.accounts ≡ w.accounts → v.fleeting ≡ w.fleeting → Small w → Small v
+again w v accounts fleeting small = record {
+    accounts = subst (λ it. length it ≤ 2 ^ 32) (sym accounts) small.accounts;
+    slots = subst (Every (λ a. length a.slots ≤ 2 ^ 32)) (sym accounts) small.slots;
+    fleeting = subst (λ it. length it ≤ 2 ^ 32) (sym fleeting) small.fleeting
+}
+
+pub step_small : (base : Base) (op : Op) (w : World) → Small w → Allowed base op w → Small (step op w)
+step_small _ (touch i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (set_balance i _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (set_nonce i _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (set_code i _ _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (warm_account i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (warm_slot i j) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (same_count j _) small)
+step_small _ (store i j _ _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (same_count j _) small)
+step_small _ (store_transient p _) w small _ = again (transient_at p _ w) _ refl refl (smaller_transient p _ w small)
+step_small _ (create i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (destroy i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
+step_small _ (emit _) w small _ = again w _ refl refl small
+step_small _ (load_account address loaded read) w small allowed = record {
+    accounts = omega only (length-append w.accounts [ fresh_account address loaded read ], allowed.1);
+    slots = every_push _ w.accounts (fresh_account address loaded read) small.slots omega;
+    fleeting = small.fleeting
+}
+step_small _ (load_code i _) w small _ = smaller i _ w (λ _. omega) small
+step_small _ (load_slot i key word from_base) w small (a , found , _ , room) = record {
+    accounts =
+      subst (λ n. n ≤ 2 ^ 32)
+        (sym (adjust_length i (λ b. record b { slots = b.slots ++ [ fresh_slot key word from_base ] }) w.accounts))
+        small.accounts;
+    slots =
+      every_adjust _ i _ w.accounts
+        (λ b here _.
+          let same_one : a ≡ b = some-injective _ _ (sym found ∙ here) in
+          let room_here : length b.slots < 2 ^ 32 = subst (λ it. length it.slots < 2 ^ 32) same_one room in
+          omega only (length-append b.slots [ fresh_slot key word from_base ], room_here))
+        small.slots;
+    fleeting = small.fleeting
+}
+step_small _ (load_transient address key) w small allowed = record {
+    accounts = small.accounts;
+    slots = small.slots;
+    fleeting = omega only (length-append w.fleeting [ fresh_transient address key ], allowed)
+}
+step_small _ (set_tag i j _) w small _ = smaller i _ w (same_count j _) small

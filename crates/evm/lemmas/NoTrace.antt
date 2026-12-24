@@ -1,0 +1,123 @@
+from Rattle.evm.specs use
+    Acts, AllReach, Base, Possible, Same, World, act, call, done, leave, revert, rewind, run, step, u32
+from Rattle.evm.specs.Lemmas.Alike use Alike, alike_refl, alike_trans
+from Rattle.evm.specs.Lemmas.Steps use Back, Small, again, rewind_small, step_back, step_small
+from Rattle.evm.specs.Lemmas.Sight use same_of_alike
+from Rattle.evm.specs.Lemmas.Undoing use all_reach_alike, all_reach_append, rewind_alike, rewind_append
+from RattleGenerated.Prelude use Bool, [], drop, false, length, refl, take, true, ⊤, ◌++◌, ◌<◌, ◌≡◌
+from native.List use drop_left, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub back_refl : (base : Base) (w : World) → Back base w w
+back_refl base w = record {
+    more = [];
+    undo = sym (append-nil w.undo);
+    reach = tt;
+    back = alike_refl base w;
+    written = [];
+    logs = sym (append-nil w.logs);
+    tx = refl
+}
+
+pub back_trans : (base : Base) (u v w : World) → 0 < u32 u.tx → Back base u v → Back base v w → Back base u w
+back_trans base u v w now p q =
+    let then : 0 < u32 v.tx = subst (λ tx. 0 < u32 tx) (sym p.tx) now in
+    record {
+      more = p.more ++ q.more;
+      undo = q.undo ∙ ap (λ entries. entries ++ q.more) p.undo ∙ append_assoc u.undo p.more q.more;
+      reach =
+        all_reach_append p.more q.more w (all_reach_alike base p.more v (rewind q.more w) then q.back p.reach) q.reach;
+      back =
+        subst (Alike base u) (sym (rewind_append p.more q.more w))
+          (alike_trans base u (rewind p.more v) (rewind p.more (rewind q.more w)) p.back
+            (rewind_alike base p.more v (rewind q.more w) then p.reach q.back));
+      written = p.written ++ q.written;
+      logs = q.logs ∙ ap (λ entries. entries ++ q.written) p.logs ∙ append_assoc u.logs p.written q.written;
+      tx = q.tx ∙ p.tx
+    }
+
+pub since : (base : Base) (w v : World) (p : Back base w v) → drop (length w.undo) v.undo ≡ p.more
+since base w v p = ap (drop (length w.undo)) p.undo ∙ drop_left w.undo p.more
+
+pub revert_undo : (base : Base) (w v : World)
+    → Back base w v
+    → (revert (length w.undo) (length w.logs) v).undo ≡ w.undo
+revert_undo base w v p = ap (take (length w.undo)) p.undo ∙ take_left w.undo p.more
+
+pub revert_logs : (base : Base) (w v : World)
+    → Back base w v
+    → (revert (length w.undo) (length w.logs) v).logs ≡ w.logs
+revert_logs base w v p = ap (take (length w.logs)) p.logs ∙ take_left w.logs p.written
+
+pub revert_alike : (base : Base) (w v : World)
+    → Back base w v
+    → Alike base w (revert (length w.undo) (length w.logs) v)
+revert_alike base w v p =
+    let entries : drop (length w.undo) v.undo ≡ p.more = since base w v p in
+    let there : Alike base w (rewind (drop (length w.undo) v.undo) v) =
+      subst (λ it. Alike base w (rewind it v)) (sym entries) p.back in
+    record { accounts = there.accounts; fleeting = there.fleeting; tx = there.tx }
+
+pub revert_back : (base : Base) (w v : World)
+    → Back base w v
+    → Back base w (revert (length w.undo) (length w.logs) v)
+revert_back base w v p = record {
+    more = [];
+    undo = revert_undo base w v p ∙ sym (append-nil w.undo);
+    reach = tt;
+    back = revert_alike base w v p;
+    written = [];
+    logs = revert_logs base w v p ∙ sym (append-nil w.logs);
+    tx = (revert_alike base w v p).tx
+}
+
+pub leave_back : (base : Base) (success : Bool) (w v : World) → Back base w v → Back base w (leave success w v)
+leave_back _ true _ _ p = p
+leave_back base false w v p = revert_back base w v p
+
+pub record Fit (w : World) : Type 0 where
+  pub started : 0 < u32 w.tx
+  pub small : Small w
+
+pub leave_small : (success : Bool) (w v : World) → Small v → Small (leave success w v)
+leave_small true _ _ small = small
+leave_small false w v small = again (rewind (drop (length w.undo) v.undo) v) _ refl refl (rewind_small (drop (length w.undo) v.undo) v small)
+
+pub fits_on : (base : Base) (w v : World) → Fit w → Back base w v → Small v → Fit v
+fits_on _ w v fit p small = record { started = subst (λ tx. 0 < u32 tx) (sym p.tx) fit.started; small = small }
+
+pub run_back : (base : Base) (acts : Acts) (w : World)
+    → Fit w
+    → Possible base acts w
+    → Back base w (run acts w) × Small (run acts w)
+run_back base done w fit _ = (back_refl base w, fit.small)
+run_back base (act op rest) w fit possible =
+    let one = step_back base op w fit.started fit.small possible.0 in
+    let small = step_small base op w fit.small possible.0 in
+    let then = run_back base rest (step op w) (fits_on base w (step op w) fit one small) possible.1 in
+    (back_trans base w (step op w) (run rest (step op w)) fit.started one then.0, then.1)
+run_back base (call inner success rest) w fit possible =
+    let inside = run_back base inner w fit possible.0 in
+    let after : World = leave success w (run inner w) in
+    let one = leave_back base success w (run inner w) inside.0 in
+    let small = leave_small success w (run inner w) inside.1 in
+    let then = run_back base rest after (fits_on base w after fit one small) possible.1 in
+    (back_trans base w after (run rest after) fit.started one then.0, then.1)
+
+pub no_trace : (base : Base) (acts : Acts) (w : World)
+    → Fit w
+    → Possible base acts w
+    → Same base w (revert (length w.undo) (length w.logs) (run acts w))
+no_trace base acts w fit possible =
+    let p = (run_back base acts w fit possible).0 in
+    same_of_alike base w (revert (length w.undo) (length w.logs) (run acts w)) (revert_logs base w (run acts w) p)
+      (revert_undo base w (run acts w) p) (revert_alike base w (run acts w) p)
+
+pub revert_is_safe : (base : Base) (acts : Acts) (w : World)
+    → Fit w
+    → Possible base acts w
+    → AllReach (drop (length w.undo) (run acts w).undo) (run acts w)
+revert_is_safe base acts w fit possible =
+    let p = (run_back base acts w fit possible).0 in
+    subst (λ it. AllReach it (run acts w)) (sym (since base w (run acts w) p)) p.reach

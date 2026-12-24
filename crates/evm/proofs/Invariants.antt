@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.given use journal-world-impl-World-revert-given
+from Rattle.evm.specs use revert
+from RattleGenerated.Prelude use ◌≡◌
+
+abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
+journal-world-impl-World-revert = record {
+    loop-self = λ now.
+      revert now.checkpoint.undo_len now.checkpoint.logs_len now.self.old
+        ≡ revert now.checkpoint.undo_len now.checkpoint.logs_len now.args.self.old
+}

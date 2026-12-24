@@ -1,0 +1,337 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.types use
+    journal-Account, journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, journal-world-World, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode, types-Log as Log
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌^◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+pub mod Lemmas
+
+abbrev pub Account : Type 0
+Account = journal-Account ⊤
+
+abbrev pub World : Type 0
+World = journal-world-World ⊤
+
+abbrev pub zero_word : U256
+zero_word = record { field-0 = [ 0, 0, 0, 0 ] }
+
+abbrev pub empty_code_hash : List ℕ
+empty_code_hash = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70
+]
+
+abbrev pub empty_info : AccountInfo
+empty_info = record { balance = zero_word; nonce = 0; code_hash = empty_code_hash }
+
+abbrev pub u32 : ℕ → ℕ
+u32 i = i % 2 ^ 32
+
+abbrev pub adjust : {A : Type 0} → ℕ → (A → A) → List A → List A
+adjust _ _ [] = []
+adjust zero change (x ∷ rest) = change x ∷ rest
+adjust (suc i) change (x ∷ rest) = x ∷ adjust i change rest
+
+abbrev pub noted : {A : Type 0} → (A → List Undo) → Option A → List Undo
+noted _ None = []
+noted note (Some x) = note x
+
+abbrev pub unless : Bool → Undo → List Undo
+unless unchanged entry = cond unchanged [] [ entry ]
+
+abbrev pub with_balance : U256 → Account → Account
+with_balance v a = record a { info = record a.info { balance = v } }
+
+abbrev pub with_nonce : ℕ → Account → Account
+with_nonce n a = record a { info = record a.info { nonce = n } }
+
+abbrev pub with_code : List ℕ → Option Bytecode → Account → Account
+with_code hash code a = record a { info = record a.info { code_hash = hash }; code = code }
+
+abbrev pub with_slot : ℕ → (Slot → Slot) → Account → Account
+with_slot j change a = record a { slots = adjust j change a.slots }
+
+abbrev pub warmed : ℕ → Slot → Slot
+warmed tx s = cond (eqb s.accessed_tx tx) s (record s { accessed_tx = tx; original = s.present })
+
+abbrev pub stored : U256 → ℕ → Slot → Slot
+stored v tag s = record s { present = v; tag = tag }
+
+abbrev pub account_at : ℕ → (Account → Account) → World → World
+account_at i change w = record w { accounts = adjust i change w.accounts }
+
+abbrev pub slot_at : ℕ → ℕ → (Slot → Slot) → World → World
+slot_at i j change = account_at i (with_slot j change)
+
+abbrev pub transient_at : ℕ → (Fleeting → Fleeting) → World → World
+transient_at p change w = record w { fleeting = adjust p change w.fleeting }
+
+abbrev pub on_account : ℕ → (Account → Account) → (Account → List Undo) → World → World
+on_account i change note w =
+    record (account_at i change w) { undo = w.undo ++ noted note (get_elem? w.accounts i) }
+
+abbrev pub on_slot : ℕ → ℕ → (Slot → Slot) → (Slot → List Undo) → World → World
+on_slot i j change note = on_account i (with_slot j change) (λ a. noted note (get_elem? a.slots j))
+
+abbrev pub on_transient : ℕ → (Fleeting → Fleeting) → (Fleeting → List Undo) → World → World
+on_transient p change note w =
+    record (transient_at p change w) { undo = w.undo ++ noted note (get_elem? w.fleeting p) }
+
+abbrev pub info_or_empty : Option AccountInfo → AccountInfo
+info_or_empty None = empty_info
+info_or_empty (Some info) = info
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub fresh_account : List ℕ → Option AccountInfo → ℕ → Account
+fresh_account address loaded read = record {
+    address = address;
+    info = info_or_empty loaded;
+    db_info = loaded;
+    code = None;
+    exists = is_some loaded;
+    touched = false;
+    destroyed = false;
+    storage_cleared = false;
+    storage_wiped = false;
+    warm_tx = 0;
+    created_tx = 0;
+    read_index = read;
+    slot_index = tt;
+    slots = []
+}
+
+abbrev pub fresh_slot : U256 → U256 → Bool → Slot
+fresh_slot key v from_base =
+    record {
+      accessed_tx = 0; tag = 0; key = key; present = v; original = v; db_value = v; from_base = from_base
+    }
+
+abbrev pub fresh_transient : List ℕ → List ℕ → Fleeting
+fresh_transient address key = record { address = address; key = key; present = zero_word }
+
+pub data Op : Type 0 where
+  touch : ℕ → Op
+  set_balance : ℕ → U256 → Op
+  set_nonce : ℕ → ℕ → Op
+  set_code : ℕ → List ℕ → Bytecode → Op
+  warm_account : ℕ → Op
+  warm_slot : ℕ → ℕ → Op
+  store : ℕ → ℕ → U256 → ℕ → Op
+  store_transient : ℕ → U256 → Op
+  create : ℕ → Op
+  destroy : ℕ → Op
+  emit : Log → Op
+  load_account : List ℕ → Option AccountInfo → ℕ → Op
+  load_code : ℕ → Bytecode → Op
+  load_slot : ℕ → U256 → U256 → Bool → Op
+  load_transient : List ℕ → List ℕ → Op
+  set_tag : ℕ → ℕ → ℕ → Op
+
+abbrev pub step : Op → World → World
+step (touch i) w = on_account i (λ a. record a { touched = true }) (λ a. unless a.touched (Touched (u32 i))) w
+step (set_balance i v) w =
+    on_account i (with_balance v) (λ a. unless (same a.info.balance.field-0 v.field-0) (Balance (u32 i) a.info.balance)) w
+step (set_nonce i n) w = on_account i (with_nonce n) (λ a. unless (eqb a.info.nonce n) (Nonce (u32 i) a.info.nonce)) w
+step (set_code i hash code) w =
+    on_account i (with_code hash (Some code)) (λ a. [ Code (u32 i) (a.info.code_hash, a.code) ]) w
+step (warm_account i) w =
+    on_account i (λ a. record a { warm_tx = w.tx }) (λ a. unless (eqb a.warm_tx w.tx) (AccountWarmed (u32 i))) w
+step (warm_slot i j) w =
+    on_slot i j (warmed (u32 w.tx)) (λ s. unless (eqb s.accessed_tx (u32 w.tx)) (SlotWarmed (u32 i) (u32 j))) w
+step (store i j v tag) w =
+    on_slot i j (stored v tag)
+      (λ s. unless (same s.present.field-0 v.field-0 && eqb s.tag tag) (Storage (u32 i) (u32 j) s.tag s.present)) w
+step (store_transient p v) w =
+    on_transient p (λ s. record s { present = v })
+      (λ s. unless (same s.present.field-0 v.field-0) (Transient (u32 p) s.present)) w
+step (create i) w =
+    on_account i (λ a. record a { created_tx = w.tx; storage_cleared = true })
+      (λ a. [ Created (u32 i) a.created_tx a.storage_cleared (length a.slots) ]) w
+step (destroy i) w = on_account i (λ a. record a { destroyed = true }) (λ a. unless a.destroyed (Destroyed (u32 i))) w
+step (emit entry) w = record w { logs = w.logs ++ [ entry ] }
+step (load_account address loaded read) w = record w { accounts = w.accounts ++ [ fresh_account address loaded read ] }
+step (load_code i code) w = account_at i (λ a. record a { code = Some code }) w
+step (load_slot i key v from_base) w =
+    account_at i (λ a. record a { slots = a.slots ++ [ fresh_slot key v from_base ] }) w
+step (load_transient address key) w = record w { fleeting = w.fleeting ++ [ fresh_transient address key ] }
+step (set_tag i j tag) w = slot_at i j (λ s. record s { tag = tag }) w
+
+abbrev pub undone : Undo → World → World
+undone (AccountWarmed i) w = account_at i (λ a. record a { warm_tx = 0 }) w
+undone (SlotWarmed i j) w = slot_at i j (λ s. record s { accessed_tx = 0 }) w
+undone (Balance i v) w = account_at i (with_balance v) w
+undone (Nonce i n) w = account_at i (with_nonce n) w
+undone (Code i before) w = account_at i (with_code before.0 before.1) w
+undone (Storage i j tag v) w = slot_at i j (stored v tag) w
+undone (Transient p v) w = transient_at p (λ s. record s { present = v }) w
+undone (Touched i) w = account_at i (λ a. record a { touched = false }) w
+undone (Created i tx cleared count) w =
+    account_at i
+      (λ a. record a { created_tx = tx; storage_cleared = cleared; slots = cond cleared a.slots (take count a.slots) }) w
+undone (Destroyed i) w = account_at i (λ a. record a { destroyed = false }) w
+
+abbrev pub rewind : List Undo → World → World
+rewind [] w = w
+rewind (entry ∷ rest) w = undone entry (rewind rest w)
+
+abbrev pub revert : ℕ → ℕ → World → World
+revert undos logs w = record (rewind (drop undos w.undo) w) { undo = take undos w.undo; logs = take logs w.logs }
+
+abbrev pub HasAccount : ℕ → World → Type 0
+HasAccount i w = i < length w.accounts
+
+abbrev pub HasSlot : ℕ → ℕ → World → Type 0
+HasSlot i j w = (a : Account) × (get_elem? w.accounts i ≡ Some a) × (j < length a.slots)
+
+abbrev pub Reaches : Undo → World → Type 0
+Reaches (AccountWarmed i) w = HasAccount i w
+Reaches (SlotWarmed i j) w = HasSlot i j w
+Reaches (Balance i _) w = HasAccount i w
+Reaches (Nonce i _) w = HasAccount i w
+Reaches (Code i _) w = HasAccount i w
+Reaches (Storage i j _ _) w = HasSlot i j w
+Reaches (Transient p _) w = p < length w.fleeting
+Reaches (Touched i) w = HasAccount i w
+Reaches (Created i _ _ count) w =
+    (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.storage_cleared ≡ true) × (count ≤ length a.slots)
+Reaches (Destroyed i) w = HasAccount i w
+
+abbrev pub slot_at_place : ℕ → ℕ → World → Option Slot
+slot_at_place i j w = or_none (get_elem? w.accounts i)
+  where
+    or_none : Option Account → Option Slot
+    or_none None = None
+    or_none (Some a) = get_elem? a.slots j
+
+abbrev pub AllReach : List Undo → World → Type 0
+AllReach [] _ = ⊤
+AllReach (entry ∷ rest) w = AllReach rest w × Reaches entry (rewind rest w)
+
+pub record Base : Type 0 where
+  pub info : List ℕ → Option AccountInfo
+  pub word : List ℕ → List ℕ → U256
+  pub code : List ℕ → Bytecode
+
+abbrev pub held_word : Base → Account → List ℕ → U256
+held_word base a key = cond a.storage_cleared zero_word (base.word a.address key)
+
+abbrev pub Allowed : Base → Op → World → Type 0
+Allowed _ (touch i) w = HasAccount i w
+Allowed _ (set_balance i _) w = HasAccount i w
+Allowed _ (set_nonce i _) w = HasAccount i w
+Allowed _ (set_code i _ _) w = HasAccount i w
+Allowed _ (warm_account i) w = HasAccount i w
+Allowed _ (warm_slot i j) w = HasSlot i j w
+Allowed _ (store i j _ _) w = HasSlot i j w
+Allowed _ (store_transient p _) w = p < length w.fleeting
+Allowed _ (create i) w = HasAccount i w
+Allowed _ (destroy i) w = HasAccount i w
+Allowed _ (emit _) _ = ⊤
+Allowed base (load_account address loaded _) w = (loaded ≡ base.info address) × (length w.accounts < 2 ^ 32)
+Allowed base (load_code i code) w =
+    (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.code ≡ None) × (code ≡ base.code a.info.code_hash)
+Allowed base (load_slot i key v _) w =
+    (a : Account) × (get_elem? w.accounts i ≡ Some a) × (v ≡ held_word base a key.field-0) × (length a.slots < 2 ^ 32)
+Allowed _ (load_transient _ _) w = length w.fleeting < 2 ^ 32
+Allowed _ (set_tag i j _) w = HasSlot i j w
+
+pub data Acts : Type 0 where
+  done : Acts
+  act : Op → Acts → Acts
+  call : Acts → Bool → Acts → Acts
+
+abbrev pub leave : Bool → World → World → World
+leave success before after = cond success after (revert (length before.undo) (length before.logs) after)
+
+abbrev pub run : Acts → World → World
+run done w = w
+run (act op rest) w = run rest (step op w)
+run (call inner success rest) w = run rest (leave success w (run inner w))
+
+abbrev pub Possible : Base → Acts → World → Type 0
+Possible _ done _ = ⊤
+Possible base (act op rest) w = Allowed base op w × Possible base rest (step op w)
+Possible base (call inner success rest) w =
+    Possible base inner w × Possible base rest (leave success w (run inner w))
+
+abbrev pub find_by : {A : Type 0} → (A → Bool) → List A → Option A
+find_by _ [] = None
+find_by test (x ∷ rest) = cond (test x) (Some x) (find_by test rest)
+
+abbrev pub or_else : {A : Type 0} → A → Option A → A
+or_else other None = other
+or_else _ (Some x) = x
+
+abbrev pub account_of : Base → World → List ℕ → Account
+account_of base w address =
+    or_else (fresh_account address (base.info address) 0) (find_by (λ a. same a.address address) w.accounts)
+
+abbrev pub slot_of : Base → Account → List ℕ → Slot
+slot_of base a key =
+    or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false)
+      (find_by (λ s. same s.key.field-0 key) a.slots)
+
+pub record Face : Type 0 where
+  pub balance : U256
+  pub nonce : ℕ
+  pub code_hash : List ℕ
+  pub code : Bytecode
+  pub alive : Bool
+  pub created : Bool
+  pub destroyed : Bool
+  pub warm : Bool
+
+abbrev pub face_of : Base → ℕ → Account → Face
+face_of base tx a = record {
+    balance = a.info.balance;
+    nonce = a.info.nonce;
+    code_hash = a.info.code_hash;
+    code = or_else (base.code a.info.code_hash) a.code;
+    alive = a.exists || a.touched;
+    created = eqb a.created_tx tx;
+    destroyed = a.destroyed;
+    warm = eqb a.warm_tx tx
+}
+
+abbrev pub face : Base → World → List ℕ → Face
+face base w address = face_of base w.tx (account_of base w address)
+
+pub record Cell : Type 0 where
+  pub present : U256
+  pub original : U256
+  pub warm : Bool
+
+abbrev pub cell_of : ℕ → Slot → Cell
+cell_of now s = record {
+    present = s.present;
+    original = cond (eqb s.accessed_tx now) s.original s.present;
+    warm = eqb s.accessed_tx now
+}
+
+abbrev pub cell : Base → World → List ℕ → List ℕ → Cell
+cell base w address key = cell_of (u32 w.tx) (slot_of base (account_of base w address) key)
+
+abbrev pub transient : World → List ℕ → List ℕ → U256
+transient w address key =
+    (or_else (fresh_transient address key)
+      (find_by (λ s. same s.address address && same s.key key) w.fleeting)).present
+
+pub record Same (base : Base) (w after : World) : Type 0 where
+  pub accounts : (address : List ℕ) → face base after address ≡ face base w address
+  pub storage : (address key : List ℕ) → cell base after address key ≡ cell base w address key
+  pub transients : (address key : List ℕ) → transient after address key ≡ transient w address key
+  pub logs : after.logs ≡ w.logs
+  pub undo : after.undo ≡ w.undo
+  pub tx : after.tx ≡ w.tx
+  pub places : (i : ℕ) (a : Account)
+      → get_elem? w.accounts i ≡ Some a
+      → (b : Account) × (get_elem? after.accounts i ≡ Some b) × (b.address ≡ a.address)

@@ -1,0 +1,406 @@
+#![dialect(Rust)]
+
+use std::rc::Rc;
+use u256::U256;
+
+use super::{Account, Checkpoint, Fleeting, Slot, Undo};
+use crate::index::SlotIndex;
+use crate::types::{AccountInfo, Address, Bytecode, Log, B256, KECCAK_EMPTY};
+
+ghost { from native.List use get_elem? };
+
+pub(super) struct World {
+    accounts: Vec<Account>,
+    undo: Vec<Undo>,
+    logs: Vec<Log>,
+    fleeting: Vec<Fleeting>,
+    tx: u64,
+}
+
+impl World {
+    pub(super) fn new() -> World {
+        World { accounts: Vec::new(), undo: Vec::new(), logs: Vec::new(), fleeting: Vec::new(), tx: 1 }
+    }
+
+    #[inline(always)]
+    pub(super) fn account(&self, account: usize) -> &Account {
+        &self.accounts[account]
+    }
+
+    #[inline(always)]
+    pub(super) fn accounts(&self) -> &[Account] {
+        self.accounts.as_slice()
+    }
+
+    #[inline(always)]
+    pub(super) fn undo(&self) -> &[Undo] {
+        self.undo.as_slice()
+    }
+
+    #[inline(always)]
+    pub(super) fn logs(&self) -> &[Log] {
+        self.logs.as_slice()
+    }
+
+    #[inline(always)]
+    pub(super) fn fleeting(&self) -> &[Fleeting] {
+        self.fleeting.as_slice()
+    }
+
+    #[inline(always)]
+    pub(super) fn tx(&self) -> u64 {
+        self.tx
+    }
+
+    #[inline(always)]
+    pub(super) fn touch(&mut self, account: usize)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.touch account) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        if !item.touched {
+            item.touched = true;
+            self.undo.push(Undo::Touched { account: account as u32 });
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_balance(&mut self, account: usize, balance: U256)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.set_balance account balance) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        let previous = item.info.balance;
+        if !gas::same_word(previous, balance) {
+            self.undo.push(Undo::Balance { account: account as u32, previous });
+            item.info.balance = balance;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_nonce(&mut self, account: usize, nonce: u64)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.set_nonce account nonce) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        let previous = item.info.nonce;
+        if previous != nonce {
+            self.undo.push(Undo::Nonce { account: account as u32, previous });
+            item.info.nonce = nonce;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.set_code account code_hash code) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        let previous_hash = item.info.code_hash;
+        let previous_code = std::mem::replace(&mut item.code, Some(code));
+        self.undo.push(Undo::Code { account: account as u32, previous: Box::new((previous_hash, previous_code)) });
+        item.info.code_hash = code_hash;
+    }
+
+    #[inline(always)]
+    pub(super) fn warm_account(&mut self, account: usize) -> bool
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.warm_account account) self.old }
+        ensures cold { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ not (eqb a.warm_tx self.old.tx) }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        let cold = item.warm_tx != self.tx;
+        if cold {
+            item.warm_tx = self.tx;
+            self.undo.push(Undo::AccountWarmed { account: account as u32 });
+        }
+        cold
+    }
+
+    #[inline(always)]
+    pub(super) fn warm_slot(&mut self, account: usize, slot: usize) -> bool
+        ensures step { self.new ≡ specs.step (specs.warm_slot account slot) self.old }
+        ensures cold {
+            (s : _) → specs.slot_at_place account slot self.old ≡ Some s → result ≡ not (eqb s.accessed_tx (specs.u32 self.old.tx))
+        }
+        ensures allowed { specs.HasSlot account slot self.old }
+    {
+        let now = self.tx as u32;
+        let item = &mut self.accounts[account].slots[slot];
+        if item.accessed_tx == now {
+            return false;
+        }
+        item.accessed_tx = now;
+        item.original = item.present;
+        self.undo.push(Undo::SlotWarmed { account: account as u32, slot: slot as u32 });
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn store(&mut self, account: usize, slot: usize, value: U256, tag: u32)
+        ensures step { self.new ≡ specs.step (specs.store account slot value tag) self.old }
+        ensures allowed { specs.HasSlot account slot self.old }
+    {
+        let item = &mut self.accounts[account].slots[slot];
+        let previous = item.present;
+        let previous_tag = item.tag;
+        if !gas::same_word(previous, value) || previous_tag != tag {
+            self.undo.push(Undo::Storage { account: account as u32, slot: slot as u32, previous_tag, previous });
+            item.present = value;
+            item.tag = tag;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn store_transient(&mut self, position: usize, value: U256)
+        panics_only_if { length self.old.fleeting ≤ position }
+        ensures step { self.new ≡ specs.step (specs.store_transient position value) self.old }
+        ensures allowed { position < length self.old.fleeting }
+    {
+        let item = &mut self.fleeting[position];
+        let previous = item.present;
+        if !gas::same_word(previous, value) {
+            self.undo.push(Undo::Transient { position: position as u32, previous });
+            item.present = value;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn create(&mut self, account: usize)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.create account) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        self.undo.push(Undo::Created {
+            account: account as u32,
+            previous_created_tx: item.created_tx,
+            previous_storage_cleared: item.storage_cleared,
+            previous_slots: item.slots.len(),
+        });
+        item.created_tx = self.tx;
+        item.storage_cleared = true;
+    }
+
+    #[inline(always)]
+    pub(super) fn destroy(&mut self, account: usize)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.destroy account) self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        if !item.destroyed {
+            item.destroyed = true;
+            self.undo.push(Undo::Destroyed { account: account as u32 });
+        }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub(super) fn emit(&mut self, log: Log)
+        ensures step { self.new ≡ specs.step (specs.emit log) self.old }
+    {
+        self.logs.push(log);
+    }
+
+    pub(super) fn load_account(&mut self, address: &Address, loaded: Option<AccountInfo>, read_index: usize) -> usize
+        ensures step { self.new ≡ specs.step (specs.load_account address.now loaded read_index) self.old }
+        ensures place { result ≡ length self.old.accounts }
+        ensures room { length self.old.accounts < 2 ^ 32 }
+    {
+        let position = self.accounts.len();
+        assert!((position as u64) < 1 << 32);
+        let info = match loaded {
+            Some(info) => info,
+            None => AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY },
+        };
+        self.accounts.push(Account {
+            address: *address,
+            info,
+            db_info: loaded,
+            code: None,
+            exists: loaded.is_some(),
+            touched: false,
+            destroyed: false,
+            storage_cleared: false,
+            storage_wiped: false,
+            warm_tx: 0,
+            created_tx: 0,
+            read_index,
+            slot_index: SlotIndex::new(),
+            slots: Vec::new(),
+        });
+        position
+    }
+
+    #[inline(always)]
+    pub(super) fn load_code(&mut self, account: usize, code: Rc<Bytecode>)
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.step (specs.load_code account code) self.old }
+    {
+        self.accounts[account].code = Some(code);
+    }
+
+    #[inline(always)]
+    pub(super) fn load_slot(&mut self, account: usize, key: U256, value: U256, from_base: bool) -> usize
+        ensures step { self.new ≡ specs.step (specs.load_slot account key value from_base) self.old }
+        ensures place { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ length a.slots }
+        ensures room {
+            (a : _) → get_elem? self.old.accounts account ≡ Some a → length a.slots < 2 ^ 32
+        }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        let item = &mut self.accounts[account];
+        let position = item.slots.len();
+        assert!((position as u64) < 1 << 32);
+        item.slots.push(Slot {
+            accessed_tx: 0,
+            tag: 0,
+            key,
+            present: value,
+            original: value,
+            db_value: value,
+            from_base,
+        });
+        item.slot_index.insert(key, position);
+        position
+    }
+
+    #[inline(always)]
+    pub(super) fn load_transient(&mut self, address: &Address, key: [u64; 4])
+        panics_only_if { 2 ^ 32 ≤ length self.old.fleeting }
+        ensures step { self.new ≡ specs.step (specs.load_transient address.now key) self.old }
+        ensures room { length self.old.fleeting < 2 ^ 32 }
+    {
+        assert!((self.fleeting.len() as u64) < 1 << 32);
+        self.fleeting.push(Fleeting { address: *address, key, present: U256([0, 0, 0, 0]) });
+    }
+
+    #[inline(always)]
+    pub(super) fn set_tag(&mut self, account: usize, slot: usize, tag: u32)
+        ensures step { self.new ≡ specs.step (specs.set_tag account slot tag) self.old }
+        ensures allowed { specs.HasSlot account slot self.old }
+    {
+        self.accounts[account].slots[slot].tag = tag;
+    }
+
+    #[inline(always)]
+    #[total]
+    pub(super) fn checkpoint(&self) -> Checkpoint
+        ensures undo { result.undo_len ≡ length self.now.undo }
+        ensures logs { result.logs_len ≡ length self.now.logs }
+    {
+        Checkpoint { undo_len: self.undo.len(), logs_len: self.logs.len() }
+    }
+
+    pub(super) fn revert(&mut self, checkpoint: Checkpoint)
+        ensures { self.new ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old }
+    {
+        while self.undo.len() > checkpoint.undo_len {
+            match self.undo.pop() {
+                Some(entry) => self.take_back(entry),
+                None => {}
+            }
+        }
+        self.logs.truncate(checkpoint.logs_len);
+    }
+
+    fn take_back(&mut self, entry: Undo)
+        ensures { self.new ≡ specs.undone entry self.old }
+    {
+        match entry {
+            Undo::AccountWarmed { account } => {
+                self.accounts[account as usize].warm_tx = 0;
+                return;
+            }
+            Undo::SlotWarmed { account, slot } => {
+                self.accounts[account as usize].slots[slot as usize].accessed_tx = 0;
+                return;
+            }
+            Undo::Balance { account, previous } => {
+                self.accounts[account as usize].info.balance = previous;
+                return;
+            }
+            Undo::Nonce { account, previous } => {
+                self.accounts[account as usize].info.nonce = previous;
+                return;
+            }
+            Undo::Code { account, previous } => {
+                let (previous_hash, previous_code) = *previous;
+                let item = &mut self.accounts[account as usize];
+                item.info.code_hash = previous_hash;
+                item.code = previous_code;
+                return;
+            }
+            Undo::Storage { account, slot, previous_tag, previous } => {
+                let item = &mut self.accounts[account as usize].slots[slot as usize];
+                item.tag = previous_tag;
+                item.present = previous;
+                return;
+            }
+            Undo::Transient { position, previous } => {
+                self.fleeting[position as usize].present = previous;
+                return;
+            }
+            Undo::Touched { account } => {
+                self.accounts[account as usize].touched = false;
+                return;
+            }
+            Undo::Created { account, previous_created_tx, previous_storage_cleared, previous_slots } => {
+                let item = &mut self.accounts[account as usize];
+                item.created_tx = previous_created_tx;
+                item.storage_cleared = previous_storage_cleared;
+                if !previous_storage_cleared && item.slots.len() > previous_slots {
+                    item.slots.truncate(previous_slots);
+                    item.slot_index = SlotIndex::over(item.slots.as_slice());
+                }
+                return;
+            }
+            Undo::Destroyed { account } => {
+                self.accounts[account as usize].destroyed = false;
+                return;
+            }
+        }
+    }
+
+    pub(super) fn take_logs(&mut self) -> Vec<Log> {
+        std::mem::replace(&mut self.logs, Vec::new())
+    }
+
+    #[inline(always)]
+    pub(super) fn outside(&mut self, account: usize) -> &mut Account {
+        &mut self.accounts[account]
+    }
+
+    pub(super) fn forget_accounts(&mut self) {
+        self.accounts.clear();
+    }
+
+    #[inline]
+    pub(super) fn next_tx(&mut self) {
+        self.undo.clear();
+        self.fleeting.clear();
+        if self.tx < u32::MAX as u64 {
+            self.tx += 1;
+            return;
+        }
+        for item in self.accounts.iter_mut() {
+            item.warm_tx = 0;
+            item.created_tx = 0;
+            for slot in item.slots.iter_mut() {
+                slot.accessed_tx = 0;
+            }
+        }
+        self.tx = 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn renumber(&mut self, tx: u64) {
+        self.tx = tx;
+    }
+}

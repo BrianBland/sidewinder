@@ -1,4 +1,7 @@
+#![dialect(Rust)]
+
 use std::hash::BuildHasher;
+use std::marker::Model;
 use u256::{slot::whole, U256};
 
 use crate::journal::Slot;
@@ -10,9 +13,24 @@ pub struct SlotIndex {
     keys: keyed::Keyed,
 }
 
+impl Model for SlotIndex {
+    ghost Value = { ⊤ };
+    ghost SlotIndex = { λ _ _ _. tt };
+}
+
 impl SlotIndex {
     pub fn new() -> SlotIndex {
         SlotIndex { cells: Vec::new(), used: 0, keys: keyed::Keyed::default() }
+    }
+
+    pub fn over(slots: &[Slot]) -> SlotIndex {
+        let mut index = SlotIndex::new();
+        let mut position = 0usize;
+        while position < slots.len() {
+            index.insert(slots[position].key, position);
+            position += 1;
+        }
+        index
     }
 
     #[inline]

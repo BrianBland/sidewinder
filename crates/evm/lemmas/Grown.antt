@@ -1,0 +1,168 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use adjust, find_by, or_else
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], cond, false, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from std.Path use ap
+
+mod _ {A : Type 0} where
+  pub adjust_at : (i : ℕ) (f : A → A) (xs : List A) (x : A) → get_elem? xs i ≡ Some x → adjust i f xs ≡ set xs i (f x)
+  adjust_at _ _ [] _ found = absurd (grind only found)
+  adjust_at zero f (y ∷ xs) x found = grind only found
+  adjust_at (suc i) f (y ∷ xs) x found = ap (λ rest. y ∷ rest) (adjust_at i f xs x found)
+
+  pub adjust_twice : (i : ℕ) (f g : A → A) (xs : List A)
+      → adjust i f (adjust i g xs) ≡ adjust i (λ x. f (g x)) xs
+  adjust_twice _ _ _ [] = refl
+  adjust_twice zero _ _ (_ ∷ _) = refl
+  adjust_twice (suc i) f g (x ∷ xs) = ap (λ rest. x ∷ rest) (adjust_twice i f g xs)
+
+  pub adjust_length : (i : ℕ) (f : A → A) (xs : List A) → length (adjust i f xs) ≡ length xs
+  adjust_length _ _ [] = refl
+  adjust_length zero _ (_ ∷ _) = refl
+  adjust_length (suc i) f (_ ∷ xs) = ap suc (adjust_length i f xs)
+
+  pub at_adjust : (i : ℕ) (f : A → A) (xs : List A) (x : A)
+      → get_elem? xs i ≡ Some x
+      → get_elem? (adjust i f xs) i ≡ Some (f x)
+  at_adjust _ _ [] _ found = absurd (grind only found)
+  at_adjust zero f (y ∷ xs) x found = grind only found
+  at_adjust (suc i) f (_ ∷ xs) x found = at_adjust i f xs x found
+
+mod _ {A : Type 0} (R : A → A → Type 0) (P : A → Type 0) where
+  abbrev pub Grown : List A → List A → Type 0
+  Grown [] [] = ⊤
+  Grown [] (y ∷ ys) = P y × Grown [] ys
+  Grown (_ ∷ _) [] = ⊥
+  Grown (x ∷ xs) (y ∷ ys) = R x y × Grown xs ys
+
+  pub grown_refl : ((x : A) → R x x) → (xs : List A) → Grown xs xs
+  grown_refl _ [] = tt
+  grown_refl same (x ∷ xs) = (same x, grown_refl same xs)
+
+  pub grown_trans : ((x y z : A) → R x y → R y z → R x z)
+      → ((y z : A) → P y → R y z → P z)
+      → (xs ys zs : List A)
+      → Grown xs ys
+      → Grown ys zs
+      → Grown xs zs
+  grown_trans _ _ [] [] [] _ _ = tt
+  grown_trans _ _ [] [] (_ ∷ _) _ then = then
+  grown_trans _ _ [] (_ ∷ _) [] _ then = absurd then
+  grown_trans both extra [] (y ∷ ys) (z ∷ zs) first then =
+      (extra y z first.0 then.0, grown_trans both extra [] ys zs first.1 then.1)
+  grown_trans _ _ (_ ∷ _) [] _ first _ = absurd first
+  grown_trans _ _ (_ ∷ _) (_ ∷ _) [] _ then = absurd then
+  grown_trans both extra (x ∷ xs) (y ∷ ys) (z ∷ zs) first then =
+      (both x y z first.0 then.0, grown_trans both extra xs ys zs first.1 then.1)
+
+  pub grown_push : (xs ys : List A) (y : A) → Grown xs ys → P y → Grown xs (ys ++ [ y ])
+  grown_push [] [] _ _ new = (new, tt)
+  grown_push [] (_ ∷ ys) y grown new = (grown.0, grown_push [] ys y grown.1 new)
+  grown_push (_ ∷ _) [] _ grown _ = absurd grown
+  grown_push (_ ∷ xs) (_ ∷ ys) y grown new = (grown.0, grown_push xs ys y grown.1 new)
+
+  pub grown_change : (i : ℕ) (f g : A → A) (xs ys : List A)
+      → Grown xs ys
+      → i < length xs
+      → ((x y : A) → get_elem? xs i ≡ Some x → R x y → R (f x) (g y))
+      → Grown (adjust i f xs) (adjust i g ys)
+  grown_change _ _ _ [] _ _ below _ = absurd (omega only below)
+  grown_change _ _ _ (_ ∷ _) [] grown _ _ = absurd grown
+  grown_change zero f g (x ∷ xs) (y ∷ ys) grown _ each = (each x y refl grown.0, grown.1)
+  grown_change (suc i) f g (x ∷ xs) (y ∷ ys) grown below each =
+      (grown.0, grown_change i f g xs ys grown.1 (omega only below) each)
+
+  pub grown_self : ((x : A) → R x x)
+      → (i : ℕ) (f : A → A) (xs : List A)
+      → ((x : A) → get_elem? xs i ≡ Some x → R x (f x))
+      → Grown xs (adjust i f xs)
+  grown_self _ _ _ [] _ = tt
+  grown_self same zero _ (x ∷ xs) each = (each x refl, grown_refl same xs)
+  grown_self same (suc i) f (x ∷ xs) each = (same x, grown_self same i f xs each)
+
+  pub grown_length : (xs ys : List A) → Grown xs ys → length xs ≤ length ys
+  grown_length [] _ _ = omega
+  grown_length (_ ∷ _) [] grown = absurd grown
+  grown_length (_ ∷ xs) (_ ∷ ys) grown = omega only (grown_length xs ys grown.1)
+
+  pub grown_at : (i : ℕ) (xs ys : List A) (x : A)
+      → Grown xs ys
+      → get_elem? xs i ≡ Some x
+      → (y : A) × (get_elem? ys i ≡ Some y) × R x y
+  grown_at _ [] _ _ _ found = absurd (grind only found)
+  grown_at _ (_ ∷ _) [] _ grown _ = absurd grown
+  grown_at zero (x' ∷ _) (y ∷ _) x grown found =
+      let same : x' ≡ x = grind only found in (y, refl, rw same at grown.0)
+  grown_at (suc i) (_ ∷ xs) (_ ∷ ys) x grown found = grown_at i xs ys x grown.1 found
+
+mod _ {A : Type 0} (R : A → A → Type 0) (P Q : A → Type 0) where
+  pub grown_take : (n : ℕ) (xs ys : List A)
+      → n ≤ length xs
+      → Grown R P xs ys
+      → Grown R Q (take n xs) (take n ys)
+  grown_take zero _ _ _ _ = tt
+  grown_take (suc n) [] _ below _ = absurd (omega only below)
+  grown_take (suc n) (_ ∷ _) [] _ grown = absurd grown
+  grown_take (suc n) (_ ∷ xs) (_ ∷ ys) below grown = (grown.0, grown_take n xs ys (omega only below) grown.1)
+
+  pub grown_weaken : ((y : A) → P y → Q y) → (xs ys : List A) → Grown R P xs ys → Grown R Q xs ys
+  grown_weaken _ [] [] _ = tt
+  grown_weaken weaker [] (y ∷ ys) grown = (weaker y grown.0, grown_weaken weaker [] ys grown.1)
+  grown_weaken _ (_ ∷ _) [] grown = absurd grown
+  grown_weaken weaker (_ ∷ xs) (_ ∷ ys) grown = (grown.0, grown_weaken weaker xs ys grown.1)
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  abbrev pub Every : List A → Type 0
+  Every [] = ⊤
+  Every (x ∷ xs) = P x × Every xs
+
+  pub every_at : (i : ℕ) (xs : List A) (x : A) → Every xs → get_elem? xs i ≡ Some x → P x
+  every_at _ [] _ _ found = absurd (grind only found)
+  every_at zero (y ∷ _) x all found = let same : y ≡ x = grind only found in rw same at all.0
+  every_at (suc i) (_ ∷ xs) x all found = every_at i xs x all.1 found
+
+  pub every_adjust : (i : ℕ) (f : A → A) (xs : List A)
+      → ((x : A) → get_elem? xs i ≡ Some x → P x → P (f x))
+      → Every xs
+      → Every (adjust i f xs)
+  every_adjust _ _ [] _ _ = tt
+  every_adjust zero _ (x ∷ _) each all = (each x refl all.0, all.1)
+  every_adjust (suc i) f (_ ∷ xs) each all = (all.0, every_adjust i f xs each all.1)
+
+  pub every_push : (xs : List A) (x : A) → Every xs → P x → Every (xs ++ [ x ])
+  every_push [] _ _ new = (new, tt)
+  every_push (_ ∷ xs) x all new = (all.0, every_push xs x all.1 new)
+
+mod _ {A : Type 0} (R : A → A → Type 0) (P : A → Type 0) (S : A → A → Type 0) (test : A → Bool) (other : A) where
+  hit_extra : (hit : Bool) (y : A) (rest : Option A)
+      → (hit ≡ true → S other y)
+      → S other (or_else other rest)
+      → S other (or_else other (cond hit (Some y) rest))
+  hit_extra true _ _ found _ = found refl
+  hit_extra false _ _ _ later = later
+
+  hit_both : (one two : Bool) (x y : A) (rest more : Option A)
+      → two ≡ one
+      → S x y
+      → S (or_else other rest) (or_else other more)
+      → S (or_else other (cond one (Some x) rest)) (or_else other (cond two (Some y) more))
+  hit_both true true _ _ _ _ _ found _ = found
+  hit_both false false _ _ _ _ _ _ later = later
+  hit_both true false _ _ _ _ e _ _ = absurd (grind only e)
+  hit_both false true _ _ _ _ e _ _ = absurd (grind only e)
+
+  pub find_grown : S other other
+      → ((x y : A) → R x y → S x y)
+      → ((x y : A) → R x y → test y ≡ test x)
+      → ((y : A) → P y → test y ≡ true → S other y)
+      → (xs ys : List A)
+      → Grown R P xs ys
+      → S (or_else other (find_by test xs)) (or_else other (find_by test ys))
+  find_grown none _ _ _ [] [] _ = none
+  find_grown none both tests extra [] (y ∷ ys) grown =
+      hit_extra (test y) y (find_by test ys) (extra y grown.0) (find_grown none both tests extra [] ys grown.1)
+  find_grown _ _ _ _ (_ ∷ _) [] grown = absurd grown
+  find_grown none both tests extra (x ∷ xs) (y ∷ ys) grown =
+      hit_both (test x) (test y) x y (find_by test xs) (find_by test ys) (tests x y grown.0) (both x y grown.0)
+        (find_grown none both tests extra xs ys grown.1)

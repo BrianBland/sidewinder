@@ -1,0 +1,83 @@
+from Rattle.evm.specs use World, revert, rewind, undone
+from Rattle.evm.specs.Lemmas.Undoing use rewind_append
+from Rattle.evm.types use journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, take, ℕ, ⊤, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop-append_of_le, drop_of_length-le, get_elem?, length-take_of_le, take-append_of_le, take_of_length-le
+from std.Path use ap, sym, ◌∙◌
+
+pub undone_over : (entry : Undo) (w : World) (undo : List Undo)
+    → undone entry (record w { undo = undo }) ≡ record (undone entry w) { undo = undo }
+undone_over (AccountWarmed _) _ _ = refl
+undone_over (SlotWarmed _ _) _ _ = refl
+undone_over (Balance _ _) _ _ = refl
+undone_over (Nonce _ _) _ _ = refl
+undone_over (Code _ _) _ _ = refl
+undone_over (Storage _ _ _ _) _ _ = refl
+undone_over (Transient _ _) _ _ = refl
+undone_over (Touched _) _ _ = refl
+undone_over (Created _ _ _ _) _ _ = refl
+undone_over (Destroyed _) _ _ = refl
+
+pub rewind_over : (entries : List Undo) (w : World) (undo : List Undo)
+    → rewind entries (record w { undo = undo }) ≡ record (rewind entries w) { undo = undo }
+rewind_over [] _ _ = refl
+rewind_over (entry ∷ rest) w undo =
+    ap (undone entry) (rewind_over rest w undo) ∙ undone_over entry (rewind rest w) undo
+
+pub undone_logs : (entry : Undo) (w : World) → (undone entry w).logs ≡ w.logs
+undone_logs (AccountWarmed _) _ = refl
+undone_logs (SlotWarmed _ _) _ = refl
+undone_logs (Balance _ _) _ = refl
+undone_logs (Nonce _ _) _ = refl
+undone_logs (Code _ _) _ = refl
+undone_logs (Storage _ _ _ _) _ = refl
+undone_logs (Transient _ _) _ = refl
+undone_logs (Touched _) _ = refl
+undone_logs (Created _ _ _ _) _ = refl
+undone_logs (Destroyed _) _ = refl
+
+pub undone_undo : (entry : Undo) (w : World) → (undone entry w).undo ≡ w.undo
+undone_undo entry w = ap (λ it. it.undo) (undone_over entry w w.undo)
+
+pub revert_next : (undos logs : ℕ) (w : World) (rest : List Undo) (entry : Undo)
+    → w.undo ≡ rest ++ [ entry ]
+    → undos ≤ length rest
+    → revert undos logs (undone entry (record w { undo = rest })) ≡ revert undos logs w
+revert_next undos logs w rest entry is below =
+    ap (revert undos logs) (undone_over entry w rest)
+      ∙ ap (λ it. record it { undo = take undos rest; logs = take logs (undone entry w).logs })
+          (rewind_over (drop undos rest) (undone entry w) rest
+            ∙ ap (λ it. record it { undo = rest }) (sym (rewind_append (drop undos rest) [ entry ] w)))
+      ∙ ap (λ it. record (rewind (drop undos rest ++ [ entry ]) w) { undo = take undos rest; logs = take logs it })
+          (undone_logs entry w)
+      ∙ ap (λ it. record (rewind it w) { undo = take undos rest; logs = take logs w.logs })
+          (sym (drop-append_of_le undos rest [ entry ] below))
+      ∙ ap (λ it. record (rewind (drop undos (rest ++ [ entry ])) w) { undo = it; logs = take logs w.logs })
+          (sym (take-append_of_le undos rest [ entry ] below))
+      ∙ ap (λ it. record (rewind (drop undos it) w) { undo = take undos it; logs = take logs w.logs }) (sym is)
+
+pub revert_done : (undos logs : ℕ) (w : World)
+    → length w.undo ≤ undos
+    → revert undos logs w ≡ record w { logs = take logs w.logs }
+revert_done undos logs w short =
+    ap (λ it. record (rewind it w) { undo = take undos w.undo; logs = take logs w.logs }) (drop_of_length-le w.undo short)
+      ∙ ap (λ it. record w { undo = it; logs = take logs w.logs }) (take_of_length-le w.undo short)
+
+pub popped : (undos logs : ℕ) (w after : World) (entry : Undo) (rest : List Undo)
+    → rest ≡ take (length w.undo - 1) w.undo
+    → Some entry ≡ get_elem? w.undo (length w.undo - 1)
+    → undos < length w.undo
+    → after ≡ undone entry (record w { undo = rest })
+    → revert undos logs after ≡ revert undos logs w
+popped undos logs w after entry rest shorter last more is =
+    let whole : w.undo ≡ rest ++ [ entry ] =
+      with_last w.undo (length w.undo - 1) omega (sym last) ∙ ap (λ it. it ++ [ entry ]) (sym shorter) in
+    let left : length rest ≡ length w.undo - 1 =
+      ap length shorter ∙ length-take_of_le (length w.undo - 1) w.undo omega in
+    ap (revert undos logs) is ∙ revert_next undos logs w rest entry whole (omega only (left, more))
+
+pub one_unit : (a b : ⊤) → a ≡ b
+one_unit _ _ = refl

@@ -1,0 +1,211 @@
+from Prim.Native.Nat use suc
+from Rattle.evm.specs use
+    Account, AllReach, Base, HasAccount, HasSlot, Reaches, World, account_at, or_else, rewind, stored, u32, undone,
+    with_slot
+from Rattle.evm.specs.Lemmas.Alike use AccountAlike, Alike, SlotAlike, SlotsAlike, slot_look
+from Rattle.evm.specs.Lemmas.Grown use grown_at, grown_change, grown_length, grown_take
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], cond, eqb, false, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub accounts_change : (base : Base) (i : ℕ) (f g : Account → Account) (w v : World)
+    → Alike base w v
+    → i < length w.accounts
+    → ((a b : Account)
+        → get_elem? w.accounts i ≡ Some a
+        → AccountAlike base w.tx a b
+        → AccountAlike base w.tx (f a) (g b))
+    → Alike base (account_at i f w) (account_at i g v)
+accounts_change base i f g w v p below each = record {
+    accounts = grown_change _ _ i f g w.accounts v.accounts p.accounts below each;
+    fleeting = p.fleeting;
+    tx = p.tx
+}
+
+pub within : (j : ℕ) {place : Option Account} {a b : Account}
+    → place ≡ Some a
+    → place ≡ Some b
+    → j < length a.slots
+    → j < length b.slots
+within j one other below =
+    subst (λ a. j < length a.slots) (some-injective _ _ (sym one ∙ other)) below
+
+pub slots_change : (base : Base) (tx j : ℕ) (f g : Slot → Slot) (a b : Account)
+    → AccountAlike base tx a b
+    → j < length a.slots
+    → ((s t : Slot) → SlotAlike (u32 tx) s t → SlotAlike (u32 tx) (f s) (g t))
+    → AccountAlike base tx (with_slot j f a) (with_slot j g b)
+slots_change base tx j f g a b p below each =
+    record { look = p.look; slots = grown_change _ _ j f g a.slots b.slots p.slots below (λ s t _ same. each s t same) }
+
+pub zero_is_cold : (tx : ℕ) → 0 < tx → eqb 0 tx ≡ false
+zero_is_cold tx positive = grind
+
+pub cold_again : (now : ℕ) (s : Slot) → 0 < now
+    → slot_look now (record s { accessed_tx = 0 }) ≡ record (slot_look now s) { warm = false; original = s.present }
+cold_again now s positive = rw (zero_is_cold now positive) refl
+
+pub stored_look : (now tag : ℕ) (word : U256) (s : Slot)
+    → slot_look now (stored word tag s)
+      ≡ record (slot_look now s) {
+          present = word;
+          original = cond (slot_look now s).warm (slot_look now s).original word
+        }
+stored_look now tag word s =
+    ap (λ it. record (slot_look now s) { present = word; original = it }) (again (eqb s.accessed_tx now))
+  where
+    again : (warm : Bool) → cond warm s.original word ≡ cond warm (cond warm s.original s.present) word
+    again true = refl
+    again false = refl
+
+pub stored_alike : (now tag : ℕ) (word : U256) (s t : Slot)
+    → SlotAlike now s t
+    → SlotAlike now (stored word tag s) (stored word tag t)
+stored_alike now tag word s t same =
+    stored_look now tag word t
+      ∙ ap (λ it. record it { present = word; original = cond it.warm it.original word }) same
+      ∙ sym (stored_look now tag word s)
+
+pub uncreated : (base : Base) (tx : ℕ) (address : List ℕ) (was cleared : Bool) (count : ℕ) (xs ys : List Slot)
+    → was ≡ true
+    → count ≤ length xs
+    → SlotsAlike base tx address was xs ys
+    → SlotsAlike base tx address cleared (cond cleared xs (take count xs)) (cond cleared ys (take count ys))
+uncreated base tx address was true count xs ys is _ p = subst (λ it. SlotsAlike base tx address it xs ys) is p
+uncreated base tx address was false count xs ys _ below p = grown_take _ _ _ count xs ys below p
+
+pub undone_alike : (base : Base) (entry : Undo) (w v : World)
+    → 0 < u32 w.tx
+    → Reaches entry w
+    → Alike base w v
+    → Alike base (undone entry w) (undone entry v)
+undone_alike base (AccountWarmed i) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record { look = ap (λ it. record it { warm = eqb 0 w.tx }) q.look; slots = q.slots })
+undone_alike base (SlotWarmed i j) w v now (a , found , below) p =
+    accounts_change base i _ _ w v p (at_bound w.accounts i found)
+      (λ b c here q. slots_change base w.tx j _ _ b c q (within j found here below)
+        (λ s t same. cold_again (u32 w.tx) t now ∙ ap (λ it. record it { warm = false; original = it.present }) same
+          ∙ sym (cold_again (u32 w.tx) s now)))
+undone_alike base (Balance i amount) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record { look = ap (λ it. record it { info = record it.info { balance = amount } }) q.look; slots = q.slots })
+undone_alike base (Nonce i n) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record { look = ap (λ it. record it { info = record it.info { nonce = n } }) q.look; slots = q.slots })
+undone_alike base (Code i before) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record {
+        look =
+          ap (λ it. record it {
+            info = record it.info { code_hash = before.0 };
+            code = or_else (base.code before.0) before.1
+          }) q.look;
+        slots = q.slots
+      })
+undone_alike base (Storage i j tag word) w v _ (a , found , below) p =
+    accounts_change base i _ _ w v p (at_bound w.accounts i found)
+      (λ b c here q. slots_change base w.tx j _ _ b c q (within j found here below) 
+        (λ s t same. stored_alike (u32 w.tx) tag word s t same))
+undone_alike base (Transient i word) w v _ reach p = record {
+    accounts = p.accounts;
+    fleeting =
+      grown_change _ _ i _ _ w.fleeting v.fleeting p.fleeting reach
+        (λ _ _ _ same. ap (λ s. record s { present = word }) same);
+    tx = p.tx
+}
+undone_alike base (Touched i) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record { look = ap (λ it. record it { touched = false }) q.look; slots = q.slots })
+undone_alike base (Created i tx cleared count) w v _ (a , found , was , below) p =
+    accounts_change base i _ _ w v p (at_bound w.accounts i found) 
+      (λ b c here q.
+        let same : a ≡ b = some-injective _ _ (sym found ∙ here) in
+        record {
+          look = ap (λ it. record it { created_tx = tx; storage_cleared = cleared }) q.look;
+          slots =
+            uncreated base w.tx b.address b.storage_cleared cleared count b.slots c.slots
+              (subst (λ it. it.storage_cleared ≡ true) same was) (subst (λ it. count ≤ length it.slots) same below) q.slots
+        })
+undone_alike base (Destroyed i) w v _ reach p =
+    accounts_change base i _ _ w v p reach
+      (λ a b _ q. record { look = ap (λ it. record it { destroyed = false }) q.look; slots = q.slots })
+
+pub undone_tx : (entry : Undo) (w : World) → (undone entry w).tx ≡ w.tx
+undone_tx (AccountWarmed _) _ = refl
+undone_tx (SlotWarmed _ _) _ = refl
+undone_tx (Balance _ _) _ = refl
+undone_tx (Nonce _ _) _ = refl
+undone_tx (Code _ _) _ = refl
+undone_tx (Storage _ _ _ _) _ = refl
+undone_tx (Transient _ _) _ = refl
+undone_tx (Touched _) _ = refl
+undone_tx (Created _ _ _ _) _ = refl
+undone_tx (Destroyed _) _ = refl
+
+pub rewind_tx : (entries : List Undo) (w : World) → (rewind entries w).tx ≡ w.tx
+rewind_tx [] _ = refl
+rewind_tx (entry ∷ rest) w = undone_tx entry (rewind rest w) ∙ rewind_tx rest w
+
+pub rewind_append : (xs ys : List Undo) (w : World) → rewind (xs ++ ys) w ≡ rewind xs (rewind ys w)
+rewind_append [] _ _ = refl
+rewind_append (x ∷ xs) ys w = ap (undone x) (rewind_append xs ys w)
+
+pub has_account_alike : (base : Base) (i : ℕ) (w v : World) → Alike base w v → HasAccount i w → HasAccount i v
+has_account_alike base i w v p reach = omega only (grown_length _ _ w.accounts v.accounts p.accounts, reach)
+
+pub has_slot_alike : (base : Base) (i j : ℕ) (w v : World) → Alike base w v → HasSlot i j w → HasSlot i j v
+has_slot_alike base i j w v p (a , found , below) =
+    let there = grown_at _ _ i w.accounts v.accounts a p.accounts found in
+    (there.0, there.1, omega only (grown_length _ _ a.slots there.0.slots there.2.slots, below))
+
+pub reaches_alike : (base : Base) (entry : Undo) (w v : World) → Alike base w v → Reaches entry w → Reaches entry v
+reaches_alike base (AccountWarmed i) w v p reach = has_account_alike base i w v p reach
+reaches_alike base (SlotWarmed i j) w v p reach = has_slot_alike base i j w v p reach
+reaches_alike base (Balance i _) w v p reach = has_account_alike base i w v p reach
+reaches_alike base (Nonce i _) w v p reach = has_account_alike base i w v p reach
+reaches_alike base (Code i _) w v p reach = has_account_alike base i w v p reach
+reaches_alike base (Storage i j _ _) w v p reach = has_slot_alike base i j w v p reach
+reaches_alike _ (Transient _ _) w v p reach =
+    omega only (grown_length _ _ w.fleeting v.fleeting p.fleeting, reach)
+reaches_alike base (Touched i) w v p reach = has_account_alike base i w v p reach
+reaches_alike _ (Created i _ _ _) w v p (a , found , was , below) =
+    let there = grown_at _ _ i w.accounts v.accounts a p.accounts found in
+    (there.0, there.1, ap (λ it. it.storage_cleared) there.2.look ∙ was,
+      omega only (grown_length _ _ a.slots there.0.slots there.2.slots, below))
+reaches_alike base (Destroyed i) w v p reach = has_account_alike base i w v p reach
+
+pub rewind_alike : (base : Base) (entries : List Undo) (w v : World)
+    → 0 < u32 w.tx
+    → AllReach entries w
+    → Alike base w v
+    → Alike base (rewind entries w) (rewind entries v)
+rewind_alike _ [] _ _ _ _ p = p
+rewind_alike base (entry ∷ rest) w v now reach p =
+    undone_alike base entry (rewind rest w) (rewind rest v) (subst (λ tx. 0 < u32 tx) (sym (rewind_tx rest w)) now)
+      reach.1 (rewind_alike base rest w v now reach.0 p)
+
+pub all_reach_alike : (base : Base) (entries : List Undo) (w v : World)
+    → 0 < u32 w.tx
+    → Alike base w v
+    → AllReach entries w
+    → AllReach entries v
+all_reach_alike _ [] _ _ _ _ _ = tt
+all_reach_alike base (entry ∷ rest) w v now p reach =
+    (all_reach_alike base rest w v now p reach.0,
+      reaches_alike base entry (rewind rest w) (rewind rest v) (rewind_alike base rest w v now reach.0 p) reach.1)
+
+pub all_reach_append : (xs ys : List Undo) (w : World)
+    → AllReach xs (rewind ys w)
+    → AllReach ys w
+    → AllReach (xs ++ ys) w
+all_reach_append [] _ _ _ later = later
+all_reach_append (x ∷ xs) ys w first later =
+    (all_reach_append xs ys w first.0 later, subst (Reaches x) (sym (rewind_append xs ys w)) first.1)

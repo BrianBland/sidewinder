@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.evm.crate.needs use
+    journal-world-impl-World-revert-loop-self-preserved-goal, journal-world-impl-World-revert-returns-goal,
+    journal-world-impl-World-take_back-returns-in-Created-goal
+from Rattle.evm.specs.Lemmas.Grown use adjust_at
+from Rattle.evm.specs.Lemmas.Reverting use one_unit, popped, revert_done
+from Rattle.evm.specs.Lemmas.Steps use same_words
+from RattleGenerated.Prelude use inl, inr
+from native.List use take_of_length-le
+from std.List use append-nil
+from std.Path use sym, ◌∙◌
+
+pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil)
+
+pub journal-world-impl-World-take_back-returns-in-Created {𝓁} : journal-world-impl-World-take_back-returns-in-Created-goal {𝓁}
+journal-world-impl-World-take_back-returns-in-Created known = grind (adjust_at, take_of_length-le, one_unit)
+
+pub journal-world-impl-World-revert-loop-self-preserved {𝓁} : journal-world-impl-World-revert-loop-self-preserved-goal {𝓁}
+journal-world-impl-World-revert-loop-self-preserved known =
+    elim known.match-pop.branch [
+      inl way ↦
+        popped known.args.checkpoint.undo_len known.args.checkpoint.logs_len known.loop-self.self known.match-pop.self
+            way.in-Some.field-0 known.borrow-pop.new known.pop.ensures.rest (sym way.in-Some.is ∙ known.pop.ensures.last)
+            (grind only (known.loop-self-test.is, known.len.ensures.value)) (way.self-is ∙ way.take_back.ensures.value)
+          ∙ known.loop-self.invariant
+      | inr way ↦ absurd (grind only (known.loop-self-test.is, known.len.ensures.value, known.pop.ensures.some way.in-None.is))
+    ]
+
+pub journal-world-impl-World-revert-returns {𝓁} : journal-world-impl-World-revert-returns-goal {𝓁}
+journal-world-impl-World-revert-returns known =
+    grind only (known.end-self, known.truncate.ensures.keeps, known.loop-self.invariant, known.loop-self-test.is, known.len.ensures.value,
+      revert_done known.args.checkpoint.undo_len known.args.checkpoint.logs_len known.loop-self.self)

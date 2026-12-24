@@ -1,0 +1,95 @@
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.evm.specs use
+    Account, Base, Cell, Face, Same, World, account_of, cell, cell_of, face, face_of, find_by, fresh_account,
+    fresh_slot, fresh_transient, held_word, or_else, slot_of, transient, u32, zero_word
+from Rattle.evm.specs.Lemmas.Alike use
+    AccountAlike, AccountLook, Alike, SlotAlike, SlotLook, Untouched, Unused, account_refl
+from Rattle.evm.specs.Lemmas.Grown use find_grown, grown_at
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, cond, eqb, false, refl, true, ℕ, ◌&&◌, ◌||◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub same_lists : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same_lists a b e = same_if_list_eq eqb a b e (λ x y h. grind)
+
+pub account_of_alike : (base : Base) (w v : World) (address : List ℕ)
+    → Alike base w v
+    → AccountAlike base w.tx (account_of base w address) (account_of base v address)
+account_of_alike base w v address p =
+    find_grown (AccountAlike base w.tx) (Unused base w.tx) (AccountAlike base w.tx) (λ a. same a.address address)
+      (fresh_account address (base.info address) 0) (account_refl base w.tx _) (λ _ _ q. q)
+      (λ _ _ q. ap (λ it. same it.address address) q.look)
+      (λ y unused hit.
+        subst (λ it. AccountAlike base w.tx (fresh_account it (base.info it) 0) y) (same_lists y.address address hit) unused)
+      w.accounts v.accounts p.accounts
+
+abbrev shown : ℕ → AccountLook → Face
+shown tx it = record {
+    balance = it.info.balance;
+    nonce = it.info.nonce;
+    code_hash = it.info.code_hash;
+    code = it.code;
+    alive = it.exists || it.touched;
+    created = eqb it.created_tx tx;
+    destroyed = it.destroyed;
+    warm = it.warm
+}
+
+pub face_alike : (base : Base) (w v : World) (address : List ℕ) → Alike base w v → face base v address ≡ face base w address
+face_alike base w v address p =
+    ap (λ tx. face_of base tx (account_of base v address)) p.tx
+      ∙ ap (shown w.tx) (account_of_alike base w v address p).look
+
+pub slot_of_alike : (base : Base) (tx : ℕ) (a b : Account) (key : List ℕ)
+    → AccountAlike base tx a b
+    → SlotAlike (u32 tx) (slot_of base a key) (slot_of base b key)
+slot_of_alike base tx a b key p =
+    let blank : U256 → Slot = λ word. fresh_slot (record { field-0 = key }) word false in
+    subst
+      (λ it. SlotAlike (u32 tx) (slot_of base a key)
+        (or_else (blank (cond it.storage_cleared zero_word (base.word it.address key)))
+          (find_by (λ s. same s.key.field-0 key) b.slots)))
+      (sym p.look)
+      (find_grown (SlotAlike (u32 tx)) (Untouched base a.address a.storage_cleared (u32 tx)) (SlotAlike (u32 tx))
+        (λ s. same s.key.field-0 key) (blank (held_word base a key)) refl (λ _ _ q. q)
+        (λ _ _ q. ap (λ it. same it.key.field-0 key) q)
+        (λ y untouched hit.
+          let limbs : y.key.field-0 ≡ key = same_lists y.key.field-0 key hit in
+          subst (λ it. SlotAlike (u32 tx) (fresh_slot (record { field-0 = it }) (held_word base a it) false) y) limbs untouched)
+        a.slots b.slots p.slots)
+
+abbrev shown_cell : SlotLook → Cell
+shown_cell it = record { present = it.present; original = it.original; warm = it.warm }
+
+pub cell_alike : (base : Base) (w v : World) (address key : List ℕ)
+    → Alike base w v
+    → cell base v address key ≡ cell base w address key
+cell_alike base w v address key p =
+    ap (λ tx. cell_of (u32 tx) (slot_of base (account_of base v address) key)) p.tx
+      ∙ ap shown_cell
+          (slot_of_alike base w.tx (account_of base w address) (account_of base v address) key
+            (account_of_alike base w v address p))
+
+pub transient_alike : (base : Base) (w v : World) (address key : List ℕ)
+    → Alike base w v
+    → transient v address key ≡ transient w address key
+transient_alike base w v address key p =
+    find_grown (λ s t. t ≡ s) (λ s. s.present ≡ zero_word) (λ s t. t.present ≡ s.present)
+      (λ s. same s.address address && same s.key key) (fresh_transient address key) refl
+      (λ _ _ q. ap (λ s. s.present) q) (λ _ _ q. ap (λ s. same s.address address && same s.key key) q)
+      (λ _ zero _. zero) w.fleeting v.fleeting p.fleeting
+
+pub same_of_alike : (base : Base) (w v : World) → v.logs ≡ w.logs → v.undo ≡ w.undo → Alike base w v → Same base w v
+same_of_alike base w v logs undo p = record {
+    accounts = λ address. face_alike base w v address p;
+    storage = λ address key. cell_alike base w v address key p;
+    transients = λ address key. transient_alike base w v address key p;
+    logs = logs;
+    undo = undo;
+    tx = p.tx;
+    places = λ i a found.
+      let there = grown_at _ _ i w.accounts v.accounts a p.accounts found in
+      (there.0, there.1, ap (λ it. it.address) there.2.look)
+}

@@ -63,7 +63,7 @@ pub fn word_count(len: u64) -> u64
 
 #[inline(always)]
 #[total]
-fn same_word(a: U256, b: U256) -> bool
+pub fn same_word(a: U256, b: U256) -> bool
     ensures { result ≡ specs.same a.field-0 b.field-0 }
 {
     (a.0[0] == b.0[0]) & (a.0[1] == b.0[1]) & (a.0[2] == b.0[2]) & (a.0[3] == b.0[3])

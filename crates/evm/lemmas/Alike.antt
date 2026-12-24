@@ -1,0 +1,141 @@
+from Rattle.evm.specs use Account, Base, World, fresh_account, fresh_slot, or_else, u32, zero_word
+from Rattle.evm.specs.Lemmas.Grown use Grown, grown_refl, grown_trans
+from Rattle.evm.types use
+    journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, List, Option, cond, eqb, false, refl, ℕ, ⊤, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub record SlotLook : Type 0 where
+  pub key : U256
+  pub present : U256
+  pub db_value : U256
+  pub warm : Bool
+  pub original : U256
+
+abbrev pub slot_look : ℕ → Slot → SlotLook
+slot_look now s = record {
+    key = s.key;
+    present = s.present;
+    db_value = s.db_value;
+    warm = eqb s.accessed_tx now;
+    original = cond (eqb s.accessed_tx now) s.original s.present
+}
+
+abbrev pub SlotAlike : ℕ → Slot → Slot → Type 0
+SlotAlike now s t = slot_look now t ≡ slot_look now s
+
+abbrev pub Untouched : Base → List ℕ → Bool → ℕ → Slot → Type 0
+Untouched base address cleared now s =
+    SlotAlike now (fresh_slot s.key (cond cleared zero_word (base.word address s.key.field-0)) false) s
+
+abbrev pub SlotsAlike : Base → ℕ → List ℕ → Bool → List Slot → List Slot → Type 0
+SlotsAlike base tx address cleared = Grown (SlotAlike (u32 tx)) (Untouched base address cleared (u32 tx))
+
+pub record AccountLook : Type 0 where
+  pub address : List ℕ
+  pub info : AccountInfo
+  pub db_info : Option AccountInfo
+  pub code : Bytecode
+  pub exists : Bool
+  pub touched : Bool
+  pub destroyed : Bool
+  pub storage_cleared : Bool
+  pub storage_wiped : Bool
+  pub warm : Bool
+  pub created_tx : ℕ
+
+abbrev pub account_look : Base → ℕ → Account → AccountLook
+account_look base tx a = record {
+    address = a.address;
+    info = a.info;
+    db_info = a.db_info;
+    code = or_else (base.code a.info.code_hash) a.code;
+    exists = a.exists;
+    touched = a.touched;
+    destroyed = a.destroyed;
+    storage_cleared = a.storage_cleared;
+    storage_wiped = a.storage_wiped;
+    warm = eqb a.warm_tx tx;
+    created_tx = a.created_tx
+}
+
+pub record AccountAlike (base : Base) (tx : ℕ) (a b : Account) : Type 0 where
+  pub look : account_look base tx b ≡ account_look base tx a
+  pub slots : SlotsAlike base tx a.address a.storage_cleared a.slots b.slots
+
+abbrev pub Unused : Base → ℕ → Account → Type 0
+Unused base tx a = AccountAlike base tx (fresh_account a.address (base.info a.address) 0) a
+
+abbrev pub AccountsAlike : Base → ℕ → List Account → List Account → Type 0
+AccountsAlike base tx = Grown (AccountAlike base tx) (Unused base tx)
+
+abbrev pub Unwritten : Fleeting → Type 0
+Unwritten s = s.present ≡ zero_word
+
+abbrev pub TransientsAlike : List Fleeting → List Fleeting → Type 0
+TransientsAlike = Grown (λ s t. t ≡ s) Unwritten
+
+pub record Alike (base : Base) (w v : World) : Type 0 where
+  pub accounts : AccountsAlike base w.tx w.accounts v.accounts
+  pub fleeting : TransientsAlike w.fleeting v.fleeting
+  pub tx : v.tx ≡ w.tx
+
+pub slot_refl : (now : ℕ) (s : Slot) → SlotAlike now s s
+slot_refl _ _ = refl
+
+pub slot_trans : (now : ℕ) (r s t : Slot) → SlotAlike now r s → SlotAlike now s t → SlotAlike now r t
+slot_trans _ _ _ _ p q = q ∙ p
+
+pub untouched_alike : (base : Base) (address : List ℕ) (cleared : Bool) (now : ℕ) (s t : Slot)
+    → Untouched base address cleared now s
+    → SlotAlike now s t
+    → Untouched base address cleared now t
+untouched_alike base address cleared now s t p q =
+    subst (λ key. SlotAlike now (fresh_slot key (cond cleared zero_word (base.word address key.field-0)) false) t)
+      (sym (ap (λ it. it.key) q)) (slot_trans now (fresh_slot s.key (cond cleared zero_word (base.word address s.key.field-0)) false) s t p q)
+
+pub slots_refl : (base : Base) (tx : ℕ) (address : List ℕ) (cleared : Bool) (slots : List Slot)
+    → SlotsAlike base tx address cleared slots slots
+slots_refl _ tx _ _ slots = grown_refl _ _ (slot_refl (u32 tx)) slots
+
+pub account_refl : (base : Base) (tx : ℕ) (a : Account) → AccountAlike base tx a a
+account_refl base tx a = record { look = refl; slots = slots_refl base tx a.address a.storage_cleared a.slots }
+
+pub account_trans : (base : Base) (tx : ℕ) (a b c : Account)
+    → AccountAlike base tx a b
+    → AccountAlike base tx b c
+    → AccountAlike base tx a c
+account_trans base tx a b c p q = record {
+    look = q.look ∙ p.look;
+    slots =
+      grown_trans _ _ (slot_trans (u32 tx)) (untouched_alike base a.address a.storage_cleared (u32 tx)) a.slots b.slots
+        c.slots p.slots
+        (subst (λ it. SlotsAlike base tx it.address it.storage_cleared b.slots c.slots) p.look q.slots)
+}
+
+pub unused_alike : (base : Base) (tx : ℕ) (a b : Account)
+    → Unused base tx a
+    → AccountAlike base tx a b
+    → Unused base tx b
+unused_alike base tx a b p q =
+    subst (λ address. AccountAlike base tx (fresh_account address (base.info address) 0) b) (sym (ap (λ it. it.address) q.look))
+      (account_trans base tx _ a b p q)
+
+pub alike_refl : (base : Base) (w : World) → Alike base w w
+alike_refl base w = record {
+    accounts = grown_refl _ _ (account_refl base w.tx) w.accounts;
+    fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+    tx = refl
+}
+
+pub alike_trans : (base : Base) (u v w : World) → Alike base u v → Alike base v w → Alike base u w
+alike_trans base u v w p q = record {
+    accounts =
+      grown_trans _ _ (account_trans base u.tx) (unused_alike base u.tx) u.accounts v.accounts w.accounts p.accounts
+        (subst (λ tx. AccountsAlike base tx v.accounts w.accounts) p.tx q.accounts);
+    fleeting =
+      grown_trans _ _ (λ _ _ _ first then. then ∙ first) (λ y z zero same. ap (λ s. s.present) same ∙ zero) u.fleeting
+        v.fleeting w.fleeting p.fleeting q.fleeting;
+    tx = q.tx ∙ p.tx
+}
