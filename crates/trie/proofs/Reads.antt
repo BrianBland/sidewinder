@@ -7,9 +7,9 @@ from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, lengths,
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.rlp.specs use sequence, string
 use Rattle.rlp.specs as rlp
-from Rattle.trie.specs.Lookup use Framed, frame, frames
+from Rattle.trie.specs.Lookup use Framed, NodeItems, child_item, frame, frames
 from Rattle.trie.crate.proofs.Shapes use frames_drop, frames_next
-from Rattle.trie.specs.Paths use starts
+from Rattle.trie.specs.Paths use hp, is_nibbles, starts
 from Rattle.trie.crate.proofs.Paths use starts_is
 from native.List use length-drop
 
@@ -105,3 +105,38 @@ encoded_is it f kind bytes =
     inl plain ↦ grind (plain, kind, bytes)
   | inr nested ↦ grind (nested, kind, bytes)
   ]
+
+-- A node of two items: its packed path, and what follows it for a leaf (t) and for an extension.
+pub two_items : (fs : List Framed) → NodeItems fs → length fs ≡ 2
+    → (path : List ℕ) × (t : Bool) × (length path ≤ 64) × (is_nibbles path ≡ true)
+      × (get_or fs 0 (false, []) ≡ (false, hp path t))
+      × (t ≡ true → ((get_or fs 1 (false, [])).0 ≡ false) × (0 < length (get_or fs 1 (false, [])).1))
+      × (t ≡ false
+         → (0 < length path) × (child_item (get_or fs 1 (false, [])) ≡ true)
+           × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1))
+two_items fs well two =
+  elim well [
+    inl pair ↦
+      elim pair.1.3 [
+        inl lf ↦ (pair.1.0, true, pair.1.1, pair.1.2, lf.0, λ _. (lf.1, lf.2), λ off. absurd (grind only off))
+      | inr ex ↦
+          (pair.1.0, false, pair.1.1, pair.1.2, ex.0, λ lit. absurd (grind only lit), λ _. (ex.1, ex.2, ex.3))
+      ]
+  | inr many ↦ absurd (omega (many.0, two))
+  ]
+
+-- A node of another number of items is a branch.
+pub many_items : (fs : List Framed) → NodeItems fs → length fs ≢ 2
+    → (length fs ≡ 17) × ((j : ℕ) → j < 16 → child_item (get_or fs j (false, [])) ≡ true)
+      × ((get_or fs 16 (false, [])).0 ≡ false)
+many_items fs well other =
+  elim well [
+    inl pair ↦ absurd (other pair.0)
+  | inr many ↦ many
+  ]
+
+-- An item of `rlp` with the kind and the payload of one of ours can stand for a child when ours can.
+pub child_same : (it : rlp.Framed) (f : Framed) → it.list ≡ f.0 → it.payload ≡ f.1 → child_item f ≡ true
+    → child_item (it.list, it.payload) ≡ true
+child_same it f kind bytes ok =
+  subst (λ g. child_item g ≡ true) (framed_is f it.list it.payload (sym kind) (sym bytes)) ok

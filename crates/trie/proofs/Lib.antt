@@ -141,11 +141,24 @@ from Rattle.trie.crate.needs use
     node-decode_node-loop-cursor-preserved-goal, node-decode_node-returns-then-leaf-clause-listed-goal,
     node-decode_node-returns-then-count-eq2-clause-listed-goal, node-decode_node-returns-clause-listed-goal,
     node-decode_node-returns-then-leaf-clause-leaf-goal, node-decode_node-returns-then-count-eq2-clause-extension-goal,
-    node-decode_node-loop-i-preserved-goal, node-decode_node-returns-clause-branch-goal
+    node-decode_node-loop-i-preserved-goal, node-decode_node-returns-clause-branch-goal,
+    node-decode_node-returns-in-Err-clause-complete-goal,
+    node-decode_node-returns-in_err-packed-clause-complete-goal,
+    node-decode_node-returns-in-None-clause-complete-goal,
+    node-decode_node-returns-in_err-value-clause-complete-goal,
+    node-decode_node-returns-then-len-eq0-clause-complete-goal,
+    node-decode_node-returns-then-is_empty-clause-complete-goal,
+    node-decode_node-returns-in_err-child-clause-complete-goal,
+    node-decode_node-returns-in-Empty-clause-complete-goal,
+    node-decode_node-returns-then-count-ne17-clause-complete-goal,
+    node-decode_node-returns-in_err-children-clause-complete-goal
 from Rattle.trie.types use node-ChildRef
 from Rattle.trie.specs.Lookup use Framed, frame, frames
 from Rattle.rlp.specs use sequence
-from Rattle.trie.crate.proofs.Reads use encoded_is, framed_is, frames_all, frames_done, frames_step, get_found, upto_set
+from Rattle.trie.crate.proofs.Shapes use hp_one
+from Rattle.trie.crate.proofs.Reads use
+    child_same, encoded_is, framed_is, frames_all, frames_done, frames_step, get_found, many_items, two_items,
+    upto_set
 
 from Rattle.trie.crate.needs use
     proof-verify_proof-returns-then-same_hash-clause-absent-goal,
@@ -2917,3 +2930,312 @@ ordered-ordered_trie_root_with-returns-clause-set known = λ J apart into back.
   let r = set_root keccak items J all_fit apart into back in
   (λ some. ordered-ordered_trie_root_with-returns-clause-root known (r.0 some) ∙ r.2,
    λ none. ordered-ordered_trie_root_with-returns-clause-blank known (r.1 none))
+
+pub node-decode_node-returns-in-Err-clause-complete {𝓁} : node-decode_node-returns-in-Err-clause-complete-goal {𝓁}
+node-decode_node-returns-in-Err-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  elim (false_or_true (ltb n (length fs))) [
+    inl miss ↦
+      let over = frames_done fs n old.at old.payload ih.0 ih.2 (grind (miss)) in
+      absurd (grind only (known.next.ensures.ends over, known.in-Some.is))
+  | inr hit ↦
+      let st = frames_step fs n old.at old.payload ih.0 ih.2 (grind (hit)) in
+      elim (false_or_true (get_or fs n (false, [])).0) [
+        inl plain ↦
+          let r = known.next.ensures.string (get_or fs n (false, [])).1 (frames (drop (suc n) fs)) small (st.0 plain) in
+          absurd (grind only (r.1, known.in-Some.is, known.in-Err.is))
+      | inr nested ↦
+          let r = known.next.ensures.list (get_or fs n (false, [])).1 (frames (drop (suc n) fs)) small (st.1 nested) in
+          absurd (grind only (r.1, known.in-Some.is, known.in-Err.is))
+      ]
+  ]
+
+pub node-decode_node-returns-in_err-packed-clause-complete {𝓁} : node-decode_node-returns-in_err-packed-clause-complete-goal {𝓁}
+node-decode_node-returns-in_err-packed-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let got = known.as_bytes.ensures.string plain0 in
+  absurd (grind only (known.lift-packed.ensures.kept got.0 got.1, known.in_err-packed.is))
+
+pub node-decode_node-returns-in-None-clause-complete {𝓁} : node-decode_node-returns-in-None-clause-complete-goal {𝓁}
+node-decode_node-returns-in-None-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  absurd (known.hex_prefix_decode.ensures.refused known.in-None-hex_prefix_decode.is path two.1 two.2 two.3 bytes0)
+
+pub node-decode_node-returns-in_err-value-clause-complete {𝓁} : node-decode_node-returns-in_err-value-clause-complete-goal {𝓁}
+node-decode_node-returns-in_err-value-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let one = hp_one path decoded.0 two.1 decoded.1 two.3 hex.2 (sym bytes0 ∙ hex.0) in
+  let i1 = known.element-items-2.value in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let lf = two.5 (one.1 ∙ known.if-leaf.is) in
+  let got1 = known.as_bytes-then-leaf.ensures.string (r1.0 ∙ lf.0) in
+  absurd (grind only (known.lift-value.ensures.kept got1.0 got1.1, known.in_err-value.is))
+
+pub node-decode_node-returns-then-len-eq0-clause-complete {𝓁} : node-decode_node-returns-then-len-eq0-clause-complete-goal {𝓁}
+node-decode_node-returns-then-len-eq0-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let one = hp_one path decoded.0 two.1 decoded.1 two.3 hex.2 (sym bytes0 ∙ hex.0) in
+  let i1 = known.element-items-2.value in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let lf = two.5 (one.1 ∙ known.if-leaf.is) in
+  let out = known.in_ok-value.field-0 in
+  let ok1 : known.as_bytes-then-leaf.result ≡ Ok out = known.lift-value.ensures.back out known.in_ok-value.is in
+  let got1 = known.as_bytes-then-leaf.ensures.string (r1.0 ∙ lf.0) in
+  let same1 : out.now ≡ i1.payload = grind only (got1.1, ok1, got1.2) in
+  absurd (omega (ap (λ l. length l) (same1 ∙ r1.1), lf.1, known.if-len-eq0.is, known.len.ensures.value))
+
+pub node-decode_node-returns-then-is_empty-clause-complete {𝓁} : node-decode_node-returns-then-is_empty-clause-complete-goal {𝓁}
+node-decode_node-returns-then-is_empty-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let one = hp_one path decoded.0 two.1 decoded.1 two.3 hex.2 (sym bytes0 ∙ hex.0) in
+  let ex = two.6 (one.1 ∙ known.if-leaf.is) in
+  absurd (grind (known.is_empty.ensures.value, known.if-is_empty.is, ex.0, ap (λ l. length l) one.0))
+
+pub node-decode_node-returns-in_err-child-clause-complete {𝓁} : node-decode_node-returns-in_err-child-clause-complete-goal {𝓁}
+node-decode_node-returns-in_err-child-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let one = hp_one path decoded.0 two.1 decoded.1 two.3 hex.2 (sym bytes0 ∙ hex.0) in
+  let ex = two.6 (one.1 ∙ known.if-leaf.is) in
+  let i1 = known.element-items-2.value in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let ok = known.decode_child-child.ensures.takes (child_same i1 (get_or fs 1 (false, [])) r1.0 r1.1 ex.1) in
+  absurd (grind only (ok.1, known.in_err-child.is))
+
+pub node-decode_node-returns-in-Empty-clause-complete {𝓁} : node-decode_node-returns-in-Empty-clause-complete-goal {𝓁}
+node-decode_node-returns-in-Empty-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let two = two_items fs well (omega (all, known.if-count-eq2.is)) in
+  let path = two.0 in
+  let i0 = known.element-items.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let plain0 : i0.list ≡ false = r0.0 ∙ ap (λ f. f.0) two.4 in
+  let packed = known.in_ok-packed.field-0 in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let got0 = known.as_bytes.ensures.string plain0 in
+  let same0 : packed.now ≡ i0.payload = grind only (got0.1, ok0, got0.2) in
+  let bytes0 : packed.now ≡ hp path two.1 = same0 ∙ r0.1 ∙ ap (λ f. f.1) two.4 in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let one = hp_one path decoded.0 two.1 decoded.1 two.3 hex.2 (sym bytes0 ∙ hex.0) in
+  let ex = two.6 (one.1 ∙ known.if-leaf.is) in
+  let i1 = known.element-items-2.value in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let kid = known.in_ok-child.field-0 in
+  elim (false_or_true (get_or fs 1 (false, [])).0) [
+    inl plain ↦
+      let h = known.decode_child-child.ensures.hash (r1.0 ∙ plain) (omega (ap (λ l. length l) r1.1, ex.2 plain)) kid
+                known.in_ok-child.is in
+      absurd (grind only (h, known.in-Empty.is))
+  | inr nested ↦
+      let l = known.decode_child-child.ensures.inline (r1.0 ∙ nested) kid known.in_ok-child.is in
+      absurd (grind only (l.1, known.in-Empty.is))
+  ]
+
+pub node-decode_node-returns-then-count-ne17-clause-complete {𝓁} : node-decode_node-returns-then-count-ne17-clause-complete-goal {𝓁}
+node-decode_node-returns-then-count-ne17-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  elim well [
+    inl pair ↦ absurd (grind only (pair.0, all, known.if-count-eq2.is))
+  | inr many ↦ absurd (grind only (many.0, all, known.if-count-ne17.is))
+  ]
+
+pub node-decode_node-returns-in_err-children-clause-complete {𝓁} : node-decode_node-returns-in_err-children-clause-complete-goal {𝓁}
+node-decode_node-returns-in_err-children-clause-complete known = λ fs enc well.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let many = many_items fs well (λ two. absurd (grind only (two, all, known.if-count-eq2.is))) in
+  let i = known.loop-i.i in
+  let it = known.element-items.value in
+  let here : get_or items i top ≡ it = get_found _ items i it top known.element-items.is in
+  let r = subst (λ x. (x.list ≡ (get_or fs i (false, [])).0) × (x.payload ≡ (get_or fs i (false, [])).1)) here (ih.3 i (omega (known.loop-i-test.is, known.if-count-ne17.is))) in
+  let ok = known.decode_child-children.ensures.takes (child_same it (get_or fs i (false, [])) r.0 r.1 (many.1 i known.loop-i-test.is)) in
+  absurd (grind only (ok.1, known.in_err-children.is))

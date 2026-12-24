@@ -3,9 +3,9 @@
 -- hash of one of those nodes and is not that node.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, leb, length, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_or
-from Rattle.trie.specs.Paths use common_prefix, is_nibbles
+from Rattle.trie.specs.Paths use common_prefix, hp, is_nibbles
 from Rattle.rlp.specs use sequence, string
 from Rattle.trie.specs.Nodes use branch, extension, leaf
 from Rattle.trie.specs.Trie use Pair, trie_root
@@ -81,3 +81,22 @@ Clash H J key x = (at : ℕ) × (y : List ℕ) × Standing H J key at y × (x �
 abbrev pub nibble_keys : List Pair → Bool
 nibble_keys [] = true
 nibble_keys (pair ∷ rest) = is_nibbles pair.0 && nibble_keys rest
+
+-- An item that can stand for a child: the empty string, a string of 32 bytes, or a list whose encoding is shorter
+-- than 32 bytes.
+abbrev pub child_item : Framed → Bool
+child_item f = cond f.0 (ltb (length (sequence f.1)) 32) (eqb (length f.1) 0 || eqb (length f.1) 32)
+
+-- The items of a node as appendix D writes it, with a path of at most 64 nibbles: a leaf with a value, an
+-- extension with a path and a child, or a branch.
+abbrev pub NodeItems : List Framed → Type 0
+NodeItems fs =
+  ((length fs ≡ 2)
+   × ((path : List ℕ) × (length path ≤ 64) × (is_nibbles path ≡ true)
+      × (((get_or fs 0 (false, []) ≡ (false, hp path true)) × ((get_or fs 1 (false, [])).0 ≡ false)
+          × (0 < length (get_or fs 1 (false, [])).1))
+         ⊎ ((get_or fs 0 (false, []) ≡ (false, hp path false)) × (0 < length path)
+            × (child_item (get_or fs 1 (false, [])) ≡ true)
+            × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1)))))
+  ⊎ ((length fs ≡ 17) × ((j : ℕ) → j < 16 → child_item (get_or fs j (false, [])) ≡ true)
+     × ((get_or fs 16 (false, [])).0 ≡ false))

@@ -253,6 +253,9 @@ fn decode_child<'a>(item: &rlp::Rlp<'a>) -> Result<ChildRef<'a>, Error>
         item.now.list ≡ true → (child : _) → result ≡ Ok child
         → (raw : _) × (child ≡ types.node-ChildRef.Inline raw) × (raw.now ≡ specs.rlp.encoded item.now)
     }
+    ensures takes {
+        specs.child_item (item.now.list, item.now.payload) ≡ true → (child : _) × (result ≡ Ok child)
+    }
 {
     if wire::is_list(item) {
         let raw = wire::raw(item);
@@ -314,6 +317,10 @@ pub fn decode_node<'a>(encoded: &'a [u8]) -> Result<Node<'a>, Error>
                × ((get_or fs j (false, [])).0 ≡ true
                   → (raw : _) × (get_or children j types.node-ChildRef.Empty ≡ types.node-ChildRef.Inline raw)
                     × (raw.now ≡ specs.frame (get_or fs j (false, [])))))
+    }
+    ensures complete {
+        (fs : List specs.Framed) → encoded.now ≡ specs.rlp.sequence (specs.frames fs) → specs.NodeItems fs
+        → (node : _) × (result ≡ Ok node)
     }
 {
     let top = lift(wire::decode_exact(encoded))?;
