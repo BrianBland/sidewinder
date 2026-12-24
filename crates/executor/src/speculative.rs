@@ -374,15 +374,13 @@ pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &
                 }
             }
             None => {
-                if same_base && read.from_base {
-                    if !account_read_holds(&read.info, &read.info, read.fields, read.floor) {
-                        return false;
-                    }
+                let now = if same_base && read.from_base {
+                    journal.db_basic_since(&read.address, read.info)
                 } else {
-                    let now = journal.db_basic(&read.address);
-                    if !account_read_holds(&read.info, &now, read.fields, read.floor) {
-                        return false;
-                    }
+                    journal.db_basic(&read.address)
+                };
+                if !account_read_holds(&read.info, &now, read.fields, read.floor) {
+                    return false;
                 }
             }
         }
@@ -407,11 +405,13 @@ pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &
                 }
             }
             None => {
-                if !(same_base && read.from_base) {
-                    let value = journal.db_storage(&read.address, &read.slot);
-                    if value != read.value {
-                        return false;
-                    }
+                let value = if same_base && read.from_base {
+                    journal.db_storage_since(&read.address, &read.slot, read.value)
+                } else {
+                    journal.db_storage(&read.address, &read.slot)
+                };
+                if value != read.value {
+                    return false;
                 }
             }
         }

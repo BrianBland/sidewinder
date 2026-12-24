@@ -505,12 +505,23 @@ impl<D: Database> Journal<D> {
         self.db.storage(address, &key)
     }
 
+    #[inline]
+    pub fn db_basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+        self.db.basic_since(address, base)
+    }
+
+    #[inline]
+    pub fn db_storage_since(&mut self, address: &Address, key: &U256, base: U256) -> U256 {
+        let key = whole(*key);
+        self.db.storage_since(address, &key, base)
+    }
+
     pub fn load_account_commit(&mut self, address: &Address, known_base: Option<Option<AccountInfo>>) -> usize {
         if let Some(position) = self.held_account(address) {
             return position;
         }
         let db_info = match known_base {
-            Some(known) => known,
+            Some(known) => self.db.basic_since(address, known),
             None => self.db.basic(address),
         };
         let info = match db_info {
@@ -598,7 +609,8 @@ impl<D: Database> Journal<D> {
         let db_value = if self.accounts[account].storage_cleared {
             U256::ZERO
         } else if let Some(base) = known_base {
-            whole(base)
+            let address = self.accounts[account].address;
+            self.db.storage_since(&address, &key, whole(base))
         } else {
             let address = self.accounts[account].address;
             self.db.storage(&address, &key)

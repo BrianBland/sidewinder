@@ -77,8 +77,18 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingRecei
         self.open.as_mut().is_some_and(|executor| executor.holds(speculation))
     }
 
+    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+        self.open.as_mut().is_some_and(|executor| executor.holds_same_base(speculation))
+    }
+
     fn apply(&mut self, speculation: Speculation) {
         if self.open.as_mut().is_some_and(|executor| executor.apply(speculation)) {
+            self.passed();
+        }
+    }
+
+    fn apply_same_base(&mut self, speculation: Speculation) {
+        if self.open.as_mut().is_some_and(|executor| executor.apply_same_base(speculation)) {
             self.passed();
         }
     }

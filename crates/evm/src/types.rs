@@ -54,6 +54,12 @@ pub trait Database {
     fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
         (self.storage(address, slot), false)
     }
+    fn basic_since(&mut self, _address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+        base
+    }
+    fn storage_since(&mut self, _address: &Address, _slot: &U256, base: U256) -> U256 {
+        base
+    }
     fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool {
         false
     }

@@ -257,4 +257,15 @@ impl<B: Backing> Database for Overlay<B> {
     fn has_storage(&mut self, _address: &Address) -> bool {
         false
     }
+
+    fn basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+        self.accounts.get(address).copied().unwrap_or(base)
+    }
+
+    fn storage_since(&mut self, address: &Address, slot: &U256, base: U256) -> U256 {
+        if let Some(value) = self.storage.get(address).and_then(|slots| slots.get(&slot.0)) {
+            return *value;
+        }
+        if self.wiped.contains_key(address) { U256::ZERO } else { base }
+    }
 }

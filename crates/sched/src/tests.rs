@@ -345,6 +345,15 @@ impl<S: StateReader> evm::Database for Layered<S> {
     fn has_storage(&mut self, _address: &Address) -> bool {
         false
     }
+
+    fn basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+        self.over.account(address).unwrap_or(base)
+    }
+
+    fn storage_since(&mut self, address: &Address, slot: &U256, base: U256) -> U256 {
+        let beneath = if self.wiped.contains(address) { U256::ZERO } else { base };
+        self.over.storage(address, slot).unwrap_or(beneath)
+    }
 }
 
 pub(crate) fn shared_state(vector: &BlockVector) -> VectorState {
