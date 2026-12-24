@@ -1,0 +1,46 @@
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.ssz.types use decode-Span as Span
+from RattleGenerated.Prelude use
+    List, Some, [], cond, drop, length, ltb, take, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+pub mod Lemmas
+
+-- SSZ (consensus-specs, ssz/simple-serialize): a container is its fixed part, where each list is an offset of four
+-- bytes, little endian, and then the lists in the same order without a gap.
+abbrev pub offset_at : List ℕ → ℕ → ℕ
+offset_at input at = of_little_endian (take 4 (drop at input))
+
+abbrev pub part : List ℕ → Span → List ℕ
+part input span = drop span.offset (take (span.offset + span.len) input)
+
+-- Where list number `i` starts; after the last one, where the container ends.
+abbrev pub edge : (input_len : ℕ) → List ℕ → ℕ → ℕ
+edge input_len offsets i = get_or offsets i input_len
+
+pub record Ordered (input_len fixed_len : ℕ) (offsets : List ℕ) : Type 0 where
+  pub first : edge input_len offsets 0 ≡ fixed_len
+  pub grow : (i : ℕ) → i < length offsets → edge input_len offsets i ≤ edge input_len offsets (i + 1)
+
+-- Each list ends where the next one starts, and the last one with the container.
+pub record Cut (input_len fixed_len : ℕ) (offsets : List ℕ) (parts : List Span) : Type 0 where
+  pub ordered : Ordered input_len fixed_len offsets
+  pub spans : (i : ℕ) (it : Span) → get_elem? parts i ≡ Some it
+      → (it.offset ≡ edge input_len offsets i) × (it.offset + it.len ≡ edge input_len offsets (i + 1))
+
+-- A list of byte strings: a table of offsets, the first of which tells how many there are, and then the strings.
+pub record Table (input : List ℕ) (count : ℕ) : Type 0 where
+  pub none : input ≡ [] → count ≡ 0
+  pub some : 0 < length input → (0 < count) × (offset_at input 0 ≡ 4 * count)
+  pub room : 4 * count ≤ length input
+  pub first : (i : ℕ) → i < count → 4 * count ≤ offset_at input (4 * i)
+  pub inside : (i : ℕ) → i < count → offset_at input (4 * i) ≤ length input
+  pub grow : (i : ℕ) → i + 1 < count → offset_at input (4 * i) ≤ offset_at input (4 * (i + 1))
+
+abbrev pub end_of : (input : List ℕ) (count index : ℕ) → ℕ
+end_of input count index = cond (ltb (index + 1) count) (offset_at input (4 * (index + 1))) (length input)
+
+-- From its own offset to its end.
+abbrev pub item : (input : List ℕ) (count index : ℕ) → List ℕ
+item input count index =
+    drop (offset_at input (4 * index)) (take (end_of input count index) input)

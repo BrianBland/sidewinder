@@ -1,0 +1,65 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from RattleGenerated.Prelude use
+    List, Some, [], drop, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌%◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌^◌
+from native.List use drop-append_of_le, drop-drop, drop-length, get_elem?, length-drop, take-append_of_le, take-length
+from std.Path use ap, sym, ◌∙◌
+
+pub nth-drop : (list : List ℕ) (n i : ℕ) → get_elem? (drop n list) i ≡ get_elem? list (n + i)
+nth-drop [] zero _ = refl
+nth-drop (x ∷ rest) zero i = let start : i ≡ 0 + i = omega in ap (get_elem? (x ∷ rest)) start
+nth-drop [] (suc _) _ = refl
+nth-drop (x ∷ rest) (suc n) i = let sum : suc n + i ≡ suc (n + i) = omega in nth-drop rest n i ∙ ap (get_elem? (x ∷ rest)) (sym sum)
+
+-- One element more in front of what is known of the bytes behind it.
+pub one-more : (list : List ℕ) (at k n : ℕ) {b : ℕ} {rest : List ℕ} → get_elem? list (at + k) ≡ Some b
+    → take n (drop (at + (k + 1)) list) ≡ rest → take (suc n) (drop (at + k) list) ≡ b ∷ rest
+one-more list at k n {b} found behind =
+    let place : at + k + 1 ≡ at + (k + 1) = omega in
+    ap (take (suc n)) (drop_next list (at + k) found) ∙ ap (λ l. b ∷ l) (ap (λ p. take n (drop p list)) place ∙ behind)
+
+abbrev pub eight : ℕ → ℕ
+eight n = suc (suc (suc (suc (suc (suc (suc (suc n)))))))
+
+eight-more : (list : List ℕ) (n : ℕ) → 8 ≤ length list
+    → of_little_endian (take (eight n) list) ≡ of_little_endian (take 8 list) + 2 ^ 64 * of_little_endian (take n (drop 8 list))
+eight-more [] _ h = absurd (omega h)
+eight-more (_ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ h = absurd (omega h)
+eight-more (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) n _ = omega
+
+pub limb : (raw : List ℕ) (at n : ℕ) → at + 8 ≤ length raw
+    → of_little_endian (take (eight n) (drop at raw))
+        ≡ of_little_endian (take 8 (drop at raw)) + 2 ^ 64 * of_little_endian (take n (drop (at + 8) raw))
+limb raw at n inside =
+    eight-more (drop at raw) n (omega (length-drop at raw, inside))
+      ∙ ap (λ l. of_little_endian (take 8 (drop at raw)) + 2 ^ 64 * of_little_endian (take n l)) (drop-drop 8 at raw)
+
+
+pub little-length : (count n : ℕ) → length (little_endian count n) ≡ count
+little-length zero _ = refl
+little-length (suc count) n = ap suc (little-length count (n / 256))
+
+pub little-again : (count n : ℕ) → n < 256 ^ count → of_little_endian (little_endian count n) ≡ n
+little-again zero n fits = omega only fits
+little-again (suc count) n fits =
+    let more : 256 ^ suc count ≡ 256 * 256 ^ count = grind in
+    ap (λ k. n % 256 + 256 * k) (little-again count (n / 256) (omega only (fits, more))) ∙ omega
+
+-- What was written piece by piece is read piece by piece: `whole` has `piece` at `at`, and `rest` behind it.
+pub first-piece : (whole : List ℕ) {piece rest : List ℕ} (at n : ℕ) → drop at whole ≡ piece ++ rest → length piece ≡ n
+    → take n (drop at whole) ≡ piece
+first-piece whole {piece} {rest} at n here long = 
+    ap (take n) here ∙ take-append_of_le n piece rest (omega long) ∙ ap (λ k. take k piece) (sym long) ∙ take-length piece
+
+pub next-piece : (whole : List ℕ) {piece rest : List ℕ} (at n : ℕ) → drop at whole ≡ piece ++ rest → length piece ≡ n
+    → drop (at + n) whole ≡ rest
+next-piece whole {piece} {rest} at n here long =
+    sym (drop-drop n at whole) ∙ ap (drop n) here ∙ 
+    drop-append_of_le n piece rest (omega long) ∙ ap (λ k. drop k piece ++ rest) (sym long) ∙ ap (λ l. l ++ rest) (drop-length piece)

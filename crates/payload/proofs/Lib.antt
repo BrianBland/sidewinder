@@ -1,0 +1,417 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, written_next
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.payload.crate.needs use
+    payload-bytes_at-loop-index-preserved-goal, payload-bytes_at-returns-goal,
+    payload-impl-Payload-a-base_fee_per_gas-returns-goal,
+    payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound-goal, payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete-goal,
+    payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete-goal, payload-put_behind-returns-goal, payload-put_fixed_part-returns-goal, payload-put_front-returns-goal, payload-u64_at-returns-goal
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌%◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌^◌
+from Rattle.payload.specs use Behind, Front, Written, between, carried, field, fixed_len, has_blob_gas, has_withdrawals, has_withdrawals_root, uint, withdrawals_at
+from Rattle.ssz.specs use Table, offset_at
+from Rattle.ssz.types use decode-Error as SszError
+from Rattle.payload.types use V1, V2, V3, V4, error-Error as Error, payload-Version as Version
+from Rattle.ssz.specs.Lemmas.Bytes use first-piece, limb, little-again, little-length, next-piece, nth-drop, one-more
+from Rattle.types.specs use Header, header_of, value
+from native.List use drop-append_of_le, drop-drop, get_elem?, length-append, length-drop, length-take, lengths, replicate, take-append_of_le, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists)
+
+pub payload-bytes_at-loop-index-preserved {𝓁} : payload-bytes_at-loop-index-preserved-goal {𝓁}
+payload-bytes_at-loop-index-preserved g known =
+    let i = known.loop-index.index in
+    let raw = known.args.raw.now in
+    let at = known.args.at in
+    let new = written_next known.loop-index.out i known.element-raw.value (grind) in
+    let old = take_next (drop at raw) i (nth-drop raw at i ∙ known.element-raw.is) in
+    grind (new, old)
+
+pub payload-bytes_at-returns {𝓁} : payload-bytes_at-returns-goal {𝓁}
+payload-bytes_at-returns g known =
+    let whole = take-length known.loop-index.out in
+    grind (whole)
+
+pub payload-u64_at-returns {𝓁} : payload-u64_at-returns-goal {𝓁}
+payload-u64_at-returns known =
+    let raw = known.args.raw.now in
+    let at = known.args.at in
+    let start : at + 0 ≡ at = omega in
+    let cut = one-more raw at 0 7 (ap (get_elem? raw) start ∙ known.element-raw.is)
+        (one-more raw at 1 6 known.element-raw-2.is
+        (one-more raw at 2 5 known.element-raw-3.is
+        (one-more raw at 3 4 known.element-raw-4.is
+        (one-more raw at 4 3 known.element-raw-5.is
+        (one-more raw at 5 2 known.element-raw-6.is
+        (one-more raw at 6 1 known.element-raw-7.is
+        (one-more raw at 7 0 known.element-raw-8.is refl))))))) in
+    grind (ap of_little_endian cut, ap (λ p. take 8 (drop p raw)) start)
+
+pub payload-impl-Payload-a-base_fee_per_gas-returns {𝓁} : payload-impl-Payload-a-base_fee_per_gas-returns-goal {𝓁}
+payload-impl-Payload-a-base_fee_per_gas-returns known =
+    let raw = known.args.self.now.raw.now in
+    let room : 508 ≤ length raw = grind in
+    let one = limb raw 440 24 (omega room) in
+    let two = limb raw 448 16 (omega room) in
+    let three = limb raw 456 8 (omega room) in
+    omega (one, two, three, known.u64_at.ensures.value, known.u64_at-2.ensures.value, known.u64_at-3.ensures.value, known.u64_at-4.ensures.value)
+
+abbrev as-ok : {T : Type 0} (E : Type 0) → T → Result T E
+as-ok _ x = Ok x
+
+made : {T E : Type 0} {x it : T} → as-ok E x ≡ as-ok E it → it ≡ x
+made is = grind only is
+
+no-limb : value (record { field-0 = replicate 4 0 }) ≡ 0
+unfolding native.List.replicate
+no-limb = refl
+
+no-nonce : replicate {A = ℕ} 8 0 ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+unfolding native.List.replicate
+no-nonce = refl
+
+pub payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound {𝓁} : payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound-goal {𝓁}
+payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound known it is = record {
+  parent_hash = grind;
+  ommers_hash = grind;
+  beneficiary = grind;
+  state_root = grind;
+  transactions_root = grind;
+  receipts_root = grind;
+  logs_bloom = grind;
+  difficulty = ap (λ h. (header_of h).difficulty) (made is) ∙ no-limb;
+  number = grind;
+  gas_limit = grind;
+  gas_used = grind;
+  timestamp = grind;
+  extra_data = grind;
+  mix_hash = grind;
+  nonce = ap (λ h. (header_of h).nonce) (made is) ∙ no-nonce;
+  base_fee = grind;
+  withdrawals_root = grind;
+  blob_gas_used = grind;
+  excess_blob_gas = grind;
+  beacon_root = grind;
+  requests_hash = grind;
+}
+
+onto : {A : Type 0} {mid piece new rest final : List A} → new ≡ mid ++ piece → final ≡ new ++ rest → final ≡ mid ++ (piece ++ rest)
+onto {mid = mid} {piece = piece} {rest = rest} is behind = behind ∙ ap (λ l. l ++ rest) is ∙ append_assoc mid piece rest
+
+wrote : {old given now new : List ℕ} → Appends Equal old given new → given ≡ now → new ≡ old ++ now
+wrote {old = old} is same = equal_appends is ∙ ap (λ l. old ++ l) same
+
+sized : (count n : ℕ) {piece : List ℕ} → piece ≡ little_endian count n → length piece ≡ count
+sized count n is = ap length is ∙ little-length count n
+
+read-back : (whole : List ℕ) (count n : ℕ) {piece rest : List ℕ} (at : ℕ) → n < 256 ^ count → drop at whole ≡ piece ++ rest → piece ≡ little_endian count n
+    → of_little_endian (take count (drop at whole)) ≡ n
+read-back whole count n at small here is = ap of_little_endian (first-piece whole at count here (sized count n is) ∙ is) ∙ little-again count n small
+
+front-read : (v : Version) (h : Header) (b6 b7 b8 b9 b10 b11 b12 b13 b14 b16 raw : List ℕ) (extra lists fee0 fee1 fee2 fee3 : ℕ) (hash : List ℕ)
+    → length h.parent_hash ≡ 32 → length h.beneficiary ≡ 20 → length h.state_root ≡ 32 → length h.receipts_root ≡ 32
+    → length h.logs_bloom ≡ 256 → length h.mix_hash ≡ 32 → length hash ≡ 32
+    → h.number < 2 ^ 64 → h.gas_limit < 2 ^ 64 → h.gas_used < 2 ^ 64 → h.timestamp < 2 ^ 64 → extra < 2 ^ 32 → lists < 2 ^ 32
+    → fee0 < 2 ^ 64 → fee1 < 2 ^ 64 → fee2 < 2 ^ 64 → fee3 < 2 ^ 64
+    → extra ≡ fixed_len v → lists ≡ fixed_len v + length h.extra_data
+    → b6 ≡ little_endian 8 h.number → b7 ≡ little_endian 8 h.gas_limit → b8 ≡ little_endian 8 h.gas_used → b9 ≡ little_endian 8 h.timestamp → b10 ≡ little_endian 4 extra → b11 ≡ little_endian 8 fee0 → b12 ≡ little_endian 8 fee1 → b13 ≡ little_endian 8 fee2 → b14 ≡ little_endian 8 fee3 → b16 ≡ little_endian 4 lists
+    → raw ≡ h.parent_hash ++ (h.beneficiary ++ (h.state_root ++ (h.receipts_root ++ (h.logs_bloom ++ (h.mix_hash ++ (b6 ++ (b7 ++ (b8 ++ (b9 ++ (b10 ++ (b11 ++ (b12 ++ (b13 ++ (b14 ++ (hash ++ (b16 ++ []))))))))))))))))
+    → (length raw ≡ 508) × Front v h (fee0 + 2 ^ 64 * (fee1 + 2 ^ 64 * (fee2 + 2 ^ 64 * fee3))) hash raw
+front-read v h b6 b7 b8 b9 b10 b11 b12 b13 b14 b16 raw extra lists fee0 fee1 fee2 fee3 hash l0 l1 l2 l3 l4 l5 l15 s6 s7 s8 s9 s10 s16 s11 s12 s13 s14 first behind e6 e7 e8 e9 e10 e11 e12 e13 e14 e16 is =
+    let p0 : drop 0 raw ≡ _ = is in
+    let p1 = next-piece raw 0 32 p0 l0 in
+    let p2 = next-piece raw 32 20 p1 l1 in
+    let p3 = next-piece raw 52 32 p2 l2 in
+    let p4 = next-piece raw 84 32 p3 l3 in
+    let p5 = next-piece raw 116 256 p4 l4 in
+    let p6 = next-piece raw 372 32 p5 l5 in
+    let p7 = next-piece raw 404 8 p6 (sized 8 h.number e6) in
+    let p8 = next-piece raw 412 8 p7 (sized 8 h.gas_limit e7) in
+    let p9 = next-piece raw 420 8 p8 (sized 8 h.gas_used e8) in
+    let p10 = next-piece raw 428 8 p9 (sized 8 h.timestamp e9) in
+    let p11 = next-piece raw 436 4 p10 (sized 4 extra e10) in
+    let p12 = next-piece raw 440 8 p11 (sized 8 fee0 e11) in
+    let p13 = next-piece raw 448 8 p12 (sized 8 fee1 e12) in
+    let p14 = next-piece raw 456 8 p13 (sized 8 fee2 e13) in
+    let p15 = next-piece raw 464 8 p14 (sized 8 fee3 e14) in
+    let p16 = next-piece raw 472 32 p15 l15 in
+    let room : length raw ≡ 508 = grind only (ap length is, lengths, l0, l1, l2, l3, l4, l5, l15,
+        sized 8 h.number e6, sized 8 h.gas_limit e7, sized 8 h.gas_used e8, sized 8 h.timestamp e9, sized 4 extra e10,
+        sized 8 fee0 e11, sized 8 fee1 e12, sized 8 fee2 e13, sized 8 fee3 e14, sized 4 lists e16) in
+    let f0 = read-back raw 8 fee0 440 s11 p11 e11 in
+    let f1 = read-back raw 8 fee1 448 s12 p12 e12 in
+    let f2 = read-back raw 8 fee2 456 s13 p13 e13 in
+    let f3 = read-back raw 8 fee3 464 s14 p14 e14 in
+    let fees : uint raw 440 32 ≡ fee0 + 2 ^ 64 * (fee1 + 2 ^ 64 * (fee2 + 2 ^ 64 * fee3)) = omega (limb raw 440 24 (omega room), limb raw 448 16 (omega room), limb raw 456 8 (omega room), f0, f1, f2, f3) in
+    (room, record {
+      parent_hash = first-piece raw 0 32 p0 l0;
+      beneficiary = first-piece raw 32 20 p1 l1;
+      state_root = first-piece raw 52 32 p2 l2;
+      receipts_root = first-piece raw 84 32 p3 l3;
+      logs_bloom = first-piece raw 116 256 p4 l4;
+      mix_hash = first-piece raw 372 32 p5 l5;
+      number = read-back raw 8 h.number 404 s6 p6 e6;
+      gas_limit = read-back raw 8 h.gas_limit 412 s7 p7 e7;
+      gas_used = read-back raw 8 h.gas_used 420 s8 p8 e8;
+      timestamp = read-back raw 8 h.timestamp 428 s9 p9 e9;
+      extra_data_at = read-back raw 4 extra 436 s10 p10 e10 ∙ first;
+      base_fee_per_gas = fees;
+      block_hash = first-piece raw 472 32 p15 l15;
+      transactions_at = read-back raw 4 lists 504 s16 p16 e16 ∙ behind;
+    })
+
+limbs : (list : List ℕ) {a b c d : ℕ} → length list ≡ 4 → get_elem? list 0 ≡ Some a → get_elem? list 1 ≡ Some b
+    → get_elem? list 2 ≡ Some c → get_elem? list 3 ≡ Some d
+    → a + 2 ^ 64 * (b + 2 ^ 64 * (c + 2 ^ 64 * d)) ≡ value (record { field-0 = list })
+limbs [] long _ _ _ _ = absurd (omega long)
+limbs (_ ∷ []) long _ _ _ _ = absurd (omega long)
+limbs (_ ∷ _ ∷ []) long _ _ _ _ = absurd (omega long)
+limbs (_ ∷ _ ∷ _ ∷ []) long _ _ _ _ = absurd (omega long)
+limbs (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) long _ _ _ _ = absurd (omega long)
+limbs (a ∷ b ∷ c ∷ d ∷ []) _ one two three four = grind only (one, two, three, four)
+
+pub payload-put_front-returns {𝓁} : payload-put_front-returns-goal {𝓁}
+payload-put_front-returns known =
+    let h = header_of known.args.header.now in
+    let r17 : List ℕ = [] in
+    let r16 : List ℕ = little_endian 4 (known.transactions_at.result % 2 ^ 32) ++ r17 in
+    let r15 : List ℕ = known.args.block_hash.now ++ r16 in
+    let r14 : List ℕ = little_endian 8 known.element-base_fee-field-0-4.value ++ r15 in
+    let r13 : List ℕ = little_endian 8 known.element-base_fee-field-0-3.value ++ r14 in
+    let r12 : List ℕ = little_endian 8 known.element-base_fee-field-0-2.value ++ r13 in
+    let r11 : List ℕ = little_endian 8 known.element-base_fee-field-0.value ++ r12 in
+    let r10 : List ℕ = little_endian 4 (known.fixed_len-extra_data_at.result % 2 ^ 32) ++ r11 in
+    let r9 : List ℕ = little_endian 8 h.timestamp ++ r10 in
+    let r8 : List ℕ = little_endian 8 h.gas_used ++ r9 in
+    let r7 : List ℕ = little_endian 8 h.gas_limit ++ r8 in
+    let r6 : List ℕ = little_endian 8 h.number ++ r7 in
+    let r5 : List ℕ = h.mix_hash ++ r6 in
+    let r4 : List ℕ = h.logs_bloom ++ r5 in
+    let r3 : List ℕ = h.receipts_root ++ r4 in
+    let r2 : List ℕ = h.state_root ++ r3 in
+    let r1 : List ℕ = h.beneficiary ++ r2 in
+    let r0 : List ℕ = h.parent_hash ++ r1 in
+    let t17 : known.args.out.new ≡ known.args.out.new ++ [] = sym (append-nil known.args.out.new) in
+    let s16 : known.args.out.new ≡ known.borrow-extend_from_slice-8.new ++ little_endian 4 (known.transactions_at.result % 2 ^ 32) = wrote {old = known.borrow-extend_from_slice-8.new} {given = known.as_slice-9.result.now} known.extend_from_slice-9.ensures.value (known.as_slice-9.ensures.value ∙ known.to_le_bytes-2.ensures.value) in
+    let t16 = onto {mid = known.borrow-extend_from_slice-8.new} {piece = little_endian 4 (known.transactions_at.result % 2 ^ 32)} {new = known.args.out.new} {rest = r17} {final = known.args.out.new} s16 t17 in
+    let s15 : known.borrow-extend_from_slice-8.new ≡ known.borrow-put_uint64-8.new ++ known.args.block_hash.now = wrote {old = known.borrow-put_uint64-8.new} {given = known.as_slice-8.result.now} known.extend_from_slice-8.ensures.value (known.as_slice-8.ensures.value) in
+    let t15 = onto {mid = known.borrow-put_uint64-8.new} {piece = known.args.block_hash.now} {new = known.borrow-extend_from_slice-8.new} {rest = r16} {final = known.args.out.new} s15 t16 in
+    let s14 : known.borrow-put_uint64-8.new ≡ known.borrow-put_uint64-7.new ++ little_endian 8 known.element-base_fee-field-0-4.value = known.put_uint64-8.ensures.value in
+    let t14 = onto {mid = known.borrow-put_uint64-7.new} {piece = little_endian 8 known.element-base_fee-field-0-4.value} {new = known.borrow-put_uint64-8.new} {rest = r15} {final = known.args.out.new} s14 t15 in
+    let s13 : known.borrow-put_uint64-7.new ≡ known.borrow-put_uint64-6.new ++ little_endian 8 known.element-base_fee-field-0-3.value = known.put_uint64-7.ensures.value in
+    let t13 = onto {mid = known.borrow-put_uint64-6.new} {piece = little_endian 8 known.element-base_fee-field-0-3.value} {new = known.borrow-put_uint64-7.new} {rest = r14} {final = known.args.out.new} s13 t14 in
+    let s12 : known.borrow-put_uint64-6.new ≡ known.borrow-put_uint64-5.new ++ little_endian 8 known.element-base_fee-field-0-2.value = known.put_uint64-6.ensures.value in
+    let t12 = onto {mid = known.borrow-put_uint64-5.new} {piece = little_endian 8 known.element-base_fee-field-0-2.value} {new = known.borrow-put_uint64-6.new} {rest = r13} {final = known.args.out.new} s12 t13 in
+    let s11 : known.borrow-put_uint64-5.new ≡ known.borrow-extend_from_slice-7.new ++ little_endian 8 known.element-base_fee-field-0.value = known.put_uint64-5.ensures.value in
+    let t11 = onto {mid = known.borrow-extend_from_slice-7.new} {piece = little_endian 8 known.element-base_fee-field-0.value} {new = known.borrow-put_uint64-5.new} {rest = r12} {final = known.args.out.new} s11 t12 in
+    let s10 : known.borrow-extend_from_slice-7.new ≡ known.borrow-put_uint64-4.new ++ little_endian 4 (known.fixed_len-extra_data_at.result % 2 ^ 32) = wrote {old = known.borrow-put_uint64-4.new} {given = known.as_slice-7.result.now} known.extend_from_slice-7.ensures.value (known.as_slice-7.ensures.value ∙ known.to_le_bytes.ensures.value) in
+    let t10 = onto {mid = known.borrow-put_uint64-4.new} {piece = little_endian 4 (known.fixed_len-extra_data_at.result % 2 ^ 32)} {new = known.borrow-extend_from_slice-7.new} {rest = r11} {final = known.args.out.new} s10 t11 in
+    let s9 : known.borrow-put_uint64-4.new ≡ known.borrow-put_uint64-3.new ++ little_endian 8 h.timestamp = known.put_uint64-4.ensures.value in
+    let t9 = onto {mid = known.borrow-put_uint64-3.new} {piece = little_endian 8 h.timestamp} {new = known.borrow-put_uint64-4.new} {rest = r10} {final = known.args.out.new} s9 t10 in
+    let s8 : known.borrow-put_uint64-3.new ≡ known.borrow-put_uint64-2.new ++ little_endian 8 h.gas_used = known.put_uint64-3.ensures.value in
+    let t8 = onto {mid = known.borrow-put_uint64-2.new} {piece = little_endian 8 h.gas_used} {new = known.borrow-put_uint64-3.new} {rest = r9} {final = known.args.out.new} s8 t9 in
+    let s7 : known.borrow-put_uint64-2.new ≡ known.borrow-put_uint64.new ++ little_endian 8 h.gas_limit = known.put_uint64-2.ensures.value in
+    let t7 = onto {mid = known.borrow-put_uint64.new} {piece = little_endian 8 h.gas_limit} {new = known.borrow-put_uint64-2.new} {rest = r8} {final = known.args.out.new} s7 t8 in
+    let s6 : known.borrow-put_uint64.new ≡ known.borrow-extend_from_slice-6.new ++ little_endian 8 h.number = known.put_uint64.ensures.value in
+    let t6 = onto {mid = known.borrow-extend_from_slice-6.new} {piece = little_endian 8 h.number} {new = known.borrow-put_uint64.new} {rest = r7} {final = known.args.out.new} s6 t7 in
+    let s5 : known.borrow-extend_from_slice-6.new ≡ known.borrow-extend_from_slice-5.new ++ h.mix_hash = wrote {old = known.borrow-extend_from_slice-5.new} {given = known.as_slice-6.result.now} known.extend_from_slice-6.ensures.value (known.as_slice-6.ensures.value) in
+    let t5 = onto {mid = known.borrow-extend_from_slice-5.new} {piece = h.mix_hash} {new = known.borrow-extend_from_slice-6.new} {rest = r6} {final = known.args.out.new} s5 t6 in
+    let s4 : known.borrow-extend_from_slice-5.new ≡ known.borrow-extend_from_slice-4.new ++ h.logs_bloom = wrote {old = known.borrow-extend_from_slice-4.new} {given = known.as_slice-5.result.now} known.extend_from_slice-5.ensures.value (known.as_slice-5.ensures.value) in
+    let t4 = onto {mid = known.borrow-extend_from_slice-4.new} {piece = h.logs_bloom} {new = known.borrow-extend_from_slice-5.new} {rest = r5} {final = known.args.out.new} s4 t5 in
+    let s3 : known.borrow-extend_from_slice-4.new ≡ known.borrow-extend_from_slice-3.new ++ h.receipts_root = wrote {old = known.borrow-extend_from_slice-3.new} {given = known.as_slice-4.result.now} known.extend_from_slice-4.ensures.value (known.as_slice-4.ensures.value) in
+    let t3 = onto {mid = known.borrow-extend_from_slice-3.new} {piece = h.receipts_root} {new = known.borrow-extend_from_slice-4.new} {rest = r4} {final = known.args.out.new} s3 t4 in
+    let s2 : known.borrow-extend_from_slice-3.new ≡ known.borrow-extend_from_slice-2.new ++ h.state_root = wrote {old = known.borrow-extend_from_slice-2.new} {given = known.as_slice-3.result.now} known.extend_from_slice-3.ensures.value (known.as_slice-3.ensures.value) in
+    let t2 = onto {mid = known.borrow-extend_from_slice-2.new} {piece = h.state_root} {new = known.borrow-extend_from_slice-3.new} {rest = r3} {final = known.args.out.new} s2 t3 in
+    let s1 : known.borrow-extend_from_slice-2.new ≡ known.borrow-extend_from_slice.new ++ h.beneficiary = wrote {old = known.borrow-extend_from_slice.new} {given = known.as_slice-2.result.now} known.extend_from_slice-2.ensures.value (known.as_slice-2.ensures.value) in
+    let t1 = onto {mid = known.borrow-extend_from_slice.new} {piece = h.beneficiary} {new = known.borrow-extend_from_slice-2.new} {rest = r2} {final = known.args.out.new} s1 t2 in
+    let s0 : known.borrow-extend_from_slice.new ≡ known.args.out.old ++ h.parent_hash = wrote {old = known.args.out.old} {given = known.as_slice.result.now} known.extend_from_slice.ensures.value (known.as_slice.ensures.value) in
+    let t0 = onto {mid = known.args.out.old} {piece = h.parent_hash} {new = known.borrow-extend_from_slice.new} {rest = r1} {final = known.args.out.new} s0 t1 in
+    let read = front-read known.args.version h (little_endian 8 h.number) (little_endian 8 h.gas_limit) (little_endian 8 h.gas_used) (little_endian 8 h.timestamp) (little_endian 4 (known.fixed_len-extra_data_at.result % 2 ^ 32)) (little_endian 8 known.element-base_fee-field-0.value) (little_endian 8 known.element-base_fee-field-0-2.value) (little_endian 8 known.element-base_fee-field-0-3.value) (little_endian 8 known.element-base_fee-field-0-4.value) (little_endian 4 (known.transactions_at.result % 2 ^ 32)) r0
+        (known.fixed_len-extra_data_at.result % 2 ^ 32) (known.transactions_at.result % 2 ^ 32) known.element-base_fee-field-0.value known.element-base_fee-field-0-2.value known.element-base_fee-field-0-3.value known.element-base_fee-field-0-4.value
+        known.args.block_hash.now grind grind grind grind grind grind grind grind grind grind grind grind grind
+        grind grind grind grind grind grind refl refl refl refl refl refl refl refl refl refl refl in
+    (r0, t0, read.0, subst (λ n. Front known.args.version h n known.args.block_hash.now r0)
+        (limbs known.args.base_fee.field-0 grind known.element-base_fee-field-0.is known.element-base_fee-field-0-2.is
+            known.element-base_fee-field-0-3.is known.element-base_fee-field-0-4.is) read.1)
+
+abbrev Offset : Version → List ℕ → Type 0
+Offset v x = length x ≡ cond (has_withdrawals v) 4 0
+
+record Blob (v : Version) (h : Header) (y : List ℕ) : Type 0 where
+  size : length y ≡ cond (has_blob_gas v) 16 0
+  used : has_blob_gas v ≡ true → Some (uint y 0 8) ≡ h.blob_gas_used
+  excess : has_blob_gas v ≡ true → Some (uint y 8 8) ≡ h.excess_blob_gas
+
+record Root (v : Version) (h : Header) (z : List ℕ) : Type 0 where
+  size : length z ≡ cond (has_withdrawals_root v) 32 0
+  root : has_withdrawals_root v ≡ true → Some z ≡ h.withdrawals_root
+
+two-words : (a b : ℕ) (y left right : List ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → left ≡ little_endian 8 a → right ≡ little_endian 8 b
+    → y ≡ left ++ right → (length y ≡ 16) × (uint y 0 8 ≡ a) × (uint y 8 8 ≡ b)
+two-words a b y left right small-a small-b one two is =
+    let behind = next-piece y 0 8 is (sized 8 a one) in
+    let last : drop 8 y ≡ right ++ [] = behind ∙ sym (append-nil right) in
+    (grind only (ap length is, length-append left right, sized 8 a one, sized 8 b two),
+     read-back y 8 a 0 small-a is one, read-back y 8 b 8 small-b last two)
+
+shift : (x rest : List ℕ) (k p n : ℕ) → length x ≡ k → field (x ++ rest) (k + p) n ≡ field rest p n
+shift x rest k p n long =
+    let start : k ≡ 0 + k = omega in
+    ap (take n) (sym (drop-drop p k (x ++ rest)) ∙ ap (λ j. drop p (drop j (x ++ rest))) start ∙ ap (drop p) (next-piece (x ++ rest) 0 k refl long))
+
+ahead : (x rest : List ℕ) (p n : ℕ) → p + n ≤ length x → field (x ++ rest) p n ≡ field x p n
+ahead x rest p n inside =
+    ap (take n) (drop-append_of_le p x rest (omega inside)) ∙ take-append_of_le n (drop p x) rest (omega (length-drop p x, inside))
+
+sizes : (v : Version) (x y z : ℕ) → x ≡ cond (has_withdrawals v) 4 0 → y ≡ cond (has_blob_gas v) 16 0
+    → z ≡ cond (has_withdrawals_root v) 32 0 → 508 + (x + (y + z)) ≡ fixed_len v
+sizes V1 _ _ _ a b c = omega (a, b, c)
+sizes V2 _ _ _ a b c = omega (a, b, c)
+sizes V3 _ _ _ a b c = omega (a, b, c)
+sizes V4 _ _ _ a b c = omega (a, b, c)
+
+blob-late : (v : Version) → has_blob_gas v ≡ true → has_withdrawals v ≡ true
+blob-late V1 on = absurd (grind only on)
+blob-late V2 on = refl
+blob-late V3 on = refl
+blob-late V4 on = refl
+
+root-late : (v : Version) → has_withdrawals_root v ≡ true → has_blob_gas v ≡ true
+root-late V1 on = absurd (grind only on)
+root-late V2 on = absurd (grind only on)
+root-late V3 on = refl
+root-late V4 on = refl
+
+gathered : (v : Version) (h : Header) (x y z : List ℕ) → Offset v x → Blob v h y → Root v h z → Behind v h (x ++ (y ++ z))
+gathered v h x y z offset blob root =
+    let four = λ (on : has_blob_gas v ≡ true). offset ∙ ap (λ b. cond b 4 0) (blob-late v on) in
+    let many = λ (on : has_blob_gas v ≡ true). blob.size ∙ ap (λ b. cond b 16 0) on in
+    let few = λ (on : has_withdrawals_root v ≡ true). root.size ∙ ap (λ b. cond b 32 0) on in
+    record {
+      whole = grind only (sizes v (length x) (length y) (length z) offset blob.size root.size, length-append x (y ++ z), length-append y z);
+      blob_gas_used = λ on. ap (λ l. Some (of_little_endian l))
+          (shift x (y ++ z) 4 0 8 (four on) ∙ ahead y z 0 8 (omega (many on))) ∙ blob.used on;
+      excess_blob_gas = λ on. ap (λ l. Some (of_little_endian l))
+          (shift x (y ++ z) 4 8 8 (four on) ∙ ahead y z 8 8 (omega (many on))) ∙ blob.excess on;
+      withdrawals_root = λ on. ap Some
+          (shift x (y ++ z) 4 16 32 (four (root-late v on)) ∙ shift y z 16 0 32 (many (root-late v on))
+            ∙ ap (λ n. take n z) (sym (few on)) ∙ take-length z) ∙ root.root on;
+    }
+
+joined : (v : Version) (h : Header) (fee : ℕ) (hash a b : List ℕ) → length a ≡ 508 → Front v h fee hash a → Behind v h b
+    → Written v h fee hash (a ++ b)
+joined v h fee hash a b long front behind = record {
+  whole = grind only (length-append a b, long, behind.whole);
+  front = record {
+    parent_hash = ahead a b 0 32 (omega long) ∙ front.parent_hash;
+    beneficiary = ahead a b 32 20 (omega long) ∙ front.beneficiary;
+    state_root = ahead a b 52 32 (omega long) ∙ front.state_root;
+    receipts_root = ahead a b 84 32 (omega long) ∙ front.receipts_root;
+    logs_bloom = ahead a b 116 256 (omega long) ∙ front.logs_bloom;
+    mix_hash = ahead a b 372 32 (omega long) ∙ front.mix_hash;
+    number = ap of_little_endian (ahead a b 404 8 (omega long)) ∙ front.number;
+    gas_limit = ap of_little_endian (ahead a b 412 8 (omega long)) ∙ front.gas_limit;
+    gas_used = ap of_little_endian (ahead a b 420 8 (omega long)) ∙ front.gas_used;
+    timestamp = ap of_little_endian (ahead a b 428 8 (omega long)) ∙ front.timestamp;
+    extra_data_at = ap of_little_endian (ahead a b 436 4 (omega long)) ∙ front.extra_data_at;
+    base_fee_per_gas = ap of_little_endian (ahead a b 440 32 (omega long)) ∙ front.base_fee_per_gas;
+    block_hash = ahead a b 472 32 (omega long) ∙ front.block_hash;
+    transactions_at = ap of_little_endian (ahead a b 504 4 (omega long)) ∙ front.transactions_at;
+  };
+  blob_gas_used = λ on. ap (λ l. Some (of_little_endian l)) (shift a b 508 4 8 long) ∙ behind.blob_gas_used on;
+  excess_blob_gas = λ on. ap (λ l. Some (of_little_endian l)) (shift a b 508 12 8 long) ∙ behind.excess_blob_gas on;
+  withdrawals_root = λ on. ap Some (shift a b 508 20 32 long) ∙ behind.withdrawals_root on;
+}
+
+pub payload-put_fixed_part-returns {𝓁} : payload-put_fixed_part-returns-goal {𝓁}
+payload-put_fixed_part-returns known good =
+    let (a, one, long, front) = known.put_front.ensures.value in
+    let (b, two, behind) = known.put_behind.ensures.value good in
+    (a ++ b, two ∙ ap (λ l. l ++ b) one ∙ append_assoc known.args.out.old a b,
+     joined known.args.version (header_of known.args.header.now) (value known.args.base_fee) known.args.block_hash.now a b long front behind)
+
+pub payload-put_behind-returns {𝓁} : payload-put_behind-returns-goal {𝓁}
+payload-put_behind-returns known _ =
+    let v = known.args.version in
+    let h = header_of known.args.header.now in
+    let old = known.args.out.old in
+    let o1 = known.if-has_withdrawals.out in
+    let o2 = known.if-has_blob_gas.out in
+    let new = known.args.out.new in
+    let offset : (x : List ℕ) × (o1 ≡ old ++ x) × Offset v x = elim known.if-has_withdrawals.branch [
+        inl way ↦ ([ 0, 0, 0, 0 ], way.out-is ∙ wrote way.extend_from_slice.ensures.value way.as_slice.ensures.value,
+            sym (ap (λ b. cond b 4 0) (sym known.has_withdrawals.ensures.value ∙ way.if-has_withdrawals.is)))
+      | inr way ↦ ([], way.out-is ∙ sym (append-nil old),
+            sym (ap (λ b. cond b 4 0) (sym known.has_withdrawals.ensures.value ∙ way.if-has_withdrawals.is)))
+      ] in
+    let blob : (y : List ℕ) × (o2 ≡ o1 ++ y) × Blob v h y = elim known.if-has_blob_gas.branch [
+        inl way ↦
+          let used = way.in-Some.field-0 in
+          let excess = way.in-Some-2.field-0 in
+          let on = sym known.has_blob_gas.ensures.value ∙ way.if-has_blob_gas.is in
+          let words = two-words used excess (little_endian 8 used ++ little_endian 8 excess) (little_endian 8 used) (little_endian 8 excess)
+                way.ranges-used.used way.ranges-excess.excess refl refl refl in
+          (little_endian 8 used ++ little_endian 8 excess,
+           way.out-is ∙ way.put_uint64-in-Some.ensures.value ∙ ap (λ l. l ++ little_endian 8 excess) way.put_uint64.ensures.value
+             ∙ append_assoc o1 (little_endian 8 used) (little_endian 8 excess),
+           record {
+             size = words.0 ∙ sym (ap (λ b. cond b 16 0) on);
+             used = λ _. ap Some words.1 ∙ sym way.in-Some.is;
+             excess = λ _. ap Some words.2 ∙ sym way.in-Some-2.is;
+           })
+      | inr way ↦
+          let off = sym known.has_blob_gas.ensures.value ∙ way.if-has_blob_gas.is in
+          ([], way.out-is ∙ sym (append-nil o1), record {
+            size = sym (ap (λ b. cond b 16 0) off);
+            used = λ on. absurd (grind only (on, off));
+            excess = λ on. absurd (grind only (on, off));
+          })
+      ] in
+    let root : (z : List ℕ) × (new ≡ o2 ++ z) × Root v h z = elim known.if-has_withdrawals_root.branch [
+        inl way ↦
+          let on = sym known.has_withdrawals_root.ensures.value ∙ way.if-has_withdrawals_root.is in
+          (way.in-Some-withdrawals_root.field-0, wrote way.extend_from_slice-in-Some.ensures.value way.as_slice-in-Some.ensures.value, record {
+            size = way.ranges-header-withdrawals_root-field-0.root-length ∙ sym (ap (λ b. cond b 32 0) on);
+            root = λ _. sym way.in-Some-withdrawals_root.is;
+          })
+      | inr way ↦
+          let off = sym known.has_withdrawals_root.ensures.value ∙ way.if-has_withdrawals_root.is in
+          ([], way.end-out ∙ sym (append-nil o2), record {
+            size = sym (ap (λ b. cond b 32 0) off);
+            root = λ on. absurd (grind only (on, off));
+          })
+      ] in
+    let (x, first, offset) = offset in
+    let (y, second, blob) = blob in
+    let (z, third, root) = root in
+    (x ++ (y ++ z), onto {mid = old} {piece = x} {rest = y ++ z} first (onto {mid = o1} {piece = y} {rest = z} second third), gathered v h x y z offset blob root)
+
+kept : {X : Type 0} (outcome : Result X SszError) {e : Error} → carried outcome ≡ Err e → (it : SszError) × (outcome ≡ Err it)
+kept (Ok _) is = absurd (grind only is)
+kept (Err it) _ = (it, refl)
+
+pub payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete {𝓁} : payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete-goal {𝓁}
+payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete known many few e shaped _ =
+    let raw = known.args.raw.now in
+    let same : known.of.result.now ≡ between raw (offset_at raw 504) (withdrawals_at known.args.version raw) = grind in
+    let (it, is) = kept known.decode.result (sym known.ssz_error-transactions.ensures.value ∙ known.in_err-transactions.is) in
+    absurd (known.decode.ensures.complete many it (subst (λ l. Table l many) (sym same) shaped.transactions) shaped.transactions_few is)
+
+pub payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete {𝓁} : payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete-goal {𝓁}
+payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete known many few e shaped _ =
+    let raw = known.args.raw.now in
+    let span = known.if-has_withdrawals.withdrawals_span in
+    let place : (span.offset ≡ withdrawals_at known.args.version raw) × (span.offset + span.len ≡ length raw) = grind in
+    let bytes : known.len-2.result ≡ length (drop span.offset (take (span.offset + span.len) raw))
+          = known.len-2.ensures.value ∙ ap length known.of-withdrawals.ensures.value in
+    let same : withdrawals_at known.args.version raw + known.len-2.result ≡ length raw
+          = omega (place, bytes, length-drop span.offset (take (span.offset + span.len) raw), length-take (span.offset + span.len) raw, known.of-withdrawals.ensures.inside) in
+    let (it, is) = kept known.fixed_item_count.result (sym known.ssz_error.ensures.value ∙ known.in_err-ssz_error.is) in
+    absurd (known.fixed_item_count.ensures.complete few it (omega) (omega (same, shaped.withdrawals)) shaped.withdrawals_few is)

@@ -1,3 +1,7 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+
 pub const OFFSET_BYTES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,16 +24,28 @@ pub struct Span {
 }
 
 impl Span {
-    pub fn end(&self) -> usize {
+    pub fn end(&self) -> usize
+        ensures { result ≡ self.now.offset + self.now.len }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.now.offset + self.now.len }
+    {
         self.offset + self.len
     }
 
-    pub fn of<'a>(&self, input: &'a [u8]) -> &'a [u8] {
+    pub fn of<'a>(&self, input: &'a [u8]) -> &'a [u8]
+        ensures { result.now ≡ specs.part input.now self.now }
+        ensures inside { self.now.offset + self.now.len ≤ length input.now }
+        total_if { ⊤ }
+        panics_only_if { length input.now < self.now.offset + self.now.len }
+    {
         &input[self.offset..self.offset + self.len]
     }
 }
 
-fn in_bounds(input: &[u8], at: usize, len: usize) -> bool {
+#[total]
+fn in_bounds(input: &[u8], at: usize, len: usize) -> bool
+    ensures { result ≡ leb (at + len) (length input.now) }
+{
     at <= input.len() && len <= input.len() - at
 }
 
@@ -40,7 +56,11 @@ pub fn slice<'a>(input: &'a [u8], at: usize, len: usize) -> Result<&'a [u8], Err
     Ok(&input[at..at + len])
 }
 
-pub fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error> {
+#[total]
+pub fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error>
+    ensures sound { (it : _) → result ≡ Ok it → (at + N ≤ length input.now) × (it ≡ take N (drop at input.now)) }
+    ensures complete { (e : _) → result ≡ Err e → length input.now < at + N }
+{
     if !in_bounds(input, at, N) {
         return Err(Error::Truncated);
     }
@@ -53,12 +73,20 @@ pub fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error> 
     Ok(out)
 }
 
-pub fn uint64(input: &[u8], at: usize) -> Result<u64, Error> {
+#[total]
+pub fn uint64(input: &[u8], at: usize) -> Result<u64, Error>
+    ensures sound { (it : _) → result ≡ Ok it → (at + 8 ≤ length input.now) × (it ≡ of_little_endian (take 8 (drop at input.now))) }
+    ensures complete { (e : _) → result ≡ Err e → length input.now < at + 8 }
+{
     let bytes: [u8; 8] = fixed(input, at)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
-pub fn offset(input: &[u8], at: usize) -> Result<usize, Error> {
+#[total]
+pub fn offset(input: &[u8], at: usize) -> Result<usize, Error>
+    ensures sound { (it : _) → result ≡ Ok it → (at + 4 ≤ length input.now) × (it ≡ specs.offset_at input.now at) }
+    ensures complete { (e : _) → result ≡ Err e → length input.now < at + 4 }
+{
     let bytes: [u8; 4] = fixed(input, at)?;
     Ok(u32::from_le_bytes(bytes) as usize)
 }
@@ -76,11 +104,15 @@ pub fn uint256_be(input: &[u8], at: usize) -> Result<[u8; 32], Error> {
     Ok(out)
 }
 
+#[total]
 pub fn variable_parts<const N: usize>(
     input_len: usize,
     fixed_len: usize,
     offsets: &[usize; N],
-) -> Result<[Span; N], Error> {
+) -> Result<[Span; N], Error>
+    ensures sound { (it : _) → 0 < N → result ≡ Ok it → specs.Cut input_len fixed_len offsets.now it }
+    ensures complete { (e : _) → 0 < N → specs.Ordered input_len fixed_len offsets.now → result ≢ Err e }
+{
     let mut parts = [Span { offset: fixed_len, len: 0 }; N];
     if N == 0 {
         if input_len != fixed_len {
@@ -91,34 +123,33 @@ pub fn variable_parts<const N: usize>(
     if input_len < fixed_len {
         return Err(Error::Truncated);
     }
+    if offsets[0] != fixed_len {
+        return Err(if offsets[0] < fixed_len { Error::OffsetIntoFixedPart } else { Error::OffsetSkipsBytes });
+    }
     let mut index: usize = 0;
-    let mut previous = fixed_len;
     while index < N {
         let start = offsets[index];
-        if start < fixed_len {
+        let end = if index + 1 < N { offsets[index + 1] } else { input_len };
+        if end < fixed_len {
             return Err(Error::OffsetIntoFixedPart);
         }
-        if index == 0 && start != fixed_len {
-            return Err(Error::OffsetSkipsBytes);
-        }
-        if start > input_len {
+        if end > input_len {
             return Err(Error::OffsetOutOfBounds);
         }
-        if start < previous {
+        if end < start {
             return Err(Error::OffsetsDecreasing);
         }
-        if index > 0 {
-            parts[index - 1].len = start - previous;
-        }
-        parts[index].offset = start;
-        previous = start;
+        parts[index] = Span { offset: start, len: end - start };
         index += 1;
     }
-    parts[N - 1].len = input_len - previous;
     Ok(parts)
 }
 
-pub fn fixed_item_count(byte_len: usize, item_len: usize, max_items: usize) -> Result<usize, Error> {
+#[total]
+pub fn fixed_item_count(byte_len: usize, item_len: usize, max_items: usize) -> Result<usize, Error>
+    ensures sound { (it : _) → result ≡ Ok it → (it * item_len ≡ byte_len) × (it ≤ max_items) × (0 < item_len) }
+    ensures complete { (count : ℕ) (e : _) → 0 < item_len → count * item_len ≡ byte_len → count ≤ max_items → result ≢ Err e }
+{
     if item_len == 0 || byte_len % item_len != 0 {
         return Err(Error::LengthNotMultipleOfItem);
     }
@@ -133,14 +164,22 @@ pub fn fixed_item_count(byte_len: usize, item_len: usize, max_items: usize) -> R
 pub struct VariableList<'a> {
     input: &'a [u8],
     count: usize,
+    ghost table: { specs.Table input.now count },
 }
 
-fn offset_unchecked(input: &[u8], at: usize) -> usize {
+#[total]
+fn offset_unchecked(input: &[u8], at: usize) -> usize
+    requires { at + 4 ≤ length input.now }
+    ensures { result ≡ specs.offset_at input.now at }
+{
     u32::from_le_bytes([input[at], input[at + 1], input[at + 2], input[at + 3]]) as usize
 }
 
 impl<'a> VariableList<'a> {
-    pub fn decode(input: &'a [u8], max_items: usize) -> Result<VariableList<'a>, Error> {
+    pub fn decode(input: &'a [u8], max_items: usize) -> Result<VariableList<'a>, Error>
+        ensures sound { (it : _) → result ≡ Ok it → (it.input ≡ input) × (it.count ≤ max_items) }
+        ensures complete { (count : ℕ) (e : _) → specs.Table input.now count → count ≤ max_items → result ≢ Err e }
+    {
         if input.is_empty() {
             return Ok(VariableList { input, count: 0 });
         }
@@ -174,19 +213,32 @@ impl<'a> VariableList<'a> {
         Ok(VariableList { input, count })
     }
 
-    pub fn len(&self) -> usize {
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
         self.count
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.count 0 }
+    {
         self.count == 0
     }
 
-    pub fn bytes(&self) -> &'a [u8] {
+    #[total]
+    pub fn bytes(&self) -> &'a [u8]
+        ensures { result ≡ self.now.input }
+    {
         self.input
     }
 
-    pub fn span(&self, index: usize) -> Option<Span> {
+    #[total]
+    pub fn span(&self, index: usize) -> Option<Span>
+        ensures none { result ≡ None ↔ self.now.count ≤ index }
+        ensures some { (it : _) → result ≡ Some it → (it.offset ≡ specs.offset_at self.now.input.now (4 * index)) × (it.offset + it.len ≡ specs.end_of self.now.input.now self.now.count index) × (it.offset + it.len ≤ length self.now.input.now) }
+    {
         if index >= self.count {
             return None;
         }
@@ -199,7 +251,11 @@ impl<'a> VariableList<'a> {
         Some(Span { offset: start, len: end - start })
     }
 
-    pub fn get(&self, index: usize) -> Option<&'a [u8]> {
+    #[total]
+    pub fn get(&self, index: usize) -> Option<&'a [u8]>
+        ensures none { result ≡ None ↔ self.now.count ≤ index }
+        ensures some { (it : _) → result ≡ Some it → it.now ≡ specs.item self.now.input.now self.now.count index }
+    {
         match self.span(index) {
             Some(span) => Some(&self.input[span.offset..span.offset + span.len]),
             None => None,

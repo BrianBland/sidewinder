@@ -1,11 +1,20 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
 use crate::decode::Error;
 use crate::decode::OFFSET_BYTES;
 
-pub fn put_uint64(out: &mut Vec<u8>, value: u64) {
+pub fn put_uint64(out: &mut Vec<u8>, value: u64)
+    ensures { out.new ≡ out.old ++ little_endian 8 value }
+{
     out.extend_from_slice(value.to_le_bytes().as_slice());
 }
 
-pub fn put_offset(out: &mut Vec<u8>, value: usize) -> Result<(), Error> {
+pub fn put_offset(out: &mut Vec<u8>, value: usize) -> Result<(), Error>
+    ensures sound { result ≡ Ok tt → (value < 2 ^ 32) × (out.new ≡ out.old ++ little_endian 4 value) }
+    ensures complete { (e : _) → result ≡ Err e → 2 ^ 32 ≤ value }
+{
     if value > 0xffff_ffff {
         return Err(Error::TooLong);
     }

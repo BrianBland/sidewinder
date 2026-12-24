@@ -1,3 +1,6 @@
+#![dialect(Rust)]
+
+
 use crate::error::Error;
 use types::Header;
 use types::U256;
@@ -47,7 +50,10 @@ pub enum Version {
 }
 
 impl Version {
-    pub fn fixed_len(self) -> usize {
+    #[total]
+    pub fn fixed_len(self) -> usize
+        ensures { result ≡ specs.fixed_len self }
+    {
         match self {
             Version::V1 => 508,
             Version::V2 => 512,
@@ -56,14 +62,20 @@ impl Version {
         }
     }
 
-    pub fn has_withdrawals(self) -> bool {
+    #[total]
+    pub fn has_withdrawals(self) -> bool
+        ensures { result ≡ specs.has_withdrawals self }
+    {
         match self {
             Version::V1 => false,
             _ => true,
         }
     }
 
-    pub fn has_blob_gas(self) -> bool {
+    #[total]
+    pub fn has_blob_gas(self) -> bool
+        ensures { result ≡ specs.has_blob_gas self }
+    {
         match self {
             Version::V3 => true,
             Version::V4 => true,
@@ -71,25 +83,37 @@ impl Version {
         }
     }
 
-    pub fn has_withdrawals_root(self) -> bool {
+    #[total]
+    pub fn has_withdrawals_root(self) -> bool
+        ensures { result ≡ specs.has_withdrawals_root self }
+    {
         match self {
             Version::V4 => true,
             _ => false,
         }
     }
 
-    pub fn has_parent_beacon_block_root(self) -> bool {
+    #[total]
+    pub fn has_parent_beacon_block_root(self) -> bool
+        ensures { result ≡ specs.has_blob_gas self }
+    {
         self.has_blob_gas()
     }
 
-    pub fn has_requests_hash(self) -> bool {
+    #[total]
+    pub fn has_requests_hash(self) -> bool
+        ensures { result ≡ specs.has_withdrawals_root self }
+    {
         match self {
             Version::V4 => true,
             _ => false,
         }
     }
 
-    pub fn topic_index(self) -> u8 {
+    #[total]
+    pub fn topic_index(self) -> u8
+        ensures { result ≡ specs.topic self }
+    {
         match self {
             Version::V1 => 0,
             Version::V2 => 1,
@@ -98,7 +122,11 @@ impl Version {
         }
     }
 
-    pub fn from_topic_index(index: u8) -> Option<Version> {
+    #[total]
+    pub fn from_topic_index(index: u8) -> Option<Version>
+        ensures sound { (it : _) → result ≡ Some it → specs.topic it ≡ index }
+        ensures complete { result ≡ None → 4 ≤ index }
+    {
         match index {
             0 => Some(Version::V1),
             1 => Some(Version::V2),
@@ -137,26 +165,38 @@ pub struct Payload<'a> {
     extra_data: &'a [u8],
     transactions: ssz::VariableList<'a>,
     withdrawals: &'a [u8],
+    ghost room: { specs.fixed_len version ≤ length raw.now },
 }
 
-fn ssz_error<T>(result: Result<T, ssz::Error>) -> Result<T, Error> {
-    match result {
+#[total]
+fn ssz_error<T>(outcome: Result<T, ssz::Error>) -> Result<T, Error>
+    ensures { result ≡ specs.carried outcome }
+{
+    match outcome {
         Ok(value) => Ok(value),
         Err(error) => Err(Error::Ssz(error)),
     }
 }
 
-fn word_at(raw: &[u8], at: usize) -> [u8; 32] {
-    let mut out = [0u8; 32];
+#[total]
+fn bytes_at<const N: usize>(raw: &[u8], at: usize) -> [u8; N]
+    requires { at + N ≤ length raw.now }
+    ensures { result ≡ specs.field raw.now at N }
+{
+    let mut out = [0u8; N];
     let mut index: usize = 0;
-    while index < 32 {
+    while index < N {
         out[index] = raw[at + index];
         index += 1;
     }
     out
 }
 
-fn u64_at(raw: &[u8], at: usize) -> u64 {
+#[total]
+fn u64_at(raw: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length raw.now }
+    ensures { result ≡ specs.uint raw.now at 8 }
+{
     u64::from_le_bytes([
         raw[at],
         raw[at + 1],
@@ -169,7 +209,11 @@ fn u64_at(raw: &[u8], at: usize) -> u64 {
     ])
 }
 
-fn u64_of_word(word: U256) -> Option<u64> {
+#[total]
+fn u64_of_word(word: U256) -> Option<u64>
+    ensures sound { (it : _) → result ≡ Some it → it ≡ specs.value word }
+    ensures complete { result ≡ None → 2 ^ 64 ≤ specs.value word }
+{
     if word.0[1] != 0 || word.0[2] != 0 || word.0[3] != 0 {
         return None;
     }
@@ -177,11 +221,17 @@ fn u64_of_word(word: U256) -> Option<u64> {
 }
 
 impl<'a> Payload<'a> {
-    pub fn decode(version: Version, raw: &'a [u8]) -> Result<Payload<'a>, Error> {
+    pub fn decode(version: Version, raw: &'a [u8]) -> Result<Payload<'a>, Error>
+        ensures sound { (it : _) → result ≡ Ok it → specs.Laid version raw.now specs.BASE it }
+        ensures complete { (many few : ℕ) (e : _) → specs.Shaped version raw.now specs.BASE many few → result ≢ Err e }
+    {
         Payload::decode_with_limits(version, raw, &BASE_LIMITS)
     }
 
-    pub fn decode_with_limits(version: Version, raw: &'a [u8], limits: &Limits) -> Result<Payload<'a>, Error> {
+    pub fn decode_with_limits(version: Version, raw: &'a [u8], limits: &Limits) -> Result<Payload<'a>, Error>
+        ensures sound { (it : _) → result ≡ Ok it → specs.Laid version raw.now limits.now it }
+        ensures complete { (many few : ℕ) (e : _) → specs.Shaped version raw.now limits.now many few → result ≢ Err e }
+    {
         let fixed_len = version.fixed_len();
         if raw.len() < fixed_len {
             return Err(Error::Ssz(ssz::Error::Truncated));
@@ -221,87 +271,135 @@ impl<'a> Payload<'a> {
         })
     }
 
-    pub fn version(&self) -> Version {
+    #[total]
+    pub fn version(&self) -> Version
+        ensures { result ≡ self.now.version }
+    {
         self.version
     }
 
-    pub fn raw(&self) -> &'a [u8] {
+    #[total]
+    pub fn raw(&self) -> &'a [u8]
+        ensures { result ≡ self.now.raw }
+    {
         self.raw
     }
 
-    pub fn parent_hash(&self) -> [u8; 32] {
-        word_at(self.raw, PARENT_HASH_AT)
+    #[total]
+    pub fn parent_hash(&self) -> [u8; 32]
+        ensures { result ≡ specs.field self.now.raw.now 0 32 }
+    {
+        bytes_at(self.raw, PARENT_HASH_AT)
     }
 
-    pub fn fee_recipient(&self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        let mut index: usize = 0;
-        while index < 20 {
-            out[index] = self.raw[FEE_RECIPIENT_AT + index];
-            index += 1;
-        }
-        out
+    #[total]
+    pub fn fee_recipient(&self) -> [u8; 20]
+        ensures { result ≡ specs.field self.now.raw.now 32 20 }
+    {
+        bytes_at(self.raw, FEE_RECIPIENT_AT)
     }
 
-    pub fn state_root(&self) -> [u8; 32] {
-        word_at(self.raw, STATE_ROOT_AT)
+    #[total]
+    pub fn state_root(&self) -> [u8; 32]
+        ensures { result ≡ specs.field self.now.raw.now 52 32 }
+    {
+        bytes_at(self.raw, STATE_ROOT_AT)
     }
 
-    pub fn receipts_root(&self) -> [u8; 32] {
-        word_at(self.raw, RECEIPTS_ROOT_AT)
+    #[total]
+    pub fn receipts_root(&self) -> [u8; 32]
+        ensures { result ≡ specs.field self.now.raw.now 84 32 }
+    {
+        bytes_at(self.raw, RECEIPTS_ROOT_AT)
     }
 
-    pub fn logs_bloom(&self) -> &'a [u8] {
+    #[total]
+    pub fn logs_bloom(&self) -> &'a [u8]
+        ensures { result.now ≡ specs.field self.now.raw.now 116 256 }
+    {
         &self.raw[LOGS_BLOOM_AT..LOGS_BLOOM_AT + 256]
     }
 
-    pub fn prev_randao(&self) -> [u8; 32] {
-        word_at(self.raw, PREV_RANDAO_AT)
+    #[total]
+    pub fn prev_randao(&self) -> [u8; 32]
+        ensures { result ≡ specs.field self.now.raw.now 372 32 }
+    {
+        bytes_at(self.raw, PREV_RANDAO_AT)
     }
 
-    pub fn block_number(&self) -> u64 {
+    #[total]
+    pub fn block_number(&self) -> u64
+        ensures { result ≡ specs.uint self.now.raw.now 404 8 }
+    {
         u64_at(self.raw, BLOCK_NUMBER_AT)
     }
 
-    pub fn gas_limit(&self) -> u64 {
+    #[total]
+    pub fn gas_limit(&self) -> u64
+        ensures { result ≡ specs.uint self.now.raw.now 412 8 }
+    {
         u64_at(self.raw, GAS_LIMIT_AT)
     }
 
-    pub fn gas_used(&self) -> u64 {
+    #[total]
+    pub fn gas_used(&self) -> u64
+        ensures { result ≡ specs.uint self.now.raw.now 420 8 }
+    {
         u64_at(self.raw, GAS_USED_AT)
     }
 
-    pub fn timestamp(&self) -> u64 {
+    #[total]
+    pub fn timestamp(&self) -> u64
+        ensures { result ≡ specs.uint self.now.raw.now 428 8 }
+    {
         u64_at(self.raw, TIMESTAMP_AT)
     }
 
-    pub fn extra_data(&self) -> &'a [u8] {
+    #[total]
+    pub fn extra_data(&self) -> &'a [u8]
+        ensures { result ≡ self.now.extra_data }
+    {
         self.extra_data
     }
 
-    pub fn base_fee_per_gas(&self) -> U256 {
-        let mut big_endian = [0u8; 32];
-        let mut index: usize = 0;
-        while index < 32 {
-            big_endian[31 - index] = self.raw[BASE_FEE_AT + index];
-            index += 1;
-        }
-        U256::from_be_bytes(&big_endian)
+    #[total]
+    pub fn base_fee_per_gas(&self) -> U256
+        ensures { specs.value result ≡ specs.uint self.now.raw.now 440 32 }
+    {
+        U256([
+            u64_at(self.raw, BASE_FEE_AT),
+            u64_at(self.raw, BASE_FEE_AT + 8),
+            u64_at(self.raw, BASE_FEE_AT + 16),
+            u64_at(self.raw, BASE_FEE_AT + 24),
+        ])
     }
 
-    pub fn block_hash(&self) -> [u8; 32] {
-        word_at(self.raw, BLOCK_HASH_AT)
+    #[total]
+    pub fn block_hash(&self) -> [u8; 32]
+        ensures { result ≡ specs.field self.now.raw.now 472 32 }
+    {
+        bytes_at(self.raw, BLOCK_HASH_AT)
     }
 
-    pub fn transactions(&self) -> ssz::VariableList<'a> {
+    #[total]
+    pub fn transactions(&self) -> ssz::VariableList<'a>
+        ensures { result ≡ self.now.transactions }
+    {
         self.transactions
     }
 
-    pub fn transaction_count(&self) -> usize {
+    #[total]
+    pub fn transaction_count(&self) -> usize
+        ensures { result ≡ self.now.transactions.count }
+    {
         self.transactions.len()
     }
 
-    pub fn transaction(&self, index: usize) -> Option<&'a [u8]> {
+    #[total]
+    pub fn transaction(&self, index: usize) -> Option<&'a [u8]>
+        ensures none { result ≡ None ↔ self.now.transactions.count ≤ index }
+        ensures some { (it : _) → result ≡ Some it → it.now ≡ specs.item self.now.transactions.input.now self.now.transactions.count index }
+    {
         self.transactions.get(index)
     }
 
@@ -317,7 +415,10 @@ impl<'a> Payload<'a> {
         ranges
     }
 
-    pub fn has_withdrawals(&self) -> bool {
+    #[total]
+    pub fn has_withdrawals(&self) -> bool
+        ensures { result ≡ specs.has_withdrawals self.now.version }
+    {
         self.version.has_withdrawals()
     }
 
@@ -325,7 +426,10 @@ impl<'a> Payload<'a> {
         self.withdrawals
     }
 
-    pub fn withdrawal_count(&self) -> usize {
+    #[total]
+    pub fn withdrawal_count(&self) -> usize
+        ensures { result ≡ length self.now.withdrawals.now / 44 }
+    {
         self.withdrawals.len() / WITHDRAWAL_BYTES
     }
 
@@ -348,25 +452,34 @@ impl<'a> Payload<'a> {
         })
     }
 
-    pub fn blob_gas_used(&self) -> Option<u64> {
+    #[total]
+    pub fn blob_gas_used(&self) -> Option<u64>
+        ensures { result ≡ specs.given (specs.has_blob_gas self.now.version) (specs.uint self.now.raw.now 512 8) }
+    {
         if !self.version.has_blob_gas() {
             return None;
         }
         Some(u64_at(self.raw, BLOB_GAS_USED_AT))
     }
 
-    pub fn excess_blob_gas(&self) -> Option<u64> {
+    #[total]
+    pub fn excess_blob_gas(&self) -> Option<u64>
+        ensures { result ≡ specs.given (specs.has_blob_gas self.now.version) (specs.uint self.now.raw.now 520 8) }
+    {
         if !self.version.has_blob_gas() {
             return None;
         }
         Some(u64_at(self.raw, EXCESS_BLOB_GAS_AT))
     }
 
-    pub fn withdrawals_root(&self) -> Option<[u8; 32]> {
+    #[total]
+    pub fn withdrawals_root(&self) -> Option<[u8; 32]>
+        ensures { result ≡ specs.given (specs.has_withdrawals_root self.now.version) (specs.field self.now.raw.now 528 32) }
+    {
         if !self.version.has_withdrawals_root() {
             return None;
         }
-        Some(word_at(self.raw, WITHDRAWALS_ROOT_AT))
+        Some(bytes_at(self.raw, WITHDRAWALS_ROOT_AT))
     }
 
     pub fn transactions_root(&self) -> [u8; 32] {
@@ -381,7 +494,9 @@ impl<'a> Payload<'a> {
         types::ordered_trie_root_over(items.as_slice(), leaves)
     }
 
-    pub fn withdrawals_trie_root(&self) -> Option<[u8; 32]> {
+    pub fn withdrawals_trie_root(&self) -> Option<[u8; 32]>
+        ensures { self.now.withdrawals.now ≡ [] → result ≡ specs.given (specs.has_withdrawals self.now.version) specs.NO_WITHDRAWALS }
+    {
         if !self.version.has_withdrawals() {
             return None;
         }
@@ -417,7 +532,9 @@ impl<'a> Payload<'a> {
         Some(types::ordered_trie_root(items.as_slice()))
     }
 
-    pub fn header_withdrawals_root(&self) -> Option<[u8; 32]> {
+    pub fn header_withdrawals_root(&self) -> Option<[u8; 32]>
+        ensures { self.now.withdrawals.now ≡ [] → result ≡ cond (specs.has_withdrawals_root self.now.version) (Some (specs.field self.now.raw.now 528 32)) (specs.given (specs.has_withdrawals self.now.version) specs.NO_WITHDRAWALS) }
+    {
         match self.withdrawals_root() {
             Some(root) => Some(root),
             None => self.withdrawals_trie_root(),
@@ -432,7 +549,14 @@ impl<'a> Payload<'a> {
         &self,
         parent_beacon_block_root: Option<[u8; 32]>,
         transactions_root: [u8; 32],
-    ) -> Result<Header<'a>, Error> {
+    ) -> Result<Header<'a>, Error>
+        ensures sound {
+            (it : _) → result ≡ Ok it → specs.Carried self.now parent_beacon_block_root transactions_root (specs.header_of it)
+        }
+        ensures complete {
+            (e : _) → specs.Fitting self.now parent_beacon_block_root → result ≢ Err e
+        }
+    {
         if self.version.has_parent_beacon_block_root() {
             if parent_beacon_block_root.is_none() {
                 return Err(Error::MissingParentBeaconBlockRoot);
@@ -447,12 +571,6 @@ impl<'a> Payload<'a> {
         if u64_of_word(base_fee).is_none() {
             return Err(Error::BaseFeeOverflow);
         }
-        let mut logs_bloom = [0u8; 256];
-        let mut index: usize = 0;
-        while index < 256 {
-            logs_bloom[index] = self.raw[LOGS_BLOOM_AT + index];
-            index += 1;
-        }
         let requests_hash = if self.version.has_requests_hash() {
             Some(EMPTY_REQUESTS_HASH)
         } else {
@@ -465,7 +583,7 @@ impl<'a> Payload<'a> {
             state_root: self.state_root(),
             transactions_root,
             receipts_root: self.receipts_root(),
-            logs_bloom,
+            logs_bloom: bytes_at(self.raw, LOGS_BLOOM_AT),
             difficulty: U256([0u64; 4]),
             number: self.block_number(),
             gas_limit: self.gas_limit(),
@@ -542,6 +660,83 @@ pub fn encode_payload(
     })
 }
 
+fn put_front(
+    version: Version,
+    header: &Header,
+    base_fee: U256,
+    block_hash: &[u8; 32],
+    out: &mut Vec<u8>,
+)
+    requires { length header.now.extra_data.now ≤ 32 }
+    ensures {
+        (raw : List ℕ) × (out.new ≡ out.old ++ raw) × (length raw ≡ 508)
+            × specs.Front version (specs.header_of header.now) (specs.value base_fee) block_hash.now raw
+    }
+{
+    let extra_data_at = version.fixed_len();
+    let transactions_at = extra_data_at + header.extra_data.len();
+    out.extend_from_slice(header.parent_hash.as_slice());
+    out.extend_from_slice(header.beneficiary.as_slice());
+    out.extend_from_slice(header.state_root.as_slice());
+    out.extend_from_slice(header.receipts_root.as_slice());
+    out.extend_from_slice(header.logs_bloom.as_slice());
+    out.extend_from_slice(header.mix_hash.as_slice());
+    ssz::put_uint64(out, header.number);
+    ssz::put_uint64(out, header.gas_limit);
+    ssz::put_uint64(out, header.gas_used);
+    ssz::put_uint64(out, header.timestamp);
+    out.extend_from_slice((extra_data_at as u32).to_le_bytes().as_slice());
+    ssz::put_uint64(out, base_fee.0[0]);
+    ssz::put_uint64(out, base_fee.0[1]);
+    ssz::put_uint64(out, base_fee.0[2]);
+    ssz::put_uint64(out, base_fee.0[3]);
+    out.extend_from_slice(block_hash.as_slice());
+    out.extend_from_slice((transactions_at as u32).to_le_bytes().as_slice());
+}
+
+fn put_behind(version: Version, header: &Header, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (raw : List ℕ) × (out.new ≡ out.old ++ raw) × specs.Behind version (specs.header_of header.now) raw
+    }
+{
+    if version.has_withdrawals() {
+        out.extend_from_slice([0u8; 4].as_slice());
+    }
+    if version.has_blob_gas() {
+        match (header.blob_gas_used, header.excess_blob_gas) {
+            (Some(used), Some(excess)) => {
+                ssz::put_uint64(out, used);
+                ssz::put_uint64(out, excess);
+            }
+            _ => return Err(Error::MissingBlobGas),
+        }
+    }
+    if version.has_withdrawals_root() {
+        match header.withdrawals_root {
+            Some(root) => out.extend_from_slice(root.as_slice()),
+            None => return Err(Error::MissingWithdrawalsRoot),
+        }
+    }
+    Ok(())
+}
+
+fn put_fixed_part(
+    version: Version,
+    header: &Header,
+    base_fee: U256,
+    block_hash: &[u8; 32],
+    out: &mut Vec<u8>,
+) -> Result<(), Error>
+    requires { length header.now.extra_data.now ≤ 32 }
+    ensures {
+        result ≡ Ok tt → (raw : List ℕ) × (out.new ≡ out.old ++ raw)
+            × specs.Written version (specs.header_of header.now) (specs.value base_fee) block_hash.now raw
+    }
+{
+    put_front(version, header, base_fee, block_hash, out);
+    put_behind(version, header, out)
+}
+
 pub fn encode_written_payload<E: From<Error>>(
     version: Version,
     header: &Header,
@@ -565,43 +760,9 @@ pub fn encode_written_payload<E: From<Error>>(
     {
         return Err(Error::HeaderShapeMismatch.into());
     }
-    let fixed_len = version.fixed_len();
-    let extra_data_at = fixed_len;
-    let transactions_at = extra_data_at + header.extra_data.len();
     let start = out.len();
-    out.extend_from_slice(header.parent_hash.as_slice());
-    out.extend_from_slice(header.beneficiary.as_slice());
-    out.extend_from_slice(header.state_root.as_slice());
-    out.extend_from_slice(header.receipts_root.as_slice());
-    out.extend_from_slice(header.logs_bloom.as_slice());
-    out.extend_from_slice(header.mix_hash.as_slice());
-    ssz::put_uint64(out, header.number);
-    ssz::put_uint64(out, header.gas_limit);
-    ssz::put_uint64(out, header.gas_used);
-    ssz::put_uint64(out, header.timestamp);
-    ssz_error(ssz::put_offset(out, extra_data_at))?;
-    ssz::put_uint256_be(out, &U256::to_be_bytes(base_fee));
-    out.extend_from_slice(block_hash.as_slice());
-    ssz_error(ssz::put_offset(out, transactions_at))?;
-    let withdrawals_offset_at = out.len();
-    if version.has_withdrawals() {
-        ssz_error(ssz::put_offset(out, 0))?;
-    }
-    if version.has_blob_gas() {
-        match (header.blob_gas_used, header.excess_blob_gas) {
-            (Some(used), Some(excess)) => {
-                ssz::put_uint64(out, used);
-                ssz::put_uint64(out, excess);
-            }
-            _ => return Err(Error::MissingBlobGas.into()),
-        }
-    }
-    if version.has_withdrawals_root() {
-        match header.withdrawals_root {
-            Some(root) => out.extend_from_slice(root.as_slice()),
-            None => return Err(Error::MissingWithdrawalsRoot.into()),
-        }
-    }
+    let withdrawals_offset_at = start + WITHDRAWALS_OFFSET_AT;
+    put_fixed_part(version, header, base_fee, block_hash, out)?;
     out.extend_from_slice(header.extra_data);
     ssz::put_variable_list(out, count, write)?;
     let withdrawals_at = out.len() - start;

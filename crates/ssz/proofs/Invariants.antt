@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ssz.crate.given use decode-fixed-given, decode-variable_parts-given, decode-impl-VariableList-a-decode-given
+from Rattle.ssz.specs use edge, offset_at
+from Rattle.ssz.types use decode-Span as Span
+from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub decode-fixed {𝓁} : (g : _) → decode-fixed-given {𝓁, _} g
+decode-fixed g = record {
+  loop-index = λ now. (now.index ≤ g.N) × (take now.index now.out ≡ take now.index (drop now.at now.input.now));
+  loop-index-measure = λ now. g.N - now.index;
+}
+
+abbrev pub decode-variable_parts {𝓁} : (g : _) → decode-variable_parts-given {𝓁, _} g
+decode-variable_parts g = record {
+  loop-index = λ now.
+    (now.index ≤ g.N) × (now.fixed_len ≤ edge now.input_len now.offsets.now now.index)
+    × ((i : ℕ) → i < now.index → edge now.input_len now.offsets.now i ≤ edge now.input_len now.offsets.now (i + 1))
+    × ((i : ℕ) (it : Span) → i < now.index → get_elem? now.parts i ≡ Some it
+      → (it.offset ≡ edge now.input_len now.offsets.now i) × (it.offset + it.len ≡ edge now.input_len now.offsets.now (i + 1)));
+  loop-index-measure = λ now. g.N - now.index;
+}
+
+abbrev pub decode-impl-VariableList-a-decode {𝓁} : decode-impl-VariableList-a-decode-given {𝓁, _}
+decode-impl-VariableList-a-decode = record {
+  loop-index = λ now.
+    (0 < now.index) × (now.index ≤ now.count) × (now.first ≤ now.previous) × (now.previous ≤ length now.input.now)
+    × (now.previous ≡ offset_at now.input.now (4 * (now.index - 1)))
+    × ((i : ℕ) → i < now.index → now.first ≤ offset_at now.input.now (4 * i))
+    × ((i : ℕ) → i < now.index → offset_at now.input.now (4 * i) ≤ length now.input.now)
+    × ((i : ℕ) → i + 1 < now.index → offset_at now.input.now (4 * i) ≤ offset_at now.input.now (4 * (i + 1)));
+}

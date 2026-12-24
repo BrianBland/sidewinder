@@ -1,0 +1,142 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, drop_next, same_or_not, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.ssz.crate.needs use
+    decode-fixed-loop-index-preserved-goal, decode-fixed-returns-clause-sound-goal, decode-impl-VariableList-a-span-returns-clause-some-goal, decode-impl-VariableList-a-span-sub-allowed-goal,
+    decode-offset_unchecked-returns-goal, decode-variable_parts-loop-index-preserved-goal,
+    decode-variable_parts-returns-clause-sound-goal, decode-variable_parts-returns-then-end-input_len-clause-complete-goal,
+    decode-variable_parts-returns-then-input_len-fixed_len-2-clause-complete-goal
+from Rattle.ssz.specs.Lemmas.Bytes use nth-drop
+from Rattle.ssz.specs use edge, offset_at
+from Rattle.ssz.types use decode-Span as Span
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or-eq_default, set, take-length
+from std.Path use ap, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists)
+
+four : (list : List ℕ) (at : ℕ) {a b c d : ℕ} → get_elem? list at ≡ Some a → get_elem? list (at + 1) ≡ Some b
+    → get_elem? list (at + 2) ≡ Some c → get_elem? list (at + 3) ≡ Some d → take 4 (drop at list) ≡ [ a, b, c, d ]
+four list at {a} {b} {c} {d} one two three last =
+    let two-more : at + 1 + 1 ≡ at + 2 = omega in
+    let three-more : at + 1 + 1 + 1 ≡ at + 3 = omega in
+    let first = drop_next list at one in
+    let second = drop_next list (at + 1) two in
+    let third = drop_next list (at + 1 + 1) (ap (get_elem? list) two-more ∙ three) in
+    let fourth = drop_next list (at + 1 + 1 + 1) (ap (get_elem? list) three-more ∙ last) in
+    ap (take 4) (first ∙ ap (λ l. a ∷ l) (second ∙ ap (λ l. b ∷ l) (third ∙ ap (λ l. c ∷ l) fourth)))
+
+pub decode-offset_unchecked-returns {𝓁} : decode-offset_unchecked-returns-goal {𝓁}
+decode-offset_unchecked-returns known =
+    let cut = four known.args.input.now known.args.at known.element-input.is known.element-input-2.is known.element-input-3.is known.element-input-4.is in
+    grind (ap of_little_endian cut)
+
+pub decode-fixed-loop-index-preserved {𝓁} : decode-fixed-loop-index-preserved-goal {𝓁}
+decode-fixed-loop-index-preserved g known =
+    let i = known.loop-index.index in
+    let new = written_next known.loop-index.out i known.element-input.value (grind) in
+    let old = take_next (drop known.args.at known.args.input.now) i (nth-drop known.args.input.now known.args.at i ∙ known.element-input.is) in
+    grind (new, old)
+
+pub decode-fixed-returns-clause-sound {𝓁} : decode-fixed-returns-clause-sound-goal {𝓁}
+decode-fixed-returns-clause-sound g known =
+    let whole = take-length known.loop-index.out in
+    grind (whole)
+
+within : (size : ℕ) (offsets : List ℕ) (left i : ℕ) → i + left ≡ length offsets
+    → ((k : ℕ) → k < length offsets → edge size offsets k ≤ edge size offsets (k + 1)) → edge size offsets i ≤ size
+within size offsets zero i sum grow = omega (get_or-eq_default offsets size {n = i} (omega sum))
+within size offsets (suc left) i sum grow =
+    let step = grow i (omega sum) in
+    let rest = within size offsets left (i + 1) (omega sum) grow in
+    omega (step, rest)
+
+edge-in : (size : ℕ) (offsets : List ℕ) (i : ℕ) {a : ℕ} → i < length offsets → get_elem? offsets i ≡ Some a → edge size offsets i ≡ a
+edge-in size offsets i inside found = grind only (get_elem?-eq-get_or offsets size inside, found)
+
+pub decode-variable_parts-returns-then-input_len-fixed_len-2-clause-complete {𝓁} : decode-variable_parts-returns-then-input_len-fixed_len-2-clause-complete-goal {𝓁}
+decode-variable_parts-returns-then-input_len-fixed_len-2-clause-complete generics known e some ordered =
+    absurd (omega (within known.args.input_len known.args.offsets.now generics.N 0 (omega known.ranges.offsets-length) ordered.grow, ordered.first, known.if-input_len-fixed_len-2.is))
+
+pub decode-variable_parts-returns-then-end-input_len-clause-complete {𝓁} : decode-variable_parts-returns-then-end-input_len-clause-complete-goal {𝓁}
+decode-variable_parts-returns-then-end-input_len-clause-complete generics known e some ordered =
+    let size = known.args.input_len in
+    let offsets = known.args.offsets.now in
+    let next = known.loop-index.index + 1 in
+    let bound = within size offsets (generics.N - next) next (omega (known.ranges.offsets-length, known.loop-index-test.is)) ordered.grow in
+    elim known.if-add.branch [
+        inl way ↦
+          let there = edge-in size offsets next (omega (known.ranges.offsets-length, way.if-add.is)) way.element-offsets-3.is in
+          absurd (omega (bound, there, way.end-is, known.if-end-input_len.is))
+      | inr way ↦ absurd (omega (way.end-is, known.if-end-input_len.is))
+    ]
+
+pub decode-variable_parts-loop-index-preserved {𝓁} : decode-variable_parts-loop-index-preserved-goal {𝓁}
+decode-variable_parts-loop-index-preserved generics known =
+    let size = known.args.input_len in
+    let offsets = known.args.offsets.now in
+    let index = known.loop-index.index in
+    let now = known.loop-index.invariant in
+    let start : edge size offsets index ≡ known.element-offsets-2.value
+          = edge-in size offsets index (omega (known.ranges.offsets-length, known.loop-index-test.is)) known.element-offsets-2.is in
+    let end : edge size offsets (index + 1) ≡ known.if-add.end
+          = elim known.if-add.branch [
+                inl way ↦ edge-in size offsets (index + 1) (omega (known.ranges.offsets-length, way.if-add.is)) way.element-offsets-3.is ∙ sym way.end-is
+              | inr way ↦ get_or-eq_default offsets size {n = index + 1} (omega (known.ranges.offsets-length, way.if-add.is)) ∙ sym way.end-is
+            ] in
+    let next : known.index.result ≡ index + 1 = known.index.is in
+    (omega (next, known.loop-index-test.is),
+     grind only (ap (edge size offsets) next, end, known.if-end-fixed_len.is),
+     (λ i below. elim (same_or_not i index) [
+          inl here ↦ grind only (ap (edge size offsets) here, ap (λ k. edge size offsets (k + 1)) here, start, end, known.if-end-start.is)
+        | inr apart ↦ now.2 i (omega (below, next, apart))
+      ]),
+     (λ i it below found. elim (same_or_not i index) [
+          inl here ↦
+            let that = sym (at_set_same known.loop-index.parts index _ (omega (known.ranges-loop-index.parts-length, known.loop-index-test.is)))
+                  ∙ (ap (get_elem? (set known.loop-index.parts index _)) (sym here) ∙ found) in
+            grind only (that, start, end, known.if-end-start.is, ap (edge size offsets) here, ap (λ k. edge size offsets (k + 1)) here)
+        | inr apart ↦ now.3 i it (omega (below, next, apart)) (sym (at_set_other known.loop-index.parts index i _ apart) ∙ found)
+      ]))
+
+within-list : {X : Type 0} (list : List X) (i : ℕ) {x : X} → get_elem? list i ≡ Some x → i < length list
+within-list [] _ found = absurd (grind only found)
+within-list (_ ∷ _) zero _ = omega
+within-list (_ ∷ rest) (suc i) found = omega (within-list rest i found)
+
+pub decode-variable_parts-returns-clause-sound {𝓁} : decode-variable_parts-returns-clause-sound-goal {𝓁}
+decode-variable_parts-returns-clause-sound generics known it some is =
+    let now = known.loop-index.invariant in
+    let whole : known.loop-index.index ≡ generics.N = omega (now.0, known.loop-index-test.is) in
+    let same : known.loop-index.parts ≡ it = grind only is in
+    record {
+      ordered = record {
+        first = edge-in known.args.input_len known.args.offsets.now 0 (omega (some, known.ranges.offsets-length)) known.element-offsets.is ∙ known.if-offsets-fixed_len.is;
+        grow = λ i below. now.2 i (omega (below, whole, known.ranges.offsets-length));
+      };
+      spans = λ i span found.
+        let found = ap (λ (l : List Span). get_elem? l i) same ∙ found in
+        now.3 i span (omega (within-list known.loop-index.parts i found, known.ranges-loop-index.parts-length, whole)) found;
+    }
+
+four-times : (n : ℕ) → n * 4 ≡ 4 * n
+four-times n = omega
+
+pub decode-impl-VariableList-a-span-sub-allowed {𝓁} : decode-impl-VariableList-a-span-sub-allowed-goal {𝓁}
+decode-impl-VariableList-a-span-sub-allowed known less =
+    let table = known.ranges.self-invariant.table in
+    let one = ap (offset_at known.args.self.now.input.now) (four-times known.args.index) in
+    let two = ap (offset_at known.args.self.now.input.now) (four-times (known.args.index + 1)) in
+    absurd (grind (one, two, table.inside known.args.index, table.grow known.args.index, less, known.offset_unchecked-start.ensures.value, known.if-add-count))
+
+pub decode-impl-VariableList-a-span-returns-clause-some {𝓁} : decode-impl-VariableList-a-span-returns-clause-some-goal {𝓁}
+decode-impl-VariableList-a-span-returns-clause-some known =
+    let table = known.ranges.self-invariant.table in
+    let one = ap (offset_at known.args.self.now.input.now) (four-times known.args.index) in
+    let two = ap (offset_at known.args.self.now.input.now) (four-times (known.args.index + 1)) in
+    grind (one, two, table.inside (known.args.index + 1), known.offset_unchecked-start.ensures.value, known.if-add-count)

@@ -1,0 +1,175 @@
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.payload.types use
+    Ssz, V1, V2, V3, V4, error-Error as Error, payload-Limits as Limits, payload-Payload as Payload, payload-Version as Version
+from Rattle.ssz.specs use Table, offset_at
+pub from Rattle.ssz.specs use item
+from Rattle.ssz.types use decode-Error as SszError
+pub from Rattle.types.specs use Header, header_of, value
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, false, length, take, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+-- `ExecutionPayload` of the OP Stack's gossip (rollup-node-p2p) as SSZ: V1 of Bellatrix, V2 with Capella's withdrawals,
+-- V3 with Deneb's blob gas, and V4 with Isthmus' `withdrawalsRoot`. All integers are little endian.
+--
+--   parentHash 0..32      feeRecipient 32..52     stateRoot 52..84        receiptsRoot 84..116    logsBloom 116..372
+--   prevRandao 372..404   blockNumber 404..412    gasLimit 412..420       gasUsed 420..428        timestamp 428..436
+--   extraData (offset) 436..440                   baseFeePerGas 440..472  blockHash 472..504
+--   transactions (offset) 504..508                withdrawals (offset) 508..512
+--   blobGasUsed 512..520  excessBlobGas 520..528  withdrawalsRoot 528..560
+abbrev pub fixed_len : Version → ℕ
+fixed_len V1 = 508
+fixed_len V2 = 512
+fixed_len V3 = 528
+fixed_len V4 = 560
+
+abbrev pub has_withdrawals : Version → Bool
+has_withdrawals V1 = false
+has_withdrawals _ = true
+
+abbrev pub has_blob_gas : Version → Bool
+has_blob_gas V3 = true
+has_blob_gas V4 = true
+has_blob_gas _ = false
+
+abbrev pub has_withdrawals_root : Version → Bool
+has_withdrawals_root V4 = true
+has_withdrawals_root _ = false
+
+abbrev pub topic : Version → ℕ
+topic V1 = 0
+topic V2 = 1
+topic V3 = 2
+topic V4 = 3
+
+abbrev pub field : List ℕ → (at size : ℕ) → List ℕ
+field raw at size = take size (drop at raw)
+
+abbrev pub uint : List ℕ → (at size : ℕ) → ℕ
+uint raw at size = of_little_endian (field raw at size)
+
+abbrev pub given : {X : Type 0} → Bool → X → Option X
+given true x = Some x
+given false _ = None
+
+abbrev pub carried : {X : Type 0} → Result X SszError → Result X Error
+carried (Ok x) = Ok x
+carried (Err e) = Err (Ssz e)
+
+abbrev pub between : List ℕ → (start end : ℕ) → List ℕ
+between raw start end = drop start (take end raw)
+
+abbrev pub BASE : Limits
+BASE = record { max_extra_data_bytes = 32; max_transactions = 1048576; max_withdrawals = 0 }
+
+-- The lists stand behind the fixed part in the order of the fields, each from its offset to the next one.
+pub record Laid (v : Version) (raw : List ℕ) (limits : Limits) (it : Payload) : Type 0 where
+  pub version : it.version ≡ v
+  pub bytes : it.raw.now ≡ raw
+  pub fixed : fixed_len v ≤ length raw
+  pub first : offset_at raw 436 ≡ fixed_len v
+  pub extra : it.extra_data.now ≡ between raw (offset_at raw 436) (offset_at raw 504)
+  pub extra_few : length it.extra_data.now ≤ limits.max_extra_data_bytes
+  pub transactions :
+    it.transactions.input.now ≡ between raw (offset_at raw 504) (cond (has_withdrawals v) (offset_at raw 508) (length raw))
+  pub transactions_few : it.transactions.count ≤ limits.max_transactions
+  pub withdrawals : it.withdrawals.now ≡ between raw (cond (has_withdrawals v) (offset_at raw 508) (length raw)) (length raw)
+  pub withdrawals_few : (n : ℕ) × (n * 44 ≡ length it.withdrawals.now) × (n ≤ limits.max_withdrawals)
+
+abbrev pub withdrawals_at : Version → List ℕ → ℕ
+withdrawals_at v raw = cond (has_withdrawals v) (offset_at raw 508) (length raw)
+
+-- What makes bytes a payload, with `many` transactions and `few` withdrawals: all else is refused, and nothing of this.
+pub record Shaped (v : Version) (raw : List ℕ) (limits : Limits) (many few : ℕ) : Type 0 where
+  pub fixed : fixed_len v ≤ length raw
+  pub first : offset_at raw 436 ≡ fixed_len v
+  pub second : offset_at raw 436 ≤ offset_at raw 504
+  pub third : offset_at raw 504 ≤ withdrawals_at v raw
+  pub last : withdrawals_at v raw ≤ length raw
+  pub extra_few : offset_at raw 504 ≤ offset_at raw 436 + limits.max_extra_data_bytes
+  pub transactions : Table (between raw (offset_at raw 504) (withdrawals_at v raw)) many
+  pub transactions_few : many ≤ limits.max_transactions
+  pub withdrawals : withdrawals_at v raw + few * 44 ≡ length raw
+  pub withdrawals_few : few ≤ limits.max_withdrawals
+
+abbrev pub NO_OMMERS : List ℕ
+NO_OMMERS =
+    [ 29, 204, 77, 232, 222, 199, 93, 122, 171, 133, 181, 103, 182, 204, 212, 26,
+      211, 18, 69, 27, 148, 138, 116, 19, 240, 161, 66, 253, 64, 212, 147, 71 ]
+
+abbrev pub NO_WITHDRAWALS : List ℕ
+NO_WITHDRAWALS =
+    [ 86, 232, 31, 23, 27, 204, 85, 166, 255, 131, 69, 230, 146, 192, 248, 110,
+      91, 72, 224, 27, 153, 108, 173, 192, 1, 98, 47, 181, 227, 99, 180, 33 ]
+
+abbrev pub NO_REQUESTS : List ℕ
+NO_REQUESTS =
+    [ 227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36,
+      39, 174, 65, 228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85 ]
+
+-- Which header the payload stands for (Engine API, "Payload validation"; OP Stack exec-engine): the fields that it does
+-- not carry have the values of EIP-3675 and EIP-7685, `prevRandao` is the mix hash (EIP-4399), the beacon root comes
+-- beside it (EIP-4788), and the withdrawals root is the given one from Isthmus on, else that of the withdrawals, of
+-- which there are none.
+pub record Carried (it : Payload) (beacon : Option (List ℕ)) (transactions : List ℕ) (h : Header) : Type 0 where
+  pub parent_hash : h.parent_hash ≡ field it.raw.now 0 32
+  pub ommers_hash : h.ommers_hash ≡ NO_OMMERS
+  pub beneficiary : h.beneficiary ≡ field it.raw.now 32 20
+  pub state_root : h.state_root ≡ field it.raw.now 52 32
+  pub transactions_root : h.transactions_root ≡ transactions
+  pub receipts_root : h.receipts_root ≡ field it.raw.now 84 32
+  pub logs_bloom : h.logs_bloom ≡ field it.raw.now 116 256
+  pub difficulty : h.difficulty ≡ 0
+  pub number : h.number ≡ uint it.raw.now 404 8
+  pub gas_limit : h.gas_limit ≡ uint it.raw.now 412 8
+  pub gas_used : h.gas_used ≡ uint it.raw.now 420 8
+  pub timestamp : h.timestamp ≡ uint it.raw.now 428 8
+  pub extra_data : h.extra_data ≡ it.extra_data.now
+  pub mix_hash : h.mix_hash ≡ field it.raw.now 372 32
+  pub nonce : h.nonce ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+  pub base_fee : h.base_fee ≡ Some (uint it.raw.now 440 32)
+  pub withdrawals_root : it.withdrawals.now ≡ [] → h.withdrawals_root
+      ≡ cond (has_withdrawals_root it.version) (Some (field it.raw.now 528 32)) (given (has_withdrawals it.version) NO_WITHDRAWALS)
+  pub blob_gas_used : h.blob_gas_used ≡ given (has_blob_gas it.version) (uint it.raw.now 512 8)
+  pub excess_blob_gas : h.excess_blob_gas ≡ given (has_blob_gas it.version) (uint it.raw.now 520 8)
+  pub beacon_root : h.beacon_root ≡ beacon
+  pub requests_hash : h.requests_hash ≡ given (has_withdrawals_root it.version) NO_REQUESTS
+
+-- Nothing else is refused: the beacon root is there exactly from Ecotone on, at most 32 bytes of extra data, and a base
+-- fee that the node can hold.
+pub record Fitting (it : Payload) (beacon : Option (List ℕ)) : Type 0 where
+  pub root : has_blob_gas it.version ≡ true → beacon ≢ None
+  pub no_root : has_blob_gas it.version ≡ false → beacon ≡ None
+  pub extra_data : length it.extra_data.now ≤ 32
+  pub base_fee : uint it.raw.now 440 32 < 2 ^ 64
+
+-- The other way: what is written for a header, in front of the lists. Read at the same places, each field gives back the
+-- one of the header, so the block that a payload stands for is the one that it was written from.
+pub record Front (v : Version) (h : Header) (base_fee : ℕ) (hash raw : List ℕ) : Type 0 where
+  pub parent_hash : field raw 0 32 ≡ h.parent_hash
+  pub beneficiary : field raw 32 20 ≡ h.beneficiary
+  pub state_root : field raw 52 32 ≡ h.state_root
+  pub receipts_root : field raw 84 32 ≡ h.receipts_root
+  pub logs_bloom : field raw 116 256 ≡ h.logs_bloom
+  pub mix_hash : field raw 372 32 ≡ h.mix_hash
+  pub number : uint raw 404 8 ≡ h.number
+  pub gas_limit : uint raw 412 8 ≡ h.gas_limit
+  pub gas_used : uint raw 420 8 ≡ h.gas_used
+  pub timestamp : uint raw 428 8 ≡ h.timestamp
+  pub extra_data_at : offset_at raw 436 ≡ fixed_len v
+  pub base_fee_per_gas : uint raw 440 32 ≡ base_fee
+  pub block_hash : field raw 472 32 ≡ hash
+  pub transactions_at : offset_at raw 504 ≡ fixed_len v + length h.extra_data
+
+-- From byte 508 on.
+pub record Behind (v : Version) (h : Header) (raw : List ℕ) : Type 0 where
+  pub whole : 508 + length raw ≡ fixed_len v
+  pub blob_gas_used : has_blob_gas v ≡ true → Some (uint raw 4 8) ≡ h.blob_gas_used
+  pub excess_blob_gas : has_blob_gas v ≡ true → Some (uint raw 12 8) ≡ h.excess_blob_gas
+  pub withdrawals_root : has_withdrawals_root v ≡ true → Some (field raw 20 32) ≡ h.withdrawals_root
+
+pub record Written (v : Version) (h : Header) (base_fee : ℕ) (hash raw : List ℕ) : Type 0 where
+  pub whole : length raw ≡ fixed_len v
+  pub front : Front v h base_fee hash raw
+  pub blob_gas_used : has_blob_gas v ≡ true → Some (uint raw 512 8) ≡ h.blob_gas_used
+  pub excess_blob_gas : has_blob_gas v ≡ true → Some (uint raw 520 8) ≡ h.excess_blob_gas
+  pub withdrawals_root : has_withdrawals_root v ≡ true → Some (field raw 528 32) ≡ h.withdrawals_root
