@@ -623,6 +623,7 @@ impl World {
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.marking account self.old }
         ensures listed { marked.new ≡ marked.old ++ specs.newly_marked account self.old }
+        ensures allowed { specs.HasAccount account self.old }
     {
         if self.mark(account) {
             marked.push(account as u32);
@@ -659,6 +660,7 @@ impl World {
         ensures listed {
             marked.new ≡ marked.old ++ cond (specs.same read.field-0 value.field-0) [] (specs.newly_marked account self.old)
         }
+        ensures room { (a : _) → get_elem? self.new.accounts account ≡ Some a → length a.slots < 2 ^ 32 }
     {
         if !gas::same_word(read, value) {
             self.commit_mark(account, marked);

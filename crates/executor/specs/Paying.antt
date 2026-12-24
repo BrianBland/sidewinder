@@ -1,3 +1,4 @@
+from RattleOwnership.References use RefValue
 from RattleIntegers.Integer use negsuc, pos, ℤ
 pub from Rattle.evm.specs use text
 pub from Rattle.evm.specs use Acts, Behind, Possible, Same, World, account_place, balance_at, empty_code_hash, face, run
@@ -5,10 +6,10 @@ pub from Rattle.evm.specs.Lemmas.NoTrace use Fit
 pub from Rattle.chainspec.types use DepositReceiptVersion, FastLzL1Fees
 from Rattle.chainspec.types use fork-Fork as Fork
 from Rattle.evm.specs use
-    Base, Face, Turned, World, account_place, cell, closed, face, marks, minus, or_else, paid_out, plus, transient
+    Base, Face, Finished, Marked, Turned, World, account_place, cell, blank, closed, empty_code_hash, face, marks, minus, or_else, paid_out, plus, same, transient, used_at, zero_word
 from Rattle.executor.types use paying-Admitted as Admitted
 from Rattle.executor.specs.Fees use
-    BASE_VAULT_BYTES, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, settle_components_ok, settle_conservation_ok, vault_delta
+    BASE_VAULT_BYTES, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, eq_bytes, settle_components_ok, settle_conservation_ok, vault_delta
 from Rattle.executor.specs.Validity use MaySend, creates
 from Rattle.executor.types use fees-FeeCredits as FeeCredits, fees-Settlement as Settlement
 from Rattle.l1fee.specs use be_bytes_n, data_fee_spec, operator_fee_charge_spec
@@ -19,7 +20,7 @@ from Rattle.chainspec.types use OperatorFee
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, [], ◌-◌, Option, Some, cond, false, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+    Bool, List, None, [], ◌∷◌, ◌-◌, Option, Some, cond, false, length, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌
 
 -- EIP-3529 gives back only what is above zero.
 abbrev pub above_zero : ℤ → ℕ
@@ -69,23 +70,74 @@ pub record Charged (base : Base) (fork : Fork) (info : L1BlockInfo) (raw sender 
 
 pub record Gained (base : Base) (address : List ℕ) (amount : ℕ) (w v : World) : Type 0 where
   pub balance : U256
+  pub limbs : length balance.field-0 ≡ 4
   pub right : value balance ≡ plus (value (face base w address).balance) amount
   pub turned : Turned base address (paid_out balance) w v
+  pub used : (other : List ℕ) → used_at base v other ≡ used_at base w other || same address other
 
--- Each account has what it is owed on top of what it had, and nothing else changes. An account that is owed something
--- counts as used in the transaction.
-pub record Shared (base : Base) (owed : List ℕ → ℕ) (w v : World) : Type 0 where
+-- Each account has what it is owed on top of what it had, and nothing else changes. Those that are paid, be it nothing,
+-- count as used.
+pub record Shared (base : Base) (is_paid : List ℕ → Bool) (owed : List ℕ → ℕ) (w v : World) : Type 0 where
   pub balances : (address : List ℕ)
       → value (face base w address).balance + owed address < 2 ^ 256
       → value (face base v address).balance ≡ value (face base w address).balance + owed address
   pub others : (address : List ℕ)
       → face base v address
         ≡ record (face base w address) { balance = (face base v address).balance; alive = (face base v address).alive }
+  pub alive : (address : List ℕ) → (face base v address).alive ≡ (face base w address).alive || is_paid address
+  pub still : (address : List ℕ) → is_paid address ≡ false → face base v address ≡ face base w address
+  pub limbs : (address : List ℕ) → is_paid address ≡ true → length (face base v address).balance.field-0 ≡ 4
+  pub used : (address : List ℕ) → used_at base v address ≡ used_at base w address || is_paid address
   pub cells : (address key : List ℕ) → cell base v address key ≡ cell base w address key
   pub transients : (address key : List ℕ) → transient v address key ≡ transient w address key
   pub logs : v.logs ≡ w.logs
   pub tx : v.tx ≡ w.tx
   pub stays : (address : List ℕ) (place : ℕ) → account_place address w ≡ Some place → account_place address v ≡ Some place
+
+-- The sequencer's address and the three vaults of the OP Stack are paid by each transaction.
+abbrev pub vaults : List ℕ → List ℕ → Bool
+vaults coinbase a = ((eq_bytes a coinbase || eq_bytes a L1_VAULT_BYTES) || eq_bytes a BASE_VAULT_BYTES) || eq_bytes a OPERATOR_VAULT_BYTES
+
+-- Two states between transactions that look the same: each account by its balance as a number and all else as it is, and
+-- each slot.
+pub record Level (base : Base) (u v : World) : Type 0 where
+  pub balances : (address : List ℕ) → value (face base u address).balance ≡ value (face base v address).balance
+  pub faces : (address : List ℕ) → face base v address ≡ record (face base u address) { balance = (face base v address).balance }
+  pub cells : (address key : List ℕ) → cell base v address key ≡ cell base u address key
+  pub transients : (address key : List ℕ) → transient v address key ≡ transient u address key
+
+-- An account that is paid and was used and empty before has no storage, and no code is held for it. On a chain with
+-- EIP-161 there is no other.
+abbrev pub Bare : Base → (List ℕ → Bool) → World → Type 0
+Bare base is_paid w = (address : List ℕ) → is_paid address ≡ true → used_at base w address ≡ true → blank (face base w address) ≡ true
+    → ((face base w address).code ≡ base.code empty_code_hash) × ((key : List ℕ) → (cell base w address key).present ≡ zero_word)
+
+-- A list of credits: who is on it, and how much each address gets in all.
+abbrev pub named_in : List (List ℕ × U256) → List ℕ → Bool
+named_in [] _ = false
+named_in (c ∷ rest) a = eq_bytes a c.0 || named_in rest a
+
+abbrev pub credited : List (List ℕ × U256) → List ℕ → ℕ
+credited [] _ = 0
+credited (c ∷ rest) a = cond (eq_bytes a c.0) (value c.1) 0 + credited rest a
+
+-- The end of a transaction whose logs were taken.
+abbrev pub quiet_end : World → World
+quiet_end w = closed (marks w.undo) (record w { logs = [] })
+
+abbrev pub Resting : World → Type 0
+Resting w = Fit w × Marked w
+
+abbrev pub given_fees : Option (RefValue FeeCredits) → Option FeeCredits
+given_fees None = None
+given_fees (Some it) = Some it.now
+
+-- The end of a commit: the fees that were held back are paid, and all that was written is settled.
+pub record Closed (base : Base) (coinbase : List ℕ) (fees : Option FeeCredits) (w v : World) : Type 0 where
+  pub paid : World
+  pub with_fees : (it : FeeCredits) → fees ≡ Some it → Shared base (vaults coinbase) (λ a. vault_delta a coinbase it) w paid
+  pub without : fees ≡ None → paid ≡ w
+  pub finished : Finished base paid v
 
 -- What a vault that was destroyed in this transaction would get is lost with it.
 pub record Unburned (base : Base) (w : World) (coinbase : List ℕ) (fees left : FeeCredits) : Type 0 where
@@ -105,7 +157,7 @@ pub record Concluded (base : Base) (fork : Fork) (info : L1BlockInfo) (raw sende
   pub sender_paid : Gained base sender (value parts.reimbursement) w returned
   pub shared : World
   pub now_paid : defer ≡ false
-      → (later ≡ None) × Shared base (λ address. vault_delta address coinbase parts.fees) returned shared
+      → (later ≡ None) × Shared base (vaults coinbase) (λ address. vault_delta address coinbase parts.fees) returned shared
   pub later_paid : defer ≡ true
       → (left : FeeCredits) × (later ≡ Some left) × Unburned base returned coinbase parts.fees left × (shared ≡ returned)
   pub ended : v ≡ closed (marks shared.undo) (record shared { logs = [] })

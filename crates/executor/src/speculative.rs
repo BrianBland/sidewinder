@@ -434,23 +434,6 @@ pub(crate) fn apply_writes_commit<D: Database>(
     }
 }
 
-pub(crate) fn apply_credits_commit<D: Database>(
-    journal: &mut Journal<D>,
-    credits: &[(Address, U256)],
-    reads: &ReadSet,
-    same_base: bool,
-) {
-    for (address, amount) in credits.iter() {
-        let known_base = if same_base && journal.held_account(address).is_none() {
-            known_account(reads.accounts.as_slice(), address)
-        } else {
-            None
-        };
-        let account = journal.load_account_commit(address, known_base);
-        journal.commit_credit(account, *amount);
-    }
-}
-
 pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
     let mut index: usize = 0;
     while index < writes.len() {

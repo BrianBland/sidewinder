@@ -2,6 +2,7 @@
 
 use chainspec::Feature;
 use chainspec::Fork;
+use evm::AccountInfo;
 use evm::Address;
 use evm::Database;
 use evm::IntrinsicGas;
@@ -17,6 +18,8 @@ use crate::validity::sender_fault;
 use crate::validity::terms_of;
 use crate::validity::Terms;
 use crate::validity::TxError;
+
+ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -253,7 +256,7 @@ pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fe
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures shared {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
-          → specs.Shared it.now (λ address. specs.vault_delta address coinbase.now fees.now) journal.old.world journal.new.world
+          → specs.Shared it.now (specs.vaults coinbase.now) (λ address. specs.vault_delta address coinbase.now fees.now) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
     ensures led {
@@ -266,4 +269,36 @@ pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fe
     credit(journal, &owed[1].recipient, owed[1].amount);
     credit(journal, &owed[2].recipient, owed[2].amount);
     credit(journal, &owed[3].recipient, owed[3].amount);
+}
+
+#[inline]
+pub(crate) fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256, known_base: Option<Option<AccountInfo>>)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures gained {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → ((known : _) → known_base ≡ Some known → known ≡ it.beneath.info address.now)
+          → specs.Gained it.now address.now (specs.value amount) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+{
+    let account = journal.load_account_commit(address, known_base);
+    journal.commit_credit(account, amount);
+}
+
+pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures shared {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Shared it.now (specs.vaults coinbase.now) (λ address. specs.vault_delta address coinbase.now fees.now)
+              journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+{
+    let owed = crate::fees::vault_credits(*coinbase, fees);
+    credit_commit(journal, &owed[0].recipient, owed[0].amount, None);
+    credit_commit(journal, &owed[1].recipient, owed[1].amount, None);
+    credit_commit(journal, &owed[2].recipient, owed[2].amount, None);
+    credit_commit(journal, &owed[3].recipient, owed[3].amount, None);
 }

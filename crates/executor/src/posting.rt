@@ -1,0 +1,39 @@
+#![dialect(Rust)]
+
+use evm::AccountRead;
+use evm::Address;
+use evm::Database;
+use evm::Journal;
+use u256::U256;
+
+use crate::applying::known_account;
+use crate::paying::credit_commit;
+
+ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
+
+pub(crate) fn apply_credits_commit<D: Database>(
+    journal: &mut Journal<D>,
+    credits: &[(Address, U256)],
+    reads: &[AccountRead],
+    same_base: bool,
+)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures shared {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now)
+          → specs.Shared it.now (specs.named_in credits.now) (specs.credited credits.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut index = 0usize;
+    while index < credits.len() {
+        let credit = &credits[index];
+        let known_base = if same_base && journal.held_account(&credit.0).is_none() {
+            known_account(reads, &credit.0)
+        } else {
+            None
+        };
+        credit_commit(journal, &credit.0, credit.1, known_base);
+        index += 1;
+    }
+}

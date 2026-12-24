@@ -160,7 +160,7 @@ fit_settled i w fit = record {
     }
 }
 
-fit_all : (which : List ℕ) (w : World) → Fit w → Fit (record w { accounts = settle_all which w.accounts })
+pub fit_all : (which : List ℕ) (w : World) → Fit w → Fit (record w { accounts = settle_all which w.accounts })
 fit_all [] _ fit = fit
 fit_all (i ∷ rest) w fit = fit_all rest (account_at i settled w) (fit_settled i w fit)
 

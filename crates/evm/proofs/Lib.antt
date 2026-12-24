@@ -24,7 +24,17 @@ from Rattle.keyed.specs use same_bytes
 from Rattle.rlp.specs use header
 from Rattle.keccak.specs use keccak
 from Rattle.evm.crate.needs use
-    journal-impl-Journal-D-commit_delta-returns-goal,
+    journal-world-impl-World-bring-returns-clause-room-goal, journal-impl-Journal-D-load_account_commit-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_delta-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_delta-returns-goal, journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal,
+    journal-impl-Journal-D-commit_touch-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_created-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_balance-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_credit-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_nonce-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_code-returns-clause-kept-goal,
+    journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept-goal,
+    journal-impl-Journal-D-commit_slot-returns-clause-kept-goal,
     journal-impl-Journal-D-commit_delta-returns-in-Some-goal,
     journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal,
     journal-impl-Journal-D-sload-returns-goal,
@@ -114,6 +124,8 @@ from Rattle.evm.specs.Lemmas.Bounds use
 from Rattle.evm.specs.Lemmas.Leaving use gather_done, gather_step
 from Rattle.evm.specs.Lemmas.Balances use floor_above, floor_held, floor_part, kept_balance, word_small
 from Rattle.evm.specs.Lemmas.Closing use close_marked_next, close_next
+from Rattle.evm.specs.Lemmas.Finishing use room_written, under_amended, under_bringing, under_change, under_loaded, under_mark, under_same
+from Rattle.evm.specs use Account, Base, renewed, zero_word, unchanged, with_balance, with_code, with_nonce
 from Rattle.evm.specs.Lemmas.Committing use brings, marks_new
 from Rattle.evm.specs.Lemmas.Composites use
     compared, mapped_done, mapped_next, seen_warmed, stored_run, warmed_original, warmed_present
@@ -833,6 +845,7 @@ journal-world-impl-World-debit-returns-clause-moved known =
         (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
     record {
       balance = known.sub-left.result;
+      limbs = known.sub-left.range-field-0-length;
       right = known.sub-left.ensures.value ∙ ap (λ n. minus n (value known.args.amount)) (ap (λ a. value a.info.balance) (sym known.fields_of-value.is) ∙ here);
       step = known.set_balance.ensures.step ∙ ap (step (set_balance known.args.account (known.sub-left.result))) known.touch.ensures.step
     }
@@ -844,6 +857,7 @@ journal-world-impl-World-credit-returns-clause-moved known =
         (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
     record {
       balance = known.whole-gained.result;
+      limbs = known.whole-gained.range-field-0-length;
       right = ap value known.whole-gained.ensures.value ∙ known.add.ensures.value ∙ ap (λ n. plus n (value known.args.amount)) (ap (λ a. value a.info.balance) (sym known.fields_of-value.is) ∙ here);
       step = known.set_balance.ensures.step ∙ ap (step (set_balance known.args.account (known.whole-gained.result))) known.touch.ensures.step
     }
@@ -1452,3 +1466,94 @@ auth-apply_authorization-returns-clause-applied generics known it authority refu
         → refund ≡ cond alive 12500 0
     given_back there alive refund same (inl way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)
     given_back there alive refund same (inr way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)
+
+pub journal-impl-Journal-D-commit_touch-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_touch-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_touch-returns-clause-kept generics known under =
+    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.commit_mark.ensures.listed)
+      (ap (λ j. j.world) known.end-self ∙ known.commit_mark.ensures.step)
+      (under_mark known.args.self.old.commit_touched known.args.account known.args.self.old.world under)
+
+pub journal-impl-Journal-D-commit_created-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_created-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_created-returns-clause-kept generics known under =
+    let touched = known.borrow-commit_touch.new in
+    under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
+      (ap (λ j. j.world) known.end-self ∙ known.renew.ensures.step)
+      (under_change touched.commit_touched known.args.account (renewed touched.world.tx) touched.world
+        (λ _. omega) (λ _ fine. (fine.0, omega, fine.2)) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
+
+pub journal-impl-Journal-D-commit_balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_balance-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_balance-returns-clause-kept generics known under =
+    let touched = known.borrow-commit_touch.new in
+    under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
+      (ap (λ j. j.world) known.end-self ∙ known.put_balance.ensures.step)
+      (under_change touched.commit_touched known.args.account (with_balance known.whole.result) touched.world
+        (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
+
+pub journal-impl-Journal-D-commit_credit-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_credit-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_credit-returns-clause-kept generics known under =
+    let touched = known.borrow-commit_touch.new in
+    under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
+      (ap (λ j. j.world) known.end-self ∙ known.put_credit.ensures.value.step)
+      (under_change touched.commit_touched known.args.account (with_balance known.put_credit.ensures.value.balance) touched.world
+        (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
+
+pub journal-impl-Journal-D-commit_nonce-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_nonce-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_nonce-returns-clause-kept generics known under =
+    let touched = known.borrow-commit_touch.new in
+    under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
+      (ap (λ j. j.world) known.end-self ∙ known.put_nonce.ensures.step)
+      (under_change touched.commit_touched known.args.account (with_nonce known.args.nonce) touched.world
+        (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
+
+pub journal-impl-Journal-D-commit_code-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_code-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_code-returns-clause-kept generics known under =
+    let touched = known.borrow-commit_touch.new in
+    under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
+      (ap (λ j. j.world) known.end-self ∙ known.put_code.ensures.step)
+      (under_change touched.commit_touched known.args.account (with_code known.args.code_hash (Some known.args.code)) touched.world
+        (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
+
+pub journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept {𝓁} : journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept generics known under =
+    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.amend.ensures.listed)
+      (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step)
+      (under_amended known.args.self.old.commit_touched known.args.account known.in-Some.field-0 known.whole-value.result
+        (unchanged known.args.account known.in-Some.field-0 known.whole-value.result known.args.self.old.world) known.args.self.old.world under)
+
+pub journal-impl-Journal-D-commit_slot-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_slot-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_slot-returns-clause-kept generics known under =
+    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.bring.ensures.listed)
+      (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
+      (under_bringing known.args.self.old.commit_touched known.args.account known.whole-key.result known.if-storage_cleared.db_value known.whole-value.result
+        (same known.if-storage_cleared.db_value.field-0 known.whole-value.result.field-0) known.args.self.old.world
+        (subst (λ w. (a : Account) → get_elem? w.accounts known.args.account ≡ Some a → length a.slots < 2 ^ 32) known.bring.ensures.step known.bring.ensures.room) under)
+
+pub journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept {𝓁} : journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept generics known under =
+    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.amend.ensures.listed)
+      (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step)
+      (under_amended known.args.self.old.commit_touched known.args.account known.in-Some.field-0 known.whole-next.result
+        (unchanged known.args.account known.in-Some.field-0 known.whole-next.result known.args.self.old.world) known.args.self.old.world under)
+
+pub journal-impl-Journal-D-commit_delta-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_delta-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-commit_delta-returns-clause-kept generics known under =
+    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.bring.ensures.listed)
+      (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
+      (under_bringing known.args.self.old.commit_touched known.args.account known.whole-key.result known.if-storage_cleared.db_value known.whole-next-2.result
+        (same known.if-storage_cleared.db_value.field-0 known.whole-next-2.result.field-0) known.args.self.old.world
+        (subst (λ w. (a : Account) → get_elem? w.accounts known.args.account ≡ Some a → length a.slots < 2 ^ 32) known.bring.ensures.step known.bring.ensures.room) under)
+
+pub journal-world-impl-World-bring-returns-clause-room {𝓁} : journal-world-impl-World-bring-returns-clause-room-goal {𝓁}
+journal-world-impl-World-bring-returns-clause-room known =
+    room_written known.args.account known.load_slot-position.result known.args.value known.borrow-load_slot.new known.args.self.new
+      (at_bound _ _ known.put_slot.ensures.allowed.1) known.put_slot.ensures.step known.load_slot-position.ensures.room
+
+pub journal-impl-Journal-D-load_account_commit-returns-clause-kept {𝓁} : journal-impl-Journal-D-load_account_commit-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-load_account_commit-returns-clause-kept generics known under =
+    let base : Base = record {
+      info = λ _. known.match-known_base.db_info; word = λ _ _. zero_word; code = λ _. known.args.self.old.empty_code
+    } in
+    let one = known.load_account.ensures in
+    under_same known.args.self.old.commit_touched _ known.borrow-load_account.new _ (ap (λ j. j.commit_touched) known.end-self) (ap (λ j. j.world) known.end-self)
+      (under_loaded known.args.self.old.commit_touched base known.args.address.now known.args.self.old.world known.borrow-load_account.new known.load_account.result
+        (record { read = 18446744073709551615; step = one.step; at = one.place; named = one.held; room = one.room }) under)

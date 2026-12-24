@@ -769,11 +769,13 @@ minus a b = (a + 2 ^ 256 - b) % 2 ^ 256
 
 pub record Rebalanced (after : ℕ → ℕ) (i : ℕ) (w v : World) : Type 0 where
   pub balance : U256
+  pub limbs : length balance.field-0 ≡ 4
   pub right : value balance ≡ after (balance_at i w)
   pub step : v ≡ run (act (touch i) (act (set_balance i balance) done)) w
 
 pub record Placed (after : ℕ → ℕ) (i : ℕ) (w v : World) : Type 0 where
   pub balance : U256
+  pub limbs : length balance.field-0 ≡ 4
   pub right : value balance ≡ after (balance_at i w)
   pub step : v ≡ account_at i (with_balance balance) w
 
@@ -988,6 +990,45 @@ Collides base check_storage a =
 
 abbrev pub heat : Cell → Cell
 heat c = record c { warm = true }
+
+-- Whether the account is marked as used in the transaction that is under way.
+abbrev pub used_at : Base → World → List ℕ → Bool
+used_at base w address = (account_of base w address).touched
+
+abbrev pub blank : Face → Bool
+blank f = eqb f.nonce 0 && same f.balance.field-0 zero_word.field-0 && same f.code_hash empty_code_hash
+
+-- EIP-6780 and EIP-161: when a transaction ends an account goes if it was destroyed, or if it was used and is empty.
+abbrev pub goes : Bool → Face → Bool
+goes used f = f.destroyed || (used && blank f)
+
+abbrev pub no_face : Base → Face
+no_face base = record {
+    balance = zero_word;
+    nonce = 0;
+    code_hash = empty_code_hash;
+    code = base.code empty_code_hash;
+    alive = false;
+    created = false;
+    destroyed = false;
+    warm = false
+}
+
+abbrev pub rested : Face → Face
+rested f = record f { created = false; destroyed = false; warm = false }
+
+abbrev pub resting : U256 → Cell
+resting word = record { present = word; original = word; warm = false }
+
+-- The end of a transaction, or of a commit: what goes is empty and has no storage, the rest stays as it is, and all is
+-- cold and unmarked.
+pub record Finished (base : Base) (w v : World) : Type 0 where
+  pub faces : (address : List ℕ) → face base v address
+      ≡ cond (goes (used_at base w address) (face base w address)) (no_face base) (rested (face base w address))
+  pub cells : (address key : List ℕ) → cell base v address key
+      ≡ resting (cond (goes (used_at base w address) (face base w address)) zero_word (cell base w address key).present)
+  pub used : (address : List ℕ) → used_at base v address ≡ false
+  pub transients : (address key : List ℕ) → transient v address key ≡ zero_word
 
 -- What was warmed is warm, and nothing else changes. EIP-2929.
 pub record Warmed (base : Base) (hot : List ℕ → Bool) (heated : List ℕ → List ℕ → Bool) (w v : World) : Type 0 where

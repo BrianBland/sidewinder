@@ -14,9 +14,12 @@ use crate::fees::burn_fees;
 use crate::fees::settle_fees;
 use crate::fees::FeeCredits;
 use crate::paying::credit_fees;
+use crate::paying::credit_fees_commit;
 use crate::paying::settle_gas;
 use crate::paying::Admitted;
 use crate::transaction::TxOutcome;
+
+ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
 
 const MOST: U256 = U256([0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]);
 
@@ -93,6 +96,48 @@ pub(crate) fn conclude<D: Database>(
     let logs = journal.take_logs();
     journal.end_tx();
     (gas_used, if ran.success { logs } else { Vec::new() }, deferred)
+}
+
+pub(crate) fn pay_later<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures fit {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → specs.Fit journal.old.world
+          → specs.Fit journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures level {
+        (it : specs.Behind) (all : _) (w paid : specs.World) → D-Database.state journal.old.db ≡ Some it
+          → specs.Resting w → specs.Resting paid → specs.Unburned it.now w coinbase.now all fees.now
+          → specs.Shared it.now (specs.vaults coinbase.now) (λ address. specs.vault_delta address coinbase.now all) w paid
+          → specs.Bare it.now (specs.vaults coinbase.now) w
+          → ((address : _) → specs.value (specs.face it.now w address).balance + specs.vault_delta address coinbase.now all < 2 ^ 256)
+          → journal.old.world ≡ specs.quiet_end w → specs.Level it.now (specs.quiet_end paid) journal.new.world
+    }
+{
+    credit_fees(journal, coinbase, fees);
+    journal.end_tx();
+}
+
+pub(crate) fn close_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: Option<&FeeCredits>)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures none_left { journal.new.commit_touched ≡ [] }
+    ensures closed {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → Underway journal.old.commit_touched journal.old.world
+          → specs.Closed it.now coinbase.now (specs.given_fees fees) journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures level {
+        (it : specs.Behind) (all left : _) (w paid : specs.World) → D-Database.state journal.old.db ≡ Some it
+          → Underway journal.old.commit_touched journal.old.world → specs.given_fees fees ≡ Some left
+          → specs.Resting w → specs.Resting paid → specs.Unburned it.now w coinbase.now all left
+          → specs.Shared it.now (specs.vaults coinbase.now) (λ address. specs.vault_delta address coinbase.now all) w paid
+          → specs.Bare it.now (specs.vaults coinbase.now) w
+          → ((address : _) → specs.value (specs.face it.now w address).balance + specs.vault_delta address coinbase.now all < 2 ^ 256)
+          → journal.old.world ≡ specs.quiet_end w → specs.Level it.now (specs.quiet_end paid) journal.new.world
+    }
+{
+    if let Some(fees) = fees {
+        credit_fees_commit(journal, coinbase, fees);
+    }
+    journal.finish_commit();
 }
 
 #[inline]

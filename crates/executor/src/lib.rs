@@ -8,6 +8,7 @@ mod ending;
 mod engine;
 mod listing;
 mod paying;
+mod posting;
 mod sealing;
 mod receipt;
 mod roll;

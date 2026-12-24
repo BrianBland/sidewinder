@@ -1,11 +1,16 @@
-from Rattle.evm.specs use Base, Face, Loaded, Rebalanced, Turned, World, account_place, face, minus, paid_out, plus, same
+from Rattle.evm.specs use
+    Base, Face, Loaded, Placed, Rebalanced, Turned, World, account_place, face, marking, minus, paid_out, plus, same, used_at
+from Rattle.evm.specs.Lemmas.Finishing use outside, turned_unlogged, used_loaded, used_rebalanced
 from Rattle.evm.specs.Lemmas.Effects use balance_shown, loaded_place, loaded_same, turned_after, turned_rebalanced
 from Rattle.evm.specs.Lemmas.Filing use same_lists
-from Rattle.executor.specs use Gained, Shared, eq_bytes
+from Rattle.executor.specs use Gained, Shared, credited, eq_bytes, named_in
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
+from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, Some, ℕ, [], cond, eqb, false, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+    Bool, List, take, Some, ℕ, [], cond, eqb, false, length, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub gained : (base : Base) (address : List ℕ) (amount : ℕ) (u v w : World) (place : ℕ)
@@ -17,18 +22,43 @@ gained base address amount u v w place loaded p =
     let still = loaded_same base address u v place loaded in
     record {
       balance = p.balance;
+      limbs = p.limbs;
       right =
         p.right
           ∙ ap (λ n. plus n amount) (balance_shown base v address place at ∙ ap (λ f. value f.balance) (still.accounts address));
       turned =
         turned_after base address (paid_out p.balance) u v w still
-          (turned_rebalanced base (λ before. plus before amount) address place v w at p)
+          (turned_rebalanced base (λ before. plus before amount) address place v w at p);
+      used = λ other.
+        used_rebalanced base (λ before. plus before amount) address place v w at p other
+          ∙ ap (λ on. on || same address other) (used_loaded base address u v place loaded other)
     }
 
-pub shared_none : (base : Base) (w : World) → Shared base (λ _. 0) w w
+pub gained_outside : (base : Base) (address : List ℕ) (amount : ℕ) (u v w : World) (place : ℕ)
+    → Loaded base address u v place
+    → Placed (λ before. plus before amount) place (marking place v) w
+    → Gained base address amount u w
+gained_outside base address amount u v w place loaded p =
+    let (z, inside, is) = outside (λ before. plus before amount) place v w p in
+    let one = gained base address amount u v z place loaded inside in
+    subst (Gained base address amount u) (sym is)
+      (record {
+        balance = one.balance; limbs = one.limbs; right = one.right;
+        turned = turned_unlogged base address (paid_out one.balance) u z v.undo one.turned; used = one.used
+      })
+
+or_no : (it : Bool) → it ≡ it || false
+or_no true = refl
+or_no false = refl
+
+pub shared_none : (base : Base) (w : World) → Shared base (λ _. false) (λ _. 0) w w
 shared_none base w = record {
     balances = λ _ _. omega;
     others = λ _. refl;
+    alive = λ address. or_no (face base w address).alive;
+    still = λ _ _. refl;
+    limbs = λ _ isnt. absurd (grind only isnt);
+    used = λ address. or_no (used_at base w address);
     cells = λ _ _. refl;
     transients = λ _ _. refl;
     logs = refl;
@@ -39,6 +69,9 @@ shared_none base w = record {
 abbrev pub with : (owed : List ℕ → ℕ) (address : List ℕ) (amount : ℕ) → List ℕ → ℕ
 with owed address amount other = owed other + cond (eq_bytes other address) amount 0
 
+abbrev pub or_with : (is_paid : List ℕ → Bool) (address : List ℕ) → List ℕ → Bool
+or_with is_paid address other = is_paid other || eq_bytes other address
+
 eqb_turn : (a b : ℕ) → eqb a b ≡ eqb b a
 eqb_turn a b = grind
 
@@ -48,16 +81,25 @@ same_turn [] (_ ∷ _) = refl
 same_turn (_ ∷ _) [] = refl
 same_turn (x ∷ a) (y ∷ b) = ap (λ h. h && same a b) (eqb_turn x y) ∙ ap (λ h. eqb y x && h) (same_turn a b)
 
-pub shared_next : (base : Base) (owed : List ℕ → ℕ) (address : List ℕ) (amount : ℕ) (u v w : World)
-    → Shared base owed u v
+pub shared_next : (base : Base) (is_paid : List ℕ → Bool) (owed : List ℕ → ℕ) (address : List ℕ) (amount : ℕ) (u v w : World)
+    → Shared base is_paid owed u v
     → Gained base address amount v w
-    → Shared base (with owed address amount) u w
-shared_next base owed address amount u v w p q = record {
+    → Shared base (or_with is_paid address) (with owed address amount) u w
+shared_next base is_paid owed address amount u v w p q = record {
     balances = λ other small.
       go other (same address other) refl
         (subst (λ b. value (face base u other).balance + (owed other + cond b amount 0) < 2 ^ 256) (sym (same_turn address other)) small)
         ∙ ap (λ b. value (face base u other).balance + (owed other + cond b amount 0)) (same_turn address other);
     others = λ other. rest other (same address other) (q.turned.faces other);
+    alive = λ other. alive_now other (same address other) refl ∙ ap (λ b. (face base u other).alive || (is_paid other || b)) (same_turn address other);
+    still = λ other isnt.
+      let (one, two) = neither (is_paid other) (eq_bytes other address) isnt in
+      q.turned.faces other ∙ ap (λ b. cond b (paid_out q.balance (face base v other)) (face base v other)) (same_turn address other ∙ two)
+        ∙ p.still other one;
+    limbs = λ other paid_one. limbs_now other (same address other) refl (subst (λ b. is_paid other || b ≡ true) (sym (same_turn address other)) paid_one);
+    used = λ other.
+      q.used other ∙ ap (λ on. on || same address other) (p.used other) ∙ or_deep (used_at base u other) (is_paid other) (same address other)
+        ∙ ap (λ b. used_at base u other || (is_paid other || b)) (same_turn address other);
     cells = λ other key. q.turned.cells other key ∙ p.cells other key;
     transients = λ other key. q.turned.transients other key ∙ p.transients other key;
     logs = q.turned.logs ∙ p.logs;
@@ -65,6 +107,37 @@ shared_next base owed address amount u v w p q = record {
     stays = λ other place found. q.turned.stays other place (p.stays other place found)
   }
   where
+    or_deep : (a b c : Bool) → (a || b) || c ≡ a || (b || c)
+    or_deep true _ _ = refl
+    or_deep false _ _ = refl
+    or_true : (a : Bool) → true ≡ a || true
+    or_true true = refl
+    or_true false = refl
+    neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+    neither true _ isnt = absurd (grind only isnt)
+    neither false _ isnt = (refl, isnt)
+    alive_now : (other : List ℕ) (hit : Bool) → same address other ≡ hit
+        → (face base w other).alive ≡ (face base u other).alive || (is_paid other || same address other)
+    alive_now other true e =
+        ap (λ f. f.alive) (q.turned.faces other)
+          ∙ ap (λ b. (cond b (paid_out q.balance (face base v other)) (face base v other)).alive) e
+          ∙ or_true ((face base u other).alive || is_paid other)
+          ∙ or_deep (face base u other).alive (is_paid other) true
+          ∙ ap (λ b. (face base u other).alive || (is_paid other || b)) (sym e)
+    alive_now other false e =
+        ap (λ f. f.alive) (q.turned.faces other)
+          ∙ ap (λ b. (cond b (paid_out q.balance (face base v other)) (face base v other)).alive) e
+          ∙ p.alive other
+          ∙ ap (λ b. (face base u other).alive || b) (or_no (is_paid other) ∙ ap (λ b. is_paid other || b) (sym e))
+    limbs_now : (other : List ℕ) (hit : Bool) → same address other ≡ hit → is_paid other || same address other ≡ true
+        → length (face base w other).balance.field-0 ≡ 4
+    limbs_now other true e _ =
+        ap (λ f. length f.balance.field-0) (q.turned.faces other)
+          ∙ ap (λ b. length (cond b (paid_out q.balance (face base v other)) (face base v other)).balance.field-0) e ∙ q.limbs
+    limbs_now other false e paid_one =
+        ap (λ f. length f.balance.field-0) (q.turned.faces other)
+          ∙ ap (λ b. length (cond b (paid_out q.balance (face base v other)) (face base v other)).balance.field-0) e
+          ∙ p.limbs other (or_no (is_paid other) ∙ ap (λ b. is_paid other || b) (sym e) ∙ paid_one)
     whole : (n o a : ℕ) → n + (o + a) < 2 ^ 256 → plus (n + o) a ≡ n + (o + a)
     whole n o a fits = omega only fits
     none : (n o : ℕ) → n + o ≡ n + (o + 0)
@@ -102,18 +175,51 @@ shared_next base owed address amount u v w p q = record {
     rest other false e =
         e ∙ p.others other ∙ ap (λ f. record (face base u other) { balance = f.balance; alive = f.alive }) (sym e)
 
-pub shared_by : (base : Base) (one two : List ℕ → ℕ) (w v : World)
+pub shared_by : (base : Base) (a b : List ℕ → Bool) (one two : List ℕ → ℕ) (w v : World)
+    → ((address : List ℕ) → a address ≡ b address)
     → ((address : List ℕ) → one address ≡ two address)
-    → Shared base one w v
-    → Shared base two w v
-shared_by base one two w v is p = record {
+    → Shared base a one w v
+    → Shared base b two w v
+shared_by base a b one two w v alike is p = record {
     balances = λ address small.
       p.balances address (subst (λ n. value (face base w address).balance + n < 2 ^ 256) (sym (is address)) small)
         ∙ ap (λ n. value (face base w address).balance + n) (is address);
     others = p.others;
+    alive = λ address. p.alive address ∙ ap (λ on. (face base w address).alive || on) (alike address);
+    still = λ address isnt. p.still address (alike address ∙ isnt);
+    limbs = λ address paid_one. p.limbs address (alike address ∙ paid_one);
+    used = λ address. p.used address ∙ ap (λ on. used_at base w address || on) (alike address);
     cells = p.cells;
     transients = p.transients;
     logs = p.logs;
     tx = p.tx;
     stays = p.stays
   }
+
+pub named_next : (a : List ℕ) (n : ℕ) (all : List (List ℕ × U256)) (c : List ℕ × U256)
+    → get_elem? all n ≡ Some c
+    → or_with (named_in (take n all)) c.0 a ≡ named_in (take (suc n) all) a
+named_next _ _ [] _ found = absurd (grind only found)
+named_next a zero (x ∷ all) c found = ap (λ it. false || eq_bytes a it.0) (sym (some-injective _ _ found)) ∙ or_no (eq_bytes a x.0)
+named_next a (suc n) (x ∷ all) c found =
+    deep (eq_bytes a x.0) (named_in (take n all) a) (eq_bytes a c.0) ∙ ap (λ b. eq_bytes a x.0 || b) (named_next a n all c found)
+  where
+    deep : (a b c : Bool) → (a || b) || c ≡ a || (b || c)
+    deep true _ _ = refl
+    deep false _ _ = refl
+
+pub credited_next : (a : List ℕ) (n : ℕ) (all : List (List ℕ × U256)) (c : List ℕ × U256)
+    → get_elem? all n ≡ Some c
+    → with (credited (take n all)) c.0 (value c.1) a ≡ credited (take (suc n) all) a
+credited_next _ _ [] _ found = absurd (grind only found)
+credited_next a zero (x ∷ all) c found =
+    ap (λ it. 0 + cond (eq_bytes a it.0) (value it.1) 0) (sym (some-injective _ _ found)) ∙ around (cond (eq_bytes a x.0) (value x.1) 0)
+  where
+    around : (n : ℕ) → 0 + n ≡ n + 0
+    around _ = omega
+credited_next a (suc n) (x ∷ all) c found =
+    deep (cond (eq_bytes a x.0) (value x.1) 0) (credited (take n all) a) (cond (eq_bytes a c.0) (value c.1) 0)
+      ∙ ap (λ n. cond (eq_bytes a x.0) (value x.1) 0 + n) (credited_next a n all c found)
+  where
+    deep : (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+    deep _ _ _ = omega

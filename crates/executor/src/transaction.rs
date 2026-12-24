@@ -133,17 +133,6 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
     }
 }
 
-pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
-    for entry in crate::fees::vault_credits(*coinbase, fees) {
-        credit_commit(journal, &entry.recipient, entry.amount);
-    }
-}
-
-fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
-    let account = journal.load_account_commit(address, None);
-    journal.commit_credit(account, amount);
-}
-
 pub fn execute_with_fees<D: Database, N: NativeSet>(
     machine: &mut Machine,
     journal: &mut Journal<D>,

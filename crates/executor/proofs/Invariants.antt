@@ -3,13 +3,15 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.executor.crate.given use
     applying-code_at-given, applying-known_account-given, holding-same_bytes-given, listing-apply_authorizations-given,
-    listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+    posting-apply_credits_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+from Rattle.evm.specs.Lemmas.Finishing use Underway
+from Rattle.executor.specs use BaseTrue, Shared, credited, named_in
 from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
 from Rattle.executor.specs use
     Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
     Led, empty_code_hash, entry_item, eq_list, joined, strings
 from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
-from RattleGenerated.Prelude use List, Some, cond, drop, false, length, take, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, cond, drop, false, length, take, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub holding-same_bytes {𝓁} : (g : _) → holding-same_bytes-given {𝓁, _} g
@@ -94,4 +96,18 @@ sealing-seal_all = record {
   loop-unsealed = λ now.
     (past : List Unsealed) × (sealed : Receipts) × (past ++ now.unsealed-iterator ≡ now.args.outcomes)
       × (now.receipts.old ≡ now.args.receipts.old ++ sealed) × InOrder 0 past sealed × (now.gas ≡ gas_of past);
+}
+
+abbrev pub posting-apply_credits_commit {𝓁} : (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics
+posting-apply_credits_commit generics = record {
+  loop-index = λ now.
+    (now.index ≤ length now.credits.now)
+    × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × (Underway now.args.journal.old.commit_touched now.args.journal.old.world → Underway now.journal.old.commit_touched now.journal.old.world)
+    × ((it : Behind)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → (now.args.same_base ≡ true → BaseTrue it.beneath.info now.args.reads.now)
+        → Shared it.now (named_in (take now.index now.args.credits.now)) (credited (take now.index now.args.credits.now))
+            now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }

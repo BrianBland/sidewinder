@@ -1,0 +1,511 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Base, Begins, Placed, Rebalanced, Turned, Undo, act, balance_at, balance_in, done, run, set_balance, touch, unless, with_balance, HasAccount, brought, load_slot, slot_place, slots_in, step, with_slot, written, Loaded, account_at, flag_in, flags, load_account, marking, newly_marked, unless_held, Cell, Face, Finished, Owed, Marked, World, account_of, account_place, adjust, after, blank, cell, cell_of, closed, cooled,
+    emptied, emptied_slot, face, face_of, find_by, fresh_account, fresh_slot, goes, held_word, is_account, is_empty, is_slot, marks, no_face,
+    or_else, place_by, rested, resting, same, settle_all, settled, settled_if_flagged, slot_at_place, slot_in, slot_of, transient, u32, unstamped,
+    used_at, zero_word
+from Rattle.evm.specs.Lemmas.Closing use settled_at_the_end
+from Rattle.evm.specs.Lemmas.Committing use committed, owed_kept, owed_load, owed_mark
+from Rattle.evm.specs.Lemmas.Effects use account_turned, turned_touch, held_there, place_adjusted, seen_at
+from Rattle.evm.specs.Lemmas.Leading use fit_all, fit_led, led_loaded
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust, every_adjust, every_append
+from Rattle.evm.specs.Lemmas.Stamps use AccountStamped, slot_stamped
+from Rattle.evm.specs.Lemmas.Steps use smaller
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, next_tx_begins, now_positive
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.evm.types.journal-Undo use Balance, Touched
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, ltb, refl, true, ◌&&◌, ◌+◌, ◌++◌, ◌≤◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?, length-append
+from std.List use append-nil, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev over : {A : Type 0} → (A → A) → Option A → Option A
+over _ None = None
+over f (Some x) = Some (f x)
+
+mod _ {A : Type 0} (test : A → Bool) where
+  find_map : (f : A → A) (xs : List A) → ((x : A) → test (f x) ≡ test x) → find_by test (map f xs) ≡ over f (find_by test xs)
+  find_map _ [] _ = refl
+  find_map f (x ∷ xs) kept =
+      ap (λ h. cond h (Some (f x)) (find_by test (map f xs))) (kept x)
+        ∙ ap (cond (test x) (Some (f x))) (find_map f xs kept) ∙ go (test x)
+    where
+      go : (hit : Bool) → cond hit (Some (f x)) (over f (find_by test xs)) ≡ over f (cond hit (Some x) (find_by test xs))
+      go true = refl
+      go false = refl
+
+  find_at : (xs : List A) (x : A) → find_by test xs ≡ Some x → (j : ℕ) × (get_elem? xs j ≡ Some x)
+  find_at [] _ none = absurd (grind only none)
+  find_at (y ∷ xs) x found = go (find_at xs x) (test y) found
+    where
+      go : (find_by test xs ≡ Some x → (j : ℕ) × (get_elem? xs j ≡ Some x))
+          → (hit : Bool) → cond hit (Some y) (find_by test xs) ≡ Some x → (j : ℕ) × (get_elem? (y ∷ xs) j ≡ Some x)
+      go _ true here = (0, here)
+      go more false later = let (j, at) = more later in (suc j, at)
+
+  find_none : (xs : List A) → place_by test xs ≡ None → find_by test xs ≡ None
+  find_none [] _ = refl
+  find_none (y ∷ xs) none = go (find_none xs) (test y) (place_by test xs) refl none
+    where
+      go : (place_by test xs ≡ None → find_by test xs ≡ None)
+          → (hit : Bool) (o : Option ℕ) → place_by test xs ≡ o → cond hit (Some 0) (after o) ≡ None → cond hit (Some y) (find_by test xs) ≡ None
+      go _ true _ _ found = absurd (grind only found)
+      go more false None is _ = more is
+      go _ false (Some _) _ found = absurd (grind only found)
+
+or_over : {A : Type 0} (f : A → A) (other : A) (o : Option A) → f other ≡ other → or_else other (over f o) ≡ f (or_else other o)
+or_over _ _ None same_one = sym same_one
+or_over _ _ (Some _) _ = refl
+
+settled_address : (a : Account) → (settled a).address ≡ a.address
+settled_address a = go (a.destroyed || is_empty a.info)
+  where
+    go : (b : Bool) → (cond b (emptied a) (record a { touched = false; exists = true })).address ≡ a.address
+    go true = refl
+    go false = refl
+
+place_settled : (address which : List ℕ) (xs : List Account)
+    → place_by (is_account address) (settle_all which xs) ≡ place_by (is_account address) xs
+place_settled _ [] _ = refl
+place_settled address (i ∷ which) xs =
+    place_settled address which (adjust i settled xs)
+      ∙ place_adjusted (is_account address) i settled xs (λ x. ap (λ it. same it address) (settled_address x))
+
+abbrev kept : Bool → Account → Account
+kept true a = a
+kept false a = unstamped a
+
+abbrev calm : Face → Face
+calm f = record f { created = false; warm = false }
+
+calmed : (base : Base) (now then_ : ℕ) (more : Bool) (s : Account)
+    → eqb (kept more s).created_tx now ≡ false
+    → eqb (kept more s).warm_tx now ≡ false
+    → face_of base now (kept more s) ≡ calm (face_of base then_ s)
+calmed base _ then_ true s old cold = λ i. record (face_of base then_ s) { created = old i; warm = cold i }
+calmed base _ then_ false s old cold = λ i. record (face_of base then_ s) { created = old i; warm = cold i }
+
+or_yes : (it : Bool) → it || true ≡ true
+or_yes true = refl
+or_yes false = refl
+
+closing_face : (base : Base) (tx : ℕ) (a : Account)
+    → calm (face_of base tx (settled_if_flagged a))
+      ≡ cond (goes a.touched (face_of base tx a)) (no_face base) (rested (face_of base tx a))
+closing_face base tx a = go a.touched a.destroyed (is_empty a.info)
+  where
+    with_flags : Bool → Bool → Account
+    with_flags used dead = record a { touched = used; destroyed = dead }
+    go : (used dead empty : Bool)
+        → calm (face_of base tx
+            (cond (used || dead)
+              (cond (dead || empty) (emptied (record a { touched = used; destroyed = dead }))
+                (record a { touched = false; destroyed = dead; exists = true }))
+              (record a { touched = used; destroyed = dead })))
+          ≡ cond (dead || (used && empty)) (no_face base)
+              (rested (face_of base tx (record a { touched = used; destroyed = dead })))
+    go true true _ = refl
+    go true false true = refl
+    go true false false = ap (λ on. record (face_of base tx a) { alive = on; created = false; destroyed = false; warm = false }) (sym (or_yes a.exists))
+    go false true _ = refl
+    go false false _ = refl
+
+present_emptied : (word : U256) (key : List ℕ) (o : Option Slot)
+    → (or_else (fresh_slot (record { field-0 = key }) zero_word false) (over emptied_slot o)).present ≡ zero_word
+present_emptied _ _ None = refl
+present_emptied _ _ (Some _) = refl
+
+word_emptied : (base : Base) (a : Account) (key : List ℕ) → (slot_of base (emptied a) key).present ≡ zero_word
+word_emptied base a key =
+    ap (λ o. (or_else (fresh_slot (record { field-0 = key }) zero_word false) o).present)
+      (find_map (is_slot key) emptied_slot a.slots (λ _. refl))
+      ∙ present_emptied zero_word key (find_by (is_slot key) a.slots)
+
+word_kept : (base : Base) (more : Bool) (s : Account) (key : List ℕ)
+    → (slot_of base (kept more s) key).present ≡ (slot_of base s key).present
+word_kept _ true _ _ = refl
+word_kept base false s key =
+    ap (λ o. (or_else (fresh_slot (record { field-0 = key }) (held_word base s key) false) o).present)
+      (find_map (is_slot key) cooled s.slots (λ _. refl))
+      ∙ go (find_by (is_slot key) s.slots)
+  where
+    go : (o : Option Slot)
+        → (or_else (fresh_slot (record { field-0 = key }) (held_word base s key) false) (over cooled o)).present
+          ≡ (or_else (fresh_slot (record { field-0 = key }) (held_word base s key) false) o).present
+    go None = refl
+    go (Some _) = refl
+
+closing_word : (base : Base) (tx : ℕ) (a : Account) (key : List ℕ)
+    → (slot_of base (settled_if_flagged a) key).present
+      ≡ cond (goes a.touched (face_of base tx a)) zero_word (slot_of base a key).present
+closing_word base tx a key = go a.touched a.destroyed (is_empty a.info)
+  where
+    go : (used dead empty : Bool)
+        → (slot_of base
+            (cond (used || dead)
+              (cond (dead || empty) (emptied (record a { touched = used; destroyed = dead }))
+                (record a { touched = false; destroyed = dead; exists = true }))
+              (record a { touched = used; destroyed = dead })) key).present
+          ≡ cond (dead || (used && empty)) zero_word (slot_of base a key).present
+    go true true _ = word_emptied base a key
+    go true false true = word_emptied base a key
+    go true false false = refl
+    go false true _ = word_emptied base a key
+    go false false _ = refl
+
+closing_used : (a : Account) → (settled_if_flagged a).touched ≡ false
+closing_used a = go a.touched a.destroyed (is_empty a.info)
+  where
+    go : (used dead empty : Bool)
+        → (cond (used || dead)
+              (cond (dead || empty) (emptied (record a { touched = used; destroyed = dead }))
+                (record a { touched = false; destroyed = dead; exists = true }))
+              (record a { touched = used; destroyed = dead })).touched
+          ≡ false
+    go true true _ = refl
+    go true false true = refl
+    go true false false = refl
+    go false true _ = refl
+    go false false _ = refl
+
+used_kept : (more : Bool) (s : Account) → (kept more s).touched ≡ s.touched
+used_kept true _ = refl
+used_kept false _ = refl
+
+cold_cell : (now : ℕ) (s : Slot) → eqb s.accessed_tx now ≡ false → cell_of now s ≡ resting s.present
+cold_cell _ s cold = λ i. record { present = s.present; original = cond (cold i) s.original s.present; warm = cold i }
+
+mod _ (base : Base) (which : List ℕ) (w : World) (fit : Fit w)
+    (each : (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → get_elem? (settle_all which w.accounts) i ≡ Some (settled_if_flagged a)) where
+  still : World
+  still = record w { accounts = settle_all which w.accounts }
+
+  v : World
+  v = closed which w
+
+  begins : Begins (closed which w) × Fit (closed which w)
+  begins = next_tx_begins (record w { accounts = settle_all which w.accounts }) (fit_all which w fit)
+
+  account_still : (address : List ℕ)
+      → account_of base (record w { accounts = settle_all which w.accounts }) address ≡ settled_if_flagged (account_of base w address)
+  account_still address = go (account_place address w) refl
+    where
+      go : (o : Option ℕ) → account_place address w ≡ o
+          → account_of base (record w { accounts = settle_all which w.accounts }) address ≡ settled_if_flagged (account_of base w address)
+      go (Some p) at =
+          let (a, there, _) = held_there w address p at in
+          seen_at base (record w { accounts = settle_all which w.accounts }) address p (settled_if_flagged a)
+            (place_settled address which w.accounts ∙ at) (each p a there)
+            ∙ ap settled_if_flagged (sym (seen_at base w address p a at there))
+      go None none =
+          ap (or_else (fresh_account address (base.info address) 0))
+            (find_none (is_account address) (settle_all which w.accounts) (place_settled address which w.accounts ∙ none))
+            ∙ ap (λ o. settled_if_flagged (or_else (fresh_account address (base.info address) 0) o))
+                (sym (find_none (is_account address) w.accounts none))
+
+  account_next : (address : List ℕ) (more : Bool) (all : List Account) (tx : ℕ)
+      → account_of base (cond more (record w { accounts = all; undo = []; fleeting = []; tx = tx + 1 })
+          (record w { accounts = map unstamped all; undo = []; fleeting = []; tx = 1 })) address
+        ≡ kept more (account_of base (record w { accounts = all }) address)
+  account_next _ true _ _ = refl
+  account_next address false all _ =
+      ap (or_else (fresh_account address (base.info address) 0)) (find_map (is_account address) unstamped all (λ _. refl))
+        ∙ or_over unstamped (fresh_account address (base.info address) 0) (find_by (is_account address) all) refl
+
+  account_after : (address : List ℕ)
+      → account_of base (closed which w) address ≡ kept (ltb w.tx (2 ^ 32 - 1)) (settled_if_flagged (account_of base w address))
+  account_after address =
+      account_next address (ltb w.tx (2 ^ 32 - 1)) (settle_all which w.accounts) w.tx
+        ∙ ap (kept (ltb w.tx (2 ^ 32 - 1))) (account_still address)
+
+  not_zero : (n : ℕ) → 0 < n → eqb 0 n ≡ false
+  not_zero n some = grind
+
+  cold_account : (address : List ℕ)
+      → (eqb (account_of base (closed which w) address).created_tx (closed which w).tx ≡ false)
+        × (eqb (account_of base (closed which w) address).warm_tx (closed which w).tx ≡ false)
+  cold_account address = go (find_by (is_account address) (closed which w).accounts) refl
+    where
+      go : (o : Option Account) → find_by (is_account address) (closed which w).accounts ≡ o
+          → (eqb (or_else (fresh_account address (base.info address) 0) o).created_tx (closed which w).tx ≡ false)
+            × (eqb (or_else (fresh_account address (base.info address) 0) o).warm_tx (closed which w).tx ≡ false)
+      go None _ = let zero_is = not_zero (closed which w).tx begins.1.started in (zero_is, zero_is)
+      go (Some a) found =
+          let (j, at) = find_at (is_account address) (closed which w).accounts a found in
+          (begins.0.not_created j a at, begins.0.cold j a at)
+
+  cold_slot : (address key : List ℕ)
+      → eqb (slot_of base (account_of base (closed which w) address) key).accessed_tx (u32 (closed which w).tx) ≡ false
+  cold_slot address key = outer (find_by (is_account address) (closed which w).accounts) refl
+    where
+      none_cold : eqb 0 (u32 (closed which w).tx) ≡ false
+      none_cold = not_zero (u32 (closed which w).tx) (now_positive (closed which w) begins.1)
+      outer : (o : Option Account) → find_by (is_account address) (closed which w).accounts ≡ o
+          → eqb (slot_of base (or_else (fresh_account address (base.info address) 0) o) key).accessed_tx (u32 (closed which w).tx) ≡ false
+      outer None _ = none_cold
+      outer (Some a) found = inner (find_by (is_slot key) a.slots) refl
+        where
+          inner : (o : Option Slot) → find_by (is_slot key) a.slots ≡ o
+              → eqb (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false) o).accessed_tx (u32 (closed which w).tx) ≡ false
+          inner None _ = none_cold
+          inner (Some s) held =
+              let (i, at) = find_at (is_account address) (closed which w).accounts a found in
+              let (j, there) = find_at (is_slot key) a.slots s held in
+              begins.0.cold_slots i j s (ap (slot_in j) at ∙ there)
+
+  pub finished : Finished base w (closed which w)
+  finished = record {
+      faces = λ address.
+        let cold = cold_account address in
+        let is = account_after address in
+        ap (face_of base (closed which w).tx) is
+          ∙ calmed base (closed which w).tx w.tx (ltb w.tx (2 ^ 32 - 1)) (settled_if_flagged (account_of base w address))
+              (subst (λ a. eqb a.created_tx (closed which w).tx ≡ false) is cold.0)
+              (subst (λ a. eqb a.warm_tx (closed which w).tx ≡ false) is cold.1)
+          ∙ closing_face base w.tx (account_of base w address);
+      cells = λ address key.
+        cold_cell (u32 (closed which w).tx) (slot_of base (account_of base (closed which w) address) key) (cold_slot address key)
+          ∙ ap resting
+              (ap (λ a. (slot_of base a key).present) (account_after address)
+                ∙ word_kept base (ltb w.tx (2 ^ 32 - 1)) (settled_if_flagged (account_of base w address)) key
+                ∙ closing_word base w.tx (account_of base w address) key);
+      used = λ address.
+        ap (λ a. a.touched) (account_after address)
+          ∙ used_kept (ltb w.tx (2 ^ 32 - 1)) (settled_if_flagged (account_of base w address))
+          ∙ closing_used (account_of base w address);
+      transients = λ address key. ap (λ all. transient (record w { fleeting = all }) address key) begins.0.fleeting
+    }
+
+-- The end of a transaction, which settles the accounts that its undo entries name.
+pub ended : (base : Base) (w : World) → Fit w → Marked w → Finished base w (closed (marks w.undo) w)
+ended base w fit fine = finished base (marks w.undo) w fit (λ i a. settled_at_the_end w i a fine)
+
+-- The end of a commit, which settles the accounts on its list.
+pub committed_all : (base : Base) (which : List ℕ) (w : World) → Fit w → Owed which w.accounts → Finished base w (closed which w)
+committed_all base which w fit owed = finished base which w fit (λ i a. committed which i w.accounts a owed)
+
+-- While a commit is under way the accounts that are marked are those on its list.
+abbrev pub Underway : List ℕ → World → Type 0
+Underway which w = Fit w × Owed which w.accounts
+
+fit_changed : (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → length (f a).slots ≤ length a.slots)
+    → ((a : Account) → AccountStamped w.tx a → AccountStamped w.tx (f a))
+    → Fit w
+    → Fit (account_at i f w)
+fit_changed i f w less early fit = record {
+    started = fit.started;
+    bounded = fit.bounded;
+    small = smaller i f w less fit.small;
+    stamped = record {
+      accounts = every_adjust _ i f w.accounts (λ a _ fine. early a fine) fit.stamped.accounts;
+      undo = fit.stamped.undo
+    }
+}
+
+pub under_mark : (which : List ℕ) (i : ℕ) (w : World) → Underway which w → Underway (which ++ newly_marked i w) (marking i w)
+under_mark which i w p =
+    (fit_changed i (λ a. record a { touched = true }) w (λ _. omega) (λ _ fine. fine) p.0, owed_mark which i w p.0.small.accounts p.1)
+
+pub under_change : (which : List ℕ) (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → length (f a).slots ≤ length a.slots)
+    → ((a : Account) → AccountStamped w.tx a → AccountStamped w.tx (f a))
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → Underway which w
+    → Underway which (account_at i f w)
+under_change which i f w less early touched destroyed p =
+    (fit_changed i f w less early p.0, owed_kept which i f w.accounts touched destroyed p.1)
+
+pub under_both : (which : List ℕ) (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → length (f a).slots ≤ length a.slots)
+    → ((a : Account) → AccountStamped w.tx a → AccountStamped w.tx (f a))
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → Underway which w
+    → Underway (which ++ newly_marked i w) (account_at i f (marking i w))
+under_both which i f w less early touched destroyed p =
+    under_change (which ++ newly_marked i w) i f (marking i w) less early touched destroyed (under_mark which i w p)
+
+pub under_loaded : (which : List ℕ) (base : Base) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → Underway which w
+    → Underway which v
+under_loaded which base address w v place p q =
+    (fit_led base w v q.0 (led_loaded base address w v place p), go (account_place address w) p.step)
+  where
+    go : (o : Option ℕ) → v ≡ unless_held o (load_account address (base.info address) p.read) w → Owed which v.accounts
+    go (Some _) is = subst (λ x. Owed which x.accounts) (sym is) q.1
+    go None is = subst (λ x. Owed which x.accounts) (sym is) (owed_load which w.accounts address (base.info address) p.read q.1)
+
+pub under_none : (w : World) → Fit w → ((k : ℕ) → flag_in (get_elem? (flags w.accounts) k) ≡ false) → Underway [] w
+unfolding Owed
+under_none w fit clean = (fit, λ k. sym (clean k))
+
+pub under_same : (a b : List ℕ) (w v : World) → b ≡ a → v ≡ w → Underway a w → Underway b v
+under_same a b w v same_list same_world p = subst (λ l. Underway l v) (sym same_list) (subst (Underway a) (sym same_world) p)
+
+under_written : (which : List ℕ) (i j : ℕ) (v : U256) (w : World) → Underway which w → Underway which (written i j v w)
+under_written which i j v w p =
+    under_change which i (with_slot j (λ s. record s { present = v })) w
+      (λ a. omega only (adjust_length j (λ s. record s { present = v }) a.slots))
+      (λ a. slot_stamped j (λ s. record s { present = v }) w.tx a (λ _ fine. fine))
+      (λ _. refl) (λ _. refl) p
+
+pub under_amended : (which : List ℕ) (i j : ℕ) (v : U256) (idle : Bool) (w : World)
+    → Underway which w
+    → Underway (which ++ cond idle [] (newly_marked i w)) (cond idle w (written i j v (marking i w)))
+under_amended which _ _ _ true w p = under_same which (which ++ []) w w (append-nil which) refl p
+under_amended which i j v false w p = under_written (which ++ newly_marked i w) i j v (marking i w) (under_mark which i w p)
+
+under_filed : (which : List ℕ) (i : ℕ) (key read : U256) (w : World)
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → length a.slots + 1 ≤ 2 ^ 32)
+    → Underway which w
+    → Underway which (step (load_slot i key read false) w)
+under_filed which i key read w room p =
+    let grow : Account → Account = λ a. record a { slots = a.slots ++ [ fresh_slot key read false ] } in
+    (record {
+        started = p.0.started;
+        bounded = p.0.bounded;
+        small = record {
+          accounts = subst (λ n. n ≤ 2 ^ 32) (sym (adjust_length i grow w.accounts)) p.0.small.accounts;
+          slots =
+            every_adjust _ i grow w.accounts
+              (λ a found _. omega only (room a found, length-append a.slots [ fresh_slot key read false ])) p.0.small.slots;
+          fleeting = p.0.small.fleeting
+        };
+        stamped = record {
+          accounts =
+            every_adjust _ i grow w.accounts
+              (λ a _ fine. (fine.0, fine.1, every_append _ a.slots [ fresh_slot key read false ] fine.2 (omega, tt))) p.0.stamped.accounts;
+          undo = p.0.stamped.undo
+        }
+      },
+      owed_kept which i grow w.accounts (λ _. refl) (λ _. refl) p.1)
+
+under_brought : (which : List ℕ) (i : ℕ) (key read v : U256) (w : World)
+    → ((a : Account) → get_elem? (brought i key read v w).accounts i ≡ Some a → length a.slots < 2 ^ 32)
+    → Underway which w
+    → Underway which (brought i key read v w)
+under_brought which i key read v w room p =
+    go (or_else (slots_in (get_elem? w.accounts i)) (slot_place i key.field-0 w)) (slot_place i key.field-0 w) room
+  where
+    go : (place : ℕ) (o : Option ℕ)
+        → ((a : Account) → get_elem? (written i place v (unless_held o (load_slot i key read false) w)).accounts i ≡ Some a → length a.slots < 2 ^ 32)
+        → Underway which (written i place v (unless_held o (load_slot i key read false) w))
+    go place (Some _) _ = under_written which i place v w p
+    go place None few =
+        under_written which i place v (step (load_slot i key read false) w)
+          (under_filed which i key read w
+            (λ a found.
+              let b : Account = record a { slots = a.slots ++ [ fresh_slot key read false ] } in
+              let grown = at_adjust i (λ a. record a { slots = a.slots ++ [ fresh_slot key read false ] }) w.accounts a found in
+              let there = at_adjust i (with_slot place (λ s. record s { present = v })) _ b grown in
+              omega only (few (with_slot place (λ s. record s { present = v }) b) there,
+                adjust_length place (λ s. record s { present = v }) b.slots, length-append a.slots [ fresh_slot key read false ]))
+            p)
+
+pub under_bringing : (which : List ℕ) (i : ℕ) (key read v : U256) (idle : Bool) (w : World)
+    → ((a : Account) → get_elem? (brought i key read v (cond idle w (marking i w))).accounts i ≡ Some a → length a.slots < 2 ^ 32)
+    → Underway which w
+    → Underway (which ++ cond idle [] (newly_marked i w)) (brought i key read v (cond idle w (marking i w)))
+under_bringing which i key read v true w room p =
+    under_same which (which ++ []) (brought i key read v w) (brought i key read v w) (append-nil which) refl (under_brought which i key read v w room p)
+under_bringing which i key read v false w room p =
+    under_brought (which ++ newly_marked i w) i key read v (marking i w) room (under_mark which i w p)
+
+pub room_written : (i j : ℕ) (v : U256) (w u : World)
+    → HasAccount i w
+    → u ≡ written i j v w
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → length a.slots < 2 ^ 32)
+    → (b : Account) → get_elem? u.accounts i ≡ Some b
+    → length b.slots < 2 ^ 32
+room_written i j v w u there is room b found =
+    let (a, held) = has_some w.accounts i there in
+    let now = at_adjust i (with_slot j (λ s. record s { present = v })) w.accounts a held in
+    let same_one : with_slot j (λ s. record s { present = v }) a ≡ b = some-injective _ _ (sym now ∙ sym (ap (λ x. get_elem? x.accounts i) is) ∙ found) in
+    subst (λ x. length x.slots < 2 ^ 32) same_one (omega only (room a held, adjust_length j (λ s. record s { present = v }) a.slots))
+
+used_hit : (hit : Bool) (a : Account) (b : U256)
+    → (cond hit (with_balance b (cond hit (record a { touched = true }) a)) (cond hit (record a { touched = true }) a)).touched ≡ a.touched || hit
+used_hit true a _ = sym (or_yes a.touched)
+used_hit false a _ = sym (or_no a.touched)
+  where
+    or_no : (it : Bool) → it || false ≡ it
+    or_no true = refl
+    or_no false = refl
+
+-- What is given to an account marks it, and marks no other.
+pub used_rebalanced : (base : Base) (after : ℕ → ℕ) (address : List ℕ) (place : ℕ) (w v : World)
+    → account_place address w ≡ Some place
+    → Rebalanced after place w v
+    → (other : List ℕ)
+    → used_at base v other ≡ used_at base w other || same address other
+used_rebalanced base after address place w v at p other =
+    let one = account_turned base w address place (λ a. record a { touched = true }) (λ a. unless a.touched (Touched (u32 place))) at (λ _. refl) other in
+    let there = (turned_touch base w address place at).stays address place at in
+    let two =
+      account_turned base (step (touch place) w) address place (with_balance p.balance)
+        (λ a. unless (same a.info.balance.field-0 p.balance.field-0) (Balance (u32 place) a.info.balance)) there (λ _. refl) other in
+    ap (λ x. used_at base x other) p.step ∙ ap (λ a. a.touched) two
+      ∙ ap (λ a. (cond (same address other) (with_balance p.balance a) a).touched) one
+      ∙ used_hit (same address other) (account_of base w other) p.balance
+
+pub used_loaded : (base : Base) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → (other : List ℕ)
+    → used_at base v other ≡ used_at base w other
+used_loaded base address w v place p other = go (account_place address w) p.step
+  where
+    go : (o : Option ℕ) → v ≡ unless_held o (load_account address (base.info address) p.read) w → used_at base v other ≡ used_at base w other
+    go (Some _) is = ap (λ x. used_at base x other) is
+    go None is =
+        ap (λ x. used_at base x other) is
+          ∙ pushed w.accounts
+      where
+        fresh : Account
+        fresh = fresh_account address (base.info address) p.read
+        clean : (hit : Bool) → (or_else (fresh_account other (base.info other) 0) (cond hit (Some fresh) None)).touched ≡ false
+        clean true = refl
+        clean false = refl
+        pushed : (xs : List Account)
+            → (or_else (fresh_account other (base.info other) 0) (find_by (is_account other) (xs ++ [ fresh ]))).touched
+              ≡ (or_else (fresh_account other (base.info other) 0) (find_by (is_account other) xs)).touched
+        pushed [] = clean (is_account other fresh)
+        pushed (x ∷ xs) = step_on (is_account other x) (pushed xs)
+          where
+            step_on : (hit : Bool)
+                → (or_else (fresh_account other (base.info other) 0) (find_by (is_account other) (xs ++ [ fresh ]))).touched
+                  ≡ (or_else (fresh_account other (base.info other) 0) (find_by (is_account other) xs)).touched
+                → (or_else (fresh_account other (base.info other) 0) (cond hit (Some x) (find_by (is_account other) (xs ++ [ fresh ])))).touched
+                  ≡ (or_else (fresh_account other (base.info other) 0) (cond hit (Some x) (find_by (is_account other) xs))).touched
+            step_on true _ = refl
+            step_on false later = later
+
+-- A credit from outside a transaction is one inside it, without the undo entries.
+pub outside : (after : ℕ → ℕ) (i : ℕ) (w v : World)
+    → Placed after i (marking i w) v
+    → (z : World) × Rebalanced after i w z × (v ≡ record z { undo = w.undo })
+outside after i w v p =
+    (run (act (touch i) (act (set_balance i p.balance) done)) w,
+      record { balance = p.balance; limbs = p.limbs; right = p.right ∙ ap after (same_balance (get_elem? w.accounts i) refl); step = refl },
+      p.step)
+  where
+    same_balance : (o : Option Account) → get_elem? w.accounts i ≡ o → balance_at i (marking i w) ≡ balance_at i w
+    same_balance (Some a) found = ap balance_in (at_adjust i (λ a. record a { touched = true }) w.accounts a found) ∙ ap balance_in (sym found)
+    same_balance None none = ap balance_in (nowhere w.accounts i none) ∙ ap balance_in (sym none)
+      where
+        nowhere : (xs : List Account) (i : ℕ) → get_elem? xs i ≡ None → get_elem? (adjust i (λ a. record a { touched = true }) xs) i ≡ None
+        nowhere [] _ _ = refl
+        nowhere (_ ∷ _) zero found = absurd (grind only found)
+        nowhere (_ ∷ xs) (suc i) found = nowhere xs i found
+
+pub turned_unlogged : (base : Base) (address : List ℕ) (turn : Face → Face) (u z : World) (entries : List Undo)
+    → Turned base address turn u z
+    → Turned base address turn u (record z { undo = entries })
+turned_unlogged base address turn u z entries p =
+    record { faces = p.faces; cells = p.cells; transients = p.transients; logs = p.logs; tx = p.tx; stays = p.stays }

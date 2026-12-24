@@ -1,0 +1,401 @@
+from Rattle.evm.specs use
+    Base, Cell, Face, Finished, World, blank, cell, empty_code_hash, face, goes, marks, no_face, rested, resting, same, used_at, zero_word
+from Rattle.evm.specs.Lemmas.Filing use same_lists
+from Rattle.evm.specs.Lemmas.Closing use closed_marked
+from Rattle.evm.specs.Lemmas.Finishing use ended
+from Rattle.evm.specs.Lemmas.Leading use fit_closed, fit_quiet
+from Rattle.executor.specs use Resting, quiet_end
+from Rattle.executor.specs use
+    BASE_VAULT_BYTES, Bare, L1_VAULT_BYTES, Level, OPERATOR_VAULT_BYTES, Shared, Unburned, eq_bytes, vault_delta, vaults
+from Rattle.executor.types use fees-FeeCredits as FeeCredits
+from Rattle.u256.specs use number, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, [], cond, eqb, false, length, refl, true, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Four limbs are the number zero only if each is zero.
+zero_limbs : (w : U256) → length w.field-0 ≡ 4 → same w.field-0 zero_word.field-0 ≡ eqb (value w) 0
+zero_limbs w four = go w.field-0 four
+  where
+    go : (l : List ℕ) → length l ≡ 4 → same l [ 0, 0, 0, 0 ] ≡ eqb (number l) 0
+    go [] bad = absurd (grind only bad)
+    go [ a ] bad = absurd (grind only bad)
+    go [ a, b ] bad = absurd (grind only bad)
+    go [ a, b, c ] bad = absurd (grind only bad)
+    go [ a, b, c, d ] _ = grind
+    go (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) bad = absurd (omega only bad)
+
+no_value : (w : U256) → same w.field-0 zero_word.field-0 ≡ true → value w ≡ 0
+no_value w is = go w.field-0 is
+  where
+    go : (l : List ℕ) → same l [ 0, 0, 0, 0 ] ≡ true → number l ≡ 0
+    go [] bad = absurd (grind only bad)
+    go [ a ] bad = absurd (grind only bad)
+    go [ a, b ] bad = absurd (grind only bad)
+    go [ a, b, c ] bad = absurd (grind only bad)
+    go [ a, b, c, d ] is = grind only is
+    go (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) bad = absurd (grind only bad)
+
+or_yes : (it : Bool) → it || true ≡ true
+or_yes true = refl
+or_yes false = refl
+
+neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+neither true _ bad = absurd (grind only bad)
+neither false _ rest = (refl, rest)
+
+abbrev nothing : ℕ → ℕ → List ℕ → Bool
+nothing nonce amount hash = eqb nonce 0 && eqb amount 0 && same hash empty_code_hash
+
+blank_is : (f : Face) → length f.balance.field-0 ≡ 4 → blank f ≡ nothing f.nonce (value f.balance) f.code_hash
+blank_is f four = ap (λ b. eqb f.nonce 0 && b && same f.code_hash empty_code_hash) (zero_limbs f.balance four)
+
+and_none : (base : Base) (n : ℕ) → value (no_face base).balance + n ≡ n
+and_none _ _ = omega
+
+plain_sum : (n : ℕ) → n ≡ 0 + n
+plain_sum _ = omega
+
+three : (a b c : Bool) → a && b && c ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true)
+three true true true _ = (refl, refl, refl)
+three true true false bad = absurd (grind only bad)
+three true false _ bad = absurd (grind only bad)
+three false _ _ bad = absurd (grind only bad)
+
+abbrev Near : Face → Face → Type 0
+Near one two = (value one.balance ≡ value two.balance) × (two ≡ record one { balance = two.balance })
+
+near_as : (a b one two : Face) → one ≡ a → two ≡ b → Near a b → Near one two
+near_as a b one two p q near = subst (λ x. Near x two) (sym p) (subst (Near a) (sym q) near)
+
+near_self : (f : Face) → Near f f
+near_self _ = (refl, refl)
+
+-- One address that is paid: `f` is how it stood when the code was done. At once: `g` with the pay, `one` when the
+-- transaction has ended. Later: `mid` when the transaction has ended, `h` with the pay, `two` when that has ended.
+mod _ (base : Base) (f g one mid h two : Face) (used : Bool) (due left : ℕ)
+    (now : g ≡ record f { balance = g.balance; alive = f.alive || true })
+    (now_limbs : length g.balance.field-0 ≡ 4)
+    (now_right : value g.balance ≡ value f.balance + due)
+    (first : one ≡ cond (goes (used || true) g) (no_face base) (rested g))
+    (middle : mid ≡ cond (goes used f) (no_face base) (rested f))
+    (after : h ≡ record mid { balance = h.balance; alive = mid.alive || true })
+    (after_limbs : length h.balance.field-0 ≡ 4)
+    (after_right : value h.balance ≡ value mid.balance + left)
+    (second : two ≡ cond (goes true h) (no_face base) (rested h))
+    (burned : left ≡ cond f.destroyed 0 due) where
+  g_goes : goes (used || true) g ≡ f.destroyed || nothing f.nonce (value g.balance) f.code_hash
+  g_goes =
+      ap (λ u. g.destroyed || (u && blank g)) (or_yes used)
+        ∙ ap (λ b. g.destroyed || b) (blank_is g now_limbs)
+        ∙ ap (λ x. x.destroyed || nothing x.nonce (value g.balance) x.code_hash) now
+
+  h_goes : goes true h ≡ mid.destroyed || nothing mid.nonce (value h.balance) mid.code_hash
+  h_goes = ap (λ b. h.destroyed || b) (blank_is h after_limbs) ∙ ap (λ x. x.destroyed || nothing x.nonce (value h.balance) x.code_hash) after
+
+  gone_first : goes used f ≡ true → goes true h ≡ eqb left 0
+  gone_first gone =
+      let was : mid ≡ no_face base = middle ∙ ap (λ b. cond b (no_face base) (rested f)) gone in
+      h_goes ∙ ap (λ x. x.destroyed || nothing x.nonce (value h.balance) x.code_hash) was
+        ∙ ap (λ n. eqb n 0 && true) (after_right ∙ ap (λ x. value x.balance + left) was ∙ and_none base left) ∙ and_true (eqb left 0)
+    where
+      and_true : (b : Bool) → b && true ≡ b
+      and_true true = refl
+      and_true false = refl
+
+  stays_first : goes used f ≡ false → goes (used || true) g ≡ goes true h
+  stays_first stays =
+      let was : mid ≡ rested f = middle ∙ ap (λ b. cond b (no_face base) (rested f)) stays in
+      let alive : f.destroyed ≡ false = (neither f.destroyed (used && blank f) stays).0 in
+      let worth : value h.balance ≡ value g.balance =
+        after_right ∙ ap (λ x. value x.balance + left) was ∙ ap (λ n. value f.balance + n) (burned ∙ ap (λ b. cond b 0 due) alive) ∙ sym now_right in
+      g_goes ∙ ap (λ b. b || nothing f.nonce (value g.balance) f.code_hash) alive
+        ∙ ap (λ n. nothing f.nonce n f.code_hash) (sym worth)
+        ∙ sym (h_goes ∙ ap (λ x. x.destroyed || nothing x.nonce (value h.balance) x.code_hash) was)
+
+  worth_is : f.destroyed ≡ false → mid ≡ no_face base → value f.balance ≡ 0 → value h.balance ≡ value g.balance
+  worth_is alive was nothing_there =
+      after_right ∙ ap (λ x. value x.balance + left) was ∙ and_none base left ∙ burned ∙ ap (λ b. cond b 0 due) alive
+        ∙ plain_sum due ∙ ap (λ n. n + due) (sym nothing_there) ∙ sym now_right
+
+  pub near : (used ≡ true → blank f ≡ true → f.code ≡ base.code empty_code_hash) → Near one two
+  near bare = go (goes used f) refl
+    where
+      kept : mid ≡ rested f → f.destroyed ≡ false → value h.balance ≡ value g.balance → Near (rested g) (rested h)
+      kept was alive worth =
+          (sym worth,
+            ap rested after ∙ ap (λ x. rested (record x { balance = h.balance; alive = x.alive || true })) was
+              ∙ sym (ap (λ x. rested (record x { balance = h.balance })) now))
+      go : (gone : Bool) → goes used f ≡ gone → Near one two
+      go false stays =
+          let was : mid ≡ rested f = middle ∙ ap (λ b. cond b (no_face base) (rested f)) stays in
+          let alive : f.destroyed ≡ false = (neither f.destroyed (used && blank f) stays).0 in
+          let worth : value h.balance ≡ value g.balance =
+            after_right ∙ ap (λ x. value x.balance + left) was ∙ ap (λ n. value f.balance + n) (burned ∙ ap (λ b. cond b 0 due) alive) ∙ sym now_right in
+          either (goes true h) refl (kept was alive worth)
+        where
+          either : (b : Bool) → goes true h ≡ b → Near (rested g) (rested h) → Near one two
+          either true e _ =
+              near_as (no_face base) (no_face base) one two
+                (first ∙ ap (λ b. cond b (no_face base) (rested g)) (stays_first stays ∙ e))
+                (second ∙ ap (λ b. cond b (no_face base) (rested h)) e) (near_self (no_face base))
+          either false e same_rest =
+              near_as (rested g) (rested h) one two
+                (first ∙ ap (λ b. cond b (no_face base) (rested g)) (stays_first stays ∙ e))
+                (second ∙ ap (λ b. cond b (no_face base) (rested h)) e) same_rest
+      go true gone = dead f.destroyed refl
+        where
+          was : mid ≡ no_face base
+          was = middle ∙ ap (λ b. cond b (no_face base) (rested f)) gone
+          dead : (b : Bool) → f.destroyed ≡ b → Near one two
+          dead true e =
+              near_as (no_face base) (no_face base) one two
+                (first ∙ ap (λ b. cond b (no_face base) (rested g)) (g_goes ∙ ap (λ b. b || nothing f.nonce (value g.balance) f.code_hash) e))
+                (second ∙ ap (λ b. cond b (no_face base) (rested h))
+                  (gone_first gone ∙ ap (λ n. eqb n 0) (burned ∙ ap (λ b. cond b 0 due) e)))
+                (near_self (no_face base))
+          dead false e = empty used (blank f) refl refl (ap (λ b. b || (used && blank f)) (sym e) ∙ gone)
+            where
+              empty : (u b : Bool) → used ≡ u → blank f ≡ b → used && blank f ≡ true → Near one two
+              empty false _ is _ both = absurd (grind only (is, both))
+              empty true false _ is both = absurd (grind only (is, both, and_false used))
+                where
+                  and_false : (b : Bool) → b && false ≡ false
+                  and_false true = refl
+                  and_false false = refl
+              empty true true u is _ =
+                  let parts = three (eqb f.nonce 0) (same f.balance.field-0 zero_word.field-0) (same f.code_hash empty_code_hash) is in
+                  let nonce : f.nonce ≡ 0 = grind only parts.0 in
+                  let hash : f.code_hash ≡ empty_code_hash = same_lists f.code_hash empty_code_hash parts.2 in
+                  let none : value f.balance ≡ 0 = no_value f.balance parts.1 in
+                  let worth : value h.balance ≡ value g.balance = worth_is e was none in
+                  let code : f.code ≡ base.code empty_code_hash = bare u is in
+                  let g_gone : goes (used || true) g ≡ goes true h =
+                    g_goes ∙ (λ i. e i || (eqb (nonce i) 0 && eqb (sym worth i) 0 && same (hash i) empty_code_hash))
+                      ∙ sym (h_goes ∙ ap (λ x. x.destroyed || nothing x.nonce (value h.balance) x.code_hash) was) in
+                  either (goes true h) refl g_gone
+                    (sym worth,
+                      ap rested after ∙ ap (λ x. rested (record x { balance = h.balance; alive = x.alive || true })) was
+                        ∙ sym (ap (λ x. rested (record x { balance = h.balance })) now
+                          ∙ λ i. record {
+                              balance = h.balance; nonce = nonce i; code_hash = hash i; code = code i; alive = or_yes f.alive i;
+                              created = false; destroyed = false; warm = false
+                            }))
+                where
+                  either : (b : Bool) → goes true h ≡ b → goes (used || true) g ≡ goes true h → Near (rested g) (rested h) → Near one two
+                  either true e same_go _ =
+                      near_as (no_face base) (no_face base) one two
+                        (first ∙ ap (λ b. cond b (no_face base) (rested g)) (same_go ∙ e))
+                        (second ∙ ap (λ b. cond b (no_face base) (rested h)) e) (near_self (no_face base))
+                  either false e same_go same_rest =
+                      near_as (rested g) (rested h) one two
+                        (first ∙ ap (λ b. cond b (no_face base) (rested g)) (same_go ∙ e))
+                        (second ∙ ap (λ b. cond b (no_face base) (rested h)) e) same_rest
+
+  -- What a slot holds goes with the account in both ways alike.
+  pub words : (word : U256)
+      → (used ≡ true → blank f ≡ true → word ≡ zero_word)
+      → cond (goes true h) zero_word (cond (goes used f) zero_word word) ≡ cond (goes (used || true) g) zero_word word
+  words word bare = go (goes used f) refl
+    where
+      twice : (b : Bool) → cond b zero_word zero_word ≡ zero_word
+      twice true = refl
+      twice false = refl
+      go : (gone : Bool) → goes used f ≡ gone → cond (goes true h) zero_word (cond (goes used f) zero_word word) ≡ cond (goes (used || true) g) zero_word word
+      go false stays = λ i. cond (sym (stays_first stays) i) zero_word (cond (stays i) zero_word word)
+      go true gone =
+          ap (λ b. cond (goes true h) zero_word (cond b zero_word word)) gone ∙ twice (goes true h) ∙ sym (dead f.destroyed refl)
+        where
+          dead : (b : Bool) → f.destroyed ≡ b → cond (goes (used || true) g) zero_word word ≡ zero_word
+          dead true e = ap (λ b. cond b zero_word word) (g_goes ∙ ap (λ b. b || nothing f.nonce (value g.balance) f.code_hash) e)
+          dead false e =
+              let both : used && blank f ≡ true = ap (λ b. b || (used && blank f)) (sym e) ∙ gone in
+              ap (cond (goes (used || true) g) zero_word) (bare (left_of used (blank f) both) (right_of used (blank f) both)) ∙ twice (goes (used || true) g)
+            where
+              left_of : (a b : Bool) → a && b ≡ true → a ≡ true
+              left_of true _ _ = refl
+              left_of false _ bad = absurd (grind only bad)
+              right_of : (a b : Bool) → a && b ≡ true → b ≡ true
+              right_of true _ is = is
+              right_of false _ bad = absurd (grind only bad)
+
+only_same : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
+only_same [] [] _ = refl
+only_same [] (_ ∷ _) bad = absurd (grind only bad)
+only_same (_ ∷ _) [] bad = absurd (grind only bad)
+only_same (x ∷ xs) (y ∷ ys) e =
+    let parts = both (eqb x y) (eq_bytes xs ys) e in
+    let first : x ≡ y = grind only parts.0 in
+    λ i. first i ∷ only_same xs ys parts.1 i
+  where
+    both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+    both true _ is = (refl, is)
+    both false _ bad = absurd (grind only bad)
+
+pub owed_left : (base : Base) (w : World) (coinbase : List ℕ) (fees left : FeeCredits)
+    → Unburned base w coinbase fees left
+    → (a : List ℕ)
+    → vault_delta a coinbase left ≡ cond (face base w a).destroyed 0 (vault_delta a coinbase fees)
+owed_left base w coinbase fees left p a =
+    (λ i. part coinbase (value fees.tip) (value left.tip) p.tip i + part L1_VAULT_BYTES (value fees.l1) (value left.l1) p.l1 i
+        + part BASE_VAULT_BYTES (value fees.base) (value left.base) p.base_part i
+        + part OPERATOR_VAULT_BYTES (value fees.operator) (value left.operator) p.operator i)
+      ∙ all (face base w a).destroyed
+  where
+    part : (vault : List ℕ) (fee kept : ℕ) → kept ≡ cond (face base w vault).destroyed 0 fee
+        → cond (eq_bytes a vault) kept 0 ≡ cond (face base w a).destroyed 0 (cond (eq_bytes a vault) fee 0)
+    part vault fee kept is = go (eq_bytes a vault) refl
+      where
+        none : (b : Bool) → ◌≡◌ {A = ℕ} 0 (cond b 0 0)
+        none true = refl
+        none false = refl
+        go : (hit : Bool) → eq_bytes a vault ≡ hit
+            → cond (eq_bytes a vault) kept 0 ≡ cond (face base w a).destroyed 0 (cond (eq_bytes a vault) fee 0)
+        go true e =
+            ap (λ b. cond b kept 0) e ∙ is
+              ∙ ap (λ v. cond (face base w v).destroyed 0 fee) (sym (only_same a vault e))
+              ∙ ap (λ b. cond (face base w a).destroyed 0 (cond b fee 0)) (sym e)
+        go false e =
+            ap (λ b. cond b kept 0) e ∙ none (face base w a).destroyed ∙ ap (λ b. cond (face base w a).destroyed 0 (cond b fee 0)) (sym e)
+    all : (b : Bool)
+        → cond b 0 (cond (eq_bytes a coinbase) (value fees.tip) 0) + cond b 0 (cond (eq_bytes a L1_VAULT_BYTES) (value fees.l1) 0)
+            + cond b 0 (cond (eq_bytes a BASE_VAULT_BYTES) (value fees.base) 0) + cond b 0 (cond (eq_bytes a OPERATOR_VAULT_BYTES) (value fees.operator) 0)
+          ≡ cond b 0 (vault_delta a coinbase fees)
+    all true = refl
+    all false = refl
+
+-- Pay that is added when a transaction has ended, without that of accounts that it destroyed, leaves the state that it leaves
+-- if it is added before its end. `w` is the state before either. The second end may be that of a transaction or of a commit.
+mod _ (base : Base) (is_paid : List ℕ → Bool) (due rest : List ℕ → ℕ) (w paid all_done ended later done : World)
+    (p : Shared base is_paid due w paid)
+    (t : Finished base paid all_done)
+    (q : Finished base w ended)
+    (r : Shared base is_paid rest ended later)
+    (s : Finished base later done)
+    (burned : (a : List ℕ) → rest a ≡ cond (face base w a).destroyed 0 (due a))
+    (bare : Bare base is_paid w)
+    (fits : (a : List ℕ) → value (face base w a).balance + due a < 2 ^ 256) where
+  small : (a : List ℕ) → value (face base ended a).balance + rest a < 2 ^ 256
+  small a =
+      subst (λ n. value (face base ended a).balance + n < 2 ^ 256) (sym (burned a))
+        (subst (λ f. value f.balance + cond (face base w a).destroyed 0 (due a) < 2 ^ 256) (sym (q.faces a))
+          (go (goes (used_at base w a) (face base w a)) (face base w a).destroyed))
+    where
+      go : (gone dead : Bool) → value (cond gone (no_face base) (rested (face base w a))).balance + cond dead 0 (due a) < 2 ^ 256
+      go true true = omega
+      go true false = omega only (fits a)
+      go false true = omega only (fits a)
+      go false false = fits a
+
+  g_is : (a : List ℕ) → is_paid a ≡ true
+      → face base paid a ≡ record (face base w a) { balance = (face base paid a).balance; alive = (face base w a).alive || true }
+  g_is a hit =
+      p.others a ∙ ap (λ on. record (face base w a) { balance = (face base paid a).balance; alive = on })
+        (p.alive a ∙ ap (λ b. (face base w a).alive || b) hit)
+
+  h_is : (a : List ℕ) → is_paid a ≡ true
+      → face base later a ≡ record (face base ended a) { balance = (face base later a).balance; alive = (face base ended a).alive || true }
+  h_is a hit =
+      r.others a ∙ ap (λ on. record (face base ended a) { balance = (face base later a).balance; alive = on })
+        (r.alive a ∙ ap (λ b. (face base ended a).alive || b) hit)
+
+  used_paid : (a : List ℕ) (b : Bool) → is_paid a ≡ b → used_at base paid a ≡ used_at base w a || b
+  used_paid a b hit = p.used a ∙ ap (λ b. used_at base w a || b) hit
+
+  used_later : (a : List ℕ) (b : Bool) → is_paid a ≡ b → used_at base later a ≡ b
+  used_later a b hit = r.used a ∙ ap (λ u. u || is_paid a) (q.used a) ∙ hit
+
+  one_is : (a : List ℕ) → is_paid a ≡ true
+      → face base all_done a ≡ cond (goes (used_at base w a || true) (face base paid a)) (no_face base) (rested (face base paid a))
+  one_is a hit = t.faces a ∙ ap (λ u. cond (goes u (face base paid a)) (no_face base) (rested (face base paid a))) (used_paid a true hit)
+
+  two_is : (a : List ℕ) → is_paid a ≡ true
+      → face base done a ≡ cond (goes true (face base later a)) (no_face base) (rested (face base later a))
+  two_is a hit = s.faces a ∙ ap (λ u. cond (goes u (face base later a)) (no_face base) (rested (face base later a))) (used_later a true hit)
+
+  or_no : (b : Bool) → b || false ≡ b
+  or_no true = refl
+  or_no false = refl
+
+  asleep : (a : List ℕ) → is_paid a ≡ false → goes (used_at base later a) (face base later a) ≡ false
+  asleep a unpaid =
+      (λ i. goes (used_later a false unpaid i) ((r.still a unpaid ∙ q.faces a) i)) ∙ go (goes (used_at base w a) (face base w a))
+    where
+      go : (b : Bool) → goes false (cond b (no_face base) (rested (face base w a))) ≡ false
+      go true = refl
+      go false = refl
+
+  same_goes : (a : List ℕ) → is_paid a ≡ false → goes (used_at base paid a) (face base paid a) ≡ goes (used_at base w a) (face base w a)
+  same_goes a unpaid = λ i. goes ((used_paid a false unpaid ∙ or_no (used_at base w a)) i) (p.still a unpaid i)
+
+  faces_near : (a : List ℕ) (b : Bool) → is_paid a ≡ b → Near (face base all_done a) (face base done a)
+  faces_near a true hit =
+      near base (face base w a) (face base paid a) (face base all_done a) (face base ended a) (face base later a) (face base done a)
+        (used_at base w a) (due a) (rest a) (g_is a hit) (p.limbs a hit) (p.balances a (fits a)) (one_is a hit) (q.faces a) (h_is a hit)
+        (r.limbs a hit) (r.balances a (small a)) (two_is a hit) (burned a) (λ used empty. (bare a hit used empty).0)
+  faces_near a false unpaid =
+      subst (Near (face base all_done a)) (sym same_one) (near_self (face base all_done a))
+    where
+      twice : (b : Bool)
+          → rested (cond b (no_face base) (rested (face base w a))) ≡ cond b (no_face base) (rested (face base w a))
+      twice true = refl
+      twice false = refl
+      same_one : face base done a ≡ face base all_done a
+      same_one =
+          s.faces a ∙ ap (λ b. cond b (no_face base) (rested (face base later a))) (asleep a unpaid)
+            ∙ ap rested (r.still a unpaid ∙ q.faces a) ∙ twice (goes (used_at base w a) (face base w a))
+            ∙ sym (t.faces a ∙ λ i. cond (same_goes a unpaid i) (no_face base) (rested (p.still a unpaid i)))
+
+  words_near : (a : List ℕ) (word : U256) (b : Bool) → is_paid a ≡ b
+      → (used_at base w a ≡ true → blank (face base w a) ≡ true → is_paid a ≡ true → word ≡ zero_word)
+      → cond (goes (used_at base later a) (face base later a)) zero_word (cond (goes (used_at base w a) (face base w a)) zero_word word)
+        ≡ cond (goes (used_at base paid a) (face base paid a)) zero_word word
+  words_near a word true hit empty =
+      ap (λ u. cond (goes u (face base later a)) zero_word (cond (goes (used_at base w a) (face base w a)) zero_word word)) (used_later a true hit)
+        ∙ words base (face base w a) (face base paid a) (face base all_done a) (face base ended a) (face base later a) (face base done a)
+            (used_at base w a) (due a) (rest a) (g_is a hit) (p.limbs a hit) (p.balances a (fits a)) (one_is a hit) (q.faces a) (h_is a hit)
+            (r.limbs a hit) (r.balances a (small a)) (two_is a hit) (burned a) word (λ used none. empty used none hit)
+        ∙ ap (λ u. cond (goes u (face base paid a)) zero_word word) (sym (used_paid a true hit))
+  words_near a word false unpaid _ =
+      ap (λ b. cond b zero_word (cond (goes (used_at base w a) (face base w a)) zero_word word)) (asleep a unpaid)
+        ∙ ap (λ b. cond b zero_word word) (sym (same_goes a unpaid))
+
+  pub later_is_now : Level base all_done done
+  later_is_now = record {
+      balances = λ a. (faces_near a (is_paid a) refl).0;
+      faces = λ a. (faces_near a (is_paid a) refl).1;
+      cells = λ a key.
+        s.cells a key
+          ∙ ap resting
+              (ap (λ c. cond (goes (used_at base later a) (face base later a)) zero_word c.present) (r.cells a key ∙ q.cells a key)
+                ∙ words_near a (cell base w a key).present (is_paid a) refl (λ used empty hit. (bare a hit used empty).1 key)
+                ∙ ap (λ c. cond (goes (used_at base paid a) (face base paid a)) zero_word c.present) (sym (p.cells a key)))
+          ∙ sym (t.cells a key);
+      transients = λ a key. s.transients a key ∙ sym (t.transients a key)
+    }
+
+-- The end of a transaction whose logs were taken.
+pub quiet : (base : Base) (w : World) → Resting w → Finished base w (quiet_end w)
+quiet base w rest =
+    let all = ended base (record w { logs = [] }) (fit_quiet w rest.0) rest.1 in
+    record { faces = all.faces; cells = all.cells; used = all.used; transients = all.transients }
+
+pub quiet_rests : (w : World) → Resting w → Resting (quiet_end w)
+quiet_rests w rest = (fit_closed (marks w.undo) (record w { logs = [] }) (fit_quiet w rest.0), closed_marked (record w { logs = [] }) rest.1)
+
+pub level_later : (base : Base) (coinbase : List ℕ) (all left : FeeCredits) (w paid u mid v : World)
+    → Resting w
+    → Resting paid
+    → Unburned base w coinbase all left
+    → Shared base (vaults coinbase) (λ a. vault_delta a coinbase all) w paid
+    → Bare base (vaults coinbase) w
+    → ((a : List ℕ) → value (face base w a).balance + vault_delta a coinbase all < 2 ^ 256)
+    → u ≡ quiet_end w
+    → Shared base (vaults coinbase) (λ a. vault_delta a coinbase left) u mid
+    → Finished base mid v
+    → Level base (quiet_end paid) v
+level_later base coinbase all left w paid u mid v rest_w rest_paid burned shared bare fits is later done =
+    later_is_now base (vaults coinbase) (λ a. vault_delta a coinbase all) (λ a. vault_delta a coinbase left) w paid (quiet_end paid) u mid v
+      shared (quiet base paid rest_paid) (subst (Finished base w) (sym is) (quiet base w rest_w)) later done
+      (owed_left base w coinbase all left burned) bare fits

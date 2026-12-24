@@ -14,6 +14,7 @@ use world::World;
 use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_EMPTY};
 
 ghost { from native.List use get_elem? };
+ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
 
 pub const FIELD_BALANCE: u8 = 1;
 pub const FIELD_NONCE: u8 = 2;
@@ -425,6 +426,8 @@ impl<D: Database> Journal<D> {
               → ((known : _) → known_base ≡ Some known → known ≡ it.beneath.info address.now)
               → specs.Loaded it.now address.now self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
     {
         if let Some(position) = self.held_account(address) {
             return position;
@@ -437,39 +440,81 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    pub fn commit_touch(&mut self, account: usize) {
+    pub fn commit_touch(&mut self, account: usize)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.marking account self.old.world }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.world.commit_mark(account, &mut self.commit_touched);
     }
 
-    pub fn commit_created(&mut self, account: usize) {
+    pub fn commit_created(&mut self, account: usize)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.account_at account (specs.renewed self.old.world.tx) (specs.marking account self.old.world) }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.commit_touch(account);
         self.world.renew(account);
     }
 
     #[inline]
-    pub fn commit_balance(&mut self, account: usize, balance: U256) {
+    pub fn commit_balance(&mut self, account: usize, balance: U256)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.account_at account (specs.with_balance balance) (specs.marking account self.old.world) }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.commit_touch(account);
         self.world.put_balance(account, whole(balance));
     }
 
     #[inline]
-    pub fn commit_credit(&mut self, account: usize, amount: U256) {
+    pub fn commit_credit(&mut self, account: usize, amount: U256)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { specs.Placed (λ before. specs.plus before (specs.value amount)) account (specs.marking account self.old.world) self.new.world }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.commit_touch(account);
         self.world.put_credit(account, amount);
     }
 
     #[inline]
-    pub fn commit_nonce(&mut self, account: usize, nonce: u64) {
+    pub fn commit_nonce(&mut self, account: usize, nonce: u64)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.account_at account (specs.with_nonce nonce) (specs.marking account self.old.world) }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.commit_touch(account);
         self.world.put_nonce(account, nonce);
     }
 
-    pub fn commit_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>) {
+    pub fn commit_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.account_at account (specs.with_code code_hash (Some code)) (specs.marking account self.old.world) }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         self.commit_touch(account);
         self.world.put_code(account, code_hash, code);
     }
 
-    pub fn commit_clear_code(&mut self, account: usize) {
+    pub fn commit_clear_code(&mut self, account: usize)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures step { self.new.world ≡ specs.account_at account (specs.with_code specs.empty_code_hash (Some self.old.empty_code)) (specs.marking account self.old.world) }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+    {
         let code = Rc::clone(&self.empty_code);
         self.commit_code(account, KECCAK_EMPTY, code);
     }
@@ -481,6 +526,8 @@ impl<D: Database> Journal<D> {
               → ((known : _) → known_base ≡ Some known → known ≡ it.beneath.word (specs.address_at account self.old.world) key.field-0)
               → (self.new.world ≡ specs.put it.now account key value self.old.world) × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
     {
         let key = whole(key);
         let value = whole(value);
@@ -506,6 +553,8 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Added it.now account key delta self.old.world self.new.world × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
     {
         let key = whole(key);
         if let Some(position) = self.held_slot(account, key) {
@@ -524,7 +573,12 @@ impl<D: Database> Journal<D> {
         self.world.bring(account, key, db_value, next, &mut self.commit_touched);
     }
 
-    pub fn finish_commit(&mut self) {
+    pub fn finish_commit(&mut self)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures step { self.new.world ≡ specs.closed self.old.commit_touched self.old.world }
+        ensures none_left { self.new.commit_touched ≡ [] }
+    {
         self.world.close_marked(&self.commit_touched);
         self.commit_touched.clear();
     }

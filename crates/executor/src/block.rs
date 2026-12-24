@@ -27,7 +27,9 @@ use crate::deployer::CREATE2_DEPLOYER_CODE_HASH;
 use crate::receipt::ExecutedReceipt;
 use crate::simulate::TRANSFER_GAS;
 use crate::transaction::evm_spec_for;
-use crate::speculative::apply_credits_commit;
+use crate::ending::close_commit;
+use crate::ending::pay_later;
+use crate::posting::apply_credits_commit;
 use crate::speculative::apply_deltas_commit;
 use crate::speculative::apply_writes_commit;
 use crate::speculative::guards_hold;
@@ -42,8 +44,6 @@ use crate::sealing::seal;
 use crate::sealing::seal_all;
 use crate::sealing::Unsealed;
 use crate::sealing::Used;
-use crate::transaction::credit_fees;
-use crate::transaction::credit_fees_commit;
 use crate::receipt::receipts_root;
 use crate::roll::Prepared;
 use crate::roll::Senders;
@@ -367,8 +367,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         if let Some(changes) = changes {
             *changes = trail_changes(&self.journal);
             if let Some(fees) = fees {
-                credit_fees(&mut self.journal, &self.context.block.coinbase, &fees);
-                self.journal.end_tx();
+                pay_later(&mut self.journal, &self.context.block.coinbase, &fees);
             }
         }
         self.record(Unsealed { type_byte, outcome, bloom: None, encoded_logs: Vec::new() });
@@ -491,12 +490,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.settle();
         apply_writes_commit(&mut self.journal, writes.as_slice(), &reads, codes.as_slice(), same_base);
         apply_deltas_commit(&mut self.journal, deltas.as_slice());
-        apply_credits_commit(&mut self.journal, credits.as_slice(), &reads, same_base);
-        match fees {
-            Some(fees) => credit_fees_commit(&mut self.journal, &self.context.block.coinbase, &fees),
-            None => {}
-        }
-        self.journal.finish_commit();
+        apply_credits_commit(&mut self.journal, credits.as_slice(), reads.accounts.as_slice(), same_base);
+        close_commit(&mut self.journal, &self.context.block.coinbase, fees.as_ref());
         self.record(Unsealed { type_byte, outcome, bloom, encoded_logs });
         true
     }

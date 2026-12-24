@@ -12,7 +12,8 @@ from Rattle.executor.crate.needs use
     paying-credit-returns-clause-led-goal, paying-credit_fees-returns-clause-led-goal, paying-find_sender-returns-clause-led-goal,
     ending-conclude-returns-clause-logs-goal, ending-conclude-returns-clause-settled-goal, ending-doomed-returns-goal,
     ending-fail_deposit-returns-clause-minted-goal, ending-open_deposit-returns-clause-minted-goal, paying-credit-returns-clause-gained-goal,
-    paying-credit_fees-returns-clause-shared-goal, paying-find_sender-returns-clause-complete-goal,
+    ending-pay_later-returns-clause-fit-goal, ending-pay_later-returns-clause-level-goal, ending-close_commit-returns-clause-closed-goal, ending-close_commit-returns-clause-level-goal, posting-apply_credits_commit-loop-index-preserved-goal, posting-apply_credits_commit-returns-clause-shared-goal,
+    paying-credit_fees-returns-clause-shared-goal, paying-credit_fees_commit-returns-clause-shared-goal, paying-credit_commit-returns-clause-gained-goal, paying-find_sender-returns-clause-complete-goal,
     paying-admit-returns-in-None-4-clause-complete-goal, paying-admit-returns-then-not-charge-clause-complete-goal,
     applying-known_account-returns-then-same_bytes-goal, fees-settle_fees-returns-clause-components-goal,
     fees-settle_fees-returns-clause-conservation-goal, listing-apply_authorizations-loop-cursor-preserved-goal,
@@ -65,7 +66,7 @@ from native.List use take_of_length-le
 from Rattle.evm.specs use run, set_balance, with_mark, closed, find_by, fresh_account, marks
 from Rattle.evm.specs.Lemmas.Filing use none_by
 from Rattle.executor.specs use
-    BASE_VAULT_BYTES, Concluded, Gained, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, Shared, op_charge_nat, vault_delta
+    BASE_VAULT_BYTES, Concluded, Gained, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, Shared, op_charge_nat, vault_delta, vaults
 from Rattle.executor.specs.Lemmas.Ending use only_minted
 from Rattle.executor.specs.Lemmas.Running use
     all_small, back_fits, covers_base, lent, no_delegations, no_success, none_paid, nonce_read, not_lent, ok_same, only_left, opened, paid_for,
@@ -76,7 +77,15 @@ from Rattle.executor.specs use Added, Executed, InRange, SentBy, given
 from Rattle.types.specs use deposit, keccak, kind_of, signed, type_byte
 from RattleIntegers.Integer use pos, ◌+ℤ◌
 from Rattle.evm.specs use Account, Loaded
-from Rattle.executor.specs.Lemmas.Sharing use gained, shared_by, shared_next, shared_none, with
+from Rattle.executor.specs.Lemmas.Later use level_later, quiet_rests
+from Rattle.evm.specs use Finished, Marked
+from Prim.Native.Nat use suc
+from Rattle.evm.types use types-AccountInfo as AccountInfo
+from Rattle.evm.specs.Lemmas.Closing use run_marked
+from Rattle.evm.specs.Lemmas.Filing use took_all
+from Rattle.evm.specs.Lemmas.Finishing use Underway, committed_all, ended
+from Rattle.executor.specs use Resting, given_fees, credited, named_in
+from Rattle.executor.specs.Lemmas.Sharing use credited_next, named_next, gained, gained_outside, shared_by, shared_next, shared_none, with
 from Rattle.executor.types use fees-VaultCredit as VaultCredit
 from Rattle.executor.specs.Lemmas.Paying use highest, measured, next_nonce, nothing_lost
 from Rattle.executor.types use paying-Admitted as Admitted, validity-TxError as TxError
@@ -625,11 +634,49 @@ paying-credit_fees-returns-clause-shared generics known it from =
     let second = named 1 known.element-owed-2.value _ a b known.element-owed-2.is (ap (λ l. get_elem? l 1) known.vault_credits-owed.ensures.routing) two.0 in
     let third = named 2 known.element-owed-3.value _ b c known.element-owed-3.is (ap (λ l. get_elem? l 2) known.vault_credits-owed.ensures.routing) three.0 in
     let fourth = named 3 known.element-owed-4.value _ c d known.element-owed-4.is (ap (λ l. get_elem? l 3) known.vault_credits-owed.ensures.routing) four.0 in
-    let after_one = shared_next it.now (λ _. 0) coinbase (value fees.tip) u u a (shared_none it.now u) first in
-    let after_two = shared_next it.now _ L1_VAULT_BYTES (value fees.l1) u a b after_one second in
-    let after_three = shared_next it.now _ BASE_VAULT_BYTES (value fees.base) u b c after_two third in
-    let after_four = shared_next it.now _ OPERATOR_VAULT_BYTES (value fees.operator) u c d after_three fourth in
-    (shared_by it.now _ (λ address. vault_delta address coinbase fees) u d (λ _. omega) after_four, four.1)
+    let after_one = shared_next it.now (λ _. false) (λ _. 0) coinbase (value fees.tip) u u a (shared_none it.now u) first in
+    let after_two = shared_next it.now _ _ L1_VAULT_BYTES (value fees.l1) u a b after_one second in
+    let after_three = shared_next it.now _ _ BASE_VAULT_BYTES (value fees.base) u b c after_two third in
+    let after_four = shared_next it.now _ _ OPERATOR_VAULT_BYTES (value fees.operator) u c d after_three fourth in
+    (shared_by it.now _ (vaults coinbase) _ (λ address. vault_delta address coinbase fees) u d (λ _. refl) (λ _. omega) after_four, four.1)
+  where
+    named : (i : ℕ) (e is : VaultCredit) (w v : World)
+        → get_elem? known.vault_credits-owed.result i ≡ Some e
+        → get_elem? known.vault_credits-owed.result i ≡ Some is
+        → Gained it.now e.recipient (value e.amount) w v
+        → Gained it.now is.recipient (value is.amount) w v
+    named i e is w v there here p =
+        subst (λ x. Gained it.now x.recipient (value x.amount) w v) (some-injective _ _ (sym there ∙ here)) p
+
+pub paying-credit_commit-returns-clause-gained {𝓁} : paying-credit_commit-returns-clause-gained-goal {𝓁}
+paying-credit_commit-returns-clause-gained generics known it from true_base =
+    let got = known.load_account_commit-account.ensures.value it from true_base in
+    (gained_outside it.now known.args.address.now (value known.args.amount) known.args.journal.old.world known.borrow-load_account_commit.new.world
+        known.args.journal.new.world known.load_account_commit-account.result got.0 known.commit_credit.ensures.step,
+      ap generics.D-Database.state known.commit_credit.ensures.db ∙ got.1)
+
+pub paying-credit_fees_commit-returns-clause-shared {𝓁} : paying-credit_fees_commit-returns-clause-shared-goal {𝓁}
+paying-credit_fees_commit-returns-clause-shared generics known it from =
+    let fees = known.args.fees.now in
+    let coinbase = known.args.coinbase.now in
+    let u = known.args.journal.old.world in
+    let a = known.borrow-credit_commit.new.world in
+    let b = known.borrow-credit_commit-2.new.world in
+    let c = known.borrow-credit_commit-3.new.world in
+    let d = known.args.journal.new.world in
+    let one = known.credit_commit.ensures.gained it from (λ _ none. absurd (grind only none)) in
+    let two = known.credit_commit-2.ensures.gained it one.1 (λ _ none. absurd (grind only none)) in
+    let three = known.credit_commit-3.ensures.gained it two.1 (λ _ none. absurd (grind only none)) in
+    let four = known.credit_commit-4.ensures.gained it three.1 (λ _ none. absurd (grind only none)) in
+    let first = named 0 known.element-owed.value _ u a known.element-owed.is (ap (λ l. get_elem? l 0) known.vault_credits-owed.ensures.routing) one.0 in
+    let second = named 1 known.element-owed-2.value _ a b known.element-owed-2.is (ap (λ l. get_elem? l 1) known.vault_credits-owed.ensures.routing) two.0 in
+    let third = named 2 known.element-owed-3.value _ b c known.element-owed-3.is (ap (λ l. get_elem? l 2) known.vault_credits-owed.ensures.routing) three.0 in
+    let fourth = named 3 known.element-owed-4.value _ c d known.element-owed-4.is (ap (λ l. get_elem? l 3) known.vault_credits-owed.ensures.routing) four.0 in
+    let after_one = shared_next it.now (λ _. false) (λ _. 0) coinbase (value fees.tip) u u a (shared_none it.now u) first in
+    let after_two = shared_next it.now _ _ L1_VAULT_BYTES (value fees.l1) u a b after_one second in
+    let after_three = shared_next it.now _ _ BASE_VAULT_BYTES (value fees.base) u b c after_two third in
+    let after_four = shared_next it.now _ _ OPERATOR_VAULT_BYTES (value fees.operator) u c d after_three fourth in
+    (shared_by it.now _ (vaults coinbase) _ (λ address. vault_delta address coinbase fees) u d (λ _. refl) (λ _. omega) after_four, four.1)
   where
     named : (i : ℕ) (e is : VaultCredit) (w v : World)
         → get_elem? known.vault_credits-owed.result i ≡ Some e
@@ -669,6 +716,10 @@ ending-open_deposit-returns-clause-minted generics known base sender at =
       turned_rebalanced base (λ _. value left) sender place u v at
         (record {
           balance = left;
+          limbs = elim known.if-overflowed.branch [
+              inl way ↦ ap (λ b. length b.field-0) way.balance-is
+              | inr way ↦ ap (λ b. length b.field-0) way.balance-is ∙ known.overflowing_add-credited.range-field-0-field-0-length
+            ];
           right = refl;
           step = subst (λ w. v ≡ run (with_mark place (set_balance place left)) w) known.balance.ensures.world known.set_balance.ensures.step
         }) in
@@ -1541,3 +1592,96 @@ running-run_raw-returns-clause-done generics known it byte out later obeys state
         gas_fits = omega only (bounds.0, left.gas);
         footprint_fits = bounds.1
       })
+
+pub ending-pay_later-returns-clause-fit {𝓁} : ending-pay_later-returns-clause-fit-goal {𝓁}
+ending-pay_later-returns-clause-fit generics known it state fit =
+    let one = known.credit_fees.ensures.led it state in
+    let mid = known.borrow-credit_fees.new.world in
+    (subst Fit (sym known.end_tx.ensures.step) (fit_closed (marks mid.undo) mid (fit_led it.now known.args.journal.old.world mid fit one.0)),
+      ap generics.D-Database.state known.end_tx.ensures.db ∙ one.1)
+
+pub ending-pay_later-returns-clause-level {𝓁} : ending-pay_later-returns-clause-level-goal {𝓁}
+ending-pay_later-returns-clause-level generics known it all w paid state rest_w rest_paid burned shared bare fits is =
+    let u = known.args.journal.old.world in
+    let mid = known.borrow-credit_fees.new.world in
+    let rest_u : Resting u = subst Resting (sym is) (quiet_rests w rest_w) in
+    let one = (known.credit_fees.ensures.led it state).0 in
+    let marked : Marked mid = subst Marked (sym one.2) (run_marked it.now one.0 u rest_u.0 one.1 rest_u.1) in
+    level_later it.now known.args.coinbase.now all known.args.fees.now w paid u mid known.args.journal.new.world rest_w rest_paid burned shared bare fits is
+      (known.credit_fees.ensures.shared it state).0
+      (subst (Finished it.now mid) (sym known.end_tx.ensures.step) (ended it.now mid (fit_led it.now u mid rest_u.0 one) marked))
+
+pub ending-close_commit-returns-clause-closed {𝓁} : ending-close_commit-returns-clause-closed-goal {𝓁}
+ending-close_commit-returns-clause-closed generics known it state under =
+    let u = known.args.journal.old.world in
+    elim known.after-match-fees.branch [
+      inl way ↦
+        let mid = way.borrow-credit_fees_commit.new in
+        let got = way.credit_fees_commit.ensures.shared it state in
+        let kept = way.credit_fees_commit.ensures.kept under in
+        (record {
+            paid = mid.world;
+            with_fees = λ left given.
+              subst (λ x. Shared it.now (vaults known.args.coinbase.now) (λ a. vault_delta a known.args.coinbase.now x) u mid.world)
+                (some-injective _ _ (sym (ap given_fees way.in-Some.is) ∙ given)) got.0;
+            without = λ none. absurd (grind only (none, ap given_fees way.in-Some.is));
+            finished = close mid way.journal-is kept
+          },
+          ap generics.D-Database.state (known.finish_commit.ensures.db ∙ ap (λ j. j.db) way.journal-is) ∙ got.1)
+      | inr way ↦
+        (record {
+            paid = u;
+            with_fees = λ left given. absurd (grind only (given, ap given_fees way.in-None.is));
+            without = λ _. refl;
+            finished = close known.args.journal.old way.journal-is under
+          },
+          ap generics.D-Database.state (known.finish_commit.ensures.db ∙ ap (λ j. j.db) way.journal-is) ∙ state)
+    ]
+  where
+    close : (j : _) → known.after-match-fees.journal ≡ j → Underway j.commit_touched j.world → Finished it.now j.world known.args.journal.new.world
+    close j is kept =
+        subst (Finished it.now j.world)
+          (sym (known.finish_commit.ensures.step ∙ ap (λ x. closed x.commit_touched x.world) is))
+          (committed_all it.now j.commit_touched j.world kept.0 kept.1)
+
+pub ending-close_commit-returns-clause-level {𝓁} : ending-close_commit-returns-clause-level-goal {𝓁}
+ending-close_commit-returns-clause-level generics known it all left w paid state under given rest_w rest_paid burned shared bare fits is =
+    let end = ending-close_commit-returns-clause-closed generics known it state under in
+    level_later it.now known.args.coinbase.now all left w paid known.args.journal.old.world end.0.paid known.args.journal.new.world rest_w rest_paid burned shared bare fits is
+      (end.0.with_fees left given) end.0.finished
+
+pub posting-apply_credits_commit-loop-index-preserved {𝓁} : posting-apply_credits_commit-loop-index-preserved-goal {𝓁}
+posting-apply_credits_commit-loop-index-preserved generics known =
+    let n = known.loop-index.index in
+    let c = known.element-credits.value in
+    let inv = known.loop-index.invariant in
+    let u = known.args.journal.old.world in
+    let next : suc n ≡ known.index.result = omega only known.index.is in
+    (omega only (known.index.is, known.check_bound.ensures.value),
+      known.credit_commit.ensures.empty ∙ inv.1,
+      (λ under. known.credit_commit.ensures.kept (inv.2 under)),
+      λ it from right.
+        let past = inv.3 it from right in
+        let fair : (k : Option AccountInfo) → known.after-if-same_base.known_base ≡ Some k → k ≡ it.beneath.info c.0 = λ k is.
+          elim known.after-if-same_base.branch [
+            inl way ↦ sym (way.known_account-known_base.ensures.value it.beneath.info (right way.if-same_base.is) k (sym way.known_base-is ∙ is))
+            | inr way ↦ absurd (grind only (way.known_base-is, is))
+          ] in
+        let one = known.credit_commit.ensures.gained it past.1 fair in
+        (subst (λ m. Shared it.now (named_in (take m known.args.credits.now)) (credited (take m known.args.credits.now)) u known.borrow-credit_commit.new.world) next
+            (shared_by it.now _ (named_in (take (suc n) known.args.credits.now)) _ (credited (take (suc n) known.args.credits.now)) u known.borrow-credit_commit.new.world
+              (λ a. named_next a n known.args.credits.now c known.element-credits.is)
+              (λ a. credited_next a n known.args.credits.now c known.element-credits.is)
+              (shared_next it.now (named_in (take n known.args.credits.now)) (credited (take n known.args.credits.now)) c.0 (value c.1) u known.loop-index.journal.world
+                known.borrow-credit_commit.new.world past.0 one.0)),
+          one.1))
+
+pub posting-apply_credits_commit-returns-clause-shared {𝓁} : posting-apply_credits_commit-returns-clause-shared-goal {𝓁}
+posting-apply_credits_commit-returns-clause-shared generics known it from right =
+    let past = known.loop-index.invariant.3 it from right in
+    let all : take known.loop-index.index known.args.credits.now ≡ known.args.credits.now =
+      took_all known.loop-index.index known.args.credits.now (omega only (known.loop-index-test.is, known.len.ensures.value)) in
+    (subst (λ l. Shared it.now (named_in l) (credited l) known.args.journal.old.world known.args.journal.new.world) all
+        (subst (λ j. Shared it.now (named_in (take known.loop-index.index known.args.credits.now)) (credited (take known.loop-index.index known.args.credits.now)) known.args.journal.old.world j.world)
+          (sym known.end-journal) past.0),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
