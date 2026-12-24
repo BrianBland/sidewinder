@@ -42,6 +42,9 @@ pub const MEMORY_LIMIT: u64 = 0x1_0000_0000;
 pub fn memory_cost(words: u64) -> u128
     ensures { result ≡ specs.memory words }
 {
+    if words <= u32::MAX as u64 {
+        return (words * 3 + words * words / 512) as u128;
+    }
     let count = words as u128;
     count * 3 + count * count / 512
 }
@@ -52,7 +55,10 @@ pub fn word_count(len: u64) -> u64
     ensures { specs.rounded len result }
     ensures { result ≡ (len + 31) / 32 }
 {
-    (((len as u128) + 31) / 32) as u64
+    if len > u64::MAX - 31 {
+        return u64::MAX / 32 + 1;
+    }
+    (len + 31) / 32
 }
 
 #[inline(always)]
@@ -91,26 +97,21 @@ pub fn sstore_cost(state: &SstoreState, value: U256) -> u64
 pub fn sstore_refund(state: &SstoreState, value: U256) -> i64
     ensures { result ≡ specs.refund state.now.original.field-0 state.now.present.field-0 value.field-0 }
 {
-    if same_word(state.present, value) {
-        return 0;
-    }
-    if same_word(value, U256::ZERO) {
-        if same_word(state.original, U256::ZERO) {
+    if same_word(state.original, value) {
+        if same_word(state.present, value) {
+            return 0;
+        }
+        if same_word(value, U256::ZERO) {
             return (SSTORE_SET - WARM_ACCESS) as i64;
         }
-        return SSTORE_CLEARS_REFUND;
+        let restored = (SSTORE_RESET - WARM_ACCESS) as i64;
+        return if same_word(state.present, U256::ZERO) { restored - SSTORE_CLEARS_REFUND } else { restored };
     }
     if same_word(state.original, U256::ZERO) {
         return 0;
     }
-    let mut refund = 0i64;
-    if same_word(state.original, value) {
-        refund = (SSTORE_RESET - WARM_ACCESS) as i64;
-    }
-    if same_word(state.present, U256::ZERO) {
-        refund -= SSTORE_CLEARS_REFUND;
-    }
-    refund
+    let credit = if same_word(value, U256::ZERO) { SSTORE_CLEARS_REFUND } else { 0 };
+    if same_word(state.present, U256::ZERO) { credit - SSTORE_CLEARS_REFUND } else { credit }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,7 +189,11 @@ pub fn memory_expansion(current: u64, end: u64) -> (u64, u64)
     }
 {
     let words = word_count(end);
-    let increase = memory_cost(words).saturating_sub(memory_cost(current / 32));
+    let old = current / 32;
+    if words <= u32::MAX as u64 && old <= u32::MAX as u64 {
+        return (words, (memory_cost(words) as u64).saturating_sub(memory_cost(old) as u64));
+    }
+    let increase = memory_cost(words).saturating_sub(memory_cost(old));
     let gas = if increase > u64::MAX as u128 { u64::MAX } else { increase as u64 };
     (words, gas)
 }

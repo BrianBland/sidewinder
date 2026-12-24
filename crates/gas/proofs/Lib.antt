@@ -14,4 +14,7 @@ from Rattle.gas.crate.proofs.Storage use same_words, four_limbs
 pub square_bound : (n : ℕ) → n ≤ 2 ^ 64 - 1 → n * n ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1)
 square_bound n bound = mul-le-mul bound bound
 
-pub ruleset default_tactic = (with_elements, le-bit_or_left, le-bit_or_right, drop_next, drop_of_length-le, square_bound, same_words, four_limbs)
+pub square_word : (n : ℕ) → n ≤ 2 ^ 32 - 1 → n * n ≤ (2 ^ 32 - 1) * (2 ^ 32 - 1)
+square_word n bound = mul-le-mul bound bound
+
+pub ruleset default_tactic = (with_elements, le-bit_or_left, le-bit_or_right, drop_next, drop_of_length-le, square_bound, square_word, same_words, four_limbs)
