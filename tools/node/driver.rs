@@ -3058,8 +3058,8 @@ fn main() {
     let mut tag = "latest".to_string();
     let mut count: u64 = 2000;
     let mut until: u64 = 0;
-    let mut stride = 32u64;
-    let mut stride_slots = 1usize << 16;
+    let mut stride = 2048u64;
+    let mut stride_slots = 1usize << 18;
     let mut stride_beside = true;
     let mut bootnodes: Vec<String> = Vec::new();
     let mut peers: Vec<String> = Vec::new();
