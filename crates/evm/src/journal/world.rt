@@ -211,6 +211,7 @@ impl World {
         self.logs.push(log);
     }
 
+    #[inline(always)]
     pub(super) fn load_account(&mut self, address: &Address, loaded: Option<AccountInfo>, read_index: usize) -> usize
         ensures step { self.new ≡ specs.step (specs.load_account address.now loaded read_index) self.old }
         ensures place { result ≡ length self.old.accounts }
@@ -444,6 +445,7 @@ impl World {
         }
     }
 
+    #[inline(always)]
     pub(super) fn take_logs(&mut self) -> Vec<Log> {
         std::mem::replace(&mut self.logs, Vec::new())
     }
@@ -453,6 +455,7 @@ impl World {
         &mut self.accounts[account]
     }
 
+    #[inline(always)]
     pub(super) fn forget_accounts(&mut self) {
         self.accounts.clear();
     }
