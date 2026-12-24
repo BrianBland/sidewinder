@@ -1,0 +1,98 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.crate.proofs.Limbs use step, stop
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.specs use number, quotient, remainder
+from RattleGenerated.Prelude use
+    List, Some, [], bit_or, cond, drop, eqb, false, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.Bits use bit_or-eq-zero_iff, two-pow-le-two-pow
+from native.List use get_elem?
+from native.Nat use mod-add-div
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub listed4 : (xs : List ℕ) (a b c d : ℕ) → length xs ≡ 4 → get_elem? xs 0 ≡ Some a → get_elem? xs 1 ≡ Some b
+    → get_elem? xs 2 ≡ Some c → get_elem? xs 3 ≡ Some d → xs ≡ a ∷ b ∷ c ∷ d ∷ []
+listed4 xs a b c d size ha hb hc hd =
+    step xs 0 a (b ∷ c ∷ d ∷ []) ha
+        (step xs 1 b (c ∷ d ∷ []) hb (step xs 2 c (d ∷ []) hc (step xs 3 d [] hd (stop xs 4 size))))
+
+pub listed8 : (xs : List ℕ) (a b c d e f g h : ℕ) → length xs ≡ 8 → get_elem? xs 0 ≡ Some a
+    → get_elem? xs 1 ≡ Some b → get_elem? xs 2 ≡ Some c → get_elem? xs 3 ≡ Some d → get_elem? xs 4 ≡ Some e
+    → get_elem? xs 5 ≡ Some f → get_elem? xs 6 ≡ Some g → get_elem? xs 7 ≡ Some h
+    → xs ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []
+listed8 xs a b c d e f g h size ha hb hc hd he hf hg hh =
+    step xs 0 a (b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) ha
+        (step xs 1 b (c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) hb
+            (step xs 2 c (d ∷ e ∷ f ∷ g ∷ h ∷ []) hc
+                (step xs 3 d (e ∷ f ∷ g ∷ h ∷ []) hd
+                    (step xs 4 e (f ∷ g ∷ h ∷ []) he
+                        (step xs 5 f (g ∷ h ∷ []) hf
+                            (step xs 6 g (h ∷ []) hg (step xs 7 h [] hh (stop xs 8 size))))))))
+
+pub low4 : (xs : List ℕ) (a b c d : ℕ) → get_elem? xs 0 ≡ Some a → get_elem? xs 1 ≡ Some b
+    → get_elem? xs 2 ≡ Some c → get_elem? xs 3 ≡ Some d → xs ≡ a ∷ b ∷ c ∷ d ∷ drop 4 xs
+low4 xs a b c d ha hb hc hd =
+    step xs 0 a (b ∷ c ∷ d ∷ drop 4 xs) ha
+        (step xs 1 b (c ∷ d ∷ drop 4 xs) hb (step xs 2 c (d ∷ drop 4 xs) hc (step xs 3 d (drop 4 xs) hd refl)))
+
+pub div_unique : (n d q r : ℕ) → q * d + r ≡ n → r < d → q ≡ n / d
+div_unique n d q r sum under = floor_unique n d q (omega under) (omega sum) (omega (sum, under))
+
+pub mod_unique : (n d q r : ℕ) → q * d + r ≡ n → r < d → r ≡ n % d
+mod_unique n d q r sum under =
+    let same = div_unique n d q r sum under in
+    omega (mod-add-div n d, ap (λ t. d * t) same, sum)
+
+pub quotient_none : (n d : ℕ) → d ≡ 0 → quotient n d ≡ 0
+quotient_none n d none = subst (λ k. quotient n k ≡ 0) (sym none) refl
+
+pub quotient_some : (n d : ℕ) → 0 < d → quotient n d ≡ n / d
+quotient_some n d some =
+    let no : eqb d 0 ≡ false = grind some in
+    subst (λ t. cond t 0 (n / d) ≡ n / d) (sym no) refl
+
+pub remainder_none : (n d : ℕ) → d ≡ 0 → remainder n d ≡ 0
+remainder_none n d none = subst (λ k. remainder n k ≡ 0) (sym none) refl
+
+pub remainder_some : (n d : ℕ) → 0 < d → remainder n d ≡ n % d
+remainder_some n d some =
+    let no : eqb d 0 ≡ false = grind some in
+    subst (λ t. cond t 0 (n % d) ≡ n % d) (sym no) refl
+
+pub parts : (n d q r : ℕ) → (d ≡ 0 → (q ≡ 0) × (r ≡ 0)) → (0 < d → (q * d + r ≡ n) × (r < d))
+    → (q ≡ quotient n d) × (r ≡ remainder n d)
+parts n d q r none some =
+    let sides : (d ≡ 0) ⊎ (0 < d) = omega in
+    elim sides [
+      | inl gone ↦
+          ((none gone).0 ∙ sym (quotient_none n d gone), (none gone).1 ∙ sym (remainder_none n d gone))
+      | inr more ↦
+          let p = some more in
+          (div_unique n d q r p.0 p.1 ∙ sym (quotient_some n d more),
+           mod_unique n d q r p.0 p.1 ∙ sym (remainder_some n d more))
+    ]
+
+pub fits_in : (m n v : ℕ) → 1 ≤ m → 2 ^ (64 * (m - 1)) ≤ v → v < 2 ^ (64 * n) → m ≤ n
+fits_in m n v some low high =
+    let sides : (m ≤ n) ⊎ (n ≤ m - 1) = omega in
+    elim sides [
+      | inl fine ↦ fine
+      | inr less ↦
+          absurd (omega (two-pow-le-two-pow (64 * n) (64 * (m - 1)) (omega less), low, high))
+    ]
+
+pub or_none : (a b c : ℕ) → bit_or (bit_or a b) c ≡ 0 → (a ≡ 0) × (b ≡ 0) × (c ≡ 0)
+or_none a b c none =
+    let outer = (bit_or-eq-zero_iff (bit_or a b) c).0 none in
+    let inner = (bit_or-eq-zero_iff a b).0 outer.0 in
+    (inner.0, inner.1, outer.1)
+
+pub or_some : (a b c : ℕ) → bit_or (bit_or a b) c ≢ 0 → 1 ≤ a + b + c
+or_some a b c differs =
+    let sides : (a + b + c ≡ 0) ⊎ (1 ≤ a + b + c) = omega in
+    elim sides [
+      | inl gone ↦
+          absurd (differs ((bit_or-eq-zero_iff (bit_or a b) c).1
+              ((bit_or-eq-zero_iff a b).1 (omega gone, omega gone), omega gone)))
+      | inr fine ↦ fine
+    ]

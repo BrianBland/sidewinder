@@ -5,6 +5,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Bitwise
 pub mod Digits
+pub mod Divs
 pub mod Extends
 pub mod Limbs
 pub mod Logs
@@ -48,6 +49,8 @@ from Rattle.u256.crate.needs use
     div-add_back-loop-index-init-goal, div-add_back-loop-index-preserved-goal, div-add_back-returns-goal,
     div-overflowing_step-loop-index-init-goal, div-overflowing_step-loop-index-preserved-goal,
     div-overflowing_step-returns-goal, div-by_limb-loop-index-init-goal, div-step-loop-index-init-goal,
+    div-by_any-returns-goal, div-impl-U256-split-returns-goal, div-impl-U256-split-returns-then-b-eq0-goal,
+    div-impl-U256-split-returns-then-e-eq0-goal, div-quotient_wide-returns-goal, div-rem_wide-returns-goal,
     div-long-loop-index-init-goal, div-long-loop-index-preserved-goal, div-long-loop-position-init-goal,
     div-long-loop-position-preserved-goal, div-long-loop-index-2-init-goal,
     div-long-loop-index-2-preserved-goal, div-long-returns-goal, div-step-loop-index-preserved-goal, div-step-returns-goal, div-step-returns-then-middle-lower-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
@@ -58,6 +61,8 @@ from Rattle.u256.crate.proofs.Short use short_init, short_last, short_next, shor
 from Rattle.u256.crate.proofs.Steps use
     add_done, add_next, flag_small, kept, lowered, over_done, raised, step_done, step_ready, sub_next, top_two
 from Rattle.u256.crate.proofs.Sums use number_small
+from Rattle.u256.crate.proofs.Divs use
+    div_unique, fits_in, listed4, listed8, low4, mod_unique, or_none, or_some, parts
 from Rattle.u256.crate.proofs.Longs use
     blank, copy_next, fill_init, fill_next, long_done, long_next, long_ready, long_start, norm, scaled_is,
     tail_next, tail_zero
@@ -76,7 +81,8 @@ from Rattle.u256.crate.proofs.Logs use clz_top, log2_shifted
 from Rattle.u256.crate.proofs.Products use full_product, low_product
 from Rattle.u256.crate.contracts use reciprocal-SEEDS-value
 from native.Bool use eq_of_all_below
-from Rattle.u256.specs use byte, clz, number, reciprocal_wide, sar, signed_as, value, wide
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.u256.specs use Prepared, byte, clz, number, reciprocal_wide, sar, signed_as, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -88,7 +94,7 @@ from Rattle.core.specs.Numbers.Bits use of_big_endian
 from native.Bits use
     bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow,
     two-pow-pos
-from native.Nat use div-eq_of_lt, div-le_self, mod-eq_of_lt, mod-lt
+from native.Nat use div-eq_of_lt, div-le_self, mod-add-div, mod-eq_of_lt, mod-lt
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub number_below : (limbs : List ℕ) → length limbs ≡ 4
@@ -1272,3 +1278,166 @@ div-long-returns generics known = λ wide most fits ready low high.
         (omega (third.0, known.loop-index-2-test.is)) known.ranges-loop-position.rest-length third.1 third.2
         (mod-lt (get_or known.loop-position.rest 0 0) (two-pow-pos known.shift.result)) (local ∙ rd.1) old.0
         total
+
+pub div-by_any-returns {𝓁} : div-by_any-returns-goal {𝓁}
+div-by_any-returns generics known = λ ready some fits.
+    let limbs = known.args.divisor.now.value.field-0 in
+    let first = has_some limbs 0 (omega known.ranges.divisor-value-field-0-length) in
+    let a = first.0 in
+    let b = known.element-divisor-value-field-0.value in
+    let c = known.element-divisor-value-field-0-2.value in
+    let d = known.element-divisor-value-field-0-3.value in
+    let all : number limbs ≡ number (a ∷ b ∷ c ∷ d ∷ []) =
+        ap number (listed4 limbs a b c d known.ranges.divisor-value-field-0-length first.1
+            known.element-divisor-value-field-0.is known.element-divisor-value-field-0-2.is
+            known.element-divisor-value-field-0-3.is) in
+    let sa = known.ranges.divisor-value-field-0-items 0 a first.1 in
+    elim known.if-d-ne0.branch [
+      | inl way ↦
+          let low : 2 ^ (64 * (4 - 1)) ≤ number limbs = omega (all, positive d way.if-d-ne0.is) in
+          let high : number limbs < 2 ^ (64 * 4) =
+              omega (all, sa, known.ranges-b.b, known.ranges-c.c, known.ranges-d.d) in
+          subst (λ r. (number r.0 * number limbs + number r.1 ≡ number known.args.numerator.now)
+              × (number r.1 < number limbs)) (sym way.value-is)
+              (way.long.ensures.value omega omega (fits_in 4 generics.N (number limbs) omega low fits) ready low
+                  high)
+      | inr no_d ↦ elim no_d.if-c-ne0.branch [
+          | inl way ↦
+              let low : 2 ^ (64 * (3 - 1)) ≤ number limbs = omega (all, positive c way.if-c-ne0.is) in
+              let high : number limbs < 2 ^ (64 * 3) =
+                  omega (all, sa, known.ranges-b.b, known.ranges-c.c, no_d.if-d-ne0.is) in
+              subst (λ r. (number r.0 * number limbs + number r.1 ≡ number known.args.numerator.now)
+                  × (number r.1 < number limbs)) (sym (no_d.value-is ∙ way.value-is))
+                  (way.long-then-c-ne0.ensures.value omega omega
+                      (fits_in 3 generics.N (number limbs) omega low fits) ready low high)
+          | inr no_c ↦ elim no_c.if-b-ne0.branch [
+              | inl way ↦
+                  let low : 2 ^ (64 * (2 - 1)) ≤ number limbs = omega (all, positive b way.if-b-ne0.is) in
+                  let high : number limbs < 2 ^ (64 * 2) =
+                      omega (all, sa, known.ranges-b.b, no_c.if-c-ne0.is, no_d.if-d-ne0.is) in
+                  subst (λ r. (number r.0 * number limbs + number r.1 ≡ number known.args.numerator.now)
+                      × (number r.1 < number limbs)) (sym (no_d.value-is ∙ no_c.value-is ∙ way.value-is))
+                      (way.long-then-b-ne0.ensures.value omega omega
+                          (fits_in 2 generics.N (number limbs) omega low fits) ready low high)
+              | inr one ↦
+                  let p = one.by_limb-quotient.ensures.value ready some
+                      (omega (all, sa, no_d.if-d-ne0.is, no_c.if-c-ne0.is, one.if-b-ne0.is)) in
+                  subst (λ r. (number r.0 * number limbs + number r.1 ≡ number known.args.numerator.now)
+                      × (number r.1 < number limbs)) (sym (no_d.value-is ∙ no_c.value-is ∙ one.value-is))
+                      (omega p.0, omega p.1)
+            ]
+        ]
+    ]
+
+pub div-rem_wide-returns {𝓁} : div-rem_wide-returns-goal {𝓁}
+div-rem_wide-returns known = λ ready some.
+    let limbs = known.args.divisor.now.value.field-0 in
+    let size = number_small limbs 4 known.ranges.divisor-value-field-0-length
+        known.ranges.divisor-value-field-0-items in
+    let n = known.args.numerator.now in
+    let all : number n ≡ number (known.element-numerator.value ∷ known.element-numerator-2.value
+        ∷ known.element-numerator-3.value ∷ known.element-numerator-4.value ∷ known.element-numerator-5.value
+        ∷ known.element-numerator-6.value ∷ known.element-numerator-7.value ∷ known.element-numerator-8.value
+        ∷ []) =
+        ap number (listed8 n _ _ _ _ _ _ _ _ known.ranges.numerator-length known.element-numerator.is
+            known.element-numerator-2.is known.element-numerator-3.is known.element-numerator-4.is
+            known.element-numerator-5.is known.element-numerator-6.is known.element-numerator-7.is
+            known.element-numerator-8.is) in
+    elim known.if-h-ne0.branch [
+      | inl way ↦
+          let p = way.by_any.ensures.value ready some (omega size) in
+          subst (λ r. number r ≡ number n % number limbs) (sym way.value-is)
+              (mod_unique (number n) (number limbs) (number way.by_any.result.0) (number way.by_any.result.1)
+                  p.0 p.1)
+      | inr no_h ↦ elim no_h.if-g-ne0.branch [
+          | inl way ↦
+              let p = way.by_any-then-g-ne0.ensures.value ready some (omega size) in
+              subst (λ r. number r ≡ number n % number limbs) (sym (no_h.value-is ∙ way.value-is))
+                  (mod_unique (number n) (number limbs) (number way.by_any-then-g-ne0.result.0)
+                      (number way.by_any-then-g-ne0.result.1) (omega (p.0, all, no_h.if-h-ne0.is)) p.1)
+          | inr way ↦
+              let p = way.by_any-else-g-ne0.ensures.value ready some (omega size) in
+              subst (λ r. number r ≡ number n % number limbs) (sym (no_h.value-is ∙ way.value-is))
+                  (mod_unique (number n) (number limbs) (number way.by_any-else-g-ne0.result.0)
+                      (number way.by_any-else-g-ne0.result.1)
+                      (omega (p.0, all, no_h.if-h-ne0.is, way.if-g-ne0.is)) p.1)
+        ]
+    ]
+
+pub div-quotient_wide-returns {𝓁} : div-quotient_wide-returns-goal {𝓁}
+div-quotient_wide-returns known = λ some.
+    let made = known.new.ensures.value in
+    let ready = subst (λ v. Prepared (value v) (value known.new.result.scaled) known.new.result.inverse
+        known.new.result.shift) (sym made.0) made.1 in
+    let same : value known.new.result.value ≡ value known.args.divisor = ap value made.0 in
+    let size = number_small known.args.divisor.field-0 4 known.ranges.divisor-field-0-length
+        known.ranges.divisor-field-0-items in
+    let p = known.by_any-a.ensures.value ready (omega (same, some)) (omega (same, size)) in
+    let q = known.by_any-a.result.0 in
+    let n = number known.args.numerator.now in
+    let whole = div_unique n (value known.new.result.value) (number q) (number known.by_any-a.result.1) p.0
+        p.1 in
+    let spread = ap number (low4 q known.element-value-field-0.value known.element-value-field-0-2.value
+        known.element-value-field-0-3.value known.element-value-field-0-4.value known.element-value-field-0.is
+        known.element-value-field-0-2.is known.element-value-field-0-3.is known.element-value-field-0-4.is) in
+    let target : n / value known.new.result.value ≡ n / value known.args.divisor = ap (λ t. n / t) same in
+    omega (whole, spread, target, known.ranges-a.a, known.ranges-b.b, known.ranges-c.c, known.ranges-d.d)
+
+pub div-impl-U256-split-returns-then-e-eq0 {𝓁} : div-impl-U256-split-returns-then-e-eq0-goal {𝓁}
+div-impl-U256-split-returns-then-e-eq0 known =
+    let ds = ap number (listed4 known.args.divisor.field-0 _ _ _ _ known.ranges.divisor-field-0-length
+        known.element-divisor-field-0.is known.element-divisor-field-0-2.is known.element-divisor-field-0-3.is
+        known.element-divisor-field-0-4.is) in
+    let none = or_none _ _ _ known.if-f-eq0.is in
+    (λ gone. (omega, omega),
+     λ some. absurd (omega (some, ds, none.0, none.1, none.2, known.if-e-eq0.is)))
+
+pub div-impl-U256-split-returns-then-b-eq0 {𝓁} : div-impl-U256-split-returns-then-b-eq0-goal {𝓁}
+div-impl-U256-split-returns-then-b-eq0 known =
+    let a = known.element-self-field-0.value in
+    let e = known.element-divisor-field-0.value in
+    let ds = ap number (listed4 known.args.divisor.field-0 _ _ _ _ known.ranges.divisor-field-0-length
+        known.element-divisor-field-0.is known.element-divisor-field-0-2.is known.element-divisor-field-0-3.is
+        known.element-divisor-field-0-4.is) in
+    let ns = ap number (listed4 known.args.self.field-0 _ _ _ _ known.ranges.self-field-0-length
+        known.element-self-field-0.is known.element-self-field-0-2.is known.element-self-field-0-3.is
+        known.element-self-field-0-4.is) in
+    let none = or_none _ _ _ known.if-f-eq0.is in
+    let top = or_none _ _ _ known.if-b-eq0.is in
+    let dv : value known.args.divisor ≡ e = omega (ds, none.0, none.1, none.2) in
+    let nv : value known.args.self ≡ a = omega (ns, top.0, top.1, top.2) in
+    let more = positive e known.if-e-eq0.is in
+    let q = value known.from_u64.result in
+    (λ gone. absurd (omega (gone, dv, more)),
+     λ some. (omega (ap (λ t. q * t) dv, ap (λ t. t * e) known.from_u64.ensures.value,
+                 known.from_u64-then-b-eq0.ensures.value, mod-add-div a e, nv),
+              omega (known.from_u64-then-b-eq0.ensures.value, mod-lt a more, dv)))
+
+pub div-impl-U256-split-returns {𝓁} : div-impl-U256-split-returns-goal {𝓁}
+div-impl-U256-split-returns known =
+    let made = known.new.ensures.value in
+    let ready = subst (λ v. Prepared (value v) (value known.new.result.scaled) known.new.result.inverse
+        known.new.result.shift) (sym made.0) made.1 in
+    let same : value known.new.result.value ≡ value known.args.divisor = ap value made.0 in
+    let ds = ap number (listed4 known.args.divisor.field-0 _ _ _ _ known.ranges.divisor-field-0-length
+        known.element-divisor-field-0.is known.element-divisor-field-0-2.is known.element-divisor-field-0-3.is
+        known.element-divisor-field-0-4.is) in
+    let ns = ap number (listed4 known.args.self.field-0 _ _ _ _ known.ranges.self-field-0-length
+        known.element-self-field-0.is known.element-self-field-0-2.is known.element-self-field-0-3.is
+        known.element-self-field-0-4.is) in
+    let facts : (0 < value known.args.divisor) × (value known.args.divisor ≤ value known.args.self) =
+        elim known.if-f-eq0.branch [
+          | inl way ↦
+              let none = or_none _ _ _ way.if-f-eq0.is in
+              let top = or_some _ _ _ way.if-b-eq0.is in
+              (omega (ds, positive known.element-divisor-field-0.value way.if-e-eq0.is),
+               omega (ds, ns, none.0, none.1, none.2, top, known.ranges-e.e))
+          | inr way ↦
+              let more = or_some _ _ _ way.if-f-eq0.is in
+              let flag = subst (λ t. cond t (2 ^ 256) 0 < 1) (sym way.if-less.is) omega in
+              (omega (ds, more), omega (way.overflowing_sub-less.ensures.value, flag))
+        ] in
+    let p = known.split_by.ensures.value ready (omega (same, facts.0)) (omega (same, facts.1)) in
+    (λ gone. absurd (omega (gone, facts.0)),
+     λ some. subst (λ v. (value known.split_by.result.0 * v + value known.split_by.result.1
+                 ≡ value known.args.self) × (value known.split_by.result.1 < v)) same p)

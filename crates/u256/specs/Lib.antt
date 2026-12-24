@@ -75,3 +75,24 @@ Prepared size scaled inverse shift =
     × (2 ^ 128 ≤ size → size < 2 ^ 192
         → (2 ^ 191 ≤ scaled) × (scaled < 2 ^ 192) × (inverse ≡ reciprocal_wide (scaled / 2 ^ 64)))
     × (2 ^ 192 ≤ size → (2 ^ 255 ≤ scaled) × (inverse ≡ reciprocal_wide (scaled / 2 ^ 128)))
+
+-- Yellow Paper H.2, 0x04 DIV: 0 for a zero divisor, else the quotient rounded down.
+abbrev pub quotient : ℕ → ℕ → ℕ
+quotient left right = cond (eqb right 0) 0 (left / right)
+
+-- Yellow Paper H.2, 0x06 MOD: 0 for a zero divisor, else the remainder.
+abbrev pub remainder : ℕ → ℕ → ℕ
+remainder left right = cond (eqb right 0) 0 (left % right)
+
+-- Yellow Paper H.2, 0x05 SDIV: 0 for a zero divisor, else the quotient of the two sizes, negative when
+-- exactly one of the two words is. The paper's own clause for -2^255 by -1 is covered: the quotient of the
+-- sizes is 2^255, which is the word that stands for -2^255.
+abbrev pub sdiv : ℕ → ℕ → ℕ
+sdiv left right =
+    signed_as (cond (negative left) (not (negative right)) (negative right))
+        (quotient (magnitude left) (magnitude right))
+
+-- Yellow Paper H.2, 0x07 SMOD: 0 for a zero divisor, else the remainder of the two sizes with the sign of
+-- the left word.
+abbrev pub smod : ℕ → ℕ → ℕ
+smod left right = signed_as (negative left) (remainder (magnitude left) (magnitude right))

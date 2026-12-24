@@ -53,7 +53,14 @@ impl Divisor {
         Divisor { value, scaled: U256(scaled), inverse, shift }
     }
 
-    pub fn words(&self) -> [u64; 10] {
+    #[total]
+    pub fn words(&self) -> [u64; 10]
+        ensures {
+            specs.number result
+                ≡ specs.value self.now.value + 2 ^ 256 * specs.value self.now.scaled + 2 ^ 512 * self.now.inverse
+                  + 2 ^ 576 * self.now.shift
+        }
+    {
         let ([a, b, c, d], [e, f, g, h]) = (self.value.0, self.scaled.0);
         [a, b, c, d, e, f, g, h, self.inverse, self.shift as u64]
     }
@@ -229,7 +236,16 @@ fn long<const N: usize, const M: usize>(numerator: &[u64; N], divisor: &Divisor)
 }
 
 #[inline(always)]
-fn by_any<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4]) {
+#[total]
+fn by_any<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4])
+    ensures {
+        specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+            divisor.now.shift
+        → 0 < specs.value divisor.now.value → specs.value divisor.now.value < 2 ^ (64 * N)
+        → (specs.number result.0 * specs.value divisor.now.value + specs.number result.1 ≡ specs.number numerator.now)
+          × (specs.number result.1 < specs.value divisor.now.value)
+    }
+{
     let [_, b, c, d] = divisor.value.0;
     if d != 0 {
         long::<N, 4>(numerator, divisor)
@@ -244,7 +260,14 @@ fn by_any<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N],
 }
 
 #[inline(always)]
-fn rem_wide(numerator: &[u64; 8], divisor: &Divisor) -> [u64; 4] {
+#[total]
+fn rem_wide(numerator: &[u64; 8], divisor: &Divisor) -> [u64; 4]
+    ensures {
+        specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+            divisor.now.shift
+        → 0 < specs.value divisor.now.value → specs.number result ≡ specs.number numerator.now % specs.value divisor.now.value
+    }
+{
     let [a, b, c, d, e, f, g, h] = *numerator;
     if h != 0 {
         by_any(numerator, divisor).1
@@ -255,13 +278,22 @@ fn rem_wide(numerator: &[u64; 8], divisor: &Divisor) -> [u64; 4] {
     }
 }
 
-pub(crate) fn quotient_wide(numerator: &[u64; 8], divisor: U256) -> U256 {
+#[total]
+pub(crate) fn quotient_wide(numerator: &[u64; 8], divisor: U256) -> U256
+    ensures {
+        0 < specs.value divisor
+        → specs.value result ≡ (specs.number numerator.now / specs.value divisor) % 2 ^ 256
+    }
+{
     let ([a, b, c, d, ..], _) = by_any(numerator, &Divisor::new(divisor));
     U256([a, b, c, d])
 }
 
 impl U512 {
-    pub fn rem_u256(self, modulus: U256) -> U256 {
+    #[total]
+    pub fn rem_u256(self, modulus: U256) -> U256
+        ensures { specs.value result ≡ specs.remainder (specs.wide self) (specs.value modulus) }
+    {
         if self.fits_u256() {
             return self.low_u256().rem(modulus);
         }
@@ -274,7 +306,15 @@ impl U512 {
 
 impl U256 {
     #[inline(always)]
-    fn split(self, divisor: U256) -> (U256, U256) {
+    #[total]
+    fn split(self, divisor: U256) -> (U256, U256)
+        ensures {
+            (specs.value divisor ≡ 0 → (specs.value result.0 ≡ 0) × (specs.value result.1 ≡ 0))
+            × (0 < specs.value divisor
+                → (specs.value result.0 * specs.value divisor + specs.value result.1 ≡ specs.value self)
+                  × (specs.value result.1 < specs.value divisor))
+        }
+    {
         let [a, b, c, d] = self.0;
         let [e, f, g, h] = divisor.0;
         if f | g | h == 0 {
@@ -294,7 +334,16 @@ impl U256 {
     }
 
     #[inline(always)]
-    fn split_by(self, divisor: &Divisor) -> (U256, U256) {
+    #[total]
+    fn split_by(self, divisor: &Divisor) -> (U256, U256)
+        ensures {
+            specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+                divisor.now.shift
+            → 0 < specs.value divisor.now.value → specs.value divisor.now.value ≤ specs.value self
+            → (specs.value result.0 * specs.value divisor.now.value + specs.value result.1 ≡ specs.value self)
+              × (specs.value result.1 < specs.value divisor.now.value)
+        }
+    {
         let [a, b, c, d] = self.0;
         if d != 0 {
             let (quotient, remainder) = by_any(&[a, b, c, d], divisor);
@@ -309,7 +358,17 @@ impl U256 {
     }
 
     #[inline(always)]
-    fn split_known(self, divisor: &Divisor) -> (U256, U256) {
+    #[total]
+    fn split_known(self, divisor: &Divisor) -> (U256, U256)
+        ensures {
+            specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+                divisor.now.shift
+            → (specs.value divisor.now.value ≡ 0 → (specs.value result.0 ≡ 0) × (specs.value result.1 ≡ 0))
+              × (0 < specs.value divisor.now.value
+                  → (specs.value result.0 * specs.value divisor.now.value + specs.value result.1 ≡ specs.value self)
+                    × (specs.value result.1 < specs.value divisor.now.value))
+        }
+    {
         let (_, less) = self.overflowing_sub(divisor.value);
         if less || divisor.value.is_zero() {
             return (U256::ZERO, if less { self } else { U256::ZERO });
@@ -318,27 +377,53 @@ impl U256 {
     }
 
     #[inline]
-    pub fn div_by(self, divisor: &Divisor) -> U256 {
+    #[total]
+    pub fn div_by(self, divisor: &Divisor) -> U256
+        ensures {
+            specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+                divisor.now.shift
+            → specs.value result ≡ specs.quotient (specs.value self) (specs.value divisor.now.value)
+        }
+    {
         self.split_known(divisor).0
     }
 
     #[inline]
-    pub fn rem_by(self, divisor: &Divisor) -> U256 {
+    #[total]
+    pub fn rem_by(self, divisor: &Divisor) -> U256
+        ensures {
+            specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+                divisor.now.shift
+            → specs.value result ≡ specs.remainder (specs.value self) (specs.value divisor.now.value)
+        }
+    {
         self.split_known(divisor).1
     }
 
     #[inline(never)]
-    pub fn div_rem(self, divisor: U256) -> (U256, U256) {
+    #[total]
+    pub fn div_rem(self, divisor: U256) -> (U256, U256)
+        ensures {
+            (specs.value result.0 ≡ specs.quotient (specs.value self) (specs.value divisor))
+            × (specs.value result.1 ≡ specs.remainder (specs.value self) (specs.value divisor))
+        }
+    {
         self.split(divisor)
     }
 
     #[inline(never)]
-    pub fn div(self, divisor: U256) -> U256 {
+    #[total]
+    pub fn div(self, divisor: U256) -> U256
+        ensures { specs.value result ≡ specs.quotient (specs.value self) (specs.value divisor) }
+    {
         self.split(divisor).0
     }
 
     #[inline(never)]
-    pub fn rem(self, divisor: U256) -> U256 {
+    #[total]
+    pub fn rem(self, divisor: U256) -> U256
+        ensures { specs.value result ≡ specs.remainder (specs.value self) (specs.value divisor) }
+    {
         self.split(divisor).1
     }
 }

@@ -29,12 +29,18 @@ impl U256 {
     }
 
     #[inline]
-    pub fn sdiv(self, divisor: U256) -> U256 {
+    #[total]
+    pub fn sdiv(self, divisor: U256) -> U256
+        ensures { specs.value result ≡ specs.sdiv (specs.value self) (specs.value divisor) }
+    {
         self.abs().div(divisor.abs()).negated_if(self.is_negative() != divisor.is_negative())
     }
 
     #[inline]
-    pub fn smod(self, divisor: U256) -> U256 {
+    #[total]
+    pub fn smod(self, divisor: U256) -> U256
+        ensures { specs.value result ≡ specs.smod (specs.value self) (specs.value divisor) }
+    {
         self.abs().rem(divisor.abs()).negated_if(self.is_negative())
     }
 
