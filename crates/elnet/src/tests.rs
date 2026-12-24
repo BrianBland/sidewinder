@@ -4,8 +4,8 @@ use crate::node::Config;
 use crate::node::DropReason;
 use crate::node::Event;
 use crate::node::Node;
-use crate::sched::Block;
-use crate::store::StoredBlock;
+use crate::sched::{Block, Command, SchedConfig, SchedStats, Scheduler};
+use crate::store::{Store, StoredBlock};
 use crate::vectors::BLOCKS;
 use ethwire::message;
 
@@ -795,4 +795,147 @@ fn the_next_stretch_is_walked_while_the_present_one_is_fetched() {
     assert!(client.start_walked(joint, middle, last_number()));
     run_until_done(&mut client, &mut servers, &mut seen);
     assert_blocks_match(&seen.blocks);
+}
+
+struct Remote {
+    id: u64,
+    store: Store,
+    delay: u64,
+    most: usize,
+}
+
+fn remote(id: u64, delay: u64, most: usize) -> Remote {
+    let mut store = Store::new();
+    let mut index: usize = 0;
+    while index < BLOCKS.len() {
+        store.insert(stored(index));
+        index += 1;
+    }
+    Remote { id, store, delay, most }
+}
+
+fn reply(remote: &Remote, code: u64, payload: &[u8]) -> (u64, Vec<u8>) {
+    let mut out: Vec<u8> = Vec::new();
+    if code == message::GET_BLOCK_HEADERS {
+        remote.store.headers(&message::decode_get_block_headers(payload).unwrap(), &mut out);
+        return (message::BLOCK_HEADERS, out);
+    }
+    let mut asked = message::decode_hash_request(payload).unwrap();
+    let mut hashes: Vec<[u8; 32]> = Vec::new();
+    while let Some(hash) = asked.hashes.next() {
+        if hashes.len() < remote.most {
+            hashes.push(hash.unwrap());
+        }
+    }
+    let mut cut: Vec<u8> = Vec::new();
+    message::encode_hash_request(asked.request_id, hashes.as_slice(), &mut cut);
+    remote.store.bodies(&message::decode_hash_request(cut.as_slice()).unwrap(), &mut out);
+    (message::BLOCK_BODIES, out)
+}
+
+struct Fetched {
+    blocks: Vec<Block>,
+    whole_at: u64,
+    dropped: Vec<u64>,
+    stats: SchedStats,
+}
+
+fn fetch_from(remotes: &[Remote], settings: SchedConfig, until: u64) -> Fetched {
+    let mut scheduler = Scheduler::onward(parent_of(0), first_number(), last_number(), settings);
+    for remote in remotes {
+        scheduler.add_peer(remote.id, 0, last_number());
+    }
+    let mut travelling: Vec<(u64, u64, u64, Vec<u8>)> = Vec::new();
+    let mut fetched = Fetched { blocks: Vec::new(), whole_at: u64::MAX, dropped: Vec::new(), stats: scheduler.stats() };
+    let mut now: u64 = 1;
+    while now < until {
+        let mut commands: Vec<Command> = Vec::new();
+        while let Some(at) = travelling.iter().position(|(arrives, _, _, _)| *arrives <= now) {
+            let (_, peer, code, data) = travelling.remove(at);
+            scheduler.on_response(peer, code, data.as_slice(), now, &mut commands);
+        }
+        scheduler.poll(now, &mut commands);
+        if scheduler.is_done() {
+            assert_eq!(scheduler.buffered(), 0);
+        }
+        for command in commands {
+            match command {
+                Command::Send { peer, message, payload } => {
+                    let remote = remotes.iter().find(|remote| remote.id == peer).unwrap();
+                    let (code, data) = reply(remote, message, payload.as_slice());
+                    let delay = if code == message::BLOCK_HEADERS { 20 } else { remote.delay };
+                    travelling.push((now + delay, peer, code, data));
+                }
+                Command::Drop { peer, .. } => {
+                    scheduler.remove_peer(peer);
+                    fetched.dropped.push(peer);
+                }
+            }
+        }
+        fetched.blocks.extend(scheduler.take_blocks());
+        if scheduler.is_done() && fetched.whole_at == u64::MAX {
+            fetched.whole_at = now;
+        }
+        now += 10;
+    }
+    fetched.stats = scheduler.stats();
+    fetched
+}
+
+fn paced(max_seconds: usize) -> SchedConfig {
+    let mut settings = SchedConfig::new();
+    settings.header_batch = 4;
+    settings.body_batch = 2;
+    settings.inflight_per_peer = 1;
+    settings.request_timeout_ms = 1600;
+    settings.max_seconds = max_seconds;
+    settings
+}
+
+#[test]
+fn blocks_that_a_slow_peer_holds_are_asked_of_another() {
+    for most in [9, 1] {
+        let remotes = [remote(1, 1500, 9), remote(2, 40, most), remote(3, 40, most)];
+        let alone = fetch_from(&remotes, paced(0), 4000);
+        let seconded = fetch_from(&remotes, paced(8), 4000);
+        for fetched in [&alone, &seconded] {
+            assert_blocks_match(&fetched.blocks);
+            assert!(fetched.dropped.is_empty());
+            assert_eq!(fetched.stats.timeouts, [0, 0]);
+        }
+        assert!(alone.whole_at > 1500);
+        assert!(seconded.whole_at < 1200, "{}", seconded.whole_at);
+        assert!(seconded.stats.second_won > 0);
+    }
+}
+
+#[test]
+fn every_block_comes_once_and_in_order_whatever_the_peers_delay() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut draw = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut won: u64 = 0;
+    let mut round: usize = 0;
+    while round < 60 {
+        let mut remotes: Vec<Remote> = Vec::new();
+        remotes.push(remote(1, 10 + draw(300), 9));
+        while remotes.len() < 4 {
+            remotes.push(remote(remotes.len() as u64 + 1, 10 + draw(1900), 1 + draw(3) as usize));
+        }
+        let mut settings = paced(1 + draw(8) as usize);
+        settings.header_batch = 1 + draw(4);
+        settings.inflight_per_peer = 1 + draw(3) as usize;
+        settings.window = 1 + draw(12);
+        let fetched = fetch_from(remotes.as_slice(), settings, 20_000);
+        assert!(fetched.whole_at < 20_000);
+        assert_blocks_match(&fetched.blocks);
+        assert_eq!(fetched.stats.invalid, [0, 0]);
+        won += fetched.stats.second_won;
+        round += 1;
+    }
+    assert!(won > 0);
 }

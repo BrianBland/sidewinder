@@ -134,6 +134,8 @@ fn main() {
             "--max-peers" => config.max_peers = value().parse().expect("max"),
             "--inflight" => config.sched.inflight_per_peer = value().parse().expect("inflight"),
             "--body-batch" => config.sched.body_batch = value().parse().expect("batch"),
+            "--window" => config.sched.window = value().parse().expect("window"),
+            "--max-seconds" => config.sched.max_seconds = value().parse().expect("seconds"),
             "--timeout-ms" => config.sched.request_timeout_ms = value().parse().expect("timeout"),
             "--duration-ms" => duration_ms = value().parse().expect("duration"),
             "--discover-only-ms" => discover_only_ms = value().parse().expect("duration"),
@@ -336,6 +338,7 @@ fn main() {
             println!("F\tempty\theaders={} bodies={}", s.empty[0], s.empty[1]);
             println!("F\tinvalid\theaders={} bodies={}", s.invalid[0], s.invalid[1]);
             println!("F\tlate\t{}", s.late);
+            println!("F\tseconded\t{} won={}", s.seconded, s.second_won);
         }
         None => {}
     }
