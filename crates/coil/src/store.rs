@@ -3300,7 +3300,7 @@ impl Store {
             _ => return Ok(()),
         };
         let began = sys::time::monotonic_nanos();
-        let left = self.pool.copy_frozen(pages);
+        let left = if pages == usize::MAX { self.pool.copy_all_frozen(self.hands) } else { self.pool.copy_frozen(pages) };
         self.pool.stats.start_copy_nanos += sys::time::monotonic_nanos() - began;
         if left > 0 {
             return Ok(());

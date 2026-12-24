@@ -36,6 +36,7 @@ const READ_RETRIES: u8 = 8;
 const TRACKED_PAGES: u64 = 1 << 30;
 const LANDINGS: usize = 1024;
 const TILLED_STEP: usize = 512;
+const COPY_RUN: usize = 256;
 const PAGE_TOKEN: u64 = 1 << 63;
 const LANE_TOKEN: u64 = 1 << 62;
 
@@ -535,6 +536,35 @@ impl Pool {
             }
             self.freeze.next += 1;
         }
+        self.freeze.left
+    }
+
+    pub(crate) fn copy_all_frozen(&mut self, hands: usize) -> usize {
+        let (mut staging, base) = self.take_frozen();
+        let (index, frames, ids) = (&*self.index, self.freeze.frames.as_slice(), self.freeze.ids.as_slice());
+        let end = base + frames.len() * PAGE_SIZE;
+        let runs: Vec<(usize, &mut [u8])> = match staging.get_mut(base..end) {
+            Some(pages) => pages.chunks_mut(COPY_RUN * PAGE_SIZE).enumerate().collect(),
+            None => Vec::new(),
+        };
+        let copied = crate::hands::share(hands, runs, |(run, pages)| {
+            let mut copied: Vec<usize> = Vec::new();
+            for (slot, page) in pages.chunks_exact_mut(PAGE_SIZE).enumerate() {
+                let at = run * COPY_RUN + slot;
+                let frame = frames[at] as usize;
+                if index.state[frame].load(Ordering::Relaxed) & FROZEN != 0 && index.page_of[frame].load(Ordering::Relaxed) == ids[at] {
+                    page.copy_from_slice(index.bytes(frame));
+                    copied.push(frame);
+                }
+            }
+            copied
+        });
+        for frame in copied.iter().flatten() {
+            self.lower(*frame, FROZEN);
+            self.freeze.left -= 1;
+        }
+        self.freeze.staging = staging;
+        self.freeze.next = self.freeze.frames.len();
         self.freeze.left
     }
 
