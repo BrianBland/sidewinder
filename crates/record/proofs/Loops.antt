@@ -1,0 +1,52 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, length, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.record.crate.proofs.Merging use merge
+from Rattle.record.specs use Ascending, Change, Entry, Reading, IsSlot, IsUpdate, change_bytes, each, held, joined, slot_bytes, updates
+from Rattle.record.types use blob-SlotIter as SlotIter
+
+-- How far a search in a blob is.
+abbrev pub Searching : List ℕ → List Entry → List ℕ → ℕ → Type 0
+Searching blob slots key at = (rest : List Entry) × (drop at blob ≡ joined slot_bytes rest) × each IsSlot rest × Ascending rest
+    × (held slots key ≡ held rest key)
+
+abbrev pub Taken : Type 0
+Taken = Option Entry
+
+abbrev pub waiting : Taken → ℕ
+waiting None = 0
+waiting (Some _) = 1
+
+-- The bytes that a run still holds, and one for the change that was read, or nothing once no change was left to read.
+abbrev pub coming : SlotIter Reading → Taken → ℕ
+coming _ None = 0
+coming s (Some _) = 1 + length (drop s.reader.at s.reader.bytes)
+
+-- The bytes that a run can still give changes from: none if it has no change left.
+abbrev pub within : ℕ → ℕ → ℕ
+within zero _ = 0
+within (suc _) n = n
+
+abbrev pub reach : SlotIter Reading → ℕ
+reach s = within s.left (length (drop s.reader.at s.reader.bytes))
+
+abbrev pub Pending : Taken → List Change → List Change → Type 0
+Pending None news later = (news ≡ []) × (later ≡ [])
+Pending (Some (key, value)) news later = (old : List ℕ) × (news ≡ (key, old, value) ∷ later)
+
+-- How far `merge_blob` is: what it wrote, and what is left of both sides.
+pub record Merging (old : List ℕ) (slots : List Entry) (todo : List Change) (rest : List ℕ) (failed : Bool)
+    (it : SlotIter Reading) (change : Taken) (out : List ℕ) (count at : ℕ) : Type 0 where
+  pub olds : List Entry
+  pub news : List Change
+  pub later : List Change
+  pub done : List Entry
+  pub olds_there : drop at old ≡ joined slot_bytes olds
+  pub olds_are : each IsSlot olds
+  pub news_are : each IsUpdate news
+  pub pending : Pending change news later
+  pub left : it.left ≡ length later
+  pub later_there : drop it.reader.at it.reader.bytes ≡ joined change_bytes later ++ rest
+  pub unfailed : it.failed ≡ failed
+  pub out_is : out ≡ joined slot_bytes done
+  pub count_is : count ≡ length done
+  pub whole : done ++ merge olds (updates news) ≡ merge slots (updates todo)

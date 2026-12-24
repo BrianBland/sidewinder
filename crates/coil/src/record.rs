@@ -1,5 +1,6 @@
 use crate::changes::ChangeSet;
 use crate::codec::{checksum, decode_account, decode_word, get_u32, get_u64, key32, put_u32, put_u64, push_u32, push_u64};
+pub use ::record::read::Reader;
 
 pub const RECORD_MAGIC: u32 = 0x4c41_5743;
 pub const RECORD_HEADER: usize = 32;
@@ -23,55 +24,6 @@ const AT_HASH: usize = RECORD_HEADER + 8;
 const AT_PARENT: usize = RECORD_HEADER + 40;
 const AT_CODES: usize = RECORD_HEADER + 72;
 const AT_SECTIONS: usize = RECORD_HEADER + 76;
-
-#[derive(Clone, Copy)]
-pub struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub fn new(bytes: &'a [u8], at: usize) -> Reader<'a> {
-        Reader { bytes, at }
-    }
-
-    pub fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        if self.bytes.len() - self.at < len {
-            return None;
-        }
-        let bytes: &'a [u8] = self.bytes;
-        let out = &bytes[self.at..self.at + len];
-        self.at += len;
-        Some(out)
-    }
-
-    pub fn u8(&mut self) -> Option<u8> {
-        match self.take(1) {
-            Some(bytes) => Some(bytes[0]),
-            None => None,
-        }
-    }
-
-    pub fn u32(&mut self) -> Option<u32> {
-        match self.take(4) {
-            Some(bytes) => Some(get_u32(bytes, 0)),
-            None => None,
-        }
-    }
-
-    pub fn short(&mut self) -> Option<&'a [u8]> {
-        let len = self.u8()? as usize;
-        self.take(len)
-    }
-
-    pub fn at(&self) -> usize {
-        self.at
-    }
-
-    pub fn done(&self) -> bool {
-        self.at == self.bytes.len()
-    }
-}
 
 pub fn begin(out: &mut Vec<u8>, block: u64, hash: &[u8; 32], parent: &[u8; 32]) {
     out.clear();

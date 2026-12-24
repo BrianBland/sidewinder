@@ -2,7 +2,9 @@ use crate::account::{
     ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, decode_account,
     encode_account,
 };
+use crate::blob::{SlotIter, blob_entry, blob_push, blob_search, merge_blob};
 use crate::number::{append, get_u32, push_u32, push_u64, put_u32};
+use crate::read::Reader;
 use crate::word::{decode_word, encode_word};
 use u256::U256;
 
@@ -144,4 +146,125 @@ fn a_locator_moves_when_its_extent_does() {
     assert!(Locator { base: 8, ..extent }.moved(&extent));
     assert!(Locator::none().moved(&extent) && extent.moved(&Locator::none()));
     assert!(!Locator { kind: LOCATOR_NONE, bits: 0, base: 1, count: 0 }.moved(&Locator::none()));
+}
+
+fn slot(byte: u8) -> [u8; 32] {
+    let mut key = [byte / 7; 32];
+    key[31] = byte;
+    key
+}
+
+fn blob_of(model: &[Vec<u8>]) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut count = 0;
+    let mut byte = 0;
+    while byte < model.len() {
+        if model[byte].len() > 0 {
+            blob_push(&mut out, &slot(byte as u8), &model[byte]);
+            count += 1;
+        }
+        byte += 1;
+    }
+    (out, count)
+}
+
+fn some_value(state: &mut u64) -> Vec<u8> {
+    let word = next(state);
+    let len = 1 + (word % 32) as usize;
+    vec![(word >> 8) as u8 | 1; len]
+}
+
+fn push_change(out: &mut Vec<u8>, key: &[u8; 32], old: &[u8], new: &[u8]) {
+    out.extend_from_slice(key);
+    out.push(old.len() as u8);
+    out.extend_from_slice(old);
+    out.push(new.len() as u8);
+    out.extend_from_slice(new);
+}
+
+#[test]
+fn a_merge_is_the_update_of_a_map() {
+    let mut state = 0x1357_9bdf_0246_8aceu64;
+    let mut model: Vec<Vec<u8>> = vec![Vec::new(); 48];
+    let mut merged = vec![1u8, 2, 3];
+    let mut round = 0;
+    while round < 600 {
+        let (old, _) = blob_of(&model);
+        let mut run = vec![0x55u8; 5];
+        let mut left = 0u32;
+        let mut byte = 0;
+        while byte < model.len() {
+            if next(&mut state) % 5 == 0 {
+                let new = if next(&mut state) % 3 == 0 { Vec::new() } else { some_value(&mut state) };
+                push_change(&mut run, &slot(byte as u8), &model[byte], &new);
+                model[byte] = new;
+                left += 1;
+            }
+            byte += 1;
+        }
+        let end = run.len();
+        run.extend_from_slice(&[9u8; 3]);
+        let (want, count) = blob_of(&model);
+        let mut changes = SlotIter { reader: Reader::new(&run, 5), left, failed: false };
+        assert!(merge_blob(&old, &mut changes, &mut merged) == Some(count));
+        assert!(merged == want && changes.left == 0 && !changes.failed && changes.reader.at() == end);
+        let mut byte = 0;
+        while byte < model.len() {
+            let found = blob_search(&merged, &slot(byte as u8)).unwrap();
+            assert!(found.unwrap_or(&[]) == model[byte].as_slice() && found.is_some() == (model[byte].len() > 0));
+            byte += 1;
+        }
+        round += 1;
+    }
+}
+
+#[test]
+fn a_cut_blob_is_refused() {
+    let mut blob = Vec::new();
+    blob_push(&mut blob, &slot(1), &[7u8, 8]);
+    let first = blob.len();
+    blob_push(&mut blob, &slot(2), &[9u8; 32]);
+    assert!(blob_entry(&blob, first) == Some((slot(2).as_slice(), [9u8; 32].as_slice(), blob.len())));
+    let mut len = first + 1;
+    while len < blob.len() {
+        assert!(blob_entry(&blob[0..len], first).is_none() && blob_search(&blob[0..len], &slot(2)).is_none());
+        assert!(blob_search(&blob[0..len], &slot(1)) == Some(Some([7u8, 8].as_slice())));
+        let mut none = SlotIter { reader: Reader::new(&[], 0), left: 0, failed: false };
+        assert!(merge_blob(&blob[0..len], &mut none, &mut Vec::new()).is_none());
+        len += 1;
+    }
+    assert!(blob_entry(&blob, blob.len()).is_none() && blob_entry(&blob, usize::MAX).is_none() && blob_entry(&blob, usize::MAX - 32).is_none());
+    blob[32] = 0;
+    assert!(blob_entry(&blob, 0).is_none());
+    blob[32] = 33;
+    assert!(blob_entry(&blob, 0).is_none());
+}
+
+#[test]
+fn a_cut_run_fails() {
+    let mut run = Vec::new();
+    push_change(&mut run, &slot(1), &[], &[5u8]);
+    let whole = run.len();
+    push_change(&mut run, &slot(2), &[4u8, 4], &[]);
+    let mut len = whole;
+    while len < run.len() {
+        let mut changes = SlotIter { reader: Reader::new(&run[0..len], 0), left: 2, failed: false };
+        assert!(changes.next() == Some((slot(1).as_slice(), [5u8].as_slice())) && changes.left == 1 && !changes.failed);
+        assert!(changes.next().is_none() && changes.failed && changes.left == 0);
+        len += 1;
+    }
+}
+
+#[test]
+fn a_reader_stops_at_the_end() {
+    let bytes = [3u8, 1, 2, 3, 4, 0, 0, 0, 2, 9];
+    let mut reader = Reader::new(&bytes, 0);
+    assert!(reader.short() == Some([1u8, 2, 3].as_slice()) && reader.at() == 4);
+    assert!(reader.u32() == Some(4) && !reader.done());
+    assert!(reader.u32().is_none() && reader.at() == 8);
+    assert!(reader.take(3).is_none() && reader.at() == 8 && reader.u8() == Some(2));
+    assert!(reader.take(1) == Some([9u8].as_slice()) && reader.done() && reader.u8().is_none());
+    assert!(reader.take(0) == Some([].as_slice()) && reader.take(usize::MAX).is_none());
+    let mut beyond = Reader::new(&bytes, 11);
+    assert!(beyond.take(0).is_none() && beyond.u8().is_none() && beyond.at() == 11 && !beyond.done());
 }

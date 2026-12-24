@@ -8,7 +8,7 @@ from Rattle.page.specs use
     Ascending, Formed, after, count, digits, entries, folded, key, lane, lanes_after, less, number, seed, span, splice,
     start
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.page.crate.proofs.Order use Larger, Smaller
+from Rattle.page.specs.Lemmas.Order use Larger, Smaller
 from Rattle.page.crate.proofs.Packing use Packed
 from native.List use drop, get_elem?, length, take
 from std.Bool use false, true

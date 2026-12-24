@@ -2,7 +2,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.page.crate.proofs.Bytes use span-span, splice-more, splice-none
 from Rattle.page.crate.proofs.Layout use at_entries
-from Rattle.page.crate.proofs.Order use Larger, Smaller, less-not_back, above_all, below_all, seek-absent, seek-found
+from Rattle.page.specs.Lemmas.Order use Larger, Smaller, less-not_back, above_all, below_all, seek-absent, seek-found
 from Rattle.page.crate.proofs.Tables use length-table
 from Rattle.page.crate.proofs.Words use words-apart
 from Rattle.page.specs use

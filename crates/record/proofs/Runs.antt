@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at
+from Rattle.page.specs use span
+from Rattle.record.crate.proofs.Loops use Searching
+from Rattle.record.crate.proofs.Pieces use cover
+from Rattle.record.specs use Entry, IsBlob, IsSlot, change_bytes, each, joined, slot_bytes
+from native.List use drop-drop, drop_left, get_elem?, length-append, length-drop
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- A piece behind its length, read at a place.
+pub short-ahead : (b p : List ℕ) (at : ℕ) → get_elem? b at ≡ Some (length p) → p ≡ span b (at + 1) (length p)
+    → drop at b ≡ (length p ∷ p) ++ drop (at + 1 + length p) b
+short-ahead b p at size is =
+    let next : suc at ≡ at + 1 = omega in
+    drop_at b at size ∙ ap (λ i. length p ∷ drop i b) next ∙ ap (λ l. length p ∷ l) (cover b (at + 1) (length p))
+      ∙ ap (λ q. length p ∷ (q ++ drop (at + 1 + length p) b)) (sym is)
+
+pub behind : (b p r : List ℕ) (at n : ℕ) → drop at b ≡ p ++ r → n ≡ length p → drop (at + n) b ≡ r
+behind b p r at n is n_is = sym (drop-drop n at b) ∙ ap (drop n) is ∙ ap (λ n. drop n (p ++ r)) n_is ∙ drop_left p r
+
+pub room : (b p r : List ℕ) (at : ℕ) → 0 < length p → drop at b ≡ p ++ r → at + length p ≤ length b
+room b p r at some_there is = omega (some_there, sym (length-drop at b) ∙ ap length is ∙ length-append p r)
+
+pub no-short : (b p r : List ℕ) (at : ℕ) → drop at b ≡ (length p ∷ p) ++ r
+    → ((len : ℕ) → get_elem? b at ≡ Some len → length b < at + 1 + len) → ⊥
+no-short b p r at is none =
+    let short = none (length p) (sym (at_drop b at) ∙ ap (λ l. get_elem? l 0) is) in
+    let fits = room b (length p ∷ p) r at omega is in
+    omega (short, fits)
+
+pub slot-ahead : (b k v : List ℕ) (at : ℕ) → k ≡ span b at 32 → get_elem? b (at + 32) ≡ Some (length v)
+    → v ≡ span b (at + 33) (length v) → drop at b ≡ slot_bytes (k, v) ++ drop (at + 33 + length v) b
+slot-ahead b k v at key size value =
+    let place : at + 32 + 1 ≡ at + 33 = omega in
+    cover b at 32 ∙ ap (λ l. l ++ drop (at + 32) b) (sym key)
+      ∙ ap (λ l. k ++ l) (short-ahead b v (at + 32) size (value ∙ ap (λ i. span b i (length v)) (sym place)) ∙ ap (λ i. (length v ∷ v) ++ drop (i + length v) b) place)
+      ∙ sym (append_assoc k (length v ∷ v) (drop (at + 33 + length v) b))
+
+pub change-ahead : (b k o n : List ℕ) (at : ℕ) → k ≡ span b at 32 → drop (at + 32) b ≡ (length o ∷ o) ++ drop (at + 32 + 1 + length o) b
+    → drop (at + 32 + 1 + length o) b ≡ (length n ∷ n) ++ drop (at + 32 + 1 + length o + 1 + length n) b
+    → drop at b ≡ change_bytes (k, o, n) ++ drop (at + 32 + 1 + length o + 1 + length n) b
+change-ahead b k o n at key old new =
+    let r = drop (at + 32 + 1 + length o + 1 + length n) b in
+    cover b at 32 ∙ ap (λ l. l ++ drop (at + 32) b) (sym key) ∙ ap (λ l. k ++ l) (old ∙ ap (λ l. (length o ∷ o) ++ l) new)
+      ∙ ap (λ l. k ++ l) (sym (append_assoc (length o ∷ o) (length n ∷ n) r)) ∙ sym (append_assoc k ((length o ∷ o) ++ (length n ∷ n)) r)
+
+-- The slots that are left where there are bytes left.
+pub first_left : (b : List ℕ) (at : ℕ) (rest : List Entry) → at < length b → drop at b ≡ joined slot_bytes rest → each IsSlot rest
+    → (it : Entry) × (more : List Entry) × (rest ≡ it ∷ more) × (drop at b ≡ slot_bytes it ++ joined slot_bytes more) × IsSlot it × each IsSlot more
+unfolding joined
+first_left b at [] under is _ = absurd (omega (under, sym (length-drop at b) ∙ ap length is))
+first_left b at (it ∷ more) _ is all = (it, more, refl, is, all.0, all.1)
+
+pub none_left : (b : List ℕ) (at : ℕ) (rest : List Entry) → length b ≤ at → drop at b ≡ joined slot_bytes rest → rest ≡ []
+unfolding joined
+none_left b at [] _ _ = refl
+none_left b at ((k, v) ∷ more) past is =
+    let size = sym (length-drop at b) ∙ ap length (is ∙ append_assoc k (length v ∷ v) (joined slot_bytes more))
+          ∙ length-append k ((length v ∷ v) ++ joined slot_bytes more) in
+    absurd (omega (past, size))
+
+pub search-start : (b : List ℕ) (slots : List Entry) (key : List ℕ) → IsBlob b slots → Searching b slots key 0
+search-start b slots key is = (slots, is.0, is.1, is.2, refl)

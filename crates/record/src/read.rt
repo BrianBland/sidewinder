@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use crate::number::get_u32;
+use std::marker::Model;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Model for Reader<'a> {
+    ghost Value = { specs.Reading };
+    ghost Reader = { λ bytes at. record { bytes = bytes.now; at = at } };
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(bytes: &'a [u8], at: usize) -> Reader<'a>
+        ensures { (result.bytes ≡ bytes.now) × (result.at ≡ at) }
+    {
+        Reader { bytes, at }
+    }
+
+    #[total]
+    pub fn take(&mut self, len: usize) -> Option<&'a [u8]>
+        ensures keeps { self.new.bytes ≡ self.old.bytes }
+        ensures some {
+            (piece : _) → result ≡ Some piece → (self.old.at + len ≤ length self.old.bytes)
+                × (piece.now ≡ specs.span self.old.bytes self.old.at len) × (self.new.at ≡ self.old.at + len)
+        }
+        ensures none { result ≡ None → (length self.old.bytes < self.old.at + len) × (self.new.at ≡ self.old.at) }
+        ensures fits { 2 * length self.old.bytes < 2 ^ usize_bits }
+    {
+        if self.at > self.bytes.len() || self.bytes.len() - self.at < len {
+            return None;
+        }
+        let bytes: &'a [u8] = self.bytes;
+        let out = &bytes[self.at..self.at + len];
+        self.at += len;
+        Some(out)
+    }
+
+    #[total]
+    pub fn u8(&mut self) -> Option<u8>
+        ensures keeps { self.new.bytes ≡ self.old.bytes }
+        ensures some { (byte : _) → result ≡ Some byte → (get_elem? self.old.bytes self.old.at ≡ Some byte) × (self.new.at ≡ self.old.at + 1) }
+        ensures none { result ≡ None → (length self.old.bytes ≤ self.old.at) × (self.new.at ≡ self.old.at) }
+    {
+        match self.take(1) {
+            Some(bytes) => Some(bytes[0]),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn u32(&mut self) -> Option<u32>
+        ensures keeps { self.new.bytes ≡ self.old.bytes }
+        ensures some {
+            (value : _) → result ≡ Some value → (self.old.at + 4 ≤ length self.old.bytes)
+                × (value ≡ specs.number self.old.bytes self.old.at 4) × (self.new.at ≡ self.old.at + 4)
+        }
+        ensures none { result ≡ None → (length self.old.bytes < self.old.at + 4) × (self.new.at ≡ self.old.at) }
+    {
+        match self.take(4) {
+            Some(bytes) => Some(get_u32(bytes, 0)),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn short(&mut self) -> Option<&'a [u8]>
+        ensures keeps { self.new.bytes ≡ self.old.bytes }
+        ensures some {
+            (piece : _) → result ≡ Some piece → (get_elem? self.old.bytes self.old.at ≡ Some (length piece.now))
+                × (self.old.at + 1 + length piece.now ≤ length self.old.bytes)
+                × (piece.now ≡ specs.span self.old.bytes (self.old.at + 1) (length piece.now)) × (self.new.at ≡ self.old.at + 1 + length piece.now)
+                × (length piece.now < 256)
+        }
+        ensures none { result ≡ None → (len : ℕ) → get_elem? self.old.bytes self.old.at ≡ Some len → length self.old.bytes < self.old.at + 1 + len }
+    {
+        let len = self.u8()? as usize;
+        self.take(len)
+    }
+
+    #[total]
+    pub fn at(&self) -> usize
+        ensures { result ≡ self.now.at }
+    {
+        self.at
+    }
+
+    #[total]
+    pub fn done(&self) -> bool
+        ensures { result ≡ eqb self.now.at (length self.now.bytes) }
+    {
+        self.at == self.bytes.len()
+    }
+}

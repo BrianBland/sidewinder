@@ -8,6 +8,8 @@ from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
+pub mod Lemmas
+
 -- Bytes: `count` of them from `at` on, and the list with `piece` written over it from `at` on.
 unfoldable pub span : List ℕ → ℕ → ℕ → List ℕ
 span bytes at count = take count (drop at bytes)

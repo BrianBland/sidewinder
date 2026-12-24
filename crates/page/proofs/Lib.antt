@@ -3,7 +3,6 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Bytes
 pub mod Tables
-pub mod Order
 pub mod Maps
 pub mod Words
 pub mod Layout

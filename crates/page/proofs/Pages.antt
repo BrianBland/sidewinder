@@ -22,7 +22,7 @@ from Rattle.page.crate.proofs.Changes use copied, init_steps, insert_steps, keep
 from Rattle.page.crate.proofs.Layout use
     at_entries, entry_lengths, inserted-entries, inserted-formed, outside, removed-entries, removed-formed,
     replaced-entries, replaced-formed, same_number
-from Rattle.page.crate.proofs.Order use Larger, Smaller, above_all, below_all, seek-absent, seek-found
+from Rattle.page.specs.Lemmas.Order use Larger, Smaller, above_all, below_all, seek-absent, seek-found
 from Rattle.page.crate.proofs.Packing use Packed, packed-end, packed-next, packed-room, packed-start
 from Rattle.page.crate.proofs.Places use
     absent, found, heads-less, heads-more, larger_from, level, many_entries, none_larger, none_smaller, picked, set_one,

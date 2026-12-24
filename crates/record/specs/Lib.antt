@@ -1,11 +1,11 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.record.types use account-AccountValue as AccountValue, account-Locator as Locator
+from Rattle.record.types use account-AccountValue as AccountValue, account-Locator as Locator, blob-SlotIter as SlotIter
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
-pub from Rattle.page.specs use digits, little, number, span, splice
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+pub from Rattle.page.specs use Ascending, Entry, digits, held, less, little, number, span, splice
 pub from Rattle.rlp.specs use scalar, trimmed
 
 -- A 256-bit word as a number. In the store a word is its bytes from the highest one that isn't zero on: the
@@ -61,3 +61,61 @@ IsWritten false hash empty = hash ≡ empty
 
 abbrev pub same_place : Locator → Locator → Bool
 same_place it from = eqb it.base from.base && eqb it.bits from.bits
+
+-- A reader: bytes, and how far it is.
+pub record Reading : Type 0 where
+  pub bytes : List ℕ
+  pub at : ℕ
+
+-- docs/STORE.md, "small value": a slot's key, the length of its value in one byte, the value without its leading zeros.
+abbrev pub slot_bytes : Entry → List ℕ
+slot_bytes it = it.0 ++ (length it.1 ∷ it.1)
+
+abbrev pub IsSlot : Entry → Type 0
+IsSlot it = (length it.0 ≡ 32) × (0 < length it.1) × (length it.1 ≤ 32)
+
+abbrev pub each {ℓ} : {A : Type ℓ} → (A → Type 0) → List A → Type 0
+each _ [] = ⊤
+each P (it ∷ rest) = P it × each P rest
+
+unfoldable pub joined {ℓ} : {A : Type ℓ} → (A → List ℕ) → List A → List ℕ
+joined _ [] = []
+joined f (it ∷ rest) = f it ++ joined f rest
+
+-- A blob is a sorted map from slots to values.
+abbrev pub IsBlob : List ℕ → List Entry → Type 0
+IsBlob bytes slots = (bytes ≡ joined slot_bytes slots) × each IsSlot slots × Ascending slots
+
+-- docs/STORE.md, "slots" of a section: key, old value and new value, each value behind its length.
+abbrev pub Change : Type 0
+Change = List ℕ × List ℕ × List ℕ
+
+abbrev pub change_bytes : Change → List ℕ
+change_bytes it = it.0 ++ ((length it.1 ∷ it.1) ++ (length it.2 ∷ it.2))
+
+abbrev pub IsChange : Change → Type 0
+IsChange it = (length it.0 ≡ 32) × (length it.1 < 256) × (length it.2 < 256)
+
+abbrev pub mapped {ℓ} : {A B : Type ℓ} → Option A → (A → B) → Option B
+mapped None _ = None
+mapped (Some it) f = Some (f it)
+
+-- What is held after a change: nothing says that all stays, a value without bytes takes the slot away.
+abbrev pub after : Option (List ℕ) → Option (List ℕ) → Option (List ℕ)
+after was None = was
+after _ (Some []) = None
+after _ (Some (x ∷ value)) = Some (x ∷ value)
+
+-- The slots that changes name, with their new values.
+abbrev pub updates : List Change → List Entry
+updates [] = []
+updates (it ∷ rest) = (it.0, it.2) ∷ updates rest
+
+
+-- The changes that are left in a run of slots, and the bytes behind them.
+abbrev pub IsUpdate : Change → Type 0
+IsUpdate it = IsChange it × (length it.2 ≤ 32)
+
+abbrev pub IsRun : SlotIter Reading → List Change → List ℕ → Type 0
+IsRun it changes rest = (it.left ≡ length changes) × each IsUpdate changes × Ascending (updates changes)
+    × (drop it.reader.at it.reader.bytes ≡ joined change_bytes changes ++ rest)

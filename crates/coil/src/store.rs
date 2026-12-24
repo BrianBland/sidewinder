@@ -28,6 +28,9 @@ use uring::{Config as RingConfig, Ring, Sqe};
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
+use ::record::blob::{blob_push, blob_search};
+pub(crate) use ::record::blob::{SlotIter, blob_entry, merge_blob};
+
 pub const SMALL_MAX_SLOTS: usize = 64;
 pub const SMALL_MAX_BYTES: usize = 2048;
 pub const DEMOTE_SLOTS: u64 = 16;
@@ -155,35 +158,6 @@ struct Pending {
     slot_key: [u8; 32],
     slot: bool,
     tries: u8,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SlotIter<'a> {
-    pub reader: Reader<'a>,
-    pub left: u32,
-    pub failed: bool,
-}
-
-impl<'a> SlotIter<'a> {
-    pub fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
-        if self.left == 0 {
-            return None;
-        }
-        let key = self.reader.take(32);
-        let old = self.reader.short();
-        let new = self.reader.short();
-        match (key, old, new) {
-            (Some(key), Some(_), Some(new)) => {
-                self.left -= 1;
-                Some((key, new))
-            }
-            _ => {
-                self.failed = true;
-                self.left = 0;
-                None
-            }
-        }
-    }
 }
 
 struct Files {
@@ -879,80 +853,8 @@ fn redo_images(table: &[u8], images: i32, pages: i32, scratch: &mut [u8]) -> Res
     Ok(true)
 }
 
-pub(crate) fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
-    if blob.len() < at + 33 {
-        return None;
-    }
-    let len = blob[at + 32] as usize;
-    if len == 0 || len > 32 || blob.len() < at + 33 + len {
-        return None;
-    }
-    Some((&blob[at..at + 32], &blob[at + 33..at + 33 + len], at + 33 + len))
-}
-
 pub(crate) fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
-    let mut at = 0usize;
-    while at < blob.len() {
-        let (key, value, next) = need(blob_entry(blob, at), CORRUPT_SEGMENT)?;
-        let order = compare(key, slot_key.as_slice());
-        if order == 0 {
-            return Ok(Some(value));
-        }
-        if order > 0 {
-            return Ok(None);
-        }
-        at = next;
-    }
-    Ok(None)
-}
-
-fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
-    out.extend_from_slice(key);
-    out.push(value.len() as u8);
-    out.extend_from_slice(value);
-}
-
-pub(crate) fn merge_blob(old: &[u8], changes: &mut SlotIter, out: &mut Vec<u8>) -> Option<usize> {
-    out.clear();
-    let mut count = 0usize;
-    let mut at = 0usize;
-    let mut change = changes.next();
-    loop {
-        let existing = if at < old.len() { Some(blob_entry(old, at)?) } else { None };
-        match (existing, change) {
-            (None, None) => break,
-            (Some((key, value, next)), None) => {
-                blob_push(out, key, value);
-                count += 1;
-                at = next;
-            }
-            (None, Some((key, value))) => {
-                if value.len() > 0 {
-                    blob_push(out, key, value);
-                    count += 1;
-                }
-                change = changes.next();
-            }
-            (Some((old_key, old_value, next)), Some((key, value))) => {
-                let order = compare(old_key, key);
-                if order < 0 {
-                    blob_push(out, old_key, old_value);
-                    count += 1;
-                    at = next;
-                } else {
-                    if value.len() > 0 {
-                        blob_push(out, key, value);
-                        count += 1;
-                    }
-                    if order == 0 {
-                        at = next;
-                    }
-                    change = changes.next();
-                }
-            }
-        }
-    }
-    Some(count)
+    need(blob_search(blob, slot_key), CORRUPT_SEGMENT)
 }
 
 fn roomy(count: u64) -> u64 {

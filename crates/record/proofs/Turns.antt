@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use ⊤, Bool, List, None, Some, [], drop, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.page.specs use less
+from Rattle.page.specs.Lemmas.Order use less-itself, less-not_back
+from Rattle.record.crate.proofs.Loops use Merging, Pending, Taken, coming, reach
+from Rattle.record.crate.proofs.Merging use merge, merge-both, merge-new, merge-old, put
+from Rattle.record.crate.proofs.Runs use first_left, none_left
+from Rattle.record.crate.proofs.Slots use slot-only
+from Rattle.record.crate.proofs.Steps use Added, Drawn, begun, drawn-fewer, ended, keep_old, merge-end, reach-coming, take_new
+from Rattle.record.specs use Change, Entry, IsBlob, IsRun, IsSlot, Reading, after, each, held, joined, slot_bytes, updates
+from Rattle.record.types use blob-SlotIter as SlotIter
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What holds each time `merge_blob` starts a turn of its loop.
+abbrev pub Turn : List ℕ → SlotIter Reading → SlotIter Reading → Taken → List ℕ → ℕ → ℕ → Type 0
+Turn old start it r out count at = (at ≤ length old) × (count + (length old - at) + coming it r ≤ length old + reach start)
+    × ((slots : List Entry) (todo : List Change) (rest : List ℕ) → IsBlob old slots → IsRun start todo rest → Merging old slots todo rest start.failed it r out count at)
+
+pub turn-on : {old : List ℕ} {start it it2 : SlotIter Reading} {r r2 : Taken} {out out2 : List ℕ} {count count2 at at2 : ℕ}
+    → it2 ≡ it → r2 ≡ r → out2 ≡ out → count2 ≡ count → at2 ≡ at → Turn old start it r out count at → Turn old start it2 r2 out2 count2 at2
+turn-on {old} {start} {it} {it2} {r} {r2} {out} {out2} {count} {count2} {at} {at2} a b c d e turn =
+    subst (λ x. Turn old start x r2 out2 count2 at2) (sym a) (subst (λ x. Turn old start it x out2 count2 at2) (sym b)
+      (subst (λ x. Turn old start it r x count2 at2) (sym c) (subst (λ x. Turn old start it r out x at2) (sym d) (subst (λ x. Turn old start it r out count x) (sym e) turn))))
+
+pub turn-first : (old : List ℕ) (start now : SlotIter Reading) (r : Taken) (out : List ℕ) → out ≡ [] → Drawn start now r → Turn old start now r out 0 0
+turn-first old start now r out none is =
+    (omega, omega (drawn-fewer start now r is), λ slots todo rest blob run. begun old slots todo rest start now r out blob run none is)
+
+-- The slot that is read at a place.
+abbrev pub Here : List ℕ → ℕ → Entry → ℕ → Type 0
+Here b at e next = IsSlot e × (at < next) × (drop at b ≡ slot_bytes e ++ drop next b) × (next ≤ length b)
+
+here-first : {old : List ℕ} {slots : List Entry} {todo : List Change} {rest : List ℕ} {failed : Bool} {it : SlotIter Reading} {r : Taken} {out : List ℕ} {count at : ℕ}
+    (s : Merging old slots todo rest failed it r out count at) (e : Entry) (next : ℕ) → Here old at e next
+    → (more : List Entry) × (s.olds ≡ e ∷ more) × (drop next old ≡ joined slot_bytes more) × each IsSlot more
+here-first {old} {at = at} s e next here =
+    let under : at < length old = omega (here.1, here.3) in
+    let first = first_left old at s.olds under s.olds_there s.olds_are in
+    let both = slot-only first.0 e (joined slot_bytes first.1) (drop next old) first.4 here.0 (sym first.3 ∙ here.2) in
+    (first.1, first.2 ∙ ap (λ e. e ∷ first.1) both.0, sym both.1, first.5)
+
+abbrev pub Before : Entry → Taken → Type 0
+Before e None = ⊤
+Before e (Some (k, _)) = less e.0 k ≡ true
+
+old-step : (e : Entry) (more : List Entry) (r : Taken) (news later : List Change) → Pending r news later → Before e r
+    → merge (e ∷ more) (updates news) ≡ e ∷ merge more (updates news)
+old-step e more None news later is _ =
+    ap (λ l. merge (e ∷ more) (updates l)) is.0 ∙ ap (λ l. e ∷ l) (sym (merge-end more)) ∙ ap (λ l. e ∷ merge more (updates l)) (sym is.0)
+old-step e more (Some (k, v)) news later is before =
+    ap (λ l. merge (e ∷ more) (updates l)) is.1 ∙ merge-old e (k, v) more (updates later) before ∙ ap (λ l. e ∷ merge more (updates l)) (sym is.1)
+
+pub turn-old : (old : List ℕ) (start it : SlotIter Reading) (r : Taken) (out : List ℕ) (count at : ℕ) (e : Entry) (next : ℕ) (out2 : List ℕ) (count2 : ℕ)
+    → Turn old start it r out count at → Here old at e next → Before e r → out2 ≡ out ++ slot_bytes e → count2 ≡ count + 1 → Turn old start it r out2 count2 next
+turn-old old start it r out count at e next out2 count2 turn here before out_is count_is =
+    (here.3, omega (turn.1, turn.0, here.1, here.3, count_is), λ slots todo rest blob run.
+      let s = turn.2 slots todo rest blob run in
+      let first = here-first s e next here in
+      keep_old s e first.0 next out2 count2 first.1 first.2 (old-step e first.0 r s.news s.later s.pending before) out_is count_is)
+
+added-less : (u : Entry) (out : List ℕ) (count : ℕ) (out2 : List ℕ) (count2 : ℕ) → Added u out count out2 count2 → count2 ≤ count + 1
+added-less u out count out2 count2 (inl one) = omega one.2
+added-less u out count out2 count2 (inr none) = omega none.2
+
+-- A change behind the last old slot.
+pub turn-end : (old : List ℕ) (start it : SlotIter Reading) (k v : List ℕ) (out : List ℕ) (count at : ℕ) (now : SlotIter Reading) (r : Taken) (out2 : List ℕ) (count2 : ℕ)
+    → Turn old start it (Some (k, v)) out count at → length old ≤ at → Added (k, v) out count out2 count2 → Drawn it now r → Turn old start now r out2 count2 at
+turn-end old start it k v out count at now r out2 count2 turn past added is =
+    (turn.0, omega (turn.1, added-less (k, v) out count out2 count2 added, drawn-fewer it now r is, reach-coming it k v), λ slots todo rest blob run.
+      let s = turn.2 slots todo rest blob run in
+      let none = none_left old at s.olds past s.olds_there in
+      take_new k v s [] at now r out2 count2 (s.olds_there ∙ ap (joined slot_bytes) none) tt
+        (ap (λ l. merge l ((k, v) ∷ updates s.later)) none) added is)
+
+-- A change before an old slot.
+pub turn-new : (old : List ℕ) (start it : SlotIter Reading) (k v : List ℕ) (out : List ℕ) (count at : ℕ) (e : Entry) (next : ℕ) (now : SlotIter Reading) (r : Taken) (out2 : List ℕ) (count2 : ℕ)
+    → Turn old start it (Some (k, v)) out count at → Here old at e next → less k e.0 ≡ true → Added (k, v) out count out2 count2 → Drawn it now r
+    → Turn old start now r out2 count2 at
+turn-new old start it k v out count at e next now r out2 count2 turn here below added is =
+    (turn.0, omega (turn.1, added-less (k, v) out count out2 count2 added, drawn-fewer it now r is, reach-coming it k v), λ slots todo rest blob run.
+      let s = turn.2 slots todo rest blob run in
+      let first = here-first s e next here in
+      take_new k v s s.olds at now r out2 count2 s.olds_there s.olds_are
+        (ap (λ l. merge l ((k, v) ∷ updates s.later)) first.1 ∙ merge-new e (k, v) first.0 (updates s.later) (less-not_back k e.0 below) below
+          ∙ ap (λ l. put (k, v) (merge l (updates s.later))) (sym first.1)) added is)
+
+-- A change of the old slot itself.
+pub turn-both : (old : List ℕ) (start it : SlotIter Reading) (k v : List ℕ) (out : List ℕ) (count at : ℕ) (e : Entry) (next : ℕ) (now : SlotIter Reading) (r : Taken) (out2 : List ℕ) (count2 : ℕ)
+    → Turn old start it (Some (k, v)) out count at → Here old at e next → e.0 ≡ k → Added (k, v) out count out2 count2 → Drawn it now r
+    → Turn old start now r out2 count2 next
+turn-both old start it k v out count at e next now r out2 count2 turn here same added is =
+    (here.3, omega (turn.1, turn.0, here.1, here.3, added-less (k, v) out count out2 count2 added, drawn-fewer it now r is, reach-coming it k v), λ slots todo rest blob run.
+      let s = turn.2 slots todo rest blob run in
+      let first = here-first s e next here in
+      let one : less e.0 k ≡ false = ap (less e.0) (sym same) ∙ less-itself e.0 in
+      let two : less k e.0 ≡ false = ap (λ k. less k e.0) (sym same) ∙ less-itself e.0 in
+      take_new k v s first.0 next now r out2 count2 first.2 first.3
+        (ap (λ l. merge l ((k, v) ∷ updates s.later)) first.1 ∙ merge-both e (k, v) first.0 (updates s.later) one two) added is)
+
+pub turn-last : (old : List ℕ) (start now : SlotIter Reading) (out : List ℕ) (count at : ℕ) (slots : List Entry) (todo : List Change) (rest : List ℕ)
+    → Turn old start now None out count at → length old ≤ at → IsBlob old slots → IsRun start todo rest
+    → (merged : List Entry) × (count ≡ length merged) × IsBlob out merged × ((key : List ℕ) → held merged key ≡ after (held slots key) (held (updates todo) key))
+        × (now.left ≡ 0) × (now.failed ≡ start.failed) × (drop now.reader.at now.reader.bytes ≡ rest)
+turn-last old start now out count at slots todo rest turn past blob run =
+    let s = turn.2 slots todo rest blob run in
+    ended old slots todo rest start now out count at blob run s (none_left old at s.olds past s.olds_there)

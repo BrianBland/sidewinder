@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌+◌, ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use suc
+from Rattle.record.specs use Change, Entry, IsChange, IsSlot, change_bytes, slot_bytes
+from native.List use length-append
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub cut : (a b x y : List ℕ) → length a ≡ length b → a ++ x ≡ b ++ y → (a ≡ b) × (x ≡ y)
+cut [] [] x y _ same = (refl, same)
+cut [] (q ∷ b) x y size _ = absurd omega
+cut (p ∷ a) [] x y size _ = absurd omega
+cut (p ∷ a) (q ∷ b) x y size same =
+    let sizes : length a ≡ length b = omega size in
+    let parts : (p ≡ q) × (a ++ x ≡ b ++ y) = (grind only same, grind only same) in
+    let rest = cut a b x y sizes parts.1 in
+    (grind only (parts.0, rest.0), rest.1)
+
+-- A piece behind its length is read in one way.
+pub short-only : (a b x y : List ℕ) → (length a ∷ a) ++ x ≡ (length b ∷ b) ++ y → (a ≡ b) × (x ≡ y)
+short-only a b x y same =
+    let sizes : length a ≡ length b = grind only same in
+    let rest : a ++ x ≡ b ++ y = grind only same in
+    cut a b x y sizes rest
+
+pub slot-only : (e f : Entry) (x y : List ℕ) → IsSlot e → IsSlot f → slot_bytes e ++ x ≡ slot_bytes f ++ y → (e ≡ f) × (x ≡ y)
+slot-only (k, v) (l, w) x y one two same =
+    let keys = cut k l ((length v ∷ v) ++ x) ((length w ∷ w) ++ y) (one.0 ∙ sym two.0)
+          (sym (append_assoc k (length v ∷ v) x) ∙ same ∙ append_assoc l (length w ∷ w) y) in
+    let values = short-only v w x y keys.1 in
+    (grind only (keys.0, values.0), values.1)
+
+pub change-only : (c d : Change) (x y : List ℕ) → IsChange c → IsChange d → change_bytes c ++ x ≡ change_bytes d ++ y → (c ≡ d) × (x ≡ y)
+change-only (k, o, n) (l, p, m) x y one two same =
+    let left = append_assoc k ((length o ∷ o) ++ (length n ∷ n)) x ∙ ap (λ t. k ++ t) (append_assoc (length o ∷ o) (length n ∷ n) x) in
+    let right = append_assoc l ((length p ∷ p) ++ (length m ∷ m)) y ∙ ap (λ t. l ++ t) (append_assoc (length p ∷ p) (length m ∷ m) y) in
+    let keys = cut k l ((length o ∷ o) ++ ((length n ∷ n) ++ x)) ((length p ∷ p) ++ ((length m ∷ m) ++ y)) (one.0 ∙ sym two.0) (sym left ∙ same ∙ right) in
+    let olds = short-only o p ((length n ∷ n) ++ x) ((length m ∷ m) ++ y) keys.1 in
+    let news = short-only n m x y olds.1 in
+    (grind only (keys.0, olds.0, news.0), news.1)
+
+pub slot-length : (e : Entry) → IsSlot e → length (slot_bytes e) ≡ 33 + length e.1
+slot-length (k, v) is = length-append k (length v ∷ v) ∙ omega is.0

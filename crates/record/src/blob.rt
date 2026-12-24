@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+use crate::read::Reader;
+use page::bytes::compare;
+
+#[derive(Clone, Copy)]
+pub struct SlotIter<'a> {
+    pub reader: Reader<'a>,
+    pub left: u32,
+    pub failed: bool,
+}
+
+impl<'a> SlotIter<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<(&'a [u8], &'a [u8])>
+        ensures keeps { self.new.reader.bytes ≡ self.old.reader.bytes }
+        ensures some {
+            (key : _) (value : _) → result ≡ Some (key, value) → (old : List ℕ) × (rest : List ℕ)
+                × (self.old.left ≡ self.new.left + 1) × (self.new.failed ≡ self.old.failed) × specs.IsChange (key.now, old, value.now)
+                × (drop self.old.reader.at self.old.reader.bytes ≡ specs.change_bytes (key.now, old, value.now) ++ rest)
+                × (drop self.new.reader.at self.new.reader.bytes ≡ rest)
+        }
+        ensures none {
+            result ≡ None → (self.new.left ≡ 0) × ((self.old.left ≡ 0 × self.new ≡ self.old)
+                ⊎ (0 < self.old.left × self.new.failed ≡ true
+                    × ((it : _) (rest : _) → specs.IsChange it → drop self.old.reader.at self.old.reader.bytes ≡ specs.change_bytes it ++ rest → ⊥)))
+        }
+        ensures fits { 0 < self.old.left → 2 * length self.old.reader.bytes < 2 ^ usize_bits }
+    {
+        if self.left == 0 {
+            return None;
+        }
+        let key = self.reader.take(32);
+        let old = self.reader.short();
+        let new = self.reader.short();
+        match (key, old, new) {
+            (Some(key), Some(_), Some(new)) => {
+                self.left -= 1;
+                Some((key, new))
+            }
+            _ => {
+                self.failed = true;
+                self.left = 0;
+                None
+            }
+        }
+    }
+}
+
+#[total]
+pub fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)>
+    ensures some {
+        (key : _) (value : _) (next : _) → result ≡ Some (key, value, next)
+            → specs.IsSlot (key.now, value.now) × (at < next) × (drop at blob.now ≡ specs.slot_bytes (key.now, value.now) ++ drop next blob.now) × (next ≤ length blob.now)
+    }
+    ensures none { result ≡ None → (it : _) (rest : _) → specs.IsSlot it → drop at blob.now ≡ specs.slot_bytes it ++ rest → ⊥ }
+{
+    if blob.len() <= at || blob.len() < at + 33 {
+        return None;
+    }
+    let len = blob[at + 32] as usize;
+    if len == 0 || len > 32 || blob.len() < at + 33 + len {
+        return None;
+    }
+    Some((&blob[at..at + 32], &blob[at + 33..at + 33 + len], at + 33 + len))
+}
+
+#[total]
+pub fn blob_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>>
+    ensures {
+        (slots : _) → specs.IsBlob blob.now slots → (found : _) × (result ≡ Some found) × (specs.mapped found (λ it. it.now) ≡ specs.held slots slot_key.now)
+    }
+{
+    let mut at = 0usize;
+    while at < blob.len() {
+        let (key, value, next) = blob_entry(blob, at)?;
+        let order = compare(key, slot_key.as_slice());
+        if order == 0 {
+            return Some(Some(value));
+        }
+        if order > 0 {
+            return Some(None);
+        }
+        at = next;
+    }
+    Some(None)
+}
+
+#[total]
+pub fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8])
+    ensures { length value.now < 256 → out.new ≡ out.old ++ specs.slot_bytes (key.now, value.now) }
+{
+    out.extend_from_slice(key);
+    out.push(value.len() as u8);
+    out.extend_from_slice(value);
+}
+
+#[total]
+pub fn merge_blob(old: &[u8], changes: &mut SlotIter, out: &mut Vec<u8>) -> Option<usize>
+    ensures {
+        (slots : _) (todo : _) (rest : _) → specs.IsBlob old.now slots → specs.IsRun changes.old todo rest
+            → (merged : List specs.Entry) × (result ≡ Some (length merged)) × specs.IsBlob out.new merged
+            × ((key : List ℕ) → specs.held merged key ≡ specs.after (specs.held slots key) (specs.held (specs.updates todo) key))
+            × (changes.new.left ≡ 0) × (changes.new.failed ≡ changes.old.failed) × (drop changes.new.reader.at changes.new.reader.bytes ≡ rest)
+    }
+{
+    out.clear();
+    let mut count = 0usize;
+    let mut at = 0usize;
+    let mut change = changes.next();
+    'merge: loop {
+        let existing = if at < old.len() { Some(blob_entry(old, at)?) } else { None };
+        match (existing, change) {
+            (None, None) => break,
+            (Some((key, value, next)), None) => {
+                blob_push(out, key, value);
+                count += 1;
+                at = next;
+            }
+            (None, Some((key, value))) => {
+                if value.len() > 0 {
+                    blob_push(out, key, value);
+                    count += 1;
+                }
+                change = changes.next();
+            }
+            (Some((old_key, old_value, next)), Some((key, value))) => {
+                let order = compare(old_key, key);
+                if order < 0 {
+                    blob_push(out, old_key, old_value);
+                    count += 1;
+                    at = next;
+                } else {
+                    if value.len() > 0 {
+                        blob_push(out, key, value);
+                        count += 1;
+                    }
+                    if order == 0 {
+                        at = next;
+                    }
+                    change = changes.next();
+                }
+            }
+        }
+    }
+    Some(count)
+}

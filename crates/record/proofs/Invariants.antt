@@ -1,13 +1,29 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.record.crate.given use word-trimmed_start-given
-from Rattle.record.specs use trimmed
-from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.record.crate.given use blob-blob_search-given, blob-merge_blob-given, word-trimmed_start-given
+from Rattle.record.crate.proofs.Loops use Merging, Searching, coming, reach, waiting
+from Rattle.record.specs use IsBlob, IsRun, mapped, trimmed
+from RattleGenerated.Prelude use [], drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub word-trimmed_start {𝓁} : word-trimmed_start-given {𝓁, _}
 word-trimmed_start = record {
   loop-start = λ now. (now.start ≤ length now.bytes.now)
       × (trimmed (drop now.start now.bytes.now) ≡ trimmed now.bytes.now);
   loop-start-measure = λ now. length now.bytes - now.start;
+}
+
+abbrev pub blob-blob_search {𝓁} : blob-blob_search-given {𝓁, _}
+blob-blob_search = record {
+  loop-at = λ now. (slots : _) → IsBlob now.blob.now slots → Searching now.blob.now slots now.slot_key.now now.at;
+  loop-at-measure = λ now. length now.blob - now.at;
+}
+
+abbrev pub blob-merge_blob {𝓁} : blob-merge_blob-given {𝓁, _}
+blob-merge_blob = record {
+  merge = λ now. (now.at ≤ length now.old.now)
+      × (now.count + (length now.old.now - now.at) + coming now.changes.old (mapped now.change λ it. (it.0.now, it.1.now)) ≤ length now.old.now + reach now.args.changes.old)
+      × ((slots : _) (todo : _) (rest : _) → IsBlob now.old.now slots → IsRun now.args.changes.old todo rest
+        → Merging now.old.now slots todo rest now.args.changes.old.failed now.changes.old (mapped now.change λ it. (it.0.now, it.1.now)) now.out.old now.count now.at);
+  merge-measure = λ now. (length now.old - now.at) + now.changes.left + waiting (mapped now.change λ _. ([], []));
 }

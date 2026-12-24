@@ -1,0 +1,82 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Readers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take
+from Rattle.page.specs use little, number, span
+from Rattle.record.crate.needs use
+    read-impl-Reader-a-short-returns-clause-some-goal, read-impl-Reader-a-take-returns-clause-some-goal,
+    read-impl-Reader-a-u32-get_u32-allowed-goal, read-impl-Reader-a-u32-returns-clause-some-goal,
+    read-impl-Reader-a-u8-check_bound-allowed-goal, read-impl-Reader-a-u8-returns-clause-some-goal
+from Rattle.record.crate.proofs.Extents use between, length-span, span-whole
+from native.List use drop, get_elem?, length, take
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+head-span : (b : List ℕ) (at n : ℕ) → 0 < n → get_elem? (span b at n) 0 ≡ get_elem? b at
+unfolding span
+head-span b at n some_there = at_take (drop at b) n 0 some_there ∙ at_drop b at
+
+number-span : (b : List ℕ) (at n : ℕ) → number (span b at n) 0 n ≡ number b at n
+unfolding number
+number-span b at n = ap little (span-whole b at n)
+
+pub read-impl-Reader-a-take-returns-clause-some {𝓁} : read-impl-Reader-a-take-returns-clause-some-goal {𝓁}
+read-impl-Reader-a-take-returns-clause-some known piece got =
+    let b = known.fields_of-self.bytes.now in let a = known.fields_of-self.at in let len = known.args.len in
+    let bytes : known.args.self.old.bytes ≡ b = ap (λ s. s.bytes) known.fields_of-self.is in
+    let at : known.args.self.old.at ≡ a = ap (λ s. s.at) known.fields_of-self.is in
+    let after : known.args.self.new.at ≡ a + len = ap (λ s. s.at) known.end-self in
+    let fits : a + len ≤ length b = known.checked_subslice-out.ensures.fits.1 in
+    (omega (fits, ap length bytes, at),
+     ap (λ p. p.now) (sym (some_inj.0 got)) ∙ known.checked_subslice-out.ensures.picks ∙ between b a len (a + len) refl
+       ∙ ap (λ b. span b a len) (sym bytes) ∙ ap (λ a. span known.args.self.old.bytes a len) (sym at),
+     after ∙ ap (λ a. a + len) (sym at))
+
+pub read-impl-Reader-a-u8-check_bound-allowed {𝓁} : read-impl-Reader-a-u8-check_bound-allowed-goal {𝓁}
+read-impl-Reader-a-u8-check_bound-allowed known none_there =
+    let it = known.take.ensures.some known.in-Some.field-0 known.in-Some.is in
+    let size = length-span known.args.self.old.bytes known.args.self.old.at 1 it.0 in
+    absurd (omega (none_there, ap length it.1, size))
+
+pub read-impl-Reader-a-u8-returns-clause-some {𝓁} : read-impl-Reader-a-u8-returns-clause-some-goal {𝓁}
+read-impl-Reader-a-u8-returns-clause-some known byte got = elim known.match-take.branch [
+      | inl way ↦
+          let it = known.take.ensures.some way.in-Some.field-0 way.in-Some.is in
+          (sym (head-span known.args.self.old.bytes known.args.self.old.at 1 omega) ∙ ap (λ p. get_elem? p 0) (sym it.1)
+             ∙ way.element-bytes.is ∙ sym way.value-is ∙ got, it.2)
+      | inr way ↦ absurd (let no : ⊥ = grind only (sym way.value-is ∙ got) in no)
+    ]
+
+pub read-impl-Reader-a-u32-get_u32-allowed {𝓁} : read-impl-Reader-a-u32-get_u32-allowed-goal {𝓁}
+read-impl-Reader-a-u32-get_u32-allowed known short =
+    let it = known.take.ensures.some known.in-Some.field-0 known.in-Some.is in
+    let size = length-span known.args.self.old.bytes known.args.self.old.at 4 it.0 in
+    absurd (omega (short, ap length it.1, size))
+
+pub read-impl-Reader-a-u32-returns-clause-some {𝓁} : read-impl-Reader-a-u32-returns-clause-some-goal {𝓁}
+read-impl-Reader-a-u32-returns-clause-some known value got = elim known.match-take.branch [
+      | inl way ↦
+          let it = known.take.ensures.some way.in-Some.field-0 way.in-Some.is in
+          (it.0,
+           sym (some_inj.0 (sym way.value-is ∙ got)) ∙ way.get_u32.ensures.value ∙ ap (λ p. number p 0 4) it.1
+             ∙ number-span known.args.self.old.bytes known.args.self.old.at 4, it.2)
+      | inr way ↦ absurd (let no : ⊥ = grind only (sym way.value-is ∙ got) in no)
+    ]
+
+pub read-impl-Reader-a-short-returns-clause-some {𝓁} : read-impl-Reader-a-short-returns-clause-some-goal {𝓁}
+read-impl-Reader-a-short-returns-clause-some known piece got =
+    let b = known.args.self.old.bytes in let a = known.args.self.old.at in
+    let one = known.u8.ensures.some known.in_ok-u8.field-0 known.in_ok-u8.is in
+    let two = known.take.ensures.some piece got in
+    let len = known.len.result in
+    let same : known.borrow-u8.new.bytes ≡ b = known.u8.ensures.keeps in
+    let place : known.borrow-u8.new.at ≡ a + 1 = one.1 in
+    let fits : a + 1 + len ≤ length b = omega (two.0, place, ap length same) in
+    let is : piece.now ≡ span b (a + 1) len = two.1 ∙ ap (λ b. span b known.borrow-u8.new.at len) same ∙ ap (λ a. span b a len) place in
+    let size : length piece.now ≡ len = ap length is ∙ length-span b (a + 1) len fits in
+    (one.0 ∙ ap some (sym known.len.is ∙ sym size), omega (fits, size), is ∙ ap (span b (a + 1)) (sym size),
+     two.2 ∙ ap (λ a. a + len) place ∙ ap (λ n. a + 1 + n) (sym size),
+     omega (size, known.len.is, known.ranges-value-field-0.value))

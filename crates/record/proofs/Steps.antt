@@ -1,0 +1,157 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, inl, inr, length, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.record.crate.proofs.Loops use Merging, Pending, Taken, coming, reach, waiting, within
+from Rattle.record.crate.proofs.Merging use ascending, each-merge, held-merge, merge, put, rising, rising-merge
+from Rattle.record.crate.proofs.Slots use change-only
+from Rattle.record.specs use Ascending, Change, Entry, IsBlob, IsChange, IsRun, IsSlot, IsUpdate, Reading, after, change_bytes, each, held, joined, mapped, slot_bytes, updates
+from Rattle.record.types use blob-SlotIter as SlotIter
+from native.List use length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `next` says, of the bytes that it found.
+abbrev pub Drawn : SlotIter Reading → SlotIter Reading → Taken → Type 0
+Drawn it now (Some (key, value)) = (old : List ℕ) × (rest : List ℕ) × (it.left ≡ now.left + 1) × (now.failed ≡ it.failed) × IsChange (key, old, value)
+    × (drop it.reader.at it.reader.bytes ≡ change_bytes (key, old, value) ++ rest) × (drop now.reader.at now.reader.bytes ≡ rest)
+Drawn it now None = (now.left ≡ 0) × (((it.left ≡ 0) × (now ≡ it)) ⊎ ((0 < it.left) × (now.failed ≡ true)
+    × ((c : Change) (rest : List ℕ) → IsChange c → drop it.reader.at it.reader.bytes ≡ change_bytes c ++ rest → ⊥)))
+
+pub drawn : {A : Type 0} (r : Option (A × A)) (f : A → List ℕ) (it now : SlotIter Reading)
+    → ((k v : A) → r ≡ Some (k, v) → Drawn it now (Some (f k, f v))) → (r ≡ None → Drawn it now None) → Drawn it now (mapped r (λ x. (f x.0, f x.1)))
+drawn None f it now _ none = none refl
+drawn (Some (k, v)) f it now some _ = some k v refl
+
+pub drawn-less : (it now : SlotIter Reading) (r : Taken) → Drawn it now r → now.left + waiting r ≤ it.left
+drawn-less it now None is = omega is.0
+drawn-less it now (Some (k, v)) is = omega is.2
+
+within-some : (left left2 n : ℕ) → left ≡ left2 + 1 → within left n ≡ n
+within-some zero left2 n one = absurd (omega one)
+within-some (suc _) _ _ _ = refl
+
+within-less : (left n : ℕ) → within left n ≤ n
+within-less zero n = omega
+within-less (suc _) n = omega
+
+pub drawn-fewer : (it now : SlotIter Reading) (r : Taken) → Drawn it now r → coming now r ≤ reach it
+drawn-fewer it now None is = omega
+drawn-fewer it now (Some (k, v)) (old, rest, one, _, whole, here, end) =
+    omega (within-some it.left now.left (length (drop it.reader.at it.reader.bytes)) one, ap length here ∙ length-append (change_bytes (k, old, v)) rest,
+      length-append k ((length old ∷ old) ++ (length v ∷ v)), whole.0, ap length end)
+
+pub reach-coming : (s : SlotIter Reading) (k v : List ℕ) → reach s < coming s (Some (k, v))
+reach-coming s k v = omega (within-less s.left (length (drop s.reader.at s.reader.bytes)))
+
+pub reach-under : (s : SlotIter Reading) (w : ℕ) → 0 < w → (0 < s.left → 2 * length s.reader.bytes < w) → 2 * reach s < w
+reach-under s w some fits = within-under s.left _ w some (λ left. omega (fits left, length-drop s.reader.at s.reader.bytes)) where
+  within-under : (left n w : ℕ) → 0 < w → (0 < left → 2 * n < w) → 2 * within left n < w
+  within-under zero n w some _ = some
+  within-under (suc _) n w _ fits = fits omega
+
+-- The change that `next` gives is the first of those that are left.
+pub pull : (it now : SlotIter Reading) (r : Taken) (later : List Change) (rest : List ℕ) → each IsUpdate later → it.left ≡ length later
+    → drop it.reader.at it.reader.bytes ≡ joined change_bytes later ++ rest → Drawn it now r
+    → (after : List Change) × Pending r later after × (now.left ≡ length after) × (drop now.reader.at now.reader.bytes ≡ joined change_bytes after ++ rest)
+        × (now.failed ≡ it.failed)
+unfolding joined
+pull it now None [] rest _ left there (zero_left, inl (_, same)) = ([], (refl, refl), zero_left, ap (λ s. drop s.reader.at s.reader.bytes) same ∙ there, ap (λ s. s.failed) same)
+pull it now None [] rest _ left there (_, inr (some_left, _, _)) = absurd (omega (left, some_left))
+pull it now None (c ∷ later) rest _ left there (_, inl (none, _)) = absurd (omega (left, none))
+pull it now None (c ∷ later) rest all left there (_, inr (_, _, never)) =
+    absurd (never c (joined change_bytes later ++ rest) all.0.0 (there ∙ append_assoc (change_bytes c) (joined change_bytes later) rest))
+pull it now (Some (k, v)) [] rest _ left there (_, _, one, _, _, _, _) = absurd (omega (left, one))
+pull it now (Some (k, v)) (c ∷ later) rest all left there (old, tail, one, failed, is, here, end) =
+    let both = change-only c (k, old, v) (joined change_bytes later ++ rest) tail all.0.0 is
+          (sym (append_assoc (change_bytes c) (joined change_bytes later) rest) ∙ sym there ∙ here) in
+    (later, (old, ap (λ c. c ∷ later) both.0), omega (left, one), end ∙ sym both.1, failed)
+
+pub begun : (old : List ℕ) (slots : List Entry) (todo : List Change) (rest : List ℕ) (it now : SlotIter Reading) (r : Taken) (out : List ℕ)
+    → IsBlob old slots → IsRun it todo rest → out ≡ [] → Drawn it now r → Merging old slots todo rest it.failed now r out 0 0
+unfolding joined
+begun old slots todo rest it now r out blob run none is =
+    let next = pull it now r todo rest run.1 run.0 run.3 is in
+    record {
+      olds = slots; news = todo; later = next.0; done = [];
+      olds_there = blob.0; olds_are = blob.1; news_are = run.1; pending = next.1; left = next.2; later_there = next.3; unfailed = next.4;
+      out_is = none; count_is = refl; whole = refl
+    }
+
+joined-end : (l : List Entry) (it : Entry) → joined slot_bytes (l ++ (it ∷ [])) ≡ joined slot_bytes l ++ slot_bytes it
+unfolding joined
+joined-end [] it = append-nil (slot_bytes it)
+joined-end (x ∷ l) it = ap (λ t. slot_bytes x ++ t) (joined-end l it) ∙ sym (append_assoc (slot_bytes x) (joined slot_bytes l) (slot_bytes it))
+
+length-end : (l : List Entry) (it : Entry) → length (l ++ (it ∷ [])) ≡ length l + 1
+length-end l it = length-append l (it ∷ [])
+
+pub merge-end : (es : List Entry) → merge es [] ≡ es
+merge-end [] = refl
+merge-end (e ∷ es) = refl
+
+-- An old slot is kept.
+pub keep_old : {old : List ℕ} {slots : List Entry} {todo : List Change} {rest : List ℕ} {failed : Bool} {it : SlotIter Reading} {r : Taken} {out : List ℕ} {count at : ℕ}
+    (s : Merging old slots todo rest failed it r out count at) (e : Entry) (more : List Entry) (next : ℕ) (out2 : List ℕ) (count2 : ℕ) → s.olds ≡ e ∷ more
+    → drop next old ≡ joined slot_bytes more → merge (e ∷ more) (updates s.news) ≡ e ∷ merge more (updates s.news)
+    → out2 ≡ out ++ slot_bytes e → count2 ≡ count + 1 → Merging old slots todo rest failed it r out2 count2 next
+keep_old s e more next out2 count2 split there step out_is count_is = record {
+      olds = more; news = s.news; later = s.later; done = s.done ++ (e ∷ []);
+      olds_there = there; olds_are = (subst (each IsSlot) split s.olds_are).1; news_are = s.news_are; pending = s.pending; left = s.left;
+      later_there = s.later_there; unfailed = s.unfailed;
+      out_is = out_is ∙ ap (λ o. o ++ slot_bytes e) s.out_is ∙ sym (joined-end s.done e);
+      count_is = count_is ∙ ap (λ n. n + 1) s.count_is ∙ sym (length-end s.done e);
+      whole = append_assoc s.done (e ∷ []) (merge more (updates s.news)) ∙ ap (λ l. s.done ++ l) (sym step)
+        ∙ ap (λ l. s.done ++ merge l (updates s.news)) (sym split) ∙ s.whole
+    }
+
+abbrev pub Added : Entry → (out : List ℕ) (count : ℕ) (out2 : List ℕ) (count2 : ℕ) → Type 0
+Added it out count out2 count2 = ((0 < length it.1) × (length it.1 < 256 → out2 ≡ out ++ slot_bytes it) × (count2 ≡ count + 1)) ⊎ ((length it.1 ≡ 0) × (out2 ≡ out) × (count2 ≡ count))
+
+put-front : (u : Entry) (l : List Entry) → put u l ≡ put u [] ++ l
+put-front (k, []) l = refl
+put-front (k, x ∷ v) l = refl
+
+put-out : (u : Entry) (done : List Entry) (out : List ℕ) (count : ℕ) (out2 : List ℕ) (count2 : ℕ) → Added u out count out2 count2
+    → length u.1 < 256 → out ≡ joined slot_bytes done → count ≡ length done → (out2 ≡ joined slot_bytes (done ++ put u [])) × (count2 ≡ length (done ++ put u []))
+put-out (k, []) done out count out2 count2 (inl (none, _, _)) _ _ _ = absurd omega
+put-out (k, []) done out count out2 count2 (inr (_, same, still)) _ is size =
+    let end = sym (append-nil done) in (same ∙ is ∙ ap (joined slot_bytes) end, still ∙ size ∙ ap length end)
+put-out (k, x ∷ v) done out count out2 count2 (inl (_, more, one)) small is size =
+    (more small ∙ ap (λ o. o ++ slot_bytes (k, x ∷ v)) is ∙ sym (joined-end done (k, x ∷ v)), one ∙ ap (λ n. n + 1) size ∙ sym (length-end done (k, x ∷ v)))
+put-out (k, x ∷ v) done out count out2 count2 (inr (none, _, _)) _ _ _ = absurd omega
+
+-- A change is taken: its value is written, or nothing where it has no bytes.
+pub take_new : {old : List ℕ} {slots : List Entry} {todo : List Change} {rest : List ℕ} {failed : Bool} {it : SlotIter Reading} {out : List ℕ} {count at : ℕ}
+    (k v : List ℕ) (s : Merging old slots todo rest failed it (Some (k, v)) out count at) (olds2 : List Entry) (at2 : ℕ) (now : SlotIter Reading) (r : Taken) (out2 : List ℕ) (count2 : ℕ)
+    → drop at2 old ≡ joined slot_bytes olds2 → each IsSlot olds2
+    → merge s.olds ((k, v) ∷ updates s.later) ≡ put (k, v) (merge olds2 (updates s.later))
+    → Added (k, v) out count out2 count2 → Drawn it now r → Merging old slots todo rest failed now r out2 count2 at2
+take_new k v s olds2 at2 now r out2 count2 there are step added is =
+    let news_are : each IsUpdate ((k, s.pending.0, v) ∷ s.later) = subst (each IsUpdate) s.pending.1 s.news_are in
+    let next = pull _ now r s.later _ news_are.1 s.left s.later_there is in
+    let wrote = put-out (k, v) s.done _ _ out2 count2 added news_are.0.0.2 s.out_is s.count_is in
+    record {
+      olds = olds2; news = s.later; later = next.0; done = s.done ++ put (k, v) [];
+      olds_there = there; olds_are = are; news_are = news_are.1; pending = next.1; left = next.2; later_there = next.3; unfailed = next.4 ∙ s.unfailed;
+      out_is = wrote.0; count_is = wrote.1;
+      whole = append_assoc s.done (put (k, v) []) (merge olds2 (updates s.later)) ∙ ap (λ l. s.done ++ l) (sym (put-front (k, v) _) ∙ sym step)
+        ∙ ap (λ l. s.done ++ merge s.olds (updates l)) (sym s.pending.1) ∙ s.whole
+    }
+
+updates-are : (l : List Change) → each IsUpdate l → each (λ u. 0 < length u.1 → IsSlot u) (updates l)
+updates-are [] _ = tt
+updates-are (c ∷ l) all = (λ some_there. (all.0.0.0, some_there, all.0.1), updates-are l all.1)
+
+pub ended : (old : List ℕ) (slots : List Entry) (todo : List Change) (rest : List ℕ) (it now : SlotIter Reading) (out : List ℕ) (count at : ℕ)
+    → IsBlob old slots → IsRun it todo rest → (s : Merging old slots todo rest it.failed now None out count at) → s.olds ≡ []
+    → (merged : List Entry) × (count ≡ length merged) × IsBlob out merged × ((key : List ℕ) → held merged key ≡ after (held slots key) (held (updates todo) key))
+        × (now.left ≡ 0) × (now.failed ≡ it.failed) × (drop now.reader.at now.reader.bytes ≡ rest)
+unfolding joined
+ended old slots todo rest it now out count at blob run s none =
+    let all : s.done ≡ merge slots (updates todo) =
+          sym (append-nil s.done) ∙ ap (λ l. s.done ++ merge l (updates [])) (sym none) ∙ ap (λ l. s.done ++ merge s.olds (updates l)) (sym s.pending.0) ∙ s.whole in
+    let up = rising slots blob.2 in let news = rising (updates todo) run.2 in
+    (s.done, s.count_is,
+     (s.out_is, subst (each IsSlot) (sym all) (each-merge slots (updates todo) blob.1 (updates-are todo run.1)),
+      subst Ascending (sym all) (ascending _ (rising-merge slots (updates todo) up news))),
+     λ key. ap (λ l. held l key) all ∙ held-merge slots (updates todo) key up news,
+     s.left ∙ ap length s.pending.1, s.unfailed, s.later_there ∙ ap (λ l. joined change_bytes l ++ rest) s.pending.1)

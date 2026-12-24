@@ -13,7 +13,7 @@ from Rattle.page.crate.needs use
 from Rattle.page.crate.proofs.Bytes use
     Small, number-none, number-step, number-two, number-under, put_next, put_pair, shifted_in, splice-between,
     splice-none
-from Rattle.page.crate.proofs.Order use neither_less
+from Rattle.page.specs.Lemmas.Order use neither_less
 from Rattle.page.crate.proofs.Words use bytes-apart, bytes-same, less-ended, less-longer, read_back, words-apart, words-same
 from Rattle.page.specs use digits, less, number, span, splice
 from native.List use drop, get_elem?, length, length-set, length-take_of_le, set, take

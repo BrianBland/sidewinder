@@ -1,0 +1,135 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Merges ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.record.crate.needs use
+    blob-merge_blob-add-count-allowed-goal, blob-merge_blob-add-count-in-None-allowed-goal,
+    blob-merge_blob-add-count-then-len-gt0-allowed-goal, blob-merge_blob-add-count-then-order-lt0-allowed-goal,
+    blob-merge_blob-merge-init-goal, blob-merge_blob-merge-preserved-goal, blob-merge_blob-returns-goal,
+    blob-merge_blob-returns-in_err-blob_entry-goal
+from Rattle.record.crate.proofs.Blobs use order-above, order-below, order-same
+from Rattle.record.crate.proofs.Loops use coming
+from Rattle.record.crate.proofs.Runs use first_left
+from Rattle.record.crate.proofs.Steps use Added, drawn, reach-under
+from Rattle.record.crate.proofs.Turns use Here, turn-both, turn-end, turn-first, turn-last, turn-new, turn-old, turn-on
+from Rattle.record.specs use mapped
+from RattleGenerated.Prelude use pos, usize_bits, ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from native.List use length
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub blob-merge_blob-merge-init {𝓁} : blob-merge_blob-merge-init-goal {𝓁}
+blob-merge_blob-merge-init known =
+    turn-first known.args.old.now known.args.changes.old known.borrow-next.new _ known.borrow-clear.new known.clear.ensures.empties
+      (drawn known.next-change.result (λ s. s.now) _ _ known.next-change.ensures.some known.next-change.ensures.none)
+
+pub blob-merge_blob-returns-in_err-blob_entry {𝓁} : blob-merge_blob-returns-in_err-blob_entry-goal {𝓁}
+blob-merge_blob-returns-in_err-blob_entry known slots todo rest blob run =
+    let s = known.merge.invariant.2 slots todo rest blob run in
+    let first = first_left known.args.old.now known.merge.at s.olds (omega (known.if-at-len.is, known.len.ensures.value)) s.olds_there s.olds_are in
+    absurd (known.blob_entry.ensures.none known.in_err-blob_entry.is first.0 _ first.4 first.3)
+
+pub blob-merge_blob-returns {𝓁} : blob-merge_blob-returns-goal {𝓁}
+blob-merge_blob-returns known slots todo rest blob run =
+    let past : length known.args.old.now ≤ known.merge.at = elim known.if-at-len.branch [
+      | inl way ↦ absurd (let no : ⊥ = grind only (sym way.existing-is ∙ known.in-None.is) in no)
+      | inr way ↦ omega (way.if-at-len.is, known.len.ensures.value)
+    ] in
+    let turn = turn-on {start = known.args.changes.old} (known.end-changes) (sym (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) known.in-None-2.is)) known.end-out refl refl known.merge.invariant in
+    let last = turn-last known.args.old.now known.args.changes.old known.args.changes.new known.args.out.new known.merge.count known.merge.at slots todo rest
+          turn past blob run in
+    (last.0, ap some last.1, last.2, last.3, last.4, last.5, last.6)
+
+pub blob-merge_blob-merge-preserved {𝓁} : blob-merge_blob-merge-preserved-goal {𝓁}
+blob-merge_blob-merge-preserved known =
+    let old = known.args.old.now in let start = known.args.changes.old in let it = known.merge.changes in
+    let out = known.merge.out in let count = known.merge.count in let at = known.merge.at in
+    elim known.match.branch [
+      | inl way ↦
+          let k = way.in-Some.field-0.0.now in let v = way.in-Some.field-0.1.now in
+          let past : length old ≤ at = elim known.if-at-len.branch [
+            | inl spot ↦ absurd (let no : ⊥ = grind only (sym spot.existing-is ∙ way.in-None.is) in no)
+            | inr spot ↦ omega (spot.if-at-len.is, known.len.ensures.value)
+          ] in
+          let turn = turn-on {start = known.args.changes.old} refl (sym (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) way.in-Some.is)) refl refl refl known.merge.invariant in
+          turn-on {start = known.args.changes.old} way.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) way.change-is) way.out-is way.count-is way.at-is
+            (turn-end old start it k v out count at way.borrow-next-in-Some.new _ way.if-len-gt0.out way.if-len-gt0.count turn past
+              (elim way.if-len-gt0.branch [
+                | inl more ↦ inl (omega (more.if-len-gt0.is, way.len-in-Some.ensures.value),
+                    λ small. more.out-is ∙ more.blob_push.ensures.value small, more.count-is ∙ more.count.is)
+                | inr bare ↦ inr (omega (bare.if-len-gt0.is, way.len-in-Some.ensures.value), bare.out-is, bare.count-is)
+              ])
+              (drawn way.next-change-in-Some.result (λ s. s.now) _ _ way.next-change-in-Some.ensures.some way.next-change-in-Some.ensures.none))
+      | inr way ↦
+          let e = way.in-Some-2.field-0 in
+          let here : Here old at (e.0.now, e.1.now) e.2 = elim known.if-at-len.branch [
+            | inl spot ↦
+                let f = spot.in_ok-blob_entry.field-0 in
+                subst (λ f. Here old at (f.0.now, f.1.now) f.2) (some_inj.0 (sym spot.existing-is ∙ way.in-Some-2.is))
+                  (spot.blob_entry.ensures.some f.0 f.1 f.2 spot.in_ok-blob_entry.is)
+            | inr spot ↦ absurd (let no : ⊥ = grind only (sym spot.existing-is ∙ way.in-Some-2.is) in no)
+          ] in
+          turn-on {start = known.args.changes.old} way.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) way.change-is) way.out-is way.count-is way.at-is (elim way.match-in-Some.branch [
+            | inl last ↦
+                turn-on {start = known.args.changes.old} last.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) (last.change-is ∙ last.in-None-3.is)) last.out-is last.count-is last.at-is
+                  (turn-old old start it none out count at (e.0.now, e.1.now) e.2 _ _
+                    (turn-on {start = known.args.changes.old} refl (sym (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) last.in-None-3.is)) refl refl refl known.merge.invariant)
+                    here tt (last.blob_push-in-None.ensures.value (omega here.0)) last.count.is)
+            | inr both ↦
+                let c = both.in-Some-3.field-0 in let k = c.0.now in let v = c.1.now in
+                let turn = turn-on {start = known.args.changes.old} refl (sym (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) both.in-Some-3.is)) refl refl refl known.merge.invariant in
+                turn-on {start = known.args.changes.old} both.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) both.change-is) both.out-is both.count-is both.at-is (elim both.if-order-lt0.branch [
+                  | inl first ↦
+                      turn-on {start = known.args.changes.old} first.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) (first.change-is ∙ both.in-Some-3.is)) first.out-is first.count-is first.at-is
+                        (turn-old old start it (some (k, v)) out count at (e.0.now, e.1.now) e.2 _ _ turn here
+                          (order-below _ _ _ both.compare-order.ensures.value first.if-order-lt0.is)
+                          (first.blob_push-then-order-lt0.ensures.value (omega here.0)) first.count.is)
+                  | inr later ↦
+                      let added : Added (k, v) out count later.if-len-gt0-else-order-lt0.out later.if-len-gt0-else-order-lt0.count = elim later.if-len-gt0-else-order-lt0.branch [
+                            | inl more ↦ inl (omega (more.if-len-gt0-else-order-lt0.is, later.len-else-order-lt0.ensures.value),
+                                λ small. more.out-is ∙ more.blob_push-then-len-gt0.ensures.value small, more.count-is ∙ more.count.is)
+                            | inr bare ↦ inr (omega (bare.if-len-gt0-else-order-lt0.is, later.len-else-order-lt0.ensures.value), bare.out-is, bare.count-is)
+                          ] in
+                      let next = drawn later.next-change-else-order-lt0.result (λ s. s.now) _ _ later.next-change-else-order-lt0.ensures.some later.next-change-else-order-lt0.ensures.none in
+                      turn-on {start = known.args.changes.old} later.changes-is (ap (λ r. mapped r (λ it. (it.0.now, it.1.now))) later.change-is) later.out-is later.count-is later.at-is (elim later.if-order-eq0.branch [
+                        | inl same ↦ turn-on {start = known.args.changes.old} refl refl refl refl same.at-is
+                            (turn-both old start it k v out count at (e.0.now, e.1.now) e.2 later.borrow-next-else-order-lt0.new _ later.if-len-gt0-else-order-lt0.out
+                              later.if-len-gt0-else-order-lt0.count turn here (order-same _ _ _ both.compare-order.ensures.value same.if-order-eq0.is) added next)
+                        | inr other ↦ turn-on {start = known.args.changes.old} refl refl refl refl other.at-is
+                            (turn-new old start it k v out count at (e.0.now, e.1.now) e.2 later.borrow-next-else-order-lt0.new _ later.if-len-gt0-else-order-lt0.out
+                              later.if-len-gt0-else-order-lt0.count turn here
+                              (order-above _ _ _ both.compare-order.ensures.value other.if-order-eq0.is later.if-order-lt0.is) added next)
+                      ])
+                ])
+          ])
+    ]
+
+pub blob-merge_blob-add-count-allowed {𝓁} : blob-merge_blob-add-count-allowed-goal {𝓁}
+blob-merge_blob-add-count-allowed known full =
+    let one = ap (λ r. coming known.merge.changes (mapped r (λ it. (it.0.now, it.1.now)))) known.in-Some.is in
+    absurd (omega (full, known.merge.invariant.1, one, known.ranges.old-length, known.target-width, reach-under known.args.changes.old (2 ^ usize_bits) (omega known.ranges.old-length) known.next-change.ensures.fits))
+
+pub blob-merge_blob-add-count-in-None-allowed {𝓁} : blob-merge_blob-add-count-in-None-allowed-goal {𝓁}
+blob-merge_blob-add-count-in-None-allowed known full =
+    let under : known.merge.at < length known.args.old.now = elim known.if-at-len.branch [
+      | inl spot ↦ omega (spot.if-at-len.is, known.len.ensures.value)
+      | inr spot ↦ absurd (let no : ⊥ = grind only (sym spot.existing-is ∙ known.in-Some-2.is) in no)
+    ] in
+    absurd (omega (full, known.merge.invariant.1, under, known.ranges.old-length, known.target-width, reach-under known.args.changes.old (2 ^ usize_bits) (omega known.ranges.old-length) known.next-change.ensures.fits))
+
+pub blob-merge_blob-add-count-then-order-lt0-allowed {𝓁} : blob-merge_blob-add-count-then-order-lt0-allowed-goal {𝓁}
+blob-merge_blob-add-count-then-order-lt0-allowed known full =
+    let under : known.merge.at < length known.args.old.now = elim known.if-at-len.branch [
+      | inl spot ↦ omega (spot.if-at-len.is, known.len.ensures.value)
+      | inr spot ↦ absurd (let no : ⊥ = grind only (sym spot.existing-is ∙ known.in-Some-2.is) in no)
+    ] in
+    absurd (omega (full, known.merge.invariant.1, under, known.ranges.old-length, known.target-width, reach-under known.args.changes.old (2 ^ usize_bits) (omega known.ranges.old-length) known.next-change.ensures.fits))
+
+pub blob-merge_blob-add-count-then-len-gt0-allowed {𝓁} : blob-merge_blob-add-count-then-len-gt0-allowed-goal {𝓁}
+blob-merge_blob-add-count-then-len-gt0-allowed known full =
+    let under : known.merge.at < length known.args.old.now = elim known.if-at-len.branch [
+      | inl spot ↦ omega (spot.if-at-len.is, known.len.ensures.value)
+      | inr spot ↦ absurd (let no : ⊥ = grind only (sym spot.existing-is ∙ known.in-Some-2.is) in no)
+    ] in
+    absurd (omega (full, known.merge.invariant.1, under, known.ranges.old-length, known.target-width, reach-under known.args.changes.old (2 ^ usize_bits) (omega known.ranges.old-length) known.next-change.ensures.fits))

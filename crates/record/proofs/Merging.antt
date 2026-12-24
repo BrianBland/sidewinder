@@ -1,0 +1,188 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from Rattle.page.specs use less
+from Rattle.page.specs.Lemmas.Order use less-itself, less-trans, neither_less
+from Rattle.record.specs use Ascending, Entry, after, each, held
+from native.List use get_elem?
+from std.Option use some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Above : List ℕ → Entry → Type 0
+Above k it = less k it.0 ≡ true
+
+abbrev pub put : Entry → List Entry → List Entry
+put (_, []) rest = rest
+put (key, x ∷ value) rest = (key, x ∷ value) ∷ rest
+
+-- Two sorted lists run through at once: how a blob is merged with changes. What it means as a map is proved.
+abbrev pub merge : List Entry → List Entry → List Entry
+merge [] [] = []
+merge [] (new ∷ news) = put new (merge [] news)
+merge (old ∷ olds) [] = old ∷ olds
+merge (old ∷ olds) (new ∷ news) = cond (less old.0 new.0) (old ∷ merge olds (new ∷ news))
+    (cond (less new.0 old.0) (put new (merge (old ∷ olds) news)) (put new (merge olds news)))
+
+pub merge-old : (e u : Entry) (es us : List Entry) → less e.0 u.0 ≡ true → merge (e ∷ es) (u ∷ us) ≡ e ∷ merge es (u ∷ us)
+merge-old e u es us one = grind only one
+pub merge-new : (e u : Entry) (es us : List Entry) → less e.0 u.0 ≡ false → less u.0 e.0 ≡ true → merge (e ∷ es) (u ∷ us) ≡ put u (merge (e ∷ es) us)
+merge-new e u es us one two = grind only (one, two)
+pub merge-both : (e u : Entry) (es us : List Entry) → less e.0 u.0 ≡ false → less u.0 e.0 ≡ false → merge (e ∷ es) (u ∷ us) ≡ put u (merge es us)
+merge-both e u es us one two = grind only (one, two)
+
+put-each : {P : Entry → Type 0} (u : Entry) (l : List Entry) → (0 < length u.1 → P u) → each P l → each P (put u l)
+put-each (k, []) l _ all = all
+put-each (k, x ∷ v) l one all = (one omega, all)
+
+abbrev pub Rising : List Entry → Type 0
+Rising [] = ⊤
+Rising (it ∷ rest) = each (Above it.0) rest × Rising rest
+
+each-from : {A : Type 0} {P : A → Type 0} (l : List A) → ((i : ℕ) (x : A) → get_elem? l i ≡ Some x → P x) → each P l
+each-from [] all = tt
+each-from (x ∷ l) all = (all 0 x refl, each-from l (λ i y at. all (suc i) y at))
+
+pub each-at : {A : Type 0} {P : A → Type 0} (l : List A) (i : ℕ) (x : A) → each P l → get_elem? l i ≡ Some x → P x
+each-at [] i x all at = absurd (let no : ⊥ = grind only at in no)
+each-at {P} (y ∷ l) zero x all at = subst P (some_inj.0 at) all.0
+each-at (y ∷ l) (suc i) x all at = each-at l i x all.1 at
+
+pub rising : (l : List Entry) → Ascending l → Rising l
+rising [] _ = tt
+rising (it ∷ l) sorted =
+    (each-from l (λ i x at. sorted 0 (suc i) it x omega refl at),
+     rising l (λ i j a b under one two. sorted (suc i) (suc j) a b omega one two))
+
+pub ascending : (l : List Entry) → Rising l → Ascending l
+ascending [] _ i j a b _ one _ = absurd (let no : ⊥ = grind only one in no)
+ascending (it ∷ l) up i zero a b under _ _ = absurd omega
+ascending (it ∷ l) up zero (suc j) a b under one two = ap (λ x. less x.0 b.0) (sym (some_inj.0 one)) ∙ each-at l j b up.0 two
+ascending (it ∷ l) up (suc i) (suc j) a b under one two = ascending l up.1 i j a b omega one two
+
+abbrev pub Three : List ℕ → List ℕ → Type 0
+Three a b = (less a b ≡ true) ⊎ ((less a b ≡ false) × (less b a ≡ true)) ⊎ ((less a b ≡ false) × (less b a ≡ false))
+
+three : (a b : List ℕ) → Three a b
+three a b = by_order (less a b) (less b a) refl refl
+  where
+    by_order : (p q : Bool) → less a b ≡ p → less b a ≡ q → Three a b
+    by_order true q one two = inl one
+    by_order false true one two = inr (inl (one, two))
+    by_order false false one two = inr (inr (one, two))
+
+pub higher : (j k : List ℕ) (l : List Entry) → less j k ≡ true → each (Above k) l → each (Above j) l
+higher j k [] _ _ = tt
+higher j k (x ∷ l) lower all = (less-trans j k x.0 lower all.0, higher j k l lower all.1)
+
+pub held-here : (it : Entry) (l : List Entry) (w : List ℕ) → it.0 ≡ w → held (it ∷ l) w ≡ Some it.1
+held-here it l w same =
+    let one : less it.0 w ≡ false = ap (less it.0) (sym same) ∙ less-itself it.0 in
+    let two : less w it.0 ≡ false = ap (λ k. less k it.0) (sym same) ∙ less-itself it.0 in
+    grind only (one, two)
+
+pub held-other : (it : Entry) (l : List Entry) (w : List ℕ) → it.0 ≢ w → held (it ∷ l) w ≡ held l w
+held-other it l w other = by_order (less it.0 w) (less w it.0) refl refl
+  where
+    by_order : (p q : Bool) → less it.0 w ≡ p → less w it.0 ≡ q → held (it ∷ l) w ≡ held l w
+    by_order true q one two = grind only one
+    by_order false true one two = grind only (one, two)
+    by_order false false one two = absurd (other (neither_less it.0 w one two))
+
+pub same_key : (a b : List ℕ) → (a ≡ b) ⊎ (a ≢ b)
+same_key a b = by_order (less a b) (less b a) refl refl
+  where
+    by_order : (p q : Bool) → less a b ≡ p → less b a ≡ q → (a ≡ b) ⊎ (a ≢ b)
+    by_order true q one two = inr (λ same. let no : ⊥ = grind only (sym one ∙ ap (less a) (sym same) ∙ less-itself a) in no)
+    by_order false true one two = inr (λ same. let no : ⊥ = grind only (sym two ∙ ap (less b) same ∙ less-itself b) in no)
+    by_order false false one two = inl (neither_less a b one two)
+
+pub held-above : (l : List Entry) (k : List ℕ) → each (Above k) l → held l k ≡ None
+held-above [] k _ = refl
+held-above (it ∷ l) k all =
+    held-other it l k (λ same. let no : ⊥ = grind only (sym all.0 ∙ ap (less k) same ∙ less-itself k) in no) ∙ held-above l k all.1
+
+held-put : (u : Entry) (l : List Entry) (w : List ℕ) → u.0 ≢ w → held (put u l) w ≡ held l w
+held-put (k, []) l w _ = refl
+held-put (k, x ∷ v) l w other = held-other (k, x ∷ v) l w other
+
+held-put_here : (u : Entry) (l : List Entry) (was : Option (List ℕ)) → held l u.0 ≡ None → held (put u l) u.0 ≡ after was (Some u.1)
+held-put_here (k, []) l was none_there = none_there
+held-put_here (k, x ∷ v) l was _ = held-here (k, x ∷ v) l k refl
+
+each-put : {P : Entry → Type 0} (u : Entry) (l : List Entry) → P u → each P l → each P (put u l)
+each-put (k, []) l _ all = all
+each-put (k, x ∷ v) l one all = (one, all)
+
+rising-put : (u : Entry) (l : List Entry) → each (Above u.0) l → Rising l → Rising (put u l)
+rising-put (k, []) l _ up = up
+rising-put (k, x ∷ v) l above up = (above, up)
+
+pub above-merge : (k : List ℕ) (es us : List Entry) → each (Above k) es → each (Above k) us → each (Above k) (merge es us)
+above-merge k [] [] _ _ = tt
+above-merge k [] (u ∷ us) one two = each-put u (merge [] us) two.0 (above-merge k [] us tt two.1)
+above-merge k (e ∷ es) [] one _ = one
+above-merge k (e ∷ es) (u ∷ us) one two = elim (three e.0 u.0) [
+      | inl a ↦ subst (each (Above k)) (sym (merge-old e u es us a)) (one.0, above-merge k es (u ∷ us) one.1 two)
+      | inr (inl (a, b)) ↦ subst (each (Above k)) (sym (merge-new e u es us a b)) (each-put u _ two.0 (above-merge k (e ∷ es) us one two.1))
+      | inr (inr (a, b)) ↦ subst (each (Above k)) (sym (merge-both e u es us a b)) (each-put u _ two.0 (above-merge k es us one.1 two.1))
+    ]
+
+pub rising-merge : (es us : List Entry) → Rising es → Rising us → Rising (merge es us)
+rising-merge [] [] _ _ = tt
+rising-merge [] (u ∷ us) _ two = rising-put u _ (above-merge u.0 [] us tt two.0) (rising-merge [] us tt two.1)
+rising-merge (e ∷ es) [] one _ = one
+rising-merge (e ∷ es) (u ∷ us) one two = elim (three e.0 u.0) [
+      | inl a ↦ subst Rising (sym (merge-old e u es us a))
+            (above-merge e.0 es (u ∷ us) one.0 (a, higher e.0 u.0 us a two.0), rising-merge es (u ∷ us) one.1 two)
+      | inr (inl (a, b)) ↦ subst Rising (sym (merge-new e u es us a b))
+            (rising-put u _ (above-merge u.0 (e ∷ es) us (b, higher u.0 e.0 es b one.0) two.0) (rising-merge (e ∷ es) us one two.1))
+      | inr (inr (a, b)) ↦
+            let same : e.0 ≡ u.0 = neither_less e.0 u.0 a b in
+            subst Rising (sym (merge-both e u es us a b))
+              (rising-put u _ (above-merge u.0 es us (subst (λ k. each (Above k) es) same one.0) two.0) (rising-merge es us one.1 two.1))
+    ]
+
+-- What the merged map holds: what the changes say where they say something, and what it held elsewhere.
+pub held-merge : (es us : List Entry) (w : List ℕ) → Rising es → Rising us → held (merge es us) w ≡ after (held es w) (held us w)
+held-merge [] [] w _ _ = refl
+held-merge [] (u ∷ us) w _ two = elim (same_key u.0 w) [
+      | inl same ↦ subst (λ w. held (put u (merge [] us)) w ≡ after None (held (u ∷ us) w)) same
+          (held-put_here u _ None (held-merge [] us u.0 tt two.1 ∙ ap (after None) (held-above us u.0 two.0)) ∙ ap (after None) (sym (held-here u us u.0 refl)))
+      | inr other ↦ held-put u _ w other ∙ held-merge [] us w tt two.1 ∙ ap (after None) (sym (held-other u us w other))
+    ]
+held-merge (e ∷ es) [] w one _ = refl
+held-merge (e ∷ es) (u ∷ us) w one two = elim (three e.0 u.0) [
+      | inl a ↦ ap (λ l. held l w) (merge-old e u es us a) ∙ elim (same_key e.0 w) [
+            | inl same ↦
+                let none_new : held (u ∷ us) w ≡ None = subst (λ k. held (u ∷ us) k ≡ None) same (held-above (u ∷ us) e.0 (a, higher e.0 u.0 us a two.0)) in
+                held-here e _ w same ∙ ap (λ x. after x None) (sym (held-here e es w same)) ∙ ap (after (held (e ∷ es) w)) (sym none_new)
+            | inr other ↦ held-other e _ w other ∙ held-merge es (u ∷ us) w one.1 two ∙ ap (λ x. after x (held (u ∷ us) w)) (sym (held-other e es w other))
+          ]
+      | inr (inl (a, b)) ↦ ap (λ l. held l w) (merge-new e u es us a b) ∙ elim (same_key u.0 w) [
+            | inl same ↦ subst (λ w. held (put u (merge (e ∷ es) us)) w ≡ after (held (e ∷ es) w) (held (u ∷ us) w)) same
+                (held-put_here u _ (held (e ∷ es) u.0)
+                    (held-merge (e ∷ es) us u.0 one two.1 ∙ ap (after _) (held-above us u.0 two.0) ∙ held-above (e ∷ es) u.0 (b, higher u.0 e.0 es b one.0))
+                  ∙ ap (after _) (sym (held-here u us u.0 refl)))
+            | inr other ↦ held-put u _ w other ∙ held-merge (e ∷ es) us w one two.1 ∙ ap (after _) (sym (held-other u us w other))
+          ]
+      | inr (inr (a, b)) ↦
+            let equal : e.0 ≡ u.0 = neither_less e.0 u.0 a b in
+            ap (λ l. held l w) (merge-both e u es us a b) ∙ elim (same_key u.0 w) [
+            | inl same ↦ subst (λ w. held (put u (merge es us)) w ≡ after (held (e ∷ es) w) (held (u ∷ us) w)) same
+                (held-put_here u _ (held (e ∷ es) u.0)
+                    (held-merge es us u.0 one.1 two.1 ∙ ap (after _) (held-above us u.0 two.0)
+                      ∙ held-above es u.0 (subst (λ k. each (Above k) es) equal one.0))
+                  ∙ ap (after _) (sym (held-here u us u.0 refl)))
+            | inr other ↦ held-put u _ w other ∙ held-merge es us w one.1 two.1
+                ∙ ap (λ x. after x (held us w)) (sym (held-other e es w (λ is. other (sym equal ∙ is)))) ∙ ap (after _) (sym (held-other u us w other))
+          ]
+    ]
+
+pub each-merge : {P : Entry → Type 0} (es us : List Entry) → each P es → each (λ u. 0 < length u.1 → P u) us → each P (merge es us)
+each-merge [] [] _ _ = tt
+each-merge {P} [] (u ∷ us) _ two = put-each u _ two.0 (each-merge [] us tt two.1)
+each-merge (e ∷ es) [] one _ = one
+each-merge {P} (e ∷ es) (u ∷ us) one two = elim (three e.0 u.0) [
+      | inl a ↦ subst (each P) (sym (merge-old e u es us a)) (one.0, each-merge es (u ∷ us) one.1 two)
+      | inr (inl (a, b)) ↦ subst (each P) (sym (merge-new e u es us a b)) (put-each u _ two.0 (each-merge (e ∷ es) us one two.1))
+      | inr (inr (a, b)) ↦ subst (each P) (sym (merge-both e u es us a b)) (put-each u _ two.0 (each-merge es us one.1 two.1))
+    ]

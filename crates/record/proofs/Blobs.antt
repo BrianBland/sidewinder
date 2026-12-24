@@ -1,0 +1,218 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Blobs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop
+from Rattle.page.specs use less, span
+from Rattle.page.specs.Lemmas.Order use less-itself
+from Rattle.record.crate.needs use
+    blob-blob_entry-returns-clause-some-goal, blob-blob_entry-returns-then-len-add-2-clause-none-goal,
+    blob-blob_push-returns-goal, blob-blob_search-loop-at-preserved-goal, blob-blob_search-returns-goal,
+    blob-blob_search-returns-in_err-key-goal, blob-blob_search-returns-then-order-eq0-goal,
+    blob-blob_search-returns-then-order-gt0-goal, blob-impl-SlotIter-a-next-returns-clause-none-goal,
+    blob-impl-SlotIter-a-next-returns-clause-some-goal
+from Rattle.record.crate.proofs.Extents use between, length-span
+from Rattle.record.crate.proofs.Loops use Searching
+from Rattle.record.crate.proofs.Merging use Above, Rising, ascending, held-above, held-here, held-other, higher, rising
+from Rattle.record.crate.proofs.Pieces use cover
+from Rattle.record.crate.proofs.Runs use behind, change-ahead, first_left, no-short, none_left, room, short-ahead, slot-ahead
+from Rattle.record.crate.proofs.Slots use slot-only
+from Rattle.record.specs use Change, Entry, IsBlob, IsChange, IsSlot, Reading, change_bytes, each, held, joined, slot_bytes
+from RattleGenerated.Prelude use pos, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.List use drop, drop_of_length-le, get_elem?, length, length-append, length-drop, take
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Compared : ℤ → List ℕ → List ℕ → Type 0
+Compared r a b = ((r ≡ (pos 0 -ℤ pos 1)) × (less a b ≡ true)) ⊎ ((r ≡ pos 0) × (a ≡ b)) ⊎ ((r ≡ pos 1) × (less b a ≡ true))
+
+pub order-same : (r : ℤ) (a b : List ℕ) → Compared r a b → r ≡ pos 0 → a ≡ b
+order-same r a b (inl (one, _)) is = absurd (let no : ⊥ = grind only (one, is) in no)
+order-same r a b (inr (inl (_, same))) is = same
+order-same r a b (inr (inr (one, _))) is = absurd (let no : ⊥ = grind only (one, is) in no)
+
+pub order-more : (r : ℤ) (a b : List ℕ) → Compared r a b → pos 0 <ℤ r → less b a ≡ true
+order-more r a b (inl (one, _)) is = absurd (let no : ⊥ = grind only (one, is) in no)
+order-more r a b (inr (inl (one, _))) is = absurd (let no : ⊥ = grind only (one, is) in no)
+order-more r a b (inr (inr (_, more))) is = more
+
+pub order-less : (r : ℤ) (a b : List ℕ) → Compared r a b → r ≢ pos 0 → r ≤ℤ pos 0 → less a b ≡ true
+order-less r a b (inl (_, below)) _ _ = below
+order-less r a b (inr (inl (one, _))) other _ = absurd (other one)
+order-less r a b (inr (inr (one, _))) _ is = absurd (let no : ⊥ = grind only (one, is) in no)
+
+
+pub order-below : (r : ℤ) (a b : List ℕ) → Compared r a b → r <ℤ pos 0 → less a b ≡ true
+order-below r a b (inl (_, below)) _ = below
+order-below r a b (inr (inl (one, _))) is = absurd (let no : ⊥ = grind only (one, is) in no)
+order-below r a b (inr (inr (one, _))) is = absurd (let no : ⊥ = grind only (one, is) in no)
+
+pub order-above : (r : ℤ) (a b : List ℕ) → Compared r a b → r ≢ pos 0 → pos 0 ≤ℤ r → less b a ≡ true
+order-above r a b (inl (one, _)) _ is = absurd (let no : ⊥ = grind only (one, is) in no)
+order-above r a b (inr (inl (one, _))) other _ = absurd (other one)
+order-above r a b (inr (inr (_, more))) _ _ = more
+
+pub blob-blob_push-returns {𝓁} : blob-blob_push-returns-goal {𝓁}
+blob-blob_push-returns known small =
+    let k = known.args.key.now in let v = known.args.value.now in let old = known.args.out.old in
+    let size : known.len.result % 2 ^ 8 ≡ length v = omega (known.len.ensures.value, small) in
+    equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ l. l ++ v) (known.push.ensures.value ∙ ap (λ l. l ++ (known.len.result % 2 ^ 8 ∷ [])) (equal_appends known.extend_from_slice.ensures.value))
+      ∙ ap (λ n. ((old ++ k) ++ (n ∷ [])) ++ v) size ∙ append_assoc (old ++ k) (length v ∷ []) v ∙ append_assoc old k (length v ∷ v)
+
+pub blob-blob_entry-returns-clause-some {𝓁} : blob-blob_entry-returns-clause-some-goal {𝓁}
+blob-blob_entry-returns-clause-some known key value next got =
+    let b = known.args.blob.now in let at = known.args.at in let n = known.len-2.result in
+    let same = some_inj.0 got in
+    let fits : at + 33 + n ≤ length b = known.checked_subslice-2.ensures.fits.1 in
+    let key_is : known.checked_subslice.result.now ≡ span b at 32 = known.checked_subslice.ensures.picks ∙ between b at 32 (at + 32) refl in
+    let value_is : known.checked_subslice-2.result.now ≡ span b (at + 33) n = known.checked_subslice-2.ensures.picks ∙ between b (at + 33) n (at + 33 + n) refl in
+    let key_size = ap length key_is ∙ length-span b at 32 (omega fits) in
+    let size : length known.checked_subslice-2.result.now ≡ n = ap length value_is ∙ length-span b (at + 33) n fits in
+    let whole = slot-ahead b _ _ at key_is (known.element-blob.is ∙ ap some (sym known.len-2.is ∙ sym size)) (value_is ∙ ap (span b (at + 33)) (sym size)) in
+    subst (λ it. IsSlot (it.0.now, it.1.now) × (at < it.2) × (drop at b ≡ slot_bytes (it.0.now, it.1.now) ++ drop it.2 b) × (it.2 ≤ length b)) same
+      ((key_size, omega (size, known.if-len-eq0.is), omega (size, known.if-len-gt32.is)), omega,
+       whole ∙ ap (λ i. slot_bytes (known.checked_subslice.result.now, known.checked_subslice-2.result.now) ++ drop (at + 33 + i) b) size, fits)
+
+pub blob-blob_entry-returns-then-len-add-2-clause-none {𝓁} : blob-blob_entry-returns-then-len-add-2-clause-none-goal {𝓁}
+blob-blob_entry-returns-then-len-add-2-clause-none known _ it rest is there =
+    let b = known.args.blob.now in let at = known.args.at in let n = known.len-2.result in
+    let split = there ∙ append_assoc it.0 (length it.1 ∷ it.1) rest in
+    let next = behind b it.0 ((length it.1 ∷ it.1) ++ rest) at 32 split (sym is.0) in
+    let size : n ≡ length it.1 = known.len-2.is ∙ some_inj.0 (sym known.element-blob.is ∙ sym (at_drop b (at + 32)) ∙ ap (λ l. get_elem? l 0) next) in
+    let fits = room b (length it.1 ∷ it.1) rest (at + 32) omega next in
+    absurd (elim known.after-if-len-eq0-2.branch [
+      | inl way ↦ elim way.after-if-len-eq0-3.branch [
+          | inl way ↦ omega (way.if-len-eq0.is, size, is.1)
+          | inr way ↦ omega (way.if-len-gt32.is, size, is.2)
+        ]
+      | inr way ↦ omega (way.if-len-add-else-len-gt32.is, way.len-else-len-gt32.ensures.value, size, fits)
+    ])
+
+apart : (a b : List ℕ) → less a b ≡ true → a ≡ b → ⊥
+apart a b below same = let no : ⊥ = grind only (sym below ∙ ap (less a) (sym same) ∙ less-itself a) in no
+
+-- Where the search stands on a slot: the slot, and what is behind it.
+opened : (b : List ℕ) (slots : List Entry) (key : List ℕ) (at : ℕ) → at < length b → Searching b slots key at
+    → (it : Entry) × (more : List Entry) × (drop at b ≡ slot_bytes it ++ joined slot_bytes more) × IsSlot it × each IsSlot more
+        × Rising (it ∷ more) × (held slots key ≡ held (it ∷ more) key)
+opened b slots key at under (rest, there, all, sorted, same) =
+    let first = first_left b at rest under there all in
+    (first.0, first.1, first.3, first.4, first.5, subst Rising first.2 (rising rest sorted), same ∙ ap (λ l. held l key) first.2)
+
+pub blob-blob_search-returns-in_err-key {𝓁} : blob-blob_search-returns-in_err-key-goal {𝓁}
+blob-blob_search-returns-in_err-key known slots is =
+    let b = known.args.blob.now in
+    let state = opened b slots known.args.slot_key.now known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    absurd (known.blob_entry-key.ensures.none known.in_err-key.is state.0 _ state.3 state.2)
+
+-- The slot that was read is the one that stands there.
+one-slot : (b : List ℕ) (at next : ℕ) (k v : List ℕ) (it : Entry) (more : List Entry) → drop at b ≡ slot_bytes it ++ joined slot_bytes more → IsSlot it
+    → IsSlot (k, v) → drop at b ≡ slot_bytes (k, v) ++ drop next b → (it ≡ (k, v)) × (drop next b ≡ joined slot_bytes more)
+one-slot b at next k v it more there is read_is read =
+    let both = slot-only it (k, v) (joined slot_bytes more) (drop next b) is read_is (sym there ∙ read) in (both.0, sym both.1)
+
+pub blob-blob_search-returns-then-order-eq0 {𝓁} : blob-blob_search-returns-then-order-eq0-goal {𝓁}
+blob-blob_search-returns-then-order-eq0 known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
+    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
+    let equal : read.0.now ≡ key = order-same _ _ _ known.compare-order.ensures.value known.if-order-eq0.is ∙ known.as_slice.ensures.value in
+    (_, refl, sym (state.6 ∙ ap (λ it. held (it ∷ state.1) key) same.0 ∙ held-here (read.0.now, read.1.now) state.1 key equal))
+
+pub blob-blob_search-returns-then-order-gt0 {𝓁} : blob-blob_search-returns-then-order-gt0-goal {𝓁}
+blob-blob_search-returns-then-order-gt0 known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
+    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
+    let below : less key state.0.0 ≡ true =
+          ap (λ k. less k state.0.0) (sym known.as_slice.ensures.value) ∙ ap (λ it. less known.as_slice.result.now it.0) same.0
+            ∙ order-more _ _ _ known.compare-order.ensures.value known.if-order-gt0.is in
+    (_, refl, sym (state.6 ∙ held-above (state.0 ∷ state.1) key (below, higher key state.0.0 state.1 below state.5.0)))
+
+pub blob-blob_search-returns {𝓁} : blob-blob_search-returns-goal {𝓁}
+blob-blob_search-returns known slots is =
+    let state = known.loop-at.invariant slots is in
+    let end = none_left known.args.blob.now known.loop-at.at state.0 (omega (known.loop-at-test.is, known.len.ensures.value)) state.1 in
+    (_, refl, sym (state.4 ∙ ap (λ l. held l known.args.slot_key.now) end))
+
+pub blob-blob_search-loop-at-preserved {𝓁} : blob-blob_search-loop-at-preserved-goal {𝓁}
+blob-blob_search-loop-at-preserved known slots is =
+    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
+    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
+    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
+    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
+    let below : less read.0.now key ≡ true =
+          ap (less read.0.now) (sym known.as_slice.ensures.value) ∙ order-less _ _ _ known.compare-order.ensures.value known.if-order-eq0.is known.if-order-gt0.is in
+    let differs : state.0.0 ≢ key = λ equal. apart read.0.now key below (sym (ap (λ it. it.0) same.0) ∙ equal) in
+    (state.1, same.1, state.4, ascending state.1 state.5.1, state.6 ∙ held-other state.0 state.1 key differs)
+
+reading-is : (it : Reading) (b : List ℕ) (at : ℕ) → it.bytes ≡ b → it.at ≡ at → it ≡ record { bytes = b; at = at }
+reading-is it b at one two = grind only (one, two)
+
+abbrev ShortAt : Reading → ℕ → List ℕ → Type 0
+ShortAt it next p = (get_elem? it.bytes it.at ≡ some (length p)) × (it.at + 1 + length p ≤ length it.bytes) × (p ≡ span it.bytes (it.at + 1) (length p))
+    × (next ≡ it.at + 1 + length p) × (length p < 256)
+
+abbrev NoShort : Reading → Type 0
+NoShort it = (len : ℕ) → get_elem? it.bytes it.at ≡ some len → length it.bytes < it.at + 1 + len
+
+pub blob-impl-SlotIter-a-next-returns-clause-some {𝓁} : blob-impl-SlotIter-a-next-returns-clause-some-goal {𝓁}
+blob-impl-SlotIter-a-next-returns-clause-some known key value got = elim known.after-match.branch [
+      | inl way ↦
+          let b = known.args.self.old.reader.bytes in let at = known.args.self.old.reader.at in
+          let k = way.in-Some.field-0.now in let o = way.in-Some-2.field-0.now in let n = way.in-Some-3.field-0.now in
+          let same = some_inj.0 (sym way.value-is ∙ got) in
+          let one = known.take-key.ensures.some way.in-Some.field-0 way.in-Some.is in
+          let r1 = reading-is known.borrow-take.new b (at + 32) known.take-key.ensures.keeps one.2 in
+          let two = subst (λ r. ShortAt r known.borrow-short.new.at o) r1 (known.short-old.ensures.some way.in-Some-2.field-0 way.in-Some-2.is) in
+          let r2 = reading-is known.borrow-short.new b (at + 32 + 1 + length o) (known.short-old.ensures.keeps ∙ known.take-key.ensures.keeps) two.3 in
+          let three = subst (λ r. ShortAt r known.borrow-short-2.new.at n) r2 (known.short-new.ensures.some way.in-Some-3.field-0 way.in-Some-3.is) in
+          let r3 = reading-is known.borrow-short-2.new b (at + 32 + 1 + length o + 1 + length n)
+                (known.short-new.ensures.keeps ∙ known.short-old.ensures.keeps ∙ known.take-key.ensures.keeps) three.3 in
+          let whole = change-ahead b k o n at one.1 (short-ahead b o (at + 32) two.0 two.2) (short-ahead b n (at + 32 + 1 + length o) three.0 three.2) in
+          let end : known.args.self.new.reader ≡ record { bytes = b; at = at + 32 + 1 + length o + 1 + length n } = ap (λ s. s.reader) known.end-self ∙ r3 in
+          let left : known.args.self.new.left ≡ known.args.self.old.left - 1 = ap (λ s. s.left) known.end-self ∙ way.self-left-is in
+          let some_there = way.sub-left.passed in
+          subst (λ it. (old : List ℕ) × (rest : List ℕ) × (known.args.self.old.left ≡ known.args.self.new.left + 1) × (known.args.self.new.failed ≡ known.args.self.old.failed)
+                  × IsChange (it.0.now, old, it.1.now) × (drop at b ≡ change_bytes (it.0.now, old, it.1.now) ++ rest)
+                  × (drop known.args.self.new.reader.at known.args.self.new.reader.bytes ≡ rest)) same
+            (o, drop (at + 32 + 1 + length o + 1 + length n) b, omega (left, some_there), ap (λ s. s.failed) known.end-self ∙ way.self-failed-is,
+             (ap length one.1 ∙ length-span b at 32 one.0, two.4, three.4), whole, ap (λ r. drop r.at r.bytes) end)
+      | inr way ↦ absurd (let no : ⊥ = grind only (sym way.value-is ∙ got) in no)
+    ]
+
+pub blob-impl-SlotIter-a-next-returns-clause-none {𝓁} : blob-impl-SlotIter-a-next-returns-clause-none-goal {𝓁}
+blob-impl-SlotIter-a-next-returns-clause-none known got = elim known.after-match.branch [
+      | inl way ↦ absurd (let no : ⊥ = grind only (sym way.value-is ∙ got) in no)
+      | inr way ↦
+          let b = known.args.self.old.reader.bytes in let at = known.args.self.old.reader.at in
+          (ap (λ s. s.left) known.end-self ∙ way.self-left-is,
+           inr (omega known.if-left-eq0.is, ap (λ s. s.failed) known.end-self ∙ way.self-failed-is, λ it rest is there.
+             let split = there ∙ append_assoc it.0 ((length it.1 ∷ it.1) ++ (length it.2 ∷ it.2)) rest
+                   ∙ ap (λ l. it.0 ++ l) (append_assoc (length it.1 ∷ it.1) (length it.2 ∷ it.2) rest) in
+             let next = behind b it.0 _ at 32 split (sym is.0) in
+             elim way.not-in-Some.branch [
+               | inl way ↦ omega ((known.take-key.ensures.none way.in-None.is).0, room b it.0 _ at (omega is.0) split, is.0)
+               | inr (inl way) ↦
+                   let one = known.take-key.ensures.some way.in-Some.field-0 way.in-Some.is in
+                   let r1 = reading-is known.borrow-take.new b (at + 32) known.take-key.ensures.keeps one.2 in
+                   no-short b it.1 _ (at + 32) next (subst NoShort r1 (known.short-old.ensures.none way.in-None-2.is))
+               | inr (inr way) ↦
+                   let one = known.take-key.ensures.some way.in-Some.field-0 way.in-Some.is in
+                   let r1 = reading-is known.borrow-take.new b (at + 32) known.take-key.ensures.keeps one.2 in
+                   let o = way.in-Some-2.field-0.now in
+                   let two = subst (λ r. ShortAt r known.borrow-short.new.at o) r1 (known.short-old.ensures.some way.in-Some-2.field-0 way.in-Some-2.is) in
+                   let r2 = reading-is known.borrow-short.new b (at + 32 + 1 + length o) (known.short-old.ensures.keeps ∙ known.take-key.ensures.keeps) two.3 in
+                   let size : length o ≡ length it.1 = some_inj.0 (sym two.0 ∙ sym (at_drop b (at + 32)) ∙ ap (λ l. get_elem? l 0) next) in
+                   let last = behind b (length it.1 ∷ it.1) ((length it.2 ∷ it.2) ++ rest) (at + 32) (1 + length it.1) next omega in
+                   let place : at + 32 + 1 + length o ≡ at + 32 + (1 + length it.1) = omega size in
+                   no-short b it.2 rest (at + 32 + 1 + length o) (ap (λ i. drop i b) place ∙ last)
+                     (subst NoShort r2 (known.short-new.ensures.none way.in-None-3.is))
+             ]))
+    ]
