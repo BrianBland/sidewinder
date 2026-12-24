@@ -438,7 +438,7 @@ pub struct Replay {
 }
 
 impl Replay {
-    pub fn new(dir: &str, cfg: coil::Config, anchor: coil::BlockInfo, changes: &mut coil::ChangeSet, roots: &rootd::RootState, hashes: &HashMap<u64, B256>, parallel: usize) -> Replay {
+    pub fn new(dir: &str, cfg: coil::Config, anchor: coil::BlockInfo, changes: &mut coil::ChangeSet, roots: &mut rootd::RootState, hashes: &HashMap<u64, B256>, parallel: usize) -> Replay {
         let base = format!("{}/base", dir);
         let overlay = format!("{}/stride", dir);
         let mut store = coil::Store::create(base.as_bytes(), cfg).expect("stride base");

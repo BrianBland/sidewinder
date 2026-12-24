@@ -1,3 +1,4 @@
+use super::sheets::Sheets;
 use coil::frontier::Place;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +28,7 @@ const PLACE_AT: usize = 4;
 const STATE_AT: usize = 5;
 const COUNT_AT: usize = 6;
 const ENTRY_WORDS: usize = 7;
+pub const LINE: usize = 48;
 
 struct Rows {
     words: Vec<AtomicU64>,
@@ -139,15 +141,24 @@ impl Signs {
     }
 }
 
+fn line_of(key: &[u8; 32], state: &TrieState) -> [u8; LINE] {
+    let mut line = [0u8; LINE];
+    line[0..32].copy_from_slice(key.as_slice());
+    line[32..40].copy_from_slice(&((state.depth as u64) << ID_SHIFT | state.id as u64).to_le_bytes());
+    line[40..48].copy_from_slice(&state.count.to_le_bytes());
+    line
+}
+
 pub struct Table {
     rows: Arc<Rows>,
     live: usize,
     filled: usize,
+    lines: Sheets,
 }
 
 impl Table {
     pub fn new() -> Table {
-        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0 }
+        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0, lines: Sheets::new(LINE) }
     }
 
     pub fn signs(&self) -> Signs {
@@ -156,6 +167,16 @@ impl Table {
 
     pub fn len(&self) -> usize {
         self.live
+    }
+
+    pub fn lines(&self) -> Sheets {
+        self.lines.clone()
+    }
+
+    fn strike(&mut self, key: &[u8; 32], id: u32) {
+        if &self.lines.row(id as usize)[0..32] == key.as_slice() {
+            self.lines.write(id as usize, &[0u8; LINE]);
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -207,7 +228,12 @@ impl Table {
     pub fn put(&mut self, key: &[u8; 32], state: TrieState, place: Place) {
         let words = words_of(key);
         if let Some(index) = self.rows.find(&words) {
+            let before = self.rows.state(index).id;
             self.rows.settle(index, &state, &place);
+            if before != state.id {
+                self.strike(key, before);
+            }
+            self.lines.write(state.id as usize, &line_of(key, &state));
             return;
         }
         if (self.filled + 1) * 2 > self.rows.capacity {
@@ -232,6 +258,7 @@ impl Table {
         }
         rows.settle(index, &state, &place);
         self.live += 1;
+        self.lines.write(state.id as usize, &line_of(key, &state));
     }
 
     pub fn remove(&mut self, key: &[u8; 32]) -> Option<TrieState> {
@@ -240,6 +267,7 @@ impl Table {
                 let state = self.rows.state(index);
                 self.rows.write(index, STATE_AT, DEAD);
                 self.live -= 1;
+                self.strike(key, state.id);
                 Some(state)
             }
             None => None,
@@ -249,7 +277,7 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
-    use super::{Signs, Table, TrieState};
+    use super::{line_of, Signs, Table, TrieState, LINE};
     use coil::frontier::Place;
     use std::collections::BTreeMap;
 
@@ -267,17 +295,43 @@ mod tests {
             if (state >> 60) < 5 {
                 assert_eq!(table.remove(&key).map(|state| state.count), known.remove(&key));
             } else {
-                let packed = step << 12 | 3;
-                table.put(&key, TrieState { depth: 3, id: step as u32, count: packed }, Place::unpack(packed).unwrap());
+                let id = known.get(&key).filter(|_| step % 3 > 0).map_or(step, |packed| packed >> 12 & 0xffff_ffff);
+                let packed = step << 44 | id << 12 | 3;
+                table.put(&key, TrieState { depth: 3, id: id as u32, count: packed }, Place::unpack(packed).unwrap());
                 known.insert(key, packed);
             }
             assert_eq!(early.place(&key).map(|place| place.pack()), known.get(&key).copied());
             assert_eq!(table.len(), known.len());
         }
         assert!(table.capacity() > 1024);
+        let lines = table.lines();
+        let live = (0..lines.rows()).filter(|row| *lines.row(*row) != [0u8; LINE]).count();
+        assert_eq!(live, known.len());
         for (key, packed) in known.iter() {
             assert_eq!(idle.place(key).unwrap().pack(), *packed);
-            assert_eq!(table.get(key), Some(TrieState { depth: 3, id: (packed >> 12) as u32, count: *packed }));
+            let state = TrieState { depth: 3, id: (packed >> 12) as u32, count: *packed };
+            assert_eq!(table.get(key), Some(state));
+            assert_eq!(*lines.row(state.id as usize), line_of(key, &state));
         }
+    }
+
+    #[test]
+    fn an_id_given_on_before_its_old_owner_lets_go_keeps_the_new_owners_line() {
+        let place = Place::unpack(1 << 12 | 3).unwrap();
+        let state = |id| TrieState { depth: 3, id, count: 9 };
+        let (moved, gone, heir) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let mut table = Table::new();
+        for (old, id) in [(moved, 5), (gone, 6)] {
+            table.put(&old, state(id), place);
+            table.put(&heir, state(id), place);
+            if old == moved {
+                table.put(&old, state(8), place);
+            } else {
+                table.remove(&old);
+            }
+            assert_eq!(*table.lines().row(id as usize), line_of(&heir, &state(id)));
+        }
+        assert_eq!(*table.lines().row(8), line_of(&moved, &state(8)));
+        assert_eq!(*table.lines().row(5), [0u8; LINE]);
     }
 }

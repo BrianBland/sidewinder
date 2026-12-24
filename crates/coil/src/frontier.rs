@@ -37,7 +37,7 @@ fn fold_sums(lanes: Vec<Result<Vec<u64>, Error>>) -> Result<u64, Error> {
     Ok(sum)
 }
 pub const PAGE: usize = 4096;
-const META_ENTRY: usize = 16;
+pub const META_ENTRY: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -437,12 +437,10 @@ impl Frontier {
         (self.pages_in_use() + 63) / 64
     }
 
-    pub fn slots_fill(&self, out: &mut [u8]) {
-        let mut word = 0usize;
-        while word < self.slot_words() {
-            put_u64(out, word * 8, self.slots.get(word).copied().unwrap_or(0));
-            word += 1;
-        }
+    pub fn slots_now(&self) -> Vec<u64> {
+        let mut out = self.slots.clone();
+        out.resize(self.slot_words(), 0u64);
+        out
     }
 
     pub fn take_notes(&mut self, out: &mut Vec<(u32, u8, usize)>) {
@@ -821,10 +819,16 @@ impl Frontier {
         put_u64(out, 8, self.tries.len() as u64);
         let mut index = 0usize;
         while index < self.tries.len() {
-            put_u64(out, 16 + index * META_ENTRY, self.tries[index].depth as u64);
-            put_u64(out, 24 + index * META_ENTRY, self.tries[index].base as u64);
+            out[16 + index * META_ENTRY..16 + (index + 1) * META_ENTRY].copy_from_slice(&self.shape_line(index));
             index += 1;
         }
+    }
+
+    pub fn shape_line(&self, trie: usize) -> [u8; META_ENTRY] {
+        let mut line = [0u8; META_ENTRY];
+        put_u64(line.as_mut_slice(), 0, self.tries[trie].depth as u64);
+        put_u64(line.as_mut_slice(), 8, self.tries[trie].base as u64);
+        line
     }
 
     pub fn write_pages(&self, fd: i32, pages: &[u32]) -> Result<(), Error> {

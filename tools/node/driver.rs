@@ -2879,7 +2879,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let mut check = if drill.stride > 0 {
         assert!((2..=coil::MAX_STRIDE as usize).contains(&drill.stride) && drill.rewind_every == 0 && serving.is_none());
         let anchor = coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0; 32] };
-        Some(stride::Replay::new(&dir, cfg, anchor, &mut changes, &roots, &init_hashes, parallel))
+        Some(stride::Replay::new(&dir, cfg, anchor, &mut changes, &mut roots, &init_hashes, parallel))
     } else {
         None
     };

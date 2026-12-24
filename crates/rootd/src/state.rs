@@ -6,11 +6,12 @@ use crate::lanes::{Beside, join_tops, merge_accounts, merge_storage, ref_entry, 
 use crate::lookout::Lookout;
 use crate::memo::{Leaf, LeafValue, Memo, MemoKey, Seen, Shelf};
 use crate::pool::Pool;
+use crate::sheets::Sheets;
 use crate::spill::{open_direct, Spill};
 use crate::stream::Stream;
 use coil::frontier::{Basket, Place};
 use coil::view::Miss;
-use crate::table::{Table, TrieState};
+use crate::table::{Table, TrieState, LINE};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
@@ -36,7 +37,7 @@ const STATE_FILES: [&[u8]; 2] = [b".fstate", b".fstate1"];
 const PAGE_FILES: [&[u8]; 2] = [b".fpages", b".fpages1"];
 const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4454_4f52;
 const JOURNAL_HEADER: usize = 40;
-const TABLE_ENTRY: usize = 48;
+const TABLE_ENTRY: usize = LINE;
 const FREE_ENTRY: usize = 8;
 const HASH_LANES: usize = 64;
 const SCAN_WEIGHT: usize = 48;
@@ -142,13 +143,40 @@ fn journal_sum(header: &[u8], indices: &[u8], side: &[u8], pages: u64) -> u64 {
     checksum(&header[0..32]) ^ checksum(indices).rotate_left(3) ^ checksum(side).rotate_left(1) ^ pages.rotate_left(2)
 }
 
-fn seal_sidecar(bytes: &mut [u8], kind: u8, frontier_sum: u64) {
-    let end = bytes.len();
-    if kind != SIDECAR_PLAIN {
-        put_u64(bytes, end - 16, frontier_sum);
+struct Side {
+    kind: u8,
+    fixed: [u8; SIDECAR_FIXED],
+    table: Sheets,
+    free: Vec<u8>,
+    shapes: Sheets,
+    slots: Vec<u64>,
+    epoch: u64,
+}
+
+impl Side {
+    fn sealed(&self, frontier_sum: u64) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(SIDECAR_FIXED + self.table.len() + self.free.len() + 16 + self.shapes.len() + self.slots.len() * 8 + SIDECAR_TAIL);
+        out.extend_from_slice(self.fixed.as_slice());
+        self.table.append_to(&mut out);
+        out.extend_from_slice(self.free.as_slice());
+        if self.kind != SIDECAR_PLAIN {
+            out.extend_from_slice(&self.fixed[104..120]);
+            self.shapes.append_to(&mut out);
+        }
+        if self.kind == SIDECAR_SLOTTED {
+            for word in self.slots.iter() {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out.extend_from_slice(&self.epoch.to_le_bytes());
+            out.extend_from_slice(&(self.slots.len() as u64).to_le_bytes());
+        }
+        if self.kind != SIDECAR_PLAIN {
+            out.extend_from_slice(&frontier_sum.to_le_bytes());
+        }
+        let sum = checksum(out.as_slice());
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
     }
-    let sum = checksum(&bytes[0..end - 8]);
-    put_u64(bytes, end - 8, sum);
 }
 
 fn stored<T>(result: Result<T, coil::Error>) -> Result<T, Error> {
@@ -1264,8 +1292,7 @@ fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &dyn Leaves, batch
 pub struct PersistJob {
     prefix: Vec<u8>,
     basket: Arc<Basket>,
-    slots: Vec<u64>,
-    side: Vec<u8>,
+    side: Side,
     base: u64,
     file: usize,
     pages: usize,
@@ -1346,7 +1373,7 @@ impl PersistJob {
                 let fresh = coil::frontier::page_hash(*id as usize, &kept.bytes[index * page..index * page + page]);
                 sum ^= fresh;
                 self.sums.push((*id, fresh));
-                targets.push(match self.slots.get(*id as usize / 64) {
+                targets.push(match self.side.slots.get(*id as usize / 64) {
                     Some(word) => ((word >> (*id % 64)) & 1) as u8,
                     None => 0,
                 });
@@ -1368,8 +1395,8 @@ impl PersistJob {
             return Ok(self.pages);
         }
         before_it_counts();
-        seal_sidecar(self.side.as_mut_slice(), SIDECAR_SLOTTED, sum);
-        let side = self.side.as_slice();
+        let side = self.side.sealed(sum);
+        let side = side.as_slice();
         let head = side.len().min(page);
         spilled(prefix, STATE_FILES[self.file], &mut spill, |spill, fd| {
             os(sys::file::ftruncate(fd, 0))?;
@@ -1543,6 +1570,7 @@ pub struct RootState {
     accounts_sign: Arc<AtomicU64>,
     version: Arc<AtomicU64>,
     pub(crate) storage: Table,
+    shapes: Sheets,
     overlay: Vec<AccountOverlay>,
     pub(crate) root: [u8; 32],
     block: u64,
@@ -1616,6 +1644,7 @@ impl RootState {
             accounts_sign: Arc::new(AtomicU64::new(0)),
             version: Arc::new(AtomicU64::new(0)),
             storage: Table::new(),
+            shapes: Sheets::new(coil::frontier::META_ENTRY),
             overlay: Vec::new(),
             root: EMPTY_ROOT,
             block: 0,
@@ -2883,7 +2912,7 @@ impl RootState {
         }
     }
 
-    pub fn save(&self, prefix: &[u8]) -> Result<(), Error> {
+    pub fn save(&mut self, prefix: &[u8]) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2893,27 +2922,33 @@ impl RootState {
         replace_file(prefix, b".rootd".as_slice(), out.as_slice())
     }
 
-    fn sidecar(&self, kind: u8, frontier_sum: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.resize(self.sidecar_len(kind), 0u8);
-        self.sidecar_fill(out.as_mut_slice(), kind);
-        seal_sidecar(out.as_mut_slice(), kind, frontier_sum);
-        out
+    fn sidecar(&mut self, kind: u8, frontier_sum: u64) -> Vec<u8> {
+        self.side(kind).sealed(frontier_sum)
     }
 
-    fn sidecar_len(&self, kind: u8) -> usize {
-        let free_count = self.core.free_tops();
-        let extra = match kind {
-            SIDECAR_PLAIN => 0,
-            SIDECAR_JOURNALED => self.core.frontier.meta_len() + 8,
-            _ => self.core.frontier.meta_len() + self.core.frontier.slot_words() * 8 + SIDECAR_TAIL - 8,
-        };
-        SIDECAR_FIXED + self.storage.len() * TABLE_ENTRY + free_count * FREE_ENTRY + extra + 8
+    fn note_shapes(&mut self) {
+        while self.shapes.rows() < self.core.frontier.tries() {
+            let trie = self.shapes.rows();
+            self.shapes.write(trie, &self.core.frontier.shape_line(trie));
+        }
     }
 
-    fn sidecar_fill(&self, bytes: &mut [u8], kind: u8) {
-        bytes[0..SIDECAR_FIXED].fill(0u8);
-        let free_count = self.core.free_tops();
+    fn side(&mut self, kind: u8) -> Side {
+        self.note_shapes();
+        let table = self.storage.lines();
+        let mut free: Vec<u8> = Vec::with_capacity(self.core.free_tops() * FREE_ENTRY);
+        let mut depth = 0usize;
+        while depth <= MAX_DEPTH {
+            for id in self.core.free[depth].iter() {
+                free.extend_from_slice(&((depth as u64) << 32 | *id as u64).to_le_bytes());
+            }
+            depth += 1;
+        }
+        for growth in self.core.growths.iter() {
+            free.extend_from_slice(&((growth.depth as u64 + 1) << 32 | growth.to as u64).to_le_bytes());
+        }
+        let mut fixed = [0u8; SIDECAR_FIXED];
+        let bytes = fixed.as_mut_slice();
         put_u64(bytes, 0, match kind {
             SIDECAR_PLAIN => SIDECAR_MAGIC,
             SIDECAR_JOURNALED => SIDECAR2_MAGIC,
@@ -2926,46 +2961,12 @@ impl RootState {
         put_u64(bytes, 64, self.accounts.depth as u64);
         put_u64(bytes, 72, self.accounts.id as u64);
         put_u64(bytes, 80, self.accounts.count);
-        put_u64(bytes, 88, self.storage.len() as u64);
-        put_u64(bytes, 96, free_count as u64);
+        put_u64(bytes, 88, table.rows() as u64);
+        put_u64(bytes, 96, (free.len() / FREE_ENTRY) as u64);
         put_u64(bytes, 104, self.core.frontier.used() as u64);
         put_u64(bytes, 112, self.core.frontier.tries() as u64);
-        let mut at = SIDECAR_FIXED;
-        let mut slot = 0usize;
-        while slot < self.storage.capacity() {
-            if let Some((key, state)) = self.storage.at(slot) {
-                bytes[at..at + 32].copy_from_slice(key.as_slice());
-                put_u64(bytes, at + 32, ((state.depth as u64) << 32) | state.id as u64);
-                put_u64(bytes, at + 40, state.count);
-                at += TABLE_ENTRY;
-            }
-            slot += 1;
-        }
-        let mut depth = 0usize;
-        while depth <= MAX_DEPTH {
-            let mut index = 0usize;
-            while index < self.core.free[depth].len() {
-                put_u64(bytes, at, ((depth as u64) << 32) | self.core.free[depth][index] as u64);
-                at += FREE_ENTRY;
-                index += 1;
-            }
-            depth += 1;
-        }
-        for growth in self.core.growths.iter() {
-            put_u64(bytes, at, ((growth.depth as u64 + 1) << 32) | growth.to as u64);
-            at += FREE_ENTRY;
-        }
-        if kind != SIDECAR_PLAIN {
-            let meta_len = self.core.frontier.meta_len();
-            self.core.frontier.meta(&mut bytes[at..at + meta_len]);
-            at += meta_len;
-        }
-        if kind == SIDECAR_SLOTTED {
-            let words = self.core.frontier.slot_words();
-            self.core.frontier.slots_fill(&mut bytes[at..at + words * 8]);
-            put_u64(bytes, at + words * 8, self.epoch);
-            put_u64(bytes, at + words * 8 + 8, words as u64);
-        }
+        let slots = if kind == SIDECAR_SLOTTED { self.core.frontier.slots_now() } else { Vec::new() };
+        Side { kind, fixed, table, free, shapes: self.shapes.clone(), slots, epoch: self.epoch }
     }
 
     pub fn persist(&mut self, prefix: &[u8]) -> Result<usize, Error> {
@@ -3073,19 +3074,14 @@ impl RootState {
         }
         self.epoch += 1;
         self.state_file = 1 - self.state_file;
-        let mut side: Vec<u8> = Vec::new();
-        side.resize(self.sidecar_len(SIDECAR_SLOTTED), 0u8);
-        self.sidecar_fill(side.as_mut_slice(), SIDECAR_SLOTTED);
-        let words = self.core.frontier.slot_words();
-        let slots_at = side.len() - SIDECAR_TAIL - words * 8;
-        let slots: Vec<u64> = side[slots_at..slots_at + words * 8].chunks_exact(8).map(|word| get_u64(word, 0)).collect();
+        let side = self.side(SIDECAR_SLOTTED);
         let base = self.core.frontier.sum_without(pages.as_slice());
         let chunk = self.config.save_chunk_pages.max(1);
         let basket = Basket::new(self.config.save_buffer_pages / chunk, chunk);
         self.core.frontier.keep(pages.as_slice(), Arc::clone(&basket));
         let done = Arc::new(AtomicU8::new(0));
         self.saving = Some(Arc::clone(&done));
-        Ok(PersistJob { prefix: prefix.to_vec(), basket, slots, side, base, file: self.state_file, pages: pages.len(), sums: Vec::with_capacity(pages.len()), done })
+        Ok(PersistJob { prefix: prefix.to_vec(), basket, side, base, file: self.state_file, pages: pages.len(), sums: Vec::with_capacity(pages.len()), done })
     }
 
     #[cfg(test)]
@@ -3250,6 +3246,11 @@ impl RootState {
             let packed = get_u64(bytes, at + 32);
             let depth = (packed >> 32) as usize;
             let id = packed & 0xffff_ffff;
+            if packed == 0 {
+                at += TABLE_ENTRY;
+                index += 1;
+                continue;
+            }
             if depth == 0 || !state.owns(depth, id, tries) {
                 return Err(Error::Corrupt);
             }
@@ -3269,6 +3270,7 @@ impl RootState {
             at += FREE_ENTRY;
             index += 1;
         }
+        state.note_shapes();
         Ok(state)
     }
 
