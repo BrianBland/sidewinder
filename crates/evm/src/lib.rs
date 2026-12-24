@@ -5,6 +5,7 @@ mod control;
 mod database;
 mod db;
 mod desk;
+mod errand;
 #[cfg(any(test, not(all(
     not(any(feature = "rattle", debug_assertions)),
     target_arch = "x86_64",
@@ -66,9 +67,10 @@ pub use branch::dead_end_reach;
 pub use auth::{apply_authorization, authorization_digest, AuthOutcome, Authorization, RecoverAuthority};
 pub use db::{DbAccount, InMemoryDb};
 pub use desk::{Desk, Served};
+pub use errand::{Aside, Errand};
 pub use flight::{Flight, Landing, Script, Touch};
 pub use gas::{intrinsic_gas, IntrinsicGas};
-pub use host::Frame;
+pub use host::{CallKind, Frame};
 pub use journal::{
     Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead, Trailed,
     ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP, FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE, Predicate, Side, Symbol, Test, TAG_CONCRETE, TAG_NONE,

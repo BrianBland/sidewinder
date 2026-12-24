@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use u256::U256;
 
@@ -32,6 +33,19 @@ pub struct Frame {
     pub checkpoint: Checkpoint,
     pub return_offset: usize,
     pub return_len: usize,
+    pub surveyed: Cell<Surveyed>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Surveyed {
+    pub gas: u64,
+    pub vain: u8,
+    pub rest: u8,
+    pub closed: bool,
+}
+
+impl Surveyed {
+    pub const NEVER: Surveyed = Surveyed { gas: u64::MAX, vain: 0, rest: 0, closed: false };
 }
 
 impl Frame {
@@ -56,6 +70,7 @@ impl Frame {
             checkpoint: Checkpoint { undo_len: 0, logs_len: 0 },
             return_offset: 0,
             return_len: 0,
+            surveyed: Cell::new(Surveyed::NEVER),
         }
     }
 }

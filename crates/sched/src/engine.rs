@@ -1,11 +1,13 @@
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 
 use evm::Address;
 use evm::Database;
+use evm::Errand;
 use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
@@ -20,6 +22,10 @@ use crate::cast::Cast;
 use crate::climbers::Climbers;
 use crate::ledger::Ledger;
 use crate::memory::Location;
+use crate::scouts::Chore;
+use crate::scouts::Errands;
+use crate::scouts::Mission;
+use crate::scouts::ScoutStats;
 use crate::scheduler::Scheduler;
 use crate::scheduler::Task;
 use crate::shared::locked;
@@ -61,6 +67,7 @@ pub struct Report {
     pub longest_stops: u32,
     pub phase_nanos: [u64; 4],
     pub settled: u32,
+    pub scouts: ScoutStats,
     pub conflicts: Vec<Conflict>,
 }
 
@@ -86,6 +93,7 @@ impl Report {
             longest_stops: 0,
             phase_nanos: [0u64; 4],
             settled: 0,
+            scouts: ScoutStats::NONE,
             conflicts: Vec::new(),
         }
     }
@@ -123,6 +131,7 @@ pub(crate) struct Board {
     scheduler: Mutex<Scheduler>,
     wake: Condvar,
     idlers: AtomicU32,
+    errands: Errands,
     slots: Vec<Mutex<TxSlot>>,
     previous: Vec<Option<u32>>,
     executions: AtomicU32,
@@ -151,7 +160,13 @@ fn orphaned<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> bool 
     true
 }
 
-fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
+enum Next {
+    Task(Task),
+    Chore(Chore),
+    Leave,
+}
+
+fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Next {
     let mut scheduler = locked(&shared.board.scheduler);
     loop {
         let late = shared.board.deadline != 0 && sys::time::monotonic_nanos() > shared.board.deadline;
@@ -161,11 +176,14 @@ fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
         match scheduler.next_task() {
             Task::Done => {
                 shared.board.wake.notify_all();
-                return None;
+                return Next::Leave;
             }
             Task::Wait => {
                 if scheduler.stalled() {
                     shared.base.executed();
+                }
+                if let Some(chore) = shared.board.errands.next() {
+                    return Next::Chore(chore);
                 }
                 shared.board.idlers.fetch_add(1, Ordering::Relaxed);
                 scheduler = match shared.board.wake.wait(scheduler) {
@@ -176,9 +194,9 @@ fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Option<Task> {
             }
             task => {
                 if scheduler.more() {
-                    shared.board.rouse();
+                    shared.board.hail();
                 }
-                return Some(task);
+                return Next::Task(task);
             }
         }
     }
@@ -266,6 +284,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             },
         );
         view = returned;
+        view.recall_scouts();
         let spent = sys::time::monotonic_nanos() - began;
         let _ = shared.board.exec_nanos.fetch_add(spent, Ordering::Relaxed);
         if spent > shared.board.record.load(Ordering::Relaxed) {
@@ -357,6 +376,24 @@ fn execute<'a, S: StateReader, L: Lanes>(
     }
 }
 
+fn scout<'a, S: StateReader, L: Lanes>(
+    shared: &'a Shared<'a, S, L>,
+    context: &BlockContext,
+    lane: &L::Lane,
+    machine: &mut Machine,
+    view: View<'a, S>,
+    chore: Chore,
+) -> View<'a, S> {
+    let mut view = view;
+    let began = sys::time::monotonic_nanos();
+    lane.begin();
+    view.set_out(&chore.mission, shared.board.errands.flits(&chore));
+    let mut view = executor::scout(machine, context, lane, view, &chore.mission.aside, &chore.errand);
+    let absent = view.come_back();
+    shared.board.errands.done(chore, absent, sys::time::monotonic_nanos() - began);
+    view
+}
+
 fn credits_of(speculation: &Speculation) -> Vec<(Address, u256::U256)> {
     let mut credits: Vec<(Address, u256::U256)> = Vec::with_capacity(speculation.credits.len());
     for (address, amount) in speculation.credits.iter() {
@@ -442,7 +479,7 @@ fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View
     let mut context = shared.context;
     let mut block = 0;
     let mut machine = Machine::new(shared.context.spec);
-    let mut view = View::new(&shared.board.memory, shared.base);
+    let mut view = View::new(&shared.board.memory, shared.base).staffed(shared.board);
     let mut task = Task::Wait;
     loop {
         task = match task {
@@ -465,8 +502,12 @@ fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View
             }
             Task::Validate { tx, incarnation } => validate(shared, &view.ground, tx, incarnation),
             Task::Wait => match next_task(shared) {
-                Some(next) => next,
-                None => break,
+                Next::Task(next) => next,
+                Next::Chore(chore) => {
+                    view = scout(shared, context, &lane, &mut machine, view, chore);
+                    Task::Wait
+                }
+                Next::Leave => break,
             },
             Task::Done => break,
         };
@@ -628,7 +669,7 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
         return (speculations, report);
     }
     let climbers = serve.as_mut().map_or(Climbers::new(), |serve| serve.climbers());
-    let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| purpose_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers);
+    let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(transactions[index]), &|index| purpose_of(transactions[index]), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers).scouting(base.scouts());
     let shared = Shared { context, sequence: None, base, lanes, transactions, board: &board };
     let mut threads = if workers < 1 { 1 } else { workers };
     if threads > count {
@@ -767,6 +808,7 @@ impl Board {
             scheduler: Mutex::new(scheduler),
             wake: Condvar::new(),
             idlers: AtomicU32::new(0),
+            errands: Errands::new(false),
             slots,
             previous,
             executions: AtomicU32::new(0),
@@ -818,6 +860,33 @@ impl Board {
         if self.idlers.load(Ordering::Relaxed) > 0 {
             self.wake.notify_one();
         }
+    }
+
+    fn hail(&self) {
+        if self.idlers.load(Ordering::Relaxed) > 0 {
+            self.wake.notify_one();
+        } else {
+            self.errands.want_hands();
+        }
+    }
+
+    pub(crate) fn scouting(mut self, on: bool) -> Board {
+        self.errands = Errands::new(on);
+        self
+    }
+
+    pub(crate) fn has_hands(&self) -> bool {
+        self.errands.room(self.idlers.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn wants_hands(&self) -> bool {
+        self.errands.wanted()
+    }
+
+    pub(crate) fn send(&self, mission: &Arc<Mission>, errands: Vec<Errand>) {
+        self.errands.post(mission, errands);
+        drop(locked(&self.scheduler));
+        self.wake.notify_all();
     }
 
     fn wake(&self, cursor: &mut Cursor) {
@@ -1067,6 +1136,7 @@ impl Board {
         report.suspensions = self.suspensions.load(Ordering::Relaxed);
         report.retries = self.retries.load(Ordering::Relaxed);
         report.rounds = self.rounds.load(Ordering::Relaxed);
+        report.scouts = self.errands.stats();
         report.exec_nanos = self.exec_nanos.load(Ordering::Relaxed);
         (report.longest_nanos, report.longest_wait_nanos, report.longest_stops) = *locked(&self.longest);
         {

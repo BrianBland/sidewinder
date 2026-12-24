@@ -271,6 +271,7 @@ def arguments():
     parser.add_argument("--root-memo-mb", type=int)
     parser.add_argument("--root-lanes", type=int)
     parser.add_argument("--root-hints", type=int)
+    parser.add_argument("--scouts", type=int)
     parser.add_argument("--capture-changes", default="")
     parser.add_argument("--sieve-step", type=int, default=16)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
@@ -455,6 +456,8 @@ def plan(args, driver):
         command += ["--root-lanes", str(args.root_lanes)]
     if args.root_hints is not None:
         command += ["--root-hints", str(args.root_hints)]
+    if args.scouts is not None:
+        command += ["--scouts", str(args.scouts)]
     command += ["--value-mb", str(args.value_mb), "--jit", str(args.jit), "--jit-mb", str(args.jit_mb)]
     if args.sieve_mb:
         command += ["--sieve-mb", str(args.sieve_mb), "--sieve-step", str(args.sieve_step), "--sieve-toggle-s", str(args.sieve_toggle_s)]

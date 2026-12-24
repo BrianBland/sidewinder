@@ -233,6 +233,7 @@ impl Scene {
         let lanes = sched::SharedNatives { natives: &natives };
         let parked = sched::Parked::new();
         parked.set_ahead(salt & 1 != 0);
+        parked.set_scouts(salt & 2 != 0);
         let source = RefCell::new(Delayed { state: &self.state, clock: 0, due: HashMap::default(), salt });
         sched::execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &self.input(&transactions), workers, 0).map(|(output, _)| output)
     }

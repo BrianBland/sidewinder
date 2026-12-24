@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::RwLock;
@@ -15,8 +16,10 @@ use std::sync::RwLockWriteGuard;
 use evm::AccountInfo;
 use evm::AccountRead;
 use evm::Address;
+use evm::Aside;
 use evm::Bytecode;
 use evm::Database;
+use evm::Errand;
 use evm::Glimpse;
 use evm::ReadSet;
 use evm::Vision;
@@ -33,7 +36,9 @@ use executor::SlotGuard;
 use u256::slot::whole;
 use u256::U256;
 
+use crate::engine::Board;
 use crate::ledger::Reads;
+use crate::scouts::Mission;
 use crate::view::compose;
 use crate::memory::location_address;
 use crate::memory::Location;
@@ -606,6 +611,8 @@ pub struct View<'a, S> {
     ahead: bool,
     blocked: Option<(Address, Option<U256>)>,
     ticket: u64,
+    board: Option<&'a Board>,
+    missions: Vec<Arc<Mission>>,
 }
 
 impl<'a, S: StateReader> View<'a, S> {
@@ -625,6 +632,36 @@ impl<'a, S: StateReader> View<'a, S> {
             ahead: false,
             blocked: None,
             ticket: 0,
+            board: None,
+            missions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn staffed(mut self, board: &'a Board) -> View<'a, S> {
+        self.board = Some(board);
+        self
+    }
+
+    pub(crate) fn set_out(&mut self, mission: &Arc<Mission>, flits: bool) {
+        self.begin(mission.tx);
+        self.wait.patience = u32::MAX;
+        self.wait.mission = Some(Arc::clone(mission));
+        self.wait.flits = flits;
+    }
+
+    pub(crate) fn come_back(&mut self) -> bool {
+        self.wait.mission = None;
+        self.wait.flits = false;
+        std::mem::take(&mut self.wait.absent)
+    }
+
+    pub(crate) fn recall_scouts(&mut self) {
+        let mut out = false;
+        for mission in self.missions.drain(..) {
+            out |= mission.finish();
+        }
+        if out {
+            self.base.call_back();
         }
     }
 
@@ -715,6 +752,9 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool) {
+        if let Some(info) = self.wait.mission.as_ref().and_then(|mission| mission.aside.accounts.get(address)) {
+            return (Some(*info), false);
+        }
         let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_account(&self.ground, address, self.tx, &mut self.wait);
@@ -735,6 +775,9 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        if let Some(code) = self.wait.mission.as_ref().and_then(|mission| mission.aside.codes.get(code_hash)) {
+            return Rc::new(Bytecode::new(code.as_slice()));
+        }
         let before = self.wait.nanos;
         let loaded = load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut self.wait);
         self.count_stop(before);
@@ -760,6 +803,9 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
+        if let Some(value) = self.wait.mission.as_ref().and_then(|mission| mission.aside.slots.get(&(*address, slot.0))) {
+            return (*value, false);
+        }
         let before = self.wait.nanos;
         self.end_stall();
         let resolved = self.memory.resolve_slot(&self.ground, address, slot, self.tx, &mut self.wait);
@@ -799,6 +845,15 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         if !self.ahead || self.ground.holds(address, slot) {
             return false;
         }
+        if let Some(mission) = &self.wait.mission {
+            let known = match slot {
+                Some(key) => mission.aside.slots.contains_key(&(*address, key.0)),
+                None => mission.aside.accounts.contains_key(address),
+            };
+            if known || self.wait.absent || mission.over() {
+                return false;
+            }
+        }
         if let Some(key) = slot {
             if !self.memory.needs_base(address, key, self.tx) {
                 return false;
@@ -837,10 +892,16 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     }
 
     fn glimpse_account(&mut self, address: &Address) -> Glimpse {
+        if let Some(info) = self.wait.mission.as_ref().and_then(|mission| mission.aside.accounts.get(address)) {
+            return Glimpse::Known { info: Some(*info), balance_unknown: false };
+        }
         self.memory.glimpse_account(self.base, address, self.tx)
     }
 
     fn glimpse_slot(&mut self, address: &Address, slot: &U256) -> Option<U256> {
+        if let Some(value) = self.wait.mission.as_ref().and_then(|mission| mission.aside.slots.get(&(*address, slot.0))) {
+            return Some(*value);
+        }
         self.memory.glimpse_slot(self.base, address, slot, self.tx)
     }
 
@@ -865,5 +926,24 @@ impl<'a, S: StateReader> Database for View<'a, S> {
 
     fn foreseen(&mut self, vision: &Vision) {
         self.base.foreseen(vision);
+    }
+
+    fn scouts(&mut self) -> bool {
+        self.wait.mission.is_none() && self.board.is_some_and(|board| board.has_hands())
+    }
+
+    fn dispatch(&mut self, errands: Vec<Errand>, aside: Aside) {
+        if let Some(board) = self.board {
+            let mission = Mission::new(self.tx, aside);
+            self.missions.push(Arc::clone(&mission));
+            board.send(&mission, errands);
+        }
+    }
+
+    fn quits(&mut self) -> bool {
+        match (&self.wait.mission, self.board) {
+            (Some(mission), Some(board)) => self.wait.absent || mission.over() || board.wants_hands(),
+            _ => false,
+        }
     }
 }

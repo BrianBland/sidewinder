@@ -246,6 +246,14 @@ impl<'a> Past<'a> {
         self.world.transient(address, key)
     }
 
+    pub(crate) fn accounts(&self) -> &'a [Account] {
+        self.world.accounts()
+    }
+
+    pub(crate) fn passing(&self) -> Vec<(Address, [u64; 4], U256)> {
+        self.world.fleetings().iter().map(|held| (held.address, held.key, held.present)).collect()
+    }
+
     pub(crate) fn written_since(&self, checkpoint: Checkpoint) -> usize {
         self.world.undo().len() - checkpoint.undo_len
     }

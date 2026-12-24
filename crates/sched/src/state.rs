@@ -24,9 +24,14 @@ use evm::KECCAK_EMPTY;
 use executor::Speculation;
 use u256::U256;
 
+use crate::scouts::Mission;
+
 pub struct Wait {
     pub(crate) checking: bool,
     pub(crate) loan: Option<std::sync::Weak<crate::park::Loan>>,
+    pub(crate) mission: Option<Arc<Mission>>,
+    pub(crate) flits: bool,
+    pub(crate) absent: bool,
     pub patience: u32,
     pub nanos: u64,
     pub stops: u32,
@@ -34,7 +39,7 @@ pub struct Wait {
 
 impl Wait {
     pub fn patient() -> Wait {
-        Wait { checking: false, loan: None, patience: u32::MAX, nanos: 0, stops: 0 }
+        Wait { checking: false, loan: None, mission: None, flits: false, absent: false, patience: u32::MAX, nanos: 0, stops: 0 }
     }
 }
 
@@ -82,6 +87,10 @@ pub trait StateReader {
     fn stalls(&self, _address: &Address, _slot: Option<&U256>) -> Option<u64> {
         None
     }
+    fn scouts(&self) -> bool {
+        false
+    }
+    fn call_back(&self) {}
     fn landed(&self, _address: &Address, _slot: Option<&U256>, _ticket: &mut u64) -> bool {
         true
     }

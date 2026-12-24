@@ -8,7 +8,7 @@ use crate::shade::Shade;
 use crate::tests::{run_call, vector_db, vector_env, CaseVector};
 use crate::vectors::{CANCUN_CASES, CASES, PRAGUE_CASES};
 use crate::{
-    AccountInfo, Address, Bytecode, Database, ExitStatus, FrameResult, Glimpse, IdentityOnly, InMemoryDb, Journal, Log,
+    AccountInfo, Address, Aside, Bytecode, CallKind, Database, Errand, ExitStatus, FrameResult, Glimpse, IdentityOnly, InMemoryDb, Journal, Log,
     Machine, Message, NoNatives, PrecompileResult, PrecompileSet, PrecompileStatus, Spec, StateDiff, Vision, B256,
 };
 
@@ -26,6 +26,9 @@ pub struct StallDb {
     visions: Vec<Vision>,
     hashes_read: bool,
     lands: bool,
+    stops: u32,
+    scouts_from: u32,
+    sent: Vec<(Vec<Errand>, Aside)>,
 }
 
 impl StallDb {
@@ -42,7 +45,15 @@ impl StallDb {
             visions: Vec::new(),
             hashes_read: false,
             lands: false,
+            stops: 0,
+            scouts_from: u32::MAX,
+            sent: Vec::new(),
         }
+    }
+
+    fn with_scouts(mut self, from: u32) -> StallDb {
+        self.scouts_from = from;
+        self
     }
 
     fn withheld(&mut self, read: Read) -> bool {
@@ -91,6 +102,7 @@ impl Database for StallDb {
     }
 
     fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {
+        self.stops += 1;
         self.blocked = if self.blocked_known { None } else { Some((*address, slot.map(|slot| slot.0))) };
         self.stalling
     }
@@ -120,6 +132,14 @@ impl Database for StallDb {
     fn foreseen(&mut self, vision: &Vision) {
         self.visions.push(vision.clone());
     }
+
+    fn scouts(&mut self) -> bool {
+        self.stops >= self.scouts_from
+    }
+
+    fn dispatch(&mut self, errands: Vec<Errand>, aside: Aside) {
+        self.sent.push((errands, aside));
+    }
 }
 
 struct Tally {
@@ -127,6 +147,7 @@ struct Tally {
     compared: usize,
     refused: usize,
     work: usize,
+    errands: usize,
 }
 
 fn compare_visions(name: &str, db: &mut StallDb, result: &FrameResult, tally: &mut Tally) {
@@ -170,7 +191,7 @@ fn foresee_cases(cases: &[CaseVector], spec: &Spec, tally: &mut Tally) {
 
 #[test]
 fn a_copy_that_knows_everything_foresees_the_oracle_result() {
-    let mut tally = Tally { visions: 0, compared: 0, refused: 0, work: 0 };
+    let mut tally = Tally { visions: 0, compared: 0, refused: 0, work: 0, errands: 0 };
     foresee_cases(CASES, &Spec::base_current(), &mut tally);
     foresee_cases(PRAGUE_CASES, &Spec::prague(), &mut tally);
     foresee_cases(CANCUN_CASES, &Spec::cancun(), &mut tally);
@@ -525,7 +546,7 @@ fn assert_same_ending(seed: u64, plain: &Ending, stalled: &Ending) {
 }
 
 fn fuzz(seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
-    let mut tally = Tally { visions: 0, compared: 0, refused: 0, work: 0 };
+    let mut tally = Tally { visions: 0, compared: 0, refused: 0, work: 0, errands: 0 };
     let mut guesses: u64 = 0;
     let mut skips: u64 = 0;
     for seed in seeds {
@@ -552,9 +573,15 @@ fn fuzz(seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
         }
         compare_visions(&format!("seed {seed}"), &mut db, &result, &mut tally);
         for pending in [15u64, 60, 100] {
-            let hidden = StallDb::new(arena(&mut Dice { state: start }, wild), pending, seed);
+            let hidden = StallDb::new(arena(&mut Dice { state: start }, wild), pending, seed).with_scouts(dice.below(4) as u32);
             let (stalled, db) = play(hidden, input.as_slice(), gas_limit);
             assert_same_ending(seed, &plain, &stalled);
+            for (errands, aside) in db.sent.iter() {
+                for errand in errands.iter() {
+                    let _ = walk_errand(arena(&mut Dice { state: start }, wild), aside, errand);
+                    tally.errands += 1;
+                }
+            }
             for vision in db.visions.iter() {
                 guesses += vision.guesses as u64;
                 skips += vision.skips as u64;
@@ -569,11 +596,108 @@ fn generated_programs_end_as_foreseen_and_never_feel_the_copy() {
     let (tally, guesses, skips) = fuzz(1..1500, false);
     assert!(tally.compared > 5000, "{} {}", tally.compared, tally.visions);
     assert!(guesses > 5000 && skips > 1000, "{guesses} {skips}");
+    assert!(tally.errands > 500, "{}", tally.errands);
 }
 
 #[test]
 fn random_bytes_never_break_the_copy() {
     let _ = fuzz(1..1500, true);
+}
+
+fn walk_errand(mut db: InMemoryDb, aside: &Aside, errand: &Errand) -> (ExitStatus, HashSet<Read>) {
+    for (address, info) in aside.accounts.iter() {
+        db.set_account(address, info.balance, info.nonce);
+        if let Some(code) = aside.codes.get(&info.code_hash) {
+            assert_eq!(db.set_code(address, code.as_slice()), info.code_hash);
+        }
+    }
+    for ((address, key), value) in aside.slots.iter() {
+        db.set_storage(address, U256(*key), *value);
+    }
+    let mut machine = Machine::new(Spec::base_current());
+    let mut journal = Journal::new(db);
+    for (address, key, value) in aside.transient.iter() {
+        journal.tstore(address, U256(*key), *value);
+    }
+    let precompiles = IdentityOnly { warm_low_addresses: 0x11, warm_p256: true };
+    let status = machine.scout(&mut journal, &aside.env, &precompiles, &NoNatives, errand);
+    let read = journal.read_set();
+    let slots = read.storage.iter().map(|read| (read.address, Some(read.slot.0)));
+    (status, read.accounts.iter().map(|read| (read.address, None)).chain(slots).collect())
+}
+
+const BATCH: &[u8] = &[
+    0x5f, 0x5b, 0x80, 0x36, 0x11, 0x15, 0x60, 0x2d, 0x57, 0x80, 0x60, 0x40, 0x01, 0x35, 0x5f, 0x52, 0x5f, 0x5f, 0x60, 0x20,
+    0x5f, 0x84, 0x60, 0x20, 0x01, 0x35, 0x85, 0x35, 0x5a, 0xf1, 0x3d, 0x5f, 0x60, 0x40, 0x3e, 0x15, 0x60, 0x2f, 0x57, 0x60,
+    0x60, 0x01, 0x60, 0x01, 0x56, 0x5b, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
+];
+const GUARDED: &[u8] = &[
+    0x5f, 0x54, 0x60, 0x12, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x5f, 0x35, 0x54, 0x54, 0x50, 0x5f, 0x5f, 0x55, 0x00, 0x5b, 0x5f,
+    0x5f, 0xfd,
+];
+
+fn batch_stage() -> (InMemoryDb, Vec<u8>) {
+    let mut db = InMemoryDb::new();
+    db.set_account(&party(0), U256::from_u64(100), 1);
+    db.set_code(&party(0), BATCH);
+    db.set_account(&party(1), U256::ZERO, 1);
+    db.set_code(&party(1), GUARDED);
+    db.set_account(&[0x11; 20], U256::from_u64(1 << 40), 5);
+    let mut input: Vec<u8> = Vec::new();
+    for call in 0..4u64 {
+        db.set_storage(&party(1), U256::from_u64(10 + call), U256::from_u64(20 + call));
+        input.extend_from_slice(&crate::address_to_word(&party(1)).to_be_bytes());
+        input.extend_from_slice(&U256::from_u64(call).to_be_bytes());
+        input.extend_from_slice(&U256::from_u64(10 + call).to_be_bytes());
+    }
+    (db, input)
+}
+
+#[test]
+fn a_survey_lists_the_calls_still_to_come_on_the_state_from_before_the_one_under_way() {
+    let slot = |number: u64| (party(1), Some(U256::from_u64(number).0));
+    for (from, first) in [(1, 1u64), (2, 1), (3, 1), (4, 1), (5, 2), (7, 3)] {
+        let (db, input) = batch_stage();
+        let (plain, _) = play(db, input.as_slice(), 1_000_000);
+        assert_eq!(plain.status, ExitStatus::Success);
+        let (ending, db) = play(StallDb::new(batch_stage().0, 100, 3).with_scouts(from), input.as_slice(), 1_000_000);
+        assert_same_ending(from as u64, &plain, &ending);
+        assert_eq!(db.sent.len(), 1, "from stop {from}");
+        let (errands, aside) = &db.sent[0];
+        assert_eq!(errands.len() as u64, 4 - first, "from stop {from}");
+        for (call, errand) in (first..).zip(errands.iter()) {
+            assert_eq!((errand.kind, errand.address, errand.target), (CallKind::Call, party(0), party(1)));
+            assert_eq!((errand.amount, errand.input.as_slice()), (U256::from_u64(call), U256::from_u64(10 + call).to_be_bytes().as_slice()));
+            assert!(errand.gas_limit > 500_000, "{}", errand.gas_limit);
+            let (status, read) = walk_errand(batch_stage().0, aside, errand);
+            assert_eq!(status, ExitStatus::Success, "from stop {from}");
+            for wanted in [slot(0), slot(10 + call), slot(20 + call)] {
+                assert!(read.contains(&wanted) && db.real.contains(&wanted));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_survey_gets_past_a_check_it_guessed_wrong_and_calls_on_with_what_it_expects_back() {
+    let mut code = checks(1..=1);
+    let call = |input: u8| {
+        let mut call = vec![0x60, 0x20, 0x5f, 0x60, 0x20, 0x60, input, 0x5f, 0x73];
+        call.extend_from_slice(&party(1));
+        call.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+        call
+    };
+    code.extend_from_slice(&[0x60, 0x09, 0x60, 0x20, 0x52]);
+    code.extend_from_slice(call(0x20).as_slice());
+    code.extend_from_slice(call(0x00).as_slice());
+    code.push(0x00);
+    let mut db = stage(&code);
+    db.set_account(&party(1), U256::ZERO, 1);
+    db.set_code(&party(1), &[0x5f, 0x35, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+    db.set_storage(&party(1), U256::from_u64(9), U256::from_u64(77));
+    let (_, db) = play(StallDb::new(db, 100, 3).with_scouts(1), &[], 1_000_000);
+    let sent: Vec<u64> = db.sent.iter().flat_map(|(errands, _)| errands.iter()).map(|errand| U256::from_be_slice(&errand.input).low_u64()).collect();
+    assert_eq!(sent, vec![9, 1]);
 }
 
 fn stage(code: &[u8]) -> InMemoryDb {
@@ -747,6 +871,39 @@ fn a_repeated_guess_leaves_the_loop() {
     assert_eq!(db.visions[0].guesses, 65);
     assert!(db.visions[0].ending.is_some());
     assert_eq!(slots_posted(&db), vec![1, 7]);
+}
+
+fn checks(slots: std::ops::RangeInclusive<u8>) -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    for slot in slots {
+        let next = code.len() as u8 + 13;
+        code.extend_from_slice(&[0x60, slot, 0x54, 0x60, next, 0x57, 0x5f, 0x60, next, 0x57, 0x5f, 0x5f, 0xfd, 0x5b]);
+    }
+    code
+}
+
+#[test]
+fn a_guess_that_sinks_the_frame_is_taken_back_and_remembered() {
+    let code = checks(1..=4);
+    let bytecode = Bytecode::new(&code);
+    let foretold = |slot: usize| guess(bytecode.identity(), 14 * slot + 5, bytecode.padded(), bytecode.len(), 14 * slot + 13, 14 * slot + 6);
+    assert_eq!(foretold(3), Guess::Unseen);
+    let mut db = stage(&code);
+    for slot in 1..=4 {
+        db.set_storage(&party(0), U256::from_u64(slot), U256::from_u64(7));
+    }
+    let (_, db) = play(StallDb::new(db, 100, 3), &[], 1_000_000);
+    let first = &db.visions[0];
+    assert_eq!((first.guesses, first.ending.as_ref().map(|ending| ending.success)), (4, Some(true)));
+    assert!((0..4).all(|slot| foretold(slot) == Guess::Learned(true)));
+}
+
+#[test]
+fn a_frame_that_reverts_whatever_is_guessed_ends_the_copy_after_a_few_tries() {
+    let mut code = checks(1..=15);
+    code.extend_from_slice(&[0x5f, 0x5f, 0xfd]);
+    let db = run_program(&code, 100);
+    assert!(db.visions[0].work < 3000, "{}", db.visions[0].work);
 }
 
 #[test]

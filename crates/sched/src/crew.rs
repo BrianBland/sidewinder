@@ -196,7 +196,8 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             known,
             deadline,
             climbers,
-        );
+        )
+        .scouting(self.base.scouts());
         self.schedule(context, lanes, None, board, bodies, workers, serve, settler)
     }
 

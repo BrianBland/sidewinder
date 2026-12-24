@@ -28,6 +28,7 @@ use u256::U256;
 
 use crate::climbers::Climbers;
 use crate::engine::Serve;
+use crate::scouts::Mission;
 use crate::shared::locked;
 use crate::shared::shard_of;
 use crate::solo::Habit;
@@ -383,6 +384,7 @@ pub struct Parked {
     park_nanos: AtomicU64,
     cutoff: AtomicU64,
     ahead: AtomicBool,
+    scouts: AtomicBool,
     heeding: AtomicBool,
     touches: Mutex<Vec<Touch>>,
     unhashed: Mutex<Vec<(Address, Option<U256>)>>,
@@ -492,6 +494,10 @@ fn named_keys(transactions: &[&[u8]], senders: Senders, mut each: impl FnMut(Key
     }
 }
 
+fn passed(stale: Option<(&AtomicU64, u64)>, mission: Option<&Mission>) -> bool {
+    stale.is_some_and(|(head, number)| head.load(Ordering::Acquire) >= number) || mission.is_some_and(Mission::over)
+}
+
 impl Parked {
     pub fn new() -> Parked {
         let mut shards: Vec<Mutex<Cells>> = Vec::with_capacity(PARK_SHARDS);
@@ -531,6 +537,7 @@ impl Parked {
             thaws: AtomicU64::new(0),
             park_nanos: AtomicU64::new(0),
             cutoff: AtomicU64::new(0),
+            scouts: AtomicBool::new(false),
             ahead: AtomicBool::new(false),
             heeding: AtomicBool::new(false),
             touches: Mutex::new(Vec::new()),
@@ -574,6 +581,10 @@ impl Parked {
 
     pub fn set_ahead(&self, on: bool) {
         self.ahead.store(on, Ordering::Release);
+    }
+
+    pub fn set_scouts(&self, on: bool) {
+        self.scouts.store(on, Ordering::Release);
     }
 
     fn claim(&self, cells: &mut Cells, key: &Key) -> bool {
@@ -986,6 +997,10 @@ impl Parked {
         if wait.checking {
             return self.peek(&key);
         }
+        let mission = wait.mission.as_deref();
+        if wait.absent || mission.is_some_and(Mission::over) {
+            return None;
+        }
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
         match self.ask(&mut cells, shard, key) {
@@ -999,6 +1014,10 @@ impl Parked {
         if self.left_until_cutoff() == Some(0) {
             return None;
         }
+        if wait.flits {
+            wait.absent = true;
+            return None;
+        }
         let mut counted = false;
         if cells.deferred.contains(&key) && self.hasten(&mut wait.patience, &mut counted) {
             return None;
@@ -1007,19 +1026,18 @@ impl Parked {
         let seen = self.fills[shard].load(Ordering::Acquire);
         drop(cells);
         let began = sys::time::monotonic_nanos();
-        let out = self.wait_parked(key, shard, stale, &mut wait.patience, counted, seen);
+        let out = self.wait_parked(key, shard, stale, mission, &mut wait.patience, counted, seen);
         let spent = sys::time::monotonic_nanos() - began;
         wait.nanos += spent;
         self.park_nanos.fetch_add(spent, Ordering::Relaxed);
         out
     }
 
-    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, patience: &mut u32, mut counted: bool, mut seen: u64) -> Option<Value> {
+    fn wait_parked(&self, key: Key, shard: usize, stale: Option<(&AtomicU64, u64)>, mission: Option<&Mission>, patience: &mut u32, mut counted: bool, mut seen: u64) -> Option<Value> {
         let mut spins: u32 = 0;
         while spins < WORKER_SPIN {
-            match stale {
-                Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
-                _ => {}
+            if passed(stale, mission) {
+                return None;
             }
             let now = self.fills[shard].load(Ordering::Acquire);
             if now != seen {
@@ -1057,9 +1075,8 @@ impl Parked {
             if cells.deferred.contains(&key) && self.hasten(patience, &mut counted) {
                 return None;
             }
-            match stale {
-                Some((head, number)) if head.load(Ordering::Acquire) >= number => return None,
-                _ => {}
+            if passed(stale, mission) {
+                return None;
             }
             let left = self.left_until_cutoff();
             if left == Some(0) {
@@ -1405,6 +1422,7 @@ impl StateReader for Parked {
 
     fn code_within(&self, code_hash: &B256, wait: &mut Wait) -> Option<Vec<u8>> {
         let mut whole = Wait::patient();
+        whole.mission = wait.mission.clone();
         let found = self.get_within(Key::Code(*code_hash), None, &mut whole);
         wait.nanos += whole.nanos;
         match found {
@@ -1447,6 +1465,14 @@ impl StateReader for Parked {
 
     fn stalls(&self, address: &Address, slot: Option<&U256>) -> Option<u64> {
         self.stall(state_key(address, slot))
+    }
+
+    fn scouts(&self) -> bool {
+        self.scouts.load(Ordering::Acquire) && self.ahead()
+    }
+
+    fn call_back(&self) {
+        self.wake();
     }
 
     fn landed(&self, address: &Address, slot: Option<&U256>, ticket: &mut u64) -> bool {

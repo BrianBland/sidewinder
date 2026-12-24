@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use u256::U256;
 
+use crate::errand::{Aside, Errand};
 use crate::types::{AccountInfo, Address, Bytecode, Glimpse, Vision, B256};
 
 pub trait Database {
@@ -93,5 +94,19 @@ pub trait Database {
     fn foreseen(&mut self, _vision: &Vision)
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
+    }
+    fn scouts(&mut self) -> bool
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        false
+    }
+    fn dispatch(&mut self, _errands: Vec<Errand>, _aside: Aside)
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+    }
+    fn quits(&mut self) -> bool
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        false
     }
 }

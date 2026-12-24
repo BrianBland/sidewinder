@@ -137,6 +137,14 @@ impl World {
     }
 
     #[inline(always)]
+    #[total]
+    pub(super) fn fleetings(&self) -> &[Fleeting]
+        ensures { result.now ≡ self.now.fleeting }
+    {
+        self.fleeting.as_slice()
+    }
+
+    #[inline(always)]
     pub(super) fn fleeting(&self, position: usize) -> &Fleeting
         panics_only_if { length self.now.fleeting ≤ position }
         ensures { get_elem? self.now.fleeting position ≡ Some result.now }

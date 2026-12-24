@@ -1,15 +1,16 @@
-use keyed::HashMap;
+use keyed::{HashMap, HashSet, Keyed};
 use std::rc::Rc;
 use u256::U256;
 
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::branch::{guess, observe, Guess};
+use crate::errand::{Aside, Errand};
 use crate::gas::{
     CALL_VALUE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_RESET, SSTORE_SENTRY,
     SSTORE_SET, WARM_ACCESS, call_cap, call_gas, copy_cost, create_cost, exp_cost, keccak_cost, log_cost,
     sstore_cost, word_count,
 };
-use crate::host::{copy_padded, copy_padded_within, CallKind, Frame, CALL_DEPTH_LIMIT, STACK_LIMIT};
+use crate::host::{copy_padded, copy_padded_within, CallKind, Frame, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use step::code::{push_small, push_wide};
 use step::memory::{calldata_word, memory_region, memory_word};
 use crate::journal::{Checkpoint, Journal, Past, SstoreState, Undone};
@@ -32,7 +33,13 @@ const PRECOMPILE_CEILING: u64 = 6000;
 const START_CEILING: usize = 256 << 10;
 const REPEAT_LIMIT: u32 = 64;
 const UNKNOWN_RETURN: usize = 32;
+const UNKNOWN_CODE: U256 = U256([64, 0, 0, 0]);
 const STACK_MASK: usize = 1023;
+const SURVEY_WORK: u32 = 20_000;
+const SURVEY_ERRANDS: usize = 32;
+const ERRAND_INPUT: usize = 64 << 10;
+const TRIES: u32 = 8;
+const SURVEY_REST: u8 = 5;
 
 type Place = (Address, [u64; 4]);
 
@@ -94,6 +101,7 @@ struct Level {
     predicted: bool,
     loose: bool,
     repeats: HashMap<usize, u32>,
+    serial: u32,
 }
 
 struct Returned {
@@ -117,6 +125,8 @@ pub struct Ghost {
     returned: Returned,
     levels: Vec<Level>,
     world: World,
+    sent: HashSet<u64>,
+    marks_of: Keyed,
 }
 
 pub struct Backdrop<'a> {
@@ -150,13 +160,79 @@ struct Scene<'a, D> {
     world: &'a mut World,
     work: u32,
     due: u32,
+    most: u32,
+    surveying: bool,
+    hunches: &'a mut Hunches,
+}
+
+#[derive(Default)]
+struct Hunches {
+    trail: Vec<Hunch>,
+    flipped: Vec<Hunch>,
+    opened: u32,
+    wary: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Hunch {
+    code: u64,
+    pc: usize,
+    usual: bool,
+    level: u32,
+}
+
+impl Hunches {
+    fn begin(&mut self, wary: bool) {
+        self.trail.clear();
+        self.opened = 0;
+        self.wary = wary;
+        if !wary {
+            self.flipped.clear();
+        }
+    }
+
+    fn open(&mut self) -> u32 {
+        self.opened += 1;
+        self.opened
+    }
+
+    fn settle(&mut self, level: u32, code: u64, pc: usize, usual: bool) -> bool {
+        if self.flipped.iter().any(|hunch| hunch.code == code && hunch.pc == pc) {
+            return !usual;
+        }
+        self.trail.push(Hunch { code, pc, usual, level });
+        usual
+    }
+
+    fn regret(&mut self, level: u32) -> bool {
+        let last = self.trail.iter().rev().find(|hunch| hunch.level == level);
+        if let (true, Some(last)) = (self.wary, last) {
+            self.flipped.push(*last);
+            return true;
+        }
+        false
+    }
+
+    fn learn(&mut self) {
+        for hunch in self.flipped.drain(..) {
+            observe(hunch.code, hunch.pc, !hunch.usual);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Survey {
+    Cut,
+    Ended,
+    Failed,
+    Regretted,
 }
 
 struct Dial {
     kind: CallKind,
     gas_limit: u64,
     target: Address,
-    code: Rc<Bytecode>,
+    code: Option<Rc<Bytecode>>,
     value: U256,
     value_unknown: bool,
     input_offset: usize,
@@ -224,6 +300,14 @@ impl Returned {
         self.shade.set(0, size, true);
         self.loose = true;
     }
+
+    fn expect(&mut self, len: usize) {
+        self.blur(len);
+        self.loose = false;
+        if self.bytes.len() >= UNKNOWN_RETURN {
+            self.bytes[UNKNOWN_RETURN - 1] = 1;
+        }
+    }
 }
 
 impl Ghost {
@@ -241,6 +325,14 @@ impl Ghost {
                 transient: HashMap::default(),
                 trace: Vec::new(),
             },
+            sent: HashSet::default(),
+            marks_of: Keyed::default(),
+        }
+    }
+
+    pub(crate) fn renew(&mut self) {
+        if !self.sent.is_empty() {
+            self.sent.clear();
         }
     }
 
@@ -304,6 +396,7 @@ fn level_of(frame: &Frame) -> Level {
         predicted: false,
         loose: false,
         repeats: HashMap::default(),
+        serial: u32::MAX - frame.depth as u32,
     }
 }
 
@@ -351,13 +444,13 @@ impl<'a, D: Database> Scene<'a, D> {
     }
 
     fn halt(&mut self) {
-        self.work = WORK_LIMIT;
+        self.work = self.most;
         self.due = 0;
     }
 
     fn done(&mut self) -> bool {
         self.due = self.work + POLL_WORK;
-        self.work >= WORK_LIMIT || self.db.landed()
+        self.work >= self.most || (!self.surveying && self.db.landed())
     }
 
     fn sight(&mut self, address: &Address) -> Figure {
@@ -998,7 +1091,8 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                     found = scene.code(&address);
                 }
                 let unsure = marks[at(sp, 2)] | marks[at(sp, 4)];
-                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 2)], stack[at(sp, 4)], unsure);
+                let wanted = if marks[at(sp, 4)] && stack[at(sp, 4)].lt(UNKNOWN_CODE) { UNKNOWN_CODE } else { stack[at(sp, 4)] };
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 2)], wanted, unsure);
                 charge!(level, gas, copy_cost(len as u64));
                 labour!(scene, len / 64);
                 match found {
@@ -1129,7 +1223,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                         let here = pc.wrapping_sub(1);
                         let identity = code_handle.identity();
                         if marks[at(sp, 2)] {
-                            taken = foretell(level, vision, identity, here, code, code_handle.len(), destination);
+                            taken = foretell(level, vision, scene.hunches, identity, here, code, code_handle.len(), destination);
                         } else if !level.predicted {
                             observe(identity, here, taken);
                         }
@@ -1328,7 +1422,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 charge!(level, gas, cost);
                 match code_found {
-                    None => {
+                    None if !scene.surveying || target_unknown || rules.natives.contains(&target) => {
                         vision.skips += 1;
                         level.loose = true;
                         returned.blur(return_len);
@@ -1337,7 +1431,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                         push!(stack, marks, sp, U256::ONE, true);
                         enter_at!(level, gas, sp, pc, blocks);
                     }
-                    Some(found) => {
+                    found => {
                         let requested_gas = if requested_unknown { u64::MAX } else { requested.as_u64_saturating() };
                         let (debit, gas_limit) = call_gas(gas, requested_gas, !value.is_zero() && !value_unknown);
                         gas -= debit;
@@ -1410,6 +1504,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
 fn foretell(
     level: &mut Level,
     vision: &mut Vision,
+    hunches: &mut Hunches,
     identity: u64,
     here: usize,
     code: &[u8],
@@ -1428,7 +1523,7 @@ fn foretell(
         Guess::Learned(taken) => taken,
         Guess::Unseen => false,
     };
-    if seen > REPEAT_LIMIT { !usual } else { usual }
+    hunches.settle(level.serial, identity, here, if seen > REPEAT_LIMIT { !usual } else { usual })
 }
 
 fn expected_precompile(target: &Address, input: &[u8]) -> (u64, usize) {
@@ -1485,11 +1580,14 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
             self.precompile(level, &dial, floor);
             return None;
         }
-        if dial.code.is_empty() {
-            level.gas += dial.gas_limit;
-            self.ghost.push(level, U256::ONE, false);
-            return None;
-        }
+        let code = match dial.code {
+            Some(code) if !code.is_empty() => code,
+            _ => {
+                level.gas += dial.gas_limit;
+                self.ghost.push(level, U256::ONE, false);
+                return None;
+            }
+        };
         let (address, caller, value, value_unknown) = match dial.kind {
             CallKind::Call => (dial.target, level.address, dial.value, dial.value_unknown),
             CallKind::StaticCall => (dial.target, level.address, U256::ZERO, false),
@@ -1497,7 +1595,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
             CallKind::DelegateCall => (level.address, level.caller, level.value, level.value_unknown),
         };
         Some(Level {
-            code: dial.code,
+            code,
             pc: 0,
             gas: dial.gas_limit,
             sp: 0,
@@ -1519,6 +1617,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
             predicted: false,
             loose: false,
             repeats: HashMap::default(),
+            serial: self.scene.hunches.open(),
         })
     }
 
@@ -1629,6 +1728,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
             predicted: false,
             loose: false,
             repeats: HashMap::default(),
+            serial: self.scene.hunches.open(),
         })
     }
 
@@ -1773,12 +1873,17 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
         Some(level_of(frame))
     }
 
-    fn fly(&mut self, start: Level, vision: &mut Vision) {
+    fn regrets(&mut self, level: &Level, ended: &Turn) -> bool {
+        let failed = !matches!(ended, Turn::Stop | Turn::Return { .. });
+        failed && self.scene.work < self.scene.most / 2 && self.scene.hunches.regret(level.serial)
+    }
+
+    fn fly(&mut self, start: Level, vision: &mut Vision) -> bool {
         let mut remaining = self.parents.len();
         let mut level = start;
         loop {
             match self.advance(&mut level, vision) {
-                Turn::Stopped => return,
+                Turn::Stopped => return false,
                 Turn::Call(dial) => match self.begin_call(&mut level, dial) {
                     Some(child) => {
                         let parent = std::mem::replace(&mut level, child);
@@ -1794,10 +1899,13 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
                     None => {}
                 },
                 ended => {
+                    if self.regrets(&level, &ended) {
+                        return true;
+                    }
                     let above = self.above(&mut remaining);
                     let landing = self.finish(&mut level, ended, above.is_none());
-                    if self.scene.work >= WORK_LIMIT {
-                        return;
+                    if self.scene.work >= self.scene.most {
+                        return false;
                     }
                     match above {
                         Some(mut parent) => {
@@ -1815,13 +1923,187 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
                                 gas_left: landing.gas,
                                 output,
                             });
-                            return;
+                            return false;
                         }
                     }
                 }
             }
         }
     }
+
+    fn note(&mut self, level: &mut Level, dial: Dial, vision: &mut Vision, errands: &mut Vec<Errand>, own: bool) {
+        let ghost = &mut *self.ghost;
+        let selector = dial.input_len % 32;
+        if dial.input_len > ERRAND_INPUT || ghost.shade.covers(dial.input_offset, selector) {
+            vision.skips += 1;
+        } else {
+            let mut errand = Errand {
+                kind: dial.kind,
+                address: level.address,
+                caller: level.caller,
+                value: level.value,
+                is_static: level.is_static,
+                target: dial.target,
+                amount: if dial.value_unknown { U256::ZERO } else { dial.value },
+                gas_limit: dial.gas_limit,
+                input: ghost.memory[dial.input_offset..dial.input_offset + dial.input_len].to_vec(),
+            };
+            let mut vague = dial.value_unknown || level.value_unknown;
+            let mut known = errand.input.clone();
+            if ghost.shade.covers(dial.input_offset, dial.input_len) {
+                vague = true;
+                for at in (selector..dial.input_len).step_by(32) {
+                    if ghost.shade.covers(dial.input_offset + at, 32) {
+                        let word = &mut errand.input[at..at + 32];
+                        if word.iter().all(|byte| *byte == 0) {
+                            word[31] = 1;
+                        }
+                        known[at..at + 32].fill(0);
+                    }
+                }
+            }
+            vision.skips += vague as u32;
+            if ghost.sent.insert(errand.mark(&known, &ghost.marks_of)) && !own {
+                errands.push(errand);
+            }
+        }
+        level.gas += dial.gas_limit;
+        ghost.returned.expect(dial.return_len);
+        ghost.hand_over(dial.return_offset, dial.return_len);
+        ghost.push(level, U256::ONE, false);
+    }
+
+    fn survey(&mut self, start: Level, vision: &mut Vision, errands: &mut Vec<Errand>, calling: bool) -> Survey {
+        let mut level = start;
+        let mut own = calling;
+        loop {
+            match self.advance(&mut level, vision) {
+                Turn::Stopped => return Survey::Cut,
+                Turn::Call(dial) => {
+                    let codeless = matches!(&dial.code, Some(code) if code.is_empty());
+                    if codeless || self.rules.precompiles.contains(&dial.target) {
+                        let _ = self.begin_call(&mut level, dial);
+                    } else if errands.len() == SURVEY_ERRANDS {
+                        return Survey::Cut;
+                    } else {
+                        self.note(&mut level, dial, vision, errands, std::mem::take(&mut own));
+                    }
+                }
+                Turn::Create(sprout) => {
+                    level.gas += sprout.gas_limit;
+                    self.ghost.returned.clear();
+                    self.ghost.push(&mut level, U256::ONE, true);
+                }
+                ended if self.regrets(&level, &ended) => return Survey::Regretted,
+                Turn::Stop | Turn::Return { .. } => return Survey::Ended,
+                _ => return Survey::Failed,
+            }
+        }
+    }
+}
+
+fn unmapped() -> World {
+    World { cells: HashMap::default(), figures: HashMap::default(), transient: HashMap::default(), trace: Vec::new() }
+}
+
+fn send_scouts<D: Database, P: PrecompileSet, N: NativeSet>(
+    stall: &Stall,
+    journal: &mut Journal<D>,
+    rules: &Rules<P, N>,
+    backdrop: &mut Backdrop,
+) {
+    let mut work: u32 = 0;
+    let mut depth: usize = 0;
+    while depth <= backdrop.parents.len() && work < SURVEY_WORK {
+        let own = depth == backdrop.parents.len();
+        let frame = if own { stall.frame } else { &backdrop.parents[depth] };
+        let child = match backdrop.parents.get(depth + 1) {
+            Some(child) => child,
+            None => stall.frame,
+        };
+        depth += 1;
+        let gas = if own { stall.gas } else { frame.gas };
+        let last = frame.surveyed.get();
+        if last.closed || last.gas == gas || (!own && child.is_create) {
+            continue;
+        }
+        if last.rest > 0 {
+            frame.surveyed.set(Surveyed { gas, rest: last.rest - 1, ..last });
+            continue;
+        }
+        let mut errands: Vec<Errand> = Vec::new();
+        let mut hunches = Hunches::default();
+        let closed;
+        let mut tries: u32 = 0;
+        loop {
+            hunches.begin(tries < TRIES);
+            let level = set_level(stall, backdrop, depth - 1);
+            let ghost = &mut *backdrop.ghost;
+            let mut world = std::mem::replace(&mut ghost.world, unmapped());
+            let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
+            let (db, past) = journal.past();
+            let mut flight = Flight {
+                ghost,
+                scene: Scene { db, past, world: &mut world, work, due: 0, most: SURVEY_WORK, surveying: true, hunches: &mut hunches },
+                rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
+                parents: &[],
+                below: &[],
+            };
+            let calling = own && matches!(frame.code.bytes().get(stall.pc), Some(0xf1 | 0xf2 | 0xf4 | 0xfa));
+            let survey = flight.survey(level, &mut vision, &mut errands, calling);
+            work = flight.scene.work;
+            backdrop.ghost.world = world;
+            if survey == Survey::Regretted {
+                tries += 1;
+                continue;
+            }
+            hunches.learn();
+            closed = vision.skips == 0 && (survey == Survey::Ended || (survey == Survey::Failed && vision.guesses == 0));
+            break;
+        }
+        let vain = if errands.is_empty() { SURVEY_REST.min(last.vain + 1) } else { 0 };
+        frame.surveyed.set(Surveyed { gas, vain, rest: (1 << vain) - 1, closed });
+        if !errands.is_empty() {
+            let since = if own { None } else { Some(child.checkpoint) };
+            let (db, past) = journal.past();
+            let aside = Aside::of(&past, since, rules.env);
+            db.dispatch(errands, aside);
+        }
+    }
+}
+
+fn set_level(stall: &Stall, backdrop: &mut Backdrop, depth: usize) -> Level {
+    let ghost = &mut *backdrop.ghost;
+    ghost.memory.clear();
+    ghost.shade.clear();
+    ghost.returned.clear();
+    ghost.levels.clear();
+    ghost.world.clear();
+    if depth == backdrop.parents.len() {
+        let mut level = level_of(stall.frame);
+        ghost.memory.extend_from_slice(stall.memory);
+        ghost.returned.bytes.extend_from_slice(stall.return_data);
+        level.pc = stall.pc;
+        level.sp = stall.sp;
+        level.gas = stall.gas;
+        level.entered = true;
+        ghost.adopt_stack(level.stack_base, &stall.stack[0..stall.sp]);
+        return level;
+    }
+    let frame = &backdrop.parents[depth];
+    let child = match backdrop.parents.get(depth + 1) {
+        Some(child) => child,
+        None => stall.frame,
+    };
+    let mut level = level_of(frame);
+    ghost.memory.extend_from_slice(&stall.memory[0..child.memory_base]);
+    ghost.adopt_stack(level.stack_base, &backdrop.below[frame.stack_base..frame.stack_base + frame.sp]);
+    ghost.returned.expect(child.return_len);
+    ghost.hand_over(child.return_offset, child.return_len);
+    ghost.push(&mut level, U256::ONE, false);
+    let deeper: u64 = backdrop.parents[depth + 1..].iter().map(|frame| frame.gas).sum();
+    level.gas = level.gas.saturating_add(deeper).saturating_add(stall.gas);
+    level
 }
 
 #[cold]
@@ -1836,33 +2118,40 @@ pub fn run_ahead<D: Database, P: PrecompileSet, N: NativeSet>(
     if stall.memory.len() > START_CEILING {
         return;
     }
-    let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
-    let (db, past) = journal.past();
-    let ghost = &mut *backdrop.ghost;
-    ghost.memory.clear();
-    ghost.memory.extend_from_slice(stall.memory);
-    ghost.shade.clear();
-    ghost.returned.clear();
-    ghost.returned.bytes.extend_from_slice(stall.return_data);
-    ghost.levels.clear();
-    ghost.world.clear();
-    let mut level = level_of(stall.frame);
-    level.pc = stall.pc;
-    level.sp = stall.sp;
-    level.gas = stall.gas;
-    level.entered = true;
-    ghost.adopt_stack(level.stack_base, &stall.stack[0..stall.sp]);
-    let mut world =
-        std::mem::replace(&mut ghost.world, World { cells: HashMap::default(), figures: HashMap::default(), transient: HashMap::default(), trace: Vec::new() });
-    let mut flight = Flight {
-        ghost,
-        scene: Scene { db, past, world: &mut world, work: 0, due: POLL_WORK },
-        rules,
-        parents: backdrop.parents,
-        below: backdrop.below,
-    };
-    flight.fly(level, &mut vision);
-    vision.work = flight.scene.work;
-    flight.scene.db.foreseen(&vision);
-    backdrop.ghost.world = world;
+    if journal.db.scouts() {
+        send_scouts(&stall, journal, &rules, backdrop);
+        if journal.db.landed() {
+            return;
+        }
+    }
+    let mut hunches = Hunches::default();
+    let mut work: u32 = 0;
+    let mut tries: u32 = 0;
+    loop {
+        hunches.begin(tries < TRIES);
+        let level = set_level(&stall, backdrop, backdrop.parents.len());
+        let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
+        let (db, past) = journal.past();
+        let ghost = &mut *backdrop.ghost;
+        let mut world = std::mem::replace(&mut ghost.world, unmapped());
+        let mut flight = Flight {
+            ghost,
+            scene: Scene { db, past, world: &mut world, work, due: work + POLL_WORK, most: WORK_LIMIT, surveying: false, hunches: &mut hunches },
+            rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
+            parents: backdrop.parents,
+            below: backdrop.below,
+        };
+        let regretted = flight.fly(level, &mut vision);
+        work = flight.scene.work;
+        vision.work = work;
+        if !regretted {
+            flight.scene.db.foreseen(&vision);
+        }
+        backdrop.ghost.world = world;
+        if !regretted {
+            hunches.learn();
+            return;
+        }
+        tries += 1;
+    }
 }

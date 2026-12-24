@@ -54,7 +54,7 @@ use u256::U256;
 
 use guide::{Guide, Shelf, Stop, View};
 
-fn hints_writes(every: u64, head: u64) -> bool {
+fn on_turn(every: u64, head: u64) -> bool {
     every == 1 || every > 1 && (head / every) % 2 == 0
 }
 
@@ -442,6 +442,8 @@ struct CoilRun {
     sieve_nanos: u64,
     sieve_toggle_s: u64,
     root_hints: u64,
+    scouts: u64,
+    block_scouts: sched::ScoutStats,
     root_reads: u64,
     parallel_toggle_s: u64,
     patience: u32,
@@ -846,6 +848,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         sieve_nanos: 0,
         sieve_toggle_s: 0,
         root_hints: 1,
+        scouts: 1,
+        block_scouts: sched::ScoutStats::NONE,
         root_reads: 0,
         parallel_toggle_s: 0,
         patience: 0,
@@ -2085,14 +2089,14 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
     let io_lag = lag as f64 * nanos / ticks / 1e6;
     let delays = run_delays();
     let faults = (major_faults("/proc/thread-self/stat"), major_faults("/proc/self/stat"));
-    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\tafter\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}\theeds\t{}\troot_reads\t{}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[6]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, run.block_work[4], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting(), hints_writes(run.root_hints, number.saturating_sub(1)) as u8, run.root_reads);
+    let line = format!("H\t{}\texec\t{:.2}\troot\t{:.2}\tcommit\t{:.2}\tpersist\t{:.2}\tafter\t{:.2}\texec_stall\t{:.2}\troot_stall\t{:.2}\tmisses\t{}\texecs\t{}\taborts\t{}\tzero_misses\t{}\ttxs\t{}\tfetches\t{}\tck\t{}\tcpu\t{:.2}\tlongest\t{:.2}\tparked\t{:.2}\trounds\t{}\tio_max\t{:.2}\tio_lag\t{:.2}\trq_main\t{:.2}\trq_all\t{:.2}\tsl\t{}\twk\t{}\tra\t{}\tra_runs\t{}\tra_posted\t{}\tra_used\t{}\tra_cold\t{}\tra_cold_used\t{}\tra_work\t{}\tpt\t{}\tlwait\t{:.2}\tlstops\t{}\tpre\t{:.2}\tspec\t{:.2}\tkeep\t{:.2}\tseal\t{:.2}\tcwait\t{:.2}\tcstart\t{:.2}\tscr\t{}\tearly\t{}\tflt_main\t{}\tflt_all\t{}\tcrec\t{:.2}\tcapply\t{:.2}\trelaid\t{}\theeds\t{}\troot_reads\t{}\tscouts\t{}\terrands\t{}\tscouted\t{}\tscout_ms\t{:.2}", number, ms(run.phase[0]), ms(run.phase[1]), ms(run.phase[2]), ms(run.phase[3]), ms(run.phase[6]), ms(run.phase[4]), ms(run.phase[5]), run.block_work[0], run.block_work[1], run.block_work[2], run.block_work[3], transactions, run.block_work[4], run.block_ck, ms(run.block_time[0]), ms(run.block_time[1]), ms(run.block_time[2]), run.block_rounds, io_max, io_lag, ms(delays.0.saturating_sub(run.run_delays.0)), ms(delays.1.saturating_sub(run.run_delays.1)), run.slice_on as u8, run.parallel, run.runahead_on as u8, run.block_ahead.runs, run.block_ahead.posted, run.block_ahead.used, run.block_ahead.cold_posted, run.block_ahead.cold_used, run.block_ahead.work, if run.patience_on && !run.runahead_on { run.patience } else { 0 }, ms(run.block_time[3]), run.block_time[4], ms(run.par_phases[0]), ms(run.par_phases[1]), ms(run.par_phases[2]), ms(run.par_phases[3]), ms(run.commit_split[0]), ms(run.commit_split[1]), scrub_on(run, number.saturating_sub(1)) as u8, run.block_settled, faults.0.saturating_sub(run.faults.0), faults.1.saturating_sub(run.faults.1), ms(run.commit_split[2]), ms(run.commit_split[3]), run.relaid.waiting(), on_turn(run.root_hints, number.saturating_sub(1)) as u8, run.root_reads, on_turn(run.scouts, number.saturating_sub(1)) as u8, run.block_scouts.posted, run.block_scouts.run, ms(run.block_scouts.nanos));
     run.faults = faults;
     run.run_delays = delays;
     line
 }
 
 fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>, follow::CoilSource<'a>) -> (R, follow::CoilSource<'a>)) -> Result<R, Stop> {
-    let heeds_writes = hints_writes(run.root_hints, run.store.head().number);
+    let heeds_writes = on_turn(run.root_hints, run.store.head().number);
     let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
     if let Some(beside) = &run.beside {
         source = source.with_beside(beside.clone());
@@ -2134,6 +2138,7 @@ fn report_parallel(run: &mut CoilRun, stats: sched::Report, first: u64, blocks: 
     run.block_settled = stats.settled;
     run.block_time = [stats.exec_nanos, stats.longest_nanos, run.parked.stats().park_nanos - parked_before, stats.longest_wait_nanos, stats.longest_stops as u64];
     run.block_ahead = run.parked.ahead_stats().since(&ahead_before);
+    run.block_scouts = stats.scouts;
     run.block_work[1] = stats.executions as u64;
     run.block_work[2] = stats.aborts as u64;
     run.block_work[5] = stats.led as u64;
@@ -2184,6 +2189,8 @@ fn begin_execution(run: &mut CoilRun, header: &ExecHeader) {
         run.runahead_on = !run.runahead_alternate || header.number % 2 == 0;
         run.parked.set_ahead(run.runahead_on);
     }
+    run.parked.set_scouts(on_turn(run.scouts, header.number.saturating_sub(1)));
+    run.block_scouts = sched::ScoutStats::NONE;
     if run.slice_nanos > 0 {
         let on = !run.slice_alternate || (header.number / 2) % 2 == 0;
         if on != run.slice_on {
@@ -3158,6 +3165,7 @@ fn main() {
     let mut memo_mb: usize = 768;
     let mut root_lanes: usize = 8;
     let mut root_hints: u64 = 1;
+    let mut scouts: u64 = 1;
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
@@ -3284,6 +3292,7 @@ fn main() {
             "--root-memo-mb" => memo_mb = value().parse().expect("root memo mb"),
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
             "--root-hints" => root_hints = value().parse().expect("root hints"),
+            "--scouts" => scouts = value().parse().expect("scouts"),
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
@@ -3581,6 +3590,7 @@ fn main() {
             }
         }
         run.root_hints = root_hints;
+        run.scouts = scouts;
         run.window_slots = stride_slots.max(1);
         run.prewarm = prewarm;
         run.prewarm_rounds = prewarm_rounds;

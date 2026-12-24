@@ -3,9 +3,11 @@ use std::rc::Rc;
 use evm::AccountInfo;
 use chainspec::Fork;
 use evm::Address;
+use evm::Aside;
 use evm::BlockEnv;
 use evm::Bytecode;
 use evm::Database;
+use evm::Errand;
 use evm::Journal;
 use evm::Machine;
 use evm::NativeSet;
@@ -495,6 +497,22 @@ pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrit
         }
         index += 1;
     }
+}
+
+pub fn scout<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    context: &BlockContext,
+    natives: &N,
+    db: D,
+    aside: &Aside,
+    errand: &Errand,
+) -> D {
+    let mut journal = Journal::new(db);
+    for (address, key, value) in aside.transient.iter() {
+        journal.tstore(address, U256(*key), *value);
+    }
+    let _ = machine.scout(&mut journal, &aside.env, &context.precompiles, natives, errand);
+    journal.into_db()
 }
 
 pub fn speculate<D: Database, N: NativeSet>(

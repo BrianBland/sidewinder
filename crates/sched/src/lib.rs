@@ -8,6 +8,7 @@ mod ledger;
 mod memory;
 mod park;
 mod scheduler;
+mod scouts;
 mod shared;
 mod solo;
 mod state;
@@ -33,6 +34,7 @@ pub use park::{root_touches, AheadStats, Fetch, Lens, ParkStats, Parked, Server,
 pub use memory::{AccountShard, Location, SlotShard, SlotView};
 pub use view::{compose, AccountView};
 pub use scheduler::{Scheduler, Status, Task};
+pub use scouts::{Mission, ScoutStats};
 pub use shared::{Check, Conflict, Memory, View};
 pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};

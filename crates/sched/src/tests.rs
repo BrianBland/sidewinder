@@ -1960,8 +1960,20 @@ impl<'a> Source for JitterSource<'a> {
 
 #[test]
 fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_and_state() {
+    assert_eq!(run_ahead_on_mainnet_blocks(false), crate::ScoutStats::NONE);
+}
+
+#[test]
+fn scouts_leave_mainnet_blocks_at_node_receipts_and_state() {
+    let scouts = run_ahead_on_mainnet_blocks(true);
+    assert!(scouts.run > 0 && scouts.run <= scouts.posted, "{scouts:?}");
+}
+
+fn run_ahead_on_mainnet_blocks(scouts: bool) -> crate::ScoutStats {
+    let mut sent = crate::ScoutStats::NONE;
     let parked = Parked::new();
     parked.set_ahead(true);
+    parked.set_scouts(scouts);
     let mut seed: u64 = 1;
     while seed <= 3 {
         for vector in BLOCKS.iter() {
@@ -1987,6 +1999,8 @@ fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_
                 assert_eq!(report.fallbacks, 0);
                 assert_eq!(report.tainted, 0);
                 assert_eq!(report.rounds, 0);
+                sent.posted += report.scouts.posted;
+                sent.run += report.scouts.run;
             }
         }
         seed += 1;
@@ -1994,6 +2008,7 @@ fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_
     let ahead = parked.ahead_stats();
     assert!(ahead.runs > 100 && ahead.used > 100, "{ahead:?}");
     assert!(ahead.used <= ahead.posted && ahead.cold_used <= ahead.cold_posted, "{ahead:?}");
+    sent
 }
 
 struct PartialLens {
@@ -2551,6 +2566,69 @@ fn play_ahead(stage: &Stage, parked: &Parked, source: &RefCell<JitterSource<'_>>
         }
         Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
     }
+}
+
+fn calls_each(target: &Address, words: std::ops::Range<u8>) -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    for word in words {
+        code.extend_from_slice(&[0x60, word, 0x5f, 0x52, 0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73]);
+        code.extend_from_slice(target);
+        code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    }
+    code.push(0x00);
+    code
+}
+
+fn play_scouted<S: Source>(stage: &Stage, source: S, scouts: bool) -> (S, crate::Report) {
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
+    let lanes = SharedNatives { natives: &NoNatives };
+    let parked = Parked::new();
+    parked.set_ahead(true);
+    parked.set_scouts(scouts);
+    let source = RefCell::new(source);
+    let (output, report) = match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &NoNatives, &lanes, &input, 8, 0) {
+        Ok(done) => done,
+        Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    assert_eq!(output.receipts_root, serial_output(stage).receipts_root);
+    assert_eq!((report.fallbacks, report.tainted, report.rounds), (0, 0, 0));
+    (source.into_inner(), report)
+}
+
+#[test]
+fn idle_workers_run_the_calls_still_to_come_and_the_transaction_waits_for_fewer_reads() {
+    let (batch, chain, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
+    let links = (0..8u64).flat_map(|call| (0..6u64).map(move |link| (call + 20 * link, call + 20 * (link + 1)))).collect();
+    let code = vec![0x5f, 0x35, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x50, 0x00];
+    let stage = stage(&[(batch, calls_each(&chain, 0..8), Vec::new()), (chain, code, links), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
+    let slow = || SlowSource { inner: LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 } };
+    let (_, alone) = play_scouted(&stage, slow(), false);
+    assert_eq!(alone.scouts, crate::ScoutStats::NONE);
+    assert!(alone.longest_stops >= 16, "{}", alone.longest_stops);
+    let helped = (0..20).any(|_| {
+        let (_, report) = play_scouted(&stage, slow(), true);
+        assert!(report.scouts.posted <= 7);
+        report.scouts.run >= 5 && report.longest_stops <= alone.longest_stops * 2 / 3
+    });
+    assert!(helped);
+}
+
+#[test]
+fn a_scout_waiting_for_a_read_that_never_lands_is_called_back_when_its_transaction_ends() {
+    let (batch, gate, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
+    let code = vec![0x5f, 0x35, 0x60, 0x10, 0x57, 0x60, 0x01, 0x54, 0x54, 0x54, 0x50, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60, 0x1a, 0x57, 0x60, 0x63, 0x54, 0x50, 0x5b, 0x00];
+    let stage = stage(&[(batch, calls_each(&gate, 0..2), Vec::new()), (gate, code, vec![(1, 2), (2, 3), (3, 4)]), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
+    let lost = slot_key(&gate, &U256::from_u64(99));
+    let called_back = (0..40u64).any(|seed| {
+        let mut source = JitterSource::new(&stage.state, 7 + seed * 31);
+        source.stuck.insert(lost.clone());
+        let began = std::time::Instant::now();
+        let (source, report) = play_scouted(&stage, source, true);
+        report.scouts.run > 0 && source.asked.contains(&lost) && began.elapsed().as_millis() < 500
+    });
+    assert!(called_back);
 }
 
 #[test]

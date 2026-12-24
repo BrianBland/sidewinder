@@ -896,6 +896,7 @@ fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: B
 impl<'r> Engine<'r> {
     pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, storage: Storage, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
         run.parked.set_ahead(run.runahead);
+        run.parked.set_scouts(run.scouts > 0);
         let base = (head_hash, head.clone());
         let mut history = crate::history::History::new(storage.history_blocks.max(1), storage.history_bytes);
         if let Some(archive) = &storage.archive {

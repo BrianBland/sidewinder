@@ -2,11 +2,12 @@ use std::rc::Rc;
 use u256::U256;
 
 use crate::gas::CODE_DEPOSIT_BYTE;
-use crate::host::{CallKind, CallRequest, CreateRequest, Frame, Step, CALL_DEPTH_LIMIT, STACK_LIMIT};
+use crate::host::{CallKind, CallRequest, CreateRequest, Frame, Step, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use crate::interpreter::run;
 use crate::journal::{Checkpoint, Journal};
 use crate::opcode::{build_table, OpInfo};
 use crate::precompile::{NativeCall, NativeSet, PrecompileResult, PrecompileSet, PrecompileStatus};
+use crate::errand::Errand;
 use crate::runahead::{Backdrop, Ghost};
 use crate::types::{address_to_word, Address, Bytecode, Database, Env, ExitStatus, HaltReason, Spec, B256};
 
@@ -175,6 +176,10 @@ fn digest_to_address(digest: &B256) -> Address {
 
 fn soft_failure(gas_limit: u64, reason: HaltReason) -> Begin {
     Begin::Finished(Outcome { status: ExitStatus::Halt(reason), gas_left: gas_limit, refund: 0, created: None })
+}
+
+fn dropped() -> Outcome {
+    Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, refund: 0, created: None }
 }
 
 fn parent_of(frame: &Frame) -> Parent {
@@ -365,6 +370,7 @@ impl Machine {
         frame.checkpoint = checkpoint;
         frame.return_offset = request.return_offset;
         frame.return_len = request.return_len;
+        frame.surveyed.set(Surveyed::NEVER);
         Begin::Started
     }
 
@@ -427,6 +433,7 @@ impl Machine {
         frame.checkpoint = checkpoint;
         frame.return_offset = 0;
         frame.return_len = 0;
+        frame.surveyed.set(Surveyed::NEVER);
         Begin::Started
     }
 
@@ -571,10 +578,7 @@ impl Machine {
         natives: &N,
         message: &Message,
     ) -> FrameResult {
-        self.memory.clear();
-        self.return_data.clear();
-        self.open = 0;
-        self.memory.extend_from_slice(message.input);
+        self.clear(message.input);
         let (caller_account, _) = journal.warm_address(&message.caller);
         if self.spec.eip3651_warm_coinbase {
             let _ = journal.warm_address(&env.block.coinbase);
@@ -626,9 +630,66 @@ impl Machine {
                 self.begin_create(journal, &parent, &request)
             }
         };
-        if let Begin::Finished(outcome) = begin {
-            return self.result(journal, outcome);
+        let outcome = match begin {
+            Begin::Finished(outcome) => outcome,
+            Begin::Started => self.drive(journal, env, precompiles, natives),
+        };
+        self.result(journal, outcome)
+    }
+
+    pub fn scout<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        errand: &Errand,
+    ) -> ExitStatus {
+        self.clear(errand.input.as_slice());
+        let account = journal.load_account(&errand.address);
+        let parent = Parent {
+            address: errand.address,
+            account,
+            caller: errand.caller,
+            value: errand.value,
+            is_static: errand.is_static,
+            child_depth: 0,
+            child_stack_base: 1,
+        };
+        let target = journal.load_account(&errand.target);
+        let delegate = if self.spec.eip7702_delegation { journal.code(target).delegation_target() } else { None };
+        let request = CallRequest {
+            kind: errand.kind,
+            gas_limit: errand.gas_limit,
+            target: errand.target,
+            code_address: delegate.unwrap_or(errand.target),
+            value: errand.amount,
+            input_offset: 0,
+            input_len: errand.input.len(),
+            return_offset: 0,
+            return_len: 0,
+        };
+        match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
+            Begin::Finished(outcome) => outcome.status,
+            Begin::Started => self.drive(journal, env, precompiles, natives).status,
         }
+    }
+
+    fn clear(&mut self, input: &[u8]) {
+        self.memory.clear();
+        self.return_data.clear();
+        self.open = 0;
+        self.ghost.renew();
+        self.memory.extend_from_slice(input);
+    }
+
+    fn drive<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+    ) -> Outcome {
         let mut learning = false;
         loop {
             let at = self.open - 1;
@@ -675,6 +736,9 @@ impl Machine {
                 None => Step::Halt(HaltReason::StackOverflow),
             };
             learning = backdrop.stalled;
+            if journal.db.quits() {
+                return dropped();
+            }
             match &step {
                 Step::Resume => {}
                 Step::Call(request) => {
@@ -692,7 +756,7 @@ impl Machine {
                 finished => {
                     let outcome = self.finish(journal, at, finished);
                     if at == 0 {
-                        return self.result(journal, outcome);
+                        return outcome;
                     }
                     let child = &self.frames[at];
                     let (was_create, return_offset, return_len) = (child.is_create, child.return_offset, child.return_len);

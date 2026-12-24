@@ -700,8 +700,8 @@ def parallel_summary(workers, measurements):
                      sums["aborts"] / scheduled, sums["suspensions"] / scheduled, sums["retries"] / scheduled,
                      sums["tainted"] / scheduled, sums["fallbacks"] / scheduled))
     if "ahead" in measurements[0]:
-        ahead = [sum(row["ahead"][at] for row in measurements) for at in range(4)]
-        lines.append("  runahead: copies %d, guesses %d, reads posted %d, posted reads used %d" % tuple(ahead))
+        ahead = [sum(row["ahead"][at] for row in measurements) for at in range(5)]
+        lines.append("  runahead: copies %d, guesses %d, reads posted %d, posted reads used %d, calls run by scouts %d" % tuple(ahead))
     places = {}
     classes = {}
     for row in measurements:

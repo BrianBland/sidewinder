@@ -527,10 +527,11 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut conflicts: Vec<sched::Conflict> = Vec::new();
     let served = std::env::var("SW_REPLAY_SERVED").map(|value| value == "1").unwrap_or(false);
     let ahead = std::env::var("SW_REPLAY_AHEAD").map(|value| value == "1").unwrap_or(false);
-    let mut foreseen = [0u64; 4];
+    let mut foreseen = [0u64; 5];
     for round in 0..repeat {
         let parked = sched::Parked::new();
         parked.set_ahead(ahead);
+        parked.set_scouts(ahead);
         let source = RefCell::new(ReadySource { state: &state });
         let roll = executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), gas_used);
         let input = BlockInput { senders: Senders::Arriving(&roll), ..input };
@@ -554,6 +555,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
         }
         match done {
             Ok((output, report)) => {
+                foreseen[4] += report.scouts.run as u64;
                 parallel_ns = parallel_ns.min(elapsed);
                 if render(&output) != serial_text {
                     matches = false;
@@ -590,7 +592,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     )
     .unwrap();
     if ahead {
-        writeln!(out, "ahead {} {} {} {}", foreseen[0], foreseen[1], foreseen[2], foreseen[3]).unwrap();
+        writeln!(out, "ahead {} {} {} {} {}", foreseen[0], foreseen[1], foreseen[2], foreseen[3], foreseen[4]).unwrap();
     }
     for conflict in conflicts.iter() {
         match conflict.slot {
