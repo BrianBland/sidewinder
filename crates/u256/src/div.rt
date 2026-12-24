@@ -90,7 +90,16 @@ fn by_limb<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N]
 }
 
 #[inline(always)]
-fn step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M], inverse: u64) -> u64 {
+#[total]
+fn step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M], inverse: u64) -> u64
+    ensures {
+        2 ≤ M → 2 ^ (64 * M - 1) ≤ specs.number divisor.now
+        → inverse ≡ specs.reciprocal_wide (specs.number divisor.now / 2 ^ (64 * (M - 2)))
+        → specs.number rest.old < specs.number divisor.now
+        → (result * specs.number divisor.now + specs.number rest.new ≡ specs.number rest.old * 2 ^ 64 + next)
+          × (specs.number rest.new < specs.number divisor.now)
+    }
+{
     if M < 2 {
         return 0;
     }
@@ -127,7 +136,14 @@ fn step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M], inve
 }
 
 #[inline(always)]
-fn add_back<const M: usize>(rest: &mut [u64; M], divisor: &[u64; M]) {
+#[total]
+fn add_back<const M: usize>(rest: &mut [u64; M], divisor: &[u64; M])
+    ensures {
+        (carry : ℕ) × (carry ≤ 1)
+        × (specs.number rest.new + 2 ^ (64 * M) * carry ≡ specs.number rest.old + specs.number divisor.now)
+        × (specs.number rest.new < 2 ^ (64 * M))
+    }
+{
     let mut carried = false;
     let mut index = 0usize;
     while index < M {
@@ -137,7 +153,16 @@ fn add_back<const M: usize>(rest: &mut [u64; M], divisor: &[u64; M]) {
 }
 
 #[cold]
-fn overflowing_step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M]) -> u64 {
+#[total]
+fn overflowing_step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u64; M]) -> u64
+    ensures {
+        2 ≤ M → 2 ^ (64 * M - 1) ≤ specs.number divisor.now
+        → specs.number rest.old < specs.number divisor.now
+        → specs.number divisor.now / 2 ^ (64 * (M - 2)) ≤ specs.number rest.old / 2 ^ (64 * (M - 2))
+        → (result * specs.number divisor.now + specs.number rest.new ≡ specs.number rest.old * 2 ^ 64 + next)
+          × (specs.number rest.new < specs.number divisor.now)
+    }
+{
     let mut digit = u64::MAX;
     let mut carry = 0u64;
     let mut borrow = false;

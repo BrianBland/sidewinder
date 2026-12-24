@@ -1,0 +1,291 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.crate.proofs.Sums use cons_small, number_small, prefix_small, take_all, take_next, weight_next
+from Rattle.u256.specs use number, reciprocal_wide
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use two-pow-pos
+from native.List use get_elem?, length-set, set, take-set_of_le
+from native.Nat use mod-add-div, mod-lt, mul-le-mul_left, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub flag : (b : Bool) → cond b (2 ^ 64) 0 ≡ 2 ^ 64 * cond b 1 0
+flag true = refl
+flag false = refl
+
+pub flag_small : (b : Bool) → cond b 1 0 ≤ 1
+flag_small true = omega
+flag_small false = omega
+
+pub kept : (cur initial : List ℕ) (i j digit : ℕ) → j ≡ suc i
+    → ((k : ℕ) → i ≤ k → get_elem? cur k ≡ get_elem? initial k)
+    → (k : ℕ) → j ≤ k → get_elem? (set cur i digit) k ≡ get_elem? initial k
+kept cur initial i j digit jis same k later =
+    at_set_other cur i k digit (λ equal. absurd (omega (equal, later, jis))) ∙ same k (omega (later, jis))
+
+pub add_next : (cur initial divisor : List ℕ) (i j x d r : ℕ) (c c2 : Bool) → j ≡ suc i → i < length cur
+    → get_elem? cur i ≡ Some x → get_elem? initial i ≡ Some x → get_elem? divisor i ≡ Some d
+    → r + cond c2 (2 ^ 64) 0 ≡ x + d + cond c 1 0
+    → number (take i cur) + 2 ^ (64 * i) * cond c 1 0 ≡ number (take i initial) + number (take i divisor)
+    → number (take j (set cur i r)) + 2 ^ (64 * j) * cond c2 1 0
+        ≡ number (take j initial) + number (take j divisor)
+add_next cur initial divisor i j x d r c c2 jis bound here first other sum old =
+    let written = take_next (set cur i r) i r (at_set_same cur i r bound) in
+    let before = ap number (take-set_of_le i cur i r omega) in
+    let source = take_next initial i x first in
+    let added = take_next divisor i d other in
+    let carried = ap (λ t. 2 ^ (64 * i) * t) sum in
+    let wide = ap (λ t. 2 ^ (64 * i) * t) (flag c2) in
+    let grown = ap (λ t. t * cond c2 1 0) (weight_next i) in
+    let whole : number (take (suc i) (set cur i r)) + 2 ^ (64 * suc i) * cond c2 1 0
+        ≡ number (take (suc i) initial) + number (take (suc i) divisor) =
+        omega (written, before, source, added, carried, wide, grown, old) in
+    subst (λ k. number (take k (set cur i r)) + 2 ^ (64 * k) * cond c2 1 0
+        ≡ number (take k initial) + number (take k divisor)) (sym jis) whole
+
+pub add_done : (cur initial divisor : List ℕ) (i m : ℕ) (c : Bool) → i ≡ m → length cur ≡ m
+    → length initial ≡ m → length divisor ≡ m
+    → number (take i cur) + 2 ^ (64 * i) * cond c 1 0 ≡ number (take i initial) + number (take i divisor)
+    → number cur + 2 ^ (64 * m) * cond c 1 0 ≡ number initial + number divisor
+add_done cur initial divisor i m c iis lc li ld sum =
+    let whole = subst (λ k. number (take k cur) + 2 ^ (64 * k) * cond c 1 0
+        ≡ number (take k initial) + number (take k divisor)) iis sum in
+    omega (whole, take_all cur m lc, take_all initial m li, take_all divisor m ld)
+
+pub sub_next : (cur initial divisor : List ℕ) (next i j g d low high r carry incoming : ℕ) (b b2 : Bool)
+    → j ≡ suc i → i < length cur → get_elem? divisor i ≡ Some d
+    → get_elem? (next ∷ initial) i ≡ Some incoming → low + high * 2 ^ 64 ≡ g * d + carry
+    → r + low + cond b 1 0 ≡ incoming + cond b2 (2 ^ 64) 0
+    → number (take i cur) + g * number (take i divisor)
+        ≡ number (take i (next ∷ initial)) + 2 ^ (64 * i) * (carry + cond b 1 0)
+    → number (take j (set cur i r)) + g * number (take j divisor)
+        ≡ number (take j (next ∷ initial)) + 2 ^ (64 * j) * (high + cond b2 1 0)
+sub_next cur initial divisor next i j g d low high r carry incoming b b2 jis bound other inc mul sub old =
+    let written = take_next (set cur i r) i r (at_set_same cur i r bound) in
+    let before = ap number (take-set_of_le i cur i r omega) in
+    let taken = ap (λ t. g * t) (take_next divisor i d other) in
+    let source = take_next (next ∷ initial) i incoming inc in
+    let product = ap (λ t. 2 ^ (64 * i) * t) mul in
+    let difference = ap (λ t. 2 ^ (64 * i) * t) sub in
+    let wide = ap (λ t. 2 ^ (64 * i) * t) (flag b2) in
+    let grown = ap (λ t. t * (high + cond b2 1 0)) (weight_next i) in
+    let whole : number (take (suc i) (set cur i r)) + g * number (take (suc i) divisor)
+        ≡ number (take (suc i) (next ∷ initial)) + 2 ^ (64 * suc i) * (high + cond b2 1 0) =
+        omega (written, before, taken, source, product, difference, wide, grown, old) in
+    subst (λ k. number (take k (set cur i r)) + g * number (take k divisor)
+        ≡ number (take k (next ∷ initial)) + 2 ^ (64 * k) * (high + cond b2 1 0)) (sym jis) whole
+
+pub over_done : (cur initial divisor : List ℕ) (next i m carry incoming t : ℕ) (b short : Bool)
+    → i ≡ m → 2 ≤ m → length cur ≡ m → length initial ≡ m → length divisor ≡ m
+    → ((index item : ℕ) → get_elem? cur index ≡ Some item → item < 2 ^ 64)
+    → ((index item : ℕ) → get_elem? divisor index ≡ Some item → item < 2 ^ 64)
+    → get_elem? (next ∷ initial) i ≡ Some incoming
+    → number (take i cur) + (2 ^ 64 - 1) * number (take i divisor)
+        ≡ number (take i (next ∷ initial)) + 2 ^ (64 * i) * (carry + cond b 1 0)
+    → t + carry + cond b 1 0 ≡ incoming + cond short (2 ^ 64) 0 → t < 2 ^ 64 → next < 2 ^ 64
+    → 2 ^ (64 * m - 1) ≤ number divisor → number initial < number divisor
+    → number divisor / 2 ^ (64 * (m - 2)) ≤ number initial / 2 ^ (64 * (m - 2))
+    → (cond short 1 0 < 1) × (number cur + (2 ^ 64 - 1) * number divisor ≡ number initial * 2 ^ 64 + next)
+        × (number cur < number divisor)
+over_done cur initial divisor next i m carry incoming t b short iis wide lc li ld cs ds here sum final ts ns
+    normal under tops =
+    let whole = subst (λ k. number (take k cur) + (2 ^ 64 - 1) * number (take k divisor)
+        ≡ number (take k (next ∷ initial)) + 2 ^ (64 * k) * (carry + cond b 1 0)) iis sum in
+    let inc = subst (λ k. get_elem? (next ∷ initial) k ≡ Some incoming) iis here in
+    let top = take_next (next ∷ initial) m incoming inc in
+    let all = take_all (next ∷ initial) (suc m) (ap suc li) in
+    let ca = take_all cur m lc in
+    let da = take_all divisor m ld in
+    let last : t + carry + cond b 1 0 ≡ incoming + 2 ^ 64 * cond short 1 0 = omega (final, flag short) in
+    let scaled = ap (λ z. 2 ^ (64 * m) * z) last in
+    let total : number cur + (2 ^ 64 - 1) * number divisor + 2 ^ (64 * m) * t
+        ≡ next + 2 ^ 64 * number initial + 2 ^ 64 * (2 ^ (64 * m) * cond short 1 0) =
+        omega (whole, top, all, ca, da, scaled) in
+    let csmall = number_small cur m lc cs in
+    let dsmall = number_small divisor m ld ds in
+    let w = 2 ^ (64 * (m - 2)) in
+    let sd = mod-add-div (number divisor) w in
+    let si = mod-add-div (number initial) w in
+    let low : number divisor % w < w = mod-lt (number divisor) (two-pow-pos (64 * (m - 2))) in
+    let order = mul-le-mul_left w tops in
+    let close : number divisor < number initial + w = omega (sd, si, low, order) in
+    let same : 64 * m - 1 ≡ 64 * (m - 2) + 127 = omega wide in
+    let big = ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * (m - 2)) 127 in
+    let heavy : 2 ^ 64 * w ≤ number divisor = omega (big, normal) in
+    let flags = flag_small short in
+    let sides : (cond short 1 0 < 1) ⊎ (1 ≤ cond short 1 0) = omega in
+    let most : t ≤ 2 ^ 64 - 1 = omega ts in
+    elim sides [
+      | inl none ↦
+          let gone = mul-le-mul_left (2 ^ (64 * m)) none in
+          let parts : (t ≡ 0) ⊎ (1 ≤ t) = omega in
+          elim parts [
+            | inl zero_top ↦
+                let cut = ap (λ z. 2 ^ (64 * m) * z) zero_top in
+                (none, omega (total, gone, cut), omega (total, gone, cut, close, heavy, under, ns))
+            | inr more ↦ absurd (omega (mul-le-mul_left (2 ^ (64 * m)) more, total, gone, close, heavy, under,
+                dsmall, ns))
+          ]
+      | inr one ↦
+          let kept_flag = mul-le-mul_left (2 ^ (64 * m)) one in
+          absurd (omega (mul-le-mul_left (2 ^ (64 * m)) most, total, kept_flag, close, heavy, under, csmall))
+    ]
+
+pub raised : (short : Bool) → short ≡ true → 1 ≤ cond short 1 0
+raised true _ = omega
+raised false bad = absurd (grind only bad)
+
+pub lowered : (short : Bool) → short ≡ false → cond short 1 0 < 1
+lowered false _ = omega
+lowered true bad = absurd (grind only bad)
+
+pub top_two : (xs : List ℕ) (m hi lo : ℕ) → 2 ≤ m → length xs ≡ m
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64)
+    → get_elem? xs (m - 1) ≡ Some hi → get_elem? xs (m - 2) ≡ Some lo
+    → (number xs ≡ number (take (m - 2) xs) + 2 ^ (64 * (m - 2)) * (lo + 2 ^ 64 * hi))
+        × (number (take (m - 2) xs) < 2 ^ (64 * (m - 2)))
+        × (number xs / 2 ^ (64 * (m - 2)) ≡ lo + 2 ^ 64 * hi)
+top_two xs m hi lo wide size small top under =
+    let i = m - 2 in
+    let first = take_next xs i lo under in
+    let place : m - 1 ≡ suc i = omega wide in
+    let second = take_next xs (suc i) hi (subst (λ k. get_elem? xs k ≡ Some hi) place top) in
+    let whole : m ≡ suc (suc i) = omega wide in
+    let all = ap (λ k. number (take k xs)) (sym whole) ∙ take_all xs m size in
+    let grown = ap (λ t. t * hi) (weight_next i) in
+    let sum : number xs ≡ number (take i xs) + 2 ^ (64 * i) * (lo + 2 ^ 64 * hi) =
+        omega (first, second, all, grown) in
+    let low = prefix_small xs i (omega (size, wide)) small in
+    let floor = floor_unique (number xs) (2 ^ (64 * i)) (lo + 2 ^ 64 * hi) (two-pow-pos (64 * i)) (omega sum)
+        (omega (sum, low)) in
+    (sum, low, sym floor)
+
+pub two_written : (cur : List ℕ) (m s2 t2 : ℕ) → 2 ≤ m → length cur ≡ m
+    → number (set (set cur (m - 2) s2) (m - 1) t2)
+        ≡ number (take (m - 2) cur) + 2 ^ (64 * (m - 2)) * (s2 + 2 ^ 64 * t2)
+two_written cur m s2 t2 wide size =
+    let i = m - 2 in
+    let place : m - 1 ≡ suc i = omega wide in
+    let whole : m ≡ suc (suc i) = omega wide in
+    let middle = set cur i s2 in
+    let lm : length middle ≡ m = length-set cur i s2 ∙ size in
+    let final = set middle (suc i) t2 in
+    let lf : length final ≡ m = length-set middle (suc i) t2 ∙ lm in
+    let last = take_next final (suc i) t2 (at_set_same middle (suc i) t2 (omega (lm, wide))) in
+    let before = ap number (take-set_of_le (suc i) middle (suc i) t2 omega) in
+    let first = take_next middle i s2 (at_set_same cur i s2 (omega (size, wide))) in
+    let start = ap number (take-set_of_le i cur i s2 omega) in
+    let all = ap (λ k. number (take k final)) (sym whole) ∙ take_all final m lf in
+    let grown = ap (λ t. t * t2) (weight_next i) in
+    let moved : number (set middle (suc i) t2) ≡ number (take i cur) + 2 ^ (64 * i) * (s2 + 2 ^ 64 * t2) =
+        omega (last, before, first, start, all, grown) in
+    subst (λ k. number (set middle k t2) ≡ number (take i cur) + 2 ^ (64 * i) * (s2 + 2 ^ 64 * t2))
+        (sym place) moved
+
+pub step_ready : (divisor : List ℕ) (m upper lower inverse : ℕ) → 2 ≤ m → length divisor ≡ m
+    → ((index item : ℕ) → get_elem? divisor index ≡ Some item → item < 2 ^ 64)
+    → get_elem? divisor (m - 1) ≡ Some upper → get_elem? divisor (m - 2) ≡ Some lower → lower < 2 ^ 64
+    → 2 ^ (64 * m - 1) ≤ number divisor
+    → inverse ≡ reciprocal_wide (number divisor / 2 ^ (64 * (m - 2)))
+    → (2 ^ 63 ≤ upper) × (inverse ≡ reciprocal_wide (upper * 2 ^ 64 + lower))
+step_ready divisor m upper lower inverse wide size small top under ls normal inv =
+    let t = top_two divisor m upper lower wide size small top under in
+    let same : 64 * m - 1 ≡ 64 * (m - 2) + 127 = omega wide in
+    let big = ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * (m - 2)) 127 in
+    let most : lower ≤ 2 ^ 64 - 1 = omega ls in
+    let cap = mul-le-mul_left (2 ^ (64 * (m - 2))) most in
+    let sides : (2 ^ 63 ≤ upper) ⊎ (upper + 1 ≤ 2 ^ 63) = omega in
+    let high : 2 ^ 63 ≤ upper = elim sides [
+      | inl fine ↦ fine
+      | inr less ↦ absurd (omega (mul-le-mul_left (2 ^ (64 * (m - 2))) less, t.0, t.1, big, normal, cap))
+    ] in
+    let swap : lower + 2 ^ 64 * upper ≡ upper * 2 ^ 64 + lower = omega in
+    (high, inv ∙ ap (λ n. reciprocal_wide n) (t.2 ∙ swap))
+
+pub step_done : (cur initial divisor : List ℕ)
+    (next i m q top second carry s2 t2 upper lower high middle below : ℕ) (b b2 short : Bool)
+    → i + 2 ≡ m → length cur ≡ m → length initial ≡ m → length divisor ≡ m
+    → ((index item : ℕ) → get_elem? cur index ≡ Some item → item < 2 ^ 64)
+    → ((index item : ℕ) → get_elem? initial index ≡ Some item → item < 2 ^ 64)
+    → ((index item : ℕ) → get_elem? divisor index ≡ Some item → item < 2 ^ 64)
+    → next < 2 ^ 64
+    → get_elem? divisor (m - 1) ≡ Some upper → get_elem? divisor (m - 2) ≡ Some lower
+    → get_elem? initial (m - 1) ≡ Some high → get_elem? initial (m - 2) ≡ Some middle
+    → get_elem? (next ∷ initial) (m - 2) ≡ Some below
+    → number (take i cur) + q * number (take i divisor)
+        ≡ number (take i (next ∷ initial)) + 2 ^ (64 * i) * (carry + cond b 1 0)
+    → s2 + carry + cond b 1 0 ≡ second + cond b2 (2 ^ 64) 0
+    → t2 + 0 + cond b2 1 0 ≡ top + cond short (2 ^ 64) 0
+    → s2 < 2 ^ 64 → t2 < 2 ^ 64 → q < 2 ^ 64 → 2 ^ 63 ≤ upper
+    → (q * (upper * 2 ^ 64 + lower) + (top * 2 ^ 64 + second) ≡ high * 2 ^ 128 + middle * 2 ^ 64 + below)
+        × (top * 2 ^ 64 + second < upper * 2 ^ 64 + lower)
+    → (cond short 1 0 < 1
+        → (q * number divisor + number (set (set cur (m - 2) s2) (m - 1) t2) ≡ number initial * 2 ^ 64 + next)
+          × (number (set (set cur (m - 2) s2) (m - 1) t2) < number divisor))
+      × (1 ≤ cond short 1 0 → (c newv g : ℕ) → c ≤ 1
+        → newv + 2 ^ (64 * m) * c ≡ number (set (set cur (m - 2) s2) (m - 1) t2) + number divisor
+        → newv < 2 ^ (64 * m) → g ≡ (q + 2 ^ 64 - 1) % 2 ^ 64
+        → (g * number divisor + newv ≡ number initial * 2 ^ 64 + next) × (newv < number divisor))
+step_done cur initial divisor next i m q top second carry s2 t2 upper lower high middle below b b2 short iis lc
+    li ld cs is ds ns ut lt ht mt bt sum sub1 sub2 s2s t2s qs normal d3 =
+    let j = m - 2 in
+    let wide : 2 ≤ m = omega iis in
+    let ij : i ≡ j = omega iis in
+    let inv = subst (λ k. number (take k cur) + q * number (take k divisor)
+        ≡ number (take k (next ∷ initial)) + 2 ^ (64 * k) * (carry + cond b 1 0)) ij sum in
+    let td = top_two divisor m upper lower wide ld ds ut lt in
+    let tr = top_two initial m high middle wide li is ht mt in
+    let f1 = two_written cur m s2 t2 wide lc in
+    let f3 = ap (λ z. q * z) td.0 in
+    let f4 = ap (λ z. 2 ^ (64 * j) * z) d3.0 in
+    let k1 : s2 + carry + cond b 1 0 ≡ second + 2 ^ 64 * cond b2 1 0 = omega (sub1, flag b2) in
+    let k2 : t2 + cond b2 1 0 ≡ top + 2 ^ 64 * cond short 1 0 = omega (sub2, flag short) in
+    let f5 = ap (λ z. 2 ^ (64 * j) * z) k1 in
+    let f6 = ap (λ z. 2 ^ (64 * j) * z) k2 in
+    let f7 = take_next (next ∷ initial) j below bt in
+    let same : 64 * m ≡ 64 * j + 128 = omega wide in
+    let wm = ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * j) 128 in
+    let f9 = ap (λ z. z * cond short 1 0) wm in
+    let star : number (set (set cur (m - 2) s2) (m - 1) t2) + q * number divisor
+        ≡ number initial * 2 ^ 64 + next + 2 ^ (64 * m) * cond short 1 0 =
+        omega (f1, inv, f3, f4, f5, f6, f7, tr.0, f9) in
+    let csmall = prefix_small cur j (omega (lc, wide)) cs in
+    let usmall = prefix_small (next ∷ initial) j (omega (li, wide)) (cons_small next initial ns is) in
+    let g1 = mul-le-mul_left (2 ^ (64 * j)) d3.1 in
+    let flags = flag_small short in
+    (λ off.
+        let gone = mul-le-mul_left (2 ^ (64 * m)) off in
+        (omega (star, gone), omega (star, gone, f3, f4, g1, f7, tr.0, td.0, usmall)),
+     λ on c newv g cs1 added news gis.
+        let kept_flag = mul-le-mul_left (2 ^ (64 * m)) on in
+        let most_flag = mul-le-mul_left (2 ^ (64 * m)) flags in
+        let s2most : s2 ≤ 2 ^ 64 - 1 = omega s2s in
+        let t2most : t2 ≤ 2 ^ 64 - 1 = omega t2s in
+        let qmost : q ≤ 2 ^ 64 - 1 = omega qs in
+        let s2cap = mul-le-mul_left (2 ^ (64 * j)) s2most in
+        let t2cap = mul-le-mul_left (2 ^ (64 * j)) t2most in
+        let fsmall : number (set (set cur (m - 2) s2) (m - 1) t2) < 2 ^ (64 * m) =
+            omega (f1, csmall, s2cap, t2cap, wm) in
+        let qcap = mul-le-mul_right (number (take j divisor)) qmost in
+        let heavy = mul-le-mul_left (2 ^ (64 * j)) normal in
+        let reach : q * number divisor < number initial * 2 ^ 64 + next + number divisor =
+            omega (f3, f4, f7, tr.0, td.0, td.1, qcap, heavy) in
+        let sides : (c ≡ 0) ⊎ (c ≡ 1) = omega cs1 in
+        elim sides [
+          | inl none ↦ absurd (omega (ap (λ z. 2 ^ (64 * m) * z) none, added, news, star, kept_flag, most_flag,
+              reach))
+          | inr one ↦
+              let whole = ap (λ z. 2 ^ (64 * m) * z) one in
+              let parts : (q ≡ 0) ⊎ (1 ≤ q) = omega in
+              elim parts [
+                | inl zero_digit ↦ absurd (omega (ap (λ z. z * number divisor) zero_digit, star, kept_flag,
+                    most_flag, fsmall))
+                | inr some ↦
+                    let step : g + 1 ≡ q = omega (gis, some, qs) in
+                    let less = ap (λ z. z * number divisor) step in
+                    (omega (less, whole, added, star, kept_flag, most_flag),
+                     omega (whole, added, star, kept_flag, most_flag, fsmall))
+              ]
+        ])

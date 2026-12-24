@@ -1,0 +1,63 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.crate.proofs.Limbs use stop
+from Rattle.u256.specs use number
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use two-pow-pos
+from native.List use get_elem?, lengths
+from native.Nat use pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub weight_next : (i : ℕ) → 2 ^ (64 * suc i) ≡ 2 ^ (64 * i) * 2 ^ 64
+weight_next i =
+    let same : 64 * suc i ≡ 64 * i + 64 = omega in
+    ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * i) 64
+
+pub split : (xs : List ℕ) (i : ℕ) → number xs ≡ number (take i xs) + 2 ^ (64 * i) * number (drop i xs)
+split xs zero = omega
+split [] (suc i) = omega
+split (y ∷ ys) (suc i) =
+    let rest = split ys i in
+    let grown = ap (λ c. c * number (drop i ys)) (weight_next i) in
+    omega (rest, grown)
+
+pub take_next : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x
+    → number (take (suc i) xs) ≡ number (take i xs) + 2 ^ (64 * i) * x
+take_next [] i x here = absurd (grind only here)
+take_next (y ∷ ys) zero x here =
+    let same : y ≡ x = grind in
+    omega same
+take_next (y ∷ ys) (suc i) x here =
+    let rest = take_next ys i x here in
+    let grown = ap (λ c. c * x) (weight_next i) in
+    omega (rest, grown)
+
+pub take_all : (xs : List ℕ) (n : ℕ) → length xs ≡ n → number (take n xs) ≡ number xs
+take_all xs n size =
+    let none = ap (λ c. 2 ^ (64 * n) * c) (ap number (stop xs n size)) in
+    omega (split xs n, none)
+
+pub number_small : (xs : List ℕ) (n : ℕ) → length xs ≡ n
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64) → number xs < 2 ^ (64 * n)
+number_small [] zero size small = omega (two-pow-pos (64 * 0))
+number_small [] (suc m) size small = absurd omega
+number_small (y ∷ ys) zero size small = absurd omega
+number_small (y ∷ ys) (suc m) size small =
+    let rest = number_small ys m omega (λ index item here. small (suc index) item here) in
+    omega (rest, weight_next m, small 0 y refl)
+
+pub prefix_small : (xs : List ℕ) (i : ℕ) → i ≤ length xs
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64) → number (take i xs) < 2 ^ (64 * i)
+prefix_small xs zero bound small = omega (two-pow-pos (64 * 0))
+prefix_small [] (suc i) bound small = absurd omega
+prefix_small (y ∷ ys) (suc i) bound small =
+    let rest = prefix_small ys i omega (λ index item here. small (suc index) item here) in
+    omega (rest, weight_next i, small 0 y refl)
+
+pub cons_small : (x : ℕ) (xs : List ℕ) → x < 2 ^ 64
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64)
+    → (index item : ℕ) → get_elem? (x ∷ xs) index ≡ Some item → item < 2 ^ 64
+cons_small x xs sx small zero item here =
+    let same : x ≡ item = grind in
+    omega (same, sx)
+cons_small x xs sx small (suc k) item here = small k item here

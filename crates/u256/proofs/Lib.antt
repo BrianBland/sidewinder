@@ -17,6 +17,8 @@ pub mod Scale
 pub mod Short
 pub mod Shifts
 pub mod Signs
+pub mod Steps
+pub mod Sums
 pub mod Words
 
 from Prim.Native.Nat use suc, zero
@@ -42,11 +44,17 @@ from Rattle.u256.crate.needs use
     signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal,
     reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal, reciprocal-of_limb-returns-goal,
     reciprocal-of_pair-returns-goal, div-impl-Divisor-new-returns-goal,
-    div-by_limb-loop-index-init-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
+    div-add_back-loop-index-init-goal, div-add_back-loop-index-preserved-goal, div-add_back-returns-goal,
+    div-overflowing_step-loop-index-init-goal, div-overflowing_step-loop-index-preserved-goal,
+    div-overflowing_step-returns-goal, div-by_limb-loop-index-init-goal, div-step-loop-index-init-goal,
+    div-step-loop-index-preserved-goal, div-step-returns-goal, div-step-returns-then-middle-lower-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
 from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
 from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
 from Rattle.u256.crate.proofs.Scale use limb_at, pair_at, positive, prepare
 from Rattle.u256.crate.proofs.Short use short_init, short_last, short_next, short_ready
+from Rattle.u256.crate.proofs.Steps use
+    add_done, add_next, flag_small, kept, lowered, over_done, raised, step_done, step_ready, sub_next, top_two
+from Rattle.u256.crate.proofs.Sums use number_small
 from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
@@ -933,3 +941,165 @@ div-by_limb-returns generics known = λ ready some small.
         (omega (inv.0, inv.1, known.ranges-loop-index.quotient-length))
         (subst (λ i. get_elem? known.args.numerator.now i ≡ Some known.loop-index.held) first inv.2)
         r.0 some r.1 short (known.divide_two-quotient-2.ensures.value r.2 short.0 r.3)
+
+pub div-add_back-loop-index-init {𝓁} : div-add_back-loop-index-init-goal {𝓁}
+div-add_back-loop-index-init generics known = (omega, λ k later. refl, omega)
+
+pub div-add_back-loop-index-preserved {𝓁} : div-add_back-loop-index-preserved-goal {𝓁}
+div-add_back-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    let next : known.index.result ≡ suc known.loop-index.index = omega known.index.is in
+    (omega (known.index.is, known.loop-index-test.is),
+     kept known.loop-index.rest known.args.rest.old known.loop-index.index known.index.result
+        known.carrying_add-rest.result.0 next inv.1,
+     add_next known.loop-index.rest known.args.rest.old known.args.divisor.now known.loop-index.index
+        known.index.result known.element-rest.value known.element-divisor.value
+        known.carrying_add-rest.result.0 known.loop-index.carried known.carrying_add-rest.result.1 next
+        (omega (known.loop-index-test.is, known.ranges-loop-index.rest-length)) known.element-rest.is
+        (sym (inv.1 known.loop-index.index omega) ∙ known.element-rest.is) known.element-divisor.is
+        known.carrying_add-rest.ensures.value inv.2)
+
+pub div-add_back-returns {𝓁} : div-add_back-returns-goal {𝓁}
+div-add_back-returns generics known =
+    let inv = known.loop-index.invariant in
+    let done = add_done known.loop-index.rest known.args.rest.old known.args.divisor.now
+        known.loop-index.index generics.M known.loop-index.carried (omega (inv.0, known.loop-index-test.is))
+        known.ranges-loop-index.rest-length known.ranges.rest-length known.ranges.divisor-length inv.2 in
+    (cond known.loop-index.carried 1 0, flag_small known.loop-index.carried,
+     subst (λ limbs. number limbs + 2 ^ (64 * generics.M) * cond known.loop-index.carried 1 0
+        ≡ number known.args.rest.old + number known.args.divisor.now) (sym known.end-rest) done,
+     subst (λ limbs. number limbs < 2 ^ (64 * generics.M)) (sym known.end-rest)
+        (number_small known.loop-index.rest generics.M known.ranges-loop-index.rest-length
+            known.ranges-loop-index.rest-items))
+
+pub div-overflowing_step-loop-index-init {𝓁} : div-overflowing_step-loop-index-init-goal {𝓁}
+div-overflowing_step-loop-index-init generics known = (omega, λ k later. refl, refl, omega)
+
+pub div-overflowing_step-loop-index-preserved {𝓁} : div-overflowing_step-loop-index-preserved-goal {𝓁}
+div-overflowing_step-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    let next : known.index.result ≡ suc known.loop-index.index = omega known.index.is in
+    (omega (known.index.is, known.loop-index-test.is),
+     kept known.loop-index.rest known.args.rest.old known.loop-index.index known.index.result
+        known.borrowing_sub-rest.result.0 next inv.1,
+     subst (λ k. get_elem? (known.args.next ∷ known.args.rest.old) k ≡ Some known.element-rest.value)
+        (sym next) (sym (inv.1 known.loop-index.index omega) ∙ known.element-rest.is),
+     sub_next known.loop-index.rest known.args.rest.old known.args.divisor.now known.args.next
+        known.loop-index.index known.index.result 18446744073709551615 known.element-divisor.value
+        known.carrying_mul-low.result.0 known.carrying_mul-low.result.1 known.borrowing_sub-rest.result.0
+        known.loop-index.carry known.loop-index.incoming known.loop-index.borrow
+        known.borrowing_sub-rest.result.1 next
+        (omega (known.loop-index-test.is, known.ranges-loop-index.rest-length)) known.element-divisor.is inv.2
+        known.carrying_mul-low.ensures.value known.borrowing_sub-rest.ensures.value inv.3)
+
+pub div-overflowing_step-returns {𝓁} : div-overflowing_step-returns-goal {𝓁}
+div-overflowing_step-returns generics known = λ wide normal under tops.
+    let inv = known.loop-index.invariant in
+    let done = over_done known.loop-index.rest known.args.rest.old known.args.divisor.now known.args.next
+        known.loop-index.index generics.M known.loop-index.carry known.loop-index.incoming
+        known.borrowing_sub-short.result.0 known.loop-index.borrow known.borrowing_sub-short.result.1
+        (omega (inv.0, known.loop-index-test.is)) wide known.ranges-loop-index.rest-length
+        known.ranges.rest-length known.ranges.divisor-length known.ranges-loop-index.rest-items
+        known.ranges.divisor-items inv.2 inv.3 known.borrowing_sub-short.ensures.value
+        known.borrowing_sub-short.range-field-0 known.ranges.next normal under tops in
+    elim known.if-short.branch [
+      | inl way ↦ absurd (omega (done.0, raised known.borrowing_sub-short.result.1 way.if-short.is))
+      | inr way ↦ subst (λ limbs. (known.if-short.digit * number known.args.divisor.now + number limbs
+              ≡ number known.args.rest.old * 2 ^ 64 + known.args.next)
+              × (number limbs < number known.args.divisor.now)) (sym way.end-rest)
+          (omega (done.1, ap (λ g. g * number known.args.divisor.now) way.digit-is), done.2)
+    ]
+
+pub div-step-loop-index-init {𝓁} : div-step-loop-index-init-goal {𝓁}
+div-step-loop-index-init generics known = (omega known.if-lt2.is, λ k later. refl, refl, omega)
+
+pub div-step-loop-index-preserved {𝓁} : div-step-loop-index-preserved-goal {𝓁}
+div-step-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    let next : known.index.result ≡ suc known.loop-index.index = omega known.index.is in
+    (omega (known.index.is, known.loop-index-test.is),
+     kept known.loop-index.rest known.args.rest.old known.loop-index.index known.index.result
+        known.borrowing_sub-rest.result.0 next inv.1,
+     subst (λ k. get_elem? (known.args.next ∷ known.args.rest.old) k ≡ Some known.element-rest-3.value)
+        (sym next) (sym (inv.1 known.loop-index.index omega) ∙ known.element-rest-3.is),
+     sub_next known.loop-index.rest known.args.rest.old known.args.divisor.now known.args.next
+        known.loop-index.index known.index.result known.divide_three-digit.result.0
+        known.element-divisor-3.value known.carrying_mul-low.result.0 known.carrying_mul-low.result.1
+        known.borrowing_sub-rest.result.0 known.loop-index.carry known.loop-index.incoming
+        known.loop-index.borrow known.borrowing_sub-rest.result.1 next
+        (omega (known.loop-index-test.is, known.ranges-loop-index.rest-length)) known.element-divisor-3.is
+        inv.2 known.carrying_mul-low.ensures.value known.borrowing_sub-rest.ensures.value inv.3)
+
+pub div-step-returns-then-middle-lower {𝓁} : div-step-returns-then-middle-lower-goal {𝓁}
+div-step-returns-then-middle-lower generics known = λ wide normal inverse_is under.
+    let upper = known.element-divisor.value in
+    let lower = known.element-divisor-2.value in
+    let high = known.element-rest.value in
+    let middle = known.element-rest-2.value in
+    let td = top_two known.args.divisor.now generics.M upper lower wide known.ranges.divisor-length
+        known.ranges.divisor-items known.element-divisor.is known.element-divisor-2.is in
+    let tr = top_two known.args.rest.old generics.M high middle wide known.ranges.rest-length
+        known.ranges.rest-items known.element-rest.is known.element-rest-2.is in
+    let order : lower + 2 ^ 64 * upper ≤ middle + 2 ^ 64 * high = elim known.after-if-high-upper-2.branch [
+      | inl way ↦ omega (way.if-high-upper.is, known.ranges-divisor-2.value)
+      | inr way ↦ omega (way.if-high-upper-else-high-upper.is, way.if-middle-lower.is)
+    ] in
+    known.overflowing_step.ensures.value wide normal under (omega (td.2, tr.2, order))
+
+pub div-step-returns {𝓁} : div-step-returns-goal {𝓁}
+div-step-returns generics known = λ wide normal inverse_is under.
+    let inv = known.loop-index.invariant in
+    let m = generics.M in
+    let upper = known.element-divisor.value in
+    let lower = known.element-divisor-2.value in
+    let high = known.element-rest.value in
+    let middle = known.element-rest-2.value in
+    let below = known.if-gt2.below in
+    let short = known.borrowing_sub-top.result.1 in
+    let ready = step_ready known.args.divisor.now m upper lower known.args.inverse wide
+        known.ranges.divisor-length known.ranges.divisor-items known.element-divisor.is
+        known.element-divisor-2.is known.ranges-divisor-2.value normal inverse_is in
+    let strict : high * 2 ^ 64 + middle < upper * 2 ^ 64 + lower = elim known.not-then-high-upper.branch [
+      | inl way ↦
+          let sides : (high ≡ upper) ⊎ (high < upper) = omega known.if-high-upper.is in
+          elim sides [
+            | inl same ↦ absurd (way.if-high-upper-else-high-upper.is same)
+            | inr less ↦ omega (less, known.ranges-rest-2.value)
+          ]
+      | inr way ↦ omega (way.if-high-upper-else-high-upper.is, way.if-middle-lower.is)
+    ] in
+    let d3 = known.divide_three-digit.ensures.value ready.0 strict ready.1 in
+    let below_at : get_elem? (known.args.next ∷ known.args.rest.old) (m - 2) ≡ Some below =
+        elim known.if-gt2.branch [
+          | inl way ↦
+              let same : suc (m - 3) ≡ m - 2 = omega way.if-gt2.is in
+              subst (λ k. get_elem? (known.args.next ∷ known.args.rest.old) k ≡ Some below) same
+                  (way.element-rest.is ∙ ap (λ v. Some v) (sym way.below-is))
+          | inr way ↦
+              let same : 0 ≡ m - 2 = omega way.if-gt2.is in
+              subst (λ k. get_elem? (known.args.next ∷ known.args.rest.old) k ≡ Some below) same
+                  (ap (λ v. Some v) (sym way.below-is))
+        ] in
+    let done = step_done known.loop-index.rest known.args.rest.old known.args.divisor.now known.args.next
+        known.loop-index.index m known.divide_three-digit.result.0 known.divide_three-digit.result.1
+        known.divide_three-digit.result.2 known.loop-index.carry known.borrowing_sub-second.result.0
+        known.borrowing_sub-top.result.0 upper lower high middle below known.loop-index.borrow
+        known.borrowing_sub-second.result.1 short (omega (inv.0, known.loop-index-test.is))
+        known.ranges-loop-index.rest-length known.ranges.rest-length known.ranges.divisor-length
+        known.ranges-loop-index.rest-items known.ranges.rest-items known.ranges.divisor-items
+        known.ranges.next known.element-divisor.is known.element-divisor-2.is known.element-rest.is
+        known.element-rest-2.is below_at inv.3 known.borrowing_sub-second.ensures.value
+        known.borrowing_sub-top.ensures.value known.borrowing_sub-second.range-field-0
+        known.borrowing_sub-top.range-field-0 known.divide_three-digit.range-field-0 ready.0 d3 in
+    elim known.if-short.branch [
+      | inl way ↦
+          let back = way.add_back.ensures.value in
+          done.1 (raised short way.if-short.is) back.0 (number known.args.rest.new) known.if-short.digit
+              back.1 back.2 back.3 (way.digit-is ∙ way.wrapping_sub-digit.ensures.value)
+      | inr way ↦
+          let stay = done.0 (lowered short way.if-short.is) in
+          subst (λ limbs. (known.if-short.digit * number known.args.divisor.now + number limbs
+                  ≡ number known.args.rest.old * 2 ^ 64 + known.args.next)
+                  × (number limbs < number known.args.divisor.now)) (sym way.end-rest)
+              (omega (stay.0, ap (λ g. g * number known.args.divisor.now) way.digit-is), stay.1)
+    ]

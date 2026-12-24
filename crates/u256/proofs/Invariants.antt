@@ -4,7 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero
 from Rattle.u256.crate.given use
     arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given,
-    div-by_limb-given, shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+    div-add_back-given, div-by_limb-given, div-overflowing_step-given, div-step-given, shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
 from Rattle.u256.crate.proofs.Short use Short
 from Rattle.u256.crate.proofs.Words use Blank, Extended, Filled
 from Rattle.u256.specs use Prepared, clz, number, value, wide
@@ -65,4 +65,35 @@ div-by_limb generics = record {
           → 0 < value now.divisor.now.value → value now.divisor.now.value < 2 ^ 64
           → Short now.numerator.now now.quotient now.index now.held now.rest now.scaled now.shift);
   loop-index-measure = λ now. now.index;
+}
+
+abbrev pub div-add_back {𝓁} : (generics : _) → div-add_back-given {𝓁, _} generics
+div-add_back generics = record {
+  loop-index = λ now. (now.index ≤ generics.M)
+      × ((k : ℕ) → now.index ≤ k → get_elem? now.rest.old k ≡ get_elem? now.rest-initial.old k)
+      × (number (take now.index now.rest.old) + 2 ^ (64 * now.index) * cond now.carried 1 0
+          ≡ number (take now.index now.rest-initial.old) + number (take now.index now.divisor.now));
+  loop-index-measure = λ now. generics.M - now.index;
+}
+
+abbrev pub div-overflowing_step {𝓁} : (generics : _) → div-overflowing_step-given {𝓁, _} generics
+div-overflowing_step generics = record {
+  loop-index = λ now. (now.index ≤ generics.M)
+      × ((k : ℕ) → now.index ≤ k → get_elem? now.rest.old k ≡ get_elem? now.rest-initial.old k)
+      × (get_elem? (now.args.next ∷ now.rest-initial.old) now.index ≡ Some now.incoming)
+      × (number (take now.index now.rest.old) + now.digit * number (take now.index now.divisor.now)
+          ≡ number (take now.index (now.args.next ∷ now.rest-initial.old))
+            + 2 ^ (64 * now.index) * (now.carry + cond now.borrow 1 0));
+  loop-index-measure = λ now. generics.M - now.index;
+}
+
+abbrev pub div-step {𝓁} : (generics : _) → div-step-given {𝓁, _} generics
+div-step generics = record {
+  loop-index = λ now. (now.index + 2 ≤ generics.M)
+      × ((k : ℕ) → now.index ≤ k → get_elem? now.rest.old k ≡ get_elem? now.rest-initial.old k)
+      × (get_elem? (now.args.next ∷ now.rest-initial.old) now.index ≡ Some now.incoming)
+      × (number (take now.index now.rest.old) + now.digit * number (take now.index now.divisor.now)
+          ≡ number (take now.index (now.args.next ∷ now.rest-initial.old))
+            + 2 ^ (64 * now.index) * (now.carry + cond now.borrow 1 0));
+  loop-index-measure = λ now. generics.M - now.index;
 }
