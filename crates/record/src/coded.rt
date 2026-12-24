@@ -109,7 +109,14 @@ pub fn coded_len(key: &[u8; 32], value_len: usize) -> usize {
     if key_code(key) == CODE_PLAIN { 34 + value_len } else { 2 + value_len }
 }
 
-pub fn coded_push(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+pub fn coded_push(out: &mut Vec<u8>, key: &[u8], value: &[u8])
+    ensures {
+        length key.now ≡ 32 → 0 < length value.now → length value.now ≤ 32
+            → (code : ℕ) × specs.IsCoded (code, key.now, value.now) × (out.new ≡ out.old ++ specs.coded_bytes (code, key.now, value.now))
+    }
+    total_if { ⊤ }
+    panics_only_if { length key.now < 32 }
+{
     let code = key_code(&key32(key));
     out.push(code);
     if code == CODE_PLAIN {

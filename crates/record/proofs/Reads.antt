@@ -109,6 +109,30 @@ agreed b h m n l k c r (nonce, balance, chash, rhash) at code root first second 
         ap (λ g. span b (2 + n + l + cond c 32 0 + cond r 32 0) (cond g 11 0)) (sym yes) ∙ found.4 ∙ ap (λ g. given g (extent at)) yes_at
     }
 
+-- Where the bytes of an account end, whatever follows them.
+pub ends : (b : List ℕ) (h m n l k : ℕ) (c r : Bool) (it : Account) (at : Locator) (code root : Bool) (rest : List ℕ)
+    → get_elem? b 0 ≡ some h → get_elem? b 1 ≡ some m → n ≡ h / 2 ^ 4 → k ≡ bit_and (h / 2 ^ 2) 3
+    → c ≡ not (eqb (bit_and h 1) 0) → r ≡ not (eqb (bit_and (h / 2 ^ 1) 1) 0) → l ≡ m
+    → IsAccount it → IsLocator at → b ≡ account_form code root it at ++ rest
+    → length (account_form code root it at) ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0
+ends b h m n l k c r (nonce, balance, chash, rhash) at code root rest first second n_is k_is c_is r_is l_is fine placed is =
+    let top = cond code 1 0 + cond root 2 0 + 4 * at.kind + 16 * length (scalar nonce) in
+    let h_is : h ≡ top = some_inj.0 (sym first ∙ ap (λ l. get_elem? l 0) is) in
+    let m_is : m ≡ length (scalar balance) = some_inj.0 (sym second ∙ ap (λ l. get_elem? l 1) is) in
+    let under : at.kind < 4 = omega (kind-most at placed) in
+    let bits = taken h code root at.kind (length (scalar nonce)) under h_is in
+    let same_c : c ≡ code = c_is ∙ bits.0 in
+    let same_r : r ≡ root = r_is ∙ bits.1 in
+    let same_k : k ≡ at.kind = k_is ∙ bits.2 in
+    let same_n : n ≡ length (scalar nonce) = n_is ∙ bits.3 in
+    let same_l : l ≡ length (scalar balance) = l_is ∙ m_is in
+    let lc : cond c 32 0 ≡ length (given code chash) = ap (λ g. cond g 32 0) same_c ∙ given-length code chash fine.2 in
+    let lr : cond r 32 0 ≡ length (given root rhash) = ap (λ g. cond g 32 0) same_r ∙ given-length root rhash fine.3 in
+    let le : cond (eqb k 2) 11 0 ≡ length (given (eqb at.kind 2) (extent at)) =
+          ap (λ k. cond (eqb k 2) 11 0) same_k ∙ given-extent (eqb at.kind 2) at in
+    form-size top (length (scalar balance)) (scalar nonce) (scalar balance) (given code chash) (given root rhash) (given (eqb at.kind 2) (extent at))
+      ∙ omega (same_n, same_l, lc, lr, le)
+
 -- An extent is written in one way.
 pub extent-only : (one two : Locator) → one.base < 2 ^ 40 → two.base < 2 ^ 40 → one.count < 2 ^ 40 → two.count < 2 ^ 40
     → extent one ≡ extent two → (one.bits ≡ two.bits) × (one.base ≡ two.base) × (one.count ≡ two.count)

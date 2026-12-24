@@ -5,6 +5,7 @@ from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, of_little_endian
 from Rattle.page.specs use digits, number, span
 from Rattle.record.crate.needs use
+    account-account_end-returns-goal,
     account-append_given-returns-goal, account-decode_account-returns-clause-complete-goal,
     account-decode_account-returns-clause-sound-goal,
     account-decode_account-returns-then-bits-gt40-clause-complete-goal,
@@ -17,7 +18,7 @@ from Rattle.record.crate.proofs.Forms use flagged, formed, kept
 from Rattle.record.crate.proofs.Heads use flags, unflag
 from Rattle.record.crate.proofs.Pieces use drop-more
 from Rattle.record.crate.proofs.Reads use
-    Placed, agreed, first-of, placed-extent, placed-fine, placed-kind, placed-same, reads, rejoin, shortest, stands-chosen
+    Placed, agreed, ends, first-of, placed-extent, placed-fine, placed-kind, placed-same, reads, rejoin, shortest, stands-chosen
 from Rattle.record.crate.proofs.Same use Small, same-words, small-span
 from Rattle.record.crate.proofs.Scalars use whole_digits
 from Rattle.record.specs use Account, IsAccount, IsLocator, Stands, account, account_form, empty_code, empty_root, extent, given, word
@@ -421,3 +422,25 @@ account-decode_account-returns-clause-sound known value at got =
        placed-fine b _ k loc found known.if-kind-gt3.is known.if-bits-gt40.is, c, r,
        subst (λ x. Stands c x empty_code) (sym code_is) (stands-chosen c _ _),
        subst (λ x. Stands r x empty_root) (sym hash_is) (stands-chosen r _ _), form)
+
+pub account-account_end-returns {𝓁} : account-account_end-returns-goal {𝓁}
+account-account_end-returns known account at code root rest fine placed is =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let size = ends b h m n l k c r account at code root rest known.element-bytes.is known.element-bytes-2.is known.nonce_len.is known.kind.is known.has_code.is
+          known.has_root.is known.balance_len.is fine placed is in
+    let root_is : known.if-has_code.root_at ≡ known.code_at.result + cond c 32 0 = joined c _ _ 32 0 (elim known.if-has_code.branch [
+      | inl way ↦ inl (way.if-has_code.is, way.root_at-is ∙ way.root_at.is)
+      | inr way ↦ inr (way.if-has_code.is, way.root_at-is)
+    ]) in
+    let extent_is : known.if-has_root.extent_at ≡ known.if-has_code.root_at + cond r 32 0 = joined r _ _ 32 0 (elim known.if-has_root.branch [
+      | inl way ↦ inl (way.if-has_root.is, way.extent_at-is ∙ way.extent_at.is)
+      | inr way ↦ inr (way.if-has_root.is, way.extent_at-is)
+    ]) in
+    let end_is : known.if-kind-eq2.end ≡ known.if-has_root.extent_at + cond (eqb k 2) 11 0 = joined (eqb k 2) _ _ 11 0 (elim known.if-kind-eq2.branch [
+      | inl way ↦ inl (ap (λ k. eqb k 2) way.if-kind-eq2.is, way.end-is ∙ way.end.is)
+      | inr way ↦ inr (not-two k way.if-kind-eq2.is, way.end-is)
+    ]) in
+    let whole : known.if-kind-eq2.end ≡ length (account_form code root account at) = omega (size, known.code_at.is, root_is, extent_is, end_is) in
+    ap some whole

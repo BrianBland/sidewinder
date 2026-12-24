@@ -75,15 +75,6 @@ impl Locator {
     }
 }
 
-fn proved_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 2 {
-        return None;
-    }
-    let head = bytes[0];
-    let extent = if (head >> 2) & 3 == LOCATOR_EXTENT { 11 } else { 0 };
-    Some(2 + (head >> 4) as usize + bytes[1] as usize + 32 * (head & 1) as usize + 32 * ((head >> 1) & 1) as usize + extent)
-}
-
 pub fn encode_account(value: &AccountValue, locator: &Locator, out: &mut [u8; ACCOUNT_MAX]) -> usize {
     let plain = wire::Locator {
         kind: locator.kind,
@@ -137,7 +128,7 @@ pub fn encode_entry(value: &AccountValue, locator: &Locator, blob: &[u8], out: &
 }
 
 pub fn inline_blob(bytes: &[u8]) -> Option<&[u8]> {
-    let len = proved_len(bytes)?;
+    let len = wire::account_end(bytes)?;
     if (bytes[0] >> 2) & 3 != LOCATOR_INLINE || bytes.len() <= len || bytes.len() > len + INLINE_MAX {
         return None;
     }
@@ -149,7 +140,7 @@ pub fn packed_blob(kind: u8, bytes: &[u8]) -> Option<&[u8]> {
 }
 
 pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)> {
-    let len = proved_len(bytes)?;
+    let len = wire::account_end(bytes)?;
     let inline = (bytes[0] >> 2) & 3 == LOCATOR_INLINE;
     let growing = !inline && bytes.len() == len + GROWING;
     if inline && (bytes.len() <= len || bytes.len() > len + INLINE_MAX) {

@@ -1,6 +1,6 @@
 use crate::account::{
     ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator,
-    decode_account, encode_account,
+    account_end, decode_account, encode_account,
 };
 use crate::blob::{SlotIter, blob_entry, blob_push, blob_search, merge_blob};
 use crate::coded::{CODE_PLAIN, code_key, coded_entry, coded_push, coded_search, key_code, pack, unpack};
@@ -58,6 +58,41 @@ fn the_longest_account_fills_the_buffer() {
     let bytes = encoded(&value, &locator);
     assert!(bytes.len() == ACCOUNT_MAX);
     assert!(decode_account(&bytes) == Some((value, locator)));
+}
+
+#[test]
+fn an_account_ends_at_the_same_place_whatever_follows_it() {
+    let values = [
+        AccountValue::empty(),
+        AccountValue { nonce: 1, balance: U256::from_u64(1), code_hash: [7u8; 32], storage_root: EMPTY_STORAGE_ROOT },
+        AccountValue { nonce: 0x0102, balance: U256::from_u64(0x0a0b0c), code_hash: EMPTY_CODE_HASH, storage_root: [9u8; 32] },
+        AccountValue { nonce: u64::MAX, balance: U256::from_be_slice(&[0xffu8; 32]), code_hash: [1u8; 32], storage_root: [2u8; 32] },
+    ];
+    let locators = [
+        Locator::none(),
+        Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 },
+        Locator { kind: LOCATOR_EXTENT, bits: 5, base: 0x01_0203_0405, count: 0x0a0b },
+        Locator { kind: LOCATOR_INLINE, bits: 0, base: 0, count: 0 },
+    ];
+    let mut seen = 0usize;
+    for value in values.iter() {
+        for locator in locators.iter() {
+            let bytes = encoded(value, locator);
+            for tail in [0usize, 1, 2, 34, 224] {
+                let mut longer = bytes.clone();
+                let mut at = 0usize;
+                while at < tail {
+                    longer.push((at * 37 + tail) as u8 | 0x0f);
+                    at += 1;
+                }
+                assert!(account_end(&longer) == Some(bytes.len()));
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen == 80);
+    assert!(account_end(&[]).is_none());
+    assert!(account_end(&[0x2bu8]).is_none());
 }
 
 #[test]

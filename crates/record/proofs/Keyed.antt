@@ -1,7 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Keyed {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_drop, drop_next
 from Rattle.page.specs use less, span
 from Rattle.page.specs.Lemmas.Order use less-itself, less-trans
@@ -9,7 +10,7 @@ from Rattle.record.crate.contracts {𝓁} use keytable-KEYS-value
 from Rattle.record.crate.needs use
     coded-coded_entry-returns-clause-some-goal, coded-coded_entry-returns-in_err-key-clause-none-goal,
     coded-coded_entry-returns-in_err-value-clause-none-goal, coded-coded_entry-returns-then-code-eq255-clause-some-goal,
-    coded-coded_entry-returns-then-truncating_cast-ge254-clause-none-goal, coded-coded_search-loop-at-preserved-goal,
+    coded-coded_entry-returns-then-truncating_cast-ge254-clause-none-goal, coded-coded_push-returns-goal, coded-coded_search-loop-at-preserved-goal,
     coded-coded_search-returns-goal, coded-coded_search-returns-in_err-code-goal, coded-coded_search-returns-then-code-wanted-2-goal,
     coded-coded_search-returns-then-code-wanted-goal, coded-coded_search-returns-then-order-eq0-goal,
     coded-coded_search-returns-then-order-gt0-goal, coded-value_at-returns-clause-some-goal,
@@ -22,9 +23,9 @@ from Rattle.record.crate.proofs.Runs use room, short-ahead
 from Rattle.record.crate.proofs.Slots use short-only, slot-only
 from Rattle.record.specs use Coded, Entry, IsCoded, IsCodedBlob, IsEntry, IsSlot, coded_bytes, each, given, held, joined, keys, plain, slot_bytes
 from native.Bool use eqb
-from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-drop
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-drop, take_of_length-le
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use none, some, some_inj
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -349,3 +350,31 @@ coded-coded_search-loop-at-preserved known slots is =
     ] in
     (state.1, same.1, state.4, ascending (plain state.1) state.5.1,
      state.6 ∙ held-other (state.0.1, state.0.2) (plain state.1) key (λ equal. differs (sym (ap (λ it. it.1) same.0) ∙ equal)))
+
+whole-key : (k : List ℕ) → length k ≡ 32 → span k 0 32 ≡ k
+unfolding span
+whole-key k wide = take_of_length-le k (let fits : length k ≤ 32 = omega wide in fits)
+
+regroup : (old g v : List ℕ) (c n : ℕ) → (((old ++ (c ∷ [])) ++ g) ++ (n ∷ [])) ++ v ≡ old ++ (c ∷ (g ++ (n ∷ v)))
+regroup old g v c n = append_assoc ((old ++ (c ∷ [])) ++ g) (n ∷ []) v ∙ append_assoc (old ++ (c ∷ [])) g (n ∷ v) ∙ append_assoc old (c ∷ []) (g ++ (n ∷ v))
+
+pub coded-coded_push-returns : coded-coded_push-returns-goal {𝓁}
+coded-coded_push-returns known wide some_there small =
+    let k = known.args.key.now in let v = known.args.value.now in let old = known.args.out.old in let c = known.key_code-code.result in
+    let key_is : known.key32.result ≡ k = known.key32.ensures.value ∙ whole-key k wide in
+    let size : known.len.result % 2 ^ 8 ≡ length v = omega (known.len.ensures.value, small) in
+    let first : known.borrow-push.new ≡ old ++ (c ∷ []) = known.push.ensures.value in
+    let middle : known.if-code-eq255.out ≡ (old ++ (c ∷ [])) ++ given (eqb c 255) k = elim known.if-code-eq255.branch [
+      | inl way ↦ way.out-is ∙ equal_appends way.extend_from_slice.ensures.value ∙ ap (λ l. l ++ k) first
+          ∙ ap (λ t. (old ++ (c ∷ [])) ++ t) (sym (plain-code c k way.if-code-eq255.is))
+      | inr way ↦ way.out-is ∙ first ∙ sym (append-nil (old ++ (c ∷ []))) ∙ ap (λ t. (old ++ (c ∷ [])) ++ t) (sym (table-code c k way.if-code-eq255.is))
+    ] in
+    let last : known.args.out.new ≡ (known.if-code-eq255.out ++ (length v ∷ [])) ++ v =
+          equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ l. l ++ v) (known.push-2.ensures.value ∙ ap (λ n. known.if-code-eq255.out ++ (n ∷ [])) size) in
+    let bytes : known.args.out.new ≡ old ++ coded_bytes (c, k, v) =
+          last ∙ ap (λ m. (m ++ (length v ∷ [])) ++ v) middle ∙ regroup old (given (eqb c 255) k) v c (length v) in
+    let way : ((c ≡ 255) × ((code : ℕ) → get_elem? keys code ≢ some k)) ⊎ (get_elem? keys c ≡ some k) = elim (whether c) [
+      | inl out ↦ inl (out, λ code here. omega (at_bound keys code here, known.key_code-code.ensures.back code (here ∙ ap some (sym key_is)), out))
+      | inr other ↦ inr (known.key_code-code.ensures.there (omega (other, known.key_code-code.range)) ∙ ap some key_is)
+    ] in
+    (c, (way, (wide, some_there, small)), bytes)

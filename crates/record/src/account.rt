@@ -150,6 +150,29 @@ fn read_extent(bytes: &[u8], at: usize) -> Locator
     Locator { kind: LOCATOR_EXTENT, bits: bytes[at + 5], base: u64::from_le_bytes(base), count: u64::from_le_bytes(count) }
 }
 
+#[total]
+pub fn account_end(bytes: &[u8]) -> Option<usize>
+    ensures {
+        (it : specs.Account) (at : _) (code : _) (root : _) (rest : List ℕ) → specs.IsAccount it → specs.IsLocator at
+            → bytes.now ≡ specs.account_form code root it at ++ rest → result ≡ Some (length (specs.account_form code root it at))
+    }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    let head = bytes[0];
+    let nonce_len = (head >> 4) as usize;
+    let kind = (head >> 2) & 3;
+    let has_code = head & 1 != 0;
+    let has_root = (head >> 1) & 1 != 0;
+    let balance_len = bytes[1] as usize;
+    let code_at = 2 + nonce_len + balance_len;
+    let root_at = if has_code { code_at + 32 } else { code_at };
+    let extent_at = if has_root { root_at + 32 } else { root_at };
+    let end = if kind == LOCATOR_EXTENT { extent_at + 11 } else { extent_at };
+    Some(end)
+}
+
 pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)>
     ensures sound {
         (it : _) (at : _) → result ≡ Some (it, at) → specs.IsAccount (specs.account it) × specs.IsLocator at × (code : _) × (root : _)
