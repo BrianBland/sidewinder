@@ -76,7 +76,7 @@ def main():
 
     def one(seed):
         command = [binary, "--dir", DATA, "--seed", str(seed), "--blocks", str(args.blocks),
-                   "--sieve", str(seed % 2)]
+                   "--sieve", str(seed % 2), "--hands", str((4, 4, 1, 0)[seed // 2 % 4])]
         if args.crowded:
             command += ["--accounts", "5000", "--account-bits", "4", "--small-bits", "1"]
         result = subprocess.run(command + args.extra, capture_output=True, text=True)

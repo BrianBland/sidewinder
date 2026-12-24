@@ -50,20 +50,37 @@ struct Options {
     unwind: bool,
     reopen: bool,
     scrub: bool,
+    hands: usize,
 }
 
 struct Step {
+    number: u64,
+    parent: u64,
     encoded: Vec<u8>,
     slots: Vec<(([u8; 32], [u8; 32]), Option<U256>)>,
     accounts: Vec<([u8; 32], Option<AccountValue>)>,
 }
 
-fn info(number: u64) -> BlockInfo {
+fn info(number: u64, parent: u64) -> BlockInfo {
     let mut hash = [0u8; 32];
     hash[..8].copy_from_slice(&number.to_le_bytes());
-    let mut parent = [0u8; 32];
-    parent[..8].copy_from_slice(&number.wrapping_sub(1).to_le_bytes());
-    BlockInfo { number, hash, parent_hash: parent }
+    let mut parent_hash = [0u8; 32];
+    parent_hash[..8].copy_from_slice(&parent.to_le_bytes());
+    BlockInfo { number, hash, parent_hash }
+}
+
+fn commit(store: &mut Store, number: u64, parent: u64, changes: &mut ChangeSet) {
+    if number == parent + 1 {
+        store.commit(&info(number, parent), changes).unwrap();
+    } else {
+        store.commit_stride(&info(number, parent), changes).unwrap();
+    }
+}
+
+fn open(options: &Options, base: &str, top: &str, rng: &mut Rng) -> Store {
+    let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+    store.share_strides(options.hands, 1 + rng.below(80) as usize);
+    store
 }
 
 fn config(options: &Options, overlay: bool) -> coil::Config {
@@ -223,13 +240,13 @@ fn run(options: &Options) -> u64 {
                 slots.insert((*account, slot), word);
             }
         }
-        store.commit(&info(number), &mut changes).unwrap();
+        store.commit(&info(number, number - 1), &mut changes).unwrap();
         number += 1;
     }
     store.checkpoint().unwrap();
     store.sync().unwrap();
     drop(store);
-    let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+    let mut store = open(options, &base, &top, &mut rng);
     let mut failures = 0u64;
     if !check(&mut store, &accounts, &slots, &keys, "open") {
         failures += 1;
@@ -238,6 +255,7 @@ fn run(options: &Options) -> u64 {
     let mut lists: Vec<Vec<u64>> = Vec::new();
     let mut feed: Vec<u64> = Vec::new();
     let mut unwinds = 0u64;
+    let mut strides = 0u64;
     let mut scrub = ScrubCheck { held: None, visits: 0, aborts: 0, bad: 0 };
     let mut block = 0u64;
     while block < options.blocks && failures < 4 {
@@ -321,9 +339,14 @@ fn run(options: &Options) -> u64 {
         }
         let mut encoded = Vec::new();
         changes.encode(&mut encoded);
-        store.commit(&info(number), &mut changes).unwrap();
+        let parent = number - 1;
+        if options.hands > 0 && rng.below(3) > 0 {
+            number += 1 + rng.below(40);
+            strides += 1;
+        }
+        commit(&mut store, number, parent, &mut changes);
+        history.push(Step { number, parent, encoded, slots: before_slots.into_iter().collect(), accounts: before_accounts.into_iter().collect() });
         number += 1;
-        history.push(Step { encoded, slots: before_slots.into_iter().collect(), accounts: before_accounts.into_iter().collect() });
         if history.len() > 60 {
             history.remove(0);
         }
@@ -340,13 +363,12 @@ fn run(options: &Options) -> u64 {
                 store.sync().unwrap();
             }
             drop(store);
-            store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+            store = open(options, &base, &top, &mut rng);
             scrub.held = None;
-            let target = number - 1 - depth as u64;
-            while store.head().number > target {
+            let from = history.len() - depth;
+            while store.head().number > history[from].parent {
                 store.unwind().unwrap();
             }
-            let from = history.len() - depth;
             let mut old_slots = slots.clone();
             let mut old_accounts = accounts.clone();
             undo(&mut old_slots, &mut old_accounts, &history[from..]);
@@ -354,10 +376,10 @@ fn run(options: &Options) -> u64 {
             if !check(&mut store, &old_accounts, &old_slots, &all, &format!("unwind {} at block {}", depth, block)) {
                 failures += 1;
             }
-            for (index, step) in history[from..].iter().enumerate() {
+            for step in history[from..].iter() {
                 changes.clear();
                 changes.decode(&step.encoded).unwrap();
-                store.commit(&info(target + 1 + index as u64), &mut changes).unwrap();
+                commit(&mut store, step.number, step.parent, &mut changes);
             }
             if !check(&mut store, &accounts, &slots, &all, &format!("replay {} at block {}", depth, block)) {
                 failures += 1;
@@ -367,7 +389,7 @@ fn run(options: &Options) -> u64 {
         if options.reopen && block % 1000 == 999 {
             store.sync().unwrap();
             drop(store);
-            store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+            store = open(options, &base, &top, &mut rng);
             scrub.held = None;
         }
         block += 1;
@@ -376,7 +398,7 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
-    println!("seed {} blocks {} unwinds {} growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, unwinds, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
+    println!("seed {} blocks {} strides {} unwinds {} growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, strides, unwinds, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
     drop(store);
     remove(&base);
     remove(&top);
@@ -405,6 +427,7 @@ fn main() {
         unwind: number("unwind", 1) == 1,
         reopen: number("reopen", 1) == 1,
         scrub: number("scrub", 1) == 1,
+        hands: number("hands", 4) as usize,
     };
     std::fs::create_dir_all(&options.dir).unwrap();
     if run(&options) > 0 {
