@@ -1,0 +1,1118 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+ghost { from Rattle.chainspec.specs use fork_is_active };
+ghost { from Rattle.chainspec.types use Denim, Ecotone, Fjord, Granite, Holocene };
+
+use chainspec::ChainConfig;
+use chainspec::Fork;
+
+use crate::attributes::prepare_payload_attributes;
+use crate::attributes::AttributesError;
+use crate::attributes::L1Epoch;
+use crate::attributes::PayloadAttributes;
+use crate::batch::Batch;
+use crate::batch::SingleBatch;
+use crate::channel::Channel;
+use crate::config::channel_timeout;
+use crate::config::l2_block_timestamp;
+use crate::config::max_rlp_bytes_per_channel;
+use crate::config::SUBSECOND_BLOCKS_PER_SECOND;
+use crate::deposits::DepositError;
+use crate::frame::parse_frames;
+use crate::frame::prune_frame_queue;
+use crate::frame::Frame;
+use crate::l1info::L1BlobSchedule;
+use crate::reader::BatchReader;
+use crate::source::InboxData;
+use crate::source::InboxKind;
+use crate::span::SpanBatch;
+use crate::sysconfig::SystemConfig;
+use crate::validity::check_single_batch;
+use crate::validity::check_span_batch_prefix;
+use crate::validity::find_l2_block_by_hash;
+use crate::validity::span_batch_to_singular;
+use crate::validity::BatchValidity;
+use crate::validity::L1BlockRef;
+use crate::validity::L2BlockRef;
+
+#[inline(always)]
+#[total]
+fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    let mut index = 0usize;
+    while index < 32 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[total]
+fn same_bytes20(a: &[u8; 20], b: &[u8; 20]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    let mut index = 0usize;
+    while index < 20 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[total]
+fn same_opt_l1_ref(a: Option<L1BlockRef>, b: Option<L1BlockRef>) -> bool
+    ensures { result ≡ specs.opt_l1_ref_eq a b }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            x.number == y.number
+                && same_bytes32(&x.hash, &y.hash)
+                && same_bytes32(&x.parent_hash, &y.parent_hash)
+                && x.timestamp == y.timestamp
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResetReason {
+    ReorgDetected,
+    HoloceneActivation,
+    BlobNotFound,
+    L1OriginMismatch,
+    BadParentHash,
+    BlockMismatchEpochReset,
+    BlockMismatch,
+    BrokenTimeInvariant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CriticalReason {
+    MissingOrigin,
+    MissingL1Blocks,
+    MissingEpoch,
+    InvalidBatchValidity,
+    InvalidBatchType,
+    PreHoloceneUnsupported,
+    DepositDecode(DepositError),
+    BaseTimeUpdate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepError {
+    Eof,
+    NotEnoughData,
+    MissingL2Block,
+    Reset(ResetReason),
+    Critical(CriticalReason),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct L1BlockInput {
+    pub epoch: L1Epoch,
+    pub inbox: Vec<InboxData>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DerivedAttributes {
+    pub attributes: PayloadAttributes,
+    pub batch_transaction_count: usize,
+    pub is_last_in_span: bool,
+}
+
+pub struct Pipeline<'a> {
+    cfg: &'a ChainConfig,
+    blob_schedule: L1BlobSchedule,
+    origin: Option<L1Epoch>,
+    origin_inbox: Vec<InboxData>,
+    traversal_done: bool,
+    l1_system_config: SystemConfig,
+    retrieval_block: Option<L1BlockRef>,
+    retrieval_open: bool,
+    retrieval_data: Vec<Vec<u8>>,
+    frame_queue: Vec<Frame>,
+    channel: Option<Channel>,
+    reader: Option<BatchReader>,
+    span: Option<SpanBatch>,
+    span_buffer: Vec<SingleBatch>,
+    validator_origin: Option<L1BlockRef>,
+    l1_blocks: Vec<L1Epoch>,
+    pending_batch: Option<(SingleBatch, L1BlockRef)>,
+    attributes_batch: Option<SingleBatch>,
+    attributes_last_in_span: bool,
+}
+
+#[total]
+fn lacks_ancestor(cfg: &ChainConfig, span: &SpanBatch, next_timestamp: u64, l2_chain: &[L2BlockRef]) -> bool
+    ensures { result ≡ specs.lacks_ancestor_spec cfg.now span.now next_timestamp l2_chain.now specs.l2_block_timestamp_spec }
+{
+    if span.batches.is_empty() || span.starting_timestamp() >= next_timestamp || span.final_timestamp() < next_timestamp {
+        return false;
+    }
+    l2_chain.is_empty() || l2_block_timestamp(cfg, l2_chain[0].number) >= span.starting_timestamp()
+}
+
+impl<'a> Pipeline<'a> {
+    #[total]
+    pub fn new(cfg: &'a ChainConfig, blob_schedule: L1BlobSchedule) -> Pipeline<'a>
+        ensures inv { specs.PipelineInv result }
+        ensures init {
+            (result.cfg.now ≡ cfg.now)
+            × (result.blob_schedule ≡ blob_schedule)
+            × (result.origin ≡ None)
+            × (result.origin_inbox ≡ [])
+            × (result.l1_system_config ≡ specs.sysconfig_genesis_spec cfg.now)
+            × (result.retrieval_block ≡ None)
+            × (result.validator_origin ≡ None)
+            × (result.l1_blocks ≡ [])
+            × specs.pipeline_empty_stages result
+        }
+    {
+        Pipeline {
+            cfg: cfg,
+            blob_schedule: blob_schedule,
+            origin: None,
+            origin_inbox: Vec::new(),
+            traversal_done: false,
+            l1_system_config: SystemConfig::genesis(cfg),
+            retrieval_block: None,
+            retrieval_open: false,
+            retrieval_data: Vec::new(),
+            frame_queue: Vec::new(),
+            channel: None,
+            reader: None,
+            span: None,
+            span_buffer: Vec::new(),
+            validator_origin: None,
+            l1_blocks: Vec::new(),
+            pending_batch: None,
+            attributes_batch: None,
+            attributes_last_in_span: false,
+        }
+    }
+
+    #[total]
+    pub fn origin(&self) -> Option<L1BlockRef>
+        ensures { result ≡ specs.origin_ref_of self.now.origin }
+    {
+        match &self.origin {
+            Some(epoch) => Some(epoch.block_ref()),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn l1_system_config(&self) -> SystemConfig
+        ensures { result ≡ self.now.l1_system_config }
+    {
+        self.l1_system_config
+    }
+
+    #[total]
+    pub fn buffered_frame_count(&self) -> usize
+        ensures { result ≡ length self.now.frame_queue }
+    {
+        self.frame_queue.len()
+    }
+
+    #[total]
+    pub fn open_channel_id(&self) -> Option<[u8; 16]>
+        ensures { result ≡ specs.open_channel_id_of self.now.channel }
+    {
+        match &self.channel {
+            Some(channel) => Some(channel.id),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn epoch_window(&self) -> &[L1Epoch]
+        ensures { result.now ≡ self.now.l1_blocks }
+    {
+        self.l1_blocks.as_slice()
+    }
+
+    #[total]
+    pub fn reset(&mut self, origin: L1BlockInput, system_config: SystemConfig)
+        ensures inv { specs.PipelineInv self.new }
+        ensures state {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ Some origin.epoch)
+            × (self.new.origin_inbox ≡ origin.inbox)
+            × (self.new.l1_system_config ≡ system_config)
+            × (self.new.retrieval_block ≡ Some (specs.l1_epoch_block_ref_spec origin.epoch))
+            × (self.new.validator_origin ≡ Some (specs.l1_epoch_block_ref_spec origin.epoch))
+            × (self.new.l1_blocks ≡ [ origin.epoch ])
+            × specs.pipeline_empty_stages self.new
+        }
+    {
+        let block = origin.epoch.block_ref();
+        self.l1_blocks.clear();
+        self.l1_blocks.push(origin.epoch.clone());
+        self.origin = Some(origin.epoch);
+        self.origin_inbox = origin.inbox;
+        self.traversal_done = false;
+        self.l1_system_config = system_config;
+        self.retrieval_block = Some(block);
+        self.retrieval_open = false;
+        self.retrieval_data.clear();
+        self.frame_queue.clear();
+        self.channel = None;
+        self.reader = None;
+        self.span = None;
+        self.span_buffer.clear();
+        self.validator_origin = Some(block);
+        self.pending_batch = None;
+        self.attributes_batch = None;
+        self.attributes_last_in_span = false;
+    }
+
+    #[total]
+    pub fn activate_holocene(&mut self)
+        ensures inv { specs.PipelineInv self.new }
+        ensures state {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.origin_inbox ≡ self.old.origin_inbox)
+            × (self.new.traversal_done ≡ self.old.traversal_done)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.retrieval_block ≡ specs.origin_ref_of self.old.origin)
+            × (self.new.retrieval_open ≡ false)
+            × (self.new.retrieval_data ≡ [])
+            × (self.new.frame_queue ≡ [])
+            × (self.new.channel ≡ None)
+            × (self.new.reader ≡ None)
+            × (self.new.span ≡ None)
+            × (self.new.span_buffer ≡ [])
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ None)
+            × (self.new.attributes_last_in_span ≡ false)
+        }
+    {
+        self.retrieval_block = self.origin();
+        self.retrieval_open = false;
+        self.retrieval_data.clear();
+        self.frame_queue.clear();
+        self.channel = None;
+        self.reader = None;
+        self.span = None;
+        self.span_buffer.clear();
+        self.attributes_batch = None;
+        self.attributes_last_in_span = false;
+    }
+
+    #[total]
+    pub fn flush_channel(&mut self)
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures state {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.origin_inbox ≡ self.old.origin_inbox)
+            × (self.new.traversal_done ≡ self.old.traversal_done)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.retrieval_block ≡ self.old.retrieval_block)
+            × (self.new.retrieval_open ≡ self.old.retrieval_open)
+            × (self.new.retrieval_data ≡ self.old.retrieval_data)
+            × (self.new.frame_queue ≡ self.old.frame_queue)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.reader ≡ None)
+            × (self.new.span ≡ None)
+            × (self.new.span_buffer ≡ [])
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ None)
+            × (self.new.attributes_batch ≡ None)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        self.attributes_batch = None;
+        self.pending_batch = None;
+        self.span = None;
+        self.span_buffer.clear();
+        self.reader = None;
+    }
+
+    pub fn advance_origin(&mut self, next: L1BlockInput) -> Result<(), StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures no_origin {
+            self.old.origin ≡ None
+                → (result ≡ Err types.pipeline-StepError.Eof) × (self.new ≡ self.old)
+        }
+        ensures reorg {
+            (ep : types.attributes-L1Epoch) → self.old.origin ≡ Some ep
+                → ((specs.nat_list_eq_dep next.epoch.header.parent_hash ep.header.hash ≡ false)
+                   ⊎ (next.epoch.header.number ≢ ep.header.number + 1))
+                → (result ≡ Err (types.pipeline-StepError.Reset types.pipeline-ResetReason.ReorgDetected))
+                  × (self.new ≡ self.old)
+        }
+        ensures advances {
+            (ep : types.attributes-L1Epoch) → self.old.origin ≡ Some ep
+                → specs.nat_list_eq_dep next.epoch.header.parent_hash ep.header.hash ≡ true
+                → next.epoch.header.number ≡ ep.header.number + 1
+                → (self.new.origin ≡ Some next.epoch)
+                  × (self.new.origin_inbox ≡ next.inbox)
+                  × (self.new.traversal_done ≡ false)
+                  × (self.new.l1_system_config ≡ (specs.apply_update_logs_spec self.old.l1_system_config next.epoch.config_logs (fork_is_active self.old.cfg.now Ecotone next.epoch.header.timestamp)).1)
+                  × (self.new.frame_queue ≡ self.old.frame_queue)
+                  × (self.new.channel ≡ self.old.channel)
+                  × (result ≡ cond (not (fork_is_active self.old.cfg.now Holocene ep.header.timestamp) && fork_is_active self.old.cfg.now Holocene next.epoch.header.timestamp)
+                       (Err (types.pipeline-StepError.Reset types.pipeline-ResetReason.HoloceneActivation))
+                       (Ok tt))
+        }
+        total_if { ⊤ }
+        panics_only_if {
+            elim self.old.origin [
+              None ↦ ⊥
+            | Some ep ↦ 2 ^ 64 ≤ ep.header.number + 1
+            ]
+        }
+    {
+        let current = match &self.origin {
+            Some(epoch) => epoch.block_ref(),
+            None => return Err(StepError::Eof),
+        };
+        let header = next.epoch.header;
+        if !same_bytes32(&header.parent_hash, &current.hash) || header.number != current.number + 1 {
+            return Err(StepError::Reset(ResetReason::ReorgDetected));
+        }
+        let ecotone_active = self.cfg.is_active(Fork::Ecotone, header.timestamp);
+        self.l1_system_config.apply_update_logs(next.epoch.config_logs.as_slice(), ecotone_active);
+        let parent_active = self.cfg.is_active(Fork::Holocene, current.timestamp);
+        let next_active = self.cfg.is_active(Fork::Holocene, header.timestamp);
+        self.origin = Some(next.epoch);
+        self.origin_inbox = next.inbox;
+        self.traversal_done = false;
+        if !parent_active && next_active {
+            return Err(StepError::Reset(ResetReason::HoloceneActivation));
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn origin_ref(&self) -> Result<L1BlockRef, StepError>
+        ensures {
+            result ≡ elim (specs.origin_ref_of self.now.origin) [
+              Some o ↦ Ok o
+            | None ↦ Err (types.pipeline-StepError.Critical types.pipeline-CriticalReason.MissingOrigin)
+            ]
+        }
+    {
+        match self.origin() {
+            Some(origin) => Ok(origin),
+            None => Err(StepError::Critical(CriticalReason::MissingOrigin)),
+        }
+    }
+
+    #[total]
+    fn next_l1_block(&mut self) -> Result<L1BlockRef, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.origin_inbox ≡ self.old.origin_inbox)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.retrieval_block ≡ self.old.retrieval_block)
+            × (self.new.retrieval_open ≡ self.old.retrieval_open)
+            × (self.new.retrieval_data ≡ self.old.retrieval_data)
+            × (self.new.frame_queue ≡ self.old.frame_queue)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+        ensures done { self.old.traversal_done ≡ true → (result ≡ Err types.pipeline-StepError.Eof) × (self.new.traversal_done ≡ true) }
+        ensures step {
+            self.old.traversal_done ≡ false
+                → (self.new.traversal_done ≡ true)
+                  × (result ≡ elim (specs.origin_ref_of self.old.origin) [
+                      Some o ↦ Ok o
+                    | None ↦ Err (types.pipeline-StepError.Critical types.pipeline-CriticalReason.MissingOrigin)
+                    ])
+        }
+    {
+        if self.traversal_done {
+            return Err(StepError::Eof);
+        }
+        self.traversal_done = true;
+        self.origin_ref()
+    }
+
+    #[total]
+    fn next_data(&mut self) -> Result<Vec<u8>, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.origin_inbox ≡ self.old.origin_inbox)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.frame_queue ≡ self.old.frame_queue)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+        ensures fifo {
+            self.old.retrieval_block ≢ None → self.old.retrieval_open ≡ true
+                → elim self.old.retrieval_data [
+                    [] ↦ (result ≡ Err types.pipeline-StepError.Eof) × (self.new.retrieval_block ≡ None) × (self.new.retrieval_open ≡ false) × (self.new.retrieval_data ≡ [])
+                  | d ∷ rest ↦ (result ≡ Ok d) × (self.new.retrieval_data ≡ rest)
+                  ]
+        }
+        ensures open_missing_blob {
+            self.old.retrieval_block ≢ None → self.old.retrieval_open ≡ false
+                → specs.collect_batcher_inbox_spec self.old.l1_system_config.batcher_address self.old.origin_inbox ≡ None
+                → (result ≡ Err (types.pipeline-StepError.Reset types.pipeline-ResetReason.BlobNotFound)) × (self.new.retrieval_open ≡ false)
+        }
+    {
+        if self.retrieval_block.is_none() {
+            self.retrieval_block = Some(self.next_l1_block()?);
+        }
+        if !self.retrieval_open {
+            let batcher = self.l1_system_config.batcher_address;
+            let mut data: Vec<Vec<u8>> = Vec::new();
+            let mut index = 0usize;
+            while index < self.origin_inbox.len() {
+                let item = &self.origin_inbox[index];
+                index += 1;
+                if !same_bytes20(&item.sender, &batcher) {
+                    continue;
+                }
+                match item.kind {
+                    InboxKind::Calldata | InboxKind::Blob => data.push(item.data.clone()),
+                    InboxKind::UndecodableBlob => {}
+                    InboxKind::MissingBlob => return Err(StepError::Reset(ResetReason::BlobNotFound)),
+                }
+            }
+            self.retrieval_data = data;
+            self.retrieval_open = true;
+        }
+        if self.retrieval_data.is_empty() {
+            self.retrieval_block = None;
+            self.retrieval_open = false;
+            return Err(StepError::Eof);
+        }
+        Ok(self.retrieval_data.remove(0))
+    }
+
+    #[total]
+    fn next_frame(&mut self) -> Result<Frame, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures valid_frame {
+            (f : types.frame-Frame) → specs.PipelineInv self.old → result ≡ Ok f → specs.ValidFrame f
+        }
+        ensures fifo {
+            (f : types.frame-Frame) (rest : List types.frame-Frame)
+                → self.old.frame_queue ≡ f ∷ rest
+                → (result ≡ Ok f) × (self.new.frame_queue ≡ rest)
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        if self.frame_queue.is_empty() {
+            let data = self.next_data()?;
+            match parse_frames(data.as_slice()) {
+                Ok(frames) => {
+                    let mut index = 0usize;
+                    while index < frames.len() {
+                        self.frame_queue.push(frames[index].clone());
+                        index += 1;
+                    }
+                    let origin = self.origin_ref()?;
+                    if self.cfg.is_active(Fork::Holocene, origin.timestamp) {
+                        prune_frame_queue(&mut self.frame_queue);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if self.frame_queue.is_empty() {
+            return Err(StepError::NotEnoughData);
+        }
+        Ok(self.frame_queue.remove(0))
+    }
+
+    fn next_channel_data(&mut self) -> Result<Vec<u8>, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures ok_ready_within_limit {
+            (ch_data : List ℕ) → specs.PipelineInv self.old → result ≡ Ok ch_data
+                → (self.new.channel ≡ None)
+                  × ((ep : types.attributes-L1Epoch) × (ch : types.channel-Channel)
+                      × (self.old.origin ≡ Some ep)
+                      × specs.WellFormedChannel ch
+                      × (ch.estimated_size ≤ specs.max_rlp_bytes_spec self.old.cfg.now ep.header.timestamp)
+                      × (ch.closed ≡ true)
+                      × (specs.all_present_below ch.frames (ch.last_frame_number + 1) ≡ true)
+                      × (specs.concat_frames ch.frames (ch.last_frame_number + 1) ≡ Some ch_data))
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        let origin = self.origin_ref()?;
+        let timeout = channel_timeout(self.cfg, origin.timestamp);
+        let timed_out = match &self.channel {
+            Some(channel) => channel.open_block_number + timeout < origin.number,
+            None => false,
+        };
+        if timed_out {
+            self.channel = None;
+        }
+        let frame = self.next_frame()?;
+        if frame.number == 0 {
+            self.channel = Some(Channel::new(frame.id, origin.number));
+        }
+        let max_rlp_bytes = max_rlp_bytes_per_channel(self.cfg, origin.timestamp) as usize;
+        let mut drop_channel = false;
+        let mut ready: Option<Vec<u8>> = None;
+        match &mut self.channel {
+            Some(channel) => {
+                if frame.number as usize != channel.frame_count() {
+                    return Err(StepError::NotEnoughData);
+                }
+                if channel.add_frame(frame, origin.number).is_err() {
+                    return Err(StepError::NotEnoughData);
+                }
+                if channel.size() > max_rlp_bytes {
+                    drop_channel = true;
+                } else if channel.is_ready() {
+                    ready = channel.frame_data();
+                    drop_channel = true;
+                }
+            }
+            None => {}
+        }
+        if drop_channel {
+            self.channel = None;
+        }
+        match ready {
+            Some(data) => Ok(data),
+            None => Err(StepError::NotEnoughData),
+        }
+    }
+
+    fn read_batch(&mut self) -> Result<Batch, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures err_clears_reader_on_exhaust {
+            (e : types.pipeline-StepError) → result ≡ Err e → self.old.reader ≡ None → self.new.reader ≡ None
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        if self.reader.is_none() {
+            let data = match self.next_channel_data() {
+                Ok(data) => data,
+                Err(error) => {
+                    self.reader = None;
+                    return Err(error);
+                }
+            };
+            let origin = self.origin_ref()?;
+            let brotli_supported = self.cfg.is_active(Fork::Fjord, origin.timestamp);
+            let max_rlp_bytes = max_rlp_bytes_per_channel(self.cfg, origin.timestamp) as usize;
+            match BatchReader::new(data.as_slice(), max_rlp_bytes, brotli_supported) {
+                Ok(reader) => self.reader = Some(reader),
+                Err(_) => return Err(StepError::NotEnoughData),
+            }
+        }
+        let cfg = self.cfg;
+        let next = match &mut self.reader {
+            Some(reader) => reader.next_batch(cfg),
+            None => None,
+        };
+        match next {
+            Some(batch) => Ok(batch),
+            None => {
+                self.reader = None;
+                Err(StepError::NotEnoughData)
+            }
+        }
+    }
+
+    #[total]
+    fn flush_batch_stream(&mut self)
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures flushed { specs.pipeline_stream_flushed self.new }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.origin_inbox ≡ self.old.origin_inbox)
+            × (self.new.traversal_done ≡ self.old.traversal_done)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.retrieval_block ≡ self.old.retrieval_block)
+            × (self.new.retrieval_open ≡ self.old.retrieval_open)
+            × (self.new.retrieval_data ≡ self.old.retrieval_data)
+            × (self.new.frame_queue ≡ self.old.frame_queue)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        self.reader = None;
+        self.span = None;
+        self.span_buffer.clear();
+    }
+
+    fn next_stream_batch(&mut self, parent: &L2BlockRef, l1_origins: &[L1BlockRef], l2_chain: &[L2BlockRef]) -> Result<SingleBatch, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures pre_holocene {
+            (ep : types.attributes-L1Epoch) → self.old.origin ≡ Some ep
+                → fork_is_active self.old.cfg.now Holocene ep.header.timestamp ≡ false
+                → result ≡ Err (types.pipeline-StepError.Critical types.pipeline-CriticalReason.PreHoloceneUnsupported)
+        }
+        ensures denim_flushes_span {
+            (ep : types.attributes-L1Epoch) → self.old.origin ≡ Some ep
+                → fork_is_active self.old.cfg.now Holocene ep.header.timestamp ≡ true
+                → fork_is_active self.old.cfg.now Denim (specs.l2_block_timestamp_spec self.old.cfg.now (parent.now.number + 1)) ≡ true
+                → ((self.old.span ≢ None) ⊎ (0 < length self.old.span_buffer))
+                → (result ≡ Err types.pipeline-StepError.NotEnoughData) × specs.pipeline_stream_flushed self.new
+        }
+        ensures fifo_span_buffer {
+            (ep : types.attributes-L1Epoch) (first : types.batch-SingleBatch) (rest : List types.batch-SingleBatch)
+                → self.old.origin ≡ Some ep
+                → fork_is_active self.old.cfg.now Holocene ep.header.timestamp ≡ true
+                → fork_is_active self.old.cfg.now Denim (specs.l2_block_timestamp_spec self.old.cfg.now (parent.now.number + 1)) ≡ false
+                → self.old.span ≡ None
+                → self.old.span_buffer ≡ first ∷ rest
+                → (result ≡ Ok (record {
+                    parent_hash = parent.now.hash;
+                    epoch_num = first.epoch_num;
+                    epoch_hash = first.epoch_hash;
+                    timestamp = first.timestamp;
+                    transactions = first.transactions;
+                  }))
+                  × (self.new.span_buffer ≡ rest)
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.validator_origin ≡ self.old.validator_origin)
+            × (self.new.l1_blocks ≡ self.old.l1_blocks)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        let origin = self.origin_ref()?;
+        if !self.cfg.is_active(Fork::Holocene, origin.timestamp) {
+            return Err(StepError::Critical(CriticalReason::PreHoloceneUnsupported));
+        }
+        let next_timestamp = l2_block_timestamp(self.cfg, parent.number + 1);
+        if self.cfg.is_active(Fork::Denim, next_timestamp) && (self.span.is_some() || !self.span_buffer.is_empty()) {
+            self.flush_batch_stream();
+            return Err(StepError::NotEnoughData);
+        }
+        if self.span_buffer.is_empty() {
+            match self.read_batch()? {
+                Batch::Single(single) => return Ok(single),
+                Batch::Span(span) => {
+                    let (validity, _) = check_span_batch_prefix(self.cfg, &span, l1_origins, parent, &origin, l2_chain);
+                    match validity {
+                        BatchValidity::Accept => self.span = Some(span),
+                        BatchValidity::Drop(_) => {
+                            self.flush_batch_stream();
+                            return Err(StepError::NotEnoughData);
+                        }
+                        _ => {
+                            if lacks_ancestor(self.cfg, &span, next_timestamp, l2_chain) {
+                                return Err(StepError::MissingL2Block);
+                            }
+                            return Err(StepError::NotEnoughData);
+                        }
+                    }
+                }
+            }
+        }
+        match self.span.take() {
+            Some(span) => match span_batch_to_singular(&span, l1_origins, parent) {
+                Ok(singles) => {
+                    let mut index = 0usize;
+                    while index < singles.len() {
+                        self.span_buffer.push(singles[index].clone());
+                        index += 1;
+                    }
+                }
+                Err(_) => {
+                    self.flush_batch_stream();
+                    return Err(StepError::NotEnoughData);
+                }
+            },
+            None => {}
+        }
+        if self.span_buffer.is_empty() {
+            return Err(StepError::NotEnoughData);
+        }
+        let mut single = self.span_buffer.remove(0);
+        single.parent_hash = parent.hash;
+        Ok(single)
+    }
+
+    #[total]
+    fn origin_behind(&self, parent: &L2BlockRef) -> bool
+        ensures { result ≡ specs.origin_behind_spec self.now.origin parent.now }
+    {
+        match self.origin() {
+            Some(origin) => origin.number < parent.l1_origin_number,
+            None => true,
+        }
+    }
+
+    #[total]
+    fn update_origins(&mut self, parent: &L2BlockRef) -> Result<(), StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures epochs_from_old {
+            (i : ℕ) (ep : types.attributes-L1Epoch) → get_elem? self.new.l1_blocks i ≡ Some ep
+                → ((j : ℕ) × (get_elem? self.old.l1_blocks j ≡ Some ep)) ⊎ (self.old.origin ≡ Some ep)
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.frame_queue ≡ self.old.frame_queue)
+            × (self.new.channel ≡ self.old.channel)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        let origin_behind = self.origin_behind(parent);
+        let pipeline_origin = self.origin();
+        if !same_opt_l1_ref(self.validator_origin, pipeline_origin) {
+            self.validator_origin = pipeline_origin;
+            if !origin_behind {
+                match &self.origin {
+                    Some(epoch) => self.l1_blocks.push(epoch.clone()),
+                    None => return Err(StepError::Critical(CriticalReason::MissingOrigin)),
+                }
+            } else {
+                self.l1_blocks.clear();
+            }
+        }
+        if !self.l1_blocks.is_empty() && parent.l1_origin_number > self.l1_blocks[0].header.number {
+            let mut index = 0usize;
+            'find_origin: while index < self.l1_blocks.len() {
+                if parent.l1_origin_number == self.l1_blocks[index].header.number {
+                    let mut removed = 0usize;
+                    'drain_origins: while removed < index {
+                        self.l1_blocks.remove(0);
+                        removed += 1;
+                    }
+                    break;
+                }
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn l1_block_refs(&self) -> Vec<L1BlockRef>
+        ensures { result ≡ map specs.l1_epoch_block_ref_spec self.now.l1_blocks }
+    {
+        let mut refs: Vec<L1BlockRef> = Vec::with_capacity(self.l1_blocks.len());
+        let mut index = 0usize;
+        while index < self.l1_blocks.len() {
+            refs.push(self.l1_blocks[index].block_ref());
+            index += 1;
+        }
+        refs
+    }
+
+    fn try_derive_empty_batch(&mut self, parent: &L2BlockRef) -> Result<SingleBatch, StepError>
+        requires { 0 < length self.old.l1_blocks }
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures epochs_subset {
+            (i : ℕ) (ep : types.attributes-L1Epoch) → get_elem? self.new.l1_blocks i ≡ Some ep
+                → (j : ℕ) × (get_elem? self.old.l1_blocks j ≡ Some ep)
+        }
+        ensures ok_empty {
+            (b : types.batch-SingleBatch) → result ≡ Ok b
+                → (b.parent_hash ≡ parent.now.hash)
+                  × (b.timestamp ≡ specs.l2_block_timestamp_spec self.old.cfg.now (parent.now.number + 1))
+                  × (b.transactions ≡ [])
+                  × (self.new.l1_blocks ≡ self.old.l1_blocks)
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.reader ≡ self.old.reader)
+            × (self.new.span ≡ self.old.span)
+            × (self.new.span_buffer ≡ self.old.span_buffer)
+            × (self.new.pending_batch ≡ self.old.pending_batch)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+        total_if { ⊤ }
+        panics_only_if {
+            (2 ^ 64 ≤ parent.now.number + 1)
+            ⊎ (2 ^ 64 ≤ parent.now.l1_origin_number + 1)
+            ⊎ elim self.old.l1_blocks [
+                [] ↦ ⊤
+              | ep0 ∷ _ ↦ 2 ^ 64 ≤ ep0.header.number + self.old.cfg.now.seq_window_size
+              ]
+        }
+    {
+        let epoch = self.l1_blocks[0].block_ref();
+        let stage_origin = match self.validator_origin {
+            Some(origin) => origin,
+            None => return Err(StepError::Critical(CriticalReason::MissingOrigin)),
+        };
+        let expiry_epoch = epoch.number + self.cfg.seq_window_size;
+        let force_empty_batches = expiry_epoch <= stage_origin.number;
+        let first_of_epoch = epoch.number == parent.l1_origin_number + 1;
+        let next_timestamp = l2_block_timestamp(self.cfg, parent.number + 1);
+        let same_second = self.cfg.is_active(Fork::Denim, next_timestamp) && next_timestamp == parent.timestamp;
+        if !force_empty_batches {
+            return Err(StepError::Eof);
+        }
+        if self.l1_blocks.len() < 2 {
+            return Err(StepError::Eof);
+        }
+        let next_epoch = self.l1_blocks[1].block_ref();
+        if next_timestamp < next_epoch.timestamp || first_of_epoch || same_second {
+            return Ok(SingleBatch {
+                parent_hash: parent.hash,
+                epoch_num: epoch.number,
+                epoch_hash: epoch.hash,
+                timestamp: next_timestamp,
+                transactions: Vec::new(),
+            });
+        }
+        self.l1_blocks.remove(0);
+        Err(StepError::Eof)
+    }
+
+    pub fn next_batch(&mut self, parent: &L2BlockRef, l2_chain: &[L2BlockRef]) -> Result<SingleBatch, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures valid_or_empty {
+            (b : types.batch-SingleBatch) → result ≡ Ok b
+                → ((inc : types.validity-L1BlockRef)
+                    × (specs.check_single_batch_spec self.old.cfg.now b (map specs.l1_epoch_block_ref_spec self.new.l1_blocks) parent.now inc ≡ types.validity-BatchValidity.Accept))
+                  ⊎ ((b.parent_hash ≡ parent.now.hash)
+                     × (b.timestamp ≡ specs.l2_block_timestamp_spec self.old.cfg.now (parent.now.number + 1))
+                     × (b.transactions ≡ []))
+        }
+        ensures epochs_from_old {
+            (i : ℕ) (ep : types.attributes-L1Epoch) → get_elem? self.new.l1_blocks i ≡ Some ep
+                → ((j : ℕ) × (get_elem? self.old.l1_blocks j ≡ Some ep)) ⊎ (self.old.origin ≡ Some ep)
+        }
+        ensures keeps {
+            (self.new.cfg.now ≡ self.old.cfg.now)
+            × (self.new.blob_schedule ≡ self.old.blob_schedule)
+            × (self.new.origin ≡ self.old.origin)
+            × (self.new.l1_system_config ≡ self.old.l1_system_config)
+            × (self.new.attributes_batch ≡ self.old.attributes_batch)
+            × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
+        }
+    {
+        self.update_origins(parent)?;
+        let stage_origin = match self.validator_origin {
+            Some(origin) => origin,
+            None => return Err(StepError::Critical(CriticalReason::MissingOrigin)),
+        };
+        let refs = self.l1_block_refs();
+        if self.origin_behind(parent) || parent.l1_origin_number == stage_origin.number {
+            self.next_stream_batch(parent, refs.as_slice(), l2_chain)?;
+            return Err(StepError::NotEnoughData);
+        }
+        if refs.len() < 2 {
+            return Err(StepError::Critical(CriticalReason::MissingL1Blocks));
+        }
+        let epoch = refs[0];
+        let parent_on_epoch = parent.l1_origin_number == epoch.number && same_bytes32(&parent.l1_origin_hash, &epoch.hash);
+        if !parent_on_epoch && parent.l1_origin_number + 1 != epoch.number {
+            return Err(StepError::Reset(ResetReason::L1OriginMismatch));
+        }
+        let (next_batch, inclusion_block) = match self.pending_batch.take() {
+            Some(pending) => pending,
+            None => match self.next_stream_batch(parent, refs.as_slice(), l2_chain) {
+                Ok(batch) => (batch, stage_origin),
+                Err(StepError::Eof) => return self.try_derive_empty_batch(parent),
+                Err(error) => return Err(error),
+            },
+        };
+        let next_timestamp = l2_block_timestamp(self.cfg, parent.number.saturating_add(1));
+        let needs_ancestry_check = self.cfg.is_active(Fork::Denim, next_timestamp)
+            && next_batch.timestamp == next_timestamp
+            && !same_bytes32(&next_batch.parent_hash, &parent.hash);
+        if needs_ancestry_check {
+            let mut first = parent.number.saturating_sub(SUBSECOND_BLOCKS_PER_SECOND);
+            if first < self.cfg.genesis_l2_number {
+                first = self.cfg.genesis_l2_number;
+            }
+            let mut ancestor_hash = parent.parent_hash;
+            let mut number = parent.number;
+            'ancestry: while number > first {
+                number -= 1;
+                if l2_block_timestamp(self.cfg, number.saturating_add(1)) != next_batch.timestamp {
+                    break;
+                }
+                if same_bytes32(&ancestor_hash, &next_batch.parent_hash) {
+                    return Err(StepError::NotEnoughData);
+                }
+                if number == first || l2_block_timestamp(self.cfg, number) != next_batch.timestamp {
+                    break;
+                }
+                match find_l2_block_by_hash(l2_chain, &ancestor_hash) {
+                    Some(ancestor) => ancestor_hash = ancestor.parent_hash,
+                    None => {
+                        self.pending_batch = Some((next_batch, inclusion_block));
+                        return Err(StepError::MissingL2Block);
+                    }
+                }
+            }
+        }
+        match check_single_batch(self.cfg, &next_batch, refs.as_slice(), parent, &inclusion_block) {
+            BatchValidity::Accept => Ok(next_batch),
+            BatchValidity::Past => Err(StepError::NotEnoughData),
+            BatchValidity::Drop(_) => {
+                self.flush_batch_stream();
+                Err(StepError::NotEnoughData)
+            }
+            BatchValidity::Undecided => Err(StepError::NotEnoughData),
+            BatchValidity::Future => Err(StepError::Critical(CriticalReason::InvalidBatchValidity)),
+        }
+    }
+
+    #[total]
+    fn find_epoch(&self, number: u64, hash: &[u8; 32]) -> Option<usize>
+        ensures { result ≡ specs.find_epoch_spec self.now.l1_blocks number hash.now }
+        ensures found_bound {
+            (i : ℕ) → result ≡ Some i
+                → (ep : types.attributes-L1Epoch) × (get_elem? self.now.l1_blocks i ≡ Some ep)
+                  × (ep.header.number ≡ number) × (specs.nat_list_eq_dep ep.header.hash hash.now ≡ true)
+        }
+    {
+        let mut index = 0usize;
+        while index < self.l1_blocks.len() {
+            if self.l1_blocks[index].header.number == number && same_bytes32(&self.l1_blocks[index].header.hash, hash) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn next_attributes(&mut self, parent: &L2BlockRef, parent_system_config: &SystemConfig, l2_chain: &[L2BlockRef]) -> Result<DerivedAttributes, StepError>
+        ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
+        ensures ok_derived {
+            (d : types.pipeline-DerivedAttributes) → result ≡ Ok d
+                → (self.new.attributes_batch ≡ None)
+                  × (self.new.attributes_last_in_span ≡ false)
+                  × ((b : types.batch-SingleBatch) × (idx : ℕ) × (ep : types.attributes-L1Epoch) × (base : types.attributes-PayloadAttributes)
+                      × (specs.nat_list_eq_dep b.parent_hash parent.now.hash ≡ true)
+                      × (specs.find_epoch_spec self.new.l1_blocks b.epoch_num b.epoch_hash ≡ Some idx)
+                      × (get_elem? self.new.l1_blocks idx ≡ Some ep)
+                      × specs.PayloadAttributesOk self.old.cfg.now self.old.blob_schedule parent.now parent_system_config.now ep (specs.l2_block_timestamp_millis_spec self.old.cfg.now (parent.now.number + 1)) base
+                      × specs.derived_attrs_match d.attributes base b.transactions
+                      × (d.batch_transaction_count ≡ length b.transactions))
+        }
+    {
+        if self.attributes_batch.is_none() {
+            let batch = self.next_batch(parent, l2_chain)?;
+            self.attributes_batch = Some(batch);
+            self.attributes_last_in_span = self.span_buffer.is_empty();
+        }
+        let batch = match &self.attributes_batch {
+            Some(batch) => batch.clone(),
+            None => return Err(StepError::Eof),
+        };
+        if !same_bytes32(&batch.parent_hash, &parent.hash) {
+            return Err(StepError::Reset(ResetReason::BadParentHash));
+        }
+        let epoch_index = match self.find_epoch(batch.epoch_num, &batch.epoch_hash) {
+            Some(index) => index,
+            None => return Err(StepError::Critical(CriticalReason::MissingEpoch)),
+        };
+        let mut attributes = match prepare_payload_attributes(self.cfg, &self.blob_schedule, parent, parent_system_config, &self.l1_blocks[epoch_index]) {
+            Ok(attributes) => attributes,
+            Err(AttributesError::BlockMismatchEpochReset) => return Err(StepError::Reset(ResetReason::BlockMismatchEpochReset)),
+            Err(AttributesError::BlockMismatch) => return Err(StepError::Reset(ResetReason::BlockMismatch)),
+            Err(AttributesError::BrokenTimeInvariant) => return Err(StepError::Reset(ResetReason::BrokenTimeInvariant)),
+            Err(AttributesError::DepositDecode(error)) => return Err(StepError::Critical(CriticalReason::DepositDecode(error))),
+            Err(AttributesError::BaseTimeUpdate) => return Err(StepError::Critical(CriticalReason::BaseTimeUpdate)),
+        };
+        let mut index = 0usize;
+        'append_txs: while index < batch.transactions.len() {
+            attributes.transactions.push(batch.transactions[index].clone());
+            index += 1;
+        }
+        let is_last_in_span = self.attributes_last_in_span;
+        self.attributes_batch = None;
+        self.attributes_last_in_span = false;
+        Ok(DerivedAttributes { attributes: attributes, batch_transaction_count: batch.transactions.len(), is_last_in_span: is_last_in_span })
+    }
+}

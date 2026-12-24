@@ -1,0 +1,131 @@
+from Rattle.chainspec.specs use fork_is_active
+from Rattle.chainspec.types use
+    Denim, Ecotone, Fjord, Granite, Holocene,
+    config-ChainConfig as ChainConfig
+from Rattle.derive.specs.Attributes use
+    PayloadAttributesOk, l1_epoch_block_ref_spec, prepare_attributes_deposits_spec,
+    prepare_attributes_err_spec
+from Rattle.derive.specs.Deposits use nat_list_eq_dep
+from Rattle.derive.specs.Sysconfig use apply_update_logs_spec, sysconfig_genesis_spec
+from Rattle.derive.types use
+    BlobNotFound, Calldata, Blob, MissingBlob, UndecodableBlob,
+    attributes-L1Epoch as L1Epoch,
+    attributes-PayloadAttributes as PayloadAttributes,
+    batch-SingleBatch as SingleBatch,
+    channel-Channel as Channel,
+    frame-Frame as Frame,
+    l1info-L1BlobSchedule as L1BlobSchedule,
+    pipeline-DerivedAttributes as DerivedAttributes,
+    pipeline-L1BlockInput as L1BlockInput,
+    pipeline-Pipeline as Pipeline,
+    source-InboxData as InboxData,
+    source-InboxKind as InboxKind,
+    span-SpanBatch as SpanBatch,
+    sysconfig-SystemConfig as SystemConfig,
+    validity-BatchValidity as BatchValidity,
+    validity-L1BlockRef as L1BlockRef,
+    validity-L2BlockRef as L2BlockRef
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    not, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+
+abbrev pub l1_ref_eq : L1BlockRef → L1BlockRef → Bool
+l1_ref_eq a b =
+  eqb a.number b.number
+  && nat_list_eq_dep a.hash b.hash
+  && nat_list_eq_dep a.parent_hash b.parent_hash
+  && eqb a.timestamp b.timestamp
+
+abbrev pub opt_l1_ref_eq : Option L1BlockRef → Option L1BlockRef → Bool
+opt_l1_ref_eq None None = true
+opt_l1_ref_eq (Some a) (Some b) = l1_ref_eq a b
+opt_l1_ref_eq _ _ = false
+
+abbrev pub collect_batcher_inbox_spec : List ℕ → List InboxData → Option (List (List ℕ))
+collect_batcher_inbox_spec _ [] = Some []
+collect_batcher_inbox_spec batcher (item ∷ rest) =
+  cond (not (nat_list_eq_dep item.sender batcher))
+    (collect_batcher_inbox_spec batcher rest)
+    (elim item.kind [
+      Calldata ↦ elim (collect_batcher_inbox_spec batcher rest) [ None ↦ None | Some ds ↦ Some (item.data ∷ ds) ]
+    | Blob ↦ elim (collect_batcher_inbox_spec batcher rest) [ None ↦ None | Some ds ↦ Some (item.data ∷ ds) ]
+    | UndecodableBlob ↦ collect_batcher_inbox_spec batcher rest
+    | MissingBlob ↦ None
+    ])
+
+abbrev pub find_epoch_from : List L1Epoch → ℕ → ℕ → List ℕ → Option ℕ
+find_epoch_from [] _ _ _ = None
+find_epoch_from (ep ∷ rest) idx num hash =
+  cond (eqb ep.header.number num && nat_list_eq_dep ep.header.hash hash)
+    (Some idx)
+    (find_epoch_from rest (idx + 1) num hash)
+
+abbrev pub find_epoch_spec : List L1Epoch → ℕ → List ℕ → Option ℕ
+find_epoch_spec eps num hash = find_epoch_from eps 0 num hash
+
+abbrev pub lacks_ancestor_spec : ChainConfig → SpanBatch → ℕ → List L2BlockRef → (ChainConfig → ℕ → ℕ) → Bool
+lacks_ancestor_spec cfg span next_ts l2_chain ts_fn =
+  elim span.batches [
+    [] ↦ false
+  | first ∷ more ↦
+      let start_ts = first.timestamp in
+      let final_ts : ℕ = elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.timestamp | None ↦ 0 ] in
+      cond (leb next_ts start_ts || ltb final_ts next_ts)
+        false
+        (elim l2_chain [
+          [] ↦ true
+        | b0 ∷ _ ↦ leb start_ts (ts_fn cfg b0.number)
+        ])
+  ]
+
+abbrev pub origin_ref_of : Option L1Epoch → Option L1BlockRef
+origin_ref_of None = None
+origin_ref_of (Some ep) = Some (l1_epoch_block_ref_spec ep)
+
+abbrev pub origin_behind_spec : Option L1Epoch → L2BlockRef → Bool
+origin_behind_spec None _ = true
+origin_behind_spec (Some ep) parent = ltb ep.header.number parent.l1_origin_number
+
+abbrev pub open_channel_id_of : Option Channel → Option (List ℕ)
+open_channel_id_of None = None
+open_channel_id_of (Some ch) = Some ch.id
+
+abbrev pub derived_attrs_match : PayloadAttributes → PayloadAttributes → List (List ℕ) → Type 0
+derived_attrs_match full base batch_txs =
+  (full.timestamp ≡ base.timestamp)
+  × (full.timestamp_millis_part ≡ base.timestamp_millis_part)
+  × (full.prev_randao ≡ base.prev_randao)
+  × (full.suggested_fee_recipient ≡ base.suggested_fee_recipient)
+  × (full.parent_beacon_block_root ≡ base.parent_beacon_block_root)
+  × (full.withdrawals ≡ base.withdrawals)
+  × (full.transactions ≡ base.transactions ++ batch_txs)
+  × (full.no_tx_pool ≡ base.no_tx_pool)
+  × (full.gas_limit ≡ base.gas_limit)
+  × (full.eip1559_params ≡ base.eip1559_params)
+  × (full.min_base_fee ≡ base.min_base_fee)
+  × (full.l1_origin_number ≡ base.l1_origin_number)
+  × (full.l1_origin_hash ≡ base.l1_origin_hash)
+  × (full.sequence_number ≡ base.sequence_number)
+  × (full.system_config ≡ base.system_config)
+
+abbrev pub pipeline_empty_stages : Pipeline → Type 0
+pipeline_empty_stages p =
+  (p.traversal_done ≡ false)
+  × (p.retrieval_open ≡ false)
+  × (p.retrieval_data ≡ [])
+  × (p.frame_queue ≡ [])
+  × (p.channel ≡ None)
+  × (p.reader ≡ None)
+  × (p.span ≡ None)
+  × (p.span_buffer ≡ [])
+  × (p.pending_batch ≡ None)
+  × (p.attributes_batch ≡ None)
+  × (p.attributes_last_in_span ≡ false)
+
+abbrev pub pipeline_stream_flushed : Pipeline → Type 0
+pipeline_stream_flushed p =
+  (p.reader ≡ None)
+  × (p.span ≡ None)
+  × (p.span_buffer ≡ [])

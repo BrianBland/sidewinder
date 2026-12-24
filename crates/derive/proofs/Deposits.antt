@@ -1,0 +1,120 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.derive.crate.proofs.Span use get_elem?_drop
+from Rattle.derive.crate.proofs.Varint use bit_or_add_shift
+from Rattle.derive.specs use
+    decode_deposit_log_spec, nat_list_eq, nat_list_eq_dep, padded_len_u64, topic_address_spec,
+    word_as_u64_spec
+from Rattle.derive.types use
+    InvalidOpaqueDataPadding, InvalidVersion, UnexpectedOpaqueDataLen,
+    deposits-DepositError as DepositError
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_or, cond, drop, eqb, false, inl, inr,
+    leb, length, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_or_comm
+from native.List use get_elem?, get_or, length-append, length-drop, length-replicate, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub nat_list_eq_dep_eq : (xs ys : List ℕ) → nat_list_eq_dep xs ys ≡ nat_list_eq xs ys
+nat_list_eq_dep_eq [] [] = refl
+nat_list_eq_dep_eq [] (_ ∷ _) = refl
+nat_list_eq_dep_eq (_ ∷ _) [] = refl
+nat_list_eq_dep_eq (x ∷ xs) (y ∷ ys) = ap (λ b. eqb x y && b) (nat_list_eq_dep_eq xs ys)
+
+pub nat_list_eq_dep_ne_len : (xs ys : List ℕ) → length xs ≢ length ys → nat_list_eq_dep xs ys ≡ false
+nat_list_eq_dep_ne_len [] [] h = absurd (h refl)
+nat_list_eq_dep_ne_len [] (_ ∷ _) _ = refl
+nat_list_eq_dep_ne_len (_ ∷ _) [] _ = refl
+nat_list_eq_dep_ne_len (x ∷ xs) (y ∷ ys) h =
+  let ih = nat_list_eq_dep_ne_len xs ys (λ e. h (ap suc e)) in
+  grind only (ih)
+
+pub take_replicate : {A : Type 0} (k n : ℕ) (x : A) → k ≤ n → take k (replicate n x) ≡ replicate k x
+unfolding replicate
+take_replicate zero _ _ _ = refl
+take_replicate (suc k) zero _ h = absurd omega
+take_replicate (suc k) (suc n) x h = ap (λ t. x ∷ t) (take_replicate k n x omega)
+
+pub drop_replicate : {A : Type 0} (k n : ℕ) (x : A) → k ≤ n → drop k (replicate n x) ≡ replicate (n - k) x
+unfolding replicate
+drop_replicate zero n x _ = ap (λ m. replicate m x) omega
+drop_replicate (suc k) zero _ h = absurd omega
+drop_replicate (suc k) (suc n) x h = drop_replicate k n x omega ∙ ap (λ m. replicate m x) omega
+
+pub take_set_above : {A : Type 0} (xs : List A) (n k : ℕ) (v : A) → n ≤ k → take n (set xs k v) ≡ take n xs
+take_set_above [] zero _ _ _ = refl
+take_set_above [] (suc n) _ _ _ = refl
+take_set_above (x ∷ xs) zero _ _ _ = refl
+take_set_above (x ∷ xs) (suc n) zero _ h = absurd omega
+take_set_above (x ∷ xs) (suc n) (suc k) v h = ap (λ t. x ∷ t) (take_set_above xs n k v omega)
+
+pub drop_set_below : {A : Type 0} (xs : List A) (n k : ℕ) (v : A) → k < n → drop n (set xs k v) ≡ drop n xs
+drop_set_below [] _ _ _ _ = refl
+drop_set_below (x ∷ xs) zero _ _ h = absurd omega
+drop_set_below (x ∷ xs) (suc n) zero _ _ = refl
+drop_set_below (x ∷ xs) (suc n) (suc k) v h = drop_set_below xs n k v omega
+
+pub drop_set_ge : {A : Type 0} (xs : List A) (n k : ℕ) (v : A) → n ≤ k → drop n (set xs k v) ≡ set (drop n xs) (k - n) v
+drop_set_ge [] zero _ _ _ = refl
+drop_set_ge [] (suc _) _ _ _ = refl
+drop_set_ge (x ∷ xs) zero k v _ = ap (λ j. set (x ∷ xs) j v) omega
+drop_set_ge (x ∷ xs) (suc n) zero _ h = absurd omega
+drop_set_ge (x ∷ xs) (suc n) (suc k) v h = drop_set_ge xs n k v omega ∙ ap (λ j. set (drop n xs) j v) omega
+
+pub be_shift_or_u128 : (v b : ℕ) → v < 2 ^ 120 → b < 256 → bit_or ((v * 256) % 2 ^ 128) b ≡ v * 256 + b
+be_shift_or_u128 v b hv hb =
+  let m : (v * 256) % 2 ^ 128 ≡ v * 256 = omega (hv) in
+  let s : bit_or b (v * 2 ^ 8) ≡ b + v * 2 ^ 8 = bit_or_add_shift 8 b v hb in
+  grind only (m, s, bit_or_comm b (v * 256))
+
+pub be_shift_or_u16 : (a b : ℕ) → a < 256 → b < 256 → bit_or ((a * 256) % 2 ^ 16) b ≡ of_big_endian [ a, b ]
+be_shift_or_u16 a b ha hb =
+  let m : (a * 256) % 2 ^ 16 ≡ a * 256 = omega (ha) in
+  let s : bit_or b (a * 2 ^ 8) ≡ b + a * 2 ^ 8 = bit_or_add_shift 8 b a hb in
+  grind only (m, s, bit_or_comm b (a * 256))
+
+pub take_2_drop_at : (xs : List ℕ) (at b0 b1 : ℕ)
+    → get_elem? xs at ≡ Some b0 → get_elem? xs (at + 1) ≡ Some b1
+    → take 2 (drop at xs) ≡ [ b0, b1 ]
+take_2_drop_at xs at b0 b1 g0 g1 =
+  let d = drop at xs in
+  let gd0 : get_elem? d 0 ≡ Some b0 = get_elem?_drop xs at 0 ∙ ap (λ k. get_elem? xs k) omega ∙ g0 in
+  let gd1 : get_elem? d 1 ≡ Some b1 = get_elem?_drop xs at 1 ∙ g1 in
+  take_next d 1 gd1 ∙ ap (λ p. p ++ [ b1 ]) (take_next d 0 gd0)
+
+pub decode_deposit_log_after_len :
+    (l1_block_hash : List ℕ) (log_index : ℕ) (topics : List (List ℕ)) (bs event_topic from to : List ℕ)
+    (content_len : ℕ)
+    → length topics ≡ 4
+    → nat_list_eq_dep (get_or topics 0 []) event_topic ≡ true
+    → 64 ≤ length bs
+    → length bs % 32 ≡ 0
+    → topic_address_spec (get_or topics 1 []) ≡ Some from
+    → topic_address_spec (get_or topics 2 []) ≡ Some to
+    → word_as_u64_spec bs 0 ≡ Some 32
+    → word_as_u64_spec bs 32 ≡ Some content_len
+    → 64 + padded_len_u64 content_len < 2 ^ 64
+    → content_len ≤ length bs - 64
+    → decode_deposit_log_spec l1_block_hash log_index topics bs event_topic
+      ≡ let padding_end = 64 + padded_len_u64 content_len in
+        let pad_ok : Bool =
+          eqb (content_len % 32) 0
+          || (leb padding_end (length bs)
+              && nat_list_eq_dep (take (padding_end - (64 + content_len)) (drop (64 + content_len) bs))
+                   (replicate (padding_end - (64 + content_len)) 0)) in
+        cond (not pad_ok) (Err InvalidOpaqueDataPadding)
+          (cond (not (nat_list_eq_dep (get_or topics 3 []) (replicate 32 0))) (Err InvalidVersion)
+            (cond (ltb content_len 73) (Err UnexpectedOpaqueDataLen)
+              (let opaque = take content_len (drop 64 bs) in
+               let mint = of_big_endian (take 16 (drop 16 opaque)) in
+               let value = take 32 (drop 32 opaque) in
+               let gas_limit = of_big_endian (take 8 (drop 64 opaque)) in
+               let to_opt = cond (eqb (get_or opaque 72 0) 0) (Some to) None in
+               let input = drop 73 opaque in
+               Ok (Rattle.derive.specs.deposit_tx_encode_spec
+                     (Rattle.derive.specs.user_deposit_source_hash_spec l1_block_hash log_index)
+                     from to_opt mint value gas_limit false input))))
+decode_deposit_log_after_len l1h idx topics bs ev from to clen hlen hsel h64 h32 hfrom hto hoff hclen hpov hcl =
+  grind only (hlen, hsel, h64, h32, hfrom, hto, hoff, hclen, hpov, hcl)

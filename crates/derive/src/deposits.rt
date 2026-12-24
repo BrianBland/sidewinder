@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 pub const DEPOSIT_EVENT_SIGNATURE: &[u8] = b"TransactionDeposited(address,address,uint256,bytes)";
 pub const DEPOSIT_TX_TYPE: u8 = 0x7e;
 pub const USER_DEPOSIT_SOURCE_DOMAIN: u8 = 0;
@@ -33,7 +35,14 @@ pub struct DepositTx<'a> {
     pub input: &'a [u8],
 }
 
-pub fn encode_deposit_tx(tx: &DepositTx) -> Vec<u8> {
+#[total]
+pub fn encode_deposit_tx(tx: &DepositTx) -> Vec<u8>
+    ensures {
+        result ≡ specs.deposit_tx_encode_spec
+            tx.now.source_hash tx.now.from tx.now.to tx.now.mint
+            tx.now.value tx.now.gas_limit tx.now.is_system_transaction tx.now.input.now
+    }
+{
     let mut out: Vec<u8> = Vec::with_capacity(tx.input.len() + 128);
     out.push(DEPOSIT_TX_TYPE);
     let list = rlp::begin_list(&mut out);
@@ -52,7 +61,10 @@ pub fn encode_deposit_tx(tx: &DepositTx) -> Vec<u8> {
     out
 }
 
-fn domain_hash(domain: u8, inner: &[u8; 32]) -> [u8; 32] {
+#[total]
+fn domain_hash(domain: u8, inner: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.domain_hash_spec domain inner.now }
+{
     let mut preimage = [0u8; 64];
     preimage[31] = domain;
     let mut index = 0;
@@ -63,16 +75,19 @@ fn domain_hash(domain: u8, inner: &[u8; 32]) -> [u8; 32] {
     keccak::keccak256_64(&preimage)
 }
 
-fn block_scoped_source_hash(domain: u8, l1_block_hash: &[u8; 32], index_in_block: u64) -> [u8; 32] {
+#[total]
+fn block_scoped_source_hash(domain: u8, l1_block_hash: &[u8; 32], index_in_block: u64) -> [u8; 32]
+    ensures { result ≡ specs.block_scoped_source_hash_spec domain l1_block_hash.now index_in_block }
+{
     let mut preimage = [0u8; 64];
     let mut index = 0;
-    while index < 32 {
+    'copy_hash: while index < 32 {
         preimage[index] = l1_block_hash[index];
         index += 1;
     }
     let number = index_in_block.to_be_bytes();
     index = 0;
-    while index < 8 {
+    'copy_num: while index < 8 {
         preimage[56 + index] = number[index];
         index += 1;
     }
@@ -80,32 +95,80 @@ fn block_scoped_source_hash(domain: u8, l1_block_hash: &[u8; 32], index_in_block
     domain_hash(domain, &inner)
 }
 
-pub fn user_deposit_source_hash(l1_block_hash: &[u8; 32], log_index: u64) -> [u8; 32] {
+#[total]
+pub fn user_deposit_source_hash(l1_block_hash: &[u8; 32], log_index: u64) -> [u8; 32]
+    ensures { result ≡ specs.user_deposit_source_hash_spec l1_block_hash.now log_index }
+{
     block_scoped_source_hash(USER_DEPOSIT_SOURCE_DOMAIN, l1_block_hash, log_index)
 }
 
-pub fn l1_info_deposit_source_hash(l1_block_hash: &[u8; 32], sequence_number: u64) -> [u8; 32] {
+#[total]
+pub fn l1_info_deposit_source_hash(l1_block_hash: &[u8; 32], sequence_number: u64) -> [u8; 32]
+    ensures { result ≡ specs.l1_info_deposit_source_hash_spec l1_block_hash.now sequence_number }
+{
     block_scoped_source_hash(L1_INFO_DEPOSIT_SOURCE_DOMAIN, l1_block_hash, sequence_number)
 }
 
-pub fn upgrade_deposit_source_hash(intent: &[u8]) -> [u8; 32] {
+#[total]
+pub fn upgrade_deposit_source_hash(intent: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.upgrade_deposit_source_hash_spec intent.now }
+{
     let inner = keccak::keccak256(intent);
     domain_hash(UPGRADE_DEPOSIT_SOURCE_DOMAIN, &inner)
 }
 
-pub fn base_time_deposit_source_hash(l2_block_number: u64) -> [u8; 32] {
+#[total]
+pub fn base_time_deposit_source_hash(l2_block_number: u64) -> [u8; 32]
+    ensures { result ≡ specs.base_time_deposit_source_hash_spec l2_block_number }
+{
     let preimage = chainspec::base_time_source_hash_preimage(l2_block_number);
     let inner = keccak::keccak256_32(&preimage);
     domain_hash(BASE_TIME_DEPOSIT_SOURCE_DOMAIN, &inner)
 }
 
-pub fn deposit_event_topic() -> [u8; 32] {
+#[total]
+pub fn deposit_event_topic() -> [u8; 32]
+    ensures { result ≡ specs.deposit_event_topic_spec }
+{
     keccak::keccak256(DEPOSIT_EVENT_SIGNATURE)
 }
 
-fn topic_address(topic: &[u8; 32]) -> Option<[u8; 20]> {
+#[inline(always)]
+#[total]
+fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
     let mut index = 0;
-    while index < 12 {
+    while index < 32 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[total]
+fn same_bytes20(a: &[u8; 20], b: &[u8; 20]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    let mut index = 0;
+    while index < 20 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[total]
+fn topic_address(topic: &[u8; 32]) -> Option<[u8; 20]>
+    ensures { result ≡ specs.topic_address_spec topic.now }
+{
+    let mut index = 0;
+    'zeros: while index < 12 {
         if topic[index] != 0 {
             return None;
         }
@@ -113,40 +176,47 @@ fn topic_address(topic: &[u8; 32]) -> Option<[u8; 20]> {
     }
     let mut address = [0u8; 20];
     index = 0;
-    while index < 20 {
+    'copy: while index < 20 {
         address[index] = topic[12 + index];
         index += 1;
     }
     Some(address)
 }
 
-fn word_as_u64(data: &[u8], at: usize) -> Option<u64> {
+#[total]
+fn word_as_u64(data: &[u8], at: usize) -> Option<u64>
+    requires { at + 32 ≤ length «data».now }
+    ensures { result ≡ specs.word_as_u64_spec «data».now at }
+{
     let mut index = 0;
-    while index < 24 {
+    'zeros: while index < 24 {
         if data[at + index] != 0 {
             return None;
         }
         index += 1;
     }
     let mut value = 0u64;
-    while index < 32 {
+    'read: while index < 32 {
         value = (value << 8) | (data[at + index] as u64);
         index += 1;
     }
     Some(value)
 }
 
+#[total]
 pub fn decode_deposit_log(
     l1_block_hash: &[u8; 32],
     log_index: u64,
     topics: &[[u8; 32]],
     data: &[u8],
     event_topic: &[u8; 32],
-) -> Result<Vec<u8>, DepositError> {
+) -> Result<Vec<u8>, DepositError>
+    ensures { result ≡ specs.decode_deposit_log_spec l1_block_hash.now log_index topics.now «data».now event_topic.now }
+{
     if topics.len() != 4 {
         return Err(DepositError::UnexpectedTopicsLen);
     }
-    if topics[0] != *event_topic {
+    if !same_bytes32(&topics[0], event_topic) {
         return Err(DepositError::InvalidSelector);
     }
     if data.len() < 64 {
@@ -187,7 +257,7 @@ pub fn decode_deposit_log(
             return Err(DepositError::InvalidOpaqueDataPadding);
         }
         let mut index = 64 + content_len;
-        while index < padding_end as usize {
+        'pad: while index < padding_end as usize {
             if data[index] != 0 {
                 return Err(DepositError::InvalidOpaqueDataPadding);
             }
@@ -195,7 +265,7 @@ pub fn decode_deposit_log(
         }
     }
     let mut index = 0;
-    while index < 32 {
+    'version: while index < 32 {
         if topics[3][index] != 0 {
             return Err(DepositError::InvalidVersion);
         }
@@ -206,19 +276,19 @@ pub fn decode_deposit_log(
     }
     let mut mint = 0u128;
     index = 16;
-    while index < 32 {
+    'mint: while index < 32 {
         mint = (mint << 8) | (opaque[index] as u128);
         index += 1;
     }
     let mut value = [0u8; 32];
     index = 0;
-    while index < 32 {
+    'value: while index < 32 {
         value[index] = opaque[32 + index];
         index += 1;
     }
     let mut gas_limit = 0u64;
     index = 64;
-    while index < 72 {
+    'gas: while index < 72 {
         gas_limit = (gas_limit << 8) | (opaque[index] as u64);
         index += 1;
     }
@@ -235,27 +305,31 @@ pub fn decode_deposit_log(
     Ok(encode_deposit_tx(&tx))
 }
 
-pub fn derive_deposits<'a>(l1_block_hash: &[u8; 32], receipts: &[types::Receipt<'a>], deposit_contract: &[u8; 20]) -> Result<Vec<Vec<u8>>, DepositError> {
+pub fn derive_deposits<'a>(l1_block_hash: &[u8; 32], receipts: &[types::Receipt<'a>], deposit_contract: &[u8; 20]) -> Result<Vec<Vec<u8>>, DepositError>
+    ensures { result ≡ specs.derive_deposits_spec l1_block_hash.now receipts.now deposit_contract.now }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ 64 ≤ specs.count_successful_logs receipts.now }
+{
     let event_topic = deposit_event_topic();
     let mut deposits: Vec<Vec<u8>> = Vec::new();
     let mut global_index = 0u64;
     let mut receipt_index = 0;
-    while receipt_index < receipts.len() {
+    'receipts: while receipt_index < receipts.len() {
         let receipt = &receipts[receipt_index];
         receipt_index += 1;
         if !receipt.success {
             continue;
         }
         let mut log_position = 0;
-        while log_position < receipt.logs.len() {
+        'logs: while log_position < receipt.logs.len() {
             let log = &receipt.logs[log_position];
             log_position += 1;
             let current_index = global_index;
             global_index += 1;
-            if log.topics.is_empty() || log.topics[0] != event_topic {
+            if log.topics.is_empty() || !same_bytes32(&log.topics[0], &event_topic) {
                 continue;
             }
-            if log.address != *deposit_contract {
+            if !same_bytes20(&log.address, deposit_contract) {
                 continue;
             }
             deposits.push(decode_deposit_log(l1_block_hash, current_index, log.topics, log.data, &event_topic)?);

@@ -1,0 +1,377 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use
+    base_time_source_preimage_spec, be_bytes_u64, fork_is_active
+from Rattle.chainspec.types use
+    Ecotone, Fjord, Isthmus, Jovian,
+    config-ChainConfig as ChainConfig
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.derive.types use
+    FromDecode, IncompleteOpaqueData, InvalidOpaqueDataLength, InvalidOpaqueDataOffset,
+    InvalidOpaqueDataPadding, InvalidSelector, InvalidVersion, OpaqueContentOverflow,
+    OpaqueDataPaddingOverflow, ToDecode, UnalignedData, UnexpectedOpaqueDataLen,
+    UnexpectedTopicsLen,
+    deposits-DepositError as DepositError
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use
+    scalar as rlp_scalar, sequence as rlp_sequence, string as rlp_string, trimmed as rlp_trimmed
+from Rattle.types.types use
+    receipt-Log as ReceiptLog,
+    receipt-Receipt as Receipt
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    min, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+
+abbrev pub nat_list_eq_dep : List ℕ → List ℕ → Bool
+nat_list_eq_dep [] [] = true
+nat_list_eq_dep [] (_ ∷ _) = false
+nat_list_eq_dep (_ ∷ _) [] = false
+nat_list_eq_dep (x ∷ xs) (y ∷ ys) = eqb x y && nat_list_eq_dep xs ys
+
+-- OP Stack Deposits specification: transaction type 0x7E (126).
+-- RLP([sourceHash, from, to, mint, value, gas, isSystemTx, data])
+abbrev pub deposit_to_rlp : Option (List ℕ) → List ℕ
+deposit_to_rlp None = rlp_string []
+deposit_to_rlp (Some addr) = rlp_string addr
+
+abbrev pub deposit_tx_encode_spec :
+    List ℕ → List ℕ → Option (List ℕ) → ℕ → List ℕ → ℕ → Bool → List ℕ → List ℕ
+deposit_tx_encode_spec source_hash from to mint value gas_limit is_sys input =
+  126 ∷ rlp_sequence (
+    rlp_string source_hash
+    ++ rlp_string from
+    ++ deposit_to_rlp to
+    ++ rlp_string (rlp_trimmed (big_endian 16 mint))
+    ++ rlp_string (rlp_trimmed value)
+    ++ rlp_string (rlp_scalar gas_limit)
+    ++ rlp_string (rlp_scalar (cond is_sys 1 0))
+    ++ rlp_string input
+  )
+
+-- Domain-separated source hash: keccak256(bytes32(domain) ++ inner)
+abbrev pub domain_hash_spec : ℕ → List ℕ → List ℕ
+domain_hash_spec domain inner = keccak (replicate 31 0 ++ [ domain ] ++ inner)
+
+abbrev pub block_scoped_source_hash_spec : ℕ → List ℕ → ℕ → List ℕ
+block_scoped_source_hash_spec domain l1_block_hash index_in_block =
+  domain_hash_spec domain (keccak (l1_block_hash ++ replicate 24 0 ++ big_endian 8 index_in_block))
+
+-- Domain 0: user deposit
+abbrev pub user_deposit_source_hash_spec : List ℕ → ℕ → List ℕ
+user_deposit_source_hash_spec l1_block_hash log_index =
+  block_scoped_source_hash_spec 0 l1_block_hash log_index
+
+-- Domain 1: L1 attributes deposit
+abbrev pub l1_info_deposit_source_hash_spec : List ℕ → ℕ → List ℕ
+l1_info_deposit_source_hash_spec l1_block_hash sequence_number =
+  block_scoped_source_hash_spec 1 l1_block_hash sequence_number
+
+-- Domain 2: network upgrade deposit
+abbrev pub upgrade_deposit_source_hash_spec : List ℕ → List ℕ
+upgrade_deposit_source_hash_spec intent = domain_hash_spec 2 (keccak intent)
+
+-- Domain 3: BaseTime deposit (Denim)
+abbrev pub base_time_deposit_source_hash_spec : ℕ → List ℕ
+base_time_deposit_source_hash_spec l2_block_number =
+  domain_hash_spec 3 (keccak (base_time_source_preimage_spec l2_block_number))
+
+-- "TransactionDeposited(address,address,uint256,bytes)"
+abbrev pub DEPOSIT_EVENT_SIG : List ℕ
+DEPOSIT_EVENT_SIG = [ 84, 114, 97, 110, 115, 97, 99, 116, 105, 111, 110, 68, 101, 112, 111, 115, 105, 116, 101, 100, 40, 97, 100, 100, 114, 101, 115, 115, 44, 97, 100, 100, 114, 101, 115, 115, 44, 117, 105, 110, 116, 50, 53, 54, 44, 98, 121, 116, 101, 115, 41 ]
+
+abbrev pub deposit_event_topic_spec : List ℕ
+deposit_event_topic_spec = keccak DEPOSIT_EVENT_SIG
+
+abbrev pub topic_address_spec : List ℕ → Option (List ℕ)
+topic_address_spec topic =
+  cond (nat_list_eq_dep (take 12 topic) (replicate 12 0)) (Some (drop 12 topic)) None
+
+abbrev pub word_as_u64_spec : List ℕ → ℕ → Option ℕ
+word_as_u64_spec bs at =
+  cond (nat_list_eq_dep (take 24 (drop at bs)) (replicate 24 0))
+    (Some (of_big_endian (take 8 (drop (at + 24) bs))))
+    None
+
+abbrev pub sat64_dep : ℕ → ℕ
+sat64_dep n = min (2 ^ 64 - 1) n
+
+abbrev pub padded_len_u64 : ℕ → ℕ
+padded_len_u64 content_len = sat64_dep ((sat64_dep (content_len + 31) / 32) * 32)
+
+abbrev pub decode_deposit_log_spec :
+    List ℕ → ℕ → List (List ℕ) → List ℕ → List ℕ → Result (List ℕ) DepositError
+decode_deposit_log_spec l1_block_hash log_index topics bs event_topic =
+  cond (not (eqb (length topics) 4)) (Err UnexpectedTopicsLen)
+    (cond (not (nat_list_eq_dep (get_or topics 0 []) event_topic)) (Err InvalidSelector)
+      (cond (ltb (length bs) 64) (Err IncompleteOpaqueData)
+        (cond (not (eqb (length bs % 32) 0)) (Err UnalignedData)
+          (elim (topic_address_spec (get_or topics 1 [])) [
+            None ↦ Err FromDecode
+          | Some from ↦
+              elim (topic_address_spec (get_or topics 2 [])) [
+                None ↦ Err ToDecode
+              | Some to ↦
+                  elim (word_as_u64_spec bs 0) [
+                    None ↦ Err InvalidOpaqueDataOffset
+                  | Some off ↦
+                      cond (not (eqb off 32)) (Err InvalidOpaqueDataOffset)
+                        (elim (word_as_u64_spec bs 32) [
+                          None ↦ Err OpaqueContentOverflow
+                        | Some content_len ↦
+                            let padded_len = padded_len_u64 content_len in
+                            cond (leb (2 ^ 64) (64 + padded_len)) (Err OpaqueDataPaddingOverflow)
+                              (let padding_end = 64 + padded_len in
+                               cond (ltb (length bs - 64) content_len) (Err InvalidOpaqueDataLength)
+                                 (let pad_ok : Bool =
+                                   eqb (content_len % 32) 0
+                                   || (leb padding_end (length bs)
+                                       && nat_list_eq_dep (take (padding_end - (64 + content_len)) (drop (64 + content_len) bs))
+                                            (replicate (padding_end - (64 + content_len)) 0)) in
+                                  cond (not pad_ok) (Err InvalidOpaqueDataPadding)
+                                    (cond (not (nat_list_eq_dep (get_or topics 3 []) (replicate 32 0))) (Err InvalidVersion)
+                                      (cond (ltb content_len 73) (Err UnexpectedOpaqueDataLen)
+                                        (let opaque = take content_len (drop 64 bs) in
+                                         let mint = of_big_endian (take 16 (drop 16 opaque)) in
+                                         let value = take 32 (drop 32 opaque) in
+                                         let gas_limit = of_big_endian (take 8 (drop 64 opaque)) in
+                                         let to_opt = cond (eqb (get_or opaque 72 0) 0) (Some to) None in
+                                         let input = drop 73 opaque in
+                                         Ok (deposit_tx_encode_spec
+                                               (user_deposit_source_hash_spec l1_block_hash log_index)
+                                               from to_opt mint value gas_limit false input))))))
+                        ])
+                  ]
+              ]
+          ]))))
+
+abbrev pub count_successful_logs : List Receipt → ℕ
+count_successful_logs [] = 0
+count_successful_logs (r ∷ rs) = cond r.success (length r.logs.now) 0 + count_successful_logs rs
+
+abbrev pub derive_logs_spec : List ℕ → List ReceiptLog → List ℕ → ℕ → Result (List (List ℕ)) DepositError
+derive_logs_spec _ [] _ _ = Ok []
+derive_logs_spec l1_block_hash (l ∷ ls) deposit_contract idx =
+  let match_log : Bool =
+    not (eqb (length l.topics.now) 0)
+    && nat_list_eq_dep (get_or l.topics.now 0 []) deposit_event_topic_spec
+    && nat_list_eq_dep l.address deposit_contract in
+  cond match_log
+    (elim (decode_deposit_log_spec l1_block_hash idx l.topics.now l.«data».now deposit_event_topic_spec) [
+      Err e ↦ Err e
+    | Ok tx ↦
+        elim (derive_logs_spec l1_block_hash ls deposit_contract (idx + 1)) [
+          Err e ↦ Err e
+        | Ok rest ↦ Ok (tx ∷ rest)
+        ]
+    ])
+    (derive_logs_spec l1_block_hash ls deposit_contract (idx + 1))
+
+abbrev pub derive_receipts_spec : List ℕ → List Receipt → List ℕ → ℕ → Result (List (List ℕ)) DepositError
+derive_receipts_spec _ [] _ _ = Ok []
+derive_receipts_spec l1_block_hash (r ∷ rs) deposit_contract idx =
+  cond r.success
+    (elim (derive_logs_spec l1_block_hash r.logs.now deposit_contract idx) [
+      Err e ↦ Err e
+    | Ok d1 ↦
+        elim (derive_receipts_spec l1_block_hash rs deposit_contract (idx + length r.logs.now)) [
+          Err e ↦ Err e
+        | Ok d2 ↦ Ok (d1 ++ d2)
+        ]
+    ])
+    (derive_receipts_spec l1_block_hash rs deposit_contract idx)
+
+abbrev pub derive_deposits_spec : List ℕ → List Receipt → List ℕ → Result (List (List ℕ)) DepositError
+derive_deposits_spec l1_block_hash receipts deposit_contract =
+  derive_receipts_spec l1_block_hash receipts deposit_contract 0
+
+-- Network upgrade automation transactions (OP Stack Ecotone, Fjord, Isthmus, Jovian)
+abbrev pub ZERO_ADDR : List ℕ
+ZERO_ADDR = replicate 20 0
+
+abbrev pub L1_BLOCK_INFO_ADDR : List ℕ
+L1_BLOCK_INFO_ADDR = [ 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21 ]
+
+abbrev pub GAS_PRICE_ORACLE_ADDR : List ℕ
+GAS_PRICE_ORACLE_ADDR = [ 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15 ]
+
+abbrev pub OPERATOR_FEE_VAULT_ADDR : List ℕ
+OPERATOR_FEE_VAULT_ADDR = [ 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 27 ]
+
+abbrev pub EIP4788_FROM_ADDR : List ℕ
+EIP4788_FROM_ADDR = [ 11, 121, 156, 134, 164, 157, 238, 185, 4, 2, 105, 31, 16, 65, 170, 58, 242, 211, 200, 117 ]
+
+abbrev pub EIP2935_FROM_ADDR : List ℕ
+EIP2935_FROM_ADDR = [ 52, 98, 65, 58, 244, 96, 144, 152, 225, 226, 122, 73, 15, 85, 79, 38, 2, 19, 214, 133 ]
+
+abbrev pub UPGRADE_TO_SEL : List ℕ
+UPGRADE_TO_SEL = [ 54, 89, 207, 230 ]
+
+abbrev pub deployer_address_spec : ℕ → List ℕ
+deployer_address_spec idx = [ 66, 16 ] ++ replicate 17 0 ++ [ idx ]
+
+-- Yellow Paper Eq. (85): CREATE address = keccak256(rlp([sender, nonce]))[12..32]
+abbrev pub create_address_spec : List ℕ → ℕ → List ℕ
+create_address_spec deployer nonce =
+  drop 12 (keccak (rlp_sequence (rlp_string deployer ++ rlp_string (rlp_scalar nonce))))
+
+abbrev pub upgrade_to_calldata_spec : List ℕ → List ℕ
+upgrade_to_calldata_spec impl_addr = UPGRADE_TO_SEL ++ replicate 12 0 ++ impl_addr
+
+abbrev pub upgrade_deposit_spec : List ℕ → List ℕ → Option (List ℕ) → ℕ → List ℕ → List ℕ
+upgrade_deposit_spec intent from to gas_limit input =
+  deposit_tx_encode_spec (upgrade_deposit_source_hash_spec intent) from to 0 (replicate 32 0) gas_limit false input
+
+abbrev pub ECOTONE_L1_BLOCK_INTENT : List ℕ
+ECOTONE_L1_BLOCK_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub ECOTONE_GPO_INTENT : List ℕ
+ECOTONE_GPO_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub ECOTONE_L1_PROXY_INTENT : List ℕ
+ECOTONE_L1_PROXY_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ECOTONE_GPO_PROXY_INTENT : List ℕ
+ECOTONE_GPO_PROXY_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ECOTONE_SET_INTENT : List ℕ
+ECOTONE_SET_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 83, 101, 116, 32, 69, 99, 111, 116, 111, 110, 101 ]
+
+abbrev pub ECOTONE_SET_SIG : List ℕ
+ECOTONE_SET_SIG = [ 115, 101, 116, 69, 99, 111, 116, 111, 110, 101, 40, 41 ]
+
+abbrev pub ECOTONE_EIP4788_INTENT : List ℕ
+ECOTONE_EIP4788_INTENT = [ 69, 99, 111, 116, 111, 110, 101, 58, 32, 98, 101, 97, 99, 111, 110, 32, 98, 108, 111, 99, 107, 32, 114, 111, 111, 116, 115, 32, 99, 111, 110, 116, 114, 97, 99, 116, 32, 100, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub FJORD_GPO_INTENT : List ℕ
+FJORD_GPO_INTENT = [ 70, 106, 111, 114, 100, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub FJORD_GPO_PROXY_INTENT : List ℕ
+FJORD_GPO_PROXY_INTENT = [ 70, 106, 111, 114, 100, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub FJORD_SET_INTENT : List ℕ
+FJORD_SET_INTENT = [ 70, 106, 111, 114, 100, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 83, 101, 116, 32, 70, 106, 111, 114, 100 ]
+
+abbrev pub FJORD_SET_SIG : List ℕ
+FJORD_SET_SIG = [ 115, 101, 116, 70, 106, 111, 114, 100, 40, 41 ]
+
+abbrev pub ISTHMUS_L1_BLOCK_INTENT : List ℕ
+ISTHMUS_L1_BLOCK_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub ISTHMUS_GPO_INTENT : List ℕ
+ISTHMUS_GPO_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub ISTHMUS_OFV_INTENT : List ℕ
+ISTHMUS_OFV_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 79, 112, 101, 114, 97, 116, 111, 114, 32, 70, 101, 101, 32, 86, 97, 117, 108, 116, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub ISTHMUS_L1_PROXY_INTENT : List ℕ
+ISTHMUS_L1_PROXY_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ISTHMUS_GPO_PROXY_INTENT : List ℕ
+ISTHMUS_GPO_PROXY_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ISTHMUS_OFV_PROXY_INTENT : List ℕ
+ISTHMUS_OFV_PROXY_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 79, 112, 101, 114, 97, 116, 111, 114, 32, 70, 101, 101, 32, 86, 97, 117, 108, 116, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub ISTHMUS_SET_INTENT : List ℕ
+ISTHMUS_SET_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 83, 101, 116, 32, 73, 115, 116, 104, 109, 117, 115 ]
+
+abbrev pub ISTHMUS_SET_SIG : List ℕ
+ISTHMUS_SET_SIG = [ 115, 101, 116, 73, 115, 116, 104, 109, 117, 115, 40, 41 ]
+
+abbrev pub ISTHMUS_EIP2935_INTENT : List ℕ
+ISTHMUS_EIP2935_INTENT = [ 73, 115, 116, 104, 109, 117, 115, 58, 32, 69, 73, 80, 45, 50, 57, 51, 53, 32, 67, 111, 110, 116, 114, 97, 99, 116, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub JOVIAN_L1_BLOCK_INTENT : List ℕ
+JOVIAN_L1_BLOCK_INTENT = [ 74, 111, 118, 105, 97, 110, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub JOVIAN_L1_PROXY_INTENT : List ℕ
+JOVIAN_L1_PROXY_INTENT = [ 74, 111, 118, 105, 97, 110, 58, 32, 76, 49, 32, 66, 108, 111, 99, 107, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub JOVIAN_GPO_INTENT : List ℕ
+JOVIAN_GPO_INTENT = [ 74, 111, 118, 105, 97, 110, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 68, 101, 112, 108, 111, 121, 109, 101, 110, 116 ]
+
+abbrev pub JOVIAN_GPO_PROXY_INTENT : List ℕ
+JOVIAN_GPO_PROXY_INTENT = [ 74, 111, 118, 105, 97, 110, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 80, 114, 111, 120, 121, 32, 85, 112, 100, 97, 116, 101 ]
+
+abbrev pub JOVIAN_SET_INTENT : List ℕ
+JOVIAN_SET_INTENT = [ 74, 111, 118, 105, 97, 110, 58, 32, 71, 97, 115, 32, 80, 114, 105, 99, 101, 32, 79, 114, 97, 99, 108, 101, 32, 83, 101, 116, 32, 74, 111, 118, 105, 97, 110 ]
+
+abbrev pub JOVIAN_SET_SIG : List ℕ
+JOVIAN_SET_SIG = [ 115, 101, 116, 74, 111, 118, 105, 97, 110, 40, 41 ]
+
+abbrev pub ecotone_upgrade_txs_with : ChainConfig → List ℕ → List ℕ → List ℕ → List (List ℕ)
+ecotone_upgrade_txs_with cfg c_l1 c_gpo c_4788 =
+  [ upgrade_deposit_spec ECOTONE_L1_BLOCK_INTENT (deployer_address_spec 0) None 375000 c_l1,
+    upgrade_deposit_spec ECOTONE_GPO_INTENT (deployer_address_spec 1) None 1000000 c_gpo,
+    upgrade_deposit_spec ECOTONE_L1_PROXY_INTENT ZERO_ADDR (Some L1_BLOCK_INFO_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 0) 0)),
+    upgrade_deposit_spec ECOTONE_GPO_PROXY_INTENT ZERO_ADDR (Some GAS_PRICE_ORACLE_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 1) 0)),
+    upgrade_deposit_spec ECOTONE_SET_INTENT cfg.depositor_account (Some GAS_PRICE_ORACLE_ADDR) 80000
+      (take 4 (keccak ECOTONE_SET_SIG)),
+    upgrade_deposit_spec ECOTONE_EIP4788_INTENT EIP4788_FROM_ADDR None 250000 c_4788 ]
+
+abbrev pub fjord_upgrade_txs_with : ChainConfig → List ℕ → List (List ℕ)
+fjord_upgrade_txs_with cfg c_gpo =
+  [ upgrade_deposit_spec FJORD_GPO_INTENT (deployer_address_spec 2) None 1450000 c_gpo,
+    upgrade_deposit_spec FJORD_GPO_PROXY_INTENT ZERO_ADDR (Some GAS_PRICE_ORACLE_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 2) 0)),
+    upgrade_deposit_spec FJORD_SET_INTENT cfg.depositor_account (Some GAS_PRICE_ORACLE_ADDR) 90000
+      (take 4 (keccak FJORD_SET_SIG)) ]
+
+abbrev pub isthmus_upgrade_txs_with : ChainConfig → List ℕ → List ℕ → List ℕ → List ℕ → List (List ℕ)
+isthmus_upgrade_txs_with cfg c_l1 c_gpo c_ofv c_2935 =
+  [ upgrade_deposit_spec ISTHMUS_L1_BLOCK_INTENT (deployer_address_spec 3) None 425000 c_l1,
+    upgrade_deposit_spec ISTHMUS_GPO_INTENT (deployer_address_spec 4) None 1625000 c_gpo,
+    upgrade_deposit_spec ISTHMUS_OFV_INTENT (deployer_address_spec 5) None 500000 c_ofv,
+    upgrade_deposit_spec ISTHMUS_L1_PROXY_INTENT ZERO_ADDR (Some L1_BLOCK_INFO_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 3) 0)),
+    upgrade_deposit_spec ISTHMUS_GPO_PROXY_INTENT ZERO_ADDR (Some GAS_PRICE_ORACLE_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 4) 0)),
+    upgrade_deposit_spec ISTHMUS_OFV_PROXY_INTENT ZERO_ADDR (Some OPERATOR_FEE_VAULT_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 5) 0)),
+    upgrade_deposit_spec ISTHMUS_SET_INTENT cfg.depositor_account (Some GAS_PRICE_ORACLE_ADDR) 90000
+      (take 4 (keccak ISTHMUS_SET_SIG)),
+    upgrade_deposit_spec ISTHMUS_EIP2935_INTENT EIP2935_FROM_ADDR None 250000 c_2935 ]
+
+abbrev pub jovian_upgrade_txs_with : ChainConfig → List ℕ → List ℕ → List (List ℕ)
+jovian_upgrade_txs_with cfg c_l1 c_gpo =
+  [ upgrade_deposit_spec JOVIAN_L1_BLOCK_INTENT (deployer_address_spec 6) None 447315 c_l1,
+    upgrade_deposit_spec JOVIAN_L1_PROXY_INTENT ZERO_ADDR (Some L1_BLOCK_INFO_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 6) 0)),
+    upgrade_deposit_spec JOVIAN_GPO_INTENT (deployer_address_spec 7) None 1750714 c_gpo,
+    upgrade_deposit_spec JOVIAN_GPO_PROXY_INTENT ZERO_ADDR (Some GAS_PRICE_ORACLE_ADDR) 50000
+      (upgrade_to_calldata_spec (create_address_spec (deployer_address_spec 7) 0)),
+    upgrade_deposit_spec JOVIAN_SET_INTENT cfg.depositor_account (Some GAS_PRICE_ORACLE_ADDR) 90000
+      (take 4 (keccak JOVIAN_SET_SIG)) ]
+
+abbrev pub IsEcotoneUpgradeTxs : ChainConfig → List (List ℕ) → Type 0
+IsEcotoneUpgradeTxs cfg txs =
+  (c_l1 c_gpo c_4788 : List ℕ)
+  × (length c_l1 ≡ 1374) × (length c_gpo ≡ 4053) × (length c_4788 ≡ 106)
+  × (txs ≡ ecotone_upgrade_txs_with cfg c_l1 c_gpo c_4788)
+
+abbrev pub IsFjordUpgradeTxs : ChainConfig → List (List ℕ) → Type 0
+IsFjordUpgradeTxs cfg txs =
+  (c_gpo : List ℕ) × (length c_gpo ≡ 6166) × (txs ≡ fjord_upgrade_txs_with cfg c_gpo)
+
+abbrev pub IsIsthmusUpgradeTxs : ChainConfig → List (List ℕ) → Type 0
+IsIsthmusUpgradeTxs cfg txs =
+  (c_l1 c_gpo c_ofv c_2935 : List ℕ)
+  × (length c_l1 ≡ 1742) × (length c_gpo ≡ 7260) × (length c_ofv ≡ 2198) × (length c_2935 ≡ 92)
+  × (txs ≡ isthmus_upgrade_txs_with cfg c_l1 c_gpo c_ofv c_2935)
+
+abbrev pub IsJovianUpgradeTxs : ChainConfig → List (List ℕ) → Type 0
+IsJovianUpgradeTxs cfg txs =
+  (c_l1 c_gpo : List ℕ)
+  × (length c_l1 ≡ 1845) × (length c_gpo ≡ 7880)
+  × (txs ≡ jovian_upgrade_txs_with cfg c_l1 c_gpo)
+
+abbrev pub IsUpgradeTxs : ChainConfig → ℕ → ℕ → List (List ℕ) → Type 0
+IsUpgradeTxs cfg ts parent_ts txs =
+  (e f i j : List (List ℕ))
+  × (cond (fork_is_active cfg Ecotone ts && not (fork_is_active cfg Ecotone parent_ts)) (IsEcotoneUpgradeTxs cfg e) (e ≡ []))
+  × (cond (fork_is_active cfg Fjord ts && not (fork_is_active cfg Fjord parent_ts)) (IsFjordUpgradeTxs cfg f) (f ≡ []))
+  × (cond (fork_is_active cfg Isthmus ts && not (fork_is_active cfg Isthmus parent_ts)) (IsIsthmusUpgradeTxs cfg i) (i ≡ []))
+  × (cond (fork_is_active cfg Jovian ts && not (fork_is_active cfg Jovian parent_ts)) (IsJovianUpgradeTxs cfg j) (j ≡ []))
+  × (txs ≡ e ++ f ++ i ++ j)

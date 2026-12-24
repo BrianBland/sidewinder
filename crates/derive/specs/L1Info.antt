@@ -1,0 +1,179 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use fork_is_active, reached_opt, unwrap_or_zero
+from Rattle.chainspec.types use
+    Ecotone, Isthmus, Jovian, Regolith,
+    config-ChainConfig as ChainConfig
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.derive.specs.Deposits use
+    L1_BLOCK_INFO_ADDR, deposit_tx_encode_spec, l1_info_deposit_source_hash_spec
+from Rattle.derive.types use
+    l1info-L1BlobSchedule as L1BlobSchedule,
+    l1info-L1Header as L1Header,
+    sysconfig-SystemConfig as SystemConfig
+from Rattle.l1fee.specs use
+    BEDROCK_SEL, ECOTONE_SEL, ISTHMUS_SEL, JOVIAN_SEL, parse_l1_info_spec
+from Rattle.l1fee.types use
+    Bedrock as InfoBedrock,
+    Ecotone as InfoEcotone,
+    Isthmus as InfoIsthmus,
+    Jovian as InfoJovian,
+    info-L1BlockInfo as L1BlockInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+
+abbrev pub U128_MAX_L1 : ℕ
+U128_MAX_L1 = 2 ^ 128 - 1
+
+-- EIP-4844 / EIP-7691 / EIP-7892 blob gas price update fractions
+abbrev pub blob_update_fraction_spec : ChainConfig → L1BlobSchedule → ℕ → ℕ
+blob_update_fraction_spec cfg sched ts =
+  cond (reached_opt sched.bpo2_timestamp ts) 11684671
+    (cond (reached_opt sched.bpo1_timestamp ts) 8346193
+      (cond (reached_opt sched.osaka_timestamp ts) 5007716
+        (cond (reached_opt sched.prague_timestamp ts
+               && elim cfg.pectra_blob_schedule_timestamp [ None ↦ true | Some s ↦ leb s ts ])
+          5007716
+          3338477)))
+
+-- EIP-4844 fake_exponential(factor, numerator, denominator) saturating at 2^128 - 1.
+unfoldable pub fake_exp_go : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+fake_exp_go zero output _ _ _ den = output / den
+fake_exp_go (suc fuel) output acc idx num den =
+  cond (eqb acc 0) (output / den)
+    (cond (leb (2 ^ 128) (output + acc)) U128_MAX_L1
+      (let out1 = output + acc in
+       cond (leb (2 ^ 128) (acc * num)) U128_MAX_L1
+         (let acc1 = (acc * num) / (den * idx) in
+          fake_exp_go fuel out1 acc1 (idx + 1) num den)))
+
+unfoldable pub fake_exp_spec : ℕ → ℕ → ℕ → ℕ
+fake_exp_spec factor num den =
+  cond (eqb den 0) 0
+    (cond (leb (2 ^ 128) (factor * den)) U128_MAX_L1
+      (fake_exp_go (2 ^ 128) 0 (factor * den) 1 num den))
+
+abbrev pub l1_blob_base_fee_spec : ChainConfig → L1BlobSchedule → L1Header → ℕ
+l1_blob_base_fee_spec cfg sched header =
+  elim header.excess_blob_gas [
+    None ↦ 1
+  | Some excess ↦ fake_exp_spec 1 excess (blob_update_fraction_spec cfg sched header.timestamp)
+  ]
+
+abbrev pub ecotone_blob_scalar_of : List ℕ → ℕ
+ecotone_blob_scalar_of scalar =
+  cond (eqb (get_or scalar 0 0) 1) (of_big_endian (take 4 (drop 24 scalar))) 0
+
+abbrev pub ecotone_base_scalar_of : List ℕ → ℕ
+ecotone_base_scalar_of scalar = of_big_endian (take 4 (drop 28 scalar))
+
+abbrev pub da_footprint_resolved : Option ℕ → ℕ
+da_footprint_resolved None = 400
+da_footprint_resolved (Some v) = cond (eqb v 0) 400 v
+
+abbrev pub encode_l1_info_calldata_spec :
+    ChainConfig → L1BlobSchedule → SystemConfig → ℕ → L1Header → ℕ → ℕ → List ℕ
+encode_l1_info_calldata_spec cfg sched sc seq header parent_ts ts =
+  let use_bedrock : Bool =
+    not (fork_is_active cfg Ecotone ts)
+    || (fork_is_active cfg Ecotone ts && not (fork_is_active cfg Ecotone parent_ts)) in
+  cond use_bedrock
+    (BEDROCK_SEL
+      ++ replicate 24 0 ++ big_endian 8 header.number
+      ++ replicate 24 0 ++ big_endian 8 header.timestamp
+      ++ replicate 24 0 ++ big_endian 8 header.base_fee
+      ++ header.hash
+      ++ replicate 24 0 ++ big_endian 8 seq
+      ++ replicate 12 0 ++ sc.batcher_address
+      ++ sc.overhead
+      ++ sc.scalar)
+    (let bfs = ecotone_base_scalar_of sc.scalar in
+     let bbfs = ecotone_blob_scalar_of sc.scalar in
+     let jovian : Bool =
+       fork_is_active cfg Jovian ts && not (fork_is_active cfg Jovian ts && not (fork_is_active cfg Jovian parent_ts)) in
+     let isthmus : Bool =
+       fork_is_active cfg Isthmus ts && not (fork_is_active cfg Isthmus ts && not (fork_is_active cfg Isthmus parent_ts)) in
+     let sel : List ℕ = cond jovian JOVIAN_SEL (cond isthmus ISTHMUS_SEL ECOTONE_SEL) in
+     let core : List ℕ =
+       sel
+       ++ big_endian 4 bfs
+       ++ big_endian 4 bbfs
+       ++ big_endian 8 seq
+       ++ big_endian 8 header.timestamp
+       ++ big_endian 8 header.number
+       ++ replicate 24 0 ++ big_endian 8 header.base_fee
+       ++ replicate 16 0 ++ big_endian 16 (l1_blob_base_fee_spec cfg sched header)
+       ++ header.hash
+       ++ replicate 12 0 ++ sc.batcher_address in
+     let op_tail : List ℕ =
+       cond (jovian || isthmus)
+         (big_endian 4 (unwrap_or_zero sc.operator_fee_scalar) ++ big_endian 8 (unwrap_or_zero sc.operator_fee_constant))
+         [] in
+     let da_tail : List ℕ =
+       cond jovian (big_endian 2 (da_footprint_resolved sc.da_footprint_gas_scalar)) [] in
+     core ++ op_tail ++ da_tail)
+
+-- Expected L1BlockInfo returned by l1fee::parse_l1_info on the encoded calldata.
+abbrev pub expected_parsed_l1_info :
+    ChainConfig → L1BlobSchedule → SystemConfig → ℕ → L1Header → ℕ → ℕ → L1BlockInfo
+expected_parsed_l1_info cfg sched sc seq header parent_ts ts =
+  let use_bedrock : Bool =
+    not (fork_is_active cfg Ecotone ts)
+    || (fork_is_active cfg Ecotone ts && not (fork_is_active cfg Ecotone parent_ts)) in
+  cond use_bedrock
+    (record {
+      version = InfoBedrock;
+      number = header.number;
+      time = header.timestamp;
+      sequence_number = seq;
+      base_fee = replicate 24 0 ++ big_endian 8 header.base_fee;
+      block_hash = header.hash;
+      batcher_hash = replicate 12 0 ++ sc.batcher_address;
+      l1_fee_overhead = sc.overhead;
+      l1_fee_scalar = sc.scalar;
+      blob_base_fee = replicate 32 0;
+      base_fee_scalar = 0;
+      blob_base_fee_scalar = 0;
+      operator_fee_scalar = 0;
+      operator_fee_constant = 0;
+      da_footprint_gas_scalar = 0;
+      empty_ecotone_scalars = true;
+    })
+    (let bfs = ecotone_base_scalar_of sc.scalar in
+     let bbfs = ecotone_blob_scalar_of sc.scalar in
+     let jovian : Bool =
+       fork_is_active cfg Jovian ts && not (fork_is_active cfg Jovian ts && not (fork_is_active cfg Jovian parent_ts)) in
+     let isthmus : Bool =
+       fork_is_active cfg Isthmus ts && not (fork_is_active cfg Isthmus ts && not (fork_is_active cfg Isthmus parent_ts)) in
+     record {
+       version = cond jovian InfoJovian (cond isthmus InfoIsthmus InfoEcotone);
+       number = header.number;
+       time = header.timestamp;
+       sequence_number = seq;
+       base_fee = replicate 24 0 ++ big_endian 8 header.base_fee;
+       block_hash = header.hash;
+       batcher_hash = replicate 12 0 ++ sc.batcher_address;
+       l1_fee_overhead = replicate 32 0;
+       l1_fee_scalar = replicate 28 0 ++ big_endian 4 bfs;
+       blob_base_fee = replicate 16 0 ++ big_endian 16 (l1_blob_base_fee_spec cfg sched header);
+       base_fee_scalar = bfs;
+       blob_base_fee_scalar = bbfs;
+       operator_fee_scalar = cond (jovian || isthmus) (unwrap_or_zero sc.operator_fee_scalar) 0;
+       operator_fee_constant = cond (jovian || isthmus) (unwrap_or_zero sc.operator_fee_constant) 0;
+       da_footprint_gas_scalar = cond jovian (da_footprint_resolved sc.da_footprint_gas_scalar) 0;
+       empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+     })
+
+abbrev pub l1_info_deposit_tx_spec : ChainConfig → List ℕ → List ℕ → ℕ → ℕ → List ℕ
+l1_info_deposit_tx_spec cfg calldata l1_block_hash seq l2_ts =
+  let regolith = fork_is_active cfg Regolith l2_ts in
+  deposit_tx_encode_spec
+    (l1_info_deposit_source_hash_spec l1_block_hash seq)
+    cfg.depositor_account
+    (Some L1_BLOCK_INFO_ADDR)
+    0
+    (replicate 32 0)
+    (cond regolith 1000000 150000000)
+    (not regolith)
+    calldata

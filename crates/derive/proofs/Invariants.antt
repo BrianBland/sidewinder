@@ -3,18 +3,43 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.derive.crate.given use
+    attributes-prepare_payload_attributes-given,
+    attributes-same_bytes-given,
+    attributes-same_bytes32-given,
     batch-decode_single_batch-given,
     batch-encode_single_batch-given,
     channel-impl-Channel-add_frame-given,
     channel-impl-Channel-frame_data-given,
     channel-impl-Channel-is_ready-given,
     channel-impl-Channel-position_of-given,
+    deposits-block_scoped_source_hash-given,
+    deposits-decode_deposit_log-given,
+    deposits-derive_deposits-given,
+    deposits-domain_hash-given,
+    deposits-same_bytes20-given,
+    deposits-same_bytes32-given,
+    deposits-topic_address-given,
+    deposits-word_as_u64-given,
     frame-decode_frame-given,
     frame-drain_range-given,
     frame-find_first_id-given,
     frame-parse_frames-given,
     frame-prune_frame_queue-given,
     frame-same_id-given,
+    l1info-fake_exponential-given,
+    l1info-put_word_address-given,
+    l1info-put_word_u128-given,
+    l1info-put_word_u64-given,
+    pipeline-impl-Pipeline-a-find_epoch-given,
+    pipeline-impl-Pipeline-a-l1_block_refs-given,
+    pipeline-impl-Pipeline-a-next_attributes-given,
+    pipeline-impl-Pipeline-a-next_batch-given,
+    pipeline-impl-Pipeline-a-next_data-given,
+    pipeline-impl-Pipeline-a-next_frame-given,
+    pipeline-impl-Pipeline-a-next_stream_batch-given,
+    pipeline-impl-Pipeline-a-update_origins-given,
+    pipeline-same_bytes20-given,
+    pipeline-same_bytes32-given,
     span-assemble_span_batches-given,
     span-build_span_txs-given,
     span-compute_origin_nums-given,
@@ -28,6 +53,19 @@ from Rattle.derive.crate.given use
     span-validate_access_list-given,
     span-validate_authorization_list-given,
     span-validate_storage_keys-given,
+    sysconfig-abi_u64-given,
+    sysconfig-collect_config_update_logs-given,
+    sysconfig-encode_ecotone_scalar-given,
+    sysconfig-impl-SystemConfig-apply_update_log-given,
+    sysconfig-impl-SystemConfig-apply_update_logs-given,
+    sysconfig-impl-SystemConfig-from_l2_block-given,
+    sysconfig-impl-SystemConfig-genesis-given,
+    sysconfig-same_bytes20-given,
+    sysconfig-same_bytes32-given,
+    sysconfig-zero_prefix-given,
+    upgrades-append-given,
+    upgrades-create_address-given,
+    upgrades-upgrade_to_calldata-given,
     validity-check_span_batch_prefix-given,
     validity-check_transactions-given,
     validity-copy_hash32-given,
@@ -41,19 +79,25 @@ from Rattle.derive.crate.given use
     varint-write_uvarint-given
 from Rattle.derive.specs use
     AllLe, AllLen, AuthEntry, NoIdBefore, OriginStepSpec, SpanTimestampsSpec, UvarintsAt,
-    ValidAccessEntries, ValidAuthEntries, ValidFrames, ValidQueue, WellFormedChannel,
-    access_list_rlp, all_cont, all_present_below, auth_list_rlp, channel_frames_size,
-    check_txs_spec, concat_frames, encode_frames, find_l1_by_num, find_l1_index_from,
-    find_l2_by_hash, find_l2_by_num, has_frame_num, nat_list_eq, popcount_bytes,
+    UPGRADE_TO_SEL, ValidAccessEntries, ValidAuthEntries, ValidFrames, ValidQueue, WellFormedChannel,
+    access_list_rlp, all_cont, all_present_below, apply_update_logs_go, apply_update_logs_spec,
+    auth_list_rlp, channel_frames_size, check_txs_spec, collect_batcher_inbox_spec, collect_config_logs_spec,
+    collect_logs_of_receipt, concat_frames, count_successful_logs, derive_deposits_spec,
+    derive_logs_spec, derive_receipts_spec, encode_frames, fake_exp_go, fake_exp_spec,
+    find_epoch_from, find_epoch_spec, find_l1_by_num, find_l1_index_from,
+    find_l2_by_hash, find_l2_by_num, has_frame_num, l1_epoch_block_ref_spec, nat_list_eq, nat_list_eq_dep, popcount_bytes,
     prune_frames_above, prune_go, prune_queue, rlp_strings, single_batch_txs_rlp,
-    span_to_singular_go, sum_nats, total_span_txs, uvarint, varint_value
-from Rattle.derive.types use span-SpanBatchElement as SpanBatchElement
+    span_to_singular_go, sum_nats, total_span_txs, uvarint, varint_value, with_batcher
+from Rattle.derive.types use
+    attributes-L1Epoch as L1Epoch,
+    span-SpanBatchElement as SpanBatchElement
 from Rattle.rlp.specs use scalar as rlp_scalar, string as rlp_string
 from RattleGenerated.Prelude use
-    Err, List, None, Ok, Some, [], cond, drop, false, length, take, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    Err, List, None, Ok, Some, [], cond, drop, false, length, take, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
     ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.Bits use test_bit
-from native.List use get_elem?, replicate
+from native.List use get_elem?, get_or, replicate
+from std.List use map
 
 abbrev pub varint-read_uvarint {𝓁} : varint-read_uvarint-given {𝓁, _}
 varint-read_uvarint = record {
@@ -410,4 +454,427 @@ validity-l2_block_ref_from_l1_info = record {
     × (nat_list_eq (take now.index (drop 4 now.l1_info_calldata.now)) (replicate now.index 0) ≡ true)
     × (nat_list_eq (take now.index (drop 132 now.l1_info_calldata.now)) (replicate now.index 0) ≡ true);
   loop-index-measure = λ now. 24 - now.index;
+}
+
+abbrev pub deposits-domain_hash {𝓁} : deposits-domain_hash-given {𝓁, _}
+deposits-domain_hash = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (take 32 now.preimage ≡ replicate 31 0 ++ [ now.domain ])
+    × (take now.index (drop 32 now.preimage) ≡ take now.index now.inner.now);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub deposits-block_scoped_source_hash {𝓁} : deposits-block_scoped_source_hash-given {𝓁, _}
+deposits-block_scoped_source_hash = record {
+  copy_hash = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.preimage ≡ take now.index now.l1_block_hash.now)
+    × (drop 32 now.preimage ≡ replicate 32 0);
+  copy_hash-measure = λ now. 32 - now.index;
+  copy_num = λ now.
+    (now.index ≤ 8)
+    × (take 32 now.preimage ≡ now.l1_block_hash.now)
+    × (take 24 (drop 32 now.preimage) ≡ replicate 24 0)
+    × (take now.index (drop 56 now.preimage) ≡ take now.index now.number);
+  copy_num-measure = λ now. 8 - now.index;
+}
+
+abbrev pub deposits-same_bytes32 {𝓁} : deposits-same_bytes32-given {𝓁, _}
+deposits-same_bytes32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub deposits-same_bytes20 {𝓁} : deposits-same_bytes20-given {𝓁, _}
+deposits-same_bytes20 = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub deposits-topic_address {𝓁} : deposits-topic_address-given {𝓁, _}
+deposits-topic_address = record {
+  zeros = λ now.
+    (now.index ≤ 12)
+    × (nat_list_eq_dep (take now.index now.topic.now) (replicate now.index 0) ≡ true);
+  zeros-measure = λ now. 12 - now.index;
+  copy = λ now.
+    (now.index ≤ 20)
+    × (take now.index now.address ≡ take now.index (drop 12 now.topic.now));
+  copy-measure = λ now. 20 - now.index;
+}
+
+abbrev pub deposits-word_as_u64 {𝓁} : deposits-word_as_u64-given {𝓁, _}
+deposits-word_as_u64 = record {
+  zeros = λ now.
+    (now.index ≤ 24)
+    × (nat_list_eq_dep (take now.index (drop now.at now.«data».now)) (replicate now.index 0) ≡ true);
+  zeros-measure = λ now. 24 - now.index;
+  read = λ now.
+    (24 ≤ now.index)
+    × (now.index ≤ 32)
+    × (now.value ≡ of_big_endian (take (now.index - 24) (drop (now.at + 24) now.«data».now)));
+  read-measure = λ now. 32 - now.index;
+}
+
+abbrev pub deposits-decode_deposit_log {𝓁} : deposits-decode_deposit_log-given {𝓁, _}
+deposits-decode_deposit_log = record {
+  pad = λ now.
+    (64 + now.content_len ≤ now.index)
+    × (now.index ≤ now.padding_end)
+    × (nat_list_eq_dep (take (now.index - (64 + now.content_len)) (drop (64 + now.content_len) now.«data».now))
+        (replicate (now.index - (64 + now.content_len)) 0) ≡ true);
+  pad-measure = λ now. now.padding_end - now.index;
+  version = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq_dep (take now.index (get_or now.topics.now 3 [])) (replicate now.index 0) ≡ true);
+  version-measure = λ now. 32 - now.index;
+  mint = λ now.
+    (16 ≤ now.index)
+    × (now.index ≤ 32)
+    × (now.mint ≡ of_big_endian (take (now.index - 16) (drop 16 now.opaque.now)));
+  mint-measure = λ now. 32 - now.index;
+  value = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.value ≡ take now.index (drop 32 now.opaque.now));
+  value-measure = λ now. 32 - now.index;
+  gas = λ now.
+    (64 ≤ now.index)
+    × (now.index ≤ 72)
+    × (now.gas_limit ≡ of_big_endian (take (now.index - 64) (drop 64 now.opaque.now)));
+  gas-measure = λ now. 72 - now.index;
+}
+
+abbrev pub deposits-derive_deposits {𝓁} : deposits-derive_deposits-given {𝓁, _}
+deposits-derive_deposits = record {
+  receipts = λ now.
+    (now.receipt_index ≤ length now.receipts.now)
+    × (now.global_index + count_successful_logs (drop now.receipt_index now.receipts.now) ≡ count_successful_logs now.receipts.now)
+    × (derive_deposits_spec now.l1_block_hash.now now.receipts.now now.deposit_contract.now
+       ≡ elim (derive_receipts_spec now.l1_block_hash.now (drop now.receipt_index now.receipts.now) now.deposit_contract.now now.global_index) [
+           Err e ↦ Err e
+         | Ok rest ↦ Ok (now.deposits ++ rest)
+         ]);
+  receipts-measure = λ now. length now.receipts - now.receipt_index;
+  logs = λ now.
+    (now.log_position ≤ length now.receipt.now.logs.now)
+    × (now.global_index + (length now.receipt.now.logs.now - now.log_position) + count_successful_logs (drop now.receipt_index now.receipts.now)
+       ≡ count_successful_logs now.receipts.now)
+    × (derive_deposits_spec now.l1_block_hash.now now.receipts.now now.deposit_contract.now
+       ≡ elim (derive_logs_spec now.l1_block_hash.now (drop now.log_position now.receipt.now.logs.now) now.deposit_contract.now now.global_index) [
+           Err e ↦ Err e
+         | Ok d1 ↦
+             elim (derive_receipts_spec now.l1_block_hash.now (drop now.receipt_index now.receipts.now) now.deposit_contract.now (now.global_index + (length now.receipt.now.logs.now - now.log_position))) [
+               Err e ↦ Err e
+             | Ok d2 ↦ Ok (now.deposits ++ d1 ++ d2)
+             ]
+         ]);
+  logs-measure = λ now. length now.receipt.logs.now - now.log_position;
+}
+
+abbrev pub upgrades-create_address {𝓁} : upgrades-create_address-given {𝓁, _}
+upgrades-create_address = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (take now.index now.address ≡ take now.index (drop 12 now.hash));
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub upgrades-upgrade_to_calldata {𝓁} : upgrades-upgrade_to_calldata-given {𝓁, _}
+upgrades-upgrade_to_calldata = record {
+  sel = λ now.
+    (now.index ≤ 4)
+    × (take now.index now.calldata ≡ take now.index UPGRADE_TO_SEL)
+    × (drop 4 now.calldata ≡ replicate 32 0);
+  sel-measure = λ now. 4 - now.index;
+  addr = λ now.
+    (now.index ≤ 20)
+    × (take 4 now.calldata ≡ UPGRADE_TO_SEL)
+    × (take 12 (drop 4 now.calldata) ≡ replicate 12 0)
+    × (take now.index (drop 16 now.calldata) ≡ take now.index now.implementation.now);
+  addr-measure = λ now. 20 - now.index;
+}
+
+abbrev pub upgrades-append {𝓁} : upgrades-append-given {𝓁, _}
+upgrades-append = record {
+  loop-index = λ now.
+    (now.index ≤ length now.from)
+    × (now.into.old ≡ now.args.into.old ++ take now.index now.from);
+  loop-index-measure = λ now. length now.from - now.index;
+}
+
+abbrev pub sysconfig-same_bytes32 {𝓁} : sysconfig-same_bytes32-given {𝓁, _}
+sysconfig-same_bytes32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub sysconfig-same_bytes20 {𝓁} : sysconfig-same_bytes20-given {𝓁, _}
+sysconfig-same_bytes20 = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub sysconfig-abi_u64 {𝓁} : sysconfig-abi_u64-given {𝓁, _}
+sysconfig-abi_u64 = record {
+  zeros = λ now.
+    (now.index ≤ 24)
+    × (nat_list_eq_dep (take now.index (drop now.at now.«data».now)) (replicate now.index 0) ≡ true);
+  zeros-measure = λ now. 24 - now.index;
+  read = λ now.
+    (24 ≤ now.index)
+    × (now.index ≤ 32)
+    × (now.value ≡ of_big_endian (take (now.index - 24) (drop (now.at + 24) now.«data».now)));
+  read-measure = λ now. 32 - now.index;
+}
+
+abbrev pub sysconfig-zero_prefix {𝓁} : sysconfig-zero_prefix-given {𝓁, _}
+sysconfig-zero_prefix = record {
+  loop-index = λ now.
+    (now.index ≤ now.count)
+    × (nat_list_eq_dep (take now.index (drop now.at now.«data».now)) (replicate now.index 0) ≡ true);
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub sysconfig-encode_ecotone_scalar {𝓁} : sysconfig-encode_ecotone_scalar-given {𝓁, _}
+sysconfig-encode_ecotone_scalar = record {
+  loop-index = λ now.
+    (now.index ≤ 4)
+    × (take 24 now.scalar ≡ [ 1 ] ++ replicate 23 0)
+    × (take now.index (drop 24 now.scalar) ≡ take now.index now.blob)
+    × (take now.index (drop 28 now.scalar) ≡ take now.index now.base);
+  loop-index-measure = λ now. 4 - now.index;
+}
+
+abbrev pub sysconfig-impl-SystemConfig-genesis {𝓁} : sysconfig-impl-SystemConfig-genesis-given {𝓁, _}
+sysconfig-impl-SystemConfig-genesis = record {
+  loop-index = λ now.
+    (now.index ≤ 8)
+    × (take 24 now.overhead ≡ replicate 24 0)
+    × (take now.index (drop 24 now.overhead) ≡ take now.index now.overhead_bytes)
+    × (take 24 now.scalar ≡ replicate 24 0)
+    × (take now.index (drop 24 now.scalar) ≡ take now.index now.scalar_bytes);
+  loop-index-measure = λ now. 8 - now.index;
+}
+
+abbrev pub sysconfig-impl-SystemConfig-from_l2_block {𝓁} : sysconfig-impl-SystemConfig-from_l2_block-given {𝓁, _}
+sysconfig-impl-SystemConfig-from_l2_block = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (take now.index now.batcher_address ≡ take now.index (drop 12 now.info.batcher_hash));
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub sysconfig-impl-SystemConfig-apply_update_log {𝓁} : sysconfig-impl-SystemConfig-apply_update_log-given {𝓁, _}
+sysconfig-impl-SystemConfig-apply_update_log = record {
+  read_type = λ now.
+    (24 ≤ now.index)
+    × (now.index ≤ 32)
+    × (now.update_type ≡ of_big_endian (take (now.index - 24) (drop 24 (get_or now.topics.now 2 []))));
+  read_type-measure = λ now. 32 - now.index;
+  batcher = λ now.
+    (now.index ≤ 20)
+    × (now.self.old ≡ with_batcher now.args.self.old now.self.old.batcher_address)
+    × (take now.index now.self.old.batcher_address ≡ take now.index (drop 76 now.«data».now));
+  batcher-measure = λ now. 20 - now.index;
+  gas_cfg = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.overhead ≡ take now.index (drop 64 now.«data».now))
+    × (take now.index now.scalar ≡ take now.index (drop 96 now.«data».now));
+  gas_cfg-measure = λ now. 32 - now.index;
+  op_const = λ now.
+    (88 ≤ now.index)
+    × (now.index ≤ 96)
+    × (now.constant ≡ of_big_endian (take (now.index - 88) (drop 88 now.«data».now)));
+  op_const-measure = λ now. 96 - now.index;
+}
+
+abbrev pub sysconfig-impl-SystemConfig-apply_update_logs {𝓁} : sysconfig-impl-SystemConfig-apply_update_logs-given {𝓁, _}
+sysconfig-impl-SystemConfig-apply_update_logs = record {
+  loop-index = λ now.
+    (now.index ≤ length now.logs.now)
+    × (now.applied + now.rejected ≡ now.index)
+    × (apply_update_logs_go now.self.old (drop now.index now.logs.now) now.ecotone_active now.applied now.rejected
+       ≡ apply_update_logs_spec now.args.self.old now.logs.now now.ecotone_active);
+  loop-index-measure = λ now. length now.logs - now.index;
+}
+
+abbrev pub sysconfig-collect_config_update_logs {𝓁} : sysconfig-collect_config_update_logs-given {𝓁, _}
+sysconfig-collect_config_update_logs = record {
+  receipts = λ now.
+    (now.receipt_index ≤ length now.receipts.now)
+    × (now.logs ++ collect_config_logs_spec (drop now.receipt_index now.receipts.now) now.system_config_address.now
+       ≡ collect_config_logs_spec now.receipts.now now.system_config_address.now);
+  receipts-measure = λ now. length now.receipts - now.receipt_index;
+  logs = λ now.
+    (now.log_index ≤ length now.receipt.now.logs.now)
+    × (now.logs ++ collect_logs_of_receipt (drop now.log_index now.receipt.now.logs.now) now.system_config_address.now
+        ++ collect_config_logs_spec (drop now.receipt_index now.receipts.now) now.system_config_address.now
+       ≡ collect_config_logs_spec now.receipts.now now.system_config_address.now);
+  logs-measure = λ now. length now.receipt.logs.now - now.log_index;
+  topics = λ now.
+    (now.topic_index ≤ length now.log.now.topics.now)
+    × (now.topics ≡ take now.topic_index now.log.now.topics.now);
+  topics-measure = λ now. length now.log.topics.now - now.topic_index;
+}
+
+abbrev pub l1info-fake_exponential {𝓁} : l1info-fake_exponential-given {𝓁, _}
+l1info-fake_exponential = record {
+  loop-accumulator = λ now.
+    (1 ≤ now.index)
+    × (now.index - 1 ≤ now.output)
+    × (fake_exp_go (2 ^ 128 - now.output) now.output now.accumulator now.index now.numerator now.denominator
+       ≡ fake_exp_spec now.factor now.numerator now.denominator);
+  loop-accumulator-measure = λ now. 2 ^ 128 - now.output;
+}
+
+abbrev pub l1info-put_word_u64 {𝓁} : l1info-put_word_u64-given {𝓁, _}
+l1info-put_word_u64 = record {
+  loop-index = λ now.
+    (now.index ≤ 24)
+    × (now.out.old ≡ now.args.out.old ++ replicate now.index 0);
+  loop-index-measure = λ now. 24 - now.index;
+}
+
+abbrev pub l1info-put_word_u128 {𝓁} : l1info-put_word_u128-given {𝓁, _}
+l1info-put_word_u128 = record {
+  loop-index = λ now.
+    (now.index ≤ 16)
+    × (now.out.old ≡ now.args.out.old ++ replicate now.index 0);
+  loop-index-measure = λ now. 16 - now.index;
+}
+
+abbrev pub l1info-put_word_address {𝓁} : l1info-put_word_address-given {𝓁, _}
+l1info-put_word_address = record {
+  loop-index = λ now.
+    (now.index ≤ 12)
+    × (now.out.old ≡ now.args.out.old ++ replicate now.index 0);
+  loop-index-measure = λ now. 12 - now.index;
+}
+
+abbrev pub attributes-same_bytes32 {𝓁} : attributes-same_bytes32-given {𝓁, _}
+attributes-same_bytes32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub attributes-same_bytes {𝓁} : attributes-same_bytes-given {𝓁, _}
+attributes-same_bytes = record {
+  loop-index = λ now.
+    (now.index ≤ length now.a.now)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. length now.a - now.index;
+}
+
+abbrev pub attributes-prepare_payload_attributes {𝓁} : attributes-prepare_payload_attributes-given {𝓁, _}
+attributes-prepare_payload_attributes = record {
+  copy_deposits = λ now.
+    (now.index ≤ length now.list.now)
+    × (now.deposits ≡ take now.index now.list.now);
+  copy_deposits-measure = λ now. length now.list - now.index;
+  push_deposits = λ now.
+    (now.index ≤ length now.deposits)
+    × (now.transactions ≡ now.transactions-initial ++ take now.index now.deposits);
+  push_deposits-measure = λ now. length now.deposits - now.index;
+  push_upgrades = λ now.
+    (now.index ≤ length now.upgrades)
+    × (now.transactions ≡ now.transactions-initial ++ take now.index now.upgrades);
+  push_upgrades-measure = λ now. length now.upgrades - now.index;
+}
+
+abbrev pub pipeline-same_bytes32 {𝓁} : pipeline-same_bytes32-given {𝓁, _}
+pipeline-same_bytes32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub pipeline-same_bytes20 {𝓁} : pipeline-same_bytes20-given {𝓁, _}
+pipeline-same_bytes20 = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (nat_list_eq_dep (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-next_data {𝓁} : pipeline-impl-Pipeline-a-next_data-given {𝓁, _}
+pipeline-impl-Pipeline-a-next_data = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.old.origin_inbox)
+    × (collect_batcher_inbox_spec now.batcher now.self.old.origin_inbox
+       ≡ elim (collect_batcher_inbox_spec now.batcher (drop now.index now.self.old.origin_inbox)) [
+           None ↦ None
+         | Some rest ↦ Some (now.data ++ rest)
+         ]);
+  loop-index-measure = λ now. length now.self.origin_inbox - now.index;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-next_frame {𝓁} : pipeline-impl-Pipeline-a-next_frame-given {𝓁, _}
+pipeline-impl-Pipeline-a-next_frame = record {
+  loop-index = λ now.
+    (now.index ≤ length now.frames)
+    × (now.self.old.frame_queue ≡ take now.index now.frames);
+  loop-index-measure = λ now. length now.frames - now.index;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-next_stream_batch {𝓁} : pipeline-impl-Pipeline-a-next_stream_batch-given {𝓁, _}
+pipeline-impl-Pipeline-a-next_stream_batch = record {
+  loop-index = λ now.
+    (now.index ≤ length now.singles)
+    × (now.self.old.span_buffer ≡ now.self-initial.old.span_buffer ++ take now.index now.singles);
+}
+
+abbrev pub pipeline-impl-Pipeline-a-update_origins {𝓁} : pipeline-impl-Pipeline-a-update_origins-given {𝓁, _}
+pipeline-impl-Pipeline-a-update_origins = record {
+  find_origin = λ now.
+    (now.index ≤ length now.self.old.l1_blocks)
+    × ((i : ℕ) (ep : L1Epoch) → get_elem? now.self.old.l1_blocks i ≡ Some ep
+        → ((j : ℕ) × (get_elem? now.args.self.old.l1_blocks j ≡ Some ep)) ⊎ (now.args.self.old.origin ≡ Some ep));
+  find_origin-measure = λ now. length now.self.l1_blocks - now.index;
+  drain_origins = λ now.
+    (now.removed ≤ now.index)
+    × (now.index - now.removed ≤ length now.self.old.l1_blocks)
+    × ((i : ℕ) (ep : L1Epoch) → get_elem? now.self.old.l1_blocks i ≡ Some ep
+        → ((j : ℕ) × (get_elem? now.args.self.old.l1_blocks j ≡ Some ep)) ⊎ (now.args.self.old.origin ≡ Some ep));
+  drain_origins-measure = λ now. now.index - now.removed;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-l1_block_refs {𝓁} : pipeline-impl-Pipeline-a-l1_block_refs-given {𝓁, _}
+pipeline-impl-Pipeline-a-l1_block_refs = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.now.l1_blocks)
+    × (now.refs ≡ map l1_epoch_block_ref_spec (take now.index now.self.now.l1_blocks));
+  loop-index-measure = λ now. length now.self.l1_blocks - now.index;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-next_batch {𝓁} : pipeline-impl-Pipeline-a-next_batch-given {𝓁, _}
+pipeline-impl-Pipeline-a-next_batch = record {
+  ancestry = λ _. ⊤;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-find_epoch {𝓁} : pipeline-impl-Pipeline-a-find_epoch-given {𝓁, _}
+pipeline-impl-Pipeline-a-find_epoch = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.now.l1_blocks)
+    × (find_epoch_spec now.self.now.l1_blocks now.number now.hash.now
+       ≡ find_epoch_from (drop now.index now.self.now.l1_blocks) now.index now.number now.hash.now);
+  loop-index-measure = λ now. length now.self.l1_blocks - now.index;
+}
+
+abbrev pub pipeline-impl-Pipeline-a-next_attributes {𝓁} : pipeline-impl-Pipeline-a-next_attributes-given {𝓁, _}
+pipeline-impl-Pipeline-a-next_attributes = record {
+  append_txs = λ now.
+    (now.index ≤ length now.batch.transactions)
+    × (now.attributes.transactions ≡ now.attributes-initial.transactions ++ take now.index now.batch.transactions);
 }

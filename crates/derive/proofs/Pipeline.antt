@@ -1,0 +1,305 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use fork_is_active
+from Rattle.chainspec.types use Fjord, config-ChainConfig as ChainConfig
+from Rattle.derive.crate.proofs.Frames use
+    nat_list_eq_complete, nat_list_eq_sound, valid_frames_snoc
+from Rattle.derive.specs use
+    ValidFrame, ValidFrames, WellFormedChannel, channel_frames_size, has_frame_num,
+    l1_epoch_block_ref_spec, last_frame, max_rlp_bytes_spec, nat_list_eq, origin_ref_of,
+    prune_frames_above, prune_go, prune_queue, take_before_id
+from Rattle.derive.types use
+    attributes-L1Epoch as L1Epoch,
+    channel-Channel as Channel,
+    channel-ChannelError as ChannelError,
+    frame-Frame as Frame,
+    pipeline-CriticalReason as CriticalReason,
+    pipeline-StepError as StepError,
+    validity-L1BlockRef as L1BlockRef
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    max, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from native.Nat use div-add-mod
+from std.List use append_assoc, map
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+valid_frames_tbi_branch :
+    (b : Bool) (f : Frame) (cid : List ℕ) (fs : List Frame)
+    → ValidFrame f → ValidFrames (take_before_id cid fs)
+    → ValidFrames (cond b [] (f ∷ take_before_id cid fs))
+valid_frames_tbi_branch true _ _ _ _ _ = tt
+valid_frames_tbi_branch false _ _ _ hf ih = (hf, ih)
+
+pub valid_frames_take_before_id : (cid : List ℕ) (fs : List Frame) → ValidFrames fs → ValidFrames (take_before_id cid fs)
+valid_frames_take_before_id _ [] _ = tt
+valid_frames_take_before_id cid (f ∷ fs) h =
+  valid_frames_tbi_branch (nat_list_eq f.id cid) f cid fs h.0 (valid_frames_take_before_id cid fs h.1)
+
+valid_frames_prune_step_branch :
+    (b : Bool) (rest : List Frame) (g : Frame) (gs : List Frame) (next : Frame)
+    → ((acc : List Frame) → ValidFrames acc → ValidFrames (prune_go acc rest))
+    → ValidFrames (g ∷ gs) → ValidFrame next
+    → ValidFrames (cond b (prune_go (g ∷ gs) rest) (prune_go ((g ∷ gs) ++ [ next ]) rest))
+valid_frames_prune_step_branch true _ g gs _ ih htbi _ = ih (g ∷ gs) htbi
+valid_frames_prune_step_branch false _ g gs next ih htbi hnext =
+  ih ((g ∷ gs) ++ [ next ]) (valid_frames_snoc (g ∷ gs) next htbi hnext)
+
+pub valid_frames_prune_step :
+    (rest : List Frame)
+    → ((acc : List Frame) → ValidFrames acc → ValidFrames (prune_go acc rest))
+    → (tbi : List Frame) → (next : Frame)
+    → ValidFrames tbi → ValidFrame next
+    → ValidFrames (elim tbi [
+        [] ↦ prune_go [ next ] rest
+      | g ∷ gs ↦
+          let top = last_frame g gs in
+          cond (nat_list_eq top.id next.id)
+            (prune_go (g ∷ gs) rest)
+            (prune_go ((g ∷ gs) ++ [ next ]) rest)
+      ])
+valid_frames_prune_step rest ih [] next _ hnext = ih [ next ] (hnext, tt)
+valid_frames_prune_step rest ih (g ∷ gs) next htbi hnext =
+  valid_frames_prune_step_branch (nat_list_eq (last_frame g gs).id next.id) rest g gs next ih htbi hnext
+
+valid_frames_prune_go_branch :
+    (b1 b2 b3 b4 : Bool) (a1 a2 a3 : List Frame)
+    → ValidFrames a1 → ValidFrames a2 → ValidFrames a3
+    → ValidFrames (cond b1 (cond b2 a1 a2) (cond b3 a2 (cond b4 a1 a3)))
+valid_frames_prune_go_branch true true _ _ _ _ _ h1 _ _ = h1
+valid_frames_prune_go_branch true false _ _ _ _ _ _ h2 _ = h2
+valid_frames_prune_go_branch false _ true _ _ _ _ _ h2 _ = h2
+valid_frames_prune_go_branch false _ false true _ _ _ h1 _ _ = h1
+valid_frames_prune_go_branch false _ false false _ _ _ _ _ h3 = h3
+
+pub valid_frames_prune_go : (acc rest : List Frame) → ValidFrames acc → ValidFrames rest → ValidFrames (prune_go acc rest)
+valid_frames_prune_go acc [] hacc _ = hacc
+valid_frames_prune_go [] (next ∷ rest) _ hrest =
+  valid_frames_prune_go [ next ] rest (hrest.0, tt) hrest.1
+valid_frames_prune_go (f ∷ fs) (next ∷ rest) hacc hrest =
+  let ih : (a : List Frame) → ValidFrames a → ValidFrames (prune_go a rest) =
+    λ a ha. valid_frames_prune_go a rest ha hrest.1 in
+  let prev = last_frame f fs in
+  let tbi = take_before_id prev.id (f ∷ fs) in
+  let htbi : ValidFrames tbi = valid_frames_take_before_id prev.id (f ∷ fs) hacc in
+  let hsnoc : ValidFrames ((f ∷ fs) ++ [ next ]) = valid_frames_snoc (f ∷ fs) next hacc hrest.0 in
+  let step : ValidFrames (elim tbi [
+        [] ↦ prune_go [ next ] rest
+      | g ∷ gs ↦
+          let top = last_frame g gs in
+          cond (nat_list_eq top.id next.id)
+            (prune_go (g ∷ gs) rest)
+            (prune_go ((g ∷ gs) ++ [ next ]) rest)
+      ]) = valid_frames_prune_step rest ih tbi next htbi hrest.0 in
+  valid_frames_prune_go_branch
+    (nat_list_eq prev.id next.id)
+    (not prev.is_last && eqb (prev.number + 1) next.number)
+    (not (eqb next.number 0))
+    prev.is_last
+    (prune_go ((f ∷ fs) ++ [ next ]) rest)
+    (prune_go (f ∷ fs) rest)
+    (elim tbi [
+      [] ↦ prune_go [ next ] rest
+    | g ∷ gs ↦
+        let top = last_frame g gs in
+        cond (nat_list_eq top.id next.id)
+          (prune_go (g ∷ gs) rest)
+          (prune_go ((g ∷ gs) ++ [ next ]) rest)
+    ])
+    (ih ((f ∷ fs) ++ [ next ]) hsnoc)
+    (ih (f ∷ fs) hacc)
+    step
+
+pub valid_frames_prune_queue : (qs : List Frame) → ValidFrames qs → ValidFrames (prune_queue qs)
+valid_frames_prune_queue qs h = valid_frames_prune_go [] qs tt h
+
+pub map_snoc : {A B : Type 0} (f : A → B) (xs : List A) (x : A) → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map_snoc _ [] _ = refl
+map_snoc f (y ∷ ys) x = ap (λ t. f y ∷ t) (map_snoc f ys x)
+
+pub opt_cons_append : {A : Type 0} (acc : List A) (x : A) (r : Option (List A))
+    → elim (elim r as (λ _. Option (List A)) [ None ↦ None | Some ds ↦ Some (x ∷ ds) ]) [ None ↦ None | Some rest ↦ Some (acc ++ rest) ]
+      ≡ elim r [ None ↦ None | Some rest ↦ Some ((acc ++ [ x ]) ++ rest) ]
+opt_cons_append _ _ None = refl
+opt_cons_append acc x (Some rest) = ap Some (sym (append_assoc acc [ x ] rest))
+
+pub valid_frames_of_remove0 : (xs ys : List Frame) (f : Frame)
+    → ValidFrames xs → get_elem? xs 0 ≡ Some f → ys ≡ take 0 xs ++ drop 1 xs
+    → ValidFrame f × ValidFrames ys
+valid_frames_of_remove0 [] _ _ _ hf _ = absurd (grind only hf)
+valid_frames_of_remove0 (x ∷ rest) ys f h hf hy =
+  let xeq : x ≡ f = grind only hf in
+  let yeq : ys ≡ rest = hy in
+  (subst ValidFrame xeq h.0, subst ValidFrames (sym yeq) h.1)
+
+pub get_elem_remove0 : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A)
+    → ys ≡ take 0 xs ++ drop 1 xs → get_elem? ys i ≡ Some x
+    → get_elem? xs (i + 1) ≡ Some x
+get_elem_remove0 [] ys i x hy hi = absurd (grind only (hy, hi))
+get_elem_remove0 (a ∷ rest) ys i x hy hi =
+  let h1 : get_elem? rest i ≡ Some x = grind only (hy, hi) in
+  let eq : suc i ≡ i + 1 = omega in
+  subst (λ k. get_elem? (a ∷ rest) k ≡ Some x) eq h1
+
+pub get_elem_push : {A : Type 0} (xs : List A) (v : A) (i : ℕ) (x : A)
+    → get_elem? (xs ++ [ v ]) i ≡ Some x
+    → ((j : ℕ) × (get_elem? xs j ≡ Some x)) ⊎ (v ≡ x)
+get_elem_push [] v zero x h = inr (grind only h)
+get_elem_push [] v (suc i) x h = absurd (grind only h)
+get_elem_push (a ∷ rest) v zero x h = inl (0, h)
+get_elem_push (a ∷ rest) v (suc i) x h =
+  elim (get_elem_push rest v i x h) [
+    inl w ↦ inl (suc w.0, w.1)
+  | inr eq ↦ inr eq
+  ]
+
+pub mod_le_self : (a b : ℕ) → a % b ≤ a
+mod_le_self a b = omega (div-add-mod a b)
+
+pub is_none_true_eq : {A : Type 0} (o : Option A)
+    → elim o [ Some _ ↦ false | None ↦ true ] ≡ true → o ≡ None
+is_none_true_eq None _ = refl
+is_none_true_eq (Some _) h = absurd (grind only h)
+
+pub origin_ref_some : (o : Option L1Epoch) (r : L1BlockRef)
+    → elim (origin_ref_of o) as (λ _. Result L1BlockRef StepError) [
+        Some x ↦ Ok x
+      | None ↦ Err (StepError.Critical CriticalReason.MissingOrigin)
+      ] ≡ Ok r
+    → (ep : L1Epoch) × (o ≡ Some ep) × (r ≡ l1_epoch_block_ref_spec ep)
+origin_ref_some None _ h = absurd (grind only h)
+origin_ref_some (Some ep) _ h = (ep, refl, sym (grind only h))
+
+pub lacks_ancestor_aux :
+    (ts_fn : ℕ → ℕ) (first : Rattle.derive.types.span-SpanBatchElement)
+    (more : List Rattle.derive.types.span-SpanBatchElement)
+    (next_ts : ℕ) (l2_chain : List Rattle.derive.types.validity-L2BlockRef)
+    (start_ts final_ts : ℕ) (res : Bool)
+    → start_ts ≡ first.timestamp
+    → ((e : Rattle.derive.types.span-SpanBatchElement) → get_elem? (first ∷ more) (length more) ≡ Some e → final_ts ≡ e.timestamp)
+    → start_ts < next_ts
+    → next_ts ≤ final_ts
+    → ((l2_chain ≡ [] → res ≡ true)
+       × ((b0 : Rattle.derive.types.validity-L2BlockRef) (bs : List Rattle.derive.types.validity-L2BlockRef)
+           → l2_chain ≡ b0 ∷ bs
+           → res ≡ leb start_ts (ts_fn b0.number)))
+    → res ≡ cond (leb next_ts first.timestamp
+                  || ltb (elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.timestamp | None ↦ 0 ]) next_ts)
+              false
+              (elim l2_chain [
+                [] ↦ true
+              | b0 ∷ _ ↦ leb first.timestamp (ts_fn b0.number)
+              ])
+lacks_ancestor_aux _ first more next_ts [] start_ts final_ts _ hs hf hlt hle hres =
+  let gl = Rattle.core.specs.Lemmas.Unsafe.Elements.has_some (first ∷ more) (length more) omega in
+  let fl : final_ts ≡ gl.0.timestamp = hf gl.0 gl.1 in
+  let h1 : leb next_ts first.timestamp ≡ false = grind only (hs, hlt) in
+  let h2 : ltb gl.0.timestamp next_ts ≡ false = grind only (fl, hle) in
+  grind only (gl.1, h1, h2, hres.0 refl)
+lacks_ancestor_aux ts_fn first more next_ts (b0 ∷ bs) start_ts final_ts _ hs hf hlt hle hres =
+  let gl = Rattle.core.specs.Lemmas.Unsafe.Elements.has_some (first ∷ more) (length more) omega in
+  let fl : final_ts ≡ gl.0.timestamp = hf gl.0 gl.1 in
+  let h1 : leb next_ts first.timestamp ≡ false = grind only (hs, hlt) in
+  let h2 : ltb gl.0.timestamp next_ts ≡ false = grind only (fl, hle) in
+  grind only (gl.1, h1, h2, hs, hres.1 b0 bs refl)
+
+pub none_of_not_err :
+    {A E : Type 0} (opt : Option E) (res : Result A E) (a : A)
+    → ((e : E) → opt ≡ Some e → res ≡ Err e)
+    → res ≡ Ok a
+    → opt ≡ None
+none_of_not_err None _ _ _ _ = refl
+none_of_not_err (Some e) _ _ herr hok = absurd (grind only (herr e refl, hok))
+
+pub max_rlp_bytes_le : (cfg : ChainConfig) (ts : ℕ) → max_rlp_bytes_spec cfg ts ≤ 100000000
+max_rlp_bytes_le cfg ts =
+  let go : (b : Bool) → cond b 100000000 10000000 ≤ 100000000 =
+    λ b. elim b as (λ k. cond k 100000000 10000000 ≤ 100000000) [ true ↦ omega | false ↦ omega ] in
+  go (fork_is_active cfg Fjord ts)
+
+pub add_frame_outcomes :
+    (old new : Channel) (frame : Frame) (inc : ℕ) (res : Result ⊤ ChannelError)
+    → WellFormedChannel old
+    → (frame.id ≢ old.id → (res ≡ Err ChannelError.FrameIdMismatch) × (new ≡ old))
+    → (frame.id ≡ old.id → frame.is_last ≡ true → old.closed ≡ true → (res ≡ Err ChannelError.ChannelClosed) × (new ≡ old))
+    → (frame.id ≡ old.id → ¬ ((frame.is_last ≡ true) × (old.closed ≡ true))
+       → has_frame_num old.frames frame.number ≡ true → (res ≡ Err ChannelError.FrameNumberExists) × (new ≡ old))
+    → (frame.id ≡ old.id → frame.is_last ≡ false → has_frame_num old.frames frame.number ≡ false
+       → old.closed ≡ true → old.last_frame_number ≤ frame.number
+       → (res ≡ Err ChannelError.FrameBeyondEndFrame) × (new ≡ old))
+    → (frame.id ≡ old.id → ¬ ((frame.is_last ≡ true) × (old.closed ≡ true))
+       → has_frame_num old.frames frame.number ≡ false
+       → (old.closed ≡ true → frame.number < old.last_frame_number)
+       → (res ≡ Ok tt)
+         × (new.id ≡ old.id)
+         × (new.open_block_number ≡ old.open_block_number)
+         × (new.closed ≡ (old.closed || frame.is_last))
+         × (new.last_frame_number ≡ cond frame.is_last frame.number old.last_frame_number)
+         × (new.highest_l1_inclusion_block ≡ max old.highest_l1_inclusion_block inc)
+         × (WellFormedChannel old
+            → WellFormedChannel new
+              × (new.frames ≡ (cond frame.is_last (prune_frames_above frame.number old.frames) old.frames) ++ [ frame ])
+              × (new.estimated_size ≡ channel_frames_size new.frames)))
+    → ((new ≡ old) × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ true))
+      ⊎ (WellFormedChannel new × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ false))
+add_frame_outcomes old new frame inc res hwf bad_id second_last duplicate beyond_end accepts =
+  let id_dec : (b : Bool) → nat_list_eq frame.id old.id ≡ b
+      → ((new ≡ old) × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ true))
+        ⊎ (WellFormedChannel new × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ false)) =
+    λ b hb. elim b as (λ k. nat_list_eq frame.id old.id ≡ k → _) [
+      false ↦ λ hf.
+        let ne : frame.id ≢ old.id = λ eq. grind only (hf, nat_list_eq_complete frame.id old.id eq) in
+        let r = bad_id ne in
+        inl (r.1, grind only r.0)
+    | true ↦ λ ht.
+        let hid : frame.id ≡ old.id = nat_list_eq_sound frame.id old.id ht in
+        let closed_dec : (il cl : Bool) → frame.is_last ≡ il → old.closed ≡ cl
+            → ((new ≡ old) × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ true))
+              ⊎ (WellFormedChannel new × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ false)) =
+          λ il cl hil hcl.
+            let not_both : (il ≡ true → cl ≡ true → ⊥) → ¬ ((frame.is_last ≡ true) × (old.closed ≡ true)) =
+              λ nb p. nb (sym hil ∙ p.0) (sym hcl ∙ p.1) in
+            let dup_dec : ¬ ((frame.is_last ≡ true) × (old.closed ≡ true))
+                → (hd : Bool) → has_frame_num old.frames frame.number ≡ hd
+                → ((new ≡ old) × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ true))
+                  ⊎ (WellFormedChannel new × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ false)) =
+              λ hnb hd hhd. elim hd as (λ k. has_frame_num old.frames frame.number ≡ k → _) [
+                true ↦ λ hdt.
+                  let r = duplicate hid hnb hdt in
+                  inl (r.1, grind only r.0)
+              | false ↦ λ hdf.
+                  let beyond_dec : (b_le : Bool) → leb old.last_frame_number frame.number ≡ b_le
+                      → ((new ≡ old) × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ true))
+                        ⊎ (WellFormedChannel new × (elim res as (λ _. Bool) [ Ok _ ↦ false | Err _ ↦ true ] ≡ false)) =
+                    λ b_le hle. elim il as (λ k. frame.is_last ≡ k → _) [
+                      true ↦ λ hlt.
+                        let ok = accepts hid hnb hdf (λ hc. absurd (hnb (hlt, hc))) in
+                        inr ((ok.6 hwf).0, grind only ok.0)
+                    | false ↦ λ hlf. elim cl as (λ k. old.closed ≡ k → _) [
+                        false ↦ λ hcf.
+                          let ok = accepts hid hnb hdf (λ hc. absurd (grind only (hcf, hc))) in
+                          inr ((ok.6 hwf).0, grind only ok.0)
+                      | true ↦ λ hct. elim b_le as (λ k. leb old.last_frame_number frame.number ≡ k → _) [
+                          true ↦ λ hlet.
+                            let r = beyond_end hid hlf hdf hct (grind only hlet) in
+                            inl (r.1, grind only r.0)
+                        | false ↦ λ hlef.
+                            let ok = accepts hid hnb hdf (λ _. grind only hlef) in
+                            inr ((ok.6 hwf).0, grind only ok.0)
+                        ] hle
+                      ] hcl
+                    ] hil in
+                  beyond_dec (leb old.last_frame_number frame.number) refl
+              ] hhd in
+            elim il as (λ k. frame.is_last ≡ k → _) [
+              true ↦ λ hlt. elim cl as (λ k. old.closed ≡ k → _) [
+                true ↦ λ hct.
+                  let r = second_last hid hlt hct in
+                  inl (r.1, grind only r.0)
+              | false ↦ λ hcf. dup_dec (λ p. absurd (grind only (hcf, p.1))) (has_frame_num old.frames frame.number) refl
+              ] hcl
+            | false ↦ λ hlf. dup_dec (λ p. absurd (grind only (hlf, p.0))) (has_frame_num old.frames frame.number) refl
+            ] hil in
+        closed_dec frame.is_last old.closed refl refl
+    ] hb in
+  id_dec (nat_list_eq frame.id old.id) refl

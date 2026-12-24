@@ -1,3 +1,7 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
 use chainspec::ChainConfig;
 use chainspec::Fork;
 
@@ -18,6 +22,39 @@ use crate::upgrades::upgrade_txs;
 use crate::validity::L1BlockRef;
 use crate::validity::L2BlockRef;
 
+#[inline(always)]
+#[total]
+fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    let mut index = 0usize;
+    while index < 32 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[total]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct L1Epoch {
     pub header: L1Header,
@@ -26,7 +63,11 @@ pub struct L1Epoch {
 }
 
 impl L1Epoch {
-    pub fn from_receipts<'a>(cfg: &ChainConfig, header: L1Header, receipts: &[types::Receipt<'a>]) -> L1Epoch {
+    pub fn from_receipts<'a>(cfg: &ChainConfig, header: L1Header, receipts: &[types::Receipt<'a>]) -> L1Epoch
+        ensures { result ≡ specs.l1_epoch_from_receipts_spec cfg.now header receipts.now }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ 64 ≤ specs.count_successful_logs receipts.now }
+    {
         L1Epoch {
             header: header,
             deposits: derive_deposits(&header.hash, receipts, &cfg.deposit_contract_address),
@@ -34,7 +75,10 @@ impl L1Epoch {
         }
     }
 
-    pub fn block_ref(&self) -> L1BlockRef {
+    #[total]
+    pub fn block_ref(&self) -> L1BlockRef
+        ensures { result ≡ specs.l1_epoch_block_ref_spec self.now }
+    {
         L1BlockRef {
             number: self.header.number,
             hash: self.header.hash,
@@ -72,7 +116,10 @@ pub enum AttributesError {
     BaseTimeUpdate,
 }
 
-pub fn base_time_deposit_tx(cfg: &ChainConfig, l2_block_number: u64, timestamp_millis_part: u16) -> Option<Vec<u8>> {
+#[total]
+pub fn base_time_deposit_tx(cfg: &ChainConfig, l2_block_number: u64, timestamp_millis_part: u16) -> Option<Vec<u8>>
+    ensures { result ≡ specs.base_time_deposit_tx_spec cfg.now l2_block_number timestamp_millis_part }
+{
     let calldata = match chainspec::encode_base_time_calldata(timestamp_millis_part) {
         Some(calldata) => calldata,
         None => return None,
@@ -89,7 +136,13 @@ pub fn base_time_deposit_tx(cfg: &ChainConfig, l2_block_number: u64, timestamp_m
     }))
 }
 
-pub fn base_time_holds(cfg: &ChainConfig, l2_block_number: u64, transactions: &[&[u8]]) -> bool {
+#[total]
+pub fn base_time_holds(cfg: &ChainConfig, l2_block_number: u64, transactions: &[&[u8]]) -> bool
+    ensures {
+        result ≡ specs.base_time_holds_spec cfg.now l2_block_number
+            (elim (get_elem? transactions.now 1) [ None ↦ None | Some s ↦ Some s.now ])
+    }
+{
     let schedule = match cfg.denim_schedule() {
         Some(schedule) => schedule,
         None => return true,
@@ -98,9 +151,12 @@ pub fn base_time_holds(cfg: &ChainConfig, l2_block_number: u64, transactions: &[
         return true;
     }
     let (_, millis) = schedule.timestamp_parts_for_block(l2_block_number);
-    match (transactions.get(1), base_time_deposit_tx(cfg, l2_block_number, millis)) {
-        (Some(given), Some(due)) => *given == due.as_slice(),
-        _ => false,
+    if transactions.len() < 2 {
+        return false;
+    }
+    match base_time_deposit_tx(cfg, l2_block_number, millis) {
+        Some(due) => same_bytes(transactions[1], due.as_slice()),
+        None => false,
     }
 }
 
@@ -110,7 +166,26 @@ pub fn prepare_payload_attributes(
     parent: &L2BlockRef,
     parent_system_config: &SystemConfig,
     epoch: &L1Epoch,
-) -> Result<PayloadAttributes, AttributesError> {
+) -> Result<PayloadAttributes, AttributesError>
+    ensures err {
+        (e : types.attributes-AttributesError)
+            → specs.prepare_attributes_err_spec cfg.now parent.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) ≡ Some e
+            → result ≡ Err e
+    }
+    ensures ok {
+        specs.prepare_attributes_err_spec cfg.now parent.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) ≡ None
+            → (a : types.attributes-PayloadAttributes) × (result ≡ Ok a)
+              × specs.PayloadAttributesOk cfg.now schedule.now parent.now parent_system_config.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) a
+    }
+    total_if { ⊤ }
+    panics_only_if {
+        (2 ^ 64 ≤ parent.now.number + 1)
+        ⊎ ((parent.now.l1_origin_number ≡ epoch.now.header.number)
+           × (specs.nat_list_eq_dep parent.now.l1_origin_hash epoch.now.header.hash ≡ true)
+           × (2 ^ 64 ≤ parent.now.sequence_number + 1))
+        ⊎ (2 ^ usize_bits ≤ 2 + length (specs.prepare_attributes_deposits_spec parent.now epoch.now))
+    }
+{
     let header = &epoch.header;
     let target_number = parent.number + 1;
     let (target_time, target_millis) = l2_block_timestamp_parts(cfg, target_number);
@@ -118,13 +193,13 @@ pub fn prepare_payload_attributes(
     let mut deposits: Vec<Vec<u8>> = Vec::new();
     let sequence_number;
     if parent.l1_origin_number != header.number {
-        if parent.l1_origin_hash != header.parent_hash {
+        if !same_bytes32(&parent.l1_origin_hash, &header.parent_hash) {
             return Err(AttributesError::BlockMismatchEpochReset);
         }
         match &epoch.deposits {
             Ok(list) => {
-                let mut index = 0;
-                while index < list.len() {
+                let mut index = 0usize;
+                'copy_deposits: while index < list.len() {
                     deposits.push(list[index].clone());
                     index += 1;
                 }
@@ -133,7 +208,7 @@ pub fn prepare_payload_attributes(
         }
         system_config.apply_update_logs(epoch.config_logs.as_slice(), cfg.is_active(Fork::Ecotone, header.timestamp));
         sequence_number = 0;
-    } else if parent.l1_origin_hash != header.hash {
+    } else if !same_bytes32(&parent.l1_origin_hash, &header.hash) {
         return Err(AttributesError::BlockMismatch);
     } else {
         sequence_number = parent.sequence_number + 1;
@@ -157,14 +232,14 @@ pub fn prepare_payload_attributes(
             None => return Err(AttributesError::BaseTimeUpdate),
         }
     }
-    let mut index = 0;
-    while index < deposits.len() {
+    let mut index = 0usize;
+    'push_deposits: while index < deposits.len() {
         transactions.push(deposits[index].clone());
         index += 1;
     }
     let upgrades = upgrade_txs(cfg, target_time, parent.timestamp);
     index = 0;
-    while index < upgrades.len() {
+    'push_upgrades: while index < upgrades.len() {
         transactions.push(upgrades[index].clone());
         index += 1;
     }

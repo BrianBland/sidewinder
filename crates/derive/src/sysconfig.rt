@@ -1,3 +1,7 @@
+#![dialect(Rust)]
+
+ghost { from native.List use replicate };
+
 use chainspec::ChainConfig;
 use chainspec::Fork;
 use l1fee::L1InfoVersion;
@@ -57,27 +61,68 @@ pub struct ConfigUpdateLog {
     pub data: Vec<u8>,
 }
 
-pub fn config_update_topic() -> [u8; 32] {
+#[total]
+pub fn config_update_topic() -> [u8; 32]
+    ensures { result ≡ specs.config_update_topic_spec }
+{
     keccak::keccak256(CONFIG_UPDATE_EVENT_SIGNATURE)
 }
 
-fn abi_u64(data: &[u8], at: usize) -> Option<u64> {
+#[inline(always)]
+#[total]
+fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
     let mut index = 0;
-    while index < 24 {
+    while index < 32 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[total]
+fn same_bytes20(a: &[u8; 20], b: &[u8; 20]) -> bool
+    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+{
+    let mut index = 0;
+    while index < 20 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[total]
+fn abi_u64(data: &[u8], at: usize) -> Option<u64>
+    requires { at + 32 ≤ length «data».now }
+    ensures { result ≡ specs.word_as_u64_spec «data».now at }
+{
+    let mut index = 0;
+    'zeros: while index < 24 {
         if data[at + index] != 0 {
             return None;
         }
         index += 1;
     }
     let mut value = 0u64;
-    while index < 32 {
+    'read: while index < 32 {
         value = (value << 8) | (data[at + index] as u64);
         index += 1;
     }
     Some(value)
 }
 
-fn check_layout(data: &[u8], total: usize, payload: u64) -> Result<(), SystemConfigUpdateError> {
+#[total]
+fn check_layout(data: &[u8], total: usize, payload: u64) -> Result<(), SystemConfigUpdateError>
+    requires { 64 ≤ total }
+    ensures { result ≡ specs.check_layout_spec «data».now total payload }
+{
     if data.len() != total {
         return Err(SystemConfigUpdateError::InvalidDataLen);
     }
@@ -100,7 +145,11 @@ fn check_layout(data: &[u8], total: usize, payload: u64) -> Result<(), SystemCon
     Ok(())
 }
 
-fn zero_prefix(data: &[u8], at: usize, count: usize) -> bool {
+#[total]
+fn zero_prefix(data: &[u8], at: usize, count: usize) -> bool
+    requires { at + count ≤ length «data».now }
+    ensures { result ≡ specs.nat_list_eq_dep (take count (drop at «data».now)) (replicate count 0) }
+{
     let mut index = 0;
     while index < count {
         if data[at + index] != 0 {
@@ -111,7 +160,10 @@ fn zero_prefix(data: &[u8], at: usize, count: usize) -> bool {
     true
 }
 
-pub fn check_ecotone_scalar(scalar: &[u8; 32]) -> bool {
+#[total]
+pub fn check_ecotone_scalar(scalar: &[u8; 32]) -> bool
+    ensures { result ≡ specs.check_ecotone_scalar_spec scalar.now }
+{
     match scalar[0] {
         0 => zero_prefix(scalar.as_slice(), 1, 27),
         1 => zero_prefix(scalar.as_slice(), 1, 23),
@@ -119,7 +171,10 @@ pub fn check_ecotone_scalar(scalar: &[u8; 32]) -> bool {
     }
 }
 
-pub fn encode_ecotone_scalar(blob_base_fee_scalar: u32, base_fee_scalar: u32) -> [u8; 32] {
+#[total]
+pub fn encode_ecotone_scalar(blob_base_fee_scalar: u32, base_fee_scalar: u32) -> [u8; 32]
+    ensures { result ≡ specs.encode_ecotone_scalar_spec blob_base_fee_scalar base_fee_scalar }
+{
     let mut scalar = [0u8; 32];
     scalar[0] = ECOTONE_SCALAR_VERSION;
     let blob = blob_base_fee_scalar.to_be_bytes();
@@ -134,7 +189,10 @@ pub fn encode_ecotone_scalar(blob_base_fee_scalar: u32, base_fee_scalar: u32) ->
 }
 
 impl SystemConfig {
-    pub fn genesis(cfg: &ChainConfig) -> SystemConfig {
+    #[total]
+    pub fn genesis(cfg: &ChainConfig) -> SystemConfig
+        ensures { result ≡ specs.sysconfig_genesis_spec cfg.now }
+    {
         let mut overhead = [0u8; 32];
         let mut scalar = [0u8; 32];
         let overhead_bytes = cfg.genesis_overhead.to_be_bytes();
@@ -159,13 +217,16 @@ impl SystemConfig {
         }
     }
 
+    #[total]
     pub fn from_l2_block(
         cfg: &ChainConfig,
         l1_info_calldata: &[u8],
         timestamp: u64,
         gas_limit: u64,
         extra_data: &[u8],
-    ) -> Result<SystemConfig, SystemConfigFromBlockError> {
+    ) -> Result<SystemConfig, SystemConfigFromBlockError>
+        ensures { result ≡ specs.sysconfig_from_l2_block_spec cfg.now l1_info_calldata.now timestamp gas_limit extra_data.now }
+    {
         let info = match l1fee::parse_l1_info(l1_info_calldata) {
             Ok(info) => info,
             Err(_) => return Err(SystemConfigFromBlockError::InvalidL1Info),
@@ -212,14 +273,20 @@ impl SystemConfig {
             config.operator_fee_scalar = Some(info.operator_fee_scalar);
             config.operator_fee_constant = Some(info.operator_fee_constant);
         }
-        if info.version == L1InfoVersion::Jovian {
-            let scalar = if info.da_footprint_gas_scalar == 0 { DEFAULT_DA_FOOTPRINT_GAS_SCALAR } else { info.da_footprint_gas_scalar };
-            config.da_footprint_gas_scalar = Some(scalar);
+        match info.version {
+            L1InfoVersion::Jovian => {
+                let scalar = if info.da_footprint_gas_scalar == 0 { DEFAULT_DA_FOOTPRINT_GAS_SCALAR } else { info.da_footprint_gas_scalar };
+                config.da_footprint_gas_scalar = Some(scalar);
+            }
+            _ => {}
         }
         Ok(config)
     }
 
-    pub fn eip1559_params(&self, cfg: &ChainConfig, parent_timestamp: u64, next_timestamp: u64) -> Option<[u8; 8]> {
+    #[total]
+    pub fn eip1559_params(&self, cfg: &ChainConfig, parent_timestamp: u64, next_timestamp: u64) -> Option<[u8; 8]>
+        ensures { result ≡ specs.sysconfig_eip1559_params_spec self.now cfg.now parent_timestamp next_timestamp }
+    {
         if !cfg.is_active(Fork::Holocene, next_timestamp) {
             return None;
         }
@@ -239,7 +306,10 @@ impl SystemConfig {
         Some([high[0], high[1], high[2], high[3], low[0], low[1], low[2], low[3]])
     }
 
-    pub fn apply_update_log(&mut self, topics: &[[u8; 32]], data: &[u8], ecotone_active: bool) -> Result<SystemConfigUpdateKind, SystemConfigUpdateError> {
+    #[total]
+    pub fn apply_update_log(&mut self, topics: &[[u8; 32]], data: &[u8], ecotone_active: bool) -> Result<SystemConfigUpdateKind, SystemConfigUpdateError>
+        ensures { (result, self.new) ≡ specs.apply_update_log_spec self.old topics.now «data».now ecotone_active }
+    {
         if topics.len() < 3 {
             return Err(SystemConfigUpdateError::InvalidTopicLen);
         }
@@ -248,7 +318,7 @@ impl SystemConfig {
         }
         let mut update_type = 0u64;
         let mut index = 24;
-        while index < 32 {
+        'read_type: while index < 32 {
             update_type = (update_type << 8) | (topics[2][index] as u64);
             index += 1;
         }
@@ -259,7 +329,7 @@ impl SystemConfig {
                     return Err(SystemConfigUpdateError::ValueDecoding);
                 }
                 index = 0;
-                while index < 20 {
+                'batcher: while index < 20 {
                     self.batcher_address[index] = data[76 + index];
                     index += 1;
                 }
@@ -270,7 +340,7 @@ impl SystemConfig {
                 let mut overhead = [0u8; 32];
                 let mut scalar = [0u8; 32];
                 index = 0;
-                while index < 32 {
+                'gas_cfg: while index < 32 {
                     overhead[index] = data[64 + index];
                     scalar[index] = data[96 + index];
                     index += 1;
@@ -313,7 +383,7 @@ impl SystemConfig {
                 let scalar = u32::from_be_bytes([data[84], data[85], data[86], data[87]]);
                 let mut constant = 0u64;
                 index = 88;
-                while index < 96 {
+                'op_const: while index < 96 {
                     constant = (constant << 8) | (data[index] as u64);
                     index += 1;
                 }
@@ -342,7 +412,10 @@ impl SystemConfig {
         }
     }
 
-    pub fn apply_update_logs(&mut self, logs: &[ConfigUpdateLog], ecotone_active: bool) -> (usize, usize) {
+    #[total]
+    pub fn apply_update_logs(&mut self, logs: &[ConfigUpdateLog], ecotone_active: bool) -> (usize, usize)
+        ensures { (result, self.new) ≡ specs.apply_update_logs_spec self.old logs.now ecotone_active }
+    {
         let mut applied = 0usize;
         let mut rejected = 0usize;
         let mut index = 0;
@@ -357,26 +430,29 @@ impl SystemConfig {
     }
 }
 
-pub fn collect_config_update_logs<'a>(receipts: &[types::Receipt<'a>], system_config_address: &[u8; 20]) -> Vec<ConfigUpdateLog> {
+#[total]
+pub fn collect_config_update_logs<'a>(receipts: &[types::Receipt<'a>], system_config_address: &[u8; 20]) -> Vec<ConfigUpdateLog>
+    ensures { result ≡ specs.collect_config_logs_spec receipts.now system_config_address.now }
+{
     let topic = config_update_topic();
     let mut logs: Vec<ConfigUpdateLog> = Vec::new();
     let mut receipt_index = 0;
-    while receipt_index < receipts.len() {
+    'receipts: while receipt_index < receipts.len() {
         let receipt = &receipts[receipt_index];
         receipt_index += 1;
         if !receipt.success {
             continue;
         }
         let mut log_index = 0;
-        while log_index < receipt.logs.len() {
+        'logs: while log_index < receipt.logs.len() {
             let log = &receipt.logs[log_index];
             log_index += 1;
-            if log.address != *system_config_address || log.topics.is_empty() || log.topics[0] != topic {
+            if !same_bytes20(&log.address, system_config_address) || log.topics.is_empty() || !same_bytes32(&log.topics[0], &topic) {
                 continue;
             }
             let mut topics: Vec<[u8; 32]> = Vec::with_capacity(log.topics.len());
             let mut topic_index = 0;
-            while topic_index < log.topics.len() {
+            'topics: while topic_index < log.topics.len() {
                 topics.push(log.topics[topic_index]);
                 topic_index += 1;
             }

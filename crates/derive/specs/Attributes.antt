@@ -1,0 +1,177 @@
+from Rattle.chainspec.specs use
+    denim_is_subsecond_spec, denim_schedule_of, denim_timestamp_parts_spec, encode_base_time_spec,
+    fork_is_active, sat32
+from Rattle.chainspec.types use
+    Canyon, Denim, Ecotone, Jovian,
+    config-ChainConfig as ChainConfig
+from Rattle.derive.specs.Deposits use
+    IsUpgradeTxs, base_time_deposit_source_hash_spec, deposit_tx_encode_spec, derive_deposits_spec,
+    nat_list_eq_dep
+from Rattle.derive.specs.L1Info use encode_l1_info_calldata_spec, l1_info_deposit_tx_spec
+from Rattle.derive.specs.Sysconfig use
+    apply_update_logs_spec, collect_config_logs_spec, sysconfig_eip1559_params_spec
+from Rattle.derive.types use
+    BaseTimeUpdate, BlockMismatch, BlockMismatchEpochReset, BrokenTimeInvariant, DepositDecode,
+    attributes-AttributesError as AttributesError,
+    attributes-L1Epoch as L1Epoch,
+    attributes-PayloadAttributes as PayloadAttributes,
+    l1info-L1BlobSchedule as L1BlobSchedule,
+    l1info-L1Header as L1Header,
+    sysconfig-SystemConfig as SystemConfig,
+    validity-L1BlockRef as L1BlockRef,
+    validity-L2BlockRef as L2BlockRef
+from Rattle.types.types use receipt-Receipt as Receipt
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, not, true, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use replicate
+
+abbrev pub l1_epoch_from_receipts_spec : ChainConfig → L1Header → List Receipt → L1Epoch
+l1_epoch_from_receipts_spec cfg header receipts =
+  record {
+    header = header;
+    deposits = derive_deposits_spec header.hash receipts cfg.deposit_contract_address;
+    config_logs = collect_config_logs_spec receipts cfg.system_config_address;
+  }
+
+abbrev pub l1_epoch_block_ref_spec : L1Epoch → L1BlockRef
+l1_epoch_block_ref_spec ep =
+  record {
+    number = ep.header.number;
+    hash = ep.header.hash;
+    parent_hash = ep.header.parent_hash;
+    timestamp = ep.header.timestamp;
+  }
+
+abbrev pub base_time_deposit_tx_spec : ChainConfig → ℕ → ℕ → Option (List ℕ)
+base_time_deposit_tx_spec cfg block_num millis =
+  elim (encode_base_time_spec millis) [
+    None ↦ None
+  | Some cd ↦
+      Some (deposit_tx_encode_spec
+        (base_time_deposit_source_hash_spec block_num)
+        cfg.depositor_account
+        (Some cfg.base_time)
+        0
+        (replicate 32 0)
+        1000000
+        false
+        cd)
+  ]
+
+abbrev pub base_time_holds_spec : ChainConfig → ℕ → Option (List ℕ) → Bool
+base_time_holds_spec cfg block_num tx1 =
+  elim (denim_schedule_of cfg) [
+    None ↦ true
+  | Some sched ↦
+      cond (eqb block_num sched.genesis_block_number || not (denim_is_subsecond_spec sched block_num))
+        true
+        (let millis = (denim_timestamp_parts_spec sched block_num).1 in
+         elim tx1 [
+           None ↦ false
+         | Some given ↦
+             elim (base_time_deposit_tx_spec cfg block_num millis) [
+               None ↦ false
+             | Some due ↦ nat_list_eq_dep given due
+             ]
+         ])
+  ]
+
+abbrev pub denim_scale_sysconfig : ChainConfig → ℕ → ℕ → SystemConfig → SystemConfig
+denim_scale_sysconfig cfg target_time parent_time sc =
+  let act : Bool = fork_is_active cfg Denim target_time && not (fork_is_active cfg Denim parent_time) in
+  cond act
+    (record {
+      batcher_address = sc.batcher_address;
+      overhead = sc.overhead;
+      scalar = sc.scalar;
+      gas_limit = sc.gas_limit / 10;
+      eip1559_denominator = elim sc.eip1559_denominator [ None ↦ None | Some d ↦ Some (sat32 (d * 10)) ];
+      eip1559_elasticity = sc.eip1559_elasticity;
+      operator_fee_scalar = sc.operator_fee_scalar;
+      operator_fee_constant = sc.operator_fee_constant;
+      min_base_fee = sc.min_base_fee;
+      da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+    })
+    sc
+
+abbrev pub prepare_attributes_err_spec : ChainConfig → L2BlockRef → L1Epoch → ℕ → Option AttributesError
+prepare_attributes_err_spec cfg parent ep target_ms =
+  let target_num = parent.number + 1 in
+  let target_time = target_ms / 1000 in
+  let target_millis = target_ms % 1000 in
+  let h = ep.header in
+  let after_origin : Option AttributesError =
+    cond (ltb target_time h.timestamp)
+      (Some BrokenTimeInvariant)
+      (cond (fork_is_active cfg Denim target_time)
+        (elim (base_time_deposit_tx_spec cfg target_num target_millis) [
+          None ↦ Some BaseTimeUpdate
+        | Some _ ↦ None
+        ])
+        None) in
+  cond (not (eqb parent.l1_origin_number h.number))
+    (cond (not (nat_list_eq_dep parent.l1_origin_hash h.parent_hash))
+      (Some BlockMismatchEpochReset)
+      (elim ep.deposits [
+        Err e ↦ Some (DepositDecode e)
+      | Ok _ ↦ after_origin
+      ]))
+    (cond (not (nat_list_eq_dep parent.l1_origin_hash h.hash))
+      (Some BlockMismatch)
+      after_origin)
+
+abbrev pub prepare_attributes_sysconfig_spec : ChainConfig → L2BlockRef → SystemConfig → L1Epoch → ℕ → SystemConfig
+prepare_attributes_sysconfig_spec cfg parent parent_sc ep target_time =
+  let h = ep.header in
+  let sc1 : SystemConfig =
+    cond (not (eqb parent.l1_origin_number h.number))
+      (apply_update_logs_spec parent_sc ep.config_logs (fork_is_active cfg Ecotone h.timestamp)).1
+      parent_sc in
+  denim_scale_sysconfig cfg target_time parent.timestamp sc1
+
+abbrev pub prepare_attributes_seq_spec : L2BlockRef → L1Epoch → ℕ
+prepare_attributes_seq_spec parent ep =
+  cond (not (eqb parent.l1_origin_number ep.header.number)) 0 (parent.sequence_number + 1)
+
+abbrev pub prepare_attributes_deposits_spec : L2BlockRef → L1Epoch → List (List ℕ)
+prepare_attributes_deposits_spec parent ep =
+  cond (not (eqb parent.l1_origin_number ep.header.number))
+    (elim ep.deposits [ Err _ ↦ [] | Ok ds ↦ ds ])
+    []
+
+abbrev pub PayloadAttributesOk :
+    ChainConfig → L1BlobSchedule → L2BlockRef → SystemConfig → L1Epoch → ℕ → PayloadAttributes → Type 0
+PayloadAttributesOk cfg sched parent parent_sc ep target_ms attrs =
+  let target_num = parent.number + 1 in
+  let target_time = target_ms / 1000 in
+  let target_millis = target_ms % 1000 in
+  let sc = prepare_attributes_sysconfig_spec cfg parent parent_sc ep target_time in
+  let seq = prepare_attributes_seq_spec parent ep in
+  let cd = encode_l1_info_calldata_spec cfg sched sc seq ep.header parent.timestamp target_time in
+  let l1_tx = l1_info_deposit_tx_spec cfg cd ep.header.hash seq target_time in
+  let bt_txs : List (List ℕ) =
+    cond (fork_is_active cfg Denim target_time)
+      (elim (base_time_deposit_tx_spec cfg target_num target_millis) [ None ↦ [] | Some t ↦ [ t ] ])
+      [] in
+  let dep_txs = prepare_attributes_deposits_spec parent ep in
+  (attrs.timestamp ≡ target_time)
+  × (attrs.timestamp_millis_part ≡ target_millis)
+  × (attrs.prev_randao ≡ ep.header.mix_hash)
+  × (attrs.suggested_fee_recipient ≡ cfg.sequencer_fee_vault)
+  × (attrs.parent_beacon_block_root ≡ cond (fork_is_active cfg Ecotone target_time)
+       (Some (elim ep.header.parent_beacon_block_root [ Some r ↦ r | None ↦ replicate 32 0 ]))
+       None)
+  × (attrs.withdrawals ≡ fork_is_active cfg Canyon target_time)
+  × ((upgs : List (List ℕ)) × IsUpgradeTxs cfg target_time parent.timestamp upgs
+      × (attrs.transactions ≡ [ l1_tx ] ++ bt_txs ++ dep_txs ++ upgs))
+  × (attrs.no_tx_pool ≡ true)
+  × (attrs.gas_limit ≡ sc.gas_limit)
+  × (attrs.eip1559_params ≡ sysconfig_eip1559_params_spec sc cfg parent.timestamp target_time)
+  × (attrs.min_base_fee ≡ cond (fork_is_active cfg Jovian target_time)
+       (Some (elim sc.min_base_fee [ Some v ↦ v | None ↦ 0 ]))
+       None)
+  × (attrs.l1_origin_number ≡ ep.header.number)
+  × (attrs.l1_origin_hash ≡ ep.header.hash)
+  × (attrs.sequence_number ≡ seq)
+  × (attrs.system_config ≡ sc)

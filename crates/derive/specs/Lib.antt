@@ -16,6 +16,7 @@ from Rattle.derive.types use
     batch-SingleBatch as SingleBatch,
     channel-Channel as Channel,
     frame-Frame as Frame,
+    pipeline-Pipeline as PipelineVal,
     span-SpanBatch as SpanBatch,
     span-SpanBatchElement as SpanBatchElement,
     validity-BatchDropReason as BatchDropReason,
@@ -31,6 +32,52 @@ from RattleGenerated.Prelude use
     ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.Bits use test_bit
 from native.List use get_elem?, get_or, replicate
+
+pub mod Deposits
+pub from Rattle.derive.specs.Deposits use
+    DEPOSIT_EVENT_SIG, ECOTONE_EIP4788_INTENT, ECOTONE_GPO_INTENT, ECOTONE_GPO_PROXY_INTENT,
+    ECOTONE_L1_BLOCK_INTENT, ECOTONE_L1_PROXY_INTENT, ECOTONE_SET_INTENT, ECOTONE_SET_SIG,
+    EIP2935_FROM_ADDR, EIP4788_FROM_ADDR, FJORD_GPO_INTENT, FJORD_GPO_PROXY_INTENT,
+    FJORD_SET_INTENT, FJORD_SET_SIG, GAS_PRICE_ORACLE_ADDR, ISTHMUS_EIP2935_INTENT,
+    ISTHMUS_GPO_INTENT, ISTHMUS_GPO_PROXY_INTENT, ISTHMUS_L1_BLOCK_INTENT,
+    ISTHMUS_L1_PROXY_INTENT, ISTHMUS_OFV_INTENT, ISTHMUS_OFV_PROXY_INTENT, ISTHMUS_SET_INTENT,
+    ISTHMUS_SET_SIG, IsEcotoneUpgradeTxs, IsFjordUpgradeTxs, IsIsthmusUpgradeTxs,
+    IsJovianUpgradeTxs, IsUpgradeTxs, JOVIAN_GPO_INTENT, JOVIAN_GPO_PROXY_INTENT,
+    JOVIAN_L1_BLOCK_INTENT, JOVIAN_L1_PROXY_INTENT, JOVIAN_SET_INTENT, JOVIAN_SET_SIG,
+    L1_BLOCK_INFO_ADDR, OPERATOR_FEE_VAULT_ADDR, UPGRADE_TO_SEL, ZERO_ADDR,
+    base_time_deposit_source_hash_spec, block_scoped_source_hash_spec, count_successful_logs,
+    create_address_spec, decode_deposit_log_spec, deposit_event_topic_spec, deposit_to_rlp,
+    deposit_tx_encode_spec, deployer_address_spec, derive_deposits_spec, derive_logs_spec,
+    derive_receipts_spec, domain_hash_spec, ecotone_upgrade_txs_with, fjord_upgrade_txs_with,
+    isthmus_upgrade_txs_with, jovian_upgrade_txs_with, l1_info_deposit_source_hash_spec,
+    nat_list_eq_dep, padded_len_u64, sat64_dep, topic_address_spec, upgrade_deposit_source_hash_spec,
+    upgrade_deposit_spec, upgrade_to_calldata_spec, user_deposit_source_hash_spec, word_as_u64_spec
+
+pub mod Sysconfig
+pub from Rattle.derive.specs.Sysconfig use
+    CONFIG_UPDATE_EVENT_SIG, apply_update_log_spec, apply_update_logs_go, apply_update_logs_spec,
+    check_ecotone_scalar_spec, check_layout_spec, collect_config_logs_spec, collect_logs_of_receipt,
+    config_update_topic_spec, encode_ecotone_scalar_spec, sysconfig_eip1559_params_spec,
+    sysconfig_from_l2_block_spec, sysconfig_genesis_spec, with_batcher, with_da_footprint,
+    with_eip1559, with_gas_config, with_gas_limit, with_min_base_fee, with_operator_fee
+
+pub mod L1Info
+pub from Rattle.derive.specs.L1Info use
+    U128_MAX_L1, blob_update_fraction_spec, da_footprint_resolved, ecotone_base_scalar_of,
+    ecotone_blob_scalar_of, encode_l1_info_calldata_spec, expected_parsed_l1_info, fake_exp_go,
+    fake_exp_spec, l1_blob_base_fee_spec, l1_info_deposit_tx_spec
+
+pub mod Attributes
+pub from Rattle.derive.specs.Attributes use
+    PayloadAttributesOk, base_time_deposit_tx_spec, base_time_holds_spec, denim_scale_sysconfig,
+    l1_epoch_block_ref_spec, l1_epoch_from_receipts_spec, prepare_attributes_deposits_spec,
+    prepare_attributes_err_spec, prepare_attributes_seq_spec, prepare_attributes_sysconfig_spec
+
+pub mod Pipeline
+pub from Rattle.derive.specs.Pipeline use
+    collect_batcher_inbox_spec, derived_attrs_match, find_epoch_from, find_epoch_spec, l1_ref_eq,
+    lacks_ancestor_spec, open_channel_id_of, opt_l1_ref_eq, origin_behind_spec, origin_ref_of,
+    pipeline_empty_stages, pipeline_stream_flushed
 
 abbrev pub uvarint_go : ℕ → ℕ → List ℕ
 uvarint_go zero _ = []
@@ -174,6 +221,13 @@ WellFormedChannel ch =
   × (ch.estimated_size ≡ channel_frames_size ch.frames)
   × AllNumsLe ch.highest_frame_number ch.frames
   × (ch.closed ≡ true → AllNumsLe ch.last_frame_number ch.frames × (ch.highest_frame_number ≡ ch.last_frame_number))
+
+abbrev pub ChannelOk : Option Channel → Type 0
+ChannelOk None = ⊤
+ChannelOk (Some ch) = WellFormedChannel ch × (ch.estimated_size ≤ 100000000)
+
+abbrev pub PipelineInv : PipelineVal → Type 0
+PipelineInv p = ValidFrames p.frame_queue × ChannelOk p.channel
 
 abbrev pub all_present_below : List Frame → ℕ → Bool
 all_present_below _ zero = true

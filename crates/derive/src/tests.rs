@@ -1002,3 +1002,10 @@ fn decode_frame_rejects_offset_past_end_and_prune_rechecks_prior_channel() {
     assert_eq!(queue[0].id, [2u8; 16]);
     assert_eq!(queue[0].data, vec![1]);
 }
+
+#[test]
+fn fake_exponential_handles_large_denominator_without_panicking() {
+    assert_eq!(crate::l1info::fake_exponential(1, 1, 1u128 << 127), 1);
+    assert_eq!(crate::l1info::fake_exponential(1, 0, 1u128 << 127), 1);
+    assert_eq!(crate::l1info::fake_exponential(1, 1, 0), 0);
+}

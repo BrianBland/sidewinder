@@ -1,3 +1,7 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.keccak.specs use keccak };
+
 use chainspec::ChainConfig;
 use chainspec::Fork;
 
@@ -16,7 +20,10 @@ pub const FJORD_UPGRADE_TX_COUNT: usize = 3;
 pub const ISTHMUS_UPGRADE_TX_COUNT: usize = 8;
 pub const JOVIAN_UPGRADE_TX_COUNT: usize = 5;
 
-pub fn deployer_address(index: u8) -> [u8; 20] {
+#[total]
+pub fn deployer_address(index: u8) -> [u8; 20]
+    ensures { result ≡ specs.deployer_address_spec index }
+{
     let mut address = [0u8; 20];
     address[0] = 0x42;
     address[1] = 0x10;
@@ -24,7 +31,10 @@ pub fn deployer_address(index: u8) -> [u8; 20] {
     address
 }
 
-pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
+#[total]
+pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20]
+    ensures { result ≡ specs.create_address_spec deployer.now nonce }
+{
     let mut encoded: Vec<u8> = Vec::with_capacity(32);
     let list = rlp::begin_list(&mut encoded);
     rlp::encode_bytes(&mut encoded, deployer.as_slice());
@@ -40,27 +50,36 @@ pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
     address
 }
 
-fn selector(signature: &[u8]) -> [u8; 4] {
+#[total]
+fn selector(signature: &[u8]) -> [u8; 4]
+    ensures { result ≡ take 4 (keccak signature.now) }
+{
     let hash = keccak::keccak256(signature);
     [hash[0], hash[1], hash[2], hash[3]]
 }
 
-fn upgrade_to_calldata(implementation: &[u8; 20]) -> [u8; 36] {
+#[total]
+fn upgrade_to_calldata(implementation: &[u8; 20]) -> [u8; 36]
+    ensures { result ≡ specs.upgrade_to_calldata_spec implementation.now }
+{
     let mut calldata = [0u8; 36];
     let mut index = 0;
-    while index < 4 {
+    'sel: while index < 4 {
         calldata[index] = UPGRADE_TO_SELECTOR[index];
         index += 1;
     }
     index = 0;
-    while index < 20 {
+    'addr: while index < 20 {
         calldata[16 + index] = implementation[index];
         index += 1;
     }
     calldata
 }
 
-fn deposit(intent: &[u8], from: [u8; 20], to: Option<[u8; 20]>, gas_limit: u64, input: &[u8]) -> Vec<u8> {
+#[total]
+fn deposit(intent: &[u8], from: [u8; 20], to: Option<[u8; 20]>, gas_limit: u64, input: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.upgrade_deposit_spec intent.now from to gas_limit input.now }
+{
     encode_deposit_tx(&DepositTx {
         source_hash: upgrade_deposit_source_hash(intent),
         from: from,
@@ -73,7 +92,10 @@ fn deposit(intent: &[u8], from: [u8; 20], to: Option<[u8; 20]>, gas_limit: u64, 
     })
 }
 
-pub fn ecotone_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
+#[total]
+pub fn ecotone_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>>
+    ensures { specs.IsEcotoneUpgradeTxs cfg.now result }
+{
     let l1_block = create_address(&deployer_address(0), 0);
     let gas_price_oracle = create_address(&deployer_address(1), 0);
     let mut txs: Vec<Vec<u8>> = Vec::with_capacity(ECOTONE_UPGRADE_TX_COUNT);
@@ -86,7 +108,10 @@ pub fn ecotone_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
     txs
 }
 
-pub fn fjord_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
+#[total]
+pub fn fjord_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>>
+    ensures { specs.IsFjordUpgradeTxs cfg.now result }
+{
     let gas_price_oracle = create_address(&deployer_address(2), 0);
     let mut txs: Vec<Vec<u8>> = Vec::with_capacity(FJORD_UPGRADE_TX_COUNT);
     txs.push(deposit(b"Fjord: Gas Price Oracle Deployment", deployer_address(2), None, 1_450_000, upgrade_code::GPO_FJORD.as_slice()));
@@ -95,7 +120,10 @@ pub fn fjord_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
     txs
 }
 
-pub fn isthmus_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
+#[total]
+pub fn isthmus_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>>
+    ensures { specs.IsIsthmusUpgradeTxs cfg.now result }
+{
     let l1_block = create_address(&deployer_address(3), 0);
     let gas_price_oracle = create_address(&deployer_address(4), 0);
     let operator_fee_vault = create_address(&deployer_address(5), 0);
@@ -111,7 +139,10 @@ pub fn isthmus_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
     txs
 }
 
-pub fn jovian_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
+#[total]
+pub fn jovian_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>>
+    ensures { specs.IsJovianUpgradeTxs cfg.now result }
+{
     let l1_block = create_address(&deployer_address(6), 0);
     let gas_price_oracle = create_address(&deployer_address(7), 0);
     let mut txs: Vec<Vec<u8>> = Vec::with_capacity(JOVIAN_UPGRADE_TX_COUNT);
@@ -123,7 +154,10 @@ pub fn jovian_upgrade_txs(cfg: &ChainConfig) -> Vec<Vec<u8>> {
     txs
 }
 
-pub fn upgrade_txs(cfg: &ChainConfig, l2_timestamp: u64, l2_parent_timestamp: u64) -> Vec<Vec<u8>> {
+#[total]
+pub fn upgrade_txs(cfg: &ChainConfig, l2_timestamp: u64, l2_parent_timestamp: u64) -> Vec<Vec<u8>>
+    ensures { specs.IsUpgradeTxs cfg.now l2_timestamp l2_parent_timestamp result }
+{
     let mut txs: Vec<Vec<u8>> = Vec::new();
     if cfg.is_activation_block(Fork::Ecotone, l2_timestamp, l2_parent_timestamp) {
         append(&mut txs, ecotone_upgrade_txs(cfg));
@@ -140,7 +174,10 @@ pub fn upgrade_txs(cfg: &ChainConfig, l2_timestamp: u64, l2_parent_timestamp: u6
     txs
 }
 
-fn append(into: &mut Vec<Vec<u8>>, from: Vec<Vec<u8>>) {
+#[total]
+fn append(into: &mut Vec<Vec<u8>>, from: Vec<Vec<u8>>)
+    ensures { into.new ≡ into.old ++ from }
+{
     let mut index = 0;
     while index < from.len() {
         into.push(from[index].clone());

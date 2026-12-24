@@ -1,0 +1,446 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs.Lemmas.Digits use length-big_endian, value-big_endian
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.chainspec.specs use unwrap_or_zero
+from Rattle.derive.specs.L1Info use U128_MAX_L1, da_footprint_resolved, fake_exp_go, fake_exp_spec
+from Rattle.l1fee.specs use
+    BEDROCK_SEL, ECOTONE_SEL, ISTHMUS_SEL, JOVIAN_SEL, be_nat, be_nat_go, eq_bytes,
+    parse_bedrock_spec, parse_ecotone_layout_spec, parse_l1_info_spec
+from Rattle.l1fee.types use
+    Bedrock as InfoBedrock,
+    Ecotone as InfoEcotone,
+    Isthmus as InfoIsthmus,
+    Jovian as InfoJovian,
+    info-L1BlockInfo as L1BlockInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, not, refl, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, length-append, length-replicate, replicate, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mul_nz : (a b : ℕ) → 0 < a → 0 < b → 0 < a * b
+mul_nz zero _ ha _ = absurd omega
+mul_nz (suc a) b _ hb = omega
+
+pub fake_exp_spec_unfold : (factor num den : ℕ)
+    → fake_exp_spec factor num den
+      ≡ cond (eqb den 0) 0
+          (cond (leb (2 ^ 128) (factor * den)) U128_MAX_L1
+            (fake_exp_go (2 ^ 128) 0 (factor * den) 1 num den))
+unfolding fake_exp_spec
+fake_exp_spec_unfold _ _ _ = refl
+
+pub fake_exp_go_unfold : (f output acc idx num den : ℕ) → 0 < f
+    → fake_exp_go f output acc idx num den
+      ≡ cond (eqb acc 0) (output / den)
+          (cond (leb (2 ^ 128) (output + acc)) U128_MAX_L1
+            (cond (leb (2 ^ 128) (acc * num)) U128_MAX_L1
+              (fake_exp_go (f - 1) (output + acc) ((acc * num) / (den * idx)) (idx + 1) num den)))
+unfolding fake_exp_go
+fake_exp_go_unfold zero _ _ _ _ _ h = absurd omega
+fake_exp_go_unfold (suc f) output acc idx num den _ =
+  ap (λ m.
+    cond (eqb acc 0) (output / den)
+      (cond (leb (2 ^ 128) (output + acc)) U128_MAX_L1
+        (cond (leb (2 ^ 128) (acc * num)) U128_MAX_L1
+          (fake_exp_go m (output + acc) ((acc * num) / (den * idx)) (idx + 1) num den))))
+    omega
+
+pub fake_exp_go_fuel : (f1 f2 output acc idx num den : ℕ)
+    → output < 2 ^ 128
+    → 2 ^ 128 - output ≤ f1
+    → 2 ^ 128 - output ≤ f2
+    → fake_exp_go f1 output acc idx num den ≡ fake_exp_go f2 output acc idx num den
+unfolding fake_exp_go
+fake_exp_go_fuel zero _ output _ _ _ _ hlt h1 _ = absurd (omega (hlt, h1))
+fake_exp_go_fuel (suc _) zero output _ _ _ _ hlt _ h2 = absurd (omega (hlt, h2))
+fake_exp_go_fuel (suc f1) (suc f2) output acc idx num den hlt h1 h2 =
+  let c0 : (acc ≡ 0) ⊎ (0 < acc) = omega in
+  elim c0 [
+    inl az ↦ grind only (az)
+  | inr apos ↦
+      let c1 : (2 ^ 128 ≤ output + acc) ⊎ (output + acc < 2 ^ 128) = omega in
+      elim c1 [
+        inl ov1 ↦ grind only (apos, ov1)
+      | inr ok1 ↦
+          let c2 : (2 ^ 128 ≤ acc * num) ⊎ (acc * num < 2 ^ 128) = omega in
+          elim c2 [
+            inl ov2 ↦ grind only (apos, ok1, ov2)
+          | inr ok2 ↦
+              let ih = fake_exp_go_fuel f1 f2 (output + acc) ((acc * num) / (den * idx)) (idx + 1) num den
+                ok1 (omega (apos, ok1, h1)) (omega (apos, ok1, h2)) in
+              grind only (apos, ok1, ok2, ih)
+          ]
+      ]
+  ]
+
+pub be_nat_go_shift : (acc : ℕ) (ys : List ℕ) → be_nat_go acc ys ≡ acc * 256 ^ length ys + be_nat_go 0 ys
+be_nat_go_shift acc [] = omega
+be_nat_go_shift acc (y ∷ ys) =
+  let ih1 = be_nat_go_shift (acc * 256 + y) ys in
+  let ih2 = be_nat_go_shift y ys in
+  let pow : 256 ^ suc (length ys) ≡ 256 * 256 ^ length ys = omega in
+  grind only (ih1, ih2, pow)
+
+pub be_nat_eq_of_big_endian : (bs : List ℕ) → be_nat bs ≡ of_big_endian bs
+be_nat_eq_of_big_endian [] = refl
+be_nat_eq_of_big_endian (b ∷ bs) =
+  ap (λ x. be_nat_go x bs) omega ∙ be_nat_go_shift b bs ∙ ap (λ v. b * 256 ^ length bs + v) (be_nat_eq_of_big_endian bs)
+
+pub opt_unwrap_lt : (o : Option ℕ) (bound : ℕ) → ((v : ℕ) → o ≡ Some v → v < bound) → 0 < bound → unwrap_or_zero o < bound
+opt_unwrap_lt None _ _ hb = hb
+opt_unwrap_lt (Some v) _ h _ = h v refl
+
+pub da_fp_lt : (o : Option ℕ) → ((v : ℕ) → o ≡ Some v → v < 2 ^ 16) → da_footprint_resolved o < 2 ^ 16
+da_fp_lt None _ = omega
+da_fp_lt (Some v) h = let hv : v < 2 ^ 16 = h v refl in grind only (hv)
+
+pub sel_len : (j i : Bool) → length (cond j JOVIAN_SEL (cond i ISTHMUS_SEL ECOTONE_SEL)) ≡ 4
+sel_len true _ = refl
+sel_len false true = refl
+sel_len false false = refl
+
+pub be_nat_big_endian : (k n : ℕ) → n < 2 ^ (8 * k) → be_nat (big_endian k n) ≡ n
+be_nat_big_endian k n h =
+  be_nat_eq_of_big_endian (big_endian k n) ∙ value-big_endian k n h
+
+pub take_drop_mid : {A : Type 0} (pre mid post : List A) (p m : ℕ)
+    → length pre ≡ p → length mid ≡ m
+    → take m (drop p (pre ++ mid ++ post)) ≡ mid
+take_drop_mid pre mid post p m hp hm =
+  let d : drop p (pre ++ mid ++ post) ≡ mid ++ post =
+    ap (λ l. drop p l) (append_assoc pre mid post)
+    ∙ ap (λ n. drop n (pre ++ (mid ++ post))) (sym hp)
+    ∙ drop_left pre (mid ++ post) in
+  ap (take m) d ∙ ap (λ n. take n (mid ++ post)) (sym hm) ∙ take_left mid post
+
+pub take_front_eq : {A : Type 0} (pre post : List A) (p : ℕ)
+    → length pre ≡ p → take p (pre ++ post) ≡ pre
+take_front_eq pre post p hp =
+  ap (λ n. take n (pre ++ post)) (sym hp) ∙ take_left pre post
+
+pub parse_bedrock_roundtrip :
+    (num ts bf seq : ℕ) (hash batcher ov sc : List ℕ)
+    → num < 2 ^ 64 → ts < 2 ^ 64 → bf < 2 ^ 64 → seq < 2 ^ 64
+    → length hash ≡ 32 → length batcher ≡ 20 → length ov ≡ 32 → length sc ≡ 32
+    → parse_l1_info_spec
+        (BEDROCK_SEL
+          ++ replicate 24 0 ++ big_endian 8 num
+          ++ replicate 24 0 ++ big_endian 8 ts
+          ++ replicate 24 0 ++ big_endian 8 bf
+          ++ hash
+          ++ replicate 24 0 ++ big_endian 8 seq
+          ++ replicate 12 0 ++ batcher
+          ++ ov
+          ++ sc)
+      ≡ Ok (record {
+          version = InfoBedrock;
+          number = num;
+          time = ts;
+          sequence_number = seq;
+          base_fee = replicate 24 0 ++ big_endian 8 bf;
+          block_hash = hash;
+          batcher_hash = replicate 12 0 ++ batcher;
+          l1_fee_overhead = ov;
+          l1_fee_scalar = sc;
+          blob_base_fee = replicate 32 0;
+          base_fee_scalar = 0;
+          blob_base_fee_scalar = 0;
+          operator_fee_scalar = 0;
+          operator_fee_constant = 0;
+          da_footprint_gas_scalar = 0;
+          empty_ecotone_scalars = true;
+        })
+parse_bedrock_roundtrip num ts bf seq hash batcher ov sc hnum hts hbf hseq hh hb hov hsc =
+  let z24 = replicate 24 0 in
+  let z12 = replicate 12 0 in
+  let n8 = big_endian 8 num in
+  let t8 = big_endian 8 ts in
+  let b8 = big_endian 8 bf in
+  let s8 = big_endian 8 seq in
+  let ln8 : length n8 ≡ 8 = length-big_endian 8 num in
+  let lt8 : length t8 ≡ 8 = length-big_endian 8 ts in
+  let lb8 : length b8 ≡ 8 = length-big_endian 8 bf in
+  let ls8 : length s8 ≡ 8 = length-big_endian 8 seq in
+  let lz24 : length z24 ≡ 24 = length-replicate {A = ℕ} 24 0 in
+  let lz12 : length z12 ≡ 12 = length-replicate {A = ℕ} 12 0 in
+  let bs = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+  let lbs : length bs ≡ 260 = grind only (length-append, ln8, lt8, lb8, ls8, lz24, lz12, hh, hb, hov, hsc) in
+  let t_sel : take 4 bs ≡ BEDROCK_SEL =
+    let post = z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ BEDROCK_SEL ++ post = grind only (append_assoc) in
+    ap (take 4) eq ∙ take_front_eq BEDROCK_SEL post 4 refl in
+  let t_num : take 8 (drop 28 bs) ≡ n8 =
+    let pre = BEDROCK_SEL ++ z24 in
+    let post = z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ pre ++ n8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 28 l)) eq ∙ take_drop_mid pre n8 post 28 8 (grind only (length-append, lz24)) ln8 in
+  let t_ts : take 8 (drop 60 bs) ≡ t8 =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 in
+    let post = z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ pre ++ t8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 60 l)) eq ∙ take_drop_mid pre t8 post 60 8 (grind only (length-append, lz24, ln8)) lt8 in
+  let t_bf : take 32 (drop 68 bs) ≡ z24 ++ b8 =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 in
+    let mid = z24 ++ b8 in
+    let post = hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ pre ++ mid ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 68 l)) eq ∙ take_drop_mid pre mid post 68 32 (grind only (length-append, lz24, ln8, lt8)) (grind only (length-append, lz24, lb8)) in
+  let t_hash : take 32 (drop 100 bs) ≡ hash =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 in
+    let post = z24 ++ s8 ++ z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ pre ++ hash ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 100 l)) eq ∙ take_drop_mid pre hash post 100 32 (grind only (length-append, lz24, ln8, lt8, lb8)) hh in
+  let t_seq : take 8 (drop 156 bs) ≡ s8 =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 in
+    let post = z12 ++ batcher ++ ov ++ sc in
+    let eq : bs ≡ pre ++ s8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 156 l)) eq ∙ take_drop_mid pre s8 post 156 8 (grind only (length-append, lz24, ln8, lt8, lb8, hh)) ls8 in
+  let t_bat : take 32 (drop 164 bs) ≡ z12 ++ batcher =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 in
+    let mid = z12 ++ batcher in
+    let post = ov ++ sc in
+    let eq : bs ≡ pre ++ mid ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 164 l)) eq ∙ take_drop_mid pre mid post 164 32 (grind only (length-append, lz24, ln8, lt8, lb8, hh, ls8)) (grind only (length-append, lz12, hb)) in
+  let t_ov : take 32 (drop 196 bs) ≡ ov =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher in
+    let eq : bs ≡ pre ++ ov ++ sc = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 196 l)) eq ∙ take_drop_mid pre ov sc 196 32 (grind only (length-append, lz24, lz12, ln8, lt8, lb8, hh, ls8, hb)) hov in
+  let t_sc : take 32 (drop 228 bs) ≡ sc =
+    let pre = BEDROCK_SEL ++ z24 ++ n8 ++ z24 ++ t8 ++ z24 ++ b8 ++ hash ++ z24 ++ s8 ++ z12 ++ batcher ++ ov in
+    let eq : bs ≡ pre ++ sc ++ [] = grind only (append_assoc, append-nil) in
+    ap (λ l. take 32 (drop 228 l)) eq ∙ take_drop_mid pre sc [] 228 32 (grind only (length-append, lz24, lz12, ln8, lt8, lb8, hh, ls8, hb, hov)) hsc in
+  let bn_num : be_nat n8 ≡ num = be_nat_big_endian 8 num hnum in
+  let bn_ts : be_nat t8 ≡ ts = be_nat_big_endian 8 ts hts in
+  let bn_seq : be_nat s8 ≡ seq = be_nat_big_endian 8 seq hseq in
+  grind only (lbs, t_sel, t_num, t_ts, t_bf, t_hash, t_seq, t_bat, t_ov, t_sc, bn_num, bn_ts, bn_seq)
+
+pub parse_ecotone_roundtrip :
+    (jovian isthmus : Bool)
+    (bfs bbfs seq ts num bf bbf op_s op_c da : ℕ)
+    (hash batcher : List ℕ)
+    → bfs < 2 ^ 32 → bbfs < 2 ^ 32 → seq < 2 ^ 64 → ts < 2 ^ 64 → num < 2 ^ 64
+    → op_s < 2 ^ 32 → op_c < 2 ^ 64 → da < 2 ^ 16
+    → length hash ≡ 32 → length batcher ≡ 20
+    → let sel : List ℕ = cond jovian JOVIAN_SEL (cond isthmus ISTHMUS_SEL ECOTONE_SEL) in
+      let core : List ℕ =
+        sel
+        ++ big_endian 4 bfs
+        ++ big_endian 4 bbfs
+        ++ big_endian 8 seq
+        ++ big_endian 8 ts
+        ++ big_endian 8 num
+        ++ replicate 24 0 ++ big_endian 8 bf
+        ++ replicate 16 0 ++ big_endian 16 bbf
+        ++ hash
+        ++ replicate 12 0 ++ batcher in
+      let op_tail : List ℕ =
+        cond (jovian || isthmus) (big_endian 4 op_s ++ big_endian 8 op_c) [] in
+      let da_tail : List ℕ =
+        cond jovian (big_endian 2 da) [] in
+      parse_l1_info_spec (core ++ op_tail ++ da_tail)
+      ≡ Ok (record {
+          version = cond jovian InfoJovian (cond isthmus InfoIsthmus InfoEcotone);
+          number = num;
+          time = ts;
+          sequence_number = seq;
+          base_fee = replicate 24 0 ++ big_endian 8 bf;
+          block_hash = hash;
+          batcher_hash = replicate 12 0 ++ batcher;
+          l1_fee_overhead = replicate 32 0;
+          l1_fee_scalar = replicate 28 0 ++ big_endian 4 bfs;
+          blob_base_fee = replicate 16 0 ++ big_endian 16 bbf;
+          base_fee_scalar = bfs;
+          blob_base_fee_scalar = bbfs;
+          operator_fee_scalar = cond (jovian || isthmus) op_s 0;
+          operator_fee_constant = cond (jovian || isthmus) op_c 0;
+          da_footprint_gas_scalar = cond jovian da 0;
+          empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+        })
+parse_ecotone_roundtrip jovian isthmus bfs bbfs seq ts num bf bbf op_s op_c da hash batcher
+    hbfs hbbfs hseq hts hnum hops hopc hda hh hb =
+  let sel : List ℕ = cond jovian JOVIAN_SEL (cond isthmus ISTHMUS_SEL ECOTONE_SEL) in
+  let lsel : length sel ≡ 4 = sel_len jovian isthmus in
+  let bfs4 = big_endian 4 bfs in
+  let bbfs4 = big_endian 4 bbfs in
+  let s8 = big_endian 8 seq in
+  let t8 = big_endian 8 ts in
+  let n8 = big_endian 8 num in
+  let b8 = big_endian 8 bf in
+  let bbf16 = big_endian 16 bbf in
+  let ops4 = big_endian 4 op_s in
+  let opc8 = big_endian 8 op_c in
+  let da2 = big_endian 2 da in
+  let z24 = replicate 24 0 in
+  let z16 = replicate 16 0 in
+  let z12 = replicate 12 0 in
+  let lbfs4 : length bfs4 ≡ 4 = length-big_endian 4 bfs in
+  let lbbfs4 : length bbfs4 ≡ 4 = length-big_endian 4 bbfs in
+  let ls8 : length s8 ≡ 8 = length-big_endian 8 seq in
+  let lt8 : length t8 ≡ 8 = length-big_endian 8 ts in
+  let ln8 : length n8 ≡ 8 = length-big_endian 8 num in
+  let lb8 : length b8 ≡ 8 = length-big_endian 8 bf in
+  let lbbf16 : length bbf16 ≡ 16 = length-big_endian 16 bbf in
+  let lops4 : length ops4 ≡ 4 = length-big_endian 4 op_s in
+  let lopc8 : length opc8 ≡ 8 = length-big_endian 8 op_c in
+  let lda2 : length da2 ≡ 2 = length-big_endian 2 da in
+  let lz24 : length z24 ≡ 24 = length-replicate {A = ℕ} 24 0 in
+  let lz16 : length z16 ≡ 16 = length-replicate {A = ℕ} 16 0 in
+  let lz12 : length z12 ≡ 12 = length-replicate {A = ℕ} 12 0 in
+  let core : List ℕ =
+    sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher in
+  let op_tail : List ℕ = cond (jovian || isthmus) (ops4 ++ opc8) [] in
+  let da_tail : List ℕ = cond jovian da2 [] in
+  let tail : List ℕ = op_tail ++ da_tail in
+  let bs : List ℕ = core ++ op_tail ++ da_tail in
+  let lcore : length core ≡ 164 =
+    grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8, ln8, lz24, lb8, lz16, lbbf16, hh, lz12, hb) in
+  let t_sel : take 4 bs ≡ sel =
+    let post = bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ sel ++ post = grind only (append_assoc) in
+    ap (take 4) eq ∙ take_front_eq sel post 4 lsel in
+  let t_bfs : take 4 (drop 4 bs) ≡ bfs4 =
+    let post = bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ sel ++ bfs4 ++ post = grind only (append_assoc) in
+    ap (λ l. take 4 (drop 4 l)) eq ∙ take_drop_mid sel bfs4 post 4 4 lsel lbfs4 in
+  let t_bbfs : take 4 (drop 8 bs) ≡ bbfs4 =
+    let pre = sel ++ bfs4 in
+    let post = s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ bbfs4 ++ post = grind only (append_assoc) in
+    ap (λ l. take 4 (drop 8 l)) eq ∙ take_drop_mid pre bbfs4 post 8 4 (grind only (length-append, lsel, lbfs4)) lbbfs4 in
+  let t_seq : take 8 (drop 12 bs) ≡ s8 =
+    let pre = sel ++ bfs4 ++ bbfs4 in
+    let post = t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ s8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 12 l)) eq ∙ take_drop_mid pre s8 post 12 8 (grind only (length-append, lsel, lbfs4, lbbfs4)) ls8 in
+  let t_ts : take 8 (drop 20 bs) ≡ t8 =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 in
+    let post = n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ t8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 20 l)) eq ∙ take_drop_mid pre t8 post 20 8 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8)) lt8 in
+  let t_num : take 8 (drop 28 bs) ≡ n8 =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 in
+    let post = z24 ++ b8 ++ z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ n8 ++ post = grind only (append_assoc) in
+    ap (λ l. take 8 (drop 28 l)) eq ∙ take_drop_mid pre n8 post 28 8 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8)) ln8 in
+  let t_bf : take 32 (drop 36 bs) ≡ z24 ++ b8 =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 in
+    let mid = z24 ++ b8 in
+    let post = z16 ++ bbf16 ++ hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ mid ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 36 l)) eq ∙ take_drop_mid pre mid post 36 32 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8, ln8)) (grind only (length-append, lz24, lb8)) in
+  let t_bbf : take 32 (drop 68 bs) ≡ z16 ++ bbf16 =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 in
+    let mid = z16 ++ bbf16 in
+    let post = hash ++ z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ mid ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 68 l)) eq ∙ take_drop_mid pre mid post 68 32 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8, ln8, lz24, lb8)) (grind only (length-append, lz16, lbbf16)) in
+  let t_hash : take 32 (drop 100 bs) ≡ hash =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 in
+    let post = z12 ++ batcher ++ tail in
+    let eq : bs ≡ pre ++ hash ++ post = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 100 l)) eq ∙ take_drop_mid pre hash post 100 32 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8, ln8, lz24, lb8, lz16, lbbf16)) hh in
+  let t_bat : take 32 (drop 132 bs) ≡ z12 ++ batcher =
+    let pre = sel ++ bfs4 ++ bbfs4 ++ s8 ++ t8 ++ n8 ++ z24 ++ b8 ++ z16 ++ bbf16 ++ hash in
+    let mid = z12 ++ batcher in
+    let eq : bs ≡ pre ++ mid ++ tail = grind only (append_assoc) in
+    ap (λ l. take 32 (drop 132 l)) eq ∙ take_drop_mid pre mid tail 132 32 (grind only (length-append, lsel, lbfs4, lbbfs4, ls8, lt8, ln8, lz24, lb8, lz16, lbbf16, hh)) (grind only (length-append, lz12, hb)) in
+  let bn_bfs : be_nat bfs4 ≡ bfs = be_nat_big_endian 4 bfs hbfs in
+  let bn_bbfs : be_nat bbfs4 ≡ bbfs = be_nat_big_endian 4 bbfs hbbfs in
+  let bn_seq : be_nat s8 ≡ seq = be_nat_big_endian 8 seq hseq in
+  let bn_ts : be_nat t8 ≡ ts = be_nat_big_endian 8 ts hts in
+  let bn_num : be_nat n8 ≡ num = be_nat_big_endian 8 num hnum in
+  let bn_ops : be_nat ops4 ≡ op_s = be_nat_big_endian 4 op_s hops in
+  let bn_opc : be_nat opc8 ≡ op_c = be_nat_big_endian 8 op_c hopc in
+  let bn_da : be_nat da2 ≡ da = be_nat_big_endian 2 da hda in
+  let finish :
+      (j i : Bool)
+      → j ≡ jovian → i ≡ isthmus
+      → parse_l1_info_spec bs
+        ≡ Ok (record {
+            version = cond j InfoJovian (cond i InfoIsthmus InfoEcotone);
+            number = num;
+            time = ts;
+            sequence_number = seq;
+            base_fee = replicate 24 0 ++ big_endian 8 bf;
+            block_hash = hash;
+            batcher_hash = replicate 12 0 ++ batcher;
+            l1_fee_overhead = replicate 32 0;
+            l1_fee_scalar = replicate 28 0 ++ big_endian 4 bfs;
+            blob_base_fee = replicate 16 0 ++ big_endian 16 bbf;
+            base_fee_scalar = bfs;
+            blob_base_fee_scalar = bbfs;
+            operator_fee_scalar = cond (j || i) op_s 0;
+            operator_fee_constant = cond (j || i) op_c 0;
+            da_footprint_gas_scalar = cond j da 0;
+            empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+          }) =
+    λ j i hj hi.
+      elim j as (λ jj. jj ≡ jovian → parse_l1_info_spec bs ≡ Ok (record {
+            version = cond jj InfoJovian (cond i InfoIsthmus InfoEcotone);
+            number = num;
+            time = ts;
+            sequence_number = seq;
+            base_fee = replicate 24 0 ++ big_endian 8 bf;
+            block_hash = hash;
+            batcher_hash = replicate 12 0 ++ batcher;
+            l1_fee_overhead = replicate 32 0;
+            l1_fee_scalar = replicate 28 0 ++ big_endian 4 bfs;
+            blob_base_fee = replicate 16 0 ++ big_endian 16 bbf;
+            base_fee_scalar = bfs;
+            blob_base_fee_scalar = bbfs;
+            operator_fee_scalar = cond (jj || i) op_s 0;
+            operator_fee_constant = cond (jj || i) op_c 0;
+            da_footprint_gas_scalar = cond jj da 0;
+            empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+          })) [
+        true ↦ λ hjt.
+          let lbs : length bs ≡ 178 = grind only (hjt, length-append, lcore, lops4, lopc8, lda2) in
+          let t_ops : take 4 (drop 164 bs) ≡ ops4 =
+            let eq : bs ≡ core ++ ops4 ++ (opc8 ++ da2) = grind only (hjt, append_assoc) in
+            ap (λ l. take 4 (drop 164 l)) eq ∙ take_drop_mid core ops4 (opc8 ++ da2) 164 4 lcore lops4 in
+          let t_opc : take 8 (drop 168 bs) ≡ opc8 =
+            let eq : bs ≡ (core ++ ops4) ++ opc8 ++ da2 = grind only (hjt, append_assoc) in
+            ap (λ l. take 8 (drop 168 l)) eq ∙ take_drop_mid (core ++ ops4) opc8 da2 168 8 (grind only (length-append, lcore, lops4)) lopc8 in
+          let t_da : take 2 (drop 176 bs) ≡ da2 =
+            let eq : bs ≡ (core ++ ops4 ++ opc8) ++ da2 ++ [] = grind only (hjt, append_assoc, append-nil) in
+            ap (λ l. take 2 (drop 176 l)) eq ∙ take_drop_mid (core ++ ops4 ++ opc8) da2 [] 176 2 (grind only (length-append, lcore, lops4, lopc8)) lda2 in
+          grind only (hjt, lbs, t_sel, t_bfs, t_bbfs, t_seq, t_ts, t_num, t_bf, t_bbf, t_hash, t_bat, t_ops, t_opc, t_da,
+            bn_bfs, bn_bbfs, bn_seq, bn_ts, bn_num, bn_ops, bn_opc, bn_da)
+      | false ↦ λ hjf.
+          elim i as (λ ii. ii ≡ isthmus → parse_l1_info_spec bs ≡ Ok (record {
+            version = cond false InfoJovian (cond ii InfoIsthmus InfoEcotone);
+            number = num;
+            time = ts;
+            sequence_number = seq;
+            base_fee = replicate 24 0 ++ big_endian 8 bf;
+            block_hash = hash;
+            batcher_hash = replicate 12 0 ++ batcher;
+            l1_fee_overhead = replicate 32 0;
+            l1_fee_scalar = replicate 28 0 ++ big_endian 4 bfs;
+            blob_base_fee = replicate 16 0 ++ big_endian 16 bbf;
+            base_fee_scalar = bfs;
+            blob_base_fee_scalar = bbfs;
+            operator_fee_scalar = cond (false || ii) op_s 0;
+            operator_fee_constant = cond (false || ii) op_c 0;
+            da_footprint_gas_scalar = cond false da 0;
+            empty_ecotone_scalars = eqb bfs 0 && eqb bbfs 0;
+          })) [
+            true ↦ λ hit.
+              let lbs : length bs ≡ 176 = grind only (hjf, hit, length-append, lcore, lops4, lopc8) in
+              let t_ops : take 4 (drop 164 bs) ≡ ops4 =
+                let eq : bs ≡ core ++ ops4 ++ opc8 = grind only (hjf, hit, append_assoc, append-nil) in
+                ap (λ l. take 4 (drop 164 l)) eq ∙ take_drop_mid core ops4 opc8 164 4 lcore lops4 in
+              let t_opc : take 8 (drop 168 bs) ≡ opc8 =
+                let eq : bs ≡ (core ++ ops4) ++ opc8 ++ [] = grind only (hjf, hit, append_assoc, append-nil) in
+                ap (λ l. take 8 (drop 168 l)) eq ∙ take_drop_mid (core ++ ops4) opc8 [] 168 8 (grind only (length-append, lcore, lops4)) lopc8 in
+              grind only (hjf, hit, lbs, t_sel, t_bfs, t_bbfs, t_seq, t_ts, t_num, t_bf, t_bbf, t_hash, t_bat, t_ops, t_opc,
+                bn_bfs, bn_bbfs, bn_seq, bn_ts, bn_num, bn_ops, bn_opc)
+          | false ↦ λ hif.
+              let lbs : length bs ≡ 164 = grind only (hjf, hif, length-append, lcore) in
+              grind only (hjf, hif, lbs, t_sel, t_bfs, t_bbfs, t_seq, t_ts, t_num, t_bf, t_bbf, t_hash, t_bat,
+                bn_bfs, bn_bbfs, bn_seq, bn_ts, bn_num)
+          ] hi
+      ] hj in
+  finish jovian isthmus refl refl

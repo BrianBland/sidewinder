@@ -1,0 +1,354 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use
+    decode_holocene_spec, decode_jovian_spec, fork_is_active, unwrap_or_zero
+from Rattle.chainspec.types use
+    Holocene, Isthmus, Jovian,
+    config-ChainConfig as ChainConfig
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.derive.specs.Deposits use nat_list_eq_dep, word_as_u64_spec
+from Rattle.derive.types use
+    Batcher, DaFootprintGasScalar, Eip1559, GasConfig, GasLimit, InvalidDataLen, InvalidDataLength,
+    InvalidDataPointer, InvalidExtraData, InvalidL1Info, InvalidTopicLen, InvalidUpdateType,
+    LengthDecoding, MinBaseFee, OperatorFee, PointerDecoding, UnsafeBlockSigner, UnsupportedVersion,
+    ValueDecoding,
+    sysconfig-ConfigUpdateLog as ConfigUpdateLog,
+    sysconfig-SystemConfig as SystemConfig,
+    sysconfig-SystemConfigFromBlockError as SystemConfigFromBlockError,
+    sysconfig-SystemConfigUpdateError as SystemConfigUpdateError,
+    sysconfig-SystemConfigUpdateKind as SystemConfigUpdateKind
+from Rattle.keccak.specs use keccak
+from Rattle.l1fee.specs use parse_l1_info_spec
+from Rattle.l1fee.types use
+    Bedrock as InfoBedrock,
+    Jovian as InfoJovian
+from Rattle.types.types use
+    receipt-Log as ReceiptLog,
+    receipt-Receipt as Receipt
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+
+-- "ConfigUpdate(uint256,uint8,bytes)"
+abbrev pub CONFIG_UPDATE_EVENT_SIG : List ℕ
+CONFIG_UPDATE_EVENT_SIG = [ 67, 111, 110, 102, 105, 103, 85, 112, 100, 97, 116, 101, 40, 117, 105, 110, 116, 50, 53, 54, 44, 117, 105, 110, 116, 56, 44, 98, 121, 116, 101, 115, 41 ]
+
+abbrev pub config_update_topic_spec : List ℕ
+config_update_topic_spec = keccak CONFIG_UPDATE_EVENT_SIG
+
+abbrev pub check_layout_spec : List ℕ → ℕ → ℕ → Result ⊤ SystemConfigUpdateError
+check_layout_spec bs total payload =
+  cond (not (eqb (length bs) total)) (Err InvalidDataLen)
+    (elim (word_as_u64_spec bs 0) [
+      None ↦ Err PointerDecoding
+    | Some ptr ↦
+        cond (not (eqb ptr 32)) (Err InvalidDataPointer)
+          (elim (word_as_u64_spec bs 32) [
+            None ↦ Err LengthDecoding
+          | Some len ↦
+              cond (not (eqb len payload)) (Err InvalidDataLength) (Ok tt)
+          ])
+    ])
+
+abbrev pub check_ecotone_scalar_spec : List ℕ → Bool
+check_ecotone_scalar_spec s =
+  let ver = get_or s 0 0 in
+  cond (eqb ver 0) (nat_list_eq_dep (take 27 (drop 1 s)) (replicate 27 0))
+    (cond (eqb ver 1) (nat_list_eq_dep (take 23 (drop 1 s)) (replicate 23 0))
+      false)
+
+abbrev pub encode_ecotone_scalar_spec : ℕ → ℕ → List ℕ
+encode_ecotone_scalar_spec blob_bfs bfs =
+  [ 1 ] ++ replicate 23 0 ++ big_endian 4 blob_bfs ++ big_endian 4 bfs
+
+abbrev pub sysconfig_genesis_spec : ChainConfig → SystemConfig
+sysconfig_genesis_spec cfg =
+  record {
+    batcher_address = cfg.genesis_batcher_address;
+    overhead = replicate 24 0 ++ big_endian 8 cfg.genesis_overhead;
+    scalar = replicate 24 0 ++ big_endian 8 cfg.genesis_scalar;
+    gas_limit = cfg.genesis_gas_limit;
+    eip1559_denominator = None;
+    eip1559_elasticity = None;
+    operator_fee_scalar = None;
+    operator_fee_constant = None;
+    min_base_fee = None;
+    da_footprint_gas_scalar = None;
+  }
+
+abbrev pub sysconfig_from_l2_block_spec :
+    ChainConfig → List ℕ → ℕ → ℕ → List ℕ → Result SystemConfig SystemConfigFromBlockError
+sysconfig_from_l2_block_spec cfg calldata ts gas_limit extra =
+  elim (parse_l1_info_spec calldata) [
+    Err _ ↦ Err InvalidL1Info
+  | Ok info ↦
+      let batcher = drop 12 info.batcher_hash in
+      let overhead : List ℕ = elim info.version [ InfoBedrock ↦ info.l1_fee_overhead | _ ↦ replicate 32 0 ] in
+      let scalar : List ℕ = elim info.version [ InfoBedrock ↦ info.l1_fee_scalar | _ ↦ encode_ecotone_scalar_spec info.blob_base_fee_scalar info.base_fee_scalar ] in
+      let op_scalar = cond (fork_is_active cfg Isthmus ts) (Some info.operator_fee_scalar) None in
+      let op_const = cond (fork_is_active cfg Isthmus ts) (Some info.operator_fee_constant) None in
+      let da_fp : Option ℕ = elim info.version [
+        InfoJovian ↦ Some (cond (eqb info.da_footprint_gas_scalar 0) 400 info.da_footprint_gas_scalar)
+      | _ ↦ None
+      ] in
+      cond (fork_is_active cfg Jovian ts)
+        (elim (decode_jovian_spec extra) [
+          Err _ ↦ Err InvalidExtraData
+        | Ok params ↦
+            Ok (record {
+              batcher_address = batcher;
+              overhead = overhead;
+              scalar = scalar;
+              gas_limit = gas_limit;
+              eip1559_denominator = Some params.denominator;
+              eip1559_elasticity = Some params.elasticity;
+              operator_fee_scalar = op_scalar;
+              operator_fee_constant = op_const;
+              min_base_fee = params.min_base_fee;
+              da_footprint_gas_scalar = da_fp;
+            })
+        ])
+        (cond (fork_is_active cfg Holocene ts)
+          (elim (decode_holocene_spec extra) [
+            Err _ ↦ Err InvalidExtraData
+          | Ok params ↦
+              Ok (record {
+                batcher_address = batcher;
+                overhead = overhead;
+                scalar = scalar;
+                gas_limit = gas_limit;
+                eip1559_denominator = Some params.denominator;
+                eip1559_elasticity = Some params.elasticity;
+                operator_fee_scalar = op_scalar;
+                operator_fee_constant = op_const;
+                min_base_fee = None;
+                da_footprint_gas_scalar = da_fp;
+              })
+          ])
+          (Ok (record {
+            batcher_address = batcher;
+            overhead = overhead;
+            scalar = scalar;
+            gas_limit = gas_limit;
+            eip1559_denominator = None;
+            eip1559_elasticity = None;
+            operator_fee_scalar = op_scalar;
+            operator_fee_constant = op_const;
+            min_base_fee = None;
+            da_footprint_gas_scalar = da_fp;
+          })))
+  ]
+
+abbrev pub sysconfig_eip1559_params_spec : SystemConfig → ChainConfig → ℕ → ℕ → Option (List ℕ)
+sysconfig_eip1559_params_spec sc cfg parent_ts next_ts =
+  cond (not (fork_is_active cfg Holocene next_ts)) None
+    (cond (not (fork_is_active cfg Holocene parent_ts)) (Some (replicate 8 0))
+      (Some (big_endian 4 (unwrap_or_zero sc.eip1559_denominator) ++ big_endian 4 (unwrap_or_zero sc.eip1559_elasticity))))
+
+abbrev pub with_batcher : SystemConfig → List ℕ → SystemConfig
+with_batcher sc b = record {
+  batcher_address = b;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_gas_config : SystemConfig → List ℕ → List ℕ → SystemConfig
+with_gas_config sc oh s = record {
+  batcher_address = sc.batcher_address;
+  overhead = oh;
+  scalar = s;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_gas_limit : SystemConfig → ℕ → SystemConfig
+with_gas_limit sc gl = record {
+  batcher_address = sc.batcher_address;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = gl;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_eip1559 : SystemConfig → ℕ → ℕ → SystemConfig
+with_eip1559 sc d e = record {
+  batcher_address = sc.batcher_address;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = Some d;
+  eip1559_elasticity = Some e;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_operator_fee : SystemConfig → ℕ → ℕ → SystemConfig
+with_operator_fee sc s c = record {
+  batcher_address = sc.batcher_address;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = Some s;
+  operator_fee_constant = Some c;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_min_base_fee : SystemConfig → ℕ → SystemConfig
+with_min_base_fee sc m = record {
+  batcher_address = sc.batcher_address;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = Some m;
+  da_footprint_gas_scalar = sc.da_footprint_gas_scalar;
+}
+
+abbrev pub with_da_footprint : SystemConfig → ℕ → SystemConfig
+with_da_footprint sc s = record {
+  batcher_address = sc.batcher_address;
+  overhead = sc.overhead;
+  scalar = sc.scalar;
+  gas_limit = sc.gas_limit;
+  eip1559_denominator = sc.eip1559_denominator;
+  eip1559_elasticity = sc.eip1559_elasticity;
+  operator_fee_scalar = sc.operator_fee_scalar;
+  operator_fee_constant = sc.operator_fee_constant;
+  min_base_fee = sc.min_base_fee;
+  da_footprint_gas_scalar = Some s;
+}
+
+abbrev pub apply_update_log_spec :
+    SystemConfig → List (List ℕ) → List ℕ → Bool → Result SystemConfigUpdateKind SystemConfigUpdateError × SystemConfig
+apply_update_log_spec sc topics bs ecotone_active =
+  cond (ltb (length topics) 3) (Err InvalidTopicLen, sc)
+    (cond (not (nat_list_eq_dep (take 32 (get_or topics 1 [])) (replicate 32 0))) (Err UnsupportedVersion, sc)
+      (let ty = of_big_endian (take 8 (drop 24 (get_or topics 2 []))) in
+       cond (eqb ty 0)
+         (elim (check_layout_spec bs 96 32) [
+           Err e ↦ (Err e, sc)
+         | Ok _ ↦
+             cond (not (nat_list_eq_dep (take 12 (drop 64 bs)) (replicate 12 0)))
+               (Err ValueDecoding, sc)
+               (Ok Batcher, with_batcher sc (take 20 (drop 76 bs)))
+         ])
+         (cond (eqb ty 1)
+           (elim (check_layout_spec bs 128 64) [
+             Err e ↦ (Err e, sc)
+           | Ok _ ↦
+               let oh = take 32 (drop 64 bs) in
+               let s = take 32 (drop 96 bs) in
+               cond (ecotone_active && not (check_ecotone_scalar_spec s))
+                 (Ok GasConfig, sc)
+                 (Ok GasConfig, with_gas_config sc (cond ecotone_active (replicate 32 0) oh) s)
+           ])
+           (cond (eqb ty 2)
+             (elim (check_layout_spec bs 96 32) [
+               Err e ↦ (Err e, sc)
+             | Ok _ ↦
+                 elim (word_as_u64_spec bs 64) [
+                   None ↦ (Err ValueDecoding, sc)
+                 | Some gl ↦ (Ok GasLimit, with_gas_limit sc gl)
+                 ]
+             ])
+             (cond (eqb ty 3)
+               (elim (check_layout_spec bs 96 32) [
+                 Err e ↦ (Err e, sc)
+               | Ok _ ↦
+                   cond (not (nat_list_eq_dep (take 12 (drop 64 bs)) (replicate 12 0)))
+                     (Err ValueDecoding, sc)
+                     (Ok UnsafeBlockSigner, sc)
+               ])
+               (cond (eqb ty 4)
+                 (elim (check_layout_spec bs 96 32) [
+                   Err e ↦ (Err e, sc)
+                 | Ok _ ↦
+                     elim (word_as_u64_spec bs 64) [
+                       None ↦ (Err ValueDecoding, sc)
+                     | Some p ↦ (Ok Eip1559, with_eip1559 sc (p / 2 ^ 32 % 2 ^ 32) (p % 2 ^ 32))
+                     ]
+                 ])
+                 (cond (eqb ty 5)
+                   (elim (check_layout_spec bs 96 32) [
+                     Err e ↦ (Err e, sc)
+                   | Ok _ ↦
+                       let s = of_big_endian (take 4 (drop 84 bs)) in
+                       let c = of_big_endian (take 8 (drop 88 bs)) in
+                       (Ok OperatorFee, with_operator_fee sc s c)
+                   ])
+                   (cond (eqb ty 6)
+                     (elim (check_layout_spec bs 96 32) [
+                       Err e ↦ (Err e, sc)
+                     | Ok _ ↦
+                         elim (word_as_u64_spec bs 64) [
+                           None ↦ (Err ValueDecoding, sc)
+                         | Some m ↦ (Ok MinBaseFee, with_min_base_fee sc m)
+                         ]
+                     ])
+                     (cond (eqb ty 7)
+                       (elim (check_layout_spec bs 96 32) [
+                         Err e ↦ (Err e, sc)
+                       | Ok _ ↦
+                           cond (not (nat_list_eq_dep (take 30 (drop 64 bs)) (replicate 30 0)))
+                             (Err ValueDecoding, sc)
+                             (let raw = of_big_endian (take 2 (drop 94 bs)) in
+                              (Ok DaFootprintGasScalar, with_da_footprint sc (cond (eqb raw 0) 400 raw)))
+                       ])
+                       (Err (InvalidUpdateType ty), sc))))))))))
+
+abbrev pub apply_update_logs_go :
+    SystemConfig → List ConfigUpdateLog → Bool → ℕ → ℕ → (ℕ × ℕ) × SystemConfig
+apply_update_logs_go sc [] _ app rej = ((app, rej), sc)
+apply_update_logs_go sc (l ∷ ls) eco app rej =
+  let step = apply_update_log_spec sc l.topics l.«data» eco in
+  elim step.0 [
+    Ok _ ↦ apply_update_logs_go step.1 ls eco (app + 1) rej
+  | Err _ ↦ apply_update_logs_go step.1 ls eco app (rej + 1)
+  ]
+
+abbrev pub apply_update_logs_spec :
+    SystemConfig → List ConfigUpdateLog → Bool → (ℕ × ℕ) × SystemConfig
+apply_update_logs_spec sc logs eco = apply_update_logs_go sc logs eco 0 0
+
+abbrev pub collect_logs_of_receipt : List ReceiptLog → List ℕ → List ConfigUpdateLog
+collect_logs_of_receipt [] _ = []
+collect_logs_of_receipt (l ∷ ls) addr =
+  let keep : Bool =
+    nat_list_eq_dep l.address addr
+    && not (eqb (length l.topics.now) 0)
+    && nat_list_eq_dep (get_or l.topics.now 0 []) config_update_topic_spec in
+  cond keep
+    (record { topics = l.topics.now; «data» = l.«data».now } ∷ collect_logs_of_receipt ls addr)
+    (collect_logs_of_receipt ls addr)
+
+abbrev pub collect_config_logs_spec : List Receipt → List ℕ → List ConfigUpdateLog
+collect_config_logs_spec [] _ = []
+collect_config_logs_spec (r ∷ rs) addr =
+  cond r.success
+    (collect_logs_of_receipt r.logs.now addr ++ collect_config_logs_spec rs addr)
+    (collect_config_logs_spec rs addr)
