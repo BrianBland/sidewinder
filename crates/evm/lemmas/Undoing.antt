@@ -1,10 +1,11 @@
+from Rattle.evm.specs use Undo
 from Rattle.evm.specs use
     Account, AllReach, Base, HasAccount, HasSlot, Reaches, World, account_at, or_else, rewind, stored, u32, undone,
     with_slot
 from Rattle.evm.specs.Lemmas.Alike use AccountAlike, Alike, SlotAlike, SlotsAlike, slot_look
 from Rattle.evm.specs.Lemmas.Grown use grown_at, grown_change, grown_length, grown_take
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.u256.types use U256

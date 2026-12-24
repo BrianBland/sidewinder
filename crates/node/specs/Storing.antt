@@ -1,0 +1,178 @@
+-- What the node's store holds in memory over the state that lies on the disk, and what a database made of the two says.
+from Rattle.evm.specs use
+    Base, Behind, Bytecode, StateDiff, Tidy, account_in, coded, empty_code_hash, has_address, info_after, is_some, or_else, same,
+    word_after, zero_word
+from Rattle.evm.types use journal-AccountDiff as AccountDiff, types-AccountInfo as AccountInfo
+from Rattle.node.types use state-Layered as Layered
+from Rattle.keyed.specs use Changes as ChangesBy, kept as kept_by
+pub from Rattle.keyed.specs use shown
+from Rattle.u256.types use U256
+from std.List use map
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, true, ◌&&◌, ◌∷◌, ◌≡◌
+
+-- What the disk says: of code, its bytes.
+pub record Below : Type 0 where
+  pub info : List ℕ → Option AccountInfo
+  pub word : List ℕ → List ℕ → U256
+  pub code : List ℕ → List ℕ
+
+abbrev pub Entries : Type 0 → Type 0
+Entries V = List (List ℕ × V)
+
+-- What is held in memory: accounts, words, accounts whose older words count as zero, codes, and two generations of the
+-- codes that are kept from block to block.
+pub record Held : Type 0 where
+  pub accounts : Entries (Option AccountInfo)
+  pub storage : Entries (Entries U256)
+  pub wiped : Entries Bool
+  pub codes : Entries Bytecode
+  pub young : Entries Bytecode
+  pub old : Entries Bytecode
+  pub empty : Bytecode
+
+abbrev pub kept : {V : Type 0} → List ℕ → Entries V → Option V
+kept = kept_by same
+
+abbrev pub Changes : {V : Type 0} → List ℕ → Option V → (old new : Entries V) → Type 0
+Changes = ChangesBy same
+
+abbrev pub opened : {V W : Type 0} → (V → W) → Entries V → Entries W
+opened entries = map (λ entry. (entry.0, entries entry.1))
+
+-- What the store holds, by what its maps say that they hold.
+abbrev pub held : {B M A W S V C : Type 0} → (A → Entries (Option AccountInfo)) → (W → Entries U256) → (S → Entries W)
+    → (V → Entries Bool) → (C → Entries Bytecode) → Layered B M A W S V C → Held
+held accounts words storage wiped codes it = record {
+  accounts = accounts it.accounts;
+  storage = opened words (storage it.storage);
+  wiped = wiped it.wiped;
+  codes = codes it.codes;
+  young = codes it.cache.young;
+  old = codes it.cache.old;
+  empty = it.empty;
+}
+
+abbrev pub kept_in : {V : Type 0} → List ℕ → Option (Entries V) → Option V
+kept_in _ None = None
+kept_in key (Some map) = kept key map
+
+abbrev pub or_zero : Bool → Option U256 → Option U256
+or_zero wiped None = cond wiped (Some zero_word) None
+or_zero _ (Some word) = Some word
+
+abbrev pub info_at : Held → List ℕ → Option (Option AccountInfo)
+info_at held address = kept address held.accounts
+
+abbrev pub word_at : Held → List ℕ → List ℕ → Option U256
+word_at held address key = or_zero (is_some (kept address held.wiped)) (kept_in key (kept address held.storage))
+
+abbrev pub code_at : Held → List ℕ → Option Bytecode
+code_at held hash = kept hash held.codes
+
+abbrev pub is_code : List ℕ → Option Bytecode → Bool
+is_code _ None = true
+is_code bytes (Some code) = same code.0 bytes && eqb code.1 (length bytes)
+
+abbrev pub agrees_at : (List ℕ → List ℕ) → (names all : Entries Bytecode) → Bool
+agrees_at _ [] _ = true
+agrees_at code (entry ∷ rest) all = is_code (code entry.0) (kept entry.0 all) && agrees_at code rest all
+
+-- Each code that is kept from earlier blocks is the one that the disk has under its hash.
+abbrev pub agrees : (List ℕ → List ℕ) → Entries Bytecode → Bool
+agrees code all = agrees_at code all all
+
+abbrev pub Agree : (List ℕ → List ℕ) → (young old : Entries Bytecode) → Type 0
+Agree code young old = (agrees code young ≡ true) × (agrees code old ≡ true)
+
+abbrev pub base_of : Below → Base
+base_of it = record {
+  info = it.info;
+  word = it.word;
+  code = λ hash. coded (it.code hash);
+}
+
+-- What the store answers from: what is held in memory, and else what the disk says. It cannot tell that an account has
+-- storage.
+abbrev pub seen : Below → Held → Behind
+seen it held = record {
+  now = record {
+    info = λ address. or_else (it.info address) (info_at held address);
+    word = λ address key. or_else (it.word address key) (word_at held address key);
+    code = λ hash. cond (same hash empty_code_hash) held.empty (or_else (coded (it.code hash)) (code_at held hash));
+  };
+  beneath = base_of it;
+  surveys = false;
+}
+
+-- It is known what the store says if it is known of the disk, if the maps are lawful, and if the codes from earlier blocks are the disk's.
+abbrev pub state_of : Bool → Option Below → Held → Option Behind
+state_of _ None _ = None
+state_of lawful (Some it) held = cond (lawful && (agrees it.code held.young && agrees it.code held.old)) (Some (seen it held)) None
+
+-- A new store says what the disk says, and that the empty code is empty.
+abbrev pub untouched : Below → Behind
+untouched it = record {
+  now = record {
+    info = it.info;
+    word = it.word;
+    code = λ hash. cond (same hash empty_code_hash) (coded []) (coded (it.code hash));
+  };
+  beneath = base_of it;
+  surveys = false;
+}
+
+-- What the memory holds after a call, and that the rest is as it was.
+pub record Relaid (old new : Held) (infos : List ℕ → Option (Option AccountInfo)) (words : List ℕ → List ℕ → Option U256)
+    (codes : List ℕ → Option Bytecode) : Type 0 where
+  pub infos_are : (address : List ℕ) → info_at new address ≡ infos address
+  pub words_are : (address key : List ℕ) → word_at new address key ≡ words address key
+  pub codes_are : (hash : List ℕ) → code_at new hash ≡ codes hash
+  pub young : new.young ≡ old.young
+  pub old_ones : new.old ≡ old.old
+  pub empty : new.empty ≡ old.empty
+
+-- The word that these leave under the key, the last of them counting.
+abbrev pub word_among : List ℕ → Option U256 → List (U256 × U256) → Option U256
+word_among _ before [] = before
+word_among key before (word ∷ rest) = word_among key (cond (same word.0.field-0 key) (Some word.1) before) rest
+
+abbrev pub code_among : List ℕ → Bytecode → List (List ℕ × Bytecode) → Bytecode
+code_among _ before [] = before
+code_among hash before (code ∷ rest) = code_among hash (cond (same code.0 hash) code.1 before) rest
+
+-- One after the other.
+abbrev pub run : {A B : Type 0} → (A → B → B) → B → List A → B
+run _ before [] = before
+run turn before (x ∷ rest) = run turn (turn x before) rest
+
+-- What stands under a hash, an address or a slot once these are written, by what stood there.
+abbrev pub codes_run : List ℕ → Option Bytecode → List (List ℕ × Bytecode) → Option Bytecode
+codes_run hash = run (λ code before. cond (same code.0 hash) (Some code.1) before)
+
+abbrev pub gone_run : {V : Type 0} → V → List ℕ → V → List (List ℕ) → V
+gone_run gone address = run (λ name before. cond (same name address) gone before)
+
+abbrev pub infos_run : List ℕ → Option (Option AccountInfo) → List AccountDiff → Option (Option AccountInfo)
+infos_run address = run (λ d before. cond (same d.address address) (Some (Some d.info)) before)
+
+abbrev pub words_run : List ℕ → List ℕ → Option U256 → List AccountDiff → Option U256
+words_run address key =
+    run (λ d before. cond (same d.address address) (word_among key (cond d.storage_wiped (Some zero_word) before) d.storage) before)
+
+abbrev pub code_after : StateDiff → List ℕ → Bytecode → Bytecode
+code_after diff hash before = cond (same hash empty_code_hash) before (code_among hash before diff.code)
+
+-- A difference that names each account once: either it went, or this is what it is now.
+pub record Settles (diff : StateDiff) : Type 0 where
+  pub tidy : Tidy diff
+  pub parted : (address : List ℕ) → has_address address diff.destroyed ≡ true → account_in address diff.accounts ≡ None
+
+abbrev pub settled_on : StateDiff → Behind → Behind
+settled_on diff it = record it {
+  now = record {
+    info = λ address. info_after diff address (it.now.info address);
+    word = λ address key. word_after diff address key (it.now.word address key);
+    code = λ hash. code_after diff hash (it.now.code hash);
+  };
+}

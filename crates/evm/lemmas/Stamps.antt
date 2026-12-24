@@ -1,3 +1,4 @@
+from Rattle.evm.specs use Undo
 from Rattle.evm.specs use
     Account, Begins, Op, World, adjust, cooled, create, destroy, emit, fresh_account, fresh_slot, load_account,
     load_code, load_slot, load_transient, next_tx, noted, on_account, revert, rewind, set_balance, set_code, set_nonce,
@@ -7,7 +8,7 @@ from Rattle.evm.specs.Lemmas.Grown use
     Every, every_adjust, every_append, every_at, every_drop, every_push, every_take, every_weaken
 from Rattle.evm.specs.Lemmas.Composites use opened, u32_small
 from Rattle.evm.specs.Lemmas.Undoing use rewind_tx
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from RattleGenerated.Prelude use

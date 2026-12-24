@@ -1,3 +1,4 @@
+from Rattle.evm.specs use Bytecode, Undo
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.evm.specs use
@@ -15,7 +16,7 @@ from Rattle.evm.specs.Lemmas.Grown use
 from Rattle.evm.specs.Lemmas.Composites use u32_small
 from Rattle.evm.specs.Lemmas.Undoing use zero_is_cold
 from Rattle.evm.types use
-    journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode,
+    journal-Fleeting as Fleeting, journal-Slot as Slot,
     types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient

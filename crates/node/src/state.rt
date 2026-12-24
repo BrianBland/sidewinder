@@ -1,0 +1,440 @@
+#![dialect(Rust)]
+
+use keyed::{same_hash, HashMap, Shelf};
+use std::rc::Rc;
+
+use evm::AccountDiff;
+use evm::AccountInfo;
+use evm::Address;
+use evm::Bytecode;
+use evm::Database;
+use evm::StateDiff;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use u256::U256;
+
+pub trait Backing {
+    ghost state: { Self → Option specs.Below } = { λ _. None };
+
+    fn account(&mut self, address: &Address) -> Option<AccountInfo>
+        ensures {
+            (it : specs.Below) → state self.old ≡ Some it → (result ≡ it.info address.now) × (state self.new ≡ Some it)
+        };
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256
+        ensures {
+            (it : specs.Below) → state self.old ≡ Some it
+              → (result ≡ it.word address.now slot.now.field-0) × (state self.new ≡ Some it)
+        };
+    fn code(&mut self, code_hash: &B256) -> Vec<u8>
+        ensures {
+            (it : specs.Below) → state self.old ≡ Some it → (result ≡ it.code code_hash.now) × (state self.new ≡ Some it)
+        };
+    fn block_hash(&mut self, number: u64) -> B256
+        ensures { (it : specs.Below) → state self.old ≡ Some it → state self.new ≡ Some it };
+}
+
+pub trait Shelves {
+    type Accounts: Shelf<Address, Option<AccountInfo>>;
+    type Words: Shelf<[u64; 4], U256>;
+    type Storage: Shelf<Address, Self::Words>;
+    type Wiped: Shelf<Address, bool>;
+    type Codes: Shelf<B256, Rc<Bytecode>>;
+}
+
+pub struct Hashed;
+
+impl Shelves for Hashed {
+    type Accounts = HashMap<Address, Option<AccountInfo>>;
+    type Words = HashMap<[u64; 4], U256>;
+    type Storage = HashMap<Address, HashMap<[u64; 4], U256>>;
+    type Wiped = HashMap<Address, bool>;
+    type Codes = HashMap<B256, Rc<Bytecode>>;
+}
+
+pub type CodeCache = Codes<Hashed>;
+
+pub struct Codes<M: Shelves> {
+    pub hits: u64,
+    pub misses: u64,
+    young: M::Codes,
+    old: M::Codes,
+    young_bytes: usize,
+    budget: usize,
+}
+
+impl CodeCache {
+    pub fn new(budget: usize) -> CodeCache {
+        Codes::holding(budget)
+    }
+}
+
+impl<M: Shelves> Codes<M> {
+    pub fn holding(budget: usize) -> Codes<M>
+        ensures { M-Codes-Shelf.lawful ≡ true → (M-Codes-Shelf.entries result.young ≡ []) × (M-Codes-Shelf.entries result.old ≡ []) }
+    {
+        Codes { young: M::Codes::bare(), old: M::Codes::bare(), young_bytes: 0, budget, hits: 0, misses: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.young.count() + self.old.count()
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>>
+        ensures {
+            (code : List ℕ → List ℕ) → M-Codes-Shelf.lawful ≡ true → specs.Agree code (M-Codes-Shelf.entries self.old.young) (M-Codes-Shelf.entries self.old.old)
+              → ((held : _) → result ≡ Some held → held ≡ specs.coded (code code_hash.now)) × specs.Agree code (M-Codes-Shelf.entries self.new.young) (M-Codes-Shelf.entries self.new.old)
+        }
+    {
+        match self.young.find(code_hash) {
+            Some(code) => {
+                self.hits += 1;
+                return Some(Rc::clone(code));
+            }
+            None => {}
+        }
+        match self.old.take_out(code_hash) {
+            Some(code) => {
+                self.hits += 1;
+                self.insert(code_hash, Rc::clone(&code));
+                Some(code)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    pub fn insert(&mut self, code_hash: &B256, code: Rc<Bytecode>)
+        ensures {
+            (told : List ℕ → List ℕ) → M-Codes-Shelf.lawful ≡ true → specs.Agree told (M-Codes-Shelf.entries self.old.young) (M-Codes-Shelf.entries self.old.old)
+              → code ≡ specs.coded (told code_hash.now) → specs.Agree told (M-Codes-Shelf.entries self.new.young) (M-Codes-Shelf.entries self.new.old)
+        }
+    {
+        if self.budget == 0 {
+            return;
+        }
+        self.young_bytes += code.padded().len() * 2;
+        self.young.put(*code_hash, code);
+        if self.young_bytes > self.budget / 2 {
+            self.old = std::mem::replace(&mut self.young, M::Codes::bare());
+            self.young_bytes = 0;
+        }
+    }
+}
+
+#[inline]
+fn fill<W: Shelf<[u64; 4], U256>>(slots: &mut W, storage: &[(U256, U256)])
+    ensures {
+        W-Shelf.lawful ≡ true
+          → (key : List ℕ) → specs.kept key (W-Shelf.entries slots.new) ≡ specs.word_among key (specs.kept key (W-Shelf.entries slots.old)) storage.now
+    }
+{
+    let mut at = 0usize;
+    while at < storage.len() {
+        let (slot, value) = storage[at];
+        slots.put(slot.0, value);
+        at += 1;
+    }
+}
+
+pub type Overlay<B> = Layered<B, Hashed>;
+
+pub struct Layered<B, M: Shelves> {
+    pub backing_account_reads: u64,
+    pub backing_storage_reads: u64,
+    pub backing_code_reads: u64,
+    backing: B,
+    accounts: M::Accounts,
+    storage: M::Storage,
+    wiped: M::Wiped,
+    codes: M::Codes,
+    cache: Codes<M>,
+    hashes: HashMap<u64, B256>,
+    empty: Rc<Bytecode>,
+}
+
+impl<B: Backing> Overlay<B> {
+    pub fn new(backing: B) -> Overlay<B> {
+        Overlay::with_cache(backing, CodeCache::new(0))
+    }
+
+    pub fn with_cache(backing: B, cache: CodeCache) -> Overlay<B> {
+        Layered::holding(backing, cache)
+    }
+}
+
+impl<B: Backing, M: Shelves> Layered<B, M> {
+    pub fn holding(backing: B, cache: Codes<M>) -> Layered<B, M>
+        ensures {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            (it : specs.Below) → lawful ≡ true → B-Backing.state backing ≡ Some it → specs.Agree it.code (M-Codes-Shelf.entries cache.young) (M-Codes-Shelf.entries cache.old)
+              → specs.state_of lawful (B-Backing.state result.backing) (held result) ≡ Some (specs.untouched it)
+        }
+    {
+        Layered {
+            backing,
+            accounts: M::Accounts::bare(),
+            storage: M::Storage::bare(),
+            wiped: M::Wiped::bare(),
+            codes: M::Codes::bare(),
+            cache,
+            hashes: HashMap::default(),
+            empty: Rc::new(Bytecode::empty()),
+            backing_account_reads: 0,
+            backing_storage_reads: 0,
+            backing_code_reads: 0,
+        }
+    }
+
+    pub fn rebind<C>(self, backing: C) -> (Layered<C, M>, B)
+        ensures handed { (result.0.backing ≡ backing) × (result.1 ≡ self.backing) }
+        ensures kept {
+            (result.0.accounts ≡ self.accounts) × (result.0.storage ≡ self.storage) × (result.0.wiped ≡ self.wiped)
+              × (result.0.codes ≡ self.codes) × (result.0.cache ≡ self.cache) × (result.0.empty ≡ self.empty)
+        }
+    {
+        let Layered { backing: old, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads } = self;
+        (Layered { backing, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads }, old)
+    }
+
+    pub fn take_cache(&mut self) -> Codes<M>
+        ensures {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            (it : _) → specs.state_of lawful (B-Backing.state self.old.backing) (held self.old) ≡ Some it → specs.state_of lawful (B-Backing.state self.new.backing) (held self.new) ≡ Some it
+        }
+    {
+        std::mem::replace(&mut self.cache, Codes::holding(0))
+    }
+
+    pub fn backing(&self) -> &B {
+        &self.backing
+    }
+
+    pub fn backing_mut(&mut self) -> &mut B {
+        &mut self.backing
+    }
+
+    pub fn set_block_hash(&mut self, number: u64, hash: &B256)
+        ensures {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            (held self.new ≡ held self.old) × (self.new.backing ≡ self.old.backing)
+        }
+    {
+        self.hashes.insert(number, *hash);
+    }
+
+    pub fn tracked_accounts(&self) -> usize {
+        self.accounts.count()
+    }
+
+    fn wipe(&mut self, address: &Address)
+        ensures backing { self.new.backing ≡ self.old.backing }
+        ensures held {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            lawful ≡ true
+              → specs.Relaid (held self.old) (held self.new) (specs.info_at (held self.old))
+                  (λ other key. cond (specs.same address.now other) (Some specs.zero_word) (specs.word_at (held self.old) other key))
+                  (specs.code_at (held self.old))
+        }
+    {
+        self.storage.take_out(address);
+        self.wiped.put(*address, true);
+    }
+
+    #[inline]
+    fn drop_account(&mut self, address: &Address)
+        ensures backing { self.new.backing ≡ self.old.backing }
+        ensures held {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            lawful ≡ true
+              → specs.Relaid (held self.old) (held self.new) (λ other. cond (specs.same address.now other) (Some None) (specs.info_at (held self.old) other))
+                  (λ other key. cond (specs.same address.now other) (Some specs.zero_word) (specs.word_at (held self.old) other key))
+                  (specs.code_at (held self.old))
+        }
+    {
+        self.wipe(address);
+        self.accounts.put(*address, None);
+    }
+
+    #[inline]
+    fn write_words(&mut self, address: &Address, storage: &[(U256, U256)])
+        ensures backing { self.new.backing ≡ self.old.backing }
+        ensures held {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            lawful ≡ true
+              → specs.Relaid (held self.old) (held self.new) (specs.info_at (held self.old))
+                  (λ other key. cond (specs.same address.now other) (specs.word_among key (specs.word_at (held self.old) other key) storage.now)
+                    (specs.word_at (held self.old) other key))
+                  (specs.code_at (held self.old))
+        }
+    {
+        if !self.storage.has(address) {
+            self.storage.put(*address, M::Words::bare());
+        }
+        match self.storage.find_mut(address) {
+            Some(slots) => {
+                fill(slots, storage);
+            }
+            None => {}
+        }
+    }
+
+    #[inline]
+    fn write_account(&mut self, account: &AccountDiff)
+        ensures backing { self.new.backing ≡ self.old.backing }
+        ensures held {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            lawful ≡ true
+              → specs.Relaid (held self.old) (held self.new) (λ other. cond (specs.same account.now.address other) (Some (Some account.now.info)) (specs.info_at (held self.old) other))
+                  (λ other key. cond (specs.same account.now.address other)
+                    (specs.word_among key (cond account.now.storage_wiped (Some specs.zero_word) (specs.word_at (held self.old) other key)) account.now.storage)
+                    (specs.word_at (held self.old) other key))
+                  (specs.code_at (held self.old))
+        }
+    {
+        if account.storage_wiped {
+            self.wipe(&account.address);
+        }
+        self.accounts.put(account.address, Some(account.info));
+        if account.storage.len() > 0 {
+            self.write_words(&account.address, account.storage.as_slice());
+        }
+    }
+
+    pub fn apply(&mut self, diff: &StateDiff)
+        ensures {
+            let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+            let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+            (it : specs.Behind) → specs.state_of lawful (B-Backing.state self.old.backing) (held self.old) ≡ Some it → specs.Settles diff.now
+              → specs.state_of lawful (B-Backing.state self.new.backing) (held self.new) ≡ Some (specs.settled_on diff.now it)
+        }
+    {
+        let mut index = 0usize;
+        while index < diff.code.len() {
+            let (hash, code) = &diff.code[index];
+            self.codes.put(*hash, Rc::clone(code));
+            index += 1;
+        }
+        index = 0;
+        while index < diff.destroyed.len() {
+            self.drop_account(&diff.destroyed[index]);
+            index += 1;
+        }
+        index = 0;
+        while index < diff.accounts.len() {
+            self.write_account(&diff.accounts[index]);
+            index += 1;
+        }
+    }
+}
+
+impl<B: Backing, M: Shelves> Database for Layered<B, M> {
+    ghost state = {
+        let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
+        let lawful = M-Accounts-Shelf.lawful && M-Words-Shelf.lawful && M-Storage-Shelf.lawful && M-Wiped-Shelf.lawful && M-Codes-Shelf.lawful in
+        λ it. specs.state_of lawful (B-Backing.state it.backing) (held it)
+    };
+
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        match self.accounts.find(address) {
+            Some(found) => return *found,
+            None => {}
+        }
+        self.backing_account_reads += 1;
+        let loaded = self.backing.account(address);
+        self.accounts.put(*address, loaded);
+        loaded
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        if same_hash(code_hash, &KECCAK_EMPTY) {
+            return Rc::clone(&self.empty);
+        }
+        match self.codes.find(code_hash) {
+            Some(code) => return Rc::clone(code),
+            None => {}
+        }
+        match self.cache.get(code_hash) {
+            Some(code) => {
+                self.codes.put(*code_hash, Rc::clone(&code));
+                return code;
+            }
+            None => {}
+        }
+        self.backing_code_reads += 1;
+        let bytes = self.backing.code(code_hash);
+        let code = Rc::new(Bytecode::new(bytes.as_slice()));
+        self.codes.put(*code_hash, Rc::clone(&code));
+        self.cache.insert(code_hash, Rc::clone(&code));
+        code
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        match self.storage.find(address) {
+            Some(slots) => match slots.find(&slot.0) {
+                Some(value) => return *value,
+                None => {}
+            },
+            None => {}
+        }
+        if self.wiped.has(address) {
+            return U256::ZERO;
+        }
+        self.backing_storage_reads += 1;
+        let value = self.backing.storage(address, slot);
+        if !self.storage.has(address) {
+            self.storage.put(*address, M::Words::bare());
+        }
+        match self.storage.find_mut(address) {
+            Some(slots) => {
+                slots.put(slot.0, value);
+            }
+            None => {}
+        }
+        value
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        match self.hashes.get(&number) {
+            Some(hash) => return *hash,
+            None => {}
+        }
+        let hash = self.backing.block_hash(number);
+        self.hashes.insert(number, hash);
+        hash
+    }
+
+    fn has_storage(&mut self, _address: &Address) -> bool {
+        false
+    }
+
+    fn basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+        self.accounts.find(address).copied().unwrap_or(base)
+    }
+
+    fn storage_since(&mut self, address: &Address, slot: &U256, base: U256) -> U256 {
+        match self.storage.find(address) {
+            Some(slots) => match slots.find(&slot.0) {
+                Some(value) => return *value,
+                None => {}
+            },
+            None => {}
+        }
+        if self.wiped.has(address) { U256::ZERO } else { base }
+    }
+}

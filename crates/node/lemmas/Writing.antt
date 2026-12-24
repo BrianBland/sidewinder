@@ -1,0 +1,381 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Apart, Behind, Bytecode, StateDiff, account_in, changed_names, coded, empty_code_hash, find_by, has_address, info_in, is_some, is_word,
+    looked_up, or_else, same, value_of, word_in, word_names, zero_word
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self, take_next
+from Rattle.evm.types use journal-AccountDiff as AccountDiff, types-AccountInfo as AccountInfo
+from Rattle.node.specs.Lemmas.Holding use
+    Known, among_next, five, inner, inner_is, known_again, placed, turned, zero_among, zero_cond
+from Rattle.node.specs.Storing use
+    Below, Changes, Entries, Held, Relaid, Settles, agrees, code_among, code_at, codes_run, gone_run, info_at, infos_run, kept, or_zero, run, seen,
+    settled_on, state_of, word_among, word_at, words_run
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, false, length, refl, take, true, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One after the other
+
+run_next : {A B : Type 0} (turn : A → B → B) (before : B) (all : List A) (x : A)
+    → run turn before (all ++ [ x ]) ≡ turn x (run turn before all)
+run_next _ _ [] _ = refl
+run_next turn before (y ∷ rest) x = run_next turn (turn y before) rest x
+
+pub run_step : {A B : Type 0} (turn : A → B → B) (before : B) (i : ℕ) (all : List A) (x : A) (value : B) (next : ℕ)
+    → next ≡ i + 1 → get_elem? all i ≡ Some x → value ≡ run turn before (take i all)
+    → turn x value ≡ run turn before (take next all)
+run_step turn before i all x value next further at is =
+    ap (turn x) is ∙ sym (run_next turn before (take i all) x) ∙ ap (run turn before) (sym (take_next i all x at))
+      ∙ ap (λ n. run turn before (take n all)) (up next further)
+  where
+    up : (n : ℕ) → n ≡ i + 1 → suc i ≡ n
+    up n e = omega only e
+
+pub all_taken : {A : Type 0} (n : ℕ) (xs : List A) → length xs ≤ n → take n xs ≡ xs
+all_taken zero [] _ = refl
+all_taken (suc _) [] _ = refl
+all_taken zero (_ ∷ _) short = absurd (omega only short)
+all_taken (suc n) (x ∷ xs) short = ap (λ rest. x ∷ rest) (all_taken n xs (omega only short))
+
+pub among_step : (key : List ℕ) (before : Option U256) (i : ℕ) (all : List (U256 × U256)) (word : U256 × U256) (value : Option U256)
+    (next : ℕ) → next ≡ i + 1 → get_elem? all i ≡ Some word → value ≡ word_among key before (take i all)
+    → cond (same word.0.field-0 key) (Some word.1) value ≡ word_among key before (take next all)
+among_step key before i all word value next further at is =
+    ap (cond (same word.0.field-0 key) (Some word.1)) is ∙ sym (among_next key before (take i all) word)
+      ∙ ap (word_among key before) (sym (take_next i all word at)) ∙ ap (λ n. word_among key before (take n all)) (up next further)
+  where
+    up : (n : ℕ) → n ≡ i + 1 → suc i ≡ n
+    up n e = omega only e
+
+-- ---- One change after another
+
+pub relaid_same : (old : Held) → Relaid old old (info_at old) (word_at old) (code_at old)
+relaid_same old = record {
+  infos_are = λ _. refl;
+  words_are = λ _ _. refl;
+  codes_are = λ _. refl;
+  young = refl;
+  old_ones = refl;
+  empty = refl;
+}
+
+pub relaid_on : {old mid new : Held} {infos infos_2 infos_3 : List ℕ → Option (Option AccountInfo)}
+    {words words_2 words_3 : List ℕ → List ℕ → Option U256} {codes codes_2 codes_3 : List ℕ → Option Bytecode}
+    → Relaid old mid infos words codes → Relaid mid new infos_2 words_2 codes_2
+    → ((address : List ℕ) → infos_2 address ≡ infos_3 address)
+    → ((address key : List ℕ) → words_2 address key ≡ words_3 address key)
+    → ((hash : List ℕ) → codes_2 hash ≡ codes_3 hash)
+    → Relaid old new infos_3 words_3 codes_3
+relaid_on first second infos words codes = record {
+  infos_are = λ address. second.infos_are address ∙ infos address;
+  words_are = λ address key. second.words_are address key ∙ words address key;
+  codes_are = λ hash. second.codes_are hash ∙ codes hash;
+  young = second.young ∙ first.young;
+  old_ones = second.old_ones ∙ first.old_ones;
+  empty = second.empty ∙ first.empty;
+}
+
+-- ---- Words
+
+pub written : {W : Type 0} (words : W → Entries U256) (address : List ℕ) (start mid new : Entries W) (wiped : Entries Bool)
+    (all : List (U256 × U256)) (before after : W)
+    → ((other key : List ℕ) → inner words mid other key ≡ inner words start other key)
+    → kept address mid ≡ Some before → Changes address (Some after) mid new
+    → ((key : List ℕ) → kept key (words after) ≡ word_among key (kept key (words before)) all)
+    → (other key : List ℕ)
+    → or_zero (is_some (kept other wiped)) (inner words new other key)
+        ≡ cond (same address other) (word_among key (or_zero (is_some (kept other wiped)) (inner words start other key)) all)
+            (or_zero (is_some (kept other wiped)) (inner words start other key))
+written words address start mid new wiped all before after same_words there changes fill other key =
+    ap (or_zero (is_some (kept other wiped))) (turned words address before after mid new (λ k was. word_among k was all) there changes fill other key
+        ∙ ap (λ was. cond (same address other) (word_among key was all) was) (same_words other key))
+      ∙ zero_cond (is_some (kept other wiped)) (same address other) (word_among key (inner words start other key) all) (inner words start other key)
+      ∙ ap (λ it. cond (same address other) it (or_zero (is_some (kept other wiped)) (inner words start other key)))
+          (zero_among (is_some (kept other wiped)) key (inner words start other key) all)
+
+-- The place for an account's words is there, be it an empty one that was just put.
+pub record Room {W : Type 0} (words : W → Entries U256) (address : List ℕ) (start mid : Entries W) : Type 0 where
+  pub same_words : (other key : List ℕ) → inner words mid other key ≡ inner words start other key
+  pub there : is_some (kept address mid) ≡ true
+
+pub room_put : {W : Type 0} (words : W → Entries U256) (address : List ℕ) (bare : W) (start mid : Entries W)
+    → words bare ≡ [] → is_some (kept address start) ≡ false → Changes address (Some bare) start mid → Room words address start mid
+room_put words address bare start mid empty none changes = record {
+  same_words = placed words address bare start mid empty (go (kept address start) refl) changes;
+  there = ap is_some (changes address ∙ ap (λ hit. cond hit (Some bare) (kept address start)) (same_self address));
+}
+  where
+    go : (o : Option _) → kept address start ≡ o → kept address start ≡ None
+    go None e = e
+    go (Some _) e = absurd (grind only (none, e))
+
+pub room_none : {A B : Type 0} {o : Option A} → is_some o ≡ true → o ≡ None → B
+room_none there none = absurd (grind only (there, none))
+
+-- What was read is held from now on, which changes nothing that the store says.
+pub words_filled : (under : List ℕ → List ℕ → U256) (address slot : List ℕ) (value : U256) (old new : List ℕ → List ℕ → Option U256)
+    → ((other key : List ℕ) → new other key ≡ cond (same address other) (cond (same slot key) (Some value) (old other key)) (old other key))
+    → old address slot ≡ None → value ≡ under address slot
+    → (other key : List ℕ) → or_else (under other key) (new other key) ≡ or_else (under other key) (old other key)
+words_filled under address slot value old new changes none right other key =
+    ap (or_else (under other key)) (changes other key) ∙ go (same address other) (same slot key) refl refl
+  where
+    go : (one two : Bool) → same address other ≡ one → same slot key ≡ two
+        → or_else (under other key) (cond one (cond two (Some value) (old other key)) (old other key))
+            ≡ or_else (under other key) (old other key)
+    go true true at at_2 =
+        let is = same_lists address other at in
+        let is_2 = same_lists slot key at_2 in
+        right ∙ (λ i. under (is i) (is_2 i)) ∙ sym (ap (or_else (under other key)) (sym (λ i. old (is i) (is_2 i)) ∙ none))
+    go true false _ _ = refl
+    go false _ _ _ = refl
+
+-- ---- One account
+
+abbrev pub words_turned : AccountDiff → List ℕ → Option U256 → Option U256
+words_turned d key before = word_among key (cond d.storage_wiped (Some zero_word) before) d.storage
+
+pub relaid_account : {old mid put new : Held} (d : AccountDiff)
+    → Relaid old mid (info_at old)
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at old other key)) (word_at old other key)) (code_at old)
+    → ((other : List ℕ) → info_at put other ≡ cond (same d.address other) (Some (Some d.info)) (info_at mid other))
+    → ((other key : List ℕ) → word_at put other key ≡ word_at mid other key)
+    → ((hash : List ℕ) → code_at put hash ≡ code_at mid hash)
+    → put.young ≡ mid.young → put.old ≡ mid.old → put.empty ≡ mid.empty
+    → Relaid put new (info_at put)
+        (λ other key. cond (same d.address other) (word_among key (word_at put other key) d.storage) (word_at put other key)) (code_at put)
+    → Relaid old new (λ other. cond (same d.address other) (Some (Some d.info)) (info_at old other))
+        (λ other key. cond (same d.address other) (words_turned d key (word_at old other key)) (word_at old other key)) (code_at old)
+relaid_account {old} d first infos words codes young older empty second = record {
+  infos_are = λ other. second.infos_are other ∙ infos other ∙ ap (cond (same d.address other) (Some (Some d.info))) (first.infos_are other);
+  words_are = λ other key.
+    second.words_are other key
+      ∙ ap (λ was. cond (same d.address other) (word_among key was d.storage) was) (words other key ∙ first.words_are other key)
+      ∙ twice (same d.address other) key (word_at old other key);
+  codes_are = λ hash. second.codes_are hash ∙ codes hash ∙ first.codes_are hash;
+  young = second.young ∙ young ∙ first.young;
+  old_ones = second.old_ones ∙ older ∙ first.old_ones;
+  empty = second.empty ∙ empty ∙ first.empty;
+}
+  where
+    twice : (hit : Bool) (key : List ℕ) (was : Option U256)
+        → cond hit (word_among key (cond hit (cond d.storage_wiped (Some zero_word) was) was) d.storage)
+              (cond hit (cond d.storage_wiped (Some zero_word) was) was)
+            ≡ cond hit (words_turned d key was) was
+    twice true _ _ = refl
+    twice false _ _ = refl
+
+pub cond_same : {A : Type 0} (hit : Bool) (x : A) → x ≡ cond hit x x
+cond_same true _ = refl
+cond_same false _ = refl
+
+pub not_wiped : (old : Held) (d : AccountDiff) → d.storage_wiped ≡ false
+    → Relaid old old (info_at old)
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at old other key)) (word_at old other key)) (code_at old)
+not_wiped old d dry =
+    relaid_on (relaid_same old) (relaid_same old) (λ _. refl)
+      (λ other key. cond_same (same d.address other) (word_at old other key)
+        ∙ ap (λ wiped. cond (same d.address other) (cond wiped (Some zero_word) (word_at old other key)) (word_at old other key)) (sym dry))
+      (λ _. refl)
+
+pub is_wiped : {old new : Held} (d : AccountDiff) → d.storage_wiped ≡ true
+    → Relaid old new (info_at old) (λ other key. cond (same d.address other) (Some zero_word) (word_at old other key)) (code_at old)
+    → Relaid old new (info_at old)
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at old other key)) (word_at old other key)) (code_at old)
+is_wiped {old} d wiped first =
+    relaid_on (relaid_same old) first (λ _. refl)
+      (λ other key.
+        ap (λ hit. cond (same d.address other) (cond hit (Some zero_word) (word_at old other key)) (word_at old other key)) (sym wiped))
+      (λ _. refl)
+
+pub no_words : (old : Held) (d : AccountDiff) → length d.storage ≤ 0
+    → Relaid old old (info_at old)
+        (λ other key. cond (same d.address other) (word_among key (word_at old other key) d.storage) (word_at old other key)) (code_at old)
+no_words old d short =
+    relaid_on (relaid_same old) (relaid_same old) (λ _. refl)
+      (λ other key. cond_same (same d.address other) (word_at old other key)
+        ∙ ap (λ all. cond (same d.address other) (word_among key (word_at old other key) all) (word_at old other key)) (sym (none d.storage short)))
+      (λ _. refl)
+  where
+    none : {A : Type 0} (xs : List A) → length xs ≤ 0 → xs ≡ []
+    none [] _ = refl
+    none (_ ∷ _) long = absurd (omega only long)
+
+-- ---- A whole difference
+
+gone_is : {V : Type 0} (gone : V) (address : List ℕ) (before : V) (names : List (List ℕ))
+    → gone_run gone address before names ≡ cond (has_address address names) gone before
+gone_is _ _ _ [] = refl
+gone_is gone address before (name ∷ rest) =
+    gone_is gone address (cond (same name address) gone before) rest ∙ go (same name address)
+  where
+    go : (hit : Bool)
+        → cond (has_address address rest) gone (cond hit gone before)
+            ≡ cond (is_some (cond hit (Some name) (find_by (λ x. same x address) rest))) gone before
+    go true = sym (cond_same (has_address address rest) gone)
+    go false = refl
+
+mod _ {A : Type 0} (name : A → List ℕ) (key : List ℕ) where
+  absent : (xs : List A) → ((j : ℕ) → get_elem? (map name xs) j ≡ Some key → ⊥) → find_by (λ x. same (name x) key) xs ≡ None
+  absent [] _ = refl
+  absent (x ∷ rest) never = go (same (name x) key) refl (absent rest (λ j. never (suc j)))
+    where
+      go : (hit : Bool) → same (name x) key ≡ hit → find_by (λ y. same (name y) key) rest ≡ None
+          → cond hit (Some x) (find_by (λ y. same (name y) key) rest) ≡ None
+      go true at _ = absurd (never 0 (ap Some (same_lists (name x) key at)))
+      go false _ further = further
+
+  once : (x : A) (rest : List A) → Apart (map name (x ∷ rest)) → same (name x) key ≡ true → find_by (λ y. same (name y) key) rest ≡ None
+  once x rest apart at =
+      absent rest (λ j found. far j (apart 0 (suc j) key (ap Some (same_lists (name x) key at)) found))
+    where
+      far : (j : ℕ) → 0 ≡ suc j → ⊥
+      far _ e = grind only e
+
+apart_rest : {A : Type 0} (x : A) (rest : List A) → Apart (x ∷ rest) → Apart rest
+apart_rest _ _ apart i j k one other = down (apart (suc i) (suc j) k one other)
+  where
+    down : suc i ≡ suc j → i ≡ j
+    down e = omega only e
+
+words_is : (under : U256) (key : List ℕ) (before : Option U256) (all : List (U256 × U256)) → Apart (word_names all)
+    → or_else under (word_among key before all) ≡ or_else (or_else under before) (looked_up key all)
+words_is _ _ _ [] _ = refl
+words_is under key before (word ∷ rest) apart =
+    words_is under key (cond (same word.0.field-0 key) (Some word.1) before) rest (apart_rest _ _ apart)
+      ∙ go (same word.0.field-0 key) refl
+  where
+    go : (hit : Bool) → same word.0.field-0 key ≡ hit
+        → or_else (or_else under (cond hit (Some word.1) before)) (looked_up key rest)
+            ≡ or_else (or_else under before) (value_of (cond hit (Some word) (find_by (is_word key) rest)))
+    go true at = ap (λ found. or_else word.1 (value_of found)) (once (λ (w : U256 × U256). w.0.field-0) key word rest apart at)
+    go false _ = refl
+
+infos_is : (under : Option AccountInfo) (address : List ℕ) (before : Option (Option AccountInfo)) (all : List AccountDiff)
+    → Apart (changed_names all)
+    → or_else under (infos_run address before all) ≡ info_in (account_in address all) (or_else under before)
+infos_is _ _ _ [] _ = refl
+infos_is under address before (d ∷ rest) apart =
+    infos_is under address (cond (same d.address address) (Some (Some d.info)) before) rest (apart_rest _ _ apart)
+      ∙ go (same d.address address) refl
+  where
+    go : (hit : Bool) → same d.address address ≡ hit
+        → info_in (account_in address rest) (or_else under (cond hit (Some (Some d.info)) before))
+            ≡ info_in (cond hit (Some d) (account_in address rest)) (or_else under before)
+    go true at = ap (λ found. info_in found (Some d.info)) (once (λ (it : AccountDiff). it.address) address d rest apart at)
+    go false _ = refl
+
+accounts_is : (under : U256) (address key : List ℕ) (before : Option U256) (all : List AccountDiff) → Apart (changed_names all)
+    → ((i : ℕ) (d : AccountDiff) → get_elem? all i ≡ Some d → Apart (word_names d.storage))
+    → or_else under (words_run address key before all) ≡ word_in key (account_in address all) (or_else under before)
+accounts_is _ _ _ _ [] _ _ = refl
+accounts_is under address key before (d ∷ rest) apart tidy =
+    accounts_is under address key (cond (same d.address address) (words_turned d key before) before) rest (apart_rest _ _ apart)
+        (λ i. tidy (suc i))
+      ∙ go (same d.address address) refl
+  where
+    zeroed : (wiped : Bool) → or_else under (cond wiped (Some zero_word) before) ≡ cond wiped zero_word (or_else under before)
+    zeroed true = refl
+    zeroed false = refl
+    go : (hit : Bool) → same d.address address ≡ hit
+        → word_in key (account_in address rest) (or_else under (cond hit (words_turned d key before) before))
+            ≡ word_in key (cond hit (Some d) (account_in address rest)) (or_else under before)
+    go true at =
+        ap (λ found. word_in key found (or_else under (words_turned d key before))) (once (λ (it : AccountDiff). it.address) address d rest apart at)
+          ∙ words_is under key (cond d.storage_wiped (Some zero_word) before) d.storage (tidy 0 d refl)
+          ∙ ap (λ was. or_else was (looked_up key d.storage)) (zeroed d.storage_wiped)
+    go false _ = refl
+
+codes_is : (under : Bytecode) (hash : List ℕ) (before : Option Bytecode) (all : List (List ℕ × Bytecode))
+    → or_else under (codes_run hash before all) ≡ code_among hash (or_else under before) all
+codes_is _ _ _ [] = refl
+codes_is under hash before (code ∷ rest) =
+    codes_is under hash (cond (same code.0 hash) (Some code.1) before) rest
+      ∙ ap (λ was. code_among hash was rest) (go (same code.0 hash))
+  where
+    go : (hit : Bool) → or_else under (cond hit (Some code.1) before) ≡ cond hit code.1 (or_else under before)
+    go true = refl
+    go false = refl
+
+abbrev pub infos_last : StateDiff → Held → List ℕ → Option (Option AccountInfo)
+infos_last diff old address = infos_run address (gone_run (Some None) address (info_at old address) diff.destroyed) diff.accounts
+
+abbrev pub words_last : StateDiff → Held → List ℕ → List ℕ → Option U256
+words_last diff old address key =
+    words_run address key (gone_run (Some zero_word) address (word_at old address key) diff.destroyed) diff.accounts
+
+abbrev pub codes_last : StateDiff → Held → List ℕ → Option Bytecode
+codes_last diff old hash = codes_run hash (code_at old hash) diff.code
+
+settled_seen : (below : Below) (old new : Held) (diff : StateDiff) → Settles diff
+    → Relaid old new (infos_last diff old) (words_last diff old) (codes_last diff old)
+    → seen below new ≡ settled_on diff (seen below old)
+settled_seen below old new diff settles laid i = record {
+  now = record {
+    info = λ address. infos address i;
+    word = λ address key. words address key i;
+    code = λ hash. codes hash i;
+  };
+  beneath = (seen below old).beneath;
+  surveys = false;
+}
+  where
+    infos : (address : List ℕ)
+        → or_else (below.info address) (info_at new address)
+            ≡ cond (has_address address diff.destroyed) None
+                (info_in (account_in address diff.accounts) (or_else (below.info address) (info_at old address)))
+    infos address =
+        ap (or_else (below.info address)) (laid.infos_are address)
+          ∙ infos_is (below.info address) address _ diff.accounts settles.tidy.accounts
+          ∙ ap (λ was. info_in (account_in address diff.accounts) (or_else (below.info address) was))
+              (gone_is (Some None) address (info_at old address) diff.destroyed)
+          ∙ go (has_address address diff.destroyed) refl
+      where
+        go : (has : Bool) → has_address address diff.destroyed ≡ has
+            → info_in (account_in address diff.accounts) (or_else (below.info address) (cond has (Some None) (info_at old address)))
+                ≡ cond has None (info_in (account_in address diff.accounts) (or_else (below.info address) (info_at old address)))
+        go true at = ap (λ found. info_in found None) (settles.parted address at)
+        go false _ = refl
+    words : (address key : List ℕ)
+        → or_else (below.word address key) (word_at new address key)
+            ≡ cond (has_address address diff.destroyed) zero_word
+                (word_in key (account_in address diff.accounts) (or_else (below.word address key) (word_at old address key)))
+    words address key =
+        ap (or_else (below.word address key)) (laid.words_are address key)
+          ∙ accounts_is (below.word address key) address key _ diff.accounts settles.tidy.accounts settles.tidy.words
+          ∙ ap (λ was. word_in key (account_in address diff.accounts) (or_else (below.word address key) was))
+              (gone_is (Some zero_word) address (word_at old address key) diff.destroyed)
+          ∙ go (has_address address diff.destroyed) refl
+      where
+        go : (has : Bool) → has_address address diff.destroyed ≡ has
+            → word_in key (account_in address diff.accounts) (or_else (below.word address key) (cond has (Some zero_word) (word_at old address key)))
+                ≡ cond has zero_word (word_in key (account_in address diff.accounts) (or_else (below.word address key) (word_at old address key)))
+        go true at = ap (λ found. word_in key found zero_word) (settles.parted address at)
+        go false _ = refl
+    codes : (hash : List ℕ)
+        → cond (same hash empty_code_hash) new.empty (or_else (coded (below.code hash)) (code_at new hash))
+            ≡ cond (same hash empty_code_hash) (cond (same hash empty_code_hash) old.empty (or_else (coded (below.code hash)) (code_at old hash)))
+                (code_among hash (cond (same hash empty_code_hash) old.empty (or_else (coded (below.code hash)) (code_at old hash))) diff.code)
+    codes hash = go (same hash empty_code_hash)
+      where
+        go : (empty : Bool)
+            → cond empty new.empty (or_else (coded (below.code hash)) (code_at new hash))
+                ≡ cond empty (cond empty old.empty (or_else (coded (below.code hash)) (code_at old hash)))
+                    (code_among hash (cond empty old.empty (or_else (coded (below.code hash)) (code_at old hash))) diff.code)
+        go true = laid.empty
+        go false =
+            ap (or_else (coded (below.code hash))) (laid.codes_are hash) ∙ codes_is (coded (below.code hash)) hash (code_at old hash) diff.code
+
+pub settled : {lawful : Bool} {under : Option Below} {old : Held} {it : Behind} (k : Known lawful under old it)
+    (now_under : Option Below) (new : Held) (diff : StateDiff) → now_under ≡ Some k.below → Settles diff
+    → Relaid old new (infos_last diff old) (words_last diff old) (codes_last diff old)
+    → state_of lawful now_under new ≡ Some (settled_on diff it)
+settled {lawful} {under} {old} {it} k now_under new diff is settles laid =
+    known_again k.below lawful now_under new is k.is_lawful (agree_with laid.young k.agree.0, agree_with laid.old_ones k.agree.1)
+      ∙ ap (λ (b : Behind). Some b) (settled_seen k.below old new diff settles laid ∙ ap (settled_on diff) (sym k.is))
+  where
+    agree_with : {one other : Entries Bytecode} → one ≡ other → agrees k.below.code other ≡ true → agrees k.below.code one ≡ true
+    agree_with is = subst (λ all. agrees k.below.code all ≡ true) (sym is)

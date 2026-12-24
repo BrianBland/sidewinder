@@ -1,9 +1,9 @@
 from Rattle.chainspec.specs use fork_has
 from Rattle.chainspec.types use DepositReceiptVersion
-from Rattle.evm.specs use Base, World, closed, empty_code_hash, face, marks, text
+from Rattle.evm.specs use Base, Bytecode, World, closed, empty_code_hash, face, marks, text
 from Rattle.evm.specs.Lemmas.NoTrace use Fit
 from Rattle.evm.types use
-    types-Bytecode as Bytecode, machine-FrameResult as FrameResult, machine-Message as Message, types-Env as Env, types-ExitStatus as ExitStatus
+    machine-FrameResult as FrameResult, machine-Message as Message, types-Env as Env, types-ExitStatus as ExitStatus
 from Rattle.evm.types.types-ExitStatus use Halt, Revert, Success
 from Rattle.executor.specs.Fees use settle_gas_spec
 from Rattle.executor.specs.Listing use AllHeard, listed, listed_slot

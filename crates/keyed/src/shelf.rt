@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+
+use std::hash::Hash;
+
+use crate::HashMap;
+
+pub trait Shelf<K, V>: Sized {
+    ghost lawful: { Bool } = { false };
+    ghost entries: { Self → List (K × V) } = { λ _. [] };
+
+    fn bare() -> Self
+        ensures { lawful ≡ true → entries result ≡ [] };
+
+    fn has(&self, key: &K) -> bool
+        ensures { lawful ≡ true → (eq : K → K → Bool) → specs.Decides eq → result ≡ specs.is_some (specs.kept eq key.now (entries self.now)) };
+
+    fn find(&self, key: &K) -> Option<&V>
+        ensures { lawful ≡ true → (eq : K → K → Bool) → specs.Decides eq → specs.shown result ≡ specs.kept eq key.now (entries self.now) };
+
+    fn find_mut(&mut self, key: &K) -> Option<&mut V>
+        ensures { lawful ≡ true → (eq : K → K → Bool) → specs.Decides eq → specs.Lends eq key.now (entries self.old) (entries self.new) result };
+
+    fn put(&mut self, key: K, value: V)
+        ensures { lawful ≡ true → (eq : K → K → Bool) → specs.Decides eq → specs.Changes eq key (Some value) (entries self.old) (entries self.new) };
+
+    fn take_out(&mut self, key: &K) -> Option<V>
+        ensures {
+            lawful ≡ true → (eq : K → K → Bool) → specs.Decides eq
+              → (result ≡ specs.kept eq key.now (entries self.old))
+                × specs.Changes eq key.now None (entries self.old) (entries self.new)
+        };
+
+    fn count(&self) -> usize;
+}
+
+impl<K: Hash + Eq, V> Shelf<K, V> for HashMap<K, V> {
+    #[inline]
+    fn bare() -> HashMap<K, V> {
+        HashMap::default()
+    }
+
+    #[inline]
+    fn has(&self, key: &K) -> bool {
+        self.contains_key(key)
+    }
+
+    #[inline]
+    fn find(&self, key: &K) -> Option<&V> {
+        self.get(key)
+    }
+
+    #[inline]
+    fn find_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline]
+    fn put(&mut self, key: K, value: V) {
+        self.insert(key, value);
+    }
+
+    #[inline]
+    fn take_out(&mut self, key: &K) -> Option<V> {
+        self.remove(key)
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        self.len()
+    }
+}

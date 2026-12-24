@@ -137,10 +137,6 @@ impl Bytecode {
         self.image.program.get().is_some() || self.image.program_clz.get().is_some()
     }
 
-    pub fn empty() -> Bytecode {
-        Bytecode::new(&[])
-    }
-
     pub fn len(&self) -> usize {
         self.image.len
     }

@@ -2,8 +2,9 @@ from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.keyed.types use Keyed, places-Places as Places
+from RattleOwnership.References use MutValue, RefValue
 from RattleGenerated.Prelude use
-    Bool, List, ℕ, [], bit_xor, cond, drop, eqb, false, length, ltb, take, true, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    Bool, List, None, Option, Some, ℕ, [], bit_xor, cond, drop, eqb, false, length, ltb, take, true, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
     ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_or, set
 
@@ -141,3 +142,36 @@ address_tag keys address = finished keys (after_address keys address)
 
 abbrev pub both_tag : Keyed → (address key : List ℕ) → ℕ
 both_tag keys address key = finished keys (after_key keys (after_address keys address) key)
+
+-- What a map holds, as a list of keys and values, of which the first that has the key counts.
+abbrev pub is_some : {V : Type 0} → Option V → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub shown : {V : Type 0} → Option (RefValue V) → Option V
+shown None = None
+shown (Some lent) = Some lent.now
+
+-- It tells whether two keys are one.
+pub record Decides {K : Type 0} (eq : K → K → Bool) : Type 0 where
+  pub one : (x y : K) → eq x y ≡ true → x ≡ y
+  pub itself : (x : K) → eq x x ≡ true
+
+-- Where the first entry with the key stands, or the length of the list.
+abbrev pub spot : {V : Type 0} → ℕ → List (ℕ × V) → ℕ
+spot _ [] = 0
+spot key (entry ∷ rest) = cond (eqb entry.0 key) 0 (suc (spot key rest))
+
+mod _ {K V : Type 0} (eq : K → K → Bool) where
+  abbrev pub kept : K → List (K × V) → Option V
+  kept _ [] = None
+  kept key (entry ∷ rest) = cond (eq entry.0 key) (Some entry.1) (kept key rest)
+
+  -- The key has this value now, or none, and each other key has what it had.
+  abbrev pub Changes : K → Option V → (old new : List (K × V)) → Type 0
+  Changes key value old new = (other : K) → kept other new ≡ cond (eq key other) value (kept other old)
+
+  -- The value that is there is lent, and what is left in it is there afterwards.
+  abbrev pub Lends : K → (old new : List (K × V)) → Option (MutValue V) → Type 0
+  Lends key old new None = (kept key old ≡ None) × (new ≡ old)
+  Lends key old new (Some lent) = (kept key old ≡ Some lent.old) × Changes key (Some lent.new) old new

@@ -2,7 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc
+from Rattle.keyed.specs.Lemmas.Listing use
+    all_out, eqb_off, eqb_on, kept_there, not_there, others_out, put_behind, put_there, has_is, spot_at, spot_key, spot_most, spot_on
+from Rattle.keyed.specs use Lends, kept, shown, spot
+from RattleGenerated.Prelude use None, take, ◌≤◌
+from native.List use get_elem?, set
 from Rattle.keyed.crate.needs use
+    listed-impl-Listed-V-spot-loop-at-preserved-goal, listed-impl-Listed-V-spot-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-has-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-find-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-find_mut-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-put-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-then-at-len-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-init-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved-goal,
     places-impl-Places-clear-invariant_of-self-2-goal, places-impl-Places-clear-loop-at-preserved-goal,
     places-impl-Places-first-returns-clause-complete-goal, places-impl-Places-next-loop-at-preserved-goal,
     places-impl-Places-next-loop-at-smaller-goal, places-impl-Places-next-returns-then-cell-eq0-clause-goes_on-goal,
@@ -261,3 +268,100 @@ places-same_hash-returns known =
     hash_only known.args.left.now known.args.right.now _ known.ranges.left-length known.ranges.right-length
       (bytes_of _ known.ranges.left-items) (bytes_of _ known.ranges.right-items)
       (λ i. ((eqb (known.word.ensures.value i) (known.word-2.ensures.value i) && eqb (known.word-3.ensures.value i) (known.word-4.ensures.value i)) && eqb (known.word-5.ensures.value i) (known.word-6.ensures.value i)) && eqb (known.word-7.ensures.value i) (known.word-8.ensures.value i))
+
+pub listed-impl-Listed-V-spot-loop-at-preserved {𝓁} : listed-impl-Listed-V-spot-loop-at-preserved-goal {𝓁}
+listed-impl-Listed-V-spot-loop-at-preserved g known =     (omega only (known.at.is, known.if-at-len.is, known.len.ensures.value),
+      omega only (known.at.is, spot_on known.args.key known.loop-at.at known.args.self.now.items known.element-value.value
+          (sym (ap (λ all. get_elem? all known.loop-at.at) known.deref.ensures.value) ∙ known.element-value.is)
+          (eqb_off _ _ known.if-deref-key.is) known.loop-at.invariant.1))
+
+pub listed-impl-Listed-V-spot-returns {𝓁} : listed-impl-Listed-V-spot-returns-goal {𝓁}
+listed-impl-Listed-V-spot-returns g known =     elim known.not-then-at-len.branch [
+      inl way ↦ omega only (way.if-at-len.is, known.len.ensures.value, known.loop-at.invariant.1, spot_most known.args.key known.args.self.now.items)
+      | inr way ↦ spot_at known.args.key known.loop-at.at known.args.self.now.items way.element-value.value
+          (sym (ap (λ all. get_elem? all known.loop-at.at) way.deref.ensures.value) ∙ way.element-value.is)
+          (eqb_on _ _ way.if-deref-key.is) known.loop-at.invariant.1
+    ]
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-has-returns {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-has-returns-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-has-returns g known = λ _ eq how.
+    has_is eq how known.args.key.now known.args.self.now.items known.spot.result known.len.result known.spot.ensures.value known.len.ensures.value
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-find-returns {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-find-returns-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-find-returns g known = λ _ eq how.
+    elim known.if-at-len.branch [
+      inl way ↦ ap shown way.value-is ∙ sym (kept_there eq how known.args.key.now known.args.self.now.items way.element-value.value
+          (ap (get_elem? known.args.self.now.items) (sym known.spot-at.ensures.value) ∙ sym (ap (λ all. get_elem? all known.spot-at.result) way.deref.ensures.value)
+              ∙ way.element-value.is))
+      | inr way ↦ ap shown way.value-is ∙ sym (not_there eq how known.args.key.now known.args.self.now.items
+          (omega only (way.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value)))
+    ]
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-find_mut-returns {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-find_mut-returns-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-find_mut-returns g known = λ _ eq how.
+    elim known.if-at-len.branch [
+      inl way ↦
+        let here : get_elem? known.args.self.old.items (spot known.args.key.now known.args.self.old.items) ≡ Some way.element-value.value =
+          ap (get_elem? known.args.self.old.items) (sym known.spot-at.ensures.value) ∙ sym (ap (λ all. get_elem? all known.spot-at.result) way.deref_mut.ensures.before)
+            ∙ way.element-value.is in
+        let few : suc (spot known.args.key.now known.args.self.old.items) ≤ length known.args.self.old.items = omega only
+            (way.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value) in
+        let rest : known.args.self.new.items ≡ set known.args.self.old.items (spot known.args.key.now known.args.self.old.items)
+            (known.args.key.now, way.borrow-deref_mut-then-at-len.new) =
+          ap (λ (it : _). it.items) known.end-self ∙ way.self-items-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+            ∙ (λ i. set (way.deref_mut.ensures.before i) (known.spot-at.ensures.value i)
+                (spot_key known.args.key.now known.args.self.old.items way.element-value.value here i, way.borrow-deref_mut-then-at-len.new)) in
+        subst (λ r. Lends eq known.args.key.now known.args.self.old.items known.args.self.new.items r) (sym way.value-is)
+          (kept_there eq how known.args.key.now known.args.self.old.items way.element-value.value here,
+            λ other. ap (kept eq other) rest ∙ put_there eq how known.args.key.now way.borrow-deref_mut-then-at-len.new known.args.self.old.items few other)
+      | inr way ↦ subst (λ r. Lends eq known.args.key.now known.args.self.old.items known.args.self.new.items r) (sym way.value-is)
+          (not_there eq how known.args.key.now known.args.self.old.items (omega only (way.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value)),
+            ap (λ (it : _). it.items) known.end-self ∙ way.self-items-is)
+    ]
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-put-returns {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-put-returns-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-put-returns g known = λ _ eq how other.
+    ap (λ (it : _). kept eq other it.items) known.end-self ∙ elim known.if-at-len.branch [
+      inl way ↦
+        let few : suc (spot known.args.key known.args.self.old.items) ≤ length known.args.self.old.items = omega only
+            (way.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value) in
+        ap (kept eq other) (way.self-items-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value
+            ∙ (λ i. set (way.deref_mut.ensures.before i) (known.spot-at.ensures.value i) (known.args.key, known.args.value)))
+          ∙ put_there eq how known.args.key known.args.value known.args.self.old.items few other
+      | inr way ↦ ap (kept eq other) (way.self-items-is ∙ way.push.ensures.value)
+          ∙ put_behind eq how known.args.key known.args.value known.args.self.old.items
+              (omega only (way.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value)) other
+    ]
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-then-at-len {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-then-at-len-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-then-at-len g known = λ _ eq how.
+    let long : length known.args.self.old.items ≤ spot known.args.key.now known.args.self.old.items = omega only
+        (known.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value) in
+    (sym (not_there eq how known.args.key.now known.args.self.old.items long), λ other.
+      ap (λ (it : _). kept eq other it.items) known.end-self ∙ all_out eq how known.args.key.now known.args.self.old.items known.args.self.old.items long
+          (λ other' _ i. kept eq other' known.args.self.old.items) other)
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns g known = λ _ eq how.
+    let last = known.loop-next.invariant in
+    (sym (kept_there eq how known.args.key.now known.args.self.old.items known.remove-first.result
+        (ap (get_elem? known.args.self.old.items) (sym known.spot-at.ensures.value) ∙ known.remove-first.ensures.value)),
+      λ other. ap (λ (it : _). kept eq other it.items) known.end-self
+        ∙ all_out eq how known.args.key.now known.args.self.old.items known.loop-next.self-items
+            (omega only (known.loop-next-test.is, known.len-2.ensures.value, last.0)) (last.1 eq how) other)
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-init {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-init-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-init g known =     (known.spot-next.ensures.value, λ eq how other differ.
+      let few : suc (spot known.args.key.now known.args.self.old.items) ≤ length known.args.self.old.items =
+        omega only (known.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value, spot_most known.args.key.now known.args.self.old.items) in
+      ap (kept eq other) (known.remove-first.ensures.rest ∙ ap
+          (λ n. take n known.args.self.old.items ++ drop (n + 1) known.args.self.old.items) known.spot-at.ensures.value)
+        ∙ others_out eq how known.args.key.now known.args.self.old.items few other differ)
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved g known =     let now = known.loop-next.self-items in
+    let last = known.loop-next.invariant in
+    (known.spot-next-2.ensures.value, λ eq how other differ.
+      let few : suc (spot known.args.key.now now) ≤ length now = omega only (known.loop-next-test.is, known.len-2.ensures.value, last.0) in
+      ap (kept eq other) (known.remove.ensures.rest ∙ ap (λ n. take n now ++ drop (n + 1) now) last.0)
+        ∙ others_out eq how known.args.key.now now few other differ ∙ last.1 eq how other differ)

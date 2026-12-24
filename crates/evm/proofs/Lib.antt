@@ -1207,7 +1207,9 @@ types-text-impl-Bytecode-new-returns known =
     let padded : known.new-11.result.padded ≡ code ++ grown.0 =
       ap (λ image. image.padded) made ∙ grown.2 ∙ ap (λ start. start ++ grown.0) whole in
     let long : known.new-11.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
-    (ap (λ n. take n known.new-11.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0, long)
+    let held : take known.new-11.result.len known.new-11.result.padded ≡ code =
+      ap (λ n. take n known.new-11.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
+    λ i. (held i, long i)
 
 pub auth-authorization_digest-returns {𝓁} : auth-authorization_digest-returns-goal {𝓁}
 auth-authorization_digest-returns known =
@@ -1260,7 +1262,7 @@ auth-delegate-returns-clause-turned generics known base authority at =
           code = code;
           no_code = λ yes. absurd (grind only (yes, no));
           designates = λ _.
-            ap text way.new-else-same_address.ensures.value ∙ way.new.ensures.value.0 ∙ way.as_slice-else-same_address.ensures.value ∙ way.designator-code.ensures.value;
+            ap text (way.new-else-same_address.ensures.value ∙ way.new.ensures.value) ∙ way.as_slice-else-same_address.ensures.value ∙ way.designator-code.ensures.value;
           turned =
             subst (λ h. Turned base authority (λ f. record f { code_hash = h; code = code; nonce = known.args.nonce; alive = true }) u w)
               named

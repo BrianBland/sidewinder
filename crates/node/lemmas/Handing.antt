@@ -1,0 +1,135 @@
+-- What a journal hands over at its end is what the store asks for: `diff_of` makes a difference that `Settles`.
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Apart, account_in, diff_of, find_by, gather, gone, has_address, is_kept, is_none, is_some, same, slot_name, storage_diff
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self
+from Rattle.evm.specs.Lemmas.Leaving use account_gone, account_in_diff, none_gathered, not_same
+from Rattle.evm.types use journal-AccountDiff as AccountDiff, journal-Slot as Slot
+from Rattle.node.specs.Storing use Settles
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, false, inl, inr, not, refl, true, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev recorded : Account → AccountDiff
+recorded a = record { address = a.address; info = a.info; storage = storage_diff a; storage_wiped = a.storage_wiped }
+
+true_false : {A : Type 0} → true ≡ false → A
+true_false e = absurd (grind only e)
+
+rest_apart : {A : Type 0} (x : A) (xs : List A) → Apart (x ∷ xs) → Apart xs
+rest_apart _ _ apart i j k one other = down (apart (suc i) (suc j) k one other)
+  where
+    down : suc i ≡ suc j → i ≡ j
+    down e = omega only e
+
+-- A list that has something for some of the entries of another keeps its order and names nothing twice.
+mod _ {A B : Type 0} (idle : A → Bool) (of_it : A → B) (name : A → List ℕ) (called : B → List ℕ)
+    (names : (x : A) → called (of_it x) ≡ name x) where
+  abbrev some_of : A → List B
+  some_of x = cond (idle x) [] [ of_it x ]
+
+  comes_from : (xs : List A) (i : ℕ) (k : List ℕ) → get_elem? (map called (gather some_of xs)) i ≡ Some k
+      → (j : ℕ) × (get_elem? (map name xs) j ≡ Some k)
+  comes_from [] _ _ found = absurd (grind only found)
+  comes_from (x ∷ xs) i k found = go (idle x) i (λ n. comes_from xs n k) found
+    where
+      go : (skip : Bool) (i : ℕ)
+          → ((n : ℕ) → get_elem? (map called (gather some_of xs)) n ≡ Some k → (j : ℕ) × (get_elem? (map name xs) j ≡ Some k))
+          → get_elem? (map called (cond skip [] [ of_it x ] ++ gather some_of xs)) i ≡ Some k
+          → (j : ℕ) × (get_elem? (map name (x ∷ xs)) j ≡ Some k)
+      go true i further at = let it = further i at in (suc it.0, it.1)
+      go false zero _ at = (0, ap Some (sym (names x)) ∙ at)
+      go false (suc i) further at = let it = further i at in (suc it.0, it.1)
+
+  stays_apart : (xs : List A) → Apart (map name xs) → Apart (map called (gather some_of xs))
+  stays_apart [] _ _ _ _ = λ found _. absurd (grind only found)
+  stays_apart (x ∷ xs) apart i j k = go (idle x) i j (λ n m. stays_apart xs (rest_apart _ _ apart) n m k)
+    where
+      never : (n : ℕ) → get_elem? (map called (gather some_of xs)) n ≡ Some k → name x ≡ k → ⊥
+      never n at is = let it = comes_from xs n k at in far it.0 (apart 0 (suc it.0) k (ap Some is) it.1)
+        where
+          far : (m : ℕ) → 0 ≡ suc m → ⊥
+          far m e = omega only e
+      go : (skip : Bool) (i j : ℕ)
+          → ((n m : ℕ) → get_elem? (map called (gather some_of xs)) n ≡ Some k → get_elem? (map called (gather some_of xs)) m ≡ Some k
+            → n ≡ m)
+          → get_elem? (map called (cond skip [] [ of_it x ] ++ gather some_of xs)) i ≡ Some k
+          → get_elem? (map called (cond skip [] [ of_it x ] ++ gather some_of xs)) j ≡ Some k → i ≡ j
+      go true i j further one other = further i j one other
+      go false zero zero _ _ _ = refl
+      go false zero (suc j) _ one other = absurd (never j other (sym (names x) ∙ some-injective _ _ one))
+      go false (suc i) zero _ one other = absurd (never i one (sym (names x) ∙ some-injective _ _ other))
+      go false (suc i) (suc j) further one other = ap suc (further i j one other)
+
+  stems_from : (xs : List A) (i : ℕ) (b : B) → get_elem? (gather some_of xs) i ≡ Some b
+      → (j : ℕ) × (x : A) × (get_elem? xs j ≡ Some x) × (b ≡ of_it x)
+  stems_from [] _ _ found = absurd (grind only found)
+  stems_from (x ∷ xs) i b found = go (idle x) i (λ n. stems_from xs n b) found
+    where
+      go : (skip : Bool) (i : ℕ)
+          → ((n : ℕ) → get_elem? (gather some_of xs) n ≡ Some b → (j : ℕ) × (y : A) × (get_elem? xs j ≡ Some y) × (b ≡ of_it y))
+          → get_elem? (cond skip [] [ of_it x ] ++ gather some_of xs) i ≡ Some b
+          → (j : ℕ) × (y : A) × (get_elem? (x ∷ xs) j ≡ Some y) × (b ≡ of_it y)
+      go true i further at = let it = further i at in (suc it.0, it.1, it.2, it.3)
+      go false zero _ at = (0, x, refl, sym (some-injective _ _ at))
+      go false (suc i) further at = let it = further i at in (suc it.0, it.1, it.2, it.3)
+
+held_or_not : (address : List ℕ) (accounts : List Account)
+    → ((j : ℕ) × (a : Account) × (get_elem? accounts j ≡ Some a) × (a.address ≡ address))
+      ⊎ ((i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some address → ⊥)
+held_or_not _ [] = inr (λ _ e. grind only e)
+held_or_not address (a ∷ rest) = go (same a.address address) refl (held_or_not address rest)
+  where
+    go : (hit : Bool) → same a.address address ≡ hit
+        → ((j : ℕ) × (b : Account) × (get_elem? rest j ≡ Some b) × (b.address ≡ address))
+          ⊎ ((i : ℕ) → get_elem? (map (λ b. b.address) rest) i ≡ Some address → ⊥)
+        → ((j : ℕ) × (b : Account) × (get_elem? (a ∷ rest) j ≡ Some b) × (b.address ≡ address))
+          ⊎ ((i : ℕ) → get_elem? (map (λ b. b.address) (a ∷ rest)) i ≡ Some address → ⊥)
+    go true at _ = inl (0, a, refl, same_lists a.address address at)
+    go false _ (inl it) = inl (suc it.0, it.1, it.2, it.3)
+    go false at (inr none) = inr no_one
+      where
+        no_one : (i : ℕ) → get_elem? (map (λ b. b.address) (a ∷ rest)) i ≡ Some address → ⊥
+        no_one zero e = true_false (sym (subst (λ k. same a.address k ≡ true) (some-injective _ _ e) (same_self a.address)) ∙ at)
+        no_one (suc i) e = none i e
+
+pub settles_diff : (accounts : List Account) → Apart (map (λ a. a.address) accounts)
+    → ((i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → Apart (map slot_name a.slots))
+    → Settles (diff_of accounts)
+settles_diff accounts apart slots = record {
+  tidy = record {
+    accounts = stays_apart (λ a. not a.exists || is_kept a) recorded (λ a. a.address) (λ d. d.address) (λ _. refl) accounts apart;
+    words = λ i d found.
+      let from = stems_from (λ a. not a.exists || is_kept a) recorded (λ a. a.address) (λ d. d.address) (λ _. refl) accounts i d found in
+      subst (λ (it : AccountDiff). Apart (map (λ word. word.0.field-0) it.storage)) (sym from.3)
+        (stays_apart (λ (s : Slot). same s.present.field-0 s.db_value.field-0) (λ s. (s.key, s.present)) slot_name (λ word. word.0.field-0)
+          (λ _. refl) from.1.slots (slots from.0 from.1 from.2));
+  };
+  parted = λ address went. go address (held_or_not address accounts) went;
+}
+  where
+    leaves : (exists new : Bool) → not (exists || new) ≡ true → exists ≡ false
+    leaves true _ e = absurd (grind only e)
+    leaves false _ _ = refl
+    other_gone : (address : List ℕ) (a : Account) → (a.address ≡ address → ⊥) → find_by (λ x. same x address) (gone a) ≡ None
+    other_gone address a differ = skip (a.exists || is_none a.db_info)
+      where
+        skip : (idle : Bool) → find_by (λ x. same x address) (cond idle [] [ a.address ]) ≡ None
+        skip true = refl
+        skip false = ap (λ hit. cond hit (Some a.address) None) (not_same a.address address differ)
+    go : (address : List ℕ)
+        → ((j : ℕ) × (a : Account) × (get_elem? accounts j ≡ Some a) × (a.address ≡ address))
+          ⊎ ((i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some address → ⊥)
+        → has_address address (diff_of accounts).destroyed ≡ true → account_in address (diff_of accounts).accounts ≡ None
+    go address (inl it) went =
+        subst (λ k. account_in k (diff_of accounts).accounts ≡ None) it.3
+          (account_in_diff accounts apart it.0 it.1 it.2
+            ∙ ap (λ exists. cond (not exists || is_kept it.1) None (Some (recorded it.1)))
+                (leaves it.1.exists (is_none it.1.db_info)
+                  (sym (account_gone accounts apart it.0 it.1 it.2)
+                    ∙ subst (λ k. has_address k (diff_of accounts).destroyed ≡ true) (sym it.3) went)))
+    go address (inr none) went =
+        true_false (sym went ∙ ap is_some (none_gathered gone (λ a. a.address) (λ x. same x address) address (other_gone address) accounts none))

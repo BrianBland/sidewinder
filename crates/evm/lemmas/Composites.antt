@@ -1,9 +1,10 @@
+from Rattle.evm.specs use Undo
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from Rattle.evm.specs use
     Account, HasSlot, World, holds, on_slot, run, slot_at_place, slot_in, sstore, step, store, touch, u32, unchanged,
     unless, warm_slot, warmed, with_slot
 from Rattle.evm.specs.Lemmas.Grown use at_adjust, changed_all, changed_length, changed_next, changed_to
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use SlotWarmed
 from Rattle.gas.specs use same
 from Rattle.u256.types use U256

@@ -3,6 +3,10 @@ from Rattle.chainspec.specs use be_nat, denim_is_subsecond_spec, denim_timestamp
 from Rattle.chainspec.types use
     Canyon, Denim, Ecotone, Holocene, Isthmus, Jovian, config-ChainConfig as ChainConfig, denim-DenimSchedule as DenimSchedule
 from Rattle.node.types use header-ExecHeader as ExecHeader
+pub from Rattle.evm.specs use Behind, Bytecode, coded, same, zero_word
+pub from Rattle.node.specs.Storing use
+    Agree, Below, Entries, Held, Relaid, Settles, code_at, held, info_at, kept, settled_on, state_of, untouched, codes_run, gone_run, infos_run, word_among, words_run,
+    word_at
 pub from Rattle.types.specs use Header, InOrder, IsHeader, header_of, header_wire
 from Rattle.u256.specs use value
 from RattleGenerated.Prelude use
@@ -10,6 +14,7 @@ from RattleGenerated.Prelude use
 from native.List use get_or
 
 pub mod Lemmas
+pub mod Storing
 
 -- Hashes that stand for "nothing": Keccak of the empty RLP list (no ommers, EIP-3675), the root of an empty trie (no
 -- withdrawals, EIP-4895), and SHA-256 of no bytes (no requests, EIP-7685).

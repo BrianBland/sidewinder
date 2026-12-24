@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use std::marker::Model;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, OnceLock};
 
@@ -17,9 +18,20 @@ pub fn delegation_of(code: &[u8]) -> Option<Address>
     Some(target)
 }
 
+impl Model for Bytecode {
+    ghost Value = { List ℕ × ℕ };
+    ghost Bytecode = { λ image. (take image.len image.padded, image.len) };
+}
+
 impl Bytecode {
+    pub fn empty() -> Bytecode
+        ensures { result ≡ specs.coded [] }
+    {
+        Bytecode::new(&[])
+    }
+
     pub fn new(code: &[u8]) -> Bytecode
-        ensures { (specs.text result ≡ code.now) × (result.image.len ≡ length code.now) }
+        ensures { result ≡ specs.coded code.now }
     {
         let len = code.len();
         let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
@@ -51,7 +63,7 @@ impl Bytecode {
 
     #[total]
     pub fn is_empty(&self) -> bool
-        ensures { result ≡ eqb self.now.image.len 0 }
+        ensures { result ≡ eqb self.now.1 0 }
     {
         self.image.len == 0
     }

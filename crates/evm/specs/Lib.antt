@@ -5,7 +5,7 @@ from Rattle.evm.types use auth-Authorization as Authorization
 pub from Rattle.evm.types.auth-AuthOutcome use Applied, Invalid
 from Rattle.evm.types use
     journal-AccountDiff as AccountDiff, journal-Fleeting as Fleeting, journal-Slot as Slot,
-    journal-StateDiff as StateDiff, journal-Undo as Undo, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode,
+    journal-StateDiff as StateDiffOf, journal-Undo as UndoOf, types-AccountInfo as AccountInfo,
     types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
@@ -28,6 +28,19 @@ from std.List use map, reverse
 pub mod Control
 pub mod Instructions
 pub mod Lemmas
+
+-- A contract's code and its length. The tables that are filled when they are first asked for are not told of here.
+abbrev pub Bytecode : Type 0
+Bytecode = List ℕ × ℕ
+
+abbrev pub Undo : Type 0
+Undo = UndoOf Bytecode
+
+abbrev pub StateDiff : Type 0
+StateDiff = StateDiffOf Bytecode
+
+abbrev pub coded : List ℕ → Bytecode
+coded bytes = (bytes, length bytes)
 
 pub record Account : Type 0 where
   pub address : List ℕ
@@ -1062,7 +1075,7 @@ pointing address = cond (same_bytes address nobody) empty_code_hash (keccak (des
 
 -- The bytes of a code, without the zeros kept behind it.
 abbrev pub text : Bytecode → List ℕ
-text code = take code.image.len code.image.padded
+text code = code.0
 
 -- EIP-7702: a code of 23 bytes that begin with 0xef0100 stands for the address behind them.
 abbrev pub delegated : List ℕ → Option (List ℕ)
@@ -1088,7 +1101,7 @@ pub record Points (base : Base) (authority to : List ℕ) (nonce : ℕ) (empty :
 
 -- Step 5: no code, or the code of an account that points to another.
 abbrev pub open_code : Bytecode → Bool
-open_code code = eqb code.image.len 0 || is_some (delegated (text code))
+open_code code = eqb code.1 0 || is_some (delegated (text code))
 
 -- Steps 4 to 9: the authority is warm, had this nonce and no code of its own, points to the address, and its nonce is one higher.
 -- 12500 of the 25000 paid for it are given back if the account was there before.

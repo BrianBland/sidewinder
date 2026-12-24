@@ -1,7 +1,8 @@
+from Rattle.evm.specs use Bytecode
 from Rattle.evm.specs use Account, Base, World, fresh_account, fresh_slot, or_else, u32, zero_word
 from Rattle.evm.specs.Lemmas.Grown use Grown, grown_refl, grown_trans
 from Rattle.evm.types use
-    journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode
+    journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use Bool, List, Option, ℕ, cond, eqb, false, refl, ◌≡◌
 from std.Path use ap, subst, sym, ◌∙◌

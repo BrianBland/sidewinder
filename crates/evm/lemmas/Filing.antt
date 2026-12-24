@@ -1,10 +1,11 @@
+from Rattle.evm.specs use Undo
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.evm.specs use
     Account, Filed, World, added, adjust, after, cooled, emptied_slot, find_by, fleeting_name, fresh_slot, is_account,
     is_fleeting, is_slot, load_slot, place_by, place_in, slot_name, slot_place, undone, unless_held, unstamped,
     with_filed
-from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.evm.specs.Lemmas.Grown use adjust_at

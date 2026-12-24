@@ -1,3 +1,4 @@
+from Rattle.evm.specs use Bytecode, Undo
 from Prim.Native.Nat use min, suc, zero
 from Rattle.evm.specs use
     Account, AllWithin, Counted, CountedSlot, Undoable, Within, World, added, adjust, counts, is_slot, mark_of,
@@ -5,7 +6,7 @@ from Rattle.evm.specs use
 from Rattle.evm.specs.Lemmas.Filing use named_at, named_push, renamed
 from Rattle.evm.specs.Lemmas.Grown use Grown, adjust_length, grown_at, grown_push, grown_refl
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, with_last
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.u256.types use U256

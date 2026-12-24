@@ -1,8 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.node.crate.given use rules-same-given
-from RattleGenerated.Prelude use length, take, ℕ, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.evm.specs use zero_word
+from Rattle.node.crate.given use rules-same-given, state-fill-given, state-impl-Layered-B-M-apply-given
+from Rattle.node.specs use Relaid, code_at, codes_run, gone_run, held, info_at, infos_run, kept, word_among, word_at, words_run
+from RattleGenerated.Prelude use Some, None, length, take, true, ℕ, ◌&&◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub rules-same {𝓁} : rules-same-given {𝓁, _}
 rules-same = record {
@@ -10,4 +13,61 @@ rules-same = record {
     (now.index ≤ length now.left.now) × (length now.left.now ≡ length now.right.now)
     × (take now.index now.left.now ≡ take now.index now.right.now);
   loop-index-measure = λ now. length now.left - now.index;
+}
+
+abbrev pub state-fill {𝓁} : (generics : _) → state-fill-given {𝓁, _} generics
+state-fill generics = record {
+  loop-at = λ now.
+    (now.at ≤ length now.storage.now)
+      × (generics.W-Shelf.lawful ≡ true
+          → (key : _)
+          → kept key (generics.W-Shelf.entries now.slots.old)
+              ≡ word_among key (kept key (generics.W-Shelf.entries now.args.slots.old)) (take now.at now.storage.now));
+}
+
+abbrev pub state-impl-Layered-B-M-apply {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → state-impl-Layered-B-M-apply-given {𝓁, _} generics
+state-impl-Layered-B-M-apply generics = record {
+  loop-index = λ now.
+    let holds = held generics.M-Accounts-Shelf.entries generics.M-Words-Shelf.entries
+        generics.M-Storage-Shelf.entries generics.M-Wiped-Shelf.entries generics.M-Codes-Shelf.entries in
+    let lawful = generics.M-Accounts-Shelf.lawful && generics.M-Words-Shelf.lawful && generics.M-Storage-Shelf.lawful
+        && generics.M-Wiped-Shelf.lawful && generics.M-Codes-Shelf.lawful in
+    let start = holds now.args.self.old in
+    let diff = now.diff.now in
+    (now.index ≤ length diff.code) × (now.self.old.backing ≡ now.args.self.old.backing)
+      × (lawful ≡ true
+          → Relaid start (holds now.self.old)
+              (info_at start)
+              (word_at start)
+              (λ hash. codes_run hash (code_at start hash) (take now.index diff.code)));
+  loop-index-2 = λ now.
+    let holds = held generics.M-Accounts-Shelf.entries generics.M-Words-Shelf.entries
+        generics.M-Storage-Shelf.entries generics.M-Wiped-Shelf.entries generics.M-Codes-Shelf.entries in
+    let lawful = generics.M-Accounts-Shelf.lawful && generics.M-Words-Shelf.lawful && generics.M-Storage-Shelf.lawful
+        && generics.M-Wiped-Shelf.lawful && generics.M-Codes-Shelf.lawful in
+    let start = holds now.args.self.old in
+    let diff = now.diff.now in
+    (now.index ≤ length diff.destroyed) × (now.self.old.backing ≡ now.args.self.old.backing)
+      × (lawful ≡ true
+          → Relaid start (holds now.self.old)
+              (λ address. gone_run (Some None) address (info_at
+                  start address) (take now.index diff.destroyed))
+              (λ address key. gone_run (Some zero_word) address
+                  (word_at start address key) (take now.index diff.destroyed))
+              (λ hash. codes_run hash (code_at start hash) diff.code));
+  loop-index-3 = λ now.
+    let holds = held generics.M-Accounts-Shelf.entries generics.M-Words-Shelf.entries
+        generics.M-Storage-Shelf.entries generics.M-Wiped-Shelf.entries generics.M-Codes-Shelf.entries in
+    let lawful = generics.M-Accounts-Shelf.lawful && generics.M-Words-Shelf.lawful && generics.M-Storage-Shelf.lawful
+        && generics.M-Wiped-Shelf.lawful && generics.M-Codes-Shelf.lawful in
+    let start = holds now.args.self.old in
+    let diff = now.diff.now in
+    (now.index ≤ length diff.accounts) × (now.self.old.backing ≡ now.args.self.old.backing)
+      × (lawful ≡ true
+          → Relaid start (holds now.self.old)
+              (λ address. infos_run address (gone_run (Some None) address
+                  (info_at start address) diff.destroyed) (take now.index diff.accounts))
+              (λ address key. words_run address key (gone_run (Some zero_word) address
+                  (word_at start address key) diff.destroyed) (take now.index diff.accounts))
+              (λ hash. codes_run hash (code_at start hash) diff.code));
 }

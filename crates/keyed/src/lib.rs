@@ -3,11 +3,15 @@ use std::hash::Hasher;
 use std::hash::RandomState;
 use std::sync::OnceLock;
 
+mod listed;
 mod places;
+mod shelf;
 #[cfg(test)]
 mod tests;
 
+pub use listed::Listed;
 pub use places::{same_address, same_hash, Places};
+pub use shelf::Shelf;
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, Keyed>;
 pub type HashSet<K> = std::collections::HashSet<K, Keyed>;

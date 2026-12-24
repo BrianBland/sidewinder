@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
     applying-code_at-given, applying-known_account-given, holding-same_bytes-given, listing-apply_authorizations-given,
     posting-apply_credits_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
@@ -36,7 +37,7 @@ applying-code_at = record {
   loop-at-measure = λ now. length now.codes - now.at;
 }
 
-abbrev pub listing-warm_entry {𝓁} : (generics : _) → listing-warm_entry-given {𝓁, _} generics
+abbrev pub listing-warm_entry {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_entry-given {𝓁, _} generics
 listing-warm_entry generics = record {
   loop-index = λ now.
     (now.index ≤ now.count)
@@ -53,7 +54,7 @@ listing-warm_entry generics = record {
         → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub listing-warm_access_list {𝓁} : (generics : _) → listing-warm_access_list-given {𝓁, _} generics
+abbrev pub listing-warm_access_list {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_access_list-given {𝓁, _} generics
 listing-warm_access_list generics = record {
   loop-cursor = λ now.
     (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
@@ -71,7 +72,7 @@ listing-warm_access_list generics = record {
         → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub listing-apply_authorizations {𝓁} : (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
+abbrev pub listing-apply_authorizations {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
 listing-apply_authorizations generics = record {
   loop-cursor = λ now.
     ((it : Behind) (t : Transaction)
@@ -98,7 +99,7 @@ sealing-seal_all = record {
       × (now.receipts.old ≡ now.args.receipts.old ++ sealed) × InOrder 0 past sealed × (now.gas ≡ gas_of past);
 }
 
-abbrev pub posting-apply_credits_commit {𝓁} : (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics
+abbrev pub posting-apply_credits_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics
 posting-apply_credits_commit generics = record {
   loop-index = λ now.
     (now.index ≤ length now.credits.now)

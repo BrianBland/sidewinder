@@ -1,6 +1,6 @@
+from Rattle.evm.specs use Undo
 from Rattle.evm.specs use World, revert, rewind, undone
 from Rattle.evm.specs.Lemmas.Undoing use rewind_append
-from Rattle.evm.types use journal-Undo as Undo
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last

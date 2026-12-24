@@ -1,17 +1,55 @@
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.node.crate.needs use
     header-parse_header-returns-in-None-clause-complete-goal, rules-header_fault-returns-clause-complete-goal,
-    rules-same-loop-index-preserved-goal, rules-same-returns-goal
+    rules-same-loop-index-preserved-goal, rules-same-returns-goal,
+    state-impl-Codes-M-get-returns-in-Some-goal,
+    state-impl-Codes-M-get-returns-goal,
+    state-impl-Codes-M-insert-returns-goal,
+    state-impl-Layered-B-M-wipe-returns-clause-held-goal,
+    state-impl-Layered-B-M-drop_account-returns-clause-held-goal,
+    state-impl-Layered-B-M-write_words-returns-clause-held-goal,
+    state-impl-Layered-B-M-write_account-returns-clause-held-goal,
+    state-impl-Layered-B-M-apply-returns-goal,
+    state-fill-returns-goal,
+    state-fill-loop-at-preserved-goal,
+    state-impl-Layered-B-M-apply-loop-index-preserved-goal,
+    state-impl-Layered-B-M-apply-loop-index-2-init-goal,
+    state-impl-Layered-B-M-apply-loop-index-3-init-goal,
+    state-impl-Layered-B-M-apply-loop-index-2-preserved-goal,
+    state-impl-Layered-B-M-apply-loop-index-3-preserved-goal,
+    state-impl-Database-for-Layered-B-M-basic-returns-in-Some-goal,
+    state-impl-Database-for-Layered-B-M-basic-returns-goal,
+    state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash-goal,
+    state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-goal,
+    state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2-goal,
+    state-impl-Database-for-Layered-B-M-code_by_hash-returns-goal,
+    state-impl-Database-for-Layered-B-M-storage-returns-in-Some-goal,
+    state-impl-Database-for-Layered-B-M-storage-returns-then-has-goal,
+    state-impl-Database-for-Layered-B-M-storage-returns-goal,
+    state-impl-Database-for-Layered-B-M-basic_since-returns-goal,
+    state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some-goal,
+    state-impl-Database-for-Layered-B-M-storage_since-returns-goal
 from Rattle.node.specs use Header, InOrder, IsHeader, Valid, above, header_of, header_wire
+from Rattle.node.specs.Lemmas.Holding use
+    Alike, Known, code_answer, empty_answer, info_answer, still_known, word_answer, agree_out, agree_put, agree_same, agreed, among_next, both, decided, found_none, found_there, cleared, cleared_words, filled_in, five, none_some, inner, inner_is, lent_none, lent_there, kept_opened, known_of,
+    placed, turned, zero_among, zero_cond, zero_under
+from Rattle.node.specs.Lemmas.Writing use
+    Room, all_taken, among_step, cond_same, is_wiped, no_words, not_wiped, relaid_account, relaid_on, relaid_same, room_none, room_put, run_step, settled, words_filled, words_turned, written
+from native.List use get_elem?
+from Rattle.evm.types use journal-AccountDiff as AccountDiff
+from Rattle.evm.specs use Behind, Bytecode, is_some, coded, or_else, same, zero_word
+from Rattle.node.specs.Storing use Agree, codes_run, gone_run, infos_run, settled_on, words_run, Below, Held, Relaid, shown, state_of, agrees, code_at, held, info_at, kept, kept_in, or_zero, word_among, word_at
 from Rattle.node.specs.Lemmas.Same use one-header, wire-same
 from Rattle.rlp.specs.Lemmas.Lists use taken_next
 from RattleGenerated.Prelude use
-    List, [], inl, inr, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, [], cond, false, true, ⊤, ℕ, ◌≤◌, ◌&&◌, ◌∷◌, ◌≡◌, inl, inr, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
 from native.List use take-length
+from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub ruleset default_tactic = (auto, with_elements, with_lists)
@@ -66,3 +104,588 @@ rules-header_fault-returns-clause-complete known small accepted =
         inl way ↦ absurd (grind only (own, way.in-Some.is))
       | inr way ↦ way.value-is ∙ way.link_fault.ensures.complete small valid.follows
     ]
+
+pub state-impl-Codes-M-get-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Codes-M-get-returns-in-Some-goal {𝓁}
+state-impl-Codes-M-get-returns-in-Some g known = λ code lawful agree.
+    let found : kept known.args.code_hash.now (g.M-Codes-Shelf.entries known.args.self.old.young) ≡ Some known.in-Some.field-0.now =
+      found_there (g.M-Codes-Shelf.entries known.args.self.old.young) known.args.code_hash.now (known.find.ensures.value lawful same decided) known.in-Some.is in
+    (λ held is. sym (some-injective _ _ is) ∙ known.clone.ensures.value ∙ agreed code _ agree.0 known.args.code_hash.now _ found, subst
+        (λ o. Agree code (g.M-Codes-Shelf.entries o.young) (g.M-Codes-Shelf.entries o.old)) (sym known.end-self) agree)
+
+pub state-impl-Codes-M-get-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Codes-M-get-returns-goal {𝓁}
+state-impl-Codes-M-get-returns g known = λ code lawful agree.
+    let in_codes = g.M-Codes-Shelf.entries in
+    let hash = known.args.code_hash.now in
+    let out = known.take_out.ensures.value lawful same decided in
+    let left = agree_out code hash _ _ agree.1 out.1 in
+    elim known.match-take_out.branch [
+      inl way ↦
+        let right : way.in-Some-take_out.field-0 ≡ coded (code hash) =
+          agreed code _ agree.1 hash _ (sym out.0 ∙ way.in-Some-take_out.is) in
+        (λ held is. sym (some-injective _ _ (sym way.value-is ∙ is)) ∙ right,
+          way.insert.ensures.value code lawful (agree.0, left) (way.clone-in-Some.ensures.value ∙ right))
+      | inr way ↦
+        (λ held is. none_some (sym way.value-is ∙ is),
+          subst (λ o. Agree code (in_codes o.young) (in_codes o.old)) (sym way.end-self) (agree.0, left))
+    ]
+
+pub state-impl-Codes-M-insert-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Codes-M-insert-returns-goal {𝓁}
+state-impl-Codes-M-insert-returns g known = λ code lawful agree is.
+    let in_codes = g.M-Codes-Shelf.entries in
+    let filled = agree_put code known.args.code_hash.now known.args.code _ _ agree.0 is (known.put.ensures.value lawful same decided) in
+    elim known.if-young_bytes-div.branch [
+      inl way ↦ subst (λ o. Agree code (in_codes o.young) (in_codes o.old)) (sym known.end-self)
+          (agree_same code in_codes way.self-young-is (agree_same code in_codes way.replace-old.ensures.unnamed-2 (ap (agrees code) (way.bare.ensures.value lawful))),
+            agree_same code in_codes way.self-old-is (agree_same code in_codes way.replace-old.ensures.value filled))
+      | inr way ↦ subst (λ o. Agree code (in_codes o.young) (in_codes o.old)) (sym known.end-self)
+          (agree_same code in_codes way.self-young-is filled, agree_same code in_codes way.self-old-is agree.1)
+    ]
+
+pub state-impl-Layered-B-M-wipe-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-wipe-returns-clause-held-goal {𝓁}
+state-impl-Layered-B-M-wipe-returns-clause-held g known = λ all.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful all in
+    subst (λ o. Relaid (holds before) (holds o)
+        (info_at (holds before))
+        (λ other key. cond (same address other) (Some zero_word) (word_at (holds before) other key))
+        (code_at (holds before))) (sym known.end-self) (record {
+      infos_are = λ _. refl;
+      words_are = cleared in_words address _ _ _ _ (known.take_out.ensures.value laws.2 same decided).1
+        (known.put.ensures.value laws.3 same decided);
+      codes_are = λ _. refl;
+      young = refl;
+      old_ones = refl;
+      empty = refl;
+    })
+
+pub state-impl-Layered-B-M-drop_account-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-drop_account-returns-clause-held-goal {𝓁}
+state-impl-Layered-B-M-drop_account-returns-clause-held g known = λ all.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful all in
+    let first = known.wipe.ensures.held all in
+    subst (λ o. Relaid (holds before) (holds o)
+        (λ other. cond (same address other) (Some None) (info_at (holds before) other))
+        (λ other key. cond (same address other) (Some zero_word) (word_at (holds before) other key))
+        (code_at (holds before))) (sym known.end-self) (record {
+      infos_are = λ other. known.put.ensures.value laws.0 same decided other
+        ∙ ap (cond (same address other) (Some None)) (first.infos_are other);
+      words_are = first.words_are;
+      codes_are = first.codes_are;
+      young = first.young;
+      old_ones = first.old_ones;
+      empty = first.empty;
+    })
+
+pub state-impl-Layered-B-M-write_words-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_words-returns-clause-held-goal {𝓁}
+state-impl-Layered-B-M-write_words-returns-clause-held g known = λ all.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful all in
+    let room : Room in_words address (in_storage before.storage)
+            (in_storage known.if-not-has.self-storage) =
+      elim known.if-not-has.branch [
+        inl way ↦ subst (λ o. Room in_words address (in_storage before.storage) (in_storage o))
+          (sym way.self-storage-is)
+          (room_put in_words address way.bare.result _ _ (way.bare.ensures.value laws.1)
+            (sym (known.has.ensures.value laws.2 same decided) ∙ way.if-not-has.is) (way.put.ensures.value laws.2 same decided))
+        | inr way ↦ subst (λ o. Room in_words address (in_storage before.storage) (in_storage o))
+          (sym way.self-storage-is)
+          (record { same_words = λ _ _. refl; there = sym (known.has.ensures.value laws.2 same decided) ∙ way.if-not-has.is })
+      ] in
+    let lends = known.find_mut.ensures.value laws.2 same decided in
+    elim known.match-find_mut.branch [
+      inl way ↦
+        let there = lent_there address (in_storage known.if-not-has.self-storage) (in_storage known.borrow-find_mut.new) _ way.in-Some.field-0 lends way.in-Some.is in
+        subst (λ o. Relaid (holds before) (holds o)
+        (info_at (holds before))
+        (λ other key. cond (same address other) (word_among key (word_at (holds before) other key) known.args.storage.now) (word_at (holds before) other key))
+        (code_at (holds before))) (sym known.end-self) (record {
+          infos_are = λ _. refl;
+          words_are = written in_words address (in_storage before.storage) (in_storage known.if-not-has.self-storage) (in_storage known.borrow-find_mut.new)
+              (in_wiped before.wiped) known.args.storage.now _ _ room.same_words there.0 there.1
+            (way.fill.ensures.value laws.1);
+          codes_are = λ _. refl;
+          young = refl;
+          old_ones = refl;
+          empty = refl;
+        })
+      | inr way ↦ room_none room.there (lent_none address (in_storage known.if-not-has.self-storage) (in_storage known.borrow-find_mut.new) _ lends way.in-None.is)
+    ]
+
+pub state-impl-Layered-B-M-write_account-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_account-returns-clause-held-goal {𝓁}
+state-impl-Layered-B-M-write_account-returns-clause-held g known = λ all.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let before = known.args.self.old in
+    let d = known.args.account.now in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful all in
+    let first : Relaid (holds before) (holds known.if-storage_wiped.self) (info_at (holds before))
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at (holds before) other key)) (word_at (holds before) other key))
+            (code_at (holds before)) =
+      elim known.if-storage_wiped.branch [
+        inl way ↦ subst (λ o. Relaid (holds before) (holds o)
+        (info_at (holds before))
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at (holds before) other key)) (word_at (holds before) other key))
+        (code_at (holds before))) (sym way.self-is) (is_wiped d way.if-storage_wiped.is (way.wipe.ensures.held all))
+        | inr way ↦ subst (λ o. Relaid (holds before) (holds o)
+        (info_at (holds before))
+        (λ other key. cond (same d.address other) (cond d.storage_wiped (Some zero_word) (word_at (holds before) other key)) (word_at (holds before) other key))
+        (code_at (holds before))) (sym way.self-is) (not_wiped (holds before) d way.if-storage_wiped.is)
+      ] in
+    let whole = relaid_account {put = (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new }))} d first
+        (known.put.ensures.value laws.0 same decided) (λ _ _. refl) (λ _. refl) refl refl refl in
+    elim known.if-len-gt0.branch [
+      inl way ↦ whole (subst (λ (words : _). Relaid (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) (holds known.args.self.new)
+          (info_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })))
+          (λ other key. cond (same d.address other)
+              (word_among key (word_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) other key) words)
+                  (word_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) other key))
+                      (code_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new }))))
+        way.as_slice.ensures.value (way.write_words.ensures.held all))
+      | inr way ↦ whole (subst (λ o. Relaid (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) (holds o)
+          (info_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })))
+          (λ other key. cond (same d.address other)
+              (word_among key (word_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) other key) d.storage)
+                  (word_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) other key))
+                      (code_at (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new }))))
+        (sym way.end-self) (no_words (holds (record known.if-storage_wiped.self { accounts = known.borrow-put.new })) d
+            (subst (λ n. n ≤ 0) known.len.ensures.value way.if-len-gt0.is)))
+    ]
+
+pub state-impl-Layered-B-M-apply-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-returns-goal {𝓁}
+state-impl-Layered-B-M-apply-returns g known = λ it e settles.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let diff = known.args.diff.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let last = known.loop-index-3.invariant in
+    let whole = all_taken known.loop-index-3.index diff.accounts (subst (λ n. n ≤ known.loop-index-3.index) known.len-3.ensures.value known.loop-index-3-test.is) in
+    subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some (settled_on diff it)) (sym known.end-self)
+      (settled k (g.B-Backing.state known.loop-index-3.self.backing) (holds known.loop-index-3.self) diff (ap g.B-Backing.state last.1 ∙ k.under_is) settles
+        (relaid_on (relaid_same (holds before)) (last.2 k.is_lawful)
+          (λ address. ap (infos_run address _) whole) (λ address key. ap (words_run address key _) whole) (λ _. refl)))
+
+pub state-fill-returns {𝓁} : state-fill-returns-goal {𝓁}
+state-fill-returns g known = λ law key.
+    ap (λ (it : _). kept key (g.W-Shelf.entries it)) known.end-slots ∙ known.loop-at.invariant.1 law key
+      ∙ ap (word_among key (kept key (g.W-Shelf.entries known.args.slots.old)))
+          (all_taken known.loop-at.at known.args.storage.now (subst (λ n. n ≤ known.loop-at.at) known.len.ensures.value known.loop-at-test.is))
+
+pub state-fill-loop-at-preserved {𝓁} : state-fill-loop-at-preserved-goal {𝓁}
+state-fill-loop-at-preserved g known = (omega only (known.at.is, known.loop-at-test.is, known.len.ensures.value), λ law key.
+      known.put.ensures.value law same decided key
+        ∙ among_step key _ known.loop-at.at known.args.storage.now known.element-storage.value _ _ known.at.is known.element-storage.is
+            (known.loop-at.invariant.1 law key))
+
+pub state-impl-Layered-B-M-apply-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-preserved-goal {𝓁}
+state-impl-Layered-B-M-apply-loop-index-preserved g known = 
+    let in_codes = g.M-Codes-Shelf.entries in
+    let diff = known.args.diff.now in
+    (omega only (known.index.is, known.loop-index-test.is, known.len.ensures.value), known.loop-index.invariant.1,
+      λ all.
+        let first = known.loop-index.invariant.2 all in
+        let at : get_elem? diff.code known.loop-index.index ≡ Some known.element-value.value =
+          sym (ap (λ all. get_elem? all known.loop-index.index) known.deref.ensures.value) ∙ known.element-value.is in
+        let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful all in
+        relaid_on first
+          (record { infos_are = λ _. refl; words_are = λ _ _. refl; codes_are = λ hash. known.put.ensures.value laws.4 same decided hash ∙ ap
+              (λ code. cond (same known.element-value.value.0 hash) (Some code)
+                  (kept hash (in_codes known.loop-index.self-codes))) known.clone.ensures.value; young = refl; old_ones = refl; empty = refl; })
+          (first.infos_are) (first.words_are)
+          (λ hash. run_step (λ (code : List ℕ × Bytecode) was. cond (same code.0 hash) (Some code.1) was) _ _ (diff.code) _ _ _ known.index.is at (first.codes_are hash)))
+
+pub state-impl-Layered-B-M-apply-loop-index-2-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-init-goal {𝓁}
+state-impl-Layered-B-M-apply-loop-index-2-init g known = 
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    (omega, known.loop-index.invariant.1, λ all.
+      let first = known.loop-index.invariant.2 all in
+      let whole = all_taken known.loop-index.index known.args.diff.now.code (subst (λ n. n ≤ known.loop-index.index) known.len.ensures.value known.loop-index-test.is) in
+      relaid_on first (relaid_same _) first.infos_are first.words_are
+        (λ hash. first.codes_are hash ∙ ap (codes_run hash (code_at (held in_accounts in_words in_storage in_wiped in_codes known.args.self.old) hash)) whole))
+
+pub state-impl-Layered-B-M-apply-loop-index-3-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-init-goal {𝓁}
+state-impl-Layered-B-M-apply-loop-index-3-init g known = 
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let before = known.args.self.old in
+    (omega, known.loop-index-2.invariant.1, λ all.
+      let first = known.loop-index-2.invariant.2 all in
+      let whole = all_taken known.loop-index-2.index known.args.diff.now.destroyed
+          (subst (λ n. n ≤ known.loop-index-2.index) known.len-2.ensures.value known.loop-index-2-test.is) in
+      relaid_on first (relaid_same _) (λ address. first.infos_are address ∙ ap (gone_run (Some None) address (info_at (holds before) address)) whole)
+        (λ address key. first.words_are address key ∙ ap (gone_run (Some zero_word) address (word_at (holds before) address key)) whole) first.codes_are)
+
+pub state-impl-Layered-B-M-apply-loop-index-2-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-preserved-goal {𝓁}
+state-impl-Layered-B-M-apply-loop-index-2-preserved g known = 
+    let diff = known.args.diff.now in
+    (omega only (known.index.is, known.loop-index-2-test.is, known.len-2.ensures.value), known.drop_account.ensures.backing ∙ known.loop-index-2.invariant.1,
+      λ all.
+        let first = known.loop-index-2.invariant.2 all in
+        let at : get_elem? diff.destroyed known.loop-index-2.index ≡ Some known.element-value.value =
+          sym (ap (λ all. get_elem? all known.loop-index-2.index) known.deref-2.ensures.value) ∙ known.element-value.is in
+        relaid_on first
+          (known.drop_account.ensures.held all)
+          (λ address. run_step (λ name was. cond (same name address) (Some None) was) _ _ (diff.destroyed) _ _ _ known.index.is at (first.infos_are address))
+              (λ address key. run_step (λ name was. cond (same name address) (Some zero_word) was) _ _ (diff.destroyed) _ _ _ known.index.is at
+                  (first.words_are address key))
+          (first.codes_are))
+
+pub state-impl-Layered-B-M-apply-loop-index-3-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-preserved-goal {𝓁}
+state-impl-Layered-B-M-apply-loop-index-3-preserved g known = 
+    let diff = known.args.diff.now in
+    (omega only (known.index.is, known.loop-index-3-test.is, known.len-3.ensures.value), known.write_account.ensures.backing ∙ known.loop-index-3.invariant.1,
+      λ all.
+        let first = known.loop-index-3.invariant.2 all in
+        let at : get_elem? diff.accounts known.loop-index-3.index ≡ Some known.element-value.value =
+          sym (ap (λ all. get_elem? all known.loop-index-3.index) known.deref-3.ensures.value) ∙ known.element-value.is in
+        relaid_on first
+          (known.write_account.ensures.held all)
+          (λ address. run_step (λ (d : AccountDiff) was. cond (same d.address address) (Some (Some d.info)) was) _ _ (diff.accounts) _ _ _ known.index.is at
+              (first.infos_are address)) (λ address key. run_step (λ (d : AccountDiff) was. cond (same d.address address) (words_turned d key was) was) _ _
+                  (diff.accounts) _ _ _ known.index.is at (first.words_are address key))
+          (first.codes_are))
+
+pub state-impl-Database-for-Layered-B-M-basic-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-in-Some-goal {𝓁}
+state-impl-Database-for-Layered-B-M-basic-returns-in-Some g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    (info_answer k address (Some known.in-Some.field-0.now)
+        (found_there (in_accounts before.accounts) address (known.find.ensures.value laws.0 same decided) known.in-Some.is), subst
+            (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-basic-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-goal {𝓁}
+state-impl-Database-for-Layered-B-M-basic-returns g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let got = known.account-loaded.ensures.value k.below k.under_is in
+    let put = known.put.ensures.value laws.0 same decided in
+    let none : kept address (in_accounts before.accounts) ≡ None =
+      found_none (in_accounts before.accounts) address (known.find.ensures.value laws.0 same decided) known.in-None.is in
+    (got.0 ∙ info_answer k address None none,
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self)
+          (still_known k (g.B-Backing.state known.borrow-account.new) _ got.1 k.agree (record {
+        infos = filled_in k.below.info address known.account-loaded.result _ _ put none got.0;
+        words = λ _ _. refl;
+        codes = λ _. refl;
+        empty = refl;
+      })))
+
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash-goal {𝓁}
+state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    (known.clone.ensures.value ∙ empty_answer k known.args.code_hash.now (sym known.same_hash.ensures.value ∙ known.if-same_hash.is), subst
+        (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-goal {𝓁}
+state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let hash = known.args.code_hash.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    (known.clone-in-Some.ensures.value ∙ code_answer k hash (Some known.in-Some.field-0.now) (sym known.same_hash.ensures.value ∙ known.if-same_hash.is)
+        (found_there (in_codes before.codes) hash (known.find.ensures.value laws.4 same decided) known.in-Some.is), subst
+            (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2-goal {𝓁}
+state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let hash = known.args.code_hash.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let law = laws.4 in
+    let none : kept hash (in_codes before.codes) ≡ None =
+      found_none (in_codes before.codes) hash (known.find.ensures.value law same decided) known.in-None.is in
+    let got = known.get.ensures.value k.below.code law k.agree in
+    let is : known.in-Some-get.field-0 ≡ coded (k.below.code hash) = got.0 _ known.in-Some-get.is in
+    (is ∙ code_answer k hash None (sym known.same_hash.ensures.value ∙ known.if-same_hash.is) none,
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self)
+          (still_known k (g.B-Backing.state before.backing) _ k.under_is got.1 (record {
+        infos = λ _. refl;
+        words = λ _ _. refl;
+        codes = filled_in (λ other_hash. coded (k.below.code other_hash)) hash known.clone-in-Some-2.result _ _ (known.put.ensures.value law same decided) none
+            (known.clone-in-Some-2.ensures.value ∙ is);
+        empty = refl;
+      })))
+
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-goal {𝓁}
+state-impl-Database-for-Layered-B-M-code_by_hash-returns g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let hash = known.args.code_hash.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let law = laws.4 in
+    let none : kept hash (in_codes before.codes) ≡ None =
+      found_none (in_codes before.codes) hash (known.find.ensures.value law same decided) known.in-None.is in
+    let got = known.get.ensures.value k.below.code law k.agree in
+    let read = known.code-bytes.ensures.value k.below k.under_is in
+    let is : known.new-code.result ≡ coded (k.below.code hash) =
+      known.new-code.ensures.value ∙ known.new.ensures.value ∙ ap coded (known.as_slice.ensures.value ∙ read.0) in
+    (is ∙ code_answer k hash None (sym known.same_hash.ensures.value ∙ known.if-same_hash.is) none,
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self)
+          (still_known k (g.B-Backing.state known.borrow-code.new) _ read.1 (known.insert.ensures.value k.below.code law got.1 (known.clone-3.ensures.value ∙ is))
+              (record {
+        infos = λ _. refl;
+        words = λ _ _. refl;
+        codes = filled_in (λ other_hash. coded (k.below.code other_hash)) hash known.clone-2.result _ _ (known.put-2.ensures.value law same decided) none
+            (known.clone-2.ensures.value ∙ is);
+        empty = refl;
+      })))
+
+pub state-impl-Database-for-Layered-B-M-storage-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-in-Some-goal {𝓁}
+state-impl-Database-for-Layered-B-M-storage-returns-in-Some g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let slot = known.args.slot.now.field-0 in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    (word_answer k address slot (Some known.in-Some-find.field-0.now)
+        (ap (or_zero (is_some (kept address (in_wiped before.wiped))))
+            (inner_is in_words (in_storage before.storage) address slot (Some known.in-Some.field-0.now)
+                (found_there (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) known.in-Some.is)
+        ∙ found_there (in_words known.in-Some.field-0.now) slot (known.find-in-Some.ensures.value laws.1 same decided) known.in-Some-find.is)),
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-storage-returns-then-has {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-then-has-goal {𝓁}
+state-impl-Database-for-Layered-B-M-storage-returns-then-has g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let slot = known.args.slot.now.field-0 in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let none : inner in_words (in_storage before.storage) address slot ≡ None =
+      elim known.match-find.branch [
+        inl way ↦ inner_is in_words (in_storage before.storage) address slot (Some way.in-Some.field-0.now)
+            (found_there (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-Some.is)
+          ∙ found_none (in_words way.in-Some.field-0.now) slot (way.find-in-Some.ensures.value laws.1 same decided) way.in-None.is
+        | inr way ↦ inner_is in_words (in_storage before.storage) address slot None
+            (found_none (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-None-find.is)
+      ] in
+    let wet = sym (known.has.ensures.value laws.3 same decided) in
+    (word_answer k address slot (Some zero_word) (λ i. or_zero ((wet ∙ known.if-has.is) i) (none i)), subst
+        (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-storage-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-goal {𝓁}
+state-impl-Database-for-Layered-B-M-storage-returns g known = λ it e.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let slot = known.args.slot.now.field-0 in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let none : inner in_words (in_storage before.storage) address slot ≡ None =
+      elim known.match-find.branch [
+        inl way ↦ inner_is in_words (in_storage before.storage) address slot (Some way.in-Some.field-0.now)
+            (found_there (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-Some.is)
+          ∙ found_none (in_words way.in-Some.field-0.now) slot (way.find-in-Some.ensures.value laws.1 same decided) way.in-None.is
+        | inr way ↦ inner_is in_words (in_storage before.storage) address slot None
+            (found_none (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-None-find.is)
+      ] in
+    let wet = sym (known.has.ensures.value laws.3 same decided) in
+    let room : Room in_words address (in_storage before.storage)
+            (in_storage known.if-not-has.self-storage) =
+      elim known.if-not-has.branch [
+        inl way ↦ subst (λ o. Room in_words address (in_storage before.storage) (in_storage o))
+          (sym way.self-storage-is)
+          (room_put in_words address way.bare.result _ _ (way.bare.ensures.value laws.1)
+            (sym (known.has-2.ensures.value laws.2 same decided) ∙ way.if-not-has.is) (way.put.ensures.value laws.2 same decided))
+        | inr way ↦ subst (λ o. Room in_words address (in_storage before.storage) (in_storage o))
+          (sym way.self-storage-is)
+          (record { same_words = λ _ _. refl; there = sym (known.has-2.ensures.value laws.2 same decided) ∙ way.if-not-has.is })
+      ] in
+    let lends = known.find_mut.ensures.value laws.2 same decided in
+    let got = known.storage-value.ensures.value k.below k.under_is in
+    let held_none : word_at (holds before) address slot ≡ None = λ i. or_zero ((wet ∙ known.if-has.is) i) (none i) in
+    elim known.match-find_mut.branch [
+      inl way ↦
+        let there = lent_there address (in_storage known.if-not-has.self-storage)
+            (in_storage known.borrow-find_mut.new) _ way.in-Some-find_mut.field-0 lends way.in-Some-find_mut.is in
+        (got.0 ∙ word_answer k address slot None held_none,
+          subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self)
+              (still_known k (g.B-Backing.state known.borrow-storage.new) _ got.1 k.agree (record {
+            infos = λ _. refl;
+            words = words_filled k.below.word address slot known.storage-value.result (word_at (holds before)) _
+              (written in_words address (in_storage before.storage) (in_storage known.if-not-has.self-storage) (in_storage known.borrow-find_mut.new)
+                  (in_wiped before.wiped) [ (known.args.slot.now, known.storage-value.result) ] _ _ room.same_words there.0 there.1
+                (way.put-in-Some.ensures.value laws.1 same decided)) held_none got.0;
+            codes = λ _. refl;
+            empty = refl;
+          })))
+      | inr way ↦ room_none room.there (lent_none address (in_storage known.if-not-has.self-storage)
+          (in_storage known.borrow-find_mut.new) _ lends way.in-None-find_mut.is)
+    ]
+
+pub state-impl-Database-for-Layered-B-M-basic_since-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic_since-returns-goal {𝓁}
+state-impl-Database-for-Layered-B-M-basic_since-returns g known = λ it e right.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let found : known.copied.result ≡ kept address (in_accounts before.accounts) =
+      known.copied.ensures.value ∙ known.find.ensures.value laws.0 same decided in
+    let under : known.args.base ≡ k.below.info address =
+      right ∙ ap (λ (b : _). b.beneath.info address) k.is in
+    (known.unwrap_or.ensures.chooses ∙ (λ i. or_else (under i) (found i)) ∙ info_answer k address _ refl,
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some-goal {𝓁}
+state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some g known = λ it e right.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let slot = known.args.slot.now.field-0 in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    (word_answer k address slot (Some known.in-Some-find.field-0.now)
+        (ap (or_zero (is_some (kept address (in_wiped before.wiped))))
+            (inner_is in_words (in_storage before.storage) address slot (Some known.in-Some.field-0.now)
+                (found_there (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) known.in-Some.is)
+        ∙ found_there (in_words known.in-Some.field-0.now) slot (known.find-in-Some.ensures.value laws.1 same decided) known.in-Some-find.is)),
+      subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub state-impl-Database-for-Layered-B-M-storage_since-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-goal {𝓁}
+state-impl-Database-for-Layered-B-M-storage_since-returns g known = λ it e right.
+    let in_accounts = g.M-Accounts-Shelf.entries in
+    let in_words = g.M-Words-Shelf.entries in
+    let in_storage = g.M-Storage-Shelf.entries in
+    let in_wiped = g.M-Wiped-Shelf.entries in
+    let in_codes = g.M-Codes-Shelf.entries in
+    let holds = held in_accounts in_words in_storage in_wiped in_codes in
+    let lawful = g.M-Accounts-Shelf.lawful && g.M-Words-Shelf.lawful && g.M-Storage-Shelf.lawful && g.M-Wiped-Shelf.lawful && g.M-Codes-Shelf.lawful in
+    let before = known.args.self.old in
+    let address = known.args.address.now in
+    let slot = known.args.slot.now.field-0 in
+    let k = known_of lawful (g.B-Backing.state before.backing) (holds before) it e in
+    let laws = five g.M-Accounts-Shelf.lawful g.M-Words-Shelf.lawful g.M-Storage-Shelf.lawful g.M-Wiped-Shelf.lawful g.M-Codes-Shelf.lawful k.is_lawful in
+    let none : inner in_words (in_storage before.storage) address slot ≡ None =
+      elim known.match-find.branch [
+        inl way ↦ inner_is in_words (in_storage before.storage) address slot (Some way.in-Some.field-0.now)
+            (found_there (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-Some.is)
+          ∙ found_none (in_words way.in-Some.field-0.now) slot (way.find-in-Some.ensures.value laws.1 same decided) way.in-None.is
+        | inr way ↦ inner_is in_words (in_storage before.storage) address slot None
+            (found_none (in_storage before.storage) address (known.find.ensures.value laws.2 same decided) way.in-None-find.is)
+      ] in
+    let wet = sym (known.has.ensures.value laws.3 same decided) in
+    (elim known.if-has.branch [
+        inl way ↦ way.value-is ∙ word_answer k address slot (Some zero_word) (λ i. or_zero ((wet ∙ way.if-has.is) i) (none i))
+        | inr way ↦ way.value-is ∙ right ∙ ap (λ (b : Behind). b.beneath.word address slot) k.is
+          ∙ word_answer k address slot None (λ i. or_zero ((wet ∙ way.if-has.is) i) (none i))
+      ], subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)

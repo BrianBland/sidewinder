@@ -1,3 +1,4 @@
+from Rattle.evm.specs use Undo
 from Prim.Native.Nat use suc, zero
 from Rattle.evm.specs use
     Account, Acts, Base, Counts, Flagged, Marked, Op, Possible, World, account_at, act, adjust, call, closed, create,
@@ -11,7 +12,7 @@ from Rattle.evm.specs.Lemmas.Filing use kept_name, named_at, named_push
 from Rattle.evm.specs.Lemmas.NoTrace use Fit, run_back, step_fits
 from Rattle.evm.specs.Lemmas.Steps use same_numbers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.u256.types use U256

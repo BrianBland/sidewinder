@@ -1,0 +1,198 @@
+-- A list in which the first entry with a key counts, as the map that `Shelf` describes.
+from Prim.Native.Nat use suc, zero
+from Rattle.keyed.specs use Decides, is_some, kept, spot
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, refl, take, true, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub value_of : {V : Type 0} → Option (ℕ × V) → Option V
+value_of None = None
+value_of (Some entry) = Some entry.1
+
+eqb_is : (x y : ℕ) → eqb x y ≡ true → x ≡ y
+eqb_is x y e = grind only e
+
+eqb_same : (x : ℕ) → eqb x x ≡ true
+eqb_same x = grind
+
+pub eqb_off : (x y : ℕ) → (x ≡ y → ⊥) → eqb x y ≡ false
+eqb_off x y differ = go (eqb x y) refl
+  where
+    go : (hit : Bool) → eqb x y ≡ hit → hit ≡ false
+    go true at = absurd (differ (eqb_is x y at))
+    go false _ = refl
+
+pub eqb_on : (x y : ℕ) → x ≡ y → eqb x y ≡ true
+eqb_on x y same = subst (λ z. eqb x z ≡ true) same (eqb_same x)
+
+pub spot_most : {V : Type 0} (key : ℕ) (xs : List (ℕ × V)) → spot key xs ≤ length xs
+spot_most _ [] = omega
+spot_most key (x ∷ rest) = go (eqb x.0 key) (spot_most key rest)
+  where
+    go : (hit : Bool) → spot key rest ≤ length rest → cond hit 0 (suc (spot key rest)) ≤ suc (length rest)
+    go true _ = omega
+    go false short = omega only short
+
+pub spot_key : {V : Type 0} (key : ℕ) (xs : List (ℕ × V)) (x : ℕ × V) → get_elem? xs (spot key xs) ≡ Some x → x.0 ≡ key
+spot_key _ [] _ found = absurd (grind only found)
+spot_key key (y ∷ rest) x found = go (eqb y.0 key) refl (spot_key key rest x) found
+  where
+    go : (hit : Bool) → eqb y.0 key ≡ hit → (get_elem? rest (spot key rest) ≡ Some x → x.0 ≡ key)
+        → get_elem? (y ∷ rest) (cond hit 0 (suc (spot key rest))) ≡ Some x → x.0 ≡ key
+    go true at _ here = grind only (eqb_is y.0 key at, here)
+    go false _ further there = further there
+
+-- The search has passed these without a hit.
+pub spot_on : {V : Type 0} (key at : ℕ) (xs : List (ℕ × V)) (x : ℕ × V) → get_elem? xs at ≡ Some x → eqb x.0 key ≡ false
+    → at ≤ spot key xs → suc at ≤ spot key xs
+spot_on _ _ [] _ found _ _ = absurd (grind only found)
+spot_on {V} key zero (y ∷ rest) x found miss _ = go (eqb y.0 key) (ap (λ (o : Option (ℕ × V)). missed o) found ∙ miss)
+  where
+    missed : Option (ℕ × V) → Bool
+    missed None = false
+    missed (Some e) = eqb e.0 key
+    go : (hit : Bool) → hit ≡ false → 1 ≤ cond hit 0 (suc (spot key rest))
+    go true e = absurd (grind only e)
+    go false _ = omega
+spot_on key (suc at) (y ∷ rest) x found miss before = go (eqb y.0 key) (spot_on key at rest x found miss) before
+  where
+    go : (hit : Bool) → (at ≤ spot key rest → suc at ≤ spot key rest) → suc at ≤ cond hit 0 (suc (spot key rest))
+        → suc (suc at) ≤ cond hit 0 (suc (spot key rest))
+    go true _ e = absurd (omega only e)
+    go false further e = omega only (further (omega only e))
+
+pub spot_at : {V : Type 0} (key at : ℕ) (xs : List (ℕ × V)) (x : ℕ × V) → get_elem? xs at ≡ Some x → eqb x.0 key ≡ true
+    → at ≤ spot key xs → at ≡ spot key xs
+spot_at _ _ [] _ found _ _ = absurd (grind only found)
+spot_at {V} key zero (y ∷ rest) x found hit _ = go (eqb y.0 key) (ap (λ (o : Option (ℕ × V)). there o) found ∙ hit)
+  where
+    there : Option (ℕ × V) → Bool
+    there None = true
+    there (Some e) = eqb e.0 key
+    go : (hit : Bool) → hit ≡ true → 0 ≡ cond hit 0 (suc (spot key rest))
+    go true _ = refl
+    go false e = absurd (grind only e)
+spot_at key (suc at) (y ∷ rest) x found hit before = go (eqb y.0 key) (spot_at key at rest x found hit) before
+  where
+    go : (hit : Bool) → (at ≤ spot key rest → at ≡ spot key rest) → suc at ≤ cond hit 0 (suc (spot key rest))
+        → suc at ≡ cond hit 0 (suc (spot key rest))
+    go true _ e = absurd (omega only e)
+    go false further e = ap suc (further (omega only e))
+
+mod _ {V : Type 0} (eq : ℕ → ℕ → Bool) (how : Decides eq) where
+  same_number : (x y : ℕ) → eq x y ≡ eqb x y
+  same_number x y = go (eq x y) (eqb x y) refl refl
+    where
+      go : (one two : Bool) → eq x y ≡ one → eqb x y ≡ two → one ≡ two
+      go true true _ _ = refl
+      go false false _ _ = refl
+      go true false a b = sym (sym b ∙ subst (λ z. eqb x z ≡ true) (how.one x y a) (eqb_same x))
+      go false true a b = sym a ∙ subst (λ z. eq x z ≡ true) (eqb_is x y b) (how.itself x)
+
+  pub kept_spot : (key : ℕ) (xs : List (ℕ × V)) → kept eq key xs ≡ value_of (get_elem? xs (spot key xs))
+  kept_spot _ [] = refl
+  kept_spot key (x ∷ rest) =
+      ap (λ hit. cond hit (Some x.1) (kept eq key rest)) (same_number x.0 key) ∙ go (eqb x.0 key) (kept_spot key rest)
+    where
+      go : (hit : Bool) → kept eq key rest ≡ value_of (get_elem? rest (spot key rest))
+          → cond hit (Some x.1) (kept eq key rest) ≡ value_of (get_elem? (x ∷ rest) (cond hit 0 (suc (spot key rest))))
+      go true _ = refl
+      go false further = further
+
+  -- An entry in front with another key than the changed one stays what it is.
+  past : (key : ℕ) (value : Option V) (x : ℕ × V) (other : ℕ) (old new : Option V) → eqb x.0 key ≡ false
+      → new ≡ cond (eq key other) value old
+      → cond (eq x.0 other) (Some x.1) new ≡ cond (eq key other) value (cond (eq x.0 other) (Some x.1) old)
+  past key value x other old new miss is = go (eq x.0 other) (eq key other) refl refl is
+    where
+      go : (one two : Bool) → eq x.0 other ≡ one → eq key other ≡ two → new ≡ cond two value old
+          → cond one (Some x.1) new ≡ cond two value (cond one (Some x.1) old)
+      go true true a b _ =
+          absurd (grind only (sym miss ∙ subst (λ z. eqb x.0 z ≡ true) (how.one x.0 other a ∙ sym (how.one key other b)) (eqb_same x.0)))
+      go true false _ _ _ = refl
+      go false _ _ _ e = e
+
+  pub put_there : (key : ℕ) (value : V) (xs : List (ℕ × V)) → suc (spot key xs) ≤ length xs
+      → (other : ℕ) → kept eq other (set xs (spot key xs) (key, value)) ≡ cond (eq key other) (Some value) (kept eq other xs)
+  put_there _ _ [] short _ = absurd (omega only short)
+  put_there key value (x ∷ rest) short other = go (eqb x.0 key) refl (λ few. put_there key value rest few other) short
+    where
+      go : (hit : Bool) → eqb x.0 key ≡ hit → (suc (spot key rest) ≤ length rest → kept eq other (set rest (spot key rest) (key, value)) ≡ cond (eq key other)
+          (Some value) (kept eq other rest)) → suc (cond hit 0 (suc (spot key rest))) ≤ suc (length rest)
+          → kept eq other (set (x ∷ rest) (cond hit 0 (suc (spot key rest))) (key, value))
+              ≡ cond (eq key other) (Some value) (cond (eq x.0 other) (Some x.1) (kept eq other rest))
+      go true at _ _ =
+          subst (λ k. cond (eq key other) (Some value) (kept eq other rest) ≡ cond (eq key other) (Some value) (cond (eq k other) (Some x.1) (kept eq other rest)))
+            (sym (eqb_is x.0 key at)) (inside (eq key other))
+        where
+          inside : (hit : Bool) → cond hit (Some value) (kept eq other rest) ≡ cond hit (Some value) (cond hit (Some x.1) (kept eq other rest))
+          inside true = refl
+          inside false = refl
+      go false at further e = past key (Some value) x other _ _ at (further (omega only e))
+
+  pub put_behind : (key : ℕ) (value : V) (xs : List (ℕ × V)) → length xs ≤ spot key xs
+      → (other : ℕ) → kept eq other (xs ++ [ (key, value) ]) ≡ cond (eq key other) (Some value) (kept eq other xs)
+  put_behind _ _ [] _ _ = refl
+  put_behind key value (x ∷ rest) long other = go (eqb x.0 key) refl (λ few. put_behind key value rest few other) long
+    where
+      go : (hit : Bool) → eqb x.0 key ≡ hit → (length rest ≤ spot key rest → kept eq other (rest ++ [ (key, value) ]) ≡ cond (eq key other) (Some value)
+          (kept eq other rest)) → suc (length rest) ≤ cond hit 0 (suc (spot key rest))
+          → cond (eq x.0 other) (Some x.1) (kept eq other (rest ++ [ (key, value) ]))
+              ≡ cond (eq key other) (Some value) (cond (eq x.0 other) (Some x.1) (kept eq other rest))
+      go true _ _ e = absurd (omega only e)
+      go false at further e = past key (Some value) x other _ _ at (further (omega only e))
+
+  pub not_there : (key : ℕ) (xs : List (ℕ × V)) → length xs ≤ spot key xs → kept eq key xs ≡ None
+  not_there key xs long = kept_spot key xs ∙ ap value_of (beyond xs (spot key xs) long)
+    where
+      beyond : (ys : List (ℕ × V)) (i : ℕ) → length ys ≤ i → get_elem? ys i ≡ None
+      beyond [] _ _ = refl
+      beyond (_ ∷ _) zero e = absurd (omega only e)
+      beyond (_ ∷ ys) (suc i) e = beyond ys i (omega only e)
+
+  -- Taking out the first entry with the key leaves the other keys as they were.
+  others_stay : (key : ℕ) (xs : List (ℕ × V)) → suc (spot key xs) ≤ length xs → (other : ℕ) → eq key other ≡ false
+      → kept eq other (take (spot key xs) xs ++ drop (suc (spot key xs)) xs) ≡ kept eq other xs
+  others_stay _ [] short _ _ = absurd (omega only short)
+  others_stay key (x ∷ rest) short other differ = go (eqb x.0 key) refl (λ few. others_stay key rest few other differ) short
+    where
+      go : (hit : Bool) → eqb x.0 key ≡ hit → (suc (spot key rest) ≤ length rest → kept eq other
+          (take (spot key rest) rest ++ drop (suc (spot key rest)) rest) ≡ kept eq other rest) → suc (cond hit 0 (suc (spot key rest))) ≤ suc (length rest)
+          → kept eq other (take (cond hit 0 (suc (spot key rest))) (x ∷ rest) ++ drop (suc (cond hit 0 (suc (spot key rest)))) (x ∷ rest))
+              ≡ cond (eq x.0 other) (Some x.1) (kept eq other rest)
+      go true at _ _ = ap (λ hit. cond hit (Some x.1) (kept eq other rest)) (sym (subst (λ k. eq k other ≡ false) (sym (eqb_is x.0 key at)) differ))
+      go false _ further e = ap (cond (eq x.0 other) (Some x.1)) (further (omega only e))
+
+  pub others_out : (key : ℕ) (xs : List (ℕ × V)) → suc (spot key xs) ≤ length xs → (other : ℕ) → eq key other ≡ false
+      → kept eq other (take (spot key xs) xs ++ drop (spot key xs + 1) xs) ≡ kept eq other xs
+  others_out key xs few other differ =
+      ap (λ n. kept eq other (take (spot key xs) xs ++ drop n xs)) (up (spot key xs)) ∙ others_stay key xs few other differ
+    where
+      up : (n : ℕ) → n + 1 ≡ suc n
+      up n = omega
+
+  pub all_out : (key : ℕ) (old new : List (ℕ × V)) → length new ≤ spot key new
+      → ((other : ℕ) → eq key other ≡ false → kept eq other new ≡ kept eq other old)
+      → (other : ℕ) → kept eq other new ≡ cond (eq key other) None (kept eq other old)
+  all_out key old new long stay other = go (eq key other) refl
+    where
+      go : (hit : Bool) → eq key other ≡ hit → kept eq other new ≡ cond hit None (kept eq other old)
+      go true at = subst (λ k. kept eq k new ≡ None) (how.one key other at) (not_there key new long)
+      go false at = stay other at
+
+  -- The value of the entry where the search ends.
+  pub kept_there : (key : ℕ) (xs : List (ℕ × V)) (x : ℕ × V) → get_elem? xs (spot key xs) ≡ Some x → kept eq key xs ≡ Some x.1
+  kept_there key xs x found = kept_spot key xs ∙ ap value_of found
+
+  pub has_is : (key : ℕ) (xs : List (ℕ × V)) (at most : ℕ) → at ≡ spot key xs → most ≡ length xs → ltb at most ≡ is_some (kept eq key xs)
+  has_is key xs at most here all = (λ i. ltb (here i) (all i)) ∙ go (ltb (spot key xs) (length xs)) refl (get_elem? xs (spot key xs)) refl
+    where
+      inside : (ys : List (ℕ × V)) (i : ℕ) → suc i ≤ length ys → get_elem? ys i ≡ None → ⊥
+      inside [] _ e _ = omega only e
+      inside (_ ∷ _) zero _ e = grind only e
+      inside (_ ∷ ys) (suc i) e none = inside ys i (omega only e) none
+      go : (hit : Bool) → ltb (spot key xs) (length xs) ≡ hit → (o : Option (ℕ × V)) → get_elem? xs (spot key xs) ≡ o → hit ≡ is_some (kept eq key xs)
+      go true _ (Some x) e = ap is_some (sym (kept_there key xs x e))
+      go true less None e = absurd (inside xs (spot key xs) (grind only less) e)
+      go false more _ _ = ap is_some (sym (not_there key xs (grind only more)))

@@ -1,0 +1,310 @@
+from Rattle.evm.specs use
+    Apart, Behind, Bytecode, StateDiff, account_in, coded, empty_code_hash, has_address, info_after, is_some, looked_up, or_else,
+    same, word_after, word_names, zero_word
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self
+from Rattle.keyed.specs use Decides, Lends
+from Rattle.evm.types use journal-AccountDiff as AccountDiff, types-AccountInfo as AccountInfo
+from Rattle.node.specs.Storing use
+    Agree, Below, Changes, Entries, shown, Held, agrees, agrees_at, code_at, info_at, is_code, kept, kept_in, opened, or_zero, seen, state_of,
+    word_among, word_at
+from Rattle.u256.types use U256
+from RattleOwnership.References use MutValue, RefValue
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, refl, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub decided : Decides same
+decided = record { one = same_lists; itself = same_self }
+
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true _ e = (refl, e)
+both false _ e = absurd (grind only e)
+
+pub five : (a b c d e : Bool) → (a && b && c && d && e) ≡ true
+    → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true) × (e ≡ true)
+five true true true true true _ = (refl, refl, refl, refl, refl)
+five false _ _ _ _ e = absurd (grind only e)
+five true false _ _ _ e = absurd (grind only e)
+five true true false _ _ e = absurd (grind only e)
+five true true true false _ e = absurd (grind only e)
+five true true true true false e = absurd (grind only e)
+
+pub none_some : {A B : Type 0} {x : A} → None ≡ Some x → B
+none_some e = absurd (grind only e)
+
+-- ---- Codes from earlier blocks
+
+code_is : (bytes : List ℕ) (code : Bytecode) → is_code bytes (Some code) ≡ true → code ≡ coded bytes
+code_is bytes code e =
+    let parts = both (same code.0 bytes) (eqb code.1 (length bytes)) e in
+    let long : code.1 ≡ length bytes = grind only parts.1 in
+    λ i. (same_lists code.0 bytes parts.0 i, long i)
+
+is_its_code : (bytes : List ℕ) → is_code bytes (Some (coded bytes)) ≡ true
+is_its_code bytes = grind only (same_self bytes)
+
+named : (code : List ℕ → List ℕ) (key : List ℕ) (value : Bytecode) (names all : Entries Bytecode)
+    → agrees_at code names all ≡ true
+    → kept key names ≡ Some value
+    → is_code (code key) (kept key all) ≡ true
+named _ _ _ [] _ _ found = none_some found
+named code key value (entry ∷ rest) all e found = go (same entry.0 key) refl (named code key value rest all parts.1)
+  where
+    parts : (is_code (code entry.0) (kept entry.0 all) ≡ true) × (agrees_at code rest all ≡ true)
+    parts = both _ _ e
+    go : (hit : Bool) → same entry.0 key ≡ hit → (kept key rest ≡ Some value → is_code (code key) (kept key all) ≡ true)
+        → is_code (code key) (kept key all) ≡ true
+    go true at _ = subst (λ k. is_code (code k) (kept k all) ≡ true) (same_lists entry.0 key at) parts.0
+    go false at further = further (sym (ap (λ hit. cond hit (Some entry.1) (kept key rest)) at) ∙ found)
+
+pub agreed : (code : List ℕ → List ℕ) (all : Entries Bytecode) → agrees code all ≡ true
+    → (key : List ℕ) (value : Bytecode) → kept key all ≡ Some value → value ≡ coded (code key)
+agreed code all e key value found =
+    code_is (code key) value (sym (ap (is_code (code key)) found) ∙ named code key value all all e found)
+
+pub agreeing : (code : List ℕ → List ℕ) (all : Entries Bytecode)
+    → ((key : List ℕ) (value : Bytecode) → kept key all ≡ Some value → value ≡ coded (code key))
+    → agrees code all ≡ true
+agreeing code all says = go all
+  where
+    one : (key : List ℕ) (found : Option Bytecode) → kept key all ≡ found → is_code (code key) found ≡ true
+    one _ None _ = refl
+    one key (Some value) at = subst (λ it. is_code (code key) (Some it) ≡ true) (sym (says key value at)) (is_its_code (code key))
+    go : (names : Entries Bytecode) → agrees_at code names all ≡ true
+    go [] = refl
+    go (entry ∷ rest) = grind only (one entry.0 (kept entry.0 all) refl, go rest)
+
+pub agree_put : (code : List ℕ → List ℕ) (key : List ℕ) (value : Bytecode) (old new : Entries Bytecode)
+    → agrees code old ≡ true → value ≡ coded (code key) → Changes key (Some value) old new → agrees code new ≡ true
+agree_put code key value old new e right changes =
+    agreeing code new (λ other found is. go other found (same key other) refl (sym (changes other) ∙ is))
+  where
+    go : (other : List ℕ) (found : Bytecode) (hit : Bool) → same key other ≡ hit
+        → cond (same key other) (Some value) (kept other old) ≡ Some found → found ≡ coded (code other)
+    go other found true at is =
+        sym (some-injective _ _ (sym (ap (λ hit. cond hit (Some value) (kept other old)) at) ∙ is)) ∙ right
+          ∙ ap (λ k. coded (code k)) (same_lists key other at)
+    go other found false at is =
+        agreed code old e other found (sym (ap (λ hit. cond hit (Some value) (kept other old)) at) ∙ is)
+
+pub agree_out : (code : List ℕ → List ℕ) (key : List ℕ) (old new : Entries Bytecode)
+    → agrees code old ≡ true → Changes key None old new → agrees code new ≡ true
+agree_out code key old new e changes =
+    agreeing code new (λ other found is. go other found (same key other) refl (sym (changes other) ∙ is))
+  where
+    go : (other : List ℕ) (found : Bytecode) (hit : Bool) → same key other ≡ hit
+        → cond (same key other) None (kept other old) ≡ Some found → found ≡ coded (code other)
+    go other found true at is = none_some (sym (ap (λ hit. cond hit None (kept other old)) at) ∙ is)
+    go other found false at is = agreed code old e other found (sym (ap (λ hit. cond hit None (kept other old)) at) ∙ is)
+
+pub agree_same : {C : Type 0} (code : List ℕ → List ℕ) (codes : C → Entries Bytecode) {one other : C} → one ≡ other
+    → agrees code (codes other) ≡ true → agrees code (codes one) ≡ true
+agree_same code codes is = subst (λ o. agrees code (codes o) ≡ true) (sym is)
+
+-- ---- What the store says
+
+pub record Known (lawful : Bool) (under : Option Below) (held : Held) (it : Behind) : Type 0 where
+  pub below : Below
+  pub under_is : under ≡ Some below
+  pub is_lawful : lawful ≡ true
+  pub agree : Agree below.code held.young held.old
+  pub is : it ≡ seen below held
+
+pub known_of : (lawful : Bool) (under : Option Below) (held : Held) (it : Behind) → state_of lawful under held ≡ Some it
+    → Known lawful under held it
+known_of _ None _ _ e = none_some e
+known_of false (Some _) _ _ e = none_some e
+known_of true (Some below) held it e = go (agrees below.code held.young) (agrees below.code held.old) refl refl
+  where
+    go : (one two : Bool) → agrees below.code held.young ≡ one → agrees below.code held.old ≡ two
+        → Known true (Some below) held it
+    go true true young old = record {
+      below = below;
+      under_is = refl;
+      is_lawful = refl;
+      agree = (young, old);
+      is = sym (some-injective _ _ (sym (λ i. cond (young i && old i) (Some (seen below held)) None) ∙ e));
+    }
+    go false _ young _ =
+        none_some (sym (ap (λ it. cond (it && agrees below.code held.old) (Some (seen below held)) None) young) ∙ e)
+    go true false young old = none_some (sym (λ i. cond (young i && old i) (Some (seen below held)) None) ∙ e)
+
+pub known_again : (below : Below) (lawful : Bool) (under : Option Below) (held : Held) → under ≡ Some below → lawful ≡ true
+    → Agree below.code held.young held.old → state_of lawful under held ≡ Some (seen below held)
+known_again below _ _ held under lawful agree =
+    (λ i. state_of (lawful i) (under i) held)
+      ∙ (λ i. cond (agree.0 i && agree.1 i) (Some (seen below held)) None)
+
+pub record Alike (below : Below) (old new : Held) : Type 0 where
+  pub infos : (address : List ℕ) → or_else (below.info address) (info_at new address) ≡ or_else (below.info address) (info_at old address)
+  pub words : (address key : List ℕ)
+      → or_else (below.word address key) (word_at new address key) ≡ or_else (below.word address key) (word_at old address key)
+  pub codes : (hash : List ℕ)
+      → or_else (coded (below.code hash)) (code_at new hash) ≡ or_else (coded (below.code hash)) (code_at old hash)
+  pub empty : new.empty ≡ old.empty
+
+pub seen_alike : (below : Below) (old new : Held) → Alike below old new → seen below new ≡ seen below old
+seen_alike below old new alike i = record {
+  now = record {
+    info = λ address. alike.infos address i;
+    word = λ address key. alike.words address key i;
+    code = λ hash. cond (same hash empty_code_hash) (alike.empty i) (alike.codes hash i);
+  };
+  beneath = (seen below old).beneath;
+  surveys = false;
+}
+
+-- What was read is held from now on, which changes nothing that the store says.
+pub filled_in : {V : Type 0} (under : List ℕ → V) (key : List ℕ) (value : V) (old new : Entries V)
+    → Changes key (Some value) old new → kept key old ≡ None → value ≡ under key
+    → (other : List ℕ) → or_else (under other) (kept other new) ≡ or_else (under other) (kept other old)
+filled_in under key value old new changes none right other =
+    ap (or_else (under other)) (changes other) ∙ go (same key other) refl
+  where
+    go : (hit : Bool) → same key other ≡ hit
+        → or_else (under other) (cond hit (Some value) (kept other old)) ≡ or_else (under other) (kept other old)
+    go true at =
+        let is : key ≡ other = same_lists key other at in
+        right ∙ ap under is ∙ sym (ap (or_else (under other)) (sym (ap (λ k. kept k old) is) ∙ none))
+    go false _ = refl
+
+-- ---- Words
+
+abbrev pub onto : {V W : Type 0} → (V → W) → Option V → Option W
+onto _ None = None
+onto f (Some x) = Some (f x)
+
+pub kept_opened : {V W : Type 0} (f : V → W) (key : List ℕ) (all : Entries V) → kept key (opened f all) ≡ onto f (kept key all)
+kept_opened _ _ [] = refl
+kept_opened f key (entry ∷ rest) = go (same entry.0 key) (kept_opened f key rest)
+  where
+    go : (hit : Bool) → kept key (opened f rest) ≡ onto f (kept key rest)
+        → cond hit (Some (f entry.1)) (kept key (opened f rest)) ≡ onto f (cond hit (Some entry.1) (kept key rest))
+    go true _ = refl
+    go false further = further
+
+abbrev pub inner : {W : Type 0} → (W → Entries U256) → Entries W → List ℕ → List ℕ → Option U256
+inner words all address key = kept_in key (kept address (opened words all))
+
+pub inner_is : {W : Type 0} (words : W → Entries U256) (all : Entries W) (address key : List ℕ) (found : Option W)
+    → kept address all ≡ found → inner words all address key ≡ kept_in key (onto words found)
+inner_is words all address key _ e = ap (kept_in key) (kept_opened words address all ∙ ap (onto words) e)
+
+-- An account with no words yet gets an empty place for them.
+pub placed : {W : Type 0} (words : W → Entries U256) (address : List ℕ) (bare : W) (old new : Entries W)
+    → words bare ≡ [] → kept address old ≡ None → Changes address (Some bare) old new
+    → (other key : List ℕ) → inner words new other key ≡ inner words old other key
+placed words address bare old new empty none changes other key =
+    inner_is words new other key _ (changes other) ∙ go (same address other) refl ∙ sym (inner_is words old other key _ refl)
+  where
+    go : (hit : Bool) → same address other ≡ hit
+        → kept_in key (onto words (cond hit (Some bare) (kept other old))) ≡ kept_in key (onto words (kept other old))
+    go true at =
+        ap (kept key) empty
+          ∙ sym (ap (λ it. kept_in key (onto words it)) (sym (ap (λ k. kept k old) (same_lists address other at)) ∙ none))
+    go false _ = refl
+
+-- One account's words change as `turn` says.
+pub turned : {W : Type 0} (words : W → Entries U256) (address : List ℕ) (before after : W) (old new : Entries W)
+    (turn : List ℕ → Option U256 → Option U256)
+    → kept address old ≡ Some before → Changes address (Some after) old new
+    → ((key : List ℕ) → kept key (words after) ≡ turn key (kept key (words before)))
+    → (other key : List ℕ)
+    → inner words new other key ≡ cond (same address other) (turn key (inner words old other key)) (inner words old other key)
+turned words address before after old new turn there changes turns other key =
+    inner_is words new other key _ (changes other) ∙ go (same address other) refl
+  where
+    go : (hit : Bool) → same address other ≡ hit
+        → kept_in key (onto words (cond hit (Some after) (kept other old)))
+            ≡ cond hit (turn key (inner words old other key)) (inner words old other key)
+    go true at =
+        turns key ∙ ap (turn key) (sym (inner_is words old other key _ (sym (ap (λ k. kept k old) (same_lists address other at)) ∙ there)))
+    go false _ = sym (inner_is words old other key _ refl)
+
+pub zero_under : (wiped hit : Bool) (word : U256) (before : Option U256)
+    → or_zero wiped (cond hit (Some word) before) ≡ cond hit (Some word) (or_zero wiped before)
+zero_under _ true _ _ = refl
+zero_under _ false _ _ = refl
+
+pub zero_among : (wiped : Bool) (key : List ℕ) (before : Option U256) (all : List (U256 × U256))
+    → or_zero wiped (word_among key before all) ≡ word_among key (or_zero wiped before) all
+zero_among _ _ _ [] = refl
+zero_among wiped key before (word ∷ rest) =
+    zero_among wiped key (cond (same word.0.field-0 key) (Some word.1) before) rest
+      ∙ ap (λ it. word_among key it rest) (zero_under wiped (same word.0.field-0 key) word.1 before)
+
+pub zero_cond : (wiped hit : Bool) (one other : Option U256)
+    → or_zero wiped (cond hit one other) ≡ cond hit (or_zero wiped one) (or_zero wiped other)
+zero_cond _ true _ _ = refl
+zero_cond _ false _ _ = refl
+
+pub among_next : (key : List ℕ) (before : Option U256) (all : List (U256 × U256)) (word : U256 × U256)
+    → word_among key before (all ++ [ word ]) ≡ cond (same word.0.field-0 key) (Some word.1) (word_among key before all)
+among_next _ _ [] _ = refl
+among_next key before (first ∷ rest) word = among_next key (cond (same first.0.field-0 key) (Some first.1) before) rest word
+
+-- A wiped account has no older words.
+pub cleared : {W : Type 0} (words : W → Entries U256) (address : List ℕ) (old new : Entries W) (wiped after : Entries Bool)
+    → Changes address None old new → Changes address (Some true) wiped after
+    → (other key : List ℕ)
+    → or_zero (is_some (kept other after)) (inner words new other key)
+        ≡ cond (same address other) (Some zero_word) (or_zero (is_some (kept other wiped)) (inner words old other key))
+cleared words address old new wiped after out put other key =
+    (λ i. or_zero (is_some (put other i)) (inner_is words new other key _ (out other) i)) ∙ go (same address other)
+  where
+    go : (hit : Bool)
+        → or_zero (is_some (cond hit (Some true) (kept other wiped))) (kept_in key (onto words (cond hit None (kept other old))))
+            ≡ cond hit (Some zero_word) (or_zero (is_some (kept other wiped)) (inner words old other key))
+    go true = refl
+    go false = ap (or_zero (is_some (kept other wiped))) (sym (inner_is words old other key _ refl))
+
+-- ---- An answer
+
+mod _ {lawful : Bool} {under : Option Below} {held : Held} {it : Behind} (k : Known lawful under held it) where
+  pub info_answer : (address : List ℕ) (found : Option (Option AccountInfo)) → info_at held address ≡ found
+      → or_else (k.below.info address) found ≡ it.now.info address
+  info_answer address _ e = sym (ap (or_else (k.below.info address)) e) ∙ sym (ap (λ (b : Behind). b.now.info address) k.is)
+
+  pub word_answer : (address key : List ℕ) (found : Option U256) → word_at held address key ≡ found
+      → or_else (k.below.word address key) found ≡ it.now.word address key
+  word_answer address key _ e =
+      sym (ap (or_else (k.below.word address key)) e) ∙ sym (ap (λ (b : Behind). b.now.word address key) k.is)
+
+  pub code_answer : (hash : List ℕ) (found : Option Bytecode) → same hash empty_code_hash ≡ false → code_at held hash ≡ found
+      → or_else (coded (k.below.code hash)) found ≡ it.now.code hash
+  code_answer hash _ other e =
+      sym (ap (or_else (coded (k.below.code hash))) e)
+        ∙ sym (ap (λ hit. cond hit held.empty (or_else (coded (k.below.code hash)) (code_at held hash))) other)
+        ∙ sym (ap (λ (b : Behind). b.now.code hash) k.is)
+
+  pub empty_answer : (hash : List ℕ) → same hash empty_code_hash ≡ true → held.empty ≡ it.now.code hash
+  empty_answer hash is =
+      sym (ap (λ hit. cond hit held.empty (or_else (coded (k.below.code hash)) (code_at held hash))) is)
+        ∙ sym (ap (λ (b : Behind). b.now.code hash) k.is)
+
+  pub still_known : (now_under : Option Below) (new : Held) → now_under ≡ Some k.below
+      → Agree k.below.code new.young new.old → Alike k.below held new → state_of lawful now_under new ≡ Some it
+  still_known now_under new is agree alike =
+      known_again k.below lawful now_under new is k.is_lawful agree
+        ∙ ap (λ (b : Behind). Some b) (seen_alike k.below held new alike ∙ sym k.is)
+
+pub cleared_words : (below : Below) (held : Held) (address key : List ℕ)
+    → kept_in key (kept address held.storage) ≡ None → kept address held.wiped ≡ None → word_at held address key ≡ None
+cleared_words _ _ _ _ none dry = λ i. or_zero (is_some (dry i)) (none i)
+
+pub found_there : {V : Type 0} {result : Option (RefValue V)} {found : RefValue V} (all : Entries V) (key : List ℕ)
+    → shown result ≡ kept key all → result ≡ Some found → kept key all ≡ Some found.now
+found_there _ _ says is = sym says ∙ ap shown is
+
+pub found_none : {V : Type 0} {result : Option (RefValue V)} (all : Entries V) (key : List ℕ)
+    → shown result ≡ kept key all → result ≡ None → kept key all ≡ None
+found_none _ _ says is = sym says ∙ ap shown is
+
+pub lent_there : {V : Type 0} (key : List ℕ) (old new : Entries V) (result : Option (MutValue V)) (lent : MutValue V)
+    → Lends same key old new result → result ≡ Some lent → (kept key old ≡ Some lent.old) × Changes key (Some lent.new) old new
+lent_there key old new _ lent says is = subst (λ r. Lends same key old new r) is says
+
+pub lent_none : {V : Type 0} (key : List ℕ) (old new : Entries V) (result : Option (MutValue V))
+    → Lends same key old new result → result ≡ None → kept key old ≡ None
+lent_none key old new result says is = (subst (λ r. Lends same key old new r) is says).0

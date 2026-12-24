@@ -1,3 +1,4 @@
+from Rattle.evm.specs use Undo
 from Prim.Native.Nat use suc, zero
 from Rattle.evm.specs use
     Account, Base, Cell, Face, Fetched, Loaded, Same, Turned, Warmed, World, account_of, account_place, adjust, after, cell, cell_of,
@@ -10,7 +11,7 @@ from Rattle.evm.specs.Lemmas.Filing use found_by, place_there, same_lists, same_
 from Rattle.evm.specs.Lemmas.Grown use at_adjust, grown_push, grown_refl
 from Rattle.evm.specs.Lemmas.Sight use same_of_alike
 from Rattle.evm.specs.Lemmas.Steps use accounts_self
-from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.types.journal-Undo use SlotWarmed
 from Rattle.gas.specs use same
 from Rattle.u256.types use U256
