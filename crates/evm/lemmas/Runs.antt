@@ -1,0 +1,373 @@
+from Prim.Native.Nat use max, min, suc, zero
+from Rattle.evm.specs.Instructions use
+    Analysed, Block, Destination, Enough, Instruction, Run, Straight, after, at_start, behind, below, ends, gas_of, highest, lit, moved, row, width
+from Rattle.evm.specs.Lemmas.Places use all-below, below-less, below-same
+from Rattle.evm.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-append, get_or-append_right, length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub width-some : (op : ℕ) → 0 < width op
+width-some op = grind
+
+pub same-some : {a b : ℕ} → Some a ≡ Some b → a ≡ b
+same-some is = grind only is
+
+compare-places : (a b : ℕ) → (a < b) ⊎ ((a ≡ b) ⊎ (b < a))
+compare-places a b = grind
+
+-- Two instructions never overlap: the one that starts later starts behind the other.
+apart-within : (fuel : ℕ) (code : List ℕ) (p q op : ℕ) → p + q ≤ fuel → Instruction code p → Instruction code q
+    → get_elem? code p ≡ Some op → p < q → p + width op ≤ q
+apart-within zero code p q op few _ _ _ less = absurd (omega (few, less))
+apart-within (suc fuel) code p _ op few here at_start is less = absurd (omega less)
+apart-within (suc fuel) code p _ op few here (behind {at = m} {op = other} before there) is less = elim (compare-places p m) [
+    inl early ↦ omega (apart-within fuel code p m op (omega (few, width-some other)) here before is early, width-some other)
+  | inr (inl same) ↦
+      let one : op ≡ other = same-some (sym is ∙ ap (get_elem? code) same ∙ there) in
+      omega (ap width one, same)
+  | inr (inr late) ↦ absurd (omega (apart-within fuel code m p other (omega (few, less)) before here there late, less))
+  ]
+
+pub apart : (code : List ℕ) (p q op : ℕ) → Instruction code p → Instruction code q
+    → get_elem? code p ≡ Some op → p < q → p + width op ≤ q
+apart code p q op = apart-within (p + q) code p q op (omega)
+
+pub reached : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end : ℕ) → Instruction code start → Run code start ops end → Instruction code end
+reached code start [] end here run = subst (Instruction code) run here
+reached code start (op ∷ rest) end here run = reached code (start + width op) rest end (behind here run.0) run.1
+
+pub run-more : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end op : ℕ) → Run code start ops end → get_elem? code end ≡ Some op
+    → Run code start (ops ++ [ op ]) (end + width op)
+run-more code start [] end op run is = (ap (get_elem? code) run ∙ is, ap (λ p. p + width op) run)
+run-more code start (x ∷ rest) end op run is = (run.0, run-more code (start + width x) rest end op run.1 is)
+
+pub run-forward : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end : ℕ) → Run code start ops end → start + length ops ≤ end
+run-forward code start [] end run = omega run
+run-forward code start (op ∷ rest) end run = omega (run-forward code (start + width op) rest end run.1, width-some op)
+
+-- An instruction between the ends of a run is one of the run.
+pub among-run : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end q : ℕ) → Instruction code start → Instruction code q
+    → Run code start ops end → start ≤ q → q < end
+    → (i : ℕ) × (op : ℕ) × (get_elem? ops i ≡ Some op) × (get_elem? code q ≡ Some op) × (i ≡ 0 → q ≡ start)
+among-run code start [] end q _ _ run low high = absurd (omega (run, low, high))
+among-run code start (op ∷ rest) end q here there run low high = elim (compare-places start q) [
+    inl less ↦
+      let far = apart code start q op here there run.0 less in
+      let (i, x, one, two, _) = among-run code (start + width op) rest end q (behind here run.0) there run.1 far high in
+      (suc i, x, one, two, λ none. absurd (omega none))
+  | inr (inl same) ↦ (0, op, refl, ap (get_elem? code) (sym same) ∙ run.0, λ _. sym same)
+  | inr (inr more) ↦ absurd (omega (low, more))
+  ]
+
+pub only-first : (code : List ℕ) (table : List OpInfo) (start : ℕ) (ops : List ℕ) (end q : ℕ) → Instruction code start
+    → Run code start ops end → Straight table ops → Destination code q → start ≤ q → q < end → q ≡ start
+only-first code table start ops end q here run straight there low high =
+    let (i, op, one, two, first) = among-run code start ops end q here there.0 run low high in
+    let jump : op ≡ 0x5b = same-some (sym two ∙ there.1) in
+    elim (compare-places 0 i) [
+      inl some ↦ absurd ((straight i op one).0 some jump)
+    | inr (inl none) ↦ first (sym none)
+    | inr (inr less) ↦ absurd (omega less)
+    ]
+
+-- What is known of the instructions so far, of which the next one is not the last.
+abbrev pub Open : List OpInfo → List ℕ → Type 0
+Open table ops = (i op : ℕ) → get_elem? ops i ≡ Some op
+    → (0 < i → op ≢ 0x5b) × ((row table op).valid ≡ true) × (ends op ≡ false)
+
+pub last-or-before : (ops : List ℕ) (last i op : ℕ) → get_elem? (ops ++ [ last ]) i ≡ Some op
+    → (get_elem? ops i ≡ Some op × i < length ops) ⊎ ((i ≡ length ops) × (op ≡ last))
+last-or-before [] last zero op is = inr (refl, sym (same-some is))
+last-or-before [] last (suc i) op is = absurd (grind only is)
+last-or-before (x ∷ rest) last zero op is = inl (is, omega)
+last-or-before (x ∷ rest) last (suc i) op is = elim (last-or-before rest last i op is) [
+    inl before ↦ inl (before.0, omega (before.1))
+  | inr there ↦ inr (omega (there.0), there.1)
+  ]
+
+pub straight-more : (table : List OpInfo) (ops : List ℕ) (last : ℕ) → Open table ops → (0 < length ops → last ≢ 0x5b)
+    → Straight table (ops ++ [ last ])
+straight-more table ops last going fresh i op is = elim (last-or-before ops last i op is) [
+    inl before ↦ let (first, valid, on) = going i op before.0 in (first, λ _. (valid, on))
+  | inr there ↦
+      (λ some jump. fresh (omega (some, there.0)) (sym there.1 ∙ jump),
+       λ more. absurd (omega (more, there.0, length-append ops [ last ])))
+  ]
+
+pub going-more : (table : List OpInfo) (ops : List ℕ) (last : ℕ) → Open table ops → (0 < length ops → last ≢ 0x5b)
+    → (row table last).valid ≡ true → ends last ≡ false → Open table (ops ++ [ last ])
+going-more table ops last going fresh valid on i op is = elim (last-or-before ops last i op is) [
+    inl before ↦ going i op before.0
+  | inr there ↦
+      (λ some jump. fresh (omega (some, there.0)) (sym there.1 ∙ jump),
+       ap (λ x. (row table x).valid) there.1 ∙ valid, ap ends there.1 ∙ on)
+  ]
+
+gas-more : (table : List OpInfo) (ops : List ℕ) (op : ℕ) → gas_of table (ops ++ [ op ]) ≡ gas_of table ops + (row table op).gas
+gas-more table [] op = omega
+gas-more table (x ∷ rest) op = omega (gas-more table rest op)
+
+after-more : (table : List OpInfo) (h : ℕ) (ops : List ℕ) (op : ℕ) → after table h (ops ++ [ op ]) ≡ moved table op (after table h ops)
+after-more table h [] op = refl
+after-more table h (x ∷ rest) op = after-more table (moved table x h) rest op
+
+enough-more : (table : List OpInfo) (h : ℕ) (ops : List ℕ) (op : ℕ)
+    → Enough table h (ops ++ [ op ]) ↔ (Enough table h ops × ((row table op).pops ≤ after table h ops))
+enough-more table h [] op = (λ all. (tt, all.0), λ all. (all.1, tt))
+enough-more table h (x ∷ rest) op =
+    let inner = enough-more table (moved table x h) rest op in
+    (λ all. let both = inner.0 all.1 in ((all.0, both.0), both.1), λ all. (all.0.0, inner.1 (all.0.1, all.1)))
+
+highest-more : (table : List OpInfo) (h : ℕ) (ops : List ℕ) (op : ℕ)
+    → highest table h (ops ++ [ op ]) ≡ max (highest table h ops) (after table h (ops ++ [ op ]))
+highest-more table h [] op = refl
+highest-more table h (x ∷ rest) op = grind only (highest-more table (moved table x h) rest op)
+
+-- What the four numbers of `scan` say: `required` items are taken from below, and on them stand `held`, at most `peak`.
+pub record Measured (table : List OpInfo) (ops : List ℕ) (gas required held peak : ℕ) : Type 0 where
+  pub gas_is : gas ≡ gas_of table ops
+  pub enough : (h : ℕ) → Enough table h ops ↔ (required ≤ h)
+  pub height : (k : ℕ) → after table (required + k) ops ≡ held + k
+  pub top : (k : ℕ) → highest table (required + k) ops ≡ peak + k
+  pub low : required ≤ peak
+
+pub measured-none : (table : List OpInfo) → Measured table [] 0 0 0 0
+measured-none table = record {
+  gas_is = refl;
+  enough = λ h. (λ _. omega, λ _. tt);
+  height = λ k. refl;
+  top = λ k. refl;
+  low = omega;
+}
+
+pub measured-more : (table : List OpInfo) (ops : List ℕ) (op gas required held peak lack : ℕ) → Measured table ops gas required held peak
+    → lack ≡ (row table op).pops - held
+    → Measured table (ops ++ [ op ]) (gas + (row table op).gas) (required + lack) (held + lack - (row table op).pops + (row table op).pushes)
+        (max (peak + lack) (held + lack - (row table op).pops + (row table op).pushes))
+measured-more table ops op gas required held peak lack so is =
+    let pops = (row table op).pops in
+    let pushes = (row table op).pushes in
+    let shift = λ (k : ℕ). ap (λ h. after table h ops) (let e : required + lack + k ≡ required + (lack + k) = omega in e) ∙ so.height (lack + k) in
+    let end = λ (k : ℕ). after-more table (required + lack + k) ops op ∙ ap (moved table op) (shift k) in
+    record {
+      gas_is = omega (so.gas_is, gas-more table ops op);
+      enough = λ h.
+        (λ all.
+          let both = (enough-more table h ops op).0 all in
+          let low = (so.enough h).0 both.0 in
+          let split : required + (h - required) ≡ h = omega low in
+          omega (both.1, ap (λ x. after table x ops) split, so.height (h - required), is, low),
+         λ room.
+          let split : required + (h - required) ≡ h = omega room in
+          (enough-more table h ops op).1 ((so.enough h).1 (omega room), omega (ap (λ x. after table x ops) split, so.height (h - required), is, room)));
+      height = λ k. omega (end k, is);
+      top = λ k.
+        let before = ap (λ h. highest table h ops) (let e : required + lack + k ≡ required + (lack + k) = omega in e) ∙ so.top (lack + k) in
+        grind only (highest-more table (required + lack + k) ops op, before, end k, is);
+      low = omega (so.low);
+    }
+
+-- Where `scan` stands before an instruction.
+pub record Scanned (code : List ℕ) (table : List OpInfo) (start at gas required held peak : ℕ) : Type 0 where
+  pub ops : List ℕ
+  pub run : Run code start ops at
+  pub going : Open table ops
+  pub inside : at < length code
+  pub fresh : 0 < length ops → get_elem? code at ≢ Some 0x5b
+  pub measured : Measured table ops gas required held peak
+
+pub word-of : (g r w t : ℕ) → g < 2 ^ 40 → r ≤ 1025 → w ≤ 1025 → t ≤ 1
+    → let word = g + 2 ^ 40 * r + 2 ^ 51 * w + 2 ^ 63 * t in
+      (word % 2 ^ 40 ≡ g) × (word / 2 ^ 40 % 2 ^ 11 ≡ r) × (word / 2 ^ 51 % 2 ^ 11 ≡ w) × (word / 2 ^ 63 ≡ t)
+word-of g r w t a b c d = (omega (a, b, c, d), omega (a, b, c, d), omega (a, b, c, d), omega (a, b, c, d))
+
+-- Where `analyze` stands before a block: all that lies before `at` is covered.
+pub record Covered (code : List ℕ) (table : List OpInfo) (starts blocks : List ℕ) (at : ℕ) : Type 0 where
+  pub here : Instruction code at
+  pub begins : 0 < at → lit starts 0 ≡ true
+  pub inside : (q : ℕ) → lit starts q ≡ true → (q < at) × (q < length code)
+  pub count : length blocks ≡ below starts at
+  pub instruction : (q : ℕ) → lit starts q ≡ true → Instruction code q
+  pub block : (q : ℕ) → lit starts q ≡ true
+      → (end : ℕ) × Block code table q end (get_or blocks (below starts q) 0) × (end < at → lit starts end ≡ true) × (end ≤ at)
+  pub targets : (q : ℕ) → Destination code q → q < at → lit starts q ≡ true
+
+pub row-is : (table : List OpInfo) (op : ℕ) (info : OpInfo) → get_elem? table op ≡ Some info → row table op ≡ info
+row-is [] op info is = absurd (grind only is)
+row-is (x ∷ rest) zero info is = grind only is
+row-is (x ∷ rest) (suc op) info is = row-is rest op info is
+
+-- A block that `scan` has come to the end of.
+pub record Ended (code : List ℕ) (table : List OpInfo) (start at gas required held peak op : ℕ) : Type 0 where
+  pub ops : List ℕ
+  pub run : Run code start ops at
+  pub some : ops ≢ []
+  pub straight : Straight table ops
+  pub going : ((row table op).valid ≡ true) → ends op ≡ false → Open table ops
+  pub measured : Measured table ops gas required held peak
+
+not-empty : (ops : List ℕ) (last : ℕ) → ops ++ [ last ] ≢ []
+not-empty [] last is = grind only is
+not-empty (x ∷ rest) last is = grind only is
+
+pub ended : (code : List ℕ) (table : List OpInfo) (start at gas required held peak op : ℕ) (info : OpInfo) (gas' required' held' peak' lack : ℕ)
+    → Scanned code table start at gas required held peak → get_elem? code at ≡ Some op → get_elem? table op ≡ Some info
+    → lack ≡ info.pops - held → gas' ≡ gas + info.gas → required' ≡ required + lack
+    → held' ≡ held + lack - info.pops + info.pushes → peak' ≡ max (peak + lack) held'
+    → Ended code table start (at + width op) gas' required' held' peak' op
+ended code table start at gas required held peak op info gas' required' held' peak' lack so here known lacks is-gas is-required is-held is-peak =
+    let same = row-is table op info known in
+    let fresh = λ (some : 0 < length so.ops) (jump : op ≡ 0x5b). so.fresh some (here ∙ ap Some jump) in
+    let more = measured-more table so.ops op gas required held peak lack so.measured (lacks ∙ ap (λ r. r.pops - held) (sym same)) in
+    let g : gas + (row table op).gas ≡ gas' = ap (λ r. gas + r.gas) same ∙ sym is-gas in
+    let h : held + lack - (row table op).pops + (row table op).pushes ≡ held'
+          = ap (λ r. held + lack - r.pops + r.pushes) same ∙ sym is-held in
+    let p : max (peak + lack) (held + lack - (row table op).pops + (row table op).pushes) ≡ peak'
+          = ap (max (peak + lack)) h ∙ sym is-peak in
+    record {
+      ops = so.ops ++ [ op ];
+      run = run-more code start so.ops at op so.run here;
+      some = not-empty so.ops op;
+      straight = straight-more table so.ops op so.going fresh;
+      going = going-more table so.ops op so.going fresh;
+      measured = subst (λ x. Measured table (so.ops ++ [ op ]) x required' held' peak') g
+          (subst (λ x. Measured table (so.ops ++ [ op ]) (gas + (row table op).gas) x held' peak') (sym is-required)
+          (subst (λ x. Measured table (so.ops ++ [ op ]) (gas + (row table op).gas) (required + lack) x peak') h
+          (subst (λ x. Measured table (so.ops ++ [ op ]) (gas + (row table op).gas) (required + lack) (held + lack - (row table op).pops + (row table op).pushes) x) p more)));
+    }
+
+pub block-of : (code : List ℕ) (table : List OpInfo) (start at gas required held peak op growth target word : ℕ)
+    → Ended code table start at gas required held peak op → growth ≡ peak - required
+    → target ≡ cond (eqb (get_or code start 0) 0x5b) 1 0
+    → word ≡ min gas (2 ^ 40 - 1) + 2 ^ 40 * min required 1025 + 2 ^ 51 * min growth 1025 + 2 ^ 63 * target
+    → Block code table start at word
+block-of code table start at gas required held peak op growth target word so grows aims is =
+    let few : target ≤ 1 = grind only aims in
+    let (a, b, c, d) = word-of (min gas (2 ^ 40 - 1)) (min required 1025) (min growth 1025) target omega omega omega few in
+    let a = ap (λ w. w % 2 ^ 40) is ∙ a in
+    let b = ap (λ w. w / 2 ^ 40 % 2 ^ 11) is ∙ b in
+    let c = ap (λ w. w / 2 ^ 51 % 2 ^ 11) is ∙ c in
+    let d = ap (λ w. w / 2 ^ 63) is ∙ d in
+    record {
+      ops = so.ops;
+      run = so.run;
+      some = so.some;
+      straight = so.straight;
+      gas = a ∙ ap (λ g. min g (2 ^ 40 - 1)) so.measured.gas_is;
+      required = λ h small.
+        (λ all. omega (b, (so.measured.enough h).0 all),
+         λ room. (so.measured.enough h).1 (omega (b, room, small)));
+      growth = λ h all.
+        let low = (so.measured.enough h).0 all in
+        let split : required + (h - required) ≡ h = omega low in
+        let top = ap (λ x. highest table x so.ops) (sym split) ∙ so.measured.top (h - required) in
+        (λ room. omega (c, top, room, low, grows, so.measured.low), λ room. omega (c, top, room, low, grows, so.measured.low));
+      target = d ∙ aims;
+    }
+
+-- `analyze` before the first block, and behind one more.
+pub covered-none : (code : List ℕ) (table : List OpInfo) (starts : List ℕ) → ((q : ℕ) → lit starts q ≡ false) → Covered code table starts [] 0
+covered-none code table starts none = record {
+  here = at_start;
+  begins = λ less. absurd (omega less);
+  inside = λ q on. absurd (grind only (on, none q));
+  count = refl;
+  instruction = λ q on. absurd (grind only (on, none q));
+  block = λ q on. absurd (grind only (on, none q));
+  targets = λ q _ less. absurd (omega less);
+}
+
+filled : (ops : List ℕ) → ops ≢ [] → 0 < length ops
+filled [] some = absurd (some refl)
+filled (_ ∷ _) _ = omega
+
+pub in-list : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → i < length list
+in-list [] _ found = absurd (grind only found)
+in-list (_ ∷ _) zero _ = omega
+in-list (_ ∷ rest) (suc i) found = omega (in-list rest i found)
+
+which : (starts : List ℕ) (at q : ℕ) → (lit starts q || eqb q at) ≡ true → (lit starts q ≡ true) ⊎ (q ≡ at)
+which starts at q on = grind only on
+
+grown : (code : List ℕ) (table : List OpInfo) (starts starts' blocks : List ℕ) (word at end : ℕ)
+    → Covered code table starts blocks at → Block code table at end word
+    → ((q : ℕ) → lit starts' q ≡ (lit starts q || eqb q at))
+    → (below starts' at ≡ below starts at)
+        × ((q : ℕ) → lit starts q ≡ true → get_or (blocks ++ [ word ]) (below starts' q) 0 ≡ get_or blocks (below starts q) 0)
+        × (get_or (blocks ++ [ word ]) (below starts' at) 0 ≡ word)
+grown code table starts starts' blocks word at end so block marks =
+    let same = λ (q : ℕ) (less : q ≤ at). below-same starts' starts q (λ r low. let apart : r ≢ at = omega (low, less) in grind only (marks r, apart)) in
+    let here = same at (omega) in
+    (here,
+     (λ q on.
+        let before = (so.inside q on).0 in
+        ap (λ i. get_or (blocks ++ [ word ]) i 0) (same q (omega before))
+          ∙ get_or-append blocks [ word ] 0 (below starts q) (omega (so.count, below-less starts q at on before))),
+     ap (λ i. get_or (blocks ++ [ word ]) i 0) (here ∙ sym so.count) ∙ get_or-append_right blocks [ word ] 0 (length blocks) (omega)
+       ∙ ap (λ i. get_or [ word ] i 0) (let none : length blocks - length blocks ≡ 0 = omega in none))
+
+pub covered-more : (code : List ℕ) (table : List OpInfo) (starts starts' blocks : List ℕ) (word at end : ℕ)
+    → Covered code table starts blocks at → Block code table at end word → at < length code
+    → ((q : ℕ) → lit starts' q ≡ (lit starts q || eqb q at))
+    → Covered code table starts' (blocks ++ [ word ]) end
+covered-more code table starts starts' blocks word at end so block room marks =
+    let (count, old, new) = grown code table starts starts' blocks word at end so block marks in
+    let far : at < end = omega (run-forward code at block.ops end block.run, filled block.ops block.some) in
+    let own : lit starts' at ≡ true = grind only (marks at) in
+    let kept = λ (q : ℕ) (on : lit starts q ≡ true). let is : lit starts' q ≡ true = grind only (marks q, on) in is in
+    let after = all-below starts' (suc at) (λ q on. elim (which starts at q (sym (marks q) ∙ on)) [
+          inl before ↦ omega ((so.inside q before).0)
+        | inr same ↦ omega same
+        ]) (end - suc at) in
+    let place : suc at + (end - suc at) ≡ end = omega far in
+    record {
+      here = reached code at block.ops end so.here block.run;
+      begins = λ _. elim (compare-places 0 at) [
+          inl some ↦ kept 0 (so.begins some)
+        | inr (inl none) ↦ ap (lit starts') none ∙ own
+        | inr (inr less) ↦ absurd (omega less)
+        ];
+      inside = λ q on. elim (which starts at q (sym (marks q) ∙ on)) [
+          inl before ↦ let (low, in-code) = so.inside q before in (omega (low, far), in-code)
+        | inr same ↦ (omega (same, far), omega (same, room))
+        ];
+      count = grind only (length-append blocks [ word ], so.count, ap (below starts') place, after, count, own);
+      instruction = λ q on. elim (which starts at q (sym (marks q) ∙ on)) [
+          inl before ↦ so.instruction q before
+        | inr same ↦ subst (Instruction code) (sym same) so.here
+        ];
+      block = λ q on. elim (which starts at q (sym (marks q) ∙ on)) [
+          inl before ↦
+            let (stop, its, next, low) = so.block q before in
+            (stop, subst (Block code table q stop) (sym (old q before)) its,
+             (λ _. elim (compare-places stop at) [
+                 inl less ↦ kept stop (next less)
+               | inr (inl same) ↦ ap (lit starts') same ∙ own
+               | inr (inr more) ↦ absurd (omega (more, low))
+               ]),
+             omega (low, far))
+        | inr same ↦
+            (end, subst (λ p. Block code table p end (get_or (blocks ++ [ word ]) (below starts' p) 0)) (sym same)
+                (subst (Block code table at end) (sym new) block),
+             (λ less. absurd (omega less)), omega)
+        ];
+      targets = λ q there less. elim (compare-places q at) [
+          inl before ↦ kept q (so.targets q there before)
+        | inr (inl same) ↦ ap (lit starts') same ∙ own
+        | inr (inr past) ↦
+            ap (lit starts') (only-first code table at block.ops end q so.here block.run block.straight there (omega past) less) ∙ own
+        ];
+    }
+
+pub analysed : (code : List ℕ) (table : List OpInfo) (starts blocks : List ℕ) (at : ℕ) → Covered code table starts blocks at → length code ≤ at
+    → Analysed code table starts blocks
+analysed code table starts blocks at so whole = record {
+  begins = λ some. so.begins (omega (some, whole));
+  inside = λ q on. (so.inside q on).1;
+  instruction = so.instruction;
+  block = λ q on. let (end, its, next, _) = so.block q on in (end, its, λ less. next (omega (less, whole)));
+  targets = λ q there. so.targets q there (omega (whole, in-list code q there.1));
+}

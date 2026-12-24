@@ -1,0 +1,138 @@
+from Prim.Native.Nat use bit_and, bit_or, suc, zero
+from Rattle.core.specs.Numbers.Bits use count_ones
+from Rattle.evm.specs.Instructions use Ranked, below, lit
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-one, bit_and-two-pow, bit_and-two-pow-sub-one, test_bit, test_bit-bit_or, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-two-pow, test_bit_def, two-pow-lt-two-pow, two-pow-pos, zero-test_bit
+from native.List use get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, replicate, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, sym, ◌∙◌
+
+digit : (n i : ℕ) → n / 2 ^ i % 2 ≡ cond (test_bit n i) 1 0
+digit n i = grind only (test_bit_def n i)
+
+pub ones-next : (k w : ℕ) → count_ones (suc k) w ≡ cond (test_bit w k) 1 0 + count_ones k w
+ones-next k w = ap (λ d. d + count_ones k w) (digit w k)
+
+-- The ones of the lowest `r` bits, seen in a wider word.
+same-ones : (k a b : ℕ) → ((i : ℕ) → i < k → test_bit a i ≡ test_bit b i) → count_ones k a ≡ count_ones k b
+same-ones zero _ _ _ = refl
+same-ones (suc k) a b each =
+    grind only (ones-next k a, ones-next k b, each k (omega), same-ones k a b (λ i less. each i (omega less)))
+
+pub ones-below : (d r w : ℕ) → count_ones (r + d) (w % 2 ^ r) ≡ count_ones r w
+ones-below zero r w =
+    let none : r + 0 ≡ r = omega in
+    ap (λ k. count_ones k (w % 2 ^ r)) none ∙ same-ones r (w % 2 ^ r) w (λ i less. grind only (test_bit-mod-two-pow r w i, less))
+ones-below (suc d) r w =
+    let next : r + suc d ≡ suc (r + d) = omega in
+    grind only (ap (λ k. count_ones k (w % 2 ^ r)) next, ones-next (r + d) (w % 2 ^ r), test_bit-mod-two-pow r w (r + d), ones-below d r w)
+
+pub ones-few : (k w : ℕ) → count_ones k w ≤ k
+ones-few zero _ = omega
+ones-few (suc k) w = grind only (ones-next k w, ones-few k w)
+
+place : (words : List ℕ) (i r : ℕ) → r < 64 → lit words (64 * i + r) ≡ test_bit (get_or words i 0) r
+place words i r small =
+    let quotient : (64 * i + r) / 64 ≡ i = omega in
+    let rest : (64 * i + r) % 64 ≡ r = omega in
+    ap (λ j. test_bit (get_or words j 0) ((64 * i + r) % 64)) quotient ∙ ap (test_bit (get_or words i 0)) rest
+
+pub below-word : (words : List ℕ) (i r : ℕ) → r ≤ 64
+    → below words (64 * i + r) ≡ below words (64 * i) + count_ones r (get_or words i 0)
+below-word words i zero _ =
+    let none : 64 * i + 0 ≡ 64 * i = omega in
+    let more : below words (64 * i) ≡ below words (64 * i) + 0 = omega in
+    ap (below words) none ∙ more
+below-word words i (suc r) small =
+    let next : 64 * i + suc r ≡ suc (64 * i + r) = omega in
+    grind only (ap (below words) next, place words i r (omega small), ones-next r (get_or words i 0), below-word words i r (omega small))
+
+-- How `rank` counts: whole words first, and then the bits of the last one under the place.
+pub counted : (words : List ℕ) (at : ℕ)
+    → below words at ≡ below words (64 * (at / 64)) + count_ones 64 (bit_and (get_or words (at / 64) 0) (2 ^ (at % 64) - 1))
+counted words at =
+    let r = at % 64 in
+    let i = at / 64 in
+    let w = get_or words i 0 in
+    let whole : at ≡ 64 * i + r = omega in
+    let wide : r + (64 - r) ≡ 64 = omega in
+    ap (below words) whole ∙ below-word words i r (omega)
+      ∙ ap (λ n. below words (64 * i) + n)
+          (sym (ap (count_ones 64) (bit_and-two-pow-sub-one r w) ∙ ap (λ k. count_ones k (w % 2 ^ r)) (sym wide) ∙ ones-below (64 - r) r w))
+
+pub unlit : (words : List ℕ) (at : ℕ) → bit_and (get_or words (at / 64) 0) (2 ^ (at % 64)) ≡ 0 → lit words at ≡ false
+unlit words at none = grind only (none, bit_and-two-pow (at % 64) (get_or words (at / 64) 0), two-pow-pos (at % 64))
+
+pub is-lit : (words : List ℕ) (at : ℕ) → bit_and (get_or words (at / 64) 0) (2 ^ (at % 64)) ≢ 0 → lit words at ≡ true
+is-lit words at some = grind only (some, bit_and-two-pow (at % 64) (get_or words (at / 64) 0))
+
+pub outside : (words : List ℕ) (at : ℕ) → length words ≤ at / 64 → lit words at ≡ false
+outside words at far = ap (λ w. test_bit w (at % 64)) (get_or-eq_default words 0 far) ∙ zero-test_bit (at % 64)
+
+pub in-words : (words : List ℕ) (at : ℕ) → lit words at ≡ true → at / 64 < length words
+in-words words at on = grind only (on, outside words at)
+
+pub below-more : (words : List ℕ) (a d : ℕ) → below words a ≤ below words (a + d)
+below-more words a zero = let none : a + 0 ≡ a = omega in omega (ap (below words) none)
+below-more words a (suc d) =
+    let next : a + suc d ≡ suc (a + d) = omega in
+    omega (below-more words a d, ap (below words) next)
+
+pub below-less : (words : List ℕ) (a b : ℕ) → lit words a ≡ true → a < b → below words a < below words b
+below-less words a b on less =
+    let split : b ≡ suc a + (b - suc a) = omega less in
+    grind only (ap (below words) split, below-more words (suc a) (b - suc a), on)
+
+pub below-same : (a b : List ℕ) (at : ℕ) → ((q : ℕ) → q < at → lit a q ≡ lit b q) → below a at ≡ below b at
+below-same a b zero _ = refl
+below-same a b (suc at) each = grind only (each at (omega), below-same a b at (λ q less. each q (omega less)))
+
+pub marked : (words : List ℕ) (at new q : ℕ) → at / 64 < length words
+    → new ≡ bit_or (get_or words (at / 64) 0) (2 ^ (at % 64))
+    → lit (set words (at / 64) new) q ≡ (lit words q || eqb q at)
+marked words at new q room is = elim (one-or-other (q / 64) (at / 64)) [
+    inl one ↦
+      let bit = ap (λ k. test_bit (get_or (set words (at / 64) new) k 0) (q % 64)) one
+            ∙ ap (λ x. test_bit x (q % 64)) (get_or-set_same words (at / 64) new 0 room ∙ is)
+            ∙ test_bit-bit_or (get_or words (at / 64) 0) (2 ^ (at % 64)) (q % 64) in
+      let old = ap (λ k. test_bit (get_or words k 0) (q % 64)) one in
+      let alone : eqb (q % 64) (at % 64) ≡ eqb q at = grind only (one) in
+      grind only (bit, old, alone, test_bit-two-pow (at % 64) (q % 64))
+  | inr two ↦
+      let same = ap (λ x. test_bit x (q % 64)) (get_or-set-ne words (at / 64) (q / 64) new 0 (λ e. two (sym e))) in
+      grind only (same, two)
+  ]
+  where
+  one-or-other : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+  one-or-other a b = grind
+
+pub one-bit : (r : ℕ) → r < 64 → (1 * 2 ^ (r % 2 ^ 32)) % 2 ^ 64 ≡ 2 ^ r
+one-bit r small =
+    let same : r % 2 ^ 32 ≡ r = omega small in
+    let one : 1 * 2 ^ r ≡ 2 ^ r = omega in
+    ap (λ k. (1 * 2 ^ k) % 2 ^ 64) same ∙ ap (λ n. n % 2 ^ 64) one ∙ mod-eq_of_lt (two-pow-lt-two-pow r 64 small)
+
+pub shifted-lit : (w r : ℕ) → r < 64 → bit_and (w / 2 ^ (r % 2 ^ 32)) 1 ≡ cond (test_bit w r) 1 0
+shifted-lit w r small =
+    let same : r % 2 ^ 32 ≡ r = omega small in
+    let start : r + 0 ≡ r = omega in
+    ap (λ k. bit_and (w / 2 ^ k) 1) same ∙ bit_and-one (w / 2 ^ r)
+      ∙ ap (λ b. cond b 1 0) (test_bit-div-two-pow r w 0 ∙ ap (test_bit w) start)
+
+zeros : (n i : ℕ) → get_or (replicate {A = ℕ} n 0) i 0 ≡ 0
+unfolding native.List.replicate
+zeros zero _ = refl
+zeros (suc n) zero = refl
+zeros (suc n) (suc i) = zeros n i
+
+pub dark : (n at : ℕ) → lit (replicate {A = ℕ} n 0) at ≡ false
+dark n at = ap (λ w. test_bit w (at % 64)) (zeros n (at / 64)) ∙ zero-test_bit (at % 64)
+
+-- Every place that is lit lies below the end, so the ones of all the words are counted.
+pub all-below : (words : List ℕ) (at : ℕ) → ((q : ℕ) → lit words q ≡ true → q < at) → (d : ℕ) → below words (at + d) ≡ below words at
+all-below words at inside zero = let none : at + 0 ≡ at = omega in ap (below words) none
+all-below words at inside (suc d) =
+    let next : at + suc d ≡ suc (at + d) = omega in
+    grind only (ap (below words) next, all-below words at inside d, inside (at + d))

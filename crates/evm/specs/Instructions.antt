@@ -1,0 +1,108 @@
+from Rattle.evm.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, false, leb, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌
+from native.Bits use test_bit
+from native.List use get_elem?, get_or
+from Prim.Native.Nat use max, min, suc, zero
+
+-- Yellow Paper 9.4.3: behind PUSH1 to PUSH32 (0x60 to 0x7f) stand as many bytes of data as the name says, and the next
+-- instruction comes after them; every other instruction is one byte long.
+abbrev pub width : ℕ → ℕ
+width op = cond (leb 0x60 op && leb op 0x7f) (op - 0x5f + 1) 1
+
+-- Where the instructions of a code start: at 0, and behind each one the next.
+pub data Instruction (code : List ℕ) : ℕ → Type 0 where
+  at_start : Instruction code 0
+  behind : {at op : ℕ} → Instruction code at → get_elem? code at ≡ Some op → Instruction code (at + width op)
+
+-- D(c, 0) of the Yellow Paper: the places of the instructions JUMPDEST (0x5b), and so none in the data of a PUSH.
+abbrev pub Destination : List ℕ → ℕ → Type 0
+Destination code at = Instruction code at × (get_elem? code at ≡ Some 0x5b)
+
+-- The instructions `ops`, one behind the other, lead from `start` to `end`.
+abbrev pub Run : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end : ℕ) → Type 0
+Run code start [] end = start ≡ end
+Run code start (op ∷ rest) end = (get_elem? code start ≡ Some op) × Run code (start + width op) rest end
+
+-- STOP, SSTORE, JUMP, JUMPI, GAS, the calls and creations, RETURN, REVERT and SELFDESTRUCT: behind them control goes
+-- elsewhere, or the gas that is left has to be exact.
+abbrev pub ENDS : List ℕ
+ENDS = [ 0x00, 0x55, 0x56, 0x57, 0x5a, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff ]
+
+abbrev pub among : ℕ → List ℕ → Bool
+among _ [] = false
+among x (y ∷ rest) = eqb x y || among x rest
+
+abbrev pub ends : ℕ → Bool
+ends op = among op ENDS
+
+abbrev pub nothing : OpInfo
+nothing = record { gas = 0; pops = 0; pushes = 0; valid = false }
+
+abbrev pub row : List OpInfo → ℕ → OpInfo
+row table op = get_or table op nothing
+
+-- The gas that instructions take whatever they work on, one after the other.
+abbrev pub gas_of : List OpInfo → List ℕ → ℕ
+gas_of table [] = 0
+gas_of table (op ∷ rest) = (row table op).gas + gas_of table rest
+
+-- How high the stack is behind an instruction, and behind several.
+abbrev pub moved : List OpInfo → (op height : ℕ) → ℕ
+moved table op height = height - (row table op).pops + (row table op).pushes
+
+abbrev pub after : List OpInfo → (height : ℕ) → List ℕ → ℕ
+after table height [] = height
+after table height (op ∷ rest) = after table (moved table op height) rest
+
+-- Each instruction finds the items that it takes, on a stack that has `height` of them at first.
+abbrev pub Enough : List OpInfo → (height : ℕ) → List ℕ → Type 0
+Enough table height [] = ⊤
+Enough table height (op ∷ rest) = ((row table op).pops ≤ height) × Enough table (moved table op height) rest
+
+-- The most items that there are on the way.
+abbrev pub highest : List OpInfo → (height : ℕ) → List ℕ → ℕ
+highest table height [] = height
+highest table height (op ∷ rest) = max height (highest table (moved table op height) rest)
+
+-- No jump leads to an instruction but the first one, and each but the last is known and goes on to the next one.
+abbrev pub Straight : List OpInfo → List ℕ → Type 0
+Straight table ops = (i op : ℕ) → get_elem? ops i ≡ Some op
+    → (0 < i → op ≢ 0x5b) × (i + 1 < length ops → ((row table op).valid ≡ true) × (ends op ≡ false))
+
+-- What a block at `start` weighs, up to `end`: its gas, how many items it must find so that no instruction lacks one,
+-- and how much it may grow the stack, which has room for 1024. `word` holds them in 40, 11 and 11 bits, and whether a
+-- jump may lead to it.
+pub record Block (code : List ℕ) (table : List OpInfo) (start end word : ℕ) : Type 0 where
+  pub ops : List ℕ
+  pub run : Run code start ops end
+  pub some : ops ≢ []
+  pub straight : Straight table ops
+  pub gas : word % 2 ^ 40 ≡ min (gas_of table ops) (2 ^ 40 - 1)
+  pub required : (height : ℕ) → height ≤ 1024 → Enough table height ops ↔ (word / 2 ^ 40 % 2 ^ 11 ≤ height)
+  pub growth : (height : ℕ) → Enough table height ops
+      → (highest table height ops ≤ 1024) ↔ (height + word / 2 ^ 51 % 2 ^ 11 ≤ 1024)
+  pub target : word / 2 ^ 63 ≡ cond (eqb (get_or code start 0) 0x5b) 1 0
+
+-- A set of places, 64 to a word, and how many of them lie below one.
+abbrev pub lit : List ℕ → ℕ → Bool
+lit words at = test_bit (get_or words (at / 64) 0) (at % 64)
+
+abbrev pub below : List ℕ → ℕ → ℕ
+below words zero = 0
+below words (suc at) = cond (lit words at) 1 0 + below words at
+
+pub record Ranked (words ranks : List ℕ) : Type 0 where
+  pub size : length ranks ≡ length words
+  pub each : (i : ℕ) → i < length words → get_elem? ranks i ≡ Some (below words (64 * i))
+  pub few : below words (64 * length words) < 2 ^ 32
+
+-- The blocks cover the code from its start: behind each one the next one starts. Every place that a jump may lead to
+-- starts one, and the block of a place stands at its rank among them.
+pub record Analysed (code : List ℕ) (table : List OpInfo) (starts blocks : List ℕ) : Type 0 where
+  pub begins : 0 < length code → lit starts 0 ≡ true
+  pub inside : (at : ℕ) → lit starts at ≡ true → at < length code
+  pub instruction : (at : ℕ) → lit starts at ≡ true → Instruction code at
+  pub block : (at : ℕ) → lit starts at ≡ true
+      → (end : ℕ) × Block code table at end (get_or blocks (below starts at) 0) × (end < length code → lit starts end ≡ true)
+  pub targets : (at : ℕ) → Destination code at → lit starts at ≡ true

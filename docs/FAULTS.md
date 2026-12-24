@@ -15,7 +15,14 @@ Machine-oriented. What a peer, a client, a power cut or a broken machine can do 
 - Peers that disagree with a certain anchor are banned. With a voted or rival anchor they are only let go for two seconds, because they may be right.
 
 ## What is checked in a header
-`node::header_fault`: number, timestamp order, gas used against limit, base fee and extra data (EIP-1559 parameters) from the parent, empty ommers, zero difficulty and nonce, extra data length, number of fields for the fork, zero excess blob gas, empty requests hash, empty withdrawals root before Isthmus. Execution then checks gas used, blob gas (DA footprint), receipts root, bloom, transactions root and state root, and the commit checks the withdrawals root against the message passer's storage root.
+`node::header_fault` holds the header against its parent; its rules are listed in `crates/node/specs` (docs/PROOFS.md). What a header says of other things is checked where they are known:
+- parent hash: by the follower before the header is checked (`tools/node/driver.rs`), in `stride.rs` and in `engine_newPayload`
+- transactions root, no ommers, no withdrawals: with the body (`elnet`, `validate_body`); the Engine API computes the root itself and compares the block hash
+- the millisecond part of Denim's times: in the BaseTime deposit (`derive::base_time_holds`)
+- gas used, blob gas (DA footprint), receipts root, bloom: after execution (`node::proves`)
+- state root, and from Isthmus on the withdrawals root against the message passer's storage root: before the commit. In distant backfill, where blocks are committed in groups, only the last state root of a group is compared (docs/STATE.md)
+
+Nobody checks the size limit of EIP-7934, which the reference node does not apply either. A follower that starts without the header above checks only that time does not go back.
 - Without a parent header (first block after a start) only the timestamp is compared.
 - Parallel execution cannot let a wrong block through. A speculation is committed only if every value it read, every balance floor, the gas and the data limit left in the block hold against the serial journal; anything else is executed serially. `crates/sched/src/refusal_tests.rs` compares 1,500 blocks with invalid transactions. The builder's covered mode commits through the same check and leaves out what fails it.
 

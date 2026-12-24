@@ -1,0 +1,346 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Analysis ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, max, min, suc, zero
+from Rattle.core.specs.Numbers.Bits use count_ones
+from Rattle.evm.crate.needs use
+    analysis-analyze-invariant_of-result-goal, analysis-analyze-loop-pc-init-goal, analysis-analyze-loop-pc-preserved-goal,
+    analysis-analyze-returns-goal, analysis-impl-Analysis-block_at-returns-goal, analysis-impl-Analysis-is_jump_target-returns-goal,
+    analysis-impl-Analysis-rank_and_block-add-rank-allowed-goal, analysis-impl-Analysis-rank_and_block-check_bound-3-allowed-goal,
+    analysis-impl-Analysis-rank_and_block-returns-goal, analysis-impl-Analysis-rank_and_block-returns-then-word-eq0-goal,
+    analysis-impl-Analysis-rank_and_block-returns-then-word_index-len-goal, analysis-impl-Analysis-starts-returns-goal,
+    analysis-mark-returns-clause-lit-goal, analysis-ranks_of-loop-ranks-preserved-goal, analysis-scan-loop-info-preserved-goal,
+    analysis-scan-returns-goal
+from Rattle.evm.specs.Instructions use Analysed, Block, Ranked, below, ends, lit, row, width
+from Rattle.evm.specs.Lemmas.Places use
+    all-below, below-less, below-more, below-word, counted, dark, in-words, is-lit, marked, one-bit, outside, shifted-lit, unlit
+from Rattle.evm.specs.Lemmas.Runs use Covered, Ended, analysed, block-of, covered-more, covered-none, ended, in-list, row-is, same-some
+from RattleGenerated.Prelude use
+    List, None, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌∷◌, ◌⊎◌, ◌≢◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-take, length-append, length-take, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
+held-at list i found = grind only (get_elem?-eq-get_or list 0 (in-list list i found), found)
+
+in-front : (list : List ℕ) (n i : ℕ) {x : ℕ} → i < n → get_elem? list i ≡ Some x → get_elem? (take n list) i ≡ Some x
+in-front list n i {x} less found =
+    let there = in-list list i found in
+    let room : i < length (take n list) = omega (length-take n list, there, less) in
+    get_elem?-eq-get_or (take n list) 0 room ∙ ap Some (get_or-take n list i 0 less ∙ held-at list i found)
+
+pub analysis-impl-Analysis-starts-returns {𝓁} : analysis-impl-Analysis-starts-returns-goal {𝓁}
+analysis-impl-Analysis-starts-returns known =
+    let words = known.args.self.now.starts in
+    let pc = known.args.pc in
+    let one = λ (w : ℕ). shifted-lit w (pc % 64) (omega) in
+    elim known.after-if-word_index-len.branch [
+      inl way ↦
+        let w = way.element-value.value in
+        let word : get_or words (pc / 64) 0 ≡ w = grind only (held-at words (pc / 64), way.element-value.is, way.deref.ensures.value, known.word_index.is) in
+        grind only (way.value-is, one w, way.if-shr-ne0.is, word)
+    | inr way ↦ elim way.not-then-word_index-len.branch [
+        inl far ↦ way.value-is ∙ sym (outside words pc (omega (far.if-word_index-len.is, known.len.ensures.value, known.word_index.is)))
+      | inr near ↦
+          let w = near.element-value.value in
+          let word : get_or words (pc / 64) 0 ≡ w = grind only (held-at words (pc / 64), near.element-value.is, near.deref.ensures.value, known.word_index.is) in
+          grind only (way.value-is, one w, near.if-shr-ne0.is, word)
+      ]
+    ]
+
+pub analysis-impl-Analysis-block_at-returns {𝓁} : analysis-impl-Analysis-block_at-returns-goal {𝓁}
+analysis-impl-Analysis-block_at-returns known =
+    sym (held-at known.args.self.now.blocks known.args.rank (grind only (known.element-value.is, known.deref.ensures.value)))
+
+pub analysis-impl-Analysis-is_jump_target-returns {𝓁} : analysis-impl-Analysis-is_jump_target-returns-goal {𝓁}
+analysis-impl-Analysis-is_jump_target-returns known code table so =
+    let pc = known.args.pc in
+    let words = known.args.self.now.starts in
+    let word = get_or known.args.self.now.blocks (below words pc) 0 in
+    (λ yes.
+       let on : lit words pc ≡ true = grind only (yes, known.lookup.ensures.value) in
+       let (end, block, _) = so.block pc on in
+       let first : get_or code pc 0 ≡ 0x5b = grind only (yes, known.lookup.ensures.value, on, block.target) in
+       (so.instruction pc on, get_elem?-eq-get_or code 0 (so.inside pc on) ∙ ap Some first),
+     λ there.
+       let on = so.targets pc there in
+       let (end, block, _) = so.block pc on in
+       grind only (known.lookup.ensures.value, on, block.target, held-at code pc there.1))
+
+pub analysis-impl-Analysis-rank_and_block-returns-then-word_index-len {𝓁} : analysis-impl-Analysis-rank_and_block-returns-then-word_index-len-goal {𝓁}
+analysis-impl-Analysis-rank_and_block-returns-then-word_index-len known =
+    grind only (outside known.args.self.now.starts known.args.pc
+        (omega (known.if-word_index-len.is, known.len.ensures.value, known.word_index.is)))
+
+pub analysis-impl-Analysis-rank_and_block-returns-then-word-eq0 {𝓁} : analysis-impl-Analysis-rank_and_block-returns-then-word-eq0-goal {𝓁}
+analysis-impl-Analysis-rank_and_block-returns-then-word-eq0 known =
+    let words = known.args.self.now.starts in
+    let pc = known.args.pc in
+    let word : get_or words (pc / 64) 0 ≡ known.element-value.value
+          = grind only (held-at words (pc / 64), known.element-value.is, known.deref.ensures.value, known.word_index.is) in
+    grind only (unlit words pc, word, known.if-word-eq0.is, known.bit.is, one-bit (pc % 64) (omega))
+
+placed : (list : List ℕ) (last i : ℕ) → i < length list + 1
+    → ((i < length list) × (get_elem? (list ++ [ last ]) i ≡ get_elem? list i))
+        ⊎ ((i ≡ length list) × (get_elem? (list ++ [ last ]) i ≡ Some last))
+placed [] last zero _ = inr (refl, refl)
+placed [] last (suc i) less = absurd (omega less)
+placed (x ∷ rest) last zero _ = inl (omega, refl)
+placed (x ∷ rest) last (suc i) less = elim (placed rest last i (omega less)) [
+    inl before ↦ inl (omega (before.0), before.1)
+  | inr there ↦ inr (omega (there.0), there.1)
+  ]
+
+-- What the sum in `rank` comes to, once the bit is known to be set.
+ranked : (words ranks blocks : List ℕ) (pc word before bit ones : ℕ) → get_or words (pc / 64) 0 ≡ word
+    → get_elem? ranks (pc / 64) ≡ Some before → ((i : ℕ) → i < length words → get_elem? ranks i ≡ Some (below words (64 * i)))
+    → length blocks ≡ below words (64 * length words) → below words (64 * length words) < 2 ^ 32
+    → bit ≡ 2 ^ (pc % 64) → bit_and word bit ≢ 0 → ones ≡ count_ones 64 (bit_and word (bit - 1)) → pc / 64 < length words
+    → (lit words pc ≡ true) × (before + ones ≡ below words pc) × (before + ones < 2 ^ 32) × (before + ones < length blocks)
+ranked words ranks blocks pc word before bit ones is there each sizes few power some count room =
+    let on : lit words pc ≡ true = is-lit words pc (λ none. some (ap (λ b. bit_and word b) power ∙ ap (λ w. bit_and w (2 ^ (pc % 64))) (sym is) ∙ none)) in
+    let first : before ≡ below words (64 * (pc / 64)) = grind only (there, each (pc / 64) room) in
+    let rest : ones ≡ count_ones 64 (bit_and (get_or words (pc / 64) 0) (2 ^ (pc % 64) - 1))
+          = count ∙ ap (λ b. count_ones 64 (bit_and word (b - 1))) power ∙ ap (λ w. count_ones 64 (bit_and w (2 ^ (pc % 64) - 1))) (sym is) in
+    let sum : before + ones ≡ below words pc = omega (first, rest, counted words pc) in
+    let end : pc < 64 * length words = omega room in
+    let less = below-less words pc (64 * length words) on end in
+    (on, sum, omega (sum, less, few), omega (sum, less, sizes))
+
+pub analysis-impl-Analysis-rank_and_block-add-rank-allowed {𝓁} : analysis-impl-Analysis-rank_and_block-add-rank-allowed-goal {𝓁}
+analysis-impl-Analysis-rank_and_block-add-rank-allowed known many =
+    let words = known.args.self.now.starts in
+    let pc = known.args.pc in
+    let place = known.word_index.is in
+    let word : get_or words (pc / 64) 0 ≡ known.element-value.value
+          = grind only (held-at words (pc / 64), known.element-value.is, known.deref.ensures.value, place) in
+    let there : get_elem? known.args.self.now.ranks (pc / 64) ≡ Some known.element-value-2.value
+          = grind only (known.element-value-2.is, known.deref-2.ensures.value, place) in
+    let room : pc / 64 < length words = omega (known.if-word_index-len.is, known.len.ensures.value, place) in
+    let own = known.ranges.self-invariant in
+    let (on, sum, few, less) = ranked words known.args.self.now.ranks known.args.self.now.blocks pc known.element-value.value
+          known.element-value-2.value known.bit.result known.count_ones.result word there own.ranked.each own.counted own.ranked.few
+          (known.bit.is ∙ one-bit (pc % 64) (omega)) known.if-word-eq0.is known.count_ones.ensures.value.0 room in
+    absurd (omega (many, few))
+
+pub analysis-impl-Analysis-rank_and_block-check_bound-3-allowed {𝓁} : analysis-impl-Analysis-rank_and_block-check_bound-3-allowed-goal {𝓁}
+analysis-impl-Analysis-rank_and_block-check_bound-3-allowed known many =
+    let words = known.args.self.now.starts in
+    let pc = known.args.pc in
+    let place = known.word_index.is in
+    let word : get_or words (pc / 64) 0 ≡ known.element-value.value
+          = grind only (held-at words (pc / 64), known.element-value.is, known.deref.ensures.value, place) in
+    let there : get_elem? known.args.self.now.ranks (pc / 64) ≡ Some known.element-value-2.value
+          = grind only (known.element-value-2.is, known.deref-2.ensures.value, place) in
+    let room : pc / 64 < length words = omega (known.if-word_index-len.is, known.len.ensures.value, place) in
+    let own = known.ranges.self-invariant in
+    let (on, sum, few, less) = ranked words known.args.self.now.ranks known.args.self.now.blocks pc known.element-value.value
+          known.element-value-2.value known.bit.result known.count_ones.result word there own.ranked.each own.counted own.ranked.few
+          (known.bit.is ∙ one-bit (pc % 64) (omega)) known.if-word-eq0.is known.count_ones.ensures.value.0 room in
+    absurd (grind only (many, less, known.rank.is, known.deref-3.ensures.value))
+
+pub analysis-impl-Analysis-rank_and_block-returns {𝓁} : analysis-impl-Analysis-rank_and_block-returns-goal {𝓁}
+analysis-impl-Analysis-rank_and_block-returns known =
+    let words = known.args.self.now.starts in
+    let pc = known.args.pc in
+    let place = known.word_index.is in
+    let word : get_or words (pc / 64) 0 ≡ known.element-value.value
+          = grind only (held-at words (pc / 64), known.element-value.is, known.deref.ensures.value, place) in
+    let there : get_elem? known.args.self.now.ranks (pc / 64) ≡ Some known.element-value-2.value
+          = grind only (known.element-value-2.is, known.deref-2.ensures.value, place) in
+    let room : pc / 64 < length words = omega (known.if-word_index-len.is, known.len.ensures.value, place) in
+    let own = known.ranges.self-invariant in
+    let (on, sum, few, less) = ranked words known.args.self.now.ranks known.args.self.now.blocks pc known.element-value.value
+          known.element-value-2.value known.bit.result known.count_ones.result word there own.ranked.each own.counted own.ranked.few
+          (known.bit.is ∙ one-bit (pc % 64) (omega)) known.if-word-eq0.is known.count_ones.ensures.value.0 room in
+    let blocks = known.args.self.now.blocks in
+    let found : get_or blocks (below words pc) 0 ≡ known.element-value-3.value
+          = grind only (held-at blocks (below words pc), known.element-value-3.is, known.deref-3.ensures.value, known.rank.is, sum) in
+    grind only (on, sum, known.rank.is, found)
+
+pub analysis-mark-returns-clause-lit {𝓁} : analysis-mark-returns-clause-lit-goal {𝓁}
+analysis-mark-returns-clause-lit known q =
+    let words = known.args.starts.old in
+    let at = known.args.at in
+    let new = bit_or known.element-value.value ((1 * 2 ^ (at % 64 % 2 ^ 32)) % 2 ^ 64) in
+    let word : get_or words (at / 64) 0 ≡ known.element-value.value
+          = grind only (held-at words (at / 64), known.element-value.is, known.deref_mut.ensures.before) in
+    let is : new ≡ bit_or (get_or words (at / 64) 0) (2 ^ (at % 64))
+          = ap (bit_or known.element-value.value) (one-bit (at % 64) (omega)) ∙ ap (λ w. bit_or w (2 ^ (at % 64))) (sym word) in
+    let same : known.args.starts.new ≡ set words (at / 64) new
+          = grind only (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after) in
+    ap (λ l. lit l q) same ∙ marked words at new q (omega (known.requires)) is
+
+pub analysis-ranks_of-loop-ranks-preserved {𝓁} : analysis-ranks_of-loop-ranks-preserved-goal {𝓁}
+analysis-ranks_of-loop-ranks-preserved known =
+    let words = known.args.starts.now in
+    let ranks = known.loop-ranks.ranks in
+    let n = length ranks in
+    let (low, seen, each) = known.loop-ranks.invariant in
+    let new = known.push.ensures.value in
+    let size : length known.borrow-push.new ≡ n + 1 = grind only (new, length-append ranks [ known.loop-ranks.seen ]) in
+    let word : get_or words n 0 ≡ known.element-starts.value = grind only (held-at words n, known.element-starts.is, known.len-4.ensures.value) in
+    let next : 64 * (n + 1) ≡ 64 * n + 64 = omega in
+    let sum : known.seen.result ≡ below words (64 * (n + 1))
+          = grind only (ap (below words) next, below-word words n 64 (omega), known.seen.is, seen, known.count_ones.ensures.value, word) in
+    (omega (size, known.loop-ranks-test.is, known.len-2.ensures.value, known.len-3.ensures.value),
+     sum ∙ ap (λ k. below words (64 * k)) (sym size),
+     (λ i less. elim (placed ranks known.loop-ranks.seen i (omega (less, size))) [
+          inl before ↦ ap (λ l. get_elem? l i) new ∙ before.1 ∙ each i before.0
+        | inr last ↦ ap (λ l. get_elem? l i) new ∙ last.1 ∙ ap Some (seen ∙ ap (λ k. below words (64 * k)) (sym last.0))
+        ]))
+
+-- The end is `len`, or that of the bytes if they are fewer.
+cut : (len end : ℕ) (bytes : List ℕ) → end ≡ min len (length bytes) → end ≤ length bytes
+cut len end bytes is = omega is
+
+same-code : (len end : ℕ) (bytes : List ℕ) → end ≡ min len (length bytes) → take end bytes ≡ take len bytes
+same-code len end bytes is = ap (λ n. take n bytes) is ∙ capped len bytes
+  where
+  capped : (n : ℕ) (l : List ℕ) → take (min n (length l)) l ≡ take n l
+  capped zero l = let none : min 0 (length l) ≡ 0 = omega in ap (λ n. take n l) none
+  capped (suc n) [] = let none : min (suc n) 0 ≡ 0 = omega in ap (λ m. take m []) none
+  capped (suc n) (x ∷ rest) =
+      let next : min (suc n) (suc (length rest)) ≡ suc (min n (length rest)) = omega in
+      ap (λ m. take m (x ∷ rest)) next ∙ ap (λ l. x ∷ l) (capped n rest)
+
+pub analysis-analyze-loop-pc-init {𝓁} : analysis-analyze-loop-pc-init-goal {𝓁}
+analysis-analyze-loop-pc-init known =
+    let code = take known.if-len-size.end known.args.padded.now in
+    let made = known.vec!from_zero-starts.ensures in
+    (made.len,
+     subst (λ b. Covered code known.args.table.now known.vec!from_zero-starts.result b 0) (sym known.new-blocks.ensures.value)
+       (covered-none code known.args.table.now known.vec!from_zero-starts.result
+         (λ q. ap (λ l. lit l q) made.elements ∙ dark (known.if-len-size.end / 64 + 1) q)))
+
+pub analysis-analyze-loop-pc-preserved {𝓁} : analysis-analyze-loop-pc-preserved-goal {𝓁}
+analysis-analyze-loop-pc-preserved known =
+    let code = take known.if-len-size.end known.args.padded.now in
+    let (size, so) = known.loop-pc.invariant in
+    let room : known.loop-pc.pc < length code
+          = omega (length-take known.if-len-size.end known.args.padded.now, cut known.args.len known.if-len-size.end known.args.padded.now (elim known.if-len-size.branch [
+          inl way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        | inr way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        ]), known.loop-pc-test.is) in
+    (known.mark.ensures.same ∙ size,
+     subst (λ b. Covered code known.args.table.now known.borrow-mark.new b known.scan-block.result.1) (sym known.push.ensures.value)
+       (covered-more code known.args.table.now known.loop-pc.starts known.borrow-mark.new known.loop-pc.blocks known.scan-block.result.0
+          known.loop-pc.pc known.scan-block.result.1 so known.scan-block.ensures.value room known.mark.ensures.lit))
+
+pub analysis-analyze-returns {𝓁} : analysis-analyze-returns-goal {𝓁}
+analysis-analyze-returns known =
+    let code = take known.if-len-size.end known.args.padded.now in
+    subst (λ l. Analysed l known.args.table.now known.loop-pc.starts known.loop-pc.blocks)
+      (same-code known.args.len known.if-len-size.end known.args.padded.now (elim known.if-len-size.branch [
+          inl way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        | inr way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        ]))
+      (analysed code known.args.table.now known.loop-pc.starts known.loop-pc.blocks known.loop-pc.pc known.loop-pc.invariant.1
+        (omega (length-take known.if-len-size.end known.args.padded.now, known.loop-pc-test.is)))
+
+pub analysis-analyze-invariant_of-result {𝓁} : analysis-analyze-invariant_of-result-goal {𝓁}
+analysis-analyze-invariant_of-result known =
+    let words = known.loop-pc.starts in
+    let len = known.if-len-size.end in
+    let (size, so) = known.loop-pc.invariant in
+    let same = known.as_slice.ensures.value in
+    let short = length-take len known.args.padded.now in
+    let all : below words (64 * length words) ≡ below words known.loop-pc.pc = 
+          let within = all-below words len (λ q on. let (_, less) = so.inside q on in omega (less, short)) in
+          let one : len + (64 * length words - len) ≡ 64 * length words = omega size in
+          let two : len + (known.loop-pc.pc - len) ≡ known.loop-pc.pc = omega (known.loop-pc-test.is) in
+          ap (below words) (sym one) ∙ within (64 * length words - len) ∙ sym (within (known.loop-pc.pc - len)) ∙ ap (below words) two in
+    record {
+      ranked = subst (λ w. Ranked w known.ranks_of-ranks.result) same known.ranks_of-ranks.ensures.value;
+      counted = so.count ∙ sym all;
+    }
+
+pub analysis-scan-loop-info-preserved {𝓁} : analysis-scan-loop-info-preserved-goal {𝓁}
+analysis-scan-loop-info-preserved known =
+    let code = take known.args.len known.args.padded.now in
+    let table = known.args.table.now in
+    let at = known.loop-info.pc in
+    let info = known.element-table.value in
+    let held = known.loop-info.held in
+    let lack = info.pops - held in
+    let so = known.loop-info.invariant in
+    let near : at < known.args.len = omega (so.inside, length-take known.args.len known.args.padded.now) in
+    let here = in-front known.args.padded.now known.args.len at near known.element-padded.is in
+    let needs : (known.if-pops-held.required ≡ known.loop-info.required + lack) × (known.if-pops-held.peak ≡ known.loop-info.peak + lack)
+            × (known.if-pops-held.held ≡ held + lack)
+          = elim known.if-pops-held.branch [
+              inl way ↦ (omega (way.required-is, way.required.is, known.pops.is), omega (way.peak-is, way.peak.is, known.pops.is),
+                  omega (way.held-is, way.if-pops-held.is, known.pops.is))
+            | inr way ↦ (omega (way.required-is, way.if-pops-held.is, known.pops.is), omega (way.peak-is, way.if-pops-held.is, known.pops.is),
+                  omega (way.held-is, way.if-pops-held.is, known.pops.is))
+            ] in
+    let (required, peak, held-now) = needs in
+    let new-held : known.if-pops-held.held - known.pops.result + info.pushes ≡ held + lack - info.pops + info.pushes = omega (held-now, known.pops.is) in
+    let new-peak : known.if-held-peak.peak ≡ max (known.loop-info.peak + lack) (known.if-pops-held.held - known.pops.result + info.pushes)
+          = elim known.if-held-peak.branch [
+              inl way ↦ omega (way.peak-is, way.if-held-peak.is, peak)
+            | inr way ↦ omega (way.peak-is, way.if-held-peak.is, peak)
+            ] in
+    let next : at + width known.element-padded.value ≡ known.pc.result = omega (known.pc.is, known.width.ensures.value) in
+    let done : Ended code table known.args.start known.pc.result known.gas.result known.if-pops-held.required
+            (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value
+          = subst (λ p. Ended code table known.args.start p known.gas.result known.if-pops-held.required
+                (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value) next
+              (ended code table known.args.start at known.loop-info.gas known.loop-info.required held known.loop-info.peak known.element-padded.value
+                info _ _ _ _ lack so here known.element-table.is refl known.gas.is required new-held new-peak) in
+    let same = row-is table known.element-padded.value info known.element-table.is in
+    record {
+      ops = done.ops;
+      run = done.run;
+      going = done.going (ap (λ r. r.valid) same ∙ known.if-not-valid.is)
+          (sym known.ends_block.ensures.value ∙ known.if-ends_block.is);
+      inside = omega (known.if-pc-len.is, length-take known.args.len known.args.padded.now, known.requires.1);
+      fresh = λ _ jump.
+        known.if-padded-eq91.is
+          (same-some (sym (in-front known.args.padded.now known.args.len known.pc.result known.if-pc-len.is known.element-padded-2.is) ∙ jump));
+      measured = done.measured;
+    }
+
+pub analysis-scan-returns {𝓁} : analysis-scan-returns-goal {𝓁}
+analysis-scan-returns known =
+    let code = take known.args.len known.args.padded.now in
+    let table = known.args.table.now in
+    let at = known.loop-info.pc in
+    let info = known.element-table.value in
+    let held = known.loop-info.held in
+    let lack = info.pops - held in
+    let so = known.loop-info.invariant in
+    let near : at < known.args.len = omega (so.inside, length-take known.args.len known.args.padded.now) in
+    let here = in-front known.args.padded.now known.args.len at near known.element-padded.is in
+    let needs : (known.if-pops-held.required ≡ known.loop-info.required + lack) × (known.if-pops-held.peak ≡ known.loop-info.peak + lack)
+            × (known.if-pops-held.held ≡ held + lack)
+          = elim known.if-pops-held.branch [
+              inl way ↦ (omega (way.required-is, way.required.is, known.pops.is), omega (way.peak-is, way.peak.is, known.pops.is),
+                  omega (way.held-is, way.if-pops-held.is, known.pops.is))
+            | inr way ↦ (omega (way.required-is, way.if-pops-held.is, known.pops.is), omega (way.peak-is, way.if-pops-held.is, known.pops.is),
+                  omega (way.held-is, way.if-pops-held.is, known.pops.is))
+            ] in
+    let (required, peak, held-now) = needs in
+    let new-held : known.if-pops-held.held - known.pops.result + info.pushes ≡ held + lack - info.pops + info.pushes = omega (held-now, known.pops.is) in
+    let new-peak : known.if-held-peak.peak ≡ max (known.loop-info.peak + lack) (known.if-pops-held.held - known.pops.result + info.pushes)
+          = elim known.if-held-peak.branch [
+              inl way ↦ omega (way.peak-is, way.if-held-peak.is, peak)
+            | inr way ↦ omega (way.peak-is, way.if-held-peak.is, peak)
+            ] in
+    let next : at + width known.element-padded.value ≡ known.pc.result = omega (known.pc.is, known.width.ensures.value) in
+    let done : Ended code table known.args.start known.pc.result known.gas.result known.if-pops-held.required
+            (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value
+          = subst (λ p. Ended code table known.args.start p known.gas.result known.if-pops-held.required
+                (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value) next
+              (ended code table known.args.start at known.loop-info.gas known.loop-info.required held known.loop-info.peak known.element-padded.value
+                info _ _ _ _ lack so here known.element-table.is refl known.gas.is required new-held new-peak) in
+    let first : get_or code known.args.start 0 ≡ known.element-padded-2.value
+          = held-at code known.args.start (in-front known.args.padded.now known.args.len known.args.start known.requires.0 known.element-padded-2.is) in
+    let flag = cond (eqb (get_or code known.args.start 0) 0x5b) 1 0 in
+    let aims : known.if-padded-eq91-2.target ≡ 2 ^ 63 * flag = elim known.if-padded-eq91-2.branch [
+        inl way ↦ grind only (way.target-is, way.if-padded-eq91-2.is, first)
+      | inr way ↦ grind only (way.target-is, way.if-padded-eq91-2.is, first)
+      ] in
+    block-of code table known.args.start known.pc.result known.gas.result known.if-pops-held.required
+      (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value known.growth.result flag known.pack.result done
+      known.growth.is refl (omega (known.pack.ensures.value, aims))

@@ -4,7 +4,7 @@ Machine-oriented. Two tiers: a block-analysed interpreter (`crates/evm`), and a 
 
 ## Interpreter
 
-Files: `crates/evm/src/analysis.rs`, `program.rs`, `exec.rs`, `threaded.rs`, `interpreter.rs`, `machine.rs`, `types.rs` (`Bytecode`).
+Files: `crates/evm/src/analysis.rt`, `program.rs`, `exec.rs`, `threaded.rs`, `interpreter.rs`, `machine.rs`, `types.rs` (`Bytecode`).
 
 - `analyze(padded, len, table) -> Analysis { starts, ranks, blocks }`, a rank-indexed bitvector of block starts and packed block headers. Cached in the code image behind `Bytecode` (two `OnceLock`s: opcode table with and without CLZ, plus separate elder caches for Merge/Shanghai). `Bytecode` and `FrozenCode` share one image, so every worker thread sees the same analysis, decoded program, and JIT handle.
 - Entry layout: bits 0..40 static gas of the block, 40..51 stack items required on entry, 51..62 max stack growth, bit 63 "starts with JUMPDEST". Heights clamp at 1025, which always fails the check.

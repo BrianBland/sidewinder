@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or };
+
+use crate::opcode::OpInfo;
+
+pub const JUMPDEST_FLAG: u64 = 0x8000_0000_0000_0000;
+pub const GAS_MASK: u64 = 0x0000_00ff_ffff_ffff;
+pub const REQUIRED_SHIFT: u32 = 40;
+pub const GROWTH_SHIFT: u32 = 51;
+pub const HEIGHT_MASK: u64 = 0x7ff;
+const HEIGHT_CAP: u64 = 1025;
+const INVALID: u8 = 0xfe;
+
+#[derive(Clone)]
+pub struct Analysis {
+    starts: Vec<u64>,
+    ranks: Vec<u32>,
+    blocks: Vec<u64>,
+    ghost ranked: { specs.Ranked starts ranks },
+    ghost counted: { length blocks ≡ specs.below starts (64 * length starts) },
+}
+
+impl Analysis {
+    #[total]
+    pub fn count(&self) -> usize
+        ensures { result ≡ length self.now.blocks }
+    {
+        self.blocks.len()
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.starts.iter().zip(&self.ranks).map(|(starts, before)| (*starts, *before))
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn starts(&self, pc: usize) -> bool
+        ensures { result ≡ specs.lit self.now.starts pc }
+    {
+        let word_index = pc / 64;
+        word_index < self.starts.len() && (self.starts[word_index] >> ((pc % 64) as u32)) & 1 != 0
+    }
+
+    #[inline]
+    #[total]
+    pub fn rank(&self, pc: usize) -> Option<u32>
+        ensures { result ≡ cond (specs.lit self.now.starts pc) (Some (specs.below self.now.starts pc)) None }
+    {
+        match self.rank_and_block(pc) {
+            Some((rank, _)) => Some(rank),
+            None => None,
+        }
+    }
+
+    pub fn holding(&self, pc: usize) -> u32 {
+        let upto = self.starts[pc >> 6] & (u64::MAX >> (63 - (pc & 63) as u32));
+        (self.ranks[pc >> 6] + upto.count_ones()).saturating_sub(1)
+    }
+
+    pub fn start_of(&self, rank: u32) -> Option<usize> {
+        let word_index = self.ranks.partition_point(|first| *first <= rank).checked_sub(1)?;
+        let mut word = self.starts[word_index];
+        let mut skip = rank - self.ranks[word_index];
+        while skip > 0 && word != 0 {
+            word &= word - 1;
+            skip -= 1;
+        }
+        if word == 0 { None } else { Some(word_index * 64 + word.trailing_zeros() as usize) }
+    }
+
+    #[total]
+    pub fn is_jump_target(&self, pc: usize) -> bool
+        ensures {
+            (code : List ℕ) (table : List _) → specs.Analysed code table self.now.starts self.now.blocks
+                → (result ≡ true ↔ specs.Destination code pc)
+        }
+    {
+        (self.lookup(pc) >> 63) != 0
+    }
+
+    #[inline]
+    pub fn block_at(&self, rank: u32) -> u64
+        ensures { result ≡ get_or self.now.blocks rank 0 }
+    {
+        self.blocks[rank as usize]
+    }
+
+    #[inline]
+    #[total]
+    pub fn rank_and_block(&self, pc: usize) -> Option<(u32, u64)>
+        ensures {
+            result ≡ cond (specs.lit self.now.starts pc)
+                (Some (specs.below self.now.starts pc, get_or self.now.blocks (specs.below self.now.starts pc) 0)) None
+        }
+    {
+        let word_index = pc / 64;
+        if word_index >= self.starts.len() {
+            return None;
+        }
+        let word = self.starts[word_index];
+        let bit = 1u64 << ((pc % 64) as u32);
+        if (word & bit) == 0 {
+            return None;
+        }
+        let rank = self.ranks[word_index] + (word & (bit - 1)).count_ones();
+        Some((rank, self.blocks[rank as usize]))
+    }
+
+    #[inline]
+    #[total]
+    pub fn lookup(&self, pc: usize) -> u64
+        ensures {
+            result ≡ cond (specs.lit self.now.starts pc) (get_or self.now.blocks (specs.below self.now.starts pc) 0) 0
+        }
+    {
+        match self.rank_and_block(pc) {
+            Some((_, block)) => block,
+            None => 0,
+        }
+    }
+}
+
+#[inline]
+#[total]
+pub fn ends_block(op: u8) -> bool
+    ensures { result ≡ specs.ends op }
+{
+    match op {
+        0x00 | 0x55 | 0x56 | 0x57 | 0x5a | 0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xfa | 0xfd | 0xff => true,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+#[total]
+fn width(op: u8) -> usize
+    ensures { result ≡ specs.width op }
+{
+    if op >= 0x60 && op <= 0x7f { (op - 0x5e) as usize } else { 1 }
+}
+
+pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(padded.len());
+    out.extend_from_slice(padded);
+    let mut pc: usize = 0;
+    while pc < len {
+        let op = padded[pc];
+        if !table[op as usize].valid {
+            out[pc] = INVALID;
+        }
+        pc += 1;
+        if op >= 0x60 && op <= 0x7f {
+            pc += (op - 0x5f) as usize;
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn scan(padded: &[u8], len: usize, table: &[OpInfo; 256], start: usize) -> (u64, usize)
+    requires { (start < len) × (len ≤ length padded.now) }
+    ensures { specs.Block (take len padded.now) table.now start result.1 result.0 }
+{
+    let mut pc = start;
+    let mut gas: u64 = 0;
+    let mut required: u64 = 0;
+    let mut held: u64 = 0;
+    let mut peak: u64 = 0;
+    loop {
+        let op = padded[pc];
+        let info = table[op as usize];
+        let pops = info.pops as u64;
+        gas += info.gas as u64;
+        if pops > held {
+            required += pops - held;
+            peak += pops - held;
+            held = pops;
+        }
+        held = held - pops + info.pushes as u64;
+        if held > peak {
+            peak = held;
+        }
+        pc += width(op);
+        if !info.valid || ends_block(op) || pc >= len || padded[pc] == 0x5b {
+            break;
+        }
+    }
+    let growth = peak - required;
+    let target = if padded[start] == 0x5b { JUMPDEST_FLAG } else { 0 };
+    (pack(gas, required, growth, target), pc)
+}
+
+#[inline(always)]
+#[total]
+fn pack(gas: u64, required: u64, growth: u64, target: u64) -> u64
+    requires { (target ≡ 0) ⊎ (target ≡ 2 ^ 63) }
+    ensures {
+        result ≡ min gas (2 ^ 40 - 1) + 2 ^ 40 * min required 1025 + 2 ^ 51 * min growth 1025 + target
+    }
+{
+    let gas = if gas > GAS_MASK { GAS_MASK } else { gas };
+    let required = if required > HEIGHT_CAP { HEIGHT_CAP } else { required };
+    let growth = if growth > HEIGHT_CAP { HEIGHT_CAP } else { growth };
+    gas + (required << REQUIRED_SHIFT) + (growth << GROWTH_SHIFT) + target
+}
+
+#[inline(always)]
+#[total]
+fn mark(starts: &mut Vec<u64>, at: usize)
+    requires { at < 64 * length starts.old }
+    ensures lit { (q : ℕ) → specs.lit starts.new q ≡ (specs.lit starts.old q || eqb q at) }
+    ensures same { length starts.new ≡ length starts.old }
+{
+    starts[at / 64] |= 1u64 << ((at % 64) as u32);
+}
+
+fn ranks_of(starts: &[u64]) -> Vec<u32>
+    ensures { specs.Ranked starts.now result }
+{
+    let mut ranks: Vec<u32> = Vec::with_capacity(starts.len());
+    let mut seen: u32 = 0;
+    while ranks.len() < starts.len() {
+        let word = starts[ranks.len()];
+        ranks.push(seen);
+        seen += word.count_ones();
+    }
+    ranks
+}
+
+pub fn analyze(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Analysis
+    ensures { specs.Analysed (take len padded.now) table.now result.starts result.blocks }
+{
+    let size = padded.len();
+    let end = if len < size { len } else { size };
+    let mut blocks: Vec<u64> = Vec::new();
+    let mut starts: Vec<u64> = vec![0u64; end / 64 + 1];
+    let mut pc: usize = 0;
+    while pc < end {
+        let (block, next) = scan(padded, end, table, pc);
+        mark(&mut starts, pc);
+        blocks.push(block);
+        pc = next;
+    }
+    let ranks = ranks_of(starts.as_slice());
+    Analysis { starts, ranks, blocks }
+}

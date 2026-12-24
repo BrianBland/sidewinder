@@ -2,20 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.crate.given use
+    analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
     journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
 from Rattle.evm.specs use
-    Account, Apart, Undoable, account_diff, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
+    Account, Apart, Undoable, account_diff, below, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
     key_tag, marks, revert, slot_diff, slot_name, still_marked, unstamped
 from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
+from Rattle.evm.specs.Lemmas.Runs use Covered, Scanned
 from Rattle.keyed.specs use left, tags
 from native.List use get_elem?
 from std.List use map
-from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌-◌, ◌<◌, ◌≡◌
+from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -104,4 +106,24 @@ journal-world-impl-World-close_marked = record {
       (still_marked (drop now.index now.marked.now) now.self.old ≡ still_marked now.marked.now now.args.self.old)
       × (length now.self.old.accounts ≡ length now.args.self.old.accounts);
     loop-index-measure = λ now. length now.marked - now.index
+}
+
+abbrev pub analysis-scan {𝓁} : analysis-scan-given {𝓁, _}
+analysis-scan = record {
+    loop-info = λ now.
+      Scanned (take now.len now.padded.now) now.table.now now.start now.pc now.gas now.required now.held now.peak
+}
+
+abbrev pub analysis-ranks_of {𝓁} : analysis-ranks_of-given {𝓁, _}
+analysis-ranks_of = record {
+    loop-ranks = λ now.
+      (length now.ranks ≤ length now.starts.now)
+        × (now.seen ≡ below now.starts.now (64 * length now.ranks))
+        × ((i : ℕ) → i < length now.ranks → get_elem? now.ranks i ≡ Some (below now.starts.now (64 * i)))
+}
+
+abbrev pub analysis-analyze {𝓁} : analysis-analyze-given {𝓁, _}
+analysis-analyze = record {
+    loop-pc = λ now.
+      (length now.starts ≡ now.end / 64 + 1) × Covered (take now.end now.padded.now) now.table.now now.starts now.blocks now.pc
 }

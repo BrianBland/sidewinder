@@ -1,4 +1,6 @@
 from Prim.Native.Nat use min, suc, zero
+pub from Rattle.evm.specs.Instructions use
+    Analysed, Block, Destination, Instruction, Ranked, Run, below, ends, lit, width
 from Rattle.evm.types use
     journal-AccountDiff as AccountDiff, journal-Fleeting as Fleeting, journal-Slot as Slot,
     journal-StateDiff as StateDiff, journal-Undo as Undo, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode,
@@ -17,6 +19,7 @@ from RattleGenerated.Prelude use
 from native.List use get_elem?
 from std.List use map, reverse
 
+pub mod Instructions
 pub mod Lemmas
 
 pub record Account : Type 0 where

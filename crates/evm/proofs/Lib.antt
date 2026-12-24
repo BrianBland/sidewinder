@@ -1,6 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Analysis
+
 from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.evm.crate.needs use
     journal-account-impl-Account-cut-invariant_of-self-goal, journal-account-impl-Account-cut-loop-at-preserved-goal,
