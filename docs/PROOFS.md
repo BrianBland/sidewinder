@@ -10,10 +10,14 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
 ## Functional correctness: begun
-A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 196 of 7,379 functions have a contract.
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 289 of 7,508 functions have a contract.
 
 | code | proved | against | not covered |
 |---|---|---|---|
+| `u256`: add, subtract, negate, multiply, exponent | the exact result with its carry, cut to 256 bits; all 512 bits of the full product | Yellow Paper, appendix H.2 | the wide-register versions in `slot.rs`, and what the JIT emits for these instructions |
+| `u256`: DIV, MOD, SDIV, SMOD, ADDMOD, MULMOD | the exact quotient and remainder, with the signs the paper gives them; zero for a zero divisor or modulus; the sum and the product are not cut before the remainder is taken | the same; Knuth's algorithm D; Möller and Granlund, *Improved division by invariant integers* | a `Divisor` or `Modulus` that was changed after `new` built it |
+| `u256`: shifts, comparisons, bitwise operations, BYTE, CLZ, SIGNEXTEND | what the documents define on the number | Yellow Paper, EIP-145, EIP-7939 | `slot.rs` |
+| `u256`: conversions | bytes, words and numbers agree; casts that can lose bits saturate or take the low bits, as named | | byte slices of any length, decimal and hexadecimal text |
 | `rlp`: encoders and lengths | append exactly the encoding, and give its length | Yellow Paper, appendix B | |
 | `rlp`: decoders, list cursor | accept an item exactly when its canonical encoding starts there; the scalars and strings that fit, exactly; walk over exactly the items of a list | the same | which error is given; a list accepted by `decode_exact` has a right frame, its items are checked when they are read |
 | `hex` | two lowercase digits for each byte; accepts exactly pairs of digits after an optional `0x`, and gives back what was encoded | base 16 | the three functions for quantities; which error is given |
@@ -26,7 +30,7 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits | OP Stack specification | the length that FastLZ gives, on which the fee since Fjord depends |
 | `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
 
-The contracts were tried before they were trusted: 120 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
+The contracts were tried before they were trusted: 201 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
 
 Everything else rests on tests against outside references (docs/ARCHITECTURE.md, Correctness). No theorem says yet that the interpreter follows the EVM specification, that keccak is keccak, or that parallel execution equals serial execution.
 
