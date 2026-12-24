@@ -1,8 +1,9 @@
 use super::*;
 use evm::{AccountDiff, StateDiff};
+use executor::PendingReceipts;
 use sched::{Fetch, Lens, Sight, Source};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Account {
@@ -208,7 +209,10 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
     inputs
 }
 
-const LAYER_WEIGHT: usize = 1 << 16;
+fn layer_weight() -> usize {
+    static WEIGHT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WEIGHT.get_or_init(|| std::env::var("SW_LAYER_WEIGHT").ok().and_then(|text| text.parse().ok()).unwrap_or(1 << 16))
+}
 
 fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> {
     if run.parallel == 0 || run.probe_rounds != 0 || run.parallel_alternate != 0 || run.parallel_toggle_s != 0 || run.patience_alternate || run.runahead_alternate || run.slice_alternate {
@@ -257,39 +261,46 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     let ahead_before = run.parked.ahead_stats();
     let parallel = run.parallel;
     let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
-    let result = with_source(run, |crew, source| {
-        let source = std::cell::RefCell::new(Reads { base: source, layer });
-        let result = {
-            let overlay = Overlay::with_cache(follow::Beneath(crew.base().settled(&source)), cache);
-            let carry = |overlay: &mut Overlay<_>, index: usize, diff: &StateDiff| {
-                overlay.apply(diff);
-                overlay.set_block_hash(blocks[index].number, &inputs[index].hash);
+    let sealed: Vec<Mutex<Option<PendingReceipts>>> = inputs.iter().map(|_| Mutex::new(None)).collect();
+    let (hand_over, waiting) = std::sync::mpsc::channel::<(usize, PendingReceipts)>();
+    let waiting = Mutex::new(waiting);
+    let seal = || loop {
+        let next = waiting.lock().unwrap().recv();
+        let Ok((index, mut receipts)) = next else { return };
+        receipts.seal();
+        *sealed[index].lock().unwrap() = Some(receipts);
+    };
+    let (result, settled) = std::thread::scope(|scope| {
+        for _ in 0..parallel.div_ceil(4) {
+            scope.spawn(seal);
+        }
+        let result = with_source(run, |crew, source| {
+            let source = std::cell::RefCell::new(Reads { base: source, layer });
+            let result = {
+                let overlay = Overlay::with_cache(follow::Beneath(crew.base().settled(&source)), cache);
+                let carry = |overlay: &mut Overlay<_>, index: usize, diff: &StateDiff, receipts: PendingReceipts| {
+                    overlay.apply(diff);
+                    overlay.set_block_hash(blocks[index].number, &inputs[index].hash);
+                    let _ = hand_over.send((index, receipts));
+                };
+                sched::execute_stride(chain, crew, &source, &blocks, &natives, parallel, overlay, carry)
+                    .map(|mut stride| (stride.blocks, stride.db.take_cache(), stride.report))
             };
-            sched::execute_stride(chain, crew, &source, &blocks, &natives, parallel, overlay, carry)
-                .map(|mut stride| (stride.blocks, stride.db.take_cache(), stride.report))
-        };
-        (result, source.into_inner().base)
-    })?;
-    let (done, cache, mut stats) = result.map_err(|error| match error {
+            (result, source.into_inner().base)
+        });
+        drop(hand_over);
+        let settled = now_ns();
+        seal();
+        (result, settled)
+    });
+    let (states, cache, mut stats) = result?.map_err(|error| match error {
         sched::StrideError::Shape => Stop::Block(String::from("stride context")),
         sched::StrideError::Block { index, .. } => Stop::Block(format!("execution at {}", blocks[index].number)),
     })?;
     run.codes = cache;
-    let (states, mut receipts): (Vec<_>, Vec<_>) = done.into_iter().unzip();
-    let settled = now_ns();
-    let chunk = receipts.len().div_ceil(run.parallel);
-    std::thread::scope(|scope| {
-        for group in receipts.chunks_mut(chunk) {
-            scope.spawn(move || {
-                for receipt in group {
-                    receipt.seal();
-                }
-            });
-        }
-    });
     let mut results = Vec::new();
-    for (index, (receipt, state)) in receipts.into_iter().zip(states).enumerate() {
-        let output = receipt.finish(state);
+    for (index, (receipts, state)) in sealed.into_iter().zip(states).enumerate() {
+        let output = receipts.into_inner().unwrap().expect("receipts of a settled block").finish(state);
         results.push((node::report_of(&inputs[index].header, transactions[index].len(), &output), output.state));
     }
     stats.rounds = 1;
@@ -308,7 +319,7 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
     let mut withdrawn = false;
     let mut entered = now_ns();
     let reading = run.store.read_undisturbed();
-    while checked.len() < inputs.len() && layer.weight < LAYER_WEIGHT {
+    while checked.len() < inputs.len() && layer.weight < layer_weight() {
         let at = checked.len();
         if at > 0 {
             run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;

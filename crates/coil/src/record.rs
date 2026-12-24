@@ -143,12 +143,12 @@ pub fn block(record: &[u8]) -> u64 {
     get_u64(record, AT_BLOCK)
 }
 
-pub fn skipped(record: &[u8]) -> u8 {
-    record[AT_SKIPPED]
+pub fn skipped(record: &[u8]) -> u16 {
+    u16::from_le_bytes([record[AT_SKIPPED], record[AT_SKIPPED + 1]])
 }
 
-pub fn set_skipped(record: &mut [u8], skipped: u8) {
-    record[AT_SKIPPED] = skipped;
+pub fn set_skipped(record: &mut [u8], skipped: u16) {
+    record[AT_SKIPPED..AT_SKIPPED + 2].copy_from_slice(&skipped.to_le_bytes());
 }
 
 pub fn hash(record: &[u8]) -> &[u8] {

@@ -4863,12 +4863,14 @@ fn a_stride_unwinds_to_its_parent_after_wal_replay() {
     store.checkpoint().unwrap();
     changes.clear();
     changes.delete_account(&address);
-    let mut end = block_info(263);
+    let mut end = block_info(7 + crate::MAX_STRIDE);
     assert_eq!(store.commit_stride(&end, &mut changes), Err(Error::InvalidChange));
     end.parent_hash = block_info(7).hash;
+    let beyond = BlockInfo { number: end.number + 1, ..end };
+    assert_eq!(store.commit_stride(&beyond, &mut changes), Err(Error::InvalidChange));
     store.commit_stride(&end, &mut changes).unwrap();
     changes.clear();
-    store.commit(&block_info(264), &mut changes).unwrap();
+    store.commit(&block_info(end.number + 1), &mut changes).unwrap();
     drop(store);
     let mut store = Store::open(&path, small_config()).unwrap();
     assert_eq!(store.unwindable_blocks(), 1);

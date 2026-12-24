@@ -2762,7 +2762,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     store.checkpoint().expect("init checkpoint");
     init_hashes.insert(anchor_number, anchor_hash);
     let mut check = if drill.stride > 0 {
-        assert!((2..=256).contains(&drill.stride) && drill.rewind_every == 0 && serving.is_none());
+        assert!((2..=coil::MAX_STRIDE as usize).contains(&drill.stride) && drill.rewind_every == 0 && serving.is_none());
         let anchor = coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0; 32] };
         Some(stride::Replay::new(&dir, cfg, anchor, &mut changes, &roots, &init_hashes, parallel))
     } else {
@@ -3285,7 +3285,7 @@ fn main() {
     }
     let stop_signal = || if graceful { sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") } else { None };
     let mut stopped: Option<u32> = None;
-    assert!((1..=256).contains(&stride), "--stride must be in 1..=256");
+    assert!((1..=coil::MAX_STRIDE).contains(&stride), "--stride must be in 1..={}", coil::MAX_STRIDE);
     if follow && undo_blocks == 0 {
         undo_blocks = 1 << 14;
     }

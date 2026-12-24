@@ -40,6 +40,7 @@ pub const GLOBAL_GROW_BYTES: u64 = 2600;
 pub const GLOBAL_TARGET_BYTES: u64 = 1500;
 pub const MAX_BITS: u8 = 40;
 pub const SCRATCH_PAGES: usize = 257;
+pub const MAX_STRIDE: u64 = 4096;
 pub const FAULT_NONE: u8 = 0;
 pub const FAULT_IMAGES: u8 = 1;
 pub const FAULT_IN_PLACE: u8 = 2;
@@ -2814,7 +2815,7 @@ impl Store {
         Ok(())
     }
 
-    fn commit_inner(&mut self, skipped: u8, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
+    fn commit_inner(&mut self, skipped: u16, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<u64, Error> {
         self.settle_late();
         while self.pending.len() > 0 {
             self.prefetch_poll(true)?;
@@ -2882,10 +2883,10 @@ impl Store {
 
     pub fn commit_stride(&mut self, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
         let span = block.number.saturating_sub(self.head.number);
-        if span < 2 || span > 256 || block.parent_hash != self.head.hash {
+        if span < 2 || span > MAX_STRIDE || block.parent_hash != self.head.hash {
             return Err(Error::InvalidChange);
         }
-        let lsn = self.commit_span((span - 1) as u8, block, changes)?;
+        let lsn = self.commit_span((span - 1) as u16, block, changes)?;
         if let Some(snapshot) = self.background.as_mut().and_then(|job| job.snapshot.as_mut()) {
             snapshot.pace = UNPACED;
         }
@@ -2893,7 +2894,7 @@ impl Store {
         Ok(lsn)
     }
 
-    fn commit_span(&mut self, skipped: u8, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
+    fn commit_span(&mut self, skipped: u16, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
         self.live()?;
         changes.seal();
         let mut out = std::mem::take(&mut self.record);

@@ -11,7 +11,7 @@ use crate::{Crew, OwnedNatives, Parked, Report, Server, Settler, Source};
 pub const STRIDE_TRANSACTIONS: usize = 2048;
 
 pub struct Stride<D> {
-    pub blocks: Vec<(StateDiff, PendingReceipts)>,
+    pub blocks: Vec<StateDiff>,
     pub db: D,
     pub report: Report,
 }
@@ -32,11 +32,11 @@ struct Follower<'a, D, N, F> {
     left: usize,
     gas: u64,
     reruns: u32,
-    done: Vec<(StateDiff, PendingReceipts)>,
+    done: Vec<StateDiff>,
     failure: Option<BlockError>,
 }
 
-impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff)> Follower<'_, D, N, F> {
+impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingReceipts)> Follower<'_, D, N, F> {
     fn enter(&mut self) {
         let Some(block) = self.blocks.get(self.done.len()) else { return };
         let Some(db) = self.db.take() else { return };
@@ -55,9 +55,9 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff)> Follower<'_
             let Some(executor) = self.open.take() else { return };
             self.gas += executor.gas_used();
             let (diff, receipts, mut db) = executor.finish_deferred();
-            (self.carry)(&mut db, self.done.len(), &diff);
+            (self.carry)(&mut db, self.done.len(), &diff, receipts);
             self.db = Some(db);
-            self.done.push((diff, receipts));
+            self.done.push(diff);
             self.enter();
         }
     }
@@ -68,7 +68,7 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff)> Follower<'_
     }
 }
 
-impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff)> Settler for Follower<'_, D, N, F> {
+impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingReceipts)> Settler for Follower<'_, D, N, F> {
     fn gas(&self) -> u64 {
         self.gas + self.open.as_ref().map_or(0, BlockExecutor::gas_used)
     }
@@ -109,7 +109,7 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
     natives: &[N],
     workers: usize,
     db: D,
-    carry: impl FnMut(&mut D, usize, &StateDiff),
+    carry: impl FnMut(&mut D, usize, &StateDiff, PendingReceipts),
 ) -> Result<Stride<D>, StrideError> {
     if blocks.is_empty() || natives.len() != blocks.len() {
         return Err(StrideError::Shape);
