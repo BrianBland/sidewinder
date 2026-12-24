@@ -7,7 +7,7 @@ What works, what does not and what is next, on 22 December 2026. Change a line h
 ### Following the chain
 - The node follows Base mainnet at the tip (`--follow`). Blocks come from consensus-layer gossip and gaps are filled from execution-layer peers.
 - Every block is executed and its state root, receipts root, logs bloom, gas used and blob gas used are compared with the header. A difference stops the node.
-- It has done this since 19 December 2026, for more than 2.1 million blocks.
+- It has done this since 19 December 2026, for more than 2.4 million blocks.
 - State is persisted as the node runs and a restart resumes from it, also after a kill.
 - With `--l1` it reads L1 blocks and blobs, derives the chain from the batches, and tracks the safe and finalized heads. It follows sequencer and L1 reorgs and builds from L1 when gossip stops. The heads agreed with a reference node at the tip. Blocks unwound and rebuilt from L1 came out with the same hashes. Six kills during rewinds and rebuilds each resumed on the right chain.
 - A wrong block is refused, its sender banned, and the node goes on. An invented chain is left again when a signed block, L1 or a vote of peers contradicts it. Kills, power cuts, failed writes and full disks cost at most the blocks since the last save ([FAULTS.md](FAULTS.md)).
@@ -17,7 +17,7 @@ Details: [NODE.md](NODE.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
-- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. Checked so far: 13.7 million blocks of Base mainnet, through the Canyon and Ecotone transitions, and 19.5 million of Base Sepolia, through Canyon, Ecotone, Fjord, Granite and Holocene.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. Checked so far: 15.1 million blocks of Base mainnet, through the Canyon and Ecotone transitions, and 19.5 million of Base Sepolia, through Canyon, Ecotone, Fjord, Granite and Holocene.
 
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
