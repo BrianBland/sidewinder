@@ -4898,11 +4898,20 @@ fn stride_after(store: &Store, blocks: u64) -> BlockInfo {
 
 #[test]
 fn a_stride_of_four_threads_refreshes_the_cached_accounts_and_slots() {
+    refreshed_by_four(4096, 40);
+}
+
+#[test]
+fn a_stride_of_four_threads_refreshes_where_the_slots_of_cached_accounts_lie() {
+    refreshed_by_four(1, 900);
+}
+
+fn refreshed_by_four(slot_sets: usize, span: u64) {
     let path = fresh_prefix();
     let mut config = small_config();
-    config.pool_pages = 512;
+    config.pool_pages = 4096;
     config.hot_account_sets = 64;
-    config.hot_slot_sets = 4096;
+    config.hot_slot_sets = slot_sets;
     let mut store = Store::create(&path, config).unwrap();
     store.share_strides(4, 7);
     let mut rng = Rng(0xca11);
@@ -4919,8 +4928,8 @@ fn a_stride_of_four_threads_refreshes_the_cached_accounts_and_slots() {
                 changes.set_account(&address, &value);
                 accounts.insert(address, value);
             }
-            for _ in 0..rng.below(20) {
-                let slot = [rng.below(40) as u8; 32];
+            for _ in 0..rng.below(span / 2) {
+                let slot = sieve_slot(rng.below(span));
                 let value = if rng.below(4) == 0 { U256::ZERO } else { rng.word() };
                 changes.set_slot(&address, &slot, value);
                 slots.insert((address, slot), value);
@@ -4936,12 +4945,74 @@ fn a_stride_of_four_threads_refreshes_the_cached_accounts_and_slots() {
             assert_eq!(store.storage(address, slot).unwrap(), *value);
         }
         let after = store.stats();
-        assert!((after.hot_slot_hits - before.hot_slot_hits) * 10 > slots.len() as u64 * 9);
+        assert!(slot_sets == 1 || (after.hot_slot_hits - before.hot_slot_hits) * 10 > slots.len() as u64 * 9);
         assert!((after.hot_account_hits - before.hot_account_hits) * 10 > accounts.len() as u64 * 9);
         let again = stride_after(&store, 2);
         store.commit_stride(&again, &mut changes).unwrap();
         assert_eq!(crate::record::section_count(store.last_record()), 0);
     }
+    drop(store);
+    remove_files(&path);
+}
+
+#[test]
+fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
+    let path = fresh_prefix();
+    let mut rng = Rng(0x51e7);
+    let mut config = small_config();
+    config.pool_pages = 4096;
+    config.hot_account_sets = 1;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let mut store = Store::create(&path, config).unwrap();
+    store.share_strides(4, 8);
+    let holder = |index: u64| {
+        let mut address = [0x42u8; 20];
+        address[..8].copy_from_slice(&index.to_be_bytes());
+        address
+    };
+    let (wide, mut slots, mut accounts) = (holder(0), BTreeSet::new(), 0u64);
+    let mut changes = ChangeSet::new();
+    for round in 0..40u64 {
+        changes.clear();
+        for index in accounts..accounts + 150 {
+            changes.set_account(&holder(index), &random_account(&mut rng, false));
+        }
+        accounts += 150;
+        for _ in 0..if round == 0 { 2000 } else { 150 } {
+            let slot = rng.below(1 << 20) * 2;
+            changes.set_slot(&wide, &sieve_slot(slot), U256::ONE);
+            slots.insert(slot);
+        }
+        let end = stride_after(&store, 3);
+        store.commit_stride(&end, &mut changes).unwrap();
+        for slot in slots.iter() {
+            assert_eq!(store.storage(&wide, &sieve_slot(*slot)).unwrap(), U256::ONE);
+        }
+        for index in 0..accounts {
+            assert!(store.account(&holder(index)).unwrap().is_some());
+        }
+        let before = store.sieve_stats().answered;
+        for absent in 0..200u64 {
+            assert_eq!(store.storage(&wide, &sieve_slot(absent * 2 + 1)).unwrap(), U256::ZERO);
+            assert_eq!(store.poke_account(&holder((round << 40) + (1 << 32) + absent)).unwrap().unwrap_or(None), None);
+        }
+        assert!(round < 30 || store.sieve_stats().answered - before > 300, "{} {:?}", round, store.sieve_stats());
+        if round == 2 {
+            store.checkpoint().unwrap();
+            drop(store);
+            store = Store::open(&path, config).unwrap();
+            store.share_strides(4, 8);
+            for absent in 0..8u64 {
+                let _ = store.poke_storage(&wide, &sieve_slot(absent * 2 + 1)).unwrap();
+                let _ = store.poke_account(&holder((1 << 41) + absent)).unwrap();
+            }
+            store.prefetch_poll(true).unwrap();
+        }
+        store.sieve_step(1 + rng.below(4) as usize).unwrap();
+    }
+    assert!(store.sieve_stats().built >= 2, "{:?}", store.sieve_stats());
     drop(store);
     remove_files(&path);
 }
@@ -4967,6 +5038,11 @@ fn strides_by_four(seed: u64) {
         let before = model.clone();
         let (zeros, operations) = (10 + rng.below(50), 1 + rng.below(400));
         build_changes(&mut rng, &mut model, &universe, &mut changes, zeros, operations);
+        for (key, slot) in before.slots.keys().filter(|(key, _)| before.accounts.contains_key(key) && !model.accounts.contains_key(key)) {
+            if rng.below(2) == 0 {
+                changes.set_slot_hashed(key, slot, U256::ZERO);
+            }
+        }
         let end = stride_after(&stores[0], 2 + rng.below(30));
         for store in stores.iter_mut() {
             store.commit_stride(&end, &mut changes).unwrap();
