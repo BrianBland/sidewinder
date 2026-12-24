@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+use keyed::{same_address, Places};
+use u256::U256;
+
+use super::{AccountDiff, StateDiff};
+use crate::types::Address;
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+
+#[total]
+fn dry(accounts: &[AccountDiff]) -> bool
+    ensures { result ≡ specs.is_dry accounts.now }
+{
+    let mut index = 0usize;
+    while index < accounts.len() {
+        if accounts[index].storage_wiped {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[total]
+fn rewrite(storage: &mut Vec<(U256, U256)>, slot: U256, value: U256)
+    ensures { storage.new ≡ specs.rewritten (slot, value) storage.old }
+{
+    let mut cursor = 0usize;
+    while cursor < storage.len() {
+        if gas::same_word(storage[cursor].0, slot) {
+            storage[cursor].1 = value;
+            return;
+        }
+        cursor += 1;
+    }
+    storage.push((slot, value));
+}
+
+#[total]
+fn rewrite_all(storage: &mut Vec<(U256, U256)>, words: Vec<(U256, U256)>)
+    ensures { storage.new ≡ specs.rewritten_all words storage.old }
+{
+    for word in words {
+        rewrite(storage, word.0, word.1);
+    }
+}
+
+#[total]
+fn place_of(places: &Places, accounts: &[AccountDiff], tag: u32, address: &Address) -> Option<usize>
+    requires {
+        (specs.places_of places.now ≡ map (specs.address_tag places.now.keys) (specs.changed_names accounts.now))
+        × (tag ≡ specs.address_tag places.now.keys address.now)
+    }
+    ensures found { (place : _) → result ≡ Some place → specs.Names (λ d. d.address) address.now accounts.now place }
+    ensures missing { result ≡ None → (i : _) → get_elem? (specs.changed_names accounts.now) i ≢ Some address.now }
+{
+    let mut at = places.first(tag);
+    while let Some(place) = places.next(tag, &mut at) {
+        if place < accounts.len() && same_address(&accounts[place].address, address) {
+            return Some(place);
+        }
+    }
+    None
+}
+
+fn merge(accounts: &mut Vec<AccountDiff>, changes: Vec<AccountDiff>)
+    ensures merged {
+        specs.Apart (specs.changed_names accounts.old) → accounts.new ≡ specs.merged_all changes accounts.old
+    }
+{
+    let mut places = Places::new();
+    let mut index = 0usize;
+    while index < accounts.len() {
+        places.push(places.keys().tag_of_address(&accounts[index].address));
+        index += 1;
+    }
+    for change in changes {
+        let tag = places.keys().tag_of_address(&change.address);
+        match place_of(&places, accounts.as_slice(), tag, &change.address) {
+            Some(place) => {
+                let existing = &mut accounts[place];
+                existing.info = change.info;
+                rewrite_all(&mut existing.storage, change.storage);
+            }
+            None => {
+                places.push(tag);
+                accounts.push(change);
+            }
+        }
+    }
+}
+
+impl StateDiff {
+    #[total]
+    pub fn simple(&self) -> bool
+        ensures { result ≡ specs.is_simple self.now }
+    {
+        self.destroyed.len() == 0 && dry(self.accounts.as_slice())
+    }
+
+    pub fn absorb(&mut self, delta: StateDiff) -> bool
+        ensures taken { result ≡ (specs.is_simple self.old && specs.is_simple delta) }
+        ensures refused { result ≡ false → self.new ≡ self.old }
+        ensures both { result ≡ true → specs.Tidy self.old → specs.Tidy delta → specs.Both self.old delta self.new }
+    {
+        if !self.simple() || !delta.simple() {
+            return false;
+        }
+        let StateDiff { accounts, destroyed: _, mut code } = delta;
+        merge(&mut self.accounts, accounts);
+        self.code.append(&mut code);
+        true
+    }
+}

@@ -1,0 +1,127 @@
+from RattleIntegers.Integer use negsuc, pos, ℤ
+pub from Rattle.evm.specs use text
+pub from Rattle.evm.specs use Acts, Behind, Possible, Same, World, account_place, balance_at, empty_code_hash, face, run
+pub from Rattle.evm.specs.Lemmas.NoTrace use Fit
+pub from Rattle.chainspec.types use DepositReceiptVersion, FastLzL1Fees
+from Rattle.chainspec.types use fork-Fork as Fork
+from Rattle.evm.specs use
+    Base, Face, Turned, World, account_place, cell, closed, face, marks, minus, or_else, paid_out, plus, transient
+from Rattle.executor.types use paying-Admitted as Admitted
+from Rattle.executor.specs.Fees use
+    BASE_VAULT_BYTES, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, settle_components_ok, settle_conservation_ok, vault_delta
+from Rattle.executor.specs.Validity use MaySend, creates
+from Rattle.executor.types use fees-FeeCredits as FeeCredits, fees-Settlement as Settlement
+from Rattle.l1fee.specs use be_bytes_n, data_fee_spec, operator_fee_charge_spec
+from Rattle.l1fee.types use info-L1BlockInfo as L1BlockInfo
+from Rattle.types.specs use Transaction, of_big_endian
+from Rattle.chainspec.specs use fork_has
+from Rattle.chainspec.types use OperatorFee
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, [], ◌-◌, Option, Some, cond, false, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+
+-- EIP-3529 gives back only what is above zero.
+abbrev pub above_zero : ℤ → ℕ
+above_zero (pos n) = n
+above_zero (negsuc _) = 0
+
+-- OP Stack: the fee for the transaction's data on L1, as the 32 bytes that the fee code gives.
+abbrev pub l1_owed : L1BlockInfo → List ℕ → Fork → ℕ
+l1_owed info raw fork = of_big_endian (be_bytes_n 32 (data_fee_spec info raw fork))
+
+abbrev pub operator_owed : L1BlockInfo → List ℕ → ℕ → Fork → ℕ
+operator_owed info raw gas fork = cond (fork_has fork OperatorFee) (operator_fee_charge_spec info raw gas fork) 0
+
+-- What the sender must have: Yellow Paper 6.2 and EIP-1559 with the highest price, and the OP Stack's two fees.
+abbrev pub most : Fork → L1BlockInfo → List ℕ → Transaction → ℕ
+most fork info raw t = l1_owed info raw fork + operator_owed info raw t.gas fork + t.price * t.gas + t.value
+
+-- What is taken of it before the code runs.
+abbrev pub upfront : Fork → L1BlockInfo → List ℕ → Transaction → (price : ℕ) → ℕ
+upfront fork info raw t price = l1_owed info raw fork + operator_owed info raw t.gas fork + price * t.gas
+
+-- The sender after that. A creation counts the nonce later, when it takes the new address from it.
+abbrev pub charged : Transaction → U256 → Face → Face
+charged t left f = record f { balance = left; nonce = cond (creates t.to) f.nonce (t.nonce + 1); alive = true }
+
+abbrev pub State : Type 0
+State = Base
+
+pub record Taken (base : Base) (address : List ℕ) (amount : ℕ) (next : Option ℕ) (w v : World) : Type 0 where
+  pub left : U256
+  pub right : value left ≡ minus (value (face base w address).balance) amount
+  pub turned : Turned base address (λ f. record f { balance = left; nonce = or_else f.nonce next; alive = true }) w v
+
+pub record Charged (base : Base) (fork : Fork) (info : L1BlockInfo) (raw sender : List ℕ) (t : Transaction)
+    (w v : World) (it : Admitted) : Type 0 where
+  pub nonce : (face base w sender).nonce ≡ t.nonce
+  pub not_last : t.nonce + 1 < 2 ^ 64
+  pub bare : MaySend (text (face base w sender).code)
+  pub funds : most fork info raw t ≤ value (face base w sender).balance
+  pub l1 : value it.l1_cost ≡ l1_owed info raw fork
+  pub left : U256
+  pub spent : value left ≡ minus (value (face base w sender).balance) (upfront fork info raw t (value it.gas_price))
+  -- So nothing is lost, as a balance has 256 bits.
+  pub taken : value (face base w sender).balance < 2 ^ 256
+      → value left + upfront fork info raw t (value it.gas_price) ≡ value (face base w sender).balance
+  pub turned : Turned base sender (charged t left) w v
+
+pub record Gained (base : Base) (address : List ℕ) (amount : ℕ) (w v : World) : Type 0 where
+  pub balance : U256
+  pub right : value balance ≡ plus (value (face base w address).balance) amount
+  pub turned : Turned base address (paid_out balance) w v
+
+-- Each account has what it is owed on top of what it had, and nothing else changes. An account that is owed something
+-- counts as used in the transaction.
+pub record Shared (base : Base) (owed : List ℕ → ℕ) (w v : World) : Type 0 where
+  pub balances : (address : List ℕ)
+      → value (face base w address).balance + owed address < 2 ^ 256
+      → value (face base v address).balance ≡ value (face base w address).balance + owed address
+  pub others : (address : List ℕ)
+      → face base v address
+        ≡ record (face base w address) { balance = (face base v address).balance; alive = (face base v address).alive }
+  pub cells : (address key : List ℕ) → cell base v address key ≡ cell base w address key
+  pub transients : (address key : List ℕ) → transient v address key ≡ transient w address key
+  pub logs : v.logs ≡ w.logs
+  pub tx : v.tx ≡ w.tx
+  pub stays : (address : List ℕ) (place : ℕ) → account_place address w ≡ Some place → account_place address v ≡ Some place
+
+-- What a vault that was destroyed in this transaction would get is lost with it.
+pub record Unburned (base : Base) (w : World) (coinbase : List ℕ) (fees left : FeeCredits) : Type 0 where
+  pub tip : value left.tip ≡ cond (face base w coinbase).destroyed 0 (value fees.tip)
+  pub l1 : value left.l1 ≡ cond (face base w L1_VAULT_BYTES).destroyed 0 (value fees.l1)
+  pub base_part : value left.base ≡ cond (face base w BASE_VAULT_BYTES).destroyed 0 (value fees.base)
+  pub operator : value left.operator ≡ cond (face base w OPERATOR_VAULT_BYTES).destroyed 0 (value fees.operator)
+
+-- After the code: the sender gets back what was not used, the vaults their parts, and the transaction is closed. All that
+-- was taken before the code ran is paid out here. If the fees are to be added later, they are given to the caller.
+pub record Concluded (base : Base) (fork : Fork) (info : L1BlockInfo) (raw sender coinbase : List ℕ) (base_fee : ℕ)
+    (paid : Admitted) (limit used : ℕ) (later : Option FeeCredits) (defer : Bool) (w v : World) : Type 0 where
+  pub parts : Settlement
+  pub each : settle_components_ok parts info fork raw (value paid.l1_cost) base_fee (value paid.gas_price) limit used
+  pub all : settle_conservation_ok parts info fork raw (value paid.l1_cost) (value paid.gas_price) limit
+  pub returned : World
+  pub sender_paid : Gained base sender (value parts.reimbursement) w returned
+  pub shared : World
+  pub now_paid : defer ≡ false
+      → (later ≡ None) × Shared base (λ address. vault_delta address coinbase parts.fees) returned shared
+  pub later_paid : defer ≡ true
+      → (left : FeeCredits) × (later ≡ Some left) × Unburned base returned coinbase parts.fees left × (shared ≡ returned)
+  pub ended : v ≡ closed (marks shared.undo) (record shared { logs = [] })
+
+-- A deposit's mint is added before all else, up to the largest balance there is.
+pub record Minted (base : Base) (sender : List ℕ) (mint : ℕ) (next : Option ℕ) (w v : World) : Type 0 where
+  pub balance : U256
+  pub right : value (face base w sender).balance + mint < 2 ^ 256
+      → value balance ≡ value (face base w sender).balance + mint
+  pub full : 2 ^ 256 ≤ value (face base w sender).balance + mint → value balance ≡ 2 ^ 256 - 1
+  pub turned : Turned base sender (λ f. record f { balance = balance; nonce = or_else f.nonce next; alive = true }) w v
+
+-- OP Stack: of a deposit that fails only the mint and the new nonce stay.
+pub record OnlyMinted (base : Base) (sender : List ℕ) (mint nonce : ℕ) (w v : World) : Type 0 where
+  pub after : World
+  pub balance : U256
+  pub right : value balance ≡ plus (value (face base w sender).balance) mint
+  pub turned : Turned base sender (λ f. record f { balance = balance; nonce = nonce; alive = true }) (record w { logs = [] }) after
+  pub ended : v ≡ closed (marks after.undo) after

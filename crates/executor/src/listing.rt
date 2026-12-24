@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use evm::apply_authorization;
+use evm::AuthOutcome;
+use evm::Authorization;
+use evm::Database;
+use evm::Journal;
+use types::AccessListEntry;
+use types::Transaction;
+use u256::U256;
+
+use crate::transaction::SignatureRecoverer;
+
+fn warm_entry<D: Database>(journal: &mut Journal<D>, entry: &AccessListEntry)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures warmed {
+        (it : specs.Behind) (e : specs.Entry) → D-Database.state journal.old.db ≡ Some it → entry.now.address ≡ e.address → specs.IsEntry e
+          → entry.now.packed_storage_keys.now ≡ specs.joined (specs.strings e.keys)
+          → specs.Warmed it.now (specs.same e.address) (specs.entry_slot e) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let _ = journal.warm_address(&entry.address);
+    let count = entry.storage_key_count();
+    let mut index: usize = 0;
+    while index < count {
+        let key = entry.storage_key(index);
+        journal.warm_slot(&entry.address, U256::from_be_bytes(&key));
+        index += 1;
+    }
+}
+
+pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Transaction)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures warmed {
+        (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it → specs.Formed t → specs.Shows tx.now t
+          → specs.Warmed it.now (specs.listed t.entries) (specs.listed_slot t.entries) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut cursor = tx.access_list();
+    loop {
+        let entry = match cursor.next() {
+            Some(entry) => entry,
+            None => break,
+        };
+        warm_entry(journal, &entry);
+    }
+}
+
+pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_id: u64, tx: &Transaction) -> u64
+    ensures {
+        (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it
+          → it.now.code specs.empty_code_hash ≡ journal.old.empty_code → specs.Formed t → specs.Shows tx.now t
+          → specs.AllHeard it.now chain_id t.delegations result journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it) × (journal.new.empty_code ≡ journal.old.empty_code)
+    }
+{
+    let mut refund: u64 = 0;
+    let recoverer = SignatureRecoverer;
+    let mut cursor = tx.authorizations();
+    loop {
+        let item = match cursor.next() {
+            Some(item) => item,
+            None => break,
+        };
+        let authorization = Authorization {
+            chain_id: item.chain_id,
+            address: item.address,
+            nonce: item.nonce,
+            y_parity: item.y_parity,
+            r: U256::from_be_bytes(&item.r),
+            s: U256::from_be_bytes(&item.s),
+        };
+        match apply_authorization(journal, chain_id, &authorization, &recoverer) {
+            AuthOutcome::Applied { authority: _, refund: amount } => {
+                refund += amount;
+            }
+            AuthOutcome::Invalid => {}
+        }
+    }
+    refund
+}

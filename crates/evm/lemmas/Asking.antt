@@ -1,0 +1,324 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.evm.specs use
+    Account, Acts, Added, Base, Ended, Fetched, HasAccount, World, account_at, act, adjust, balance_at, brought, done, destroy,
+    doomed_at, doomed_in, fresh_slot, held_word, is_slot, lasting, load_slot, marking, or_else, place_in, plus, put, put_at,
+    read_word, run, same, seen_slot, selfdestruct, set_balance, slot_at_place, slot_by, slot_place, slots_in, step, then, touch, transfer,
+    unchanged, unless_held, value, with_balance, written, zero_word
+from Rattle.evm.specs.Lemmas.Balances use apart_places, same_here, set_elsewhere, set_here
+from Rattle.evm.specs.Lemmas.Closing use adjust_miss
+from Rattle.evm.specs.Lemmas.Composites use placed
+from Rattle.evm.specs.Lemmas.Filing use found_by, last_there, none_by
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, inl, inr, length, not, refl, true, ◌%◌, ◌&&◌, ◌++◌, ◌+◌,
+    ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is held of a slot is what is seen of it.
+pub seen_held : (base : Base) (i j : ℕ) (key : List ℕ) (w : World) (a : Account) (s : Slot)
+    → get_elem? w.accounts i ≡ Some a
+    → slot_place i key w ≡ Some j
+    → get_elem? a.slots j ≡ Some s
+    → seen_slot base i key w ≡ s
+seen_held base i j key w a s found place there =
+    ap (or_else (fresh_slot (record { field-0 = key }) (read_word base (get_elem? w.accounts i) key) false))
+      (ap (slot_by key) found ∙ found_by (is_slot key) a.slots j s (sym (ap (place_in key) found) ∙ place) there)
+
+pub seen_none : (base : Base) (i : ℕ) (key : List ℕ) (w : World) (a : Account)
+    → get_elem? w.accounts i ≡ Some a
+    → slot_place i key w ≡ None
+    → seen_slot base i key w ≡ fresh_slot (record { field-0 = key }) (held_word base a key) false
+seen_none base i key w a found place =
+    ap (λ o. or_else (fresh_slot (record { field-0 = key }) (read_word base o key) false) (slot_by key o)) found
+      ∙ ap (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false))
+          (none_by (is_slot key) a.slots (sym (ap (place_in key) found) ∙ place))
+
+-- A slot as a transaction sees it: where it came from does not count.
+pub record Shown (base : Base) (i : ℕ) (key : List ℕ) (w v : World) (place : ℕ) : Type 0 where
+  pub slot : Slot
+  pub there : slot_at_place i place v ≡ Some slot
+  pub present : slot.present ≡ (seen_slot base i key w).present
+  pub original : slot.original ≡ (seen_slot base i key w).original
+  pub accessed : slot.accessed_tx ≡ (seen_slot base i key w).accessed_tx
+  pub tx : v.tx ≡ w.tx
+
+pub shown : (base : Base) (i : ℕ) (key : U256) (w v : World) (place : ℕ)
+    → Fetched base i key w v place
+    → Shown base i key.field-0 w v place
+shown base i key w v place p = go (slot_place i key.field-0 w) refl p.at p.step
+  where
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = has_some w.accounts i p.there
+    go : (o : Option ℕ)
+        → slot_place i key.field-0 w ≡ o
+        → place ≡ or_else (slots_in (get_elem? w.accounts i)) o
+        → v ≡ unless_held o (load_slot i key (read_word base (get_elem? w.accounts i) key.field-0) p.from_base) w
+        → Shown base i key.field-0 w v place
+    go (Some j) held at is =
+        let s = p.named a.0 (ap (λ u. get_elem? u.accounts i) is ∙ a.1) in
+        let seen = seen_held base i place key.field-0 w a.0 s.0 a.1 (held ∙ ap (λ n. Some n) (sym at)) s.1 in
+        record {
+          slot = s.0;
+          there = ap (slot_at_place i place) is ∙ placed i place w a.0 s.0 a.1 s.1;
+          present = ap (λ it. it.present) (sym seen);
+          original = ap (λ it. it.original) (sym seen);
+          accessed = ap (λ it. it.accessed_tx) (sym seen);
+          tx = ap (λ u. u.tx) is
+        }
+    go None none at is =
+        let seen = seen_none base i key.field-0 w a.0 a.1 none in
+        let word = read_word base (get_elem? w.accounts i) key.field-0 in
+        let new = fresh_slot key word p.from_base in
+        let grow : Account → Account = λ it. record it { slots = it.slots ++ [ new ] } in
+        let read : word ≡ held_word base a.0 key.field-0 = ap (λ o. read_word base o key.field-0) a.1 in
+        record {
+          slot = new;
+          there =
+            ap (slot_at_place i place) is
+              ∙ placed i place (account_at i grow w) (grow a.0) new (at_adjust i grow w.accounts a.0 a.1)
+                  (ap (get_elem? (a.0.slots ++ [ new ])) (at ∙ ap slots_in a.1) ∙ last_there a.0.slots new);
+          present = read ∙ ap (λ it. it.present) (sym seen);
+          original = read ∙ ap (λ it. it.original) (sym seen);
+          accessed = ap (λ it. it.accessed_tx) (sym seen);
+          tx = ap (λ u. u.tx) is
+        }
+
+pub added_held : (base : Base) (i j : ℕ) (key delta sum : U256) (w v : World) (a : Account) (s : Slot)
+    → get_elem? w.accounts i ≡ Some a
+    → slot_place i key.field-0 w ≡ Some j
+    → get_elem? a.slots j ≡ Some s
+    → value sum ≡ plus (value s.present) (value delta)
+    → v ≡ cond (unchanged i j sum w) w (written i j sum (marking i w))
+    → Added base i key delta w v
+added_held base i j key delta sum w v a s found place there right is =
+    record {
+      sum = sum;
+      right = right ∙ ap (λ it. plus (value it.present) (value delta)) (sym (seen_held base i j key.field-0 w a s found place there));
+      step = is ∙ ap (λ o. put_at base i key sum o w) (sym place)
+    }
+
+pub added_none : (base : Base) (i : ℕ) (key delta sum read : U256) (w v : World) (a : Account)
+    → get_elem? w.accounts i ≡ Some a
+    → slot_place i key.field-0 w ≡ None
+    → read ≡ held_word base a key.field-0
+    → value sum ≡ plus (value read) (value delta)
+    → v ≡ brought i key read sum (cond (same read.field-0 sum.field-0) w (marking i w))
+    → Added base i key delta w v
+added_none base i key delta sum read w v a found place from right is =
+    let here : read ≡ read_word base (get_elem? w.accounts i) key.field-0 =
+      from ∙ ap (λ o. read_word base o key.field-0) (sym found) in
+    record {
+      sum = sum;
+      right = right ∙ ap (λ it. plus (value it) (value delta)) (from ∙ ap (λ it. it.present) (sym (seen_none base i key.field-0 w a found place)));
+      step =
+        is ∙ ap (λ r. brought i key r sum (cond (same r.field-0 sum.field-0) w (marking i w))) here
+          ∙ ap (λ o. put_at base i key sum o w) (sym place)
+    }
+
+-- What one step does to balances and marks.
+eqb_self : (k : ℕ) → eqb k k ≡ true
+eqb_self k = grind
+
+eqb_true : (k i : ℕ) → eqb k i ≡ true → k ≡ i
+eqb_true k i e = grind
+
+eqb_false : (k i : ℕ) → eqb k i ≡ false → k ≡ i → ⊥
+eqb_false k i e is = grind
+
+touched_balance : (i k : ℕ) (w : World) → balance_at k (step (touch i) w) ≡ balance_at k w
+touched_balance i k w = same_here i k (λ a. record a { touched = true }) w.accounts (λ _. refl)
+
+destroyed_balance : (i k : ℕ) (w : World) → balance_at k (step (destroy i) w) ≡ balance_at k w
+destroyed_balance i k w = same_here i k (λ a. record a { destroyed = true }) w.accounts (λ _. refl)
+
+set_balance_at : (i k : ℕ) (b : U256) (w : World)
+    → HasAccount i w
+    → balance_at k (step (set_balance i b) w) ≡ cond (eqb k i) (value b) (balance_at k w)
+set_balance_at i k b w has = go (eqb k i) refl
+  where
+    go : (hit : Bool) → eqb k i ≡ hit → balance_at k (step (set_balance i b) w) ≡ cond hit (value b) (balance_at k w)
+    go true e =
+        ap (λ at. balance_at at (step (set_balance i b) w)) (eqb_true k i e) ∙ set_here i (with_balance b) b w (λ _. refl) has
+    go false e = set_elsewhere i k (with_balance b) w (λ is. eqb_false k i e (sym is))
+
+same_doom : (i k : ℕ) (f : Account → Account) (xs : List Account)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → doomed_in (get_elem? (adjust i f xs) k) ≡ doomed_in (get_elem? xs k)
+same_doom _ _ _ [] _ = refl
+same_doom zero zero _ (x ∷ _) same = same x
+same_doom zero (suc _) _ (_ ∷ _) _ = refl
+same_doom (suc _) zero _ (_ ∷ _) _ = refl
+same_doom (suc i) (suc k) f (_ ∷ xs) same = same_doom i k f xs same
+
+destroyed_doom : (i k : ℕ) (w : World) → HasAccount i w → doomed_at k (step (destroy i) w) ≡ cond (eqb k i) true (doomed_at k w)
+destroyed_doom i k w has = go (eqb k i) refl
+  where
+    f : Account → Account
+    f a = record a { destroyed = true }
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = has_some w.accounts i has
+    go : (hit : Bool) → eqb k i ≡ hit → doomed_at k (step (destroy i) w) ≡ cond hit true (doomed_at k w)
+    go true e =
+        ap (λ at. doomed_at at (step (destroy i) w)) (eqb_true k i e) ∙ ap doomed_in (at_adjust i f w.accounts a.0 a.1)
+    go false e = ap doomed_in (adjust_miss i k f w.accounts (apart_places i k (λ is. eqb_false k i e (sym is))))
+
+same_lasting : (i : ℕ) (f : Account → Account) (xs : List Account)
+    → ((a : Account) → lasting (f a) ≡ lasting a)
+    → map lasting (adjust i f xs) ≡ map lasting xs
+same_lasting _ _ [] _ = refl
+same_lasting zero f (x ∷ xs) same = ap (λ it. it ∷ map lasting xs) (same x)
+same_lasting (suc i) f (x ∷ xs) same = ap (λ rest. lasting x ∷ rest) (same_lasting i f xs same)
+
+-- A state and what is still to be shown of it, step by step.
+record Now (w v : World) (balance : ℕ → ℕ) (doom : ℕ → Bool) : Type 0 where
+  balances : (k : ℕ) → balance_at k v ≡ balance k
+  dooms : (k : ℕ) → doomed_at k v ≡ doom k
+  lasts : map lasting v.accounts ≡ map lasting w.accounts
+  many : length v.accounts ≡ length w.accounts
+
+start : (w : World) → Now w w (λ k. balance_at k w) (λ k. doomed_at k w)
+start w = record { balances = λ _. refl; dooms = λ _. refl; lasts = refl; many = refl }
+
+and_touch : (i : ℕ) (w v : World) {b : ℕ → ℕ} {d : ℕ → Bool} → Now w v b d → Now w (step (touch i) v) b d
+and_touch i w v p =
+    let f : Account → Account = λ a. record a { touched = true } in
+    record {
+      balances = λ k. touched_balance i k v ∙ p.balances k;
+      dooms = λ k. same_doom i k f v.accounts (λ _. refl) ∙ p.dooms k;
+      lasts = same_lasting i f v.accounts (λ _. refl) ∙ p.lasts;
+      many = adjust_length i f v.accounts ∙ p.many
+    }
+
+and_set : (i : ℕ) (x : U256) (w v : World) {b : ℕ → ℕ} {d : ℕ → Bool}
+    → HasAccount i w
+    → Now w v b d
+    → Now w (step (set_balance i x) v) (λ k. cond (eqb k i) (value x) (b k)) d
+and_set i x w v has p =
+    record {
+      balances = λ k.
+        set_balance_at i k x v (subst (λ n. i < n) (sym p.many) has) ∙ ap (cond (eqb k i) (value x)) (p.balances k);
+      dooms = λ k. same_doom i k (with_balance x) v.accounts (λ _. refl) ∙ p.dooms k;
+      lasts = same_lasting i (with_balance x) v.accounts (λ _. refl) ∙ p.lasts;
+      many = adjust_length i (with_balance x) v.accounts ∙ p.many
+    }
+
+and_destroy : (i : ℕ) (w v : World) {b : ℕ → ℕ} {d : ℕ → Bool}
+    → HasAccount i w
+    → Now w v b d
+    → Now w (step (destroy i) v) b (λ k. cond (eqb k i) true (d k))
+and_destroy i w v has p =
+    let f : Account → Account = λ a. record a { destroyed = true } in
+    record {
+      balances = λ k. destroyed_balance i k v ∙ p.balances k;
+      dooms = λ k. destroyed_doom i k v (subst (λ n. i < n) (sym p.many) has) ∙ ap (cond (eqb k i) true) (p.dooms k);
+      lasts = same_lasting i f v.accounts (λ _. refl) ∙ p.lasts;
+      many = adjust_length i f v.accounts ∙ p.many
+    }
+
+abbrev told : Bool → ℕ → ℕ → U256 → Bool → Acts
+told own i heir gained gone =
+    act (touch heir)
+      (then (cond own done (transfer i heir zero_word gained))
+        (cond gone (act (touch i) (act (set_balance i zero_word) (act (destroy i) done))) done))
+
+pub ended : (i heir : ℕ) (gone : Bool) (gained : U256) (w v : World)
+    → HasAccount i w
+    → HasAccount heir w
+    → value gained ≡ plus (balance_at heir w) (balance_at i w)
+    → v ≡ run (selfdestruct i heir gained gone) w
+    → Ended i heir gone w v
+ended i heir gone gained w v has has_heir right is = go (eqb i heir) refl gone is
+  where
+    finish : (own gone : Bool) (b : ℕ → ℕ) (d : ℕ → Bool)
+        → eqb i heir ≡ own
+        → v ≡ run (selfdestruct i heir gained gone) w
+        → Now w (run (told own i heir gained gone) w) b d
+        → ((k : ℕ) → b k
+            ≡ cond (eqb k i) (cond (own && not gone) (balance_at i w) 0)
+                (cond (eqb k heir) (plus (balance_at heir w) (balance_at i w)) (balance_at k w)))
+        → ((k : ℕ) → d k ≡ cond (eqb k i) (gone || doomed_at i w) (doomed_at k w))
+        → Ended i heir gone w v
+    finish own gone b d e is p balance doom =
+        let so : v ≡ run (told own i heir gained gone) w = is ∙ ap (λ o. run (told o i heir gained gone) w) e in
+        record {
+          balances = λ k.
+            ap (balance_at k) so ∙ p.balances k ∙ balance k
+              ∙ ap
+                  (λ o.
+                    cond (eqb k i) (cond (o && not gone) (balance_at i w) 0)
+                      (cond (eqb k heir) (plus (balance_at heir w) (balance_at i w)) (balance_at k w)))
+                  (sym e);
+          marks = λ k. ap (doomed_at k) so ∙ p.dooms k ∙ doom k;
+          rest = ap (λ u. map lasting u.accounts) so ∙ p.lasts;
+          step = (gained, is)
+        }
+    at_i : (k : ℕ) → eqb k i ≡ true → balance_at k w ≡ balance_at i w
+    at_i k e = ap (λ at. balance_at at w) (eqb_true k i e)
+    doom_i : (k : ℕ) → eqb k i ≡ true → doomed_at k w ≡ doomed_at i w
+    doom_i k e = ap (λ at. doomed_at at w) (eqb_true k i e)
+    stays : (k : ℕ) (hit : Bool) → eqb k i ≡ hit → doomed_at k w ≡ cond hit (doomed_at i w) (doomed_at k w)
+    stays k true e = doom_i k e
+    stays _ false _ = refl
+    goes : (k : ℕ) (hit : Bool) → cond hit true (doomed_at k w) ≡ cond hit true (doomed_at k w)
+    goes _ _ = refl
+    kept : (k : ℕ) (hit other : Bool) (x : ℕ)
+        → eqb k i ≡ hit
+        → hit ≡ other
+        → balance_at k w ≡ cond hit (balance_at i w) (cond other x (balance_at k w))
+    kept k true _ _ e _ = at_i k e
+    kept _ false true _ _ same = absurd (grind only same)
+    kept _ false false _ _ _ = refl
+    lost : (k : ℕ) (hit other : Bool) (x : ℕ)
+        → hit ≡ other
+        → cond hit 0 (balance_at k w) ≡ cond hit 0 (cond other x (balance_at k w))
+    lost _ true _ _ _ = refl
+    lost _ false true _ same = absurd (grind only same)
+    lost _ false false _ _ = refl
+    sent : (hit other : Bool) (x y z : ℕ)
+        → (hit ≡ true → other ≡ true → ⊥)
+        → x ≡ y
+        → cond other x (cond hit 0 z) ≡ cond hit 0 (cond other y z)
+    sent true true _ _ _ apart _ = absurd (apart refl refl)
+    sent true false _ _ _ _ _ = refl
+    sent false true _ _ _ _ same = same
+    sent false false _ _ _ _ _ = refl
+    again : (hit : Bool) (x y : ℕ) → (hit ≡ false → x ≡ y) → cond hit 0 x ≡ cond hit 0 y
+    again true _ _ _ = refl
+    again false _ _ same = same refl
+    same_place : eqb i heir ≡ true → (k : ℕ) → eqb k i ≡ eqb k heir
+    same_place e k = ap (eqb k) (eqb_true i heir e)
+    not_both : eqb i heir ≡ false → (k : ℕ) → eqb k i ≡ true → eqb k heir ≡ true → ⊥
+    not_both e k one two = eqb_false i heir e (sym (eqb_true k i one) ∙ eqb_true k heir two)
+    moved : Now w (run (told false i heir gained false) w)
+        (λ k. cond (eqb k heir) (value gained) (cond (eqb k i) 0 (balance_at k w))) (λ k. doomed_at k w)
+    moved =
+        and_set heir gained w _ has_heir
+          (and_touch heir w _ (and_set i zero_word w _ has (and_touch i w _ (and_touch heir w _ (start w)))))
+    go : (own : Bool) → eqb i heir ≡ own → (gone : Bool) → v ≡ run (selfdestruct i heir gained gone) w → Ended i heir gone w v
+    go true e false is =
+        finish true false _ _ e is (and_touch heir w _ (start w))
+          (λ k. kept k (eqb k i) (eqb k heir) (plus (balance_at heir w) (balance_at i w)) refl (same_place e k))
+          (λ k. stays k (eqb k i) refl)
+    go true e true is =
+        finish true true _ _ e is
+          (and_destroy i w _ has (and_set i zero_word w _ has (and_touch i w _ (and_touch heir w _ (start w)))))
+          (λ k. lost k (eqb k i) (eqb k heir) (plus (balance_at heir w) (balance_at i w)) (same_place e k))
+          (λ k. goes k (eqb k i))
+    go false e false is =
+        finish false false _ _ e is moved
+          (λ k. sent (eqb k i) (eqb k heir) (value gained) _ (balance_at k w) (not_both e k) right)
+          (λ k. stays k (eqb k i) refl)
+    go false e true is =
+        finish false true _ _ e is
+          (and_destroy i w _ has (and_set i zero_word w _ has (and_touch i w _ moved)))
+          (λ k.
+            again (eqb k i) _ _
+              (λ miss.
+                sent (eqb k i) (eqb k heir) (value gained) _ (balance_at k w) (not_both e k) right
+                  ∙ ap (λ hit. cond hit 0 (cond (eqb k heir) (plus (balance_at heir w) (balance_at i w)) (balance_at k w))) miss))
+          (λ k. goes k (eqb k i))

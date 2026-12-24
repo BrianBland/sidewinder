@@ -1,0 +1,422 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Base, CodeOf, Face, Loaded, Op, Rebalanced, Same, Turned, Undo, World, account_at, account_of, account_place, act,
+    adjust, after, alive, balance_at, balance_in, cell, cell_of, code_held, done, empty_code_hash, face, face_of, filled, find_by, fresh_account, fresh_slot, is_account, is_slot, is_some, load_account, load_code, noted,
+    numbered, on_account, or_else, paid_out, place_by, run, same, set_balance, set_nonce, slot_of, step, touch, u32,
+    unless_held, value, warm, warm_account, with_balance, with_nonce, zero_word
+from Rattle.evm.specs.Lemmas.Alike use AccountAlike, Alike, account_look, account_refl, alike_refl
+from Rattle.evm.specs.Lemmas.Filing use
+    found_by, is_account_only, is_account_yes, last_there, missing, named_at, place_there, same_lists, same_self
+from Rattle.evm.specs.Lemmas.Grown use at_adjust, grown_push, grown_refl
+from Rattle.evm.specs.Lemmas.Leaving use not_same
+from Rattle.evm.specs.Lemmas.Sight use same_of_alike
+from Rattle.evm.specs.Lemmas.Steps use accounts_self, flagged
+from Rattle.evm.specs use Bytecode
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, refl, true, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {A : Type 0} (test : A → Bool) where
+  -- A change at a place that the test does not see leaves what is found.
+  pub find_adjusted : (i : ℕ) (f : A → A) (xs : List A)
+      → ((x : A) → test (f x) ≡ test x)
+      → ((x : A) → get_elem? xs i ≡ Some x → test x ≡ false)
+      → find_by test (adjust i f xs) ≡ find_by test xs
+  find_adjusted _ _ [] _ _ = refl
+  find_adjusted zero f (x ∷ xs) kept misses =
+      ap (λ h. cond h (Some (f x)) (find_by test xs)) (kept x ∙ misses x refl)
+        ∙ sym (ap (λ h. cond h (Some x) (find_by test xs)) (misses x refl))
+  find_adjusted (suc i) f (x ∷ xs) kept misses = ap (cond (test x) (Some x)) (find_adjusted i f xs kept misses)
+
+  pub place_adjusted : (i : ℕ) (f : A → A) (xs : List A)
+      → ((x : A) → test (f x) ≡ test x)
+      → place_by test (adjust i f xs) ≡ place_by test xs
+  place_adjusted _ _ [] _ = refl
+  place_adjusted zero f (x ∷ xs) kept = ap (λ h. cond h (Some 0) (after (place_by test xs))) (kept x)
+  place_adjusted (suc i) f (x ∷ xs) kept = ap (λ o. cond (test x) (Some 0) (after o)) (place_adjusted i f xs kept)
+
+  pub place_pushed : (xs : List A) (y : A) (place : ℕ) → place_by test xs ≡ Some place → place_by test (xs ++ [ y ]) ≡ Some place
+  place_pushed [] _ _ none = absurd (grind only none)
+  place_pushed (x ∷ xs) y place found = go (λ p is. place_pushed xs y p is) (test x) (place_by test xs) refl found
+    where
+      go : ((p : ℕ) → place_by test xs ≡ Some p → place_by test (xs ++ [ y ]) ≡ Some p)
+          → (hit : Bool) (o : Option ℕ)
+          → place_by test xs ≡ o
+          → cond hit (Some 0) (after o) ≡ Some place
+          → cond hit (Some 0) (after (place_by test (xs ++ [ y ]))) ≡ Some place
+      go _ true _ _ here = here
+      go _ false None _ none = absurd (grind only none)
+      go more false (Some p) is later = ap after (more p is) ∙ later
+
+  pub place_last : (xs : List A) (y : A) → place_by test xs ≡ None → test y ≡ true → place_by test (xs ++ [ y ]) ≡ Some (length xs)
+  place_last [] y _ hit = ap (λ h. cond h (Some 0) None) hit
+  place_last (x ∷ xs) y none hit = go (λ is. place_last xs y is hit) (test x) (place_by test xs) refl none
+    where
+      go : (place_by test xs ≡ None → place_by test (xs ++ [ y ]) ≡ Some (length xs))
+          → (h : Bool) (o : Option ℕ)
+          → place_by test xs ≡ o
+          → cond h (Some 0) (after o) ≡ None
+          → cond h (Some 0) (after (place_by test (xs ++ [ y ]))) ≡ Some (length (x ∷ xs))
+      go _ true _ _ none = absurd (grind only none)
+      go more false None is _ = ap after (more is)
+      go _ false (Some _) _ none = absurd (grind only none)
+
+-- The account seen under an address is the one at its place.
+pub seen_at : (base : Base) (w : World) (address : List ℕ) (place : ℕ) (a : Account)
+    → account_place address w ≡ Some place
+    → get_elem? w.accounts place ≡ Some a
+    → account_of base w address ≡ a
+seen_at base w address place a at there =
+    ap (or_else (fresh_account address (base.info address) 0)) (found_by (is_account address) w.accounts place a at there)
+
+pub held_there : (w : World) (address : List ℕ) (place : ℕ)
+    → account_place address w ≡ Some place
+    → (a : Account) × (get_elem? w.accounts place ≡ Some a) × (a.address ≡ address)
+held_there w address place at =
+    place_there (λ a. a.address) address (is_account address) (is_account_yes address) (is_account_only address) w.accounts
+      place at
+
+mod _ (base : Base) (w : World) (address : List ℕ) (place : ℕ) (f : Account → Account) (note : Account → List Undo)
+    (at : account_place address w ≡ Some place)
+    (kept : (a : Account) → (f a).address ≡ a.address) where
+  abbrev pub after_it : World
+  after_it = on_account place f note w
+
+  sees : (other : List ℕ) (a : Account) → is_account other (f a) ≡ is_account other a
+  sees other a = ap (λ it. same it other) (kept a)
+
+  pub account_turned : (other : List ℕ)
+      → account_of base after_it other ≡ cond (same address other) (f (account_of base w other)) (account_of base w other)
+  account_turned other = go (same address other) refl
+    where
+      a : (a : Account) × (get_elem? w.accounts place ≡ Some a) × (a.address ≡ address)
+      a = held_there w address place at
+      here : account_of base after_it address ≡ f (account_of base w address)
+      here =
+          seen_at base after_it address place (f a.0) (place_adjusted (is_account address) place f w.accounts (sees address) ∙ at)
+            (at_adjust place f w.accounts a.0 a.1)
+            ∙ ap f (sym (seen_at base w address place a.0 at a.1))
+      go : (hit : Bool)
+          → same address other ≡ hit
+          → account_of base after_it other ≡ cond hit (f (account_of base w other)) (account_of base w other)
+      go true e =
+          subst (λ it. account_of base after_it it ≡ f (account_of base w it)) (same_lists address other e) here
+      go false e =
+          ap (or_else (fresh_account other (base.info other) 0))
+            (find_adjusted (is_account other) place f w.accounts (sees other)
+              (λ x there.
+                ap (λ it. same it other) (ap (λ it. it.address) (some-injective _ _ (sym there ∙ a.1)) ∙ a.2) ∙ e))
+
+  pub turned : (turn : Face → Face)
+      → ((a : Account) → face_of base w.tx (f a) ≡ turn (face_of base w.tx a))
+      → ((a : Account) → (f a).slots ≡ a.slots)
+      → ((a : Account) → (f a).storage_cleared ≡ a.storage_cleared)
+      → Turned base address turn w after_it
+  turned turn shows slots cleared = record {
+      faces = λ other.
+        ap (face_of base w.tx) (account_turned other)
+          ∙ over (same address other) (account_of base w other);
+      cells = λ other key.
+        ap (λ a. cell_of (u32 w.tx) (slot_of base a key)) (account_turned other)
+          ∙ still (same address other) (account_of base w other) key;
+      transients = λ _ _. refl;
+      logs = refl;
+      tx = refl;
+      stays = λ other p found. place_adjusted (is_account other) place f w.accounts (sees other) ∙ found
+    }
+    where
+      over : (hit : Bool) (a : Account)
+          → face_of base w.tx (cond hit (f a) a) ≡ cond hit (turn (face_of base w.tx a)) (face_of base w.tx a)
+      over true a = shows a
+      over false _ = refl
+      same_slot : (a : Account) (key : List ℕ) → slot_of base (f a) key ≡ slot_of base a key
+      same_slot a key =
+          let blank : Bool → List ℕ → Slot =
+            λ gone name. fresh_slot (record { field-0 = key }) (cond gone zero_word (base.word name key)) false in
+          ap (λ all. or_else (blank (f a).storage_cleared (f a).address) (find_by (is_slot key) all)) (slots a)
+            ∙ ap (λ gone. or_else (blank gone (f a).address) (find_by (is_slot key) a.slots)) (cleared a)
+            ∙ ap (λ name. or_else (blank a.storage_cleared name) (find_by (is_slot key) a.slots)) (kept a)
+      still : (hit : Bool) (a : Account) (key : List ℕ)
+          → cell_of (u32 w.tx) (slot_of base (cond hit (f a) a) key) ≡ cell_of (u32 w.tx) (slot_of base a key)
+      still true a key = ap (cell_of (u32 w.tx)) (same_slot a key)
+      still false _ _ = refl
+
+pub turned_touch : (base : Base) (w : World) (address : List ℕ) (place : ℕ)
+    → account_place address w ≡ Some place
+    → Turned base address alive w (step (touch place) w)
+turned_touch base w address place at =
+    turned base w address place (λ a. record a { touched = true }) _ at (λ _. refl) alive
+      (λ a. ap (λ b. record (face_of base w.tx a) { alive = b }) (always a.exists)) (λ _. refl) (λ _. refl)
+  where
+    always : (b : Bool) → b || true ≡ true
+    always true = refl
+    always false = refl
+
+pub turned_balance : (base : Base) (w : World) (address : List ℕ) (place : ℕ) (left : U256)
+    → account_place address w ≡ Some place
+    → Turned base address (λ f. record f { balance = left }) w (step (set_balance place left) w)
+turned_balance base w address place left at =
+    turned base w address place (with_balance left) _ at (λ _. refl) (λ f. record f { balance = left }) (λ _. refl)
+      (λ _. refl) (λ _. refl)
+
+pub turned_nonce : (base : Base) (w : World) (address : List ℕ) (place n : ℕ)
+    → account_place address w ≡ Some place
+    → Turned base address (λ f. record f { nonce = n }) w (step (set_nonce place n) w)
+turned_nonce base w address place n at =
+    turned base w address place (with_nonce n) _ at (λ _. refl) (λ f. record f { nonce = n }) (λ _. refl) (λ _. refl)
+      (λ _. refl)
+
+pub turned_warm : (base : Base) (w : World) (address : List ℕ) (place : ℕ)
+    → account_place address w ≡ Some place
+    → Turned base address warm w (step (warm_account place) w)
+turned_warm base w address place at =
+    turned base w address place (λ a. record a { warm_tx = w.tx }) _ at (λ _. refl) warm
+      (λ a. ap (λ b. record (face_of base w.tx a) { warm = b }) (own w.tx)) (λ _. refl) (λ _. refl)
+  where
+    own : (n : ℕ) → eqb n n ≡ true
+    own n = grind
+
+-- Two calls on one account.
+pub turned_both : (base : Base) (address : List ℕ) (one two : Face → Face) (u v w : World)
+    → Turned base address one u v
+    → Turned base address two v w
+    → Turned base address (λ f. two (one f)) u w
+turned_both base address one two u v w p q = record {
+    faces = λ other. q.faces other ∙ go (same address other) (face base v other) (face base u other) (p.faces other);
+    cells = λ other key. q.cells other key ∙ p.cells other key;
+    transients = λ other key. q.transients other key ∙ p.transients other key;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ other place found. q.stays other place (p.stays other place found)
+  }
+  where
+    go : (hit : Bool) (now old : Face) → now ≡ cond hit (one old) old → cond hit (two now) now ≡ cond hit (two (one old)) old
+    go true _ _ e = ap two e
+    go false _ _ e = e
+
+-- An account that was read is held at its place, and nothing that can be seen has changed.
+pub loaded_place : (base : Base) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → account_place address v ≡ Some place
+loaded_place base address w v place p = go (account_place address w) refl p.at p.step
+  where
+    go : (o : Option ℕ)
+        → account_place address w ≡ o
+        → place ≡ or_else (length w.accounts) o
+        → v ≡ unless_held o (load_account address (base.info address) p.read) w
+        → account_place address v ≡ Some place
+    go (Some i) held at is = ap (account_place address) is ∙ held ∙ ap (λ n. Some n) (sym at)
+    go None none at is =
+        ap (account_place address) is
+          ∙ place_last (is_account address) w.accounts (fresh_account address (base.info address) p.read) none (same_self address)
+          ∙ ap (λ n. Some n) (sym at)
+
+pub loaded_stays : (base : Base) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → (other : List ℕ) (i : ℕ)
+    → account_place other w ≡ Some i
+    → account_place other v ≡ Some i
+loaded_stays base address w v place p other i found = go (account_place address w) p.step
+  where
+    go : (o : Option ℕ)
+        → v ≡ unless_held o (load_account address (base.info address) p.read) w
+        → account_place other v ≡ Some i
+    go (Some _) is = ap (account_place other) is ∙ found
+    go None is =
+        ap (account_place other) is
+          ∙ place_pushed (is_account other) w.accounts (fresh_account address (base.info address) p.read) i found
+
+pub loaded_same : (base : Base) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → Same base w v
+loaded_same base address w v place p = go (account_place address w) p.step
+  where
+    alike : Alike base w (step (load_account address (base.info address) p.read) w)
+    alike = record {
+        accounts =
+          grown_push _ _ w.accounts w.accounts (fresh_account address (base.info address) p.read)
+            (grown_refl _ _ (account_refl base w.tx) w.accounts)
+            (flagged base w.tx (fresh_account address (base.info address) 0) (fresh_account address (base.info address) p.read)
+              refl refl);
+        fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+        tx = refl
+      }
+    go : (o : Option ℕ) → v ≡ unless_held o (load_account address (base.info address) p.read) w → Same base w v
+    go (Some _) is = subst (Same base w) (sym is) (same_of_alike base w w refl refl (alike_refl base w))
+    go None is = subst (Same base w) (sym is) (same_of_alike base w _ refl refl alike)
+
+pub turned_loaded : (base : Base) (address : List ℕ) (turn : Face → Face) (u v w : World) (place : ℕ)
+    → Loaded base address u v place
+    → Turned base address turn v w
+    → Turned base address turn u w
+turned_loaded base address turn u v w place p q =
+    let still = loaded_same base address u v place p in
+    record {
+      faces = λ other. q.faces other ∙ ap (λ f. cond (same address other) (turn f) f) (still.accounts other);
+      cells = λ other key. q.cells other key ∙ still.storage other key;
+      transients = λ other key. q.transients other key ∙ still.transients other key;
+      logs = q.logs ∙ still.logs;
+      tx = q.tx ∙ still.tx;
+      stays = λ other i found. q.stays other i (loaded_stays base address u v place p other i found)
+    }
+
+-- A balance is written, and the account marked with it.
+pub turned_rebalanced : (base : Base) (after : ℕ → ℕ) (address : List ℕ) (place : ℕ) (w v : World)
+    → account_place address w ≡ Some place
+    → (p : Rebalanced after place w v)
+    → Turned base address (paid_out p.balance) w v
+turned_rebalanced base after address place w v at p =
+    let one = turned_touch base w address place at in
+    subst (Turned base address (paid_out p.balance) w) (sym p.step)
+      (turned_both base address alive (λ f. record f { balance = p.balance }) w (step (touch place) w) _ one
+        (turned_balance base (step (touch place) w) address place p.balance (one.stays address place at)))
+
+-- Reading an account's code changes nothing that can be seen, if the state gives for the hash of no code the empty code.
+pub code_same : (base : Base) (w : World) (i : ℕ) (a : Account) (empty code : Bytecode)
+    → get_elem? w.accounts i ≡ Some a
+    → base.code empty_code_hash ≡ empty
+    → CodeOf empty a code
+    → (a.code ≡ None → a.info.code_hash ≢ empty_code_hash → code ≡ base.code a.info.code_hash)
+    → Same base w (code_held i code w)
+code_same base w i a empty code there plain is read = go a.code refl
+  where
+    all : Same base w w
+    all = same_of_alike base w w refl refl (alike_refl base w)
+    alike : code ≡ base.code a.info.code_hash → a.code ≡ None → Alike base w (step (load_code i code) w)
+    alike right missing_code = record {
+        accounts =
+          accounts_self base i (λ b. record b { code = Some code }) w
+            (λ b here.
+              let same_one : a ≡ b = some-injective _ _ (sym there ∙ here) in
+              subst (λ it. AccountAlike base w.tx it (record it { code = Some code })) same_one
+                (flagged base w.tx a _
+                  (ap (λ it. record (account_look base w.tx a) { code = it })
+                    (right ∙ sym (ap (or_else (base.code a.info.code_hash)) missing_code))) refl));
+        fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+        tx = refl
+      }
+    known : (hit : Bool) → same a.info.code_hash empty_code_hash ≡ hit → a.code ≡ None → code ≡ base.code a.info.code_hash
+    known true e none =
+        let hash : a.info.code_hash ≡ empty_code_hash = same_lists a.info.code_hash empty_code_hash e in
+        is.1 none hash ∙ sym (ap base.code hash ∙ plain)
+    known false e none =
+        read none (λ hash. absurd (grind only (ap (λ it. same it empty_code_hash) hash, same_self empty_code_hash, e)))
+    go : (o : Option Bytecode) → a.code ≡ o → Same base w (code_held i code w)
+    go (Some c) held =
+        subst (Same base w)
+          (sym (ap (λ h. cond h w (step (load_code i code) w)) (ap filled there ∙ ap is_some held))) all
+    go None held =
+        subst (Same base w)
+          (sym (ap (λ h. cond h w (step (load_code i code) w)) (ap filled there ∙ ap is_some held)))
+          (same_of_alike base w _ refl refl (alike (known (same a.info.code_hash empty_code_hash) refl held) held))
+
+pub code_stays : (w : World) (i : ℕ) (code : Bytecode) (other : List ℕ)
+    → account_place other (code_held i code w) ≡ account_place other w
+code_stays w i code other = go (filled (get_elem? w.accounts i))
+  where
+    go : (hit : Bool) → account_place other (cond hit w (step (load_code i code) w)) ≡ account_place other w
+    go true = refl
+    go false = place_adjusted (is_account other) i (λ a. record a { code = Some code }) w.accounts (λ _. refl)
+
+pub same_trans : (base : Base) (u v w : World) → Same base u v → Same base v w → Same base u w
+same_trans base u v w p q = record {
+    accounts = λ address. q.accounts address ∙ p.accounts address;
+    storage = λ address key. q.storage address key ∙ p.storage address key;
+    transients = λ address key. q.transients address key ∙ p.transients address key;
+    logs = q.logs ∙ p.logs;
+    undo = q.undo ∙ p.undo;
+    tx = q.tx ∙ p.tx;
+    places = λ i a there.
+      let one = p.places i a there in
+      let two = q.places i one.0 one.1 in
+      (two.0, two.1, two.2 ∙ one.2)
+  }
+
+pub face_at : (base : Base) (w : World) (address : List ℕ) (place : ℕ) (a : Account)
+    → account_place address w ≡ Some place
+    → get_elem? w.accounts place ≡ Some a
+    → face base w address ≡ face_of base w.tx a
+face_at base w address place a at there = ap (face_of base w.tx) (seen_at base w address place a at there)
+
+pub balance_shown : (base : Base) (w : World) (address : List ℕ) (place : ℕ)
+    → account_place address w ≡ Some place
+    → balance_at place w ≡ value (face base w address).balance
+balance_shown base w address place at =
+    let a = held_there w address place at in
+    ap balance_in a.1 ∙ ap (λ f. value f.balance) (sym (face_at base w address place a.0 at a.1))
+
+-- An account is loaded and its code read: what is seen is as before, and the account is at its place.
+pub asked : (base : Base) (address : List ℕ) (u v w : World) (place : ℕ) (empty code : Bytecode)
+    → Loaded base address u v place
+    → base.code empty_code_hash ≡ empty
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → CodeOf empty a code)
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → a.code ≡ None → a.info.code_hash ≢ empty_code_hash
+        → code ≡ base.code a.info.code_hash)
+    → w ≡ code_held place code v
+    → Same base u w
+asked base address u v w place empty code loaded plain is read step =
+    let a = held_there v address place (loaded_place base address u v place loaded) in
+    subst (Same base u) (sym step)
+      (same_trans base u v _ (loaded_same base address u v place loaded)
+        (code_same base v place a.0 empty code a.1 plain (is a.0 a.1) (read a.0 a.1)))
+
+pub numbered_after : (base : Base) (address : List ℕ) (place n : ℕ) (left : U256) (u v w : World)
+    → account_place address u ≡ Some place
+    → Turned base address (paid_out left) u v
+    → w ≡ run (act (touch place) (act (set_nonce place n) done)) v
+    → Turned base address (λ f. record f { balance = left; nonce = n; alive = true }) u w
+numbered_after base address place n left u v w at paid done_so =
+    let there = paid.stays address place at in
+    let one = turned_touch base v address place there in
+    subst (Turned base address (λ f. record f { balance = left; nonce = n; alive = true }) u) (sym done_so)
+      (turned_both base address (paid_out left) (λ f. numbered n f) u v _ paid
+        (turned_both base address alive (λ f. record f { nonce = n }) v (step_touch v) _ one
+          (turned_nonce base (step_touch v) address place n (one.stays address place there))))
+  where
+    step_touch : World → World
+    step_touch v = step (touch place) v
+
+placed_alike : (address : List ℕ) (xs ys : List Account)
+    → ((i : ℕ) (a : Account) → get_elem? xs i ≡ Some a → (b : Account) × (get_elem? ys i ≡ Some b) × (b.address ≡ a.address))
+    → (place : ℕ)
+    → place_by (is_account address) xs ≡ Some place
+    → place_by (is_account address) ys ≡ Some place
+placed_alike _ [] _ _ _ found = absurd (grind only found)
+placed_alike _ (x ∷ _) [] kept _ _ = let b = kept 0 x refl in absurd (grind only b.1)
+placed_alike address (x ∷ xs) (y ∷ ys) kept place found =
+    let b = kept 0 x refl in
+    let named : y.address ≡ x.address = ap (λ a. a.address) (some-injective _ _ b.1) ∙ b.2 in
+    ap (λ n. cond (same n address) (Some 0) (after (place_by (is_account address) ys))) named
+      ∙ go (same x.address address) (place_by (is_account address) xs) refl
+          (λ i is. placed_alike address xs ys (λ j a there. kept (suc j) a there) i is) found
+  where
+    go : (b : Bool) (o : Option ℕ)
+        → place_by (is_account address) xs ≡ o
+        → ((i : ℕ) → place_by (is_account address) xs ≡ Some i → place_by (is_account address) ys ≡ Some i)
+        → cond b (Some 0) (after (place_by (is_account address) xs)) ≡ Some place
+        → cond b (Some 0) (after (place_by (is_account address) ys)) ≡ Some place
+    go true _ _ _ is = is
+    go false None none _ is = absurd (grind only (is, none))
+    go false (Some i) one rest is = ap after (rest i one) ∙ sym (ap after one) ∙ is
+
+pub same_stays : (base : Base) (u v : World) → Same base u v → (address : List ℕ) (place : ℕ)
+    → account_place address u ≡ Some place → account_place address v ≡ Some place
+same_stays base u v p address place = placed_alike address u.accounts v.accounts p.places place
+
+-- What is done after a step that shows nothing is done to what was there before it.
+pub turned_after : (base : Base) (address : List ℕ) (turn : Face → Face) (u v w : World)
+    → Same base u v
+    → Turned base address turn v w
+    → Turned base address turn u w
+turned_after base address turn u v w p q = record {
+    faces = λ other. q.faces other ∙ ap (λ f. cond (same address other) (turn f) f) (p.accounts other);
+    cells = λ other key. q.cells other key ∙ p.storage other key;
+    transients = λ other key. q.transients other key ∙ p.transients other key;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ other place found. q.stays other place (same_stays base u v p other place found)
+  }

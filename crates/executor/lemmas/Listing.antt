@@ -1,0 +1,163 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use Base, Delegates, Refused, Same, open_code, Turned, Warmed, World, account_place, heat, same, warm
+from Rattle.evm.specs.Lemmas.Effects use same_trans, turned_after
+from Rattle.evm.specs.Lemmas.Alike use alike_refl
+from Rattle.evm.specs.Lemmas.Filing use take_next
+from Rattle.evm.specs.Lemmas.Sight use same_of_alike
+from Rattle.evm.specs.Lemmas.Warming use warmed_account, warmed_both, warmed_by, warmed_none
+from Rattle.executor.specs use AllHeard, Heard, entry_slot, has_key, limbs_of, listed, listed_slot, of_big_endian
+from Rattle.evm.types use auth-Authorization as Authorization
+from Rattle.types.specs use Delegation, Entry
+from Rattle.u256.specs use number, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, ℕ, [], cond, false, inl, inr, length, refl, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+or_assoc : (a b c : Bool) → (a || (b || c)) ≡ ((a || b) || c)
+or_assoc true _ _ = refl
+or_assoc false _ _ = refl
+
+or_none : (a : Bool) → (a || false) ≡ a
+or_none true = refl
+or_none false = refl
+
+and_none : (a : Bool) → (a && false) ≡ false
+and_none true = refl
+and_none false = refl
+
+and_or : (a b c : Bool) → ((a && b) || (a && c)) ≡ (a && (b || c))
+and_or true _ _ = refl
+and_or false _ _ = refl
+
+-- The four limbs of a word are known from its value.
+pub limbs_back : (word : List ℕ)
+    → length word ≡ 4
+    → ((i x : ℕ) → get_elem? word i ≡ Some x → x < 2 ^ 64)
+    → word ≡ limbs_of (number word)
+limbs_back (a ∷ b ∷ c ∷ d ∷ []) _ small =
+    let one = small 0 a refl in
+    let two = small 1 b refl in
+    let three = small 2 c refl in
+    let four = small 3 d refl in
+    let n = number [ a, b, c, d ] in
+    let first : a ≡ n % 2 ^ 64 = omega only (one, two, three, four) in
+    let second : b ≡ n / 2 ^ 64 % 2 ^ 64 = omega only (one, two, three, four) in
+    let third : c ≡ n / 2 ^ 128 % 2 ^ 64 = omega only (one, two, three, four) in
+    let last : d ≡ n / 2 ^ 192 = omega only (one, two, three, four) in
+    λ i. [ first i, second i, third i, last i ]
+limbs_back [] size _ = absurd (grind only size)
+limbs_back (_ ∷ []) size _ = absurd (grind only size)
+limbs_back (_ ∷ _ ∷ []) size _ = absurd (grind only size)
+limbs_back (_ ∷ _ ∷ _ ∷ []) size _ = absurd (grind only size)
+limbs_back (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) size _ = absurd (grind only size)
+
+has_key_more : (keys : List (List ℕ)) (it key : List ℕ) → has_key (keys ++ [ it ]) key ≡ (has_key keys key || same (limbs_of (of_big_endian it)) key)
+has_key_more [] it key = or_none _
+has_key_more (one ∷ keys) it key =
+    ap (λ b. same (limbs_of (of_big_endian one)) key || b) (has_key_more keys it key)
+      ∙ or_assoc (same (limbs_of (of_big_endian one)) key) (has_key keys key) _
+
+listed_more : (entries : List Entry) (it : Entry) (address : List ℕ) → listed (entries ++ [ it ]) address ≡ (listed entries address || same it.address address)
+listed_more [] it address = or_none _
+listed_more (one ∷ entries) it address =
+    ap (λ b. same one.address address || b) (listed_more entries it address)
+      ∙ or_assoc (same one.address address) (listed entries address) _
+
+listed_slot_more : (entries : List Entry) (it : Entry) (address key : List ℕ)
+    → listed_slot (entries ++ [ it ]) address key ≡ (listed_slot entries address key || entry_slot it address key)
+listed_slot_more [] it address key = or_none _
+listed_slot_more (one ∷ entries) it address key =
+    ap (λ b. entry_slot one address key || b) (listed_slot_more entries it address key)
+      ∙ or_assoc (entry_slot one address key) (listed_slot entries address key) _
+
+abbrev pub Entered : Base → List ℕ → List (List ℕ) → World → World → Type 0
+Entered base address keys = Warmed base (same address) (λ other key. same address other && has_key keys key)
+
+pub entered_none : (base : Base) (address : List ℕ) (w v : World) → Turned base address warm w v → Entered base address [] w v
+entered_none base address w v p =
+    warmed_by base (same address) (same address) (λ _ _. false) (λ other key. same address other && has_key [] key) w v
+      (λ _. refl) (λ other _. sym (and_none (same address other))) (warmed_account base address w v p)
+
+pub entered_next : (base : Base) (address : List ℕ) (keys : List (List ℕ)) (n : ℕ) (it : List ℕ) (word : U256) (u v w : World)
+    → get_elem? keys n ≡ Some it
+    → word.field-0 ≡ limbs_of (of_big_endian it)
+    → Entered base address (take n keys) u v
+    → Warmed base (λ _. false) (λ other key. same address other && same word.field-0 key) v w
+    → Entered base address (take (n + 1) keys) u w
+entered_next base address keys n it word u v w there limbs p q =
+    warmed_by base (λ other. same address other || false) (same address)
+      (λ other key. (same address other && has_key (take n keys) key) || (same address other && same word.field-0 key))
+      (λ other key. same address other && has_key (take (n + 1) keys) key) u w
+      (λ other. or_none (same address other))
+      (λ other key.
+        and_or (same address other) (has_key (take n keys) key) (same word.field-0 key)
+          ∙ ap (λ b. same address other && b)
+              (ap (λ l. has_key (take n keys) key || same l key) limbs
+                ∙ sym (has_key_more (take n keys) it key)
+                ∙ ap (λ l. has_key l key) (sym (take_next n keys it there) ∙ ap (λ m. take m keys) (next n))))
+      (warmed_both base (same address) (λ _. false) (λ other key. same address other && has_key (take n keys) key)
+        (λ other key. same address other && same word.field-0 key) u v w p q)
+  where
+    next : (n : ℕ) → suc n ≡ n + 1
+    next n = omega
+
+abbrev pub Listed : Base → List Entry → World → World → Type 0
+Listed base entries = Warmed base (listed entries) (listed_slot entries)
+
+pub listed_none : (base : Base) (w v : World) → Same base w v → Listed base [] w v
+listed_none = warmed_none
+
+pub listed_next : (base : Base) (before : List Entry) (it : Entry) (u v w : World)
+    → Listed base before u v
+    → Warmed base (same it.address) (entry_slot it) v w
+    → Listed base (before ++ [ it ]) u w
+listed_next base before it u v w p q =
+    warmed_by base (λ address. listed before address || same it.address address) (listed (before ++ [ it ]))
+      (λ address key. listed_slot before address key || entry_slot it address key) (listed_slot (before ++ [ it ])) u w
+      (λ address. sym (listed_more before it address))
+      (λ address key. sym (listed_slot_more before it address key))
+      (warmed_both base (listed before) (same it.address) (listed_slot before) (entry_slot it) u v w p q)
+
+delegates_after : (base : Base) (chain : ℕ) (it : Authorization) (authority : List ℕ) (back : ℕ) (u v w : World)
+    → Same base u v
+    → Delegates base chain it authority back v w
+    → Delegates base chain it authority back u w
+delegates_after base chain it authority back u v w still p = record {
+    formed = p.formed;
+    nonce = ap (λ f. f.nonce) (sym (still.accounts authority)) ∙ p.nonce;
+    free = ap (λ f. open_code f.code) (sym (still.accounts authority)) ∙ p.free;
+    designates = p.designates;
+    given_back = p.given_back ∙ ap (λ f. cond f.alive 12500 0) (still.accounts authority);
+    code = p.code;
+    no_code = p.no_code;
+    turned = turned_after base authority _ u v w still p.turned
+  }
+
+refused_after : (base : Base) (chain : ℕ) (it : Authorization) (signed : Option (List ℕ) → Type 0) (u v w : World)
+    → Same base u v
+    → Refused base chain it signed v w
+    → Refused base chain it signed u w
+refused_after base chain it signed u v w p (inl still) = inl (same_trans base u v w p still.0, still.1)
+refused_after base chain it signed u v w p (inr hot) =
+    inr (hot.0, turned_after base hot.0 warm u v w p hot.1, hot.2, hot.3,
+      subst (λ f. (f.nonce ≢ it.nonce) ⊎ (open_code f.code ≡ false)) (p.accounts hot.0) hot.4)
+
+heard_after : (base : Base) (chain : ℕ) (d : Delegation) (one : ℕ) (u v w : World)
+    → Same base u v
+    → Heard base chain d one v w
+    → Heard base chain d one u w
+heard_after base chain d one u v w p (it, means, inl past) = (it, means, inl (past.0, refused_after base chain it (λ _. ⊤) u v w p past.1))
+heard_after base chain d one u v w p (it, means, inr done) =
+    (it, means, inr (done.0, delegates_after base chain it done.0 one u v w p done.1))
+
+pub all_heard_next : (base : Base) (chain : ℕ) (before : List Delegation) (d : Delegation) (back one : ℕ) (u v w : World)
+    → AllHeard base chain before back u v
+    → Heard base chain d one v w
+    → AllHeard base chain (before ++ [ d ]) (back + one) u w
+all_heard_next base chain [] d back one u v w p q =
+    (w, one, 0, heard_after base chain d one u v w p.1 q, (refl, same_of_alike base w w refl refl (alike_refl base w)),
+      omega only p.0)
+all_heard_next base chain (first ∷ before) d back one u v w p q =
+    (p.0, p.1, p.2 + one, p.3, all_heard_next base chain before d p.2 one p.0 v w p.4 q, omega only p.5)

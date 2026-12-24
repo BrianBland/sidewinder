@@ -1,0 +1,57 @@
+from Rattle.chainspec.specs use fork_has, fork_rank
+from Rattle.chainspec.types use DaFootprint, FastLzL1Fees, fork-Fork as Fork
+from Rattle.evm.specs use Face, minus, or_else
+from Rattle.evm.specs.Lemmas.Balances use minus_fits
+from Rattle.executor.specs use charged
+from Rattle.types.specs use Transaction, paid, Kind, access_list, blob, deposit, fee_market, legacy, set_code
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, cond, false, inl, inr, leb, ltb, refl, true, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌
+
+later_too : (rank : ℕ) → leb 10 rank ≡ true → leb 5 rank ≡ true
+later_too rank on = grind only on
+
+pub measured : (fork : Fork) → fork_has fork DaFootprint ≡ true → fork_has fork FastLzL1Fees ≡ true
+measured fork on = later_too (fork_rank fork) on
+
+capped : (price tip base it : ℕ)
+    → Some it ≡ cond (ltb price base) None (Some (cond (ltb price (base + tip)) price (base + tip)))
+    → it ≤ price
+capped price tip base it is = grind only is
+
+pub highest : (kind : Kind) (price tip base it : ℕ) → Some it ≡ paid kind price tip base → it ≤ price
+highest deposit price _ _ it is = grind only is
+highest legacy price tip base it is = capped price tip base it is
+highest access_list price tip base it is = capped price tip base it is
+highest fee_market price tip base it is = capped price tip base it is
+highest blob price tip base it is = capped price tip base it is
+highest set_code price tip base it is = capped price tip base it is
+
+pub nothing_lost : (b fees price top gas amount left : ℕ)
+    → b < 2 ^ 256
+    → price ≤ top
+    → fees + top * gas + amount ≤ b
+    → left ≡ minus b (fees + price * gas)
+    → left + (fees + price * gas) ≡ b
+nothing_lost b fees price top gas amount left small cheap funds is =
+    ap (λ n. n + (fees + price * gas)) is
+      ∙ minus_fits b (fees + price * gas) (below (price * gas) (top * gas) (scaled price top gas cheap) funds) small
+  where
+    scaled : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+    scaled a b c le = grind only le
+    below : (x y : ℕ) → x ≤ y → fees + y + amount ≤ b → fees + x ≤ b
+    below x y le all = omega only (le, all)
+
+pub next_nonce : (to : Option (List ℕ)) (t : Transaction) (left : U256) (n : Option ℕ)
+    → to ≡ t.to
+    → ((to ≡ None) × (n ≡ None)) ⊎ ((to ≢ None) × (n ≡ Some (t.nonce + 1)))
+    → charged t left ≡ (λ f. record f { balance = left; nonce = or_else f.nonce n; alive = true })
+next_nonce None t left n is (inl way) =
+    ap (λ to. charged (record t { to = to }) left) (sym is)
+      ∙ (λ j f. record f { balance = left; nonce = or_else f.nonce (sym way.1 j); alive = true })
+next_nonce (Some _) _ _ _ _ (inl way) = absurd (grind only way.0)
+next_nonce None _ _ _ _ (inr way) = absurd (way.0 refl)
+next_nonce (Some to) t left n is (inr way) =
+    ap (λ to. charged (record t { to = to }) left) (sym is)
+      ∙ (λ j f. record f { balance = left; nonce = or_else f.nonce (sym way.1 j); alive = true })

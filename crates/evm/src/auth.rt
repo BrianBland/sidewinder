@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use std::rc::Rc;
+use u256::U256;
+
+use crate::gas::{AUTH_BASE, AUTH_EMPTY_ACCOUNT};
+use crate::journal::Journal;
+use crate::types::{Address, Bytecode, Database, B256};
+
+pub struct Authorization {
+    pub chain_id: U256,
+    pub address: Address,
+    pub nonce: u64,
+    pub y_parity: u8,
+    pub r: U256,
+    pub s: U256,
+}
+
+pub trait RecoverAuthority {
+    ghost answers: { Self → List ℕ → ℕ → specs.Word → specs.Word → Option (List ℕ) → Type 0 } = { λ _ _ _ _ _ _. ⊤ };
+
+    fn recover(&self, digest: &B256, y_parity: u8, r: &U256, s: &U256) -> Option<Address>
+        ensures { answers self.now digest.now y_parity r.now s.now result };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthOutcome {
+    Invalid,
+    Applied { authority: Address, refund: u64 },
+}
+
+const HALF_ORDER: U256 =
+    U256([0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]);
+
+pub fn authorization_digest(chain_id: U256, address: &Address, nonce: u64) -> B256
+    ensures { result ≡ specs.keccak (specs.delegation_message (specs.value chain_id) address.now nonce) }
+{
+    let mut payload: Vec<u8> = Vec::with_capacity(64);
+    rlp::encode_be_trimmed(&mut payload, &chain_id.to_be_bytes());
+    rlp::encode_bytes(&mut payload, address);
+    rlp::encode_u64(&mut payload, nonce);
+    let mut message: Vec<u8> = Vec::with_capacity(payload.len() + 3);
+    message.push(0x05);
+    rlp::encode_list_header(&mut message, payload.len());
+    message.extend_from_slice(payload.as_slice());
+    keccak::keccak256(message.as_slice())
+}
+
+#[total]
+fn well_formed(chain_id: u64, authorization: &Authorization) -> bool
+    ensures { result ≡ true ↔ specs.WellFormed chain_id authorization.now }
+{
+    (authorization.chain_id.is_zero() || authorization.chain_id.eq_u64(chain_id))
+        && authorization.nonce != 0xffff_ffff_ffff_ffff
+        && authorization.y_parity <= 1
+        && !authorization.r.is_zero()
+        && !authorization.s.is_zero()
+        && !authorization.s.gt(HALF_ORDER)
+}
+
+#[total]
+fn designator(a: &Address) -> [u8; 23]
+    ensures { result ≡ specs.designator a.now }
+{
+    [
+        0xef, 0x01, 0x00, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14],
+        a[15], a[16], a[17], a[18], a[19],
+    ]
+}
+
+fn delegate<D: Database>(journal: &mut Journal<D>, account: usize, to: &Address, nonce: u64)
+    ensures db { journal.new.db ≡ journal.old.db }
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures turned {
+        (base : specs.State) (authority : List ℕ) → specs.account_place authority journal.old.world ≡ Some account
+          → specs.Points base authority to.now nonce journal.old.empty_code journal.old.world journal.new.world
+    }
+{
+    if keyed::same_address(to, &[0u8; 20]) {
+        journal.clear_code(account);
+    } else {
+        let code = designator(to);
+        journal.set_code(account, keccak::keccak256(code.as_slice()), Rc::new(Bytecode::new(code.as_slice())));
+    }
+    journal.set_nonce(account, nonce);
+}
+
+pub fn apply_authorization<D: Database, R: RecoverAuthority>(
+    journal: &mut Journal<D>,
+    chain_id: u64,
+    authorization: &Authorization,
+    recoverer: &R,
+) -> AuthOutcome
+    ensures behind {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → (D-Database.state journal.new.db ≡ Some it) × (journal.new.empty_code ≡ journal.old.empty_code)
+    }
+    ensures invalid {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → result ≡ specs.Invalid
+          → specs.Refused it.now chain_id authorization.now
+              (R-RecoverAuthority.answers recoverer.now
+                (specs.keccak (specs.delegation_message (specs.value authorization.now.chain_id) authorization.now.address authorization.now.nonce))
+                authorization.now.y_parity authorization.now.r authorization.now.s)
+              journal.old.world journal.new.world
+    }
+    ensures applied {
+        (it : specs.Behind) (authority : _) (refund : _) → D-Database.state journal.old.db ≡ Some it
+          → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → result ≡ specs.Applied authority refund
+          → specs.Delegates it.now chain_id authorization.now authority refund journal.old.world journal.new.world
+            × R-RecoverAuthority.answers recoverer.now
+                (specs.keccak (specs.delegation_message (specs.value authorization.now.chain_id) authorization.now.address authorization.now.nonce))
+                authorization.now.y_parity authorization.now.r authorization.now.s (Some authority)
+    }
+{
+    if !well_formed(chain_id, authorization) {
+        return AuthOutcome::Invalid;
+    }
+    let digest = authorization_digest(authorization.chain_id, &authorization.address, authorization.nonce);
+    let authority = match recoverer.recover(&digest, authorization.y_parity, &authorization.r, &authorization.s) {
+        Some(address) => address,
+        None => {
+            return AuthOutcome::Invalid;
+        }
+    };
+    let (account, _) = journal.warm_address(&authority);
+    let code = journal.code(account);
+    if !code.is_empty() && code.delegation_target().is_none() {
+        return AuthOutcome::Invalid;
+    }
+    if journal.nonce(account) != authorization.nonce {
+        return AuthOutcome::Invalid;
+    }
+    let refund = if journal.exists_in_state(account) { AUTH_EMPTY_ACCOUNT - AUTH_BASE } else { 0 };
+    delegate(journal, account, &authorization.address, authorization.nonce + 1);
+    AuthOutcome::Applied { authority, refund }
+}

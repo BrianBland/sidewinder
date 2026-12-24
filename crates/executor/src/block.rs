@@ -24,7 +24,6 @@ use crate::lane::Lane;
 use crate::deployer::CREATE2_DEPLOYER_ADDRESS;
 use crate::deployer::CREATE2_DEPLOYER_CODE;
 use crate::deployer::CREATE2_DEPLOYER_CODE_HASH;
-use crate::receipt::bloom_of;
 use crate::receipt::ExecutedReceipt;
 use crate::simulate::TRANSFER_GAS;
 use crate::transaction::evm_spec_for;
@@ -38,6 +37,10 @@ use crate::speculative::trail_changes;
 use crate::speculative::AccountWrite;
 use crate::speculative::Changes;
 use crate::speculative::Speculation;
+use crate::sealing::seal;
+use crate::sealing::seal_all;
+use crate::sealing::Unsealed;
+use crate::sealing::Used;
 use crate::transaction::credit_fees;
 use crate::transaction::credit_fees_commit;
 use crate::transaction::execute_with_fees;
@@ -48,7 +51,6 @@ use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
 use crate::transaction::TxError;
-use crate::transaction::TxOutcome;
 
 pub const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -138,8 +140,7 @@ pub struct BlockExecutor<'a, D, N> {
     receipts_trie: OrderedRoot,
     encoded: Vec<u8>,
     deferred: Option<Vec<Unsealed>>,
-    gas_used: u64,
-    da_footprint_used: u64,
+    used: Used,
     logs_bloom: [u8; 256],
     lane: Lane,
 }
@@ -213,8 +214,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             receipts_trie: progress.receipts_trie,
             encoded: Vec::new(),
             deferred: None,
-            gas_used: progress.gas_used,
-            da_footprint_used: progress.da_footprint_used,
+            used: Used { gas: progress.gas_used, footprint: progress.da_footprint_used },
             logs_bloom: progress.logs_bloom,
             lane: Lane::new(),
         })
@@ -226,8 +226,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         let progress = Progress {
             receipts: self.receipts,
             receipts_trie: self.receipts_trie,
-            gas_used: self.gas_used,
-            da_footprint_used: self.da_footprint_used,
+            gas_used: self.used.gas,
+            da_footprint_used: self.used.footprint,
             logs_bloom: self.logs_bloom,
         };
         (state, progress, self.journal.into_db())
@@ -252,8 +252,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             receipts_trie: OrderedRoot::new(),
             encoded: Vec::new(),
             deferred: None,
-            gas_used: 0,
-            da_footprint_used: 0,
+            used: Used { gas: 0, footprint: 0 },
             logs_bloom: [0u8; 256],
             lane: Lane::new(),
         };
@@ -289,7 +288,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn defer_receipts(&mut self) {
-        assert!(self.gas_used == 0);
+        assert!(self.used.gas == 0);
         self.deferred = Some(Vec::new());
     }
 
@@ -301,7 +300,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn gas_used(&self) -> u64 {
-        self.gas_used
+        self.used.gas
     }
 
     #[cfg(test)]
@@ -310,7 +309,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     pub fn da_footprint_used(&self) -> u64 {
-        self.da_footprint_used
+        self.used.footprint
     }
 
     pub fn receipts(&self) -> &[ExecutedReceipt] {
@@ -364,7 +363,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
                 None => return Err(TxError::InvalidSignature),
             },
         };
-        let gas_limit = self.context.block.gas_limit;
+        let (gas_left, da_left) = self.used.left(self.context.block.gas_limit);
         let (outcome, fees) = match execute_with_fees(
             &mut self.machine,
             &mut self.journal,
@@ -372,8 +371,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             self.natives,
             &tx,
             &sender,
-            gas_limit - self.gas_used,
-            gas_limit.saturating_sub(self.da_footprint_used),
+            gas_left,
+            da_left,
             changes.is_some(),
             known_size,
         ) {
@@ -399,21 +398,19 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         if self.deferred.is_some() {
             return false;
         }
-        let gas_limit = self.context.block.gas_limit;
-        let (gas_left, da_left) = (gas_limit - self.gas_used, gas_limit.saturating_sub(self.da_footprint_used));
+        let (gas_left, da_left) = self.used.left(self.context.block.gas_limit);
         let Some(ferried) = self.lane.ferry(&mut self.journal, &self.context, self.natives, gas_left, da_left, raw, sender, prepared) else {
             return false;
         };
         if let Some(changes) = changes {
             *changes = ferried.changes(sender);
         }
-        self.gas_used += TRANSFER_GAS;
-        self.da_footprint_used = self.da_footprint_used.saturating_add(ferried.da_footprint);
+        self.used = self.used.with(TRANSFER_GAS, ferried.da_footprint);
         match prepared.and_then(|prepared| prepared.leaf) {
-            Some((gas_used, leaf)) if gas_used == self.gas_used => self.receipts_trie.push_hashed(leaf),
+            Some((gas_used, leaf)) if gas_used == self.used.gas => self.receipts_trie.push_hashed(leaf),
             _ => {
                 self.encoded.clear();
-                types::encode_transfer_receipt(ferried.type_byte, self.gas_used, &mut self.encoded);
+                types::encode_transfer_receipt(ferried.type_byte, self.used.gas, &mut self.encoded);
                 self.receipts_trie.push(self.encoded.as_slice());
             }
         }
@@ -421,7 +418,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             type_byte: ferried.type_byte,
             success: true,
             gas_used: TRANSFER_GAS,
-            cumulative_gas_used: self.gas_used,
+            cumulative_gas_used: self.used.gas,
             logs: Vec::new(),
             bloom: None,
             deposit_nonce: None,
@@ -431,16 +428,14 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     fn record(&mut self, mut unsealed: Unsealed) {
-        self.gas_used += unsealed.outcome.gas_used;
-        if self.context.fork.has(Feature::DaFootprint) {
-            self.da_footprint_used = self.da_footprint_used.saturating_add(unsealed.outcome.da_footprint);
-        }
+        let footprint = if self.context.fork.has(Feature::DaFootprint) { unsealed.outcome.da_footprint } else { 0 };
+        self.used = self.used.with(unsealed.outcome.gas_used, footprint);
         match self.deferred.as_mut() {
             Some(deferred) => {
                 unsealed.outcome.output = Vec::new();
                 deferred.push(unsealed);
             }
-            None => self.receipts.push(unsealed.seal(self.gas_used, &mut self.logs_bloom, &mut self.encoded, &mut self.receipts_trie)),
+            None => self.receipts.push(seal(unsealed, self.used.gas, &mut self.logs_bloom, &mut self.encoded, &mut self.receipts_trie)),
         }
     }
 
@@ -479,11 +474,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             Err(_) => return false,
         };
         let block_gas = self.context.block.gas_limit;
-        if !fits(speculation.gas_limit, block_gas, self.gas_used) {
+        if !fits(speculation.gas_limit, block_gas, self.used.gas) {
             return false;
         }
         if self.context.fork.has(Feature::DaFootprint)
-            && !fits(outcome.da_footprint, block_gas, self.da_footprint_used)
+            && !fits(outcome.da_footprint, block_gas, self.used.footprint)
         {
             return false;
         }
@@ -524,7 +519,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     fn blob_gas_used(&self) -> Option<u64> {
         let fork = self.context.fork;
         if fork.has(Feature::DaFootprint) {
-            Some(self.da_footprint_used)
+            Some(self.used.footprint)
         } else if fork.has(Feature::BlobHeader) {
             Some(0)
         } else {
@@ -540,59 +535,12 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             receipts_root: receipts_root(&self.receipts_trie, self.receipts.as_slice()),
             receipts: self.receipts,
             receipts_trie: self.receipts_trie,
-            gas_used: self.gas_used,
+            gas_used: self.used.gas,
             blob_gas_used,
             logs_bloom: self.logs_bloom,
             state,
         };
         (output, self.journal.into_db())
-    }
-}
-
-struct Unsealed {
-    type_byte: u8,
-    outcome: TxOutcome,
-    bloom: Option<Box<[u8; 256]>>,
-    encoded_logs: Vec<u8>,
-}
-
-impl Unsealed {
-    fn seal(self, cumulative_gas_used: u64, logs_bloom: &mut [u8; 256], encoded: &mut Vec<u8>, trie: &mut OrderedRoot) -> ExecutedReceipt {
-        let Unsealed { type_byte, outcome, bloom, encoded_logs } = self;
-        let bloom = if outcome.logs.is_empty() {
-            None
-        } else {
-            let bloom = bloom.unwrap_or_else(|| Box::new(bloom_of(outcome.logs.as_slice())));
-            types::bloom_union(logs_bloom, &bloom);
-            Some(bloom)
-        };
-        let receipt = ExecutedReceipt {
-            type_byte,
-            success: outcome.success,
-            gas_used: outcome.gas_used,
-            cumulative_gas_used,
-            logs: outcome.logs,
-            bloom,
-            deposit_nonce: outcome.deposit_nonce,
-            deposit_receipt_version: outcome.deposit_receipt_version,
-        };
-        encoded.clear();
-        if receipt.logs.is_empty() || !encoded_logs.is_empty() {
-            types::encode_receipt_with_encoded_logs(
-                receipt.type_byte,
-                receipt.success,
-                receipt.cumulative_gas_used,
-                receipt.logs_bloom(),
-                encoded_logs.as_slice(),
-                receipt.deposit_nonce,
-                receipt.deposit_receipt_version,
-                encoded,
-            );
-        } else {
-            receipt.encode_for_root(encoded);
-        }
-        trie.push(encoded.as_slice());
-        receipt
     }
 }
 
@@ -608,14 +556,8 @@ impl PendingReceipts {
         if self.root.is_some() {
             return;
         }
-        let mut encoded = Vec::new();
         let progress = &mut self.progress;
-        let mut gas = 0;
-        for unsealed in std::mem::take(&mut self.outcomes) {
-            gas += unsealed.outcome.gas_used;
-            let receipt = unsealed.seal(gas, &mut progress.logs_bloom, &mut encoded, &mut progress.receipts_trie);
-            progress.receipts.push(receipt);
-        }
+        seal_all(std::mem::take(&mut self.outcomes), &mut progress.logs_bloom, &mut progress.receipts_trie, &mut progress.receipts);
         self.root = Some(receipts_root(&progress.receipts_trie, progress.receipts.as_slice()));
     }
 

@@ -1,0 +1,472 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.evm.specs use
+    AccountDiff, AccountInfo, Apart, Both, StateDiff, Tidy, account_in, changed_names, find_by, has_address, info_after,
+    info_in, is_dry, is_nil, is_simple, is_word, looked_up, merged, merged_all, merged_with, or_else, rewritten,
+    rewritten_all, same, value_of, word_after, word_in, word_names, zero_word
+from Rattle.evm.specs.Lemmas.Filing use named_at, push_at, same_lists, same_self
+from Rattle.evm.specs.Lemmas.Leaving use apart_rest, not_same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, false, inl, inr, length, not, refl, take, true, ◌&&◌, ◌++◌, ◌+◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub either : {A : Type 0} → Option A → Option A → Option A
+either None other = other
+either (Some x) _ = Some x
+
+abbrev pub by_word : List ℕ → Bool → U256 × U256 → Option U256 → Option U256
+by_word _ hit word other = cond hit (Some word.1) other
+
+pub looked_cons : (key : List ℕ) (x : U256 × U256) (rest : List (U256 × U256))
+    → looked_up key (x ∷ rest) ≡ cond (same x.0.field-0 key) (Some x.1) (looked_up key rest)
+looked_cons key x rest = go (same x.0.field-0 key)
+  where
+    go : (hit : Bool)
+        → value_of (cond hit (Some x) (find_by (is_word key) rest)) ≡ cond hit (Some x.1) (looked_up key rest)
+    go true = refl
+    go false = refl
+
+pub looked_rewritten : (key : List ℕ) (word : U256 × U256) (xs : List (U256 × U256))
+    → looked_up key (rewritten word xs) ≡ cond (same word.0.field-0 key) (Some word.1) (looked_up key xs)
+looked_rewritten key word [] = looked_cons key word []
+looked_rewritten key word (x ∷ rest) = go (same x.0.field-0 word.0.field-0) refl (looked_rewritten key word rest)
+  where
+    over : (hit : Bool) (a b c : Option U256) → cond hit a (cond hit b c) ≡ cond hit a c
+    over true _ _ _ = refl
+    over false _ _ _ = refl
+    apart : (one two : Bool) (a b c : Option U256)
+        → (one ≡ true → two ≡ true → a ≡ b)
+        → cond one a (cond two b c) ≡ cond two b (cond one a c)
+    apart true true _ _ _ same_one = same_one refl refl
+    apart true false _ _ _ _ = refl
+    apart false true _ _ _ _ = refl
+    apart false false _ _ _ _ = refl
+    go : (hit : Bool)
+        → same x.0.field-0 word.0.field-0 ≡ hit
+        → looked_up key (rewritten word rest) ≡ cond (same word.0.field-0 key) (Some word.1) (looked_up key rest)
+        → looked_up key (cond hit ((x.0, word.1) ∷ rest) (x ∷ rewritten word rest))
+            ≡ cond (same word.0.field-0 key) (Some word.1) (looked_up key (x ∷ rest))
+    go true e _ =
+        let one : x.0.field-0 ≡ word.0.field-0 = same_lists x.0.field-0 word.0.field-0 e in
+        looked_cons key (x.0, word.1) rest
+          ∙ ap (λ k. cond (same k key) (Some word.1) (looked_up key rest)) one
+          ∙ sym (over (same word.0.field-0 key) (Some word.1) (Some x.1) (looked_up key rest))
+          ∙ ap (λ k. cond (same word.0.field-0 key) (Some word.1) (cond (same k key) (Some x.1) (looked_up key rest))) (sym one)
+          ∙ ap (cond (same word.0.field-0 key) (Some word.1)) (sym (looked_cons key x rest))
+    go false e step =
+        looked_cons key x (rewritten word rest)
+          ∙ ap (cond (same x.0.field-0 key) (Some x.1)) step
+          ∙ apart (same x.0.field-0 key) (same word.0.field-0 key) (Some x.1) (Some word.1) (looked_up key rest)
+              (λ one two.
+                let both : x.0.field-0 ≡ word.0.field-0 = same_lists _ _ one ∙ sym (same_lists _ _ two) in
+                absurd (grind only (ap (λ k. same k word.0.field-0) both, same_self word.0.field-0, e)))
+          ∙ ap (cond (same word.0.field-0 key) (Some word.1)) (sym (looked_cons key x rest))
+
+pub looked_none : (key : List ℕ) (xs : List (U256 × U256))
+    → ((j : ℕ) → get_elem? (word_names xs) j ≢ Some key)
+    → looked_up key xs ≡ None
+looked_none _ [] _ = refl
+looked_none key (x ∷ rest) none =
+    looked_cons key x rest
+      ∙ ap (λ hit. cond hit (Some x.1) (looked_up key rest)) (not_same x.0.field-0 key (λ e. none 0 (ap (λ k. Some k) e)))
+      ∙ looked_none key rest (λ j. none (suc j))
+
+pub head_alone : {A : Type 0} (x : A) (xs : List A) → Apart (x ∷ xs) → (j : ℕ) → get_elem? xs j ≢ Some x
+head_alone x xs apart j found = absurd (grind only (apart 0 (suc j) x refl found))
+
+pub looked_all : (key : List ℕ) (words xs : List (U256 × U256))
+    → Apart (word_names words)
+    → looked_up key (rewritten_all words xs) ≡ either (looked_up key words) (looked_up key xs)
+looked_all _ [] _ _ = refl
+looked_all key (word ∷ rest) xs apart =
+    looked_all key rest (rewritten word xs) (apart_rest word.0.field-0 (word_names rest) apart)
+      ∙ ap (either (looked_up key rest)) (looked_rewritten key word xs)
+      ∙ go (same word.0.field-0 key) refl
+      ∙ ap (λ it. either it (looked_up key xs)) (sym (looked_cons key word rest))
+  where
+    go : (hit : Bool)
+        → same word.0.field-0 key ≡ hit
+        → either (looked_up key rest) (cond hit (Some word.1) (looked_up key xs))
+            ≡ either (cond hit (Some word.1) (looked_up key rest)) (looked_up key xs)
+    go false _ = refl
+    go true e =
+        ap (λ it. either it (Some word.1))
+          (looked_none key rest
+            (λ j found.
+              head_alone word.0.field-0 (word_names rest) apart j
+                (found ∙ ap (λ k. Some k) (sym (same_lists word.0.field-0 key e)))))
+
+abbrev pub over : AccountDiff → Option AccountDiff → AccountDiff
+over d None = d
+over d (Some x) = merged_with d x
+
+pub account_merged : (address : List ℕ) (d : AccountDiff) (xs : List AccountDiff)
+    → account_in address (merged d xs)
+        ≡ cond (same d.address address) (Some (over d (account_in address xs))) (account_in address xs)
+account_merged _ _ [] = refl
+account_merged address d (x ∷ rest) = go (same x.address d.address) refl (account_merged address d rest)
+  where
+    here : (hit : Bool) (r : Option AccountDiff)
+        → cond hit (Some (merged_with d x)) r ≡ cond hit (Some (over d (cond hit (Some x) r))) (cond hit (Some x) r)
+    here true _ = refl
+    here false _ = refl
+    there : (one two : Bool) (r : Option AccountDiff)
+        → (one ≡ true → two ≡ true → ⊥)
+        → cond one (Some x) (cond two (Some (over d r)) r)
+            ≡ cond two (Some (over d (cond one (Some x) r))) (cond one (Some x) r)
+    there true true _ apart = absurd (apart refl refl)
+    there true false _ _ = refl
+    there false true _ _ = refl
+    there false false _ _ = refl
+    go : (hit : Bool)
+        → same x.address d.address ≡ hit
+        → account_in address (merged d rest)
+            ≡ cond (same d.address address) (Some (over d (account_in address rest))) (account_in address rest)
+        → account_in address (cond hit (merged_with d x ∷ rest) (x ∷ merged d rest))
+            ≡ cond (same d.address address) (Some (over d (account_in address (x ∷ rest)))) (account_in address (x ∷ rest))
+    go true e _ =
+        let r : Option AccountDiff = account_in address rest in
+        let one : x.address ≡ d.address = same_lists x.address d.address e in
+        subst
+          (λ hit. cond hit (Some (merged_with d x)) r
+            ≡ cond (same d.address address) (Some (over d (cond hit (Some x) r))) (cond hit (Some x) r))
+          (ap (λ k. same k address) (sym one)) (here (same d.address address) r)
+    go false e step =
+        ap (cond (same x.address address) (Some x)) step
+          ∙ there (same x.address address) (same d.address address) (account_in address rest)
+              (λ one two.
+                let both : x.address ≡ d.address = same_lists _ _ one ∙ sym (same_lists _ _ two) in
+                grind only (ap (λ k. same k d.address) both, same_self d.address, e))
+
+pub account_none : (address : List ℕ) (xs : List AccountDiff)
+    → ((j : ℕ) → get_elem? (changed_names xs) j ≢ Some address)
+    → account_in address xs ≡ None
+account_none _ [] _ = refl
+account_none address (x ∷ rest) none =
+    ap (λ hit. cond hit (Some x) (account_in address rest)) (not_same x.address address (λ e. none 0 (ap (λ k. Some k) e)))
+      ∙ account_none address rest (λ j. none (suc j))
+
+rest_none : (address : List ℕ) (d : AccountDiff) (rest : List AccountDiff)
+    → Apart (changed_names (d ∷ rest))
+    → same d.address address ≡ true
+    → account_in address rest ≡ None
+rest_none address d rest apart e =
+    account_none address rest
+      (λ j found.
+        head_alone d.address (changed_names rest) apart j
+          (found ∙ ap (λ k. Some k) (sym (same_lists d.address address e))))
+
+pub infos_merged : (address : List ℕ) (before : Option AccountInfo) (ds xs : List AccountDiff)
+    → Apart (changed_names ds)
+    → info_in (account_in address (merged_all ds xs)) before
+        ≡ info_in (account_in address ds) (info_in (account_in address xs) before)
+infos_merged _ _ [] _ _ = refl
+infos_merged address before (d ∷ rest) xs apart =
+    infos_merged address before rest (merged d xs) (apart_rest d.address (changed_names rest) apart)
+      ∙ ap (λ it. info_in (account_in address rest) (info_in it before)) (account_merged address d xs)
+      ∙ go (same d.address address) refl
+  where
+    its : (o : Option AccountDiff) → info_in (Some (over d o)) before ≡ Some d.info
+    its None = refl
+    its (Some _) = refl
+    go : (hit : Bool)
+        → same d.address address ≡ hit
+        → info_in (account_in address rest)
+              (info_in (cond hit (Some (over d (account_in address xs))) (account_in address xs)) before)
+            ≡ info_in (cond hit (Some d) (account_in address rest)) (info_in (account_in address xs) before)
+    go false _ = refl
+    go true e =
+        ap (λ it. info_in it (info_in (Some (over d (account_in address xs))) before)) (rest_none address d rest apart e)
+          ∙ its (account_in address xs)
+
+abbrev pub AllTidy : List AccountDiff → Type 0
+AllTidy xs = (i : ℕ) (d : AccountDiff) → get_elem? xs i ≡ Some d → Apart (word_names d.storage)
+
+word_over : (key : List ℕ) (before : U256) (d : AccountDiff) (o : Option AccountDiff)
+    → d.storage_wiped ≡ false
+    → Apart (word_names d.storage)
+    → word_in key (Some (over d o)) before ≡ word_in key (Some d) (word_in key o before)
+word_over _ _ _ None _ _ = refl
+word_over key before d (Some x) dry apart =
+    ap (or_else (cond x.storage_wiped zero_word before)) (looked_all key d.storage x.storage apart)
+      ∙ go (looked_up key d.storage)
+      ∙ ap (λ wiped. or_else (cond wiped zero_word (word_in key (Some x) before)) (looked_up key d.storage)) (sym dry)
+  where
+    go : (o : Option U256)
+        → or_else (cond x.storage_wiped zero_word before) (either o (looked_up key x.storage))
+            ≡ or_else (word_in key (Some x) before) o
+    go None = refl
+    go (Some _) = refl
+
+dry_head : (d : AccountDiff) (rest : List AccountDiff)
+    → is_dry (d ∷ rest) ≡ true
+    → (d.storage_wiped ≡ false) × (is_dry rest ≡ true)
+dry_head d rest = go d.storage_wiped (is_dry rest)
+  where
+    go : (wiped others : Bool) → not wiped && others ≡ true → (wiped ≡ false) × (others ≡ true)
+    go true _ e = absurd (grind only e)
+    go false _ e = (refl, e)
+
+pub words_merged : (address key : List ℕ) (before : U256) (ds xs : List AccountDiff)
+    → Apart (changed_names ds)
+    → AllTidy ds
+    → is_dry ds ≡ true
+    → word_in key (account_in address (merged_all ds xs)) before
+        ≡ word_in key (account_in address ds) (word_in key (account_in address xs) before)
+words_merged _ _ _ [] _ _ _ _ = refl
+words_merged address key before (d ∷ rest) xs apart tidy dry =
+    words_merged address key before rest (merged d xs) (apart_rest d.address (changed_names rest) apart)
+        (λ i. tidy (suc i)) (dry_head d rest dry).1
+      ∙ ap (λ it. word_in key (account_in address rest) (word_in key it before)) (account_merged address d xs)
+      ∙ go (same d.address address) refl
+  where
+    go : (hit : Bool)
+        → same d.address address ≡ hit
+        → word_in key (account_in address rest)
+              (word_in key (cond hit (Some (over d (account_in address xs))) (account_in address xs)) before)
+            ≡ word_in key (cond hit (Some d) (account_in address rest)) (word_in key (account_in address xs) before)
+    go false _ = refl
+    go true e =
+        ap (λ it. word_in key it (word_in key (Some (over d (account_in address xs))) before))
+            (rest_none address d rest apart e)
+          ∙ word_over key before d (account_in address xs) (dry_head d rest dry).0 (tidy 0 d refl)
+
+abbrev pub Kept : List (List ℕ) → List (List ℕ) → List ℕ → Type 0
+Kept names after key =
+    (after ≡ names) ⊎ ((after ≡ names ++ [ key ]) × ((j : ℕ) → get_elem? names j ≢ Some key))
+
+pub apart_kept : (names after : List (List ℕ)) (key : List ℕ) → Kept names after key → Apart names → Apart after
+apart_kept names after key (inl same_names) apart = subst Apart (sym same_names) apart
+apart_kept names after key (inr (more , fresh)) apart = subst Apart (sym more) pushed
+  where
+    pushed : Apart (names ++ [ key ])
+    pushed i j k one two =
+        elim (push_at i names key k one) [
+          inl old ↦
+            elim (push_at j names key k two) [
+              inl other ↦ apart i j k old other
+              | inr last ↦ absurd (fresh i (old ∙ ap (λ it. Some it) last.1))
+            ]
+          | inr first ↦
+            elim (push_at j names key k two) [
+              inl other ↦ absurd (fresh j (other ∙ ap (λ it. Some it) first.1))
+              | inr last ↦ first.0 ∙ sym last.0
+            ]
+        ]
+
+kept_later : (x : List ℕ) (names after : List (List ℕ)) (key : List ℕ)
+    → same x key ≡ false
+    → Kept names after key
+    → Kept (x ∷ names) (x ∷ after) key
+kept_later x names after key _ (inl same_names) = inl (ap (λ rest. x ∷ rest) same_names)
+kept_later x names after key differ (inr (more , fresh)) = inr (ap (λ rest. x ∷ rest) more, new)
+  where
+    new : (j : ℕ) → get_elem? (x ∷ names) j ≢ Some key
+    new zero found =
+        absurd (grind only (ap (λ k. same k key) (some-injective _ _ found), same_self key, differ))
+    new (suc j) found = fresh j found
+
+nothing : (key : List ℕ) (j : ℕ) → get_elem? {A = List ℕ} [] j ≢ Some key
+nothing _ _ found = absurd (grind only found)
+
+pub names_merged : (d : AccountDiff) (xs : List AccountDiff)
+    → Kept (changed_names xs) (changed_names (merged d xs)) d.address
+names_merged d [] = inr (refl, nothing d.address)
+names_merged d (x ∷ rest) = go (same x.address d.address) refl (names_merged d rest)
+  where
+    go : (hit : Bool)
+        → same x.address d.address ≡ hit
+        → Kept (changed_names rest) (changed_names (merged d rest)) d.address
+        → Kept (changed_names (x ∷ rest)) (changed_names (cond hit (merged_with d x ∷ rest) (x ∷ merged d rest))) d.address
+    go true _ _ = inl refl
+    go false e step = kept_later x.address (changed_names rest) (changed_names (merged d rest)) d.address e step
+
+pub names_rewritten : (word : U256 × U256) (xs : List (U256 × U256))
+    → Kept (word_names xs) (word_names (rewritten word xs)) word.0.field-0
+names_rewritten word [] = inr (refl, nothing word.0.field-0)
+names_rewritten word (x ∷ rest) = go (same x.0.field-0 word.0.field-0) refl (names_rewritten word rest)
+  where
+    go : (hit : Bool)
+        → same x.0.field-0 word.0.field-0 ≡ hit
+        → Kept (word_names rest) (word_names (rewritten word rest)) word.0.field-0
+        → Kept (word_names (x ∷ rest)) (word_names (cond hit ((x.0, word.1) ∷ rest) (x ∷ rewritten word rest))) word.0.field-0
+    go true _ _ = inl refl
+    go false e step =
+        kept_later x.0.field-0 (word_names rest) (word_names (rewritten word rest)) word.0.field-0 e step
+
+pub apart_merged : (d : AccountDiff) (xs : List AccountDiff)
+    → Apart (changed_names xs)
+    → Apart (changed_names (merged d xs))
+apart_merged d xs = apart_kept (changed_names xs) (changed_names (merged d xs)) d.address (names_merged d xs)
+
+pub apart_merged_all : (ds xs : List AccountDiff)
+    → Apart (changed_names xs)
+    → Apart (changed_names (merged_all ds xs))
+apart_merged_all [] _ apart = apart
+apart_merged_all (d ∷ rest) xs apart = apart_merged_all rest (merged d xs) (apart_merged d xs apart)
+
+apart_rewritten_all : (words xs : List (U256 × U256))
+    → Apart (word_names xs)
+    → Apart (word_names (rewritten_all words xs))
+apart_rewritten_all [] _ apart = apart
+apart_rewritten_all (word ∷ rest) xs apart =
+    apart_rewritten_all rest (rewritten word xs)
+      (apart_kept (word_names xs) (word_names (rewritten word xs)) word.0.field-0 (names_rewritten word xs) apart)
+
+tidy_merged : (d : AccountDiff) (xs : List AccountDiff)
+    → Apart (word_names d.storage)
+    → AllTidy xs
+    → AllTidy (merged d xs)
+tidy_merged d [] apart _ = only
+  where
+    only : AllTidy [ d ]
+    only zero it found = subst (λ x. Apart (word_names x.storage)) (some-injective _ _ found) apart
+    only (suc i) it found = absurd (grind only found)
+tidy_merged d (x ∷ rest) apart tidy = go (same x.address d.address) (tidy_merged d rest apart (λ j. tidy (suc j)))
+  where
+    go : (hit : Bool) → AllTidy (merged d rest) → AllTidy (cond hit (merged_with d x ∷ rest) (x ∷ merged d rest))
+    go true _ zero it found =
+        subst (λ a. Apart (word_names a.storage)) (some-injective _ _ found)
+          (apart_rewritten_all d.storage x.storage (tidy 0 x refl))
+    go true _ (suc i) it found = tidy (suc i) it found
+    go false _ zero it found = tidy 0 it found
+    go false step (suc i) it found = step i it found
+
+tidy_merged_all : (ds xs : List AccountDiff) → AllTidy ds → AllTidy xs → AllTidy (merged_all ds xs)
+tidy_merged_all [] _ _ tidy = tidy
+tidy_merged_all (d ∷ rest) xs news tidy =
+    tidy_merged_all rest (merged d xs) (λ i. news (suc i)) (tidy_merged d xs (news 0 d refl) tidy)
+
+none_went : {A : Type 0} (address : List ℕ) (went : List (List ℕ)) (gone_as kept : A)
+    → is_nil went ≡ true
+    → cond (has_address address went) gone_as kept ≡ kept
+none_went _ [] _ _ _ = refl
+none_went _ (_ ∷ _) _ _ e = absurd (grind only e)
+
+simple_parts : (diff : StateDiff) → is_simple diff ≡ true → (is_nil diff.destroyed ≡ true) × (is_dry diff.accounts ≡ true)
+simple_parts diff = go (is_nil diff.destroyed) (is_dry diff.accounts)
+  where
+    go : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+    go true _ e = (refl, e)
+    go false _ e = absurd (grind only e)
+
+pub both_of : (first second whole : StateDiff)
+    → is_simple first ≡ true
+    → is_simple second ≡ true
+    → Tidy first
+    → Tidy second
+    → whole.accounts ≡ merged_all second.accounts first.accounts
+    → whole.destroyed ≡ first.destroyed
+    → whole.code ≡ first.code ++ second.code
+    → Both first second whole
+both_of first second whole one two tidy news accounts destroyed codes =
+    let here = simple_parts first one in
+    let there = simple_parts second two in
+    let still : is_nil whole.destroyed ≡ true = ap is_nil destroyed ∙ here.0 in
+    record {
+      infos = λ address before.
+        none_went address whole.destroyed None _ still
+          ∙ ap (λ all. info_in (account_in address all) before) accounts
+          ∙ infos_merged address before second.accounts first.accounts news.accounts
+          ∙ ap (info_in (account_in address second.accounts)) (sym (none_went address first.destroyed None _ here.0))
+          ∙ sym (none_went address second.destroyed None _ there.0);
+      words = λ address key before.
+        none_went address whole.destroyed zero_word _ still
+          ∙ ap (λ all. word_in key (account_in address all) before) accounts
+          ∙ words_merged address key before second.accounts first.accounts news.accounts news.words there.1
+          ∙ ap (word_in key (account_in address second.accounts)) (sym (none_went address first.destroyed zero_word _ here.0))
+          ∙ sym (none_went address second.destroyed zero_word _ there.0);
+      codes = codes;
+      tidy = record {
+        accounts = subst (λ all. Apart (changed_names all)) (sym accounts) (apart_merged_all second.accounts first.accounts tidy.accounts);
+        words = subst AllTidy (sym accounts) (tidy_merged_all second.accounts first.accounts news.words tidy.words)
+      }
+    }
+
+-- The loops, one round at a time.
+pub dry_next : (i : ℕ) (xs : List AccountDiff) (x : AccountDiff)
+    → get_elem? xs i ≡ Some x
+    → is_dry (drop i xs) ≡ (not x.storage_wiped && is_dry (drop (suc i) xs))
+dry_next i xs x found = ap is_dry (drop_at xs i found)
+
+pub rewritten_here : (word : U256 × U256) (i : ℕ) (xs : List (U256 × U256)) (x : U256 × U256)
+    → get_elem? xs i ≡ Some x
+    → same x.0.field-0 word.0.field-0 ≡ true
+    → take i xs ++ rewritten word (drop i xs) ≡ set xs i (x.0, word.1)
+rewritten_here _ _ [] _ found _ = absurd (grind only found)
+rewritten_here word zero (y ∷ rest) x found hit =
+    let one : y ≡ x = some-injective _ _ found in
+    ap (λ h. cond h ((y.0, word.1) ∷ rest) (y ∷ rewritten word rest)) (ap (λ it. same it.0.field-0 word.0.field-0) one ∙ hit)
+      ∙ ap (λ it. (it.0, word.1) ∷ rest) one
+rewritten_here word (suc i) (y ∷ rest) x found hit = ap (λ more. y ∷ more) (rewritten_here word i rest x found hit)
+
+rewritten_on : (word : U256 × U256) (i : ℕ) (xs : List (U256 × U256)) (x : U256 × U256)
+    → get_elem? xs i ≡ Some x
+    → same x.0.field-0 word.0.field-0 ≡ false
+    → take (suc i) xs ++ rewritten word (drop (suc i) xs) ≡ take i xs ++ rewritten word (drop i xs)
+rewritten_on _ _ [] _ found _ = absurd (grind only found)
+rewritten_on word zero (y ∷ rest) x found miss =
+    let one : y ≡ x = some-injective _ _ found in
+    ap (λ h. cond h ((y.0, word.1) ∷ rest) (y ∷ rewritten word rest))
+      (sym (ap (λ it. same it.0.field-0 word.0.field-0) one ∙ miss))
+rewritten_on word (suc i) (y ∷ rest) x found miss = ap (λ more. y ∷ more) (rewritten_on word i rest x found miss)
+
+pub rewritten_past : (word : U256 × U256) (i next : ℕ) (xs : List (U256 × U256)) (x : U256 × U256)
+    → next ≡ i + 1
+    → get_elem? xs i ≡ Some x
+    → same x.0.field-0 word.0.field-0 ≡ false
+    → take next xs ++ rewritten word (drop next xs) ≡ take i xs ++ rewritten word (drop i xs)
+rewritten_past word i next xs x is found miss =
+    let step : next ≡ suc i = omega only is in
+    ap (λ n. take n xs ++ rewritten word (drop n xs)) step ∙ rewritten_on word i xs x found miss
+
+pub rewritten_end : (word : U256 × U256) (i : ℕ) (xs : List (U256 × U256))
+    → length xs ≤ i
+    → take i xs ++ rewritten word (drop i xs) ≡ xs ++ [ word ]
+rewritten_end _ zero [] _ = refl
+rewritten_end _ (suc _) [] _ = refl
+rewritten_end _ zero (_ ∷ _) short = absurd (omega only short)
+rewritten_end word (suc i) (y ∷ rest) short = ap (λ more. y ∷ more) (rewritten_end word i rest (omega only short))
+
+pub names_set : (p : ℕ) (xs : List AccountDiff) (x y : AccountDiff)
+    → get_elem? xs p ≡ Some x
+    → y.address ≡ x.address
+    → changed_names (set xs p y) ≡ changed_names xs
+names_set _ [] _ _ found _ = absurd (grind only found)
+names_set zero (z ∷ rest) x y found same_name =
+    ap (λ it. it ∷ changed_names rest) (same_name ∙ sym (ap (λ it. it.address) (some-injective _ _ found)))
+names_set (suc p) (z ∷ rest) x y found same_name = ap (λ more. z.address ∷ more) (names_set p rest x y found same_name)
+
+pub merged_here : (d : AccountDiff) (p : ℕ) (xs : List AccountDiff) (x : AccountDiff)
+    → Apart (changed_names xs)
+    → get_elem? xs p ≡ Some x
+    → x.address ≡ d.address
+    → set xs p (merged_with d x) ≡ merged d xs
+merged_here _ _ [] _ _ found _ = absurd (grind only found)
+merged_here d zero (y ∷ rest) x _ found named =
+    let one : y ≡ x = some-injective _ _ found in
+    ap (λ it. merged_with d it ∷ rest) (sym one)
+      ∙ ap (λ h. cond h (merged_with d y ∷ rest) (y ∷ merged d rest))
+          (sym (ap (λ it. same it.address d.address) one ∙ ap (λ it. same it d.address) named ∙ same_self d.address))
+merged_here d (suc p) (y ∷ rest) x apart found named =
+    ap (λ more. y ∷ more) (merged_here d p rest x (apart_rest y.address (changed_names rest) apart) found named)
+      ∙ ap (λ h. cond h (merged_with d y ∷ rest) (y ∷ merged d rest))
+          (sym
+            (not_same y.address d.address
+              (λ e.
+                head_alone y.address (changed_names rest) apart p
+                  (named_at (λ it. it.address) p rest x found ∙ ap (λ it. Some it) (named ∙ sym e)))))
+
+pub merged_new : (d : AccountDiff) (xs : List AccountDiff)
+    → ((i : ℕ) → get_elem? (changed_names xs) i ≢ Some d.address)
+    → merged d xs ≡ xs ++ [ d ]
+merged_new _ [] _ = refl
+merged_new d (y ∷ rest) none =
+    ap (λ h. cond h (merged_with d y ∷ rest) (y ∷ merged d rest))
+      (not_same y.address d.address (λ e. none 0 (ap (λ it. Some it) e)))
+      ∙ ap (λ more. y ∷ more) (merged_new d rest (λ i found. none (suc i) found))

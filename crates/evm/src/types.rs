@@ -1,11 +1,15 @@
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use u256::U256;
 
+pub use crate::database::Database;
 use crate::analysis::{analyze, without_unknown, Analysis};
 use crate::opcode::OpInfo;
 use crate::program::{compile, Program};
+
+mod text;
+
+pub use text::delegation_of;
 
 pub type Address = [u8; 20];
 pub type B256 = [u8; 32];
@@ -40,42 +44,6 @@ impl AccountInfo {
     pub fn has_code(&self) -> bool {
         self.code_hash != KECCAK_EMPTY
     }
-}
-
-pub trait Database {
-    fn basic(&mut self, address: &Address) -> Option<AccountInfo>;
-    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode>;
-    fn storage(&mut self, address: &Address, slot: &U256) -> U256;
-    fn block_hash(&mut self, number: u64) -> B256;
-    fn has_storage(&mut self, address: &Address) -> bool;
-    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool) {
-        (self.basic(address), false)
-    }
-    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
-        (self.storage(address, slot), false)
-    }
-    fn basic_since(&mut self, _address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
-        base
-    }
-    fn storage_since(&mut self, _address: &Address, _slot: &U256, base: U256) -> U256 {
-        base
-    }
-    fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool {
-        false
-    }
-    fn landed(&mut self) -> bool {
-        true
-    }
-    fn glimpse_account(&mut self, _address: &Address) -> Glimpse {
-        Glimpse::Pending
-    }
-    fn glimpse_slot(&mut self, _address: &Address, _slot: &U256) -> Option<U256> {
-        None
-    }
-    fn glimpse_code(&mut self, _code_hash: &B256) -> Option<Rc<Bytecode>> {
-        None
-    }
-    fn foreseen(&mut self, _vision: &Vision) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,29 +137,6 @@ impl Bytecode {
         self.image.program.get().is_some() || self.image.program_clz.get().is_some()
     }
 
-    pub fn new(code: &[u8]) -> Bytecode {
-        let len = code.len();
-        let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
-        padded.extend_from_slice(code);
-        padded.resize(len + CODE_PADDING, 0u8);
-        Bytecode {
-            image: Arc::new(Image {
-                padded,
-                len,
-                analysis: OnceLock::new(),
-                analysis_clz: OnceLock::new(),
-                program: OnceLock::new(),
-                program_clz: OnceLock::new(),
-                merge: OnceLock::new(),
-                shanghai: OnceLock::new(),
-                identity: OnceLock::new(),
-                heat: AtomicU32::new(0),
-                native: AtomicU64::new(0),
-                native_clz: AtomicU64::new(0),
-            }),
-        }
-    }
-
     pub fn empty() -> Bytecode {
         Bytecode::new(&[])
     }
@@ -200,16 +145,8 @@ impl Bytecode {
         self.image.len
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.image.len == 0
-    }
-
     pub fn padded(&self) -> &[u8] {
         self.image.padded.as_slice()
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.image.padded[0..self.image.len]
     }
 
     pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
@@ -303,19 +240,6 @@ impl Bytecode {
             mixed
         })
     }
-
-    pub fn delegation_target(&self) -> Option<Address> {
-        delegation_of(&self.image.padded[0..self.image.len])
-    }
-}
-
-pub fn delegation_of(code: &[u8]) -> Option<Address> {
-    if code.len() != DELEGATION_LEN || code[0] != 0xef || code[1] != 0x01 || code[2] != 0x00 {
-        return None;
-    }
-    let mut target = [0u8; 20];
-    target.copy_from_slice(&code[3..DELEGATION_LEN]);
-    Some(target)
 }
 
 pub use gas::{Fork, Spec};

@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+use chainspec::Feature;
+use chainspec::Fork;
+use evm::Address;
+use evm::Database;
+use evm::IntrinsicGas;
+use evm::Journal;
+use evm::Spec;
+use l1fee::L1BlockInfo;
+use types::Transaction;
+use u256::U256;
+
+use crate::fees::FeeCredits;
+use crate::validity::footprint_of;
+use crate::validity::sender_fault;
+use crate::validity::terms_of;
+use crate::validity::Terms;
+use crate::validity::TxError;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub gas: u64,
+    pub footprint: u64,
+    pub size: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Admitted {
+    pub gas_price: U256,
+    pub intrinsic: IntrinsicGas,
+    pub l1_cost: U256,
+    pub da_footprint: u64,
+}
+
+#[total]
+pub(crate) fn settle_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> u64
+    ensures value {
+        gas_left ≤ gas_limit → result ≡ specs.settle_gas_spec gas_limit gas_left (specs.above_zero refund_counter) floor
+    }
+    ensures bounds { gas_left ≤ gas_limit → floor ≤ gas_limit → (floor ≤ result) × (result ≤ gas_limit) }
+{
+    let positive_refund = if refund_counter > 0 { refund_counter as u64 } else { 0 };
+    crate::fees::settle_gas_nat(gas_limit, gas_left, positive_refund, floor)
+}
+
+#[total]
+pub(crate) fn receipt_version(fork: Fork) -> Option<u64>
+    ensures { result ≡ cond (specs.fork_has fork specs.DepositReceiptVersion) (Some 1) None }
+{
+    if fork.has(Feature::DepositReceiptVersion) {
+        Some(crate::transaction::DEPOSIT_RECEIPT_VERSION)
+    } else {
+        None
+    }
+}
+
+#[total]
+#[inline]
+fn size_of(fork: Fork, raw: &[u8], known: Option<u32>) -> Option<u32>
+    ensures {
+        ((size : _) → known ≡ Some size → size ≡ specs.flz_u32_spec raw.now)
+          → result ≡ cond (specs.fork_has fork specs.FastLzL1Fees) (Some (specs.flz_u32_spec raw.now)) None
+    }
+{
+    if !fork.has(Feature::FastLzL1Fees) {
+        return None;
+    }
+    match known {
+        Some(size) => Some(size),
+        None => Some(l1fee::fastlz_size(raw)),
+    }
+}
+
+#[total]
+#[inline]
+fn data_cost(info: &L1BlockInfo, raw: &[u8], fork: Fork, size: Option<u32>) -> U256
+    ensures {
+        size ≡ cond (specs.fork_has fork specs.FastLzL1Fees) (Some (specs.flz_u32_spec raw.now)) None
+          → specs.value result ≡ specs.l1_owed info.now raw.now fork
+    }
+{
+    U256::from_be_bytes(&match size {
+        Some(size) => l1fee::l1_data_fee_from_fastlz_size(info, raw, size),
+        None => l1fee::l1_data_fee(info, raw, fork),
+    })
+}
+
+#[total]
+#[inline]
+fn operator_cost(info: &L1BlockInfo, raw: &[u8], fork: Fork, gas_limit: u64) -> U256
+    ensures { specs.value result ≡ specs.op_charge_nat info.now raw.now gas_limit fork }
+{
+    if fork.has(Feature::OperatorFee) {
+        U256::from_u128(l1fee::operator_fee_charge(info, raw, gas_limit, fork))
+    } else {
+        U256::ZERO
+    }
+}
+
+#[inline]
+fn find_sender<D: Database>(journal: &mut Journal<D>, sender: &Address, tx_nonce: u64) -> Result<usize, TxError>
+    ensures same {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Same it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures found {
+        (it : specs.Behind) (account : _) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → result ≡ Ok account
+          → (specs.account_place sender.now journal.new.world ≡ Some account)
+            × specs.Sends tx_nonce (specs.face it.now journal.old.world sender.now).nonce (specs.text (specs.face it.now journal.old.world sender.now).code)
+    }
+    ensures complete {
+        (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Sends tx_nonce (specs.face it.now journal.old.world sender.now).nonce (specs.text (specs.face it.now journal.old.world sender.now).code)
+          → result ≢ Err e
+    }
+{
+    let account = journal.load_account(sender);
+    let nonce = journal.nonce(account);
+    let code = journal.code(account);
+    match sender_fault(tx_nonce, nonce, code.bytes()) {
+        Some(fault) => Err(fault),
+        None => Ok(account),
+    }
+}
+
+#[inline]
+fn charge<D: Database>(journal: &mut Journal<D>, account: usize, required: U256, upfront: U256, next_nonce: Option<u64>) -> bool
+    ensures db { journal.new.db ≡ journal.old.db }
+    ensures refused { result ≡ false → journal.new.world ≡ journal.old.world }
+    ensures poor { result ≡ false → specs.balance_at account journal.old.world < specs.value required }
+    ensures funds { result ≡ true → specs.value required ≤ specs.balance_at account journal.old.world }
+    ensures taken {
+        (base : specs.State) (sender : List ℕ) → result ≡ true → specs.account_place sender journal.old.world ≡ Some account
+          → specs.Taken base sender (specs.value upfront) next_nonce journal.old.world journal.new.world
+    }
+{
+    if !journal.covers(account, required) {
+        return false;
+    }
+    journal.debit(account, upfront);
+    if let Some(nonce) = next_nonce {
+        journal.set_nonce(account, nonce);
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn admit<D: Database>(
+    journal: &mut Journal<D>,
+    fork: Fork,
+    spec: &Spec,
+    chain_id: u64,
+    base_fee: U256,
+    info: Option<&L1BlockInfo>,
+    limits: Limits,
+    tx: &Transaction,
+    input: &[u8],
+    sender: &Address,
+) -> Result<Admitted, TxError>
+    ensures refused {
+        (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world
+    }
+    ensures charged {
+        (it : specs.Behind) (t : specs.Transaction) (l1 : _) (a : _) → D-Database.state journal.old.db ≡ Some it
+          → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input → limits.gas < 2 ^ 63
+          → ((size : _) → limits.size ≡ Some size → size ≡ specs.flz_u32_spec tx.now.raw.now)
+          → info ≡ Some l1 → result ≡ Ok a
+          → specs.Fair fork chain_id (specs.value base_fee) limits.gas t
+            × specs.Priced fork (specs.value base_fee) t (record { gas_price = a.gas_price; intrinsic = a.intrinsic })
+            × (a.da_footprint ≡ specs.footprint fork l1.now.da_footprint_gas_scalar tx.now.raw.now) × (a.da_footprint ≤ limits.footprint)
+            × specs.Charged it.now fork l1.now tx.now.raw.now sender.now t journal.old.world journal.new.world a
+    }
+    ensures complete {
+        (it : specs.Behind) (t : specs.Transaction) (l1 : _) (e : _) → D-Database.state journal.old.db ≡ Some it
+          → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input → limits.gas < 2 ^ 63
+          → ((size : _) → limits.size ≡ Some size → size ≡ specs.flz_u32_spec tx.now.raw.now)
+          → info ≡ Some l1
+          → specs.Fair fork chain_id (specs.value base_fee) limits.gas t
+          → specs.footprint fork l1.now.da_footprint_gas_scalar tx.now.raw.now ≤ limits.footprint
+          → specs.Sends t.nonce (specs.face it.now journal.old.world sender.now).nonce (specs.text (specs.face it.now journal.old.world sender.now).code)
+          → specs.most fork l1.now tx.now.raw.now t ≤ specs.value (specs.face it.now journal.old.world sender.now).balance
+          → specs.value (specs.face it.now journal.old.world sender.now).balance < 2 ^ 256
+          → result ≢ Err e
+    }
+{
+    let Terms { gas_price, intrinsic } = terms_of(spec, chain_id, base_fee, limits.gas, tx, input)?;
+    let info = match info {
+        Some(info) => info,
+        None => return Err(TxError::MissingL1Info),
+    };
+    let size = size_of(fork, tx.raw, limits.size);
+    let da_footprint = match footprint_of(fork, info.da_footprint_gas_scalar, size, limits.footprint) {
+        Some(footprint) => footprint,
+        None => return Err(TxError::DaFootprintAboveBlockRemainder),
+    };
+    let account = find_sender(journal, sender, tx.nonce)?;
+    let l1_cost = data_cost(info, tx.raw, fork, size);
+    let operator_charge = operator_cost(info, tx.raw, fork, tx.gas_limit);
+    let needed = match crate::fees::compute_required(l1_cost, operator_charge, tx.max_fee_per_gas, tx.gas_limit, tx.value) {
+        Some(needed) => needed,
+        None => return Err(TxError::InsufficientFunds),
+    };
+    let upfront = match crate::fees::compute_upfront_debit(needed.additional_cost, gas_price, tx.gas_limit) {
+        Some(upfront) => upfront,
+        None => return Err(TxError::InsufficientFunds),
+    };
+    let next_nonce = if tx.is_create() { None } else { Some(tx.nonce + 1) };
+    if !charge(journal, account, needed.required, upfront, next_nonce) {
+        return Err(TxError::InsufficientFunds);
+    }
+    Ok(Admitted { gas_price, intrinsic, l1_cost, da_footprint })
+}
+
+fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256)
+    ensures {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Gained it.now address.now (specs.value amount) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let account = journal.load_account(address);
+    journal.add_balance(account, amount);
+}
+
+pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits)
+    ensures {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Shared it.now (λ address. specs.vault_delta address coinbase.now fees.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let owed = crate::fees::vault_credits(*coinbase, fees);
+    credit(journal, &owed[0].recipient, owed[0].amount);
+    credit(journal, &owed[1].recipient, owed[1].amount);
+    credit(journal, &owed[2].recipient, owed[2].amount);
+    credit(journal, &owed[3].recipient, owed[3].amount);
+}

@@ -1,9 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.executor.crate.given use applying-code_at-given, applying-known_account-given, holding-same_bytes-given
-from Rattle.executor.specs use eq_list
-from RattleGenerated.Prelude use Some, cond, drop, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.executor.crate.given use
+    applying-code_at-given, applying-known_account-given, holding-same_bytes-given, listing-apply_authorizations-given,
+    listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
+from Rattle.executor.specs use
+    Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
+    empty_code_hash, entry_item, eq_list, joined, strings
+from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
+from RattleGenerated.Prelude use List, Some, cond, drop, false, length, take, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub holding-same_bytes {𝓁} : (g : _) → holding-same_bytes-given {𝓁, _} g
@@ -26,4 +32,55 @@ applying-code_at = record {
     (now.at ≤ length now.codes.now)
     × ((i : ℕ) (it : _) → i < now.at → get_elem? now.codes.now i ≡ Some it → it.0 ≢ now.code_hash.now);
   loop-at-measure = λ now. length now.codes - now.at;
+}
+
+abbrev pub listing-warm_entry {𝓁} : (generics : _) → listing-warm_entry-given {𝓁, _} generics
+listing-warm_entry generics = record {
+  loop-index = λ now.
+    (now.index ≤ now.count)
+    × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × ((it : Behind) (e : Entry)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → now.args.entry.now.address ≡ e.address
+        → IsEntry e
+        → now.args.entry.now.packed_storage_keys.now ≡ joined (strings e.keys)
+        → Entered it.now e.address (take now.index e.keys) now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub listing-warm_access_list {𝓁} : (generics : _) → listing-warm_access_list-given {𝓁, _} generics
+listing-warm_access_list generics = record {
+  loop-cursor = λ now.
+    (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × (now.cursor.raw.now ≡ now.args.tx.now.raw.now)
+    × ((it : Behind) (t : Transaction)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → Formed t
+        → Shows now.args.tx.now t
+        → (before : List Entry) × (left : List Entry) × (before ++ left ≡ t.entries)
+          × Ahead entry_item IsEntry now.args.tx.now.raw.now now.cursor.entries left
+          × Listed it.now before now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub listing-apply_authorizations {𝓁} : (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
+listing-apply_authorizations generics = record {
+  loop-cursor = λ now.
+    (it : Behind) (t : Transaction)
+      → generics.D-Database.state now.args.journal.old.db ≡ Some it
+      → it.now.code empty_code_hash ≡ now.args.journal.old.empty_code
+      → Formed t
+      → Shows now.args.tx.now t
+      → (before : List Delegation) × (left : List Delegation) × (before ++ left ≡ t.delegations)
+        × Ahead delegation_item IsDelegation now.args.tx.now.raw.now now.cursor.entries left
+        × AllHeard it.now now.args.chain_id before now.refund now.args.journal.old.world now.journal.old.world
+        × (generics.D-Database.state now.journal.old.db ≡ Some it)
+        × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code);
+}
+
+abbrev pub sealing-seal_all {𝓁} : sealing-seal_all-given {𝓁, _}
+sealing-seal_all = record {
+  loop-unsealed = λ now.
+    (past : List Unsealed) × (sealed : Receipts) × (past ++ now.unsealed-iterator ≡ now.args.outcomes)
+      × (now.receipts.old ≡ now.args.receipts.old ++ sealed) × InOrder 0 past sealed × (now.gas ≡ gas_of past);
 }

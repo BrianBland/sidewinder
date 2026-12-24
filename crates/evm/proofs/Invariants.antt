@@ -5,9 +5,12 @@ from Rattle.evm.crate.given use
     analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
-    journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
+    journal-impl-Journal-D-has_collision-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
+    journal-merge-rewrite_all-given, journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.evm.specs use address_tag, value, changed_names, is_dry, merged_all, places_of, rewritten, rewritten_all
 from Rattle.evm.specs use
     Account, Apart, Undoable, account_diff, below, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
     key_tag, marks, revert, slot_diff, slot_name, still_marked, unstamped
@@ -17,7 +20,7 @@ from Rattle.evm.specs.Lemmas.Runs use Covered, Scanned
 from Rattle.keyed.specs use left, tags
 from native.List use get_elem?
 from std.List use map
-from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -126,4 +129,53 @@ abbrev pub analysis-analyze {𝓁} : analysis-analyze-given {𝓁, _}
 analysis-analyze = record {
     loop-pc = λ now.
       (length now.starts ≡ now.end / 64 + 1) × Covered (take now.end now.padded.now) now.table.now now.starts now.blocks now.pc
+}
+
+abbrev pub journal-merge-dry {𝓁} : journal-merge-dry-given {𝓁, _}
+journal-merge-dry = record {
+    loop-index = λ now. is_dry (drop now.index now.accounts.now) ≡ is_dry now.accounts.now;
+    loop-index-measure = λ now. length now.accounts - now.index
+}
+
+abbrev pub journal-merge-rewrite {𝓁} : journal-merge-rewrite-given {𝓁, _}
+journal-merge-rewrite = record {
+    loop-cursor = λ now.
+      (now.storage.old ≡ now.args.storage.old)
+      × (take now.cursor now.storage.old ++ rewritten (now.slot, now.value) (drop now.cursor now.storage.old)
+          ≡ rewritten (now.slot, now.value) now.storage.old);
+    loop-cursor-measure = λ now. length now.storage - now.cursor
+}
+
+abbrev pub journal-merge-rewrite_all {𝓁} : journal-merge-rewrite_all-given {𝓁, _}
+journal-merge-rewrite_all = record {
+    loop-word = λ now. rewritten_all now.word-iterator now.storage.old ≡ rewritten_all now.args.words now.args.storage.old
+}
+
+abbrev pub journal-merge-place_of {𝓁} : journal-merge-place_of-given {𝓁, _}
+journal-merge-place_of = record {
+    loop-places = λ now.
+      Left (changed_names now.accounts.now) now.address.now (left now.places.now now.tag now.at);
+    loop-places-measure = λ now. length (left now.places now.tag now.at)
+}
+
+abbrev pub journal-merge-merge {𝓁} : journal-merge-merge-given {𝓁, _}
+journal-merge-merge = record {
+    loop-index = λ now.
+      (now.accounts.old ≡ now.args.accounts.old)
+      × (now.index ≤ length now.accounts.old)
+      × (places_of now.places ≡ map (address_tag now.places.keys) (take now.index (changed_names now.accounts.old)));
+    loop-change = λ now.
+      (places_of now.places ≡ map (address_tag now.places.keys) (changed_names now.accounts.old))
+      × (Apart (changed_names now.args.accounts.old)
+          → (Apart (changed_names now.accounts.old))
+            × (merged_all now.change-iterator now.accounts.old ≡ merged_all now.args.changes now.args.accounts.old))
+}
+
+abbrev pub journal-impl-Journal-D-has_collision {𝓁} : (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
+journal-impl-Journal-D-has_collision generics = record {
+    loop-index = λ now.
+      (now.self.old.world ≡ now.args.self.old.world)
+      × (now.self.old.db ≡ now.args.self.old.db)
+      × ((a : Account) (j : ℕ) (s : Slot) → get_elem? now.args.self.old.world.accounts now.account ≡ Some a → j < now.index
+          → get_elem? a.slots j ≡ Some s → value s.present ≡ 0)
 }

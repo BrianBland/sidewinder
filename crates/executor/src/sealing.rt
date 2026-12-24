@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use types::OrderedRoot;
+
+use crate::receipt::bloom_of;
+use crate::receipt::ExecutedReceipt;
+use crate::transaction::TxOutcome;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Used {
+    pub gas: u64,
+    pub footprint: u64,
+}
+
+impl Used {
+    #[inline(always)]
+    pub(crate) fn left(self, limit: u64) -> (u64, u64)
+        ensures gas { result.0 + self.gas ≡ limit }
+        ensures footprint { result.1 ≡ limit - self.footprint }
+    {
+        (limit - self.gas, limit.saturating_sub(self.footprint))
+    }
+
+    #[inline(always)]
+    pub(crate) fn with(self, gas: u64, footprint: u64) -> Used
+        ensures gas { result.gas ≡ self.gas + gas }
+        ensures footprint { self.footprint + footprint < 2 ^ 64 → result.footprint ≡ self.footprint + footprint }
+        ensures room {
+            (limit : ℕ) → limit < 2 ^ 64 → self.gas ≤ limit → self.footprint ≤ limit → gas + self.gas ≤ limit → footprint ≤ limit - self.footprint
+              → (result.gas ≤ limit) × (result.footprint ≤ limit)
+        }
+    {
+        Used { gas: self.gas + gas, footprint: self.footprint.saturating_add(footprint) }
+    }
+}
+
+pub(crate) struct Unsealed {
+    pub type_byte: u8,
+    pub outcome: TxOutcome,
+    pub bloom: Option<Box<[u8; 256]>>,
+    pub encoded_logs: Vec<u8>,
+}
+
+pub(crate) fn seal(
+    unsealed: Unsealed,
+    cumulative_gas_used: u64,
+    logs_bloom: &mut [u8; 256],
+    encoded: &mut Vec<u8>,
+    trie: &mut OrderedRoot,
+) -> ExecutedReceipt
+    ensures { specs.Sealed unsealed cumulative_gas_used result }
+{
+    let Unsealed { type_byte, outcome, bloom, encoded_logs } = unsealed;
+    let bloom = if outcome.logs.is_empty() {
+        None
+    } else {
+        let bloom = match bloom {
+            Some(bloom) => bloom,
+            None => Box::new(bloom_of(outcome.logs.as_slice())),
+        };
+        types::bloom_union(logs_bloom, &bloom);
+        Some(bloom)
+    };
+    let receipt = ExecutedReceipt {
+        type_byte,
+        success: outcome.success,
+        gas_used: outcome.gas_used,
+        cumulative_gas_used,
+        logs: outcome.logs,
+        bloom,
+        deposit_nonce: outcome.deposit_nonce,
+        deposit_receipt_version: outcome.deposit_receipt_version,
+    };
+    encoded.clear();
+    if receipt.logs.is_empty() || !encoded_logs.is_empty() {
+        types::encode_receipt_with_encoded_logs(
+            receipt.type_byte,
+            receipt.success,
+            receipt.cumulative_gas_used,
+            receipt.logs_bloom(),
+            encoded_logs.as_slice(),
+            receipt.deposit_nonce,
+            receipt.deposit_receipt_version,
+            encoded,
+        );
+    } else {
+        receipt.encode_for_root(encoded);
+    }
+    trie.push(encoded.as_slice());
+    receipt
+}
+
+pub(crate) fn seal_all(outcomes: Vec<Unsealed>, logs_bloom: &mut [u8; 256], trie: &mut OrderedRoot, receipts: &mut Vec<ExecutedReceipt>)
+    ensures { (sealed : specs.Receipts) × (receipts.new ≡ receipts.old ++ sealed) × specs.InOrder 0 outcomes sealed }
+{
+    let mut encoded: Vec<u8> = Vec::new();
+    let mut gas: u64 = 0;
+    for unsealed in outcomes {
+        gas += unsealed.outcome.gas_used;
+        receipts.push(seal(unsealed, gas, logs_bloom, &mut encoded, trie));
+    }
+}

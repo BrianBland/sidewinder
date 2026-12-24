@@ -1,0 +1,250 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Base, Cell, Face, Fetched, Loaded, Same, Turned, Warmed, World, account_of, account_place, adjust, after, cell, cell_of,
+    face, face_of, find_by, fresh_slot, heat, held_word, is_slot, load_slot, noted, on_slot, or_else, place_by, place_in, read_word, slot_name,
+    slot_of, slot_place, slots_in, step, u32, unless, unless_held, warm, warm_slot, warmed, with_slot
+from Rattle.evm.specs.Lemmas.Alike use AccountAlike, Alike, alike_refl, slot_look, slots_refl
+from Rattle.evm.specs.Lemmas.Effects use
+    account_turned, find_adjusted, held_there, place_adjusted, place_last, same_stays, seen_at
+from Rattle.evm.specs.Lemmas.Filing use found_by, place_there, same_lists, same_self
+from Rattle.evm.specs.Lemmas.Grown use at_adjust, grown_push, grown_refl
+from Rattle.evm.specs.Lemmas.Sight use same_of_alike
+from Rattle.evm.specs.Lemmas.Steps use accounts_self
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use SlotWarmed
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, refl, true, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+there_in : (w : World) (i : ℕ) → (n : ℕ) → n < length w.accounts → (a : Account) × (get_elem? w.accounts n ≡ Some a)
+there_in w _ n below = go w.accounts n below
+  where
+    go : (xs : List Account) (n : ℕ) → n < length xs → (a : Account) × (get_elem? xs n ≡ Some a)
+    go [] _ below = absurd (grind only below)
+    go (x ∷ _) zero _ = (x, refl)
+    go (_ ∷ xs) (suc n) below = go xs n (omega only below)
+
+pub fetched_same : (base : Base) (i : ℕ) (key : U256) (w v : World) (place : ℕ)
+    → Fetched base i key w v place
+    → Same base w v
+fetched_same base i key w v place p = go (slot_place i key.field-0 w) p.step
+  where
+    word : U256
+    word = read_word base (get_elem? w.accounts i) key.field-0
+    grow : Account → Account
+    grow b = record b { slots = b.slots ++ [ fresh_slot key word p.from_base ] }
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = there_in w i i p.there
+    grown_alike : Alike base w (step (load_slot i key word p.from_base) w)
+    grown_alike = record {
+        accounts =
+          accounts_self base i grow w
+            (λ b here.
+              let same_one : a.0 ≡ b = some-injective _ _ (sym a.1 ∙ here) in
+              subst (λ it. AccountAlike base w.tx it (grow it)) same_one
+                (record {
+                  look = refl;
+                  slots =
+                    grown_push _ _ a.0.slots a.0.slots (fresh_slot key word p.from_base)
+                      (slots_refl base w.tx a.0.address a.0.storage_cleared a.0.slots)
+                      (ap (λ it. slot_look (u32 w.tx) (fresh_slot key it false)) (ap (λ o. read_word base o key.field-0) a.1))
+                }));
+        fleeting = grown_refl _ _ (λ _. refl) w.fleeting;
+        tx = refl
+      }
+    go : (o : Option ℕ) → v ≡ unless_held o (load_slot i key word p.from_base) w → Same base w v
+    go (Some _) is = subst (Same base w) (sym is) (same_of_alike base w w refl refl (alike_refl base w))
+    go None is = subst (Same base w) (sym is) (same_of_alike base w _ refl refl grown_alike)
+
+pub fetched_place : (base : Base) (i : ℕ) (key : U256) (w v : World) (place : ℕ)
+    → Fetched base i key w v place
+    → slot_place i key.field-0 v ≡ Some place
+fetched_place base i key w v place p = go (slot_place i key.field-0 w) refl p.at p.step
+  where
+    new : Slot
+    new = fresh_slot key (read_word base (get_elem? w.accounts i) key.field-0) p.from_base
+    grow : Account → Account
+    grow b = record b { slots = b.slots ++ [ new ] }
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = there_in w i i p.there
+    go : (o : Option ℕ)
+        → slot_place i key.field-0 w ≡ o
+        → place ≡ or_else (slots_in (get_elem? w.accounts i)) o
+        → v ≡ unless_held o (load_slot i key (read_word base (get_elem? w.accounts i) key.field-0) p.from_base) w
+        → slot_place i key.field-0 v ≡ Some place
+    go (Some j) held at is = ap (slot_place i key.field-0) is ∙ held ∙ ap (λ n. Some n) (sym at)
+    go None none at is =
+        ap (slot_place i key.field-0) is
+          ∙ ap (place_in key.field-0) (at_adjust i grow w.accounts a.0 a.1)
+          ∙ place_last (is_slot key.field-0) a.0.slots new (sym (ap (place_in key.field-0) a.1) ∙ none) (same_self key.field-0)
+          ∙ ap (λ n. Some n) (sym (at ∙ ap slots_in a.1))
+
+heats : (now : ℕ) (s : Slot) → cell_of now (warmed now s) ≡ heat (cell_of now s)
+heats now s = go (eqb s.accessed_tx now) refl
+  where
+    made : U256 → U256 → Bool → Cell
+    made present original warm = record { present = present; original = original; warm = warm }
+    own : (n : ℕ) → eqb n n ≡ true
+    own n = grind
+    go : (hit : Bool) → eqb s.accessed_tx now ≡ hit → cell_of now (warmed now s) ≡ heat (cell_of now s)
+    go true e =
+        ap (λ b. cell_of now (cond b s (record s { accessed_tx = now; original = s.present }))) e
+          ∙ (λ j. record (cell_of now s) { warm = e j })
+    go false e =
+        ap (λ b. cell_of now (cond b s (record s { accessed_tx = now; original = s.present }))) e
+          ∙ ap (λ b. made s.present (cond b s.present s.present) b) (own now)
+          ∙ ap (λ b. made s.present (cond b s.original s.present) true) (sym e)
+
+-- One slot is warmed.
+pub warmed_slot : (base : Base) (w : World) (address key : List ℕ) (i j : ℕ)
+    → account_place address w ≡ Some i
+    → slot_place i key w ≡ Some j
+    → Warmed base (λ _. false) (λ other name. same address other && same key name) w (step (warm_slot i j) w)
+warmed_slot base w address key i j at place = record {
+    faces = λ other. ap (face_from w.tx) (turned_at other) ∙ kept_face (same address other) (account_of base w other);
+    cells = λ other name.
+      ap (λ a. cell_of now (slot_of base a name)) (turned_at other)
+        ∙ over other name (same address other) refl;
+    transients = λ _ _. refl;
+    logs = refl;
+    tx = refl;
+    stays = λ other p found. place_adjusted _ i f w.accounts (λ _. refl) ∙ found
+  }
+  where
+    now : ℕ
+    now = u32 w.tx
+    f : Account → Account
+    f = with_slot j (warmed now)
+    note : Slot → List Undo
+    note x = unless (eqb x.accessed_tx now) (SlotWarmed (u32 i) (u32 j))
+    face_from : ℕ → Account → Face
+    face_from tx a = face_of base tx a
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.address ≡ address)
+    a = held_there w address i at
+    turned_at : (other : List ℕ)
+        → account_of base (step (warm_slot i j) w) other
+          ≡ cond (same address other) (f (account_of base w other)) (account_of base w other)
+    turned_at = account_turned base w address i f (λ b. noted note (get_elem? b.slots j)) at (λ _. refl)
+    kept_face : (hit : Bool) (b : Account) → face_from w.tx (cond hit (f b) b) ≡ face_from w.tx b
+    kept_face true _ = refl
+    kept_face false _ = refl
+    slot_here : place_by (is_slot key) a.0.slots ≡ Some j
+    slot_here = sym (ap (place_in key) a.1) ∙ place
+    s : (s : Slot) × (get_elem? a.0.slots j ≡ Some s) × (slot_name s ≡ key)
+    s = place_there slot_name key (is_slot key) (λ x is. subst (λ n. same n key ≡ true) (sym is) (same_self key))
+          (λ x hit. same_lists (slot_name x) key hit) a.0.slots j slot_here
+    stays_named : (name : List ℕ) (x : Slot) → is_slot name (warmed now x) ≡ is_slot name x
+    stays_named name x = go (eqb x.accessed_tx now)
+      where
+        go : (b : Bool) → is_slot name (cond b x (record x { accessed_tx = now; original = x.present })) ≡ is_slot name x
+        go true = refl
+        go false = refl
+    slot_turned : (name : List ℕ) (hit : Bool)
+        → same key name ≡ hit
+        → slot_of base (f a.0) name ≡ cond hit (warmed now (slot_of base a.0 name)) (slot_of base a.0 name)
+    slot_turned name true e =
+        let here : slot_of base (f a.0) key ≡ warmed now (slot_of base a.0 key) =
+          ap (or_else (fresh_slot (record { field-0 = key }) (held_word base a.0 key) false))
+            (found_by (is_slot key) (f a.0).slots j (warmed now s.0)
+              (place_adjusted (is_slot key) j (warmed now) a.0.slots (stays_named key) ∙ slot_here)
+              (at_adjust j (warmed now) a.0.slots s.0 s.1))
+            ∙ ap (λ o. warmed now (or_else (fresh_slot (record { field-0 = key }) (held_word base a.0 key) false) o))
+                (sym (found_by (is_slot key) a.0.slots j s.0 slot_here s.1)) in
+        subst (λ n. slot_of base (f a.0) n ≡ warmed now (slot_of base a.0 n)) (same_lists key name e) here
+    slot_turned name false e =
+        ap (or_else (fresh_slot (record { field-0 = name }) (held_word base a.0 name) false))
+          (find_adjusted (is_slot name) j (warmed now) a.0.slots (stays_named name)
+            (λ x there.
+              ap (λ it. same it name) (ap slot_name (some-injective _ _ (sym there ∙ s.1)) ∙ s.2) ∙ e))
+    heated : (name : List ℕ) (hit : Bool)
+        → same key name ≡ hit
+        → cell_of now (slot_of base (f a.0) name)
+          ≡ cond hit (heat (cell_of now (slot_of base a.0 name))) (cell_of now (slot_of base a.0 name))
+    heated name true e = ap (cell_of now) (slot_turned name true e) ∙ heats now (slot_of base a.0 name)
+    heated name false e = ap (cell_of now) (slot_turned name false e)
+    over : (other name : List ℕ) (hit : Bool)
+        → same address other ≡ hit
+        → cell_of now (slot_of base (cond hit (f (account_of base w other)) (account_of base w other)) name)
+          ≡ cond (hit && same key name) (heat (cell base w other name)) (cell base w other name)
+    over other name true e =
+        let is : account_of base w other ≡ a.0 =
+          ap (account_of base w) (sym (same_lists address other e)) ∙ seen_at base w address i a.0 at a.1 in
+        subst
+          (λ b. cell_of now (slot_of base (f b) name)
+            ≡ cond (same key name) (heat (cell_of now (slot_of base b name))) (cell_of now (slot_of base b name)))
+          (sym is) (heated name (same key name) refl)
+    over _ _ false _ = refl
+
+pub warmed_none : (base : Base) (w v : World) → Same base w v → Warmed base (λ _. false) (λ _ _. false) w v
+warmed_none base w v p = record {
+    faces = p.accounts;
+    cells = p.storage;
+    transients = p.transients;
+    logs = p.logs;
+    tx = p.tx;
+    stays = same_stays base w v p
+  }
+
+pub warmed_account : (base : Base) (address : List ℕ) (w v : World)
+    → Turned base address warm w v
+    → Warmed base (same address) (λ _ _. false) w v
+warmed_account base address w v p = record {
+    faces = p.faces;
+    cells = p.cells;
+    transients = p.transients;
+    logs = p.logs;
+    tx = p.tx;
+    stays = p.stays
+  }
+
+pub warmed_both : (base : Base) (one two : List ℕ → Bool) (some more : List ℕ → List ℕ → Bool) (u v w : World)
+    → Warmed base one some u v
+    → Warmed base two more v w
+    → Warmed base (λ address. one address || two address) (λ address key. some address key || more address key) u w
+warmed_both base one two some more u v w p q = record {
+    faces = λ address.
+      q.faces address
+        ∙ ap (λ f. cond (two address) (warm f) f) (p.faces address)
+        ∙ twice (one address) (two address) (face base u address);
+    cells = λ address key.
+      q.cells address key
+        ∙ ap (λ c. cond (more address key) (heat c) c) (p.cells address key)
+        ∙ again (some address key) (more address key) (cell base u address key);
+    transients = λ address key. q.transients address key ∙ p.transients address key;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ address place found. q.stays address place (p.stays address place found)
+  }
+  where
+    twice : (a b : Bool) (f : Face)
+        → cond b (warm (cond a (warm f) f)) (cond a (warm f) f) ≡ cond (a || b) (warm f) f
+    twice true true _ = refl
+    twice true false _ = refl
+    twice false true _ = refl
+    twice false false _ = refl
+    again : (a b : Bool) (c : Cell)
+        → cond b (heat (cond a (heat c) c)) (cond a (heat c) c) ≡ cond (a || b) (heat c) c
+    again true true _ = refl
+    again true false _ = refl
+    again false true _ = refl
+    again false false _ = refl
+
+-- The same accounts and slots, named another way.
+pub warmed_by : (base : Base) (one two : List ℕ → Bool) (some more : List ℕ → List ℕ → Bool) (w v : World)
+    → ((address : List ℕ) → one address ≡ two address)
+    → ((address key : List ℕ) → some address key ≡ more address key)
+    → Warmed base one some w v
+    → Warmed base two more w v
+warmed_by base one two some more w v accounts slots p = record {
+    faces = λ address. p.faces address ∙ ap (λ b. cond b (warm (face base w address)) (face base w address)) (accounts address);
+    cells = λ address key.
+      p.cells address key ∙ ap (λ b. cond b (heat (cell base w address key)) (cell base w address key)) (slots address key);
+    transients = p.transients;
+    logs = p.logs;
+    tx = p.tx;
+    stays = p.stays
+  }

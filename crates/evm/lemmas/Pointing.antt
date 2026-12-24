@@ -1,0 +1,152 @@
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.evm.specs use
+    Account, Base, Bytecode, CodeOf, Delegates, Face, Points, Same, Turned, World, account_place, act, alive, code_held,
+    delegation_message, done, empty_code_hash, face, face_of, nobody, numbered, or_else, pointed, pointing, run, set_code, set_nonce, step, same,
+    touch, warm, warm_account, with_code, with_mark
+from Rattle.evm.specs.Lemmas.Effects use
+    code_same, face_at, held_there, same_stays, turned, turned_both, turned_nonce, turned_touch
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self
+from Rattle.evm.types use auth-Authorization as Authorization
+from Rattle.keyed.specs use same_bytes
+from Rattle.rlp.specs use IsBigEndian, all_bytes, header, scalar, sequence, string, trimmed
+from Rattle.rlp.specs.Lemmas.Digits use scalar_only
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, false, length, refl, true, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each_byte : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ Some x → x < 2 ^ 8) → all_bytes l
+each_byte [] _ = tt
+each_byte (x ∷ l) all = (all 0 x refl, each_byte l (λ i y at. all (suc i) y at))
+
+pub trimmed_scalar : (l : List ℕ) → all_bytes l → trimmed l ≡ scalar (of_big_endian l)
+trimmed_scalar l all = scalar_only (of_big_endian l) (trimmed l) (is l all)
+  where
+    is : (l : List ℕ) → all_bytes l → IsBigEndian (of_big_endian l) (trimmed l)
+    is [] _ = record { value = refl; digit = tt; shortest = tt }
+    is (zero ∷ l) all =
+        let rest = is l all.1 in
+        record { value = rest.value ∙ omega; digit = rest.digit; shortest = rest.shortest }
+    is (suc x ∷ l) all =
+        let same : suc x ∷ l ≡ trimmed (suc x ∷ l) = grind in
+        subst (IsBigEndian (of_big_endian (suc x ∷ l))) same (record { value = refl; digit = all; shortest = λ none. absurd omega })
+
+pub message_built : (chain nonce : ℕ) (digits address one two three start headed whole : List ℕ)
+    → all_bytes digits
+    → of_big_endian digits ≡ chain
+    → one ≡ string (trimmed digits)
+    → two ≡ one ++ string address
+    → three ≡ two ++ string (scalar nonce)
+    → start ≡ [ 5 ]
+    → headed ≡ start ++ header 192 (length three)
+    → whole ≡ headed ++ three
+    → whole ≡ delegation_message chain address nonce
+message_built chain nonce digits address one two three start headed whole all is first second third begins head last =
+    let chained : one ≡ string (scalar chain) = first ∙ ap string (trimmed_scalar digits all ∙ ap scalar is) in
+    let body : three ≡ string (scalar chain) ++ string address ++ string (scalar nonce) =
+      third ∙ ap (λ l. l ++ string (scalar nonce)) (second ∙ ap (λ l. l ++ string address) chained) in
+    last ∙ ap (λ l. l ++ three) (head ∙ ap (λ l. l ++ header 192 (length three)) begins) ∙ ap (λ l. 5 ∷ sequence l) body
+
+-- Asking for the code of an account that is held.
+pub code_read : (base : Base) (address : List ℕ) (v w : World) (place : ℕ) (empty code : Bytecode)
+    → account_place address v ≡ Some place
+    → base.code empty_code_hash ≡ empty
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → CodeOf empty a code)
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → a.code ≡ None → a.info.code_hash ≢ empty_code_hash
+        → code ≡ base.code a.info.code_hash)
+    → w ≡ code_held place code v
+    → Same base v w
+code_read base address v w place empty code at plain is read stepped =
+    let a = held_there v address place at in
+    subst (Same base v) (sym stepped) (code_same base v place a.0 empty code a.1 plain (is a.0 a.1) (read a.0 a.1))
+
+-- What the code of an account is, whether the account keeps it or the state has it.
+pub code_shown : (base : Base) (a : Account) (empty code : Bytecode)
+    → base.code empty_code_hash ≡ empty
+    → CodeOf empty a code
+    → (a.code ≡ None → a.info.code_hash ≢ empty_code_hash → code ≡ base.code a.info.code_hash)
+    → code ≡ or_else (base.code a.info.code_hash) a.code
+code_shown base a empty code plain is read = go a.code refl
+  where
+    known : (hit : Bool) → same a.info.code_hash empty_code_hash ≡ hit → a.code ≡ None → code ≡ base.code a.info.code_hash
+    known true e none =
+        let hash : a.info.code_hash ≡ empty_code_hash = same_lists a.info.code_hash empty_code_hash e in
+        is.1 none hash ∙ sym (ap base.code hash ∙ plain)
+    known false e none =
+        read none (λ hash. absurd (grind only (ap (λ it. same it empty_code_hash) hash, same_self empty_code_hash, e)))
+    go : (o : Option Bytecode) → a.code ≡ o → code ≡ or_else (base.code a.info.code_hash) a.code
+    go (Some c) held =
+        sym (ap (or_else (base.code a.info.code_hash)) (is.0 (λ none. absurd (grind only (held, none)))))
+    go None held =
+        known (same a.info.code_hash empty_code_hash) refl held ∙ sym (ap (or_else (base.code a.info.code_hash)) held)
+
+face_warmed : (base : Base) (address : List ℕ) (u v : World) (place : ℕ) (a : Account)
+    → Turned base address warm u v
+    → account_place address v ≡ Some place
+    → get_elem? v.accounts place ≡ Some a
+    → face_of base v.tx a ≡ warm (face base u address)
+face_warmed base address u v place a hot at there =
+    sym (face_at base v address place a at there) ∙ hot.faces address
+      ∙ ap (λ b. cond b (warm (face base u address)) (face base u address)) (same_self address)
+
+pub asked_code : (base : Base) (address : List ℕ) (u v : World) (place : ℕ) (empty code : Bytecode)
+    → Turned base address warm u v
+    → account_place address v ≡ Some place
+    → base.code empty_code_hash ≡ empty
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → CodeOf empty a code)
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → a.code ≡ None → a.info.code_hash ≢ empty_code_hash
+        → code ≡ base.code a.info.code_hash)
+    → code ≡ (face base u address).code
+asked_code base address u v place empty code hot at plain is read =
+    let a = held_there v address place at in
+    code_shown base a.0 empty code plain (is a.0 a.1) (read a.0 a.1)
+      ∙ ap (λ f. f.code) (face_warmed base address u v place a.0 hot at a.1)
+
+pub asked_nonce : (base : Base) (address : List ℕ) (u v : World) (place nonce : ℕ)
+    → Turned base address warm u v
+    → account_place address v ≡ Some place
+    → ((a : Account) → get_elem? v.accounts place ≡ Some a → nonce ≡ a.info.nonce)
+    → nonce ≡ (face base u address).nonce
+asked_nonce base address u v place nonce hot at seen =
+    let a = held_there v address place at in
+    seen a.0 a.1 ∙ ap (λ f. f.nonce) (face_warmed base address u v place a.0 hot at a.1)
+
+pub turned_then : (base : Base) (address : List ℕ) (turn : Face → Face) (u v w : World)
+    → Turned base address turn u v
+    → Same base v w
+    → Turned base address turn u w
+turned_then base address turn u v w p q = record {
+    faces = λ other. q.accounts other ∙ p.faces other;
+    cells = λ other key. q.storage other key ∙ p.cells other key;
+    transients = λ other key. q.transients other key ∙ p.transients other key;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ other place found. same_stays base v w q other place (p.stays other place found)
+  }
+
+turned_code : (base : Base) (w : World) (address : List ℕ) (place : ℕ) (hash : List ℕ) (code : Bytecode)
+    → account_place address w ≡ Some place
+    → Turned base address (λ f. record f { code_hash = hash; code = code }) w (step (set_code place hash code) w)
+turned_code base w address place hash code at =
+    turned base w address place (with_code hash (Some code)) _ at (λ _. refl) (λ f. record f { code_hash = hash; code = code })
+      (λ _. refl) (λ _. refl) (λ _. refl)
+
+pub points_to : (base : Base) (address : List ℕ) (place n : ℕ) (hash : List ℕ) (code : Bytecode) (u v w : World)
+    → account_place address u ≡ Some place
+    → v ≡ run (with_mark place (set_code place hash code)) u
+    → w ≡ run (with_mark place (set_nonce place n)) v
+    → Turned base address (λ f. record f { code_hash = hash; code = code; nonce = n; alive = true }) u w
+points_to base address place n hash code u v w at first second =
+    let coded : Turned base address (λ f. record f { code_hash = hash; code = code; alive = true }) u v =
+      let one = turned_touch base u address place at in
+      subst (Turned base address (λ f. record f { code_hash = hash; code = code; alive = true }) u) (sym first)
+        (turned_both base address alive (λ f. record f { code_hash = hash; code = code }) u (step (touch place) u) _ one
+          (turned_code base (step (touch place) u) address place hash code (one.stays address place at))) in
+    let there = coded.stays address place at in
+    let two = turned_touch base v address place there in
+    subst (Turned base address (λ f. record f { code_hash = hash; code = code; nonce = n; alive = true }) u) (sym second)
+      (turned_both base address (λ f. record f { code_hash = hash; code = code; alive = true }) (λ f. numbered n f) u v _ coded
+        (turned_both base address alive (λ f. record f { nonce = n }) v (step (touch place) v) _ two
+          (turned_nonce base (step (touch place) v) address place n (two.stays address place there))))

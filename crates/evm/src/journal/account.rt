@@ -104,6 +104,8 @@ impl Account {
     #[total]
     pub(super) fn find(&self, key: U256) -> Option<usize>
         ensures place { result ≡ specs.place_by (specs.is_slot key.field-0) self.now.slots }
+        ensures held { (place : _) → result ≡ Some place → specs.Names specs.slot_name key.field-0 self.now.slots place }
+        ensures room { length self.now.slots < 2 ^ 32 }
         ensures only {
             (place : _) (s : _) → get_elem? self.now.slots place ≡ Some s → specs.slot_name s ≡ key.field-0 → result ≡ Some place
         }

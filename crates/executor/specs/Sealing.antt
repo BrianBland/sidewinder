@@ -1,0 +1,26 @@
+from Rattle.executor.types use receipt-ExecutedReceipt as Receipt
+pub from Rattle.executor.types use sealing-Unsealed as Unsealed
+from RattleGenerated.Prelude use List, ℕ, [], ⊤, ◌+◌, ◌∷◌, ◌≡◌
+
+abbrev pub Receipts : Type 0
+Receipts = List Receipt
+
+-- A receipt says what the transaction did, and the gas of the block up to and with it.
+pub record Sealed (it : Unsealed) (gas : ℕ) (r : Receipt) : Type 0 where
+  pub kind : r.type_byte ≡ it.type_byte
+  pub success : r.success ≡ it.outcome.success
+  pub own_gas : r.gas_used ≡ it.outcome.gas_used
+  pub block_gas : r.cumulative_gas_used ≡ gas
+  pub logs : r.logs ≡ it.outcome.logs
+  pub nonce : r.deposit_nonce ≡ it.outcome.deposit_nonce
+  pub version : r.deposit_receipt_version ≡ it.outcome.deposit_receipt_version
+
+-- One receipt for each transaction, in the block's order, and the gas adds up.
+abbrev pub InOrder : (before : ℕ) → List Unsealed → List Receipt → Type 0
+InOrder _ [] [] = ⊤
+InOrder before (it ∷ rest) (r ∷ more) = Sealed it (before + it.outcome.gas_used) r × InOrder (before + it.outcome.gas_used) rest more
+InOrder _ _ _ = ⊥
+
+abbrev pub gas_of : List Unsealed → ℕ
+gas_of [] = 0
+gas_of (it ∷ rest) = it.outcome.gas_used + gas_of rest

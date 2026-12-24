@@ -1,6 +1,7 @@
 mod analysis;
 mod auth;
 mod branch;
+mod database;
 mod db;
 mod desk;
 #[cfg(any(test, not(all(

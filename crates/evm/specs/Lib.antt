@@ -1,6 +1,8 @@
 from Prim.Native.Nat use min, suc, zero
 pub from Rattle.evm.specs.Instructions use
     Analysed, Block, Destination, Instruction, Ranked, Run, below, ends, lit, width
+from Rattle.evm.types use auth-Authorization as Authorization
+pub from Rattle.evm.types.auth-AuthOutcome use Applied, Invalid
 from Rattle.evm.types use
     journal-AccountDiff as AccountDiff, journal-Fleeting as Fleeting, journal-Slot as Slot,
     journal-StateDiff as StateDiff, journal-Undo as Undo, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode,
@@ -9,13 +11,15 @@ from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 pub from Rattle.gas.specs use same
 pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
-from Rattle.keyed.specs use tags
+from Rattle.keyed.specs use same_bytes, tags
+pub from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use scalar, sequence, string
 from Rattle.keyed.types use Keyed, places-Places as Places
 pub from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, not, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌,
-    ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+    ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?
 from std.List use map, reverse
 
@@ -500,6 +504,17 @@ pub record Base : Type 0 where
   pub word : List ℕ → List ℕ → U256
   pub code : List ℕ → Bytecode
 
+-- What a database answers from: the state as it is now, the older one it may name as the source of an answer, and
+-- whether it can tell that an account has storage. A store that cannot tell always answers no.
+pub record Behind : Type 0 where
+  pub now : Base
+  pub beneath : Base
+  pub surveys : Bool
+
+-- Some slot of the account is not zero.
+abbrev pub Stores : Base → List ℕ → Type 0
+Stores base address = (key : List ℕ) × (same (base.word address key).field-0 zero_word.field-0 ≡ false)
+
 abbrev pub held_word : Base → Account → List ℕ → U256
 held_word base a key = cond a.storage_cleared zero_word (base.word a.address key)
 
@@ -582,6 +597,10 @@ Possible base (call inner success rest) w =
 abbrev pub find_by : {A : Type 0} → (A → Bool) → List A → Option A
 find_by _ [] = None
 find_by test (x ∷ rest) = cond (test x) (Some x) (find_by test rest)
+
+abbrev pub slot_by : List ℕ → Option Account → Option Slot
+slot_by _ None = None
+slot_by key (Some a) = find_by (is_slot key) a.slots
 
 abbrev pub account_of : Base → World → List ℕ → Account
 account_of base w address =
@@ -710,6 +729,17 @@ Marked w = Flagged w.undo (flags w.accounts)
 abbrev pub standing : Account → List ℕ × ℕ × Option Bytecode × List Slot × Bool × Bool
 standing a = (a.info.code_hash, a.info.nonce, a.code, a.slots, a.destroyed, a.storage_cleared)
 
+-- What no transfer and no destruction changes before the transaction ends.
+abbrev pub lasting : Account → List ℕ × List ℕ × ℕ × Option Bytecode × List Slot × Bool × ℕ × ℕ
+lasting a = (a.address, a.info.code_hash, a.info.nonce, a.code, a.slots, a.storage_cleared, a.warm_tx, a.created_tx)
+
+abbrev pub doomed_in : Option Account → Bool
+doomed_in None = false
+doomed_in (Some a) = a.destroyed
+
+abbrev pub doomed_at : ℕ → World → Bool
+doomed_at i w = doomed_in (get_elem? w.accounts i)
+
 abbrev pub balance_in : Option Account → ℕ
 balance_in None = 0
 balance_in (Some a) = value a.info.balance
@@ -790,3 +820,245 @@ flag_in (Some x) = x.0 || x.1
 
 unfoldable pub Owed : List ℕ → List Account → Type 0
 Owed which accounts = (i : ℕ) → listed i which ≡ flag_in (get_elem? (flags accounts) i)
+
+abbrev pub address_in : Option Account → List ℕ
+address_in None = []
+address_in (Some a) = a.address
+
+abbrev pub address_at : ℕ → World → List ℕ
+address_at i w = address_in (get_elem? w.accounts i)
+
+abbrev pub read_word : Base → Option Account → List ℕ → U256
+read_word _ None _ = zero_word
+read_word base (Some a) key = held_word base a key
+
+-- What the journal and the state behind it say of a slot of the account at a place.
+abbrev pub seen_slot : Base → ℕ → List ℕ → World → Slot
+seen_slot base i key w =
+    or_else (fresh_slot (record { field-0 = key }) (read_word base (get_elem? w.accounts i) key) false)
+      (slot_by key (get_elem? w.accounts i))
+
+-- The account is at its place: it was there, or was read from the state.
+pub record Loaded (base : Base) (address : List ℕ) (w v : World) (place : ℕ) : Type 0 where
+  pub read : ℕ
+  pub step : v ≡ unless_held (account_place address w) (load_account address (base.info address) read) w
+  pub at : place ≡ or_else (length w.accounts) (account_place address w)
+  pub named : Names (λ a. a.address) address v.accounts place
+  pub room : length v.accounts < 2 ^ 32
+
+-- The slot is at its place: it was there, or was read from the state, or is zero over storage that was wiped.
+pub record Fetched (base : Base) (i : ℕ) (key : U256) (w v : World) (place : ℕ) : Type 0 where
+  pub from_base : Bool
+  pub step : v
+      ≡ unless_held (slot_place i key.field-0 w)
+          (load_slot i key (read_word base (get_elem? w.accounts i) key.field-0) from_base) w
+  pub at : place ≡ or_else (slots_in (get_elem? w.accounts i)) (slot_place i key.field-0 w)
+  pub named : (a : Account) → get_elem? v.accounts i ≡ Some a → Names slot_name key.field-0 a.slots place
+  pub room : (a : Account) → get_elem? v.accounts i ≡ Some a → length a.slots < 2 ^ 32
+  pub there : HasAccount i w
+
+-- A slot is written from outside a transaction. The account is marked only if the slot changes.
+abbrev pub put_at : Base → ℕ → U256 → U256 → Option ℕ → World → World
+put_at base i key v None w =
+    let read = read_word base (get_elem? w.accounts i) key.field-0 in
+    brought i key read v (cond (same read.field-0 v.field-0) w (marking i w))
+put_at _ i _ v (Some j) w = cond (unchanged i j v w) w (written i j v (marking i w))
+
+abbrev pub put : Base → ℕ → U256 → U256 → World → World
+put base i key v w = put_at base i key v (slot_place i key.field-0 w) w
+
+pub record Added (base : Base) (i : ℕ) (key delta : U256) (w v : World) : Type 0 where
+  pub sum : U256
+  pub right : value sum ≡ plus (value (seen_slot base i key.field-0 w).present) (value delta)
+  pub step : v ≡ put base i key sum w
+
+abbrev pub with_mark : ℕ → Op → Acts
+with_mark i op = act (touch i) (act op done)
+
+-- EIP-6780, and before it (`gone` always true) the Yellow Paper, 9.4: SELFDESTRUCT sends the whole balance to the
+-- heir. Only an account that goes is marked as destroyed. One that is its own heir keeps its balance if it stays and
+-- loses it if it goes.
+pub record Ended (i heir : ℕ) (gone : Bool) (w v : World) : Type 0 where
+  pub balances : (k : ℕ) → balance_at k v
+      ≡ cond (eqb k i) (cond (eqb i heir && not gone) (balance_at i w) 0)
+          (cond (eqb k heir) (plus (balance_at heir w) (balance_at i w)) (balance_at k w))
+  pub marks : (k : ℕ) → doomed_at k v ≡ cond (eqb k i) (gone || doomed_at i w) (doomed_at k w)
+  pub rest : map lasting v.accounts ≡ map lasting w.accounts
+  pub step : (gained : U256) × (v ≡ run (selfdestruct i heir gained gone) w)
+
+abbrev pub places_of : Places → List ℕ
+places_of = tags
+
+abbrev pub changed_names : List AccountDiff → List (List ℕ)
+changed_names = map (λ d. d.address)
+
+abbrev pub is_dry : List AccountDiff → Bool
+is_dry [] = true
+is_dry (d ∷ rest) = not d.storage_wiped && is_dry rest
+
+-- A difference in which no account went and no storage was wiped.
+abbrev pub is_simple : StateDiff → Bool
+is_simple diff = is_nil diff.destroyed && is_dry diff.accounts
+
+abbrev pub rewritten : U256 × U256 → List (U256 × U256) → List (U256 × U256)
+rewritten word [] = [ word ]
+rewritten word (x ∷ rest) =
+    cond (same x.0.field-0 word.0.field-0) ((x.0, word.1) ∷ rest) (x ∷ rewritten word rest)
+
+abbrev pub rewritten_all : List (U256 × U256) → List (U256 × U256) → List (U256 × U256)
+rewritten_all [] words = words
+rewritten_all (word ∷ rest) words = rewritten_all rest (rewritten word words)
+
+abbrev pub merged_with : AccountDiff → AccountDiff → AccountDiff
+merged_with d x = record x { info = d.info; storage = rewritten_all d.storage x.storage }
+
+abbrev pub merged : AccountDiff → List AccountDiff → List AccountDiff
+merged d [] = [ d ]
+merged d (x ∷ rest) = cond (same x.address d.address) (merged_with d x ∷ rest) (x ∷ merged d rest)
+
+abbrev pub merged_all : List AccountDiff → List AccountDiff → List AccountDiff
+merged_all [] all = all
+merged_all (d ∷ rest) all = merged_all rest (merged d all)
+
+abbrev pub word_names : List (U256 × U256) → List (List ℕ)
+word_names = map (λ word. word.0.field-0)
+
+-- Each account stands in a difference once, and in it each slot. `diff_of` makes such.
+pub record Tidy (diff : StateDiff) : Type 0 where
+  pub accounts : Apart (changed_names diff.accounts)
+  pub words : (i : ℕ) (d : AccountDiff) → get_elem? diff.accounts i ≡ Some d → Apart (word_names d.storage)
+
+-- What the second difference makes of the state that the first one made.
+pub record Both (first second whole : StateDiff) : Type 0 where
+  pub infos : (address : List ℕ) (before : Option AccountInfo)
+      → info_after whole address before ≡ info_after second address (info_after first address before)
+  pub words : (address key : List ℕ) (before : U256)
+      → word_after whole address key before ≡ word_after second address key (word_after first address key before)
+  pub codes : whole.code ≡ first.code ++ second.code
+  pub tidy : Tidy whole
+
+-- What a call on one account does to what is seen: the account changes as `turn` says, and nothing else does.
+pub record Turned (base : Base) (address : List ℕ) (turn : Face → Face) (w v : World) : Type 0 where
+  pub faces : (other : List ℕ) → face base v other ≡ cond (same address other) (turn (face base w other)) (face base w other)
+  pub cells : (other key : List ℕ) → cell base v other key ≡ cell base w other key
+  pub transients : (other key : List ℕ) → transient v other key ≡ transient w other key
+  pub logs : v.logs ≡ w.logs
+  pub tx : v.tx ≡ w.tx
+  pub stays : (other : List ℕ) (place : ℕ) → account_place other w ≡ Some place → account_place other v ≡ Some place
+
+abbrev pub alive : Face → Face
+alive f = record f { alive = true }
+
+abbrev pub warm : Face → Face
+warm f = record f { warm = true }
+
+abbrev pub paid_out : U256 → Face → Face
+paid_out left f = record f { balance = left; alive = true }
+
+abbrev pub numbered : ℕ → Face → Face
+numbered n f = record f { nonce = n; alive = true }
+
+abbrev pub filled : Option Account → Bool
+filled None = true
+filled (Some a) = is_some a.code
+
+-- Reading the code keeps it with the account.
+abbrev pub code_held : ℕ → Bytecode → World → World
+code_held i code w = cond (filled (get_elem? w.accounts i)) w (step (load_code i code) w)
+
+-- The code is what the account keeps, or nothing if its hash says so.
+abbrev pub CodeOf : Bytecode → Account → Bytecode → Type 0
+CodeOf empty a code =
+    (a.code ≢ None → a.code ≡ Some code) × (a.code ≡ None → a.info.code_hash ≡ empty_code_hash → code ≡ empty)
+
+-- EIP-684: no contract is made where a nonce or code stands. EIP-7610, only if asked: nor where a slot is not zero.
+abbrev pub Collides : Base → Bool → Account → Type 0
+Collides base check_storage a =
+    (a.info.nonce ≢ 0) ⊎ (a.info.code_hash ≢ empty_code_hash)
+    ⊎ ((check_storage ≡ true)
+        × (((s : Slot) × (j : ℕ) × (get_elem? a.slots j ≡ Some s) × (value s.present ≢ 0))
+          ⊎ ((a.storage_cleared ≡ false) × Stores base a.address)))
+
+abbrev pub heat : Cell → Cell
+heat c = record c { warm = true }
+
+-- What was warmed is warm, and nothing else changes. EIP-2929.
+pub record Warmed (base : Base) (hot : List ℕ → Bool) (heated : List ℕ → List ℕ → Bool) (w v : World) : Type 0 where
+  pub faces : (address : List ℕ) → face base v address ≡ cond (hot address) (warm (face base w address)) (face base w address)
+  pub cells : (address key : List ℕ)
+      → cell base v address key ≡ cond (heated address key) (heat (cell base w address key)) (cell base w address key)
+  pub transients : (address key : List ℕ) → transient v address key ≡ transient w address key
+  pub logs : v.logs ≡ w.logs
+  pub tx : v.tx ≡ w.tx
+  pub stays : (address : List ℕ) (place : ℕ) → account_place address w ≡ Some place → account_place address v ≡ Some place
+
+abbrev pub State : Type 0
+State = Base
+
+abbrev pub Word : Type 0
+Word = U256
+
+-- EIP-7702: keccak(0x05 || rlp([chain_id, address, nonce])) is what an authority signs.
+abbrev pub delegation_message : (chain : ℕ) → List ℕ → (nonce : ℕ) → List ℕ
+delegation_message chain address nonce = 5 ∷ sequence (string (scalar chain) ++ string address ++ string (scalar nonce))
+
+-- EIP-7702: the code of an account that points to another.
+abbrev pub designator : List ℕ → List ℕ
+designator address = 239 ∷ 1 ∷ 0 ∷ address
+
+abbrev pub nobody : List ℕ
+nobody = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub pointing : List ℕ → List ℕ
+pointing address = cond (same_bytes address nobody) empty_code_hash (keccak (designator address))
+
+-- The bytes of a code, without the zeros kept behind it.
+abbrev pub text : Bytecode → List ℕ
+text code = take code.image.len code.image.padded
+
+-- EIP-7702: a code of 23 bytes that begin with 0xef0100 stands for the address behind them.
+abbrev pub delegated : List ℕ → Option (List ℕ)
+delegated code = cond (same (take 3 code) [ 239, 1, 0 ] && eqb (length code) 23) (Some (drop 3 code)) None
+
+-- EIP-7702, steps 1 to 3, and the bounds of a signature: EIP-2 with s at most half the order of secp256k1.
+pub record WellFormed (chain : ℕ) (it : Authorization) : Type 0 where
+  pub this_chain : (value it.chain_id ≡ 0) ⊎ (value it.chain_id ≡ chain)
+  pub nonce : it.nonce + 1 < 2 ^ 64
+  pub parity : it.y_parity ≤ 1
+  pub r : 0 < value it.r
+  pub s : 0 < value it.s
+  pub low : value it.s ≤ 57896044618658097711785492504343953926418782139537452191302581570759080747168
+
+abbrev pub pointed : Bytecode → List ℕ → ℕ → Face → Face
+pointed code to nonce f = record f { code_hash = pointing to; code = code; nonce = nonce; alive = true }
+
+pub record Points (base : Base) (authority to : List ℕ) (nonce : ℕ) (empty : Bytecode) (w v : World) : Type 0 where
+  pub code : Bytecode
+  pub no_code : same_bytes to nobody ≡ true → code ≡ empty
+  pub designates : same_bytes to nobody ≡ false → text code ≡ designator to
+  pub turned : Turned base authority (pointed code to nonce) w v
+
+-- Step 5: no code, or the code of an account that points to another.
+abbrev pub open_code : Bytecode → Bool
+open_code code = eqb code.image.len 0 || is_some (delegated (text code))
+
+-- Steps 4 to 9: the authority is warm, had this nonce and no code of its own, points to the address, and its nonce is one higher.
+-- 12500 of the 25000 paid for it are given back if the account was there before.
+pub record Delegates (base : Base) (chain : ℕ) (it : Authorization) (authority : List ℕ) (refund : ℕ) (w v : World)
+    : Type 0 where
+  pub formed : WellFormed chain it
+  pub nonce : (face base w authority).nonce ≡ it.nonce
+  pub free : open_code (face base w authority).code ≡ true
+  pub given_back : refund ≡ cond (face base w authority).alive 12500 0
+  pub code : Bytecode
+  pub no_code : same_bytes it.address nobody ≡ true → code ≡ base.code empty_code_hash
+  pub designates : same_bytes it.address nobody ≡ false → text code ≡ designator it.address
+  pub turned : Turned base authority (λ f. pointed code it.address (it.nonce + 1) (warm f)) w v
+
+-- One is passed over for a reason, and leaves at most its authority warm: it breaks a rule of steps 1 to 3, or nobody
+-- signed it, or its authority has another nonce or a code of its own. `signed` is what the recovery answered.
+abbrev pub Refused : Base → (chain : ℕ) → Authorization → (signed : Option (List ℕ) → Type 0) → World → World → Type 0
+Refused base chain it signed w v =
+    (Same base w v × ((WellFormed chain it → ⊥) ⊎ signed None))
+      ⊎ (authority : List ℕ) × Turned base authority warm w v × WellFormed chain it × signed (Some authority)
+          × (((face base w authority).nonce ≢ it.nonce) ⊎ (open_code (face base w authority).code ≡ false))

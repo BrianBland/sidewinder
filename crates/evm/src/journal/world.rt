@@ -83,6 +83,8 @@ impl World {
     #[total]
     pub(super) fn find(&self, address: &Address) -> Option<usize>
         ensures place { result ≡ specs.account_place address.now self.now }
+        ensures held { (place : _) → result ≡ Some place → specs.Names (λ a. a.address) address.now self.now.accounts place }
+        ensures room { length self.now.accounts < 2 ^ 32 }
         ensures only {
             (place : _) (a : _) → get_elem? self.now.accounts place ≡ Some a → a.address ≡ address.now → result ≡ Some place
         }
@@ -678,7 +680,8 @@ impl World {
     pub(super) fn debit(&mut self, account: usize, amount: U256)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
-        ensures { specs.Rebalanced (λ before. specs.minus before (specs.value amount)) account self.old self.new }
+        ensures moved { specs.Rebalanced (λ before. specs.minus before (specs.value amount)) account self.old self.new }
+        ensures allowed { specs.HasAccount account self.old }
     {
         self.touch(account);
         let left = self.accounts[account].info.balance.sub(amount);
@@ -689,7 +692,8 @@ impl World {
     pub(super) fn credit(&mut self, account: usize, amount: U256)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
-        ensures { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+        ensures moved { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+        ensures allowed { specs.HasAccount account self.old }
     {
         self.touch(account);
         let gained = whole(self.accounts[account].info.balance.add(amount));
@@ -722,6 +726,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.now.accounts ≤ account }
         ensures lacks { result ≡ None → specs.balance_at account self.now < specs.value amount }
+        ensures allowed { specs.HasAccount account self.now }
         ensures holds {
             (floor : _) → result ≡ Some floor
               → (specs.value amount ≤ specs.balance_at account self.now)

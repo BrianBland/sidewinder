@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+
+use std::rc::Rc;
+use u256::U256;
+
+use crate::types::{AccountInfo, Address, Bytecode, Glimpse, Vision, B256};
+
+pub trait Database {
+    ghost state: { Self → Option specs.Behind } = { λ _. None };
+
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo>
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result ≡ it.now.info address.now) × (state self.new ≡ Some it)
+        };
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode>
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result ≡ it.now.code code_hash.now) × (state self.new ≡ Some it)
+        };
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result ≡ it.now.word address.now slot.now.field-0) × (state self.new ≡ Some it)
+        };
+    fn block_hash(&mut self, number: u64) -> B256
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) };
+    fn has_storage(&mut self, address: &Address) -> bool
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result ≡ true → specs.Stores it.now address.now)
+                × (it.surveys ≡ true → specs.Stores it.now address.now → result ≡ true) × (state self.new ≡ Some it)
+        };
+    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool)
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result.0 ≡ it.now.info address.now) × (result.1 ≡ true → result.0 ≡ it.beneath.info address.now)
+                × (state self.new ≡ Some it)
+        }
+    {
+        (self.basic(address), false)
+    }
+    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool)
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it
+              → (result.0 ≡ it.now.word address.now slot.now.field-0)
+                × (result.1 ≡ true → result.0 ≡ it.beneath.word address.now slot.now.field-0) × (state self.new ≡ Some it)
+        }
+    {
+        (self.storage(address, slot), false)
+    }
+    fn basic_since(&mut self, address: &Address, _base: Option<AccountInfo>) -> Option<AccountInfo>
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it → _base ≡ it.beneath.info address.now
+              → (result ≡ it.now.info address.now) × (state self.new ≡ Some it)
+        }
+    {
+        self.basic(address)
+    }
+    fn storage_since(&mut self, address: &Address, slot: &U256, _base: U256) -> U256
+        ensures {
+            (it : specs.Behind) → state self.old ≡ Some it → _base ≡ it.beneath.word address.now slot.now.field-0
+              → (result ≡ it.now.word address.now slot.now.field-0) × (state self.new ≡ Some it)
+        }
+    {
+        self.storage(address, slot)
+    }
+    fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        false
+    }
+    fn landed(&mut self) -> bool
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        true
+    }
+    fn glimpse_account(&mut self, _address: &Address) -> Glimpse
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        Glimpse::Pending
+    }
+    fn glimpse_slot(&mut self, _address: &Address, _slot: &U256) -> Option<U256>
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        None
+    }
+    fn glimpse_code(&mut self, _code_hash: &B256) -> Option<Rc<Bytecode>>
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+        None
+    }
+    fn foreseen(&mut self, _vision: &Vision)
+        ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
+    {
+    }
+}

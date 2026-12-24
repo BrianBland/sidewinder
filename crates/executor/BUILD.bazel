@@ -10,6 +10,7 @@ rattle_library(
         "//crates/chainspec",
         "//crates/l1fee",
         "//crates/precompiles",
+        "//crates/rlp",
         "//crates/secp256k1",
         "//crates/sys",
         "//crates/u256",

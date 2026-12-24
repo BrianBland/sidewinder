@@ -1,9 +1,5 @@
-use chainspec::Feature;
 use chainspec::Fork;
-use evm::apply_authorization;
 use evm::Address;
-use evm::AuthOutcome;
-use evm::Authorization;
 use evm::BlockEnv;
 use evm::Database;
 use evm::Env;
@@ -23,12 +19,20 @@ use types::Transaction;
 use types::TxType;
 use u256::U256;
 
+use crate::ending::conclude;
+use crate::ending::fail_deposit;
+use crate::ending::failed_deposit;
+use crate::ending::open_deposit;
+use crate::ending::Ran;
+use crate::listing::apply_authorizations;
+use crate::listing::warm_access_list;
+pub use crate::paying::credit_fees;
+use crate::paying::admit;
+use crate::paying::receipt_version;
+use crate::paying::settle_gas;
+use crate::paying::Limits;
 use crate::validity::deposit_terms;
-use crate::validity::footprint_of;
-use crate::validity::sender_fault;
 use crate::validity::signature_in_range;
-use crate::validity::terms_of;
-use crate::validity::Terms;
 pub use crate::validity::evm_spec_for;
 pub use crate::validity::TxError;
 pub use crate::validity::TX_GAS_LIMIT_CAP;
@@ -130,82 +134,11 @@ pub struct TxOutcome {
     pub output: Vec<u8>,
 }
 
-fn settle_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> u64 {
-    let positive_refund = if refund_counter > 0 { refund_counter as u64 } else { 0 };
-    crate::fees::settle_gas_nat(gas_limit, gas_left, positive_refund, floor)
-}
-
-fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Transaction) {
-    let mut cursor = tx.access_list();
-    loop {
-        let entry = match cursor.next() {
-            Some(entry) => entry,
-            None => break,
-        };
-        let _ = journal.warm_address(&entry.address);
-        let count = entry.storage_key_count();
-        let mut index: usize = 0;
-        while index < count {
-            let key = entry.storage_key(index);
-            journal.warm_slot(&entry.address, U256::from_be_bytes(&key));
-            index += 1;
-        }
-    }
-}
-
-fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_id: u64, tx: &Transaction) -> i64 {
-    let mut refund: i64 = 0;
-    let recoverer = SignatureRecoverer;
-    let mut cursor = tx.authorizations();
-    loop {
-        let item = match cursor.next() {
-            Some(item) => item,
-            None => break,
-        };
-        let authorization = Authorization {
-            chain_id: item.chain_id,
-            address: item.address,
-            nonce: item.nonce,
-            y_parity: item.y_parity,
-            r: U256::from_be_bytes(&item.r),
-            s: U256::from_be_bytes(&item.s),
-        };
-        match apply_authorization(journal, chain_id, &authorization, &recoverer) {
-            AuthOutcome::Applied { authority: _, refund: amount } => {
-                refund += amount as i64;
-            }
-            AuthOutcome::Invalid => {}
-        }
-    }
-    refund
-}
-
 fn env_for(context: &BlockContext, origin: &Address, gas_price: U256) -> Env {
     Env {
         chain_id: context.chain_id,
         block: context.block.clone(),
         tx: TxEnv { origin: *origin, gas_price, blob_hashes: Vec::new() },
-    }
-}
-
-fn receipt_version(fork: Fork) -> Option<u64> {
-    if fork.has(Feature::DepositReceiptVersion) {
-        Some(DEPOSIT_RECEIPT_VERSION)
-    } else {
-        None
-    }
-}
-
-fn failed_deposit(gas_limit: u64, nonce: u64, version: Option<u64>) -> TxOutcome {
-    TxOutcome {
-        success: false,
-        gas_used: gas_limit,
-        da_footprint: 0,
-        logs: Vec::new(),
-        deposit_nonce: Some(nonce),
-        deposit_receipt_version: version,
-        created_address: None,
-        output: Vec::new(),
     }
 }
 
@@ -229,13 +162,7 @@ fn execute_deposit<D: Database, N: NativeSet>(
     let mut created_address: Option<Address> = None;
     let mut output: Vec<u8> = Vec::new();
     if let Some(intrinsic) = terms {
-        let (credited, overflowed) = journal.balance(sender_account).overflowing_add(mint);
-        let balance = if overflowed { U256([0xffff_ffff_ffff_ffff; 4]) } else { credited };
-        journal.touch(sender_account);
-        journal.set_balance(sender_account, balance);
-        if !tx.is_create() {
-            journal.set_nonce(sender_account, nonce + 1);
-        }
+        open_deposit(journal, sender_account, mint, if tx.is_create() { None } else { Some(nonce + 1) });
         warm_access_list(journal, tx);
         let env = env_for(context, &sender, U256::ZERO);
         let message = Message {
@@ -263,12 +190,7 @@ fn execute_deposit<D: Database, N: NativeSet>(
         }
     }
     if halted {
-        journal.revert(start);
-        let _ = journal.take_logs();
-        let account = journal.load_account(&sender);
-        journal.set_nonce(account, nonce + 1);
-        journal.add_balance(account, mint);
-        journal.end_tx();
+        fail_deposit(journal, start, &sender, nonce, mint);
         return failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork));
     }
     let logs = journal.take_logs();
@@ -312,27 +234,10 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
     }
 }
 
-pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
-    for entry in crate::fees::vault_credits(*coinbase, fees) {
-        credit(journal, &entry.recipient, entry.amount);
-    }
-}
-
 pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
     for entry in crate::fees::vault_credits(*coinbase, fees) {
         credit_commit(journal, &entry.recipient, entry.amount);
     }
-}
-
-fn unburned<D: Database>(journal: &Journal<D>, coinbase: &Address, fees: FeeCredits) -> FeeCredits {
-    let doomed = |address: &Address| journal.held_account(address).is_some_and(|account| journal.account(account).destroyed);
-    crate::fees::burn_fees(
-        fees,
-        doomed(coinbase),
-        doomed(&chainspec::L1_FEE_VAULT),
-        doomed(&chainspec::BASE_FEE_VAULT),
-        doomed(&chainspec::OPERATOR_FEE_VAULT),
-    )
 }
 
 fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
@@ -360,80 +265,34 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     }
     let base_fee = context.block.basefee;
     let input = tx.input();
-    let Terms { gas_price, intrinsic } = terms_of(&context.spec, context.chain_id, base_fee, block_gas_remaining, tx, input)?;
+    let limits = Limits { gas: block_gas_remaining, footprint: block_da_footprint_remaining, size: known_size };
+    let paid =
+        admit(journal, context.fork, &context.spec, context.chain_id, base_fee, context.l1_info.as_ref(), limits, tx, input, sender)?;
     let info = match &context.l1_info {
         Some(info) => info,
         None => return Err(TxError::MissingL1Info),
     };
-    let size = if context.fork.has(Feature::FastLzL1Fees) { Some(known_size.unwrap_or_else(|| l1fee::fastlz_size(tx.raw))) } else { None };
-    let da_footprint = match footprint_of(context.fork, info.da_footprint_gas_scalar, size, block_da_footprint_remaining) {
-        Some(footprint) => footprint,
-        None => return Err(TxError::DaFootprintAboveBlockRemainder),
-    };
-    let sender_account = journal.load_account(sender);
-    let nonce = journal.nonce(sender_account);
-    if let Some(fault) = sender_fault(tx.nonce, nonce, journal.code(sender_account).bytes()) {
-        return Err(fault);
-    }
-    let l1_cost = U256::from_be_bytes(&match size {
-        Some(size) => l1fee::l1_data_fee_from_fastlz_size(info, tx.raw, size),
-        None => l1fee::l1_data_fee(info, tx.raw, context.fork),
-    });
-    let operator_charge = if context.fork.has(Feature::OperatorFee) {
-        U256::from_u128(l1fee::operator_fee_charge(info, tx.raw, tx.gas_limit, context.fork))
-    } else {
-        U256::ZERO
-    };
-    let required = match crate::fees::compute_required(l1_cost, operator_charge, tx.max_fee_per_gas, tx.gas_limit, tx.value) {
-        Some(charge) => charge,
-        None => return Err(TxError::InsufficientFunds),
-    };
-    if !journal.covers(sender_account, required.required) {
-        return Err(TxError::InsufficientFunds);
-    }
-    let upfront_debit = match crate::fees::compute_upfront_debit(required.additional_cost, gas_price, tx.gas_limit) {
-        Some(debit) => debit,
-        None => return Err(TxError::InsufficientFunds),
-    };
-    journal.touch(sender_account);
-    journal.debit(sender_account, upfront_debit);
-    if !tx.is_create() {
-        journal.set_nonce(sender_account, nonce + 1);
-    }
     warm_access_list(journal, tx);
     let mut refund_counter: i64 = 0;
     if tx.tx_type == TxType::Eip7702 {
-        refund_counter += apply_authorizations(journal, context.chain_id, tx);
+        refund_counter += apply_authorizations(journal, context.chain_id, tx) as i64;
     }
-    let env = env_for(context, sender, gas_price);
+    let env = env_for(context, sender, paid.gas_price);
     let message =
-        Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - intrinsic.standard };
+        Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - paid.intrinsic.standard };
     let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
     let success = result.status == ExitStatus::Success;
     if success {
         refund_counter += result.gas_refund;
     }
-    let gas_used = settle_gas(tx.gas_limit, result.gas_left, refund_counter, intrinsic.floor);
-    let settled = crate::fees::settle_fees(info, context.fork, tx.raw, l1_cost, base_fee, gas_price, tx.gas_limit, gas_used);
-    let sender_account = journal.load_account(sender);
-    journal.credit(sender_account, settled.reimbursement);
-    let fees = settled.fees;
-    let deferred = if defer_fee_credits {
-        Some(unburned(journal, &context.block.coinbase, fees))
-    } else {
-        credit_fees(journal, &context.block.coinbase, &fees);
-        None
-    };
-    let logs = if success { journal.take_logs() } else { Vec::new() };
-    if !success {
-        let _ = journal.take_logs();
-    }
-    journal.end_tx();
+    let ran = Ran { success, gas_left: result.gas_left, refund: refund_counter };
+    let (gas_used, logs, deferred) =
+        conclude(journal, context.fork, info, base_fee, &context.block.coinbase, tx, sender, paid, ran, defer_fee_credits);
     Ok((
         TxOutcome {
             success,
             gas_used,
-            da_footprint,
+            da_footprint: paid.da_footprint,
             logs,
             deposit_nonce: None,
             deposit_receipt_version: None,
@@ -442,10 +301,4 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         },
         deferred,
     ))
-}
-
-fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
-    let account = journal.load_account(address);
-    journal.touch(account);
-    journal.add_balance(account, amount);
 }

@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+use chainspec::Fork;
+use evm::Address;
+use evm::Checkpoint;
+use evm::Database;
+use evm::Journal;
+use evm::Log;
+use l1fee::L1BlockInfo;
+use types::Transaction;
+use u256::U256;
+
+use crate::fees::burn_fees;
+use crate::fees::settle_fees;
+use crate::fees::FeeCredits;
+use crate::paying::credit_fees;
+use crate::paying::settle_gas;
+use crate::paying::Admitted;
+use crate::transaction::TxOutcome;
+
+const MOST: U256 = U256([0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ran {
+    pub success: bool,
+    pub gas_left: u64,
+    pub refund: i64,
+}
+
+fn doomed<D: Database>(journal: &Journal<D>, address: &Address) -> bool
+    ensures { (base : specs.State) → result ≡ (specs.face base journal.now.world address.now).destroyed }
+{
+    match journal.held_account(address) {
+        Some(account) => journal.account(account).destroyed,
+        None => false,
+    }
+}
+
+fn unburned<D: Database>(journal: &Journal<D>, coinbase: &Address, fees: FeeCredits) -> FeeCredits
+    ensures { (base : specs.State) → specs.Unburned base journal.now.world coinbase.now fees result }
+{
+    burn_fees(
+        fees,
+        doomed(journal, coinbase),
+        doomed(journal, &chainspec::L1_FEE_VAULT),
+        doomed(journal, &chainspec::BASE_FEE_VAULT),
+        doomed(journal, &chainspec::OPERATOR_FEE_VAULT),
+    )
+}
+
+#[inline]
+pub(crate) fn conclude<D: Database>(
+    journal: &mut Journal<D>,
+    fork: Fork,
+    info: &L1BlockInfo,
+    base_fee: U256,
+    coinbase: &Address,
+    tx: &Transaction,
+    sender: &Address,
+    paid: Admitted,
+    ran: Ran,
+    defer: bool,
+) -> (u64, Vec<Log>, Option<FeeCredits>)
+    ensures gas {
+        ran.gas_left ≤ tx.now.gas_limit
+          → result.0 ≡ specs.settle_gas_spec tx.now.gas_limit ran.gas_left (specs.above_zero ran.refund) paid.intrinsic.floor
+    }
+    ensures logs { (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → result.1 ≡ cond ran.success journal.old.world.logs [] }
+    ensures settled {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → ran.gas_left ≤ tx.now.gas_limit → paid.intrinsic.floor ≤ tx.now.gas_limit
+          → specs.value base_fee ≤ specs.value paid.gas_price
+          → specs.value paid.l1_cost + specs.op_charge_nat info.now tx.now.raw.now tx.now.gas_limit fork + specs.value paid.gas_price * tx.now.gas_limit < 2 ^ 256
+          → specs.Concluded it.now fork info.now tx.now.raw.now sender.now coinbase.now (specs.value base_fee) paid tx.now.gas_limit result.0 result.2 defer
+              journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let gas_used = settle_gas(tx.gas_limit, ran.gas_left, ran.refund, paid.intrinsic.floor);
+    let settled = settle_fees(info, fork, tx.raw, paid.l1_cost, base_fee, paid.gas_price, tx.gas_limit, gas_used);
+    let account = journal.load_account(sender);
+    journal.credit(account, settled.reimbursement);
+    let deferred = if defer {
+        Some(unburned(journal, coinbase, settled.fees))
+    } else {
+        credit_fees(journal, coinbase, &settled.fees);
+        None
+    };
+    let logs = journal.take_logs();
+    journal.end_tx();
+    (gas_used, if ran.success { logs } else { Vec::new() }, deferred)
+}
+
+#[inline]
+pub(crate) fn open_deposit<D: Database>(journal: &mut Journal<D>, account: usize, mint: U256, next_nonce: Option<u64>)
+    ensures db { journal.new.db ≡ journal.old.db }
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures minted {
+        (base : specs.State) (sender : List ℕ) → specs.account_place sender journal.old.world ≡ Some account
+          → specs.Minted base sender (specs.value mint) next_nonce journal.old.world journal.new.world
+    }
+{
+    let (credited, overflowed) = journal.balance(account).overflowing_add(mint);
+    let balance = if overflowed { MOST } else { credited };
+    journal.set_balance(account, balance);
+    if let Some(nonce) = next_nonce {
+        journal.set_nonce(account, nonce);
+    }
+}
+
+#[inline]
+pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpoint, sender: &Address, nonce: u64, mint: U256)
+    ensures {
+        (it : specs.Behind) (acts : specs.Acts) (before : specs.World) → D-Database.state journal.old.db ≡ Some it → specs.Fit before
+          → specs.Possible it.now acts before → journal.old.world ≡ specs.run acts before
+          → start.undo_len ≡ length before.undo → start.logs_len ≡ length before.logs
+          → specs.OnlyMinted it.now sender.now (specs.value mint) (nonce + 1) before journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    journal.revert(start);
+    let _ = journal.take_logs();
+    let account = journal.load_account(sender);
+    journal.add_balance(account, mint);
+    journal.set_nonce(account, nonce + 1);
+    journal.end_tx();
+}
+
+#[total]
+pub(crate) fn failed_deposit(gas_limit: u64, nonce: u64, version: Option<u64>) -> TxOutcome
+    ensures failed { (result.success ≡ false) × (result.gas_used ≡ gas_limit) × (result.logs ≡ []) }
+    ensures receipt { (result.deposit_nonce ≡ Some nonce) × (result.deposit_receipt_version ≡ version) }
+{
+    TxOutcome {
+        success: false,
+        gas_used: gas_limit,
+        da_footprint: 0,
+        logs: Vec::new(),
+        deposit_nonce: Some(nonce),
+        deposit_receipt_version: version,
+        created_address: None,
+        output: Vec::new(),
+    }
+}

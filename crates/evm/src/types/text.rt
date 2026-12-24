@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, OnceLock};
+
+use super::{Address, Bytecode, Image, CODE_PADDING, DELEGATION_LEN};
+
+#[total]
+pub fn delegation_of(code: &[u8]) -> Option<Address>
+    ensures { result ≡ specs.delegated code.now }
+{
+    if code.len() != DELEGATION_LEN || code[0] != 0xef || code[1] != 0x01 || code[2] != 0x00 {
+        return None;
+    }
+    let mut target = [0u8; 20];
+    target.copy_from_slice(&code[3..DELEGATION_LEN]);
+    Some(target)
+}
+
+impl Bytecode {
+    pub fn new(code: &[u8]) -> Bytecode
+        ensures { (specs.text result ≡ code.now) × (result.image.len ≡ length code.now) }
+    {
+        let len = code.len();
+        let mut padded: Vec<u8> = Vec::with_capacity(len + CODE_PADDING);
+        padded.extend_from_slice(code);
+        padded.resize(len + CODE_PADDING, 0u8);
+        Bytecode {
+            image: Arc::new(Image {
+                padded,
+                len,
+                analysis: OnceLock::new(),
+                analysis_clz: OnceLock::new(),
+                program: OnceLock::new(),
+                program_clz: OnceLock::new(),
+                merge: OnceLock::new(),
+                shanghai: OnceLock::new(),
+                identity: OnceLock::new(),
+                heat: AtomicU32::new(0),
+                native: AtomicU64::new(0),
+                native_clz: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ specs.text self.now }
+    {
+        &self.image.padded[0..self.image.len]
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb self.now.image.len 0 }
+    {
+        self.image.len == 0
+    }
+
+    pub fn delegation_target(&self) -> Option<Address>
+        ensures { result ≡ specs.delegated (specs.text self.now) }
+    {
+        delegation_of(&self.image.padded[0..self.image.len])
+    }
+}

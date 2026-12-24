@@ -1,0 +1,52 @@
+from Rattle.evm.specs use Base, Delegates, Refused, Same, World
+pub from Rattle.evm.specs use same
+pub from Rattle.evm.specs use Warmed
+from Rattle.evm.types use auth-Authorization as Authorization
+pub from Rattle.types.specs use Delegation, Entry
+pub from Rattle.types.specs use Ahead, IsDelegation, IsEntry, delegation_item, entry_item, joined, strings
+pub from Rattle.u256.specs use big_endian
+from Rattle.u256.specs use value, of_big_endian
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, [], false, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+
+-- EIP-2930: the addresses and the slots that an access list names.
+abbrev pub listed : List Entry → List ℕ → Bool
+listed [] _ = false
+listed (it ∷ rest) address = same it.address address || listed rest address
+
+-- 32 bytes as the four limbs of a word, the lowest first.
+abbrev pub limbs_of : ℕ → List ℕ
+limbs_of n = [ n % 2 ^ 64, n / 2 ^ 64 % 2 ^ 64, n / 2 ^ 128 % 2 ^ 64, n / 2 ^ 192 ]
+
+abbrev pub has_key : List (List ℕ) → List ℕ → Bool
+has_key [] _ = false
+has_key (it ∷ rest) key = same (limbs_of (of_big_endian it)) key || has_key rest key
+
+abbrev pub entry_slot : Entry → List ℕ → List ℕ → Bool
+entry_slot it address key = same it.address address && has_key it.keys key
+
+abbrev pub listed_slot : List Entry → List ℕ → List ℕ → Bool
+listed_slot [] _ _ = false
+listed_slot (it ∷ rest) address key = entry_slot it address key || listed_slot rest address key
+
+pub record Means (it : Authorization) (d : Delegation) : Type 0 where
+  pub chain : value it.chain_id ≡ d.chain
+  pub address : it.address ≡ d.address
+  pub nonce : it.nonce ≡ d.nonce
+  pub parity : it.y_parity ≡ d.parity
+  pub r : value it.r ≡ d.r
+  pub s : value it.s ≡ d.s
+
+-- EIP-7702: one authorization is passed over or takes effect, and what it gives back.
+abbrev pub Heard : Base → (chain : ℕ) → Delegation → (back : ℕ) → World → World → Type 0
+Heard base chain d back w v =
+    (it : Authorization) × Means it d
+      × (((back ≡ 0) × Refused base chain it (λ _. ⊤) w v)
+          ⊎ (authority : List ℕ) × Delegates base chain it authority back w v)
+
+-- All of them, in their order. One that is passed over does not stop the next.
+abbrev pub AllHeard : Base → (chain : ℕ) → List Delegation → (back : ℕ) → World → World → Type 0
+AllHeard base _ [] back w v = (back ≡ 0) × Same base w v
+AllHeard base chain (d ∷ rest) back w v =
+    (m : World) × (one : ℕ) × (more : ℕ) × Heard base chain d one w m × AllHeard base chain rest more m v
+      × (back ≡ one + more)

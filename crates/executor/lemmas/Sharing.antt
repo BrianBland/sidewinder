@@ -1,0 +1,119 @@
+from Rattle.evm.specs use Base, Face, Loaded, Rebalanced, Turned, World, account_place, face, minus, paid_out, plus, same
+from Rattle.evm.specs.Lemmas.Effects use balance_shown, loaded_place, loaded_same, turned_after, turned_rebalanced
+from Rattle.evm.specs.Lemmas.Filing use same_lists
+from Rattle.executor.specs use Gained, Shared, eq_bytes
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Some, ℕ, [], cond, eqb, false, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub gained : (base : Base) (address : List ℕ) (amount : ℕ) (u v w : World) (place : ℕ)
+    → Loaded base address u v place
+    → Rebalanced (λ before. plus before amount) place v w
+    → Gained base address amount u w
+gained base address amount u v w place loaded p =
+    let at = loaded_place base address u v place loaded in
+    let still = loaded_same base address u v place loaded in
+    record {
+      balance = p.balance;
+      right =
+        p.right
+          ∙ ap (λ n. plus n amount) (balance_shown base v address place at ∙ ap (λ f. value f.balance) (still.accounts address));
+      turned =
+        turned_after base address (paid_out p.balance) u v w still
+          (turned_rebalanced base (λ before. plus before amount) address place v w at p)
+    }
+
+pub shared_none : (base : Base) (w : World) → Shared base (λ _. 0) w w
+shared_none base w = record {
+    balances = λ _ _. omega;
+    others = λ _. refl;
+    cells = λ _ _. refl;
+    transients = λ _ _. refl;
+    logs = refl;
+    tx = refl;
+    stays = λ _ _ found. found
+  }
+
+abbrev pub with : (owed : List ℕ → ℕ) (address : List ℕ) (amount : ℕ) → List ℕ → ℕ
+with owed address amount other = owed other + cond (eq_bytes other address) amount 0
+
+eqb_turn : (a b : ℕ) → eqb a b ≡ eqb b a
+eqb_turn a b = grind
+
+same_turn : (a b : List ℕ) → same a b ≡ eq_bytes b a
+same_turn [] [] = refl
+same_turn [] (_ ∷ _) = refl
+same_turn (_ ∷ _) [] = refl
+same_turn (x ∷ a) (y ∷ b) = ap (λ h. h && same a b) (eqb_turn x y) ∙ ap (λ h. eqb y x && h) (same_turn a b)
+
+pub shared_next : (base : Base) (owed : List ℕ → ℕ) (address : List ℕ) (amount : ℕ) (u v w : World)
+    → Shared base owed u v
+    → Gained base address amount v w
+    → Shared base (with owed address amount) u w
+shared_next base owed address amount u v w p q = record {
+    balances = λ other small.
+      go other (same address other) refl
+        (subst (λ b. value (face base u other).balance + (owed other + cond b amount 0) < 2 ^ 256) (sym (same_turn address other)) small)
+        ∙ ap (λ b. value (face base u other).balance + (owed other + cond b amount 0)) (same_turn address other);
+    others = λ other. rest other (same address other) (q.turned.faces other);
+    cells = λ other key. q.turned.cells other key ∙ p.cells other key;
+    transients = λ other key. q.turned.transients other key ∙ p.transients other key;
+    logs = q.turned.logs ∙ p.logs;
+    tx = q.turned.tx ∙ p.tx;
+    stays = λ other place found. q.turned.stays other place (p.stays other place found)
+  }
+  where
+    whole : (n o a : ℕ) → n + (o + a) < 2 ^ 256 → plus (n + o) a ≡ n + (o + a)
+    whole n o a fits = omega only fits
+    none : (n o : ℕ) → n + o ≡ n + (o + 0)
+    none n o = omega
+    go : (other : List ℕ) (hit : Bool)
+        → same address other ≡ hit
+        → value (face base u other).balance + (owed other + cond (same address other) amount 0) < 2 ^ 256
+        → value (face base w other).balance ≡ value (face base u other).balance + (owed other + cond (same address other) amount 0)
+    go other true e small =
+        let fits : value (face base u other).balance + (owed other + amount) < 2 ^ 256 =
+          subst (λ b. value (face base u other).balance + (owed other + cond b amount 0) < 2 ^ 256) e small in
+        let one = p.balances other (omega only fits) in
+        let named : address ≡ other = same_lists address other e in
+        let now : value (face base w other).balance ≡ value q.balance =
+          ap (λ f. value f.balance) (q.turned.faces other)
+            ∙ ap (λ b. value (cond b (paid_out q.balance (face base v other)) (face base v other)).balance) e in
+        now ∙ q.right ∙ ap (λ a. plus (value (face base v a).balance) amount) named ∙ ap (λ n. plus n amount) one
+          ∙ whole (value (face base u other).balance) (owed other) amount fits
+          ∙ ap (λ b. value (face base u other).balance + (owed other + cond b amount 0)) (sym e)
+    go other false e small =
+        let fits : value (face base u other).balance + (owed other + 0) < 2 ^ 256 =
+          subst (λ b. value (face base u other).balance + (owed other + cond b amount 0) < 2 ^ 256) e small in
+        let one = p.balances other (omega only fits) in
+        ap (λ f. value f.balance) (q.turned.faces other)
+          ∙ ap (λ b. value (cond b (paid_out q.balance (face base v other)) (face base v other)).balance) e
+          ∙ one ∙ none (value (face base u other).balance) (owed other)
+          ∙ ap (λ b. value (face base u other).balance + (owed other + cond b amount 0)) (sym e)
+    rest : (other : List ℕ) (hit : Bool)
+        → face base w other ≡ cond hit (paid_out q.balance (face base v other)) (face base v other)
+        → face base w other
+          ≡ record (face base u other) { balance = (face base w other).balance; alive = (face base w other).alive }
+    rest other true e =
+        e ∙ ap (paid_out q.balance) (p.others other)
+          ∙ ap (λ f. record (face base u other) { balance = f.balance; alive = f.alive }) (sym e)
+    rest other false e =
+        e ∙ p.others other ∙ ap (λ f. record (face base u other) { balance = f.balance; alive = f.alive }) (sym e)
+
+pub shared_by : (base : Base) (one two : List ℕ → ℕ) (w v : World)
+    → ((address : List ℕ) → one address ≡ two address)
+    → Shared base one w v
+    → Shared base two w v
+shared_by base one two w v is p = record {
+    balances = λ address small.
+      p.balances address (subst (λ n. value (face base w address).balance + n < 2 ^ 256) (sym (is address)) small)
+        ∙ ap (λ n. value (face base w address).balance + n) (is address);
+    others = p.others;
+    cells = p.cells;
+    transients = p.transients;
+    logs = p.logs;
+    tx = p.tx;
+    stays = p.stays
+  }

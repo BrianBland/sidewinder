@@ -12,14 +12,14 @@ from RattleGenerated.Prelude use
 from native.List use get_elem?
 from std.Path use ap, subst, sym, ◌∙◌
 
-apart_places : (i j : ℕ) → (i ≡ j → ⊥) → eqb i j ≡ false
+pub apart_places : (i j : ℕ) → (i ≡ j → ⊥) → eqb i j ≡ false
 apart_places i j differ = go (eqb i j) refl
   where
     go : (hit : Bool) → eqb i j ≡ hit → hit ≡ false
     go true e = absurd (differ (grind only e))
     go false _ = refl
 
-set_here : (i : ℕ) (f : Account → Account) (b : U256) (w : World)
+pub set_here : (i : ℕ) (f : Account → Account) (b : U256) (w : World)
     → ((a : Account) → (f a).info.balance ≡ b)
     → i < length w.accounts
     → balance_at i (account_at i f w) ≡ value b
@@ -27,10 +27,10 @@ set_here i f b w is below =
     let there = has_some w.accounts i below in
     ap balance_in (at_adjust i f w.accounts there.0 there.1) ∙ ap value (is there.0)
 
-set_elsewhere : (i k : ℕ) (f : Account → Account) (w : World) → (i ≡ k → ⊥) → balance_at k (account_at i f w) ≡ balance_at k w
+pub set_elsewhere : (i k : ℕ) (f : Account → Account) (w : World) → (i ≡ k → ⊥) → balance_at k (account_at i f w) ≡ balance_at k w
 set_elsewhere i k f w differ = ap balance_in (adjust_miss i k f w.accounts (apart_places i k differ))
 
-same_here : (i k : ℕ) (f : Account → Account) (xs : List Account)
+pub same_here : (i k : ℕ) (f : Account → Account) (xs : List Account)
     → ((a : Account) → (f a).info.balance ≡ a.info.balance)
     → balance_in (get_elem? (adjust i f xs) k) ≡ balance_in (get_elem? xs k)
 same_here _ _ _ [] _ = refl

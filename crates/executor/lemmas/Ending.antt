@@ -1,0 +1,60 @@
+from Rattle.evm.specs use
+    Acts, Base, Loaded, Possible, Rebalanced, Same, Turned, World, account_at, account_place, act, closed, done, face, marks, or_else,
+    paid_out, plus, revert, run, set_nonce, touch
+from Rattle.evm.specs.Lemmas.Effects use
+    balance_shown, loaded_place, loaded_same, numbered_after, same_trans, turned_after, turned_rebalanced
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, no_trace
+from Rattle.executor.specs use OnlyMinted
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use Bool, List, Some, ℕ, [], length, ◌+◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+no_logs : (base : Base) (w v : World) → Same base w v → Same base (record w { logs = [] }) (record v { logs = [] })
+no_logs base w v p = record {
+    accounts = p.accounts;
+    storage = p.storage;
+    transients = p.transients;
+    logs = λ _. [];
+    undo = p.undo;
+    tx = p.tx;
+    places = p.places
+  }
+
+-- Whatever a deposit's code did, after it is taken back only the mint and the nonce are left.
+pub only_minted : (base : Base) (acts : Acts) (sender : List ℕ) (place mint nonce undo logs : ℕ)
+      (before ran back clean held paid numbered end : World)
+    → Fit before
+    → Possible base acts before
+    → ran ≡ run acts before
+    → undo ≡ length before.undo
+    → logs ≡ length before.logs
+    → back ≡ revert undo logs ran
+    → clean ≡ record back { logs = [] }
+    → Loaded base sender clean held place
+    → Rebalanced (λ b. plus b mint) place held paid
+    → numbered ≡ run (act (touch place) (act (set_nonce place nonce) done)) paid
+    → end ≡ closed (marks numbered.undo) numbered
+    → OnlyMinted base sender mint nonce before end
+only_minted base acts sender place mint nonce undo logs before ran back clean held paid numbered end fit possible did at_undo at_logs
+    undone cleaned loaded moved named ended =
+    let nothing : Same base before back =
+      subst (Same base before)
+        (sym (undone ∙ (λ i. revert (at_undo i) (at_logs i) (did i))))
+        (no_trace base acts before fit possible) in
+    let still : Same base (record before { logs = [] }) held =
+      same_trans base (record before { logs = [] }) clean held
+        (subst (Same base (record before { logs = [] })) (sym cleaned) (no_logs base before back nothing))
+        (loaded_same base sender clean held place loaded) in
+    let at = loaded_place base sender clean held place loaded in
+    record {
+      after = numbered;
+      balance = moved.balance;
+      right =
+        moved.right
+          ∙ ap (λ n. plus n mint) (balance_shown base held sender place at ∙ ap (λ f. value f.balance) (still.accounts sender));
+      turned =
+        turned_after base sender _ (record before { logs = [] }) held numbered still
+          (numbered_after base sender place nonce moved.balance held paid numbered at
+            (turned_rebalanced base (λ b. plus b mint) sender place held paid at moved) named);
+      ended = ended
+    }

@@ -1,0 +1,29 @@
+from Rattle.executor.specs use InOrder, Sealed, gas_of
+from Rattle.executor.types use receipt-ExecutedReceipt as Receipt, sealing-Unsealed as Unsealed
+from RattleGenerated.Prelude use List, ℕ, [], refl, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub in_order_next : (before : ℕ) (past : List Unsealed) (sealed : List Receipt) (it : Unsealed) (r : Receipt)
+    → InOrder before past sealed
+    → Sealed it (before + gas_of past + it.outcome.gas_used) r
+    → InOrder before (past ++ [ it ]) (sealed ++ [ r ])
+in_order_next before [] [] it r _ one = (subst (λ n. Sealed it n r) (none before it.outcome.gas_used) one, tt)
+  where
+    none : (n g : ℕ) → n + 0 + g ≡ n + g
+    none n g = omega
+in_order_next before (x ∷ past) (s ∷ sealed) it r p one =
+    (p.0,
+      in_order_next (before + x.outcome.gas_used) past sealed it r p.1
+        (subst (λ n. Sealed it n r) (across before x.outcome.gas_used (gas_of past) it.outcome.gas_used) one))
+  where
+    across : (a b c d : ℕ) → a + (b + c) + d ≡ a + b + c + d
+    across a b c d = omega
+in_order_next _ [] (_ ∷ _) _ _ p _ = absurd p
+in_order_next _ (_ ∷ _) [] _ _ p _ = absurd p
+
+pub gas_next : (past : List Unsealed) (it : Unsealed) → gas_of (past ++ [ it ]) ≡ gas_of past + it.outcome.gas_used
+gas_next [] it = omega
+gas_next (x ∷ past) it = ap (λ n. x.outcome.gas_used + n) (gas_next past it) ∙ across x.outcome.gas_used (gas_of past) it.outcome.gas_used
+  where
+    across : (a b c : ℕ) → a + (b + c) ≡ a + b + c
+    across a b c = omega

@@ -4,12 +4,45 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Analysis
 
 from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.evm.specs.Lemmas.Effects use
+    face_at, held_there, loaded_place, loaded_same, same_stays, same_trans, turned_after, turned_both, turned_warm
+from Rattle.evm.specs.Lemmas.Warming use fetched_place, fetched_same, warmed_both, warmed_none, warmed_slot
+from Rattle.evm.crate.needs use
+    auth-apply_authorization-returns-clause-applied-goal, auth-apply_authorization-returns-then-is_none-clause-invalid-goal,
+    auth-apply_authorization-returns-then-nonce-nonce-clause-invalid-goal, auth-authorization_digest-returns-goal,
+    types-text-impl-Bytecode-new-returns-goal,
+    auth-delegate-returns-clause-turned-goal
+from Rattle.evm.specs.Lemmas.Pointing use asked_code, asked_nonce, code_read, each_byte, message_built, points_to, turned_then
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.keyed.specs use same_bytes
+from Rattle.rlp.specs use header
+from Rattle.keccak.specs use keccak
+from Rattle.evm.crate.needs use
+    journal-impl-Journal-D-commit_delta-returns-goal,
+    journal-impl-Journal-D-commit_delta-returns-in-Some-goal,
+    journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal,
+    journal-impl-Journal-D-sload-returns-goal,
+    journal-impl-Journal-D-sstore-returns-goal,
+    journal-impl-Journal-D-warm_address-returns-clause-warmed-goal,
+    journal-impl-Journal-D-warm_slot-returns-clause-warmed-goal,
+    journal-merge-dry-loop-index-preserved-goal,
+    journal-merge-dry-returns-then-storage_wiped-goal,
+    journal-merge-impl-StateDiff-absorb-returns-clause-both-goal,
+    journal-merge-merge-loop-change-init-goal,
+    journal-merge-merge-loop-change-preserved-goal,
+    journal-merge-merge-loop-index-preserved-goal,
+    journal-merge-place_of-loop-places-init-goal,
+    journal-merge-place_of-loop-places-preserved-goal,
+    journal-merge-rewrite-loop-cursor-preserved-goal,
+    journal-merge-rewrite-returns-goal,
+    journal-merge-rewrite-returns-then-same_word-goal
 from Rattle.evm.crate.needs use
     journal-account-impl-Account-cut-invariant_of-self-goal, journal-account-impl-Account-cut-loop-at-preserved-goal,
     journal-account-impl-Account-cut-returns-then-len-count-goal,
     journal-account-impl-Account-file-invariant_of-self-goal,
     journal-account-impl-Account-file-returns-clause-held-goal,
     journal-account-impl-Account-file-returns-in-Some-clause-held-goal,
+    journal-account-impl-Account-find-returns-clause-held-goal,
     journal-account-impl-Account-find-returns-clause-only-goal,
     journal-account-impl-Account-settle-invariant_of-self-2-goal,
     journal-account-impl-Account-settle-loop-at-preserved-goal, journal-account-impl-Account-settle-returns-goal,
@@ -23,8 +56,9 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-close-loop-index-preserved-goal, journal-world-impl-World-close-settle-allowed-goal,
     journal-world-impl-World-close_marked-loop-index-preserved-goal,
     journal-world-impl-World-close_marked-settle-allowed-goal,
-    journal-world-impl-World-commit_mark-returns-clause-listed-goal, journal-world-impl-World-credit-returns-goal,
-    journal-world-impl-World-debit-returns-goal, journal-world-impl-World-find-returns-clause-only-goal,
+    journal-world-impl-World-commit_mark-returns-clause-listed-goal, journal-world-impl-World-credit-returns-clause-moved-goal,
+    journal-world-impl-World-debit-returns-clause-moved-goal, journal-world-impl-World-find-returns-clause-held-goal,
+    journal-world-impl-World-find-returns-clause-only-goal,
     journal-world-impl-World-floor-returns-then-lt-2-clause-holds-goal,
     journal-world-impl-World-floor-returns-then-lt-3-clause-holds-goal,
     journal-world-impl-World-leave-returns-clause-accounts_apart-goal,
@@ -63,6 +97,12 @@ from Rattle.evm.specs use
     find_by, fleeting_name, fresh_transient, from_option, gone, is_account, is_empty, is_fleeting, is_slot, is_some,
     key_tag, mark_of, marking, minus, or_else, place_by, plus, set_balance, settle_one, settled, slot_diff, slot_name,
     step, touch, u32, undone, unstamped, value
+from Rattle.evm.specs use
+    Applied, Delegates, Invalid, Same, open_code, text, Turned, Warmed, account_place, balance_in, delegation_message, designator, empty_code_hash, face, face_of, nobody,
+    pointed, pointing, set_nonce, with_mark, changed_names, created_now, held_word, merged, merged_all, merged_with, places_of, rewritten, run, same, selfdestruct, slot_place, warm
+from Rattle.evm.specs.Lemmas.Asking use added_held, added_none, ended, shown
+from Rattle.evm.specs.Lemmas.Merging use
+    apart_merged, both_of, dry_next, merged_here, merged_new, names_set, rewritten_end, rewritten_here, rewritten_past
 from Rattle.evm.specs.Lemmas.Bounds use
     past_held, past_slots, slot_after_marking, slot_after_touching, slot_after_warming
 from Rattle.evm.specs.Lemmas.Leaving use gather_done, gather_step
@@ -74,23 +114,24 @@ from Rattle.evm.specs.Lemmas.Composites use
 from Rattle.evm.specs.Lemmas.Filing use
     at_named, cooled_names, emptied_names, filed_cut, filed_grow, filed_none, found_by, is_account_only, is_account_yes,
     is_fleeting_only, is_fleeting_yes, is_slot_only, is_slot_yes, last_there, left_next, left_start, named_at,
-    named_take, none_by, place_there, refile_next, same_accounts, same_fleeting, same_slots, set_there, shorter,
+    named_push, named_take, none_by, place_there, refile_next, same_accounts, same_fleeting, same_slots, same_self, set_there, shorter,
     slot_filed, sought, sought_none, took_all, undone_kept, unstamped_names
 from Rattle.keyed.specs use Has, left, tags
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
 from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
 from Rattle.evm.specs.Lemmas.Reverting use popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
 from RattleGenerated.Prelude use
-    Bool, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
-    ◌≡◌, ◌≤◌
+    Bool, None, Option, Some, ℕ, ◌&&◌, ◌≢◌, [], cond, drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.evm.specs.Lemmas.Undoable use
     filed_more, marked_inside, popped_within, same_counts, undoable_account_warmed, undoable_balance, undoable_code,
     undoable_created, undoable_destroyed, undoable_load, undoable_more, undoable_nonce, undoable_none, undoable_set,
     undoable_slot_warmed, undoable_storage, undoable_touched, undoable_transient, undone_undoable
+from Rattle.u256.types use U256
 from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot
 from std.Option use some-injective
-from native.List use get_elem?, length-append, length-map, length-set, set
+from native.List use get_elem?, length-append, length-map, length-set, set, take_left, take_of_length-le
 from std.List use append-nil, map
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -548,6 +589,20 @@ journal-world-impl-World-find-returns-clause-only known place x there named =
       ∙ sought (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.fields_of-self.accounts place x
         (ap (λ all. get_elem? all place) (sym same) ∙ there) (is_account_yes known.args.address.now x named) known.invariant_of-self.filed.0.apart
 
+pub journal-account-impl-Account-find-returns-clause-held {𝓁} : journal-account-impl-Account-find-returns-clause-held-goal {𝓁}
+journal-account-impl-Account-find-returns-clause-held known place found =
+    let same : known.args.self.now.slots ≡ known.fields_of-self.slots = ap (λ w. w.slots) known.fields_of-self.is in
+    subst (λ all. Names slot_name known.args.key.field-0 all place) (sym same)
+      (place_there slot_name known.args.key.field-0 _ (is_slot_yes known.args.key.field-0) (is_slot_only known.args.key.field-0) known.fields_of-self.slots place
+        (sym (known.seek.ensures.value ∙ ap (place_by (is_slot known.args.key.field-0)) known.as_slice.ensures.value) ∙ found))
+
+pub journal-world-impl-World-find-returns-clause-held {𝓁} : journal-world-impl-World-find-returns-clause-held-goal {𝓁}
+journal-world-impl-World-find-returns-clause-held known place found =
+    let same : known.args.self.now.accounts ≡ known.fields_of-self.accounts = ap (λ w. w.accounts) known.fields_of-self.is in
+    subst (λ all. Names (λ a. a.address) known.args.address.now all place) (sym same)
+      (place_there (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.fields_of-self.accounts place
+        (sym (known.seek_account.ensures.value ∙ ap (place_by (is_account known.args.address.now)) known.as_slice.ensures.value) ∙ found))
+
 pub journal-account-impl-Account-file-returns-in-Some-clause-held {𝓁} : journal-account-impl-Account-file-returns-in-Some-clause-held-goal {𝓁}
 journal-account-impl-Account-file-returns-in-Some-clause-held known =
     subst (λ w. Names slot_name known.args.slot.key.field-0 w.slots known.in-Some.field-0) (sym (known.end-self ∙ known.fields_of-self.is))
@@ -765,8 +820,8 @@ journal-world-impl-World-close_marked-loop-index-preserved known =
       ap (λ w. length w.accounts) known.settle.ensures.step
         ∙ adjust_length known.element-marked.value settled known.loop-index.self.accounts ∙ known.loop-index.invariant.1)
 
-pub journal-world-impl-World-debit-returns {𝓁} : journal-world-impl-World-debit-returns-goal {𝓁}
-journal-world-impl-World-debit-returns known =
+pub journal-world-impl-World-debit-returns-clause-moved {𝓁} : journal-world-impl-World-debit-returns-clause-moved-goal {𝓁}
+journal-world-impl-World-debit-returns-clause-moved known =
     let here : value known.element-value.value.info.balance ≡ balance_at known.args.account known.args.self.old =
       kept_balance known.args.account known.args.self.old known.borrow-touch.new known.element-value.value known.touch.ensures.step
         (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
@@ -776,8 +831,8 @@ journal-world-impl-World-debit-returns known =
       step = known.set_balance.ensures.step ∙ ap (step (set_balance known.args.account (known.sub-left.result))) known.touch.ensures.step
     }
 
-pub journal-world-impl-World-credit-returns {𝓁} : journal-world-impl-World-credit-returns-goal {𝓁}
-journal-world-impl-World-credit-returns known =
+pub journal-world-impl-World-credit-returns-clause-moved {𝓁} : journal-world-impl-World-credit-returns-clause-moved-goal {𝓁}
+journal-world-impl-World-credit-returns-clause-moved known =
     let here : value known.element-value.value.info.balance ≡ balance_at known.args.account known.args.self.old =
       kept_balance known.args.account known.args.self.old known.borrow-touch.new known.element-value.value known.touch.ensures.step
         (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
@@ -878,3 +933,441 @@ journal-world-impl-World-bring-returns-clause-step known =
                 ∙ ap (λ hit. cond hit known.args.self.old (marking known.args.account known.args.self.old))
                     (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
           ])
+
+pub journal-impl-Journal-D-sload-returns {𝓁} : journal-impl-Journal-D-sload-returns-goal {𝓁}
+journal-impl-Journal-D-sload-returns generics known it from =
+    let got = known.slot_position-slot.ensures.fetched it from in
+    let s = shown it.now known.args.account known.args.key _ _ _ got.0 in
+    let seen = known.sload_at.ensures.seen s.slot s.there in
+    ((ap (λ r. r.0) seen ∙ s.present, grind only (ap (λ r. r.1) seen, s.accessed, s.tx)),
+      grind only (known.sload_at.ensures.db, got.1))
+
+pub journal-impl-Journal-D-sstore-returns {𝓁} : journal-impl-Journal-D-sstore-returns-goal {𝓁}
+journal-impl-Journal-D-sstore-returns generics known it from =
+    let got = known.slot_position-slot.ensures.fetched it from in
+    let s = shown it.now known.args.account known.args.key _ _ _ got.0 in
+    let seen = known.sstore_at.ensures.seen s.slot s.there in
+    ((seen.0 ∙ s.present, grind only (seen.1, s.accessed, s.tx), grind only (seen.2, s.accessed, s.tx, s.present, s.original)),
+      grind only (known.sstore_at.ensures.db, got.1))
+
+pub journal-impl-Journal-D-commit_delta-returns-in-Some {𝓁} : journal-impl-Journal-D-commit_delta-returns-in-Some-goal {𝓁}
+journal-impl-Journal-D-commit_delta-returns-in-Some generics known it from =
+    let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
+    (added_held it.now known.args.account known.in-Some.field-0 known.args.key known.args.delta known.whole-next.result
+        known.args.self.old.world known.args.self.new.world known.account.result.now known.element-value.value
+        known.account.ensures.value
+        (ap (λ k. slot_place known.args.account k.field-0 known.args.self.old.world) (sym key) ∙ sym known.held_slot.ensures.place ∙ known.in-Some.is)
+        (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-value.is))
+        (ap value known.whole-next.ensures.value ∙ known.add.ensures.value)
+        (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step),
+      ap (λ j. generics.D-Database.state j.db) known.end-self ∙ from)
+
+pub journal-impl-Journal-D-commit_delta-returns {𝓁} : journal-impl-Journal-D-commit_delta-returns-goal {𝓁}
+journal-impl-Journal-D-commit_delta-returns generics known it from =
+    let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
+    let read : (known.if-storage_cleared.db_value ≡ held_word it.now known.account-2.result.now known.args.key.field-0) × (generics.D-Database.state known.if-storage_cleared.self-db ≡ Some it) =
+      elim known.if-storage_cleared.branch [
+        inl way ↦ (grind only (way.db_value-is, way.if-storage_cleared.is, known.fields_of-value.is), grind only (way.self-db-is, from))
+        | inr way ↦
+          let got = way.storage-db_value.ensures.value it from in
+          (grind only (way.db_value-is, got.0, way.if-storage_cleared.is, known.fields_of-value.is, way.fields_of-value-2.is, way.account-address.ensures.value, known.account-2.ensures.value, key),
+            grind only (way.self-db-is, got.1))
+      ] in
+    (added_none it.now known.args.account known.args.key known.args.delta known.whole-next-2.result known.if-storage_cleared.db_value
+        known.args.self.old.world known.args.self.new.world known.account-2.result.now
+        known.account-2.ensures.value
+        (ap (λ k. slot_place known.args.account k.field-0 known.args.self.old.world) (sym key) ∙ sym known.held_slot.ensures.place ∙ known.in-None.is)
+        read.0
+        (ap value known.whole-next-2.ensures.value ∙ known.add-2.ensures.value)
+        (grind only (known.end-self, known.bring.ensures.step, key)),
+      ap (λ j. generics.D-Database.state j.db) known.end-self ∙ read.1)
+
+pub journal-impl-Journal-D-selfdestruct-returns-clause-gone {𝓁} : journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal {𝓁}
+journal-impl-Journal-D-selfdestruct-returns-clause-gone generics known =
+    let same_world = known.balance-balance.ensures.world in
+    let heir : get_elem? known.args.self.old.world.accounts known.args.beneficiary ≡ Some known.account.result.now =
+      ap (λ w. get_elem? w.accounts known.args.beneficiary) (sym same_world) ∙ known.account.ensures.value in
+    let own = has_some known.args.self.old.world.accounts known.args.account known.balance-balance.ensures.there in
+    ended known.args.account known.args.beneficiary (known.args.always || created_now known.args.account known.args.self.old.world)
+      known.whole-gained.result known.args.self.old.world known.args.self.new.world
+      known.balance-balance.ensures.there
+      (at_bound _ _ heir)
+      (ap value known.whole-gained.ensures.value ∙ known.add.ensures.value
+        ∙ ap (λ n. plus n (value known.balance-balance.result)) (ap (λ a. value a.info.balance) (sym known.fields_of-value.is) ∙ sym (ap balance_in heir))
+        ∙ ap (plus (balance_at known.args.beneficiary known.args.self.old.world))
+            (ap value (known.balance-balance.ensures.seen own.0 own.1) ∙ sym (ap balance_in own.1)))
+      (ap (λ j. j.world) known.end-self ∙ known.selfdestruct.ensures.value
+        ∙ ap (λ w. run (selfdestruct known.args.account known.args.beneficiary known.whole-gained.result (known.args.always || created_now known.args.account w)) w) same_world)
+
+pub journal-merge-dry-returns-then-storage_wiped {𝓁} : journal-merge-dry-returns-then-storage_wiped-goal {𝓁}
+journal-merge-dry-returns-then-storage_wiped known =
+    grind only (known.loop-index.invariant, dry_next known.loop-index.index known.args.accounts.now known.element-accounts.value known.element-accounts.is, known.if-storage_wiped.is)
+
+pub journal-merge-dry-loop-index-preserved {𝓁} : journal-merge-dry-loop-index-preserved-goal {𝓁}
+journal-merge-dry-loop-index-preserved known =
+    grind only (known.loop-index.invariant, dry_next known.loop-index.index known.args.accounts.now known.element-accounts.value known.element-accounts.is, known.if-storage_wiped.is, known.index.is)
+
+pub journal-merge-rewrite-returns-then-same_word {𝓁} : journal-merge-rewrite-returns-then-same_word-goal {𝓁}
+journal-merge-rewrite-returns-then-same_word known =
+    let word : U256 × U256 = (known.args.slot, known.args.value) in
+    grind only (known.loop-cursor.invariant,
+      rewritten_here word known.loop-cursor.cursor known.args.storage.old known.element-value.value
+        (grind only (known.element-value.is, known.deref.ensures.value)) (sym known.same_word.ensures.value ∙ known.if-same_word.is),
+      known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.element-value.is, known.element-value-2.is, known.deref.ensures.value)
+
+pub journal-merge-rewrite-loop-cursor-preserved {𝓁} : journal-merge-rewrite-loop-cursor-preserved-goal {𝓁}
+journal-merge-rewrite-loop-cursor-preserved known =
+    let word : U256 × U256 = (known.args.slot, known.args.value) in
+    (refl,
+      rewritten_past word known.loop-cursor.cursor known.cursor.result known.args.storage.old known.element-value.value known.cursor.is
+            (grind only (known.element-value.is, known.deref.ensures.value)) (sym known.same_word.ensures.value ∙ known.if-same_word.is)
+        ∙ known.loop-cursor.invariant.1)
+
+pub journal-merge-rewrite-returns {𝓁} : journal-merge-rewrite-returns-goal {𝓁}
+journal-merge-rewrite-returns known =
+    known.push.ensures.value
+      ∙ sym (rewritten_end (known.args.slot, known.args.value) known.loop-cursor.cursor known.args.storage.old
+          (grind only (known.loop-cursor-test.is, known.len.ensures.value)))
+      ∙ known.loop-cursor.invariant.1
+
+pub journal-merge-place_of-loop-places-init {𝓁} : journal-merge-place_of-loop-places-init-goal {𝓁}
+journal-merge-place_of-loop-places-init known place found =
+    known.first-at.ensures.complete place
+      (ap (λ all. get_elem? all place) known.requires.0
+        ∙ named_at (address_tag known.args.places.now.keys) place (changed_names known.args.accounts.now) known.args.address.now found
+        ∙ ap (λ it. Some it) (sym known.requires.1))
+
+pub journal-merge-place_of-loop-places-preserved {𝓁} : journal-merge-place_of-loop-places-preserved-goal {𝓁}
+journal-merge-place_of-loop-places-preserved known =
+    left_next (changed_names known.args.accounts.now) known.args.address.now known.in-Some.field-0 _ _ known.loop-places.invariant
+      (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is)
+      (λ there.
+        let x = at_named (λ d. d.address) known.in-Some.field-0 known.args.accounts.now known.args.address.now there in
+        let hit : same x.0.address known.args.address.now ≡ true = ap (λ it. same it known.args.address.now) x.2 ∙ same_self known.args.address.now in
+        elim known.not-then-place-len.branch [
+          inl way ↦ grind only (way.if-place-len.is, known.len.ensures.value, at_bound known.args.accounts.now known.in-Some.field-0 x.1)
+          | inr way ↦ grind only (way, x.1, hit)
+        ])
+
+pub journal-merge-merge-loop-index-preserved {𝓁} : journal-merge-merge-loop-index-preserved-goal {𝓁}
+journal-merge-merge-loop-index-preserved known =
+    let there : get_elem? known.args.accounts.old known.loop-index.index ≡ Some known.element-value.value =
+      grind only (known.element-value.is, known.deref.ensures.value) in
+    (refl,
+      grind only (known.index.is, at_bound known.args.accounts.old known.loop-index.index there),
+      refile_next address_tag (changed_names known.args.accounts.old) known.loop-index.index known.index.result known.element-value.value.address
+        known.loop-index.places known.borrow-push.new known.loop-index.invariant.2
+        (named_at (λ d. d.address) known.loop-index.index known.args.accounts.old known.element-value.value there)
+        (known.push.ensures.tags ∙ ap (λ t. places_of known.loop-index.places ++ [ t ]) (known.tag_of_address.ensures.value ∙ ap (λ k. address_tag k known.element-value.value.address) known.keys.ensures.value))
+        known.push.ensures.keys known.index.is)
+
+pub journal-merge-merge-loop-change-init {𝓁} : journal-merge-merge-loop-change-init-goal {𝓁}
+journal-merge-merge-loop-change-init known =
+    (known.loop-index.invariant.2
+        ∙ ap (map (address_tag known.loop-index.places.keys))
+            (took_all known.loop-index.index (changed_names known.args.accounts.old)
+              (grind only (known.loop-index-test.is, known.len.ensures.value, length-map))),
+      λ apart. (apart, 
+        (let same_items : known.into_iter.result ≡ known.args.changes = grind only known.into_iter.ensures.value in
+          ap (λ ds. merged_all ds known.args.accounts.old) same_items)))
+
+pub journal-merge-merge-loop-change-preserved {𝓁} : journal-merge-merge-loop-change-preserved-goal {𝓁}
+journal-merge-merge-loop-change-preserved known =
+    let d = known.in-Some.field-0 in
+    let old = known.loop-change.accounts in
+    let gives : known.loop-change.change-iterator ≡ d ∷ known.borrow-next.new = grind only (known.next.ensures.value, known.in-Some.is) in
+    let seen : known.as_slice.result.now ≡ old = known.as_slice.ensures.value in
+    elim known.match-place_of.branch [
+      inl way ↦
+        let p = way.in-Some-place_of.field-0 in
+        let x = way.element-value.value in
+        let there : get_elem? old p ≡ Some x = grind only (way.element-value.is, way.deref_mut.ensures.before) in
+        let named : x.address ≡ d.address =
+          let y = known.place_of.ensures.found p way.in-Some-place_of.is in
+          ap (λ a. a.address) (some-injective _ _ (sym there ∙ ap (λ all. get_elem? all p) (sym seen) ∙ y.1)) ∙ y.2 in
+        let now : known.match-place_of.accounts ≡ set old p (merged_with d x) =
+          grind only (way.accounts-is, way.deref_mut.ensures.before, way.deref_mut.ensures.after, way.end-value, way.end-existing, way.rewrite_all.ensures.value) in
+        (grind only (way.places-is, known.loop-change.invariant.0, now, names_set p old x (merged_with d x) there refl),
+          λ apart0.
+            let before = known.loop-change.invariant.1 apart0 in
+            let step : known.match-place_of.accounts ≡ merged d old = now ∙ merged_here d p old x before.0 there named in
+            (subst (λ all. Apart (changed_names all)) (sym step) (apart_merged d old before.0),
+              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1))
+      | inr way ↦
+        let none : (i : ℕ) → get_elem? (changed_names old) i ≢ Some d.address =
+          subst (λ all. (i : ℕ) → get_elem? (changed_names all) i ≢ Some d.address) seen (known.place_of.ensures.missing way.in-None.is) in
+        let step : known.match-place_of.accounts ≡ merged d old = way.accounts-is ∙ way.push-in-None-2.ensures.value ∙ sym (merged_new d old none) in
+        let tag : known.tag_of_address-tag.result ≡ address_tag known.loop-change.places.keys d.address =
+          known.tag_of_address-tag.ensures.value ∙ ap (λ k. address_tag k d.address) known.keys-2.ensures.value in
+        (ap places_of way.places-is ∙ way.push-in-None.ensures.tags
+            ∙ ap (λ t. places_of known.loop-change.places ++ [ t ]) tag
+            ∙ ap (λ all. all ++ [ address_tag known.loop-change.places.keys d.address ]) known.loop-change.invariant.0
+            ∙ sym (named_push (address_tag known.loop-change.places.keys) (changed_names old) d.address)
+            ∙ ap (map (address_tag known.loop-change.places.keys)) (sym (named_push (λ a. a.address) old d) ∙ ap changed_names (sym (way.accounts-is ∙ way.push-in-None-2.ensures.value)))
+            ∙ ap (λ k. map (address_tag k) (changed_names known.match-place_of.accounts)) (sym (ap (λ q. q.keys) way.places-is ∙ way.push-in-None.ensures.keys)),
+          λ apart0.
+            let before = known.loop-change.invariant.1 apart0 in
+            (subst (λ all. Apart (changed_names all)) (sym step) (apart_merged d old before.0),
+              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1))
+    ]
+
+pub journal-merge-impl-StateDiff-absorb-returns-clause-both {𝓁} : journal-merge-impl-StateDiff-absorb-returns-clause-both-goal {𝓁}
+journal-merge-impl-StateDiff-absorb-returns-clause-both known _ first second =
+    both_of known.args.self.old known.args.delta known.args.self.new
+      (sym known.simple.ensures.value ∙ known.if-not-simple.is)
+      (sym known.simple-else-not-simple.ensures.value ∙ known.if-not-simple-else-not-simple.is)
+      first second
+      (ap (λ d. d.accounts) known.end-self ∙ known.merge.ensures.merged first.accounts)
+      (ap (λ d. d.destroyed) known.end-self)
+      (grind only (known.end-self, known.append.ensures.elements))
+
+pub journal-impl-Journal-D-warm_address-returns-clause-warmed {𝓁} :
+    journal-impl-Journal-D-warm_address-returns-clause-warmed-goal {𝓁}
+journal-impl-Journal-D-warm_address-returns-clause-warmed generics known it from =
+    let address = known.args.address.now in
+    let u = known.args.self.old.world in
+    let v = known.borrow-load_account.new.world in
+    let place = known.load_account-account.result in
+    let got = known.load_account-account.ensures.loaded it from in
+    let at = loaded_place it.now address u v place got.0 in
+    let hot = subst (Turned it.now address warm v) (sym known.warm_account.ensures.step) (turned_warm it.now v address place at) in
+    (turned_after it.now address warm u v known.args.self.new.world (loaded_same it.now address u v place got.0) hot,
+      hot.stays address place at,
+      ap generics.D-Database.state known.warm_account.ensures.db ∙ got.1)
+
+pub journal-impl-Journal-D-warm_slot-returns-clause-warmed {𝓁} :
+    journal-impl-Journal-D-warm_slot-returns-clause-warmed-goal {𝓁}
+journal-impl-Journal-D-warm_slot-returns-clause-warmed generics known it from =
+    let address = known.args.address.now in
+    let key = known.args.key in
+    let u = known.args.self.old.world in
+    let v = known.borrow-load_account.new.world in
+    let w = known.borrow-slot_position.new.world in
+    let place = known.load_account-account.result in
+    let slot = known.slot_position-slot.result in
+    let got = known.load_account-account.ensures.loaded it from in
+    let found = known.slot_position-slot.ensures.fetched it got.1 in
+    let still = fetched_same it.now place key v w slot found.0 in
+    let at = same_stays it.now v w still address place (loaded_place it.now address u v place got.0) in
+    (warmed_both it.now (λ _. false) (λ _. false) (λ _ _. false) (λ other name. same address other && same key.field-0 name)
+        u w known.args.self.new.world
+        (warmed_none it.now u w (same_trans it.now u v w (loaded_same it.now address u v place got.0) still))
+        (subst (Warmed it.now (λ _. false) (λ other name. same address other && same key.field-0 name) w)
+          (sym known.warm_slot_at.ensures.step)
+          (warmed_slot it.now w address key.field-0 place slot at (fetched_place it.now place key v w slot found.0))),
+      ap generics.D-Database.state known.warm_slot_at.ensures.db ∙ found.1)
+
+pub types-text-impl-Bytecode-new-returns {𝓁} : types-text-impl-Bytecode-new-returns-goal {𝓁}
+types-text-impl-Bytecode-new-returns known =
+    let code = known.args.code.now in
+    let count = known.len-len.result in
+    let counted : count ≡ length code = known.len-len.ensures.value in
+    let copied : known.borrow-extend_from_slice.new ≡ code =
+      equal_appends known.extend_from_slice.ensures.value
+        ∙ ap (λ start. start ++ code) known.with_capacity-padded.ensures.value in
+    let grown = known.resize.ensures.value in
+    let made = known.new-11.ensures.value in
+    let whole : take (count + 33) known.borrow-extend_from_slice.new ≡ code =
+      ap (take (count + 33)) copied ∙ take_of_length-le code (grind only counted) in
+    let padded : known.new-11.result.padded ≡ code ++ grown.0 =
+      ap (λ image. image.padded) made ∙ grown.2 ∙ ap (λ start. start ++ grown.0) whole in
+    let long : known.new-11.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
+    (ap (λ n. take n known.new-11.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0, long)
+
+pub auth-authorization_digest-returns {𝓁} : auth-authorization_digest-returns-goal {𝓁}
+auth-authorization_digest-returns known =
+    known.keccak256.ensures.value
+      ∙ ap keccak
+          (known.as_slice-2.ensures.value
+            ∙ message_built (value known.args.chain_id) known.args.nonce known.to_be_bytes.result known.args.address.now
+                known.borrow-encode_be_trimmed.new known.borrow-encode_bytes.new known.borrow-encode_u64.new known.borrow-push.new
+                known.borrow-encode_list_header.new known.borrow-extend_from_slice.new
+                (each_byte known.to_be_bytes.result known.to_be_bytes.range-items)
+                known.to_be_bytes.ensures.value
+                (grind only (known.encode_be_trimmed.ensures.value, known.with_capacity-payload.ensures.value))
+                known.encode_bytes.ensures.value
+                known.encode_u64.ensures.value
+                (grind only (known.push.ensures.value, known.with_capacity-message.ensures.value))
+                (known.encode_list_header.ensures.value
+                  ∙ ap (λ n. known.borrow-push.new ++ header 192 n) known.len-2.ensures.value)
+                (equal_appends known.extend_from_slice.ensures.value
+                  ∙ ap (λ l. known.borrow-encode_list_header.new ++ l) known.as_slice.ensures.value))
+
+pub auth-delegate-returns-clause-turned {𝓁} : auth-delegate-returns-clause-turned-goal {𝓁}
+auth-delegate-returns-clause-turned generics known base authority at =
+    let to = known.args.to.now in
+    let place = known.args.account in
+    let u = known.args.journal.old.world in
+    let w = known.args.journal.new.world in
+    elim known.if-same_address.branch [
+      inl way ↦
+        let yes : same_bytes to nobody ≡ true = sym known.same_address.ensures.value ∙ way.if-same_address.is in
+        let empty = known.args.journal.old.empty_code in
+        record {
+          code = empty;
+          no_code = λ _. refl;
+          designates = λ no. absurd (grind only (yes, no));
+          turned =
+            subst (λ hash. Turned base authority (λ f. record f { code_hash = hash; code = empty; nonce = known.args.nonce; alive = true }) u w)
+              (sym (ap (λ b. cond b empty_code_hash (keccak (designator to))) yes))
+              (points_to base authority place known.args.nonce empty_code_hash empty u way.borrow-clear_code.new.world w at
+                way.clear_code.ensures.step
+                (subst (λ j. w ≡ run (with_mark place (set_nonce place known.args.nonce)) j.world) way.journal-is known.set_nonce.ensures.step))
+        }
+      | inr way ↦
+        let no : same_bytes to nobody ≡ false = sym known.same_address.ensures.value ∙ way.if-same_address.is in
+        let code = way.new-else-same_address.result in
+        let hash = way.keccak256.result in
+        let named : hash ≡ pointing to =
+          way.keccak256.ensures.value ∙ ap keccak (way.as_slice.ensures.value ∙ way.designator-code.ensures.value)
+            ∙ sym (ap (λ b. cond b empty_code_hash (keccak (designator to))) no) in
+        record {
+          code = code;
+          no_code = λ yes. absurd (grind only (yes, no));
+          designates = λ _.
+            ap text way.new-else-same_address.ensures.value ∙ way.new.ensures.value.0 ∙ way.as_slice-else-same_address.ensures.value ∙ way.designator-code.ensures.value;
+          turned =
+            subst (λ h. Turned base authority (λ f. record f { code_hash = h; code = code; nonce = known.args.nonce; alive = true }) u w)
+              named
+              (points_to base authority place known.args.nonce hash code u way.borrow-set_code.new.world w at
+                way.set_code.ensures.step
+                (subst (λ j. w ≡ run (with_mark place (set_nonce place known.args.nonce)) j.world) way.journal-is known.set_nonce.ensures.step))
+        }
+    ]
+
+pub auth-apply_authorization-returns-then-is_none-clause-invalid {𝓁} :
+    auth-apply_authorization-returns-then-is_none-clause-invalid-goal {𝓁}
+auth-apply_authorization-returns-then-is_none-clause-invalid generics known it from plain _ =
+    let u = known.args.journal.old.world in
+    let v = known.borrow-warm_address.new.world in
+    let given = known.args.authorization.now in
+    let who = known.in-Some.field-0 in
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let read =
+      code_read it.now known.in-Some.field-0 v known.borrow-code.new.world known.warm_address-account.result.0
+        known.borrow-warm_address.new.empty_code known.code-code.result hot.1 (plain ∙ sym known.warm_address-account.ensures.empty)
+        known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step in
+    let code_is : known.code-code.result ≡ (face it.now u who).code =
+      asked_code it.now who u v known.warm_address-account.result.0 known.borrow-warm_address.new.empty_code known.code-code.result
+        hot.0 hot.1 (plain ∙ sym known.warm_address-account.ensures.empty)
+        known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) in
+    let taken : open_code known.code-code.result ≡ false =
+      grind only (known.deref-code.ensures.value, known.is_empty.ensures.value, known.if-not-is_empty.is,
+        known.deref-code-then-not-is_empty.ensures.value, known.delegation_target.ensures.value, known.is_none.ensures.value,
+        known.if-is_none.is) in
+    inr (who,
+      turned_then it.now who warm u v known.args.journal.new.world hot.0
+        (subst (Same it.now v) (ap (λ j. j.world) (sym known.end-journal)) read),
+      grind only (known.well_formed.ensures.value, known.if-not-well_formed.is),
+      subst (λ digest. generics.R-RecoverAuthority.answers known.args.recoverer.now digest given.y_parity given.r given.s (Some who))
+          known.authorization_digest-digest.ensures.value
+          (subst (λ r. generics.R-RecoverAuthority.answers known.args.recoverer.now known.authorization_digest-digest.result
+              given.y_parity given.r given.s r) known.in-Some.is known.recover.ensures.value),
+      inr (ap open_code (sym code_is) ∙ taken))
+
+pub auth-apply_authorization-returns-then-nonce-nonce-clause-invalid {𝓁} :
+    auth-apply_authorization-returns-then-nonce-nonce-clause-invalid-goal {𝓁}
+auth-apply_authorization-returns-then-nonce-nonce-clause-invalid generics known it from plain _ =
+    let u = known.args.journal.old.world in
+    let v = known.borrow-warm_address.new.world in
+    let given = known.args.authorization.now in
+    let who = known.in-Some.field-0 in
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let read =
+      code_read it.now known.in-Some.field-0 v known.borrow-code.new.world known.warm_address-account.result.0
+        known.borrow-warm_address.new.empty_code known.code-code.result hot.1 (plain ∙ sym known.warm_address-account.ensures.empty)
+        known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step in
+    let nonce_is : known.nonce.result ≡ (face it.now u who).nonce =
+      let w = known.borrow-code.new.world in
+      asked_nonce it.now who u w known.warm_address-account.result.0 known.nonce.result (turned_then it.now who warm u v w hot.0 read)
+        (same_stays it.now v w read who known.warm_address-account.result.0 hot.1) known.nonce.ensures.seen in
+    inr (who,
+      turned_then it.now who warm u v known.args.journal.new.world hot.0
+        (subst (Same it.now v) (sym known.nonce.ensures.world ∙ ap (λ j. j.world) (sym known.end-journal)) read),
+      grind only (known.well_formed.ensures.value, known.if-not-well_formed.is),
+      subst (λ digest. generics.R-RecoverAuthority.answers known.args.recoverer.now digest given.y_parity given.r given.s (Some who))
+          known.authorization_digest-digest.ensures.value
+          (subst (λ r. generics.R-RecoverAuthority.answers known.args.recoverer.now known.authorization_digest-digest.result
+              given.y_parity given.r given.s r) known.in-Some.is known.recover.ensures.value),
+      inl (λ same_nonce. absurd (grind only (known.if-nonce-nonce.is, nonce_is, same_nonce))))
+
+pub auth-apply_authorization-returns-clause-applied {𝓁} : auth-apply_authorization-returns-clause-applied-goal {𝓁}
+auth-apply_authorization-returns-clause-applied generics known it authority refund from plain is =
+    let who = known.in-Some.field-0 in
+    let given = known.args.authorization.now in
+    let place = known.warm_address-account.result.0 in
+    let u = known.args.journal.old.world in
+    let v = known.borrow-warm_address.new.world in
+    let w = known.borrow-code.new.world in
+    let x = known.borrow-exists_in_state.new.world in
+    let z = known.args.journal.new.world in
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let read =
+      code_read it.now who v w place
+        known.borrow-warm_address.new.empty_code known.code-code.result hot.1 (plain ∙ sym known.warm_address-account.ensures.empty)
+        known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step in
+    let code_is : known.code-code.result ≡ (face it.now u who).code =
+      asked_code it.now who u v place known.borrow-warm_address.new.empty_code known.code-code.result
+        hot.0 hot.1 (plain ∙ sym known.warm_address-account.ensures.empty)
+        known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) in
+    let same_w : x ≡ w = known.exists_in_state.ensures.world ∙ known.nonce.ensures.world in
+    let warmed_w : Turned it.now who warm u w = turned_then it.now who warm u v w hot.0 read in
+    let at_w : account_place who w ≡ Some place = same_stays it.now v w read who place hot.1 in
+    let a = held_there w who place at_w in
+    let shown : face_of it.now w.tx a.0 ≡ warm (face it.now u who) =
+      sym (face_at it.now w who place a.0 at_w a.1) ∙ warmed_w.faces who
+        ∙ ap (λ b. cond b (warm (face it.now u who)) (face it.now u who)) (same_self who) in
+    let to = known.delegate.ensures.turned it.now who (ap (account_place who) same_w ∙ at_w) in
+    let turned_z : Turned it.now who (λ f. pointed to.code given.address (given.nonce + 1) (warm f)) u z =
+      turned_both it.now who warm (pointed to.code given.address (given.nonce + 1)) u w z warmed_w
+        (subst (λ from_world. Turned it.now who (pointed to.code given.address (given.nonce + 1)) from_world z) same_w to.turned) in
+    let there_x : get_elem? known.borrow-nonce.new.world.accounts place ≡ Some a.0 =
+      ap (λ world. get_elem? world.accounts place) known.nonce.ensures.world ∙ a.1 in
+    let empty_x : known.borrow-exists_in_state.new.empty_code ≡ known.args.journal.old.empty_code =
+      known.exists_in_state.ensures.empty ∙ known.nonce.ensures.empty ∙ known.code-code.ensures.empty
+        ∙ known.warm_address-account.ensures.empty in
+    let same_authority : who ≡ authority = ap (λ r. elim r [ Applied a _ ↦ a | Invalid ↦ who ]) is in
+    let same_refund : known.if-exists_in_state.refund ≡ refund =
+      ap (λ r. elim r [ Applied _ n ↦ n | Invalid ↦ known.if-exists_in_state.refund ]) is in
+    subst
+      (λ r. Delegates it.now known.args.chain_id given authority r u z
+        × generics.R-RecoverAuthority.answers known.args.recoverer.now
+            (keccak (delegation_message (value given.chain_id) given.address given.nonce)) given.y_parity given.r given.s (Some authority))
+      same_refund
+      (subst
+        (λ who. Delegates it.now known.args.chain_id given who known.if-exists_in_state.refund u z
+          × generics.R-RecoverAuthority.answers known.args.recoverer.now
+              (keccak (delegation_message (value given.chain_id) given.address given.nonce)) given.y_parity given.r given.s (Some who))
+        same_authority
+        (record {
+            formed = grind only (known.well_formed.ensures.value, known.if-not-well_formed.is);
+            nonce =
+              ap (λ f. f.nonce) (sym shown) ∙ sym (known.nonce.ensures.seen a.0 a.1) ∙ grind only known.if-nonce-nonce.is;
+            free = ap open_code (sym code_is) ∙ elim known.not-then-not-is_empty.branch [
+                inl way ↦ grind only (known.deref-code.ensures.value, known.is_empty.ensures.value, way.if-not-is_empty.is)
+                | inr way ↦
+                  grind only (way.deref-code-then-not-is_empty.ensures.value, way.delegation_target.ensures.value, way.is_none.ensures.value,
+                    way.if-is_none.is)
+              ];
+            given_back =
+              given_back known.exists_in_state.result (face it.now u who).alive known.if-exists_in_state.refund
+                (known.exists_in_state.ensures.seen a.0 there_x ∙ ap (λ f. f.alive) shown)
+                (elim known.if-exists_in_state.branch [
+                  inl way ↦ inl (way.if-exists_in_state.is, way.refund-is ∙ way.refund.is)
+                  | inr way ↦ inr (way.if-exists_in_state.is, way.refund-is)
+                ]);
+            code = to.code;
+            no_code = λ none. to.no_code none ∙ empty_x ∙ sym plain;
+            designates = to.designates;
+            turned = turned_z
+          },
+          subst (λ digest. generics.R-RecoverAuthority.answers known.args.recoverer.now digest given.y_parity given.r given.s (Some who))
+            known.authorization_digest-digest.ensures.value
+            (subst (λ r. generics.R-RecoverAuthority.answers known.args.recoverer.now known.authorization_digest-digest.result
+                given.y_parity given.r given.s r) known.in-Some.is known.recover.ensures.value)))
+  where
+    given_back : (there alive : Bool) (refund : ℕ) → there ≡ alive
+        → ((there ≡ true) × (refund ≡ 12500)) ⊎ ((there ≡ false) × (refund ≡ 0))
+        → refund ≡ cond alive 12500 0
+    given_back there alive refund same (inl way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)
+    given_back there alive refund same (inr way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)

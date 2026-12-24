@@ -16,3 +16,8 @@ pub mod Balances
 pub mod Committing
 pub mod Places
 pub mod Runs
+pub mod Merging
+pub mod Asking
+pub mod Effects
+pub mod Warming
+pub mod Pointing

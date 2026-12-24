@@ -2,16 +2,61 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.executor.crate.needs use sealing-seal_all-loop-unsealed-preserved-goal, sealing-seal_all-returns-goal
+from Rattle.executor.specs use InOrder, Sealed, Unsealed, gas_of
+from Rattle.executor.specs.Lemmas.Sealing use gas_next, in_order_next
 from Rattle.executor.crate.needs use
-    applying-known_account-returns-then-same_bytes-goal,
-    fees-settle_fees-returns-clause-components-goal,
-    fees-settle_fees-returns-clause-conservation-goal
+    ending-conclude-returns-clause-logs-goal, ending-conclude-returns-clause-settled-goal, ending-doomed-returns-goal,
+    ending-fail_deposit-returns-goal, ending-open_deposit-returns-clause-minted-goal, paying-credit-returns-goal,
+    paying-credit_fees-returns-goal, paying-find_sender-returns-clause-complete-goal,
+    paying-admit-returns-in-None-4-clause-complete-goal, paying-admit-returns-then-not-charge-clause-complete-goal,
+    applying-known_account-returns-then-same_bytes-goal, fees-settle_fees-returns-clause-components-goal,
+    fees-settle_fees-returns-clause-conservation-goal, listing-apply_authorizations-loop-cursor-preserved-goal,
+    listing-apply_authorizations-returns-goal, listing-warm_access_list-loop-cursor-preserved-goal,
+    listing-warm_access_list-returns-clause-warmed-goal, listing-warm_entry-loop-index-preserved-goal,
+    listing-warm_entry-returns-clause-warmed-goal, paying-admit-returns-clause-charged-goal,
+    paying-charge-returns-clause-taken-goal, paying-find_sender-returns-clause-found-goal,
+    paying-find_sender-returns-clause-same-goal
+from Rattle.chainspec.specs use fork_has
+from Rattle.chainspec.types use DaFootprint, FastLzL1Fees, fork-Fork as Fork
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
-from Rattle.executor.specs use eq_list_same, eq_list_sound
+from Rattle.evm.specs use Face, Rebalanced, Turned, minus, or_else, paid_out
+from Rattle.evm.specs.Lemmas.Pointing use code_shown
+from Rattle.evm.specs use face_of
+from Rattle.executor.specs use Sends, text
+from Rattle.evm.specs.Lemmas.Effects use
+    asked, balance_shown, code_stays, face_at, held_there, loaded_place, loaded_same, numbered_after, turned_after,
+    turned_rebalanced
+from Rattle.executor.specs use
+    Charged, Fair, Priced, account_place, balance_at, big_endian, charged, empty_code_hash, eq_list_same, eq_list_sound, face, flz_u32_spec,
+    footprint, l1_owed, most, operator_owed, opt_required_ok, opt_u256_exact, upfront, upfront_within_required
+from Rattle.evm.specs use Applied, Behind, Delegates, Invalid, Refused, World
+from Rattle.executor.specs use
+    Ahead, AllHeard, Delegation, Entry, Formed, Heard, IsDelegation, IsEntry, Means, Shows, Warmed, delegation_item,
+    entry_item, entry_slot, has_key, joined, limbs_of, listed, listed_slot, of_big_endian, same, strings
+from Rattle.executor.specs.Lemmas.Listing use
+    Entered, Listed, all_heard_next, entered_next, entered_none, limbs_back, listed_next, listed_none
+from Rattle.rlp.specs.Lemmas.Digits use value-big_endian
+from Rattle.types.specs use ShowsDelegation
+from native.List use take_of_length-le
+from Rattle.evm.specs use run, set_balance, with_mark, closed, find_by, fresh_account, marks
+from Rattle.evm.specs.Lemmas.Filing use none_by
+from Rattle.executor.specs use
+    BASE_VAULT_BYTES, Concluded, Gained, L1_VAULT_BYTES, OPERATOR_VAULT_BYTES, Shared, op_charge_nat, vault_delta
+from Rattle.executor.specs.Lemmas.Ending use only_minted
+from Rattle.executor.specs.Lemmas.Sharing use gained, shared_by, shared_next, shared_none, with
+from Rattle.executor.types use fees-VaultCredit as VaultCredit
+from Rattle.executor.specs.Lemmas.Paying use highest, measured, next_nonce, nothing_lost
+from Rattle.executor.types use paying-Admitted as Admitted, validity-TxError as TxError
+from Rattle.types.specs use Kind, Transaction, paid
 from Rattle.u256.specs use number, value
-from RattleGenerated.Prelude use List, Some, [], inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Err, List, None, Ok, Option, Result, Some, ℕ, [], cond, false, inl, inr, length, refl, take, true, ◌&&◌, ◌++◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, lengths
-from std.Path use ap
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
 from std.List use append-nil, append_assoc
 
 pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, drop_next, eq_list_same, eq_list_sound)
@@ -89,3 +134,594 @@ applying-known_account-returns-then-same_bytes known base told b got =
           grind only (says, moved, way.value-is, got)
       | inr way ↦ absurd (grind only (way.value-is, got))
       ]
+
+pub paying-find_sender-returns-clause-same {𝓁} : paying-find_sender-returns-clause-same-goal {𝓁}
+paying-find_sender-returns-clause-same generics known it state plain =
+    let got = known.load_account-account.ensures.loaded it state in
+    let still = known.nonce-nonce.ensures in
+    let empty = still.empty ∙ known.load_account-account.ensures.empty in
+    let state_v = ap generics.D-Database.state still.db ∙ got.1 in
+    let place = known.load_account-account.result in
+    (asked it.now known.args.sender.now known.args.journal.old.world known.borrow-load_account.new.world known.args.journal.new.world place
+        known.borrow-nonce.new.empty_code known.code-code.result got.0 (plain ∙ sym empty)
+        (λ a there. known.code-code.ensures.seen a (ap (λ w. get_elem? w.accounts place) still.world ∙ there))
+        (λ a there. known.code-code.ensures.read it a state_v (ap (λ w. get_elem? w.accounts place) still.world ∙ there))
+        (grind only (known.code-code.ensures.step, still.world)),
+      known.code-code.ensures.behind it state_v)
+
+pub paying-find_sender-returns-clause-found {𝓁} : paying-find_sender-returns-clause-found-goal {𝓁}
+paying-find_sender-returns-clause-found generics known it account state plain is =
+    let got = known.load_account-account.ensures.loaded it state in
+    let still = known.nonce-nonce.ensures in
+    let place = known.load_account-account.result in
+    let sender = known.args.sender.now in
+    let v = known.borrow-load_account.new.world in
+    let u = known.args.journal.old.world in
+    let at = loaded_place it.now sender u v place got.0 in
+    let a = held_there v sender place at in
+    let look : face_of it.now v.tx a.0 ≡ face it.now u sender =
+      sym (face_at it.now v sender place a.0 at a.1) ∙ (loaded_same it.now sender u v place got.0).accounts sender in
+    let there : get_elem? known.borrow-nonce.new.world.accounts place ≡ Some a.0 =
+      ap (λ w. get_elem? w.accounts place) still.world ∙ a.1 in
+    let nonce : known.nonce-nonce.result ≡ (face it.now u sender).nonce = still.seen a.0 a.1 ∙ ap (λ f. f.nonce) look in
+    let code : known.bytes.result.now ≡ text (face it.now u sender).code =
+      known.bytes.ensures.value ∙ ap text known.deref-code.ensures.value
+        ∙ ap text (code_shown it.now a.0 known.borrow-nonce.new.empty_code known.code-code.result
+            (plain ∙ sym (still.empty ∙ known.load_account-account.ensures.empty)) (known.code-code.ensures.seen a.0 there)
+            (known.code-code.ensures.read it a.0 (ap generics.D-Database.state still.db ∙ got.1) there))
+        ∙ ap (λ f. text f.code) look in
+    elim known.match-sender_fault.branch [
+      inl way ↦ absurd (grind only (is, way.value-is))
+      | inr way ↦
+        (ap (account_place sender) known.code-code.ensures.step ∙ code_stays known.borrow-nonce.new.world place known.code-code.result sender
+            ∙ ap (account_place sender) still.world ∙ at ∙ grind only (is, way.value-is),
+          subst (λ n. Sends known.args.tx_nonce n (text (face it.now u sender).code)) nonce
+            (subst (Sends known.args.tx_nonce known.nonce-nonce.result) code (known.sender_fault.ensures.sound way.in-None.is)))
+    ]
+
+pub paying-find_sender-returns-clause-complete {𝓁} : paying-find_sender-returns-clause-complete-goal {𝓁}
+paying-find_sender-returns-clause-complete generics known it e state plain sends is =
+    let got = known.load_account-account.ensures.loaded it state in
+    let still = known.nonce-nonce.ensures in
+    let place = known.load_account-account.result in
+    let sender = known.args.sender.now in
+    let v = known.borrow-load_account.new.world in
+    let u = known.args.journal.old.world in
+    let at = loaded_place it.now sender u v place got.0 in
+    let a = held_there v sender place at in
+    let look : face_of it.now v.tx a.0 ≡ face it.now u sender =
+      sym (face_at it.now v sender place a.0 at a.1) ∙ (loaded_same it.now sender u v place got.0).accounts sender in
+    let there : get_elem? known.borrow-nonce.new.world.accounts place ≡ Some a.0 =
+      ap (λ w. get_elem? w.accounts place) still.world ∙ a.1 in
+    let nonce : known.nonce-nonce.result ≡ (face it.now u sender).nonce = still.seen a.0 a.1 ∙ ap (λ f. f.nonce) look in
+    let code : known.bytes.result.now ≡ text (face it.now u sender).code =
+      known.bytes.ensures.value ∙ ap text known.deref-code.ensures.value
+        ∙ ap text (code_shown it.now a.0 known.borrow-nonce.new.empty_code known.code-code.result
+            (plain ∙ sym (still.empty ∙ known.load_account-account.ensures.empty)) (known.code-code.ensures.seen a.0 there)
+            (known.code-code.ensures.read it a.0 (ap generics.D-Database.state still.db ∙ got.1) there))
+        ∙ ap (λ f. text f.code) look in
+    let none = known.sender_fault.ensures.complete
+        (subst (λ n. Sends known.args.tx_nonce n known.bytes.result.now) (sym nonce)
+          (subst (Sends known.args.tx_nonce (face it.now u sender).nonce) (sym code) sends)) in
+    elim known.match-sender_fault.branch [
+      inl way ↦ grind only (none, way.in-Some.is)
+      | inr way ↦ grind only (is, way.value-is)
+    ]
+
+pub paying-charge-returns-clause-taken {𝓁} : paying-charge-returns-clause-taken-goal {𝓁}
+paying-charge-returns-clause-taken generics known base sender _ at =
+    let place = known.args.account in
+    let u = known.args.journal.old.world in
+    let amount = value known.args.upfront in
+    let v = known.borrow-debit.new.world in
+    let moved : Rebalanced (λ before. minus before amount) place u v =
+      subst (λ w. Rebalanced (λ before. minus before amount) place w v) known.covers.ensures.world known.debit.ensures.moved in
+    let paid = turned_rebalanced base (λ before. minus before amount) sender place u v at moved in
+    let right : value moved.balance ≡ minus (value (face base u sender).balance) amount =
+      moved.right ∙ ap (λ n. minus n amount) (balance_shown base u sender place at) in
+    elim known.after-match-next_nonce.branch [
+      inl way ↦
+        record {
+          left = moved.balance;
+          right = right;
+          turned =
+            subst (λ o. Turned base sender (λ f. record f { balance = moved.balance; nonce = or_else f.nonce o; alive = true }) u known.args.journal.new.world)
+              (sym way.in-Some.is)
+              (numbered_after base sender place way.in-Some.field-0 moved.balance u v known.args.journal.new.world at paid way.set_nonce.ensures.step)
+        }
+      | inr way ↦
+        record {
+          left = moved.balance;
+          right = right;
+          turned =
+            subst (λ o. Turned base sender (λ f. record f { balance = moved.balance; nonce = or_else f.nonce o; alive = true }) u known.args.journal.new.world)
+              (sym way.in-None.is)
+              (subst (Turned base sender (paid_out moved.balance) u) (ap (λ j. j.world) (sym way.end-journal)) paid)
+        }
+    ]
+
+pub paying-admit-returns-in-None-4-clause-complete {𝓁} : paying-admit-returns-in-None-4-clause-complete-goal {𝓁}
+paying-admit-returns-in-None-4-clause-complete generics known it t l1 e state plain follows formed shows input small sizes info fair room sends funds held _ =
+    let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
+    let size = known.size_of-size.ensures.value sizes in
+    let raw = known.args.tx.now.raw.now in
+    let fork = known.args.fork in
+    let l1_is : value known.data_cost-l1_cost.result ≡ l1_owed l1.now raw fork =
+      known.data_cost-l1_cost.ensures.value size ∙ ap (λ i. l1_owed i.now raw fork) info_is in
+    let operator_is : value known.operator_cost-operator_charge.result ≡ operator_owed l1.now raw t.gas fork =
+      known.operator_cost-operator_charge.ensures.value
+        ∙ (λ j. operator_owed (info_is j).now raw (shows.gas j) fork) in
+    let needs : opt_required_ok (Some known.in-Some-compute_required.field-0) (value known.data_cost-l1_cost.result)
+          (value known.operator_cost-operator_charge.result) (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit
+          (value known.args.tx.now.value) =
+      subst (λ o. opt_required_ok o (value known.data_cost-l1_cost.result) (value known.operator_cost-operator_charge.result)
+          (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit (value known.args.tx.now.value))
+        known.in-Some-compute_required.is known.compute_required.ensures.value in
+    let price = value known.in_ok-gas_price.field-0.gas_price in
+    let terms = known.terms_of-gas_price.ensures.sound fork t known.in_ok-gas_price.field-0 follows formed shows input small known.in_ok-gas_price.is in
+    let cheap : price ≤ t.price = highest t.kind t.price t.tip (value known.args.base_fee) price terms.1.gas_price in
+    subst (λ o. upfront_within_required o (value known.in-Some-compute_required.field-0.additional_cost) price
+        (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit (value known.args.tx.now.value))
+      known.in-None-compute_upfront_debit.is
+      (known.compute_upfront_debit.ensures.within_required (value known.args.tx.now.max_fee_per_gas) (value known.args.tx.now.value))
+      (grind only (cheap, shows.price))
+      (grind only (needs.0, l1_is, operator_is, shows.gas, shows.price, shows.amount, funds, held))
+
+pub paying-admit-returns-then-not-charge-clause-complete {𝓁} : paying-admit-returns-then-not-charge-clause-complete-goal {𝓁}
+paying-admit-returns-then-not-charge-clause-complete generics known it t l1 e state plain follows formed shows input small sizes info fair room sends funds held _ =
+    let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
+    let size = known.size_of-size.ensures.value sizes in
+    let raw = known.args.tx.now.raw.now in
+    let fork = known.args.fork in
+    let l1_is : value known.data_cost-l1_cost.result ≡ l1_owed l1.now raw fork =
+      known.data_cost-l1_cost.ensures.value size ∙ ap (λ i. l1_owed i.now raw fork) info_is in
+    let operator_is : value known.operator_cost-operator_charge.result ≡ operator_owed l1.now raw t.gas fork =
+      known.operator_cost-operator_charge.ensures.value
+        ∙ (λ j. operator_owed (info_is j).now raw (shows.gas j) fork) in
+    let needs : opt_required_ok (Some known.in-Some-compute_required.field-0) (value known.data_cost-l1_cost.result)
+          (value known.operator_cost-operator_charge.result) (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit
+          (value known.args.tx.now.value) =
+      subst (λ o. opt_required_ok o (value known.data_cost-l1_cost.result) (value known.operator_cost-operator_charge.result)
+          (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit (value known.args.tx.now.value))
+        known.in-Some-compute_required.is known.compute_required.ensures.value in
+    let sender = known.args.sender.now in
+    let w = known.args.journal.old.world in
+    let found = known.find_sender-account.ensures.found it known.in_ok-account.field-0 state plain known.in_ok-account.is in
+    let still = (known.find_sender-account.ensures.same it state plain).0 in
+    let balance_is : balance_at known.in_ok-account.field-0 known.borrow-find_sender.new.world ≡ value (face it.now w sender).balance =
+      balance_shown it.now known.borrow-find_sender.new.world sender known.in_ok-account.field-0 found.0
+        ∙ ap (λ f. value f.balance) (still.accounts sender) in
+    absurd (grind only (known.charge.ensures.poor known.if-not-charge.is, balance_is, needs.1, l1_is, operator_is, shows.gas, shows.price, shows.amount, funds))
+
+pub paying-admit-returns-clause-charged {𝓁} : paying-admit-returns-clause-charged-goal {𝓁}
+paying-admit-returns-clause-charged generics known it t l1 a state plain follows formed shows input small sizes info is =
+    let terms = known.terms_of-gas_price.ensures.sound known.args.fork t known.in_ok-gas_price.field-0 follows formed shows input small known.in_ok-gas_price.is in
+    let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
+    let size = known.size_of-size.ensures.value sizes in
+    let foot = known.footprint_of.ensures.sound known.args.tx.now.raw.now known.in-Some-footprint_of.field-0
+        (λ on. size ∙ ap (λ h. cond h (Some (flz_u32_spec known.args.tx.now.raw.now)) None) (measured known.args.fork on)) known.in-Some-footprint_of.is in
+    let found = known.find_sender-account.ensures.found it known.in_ok-account.field-0 state plain known.in_ok-account.is in
+    let still = (known.find_sender-account.ensures.same it state plain).0 in
+    let sender = known.args.sender.now in
+    let raw = known.args.tx.now.raw.now in
+    let fork = known.args.fork in
+    let w = known.args.journal.old.world in
+    let taken = known.charge.ensures.taken it.now sender known.if-not-charge.is found.0 in
+    let l1_is : value known.data_cost-l1_cost.result ≡ l1_owed l1.now raw fork =
+      known.data_cost-l1_cost.ensures.value size ∙ ap (λ i. l1_owed i.now raw fork) info_is in
+    let operator_is : value known.operator_cost-operator_charge.result ≡ operator_owed l1.now raw t.gas fork =
+      known.operator_cost-operator_charge.ensures.value
+        ∙ (λ j. operator_owed (info_is j).now raw (shows.gas j) fork) in
+    let needs : opt_required_ok (Some known.in-Some-compute_required.field-0) (value known.data_cost-l1_cost.result)
+          (value known.operator_cost-operator_charge.result) (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit
+          (value known.args.tx.now.value) =
+      subst (λ o. opt_required_ok o (value known.data_cost-l1_cost.result) (value known.operator_cost-operator_charge.result)
+          (value known.args.tx.now.max_fee_per_gas) known.args.tx.now.gas_limit (value known.args.tx.now.value))
+        known.in-Some-compute_required.is known.compute_required.ensures.value in
+    let debit : value known.in-Some-compute_upfront_debit.field-0
+          ≡ value known.in-Some-compute_required.field-0.additional_cost
+            + value known.in_ok-gas_price.field-0.gas_price * known.args.tx.now.gas_limit =
+      subst (λ o. opt_u256_exact o (value known.in-Some-compute_required.field-0.additional_cost
+            + value known.in_ok-gas_price.field-0.gas_price * known.args.tx.now.gas_limit))
+        known.in-Some-compute_upfront_debit.is known.compute_upfront_debit.ensures.exact in
+    let balance_is : balance_at known.in_ok-account.field-0 known.borrow-find_sender.new.world ≡ value (face it.now w sender).balance =
+      balance_shown it.now known.borrow-find_sender.new.world sender known.in_ok-account.field-0 found.0
+        ∙ ap (λ f. value f.balance) (still.accounts sender) in
+    let price = value known.in_ok-gas_price.field-0.gas_price in
+    let upfront_is : value known.in-Some-compute_upfront_debit.field-0 ≡ upfront fork l1.now raw t price =
+      grind only (debit, needs.0, l1_is, operator_is, shows.gas) in
+    let funds : most fork l1.now raw t ≤ value (face it.now w sender).balance =
+      grind only (known.charge.ensures.funds known.if-not-charge.is, balance_is, needs.1, l1_is, operator_is, shows.gas, shows.price, shows.amount) in
+    let left_is : value taken.left ≡ minus (value (face it.now w sender).balance) (upfront fork l1.now raw t price) =
+      taken.right ∙ (λ j. minus (value (still.accounts sender j).balance) (upfront_is j)) in
+    let cheap : price ≤ t.price = highest t.kind t.price t.tip (value known.args.base_fee) price terms.1.gas_price in
+    let numbered : charged t taken.left ≡ (λ f. record f { balance = taken.left; nonce = or_else f.nonce known.if-is_create.next_nonce; alive = true }) =
+      next_nonce known.args.tx.now.to t taken.left known.if-is_create.next_nonce shows.to (elim known.if-is_create.branch [
+        inl way ↦ inl (known.is_create.ensures.yes way.if-is_create.is, way.next_nonce-is)
+        | inr way ↦ inr (known.is_create.ensures.no way.if-is_create.is, way.next_nonce-is ∙ ap (λ n. Some (n + 1)) shows.nonce)
+      ]) in
+    let whole : Charged it.now fork l1.now raw sender t w known.args.journal.new.world (record {
+          gas_price = known.in_ok-gas_price.field-0.gas_price;
+          intrinsic = known.in_ok-gas_price.field-0.intrinsic; l1_cost = known.data_cost-l1_cost.result;
+          da_footprint = known.in-Some-footprint_of.field-0
+        }) = record {
+        nonce = found.1.same_nonce ∙ shows.nonce;
+        not_last = grind only (found.1.not_last, found.1.same_nonce, shows.nonce);
+        bare = found.1.bare;
+        funds = funds;
+        l1 = l1_is;
+        left = taken.left;
+        spent = left_is;
+        taken = λ small. nothing_lost (value (face it.now w sender).balance) (l1_owed l1.now raw fork + operator_owed l1.now raw t.gas fork)
+          price t.price t.gas t.value (value taken.left) small cheap funds left_is;
+        turned = subst (λ turn. Turned it.now sender turn w known.args.journal.new.world) (sym numbered)
+          (turned_after it.now sender _ w known.borrow-find_sender.new.world known.args.journal.new.world still taken.turned)
+      } in
+    let same_a = ap (holds a) is in
+    subst (λ a. Fair fork known.args.chain_id (value known.args.base_fee) known.args.limits.gas t
+          × Priced fork (value known.args.base_fee) t (record { gas_price = a.gas_price; intrinsic = a.intrinsic })
+          × (a.da_footprint ≡ footprint fork l1.now.da_footprint_gas_scalar raw) × (a.da_footprint ≤ known.args.limits.footprint)
+          × Charged it.now fork l1.now raw sender t w known.args.journal.new.world a)
+      same_a
+      (terms.0, terms.1, foot.0 ∙ ap (λ i. footprint fork i.now.da_footprint_gas_scalar raw) info_is, foot.1, whole)
+  where
+    holds : Admitted → Result Admitted TxError → Admitted
+    holds _ (Ok it) = it
+    holds other (Err _) = other
+
+pub listing-warm_entry-loop-index-preserved {𝓁} : listing-warm_entry-loop-index-preserved-goal {𝓁}
+listing-warm_entry-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    (grind only (known.index.is, known.loop-index-test.is),
+      known.warm_slot.ensures.empty ∙ inv.1,
+      λ it e from addr good packed.
+        let so_far = inv.2 it e from addr good packed in
+        let key = known.from_be_bytes.result in
+        let next = known.warm_slot.ensures.warmed it so_far.1 in
+        let limbs : key.field-0 ≡ limbs_of (of_big_endian known.storage_key-key.result) =
+          limbs_back key.field-0 known.from_be_bytes.range-field-0-length known.from_be_bytes.range-field-0-items
+            ∙ ap limbs_of known.from_be_bytes.ensures.value in
+        (subst (λ n. Entered it.now e.address (take n e.keys) known.args.journal.old.world known.borrow-warm_slot.new.world)
+            (sym known.index.is)
+            (entered_next it.now e.address e.keys known.loop-index.index known.storage_key-key.result key
+              known.args.journal.old.world known.loop-index.journal.world known.borrow-warm_slot.new.world
+              (known.storage_key-key.ensures.value e.keys good.1 packed) limbs so_far.0
+              (subst (λ a. Warmed it.now (λ _. false) (λ other name. same a other && same key.field-0 name)
+                  known.loop-index.journal.world known.borrow-warm_slot.new.world) addr next.0)),
+          next.1))
+
+pub listing-warm_entry-returns-clause-warmed {𝓁} : listing-warm_entry-returns-clause-warmed-goal {𝓁}
+listing-warm_entry-returns-clause-warmed generics known it e from addr good packed =
+    let inv = known.loop-index.invariant in
+    let so_far = inv.2 it e from addr good packed in
+    let all : take known.loop-index.index e.keys ≡ e.keys =
+      take_of_length-le e.keys
+        (grind only (known.storage_key_count-count.ensures.value e.keys good.1 packed, known.loop-index-test.is)) in
+    (subst (λ j. Warmed it.now (same e.address) (entry_slot e) known.args.journal.old.world j.world) (sym known.end-journal)
+        (subst (λ keys. Entered it.now e.address keys known.args.journal.old.world known.loop-index.journal.world) all so_far.0),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ so_far.1)
+
+pub listing-warm_access_list-loop-cursor-preserved {𝓁} : listing-warm_access_list-loop-cursor-preserved-goal {𝓁}
+listing-warm_access_list-loop-cursor-preserved generics known =
+    let inv = known.loop-cursor.invariant in
+    (known.warm_entry.ensures.empty ∙ inv.0,
+      known.next.ensures.keeps ∙ inv.1,
+      λ it t from formed shows.
+        let now = inv.2 it t from formed shows in
+        go it t now.0 now.1 now.2 now.3 now.4 now.5)
+  where
+    raw : List ℕ
+    raw = known.args.tx.now.raw.now
+    go : (it : Behind) (t : Transaction) (before left : List Entry)
+        → before ++ left ≡ t.entries
+        → Ahead entry_item IsEntry raw known.loop-cursor.cursor.entries left
+        → Listed it.now before known.args.journal.old.world known.loop-cursor.journal.world
+        → generics.D-Database.state known.loop-cursor.journal.db ≡ Some it
+        → (before : List Entry) × (left : List Entry) × (before ++ left ≡ t.entries)
+          × Ahead entry_item IsEntry raw known.borrow-next.new.entries left
+          × Listed it.now before known.args.journal.old.world known.borrow-warm_entry.new.world
+          × (generics.D-Database.state known.borrow-warm_entry.new.db ≡ Some it)
+    go it t before [] _ ahead _ _ = absurd (grind only (known.next.ensures.ends raw ahead, known.in-Some.is))
+    go it t before (e ∷ more) parts ahead done state =
+        let got = known.next.ensures.yields raw e more known.loop-cursor.invariant.1 ahead in
+        let is : got.0 ≡ known.in-Some.field-0 = some-injective _ _ (sym got.1 ∙ known.in-Some.is) in
+        let warmed =
+          known.warm_entry.ensures.warmed it e state (ap (λ x. x.address) (sym is) ∙ got.2) ahead.good.0
+            (ap (λ x. x.packed_storage_keys.now) (sym is) ∙ got.3) in
+        (before ++ [ e ], more, append_assoc before [ e ] more ∙ parts, got.4,
+          listed_next it.now before e known.args.journal.old.world known.loop-cursor.journal.world known.borrow-warm_entry.new.world
+            done warmed.0,
+          warmed.1)
+
+pub listing-warm_access_list-returns-clause-warmed {𝓁} : listing-warm_access_list-returns-clause-warmed-goal {𝓁}
+listing-warm_access_list-returns-clause-warmed generics known it t from formed shows =
+    let inv = known.loop-cursor.invariant in
+    let now = inv.2 it t from formed shows in
+    subst
+      (λ j. Listed it.now t.entries known.args.journal.old.world j.world × (generics.D-Database.state j.db ≡ Some it))
+      (sym known.end-journal)
+      (go now.0 now.1 now.2 now.3 now.4, now.5)
+  where
+    go : (before left : List Entry)
+        → before ++ left ≡ t.entries
+        → Ahead entry_item IsEntry known.args.tx.now.raw.now known.loop-cursor.cursor.entries left
+        → Listed it.now before known.args.journal.old.world known.loop-cursor.journal.world
+        → Listed it.now t.entries known.args.journal.old.world known.loop-cursor.journal.world
+    go before [] parts _ done =
+        subst (λ l. Listed it.now l known.args.journal.old.world known.loop-cursor.journal.world) (sym (append-nil before) ∙ parts) done
+    go before (e ∷ more) _ ahead _ =
+        let got = known.next.ensures.yields known.args.tx.now.raw.now e more known.loop-cursor.invariant.1 ahead in
+        absurd (grind only (got.1, known.in-None.is))
+
+pub listing-apply_authorizations-loop-cursor-preserved {𝓁} : listing-apply_authorizations-loop-cursor-preserved-goal {𝓁}
+listing-apply_authorizations-loop-cursor-preserved generics known it t from plain formed shows =
+    let now = known.loop-cursor.invariant it t from plain formed shows in
+    go now.0 now.1 now.2 now.3 now.4 now.5 now.6
+  where
+    raw : List ℕ
+    raw = known.args.tx.now.raw.now
+    u : World
+    u = known.args.journal.old.world
+    v : World
+    v = known.loop-cursor.journal.world
+    w : World
+    w = known.borrow-apply_authorization.new.world
+    back_from : (n : ℕ) (bytes : List ℕ) (word : U256) → n < 2 ^ 256 → bytes ≡ big_endian 32 n → value word ≡ of_big_endian bytes → value word ≡ n
+    back_from n bytes word small is shown = shown ∙ ap of_big_endian is ∙ value-big_endian 32 n small
+    go : (before left : List Delegation)
+        → before ++ left ≡ t.delegations
+        → Ahead delegation_item IsDelegation raw known.loop-cursor.cursor.entries left
+        → AllHeard it.now known.args.chain_id before known.loop-cursor.refund u v
+        → generics.D-Database.state known.loop-cursor.journal.db ≡ Some it
+        → known.loop-cursor.journal.empty_code ≡ known.args.journal.old.empty_code
+        → (before : List Delegation) × (left : List Delegation) × (before ++ left ≡ t.delegations)
+          × Ahead delegation_item IsDelegation raw known.borrow-next.new.entries left
+          × AllHeard it.now known.args.chain_id before known.match-apply_authorization.refund u w
+          × (generics.D-Database.state known.borrow-apply_authorization.new.db ≡ Some it)
+          × (known.borrow-apply_authorization.new.empty_code ≡ known.args.journal.old.empty_code)
+    go before [] _ ahead _ _ _ = absurd (grind only (known.next.ensures.ends raw ahead, known.in-Some.is))
+    go before (d ∷ more) parts ahead done state empty =
+        let got = known.next.ensures.yields raw d more ahead in
+        let is : got.0 ≡ known.in-Some.field-0 = some-injective _ _ (sym got.1 ∙ known.in-Some.is) in
+        let item : ShowsDelegation raw known.in-Some.field-0 d = subst (λ x. ShowsDelegation raw x d) is got.2 in
+        let bounds = ahead.good.0 in
+        let kept = known.apply_authorization.ensures.behind it state in
+        let still : it.now.code empty_code_hash ≡ known.loop-cursor.journal.empty_code = plain ∙ sym empty in
+        let means : Means _ d = record {
+            chain = item.chain; address = item.address; nonce = item.nonce; parity = item.parity;
+            r = back_from d.r _ known.from_be_bytes.result bounds.r item.r known.from_be_bytes.ensures.value;
+            s = back_from d.s _ known.from_be_bytes-2.result bounds.s item.s known.from_be_bytes-2.ensures.value
+          } in
+        let heard : (one : ℕ) × Heard it.now known.args.chain_id d one v w × (known.match-apply_authorization.refund ≡ known.loop-cursor.refund + one) =
+          elim known.match-apply_authorization.branch [
+            inl way ↦
+              (way.in-Applied.refund,
+                (_, means,
+                  inr (way.in-Applied.authority,
+                    (known.apply_authorization.ensures.applied it way.in-Applied.authority way.in-Applied.refund state still
+                      way.in-Applied.is).0)),
+                way.refund-is ∙ way.refund.is)
+            | inr way ↦
+              (0, (_, means, inl (refl, known.apply_authorization.ensures.invalid it state still way.in-Invalid.is)),
+                way.refund-is ∙ add_none known.loop-cursor.refund)
+          ] in
+        (before ++ [ d ], more, append_assoc before [ d ] more ∙ parts, got.3,
+          subst (λ n. AllHeard it.now known.args.chain_id (before ++ [ d ]) n u w) (sym heard.2)
+            (all_heard_next it.now known.args.chain_id before d known.loop-cursor.refund heard.0 u v w done heard.1),
+          kept.0,
+          kept.1 ∙ empty)
+      where
+        add_none : (n : ℕ) → n ≡ n + 0
+        add_none n = omega
+
+pub listing-apply_authorizations-returns {𝓁} : listing-apply_authorizations-returns-goal {𝓁}
+listing-apply_authorizations-returns generics known it t from plain formed shows =
+    let now = known.loop-cursor.invariant it t from plain formed shows in
+    subst
+      (λ j. AllHeard it.now known.args.chain_id t.delegations known.loop-cursor.refund known.args.journal.old.world j.world
+        × (generics.D-Database.state j.db ≡ Some it) × (j.empty_code ≡ known.args.journal.old.empty_code))
+      (sym known.end-journal)
+      (go now.0 now.1 now.2 now.3 now.4, now.5, now.6)
+  where
+    go : (before left : List Delegation)
+        → before ++ left ≡ t.delegations
+        → Ahead delegation_item IsDelegation known.args.tx.now.raw.now known.loop-cursor.cursor.entries left
+        → AllHeard it.now known.args.chain_id before known.loop-cursor.refund known.args.journal.old.world known.loop-cursor.journal.world
+        → AllHeard it.now known.args.chain_id t.delegations known.loop-cursor.refund known.args.journal.old.world known.loop-cursor.journal.world
+    go before [] parts _ done =
+        subst
+          (λ l. AllHeard it.now known.args.chain_id l known.loop-cursor.refund known.args.journal.old.world known.loop-cursor.journal.world)
+          (sym (append-nil before) ∙ parts) done
+    go before (d ∷ more) _ ahead _ =
+        let got = known.next.ensures.yields known.args.tx.now.raw.now d more ahead in
+        absurd (grind only (got.1, known.in-None.is))
+
+pub ending-doomed-returns {𝓁} : ending-doomed-returns-goal {𝓁}
+ending-doomed-returns generics known base =
+    let w = known.args.journal.now.world in
+    let address = known.args.address.now in
+    elim known.match-held_account.branch [
+      inl way ↦
+        let at : account_place address w ≡ Some way.in-Some.field-0 = sym known.held_account.ensures.place ∙ way.in-Some.is in
+        way.value-is ∙ ap (λ a. a.destroyed) (sym way.fields_of-value.is) ∙ ap (λ f. f.destroyed) (sym (face_at base w address way.in-Some.field-0 way.account.result.now at way.account.ensures.value))
+      | inr way ↦
+        let none : account_place address w ≡ None = sym known.held_account.ensures.place ∙ way.in-None.is in
+        way.value-is ∙ sym (ap (λ o. (or_else (fresh_account address (base.info address) 0) o).destroyed) (none_by _ w.accounts none))
+    ]
+
+pub paying-credit-returns {𝓁} : paying-credit-returns-goal {𝓁}
+paying-credit-returns generics known it from =
+    let got = known.load_account-account.ensures.loaded it from in
+    (gained it.now known.args.address.now (value known.args.amount) known.args.journal.old.world known.borrow-load_account.new.world
+        known.args.journal.new.world known.load_account-account.result got.0 known.add_balance.ensures.moved,
+      ap generics.D-Database.state known.add_balance.ensures.db ∙ got.1)
+
+pub paying-credit_fees-returns {𝓁} : paying-credit_fees-returns-goal {𝓁}
+paying-credit_fees-returns generics known it from =
+    let fees = known.args.fees.now in
+    let coinbase = known.args.coinbase.now in
+    let u = known.args.journal.old.world in
+    let a = known.borrow-credit.new.world in
+    let b = known.borrow-credit-2.new.world in
+    let c = known.borrow-credit-3.new.world in
+    let d = known.args.journal.new.world in
+    let one = known.credit.ensures.value it from in
+    let two = known.credit-2.ensures.value it one.1 in
+    let three = known.credit-3.ensures.value it two.1 in
+    let four = known.credit-4.ensures.value it three.1 in
+    let first = named 0 known.element-owed.value _ u a known.element-owed.is (ap (λ l. get_elem? l 0) known.vault_credits-owed.ensures.routing) one.0 in
+    let second = named 1 known.element-owed-2.value _ a b known.element-owed-2.is (ap (λ l. get_elem? l 1) known.vault_credits-owed.ensures.routing) two.0 in
+    let third = named 2 known.element-owed-3.value _ b c known.element-owed-3.is (ap (λ l. get_elem? l 2) known.vault_credits-owed.ensures.routing) three.0 in
+    let fourth = named 3 known.element-owed-4.value _ c d known.element-owed-4.is (ap (λ l. get_elem? l 3) known.vault_credits-owed.ensures.routing) four.0 in
+    let after_one = shared_next it.now (λ _. 0) coinbase (value fees.tip) u u a (shared_none it.now u) first in
+    let after_two = shared_next it.now _ L1_VAULT_BYTES (value fees.l1) u a b after_one second in
+    let after_three = shared_next it.now _ BASE_VAULT_BYTES (value fees.base) u b c after_two third in
+    let after_four = shared_next it.now _ OPERATOR_VAULT_BYTES (value fees.operator) u c d after_three fourth in
+    (shared_by it.now _ (λ address. vault_delta address coinbase fees) u d (λ _. omega) after_four, four.1)
+  where
+    named : (i : ℕ) (e is : VaultCredit) (w v : World)
+        → get_elem? known.vault_credits-owed.result i ≡ Some e
+        → get_elem? known.vault_credits-owed.result i ≡ Some is
+        → Gained it.now e.recipient (value e.amount) w v
+        → Gained it.now is.recipient (value is.amount) w v
+    named i e is w v there here p =
+        subst (λ x. Gained it.now x.recipient (value x.amount) w v) (some-injective _ _ (sym there ∙ here)) p
+
+pub ending-fail_deposit-returns {𝓁} : ending-fail_deposit-returns-goal {𝓁}
+ending-fail_deposit-returns generics known it acts before from fit possible did undo logs =
+    let reverted = ap generics.D-Database.state (known.take_logs.ensures.db ∙ known.revert.ensures.db) ∙ from in
+    let got = known.load_account-account.ensures.loaded it reverted in
+    (only_minted it.now acts known.args.sender.now known.load_account-account.result (value known.args.mint) (known.args.nonce + 1)
+        known.args.start.undo_len known.args.start.logs_len before known.args.journal.old.world known.borrow-revert.new.world
+        known.borrow-take_logs.new.world known.borrow-load_account.new.world known.borrow-add_balance.new.world
+        known.borrow-set_nonce.new.world known.args.journal.new.world fit possible did undo logs known.revert.ensures.step
+        known.take_logs.ensures.left got.0 known.add_balance.ensures.moved known.set_nonce.ensures.step known.end_tx.ensures.step,
+      ap generics.D-Database.state (known.end_tx.ensures.db ∙ known.set_nonce.ensures.db ∙ known.add_balance.ensures.db) ∙ got.1)
+
+pub ending-open_deposit-returns-clause-minted {𝓁} : ending-open_deposit-returns-clause-minted-goal {𝓁}
+ending-open_deposit-returns-clause-minted generics known base sender at =
+    let place = known.args.account in
+    let u = known.args.journal.old.world in
+    let v = known.borrow-set_balance.new.world in
+    let z = known.args.journal.new.world in
+    let left = known.if-overflowed.balance in
+    let sum = known.overflowing_add-credited.result in
+    let a = held_there u sender place at in
+    let had : value known.balance.result ≡ value (face base u sender).balance =
+      ap value (known.balance.ensures.seen a.0 a.1) ∙ ap (λ f. value f.balance) (sym (face_at base u sender place a.0 at a.1)) in
+    let small : value sum.0 < 2 ^ 256 =
+      number_below sum.0.field-0 known.overflowing_add-credited.range-field-0-field-0-length
+        known.overflowing_add-credited.range-field-0-field-0-items in
+    let added = known.overflowing_add-credited.ensures.value in
+    let paid : Turned base sender (paid_out left) u v =
+      turned_rebalanced base (λ _. value left) sender place u v at
+        (record {
+          balance = left;
+          right = refl;
+          step = subst (λ w. v ≡ run (with_mark place (set_balance place left)) w) known.balance.ensures.world known.set_balance.ensures.step
+        }) in
+    record {
+      balance = left;
+      right = λ fits. elim known.if-overflowed.branch [
+          inl way ↦ absurd (grind only (fits, had, added, way.if-overflowed.is))
+          | inr way ↦ ap value way.balance-is ∙ grind only (had, added, way.if-overflowed.is)
+        ];
+      full = λ over. elim known.if-overflowed.branch [
+          inl way ↦ ap value way.balance-is
+          | inr way ↦ absurd (grind only (over, had, added, small, way.if-overflowed.is))
+        ];
+      turned = elim known.after-match-next_nonce.branch [
+          inl way ↦
+            subst (λ o. Turned base sender (λ f. record f { balance = left; nonce = or_else f.nonce o; alive = true }) u z)
+              (sym way.in-Some.is)
+              (numbered_after base sender place way.in-Some.field-0 left u v z at paid way.set_nonce.ensures.step)
+          | inr way ↦
+            subst (λ o. Turned base sender (λ f. record f { balance = left; nonce = or_else f.nonce o; alive = true }) u z)
+              (sym way.in-None.is)
+              (subst (Turned base sender (paid_out left) u) (ap (λ j. j.world) (sym way.end-journal)) paid)
+        ]
+    }
+
+pub ending-conclude-returns-clause-logs {𝓁} : ending-conclude-returns-clause-logs-goal {𝓁}
+ending-conclude-returns-clause-logs generics known it from =
+    let got = known.load_account-account.ensures.loaded it from in
+    let back = known.borrow-credit.new.world in
+    let returned =
+      gained it.now known.args.sender.now (value known.settle_fees-settled.result.reimbursement) known.args.journal.old.world
+        known.borrow-load_account.new.world back known.load_account-account.result got.0 known.credit.ensures.moved in
+    let same_logs : known.if-defer.journal.world.logs ≡ known.args.journal.old.world.logs =
+      elim known.if-defer.branch [
+        inl way ↦ ap (λ j. j.world.logs) way.journal-is ∙ returned.turned.logs
+        | inr way ↦
+          ap (λ j. j.world.logs) way.journal-is
+            ∙ (way.credit_fees.ensures.value it (ap generics.D-Database.state known.credit.ensures.db ∙ got.1)).0.logs
+            ∙ returned.turned.logs
+      ] in
+    elim known.if-success.branch [
+      inl way ↦
+        way.value-is ∙ known.take_logs-logs.ensures.taken ∙ same_logs
+          ∙ ap (λ b. cond b known.args.journal.old.world.logs []) (sym way.if-success.is)
+      | inr way ↦
+        way.value-is ∙ way.new.ensures.value ∙ ap (λ b. cond b known.args.journal.old.world.logs []) (sym way.if-success.is)
+    ]
+
+pub ending-conclude-returns-clause-settled {𝓁} : ending-conclude-returns-clause-settled-goal {𝓁}
+ending-conclude-returns-clause-settled generics known it from enough floor fair whole =
+    let got = known.load_account-account.ensures.loaded it from in
+    let u = known.args.journal.old.world in
+    let back = known.borrow-credit.new.world in
+    let parts = known.settle_fees-settled.result in
+    let within = (known.settle_gas-gas_used.ensures.bounds enough floor).1 in
+    let state = ap generics.D-Database.state known.credit.ensures.db ∙ got.1 in
+    let returned =
+      gained it.now known.args.sender.now (value parts.reimbursement) u known.borrow-load_account.new.world back
+        known.load_account-account.result got.0 known.credit.ensures.moved in
+    let each = known.settle_fees-settled.ensures.components fair within whole in
+    let all = known.settle_fees-settled.ensures.conservation fair within whole in
+    elim known.if-defer.branch [
+      inl way ↦
+        (record {
+            parts = parts; each = each; all = all; returned = back; sender_paid = returned; shared = back;
+            now_paid = λ no. absurd (grind only (no, way.if-defer.is));
+            later_paid = λ _. (way.unburned.result, way.deferred-is, way.unburned.ensures.value it.now, refl);
+            ended = close back (ap (λ j. j.world) way.journal-is)
+          },
+          ap generics.D-Database.state (known.end_tx.ensures.db ∙ known.take_logs-logs.ensures.db ∙ ap (λ j. j.db) way.journal-is) ∙ state)
+      | inr way ↦
+        let given = way.credit_fees.ensures.value it state in
+        (record {
+            parts = parts; each = each; all = all; returned = back; sender_paid = returned; shared = way.borrow-credit_fees.new.world;
+            now_paid = λ _. (way.deferred-is, given.0);
+            later_paid = λ yes. absurd (grind only (yes, way.if-defer.is));
+            ended = close way.borrow-credit_fees.new.world (ap (λ j. j.world) way.journal-is)
+          },
+          ap generics.D-Database.state (known.end_tx.ensures.db ∙ known.take_logs-logs.ensures.db ∙ ap (λ j. j.db) way.journal-is) ∙ given.1)
+    ]
+  where
+    close : (w : World) → known.if-defer.journal.world ≡ w → known.args.journal.new.world ≡ closed (marks w.undo) (record w { logs = [] })
+    close w is =
+        known.end_tx.ensures.step
+          ∙ ap (λ x. closed (marks x.undo) x) (known.take_logs-logs.ensures.left ∙ ap (λ x. record x { logs = [] }) is)
+
+pub sealing-seal_all-loop-unsealed-preserved {𝓁} : sealing-seal_all-loop-unsealed-preserved-goal {𝓁}
+sealing-seal_all-loop-unsealed-preserved known =
+    let now = known.loop-unsealed.invariant in
+    let it = known.in-Some.field-0 in
+    let r = known.seal.result in
+    let next : known.loop-unsealed.unsealed-iterator ≡ it ∷ known.borrow-next.new = grind only (known.next.ensures.value, known.in-Some.is) in
+    let gas : known.gas.result ≡ gas_of now.0 + it.outcome.gas_used = known.gas.is ∙ ap (λ n. n + it.outcome.gas_used) now.5 in
+    (now.0 ++ [ it ], now.1 ++ [ r ],
+      append_assoc now.0 [ it ] known.borrow-next.new ∙ ap (λ l. now.0 ++ l) (sym next) ∙ now.2,
+      known.push.ensures.value ∙ ap (λ l. l ++ [ r ]) now.3 ∙ append_assoc known.args.receipts.old now.1 [ r ],
+      in_order_next 0 now.0 now.1 it r now.4 (subst (λ n. Sealed it n r) (gas ∙ from_none (gas_of now.0) it.outcome.gas_used) known.seal.ensures.value),
+      gas ∙ sym (gas_next now.0 it))
+  where
+    from_none : (n g : ℕ) → n + g ≡ 0 + n + g
+    from_none n g = omega
+
+pub sealing-seal_all-returns {𝓁} : sealing-seal_all-returns-goal {𝓁}
+sealing-seal_all-returns known =
+    let now = known.loop-unsealed.invariant in
+    let none : known.loop-unsealed.unsealed-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None.is) in
+    (now.1, known.end-receipts ∙ now.3,
+      subst (λ l. InOrder 0 l now.1) (sym (append-nil now.0) ∙ ap (λ l. now.0 ++ l) (sym none) ∙ now.2) now.4)
