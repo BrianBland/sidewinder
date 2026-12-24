@@ -1,0 +1,62 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, leb, length, ltb, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, replicate, set
+
+abbrev pub HASH_TABLE_SIZE : ℕ
+HASH_TABLE_SIZE = 8192
+
+abbrev pub MAX_DIST : ℕ
+MAX_DIST = 8192
+
+abbrev pub HASH_MULT : ℕ
+HASH_MULT = 2654435769
+
+abbrev pub u24 : List ℕ → ℕ → ℕ
+u24 bs i =
+  get_or bs i 0 + get_or bs (i + 1) 0 * 256 + get_or bs (i + 2) 0 * 65536
+
+abbrev pub flz_hash : ℕ → ℕ
+flz_hash v = (v * HASH_MULT / 2 ^ 19) % HASH_TABLE_SIZE
+
+abbrev pub literal_len : ℕ → ℕ
+literal_len r = r + (r + 31) / 32
+
+abbrev pub match_len_cost : ℕ → ℕ
+match_len_cost m =
+  3 * ((m - 1) / 262) + cond (leb 6 ((m - 1) % 262)) 3 2
+
+abbrev pub compare_run : List ℕ → ℕ → ℕ → ℕ → ℕ
+compare_run _ _ _ zero = 0
+compare_run bs p q (suc k) =
+  cond (eqb (get_or bs p 0) (get_or bs q 0))
+    (suc (compare_run bs (suc p) (suc q) k))
+    1
+
+abbrev pub flz_run : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ
+flz_run bs _ zero _ anchor size _ = size + literal_len (length bs - anchor)
+flz_run bs limit (suc fuel) pos anchor size table =
+  cond (ltb (pos + 1) limit)
+    (let h = flz_hash (u24 bs pos) in
+     let cand = get_or table h 0 in
+     let table1 = set table h pos in
+     cond (ltb (pos - cand) MAX_DIST && eqb (u24 bs pos) (u24 bs cand))
+       (let size1 = size + literal_len (pos - anchor) in
+        let matched = compare_run bs (cand + 3) (pos + 3) (limit + 9 - (pos + 3)) in
+        let size2 = size1 + match_len_cost matched in
+        let p1 = pos + matched in
+        let table2 = set table1 (flz_hash (u24 bs p1)) p1 in
+        let p2 = p1 + 1 in
+        let table3 = set table2 (flz_hash (u24 bs p2)) p2 in
+        let next_pos = p2 + 1 in
+        flz_run bs limit fuel next_pos next_pos size2 table3)
+       (flz_run bs limit fuel (pos + 1) anchor size table1))
+    (size + literal_len (length bs - anchor))
+
+abbrev pub flz_compress_len_spec : List ℕ → ℕ
+flz_compress_len_spec bs =
+  let limit = length bs - 13 in
+  flz_run bs limit limit 2 0 0 (replicate HASH_TABLE_SIZE 0)
+
+abbrev pub is_pow2_mask : ℕ → Type 0
+is_pow2_mask n = (n ≡ 256) ⊎ (n ≡ 2048)

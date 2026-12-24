@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or, replicate };
+ghost { from std.List use map };
+
+const HASH_TABLE_ENTRIES: usize = 8192;
+const MAX_MATCH_DISTANCE: usize = 8192;
+const HASH_MULTIPLIER: u64 = 2654435769;
+const TAIL_MARGIN: usize = 13;
+const LITERAL_RUN_MAX: usize = 32;
+const MATCH_SEGMENT_MAX: usize = 262;
+
+trait Place: Copy {
+    ghost limit: { ℕ };
+    ghost val: { Self → ℕ };
+
+    fn start() -> Self
+        ensures { val result ≡ 0 };
+
+    fn of(position: usize) -> Self
+        requires { position < limit }
+        ensures { val result ≡ position };
+
+    fn position(self) -> usize
+        ensures { result ≡ val self };
+}
+
+impl Place for u8 {
+    ghost limit = { 2 ^ 8 };
+    ghost val = { λ x. x };
+
+    #[total]
+    #[inline(always)]
+    fn start() -> u8 {
+        0
+    }
+
+    #[total]
+    #[inline(always)]
+    fn of(position: usize) -> u8 {
+        position as u8
+    }
+
+    #[total]
+    #[inline(always)]
+    fn position(self) -> usize {
+        self as usize
+    }
+}
+
+impl Place for u16 {
+    ghost limit = { 2 ^ 16 };
+    ghost val = { λ x. x };
+
+    #[total]
+    #[inline(always)]
+    fn start() -> u16 {
+        0
+    }
+
+    #[total]
+    #[inline(always)]
+    fn of(position: usize) -> u16 {
+        position as u16
+    }
+
+    #[total]
+    #[inline(always)]
+    fn position(self) -> usize {
+        self as usize
+    }
+}
+
+impl Place for u32 {
+    ghost limit = { 2 ^ 32 };
+    ghost val = { λ x. x };
+
+    #[total]
+    #[inline(always)]
+    fn start() -> u32 {
+        0
+    }
+
+    #[total]
+    #[inline(always)]
+    fn of(position: usize) -> u32 {
+        position as u32
+    }
+
+    #[total]
+    #[inline(always)]
+    fn position(self) -> usize {
+        self as usize
+    }
+}
+
+impl Place for usize {
+    ghost limit = { 2 ^ 64 };
+    ghost val = { λ x. x };
+
+    #[total]
+    #[inline(always)]
+    fn start() -> usize {
+        0
+    }
+
+    #[total]
+    #[inline(always)]
+    fn of(position: usize) -> usize {
+        position
+    }
+
+    #[total]
+    #[inline(always)]
+    fn position(self) -> usize {
+        self
+    }
+}
+
+trait Source {
+    ghost bytes: { Self → List ℕ };
+
+    fn word(&self, position: usize) -> u32
+        requires { position + 2 < length (bytes self.now) }
+        ensures { result ≡ specs.u24 (bytes self.now) position };
+
+    fn slot(&self, position: usize) -> usize
+        requires { position + 2 < length (bytes self.now) }
+        ensures { result ≡ specs.flz_hash (specs.u24 (bytes self.now) position) };
+}
+
+struct Direct<'a>(&'a [u8]);
+
+impl<'a> Source for Direct<'a> {
+    ghost bytes = { λ it. it.field-0.now };
+
+    #[total]
+    #[inline(always)]
+    fn word(&self, position: usize) -> u32 {
+        load24(self.0, position)
+    }
+
+    #[total]
+    #[inline(always)]
+    fn slot(&self, position: usize) -> usize {
+        hash24(load24(self.0, position))
+    }
+}
+
+struct Cached<'a, const N: usize> {
+    #[allow(dead_code)]
+    data: &'a [u8],
+    words: &'a [u32; N],
+    slots: &'a [u16; N],
+    ghost mask_ok: { specs.is_pow2_mask N },
+    ghost len_ok: { length data.now ≤ N },
+    ghost words_ok: { (i : ℕ) → i + 2 < length data.now → get_or words.now i 0 ≡ specs.u24 data.now i },
+    ghost slots_ok: { (i : ℕ) → i + 2 < length data.now → get_or slots.now i 0 ≡ specs.flz_hash (specs.u24 data.now i) },
+}
+
+impl<'a, const N: usize> Source for Cached<'a, N> {
+    ghost bytes = { λ it. it.data.now };
+
+    #[total]
+    #[inline(always)]
+    fn word(&self, position: usize) -> u32 {
+        self.words[position & (N - 1)]
+    }
+
+    #[total]
+    #[inline(always)]
+    fn slot(&self, position: usize) -> usize {
+        self.slots[position & (N - 1)] as usize
+    }
+}
+
+#[total]
+pub fn flz_compress_len(data: &[u8]) -> u32
+    ensures value { result ≡ specs.flz_compress_len_spec data.now % 2 ^ 32 }
+    ensures exact { specs.flz_compress_len_spec data.now < 2 ^ 32 → result ≡ specs.flz_compress_len_spec data.now }
+{
+    if data.len() <= 1 << 8 {
+        return short_len::<u8, { 1 << 8 }>(data);
+    }
+    if data.len() <= 1 << 11 {
+        return short_len::<u16, { 1 << 11 }>(data);
+    }
+    if data.len() <= 1 << 16 {
+        return length_with::<u16>(data);
+    }
+    if (data.len() as u64) <= 0x1_0000_0000 {
+        return length_with::<u32>(data);
+    }
+    length_with::<usize>(data)
+}
+
+#[total]
+fn short_len<P: Place, const N: usize>(data: &[u8]) -> u32
+    requires { (length data.now ≤ N) × (length data.now ≤ P-Place.limit) × specs.is_pow2_mask N }
+    ensures { result ≡ specs.flz_compress_len_spec data.now % 2 ^ 32 }
+{
+    let mut words = [0u32; N];
+    let mut slots = [0u16; N];
+    if data.len() >= 3 && data.len() <= N {
+        let end = data.len() - 2;
+        let d0 = &data[..end];
+        let d1 = &data[1..end + 1];
+        let d2 = &data[2..end + 2];
+        let w_out = &mut words[..end];
+        let s_out = &mut slots[..end];
+        let mut i = 0;
+        while i < end {
+            let w = (d0[i] as u32) | ((d1[i] as u32) << 8) | ((d2[i] as u32) << 16);
+            w_out[i] = w;
+            s_out[i] = (w.wrapping_mul(HASH_MULTIPLIER as u32) >> 19) as u16;
+            i += 1;
+        }
+    }
+    let source = Cached { data, words: &words, slots: &slots };
+    walk::<P, _>(data, &source)
+}
+
+#[total]
+fn length_with<P: Place>(data: &[u8]) -> u32
+    requires { length data.now ≤ P-Place.limit }
+    ensures { result ≡ specs.flz_compress_len_spec data.now % 2 ^ 32 }
+{
+    let source = Direct(data);
+    walk::<P, _>(data, &source)
+}
+
+#[total]
+#[inline(always)]
+#[allow(unused_labels)]
+fn walk<P: Place, S: Source>(data: &[u8], source: &S) -> u32
+    requires { (S-Source.bytes source.now ≡ data.now) × (length data.now ≤ P-Place.limit) }
+    ensures { result ≡ specs.flz_compress_len_spec data.now % 2 ^ 32 }
+{
+    let total = data.len();
+    let position_limit: usize = if total < TAIL_MARGIN { 0 } else { total - TAIL_MARGIN };
+    let mut table = [P::start(); HASH_TABLE_ENTRIES];
+    let mut position: usize = 2;
+    let mut anchor: usize = 0;
+    let mut size: usize = 0;
+
+    'outer: while position < position_limit {
+        let mut candidate: usize;
+        'scan: loop {
+            let slot = source.slot(position);
+            candidate = table[slot].position();
+            table[slot] = P::of(position);
+            let distance = position.wrapping_sub(candidate);
+            if position >= position_limit {
+                break;
+            }
+            position += 1;
+            if distance < MAX_MATCH_DISTANCE && source.word(position - 1) == source.word(candidate) {
+                break;
+            }
+        }
+
+        if position >= position_limit {
+            break;
+        }
+
+        position -= 1;
+
+        if position > anchor {
+            size = literal_cost(position - anchor, size);
+        }
+
+        let matched = match_run(data, candidate + 3, position + 3, position_limit + 9);
+        size = match_cost(matched, size);
+
+        position += matched;
+        table[source.slot(position)] = P::of(position);
+        position += 1;
+        table[source.slot(position)] = P::of(position);
+        position += 1;
+        anchor = position;
+    }
+
+    literal_cost(total - anchor, size) as u32
+}
+
+#[total]
+fn literal_cost(run: usize, size: usize) -> usize
+    requires { size + specs.literal_len run < 2 ^ usize_bits }
+    ensures { result ≡ size + specs.literal_len run }
+{
+    let full = size + (LITERAL_RUN_MAX + 1) * (run / LITERAL_RUN_MAX);
+    let rest = run % LITERAL_RUN_MAX;
+    if rest != 0 {
+        full + rest + 1
+    } else {
+        full
+    }
+}
+
+#[total]
+fn match_run(data: &[u8], earlier: usize, later: usize, end: usize) -> usize
+    requires { (earlier < later) × (later < end) × (end ≤ length data.now) }
+    ensures {
+        (1 ≤ result)
+        × (result ≤ end - later)
+        × (result ≡ specs.compare_run data.now earlier later (end - later))
+    }
+{
+    let mut matched: usize = 0;
+    let mut bound = end - later;
+    while matched < bound {
+        if data[earlier + matched] != data[later + matched] {
+            bound = 0;
+        }
+        matched += 1;
+    }
+    matched
+}
+
+#[total]
+fn match_cost(matched: usize, size: usize) -> usize
+    requires { (1 ≤ matched) × (size + specs.match_len_cost matched < 2 ^ usize_bits) }
+    ensures { result ≡ size + specs.match_len_cost matched }
+{
+    let length = matched - 1;
+    let full = size + 3 * (length / MATCH_SEGMENT_MAX);
+    if length % MATCH_SEGMENT_MAX >= 6 {
+        full + 3
+    } else {
+        full + 2
+    }
+}
+
+#[total]
+fn hash24(sequence: u32) -> usize
+    ensures { result ≡ specs.flz_hash sequence }
+{
+    let product = (sequence as u64) * HASH_MULTIPLIER;
+    ((product >> 19) & 0x1fff) as usize
+}
+
+#[total]
+fn load24(data: &[u8], position: usize) -> u32
+    requires { position + 2 < length data.now }
+    ensures { result ≡ specs.u24 data.now position }
+{
+    (data[position] as u32) | ((data[position + 1] as u32) << 8) | ((data[position + 2] as u32) << 16)
+}

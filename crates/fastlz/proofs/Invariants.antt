@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fastlz.crate.given use flz-match_run-given, flz-short_len-given, flz-walk-given
+from Rattle.fastlz.specs use compare_run, flz_compress_len_spec, flz_hash, flz_run, u24
+from RattleGenerated.Prelude use Some, length, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.List use map
+
+abbrev pub flz-match_run {𝓁} : flz-match_run-given {𝓁, _}
+flz-match_run = record {
+  loop-matched = λ now.
+    ((now.bound ≡ now.end - now.later)
+     × (now.matched ≤ now.bound)
+     × (now.matched + compare_run now.data.now (now.earlier + now.matched) (now.later + now.matched) (now.bound - now.matched)
+          ≡ compare_run now.data.now now.earlier now.later (now.end - now.later)))
+    ⊎ ((now.bound ≡ 0)
+       × (1 ≤ now.matched)
+       × (now.matched ≤ now.end - now.later)
+       × (now.matched ≡ compare_run now.data.now now.earlier now.later (now.end - now.later)));
+  loop-matched-measure = λ now. now.bound - now.matched;
+}
+
+abbrev pub flz-short_len {𝓁} : (generics : _) → flz-short_len-given {𝓁, _} generics
+flz-short_len generics = record {
+  loop-i = λ now.
+    (now.i ≤ now.end)
+    × ((k : ℕ) → k < now.i → get_or now.w_out.old k 0 ≡ u24 now.data.now k)
+    × ((k : ℕ) → k < now.i → get_or now.s_out.old k 0 ≡ flz_hash (u24 now.data.now k));
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub flz-walk {𝓁} : (generics : _) → flz-walk-given {𝓁, _} generics
+flz-walk generics = record {
+  outer = λ now.
+    (2 ≤ now.position)
+    × (now.anchor ≤ now.position)
+    × (now.anchor ≤ now.total)
+    × (32 * now.size ≤ 33 * now.anchor)
+    × ((k : ℕ) (p : generics.P.Value) → get_elem? now.table k ≡ Some p → generics.P-Place.val p < now.position)
+    × (flz_run now.data.now now.position_limit (now.position_limit - now.position) now.position now.anchor now.size (map generics.P-Place.val now.table)
+         ≡ flz_compress_len_spec now.data.now);
+  outer-measure = λ now. now.position_limit - now.position;
+  scan = λ now.
+    (now.position-initial ≤ now.position)
+    × (now.position ≤ now.position_limit)
+    × (2 ≤ now.position)
+    × (now.anchor ≤ now.position)
+    × ((k : ℕ) (p : generics.P.Value) → get_elem? now.table k ≡ Some p → generics.P-Place.val p < now.position)
+    × (flz_run now.data.now now.position_limit (now.position_limit - now.position) now.position now.anchor now.size (map generics.P-Place.val now.table)
+         ≡ flz_compress_len_spec now.data.now);
+  scan-measure = λ now. now.position_limit - now.position;
+}

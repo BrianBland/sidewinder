@@ -1,0 +1,512 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.fastlz.crate.needs use
+    flz-hash24-returns-goal,
+    flz-impl-Source-for-Cached-a-N-slot-returns-goal,
+    flz-impl-Source-for-Cached-a-N-word-returns-goal,
+    flz-load24-returns-goal,
+    flz-short_len-invariant_of-source-goal,
+    flz-short_len-loop-i-preserved-goal,
+    flz-walk-outer-init-goal,
+    flz-walk-outer-preserved-goal,
+    flz-walk-scan-preserved-goal
+from Rattle.fastlz.specs use
+    HASH_MULT, HASH_TABLE_SIZE, MAX_DIST, compare_run, flz_compress_len_spec, flz_hash, flz_run,
+    literal_len, match_len_cost, u24
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, leb,
+    length, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-mul-two-pow,
+    test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit_of_lt-two-pow
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, lengths,
+    replicate, set
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+
+bit_or_shifted : (k a b : ℕ) → b < 2 ^ k → bit_or (a * 2 ^ k) b ≡ a * 2 ^ k + b
+bit_or_shifted k a b b_lt = eq_of_test_bit-eq (bit_or (a * 2 ^ k) b) (a * 2 ^ k + b) (λ i.
+  let split : (i < k) ⊎ (k ≤ i) = omega in
+  elim split [
+    inl lt ↦ grind only (lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit-mul-two-pow-add_of_lt k a b i lt)
+  | inr ge ↦ grind only (ge, b_lt, test_bit-bit_or (a * 2 ^ k) b i, test_bit-mul-two-pow k a i, test_bit_of_lt-two-pow k b i b_lt ge, test_bit-mul-two-pow-add_of_le k a b i b_lt ge)
+  ])
+
+bit_or_comm : (a b : ℕ) → bit_or a b ≡ bit_or b a
+bit_or_comm a b = eq_of_test_bit-eq (bit_or a b) (bit_or b a) (λ i.
+  grind only (test_bit-bit_or a b i, test_bit-bit_or b a i))
+
+bit_or_low_high : (k a b : ℕ) → a < 2 ^ k → bit_or a (b * 2 ^ k) ≡ a + b * 2 ^ k
+bit_or_low_high k a b a_lt =
+  bit_or_comm a (b * 2 ^ k) ∙ bit_or_shifted k b a a_lt ∙ omega
+
+u24_from_bit_or : (b0 b1 b2 : ℕ) → b0 < 2 ^ 8 → b1 < 2 ^ 8 → b2 < 2 ^ 8
+    → bit_or (bit_or b0 ((b1 * 2 ^ 8) % 2 ^ 32)) ((b2 * 2 ^ 16) % 2 ^ 32) ≡ b0 + b1 * 256 + b2 * 65536
+u24_from_bit_or b0 b1 b2 h0 h1 h2 =
+  let m1 : (b1 * 2 ^ 8) % 2 ^ 32 ≡ b1 * 2 ^ 8 = omega only h1 in
+  let m2 : (b2 * 2 ^ 16) % 2 ^ 32 ≡ b2 * 2 ^ 16 = omega only h2 in
+  let o1 : bit_or b0 (b1 * 2 ^ 8) ≡ b0 + b1 * 2 ^ 8 = bit_or_low_high 8 b0 b1 h0 in
+  let o2 : bit_or (b0 + b1 * 2 ^ 8) (b2 * 2 ^ 16) ≡ (b0 + b1 * 2 ^ 8) + b2 * 2 ^ 16 =
+    bit_or_low_high 16 (b0 + b1 * 2 ^ 8) b2 (omega only (h0, h1)) in
+  grind only (m1, m2, o1, o2)
+
+test_bit_all_ones : (k i : ℕ) → i < k → test_bit (2 ^ k - 1) i ≡ true
+unfolding test_bit
+test_bit_all_ones zero i lt =
+  let bot : ⊥ = omega only lt in
+  elim bot [ ]
+test_bit_all_ones (suc k) zero _ = grind
+test_bit_all_ones (suc k) (suc i) lt =
+  let half : (2 ^ suc k - 1) / 2 ≡ 2 ^ k - 1 = omega in
+  let ih : test_bit (2 ^ k - 1) i ≡ true = test_bit_all_ones k i (omega only lt) in
+  grind only (half, ih)
+
+bit_and_mask_mod : (k x : ℕ) → bit_and x (2 ^ k - 1) ≡ x % 2 ^ k
+bit_and_mask_mod k x = eq_of_test_bit-eq (bit_and x (2 ^ k - 1)) (x % 2 ^ k) (λ i.
+  let split : (i < k) ⊎ (k ≤ i) = omega in
+  let dm : x ≡ (x / 2 ^ k) * 2 ^ k + x % 2 ^ k = omega in
+  let m_lt : x % 2 ^ k < 2 ^ k = omega in
+  elim split [
+    inl lt ↦
+      let tb_m : test_bit (2 ^ k - 1) i ≡ true = test_bit_all_ones k i lt in
+      let tb_x : test_bit x i ≡ test_bit (x % 2 ^ k) i =
+        ap (λ v. test_bit v i) dm ∙ test_bit-mul-two-pow-add_of_lt k (x / 2 ^ k) (x % 2 ^ k) i lt in
+      grind only (test_bit-bit_and x (2 ^ k - 1) i, tb_m, tb_x)
+  | inr ge ↦
+      let tb_m : test_bit (2 ^ k - 1) i ≡ false = test_bit_of_lt-two-pow k (2 ^ k - 1) i omega ge in
+      let tb_r : test_bit (x % 2 ^ k) i ≡ false = test_bit_of_lt-two-pow k (x % 2 ^ k) i m_lt ge in
+      grind only (test_bit-bit_and x (2 ^ k - 1) i, tb_m, tb_r)
+  ])
+
+flz_hash_u32_mul : (w : ℕ) → ((w * HASH_MULT % 2 ^ 32) / 2 ^ 19) % 2 ^ 16 ≡ flz_hash w
+flz_hash_u32_mul w =
+  let x = w * HASH_MULT in
+  let step1 : (x % 2 ^ 32) / 2 ^ 19 ≡ (x / 2 ^ 19) % 8192 = omega in
+  let step2 : (x % 2 ^ 32) / 2 ^ 19 < 8192 = omega in
+  omega only (step1, step2)
+
+map-replicate : {A B : Type 0} (f : A → B) (n : ℕ) (x : A) → map f (replicate n x) ≡ replicate n (f x)
+unfolding replicate
+map-replicate _ zero _ = refl
+map-replicate f (suc n) x = ap (λ t. f x ∷ t) (map-replicate f n x)
+
+map-set : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (v : A) → map f (set xs i v) ≡ set (map f xs) i (f v)
+map-set _ [] _ _ = refl
+map-set _ (_ ∷ _) zero _ = refl
+map-set f (x ∷ xs) (suc i) v = ap (λ t. f x ∷ t) (map-set f xs i v)
+
+get_or-map-some : {A : Type 0} (f : A → ℕ) (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ Some x
+    → get_or (map f xs) i 0 ≡ f x
+get_or-map-some _ [] _ _ h = grind only h
+get_or-map-some _ (_ ∷ _) zero _ h = grind only h
+get_or-map-some f (_ ∷ xs) (suc i) x h = get_or-map-some f xs i x h
+
+table-all-lt-replicate : {A : Type 0} (f : A → ℕ) (n : ℕ) (x : A) (bound : ℕ)
+    → f x < bound
+    → (k : ℕ) (p : A) → get_elem? (replicate n x) k ≡ Some p → f p < bound
+unfolding replicate
+table-all-lt-replicate _ zero _ _ _ _ _ h = grind only h
+table-all-lt-replicate _ (suc _) _ _ fx_lt zero _ h = grind only (fx_lt, h)
+table-all-lt-replicate f (suc n) x bound fx_lt (suc k) p h =
+  table-all-lt-replicate f n x bound fx_lt k p h
+
+table-all-lt-set : {A : Type 0} (f : A → ℕ) (xs : List A) (idx : ℕ) (v : A) (bound : ℕ)
+    → ((k : ℕ) (p : A) → get_elem? xs k ≡ Some p → f p < bound)
+    → f v < bound
+    → (k : ℕ) (p : A) → get_elem? (set xs idx v) k ≡ Some p → f p < bound
+table-all-lt-set _ [] _ _ _ _ _ _ _ h = grind only h
+table-all-lt-set _ (_ ∷ _) zero _ _ _ fv_lt zero _ h = grind only (fv_lt, h)
+table-all-lt-set f (_ ∷ xs) zero _ bound all_lt _ (suc k) p h = all_lt (suc k) p h
+table-all-lt-set f (_ ∷ _) (suc _) _ bound all_lt _ zero p h = all_lt zero p h
+table-all-lt-set f (_ ∷ xs) (suc idx) v bound all_lt fv_lt (suc k) p h =
+  table-all-lt-set f xs idx v bound (λ j q hj. all_lt (suc j) q hj) fv_lt k p h
+
+flz_run-stop : (bs : List ℕ) (limit fuel pos anchor size : ℕ) (tbl : List ℕ)
+    → limit ≤ pos + 1
+    → flz_run bs limit fuel pos anchor size tbl ≡ size + literal_len (length bs - anchor)
+flz_run-stop _ _ zero _ _ _ _ _ = refl
+flz_run-stop bs limit (suc fuel) pos anchor size tbl ge =
+  let f_cond : ltb (pos + 1) limit ≡ false = grind only ge in
+  grind only f_cond
+
+bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+flz_run-fuel : (bs : List ℕ) (limit f1 f2 pos anchor size : ℕ) (tbl : List ℕ)
+    → limit - (pos + 1) ≤ f1
+    → limit - (pos + 1) ≤ f2
+    → flz_run bs limit f1 pos anchor size tbl ≡ flz_run bs limit f2 pos anchor size tbl
+flz_run-fuel bs limit zero f2 pos anchor size tbl h1 _ =
+  sym (flz_run-stop bs limit f2 pos anchor size tbl (omega only h1))
+flz_run-fuel bs limit (suc f1) zero pos anchor size tbl _ h2 =
+  flz_run-stop bs limit (suc f1) pos anchor size tbl (omega only h2)
+flz_run-fuel bs limit (suc f1) (suc f2) pos anchor size tbl h1 h2 =
+  let split : (pos + 1 < limit) ⊎ (limit ≤ pos + 1) = omega in
+  elim split [
+    inr ge ↦
+      flz_run-stop bs limit (suc f1) pos anchor size tbl ge
+        ∙ sym (flz_run-stop bs limit (suc f2) pos anchor size tbl ge)
+  | inl lt ↦
+      let t_lt : ltb (pos + 1) limit ≡ true = grind only lt in
+      let h = flz_hash (u24 bs pos) in
+      let cand = get_or tbl h 0 in
+      let tbl1 = set tbl h pos in
+      let is_match = ltb (pos - cand) MAX_DIST && eqb (u24 bs pos) (u24 bs cand) in
+      elim (bool_cases is_match) [
+        inl mt ↦
+          let size1 = size + literal_len (pos - anchor) in
+          let matched = compare_run bs (cand + 3) (pos + 3) (limit + 9 - (pos + 3)) in
+          let size2 = size1 + match_len_cost matched in
+          let p1 = pos + matched in
+          let tbl2 = set tbl1 (flz_hash (u24 bs p1)) p1 in
+          let p2 = p1 + 1 in
+          let tbl3 = set tbl2 (flz_hash (u24 bs p2)) p2 in
+          let next_pos = p2 + 1 in
+          let ih = flz_run-fuel bs limit f1 f2 next_pos next_pos size2 tbl3
+            (omega only (lt, h1)) (omega only (lt, h2)) in
+          grind only (t_lt, mt, ih)
+      | inr mf ↦
+          let ih = flz_run-fuel bs limit f1 f2 (pos + 1) anchor size tbl1
+            (omega only (lt, h1)) (omega only (lt, h2)) in
+          grind only (t_lt, mf, ih)
+      ]
+  ]
+
+literal_len-bound : (r : ℕ) → 32 * literal_len r ≤ 33 * r + 31
+literal_len-bound r = omega
+
+match_len_cost-bound : (m : ℕ) → 1 ≤ m → 32 * match_len_cost m + 31 ≤ 33 * (m + 2)
+match_len_cost-bound m m_ge1 =
+  let split : ((m - 1) % 262 < 6) ⊎ (6 ≤ (m - 1) % 262) = omega in
+  elim split [
+    inl lt ↦ grind only (m_ge1, lt)
+  | inr ge ↦ grind only (m_ge1, ge)
+  ]
+
+pub flz-hash24-returns {𝓁} : flz-hash24-returns-goal {𝓁}
+flz-hash24-returns known =
+  let x = known.product.result / 2 ^ 19 in
+  let ba : bit_and x 8191 ≡ x % 8192 = bit_and_mask_mod 13 x in
+  grind only (ba, known.product.is, known.target-width)
+
+pub flz-load24-returns {𝓁} : flz-load24-returns-goal {𝓁}
+flz-load24-returns known =
+  let bs = known.args.data.now in
+  let p = known.args.position in
+  let g0 = get_elem?-eq-get_or bs 0 {n = p} (omega only known.requires) in
+  let g1 = get_elem?-eq-get_or bs 0 {n = p + 1} (omega only known.requires) in
+  let g2 = get_elem?-eq-get_or bs 0 {n = p + 2} (omega only known.requires) in
+  let u = u24_from_bit_or known.element-data.value known.element-data-2.value known.element-data-3.value
+    known.ranges-data.value known.ranges-data-2.value known.ranges-data-3.value in
+  grind only (g0, g1, g2, u, known.element-data.is, known.element-data-2.is, known.element-data-3.is)
+
+pub flz-impl-Source-for-Cached-a-N-word-returns {𝓁} : flz-impl-Source-for-Cached-a-N-word-returns-goal {𝓁}
+flz-impl-Source-for-Cached-a-N-word-returns generics known =
+  let pos = known.args.position in
+  let n = generics.N in
+  let inv = known.ranges.self-invariant in
+  let pos_lt : pos < n = omega only (known.requires, inv.len_ok) in
+  let idx_eq : bit_and pos (n - 1) ≡ pos =
+    elim inv.mask_ok [
+      inl h256 ↦ grind only (h256, pos_lt, bit_and_mask_mod 8 pos)
+    | inr h2048 ↦ grind only (h2048, pos_lt, bit_and_mask_mod 11 pos)
+    ] in
+  let w_ok = inv.words_ok pos known.requires in
+  let g = get_elem?-eq-get_or known.args.self.now.words.now 0 {n = pos} (omega only (pos_lt, known.ranges.self-words-length)) in
+  grind only (idx_eq, w_ok, g, known.element-self-words.is)
+
+pub flz-impl-Source-for-Cached-a-N-slot-returns {𝓁} : flz-impl-Source-for-Cached-a-N-slot-returns-goal {𝓁}
+flz-impl-Source-for-Cached-a-N-slot-returns generics known =
+  let pos = known.args.position in
+  let n = generics.N in
+  let inv = known.ranges.self-invariant in
+  let pos_lt : pos < n = omega only (known.requires, inv.len_ok) in
+  let idx_eq : bit_and pos (n - 1) ≡ pos =
+    elim inv.mask_ok [
+      inl h256 ↦ grind only (h256, pos_lt, bit_and_mask_mod 8 pos)
+    | inr h2048 ↦ grind only (h2048, pos_lt, bit_and_mask_mod 11 pos)
+    ] in
+  let s_ok = inv.slots_ok pos known.requires in
+  let g = get_elem?-eq-get_or known.args.self.now.slots.now 0 {n = pos} (omega only (pos_lt, known.ranges.self-slots-length)) in
+  grind only (idx_eq, s_ok, g, known.element-self-slots.is)
+
+pub flz-short_len-loop-i-preserved {𝓁} : flz-short_len-loop-i-preserved-goal {𝓁}
+flz-short_len-loop-i-preserved generics known =
+  let bs = known.args.data.now in
+  let idx = known.loop-i.i in
+  let end = known.end.result in
+  let b0 = known.element-d0.value in
+  let b1 = known.element-d1.value in
+  let b2 = known.element-d2.value in
+  let g0 : get_or bs idx 0 ≡ b0 =
+    let e0 = get_elem?-eq-get_or known.checked_subslice-d0.result.now 0 {n = idx} known.check_bound.ensures.value in
+    let e_bs = get_elem?-eq-get_or bs 0 {n = idx} (omega only (known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value)) in
+    grind only (e0, e_bs, known.checked_subslice-d0.ensures.picks, known.element-d0.is, known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value, elements, lengths) in
+  let g1 : get_or bs (idx + 1) 0 ≡ b1 =
+    let e1 = get_elem?-eq-get_or known.checked_subslice-d1.result.now 0 {n = idx} known.check_bound-then-len.ensures.value in
+    let e_bs = get_elem?-eq-get_or bs 0 {n = idx + 1} (omega only (known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value)) in
+    grind only (e1, e_bs, known.checked_subslice-d1.ensures.picks, known.element-d1.is, known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value, elements, lengths) in
+  let g2 : get_or bs (idx + 2) 0 ≡ b2 =
+    let e2 = get_elem?-eq-get_or known.checked_subslice-d2.result.now 0 {n = idx} known.check_bound-then-len-2.ensures.value in
+    let e_bs = get_elem?-eq-get_or bs 0 {n = idx + 2} (omega only (known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value)) in
+    grind only (e2, e_bs, known.checked_subslice-d2.ensures.picks, known.element-d2.is, known.loop-i-test.is, known.end.is, known.len-then-len.ensures.value, elements, lengths) in
+  let w_eq : known.w.result ≡ u24 bs idx =
+    known.w.is
+      ∙ u24_from_bit_or b0 b1 b2 known.ranges-d0.value known.ranges-d1.value known.ranges-d2.value
+      ∙ grind only (g0, g1, g2) in
+  let mul_eq : known.wrapping_mul.result ≡ (known.w.result * HASH_MULT) % 2 ^ 32 =
+    omega only (known.wrapping_mul.ensures.low_bits, known.wrapping_mul.range) in
+  let s_eq : (known.wrapping_mul.result / 2 ^ 19) % 2 ^ 16 ≡ flz_hash (u24 bs idx) =
+    ap (λ v. (v / 2 ^ 19) % 2 ^ 16) mul_eq ∙ flz_hash_u32_mul known.w.result ∙ ap flz_hash w_eq in
+  let w_len : idx < length known.loop-i.w_out = known.check_bound-then-len-3.ensures.value in
+  let s_len : idx < length known.loop-i.s_out = known.check_bound-then-len-4.ensures.value in
+  (omega only (known.i.is, known.loop-i-test.is),
+   λ k k_lt.
+     let split : (k < idx) ⊎ (k ≡ idx) = omega only (k_lt, known.i.is) in
+     elim split [
+       inl lt ↦ grind only (elements, lt, known.loop-i.invariant.1 k lt)
+     | inr eq ↦ grind only (elements, eq, w_len, w_eq)
+     ],
+   λ k k_lt.
+     let split : (k < idx) ⊎ (k ≡ idx) = omega only (k_lt, known.i.is) in
+     elim split [
+       inl lt ↦ grind only (elements, lt, known.loop-i.invariant.2 k lt)
+     | inr eq ↦ grind only (elements, eq, s_len, s_eq)
+     ])
+
+pub flz-short_len-invariant_of-source {𝓁} : flz-short_len-invariant_of-source-goal {𝓁}
+flz-short_len-invariant_of-source generics known =
+  record {
+    mask_ok = known.requires.2;
+    len_ok = known.requires.0;
+    words_ok = λ k k_lt.
+      elim known.after-if-len-ge3.branch [
+        inr way ↦
+          elim way.not-then-len-ge3.branch [
+            inl lt3 ↦ let bot : ⊥ = omega only (k_lt, lt3.if-len-ge3.is, known.len.ensures.value) in elim bot [ ]
+          | inr gtN ↦ let bot : ⊥ = omega only (known.requires.0, gtN.if-len.is, gtN.len-then-len-ge3.ensures.value) in elim bot [ ]
+          ]
+      | inl way ↦
+          let i_eq : way.loop-i.i ≡ way.end.result = omega only (way.loop-i.invariant.0, way.loop-i-test.is) in
+          let k_lt_i : k < way.loop-i.i = omega only (k_lt, way.end.is, way.len-then-len.ensures.value, i_eq) in
+          let h_inv = way.loop-i.invariant.1 k k_lt_i in
+          grind only (way.words-is, way.end-w_out, way.checked_subslice-w_out.ensures.picks, k_lt_i, i_eq, h_inv, elements, lengths)
+      ];
+    slots_ok = λ k k_lt.
+      elim known.after-if-len-ge3.branch [
+        inr way ↦
+          elim way.not-then-len-ge3.branch [
+            inl lt3 ↦ let bot : ⊥ = omega only (k_lt, lt3.if-len-ge3.is, known.len.ensures.value) in elim bot [ ]
+          | inr gtN ↦ let bot : ⊥ = omega only (known.requires.0, gtN.if-len.is, gtN.len-then-len-ge3.ensures.value) in elim bot [ ]
+          ]
+      | inl way ↦
+          let i_eq : way.loop-i.i ≡ way.end.result = omega only (way.loop-i.invariant.0, way.loop-i-test.is) in
+          let k_lt_i : k < way.loop-i.i = omega only (k_lt, way.end.is, way.len-then-len.ensures.value, i_eq) in
+          let h_inv = way.loop-i.invariant.2 k k_lt_i in
+          grind only (way.slots-is, way.end-s_out, way.checked_subslice-s_out.ensures.picks, k_lt_i, i_eq, h_inv, elements, lengths)
+      ];
+  }
+
+pub flz-walk-outer-init {𝓁} : flz-walk-outer-init-goal {𝓁}
+flz-walk-outer-init generics known =
+  let bs = known.args.data.now in
+  let lim = known.if-total-lt13.position_limit in
+  let lim_eq : lim ≡ length bs - 13 =
+    elim known.if-total-lt13.branch [
+      inl w ↦ omega only (w.if-total-lt13.is, w.position_limit-is, known.len-total.ensures.value)
+    | inr w ↦ omega only (w.if-total-lt13.is, w.position_limit.is, w.position_limit-is, known.len-total.ensures.value)
+    ] in
+  let tbl_eq : map generics.P-Place.val (replicate 8192 known.start.result) ≡ replicate 8192 0 =
+    map-replicate generics.P-Place.val 8192 known.start.result
+      ∙ ap (replicate 8192) known.start.ensures.value in
+  let fuel_eq : flz_run bs lim (lim - 2) 2 0 0 (replicate 8192 0) ≡ flz_run bs lim lim 2 0 0 (replicate 8192 0) =
+    flz_run-fuel bs lim (lim - 2) lim 2 0 0 (replicate 8192 0) omega omega in
+  let run_eq : flz_run bs lim (lim - 2) 2 0 0 (map generics.P-Place.val (replicate 8192 known.start.result)) ≡ flz_compress_len_spec bs =
+    ap (flz_run bs lim (lim - 2) 2 0 0) tbl_eq
+      ∙ fuel_eq
+      ∙ ap (λ l. flz_run bs l l 2 0 0 (replicate 8192 0)) lim_eq in
+  (omega,
+   omega,
+   omega,
+   omega,
+   table-all-lt-replicate generics.P-Place.val 8192 known.start.result 2 (omega only known.start.ensures.value),
+   run_eq)
+
+pub flz-walk-scan-preserved {𝓁} : flz-walk-scan-preserved-goal {𝓁}
+flz-walk-scan-preserved generics known =
+  let bs = known.args.data.now in
+  let lim = known.if-total-lt13.position_limit in
+  let pos = known.scan.position in
+  let next_pos = known.position.result in
+  let cand = known.position-candidate.result in
+  let slot = known.slot-slot.result in
+  let anchor = known.outer.anchor in
+  let size = known.outer.size in
+  let val = generics.P-Place.val in
+  let inv = known.scan.invariant in
+  let cand_lt : cand < pos =
+    omega only (known.position-candidate.ensures.value, inv.4 slot known.element-table.value known.element-table.is) in
+  let dist_eq : known.wrapping_sub-distance.result ≡ pos - cand =
+    known.wrapping_sub-distance.ensures.exact (omega only cand_lt) in
+  let new_tbl_lt : (k : ℕ) (p : generics.P.Value) → get_elem? (set known.scan.table slot known.of-table.result) k ≡ Some p → val p < next_pos =
+    table-all-lt-set val known.scan.table slot known.of-table.result next_pos
+      (λ k p h. omega only (inv.4 k p h, known.position.is))
+      (omega only (known.of-table.ensures.value, known.position.is)) in
+  let run_eq : flz_run bs lim (lim - next_pos) next_pos anchor size (map val (set known.scan.table slot known.of-table.result)) ≡ flz_compress_len_spec bs =
+    let split : (pos + 1 < lim) ⊎ (lim ≤ pos + 1) = omega in
+    elim split [
+      inr ge ↦
+        let lhs : flz_run bs lim (lim - next_pos) next_pos anchor size (map val (set known.scan.table slot known.of-table.result)) ≡ size + literal_len (length bs - anchor) =
+          flz_run-stop bs lim (lim - next_pos) next_pos anchor size (map val (set known.scan.table slot known.of-table.result)) (omega only (ge, known.position.is)) in
+        let rhs : flz_run bs lim (lim - pos) pos anchor size (map val known.scan.table) ≡ size + literal_len (length bs - anchor) =
+          flz_run-stop bs lim (lim - pos) pos anchor size (map val known.scan.table) ge in
+        lhs ∙ sym rhs ∙ inv.5
+    | inl lt ↦
+        let fuel_step : lim - pos ≡ suc (lim - next_pos) = omega only (lt, known.position.is) in
+        let slot_eq : slot ≡ flz_hash (u24 bs pos) =
+          known.slot-slot.ensures.value ∙ ap (λ d. flz_hash (u24 d pos)) known.requires.0 in
+        let cand_eq : get_or (map val known.scan.table) (flz_hash (u24 bs pos)) 0 ≡ cand =
+          ap (λ s. get_or (map val known.scan.table) s 0) (sym slot_eq)
+            ∙ get_or-map-some val known.scan.table slot known.element-table.value known.element-table.is
+            ∙ sym known.position-candidate.ensures.value in
+        let tbl_eq : map val (set known.scan.table slot known.of-table.result) ≡ set (map val known.scan.table) (flz_hash (u24 bs pos)) pos =
+          map-set val known.scan.table slot known.of-table.result
+            ∙ ap (λ s. set (map val known.scan.table) s (val known.of-table.result)) slot_eq
+            ∙ ap (set (map val known.scan.table) (flz_hash (u24 bs pos))) known.of-table.ensures.value in
+        let no_match : (ltb (pos - cand) MAX_DIST && eqb (u24 bs pos) (u24 bs cand)) ≡ false =
+          elim known.not-then-distance-lt8192.branch [
+            inl far ↦ grind only (dist_eq, far.if-distance-lt8192.is)
+          | inr neq ↦
+              let w1 : neq.word.result ≡ u24 bs pos =
+                neq.word.ensures.value ∙ ap (λ d. u24 d (next_pos - 1)) known.requires.0 ∙ ap (u24 bs) (omega only known.position.is) in
+              let w2 : neq.word-then-distance-lt8192.result ≡ u24 bs cand =
+                neq.word-then-distance-lt8192.ensures.value ∙ ap (λ d. u24 d cand) known.requires.0 in
+              grind only (w1, w2, neq.if-word-word.is)
+          ] in
+        let step : flz_run bs lim (lim - pos) pos anchor size (map val known.scan.table)
+            ≡ flz_run bs lim (lim - next_pos) next_pos anchor size (map val (set known.scan.table slot known.of-table.result)) =
+          ap (λ f. flz_run bs lim f pos anchor size (map val known.scan.table)) fuel_step
+            ∙ grind only (lt, cand_eq, no_match, tbl_eq, known.position.is) in
+        sym step ∙ inv.5
+    ] in
+  (omega only (inv.0, known.position.is),
+   omega only (known.if-position-position_limit.is, known.position.is),
+   omega only (inv.2, known.position.is),
+   omega only (inv.3, known.position.is),
+   new_tbl_lt,
+   run_eq)
+
+pub flz-walk-outer-preserved {𝓁} : flz-walk-outer-preserved-goal {𝓁}
+flz-walk-outer-preserved generics known =
+  let bs = known.args.data.now in
+  let lim = known.if-total-lt13.position_limit in
+  let pos = known.position.result in
+  let cand = known.position-candidate.result in
+  let slot = known.slot-slot.result in
+  let anchor = known.outer.anchor in
+  let size = known.outer.size in
+  let matched = known.match_run-matched.result in
+  let p1 = known.position-2.result in
+  let p2 = known.position-3.result in
+  let p3 = known.position-4.result in
+  let val = generics.P-Place.val in
+  let inv = known.scan.invariant in
+  let oinv = known.outer.invariant in
+  elim known.after-scan.branch [
+    inl stopped ↦ let bot : ⊥ = omega only (stopped.if-position-position_limit.is, stopped.position-is, known.if-position-position_limit-2.is) in elim bot [ ]
+  | inr found ↦
+      let pos_eq : pos ≡ known.scan.position =
+        omega only (known.position.is, found.position-is, found.position.is) in
+      let pos_lt : pos + 1 < lim =
+        omega only (pos_eq, found.position-is, found.position.is, known.if-position-position_limit-2.is) in
+      let lim_le : lim + 13 ≤ known.len-total.result =
+        elim known.if-total-lt13.branch [
+          inl w ↦ let bot : ⊥ = omega only (pos_lt, w.position_limit-is) in elim bot [ ]
+        | inr w ↦ omega only (w.if-total-lt13.is, w.position_limit.is, w.position_limit-is)
+        ] in
+      let cand_lt : cand < pos =
+        omega only (pos_eq, known.position-candidate.ensures.value, inv.4 slot known.element-table.value known.element-table.is) in
+      let dist_eq : known.wrapping_sub-distance.result ≡ pos - cand =
+        known.wrapping_sub-distance.ensures.exact (omega only (cand_lt, pos_eq)) ∙ ap (λ x. x - cand) (sym pos_eq) in
+      let size1_eq : known.if-position-anchor.size ≡ size + literal_len (pos - anchor) =
+        elim known.if-position-anchor.branch [
+          inl gt ↦ gt.size-is ∙ gt.literal_cost-size.ensures.value
+        | inr le ↦
+            let zero_run : pos - anchor ≡ 0 = omega only (le.if-position-anchor.is, inv.3, pos_eq) in
+            le.size-is ∙ grind only zero_run
+        ] in
+      let size2_eq : known.match_cost-size.result ≡ size + literal_len (pos - anchor) + match_len_cost matched =
+        known.match_cost-size.ensures.value ∙ ap (λ s. s + match_len_cost matched) size1_eq in
+      let size2_bound : 32 * known.match_cost-size.result ≤ 33 * p3 =
+        let b_lit = literal_len-bound (pos - anchor) in
+        let b_mat = match_len_cost-bound matched known.match_run-matched.ensures.value.0 in
+        omega only (size2_eq, oinv.3, inv.3, pos_eq, b_lit, b_mat, known.position-2.is, known.position-3.is, known.position-4.is) in
+      let t1 = set known.scan.table slot known.of-table.result in
+      let t2 = set t1 known.slot.result known.of-table-2.result in
+      let t3 = set t2 known.slot-2.result known.of-table-3.result in
+      let t1_lt : (k : ℕ) (p : generics.P.Value) → get_elem? t1 k ≡ Some p → val p < p3 =
+        table-all-lt-set val known.scan.table slot known.of-table.result p3
+          (λ k p h. omega only (inv.4 k p h, pos_eq, known.match_run-matched.ensures.value.0, known.position-2.is, known.position-3.is, known.position-4.is))
+          (omega only (known.of-table.ensures.value, pos_eq, known.match_run-matched.ensures.value.0, known.position-2.is, known.position-3.is, known.position-4.is)) in
+      let t2_lt : (k : ℕ) (p : generics.P.Value) → get_elem? t2 k ≡ Some p → val p < p3 =
+        table-all-lt-set val t1 known.slot.result known.of-table-2.result p3 t1_lt
+          (omega only (known.of-table-2.ensures.value, known.position-3.is, known.position-4.is)) in
+      let t3_lt : (k : ℕ) (p : generics.P.Value) → get_elem? t3 k ≡ Some p → val p < p3 =
+        table-all-lt-set val t2 known.slot-2.result known.of-table-3.result p3 t2_lt
+          (omega only (known.of-table-3.ensures.value, known.position-4.is)) in
+      let fuel_step : lim - known.scan.position ≡ suc (lim - (pos + 1)) =
+        omega only (pos_eq, pos_lt) in
+      let slot_eq : slot ≡ flz_hash (u24 bs pos) =
+        known.slot-slot.ensures.value ∙ ap (λ d. flz_hash (u24 d known.scan.position)) known.requires.0 ∙ ap (λ x. flz_hash (u24 bs x)) (sym pos_eq) in
+      let cand_eq : get_or (map val known.scan.table) (flz_hash (u24 bs pos)) 0 ≡ cand =
+        ap (λ s. get_or (map val known.scan.table) s 0) (sym slot_eq)
+          ∙ get_or-map-some val known.scan.table slot known.element-table.value known.element-table.is
+          ∙ sym known.position-candidate.ensures.value in
+      let w1 : found.word.result ≡ u24 bs pos =
+        found.word.ensures.value ∙ ap (λ d. u24 d (found.position.result - 1)) known.requires.0 ∙ ap (u24 bs) (omega only (found.position.is, pos_eq)) in
+      let w2 : found.word-then-distance-lt8192.result ≡ u24 bs cand =
+        found.word-then-distance-lt8192.ensures.value ∙ ap (λ d. u24 d cand) known.requires.0 in
+      let yes_match : (ltb (pos - cand) MAX_DIST && eqb (u24 bs pos) (u24 bs cand)) ≡ true =
+        grind only (dist_eq, found.if-distance-lt8192.is, w1, w2, found.if-word-word.is) in
+      let t1_eq : map val t1 ≡ set (map val known.scan.table) (flz_hash (u24 bs pos)) pos =
+        map-set val known.scan.table slot known.of-table.result
+          ∙ ap (λ s. set (map val known.scan.table) s (val known.of-table.result)) slot_eq
+          ∙ ap (set (map val known.scan.table) (flz_hash (u24 bs pos))) (known.of-table.ensures.value ∙ sym pos_eq) in
+      let slot1_eq : known.slot.result ≡ flz_hash (u24 bs p1) =
+        known.slot.ensures.value ∙ ap (λ d. flz_hash (u24 d p1)) known.requires.0 in
+      let t2_eq : map val t2 ≡ set (map val t1) (flz_hash (u24 bs p1)) p1 =
+        map-set val t1 known.slot.result known.of-table-2.result
+          ∙ ap (λ s. set (map val t1) s (val known.of-table-2.result)) slot1_eq
+          ∙ ap (set (map val t1) (flz_hash (u24 bs p1))) known.of-table-2.ensures.value in
+      let slot2_eq : known.slot-2.result ≡ flz_hash (u24 bs p2) =
+        known.slot-2.ensures.value ∙ ap (λ d. flz_hash (u24 d p2)) known.requires.0 in
+      let t3_eq : map val t3 ≡ set (map val t2) (flz_hash (u24 bs p2)) p2 =
+        map-set val t2 known.slot-2.result known.of-table-3.result
+          ∙ ap (λ s. set (map val t2) s (val known.of-table-3.result)) slot2_eq
+          ∙ ap (set (map val t2) (flz_hash (u24 bs p2))) known.of-table-3.ensures.value in
+      let step : flz_run bs lim (lim - known.scan.position) known.scan.position anchor size (map val known.scan.table)
+          ≡ flz_run bs lim (lim - (pos + 1)) p3 p3 known.match_cost-size.result (map val t3) =
+        ap (λ f. flz_run bs lim f known.scan.position anchor size (map val known.scan.table)) fuel_step
+          ∙ ap (λ x. flz_run bs lim (suc (lim - (pos + 1))) x anchor size (map val known.scan.table)) (sym pos_eq)
+          ∙ grind only (pos_lt, cand_eq, yes_match, known.match_run-matched.ensures.value.2, size2_eq, known.position-2.is, known.position-3.is, known.position-4.is, t1_eq, t2_eq, t3_eq) in
+      let fuel_drop : flz_run bs lim (lim - p3) p3 p3 known.match_cost-size.result (map val t3)
+          ≡ flz_run bs lim (lim - (pos + 1)) p3 p3 known.match_cost-size.result (map val t3) =
+        flz_run-fuel bs lim (lim - p3) (lim - (pos + 1)) p3 p3 known.match_cost-size.result (map val t3)
+          omega
+          (omega only (known.match_run-matched.ensures.value.0, known.position-2.is, known.position-3.is, known.position-4.is)) in
+      (omega only (inv.2, pos_eq, known.position-2.is, known.position-3.is, known.position-4.is),
+       omega,
+       omega only (pos_lt, known.match_run-matched.ensures.value.1, lim_le, known.position-2.is, known.position-3.is, known.position-4.is),
+       size2_bound,
+       t3_lt,
+       fuel_drop ∙ sym step ∙ inv.5)
+  ]
