@@ -1,0 +1,137 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_set_other, at_set_same, same_elements
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, length-append, length-drop, length-set, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The first `n` places of an order hold numbers below `n`, and each of them.
+abbrev pub Filled : List ℕ → ℕ → Type 0
+Filled order n =
+    ((k i : ℕ) → k < n → get_elem? order k ≡ Some i → i < n)
+    × ((i : ℕ) → i < n → (k : ℕ) × (k < n) × (get_elem? order k ≡ Some i))
+
+-- The same with one place more, and the place `slot` left out.
+abbrev pub Hole : List ℕ → ℕ → ℕ → Type 0
+Hole order n slot =
+    (slot ≤ n)
+    × ((k i : ℕ) → k ≤ n → k ≢ slot → get_elem? order k ≡ Some i → i < n)
+    × ((i : ℕ) → i < n → (k : ℕ) × (k ≤ n) × (k ≢ slot) × (get_elem? order k ≡ Some i))
+
+-- The places from `count` on are right, and so are those that the first `at` places of the order name.
+abbrev pub Settled : (out target : List (List ℕ)) (order : List ℕ) (count at : ℕ) → Type 0
+Settled out target order count at =
+    (length out ≡ length target)
+    × ((j : ℕ) → count ≤ j → get_elem? out j ≡ get_elem? target j)
+    × ((k i : ℕ) → k < at → get_elem? order k ≡ Some i → get_elem? out i ≡ get_elem? target i)
+
+-- What the first `at` places of the order name is a place of a list of this size.
+abbrev pub Named : (order : List ℕ) (at size : ℕ) → Type 0
+Named order at size = (k i : ℕ) → k < at → get_elem? order k ≡ Some i → i < size
+
+same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+same_or_not a b = grind
+
+pub hole-start : (order : List ℕ) (n : ℕ) → Filled order n → Hole order n n
+hole-start order n filled =
+    (omega, (λ k i low apart found. filled.0 k i (grind only (low, apart)) found),
+     λ i inside. let at = filled.1 i inside in (at.0, omega only (at.1), (λ e. omega only (at.1, e)), at.2))
+
+pub hole-moved :
+    (order : List ℕ) (n slot x : ℕ) → Hole order n slot → 0 < slot → slot < length order → get_elem? order (slot - 1) ≡ Some x
+    → Hole (set order slot x) n (slot - 1)
+hole-moved order n slot x hole some inside found =
+    (omega only (hole.0),
+     (λ k i low apart at. elim (same_or_not k slot) [
+        inl here ↦ hole.1 (slot - 1) i (omega only (hole.0)) (λ e. omega only (e, some))
+            (found ∙ sym (at_set_same order slot x inside) ∙ ap (get_elem? (set order slot x)) (sym here) ∙ at)
+      | inr there ↦ hole.1 k i low there (sym (at_set_other order slot k x there) ∙ at)
+      ]),
+     λ i below.
+        let at = hole.2 i below in
+        elim (same_or_not at.0 (slot - 1)) [
+          inl last ↦ (slot, hole.0, (λ e. omega only (e, some)),
+              at_set_same order slot x inside ∙ sym found ∙ ap (get_elem? order) (sym last) ∙ at.3)
+        | inr other ↦ (at.0, at.1, other, at_set_other order slot at.0 x at.2 ∙ at.3)
+        ])
+
+pub hole-closed :
+    (order : List ℕ) (n slot : ℕ) → Hole order n slot → slot < length order → Filled (set order slot n) (n + 1)
+hole-closed order n slot hole inside =
+    ((λ k i low at. elim (same_or_not k slot) [
+        inl here ↦ grind only (at_set_same order slot n inside, ap (get_elem? (set order slot n)) here, at)
+      | inr there ↦ omega only (hole.1 k i (omega only low) there (sym (at_set_other order slot k n there) ∙ at))
+      ]),
+     λ i below. elim (same_or_not i n) [
+        inl last ↦ (slot, omega only (hole.0), at_set_same order slot n inside ∙ ap (λ m. Some m) (sym last))
+      | inr early ↦
+          let at = hole.2 i (grind only (below, early)) in
+          (at.0, omega only (at.1), at_set_other order slot at.0 n at.2 ∙ at.3)
+      ])
+
+pub settled-next :
+    (out target : List (List ℕ)) (order : List ℕ) (count at i : ℕ) (value : List ℕ)
+    → Settled out target order count at → get_elem? order at ≡ Some i → get_elem? target i ≡ Some value
+    → Settled (set out i value) target order count (at + 1)
+settled-next out target order count at i value held found right =
+    let inside : i < length out = omega only (at_bound target i right, held.0) in
+    let keep : (j : ℕ) → get_elem? out j ≡ get_elem? target j → get_elem? (set out i value) j ≡ get_elem? target j =
+        λ j same. elim (same_or_not j i) [
+          inl here ↦ ap (get_elem? (set out i value)) here ∙ at_set_same out i value inside ∙ sym right ∙ ap (get_elem? target) (sym here)
+        | inr there ↦ at_set_other out i j value there ∙ same
+        ] in
+    (length-set out i value ∙ held.0, (λ j late. keep j (held.1 j late)),
+     λ k m low at_k. elim (same_or_not k at) [
+        inl here ↦
+          let same : Some i ≡ Some m = sym found ∙ ap (get_elem? order) (sym here) ∙ at_k in
+          subst (λ n. get_elem? (set out i value) n ≡ get_elem? target n) (some-injective same) (at_set_same out i value inside ∙ sym right)
+      | inr there ↦ keep m (held.2 k m (grind only (low, there)) at_k)
+      ])
+  where
+    some-injective : {a b : ℕ} → Some a ≡ Some b → a ≡ b
+    some-injective e = cc
+
+pub named-next : (order : List ℕ) (at size i : ℕ) → Named order at size → get_elem? order at ≡ Some i → i < size → Named order (at + 1) size
+named-next order at size i named found inside k m low at_k = elim (same_or_not k at) [
+      inl here ↦
+        let same : Some i ≡ Some m = sym found ∙ ap (get_elem? order) (sym here) ∙ at_k in
+        grind only (same, inside)
+    | inr there ↦ named k m (grind only (low, there)) at_k
+    ]
+
+pub named-all : (order : List ℕ) (count size : ℕ) → Named order count size → Filled order count → count ≤ size
+named-all order zero size named filled = omega
+named-all order (suc n) size named filled =
+    let last = filled.1 n omega in
+    omega only (named last.0 n last.1 last.2)
+
+pub settled-all :
+    (out target : List (List ℕ)) (order : List ℕ) (count : ℕ) → Settled out target order count count → Filled order count → out ≡ target
+settled-all out target order count held filled =
+    same_elements out target λ j.
+        let cases : (count ≤ j) ⊎ (j < count) = omega in
+        elim cases [
+          inl late ↦ held.1 j late
+        | inr early ↦ let at = filled.1 j early in held.2 at.0 j at.1 at.2
+        ]
+
+pub at_map :
+    {A B : Type 0} (f : A → B) (list : List A) (i : ℕ) {x : A} → get_elem? list i ≡ Some x → get_elem? (map f list) i ≡ Some (f x)
+at_map f [] i found = grind
+at_map f (y ∷ list) zero found = grind
+at_map f (y ∷ list) (suc i) found = at_map f list i found
+
+pub target-late :
+    (results old : List (List ℕ)) (j : ℕ) → length results ≤ j → get_elem? old j ≡ get_elem? (results ++ drop (length results) old) j
+target-late results old j late =
+    sym (at_back results (drop (length results) old) j (j - length results) omega ∙ skipped (length results) old (j - length results)
+        ∙ ap (get_elem? old) {y = j} omega)
+  where
+    skipped : (n : ℕ) (list : List (List ℕ)) (i : ℕ) → get_elem? (drop n list) i ≡ get_elem? list (n + i)
+    skipped zero list i = ap (get_elem? list) omega
+    skipped (suc n) [] i = grind
+    skipped (suc n) (_ ∷ list) i = skipped n list i ∙ ap (get_elem? (_ ∷ list)) {x = suc (n + i)} {y = suc n + i} omega
+
+pub target-length :
+    (results old : List (List ℕ)) → length results ≤ length old → length (results ++ drop (length results) old) ≡ length old
+target-length results old fits = length-append results (drop (length results) old) ∙ omega (length-drop (length results) old, fits)

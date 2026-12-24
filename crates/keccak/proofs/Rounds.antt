@@ -1,0 +1,121 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Rounds ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keccak.crate.needs use permutation-round-returns-goal
+from Rattle.keccak.crate.proofs.Lists use all_three, joined, seen
+from Rattle.keccak.specs use parity, pi, rho, rotate, round, theta
+from RattleGenerated.Prelude use List, bit_and, bit_xor, refl, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌
+from native.List use get_or
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+abbrev slope : List ℕ → ℕ → ℕ
+slope s x = bit_xor (parity s (x + 4)) (rotate (parity s (x + 1)) 1)
+
+abbrev mixed : List ℕ → ℕ → ℕ
+mixed s i = get_or (pi (rho (theta s))) i 0
+
+abbrev chosen : ℕ → ℕ → ℕ → ℕ
+chosen a b c = bit_xor a (bit_and (2 ^ 64 - 1 - b) c)
+
+still_word : (word : ℕ) → word < 2 ^ 64 → word ≡ rotate word 0
+still_word word small = omega
+
+still : (state : List ℕ) {word : ℕ} → word ≡ get_or state 0 0 → word < 2 ^ 64 → get_or state 0 0 ≡ rotate (get_or state 0 0) 0
+still state {word} same small = sym same ∙ still_word word small ∙ ap (λ n. rotate n 0) same
+
+pub permutation-round-returns {𝓁} : permutation-round-returns-goal {𝓁}
+unfolding round
+permutation-round-returns known =
+    let s : List ℕ = known.args.state in
+    let v : ℕ = known.args.constant in
+    let w0 : known.element-state.value ≡ get_or s 0 0 = seen s 0 known.element-state.is in
+    let w1 : known.element-state-2.value ≡ get_or s 1 0 = seen s 1 known.element-state-2.is in
+    let w2 : known.element-state-3.value ≡ get_or s 2 0 = seen s 2 known.element-state-3.is in
+    let w3 : known.element-state-4.value ≡ get_or s 3 0 = seen s 3 known.element-state-4.is in
+    let w4 : known.element-state-5.value ≡ get_or s 4 0 = seen s 4 known.element-state-5.is in
+    let w5 : known.element-state-6.value ≡ get_or s 5 0 = seen s 5 known.element-state-6.is in
+    let w6 : known.element-state-7.value ≡ get_or s 6 0 = seen s 6 known.element-state-7.is in
+    let w7 : known.element-state-8.value ≡ get_or s 7 0 = seen s 7 known.element-state-8.is in
+    let w8 : known.element-state-9.value ≡ get_or s 8 0 = seen s 8 known.element-state-9.is in
+    let w9 : known.element-state-10.value ≡ get_or s 9 0 = seen s 9 known.element-state-10.is in
+    let w10 : known.element-state-11.value ≡ get_or s 10 0 = seen s 10 known.element-state-11.is in
+    let w11 : known.element-state-12.value ≡ get_or s 11 0 = seen s 11 known.element-state-12.is in
+    let w12 : known.element-state-13.value ≡ get_or s 12 0 = seen s 12 known.element-state-13.is in
+    let w13 : known.element-state-14.value ≡ get_or s 13 0 = seen s 13 known.element-state-14.is in
+    let w14 : known.element-state-15.value ≡ get_or s 14 0 = seen s 14 known.element-state-15.is in
+    let w15 : known.element-state-16.value ≡ get_or s 15 0 = seen s 15 known.element-state-16.is in
+    let w16 : known.element-state-17.value ≡ get_or s 16 0 = seen s 16 known.element-state-17.is in
+    let w17 : known.element-state-18.value ≡ get_or s 17 0 = seen s 17 known.element-state-18.is in
+    let w18 : known.element-state-19.value ≡ get_or s 18 0 = seen s 18 known.element-state-19.is in
+    let w19 : known.element-state-20.value ≡ get_or s 19 0 = seen s 19 known.element-state-20.is in
+    let w20 : known.element-state-21.value ≡ get_or s 20 0 = seen s 20 known.element-state-21.is in
+    let w21 : known.element-state-22.value ≡ get_or s 21 0 = seen s 21 known.element-state-22.is in
+    let w22 : known.element-state-23.value ≡ get_or s 22 0 = seen s 22 known.element-state-23.is in
+    let w23 : known.element-state-24.value ≡ get_or s 23 0 = seen s 23 known.element-state-24.is in
+    let w24 : known.element-state-25.value ≡ get_or s 24 0 = seen s 24 known.element-state-25.is in
+    let c0 : known.c0.result ≡ parity s 0 = known.c0.is ∙ ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor w0 w5) w10) w15) w20 in
+    let c1 : known.c1.result ≡ parity s 1 = known.c1.is ∙ ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor w1 w6) w11) w16) w21 in
+    let c2 : known.c2.result ≡ parity s 2 = known.c2.is ∙ ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor w2 w7) w12) w17) w22 in
+    let c3 : known.c3.result ≡ parity s 3 = known.c3.is ∙ ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor w3 w8) w13) w18) w23 in
+    let c4 : known.c4.result ≡ parity s 4 = known.c4.is ∙ ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor (ap₂ bit_xor w4 w9) w14) w19) w24 in
+    let r0 : known.rotate_left.result ≡ rotate (parity s 1) 1 = known.rotate_left.ensures.value ∙ ap (λ n. rotate n 1) c1 in
+    let d0 : known.d0.result ≡ slope s 0 = known.d0.is ∙ ap₂ bit_xor c4 r0 in
+    let r1 : known.rotate_left-2.result ≡ rotate (parity s 2) 1 = known.rotate_left-2.ensures.value ∙ ap (λ n. rotate n 1) c2 in
+    let d1 : known.d1.result ≡ slope s 1 = known.d1.is ∙ ap₂ bit_xor c0 r1 in
+    let r2 : known.rotate_left-3.result ≡ rotate (parity s 3) 1 = known.rotate_left-3.ensures.value ∙ ap (λ n. rotate n 1) c3 in
+    let d2 : known.d2.result ≡ slope s 2 = known.d2.is ∙ ap₂ bit_xor c1 r2 in
+    let r3 : known.rotate_left-4.result ≡ rotate (parity s 4) 1 = known.rotate_left-4.ensures.value ∙ ap (λ n. rotate n 1) c4 in
+    let d3 : known.d3.result ≡ slope s 3 = known.d3.is ∙ ap₂ bit_xor c2 r3 in
+    let r4 : known.rotate_left-5.result ≡ rotate (parity s 0) 1 = known.rotate_left-5.ensures.value ∙ ap (λ n. rotate n 1) c0 in
+    let d4 : known.d4.result ≡ slope s 4 = known.d4.is ∙ ap₂ bit_xor c3 r4 in
+    let b0 : known.b0.result ≡ mixed s 0 = known.b0.is ∙ ap₂ bit_xor w0 d0 ∙ still (theta s) (known.b0.is ∙ ap₂ bit_xor w0 d0) known.b0.range in
+    let b1 : known.rotate_left-b1.result ≡ mixed s 1 = known.rotate_left-b1.ensures.value ∙ ap (λ n. rotate n 44) (ap₂ bit_xor w6 d1) in
+    let b2 : known.rotate_left-b2.result ≡ mixed s 2 = known.rotate_left-b2.ensures.value ∙ ap (λ n. rotate n 43) (ap₂ bit_xor w12 d2) in
+    let b3 : known.rotate_left-b3.result ≡ mixed s 3 = known.rotate_left-b3.ensures.value ∙ ap (λ n. rotate n 21) (ap₂ bit_xor w18 d3) in
+    let b4 : known.rotate_left-b4.result ≡ mixed s 4 = known.rotate_left-b4.ensures.value ∙ ap (λ n. rotate n 14) (ap₂ bit_xor w24 d4) in
+    let b5 : known.rotate_left-b5.result ≡ mixed s 5 = known.rotate_left-b5.ensures.value ∙ ap (λ n. rotate n 28) (ap₂ bit_xor w3 d3) in
+    let b6 : known.rotate_left-b6.result ≡ mixed s 6 = known.rotate_left-b6.ensures.value ∙ ap (λ n. rotate n 20) (ap₂ bit_xor w9 d4) in
+    let b7 : known.rotate_left-b7.result ≡ mixed s 7 = known.rotate_left-b7.ensures.value ∙ ap (λ n. rotate n 3) (ap₂ bit_xor w10 d0) in
+    let b8 : known.rotate_left-b8.result ≡ mixed s 8 = known.rotate_left-b8.ensures.value ∙ ap (λ n. rotate n 45) (ap₂ bit_xor w16 d1) in
+    let b9 : known.rotate_left-b9.result ≡ mixed s 9 = known.rotate_left-b9.ensures.value ∙ ap (λ n. rotate n 61) (ap₂ bit_xor w22 d2) in
+    let b10 : known.rotate_left-b10.result ≡ mixed s 10 = known.rotate_left-b10.ensures.value ∙ ap (λ n. rotate n 1) (ap₂ bit_xor w1 d1) in
+    let b11 : known.rotate_left-b11.result ≡ mixed s 11 = known.rotate_left-b11.ensures.value ∙ ap (λ n. rotate n 6) (ap₂ bit_xor w7 d2) in
+    let b12 : known.rotate_left-b12.result ≡ mixed s 12 = known.rotate_left-b12.ensures.value ∙ ap (λ n. rotate n 25) (ap₂ bit_xor w13 d3) in
+    let b13 : known.rotate_left-b13.result ≡ mixed s 13 = known.rotate_left-b13.ensures.value ∙ ap (λ n. rotate n 8) (ap₂ bit_xor w19 d4) in
+    let b14 : known.rotate_left-b14.result ≡ mixed s 14 = known.rotate_left-b14.ensures.value ∙ ap (λ n. rotate n 18) (ap₂ bit_xor w20 d0) in
+    let b15 : known.rotate_left-b15.result ≡ mixed s 15 = known.rotate_left-b15.ensures.value ∙ ap (λ n. rotate n 27) (ap₂ bit_xor w4 d4) in
+    let b16 : known.rotate_left-b16.result ≡ mixed s 16 = known.rotate_left-b16.ensures.value ∙ ap (λ n. rotate n 36) (ap₂ bit_xor w5 d0) in
+    let b17 : known.rotate_left-b17.result ≡ mixed s 17 = known.rotate_left-b17.ensures.value ∙ ap (λ n. rotate n 10) (ap₂ bit_xor w11 d1) in
+    let b18 : known.rotate_left-b18.result ≡ mixed s 18 = known.rotate_left-b18.ensures.value ∙ ap (λ n. rotate n 15) (ap₂ bit_xor w17 d2) in
+    let b19 : known.rotate_left-b19.result ≡ mixed s 19 = known.rotate_left-b19.ensures.value ∙ ap (λ n. rotate n 56) (ap₂ bit_xor w23 d3) in
+    let b20 : known.rotate_left-b20.result ≡ mixed s 20 = known.rotate_left-b20.ensures.value ∙ ap (λ n. rotate n 62) (ap₂ bit_xor w2 d2) in
+    let b21 : known.rotate_left-b21.result ≡ mixed s 21 = known.rotate_left-b21.ensures.value ∙ ap (λ n. rotate n 55) (ap₂ bit_xor w8 d3) in
+    let b22 : known.rotate_left-b22.result ≡ mixed s 22 = known.rotate_left-b22.ensures.value ∙ ap (λ n. rotate n 39) (ap₂ bit_xor w14 d4) in
+    let b23 : known.rotate_left-b23.result ≡ mixed s 23 = known.rotate_left-b23.ensures.value ∙ ap (λ n. rotate n 41) (ap₂ bit_xor w15 d0) in
+    let b24 : known.rotate_left-b24.result ≡ mixed s 24 = known.rotate_left-b24.ensures.value ∙ ap (λ n. rotate n 2) (ap₂ bit_xor w21 d1) in
+    let a0 : known.a0.result ≡ get_or (round v s) 0 0 = known.a0.is ∙ ap (λ n. bit_xor n v) (all_three chosen b0 b1 b2) in
+    let a1 : known.a1.result ≡ get_or (round v s) 1 0 = known.a1.is ∙ all_three chosen b1 b2 b3 in
+    let a2 : known.a2.result ≡ get_or (round v s) 2 0 = known.a2.is ∙ all_three chosen b2 b3 b4 in
+    let a3 : known.a3.result ≡ get_or (round v s) 3 0 = known.a3.is ∙ all_three chosen b3 b4 b0 in
+    let a4 : known.a4.result ≡ get_or (round v s) 4 0 = known.a4.is ∙ all_three chosen b4 b0 b1 in
+    let a5 : known.a5.result ≡ get_or (round v s) 5 0 = known.a5.is ∙ all_three chosen b5 b6 b7 in
+    let a6 : known.a6.result ≡ get_or (round v s) 6 0 = known.a6.is ∙ all_three chosen b6 b7 b8 in
+    let a7 : known.a7.result ≡ get_or (round v s) 7 0 = known.a7.is ∙ all_three chosen b7 b8 b9 in
+    let a8 : known.a8.result ≡ get_or (round v s) 8 0 = known.a8.is ∙ all_three chosen b8 b9 b5 in
+    let a9 : known.a9.result ≡ get_or (round v s) 9 0 = known.a9.is ∙ all_three chosen b9 b5 b6 in
+    let a10 : known.a10.result ≡ get_or (round v s) 10 0 = known.a10.is ∙ all_three chosen b10 b11 b12 in
+    let a11 : known.a11.result ≡ get_or (round v s) 11 0 = known.a11.is ∙ all_three chosen b11 b12 b13 in
+    let a12 : known.a12.result ≡ get_or (round v s) 12 0 = known.a12.is ∙ all_three chosen b12 b13 b14 in
+    let a13 : known.a13.result ≡ get_or (round v s) 13 0 = known.a13.is ∙ all_three chosen b13 b14 b10 in
+    let a14 : known.a14.result ≡ get_or (round v s) 14 0 = known.a14.is ∙ all_three chosen b14 b10 b11 in
+    let a15 : known.a15.result ≡ get_or (round v s) 15 0 = known.a15.is ∙ all_three chosen b15 b16 b17 in
+    let a16 : known.a16.result ≡ get_or (round v s) 16 0 = known.a16.is ∙ all_three chosen b16 b17 b18 in
+    let a17 : known.a17.result ≡ get_or (round v s) 17 0 = known.a17.is ∙ all_three chosen b17 b18 b19 in
+    let a18 : known.a18.result ≡ get_or (round v s) 18 0 = known.a18.is ∙ all_three chosen b18 b19 b15 in
+    let a19 : known.a19.result ≡ get_or (round v s) 19 0 = known.a19.is ∙ all_three chosen b19 b15 b16 in
+    let a20 : known.a20.result ≡ get_or (round v s) 20 0 = known.a20.is ∙ all_three chosen b20 b21 b22 in
+    let a21 : known.a21.result ≡ get_or (round v s) 21 0 = known.a21.is ∙ all_three chosen b21 b22 b23 in
+    let a22 : known.a22.result ≡ get_or (round v s) 22 0 = known.a22.is ∙ all_three chosen b22 b23 b24 in
+    let a23 : known.a23.result ≡ get_or (round v s) 23 0 = known.a23.is ∙ all_three chosen b23 b24 b20 in
+    let a24 : known.a24.result ≡ get_or (round v s) 24 0 = known.a24.is ∙ all_three chosen b24 b20 b21 in
+    joined a0 (joined a1 (joined a2 (joined a3 (joined a4 (joined a5 (joined a6 (joined a7 (joined a8 (joined a9 (joined a10 (joined a11 (joined a12 (joined a13 (joined a14 (joined a15 (joined a16 (joined a17 (joined a18 (joined a19 (joined a20 (joined a21 (joined a22 (joined a23 (joined a24 refl))))))))))))))))))))))))

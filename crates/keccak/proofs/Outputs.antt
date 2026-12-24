@@ -1,0 +1,215 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.crate.proofs.Mixing use injected
+from Rattle.keccak.crate.proofs.Words use bytes-drop, bytes-take
+from Rattle.keccak.specs use
+    AllBytes, absorb, bytes_of, inject, last_block, little_endian, of_little_endian, permute, sponge, squeeze, word_at, zeros
+from RattleGenerated.Prelude use
+    List, [], bit_xor, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use zero-bit_xor
+from native.List use
+    drop-drop, drop-nil, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same,
+    length-append, length-drop, length-replicate, length-set, length-take_of_le, replicate, replicate-append-replicate, set, take-add,
+    take_of_length-le
+from std.List use append_assoc
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+pub bytes_of-next :
+    (words : List ℕ) (i : ℕ) → i < length words
+    → take (8 * (i + 1)) (bytes_of words) ≡ take (8 * i) (bytes_of words) ++ little_endian 8 (get_or words i 0)
+bytes_of-next [] i inside = absurd omega
+bytes_of-next (w ∷ words) zero inside = refl
+bytes_of-next (w ∷ words) (suc i) inside =
+    ap (λ k. take k (bytes_of (w ∷ words))) {x = 8 * (suc i + 1)} {y = 8 + 8 * (i + 1)} omega
+    ∙ eight w (bytes_of words) (8 * (i + 1))
+    ∙ ap (λ l. little_endian 8 w ++ l) (bytes_of-next words i omega)
+    ∙ sym (append_assoc (little_endian 8 w) (take (8 * i) (bytes_of words)) (little_endian 8 (get_or words i 0)))
+    ∙ ap (λ l. l ++ little_endian 8 (get_or words i 0)) (sym (eight w (bytes_of words) (8 * i)))
+    ∙ ap (λ k. take k (bytes_of (w ∷ words)) ++ little_endian 8 (get_or words i 0)) {x = 8 + 8 * i} {y = 8 * suc i} omega
+  where
+    eight : (w : ℕ) (rest : List ℕ) (k : ℕ) → take (8 + k) (little_endian 8 w ++ rest) ≡ little_endian 8 w ++ take k rest
+    eight w rest k = ap (λ n. take n (little_endian 8 w ++ rest)) {x = 8 + k} {y = suc (suc (suc (suc (suc (suc (suc (suc k)))))))} omega
+
+value-digits : (n word : ℕ) → word < 256 ^ n → of_little_endian (little_endian n word) ≡ word
+value-digits zero word small = omega
+value-digits (suc n) word small =
+    let more : 256 ^ suc n ≡ 256 * 256 ^ n = omega in
+    ap (λ k. word % 256 + 256 * k) (value-digits n (word / 256) (omega only (small, more))) ∙ omega
+
+pub digits-value : (bytes : List ℕ) → AllBytes bytes → little_endian (length bytes) (of_little_endian bytes) ≡ bytes
+digits-value [] _ = refl
+digits-value (x ∷ bytes) p =
+    let rest : ℕ = of_little_endian bytes in
+    let low : (x + 256 * rest) % 256 ≡ x = omega only (p.0) in
+    let high : (x + 256 * rest) / 256 ≡ rest = omega only (p.0) in
+    ap₂ (λ a b. a ∷ little_endian (length bytes) b) low high ∙ ap (λ l. x ∷ l) (digits-value bytes p.1)
+
+pub word-bytes_of : (words : List ℕ) (i : ℕ) → ((k : ℕ) → get_or words k 0 < 2 ^ 64) → word_at (bytes_of words) i ≡ get_or words i 0
+word-bytes_of [] i _ = ap (λ l. of_little_endian (take 8 l)) (drop-nil (8 * i))
+word-bytes_of (w ∷ words) zero small = value-digits 8 w (small 0)
+word-bytes_of (w ∷ words) (suc i) small =
+    ap (λ k. of_little_endian (take 8 (drop k (bytes_of (w ∷ words))))) {x = 8 * suc i} {y = suc (suc (suc (suc (suc (suc (suc (suc (8 * i))))))))} omega
+    ∙ word-bytes_of words i λ k. small (suc k)
+
+abbrev pub words_at : ℕ → ℕ → List ℕ → List ℕ
+words_at zero _ _ = []
+words_at (suc n) k bytes = of_little_endian (take 8 (drop k bytes)) ∷ words_at n (k + 8) bytes
+
+pub rejoined :
+    (n k : ℕ) (bytes : List ℕ) → AllBytes bytes → k + 8 * n ≤ length bytes
+    → bytes_of (words_at n k bytes) ≡ take (8 * n) (drop k bytes)
+rejoined zero k bytes _ _ = refl
+rejoined (suc n) k bytes p fits =
+    let first : List ℕ = take 8 (drop k bytes) in
+    let size : length first ≡ 8 = length-take_of_le 8 (drop k bytes) (omega (length-drop k bytes)) in
+    ap₂ (λ a b. a ++ b)
+        (ap (λ m. little_endian m (of_little_endian first)) (sym size) ∙ digits-value first (bytes-take 8 (drop k bytes) (bytes-drop k bytes p)))
+        (rejoined n (k + 8) bytes p omega ∙ ap (take (8 * n)) (sym (drop-drop 8 k bytes)))
+    ∙ sym (take-add 8 (8 * n) (drop k bytes)) ∙ ap (λ m. take m (drop k bytes)) {x = 8 + 8 * n} {y = 8 * suc n} omega
+
+bytes_of-append : (a b : List ℕ) → bytes_of (a ++ b) ≡ bytes_of a ++ bytes_of b
+bytes_of-append [] b = refl
+bytes_of-append (w ∷ a) b = ap (λ l. little_endian 8 w ++ l) (bytes_of-append a b)
+
+bytes_of-zeros : (n : ℕ) → bytes_of (zeros n) ≡ zeros (8 * n)
+unfolding replicate
+bytes_of-zeros zero = refl
+bytes_of-zeros (suc n) =
+    ap (λ l. zeros 8 ++ l) (bytes_of-zeros n)
+    ∙ ap zeros {x = suc (suc (suc (suc (suc (suc (suc (suc (8 * n))))))))} {y = 8 * suc n} omega
+
+pub bytes_of-length : (a : List ℕ) → length (bytes_of a) ≡ 8 * length a
+bytes_of-length [] = refl
+bytes_of-length (w ∷ a) = ap (λ n. suc (suc (suc (suc (suc (suc (suc (suc n)))))))) (bytes_of-length a) ∙ omega
+
+abbrev pub block_words : List ℕ → ℕ → List ℕ
+block_words words tail = words ++ (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ [])))
+
+last_block-words : (words : List ℕ) (tail : ℕ) → length words < 16 → last_block words tail ≡ bytes_of (block_words words tail)
+unfolding replicate
+last_block-words words tail short =
+    let n : ℕ = 15 - length words in
+    let ends : bytes_of (zeros n ++ (2 ^ 63 ∷ [])) ≡ zeros (127 - 8 * length words) ++ (128 ∷ []) =
+        bytes_of-append (zeros n) (2 ^ 63 ∷ []) ∙ ap (λ l. l ++ bytes_of (2 ^ 63 ∷ [])) (bytes_of-zeros n)
+        ∙ sym (append_assoc (zeros (8 * n)) (zeros 7) (128 ∷ []))
+        ∙ ap (λ l. l ++ (128 ∷ [])) (replicate-append-replicate (8 * n) 7 0 ∙ ap zeros {x = 8 * n + 7} {y = 127 - 8 * length words} omega) in
+    append_assoc (bytes_of words ++ little_endian 8 tail) (zeros (127 - 8 * length words)) (128 ∷ [])
+    ∙ append_assoc (bytes_of words) (little_endian 8 tail) (zeros (127 - 8 * length words) ++ (128 ∷ []))
+    ∙ sym (bytes_of-append words (tail ∷ (zeros n ++ (2 ^ 63 ∷ []))) ∙ ap (λ l. bytes_of words ++ (little_endian 8 tail ++ l)) ends)
+
+block_words-length : (words : List ℕ) (tail : ℕ) → length words < 16 → length (block_words words tail) ≡ 17
+block_words-length words tail short =
+    length-append words (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ [])))
+    ∙ ap (λ n. length words + suc n) (length-append (zeros (15 - length words)) (2 ^ 63 ∷ []))
+    ∙ omega (length-replicate (15 - length words) zero, short)
+
+-- What the words of the last block are, place by place.
+at_words : (words : List ℕ) (tail i : ℕ) → i < length words → get_or (block_words words tail) i 0 ≡ get_or words i 0
+at_words words tail i inside = get_or-append words (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ []))) 0 i inside
+
+behind_words :
+    (words : List ℕ) (tail i : ℕ) → length words ≤ i
+    → get_or (block_words words tail) i 0 ≡ get_or (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ []))) (i - length words) 0
+behind_words words tail i after = get_or-append_right words (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ []))) 0 i after
+
+at_tail : (words : List ℕ) (tail : ℕ) → get_or (block_words words tail) (length words) 0 ≡ tail
+at_tail words tail =
+    behind_words words tail (length words) omega
+    ∙ ap (λ k. get_or (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ []))) k 0) {x = length words - length words} {y = 0} omega
+
+past_tail :
+    (words : List ℕ) (tail i : ℕ) → length words < i
+    → get_or (block_words words tail) i 0 ≡ get_or (zeros (15 - length words) ++ (2 ^ 63 ∷ [])) (i - length words - 1) 0
+past_tail words tail i after =
+    behind_words words tail i omega
+    ∙ ap (λ k. get_or (tail ∷ (zeros (15 - length words) ++ (2 ^ 63 ∷ []))) k 0) {x = i - length words} {y = suc (i - length words - 1)} omega
+
+at_zeros : (words : List ℕ) (tail i : ℕ) → length words < i → i < 16 → get_or (block_words words tail) i 0 ≡ 0
+at_zeros words tail i after before =
+    let n : ℕ = 15 - length words in
+    let k : ℕ = i - length words - 1 in
+    past_tail words tail i after
+    ∙ get_or-append (zeros n) (2 ^ 63 ∷ []) 0 k (omega (length-replicate n zero, after, before))
+    ∙ get_or-replicate 0 0 n omega
+
+at_last : (words : List ℕ) (tail : ℕ) → length words < 16 → get_or (block_words words tail) 16 0 ≡ 2 ^ 63
+at_last words tail short =
+    let n : ℕ = 15 - length words in
+    past_tail words tail 16 short
+    ∙ get_or-append_right (zeros n) (2 ^ 63 ∷ []) 0 (16 - length words - 1) (omega (length-replicate n zero, short))
+    ∙ ap (λ k. get_or (2 ^ 63 ∷ []) k 0) {y = 0} (omega (length-replicate n zero, short))
+
+pub words-mixed :
+    (words state : List ℕ) (tail : ℕ) → length words < 16 → ((k : ℕ) → get_or words k 0 < 2 ^ 64) → tail < 2 ^ 64
+    → state ≡ words ++ zeros (25 - length words)
+    → let filled = set state (length words) (bit_xor (get_or state (length words) 0) tail) in
+        set filled 16 (bit_xor (get_or filled 16 0) (2 ^ 63)) ≡ inject (replicate 25 0) (last_block words tail)
+words-mixed words state tail short small tail_small is =
+    let filled : List ℕ = set state (length words) (bit_xor (get_or state (length words) 0) tail) in
+    injected (set filled 16 (bit_xor (get_or filled 16 0) (2 ^ 63))) (replicate 25 0) (last_block words tail)
+        (length-set filled 16 (bit_xor (get_or filled 16 0) (2 ^ 63)) ∙ length-set state (length words) (bit_xor (get_or state (length words) 0) tail) ∙ size)
+        λ i inside. left i inside ∙ sym (right i inside)
+  where
+    size : length state ≡ 25
+    size = ap length is ∙ length-append words (zeros (25 - length words)) ∙ omega (length-replicate (25 - length words) zero, short)
+    before : (i : ℕ) → i < length words → get_or state i 0 ≡ get_or words i 0
+    before i inside = ap (λ l. get_or l i 0) is ∙ get_or-append words (zeros (25 - length words)) 0 i inside
+    after : (i : ℕ) → length words ≤ i → i < 25 → get_or state i 0 ≡ 0
+    after i past inside =
+        ap (λ l. get_or l i 0) is ∙ get_or-append_right words (zeros (25 - length words)) 0 i past
+        ∙ get_or-replicate 0 0 (25 - length words) omega
+    each : (i : ℕ) → get_or (block_words words tail) i 0 < 2 ^ 64
+    each i =
+        let cases : (i < length words) ⊎ ((i ≡ length words) ⊎ (((length words < i) × (i < 16)) ⊎ ((i ≡ 16) ⊎ (16 < i)))) = grind only (short) in
+        elim cases [
+          inl a ↦ omega only (at_words words tail i a, small i)
+        | inr (inl b) ↦ omega only (ap (λ k. get_or (block_words words tail) k 0) b, at_tail words tail, tail_small)
+        | inr (inr (inl c)) ↦ omega only (at_zeros words tail i c.0 c.1)
+        | inr (inr (inr (inl d))) ↦ omega only (ap (λ k. get_or (block_words words tail) k 0) d, at_last words tail short)
+        | inr (inr (inr (inr e))) ↦ omega only (get_or-eq_default (block_words words tail) 0 {n = i} (omega only (block_words-length words tail short, e)))
+        ]
+    right : (i : ℕ) → i < 25 → bit_xor (get_or (replicate 25 0) i 0) (word_at (last_block words tail) i) ≡ get_or (block_words words tail) i 0
+    right i inside =
+        ap₂ bit_xor (get_or-replicate 0 0 25 inside)
+            (ap (λ l. word_at l i) (last_block-words words tail short) ∙ word-bytes_of (block_words words tail) i each)
+        ∙ zero-bit_xor (get_or (block_words words tail) i 0)
+    left :
+        (i : ℕ) → i < 25
+        → let filled = set state (length words) (bit_xor (get_or state (length words) 0) tail) in
+            get_or (set filled 16 (bit_xor (get_or filled 16 0) (2 ^ 63))) i 0 ≡ get_or (block_words words tail) i 0
+    left i inside =
+        let n : ℕ = length words in
+        let put : ℕ = bit_xor (get_or state n 0) tail in
+        let filled : List ℕ = set state n put in
+        let last : ℕ = bit_xor (get_or filled 16 0) (2 ^ 63) in
+        let wide : length filled ≡ 25 = length-set state n put ∙ size in
+        let cases : (i < n) ⊎ ((i ≡ n) ⊎ (((n < i) × (i < 16)) ⊎ ((i ≡ 16) ⊎ (16 < i)))) = grind only (short) in
+        elim cases [
+          inl a ↦
+              get_or-set-ne filled 16 i last 0 (λ e. absurd (omega only (e, a, short))) ∙ get_or-set-ne state n i put 0 (λ e. absurd (omega only (e, a)))
+              ∙ before i a ∙ sym (at_words words tail i a)
+        | inr (inl b) ↦
+              get_or-set-ne filled 16 i last 0 (λ e. absurd (omega only (e, b, short))) ∙ ap (λ k. get_or filled k 0) b
+              ∙ get_or-set_same state n put 0 (omega only (size, short)) ∙ ap (λ k. bit_xor k tail) (after n omega omega) ∙ zero-bit_xor tail
+              ∙ sym (at_tail words tail) ∙ ap (λ k. get_or (block_words words tail) k 0) (sym b)
+        | inr (inr (inl c)) ↦
+              get_or-set-ne filled 16 i last 0 (λ e. absurd (omega only (e, c.1))) ∙ get_or-set-ne state n i put 0 (λ e. absurd (omega only (e, c.0)))
+              ∙ after i (omega only (c.0)) inside ∙ sym (at_zeros words tail i c.0 c.1)
+        | inr (inr (inr (inl d))) ↦
+              ap (λ k. get_or (set filled 16 last) k 0) d ∙ get_or-set_same filled 16 last 0 (omega only wide)
+              ∙ ap (λ k. bit_xor k (2 ^ 63)) (get_or-set-ne state n 16 put 0 (λ e. absurd (omega only (e, short))) ∙ after 16 omega omega)
+              ∙ zero-bit_xor (2 ^ 63) ∙ sym (at_last words tail short) ∙ ap (λ k. get_or (block_words words tail) k 0) (sym d)
+        | inr (inr (inr (inr e))) ↦
+              get_or-set-ne filled 16 i last 0 (λ s. absurd (omega only (s, e))) ∙ get_or-set-ne state n i put 0 (λ s. absurd (omega only (s, e, short)))
+              ∙ after i (omega only (e, short)) inside
+              ∙ sym (get_or-eq_default (block_words words tail) 0 (omega only (block_words-length words tail short, e)))
+        ]
+
+pub sponge-last_block :
+    (words : List ℕ) (tail : ℕ) → length words < 16
+    → sponge (last_block words tail) ≡ squeeze (permute (inject (replicate 25 0) (last_block words tail)))
+sponge-last_block words tail short =
+    let block : List ℕ = last_block words tail in
+    let size : length block ≡ 136 =
+        ap length (last_block-words words tail short) ∙ bytes_of-length (block_words words tail) ∙ ap (λ n. 8 * n) (block_words-length words tail short) in
+    ap (λ n. squeeze (absorb (n / 136) (replicate 25 0) block)) size
+    ∙ ap (λ l. squeeze (permute (inject (replicate 25 0) l))) (take_of_length-le block {i = 136} (omega only size))

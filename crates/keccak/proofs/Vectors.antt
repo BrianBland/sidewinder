@@ -1,0 +1,33 @@
+-- The specification evaluated by the checker, against known digests: of nothing, of "abc", of 135 zeros (the padding is
+-- one byte) and of 136 (the padding is a block of its own).
+from Rattle.keccak.specs use inject, keccak, permute, round
+from RattleGenerated.Prelude use [], refl, ◌∷◌, ◌≡◌
+from native.List use replicate
+
+pub empty :
+    keccak []
+    ≡ 197 ∷ 210 ∷ 70 ∷ 1 ∷ 134 ∷ 247 ∷ 35 ∷ 60 ∷ 146 ∷ 126 ∷ 125 ∷ 178 ∷ 220 ∷ 199 ∷ 3 ∷ 192
+      ∷ 229 ∷ 0 ∷ 182 ∷ 83 ∷ 202 ∷ 130 ∷ 39 ∷ 59 ∷ 123 ∷ 250 ∷ 216 ∷ 4 ∷ 93 ∷ 133 ∷ 164 ∷ 112 ∷ []
+unfolding keccak inject permute round replicate
+empty = refl
+
+pub abc :
+    keccak (97 ∷ 98 ∷ 99 ∷ [])
+    ≡ 78 ∷ 3 ∷ 101 ∷ 122 ∷ 234 ∷ 69 ∷ 169 ∷ 79 ∷ 199 ∷ 212 ∷ 123 ∷ 168 ∷ 38 ∷ 200 ∷ 214 ∷ 103
+      ∷ 192 ∷ 209 ∷ 230 ∷ 227 ∷ 58 ∷ 100 ∷ 160 ∷ 54 ∷ 236 ∷ 68 ∷ 245 ∷ 143 ∷ 161 ∷ 45 ∷ 108 ∷ 69 ∷ []
+unfolding keccak inject permute round replicate
+abc = refl
+
+pub one_byte_short :
+    keccak (replicate 135 0)
+    ≡ 41 ∷ 227 ∷ 112 ∷ 79 ∷ 238 ∷ 202 ∷ 127 ∷ 185 ∷ 186 ∷ 34 ∷ 159 ∷ 15 ∷ 160 ∷ 77 ∷ 155 ∷ 54
+      ∷ 68 ∷ 156 ∷ 243 ∷ 173 ∷ 110 ∷ 29 ∷ 133 ∷ 217 ∷ 207 ∷ 255 ∷ 58 ∷ 16 ∷ 223 ∷ 154 ∷ 188 ∷ 62 ∷ []
+unfolding keccak inject permute round replicate
+one_byte_short = refl
+
+pub whole_block :
+    keccak (replicate 136 0)
+    ≡ 58 ∷ 89 ∷ 18 ∷ 167 ∷ 197 ∷ 250 ∷ 160 ∷ 110 ∷ 228 ∷ 254 ∷ 144 ∷ 98 ∷ 83 ∷ 227 ∷ 57 ∷ 70
+      ∷ 122 ∷ 156 ∷ 232 ∷ 125 ∷ 83 ∷ 60 ∷ 101 ∷ 190 ∷ 60 ∷ 21 ∷ 203 ∷ 35 ∷ 28 ∷ 219 ∷ 37 ∷ 249 ∷ []
+unfolding keccak inject permute round replicate
+whole_block = refl

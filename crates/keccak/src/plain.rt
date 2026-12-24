@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+use crate::keccak_f1600;
+
+pub const RATE: usize = 136;
+pub const RATE_LANES: usize = 17;
+pub const FINAL_LANE: usize = 16;
+pub const FINAL_BIT: u64 = 0x8000000000000000;
+pub const DOMAIN_BYTE: u8 = 0x01;
+
+pub fn load_lane(data: &[u8], at: usize) -> u64
+    ensures { result ≡ specs.of_little_endian (take 8 (drop at «data».now)) }
+    total_if { ⊤ }
+    panics_only_if { length «data».now < at + 8 }
+{
+    u64::from_le_bytes([
+        data[at],
+        data[at + 1],
+        data[at + 2],
+        data[at + 3],
+        data[at + 4],
+        data[at + 5],
+        data[at + 6],
+        data[at + 7],
+    ])
+}
+
+pub fn absorb_byte(state: &mut [u64; 25], position: usize, byte: u8)
+    ensures { state.new ≡ specs.inject state.old (specs.zeros position ++ (byte ∷ [])) }
+    total_if { ⊤ }
+    panics_only_if { 200 ≤ position }
+{
+    let shift = ((position & 7) as u64) * 8;
+    state[position >> 3] ^= (byte as u64) << shift;
+}
+
+fn absorb_block(state: &mut [u64; 25], data: &[u8], at: usize)
+    ensures { state.new ≡ specs.permute (specs.inject state.old (take 136 (drop at «data».now))) }
+    total_if { ⊤ }
+    panics_only_if { length «data».now < at + 136 }
+{
+    let mut lane = 0;
+    while lane < RATE_LANES {
+        state[lane] ^= load_lane(data, at + lane * 8);
+        lane += 1;
+    }
+    keccak_f1600(state);
+}
+
+pub fn absorb_blocks(state: &mut [u64; 25], data: &[u8], start: usize) -> usize
+    ensures { result ≡ start + 136 * ((length «data».now - start) / 136) }
+    ensures absorbs { state.new ≡ specs.absorb ((length «data».now - start) / 136) state.old (drop start «data».now) }
+    total_if { ⊤ }
+    panics_only_if { length «data».now < start }
+{
+    let length = data.len();
+    let mut at = start;
+    while length - at >= RATE {
+        absorb_block(state, data, at);
+        at += RATE;
+    }
+    at
+}
+
+pub fn absorb_remainder(state: &mut [u64; 25], data: &[u8], start: usize) -> usize
+    ensures { result ≡ length «data».now - start }
+    ensures absorbs { state.new ≡ specs.inject state.old (drop start «data».now) }
+    total_if { ⊤ }
+    panics_only_if { (length «data».now < start) ⊎ (start + 200 < length «data».now) }
+{
+    let length = data.len();
+    let mut at = start;
+    let mut lane = 0;
+    while length - at >= 8 {
+        state[lane] ^= load_lane(data, at);
+        lane += 1;
+        at += 8;
+    }
+    let mut position = lane * 8;
+    while at < length {
+        absorb_byte(state, position, data[at]);
+        position += 1;
+        at += 1;
+    }
+    position
+}
+
+pub fn finish(state: &mut [u64; 25], position: usize) -> [u8; 32]
+    ensures {
+        position < 136
+        → result ≡ specs.squeeze (specs.permute (specs.inject state.old (specs.zeros position ++ specs.padding position)))
+    }
+    total_if { ⊤ }
+    panics_only_if { 200 ≤ position }
+{
+    absorb_byte(state, position, DOMAIN_BYTE);
+    state[FINAL_LANE] ^= FINAL_BIT;
+    keccak_f1600(state);
+    squeeze(state)
+}
+
+#[total]
+fn squeeze(state: &[u64; 25]) -> [u8; 32]
+    ensures { result ≡ specs.squeeze state.now }
+{
+    let mut digest = [0u8; 32];
+    let mut lane = 0;
+    while lane < 4 {
+        let bytes = state[lane].to_le_bytes();
+        let mut index = 0;
+        while index < 8 {
+            digest[lane * 8 + index] = bytes[index];
+            index += 1;
+        }
+        lane += 1;
+    }
+    digest
+}
+
+#[total]
+pub fn keccak256(data: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.keccak «data».now }
+{
+    let mut state = [0u64; 25];
+    let at = absorb_blocks(&mut state, data, 0);
+    let position = absorb_remainder(&mut state, data, at);
+    finish(&mut state, position)
+}
+
+#[total]
+pub fn keccak256_padded(blocks: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.sponge blocks.now }
+{
+    let mut state = [0u64; 25];
+    absorb_blocks(&mut state, blocks, 0);
+    squeeze(&state)
+}
+
+#[total]
+pub fn keccak256_words<const N: usize>(words: &[u64; N], tail: u64) -> [u8; 32]
+    ensures { N < 16 → result ≡ specs.sponge (specs.last_block words.now tail) }
+{
+    let mut state = [0u64; 25];
+    let mut index = 0;
+    while index < N && index < FINAL_LANE {
+        state[index] = words[index];
+        index += 1;
+    }
+    state[index] ^= tail;
+    state[FINAL_LANE] ^= FINAL_BIT;
+    keccak_f1600(&mut state);
+    squeeze(&state)
+}

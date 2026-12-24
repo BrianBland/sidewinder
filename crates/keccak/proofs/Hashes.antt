@@ -1,0 +1,218 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hashes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, take_next
+from Rattle.keccak.crate.needs use
+    plain-keccak256-returns-goal, plain-keccak256_words-loop-index-preserved-goal, plain-keccak256_words-returns-goal,
+    stream-impl-Keccak256-finalize-returns-goal, stream-impl-Keccak256-new-returns-goal, stream-impl-Keccak256-update-loop-at-init-goal,
+    stream-impl-Keccak256-update-loop-at-preserved-goal, stream-impl-Keccak256-update-returns-goal
+from Rattle.keccak.crate.proofs.Blocks use closed, holds-block, holds-filled, holds-more, holds-start
+from Rattle.keccak.crate.proofs.Lists use seen
+from Rattle.keccak.crate.proofs.Mixing use inject-zeros
+from Rattle.keccak.crate.proofs.Outputs use sponge-last_block, words-mixed
+from Rattle.keccak.crate.proofs.Steps use byte-step
+from Rattle.keccak.crate.proofs.Words use all_bytes, bytes-drop, bytes-take, bytes-zeros
+from Rattle.keccak.specs use AllBytes, Holds, absorb, inject, permute, squeeze, zeros
+from RattleGenerated.Prelude use
+    List, Some, [], bit_xor, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop-drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length-drop, length-replicate, length-take_of_le, replicate,
+    set, take-append-drop, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+pub plain-keccak256-returns {𝓁} : plain-keccak256-returns-goal {𝓁}
+plain-keccak256-returns known =
+    let input : List ℕ = known.args.«data».now in
+    let n : ℕ = length input / 136 in
+    let at : known.absorb_blocks-at.result ≡ 136 * n = known.absorb_blocks-at.ensures.value ∙ omega in
+    let position : known.absorb_remainder-position.result ≡ length input % 136 =
+        known.absorb_remainder-position.ensures.value ∙ omega only (at) in
+    let state : known.borrow-absorb_remainder.new ≡ inject (absorb n (replicate 25 0) input) (drop (136 * n) input) =
+        known.absorb_remainder-position.ensures.absorbs ∙ ap₂ (λ s k. inject s (drop k input)) known.absorb_blocks-at.ensures.absorbs at
+        ∙ ap (λ k. inject (absorb (k / 136) (replicate 25 0) input) (drop (136 * n) input)) {x = length input - 0} {y = length input} omega in
+    known.finish.ensures.value (omega only position)
+    ∙ closed input known.borrow-absorb_remainder.new known.absorb_remainder-position.result
+        (all_bytes input known.ranges.«data-items», position, state)
+
+more : (m n : ℕ) → m ≡ suc n → zeros m ≡ 0 ∷ zeros n
+unfolding replicate
+more m n e = ap zeros e
+
+put_next : (front : List ℕ) (n old x : ℕ) → set (front ++ (old ∷ zeros n)) (length front) x ≡ (front ++ (x ∷ [])) ++ zeros n
+put_next [] n old x = refl
+put_next (y ∷ front) n old x = ap (λ l. y ∷ l) (put_next front n old x)
+
+pub plain-keccak256_words-loop-index-preserved {𝓁} : plain-keccak256_words-loop-index-preserved-goal {𝓁}
+plain-keccak256_words-loop-index-preserved generics known =
+    let words : List ℕ = known.args.words.now in
+    let i : ℕ = known.loop-index.index in
+    let x : ℕ = known.element-words.value in
+    let front : List ℕ = take i words in
+    let inside : i < length words = at_bound words i known.element-words.is in
+    let size : length front ≡ i = length-take_of_le i words (omega only inside) in
+    let next : known.index.result ≡ i + 1 = known.index.is in
+    let shape : known.loop-index.state ≡ front ++ (0 ∷ zeros (24 - i)) =
+        known.loop-index.invariant.2 ∙ ap (λ l. front ++ l) (more (25 - i) (24 - i) (omega only (known.if-index-lt16.is))) in
+    (omega only (next, known.if-index.is), omega only (next, known.if-index-lt16.is),
+     ap₂ (λ l k. set l k x) shape (sym size) ∙ put_next front (24 - i) 0 x
+     ∙ ap₂ (λ l k. l ++ zeros k) (sym (take_next words i known.element-words.is) ∙ ap (λ k. take k words) (sym next))
+         (omega only (next)))
+
+small_words : (words : List ℕ) → ((i x : ℕ) → get_elem? words i ≡ Some x → x < 2 ^ 64) → (k : ℕ) → get_or words k 0 < 2 ^ 64
+small_words words each k =
+    let cases : (k < length words) ⊎ (length words ≤ k) = omega in
+    elim cases [
+      inl inside ↦ each k (get_or words k 0) (get_elem?-eq-get_or words 0 inside)
+    | inr after ↦ omega only (get_or-eq_default words 0 {n = k} after)
+    ]
+
+pub plain-keccak256_words-returns {𝓁} : plain-keccak256_words-returns-goal {𝓁}
+plain-keccak256_words-returns generics known short =
+    let words : List ℕ = known.args.words.now in
+    let i : ℕ = known.loop-index.index in
+    let ended : (generics.N ≤ i) ⊎ (16 ≤ i) =
+        elim known.not-then-index.branch [ inl way ↦ inl way.if-index.is | inr way ↦ inr way.if-index-lt16.is ] in
+    let n : i ≡ length words = omega only (known.ranges.words-length, short, known.loop-index.invariant.0, ended) in
+    let same : take i words ≡ words = take_of_length-le words {i = i} (omega only n) in
+    let state : known.loop-index.state ≡ words ++ zeros (25 - length words) =
+        known.loop-index.invariant.2 ∙ ap₂ (λ l k. l ++ zeros (25 - k)) same n in
+    let low : length words < 16 = omega only (known.ranges.words-length, short) in
+    let filled : List ℕ = set known.loop-index.state i (bit_xor known.element-state.value known.args.tail) in
+    known.squeeze.ensures.value
+    ∙ ap squeeze (known.keccak_f1600.ensures.value
+        ∙ ap permute (
+            ap (λ e. set filled 16 (bit_xor e (2 ^ 63))) (seen filled 16 known.element-state-2.is)
+            ∙ ap (λ f. set f 16 (bit_xor (get_or f 16 0) (2 ^ 63))) (
+                ap (λ e. set known.loop-index.state i (bit_xor e known.args.tail)) (seen known.loop-index.state i known.element-state.is)
+                ∙ ap (λ k. set known.loop-index.state k (bit_xor (get_or known.loop-index.state k 0) known.args.tail)) n)
+            ∙ words-mixed words known.loop-index.state known.args.tail low (small_words words known.ranges.words-items) known.ranges.tail state))
+    ∙ sym (sponge-last_block words known.args.tail low)
+
+pub stream-impl-Keccak256-new-returns {𝓁} : stream-impl-Keccak256-new-returns-goal {𝓁}
+stream-impl-Keccak256-new-returns known = holds-start
+
+pub stream-impl-Keccak256-finalize-returns {𝓁} : stream-impl-Keccak256-finalize-returns-goal {𝓁}
+stream-impl-Keccak256-finalize-returns known message holds =
+    known.finish.ensures.value known.ranges.self-invariant.within ∙ closed message known.args.self.state known.args.self.position holds
+
+pub stream-impl-Keccak256-update-loop-at-init {𝓁} : stream-impl-Keccak256-update-loop-at-init-goal {𝓁}
+stream-impl-Keccak256-update-loop-at-init known = 
+    (known.len-length.ensures.value, omega, omega, omega only (known.ranges.self-invariant.within),
+     sym (ap (inject known.args.self.old.state) (append-nil (zeros known.args.self.old.position))
+         ∙ inject-zeros known.args.self.old.state known.args.self.old.position known.ranges.self-state-length))
+
+pub stream-impl-Keccak256-update-loop-at-preserved {𝓁} : stream-impl-Keccak256-update-loop-at-preserved-goal {𝓁}
+stream-impl-Keccak256-update-loop-at-preserved known = 
+    let input : List ℕ = known.args.«data».now in
+    let start : ℕ = known.args.self.old.position in
+    let at : ℕ = known.loop-at.at in
+    let len : known.len-length.result ≡ length input = known.loop-at.invariant.0 in
+    let here : known.loop-at.position ≡ start + at = known.loop-at.invariant.2 in
+    (len, omega only (known.at.is, known.if-at-length.is), omega only (known.at.is, known.position.is, here),
+     omega only (known.position.is, known.if-position-lt136.is),
+     byte-step known.args.self.old.state (zeros start) input known.loop-at.state known.borrow-absorb_byte.new known.loop-at.position at
+         (bytes-zeros start) (all_bytes input known.ranges.«data-items») (omega only (here, length-replicate start zero))
+         (omega only (known.if-at-length.is, len)) known.loop-at.invariant.4 known.element-data.is known.absorb_byte.ensures.value
+     ∙ ap (λ n. inject known.args.self.old.state (zeros start ++ take n input)) (sym known.at.is))
+
+holds-is :
+    (message message' state state' : List ℕ) (position position' : ℕ) → message ≡ message' → state ≡ state' → position ≡ position'
+    → Holds message state position → Holds message' state' position'
+holds-is message message' state state' position position' p q r holds =
+    subst (λ n. Holds message' state' n) r (subst (λ s. Holds message' s position) q (subst (λ m. Holds m state position) p holds))
+
+-- The bytes before `at` are taken in, and either no block is begun or nothing is left.
+Halfway : (before input state : List ℕ) (at position : ℕ) → Type 0
+Halfway before input state at position =
+    (at ≤ length input) × Holds (before ++ take at input) state position × ((position ≡ 0) ⊎ (at ≡ length input))
+
+rest-taken :
+    (before input state : List ℕ) (at position : ℕ) → AllBytes input → Halfway before input state at position → position ≡ 0
+    → (state' : List ℕ) (at' position' : ℕ)
+    → at' ≡ at + 136 * ((length input - at) / 136)
+    → state' ≡ inject (absorb ((length input - at) / 136) state (drop at input)) (drop at' input) → position' ≡ length input - at'
+    → Holds (before ++ input) state' position'
+unfolding Halfway
+rest-taken before input state at position bytes half none state' at' position' at-is state-is position-is =
+    let behind : List ℕ = drop at input in
+    let size : length behind ≡ length input - at = length-drop at input in
+    let start : Holds (before ++ take at input) state 0 =
+        holds-is (before ++ take at input) (before ++ take at input) state state position 0 refl refl none half.1 in
+    holds-is ((before ++ take at input) ++ behind) (before ++ input)
+        (inject (absorb (length behind / 136) state behind) (drop (136 * (length behind / 136)) behind)) state' (length behind % 136) position'
+        (append_assoc before (take at input) behind ∙ ap (λ l. before ++ l) (take-append-drop at input))
+        (ap₂ (λ n l. inject (absorb (n / 136) state behind) l) size
+            (drop-drop (136 * (length behind / 136)) at input ∙ ap (λ k. drop k input) (ap (λ n. at + 136 * (n / 136)) size ∙ sym at-is))
+         ∙ sym state-is)
+        (omega only (size, at-is, position-is, half.0))
+        (holds-more (before ++ take at input) state behind start (bytes-drop at input bytes))
+
+pub stream-impl-Keccak256-update-returns {𝓁} : stream-impl-Keccak256-update-returns-goal {𝓁}
+unfolding Halfway
+stream-impl-Keccak256-update-returns known before holds =
+    let input : List ℕ = known.args.«data».now in
+    let bytes : AllBytes input = all_bytes input known.ranges.«data-items» in
+    let s : List ℕ = known.args.self.old.state in
+    let p : ℕ = known.args.self.old.position in
+    let half : Halfway before input known.if-position-ne0.state known.if-position-ne0.at known.if-position-ne0.position =
+        elim known.if-position-ne0.branch [
+          inl way ↦
+            let at : ℕ = way.loop-at.at in
+            let inv : _ = way.loop-at.invariant in
+            let some : List ℕ = take at input in
+            let size : length some ≡ at = length-take_of_le at input (omega only (inv.0, inv.1)) in
+            let low : at ≤ length input = omega only (inv.0, inv.1) in
+            elim way.if-position-eq136.branch [
+              inl full ↦
+                (omega only (low, way.at-is),
+                 holds-is (before ++ some) (before ++ take known.if-position-ne0.at input) (permute (inject s (zeros p ++ some)))
+                     known.if-position-ne0.state 0 known.if-position-ne0.position
+                     (ap (λ n. before ++ take n input) (sym way.at-is))
+                     (ap permute (sym inv.4) ∙ sym full.keccak_f1600.ensures.value ∙ sym full.state-is ∙ sym way.state-is)
+                     (sym full.position-is ∙ sym way.position-is)
+                     (holds-block before s some p holds (bytes-take at input bytes) (omega only (size, inv.2, full.if-position-eq136.is))),
+                 inl (way.position-is ∙ full.position-is))
+            | inr part ↦
+                let short : p + length some < 136 = grind only (size, inv.2, inv.3, part.if-position-eq136.is) in
+                let ended : at ≡ length input =
+                    elim way.not-then-at-length.branch [
+                      inl stop ↦ omega only (stop.if-at-length.is, inv.0, inv.1)
+                    | inr stop ↦ absurd (omega only (stop.if-position-lt136.is, short, size, inv.2))
+                    ] in
+                (omega only (low, way.at-is),
+                 holds-is (before ++ some) (before ++ take known.if-position-ne0.at input) (inject s (zeros p ++ some))
+                     known.if-position-ne0.state (p + length some) known.if-position-ne0.position
+                     (ap (λ n. before ++ take n input) (sym way.at-is))
+                     (sym inv.4 ∙ sym part.state-is ∙ sym way.state-is)
+                     (omega only (size, inv.2, part.position-is, way.position-is))
+                     (holds-filled before s some p holds (bytes-take at input bytes) short),
+                 inr (way.at-is ∙ ended))
+            ]
+        | inr way ↦
+            (omega only (way.at-is),
+             holds-is before (before ++ take known.if-position-ne0.at input) s known.if-position-ne0.state p known.if-position-ne0.position
+                 (sym (append-nil before) ∙ ap (λ n. before ++ take n input) (sym way.at-is)) (sym way.state-is) (sym way.position-is) holds,
+             inl (way.position-is ∙ way.if-position-ne0.is))
+        ] in
+    let ended : (position : ℕ) (state : List ℕ) → position ≡ known.args.self.new.position → state ≡ known.args.self.new.state
+            → Holds (before ++ input) state position → Holds (before ++ input) known.args.self.new.state known.args.self.new.position =
+        λ position state e f h. holds-is (before ++ input) (before ++ input) state known.args.self.new.state position known.args.self.new.position refl f e h in
+    elim known.if-position-eq0.branch [
+      inl way ↦
+        ended known.if-position-eq0.position known.if-position-eq0.state (ap (λ h. h.position) (sym known.end-self)) (ap (λ h. h.state) (sym known.end-self))
+            (rest-taken before input known.if-position-ne0.state known.if-position-ne0.at known.if-position-ne0.position bytes half way.if-position-eq0.is
+                known.if-position-eq0.state way.absorb_blocks-at.result known.if-position-eq0.position
+                way.absorb_blocks-at.ensures.value
+                (way.state-is ∙ way.absorb_remainder-position.ensures.absorbs
+                    ∙ ap (λ t. inject t (drop way.absorb_blocks-at.result input)) way.absorb_blocks-at.ensures.absorbs)
+                (way.position-is ∙ way.absorb_remainder-position.ensures.value))
+    | inr way ↦
+        let all : known.if-position-ne0.at ≡ length input =
+            elim half.2 [ inl none ↦ absurd (way.if-position-eq0.is none) | inr all ↦ all ] in
+        ended known.if-position-ne0.position known.if-position-ne0.state
+            (sym way.position-is ∙ ap (λ h. h.position) (sym known.end-self)) (sym way.state-is ∙ ap (λ h. h.state) (sym known.end-self))
+            (subst (λ l. Holds (before ++ l) known.if-position-ne0.state known.if-position-ne0.position)
+                (take_of_length-le input {i = known.if-position-ne0.at} (omega only all)) half.1)
+    ]

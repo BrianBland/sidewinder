@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+use crate::plain::{load_lane, DOMAIN_BYTE};
+use crate::single;
+
+#[total]
+pub fn keccak256(data: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.keccak «data».now }
+{
+    if let Some(pair) = whole::<64>(data) {
+        return keccak256_64(pair);
+    }
+    if let Some(word) = whole::<32>(data) {
+        return keccak256_32(word);
+    }
+    single::keccak256(data)
+}
+
+#[total]
+fn whole<const N: usize>(data: &[u8]) -> Option<&[u8; N]>
+    ensures { elim result [ Some it ↦ it.now ≡ «data».now | None ↦ ⊤ ] }
+{
+    if data.len() == N { data.first_chunk::<N>() } else { None }
+}
+
+#[total]
+pub fn keccak256_20(data: &[u8; 20]) -> [u8; 32]
+    ensures { result ≡ specs.keccak «data».now }
+{
+    let bytes = data.as_slice();
+    let last = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    single::keccak256_words(&[load_lane(bytes, 0), load_lane(bytes, 8)], (last as u64) | ((DOMAIN_BYTE as u64) << 32))
+}
+
+#[total]
+pub fn keccak256_32(data: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.keccak «data».now }
+{
+    let bytes = data.as_slice();
+    single::keccak256_words(&[load_lane(bytes, 0), load_lane(bytes, 8), load_lane(bytes, 16), load_lane(bytes, 24)], DOMAIN_BYTE as u64)
+}
+
+#[total]
+pub fn keccak256_64(data: &[u8; 64]) -> [u8; 32]
+    ensures { result ≡ specs.keccak «data».now }
+{
+    let bytes = data.as_slice();
+    let words = [
+        load_lane(bytes, 0),
+        load_lane(bytes, 8),
+        load_lane(bytes, 16),
+        load_lane(bytes, 24),
+        load_lane(bytes, 32),
+        load_lane(bytes, 40),
+        load_lane(bytes, 48),
+        load_lane(bytes, 56),
+    ];
+    single::keccak256_words(&words, DOMAIN_BYTE as u64)
+}

@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+ghost { from std.List use map };
+ghost { from native.List use length as size };
+
+use crate::group::{hash, hash_padded, GROUPED, WAYS};
+use crate::message::keccak256;
+use crate::plain::{keccak256_padded, DOMAIN_BYTE, RATE};
+
+const CHUNK: usize = 64;
+
+fn hash_chunk<const PADDED: bool>(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.hash_of PADDED input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { (length out.old < length inputs.now) ⊎ (64 < length inputs.now) }
+{
+    let count = inputs.len();
+    let mut order = [0usize; CHUNK];
+    let mut keys = [0usize; CHUNK];
+    let mut index = 0;
+    while index < count {
+        let key = inputs[index].len() / RATE;
+        let mut slot = index;
+        while slot > 0 && keys[slot - 1] > key {
+            keys[slot] = keys[slot - 1];
+            order[slot] = order[slot - 1];
+            slot -= 1;
+        }
+        keys[slot] = key;
+        order[slot] = index;
+        index += 1;
+    }
+    let empty: &[u8] = &[];
+    let mut at = 0;
+    while count - at >= 2 {
+        let take = if count - at < WAYS { count - at } else { WAYS };
+        let mut group: [&[u8]; WAYS] = [empty; WAYS];
+        let mut hashes = [[0u8; 32]; WAYS];
+        let mut way = 0;
+        while way < take {
+            group[way] = inputs[order[at + way]];
+            way += 1;
+        }
+        if PADDED {
+            hash_padded(&group, &mut hashes);
+        } else {
+            hash(&group, &mut hashes);
+        }
+        way = 0;
+        while way < take {
+            out[order[at + way]] = hashes[way];
+            way += 1;
+        }
+        at += take;
+    }
+    if at < count {
+        let input = inputs[order[at]];
+        out[order[at]] = if PADDED { keccak256_padded(input) } else { keccak256(input) };
+    }
+}
+
+fn hash_in_turn<const PADDED: bool>(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.hash_of PADDED input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    let count = inputs.len();
+    let mut index = 0;
+    while index < count {
+        out[index] = if PADDED { keccak256_padded(inputs[index]) } else { keccak256(inputs[index]) };
+        index += 1;
+    }
+}
+
+fn hash_in_chunks<const PADDED: bool>(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.hash_of PADDED input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    let count = inputs.len();
+    let mut at = 0;
+    while at < count {
+        let end = if count - at < CHUNK { count } else { at + CHUNK };
+        hash_chunk::<PADDED>(&inputs[at..end], &mut out[at..end]);
+        at = end;
+    }
+}
+
+fn hash_all<const PADDED: bool>(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.hash_of PADDED input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    if GROUPED { hash_in_chunks::<PADDED>(inputs, out) } else { hash_in_turn::<PADDED>(inputs, out) }
+}
+
+pub fn keccak256_batch(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.keccak input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    keccak256_many(inputs, out);
+}
+
+pub fn keccak256_many(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.keccak input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    hash_all::<false>(inputs, out);
+}
+
+pub fn keccak256_many_padded(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    ensures { out.new ≡ map (λ input. specs.sponge input.now) inputs.now ++ drop (length inputs.now) out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < length inputs.now }
+{
+    hash_all::<true>(inputs, out);
+}
+
+pub fn pad(message: &mut [u8], length: usize) -> usize
+    ensures { result ≡ (length / 136 + 1) * 136 }
+    ensures padded {
+        let end = (length / 136 + 1) * 136 in
+        message.new ≡ take length message.old ++ specs.padding length ++ drop end message.old
+    }
+    total_if { ⊤ }
+    panics_only_if { size message.old < (length / 136 + 1) * 136 }
+{
+    let end = (length / RATE + 1) * RATE;
+    message[length..end].fill(0);
+    message[length] = DOMAIN_BYTE;
+    message[end - 1] |= 0x80;
+    end
+}

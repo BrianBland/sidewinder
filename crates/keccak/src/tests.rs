@@ -363,3 +363,25 @@ fn every_length_hashes_alike_with_and_without_vectors() {
         length += 1;
     }
 }
+
+#[test]
+fn the_permutation_is_the_same_with_and_without_vectors() {
+    let mut buffer = [0u8; 200];
+    let mut seed = 0;
+    while seed < 200 {
+        fill(&mut buffer, seed);
+        let mut state = [0u64; 25];
+        let mut lane = 0;
+        while lane < 25 {
+            state[lane] = crate::plain::load_lane(&buffer, lane * 8);
+            lane += 1;
+        }
+        let mut other = state;
+        keccak_f1600(&mut state);
+        crate::permutation::keccak_f1600(&mut other);
+        assert!(state == other);
+        let words = [state[0], state[1], state[2], state[3]];
+        assert!(same(&crate::single::keccak256_words(&words, state[4]), &crate::plain::keccak256_words(&words, state[4])));
+        seed += 1;
+    }
+}

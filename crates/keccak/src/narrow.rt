@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+ghost { from std.List use map };
+
+use crate::message::keccak256;
+use crate::plain::keccak256_padded;
+
+pub const WAYS: usize = 8;
+pub const GROUPED: bool = false;
+
+#[total]
+pub fn hash(inputs: &[&[u8]; WAYS], out: &mut [[u8; 32]; WAYS])
+    ensures { out.new ≡ map (λ input. specs.keccak input.now) inputs.now }
+{
+    let mut way = 0;
+    while way < WAYS {
+        out[way] = keccak256(inputs[way]);
+        way += 1;
+    }
+}
+
+#[total]
+pub fn hash_padded(inputs: &[&[u8]; WAYS], out: &mut [[u8; 32]; WAYS])
+    ensures { out.new ≡ map (λ input. specs.sponge input.now) inputs.now }
+{
+    let mut way = 0;
+    while way < WAYS {
+        out[way] = keccak256_padded(inputs[way]);
+        way += 1;
+    }
+}

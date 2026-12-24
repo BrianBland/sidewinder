@@ -1,0 +1,203 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at, take_next, written_next
+from Rattle.keccak.crate.needs use
+    plain-absorb_block-loop-lane-init-goal, plain-absorb_block-loop-lane-preserved-goal, plain-absorb_blocks-loop-length-preserved-goal,
+    plain-absorb_byte-returns-goal, plain-absorb_remainder-loop-at-preserved-goal, plain-absorb_remainder-loop-length-init-goal,
+    plain-absorb_remainder-loop-length-preserved-goal, plain-absorb_remainder-returns-clause-absorbs-goal, plain-finish-returns-goal,
+    plain-load_lane-returns-goal, plain-squeeze-loop-index-preserved-goal
+from Rattle.keccak.crate.proofs.Lists use seen
+from Rattle.keccak.crate.proofs.Mixing use inject-append, inject-lane, inject-nil, inject-one, inject-padding
+from Rattle.keccak.crate.proofs.Words use all_bytes, bytes-append, bytes-drop, bytes-take
+from Rattle.keccak.specs use AllBytes, absorb, bytes_of, inject, of_little_endian, permute, squeeze, word_at, zeros
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_xor, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mod-eq_of_lt, pow-add
+from native.List use drop-drop, get_elem?, get_or, length-append, length-drop, length-take_of_le, set, take_of_length-le
+from std.List use append_assoc
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+pub next : (list : List ℕ) (j k : ℕ) {x : ℕ} (n : ℕ) → k ≡ suc j → get_elem? list j ≡ Some x → take (suc n) (drop j list) ≡ x ∷ take n (drop k list)
+next list j k {x} n e p = ap (take (suc n)) (drop_at list j p) ∙ ap (λ m. x ∷ take n (drop m list)) (sym e)
+
+eight :
+    (list : List ℕ) (i : ℕ) {a b c d e f g h : ℕ}
+    → get_elem? list i ≡ Some a → get_elem? list (i + 1) ≡ Some b → get_elem? list (i + 2) ≡ Some c → get_elem? list (i + 3) ≡ Some d
+    → get_elem? list (i + 4) ≡ Some e → get_elem? list (i + 5) ≡ Some f → get_elem? list (i + 6) ≡ Some g → get_elem? list (i + 7) ≡ Some h
+    → take 8 (drop i list) ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []
+eight list i {a} {b} {c} {d} {e} {f} {g} {h} pa pb pc pd pe pf pg ph =
+    next list i (i + 1) 7 omega pa ∙ ap (λ l. a ∷ l) (next list (i + 1) (i + 2) 6 omega pb ∙ ap (λ l. b ∷ l) (next list (i + 2) (i + 3) 5 omega pc
+    ∙ ap (λ l. c ∷ l) (next list (i + 3) (i + 4) 4 omega pd ∙ ap (λ l. d ∷ l) (next list (i + 4) (i + 5) 3 omega pe ∙ ap (λ l. e ∷ l) (next list (i + 5) (i + 6) 2 omega pf
+    ∙ ap (λ l. f ∷ l) (next list (i + 6) (i + 7) 1 omega pg ∙ ap (λ l. g ∷ l) (next list (i + 7) (i + 8) 0 omega ph)))))))
+
+pub plain-load_lane-returns {𝓁} : plain-load_lane-returns-goal {𝓁}
+plain-load_lane-returns known =
+    known.from_le_bytes.ensures.value.0
+    ∙ ap of_little_endian (sym (eight known.args.«data».now known.args.at known.element-data.is known.element-data-2.is known.element-data-3.is
+        known.element-data-4.is known.element-data-5.is known.element-data-6.is known.element-data-7.is known.element-data-8.is))
+
+powers : (n : ℕ) → 2 ^ (8 * n) ≡ 256 ^ n
+powers zero = refl
+powers (suc n) =
+    let left : 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256 = ap (λ k. 2 ^ k) {x = 8 * suc n} {y = 8 + 8 * n} omega ∙ pow-add 2 8 (8 * n) ∙ omega in
+    left ∙ ap (λ k. k * 256) (powers n) ∙ omega
+
+small_product : (a k : ℕ) → a < 256 → k < 8 → a * 256 ^ k < 2 ^ 64
+small_product a zero small low = omega only small
+small_product a (suc zero) small low = omega only small
+small_product a (suc (suc zero)) small low = omega only small
+small_product a (suc (suc (suc zero))) small low = omega only small
+small_product a (suc (suc (suc (suc zero)))) small low = omega only small
+small_product a (suc (suc (suc (suc (suc zero))))) small low = omega only small
+small_product a (suc (suc (suc (suc (suc (suc zero)))))) small low = omega only small
+small_product a (suc (suc (suc (suc (suc (suc (suc zero))))))) small low = omega only small
+small_product a (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) small low = absurd omega
+
+pub plain-absorb_byte-returns {𝓁} : plain-absorb_byte-returns-goal {𝓁}
+plain-absorb_byte-returns known =
+    let s : List ℕ = known.args.state.old in
+    let p : ℕ = known.args.position in
+    let low : bit_and p 7 ≡ p % 8 = bit_and-two-pow-sub-one 3 p in
+    let shift : 2 ^ known.shift.result ≡ 256 ^ (p % 8) =
+        ap (λ n. 2 ^ n) (known.shift.is ∙ ap (λ n. n * 8) low ∙ omega) ∙ powers (p % 8) in
+    let put : (known.args.byte * 2 ^ known.shift.result) % 2 ^ 64 ≡ known.args.byte * 256 ^ (p % 8) =
+        ap (λ n. (known.args.byte * n) % 2 ^ 64) shift
+        ∙ mod-eq_of_lt (small_product known.args.byte (p % 8) known.ranges.byte omega) in
+    let inside : p / 8 < length s = at_bound s (p / 8) known.element-state.is in
+    known.end-state
+    ∙ ap₂ (λ a b. set s (p / 8) (bit_xor a b)) (seen s (p / 8) known.element-state.is) put
+    ∙ inject-one s p known.args.byte known.ranges.state-length (omega only (inside, known.ranges.state-length))
+
+lane-step :
+    (s d state : List ℕ) (lane : ℕ) {mine : ℕ} (word : ℕ) → length s ≡ 25 → length state ≡ 25 → state ≡ inject s (take (8 * lane) d)
+    → get_elem? state lane ≡ Some mine → word ≡ word_at d lane
+    → set state lane (bit_xor mine word) ≡ inject s (take (8 * (lane + 1)) d)
+lane-step s d state lane {mine} word size wide is found same =
+    let inside : lane < length state = at_bound state lane found in
+    ap₂ (λ a b. set state lane (bit_xor a b)) (seen state lane found) same
+    ∙ ap (λ t. set t lane (bit_xor (get_or t lane 0) (word_at d lane))) is
+    ∙ inject-lane s d lane (omega only (inside, wide))
+
+loaded : (input : List ℕ) (start lane at : ℕ) → at ≡ start + 8 * lane → of_little_endian (take 8 (drop at input)) ≡ word_at (drop start input) lane
+loaded input start lane at is =
+    ap (λ n. of_little_endian (take 8 (drop n input))) is ∙ ap (λ l. of_little_endian (take 8 l)) (sym (drop-drop (8 * lane) start input))
+
+pub byte-step :
+    (s front more state after : List ℕ) (p i : ℕ) {x : ℕ} → AllBytes front → AllBytes more → length front + i ≡ p → i < length more
+    → state ≡ inject s (front ++ take i more) → get_elem? more i ≡ Some x → after ≡ inject state (zeros p ++ (x ∷ []))
+    → after ≡ inject s (front ++ take (i + 1) more)
+byte-step s front more state after p i {x} low bytes sum inside is found done =
+    let held : List ℕ = front ++ take i more in
+    let size : length held ≡ p =
+        length-append front (take i more) ∙ ap (λ n. length front + n) (length-take_of_le i more (omega only inside)) ∙ sum in
+    done
+    ∙ ap₂ (λ t n. inject t (zeros n ++ (x ∷ []))) is (sym size)
+    ∙ inject-append s held (x ∷ []) (bytes-append front (take i more) low (bytes-take i more bytes))
+    ∙ ap (inject s) (append_assoc front (take i more) (x ∷ []) ∙ ap (λ l. front ++ l) (sym (take_next more i found)))
+
+pub plain-absorb_block-loop-lane-init {𝓁} : plain-absorb_block-loop-lane-init-goal {𝓁}
+plain-absorb_block-loop-lane-init known = (omega, sym (inject-nil known.args.state.old known.ranges.state-length))
+
+pub plain-absorb_block-loop-lane-preserved {𝓁} : plain-absorb_block-loop-lane-preserved-goal {𝓁}
+plain-absorb_block-loop-lane-preserved known =
+    let input : List ℕ = known.args.«data».now in
+    let at : ℕ = known.args.at in
+    let lane : ℕ = known.loop-lane.lane in
+    (omega only (known.lane.is, known.loop-lane-test.is),
+     lane-step known.args.state.old (drop at input) known.loop-lane.state lane known.load_lane.result known.ranges.state-length
+         known.ranges-loop-lane.state-length known.loop-lane.invariant.1 known.element-state.is
+         (known.load_lane.ensures.value ∙ loaded input at lane (at + lane * 8) omega)
+     ∙ ap (λ n. inject known.args.state.old (take (8 * n) (drop at input))) (sym known.lane.is))
+
+pub plain-absorb_blocks-loop-length-preserved {𝓁} : plain-absorb_blocks-loop-length-preserved-goal {𝓁}
+plain-absorb_blocks-loop-length-preserved known =
+    let input : List ℕ = known.args.«data».now in
+    let length-is : known.len-length.result ≡ length input = known.loop-length.invariant.0 in
+    let old : ℕ = known.loop-length.at in
+    let new : ℕ = known.at.result in
+    let next : new ≡ old + 136 = known.at.is in
+    let len : ℕ = known.len-length.result in
+    let test : 136 ≤ len - old = known.loop-length-test.is in
+    let left : ℕ = (len - new) / 136 in
+    (length-is, omega only (known.loop-length.invariant.1, next), inl (omega only (next, test)),
+     omega only (next, known.loop-length.invariant.1, known.loop-length.invariant.3),
+     ap₂ (λ t d. absorb left t d) known.absorb_block.ensures.value
+         (ap (λ n. drop n input) next ∙ sym (drop-drop 136 old input))
+     ∙ ap (λ n. absorb n known.loop-length.state (drop old input)) {x = suc left} {y = (len - old) / 136} (omega only (next, test))
+     ∙ known.loop-length.invariant.4)
+
+pub plain-absorb_remainder-loop-length-init {𝓁} : plain-absorb_remainder-loop-length-init-goal {𝓁}
+plain-absorb_remainder-loop-length-init known =
+    (known.len-length.ensures.value, omega, inr refl, sym (inject-nil known.args.state.old known.ranges.state-length))
+
+pub plain-absorb_remainder-loop-length-preserved {𝓁} : plain-absorb_remainder-loop-length-preserved-goal {𝓁}
+plain-absorb_remainder-loop-length-preserved known =
+    let input : List ℕ = known.args.«data».now in
+    let start : ℕ = known.args.start in
+    let lane : ℕ = known.loop-length.lane in
+    let known-at : known.loop-length.at ≡ start + 8 * lane = known.loop-length.invariant.1 in
+    (known.loop-length.invariant.0, omega only (known.at.is, known.lane.is, known-at), inl (omega only (known.at.is, known.loop-length-test.is)),
+     lane-step known.args.state.old (drop start input) known.loop-length.state lane known.load_lane.result known.ranges.state-length
+         known.ranges-loop-length.state-length known.loop-length.invariant.3 known.element-state.is
+         (known.load_lane.ensures.value ∙ loaded input start lane known.loop-length.at known-at)
+     ∙ ap (λ n. inject known.args.state.old (take (8 * n) (drop start input))) (sym known.lane.is))
+
+pub plain-absorb_remainder-loop-at-preserved {𝓁} : plain-absorb_remainder-loop-at-preserved-goal {𝓁}
+plain-absorb_remainder-loop-at-preserved known =
+    let input : List ℕ = known.args.«data».now in
+    let start : ℕ = known.args.start in
+    let position : ℕ = known.loop-at.position in
+    let here : known.loop-at.at ≡ start + position = known.loop-at.invariant.1 in
+    let len : known.len-length.result ≡ length input = known.loop-at.invariant.0 in
+    (known.loop-at.invariant.0, omega only (known.at.is, known.position-2.is, here), omega only (known.at.is, known.loop-at-test.is),
+     byte-step known.args.state.old [] (drop start input) known.loop-at.state known.borrow-absorb_byte.new position position
+         tt (bytes-drop start input (all_bytes input known.ranges.«data-items»)) omega
+         (omega only (length-drop start input, known.loop-at-test.is, here, len))
+         known.loop-at.invariant.3 (at_dropped input start position known.loop-at.at here known.element-data.is) known.absorb_byte.ensures.value
+     ∙ ap (λ n. inject known.args.state.old (take n (drop start input))) (sym known.position-2.is))
+  where
+    at_dropped : (input : List ℕ) (start i at : ℕ) {x : ℕ} → at ≡ start + i → get_elem? input at ≡ Some x → get_elem? (drop start input) i ≡ Some x
+    at_dropped input zero i at is found = ap (get_elem? input) {x = i} {y = at} omega ∙ found
+    at_dropped [] (suc start) i at is found = grind
+    at_dropped (_ ∷ input) (suc start) i zero is found = absurd omega
+    at_dropped (_ ∷ input) (suc start) i (suc at) is found = at_dropped input start i at omega found
+
+pub plain-absorb_remainder-returns-clause-absorbs {𝓁} : plain-absorb_remainder-returns-clause-absorbs-goal {𝓁}
+plain-absorb_remainder-returns-clause-absorbs known =
+    let input : List ℕ = known.args.«data».now in
+    let start : ℕ = known.args.start in
+    known.end-state ∙ known.loop-at.invariant.3
+    ∙ ap (inject known.args.state.old)
+        (take_of_length-le (drop start input) {i = known.loop-at.position}
+            (omega only (length-drop start input, known.loop-at-test.is, known.loop-at.invariant.0, known.loop-at.invariant.1)))
+
+pub plain-finish-returns {𝓁} : plain-finish-returns-goal {𝓁}
+plain-finish-returns known low =
+    let mixed : List ℕ = known.borrow-absorb_byte.new in
+    let p : ℕ = known.args.position in
+    let last : set mixed 16 (bit_xor known.element-state.value (2 ^ 63)) ≡ inject mixed (zeros 135 ++ (128 ∷ [])) =
+        ap (λ n. set mixed 16 (bit_xor n (2 ^ 63))) (seen mixed 16 known.element-state.is)
+        ∙ inject-one mixed 135 128 known.ranges-returned-state.state-length omega in
+    known.squeeze.ensures.value
+    ∙ ap squeeze (known.keccak_f1600.ensures.value ∙ ap permute (last
+        ∙ ap (λ t. inject t (zeros 135 ++ (128 ∷ []))) known.absorb_byte.ensures.value ∙ inject-padding known.args.state.old p low))
+
+pub plain-squeeze-loop-index-preserved {𝓁} : plain-squeeze-loop-index-preserved-goal {𝓁}
+plain-squeeze-loop-index-preserved known =
+    let digest : List ℕ = known.loop-index.digest in
+    let lane : ℕ = known.loop-lane.lane in
+    let i : ℕ = known.loop-index.index in
+    let byte : ℕ = known.element-bytes.value in
+    let bytes : List ℕ = known.to_le_bytes-bytes.result in
+    let all : List ℕ = bytes_of known.args.state.now in
+    let inside : lane * 8 + i < length digest = at_bound digest (lane * 8 + i) known.element-digest.is in
+    (omega only (known.index.is, known.loop-index-test.is),
+     ap (λ n. take n (set digest (lane * 8 + i) byte)) {x = 8 * lane + known.index.result} {y = lane * 8 + i + 1} (omega only (known.index.is))
+     ∙ written_next digest (lane * 8 + i) byte inside
+     ∙ ap (λ n. take n digest ++ (byte ∷ [])) {x = lane * 8 + i} {y = 8 * lane + i} omega
+     ∙ ap (λ l. l ++ (byte ∷ [])) known.loop-index.invariant.1
+     ∙ append_assoc (take (8 * lane) all) (take i bytes) (byte ∷ [])
+     ∙ ap (λ l. take (8 * lane) all ++ l) (sym (take_next bytes i known.element-bytes.is) ∙ ap (λ n. take n bytes) (sym known.index.is)))

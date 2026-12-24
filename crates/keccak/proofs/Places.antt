@@ -1,0 +1,191 @@
+from Prim.Native.Nat use bit_or, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_front, at_set_other, at_set_same, at_take, has_some, same_elements, same_or_not
+from Rattle.keccak.crate.proofs.Blocks use padding-rest
+from Rattle.keccak.crate.proofs.Mixing use padding-long
+from Rattle.keccak.crate.proofs.Orders use at_map, target-late
+from Rattle.keccak.specs use hash_of, keccak, padding, sponge, zeros
+from RattleGenerated.Prelude use
+    List, None, Some, [], drop, eqb, false, inl, inr, length, not, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop_of_length-le, get_elem?, length-append, length-drop, length-map, length-replicate, length-take_of_le, replicate, set, take-take
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+pub hash-padded : (bits : ℕ) (input : List ℕ) → bits ≢ 0 → hash_of (not (eqb bits 0)) input ≡ sponge input
+hash-padded zero input some = absurd (some refl)
+hash-padded (suc n) input some =
+    let set_bit : eqb (suc n) 0 ≡ false = grind in
+    ap (λ b. hash_of (not b) input) set_bit
+
+pub hash-plain : (bits : ℕ) (input : List ℕ) → bits ≡ 0 → hash_of (not (eqb bits 0)) input ≡ keccak input
+hash-plain bits input none = ap (λ b. hash_of (not (eqb b 0)) input) none
+
+-- The places before `at` are those of the target, and the others are still the old ones.
+abbrev pub Begun : (out target old : List (List ℕ)) (at : ℕ) → Type 0
+Begun out target old at =
+    ((j : ℕ) → j < at → get_elem? out j ≡ get_elem? target j) × ((j : ℕ) → at ≤ j → get_elem? out j ≡ get_elem? old j)
+
+pub first-set :
+    (out target : List (List ℕ)) (i next : ℕ) (value : List ℕ) → i < length out → get_elem? target i ≡ Some value → next ≡ i + 1
+    → ((j : ℕ) → j < i → get_elem? out j ≡ get_elem? target j)
+    → (j : ℕ) → j < next → get_elem? (set out i value) j ≡ get_elem? target j
+first-set out target i next value inside right is before j low =
+    elim (same_or_not j i) [
+      inl here ↦ ap (get_elem? (set out i value)) here ∙ at_set_same out i value inside ∙ sym right ∙ ap (get_elem? target) (sym here)
+    | inr there ↦ at_set_other out i j value there ∙ before j (grind only (low, is, there))
+    ]
+
+pub begun-set :
+    (out target old : List (List ℕ)) (i next : ℕ) (value : List ℕ) → i < length out → get_elem? target i ≡ Some value → next ≡ i + 1
+    → Begun out target old i → Begun (set out i value) target old next
+begun-set out target old i next value inside right is begun =
+    (first-set out target i next value inside right is begun.0,
+     λ j late. at_set_other out i j value (λ e. omega only (e, late, is)) ∙ begun.1 j (omega only (late, is)))
+
+none_at : (list : List (List ℕ)) (j : ℕ) → length list ≤ j → get_elem? list j ≡ None
+none_at [] j late = refl
+none_at (_ ∷ _) zero late = absurd (omega only late)
+none_at (_ ∷ list) (suc j) late = none_at list j (omega only late)
+
+pub all-first :
+    (out target : List (List ℕ)) (n : ℕ) → length out ≡ n → length target ≡ n
+    → ((j : ℕ) → j < n → get_elem? out j ≡ get_elem? target j) → out ≡ target
+all-first out target n a b each =
+    same_elements out target λ j.
+        let cases : (j < n) ⊎ (n ≤ j) = omega in
+        elim cases [
+          inl low ↦ each j low
+        | inr late ↦ none_at out j (omega only (a, late)) ∙ sym (none_at target j (omega only (b, late)))
+        ]
+
+pub begun-all : (out results old : List (List ℕ)) (n : ℕ) → n ≡ length results → Begun out results old n → out ≡ results ++ drop (length results) old
+begun-all out results old n is begun =
+    same_elements out (results ++ drop (length results) old) λ j.
+        let cases : (j < n) ⊎ (n ≤ j) = omega in
+        elim cases [
+          inl low ↦ begun.0 j low ∙ sym (at_front results (drop (length results) old) j (omega only (low, is)))
+        | inr late ↦ begun.1 j late ∙ target-late results old j (omega only (late, is))
+        ]
+
+mod _ {A : Type 0} where
+  skipped : (n : ℕ) (list : List A) (i : ℕ) → get_elem? (drop n list) i ≡ get_elem? list (n + i)
+  skipped zero list i = ap (get_elem? list) omega
+  skipped (suc n) [] i = grind
+  skipped (suc n) (x ∷ list) i = skipped n list i ∙ ap (get_elem? (x ∷ list)) {x = suc (n + i)} {y = suc n + i} omega
+
+  -- Place `j` of the range from `at` to `end`.
+  pub in_range : (list : List A) (at end j : ℕ) → at + j < end → get_elem? (drop at (take end list)) j ≡ get_elem? list (at + j)
+  in_range list at end j low = skipped at (take end list) j ∙ at_take list end (at + j) low
+
+chunk-results :
+    {A : Type 0} (f : A → List ℕ) (inputs part : List A) (at end k : ℕ) → end ≤ length inputs → part ≡ drop at (take end inputs)
+    → k < length part → at + k < end → get_elem? (map f part) k ≡ get_elem? (map f inputs) (at + k)
+chunk-results f inputs part at end k fits part-is low inside =
+    let it = has_some part k low in
+    at_map f part k it.1
+    ∙ sym (at_map f inputs (at + k) (sym (ap (λ l. get_elem? l k) part-is ∙ in_range inputs at end k inside) ∙ it.1))
+
+-- One chunk: the results of the range replace the range.
+pub begun-chunk :
+    {A : Type 0} (f : A → List ℕ) (inputs part : List A) (out old before after new : List (List ℕ)) (at end : ℕ)
+    → at ≤ end → end ≤ length inputs → end ≤ length out
+    → part ≡ drop at (take end inputs) → before ≡ drop at (take end out)
+    → after ≡ map f part ++ drop (length part) before → new ≡ (take at (take end out) ++ after) ++ drop end out
+    → Begun out (map f inputs) old at → Begun new (map f inputs) old end
+begun-chunk f inputs part out old before after new at end order fits room part-is before-is after-is new-is begun =
+    let front : List (List ℕ) = take at (take end out) in
+    let whole : length (take end out) ≡ end = length-take_of_le end out room in
+    let front_size : length front ≡ at = length-take_of_le at (take end out) (omega only (whole, order)) in
+    let part_size : length part ≡ end - at =
+        ap length part-is ∙ length-drop at (take end inputs) ∙ ap (λ n. n - at) (length-take_of_le end inputs fits) in
+    let before_size : length before ≡ end - at = ap length before-is ∙ length-drop at (take end out) ∙ ap (λ n. n - at) whole in
+    let after_only : after ≡ map f part =
+        after-is ∙ ap (λ l. map f part ++ l) (drop_of_length-le before {i = length part} (omega only (part_size, before_size)))
+        ∙ append-nil (map f part) in
+    let after_size : length after ≡ end - at = ap length after_only ∙ length-map part f ∙ part_size in
+    let joined_size : length (front ++ after) ≡ end = length-append front after ∙ omega only (front_size, after_size, order) in
+    let at_new : (j : ℕ) → get_elem? new j ≡ get_elem? ((front ++ after) ++ drop end out) j = λ j. ap (λ l. get_elem? l j) new-is in
+    ((λ j low.
+        let first : get_elem? new j ≡ get_elem? (front ++ after) j =
+            at_new j ∙ at_front (front ++ after) (drop end out) j (omega only (joined_size, low)) in
+        let cases : (j < at) ⊎ (at ≤ j) = omega in
+        elim cases [
+          inl early ↦
+            first ∙ at_front front after j (omega only (front_size, early)) ∙ at_take (take end out) at j early
+            ∙ at_take out end j low ∙ begun.0 j early
+        | inr late ↦
+            let k : ℕ = j - at in
+            let sum : at + k ≡ j = omega only (late) in
+            first ∙ at_back front after j k (omega only (front_size, late)) ∙ ap (λ l. get_elem? l k) after_only
+            ∙ chunk-results f inputs part at end k fits part-is (omega only (part_size, late, low)) (omega only (sum, low))
+            ∙ ap (get_elem? (map f inputs)) sum
+        ]),
+     λ j late.
+        at_new j ∙ at_back (front ++ after) (drop end out) j (j - end) (omega only (joined_size, late))
+        ∙ skipped end out (j - end) ∙ ap (get_elem? out) {y = j} (omega only late) ∙ begun.1 j (omega only (order, late)))
+
+put : (front : List ℕ) (old x : ℕ) (back : List ℕ) (i : ℕ) → i ≡ length front → set (front ++ (old ∷ back)) i x ≡ front ++ (x ∷ back)
+put [] old x back i is = ap (λ n. set (old ∷ back) n x) is
+put (y ∷ front) old x back zero is = absurd (omega only is)
+put (y ∷ front) old x back (suc i) is = ap (λ l. y ∷ l) (put front old x back i (omega only is))
+
+there : (front : List ℕ) (x : ℕ) (back : List ℕ) (i v : ℕ) → i ≡ length front → get_elem? (front ++ (x ∷ back)) i ≡ Some v → v ≡ x
+there front x back i v is found =
+    let same : Some v ≡ Some x = sym found ∙ at_back front (x ∷ back) i 0 (omega only is) in
+    grind only same
+
+turned : (n : ℕ) (back : List ℕ) → zeros (suc n) ++ back ≡ zeros n ++ (0 ∷ back)
+unfolding replicate
+turned zero back = refl
+turned (suc n) back = ap (λ l. 0 ∷ l) (turned n back)
+
+zeros-split : (n : ℕ) (back : List ℕ) → zeros (n + 2) ++ back ≡ 0 ∷ (zeros n ++ (0 ∷ back))
+unfolding replicate
+zeros-split n back = ap (λ k. zeros k ++ back) {x = n + 2} {y = suc (suc n)} omega ∙ ap (λ l. 0 ∷ l) (turned n back)
+
+one_zero : (back : List ℕ) → zeros 1 ++ back ≡ 0 ∷ back
+unfolding replicate
+one_zero back = refl
+
+pub padded :
+    (old zeroed new : List ℕ) (n end v : ℕ) → end ≡ (n / 136 + 1) * 136 → end ≤ length old
+    → zeroed ≡ (take n (take end old) ++ zeros (length (drop n (take end old)))) ++ drop end old
+    → get_elem? (set zeroed n 1) (end - 1) ≡ Some v → new ≡ set (set zeroed n 1) (end - 1) (bit_or v 128)
+    → new ≡ take n old ++ padding n ++ drop end old
+padded old zeroed new n end v end-is fits zeroed-is found new-is =
+    let p : ℕ = n % 136 in
+    let front : List ℕ = take n (take end old) in
+    let tail : List ℕ = drop end old in
+    let whole : length (take end old) ≡ end = length-take_of_le end old fits in
+    let size : length front ≡ n = length-take_of_le n (take end old) (omega only (whole, end-is)) in
+    let gap : length (drop n (take end old)) ≡ 136 - p = length-drop n (take end old) ∙ omega only (whole, end-is) in
+    let front-is : front ≡ take n old = take-take n end old ∙ ap (λ k. take k old) {y = n} (omega only end-is) in
+    let start : zeroed ≡ front ++ (zeros (136 - p) ++ tail) =
+        zeroed-is ∙ ap (λ k. (front ++ zeros k) ++ tail) gap ∙ append_assoc front (zeros (136 - p)) tail in
+    let cases : (p ≡ 135) ⊎ (p < 135) = omega in
+    let ended : new ≡ front ++ (padding p ++ tail) = elim cases [
+      inl last ↦
+        let ones : set zeroed n 1 ≡ front ++ (1 ∷ tail) =
+            ap (λ l. set l n 1) (start ∙ ap (λ k. front ++ (zeros k ++ tail)) {y = 1} (omega only last) ∙ ap (λ l. front ++ l) (one_zero tail)) ∙ put front 0 1 tail n (sym size) in
+        let here : end - 1 ≡ length front = omega only (size, end-is, last) in
+        let is_one : v ≡ 1 = there front 1 tail (end - 1) v here (sym (ap (λ l. get_elem? l (end - 1)) ones) ∙ found) in
+        new-is ∙ ap₂ (λ l x. set l (end - 1) (bit_or x 128)) ones is_one ∙ put front 1 129 tail (end - 1) here
+        ∙ ap (λ q. front ++ (padding q ++ tail)) (sym last)
+    | inr early ↦
+        let g : ℕ = 134 - p in
+        let behind : List ℕ = zeros g ++ (0 ∷ tail) in
+        let lead : List ℕ = front ++ (1 ∷ zeros g) in
+        let ones : set zeroed n 1 ≡ lead ++ (0 ∷ tail) =
+            ap (λ l. set l n 1) (start ∙ ap (λ k. front ++ (zeros k ++ tail)) {y = g + 2} (omega only early) ∙ ap (λ l. front ++ l) (zeros-split g tail))
+            ∙ put front 0 1 behind n (sym size) ∙ sym (append_assoc front (1 ∷ zeros g) (0 ∷ tail)) in
+        let here : end - 1 ≡ length lead =
+            omega only (length-append front (1 ∷ zeros g), length-replicate g zero, size, end-is, early) in
+        let is_zero : v ≡ 0 = there lead 0 tail (end - 1) v here (sym (ap (λ l. get_elem? l (end - 1)) ones) ∙ found) in
+        new-is ∙ ap₂ (λ l x. set l (end - 1) (bit_or x 128)) ones is_zero ∙ put lead 0 128 tail (end - 1) here
+        ∙ append_assoc front (1 ∷ zeros g) (128 ∷ tail)
+        ∙ ap (λ l. front ++ (1 ∷ l)) (sym (append_assoc (zeros g) (128 ∷ []) tail))
+        ∙ ap (λ l. front ++ (l ++ tail)) (sym (padding-long p early))
+    ] in
+    ended ∙ ap₂ (λ f q. f ++ (q ++ tail)) front-is (sym (padding-rest n))
+    ∙ sym (append_assoc (take n old) (padding n) tail)

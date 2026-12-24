@@ -1,0 +1,175 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.crate.proofs.Words use
+    bytes-append, bytes-zeros, word-append, word-none, word-one_elsewhere, word-one_here, word-take, word-zeros
+from Rattle.keccak.specs use AllBytes, inject, padding, word_at, zeros
+from RattleGenerated.Prelude use
+    List, [], bit_xor, cond, eqb, false, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_xor-zero, bit_xor_assoc
+from native.List use
+    ext_get_or, get_or, get_or-set-ne, get_or-set_same, length-append, length-replicate, length-set, length-take, replicate,
+    replicate-append-replicate, set
+from std.List use append_assoc
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+counted : ℕ → (ℕ → ℕ) → ℕ → List ℕ
+counted zero _ _ = []
+counted (suc n) f i = f i ∷ counted n f (i + 1)
+
+at_counted : (n : ℕ) (f : ℕ → ℕ) (start i : ℕ) → i < n → get_or (counted n f start) i 0 ≡ f (start + i)
+unfolding counted
+at_counted zero f start i inside = absurd omega
+at_counted (suc n) f start zero inside = ap f omega
+at_counted (suc n) f start (suc i) inside = at_counted n f (start + 1) i omega ∙ ap f omega
+
+inject-counted : (s b : List ℕ) → inject s b ≡ counted 25 (λ i. bit_xor (get_or s i 0) (word_at b i)) 0
+unfolding counted inject
+inject-counted s b = refl
+
+pub inject-length : (s b : List ℕ) → length (inject s b) ≡ 25
+unfolding inject
+inject-length s b = refl
+
+pub inject-at : (s b : List ℕ) (i : ℕ) → i < 25 → get_or (inject s b) i 0 ≡ bit_xor (get_or s i 0) (word_at b i)
+inject-at s b i inside =
+    ap (λ l. get_or l i 0) (inject-counted s b)
+    ∙ at_counted 25 (λ i. bit_xor (get_or s i 0) (word_at b i)) 0 i inside
+    ∙ ap (λ i. bit_xor (get_or s i 0) (word_at b i)) {x = 0 + i} omega
+
+pub injected :
+    (t s b : List ℕ) → length t ≡ 25
+    → ((i : ℕ) → i < 25 → get_or t i 0 ≡ bit_xor (get_or s i 0) (word_at b i)) → t ≡ inject s b
+injected t s b size each =
+    ext_get_or 0 t (inject s b) (size ∙ sym (inject-length s b)) λ i inside. each i (omega only (inside, size)) ∙ sym (inject-at s b i (omega only (inside, size)))
+
+pub inject-nil : (s : List ℕ) → length s ≡ 25 → inject s [] ≡ s
+inject-nil s size =
+    sym (injected s s [] size λ i _. sym (ap (bit_xor (get_or s i 0)) (word-none [] i omega) ∙ bit_xor-zero (get_or s i 0)))
+
+pub inject-append :
+    (s a b : List ℕ) → AllBytes a → inject (inject s a) (zeros (length a) ++ b) ≡ inject s (a ++ b)
+inject-append s a b bytes =
+    injected (inject (inject s a) (zeros (length a) ++ b)) s (a ++ b) (inject-length (inject s a) (zeros (length a) ++ b)) λ i inside.
+        inject-at (inject s a) (zeros (length a) ++ b) i inside
+        ∙ ap (λ n. bit_xor n (word_at (zeros (length a) ++ b) i)) (inject-at s a i inside)
+        ∙ bit_xor_assoc (get_or s i 0) (word_at a i) (word_at (zeros (length a) ++ b) i)
+        ∙ ap (bit_xor (get_or s i 0)) (sym (word-append a b i bytes))
+
+pub inject-zeros : (s : List ℕ) (n : ℕ) → length s ≡ 25 → inject s (zeros n) ≡ s
+inject-zeros s n size =
+    sym (injected s s (zeros n) size λ i _. sym (ap (bit_xor (get_or s i 0)) (word-zeros n i) ∙ bit_xor-zero (get_or s i 0)))
+
+pub inject-one :
+    (s : List ℕ) (p x : ℕ) → length s ≡ 25 → p < 200
+    → set s (p / 8) (bit_xor (get_or s (p / 8) 0) (x * 256 ^ (p % 8))) ≡ inject s (zeros p ++ (x ∷ []))
+inject-one s p x size inside =
+    let word : ℕ = bit_xor (get_or s (p / 8) 0) (x * 256 ^ (p % 8)) in
+    injected (set s (p / 8) word) s (zeros p ++ (x ∷ [])) (length-set s (p / 8) word ∙ size) (go word refl)
+  where
+    go :
+        (word : ℕ) → word ≡ bit_xor (get_or s (p / 8) 0) (x * 256 ^ (p % 8)) → (i : ℕ) → i < 25
+        → get_or (set s (p / 8) word) i 0 ≡ bit_xor (get_or s i 0) (word_at (zeros p ++ (x ∷ [])) i)
+    go word is i low =
+        let cases : (i ≡ p / 8) ⊎ ((i < p / 8) ⊎ (p / 8 < i)) = omega in
+        elim cases [
+          inl here ↦
+              ap (get_or (set s (p / 8) word) i) refl
+              ∙ ap (λ k. get_or (set s (p / 8) word) k 0) here ∙ get_or-set_same s (p / 8) word 0 (omega only (inside, size)) ∙ is
+              ∙ ap (bit_xor (get_or s (p / 8) 0)) (sym (word-one_here p x))
+              ∙ ap (λ k. bit_xor (get_or s k 0) (word_at (zeros p ++ (x ∷ [])) k)) (sym here)
+        | inr there ↦
+              get_or-set-ne s (p / 8) i word 0 (λ e. elim there [ inl l ↦ absurd (omega only (l, e)) | inr l ↦ absurd (omega only (l, e)) ])
+              ∙ sym (ap (bit_xor (get_or s i 0)) (word-one_elsewhere p x i there) ∙ bit_xor-zero (get_or s i 0))
+        ]
+
+pub inject-lane :
+    (s b : List ℕ) (n : ℕ) → n < 25
+    → set (inject s (take (8 * n) b)) n (bit_xor (get_or (inject s (take (8 * n) b)) n 0) (word_at b n))
+        ≡ inject s (take (8 * (n + 1)) b)
+inject-lane s b n inside =
+    let before : List ℕ = inject s (take (8 * n) b) in
+    let word : ℕ = bit_xor (get_or before n 0) (word_at b n) in
+    injected (set before n word) s (take (8 * (n + 1)) b) (length-set before n word ∙ inject-length s (take (8 * n) b)) (go word refl)
+  where
+    late : (i : ℕ) → n ≤ i → word_at (take (8 * n) b) i ≡ 0
+    late i after = word-none (take (8 * n) b) i (omega (length-take (8 * n) b))
+    go :
+        (word : ℕ) → word ≡ bit_xor (get_or (inject s (take (8 * n) b)) n 0) (word_at b n) → (i : ℕ) → i < 25
+        → get_or (set (inject s (take (8 * n) b)) n word) i 0 ≡ bit_xor (get_or s i 0) (word_at (take (8 * (n + 1)) b) i)
+    go word is i low =
+        let cases : (i ≡ n) ⊎ ((i < n) ⊎ (n < i)) = omega in
+        elim cases [
+          inl here ↦
+              ap (λ k. get_or (set (inject s (take (8 * n) b)) n word) k 0) here
+              ∙ get_or-set_same (inject s (take (8 * n) b)) n word 0 (omega only (inside, inject-length s (take (8 * n) b))) ∙ is
+              ∙ ap (λ k. bit_xor k (word_at b n)) (inject-at s (take (8 * n) b) n inside ∙ ap (bit_xor (get_or s n 0)) (late n omega) ∙ bit_xor-zero (get_or s n 0))
+              ∙ ap (bit_xor (get_or s n 0)) (sym (word-take (n + 1) n b omega))
+              ∙ ap (λ k. bit_xor (get_or s k 0) (word_at (take (8 * (n + 1)) b) k)) (sym here)
+        | inr there ↦
+              get_or-set-ne (inject s (take (8 * n) b)) n i word 0 (λ e. elim there [ inl l ↦ absurd (omega only (l, e)) | inr l ↦ absurd (omega only (l, e)) ])
+              ∙ inject-at s (take (8 * n) b) i low
+              ∙ ap (bit_xor (get_or s i 0)) (elim there [
+                  inl l ↦ word-take n i b l ∙ sym (word-take (n + 1) i b omega)
+                | inr l ↦ late i omega ∙ sym (word-none (take (8 * (n + 1)) b) i (omega (length-take (8 * (n + 1)) b)))
+              ])
+        ]
+
+at_end : (s : List ℕ) → inject (inject s (zeros 135 ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ [])) ≡ inject s (zeros 135 ++ (129 ∷ []))
+at_end s =
+    injected (inject (inject s (zeros 135 ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ []))) s (zeros 135 ++ (129 ∷ [])) (inject-length (inject s (zeros 135 ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ []))) λ i inside.
+        inject-at (inject s (zeros 135 ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ [])) i inside
+        ∙ ap (λ n. bit_xor n (word_at (zeros 135 ++ (128 ∷ [])) i)) (inject-at s (zeros 135 ++ (1 ∷ [])) i inside)
+        ∙ bit_xor_assoc (get_or s i 0) (word_at (zeros 135 ++ (1 ∷ [])) i) (word_at (zeros 135 ++ (128 ∷ [])) i)
+        ∙ ap (bit_xor (get_or s i 0)) (joined_words i)
+  where
+    joined_words :
+        (i : ℕ) → bit_xor (word_at (zeros 135 ++ (1 ∷ [])) i) (word_at (zeros 135 ++ (128 ∷ [])) i) ≡ word_at (zeros 135 ++ (129 ∷ [])) i
+    joined_words i =
+        let cases : (i ≡ 16) ⊎ ((i < 16) ⊎ (16 < i)) = omega in
+        elim cases [
+          inl here ↦
+              ap (λ k. bit_xor (word_at (zeros 135 ++ (1 ∷ [])) k) (word_at (zeros 135 ++ (128 ∷ [])) k)) here
+              ∙ ap₂ bit_xor (word-one_here 135 1) (word-one_here 135 128) ∙ sym (word-one_here 135 129)
+              ∙ ap (word_at (zeros 135 ++ (129 ∷ []))) (sym here)
+        | inr there ↦
+              ap₂ bit_xor (word-one_elsewhere 135 1 i there) (word-one_elsewhere 135 128 i there)
+              ∙ sym (word-one_elsewhere 135 129 i there)
+        ]
+
+inject-trailing : (s b : List ℕ) (n : ℕ) → AllBytes b → inject s (b ++ zeros n) ≡ inject s b
+inject-trailing s b n bytes =
+    sym (inject-append s b (zeros n) bytes)
+    ∙ ap (inject (inject s b)) (replicate-append-replicate (length b) n 0) ∙ inject-zeros (inject s b) (length b + n) (inject-length s b)
+
+pub padding-long : (p : ℕ) → p < 135 → padding p ≡ 1 ∷ zeros (134 - p) ++ (128 ∷ [])
+padding-long p early =
+    let gap : 136 - p % 136 ≡ 136 - p = omega in
+    let more : eqb (136 - p) 1 ≡ false = grind in
+    ap (λ g. cond (eqb g 1) (129 ∷ []) (1 ∷ replicate (g - 2) 0 ++ (128 ∷ []))) gap
+    ∙ ap (λ t. cond t (129 ∷ []) (1 ∷ replicate (136 - p - 2) 0 ++ (128 ∷ []))) more
+    ∙ ap (λ n. 1 ∷ replicate n 0 ++ (128 ∷ [])) {y = 134 - p} omega
+
+apart : (s : List ℕ) (p : ℕ) → p < 135 → inject (inject s (zeros p ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ [])) ≡ inject s (zeros p ++ padding p)
+apart s p early =
+    let first : List ℕ = zeros p ++ (1 ∷ []) in
+    let whole : List ℕ = first ++ zeros (134 - p) in
+    let first_bytes : AllBytes first = bytes-append (zeros p) (1 ∷ []) (bytes-zeros p) (omega, tt) in
+    let first_size : length first ≡ p + 1 = length-append (zeros p) (1 ∷ []) ∙ ap (λ n. n + 1) (length-replicate p 0) in
+    let size : length whole ≡ 135 =
+        length-append first (zeros (134 - p)) ∙ omega (first_size, length-replicate (134 - p) zero) in
+    ap (λ t. inject t (zeros 135 ++ (128 ∷ []))) (sym (inject-trailing s first (134 - p) first_bytes))
+    ∙ ap (λ n. inject (inject s whole) (zeros n ++ (128 ∷ []))) (sym size)
+    ∙ inject-append s whole (128 ∷ []) (bytes-append first (zeros (134 - p)) first_bytes (bytes-zeros (134 - p)))
+    ∙ ap (inject s) (
+        append_assoc first (zeros (134 - p)) (128 ∷ []) ∙ append_assoc (zeros p) (1 ∷ []) (zeros (134 - p) ++ (128 ∷ []))
+        ∙ ap (λ l. zeros p ++ l) (sym (padding-long p early)))
+
+-- The byte 1 and the last bit, put in one after the other, are the padding of a block that already holds `p` bytes.
+pub inject-padding :
+    (s : List ℕ) (p : ℕ) → p < 136
+    → inject (inject s (zeros p ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ [])) ≡ inject s (zeros p ++ padding p)
+inject-padding s p inside =
+    let cases : (p ≡ 135) ⊎ (p < 135) = omega in
+    elim cases [
+      inl last ↦ ap (λ q. inject (inject s (zeros q ++ (1 ∷ []))) (zeros 135 ++ (128 ∷ []))) last ∙ at_end s ∙ ap (λ q. inject s (zeros q ++ padding q)) (sym last)
+    | inr early ↦ apart s p early
+    ]

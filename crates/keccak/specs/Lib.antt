@@ -1,0 +1,143 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_xor, cond, drop, eqb, length, ltb, take, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+pub from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.keccak.types use stream-Keccak256 as Keccak256
+from native.List use get_or, replicate, set
+
+-- FIPS 202 is "SHA-3 Standard: Permutation-Based Hash and Extendable-Output Functions", NIST, August 2015.
+-- A state is the list of its 25 lanes of 64 bits. 3.1.2: the lane (x, y) is the word at 5y + x, and the bit z of
+-- a lane has the weight 2^z. 2.3 and 3.2: x and y are taken modulo 5.
+abbrev pub lane : List ℕ → ℕ → ℕ → ℕ
+lane state x y = get_or state (5 * (y % 5) + x % 5) 0
+
+abbrev pub plane : (ℕ → ℕ → ℕ) → ℕ → List ℕ
+plane value y = value 0 y ∷ value 1 y ∷ value 2 y ∷ value 3 y ∷ value 4 y ∷ []
+
+abbrev pub lanes : (ℕ → ℕ → ℕ) → List ℕ
+lanes value = plane value 0 ++ plane value 1 ++ plane value 2 ++ plane value 3 ++ plane value 4
+
+-- The bit z of the result is the bit z - by of the word, modulo 64.
+abbrev pub rotate : ℕ → ℕ → ℕ
+rotate word by = (word * 2 ^ (by % 64) + word / 2 ^ (64 - by % 64)) % 2 ^ 64
+
+-- 3.2.1, algorithm 1.
+abbrev pub parity : List ℕ → ℕ → ℕ
+parity state x =
+    bit_xor (bit_xor (bit_xor (bit_xor (lane state x 0) (lane state x 1)) (lane state x 2)) (lane state x 3)) (lane state x 4)
+
+abbrev pub theta : List ℕ → List ℕ
+theta state = lanes λ x y. bit_xor (lane state x y) (bit_xor (parity state (x + 4)) (rotate (parity state (x + 1)) 1))
+
+-- 3.2.2, algorithm 2: t runs from 0 to 23 while (x, y) goes from (1, 0) to (y, 2x + 3y), and the lane that is met at
+-- t is rotated by (t + 1)(t + 2) / 2. The lane (0, 0) is never met.
+abbrev pub walk : (left t x y : ℕ) → ℕ → ℕ → ℕ
+walk zero _ _ _ _ _ = 0
+walk (suc left) t x y column row =
+    cond (eqb x column && eqb y row) ((t + 1) * (t + 2) / 2) (walk left (t + 1) y ((2 * x + 3 * y) % 5) column row)
+
+abbrev pub offset : ℕ → ℕ → ℕ
+offset = walk 24 0 1 0
+
+abbrev pub rho : List ℕ → List ℕ
+rho state = lanes λ x y. rotate (lane state x y) (offset x y)
+
+-- 3.2.3, algorithm 3.
+abbrev pub pi : List ℕ → List ℕ
+pi state = lanes λ x y. lane state (x + 3 * y) x
+
+-- 3.2.4, algorithm 4.
+abbrev pub chi : List ℕ → List ℕ
+chi state = lanes λ x y. bit_xor (lane state x y) (bit_and (2 ^ 64 - 1 - lane state (x + 1) y) (lane state (x + 2) y))
+
+-- 3.2.5, algorithm 5: the bit R[i] of the register has the weight 2^i, and a step puts R[8] into R[0], R[4], R[5], R[6].
+abbrev pub feedback : ℕ → ℕ
+feedback register = cond (ltb register 256) register (bit_xor (register - 256) (1 + 2 ^ 4 + 2 ^ 5 + 2 ^ 6))
+
+abbrev pub register : ℕ → ℕ
+register zero = 1
+register (suc t) = feedback (2 * register t)
+
+abbrev pub rc : ℕ → ℕ
+rc t = register (t % 255) % 2
+
+-- 3.2.5, algorithm 6: the bit 2^j - 1 of the constant of round i is rc (j + 7i), for j from 0 to 6.
+abbrev pub constant : ℕ → ℕ
+constant i =
+    rc (7 * i) * 2 ^ 0 + rc (1 + 7 * i) * 2 ^ 1 + rc (2 + 7 * i) * 2 ^ 3 + rc (3 + 7 * i) * 2 ^ 7
+    + rc (4 + 7 * i) * 2 ^ 15 + rc (5 + 7 * i) * 2 ^ 31 + rc (6 + 7 * i) * 2 ^ 63
+
+abbrev pub iota : ℕ → List ℕ → List ℕ
+iota value state = set state 0 (bit_xor (get_or state 0 0) value)
+
+-- 3.3 and 3.4: Keccak-f[1600] is the rounds 0 to 23.
+unfoldable pub round : ℕ → List ℕ → List ℕ
+round value state = iota value (chi (pi (rho (theta state))))
+
+abbrev pub rounds : ℕ → List ℕ → List ℕ
+rounds zero state = state
+rounds (suc i) state = round (constant i) (rounds i state)
+
+unfoldable pub permute : List ℕ → List ℕ
+permute = rounds 24
+
+-- 5.1, algorithm 9, pad10*1 in bytes for the rate of 1088 bits, right after the message: a one bit, zeros, a one bit.
+-- "The Keccak reference", version 3.0, puts nothing between the message and this padding. SHA3-256 would put the bits
+-- 01 there (6.1), and its first byte would be 0x06. 0x81 is a one and the last one in the same byte.
+abbrev pub padding : ℕ → List ℕ
+padding size =
+    let gap = 136 - size % 136 in
+    cond (eqb gap 1) (129 ∷ []) (1 ∷ replicate (gap - 2) 0 ++ (128 ∷ []))
+
+-- 4, algorithm 8, step 6: S xor (P || 0^c). B.1: the first byte of a lane holds its lowest bits.
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at bytes i = of_little_endian (take 8 (drop (8 * i) bytes))
+
+unfoldable pub inject : List ℕ → List ℕ → List ℕ
+inject state block = lanes λ x y. bit_xor (lane state x y) (word_at block (5 * y + x))
+
+abbrev pub absorb : ℕ → List ℕ → List ℕ → List ℕ
+absorb zero state _ = state
+absorb (suc blocks) state bytes = absorb blocks (permute (inject state (take 136 bytes))) (drop 136 bytes)
+
+abbrev pub bytes_of : List ℕ → List ℕ
+bytes_of [] = []
+bytes_of (word ∷ rest) = little_endian 8 word ++ bytes_of rest
+
+abbrev pub squeeze : List ℕ → List ℕ
+squeeze state = take 32 (bytes_of state)
+
+-- 4, algorithm 8, SPONGE: the blocks of 136 bytes one after another into the state of 25 zero lanes, then the output,
+-- which is shorter than a block.
+abbrev pub sponge : List ℕ → List ℕ
+sponge padded = squeeze (absorb (length padded / 136) (replicate 25 0) padded)
+
+-- 6.1 without the suffix of SHA-3: Keccak-256, KECCAK[512] with 256 bits of output.
+unfoldable pub keccak : List ℕ → List ℕ
+keccak message = sponge (message ++ padding (length message))
+
+-- What follows is not in the standard. It is how the code cuts the computation into pieces.
+abbrev pub zeros : ℕ → List ℕ
+zeros count = replicate count 0
+
+-- A block of whole lanes, one more lane, and zeros up to the last bit.
+abbrev pub last_block : List ℕ → ℕ → List ℕ
+last_block words tail = bytes_of words ++ little_endian 8 tail ++ zeros (127 - 8 * length words) ++ (128 ∷ [])
+
+abbrev pub AllBytes : List ℕ → Type 0
+AllBytes [] = ⊤
+AllBytes (byte ∷ rest) = (byte < 256) × AllBytes rest
+
+-- What a state and a position hold after `message`: its whole blocks are absorbed and the bytes behind them, fewer than
+-- a block, are mixed in.
+abbrev pub Holds : (message state : List ℕ) (position : ℕ) → Type 0
+Holds message state position =
+    AllBytes message × (position ≡ length message % 136)
+    × (state
+        ≡ inject (absorb (length message / 136) (replicate 25 0) message) (drop (136 * (length message / 136)) message))
+
+abbrev pub Absorbed : List ℕ → Keccak256 → Type 0
+Absorbed message hasher = Holds message hasher.state hasher.position
+
+abbrev pub hash_of : Bool → List ℕ → List ℕ
+hash_of is_padded input = cond is_padded (sponge input) (keccak input)

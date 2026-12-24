@@ -1,0 +1,151 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.crate.proofs.Mixing use inject-append, inject-nil, padding-long
+from Rattle.keccak.crate.proofs.Words use bytes-append, bytes-drop
+from Rattle.keccak.specs use AllBytes, Holds, absorb, inject, keccak, padding, permute, round, squeeze, zeros
+from RattleGenerated.Prelude use
+    List, [], cond, drop, eqb, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop-append_of_le, drop-drop, drop-length, drop_of_length-le, length-append, length-drop, length-replicate, replicate,
+    take-append_of_le, take_of_length-le
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+round-length : (value : ℕ) (state : List ℕ) → length (round value state) ≡ 25
+unfolding round
+round-length value state = refl
+
+pub permute-length : (state : List ℕ) → length (permute state) ≡ 25
+unfolding permute
+permute-length state = round-length _ _
+
+pub absorb-length : (n : ℕ) (state bytes : List ℕ) → length state ≡ 25 → length (absorb n state bytes) ≡ 25
+absorb-length zero _ _ size = size
+absorb-length (suc n) state bytes _ =
+    absorb-length n (permute (inject state (take 136 bytes))) (drop 136 bytes) (permute-length (inject state (take 136 bytes)))
+
+-- Whole blocks of `a` first, then the rest of `a` with `b` behind it.
+pub absorb-append :
+    (n m : ℕ) (state a b : List ℕ) → 136 * n ≤ length a
+    → absorb (n + m) state (a ++ b) ≡ absorb m (absorb n state a) (drop (136 * n) a ++ b)
+absorb-append zero m state a b _ = ap (λ k. absorb k state (a ++ b)) {x = 0 + m} {y = m} omega
+absorb-append (suc n) m state a b fits =
+    ap (λ k. absorb k state (a ++ b)) {x = suc n + m} {y = suc (n + m)} omega
+    ∙ ap₂ (λ t d. absorb (n + m) (permute (inject state t)) d) (take-append_of_le 136 a b omega) (drop-append_of_le 136 a b omega)
+    ∙ absorb-append n m (permute (inject state (take 136 a))) (drop 136 a) b (omega (length-drop 136 a))
+    ∙ ap (λ l. absorb m (absorb n (permute (inject state (take 136 a))) (drop 136 a)) (l ++ b)) (drop-drop (136 * n) 136 a ∙ ap (λ k. drop k a) {y = 136 * suc n} omega)
+
+pub padding-length : (p : ℕ) → p < 136 → length (padding p) ≡ 136 - p
+padding-length p inside =
+    let cases : (p ≡ 135) ⊎ (p < 135) = omega in
+    elim cases [
+      inl last ↦ ap (λ q. length (padding q)) last ∙ ap (λ q. 136 - q) (sym last)
+    | inr early ↦
+        ap length (padding-long p early) ∙ ap suc (length-append (zeros (134 - p)) (128 ∷ []))
+        ∙ omega (length-replicate (134 - p) zero)
+    ]
+
+pub padding-rest : (size : ℕ) → padding size ≡ padding (size % 136)
+padding-rest size = ap (λ r. let gap = 136 - r in cond (eqb gap 1) (129 ∷ []) (1 ∷ replicate (gap - 2) 0 ++ (128 ∷ []))) {x = size % 136} {y = size % 136 % 136} omega
+
+-- The last block: what `finish` computes from the bytes behind the whole blocks is the hash.
+pub closed :
+    (message state : List ℕ) (position : ℕ) → Holds message state position
+    → squeeze (permute (inject state (zeros position ++ padding position))) ≡ keccak message
+unfolding keccak
+closed message state position holds =
+    let start : List ℕ = replicate 25 0 in
+    let n : ℕ = length message / 136 in
+    let rest : List ℕ = drop (136 * n) message in
+    let base : List ℕ = absorb n start message in
+    let rest_size : length rest ≡ position = length-drop (136 * n) message ∙ omega (holds.1) in
+    let pad : List ℕ = padding (length message) in
+    let pad_is : pad ≡ padding position = padding-rest (length message) ∙ ap padding (sym holds.1) in
+    let low : position < 136 = omega (holds.1) in
+    let pad_size : length pad ≡ 136 - position = ap length pad_is ∙ padding-length position low in
+    let blocks : length (message ++ pad) / 136 ≡ n + 1 = omega (length-append message pad, pad_size, holds.1) in
+    let full : length (rest ++ pad) ≤ 136 = omega (length-append rest pad, rest_size, pad_size) in
+    let last : absorb (length (message ++ pad) / 136) start (message ++ pad) ≡ permute (inject base (rest ++ pad)) =
+        ap (λ k. absorb k start (message ++ pad)) blocks
+        ∙ absorb-append n 1 start message pad omega
+        ∙ ap (λ l. permute (inject base l)) (take_of_length-le (rest ++ pad) full) in
+    let mixed : inject state (zeros position ++ padding position) ≡ inject base (rest ++ pad) =
+        ap₂ (λ s p. inject s (zeros p ++ padding position)) holds.2 (sym rest_size)
+        ∙ inject-append base rest (padding position) (bytes-drop (136 * n) message holds.0)
+        ∙ ap (λ l. inject base (rest ++ l)) (sym pad_is) in
+    ap (λ s. squeeze (permute s)) mixed ∙ ap squeeze (sym last)
+
+pub holds-start : Holds [] (replicate 25 0) 0
+holds-start = (tt, refl, sym (inject-nil (replicate 25 0) (length-replicate 25 zero)))
+
+-- Behind whole blocks, more bytes are absorbed as if they were a message of their own.
+pub holds-more :
+    (message state more : List ℕ) → Holds message state 0 → AllBytes more
+    → Holds (message ++ more) (inject (absorb (length more / 136) state more) (drop (136 * (length more / 136)) more)) (length more % 136)
+holds-more message state more holds bytes =
+    let start : List ℕ = replicate 25 0 in
+    let m : ℕ = length message / 136 in
+    let n : ℕ = length more / 136 in
+    let size : length (message ++ more) ≡ length message + length more = length-append message more in
+    let whole : length message ≡ 136 * m = omega (holds.1) in
+    let blocks : length (message ++ more) / 136 ≡ m + n = omega (size, whole) in
+    let none : drop (136 * m) message ≡ [] = ap (λ k. drop k message) (sym whole) ∙ drop-length message in
+    let base : state ≡ absorb m start message =
+        holds.2 ∙ ap (inject (absorb m start message)) none
+        ∙ inject-nil (absorb m start message) (absorb-length m start message (length-replicate 25 zero)) in
+    let split : absorb (m + n) start (message ++ more) ≡ absorb n state more =
+        absorb-append m n start message more omega ∙ ap₂ (absorb n) (sym base) (ap (λ l. l ++ more) none) in
+    let rest : drop (136 * (m + n)) (message ++ more) ≡ drop (136 * n) more =
+        ap (λ k. drop k (message ++ more)) {y = 136 * m + 136 * n} omega
+        ∙ sym (drop-drop (136 * n) (136 * m) (message ++ more))
+        ∙ ap (drop (136 * n)) (drop-append_of_le (136 * m) message more omega ∙ ap (λ l. l ++ more) none) in
+    (bytes-append message more holds.0 bytes, omega (size, whole),
+     ap₂ inject (sym split) (sym rest)
+     ∙ ap (λ k. inject (absorb k start (message ++ more)) (drop (136 * k) (message ++ more))) (sym blocks))
+
+-- Bytes that go behind the ones that a block already holds, up to its end.
+beside :
+    (message state more : List ℕ) (position : ℕ) → Holds message state position
+    → let n = length message / 136 in
+        inject state (zeros position ++ more) ≡ inject (absorb n (replicate 25 0) message) (drop (136 * n) message ++ more)
+beside message state more position holds =
+    let n : ℕ = length message / 136 in
+    let rest : List ℕ = drop (136 * n) message in
+    let rest_size : length rest ≡ position = length-drop (136 * n) message ∙ omega (holds.1) in
+    ap₂ (λ s p. inject s (zeros p ++ more)) holds.2 (sym rest_size)
+    ∙ inject-append (absorb n (replicate 25 0) message) rest more (bytes-drop (136 * n) message holds.0)
+
+pub holds-filled :
+    (message state more : List ℕ) (position : ℕ) → Holds message state position → AllBytes more → position + length more < 136
+    → Holds (message ++ more) (inject state (zeros position ++ more)) (position + length more)
+holds-filled message state more position holds bytes fits =
+    let start : List ℕ = replicate 25 0 in
+    let n : ℕ = length message / 136 in
+    let size : length (message ++ more) ≡ length message + length more = length-append message more in
+    let blocks : length (message ++ more) / 136 ≡ n = omega (size, holds.1, fits) in
+    let same : absorb n start (message ++ more) ≡ absorb n start message =
+        ap (λ k. absorb k start (message ++ more)) {x = n} {y = n + 0} omega ∙ absorb-append n 0 start message more omega in
+    (bytes-append message more holds.0 bytes, omega (size, holds.1, fits),
+     beside message state more position holds
+     ∙ ap₂ inject (sym same) (sym (drop-append_of_le (136 * n) message more omega))
+     ∙ ap (λ k. inject (absorb k start (message ++ more)) (drop (136 * k) (message ++ more))) (sym blocks))
+
+pub holds-block :
+    (message state more : List ℕ) (position : ℕ) → Holds message state position → AllBytes more → position + length more ≡ 136
+    → Holds (message ++ more) (permute (inject state (zeros position ++ more))) 0
+holds-block message state more position holds bytes fits =
+    let start : List ℕ = replicate 25 0 in
+    let n : ℕ = length message / 136 in
+    let base : List ℕ = absorb n start message in
+    let rest : List ℕ = drop (136 * n) message in
+    let rest_size : length rest ≡ position = length-drop (136 * n) message ∙ omega (holds.1) in
+    let size : length (message ++ more) ≡ length message + length more = length-append message more in
+    let blocks : length (message ++ more) / 136 ≡ n + 1 = omega (size, holds.1, fits) in
+    let whole : absorb (n + 1) start (message ++ more) ≡ permute (inject base (rest ++ more)) =
+        absorb-append n 1 start message more omega
+        ∙ ap (λ l. permute (inject base l)) (take_of_length-le (rest ++ more) {i = 136} (omega (length-append rest more, rest_size, fits))) in
+    let none : drop (136 * (n + 1)) (message ++ more) ≡ [] =
+        drop_of_length-le (message ++ more) (omega (size, holds.1, fits)) in
+    (bytes-append message more holds.0 bytes, omega (size, holds.1, fits),
+     ap permute (beside message state more position holds) ∙ sym whole
+     ∙ sym (inject-nil (absorb (n + 1) start (message ++ more)) (absorb-length (n + 1) start (message ++ more) (length-replicate 25 zero)))
+     ∙ ap (inject (absorb (n + 1) start (message ++ more))) (sym none)
+     ∙ ap (λ k. inject (absorb k start (message ++ more)) (drop (136 * k) (message ++ more))) (sym blocks))

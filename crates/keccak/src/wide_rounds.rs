@@ -1,7 +1,7 @@
 use core::arch::asm;
 use core::arch::x86_64::__m512i;
 
-use crate::ROUND_CONSTANTS;
+use crate::permutation::ROUND_CONSTANTS;
 
 #[inline(always)]
 pub unsafe fn permute(state: &mut [__m512i; 25]) {

@@ -1,0 +1,122 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use AllBytes, of_little_endian, word_at, zeros
+from RattleGenerated.Prelude use
+    List, Some, [], bit_xor, drop, inl, inr, length, min, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_xor-mul-two-pow, bit_xor_assoc, bit_xor_comm, mul-two-pow-bit_xor, zero-bit_xor
+from native.List use
+    drop-append, drop-replicate, drop-take, drop_of_length-le, get_elem?, length-append, length-drop, length-replicate, length-take,
+    replicate, take-append, take-replicate, take-take, take_of_length-le
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+pub all_bytes : (list : List ℕ) → ((i x : ℕ) → get_elem? list i ≡ Some x → x < 256) → AllBytes list
+all_bytes [] _ = tt
+all_bytes (x ∷ rest) each = (each 0 x refl, all_bytes rest λ i y. each (suc i) y)
+
+pub bytes-append : (a b : List ℕ) → AllBytes a → AllBytes b → AllBytes (a ++ b)
+bytes-append [] _ _ q = q
+bytes-append (_ ∷ a) b p q = (p.0, bytes-append a b p.1 q)
+
+pub bytes-take : (n : ℕ) (a : List ℕ) → AllBytes a → AllBytes (take n a)
+bytes-take zero _ _ = tt
+bytes-take (suc _) [] _ = tt
+bytes-take (suc n) (_ ∷ a) p = (p.0, bytes-take n a p.1)
+
+pub bytes-drop : (n : ℕ) (a : List ℕ) → AllBytes a → AllBytes (drop n a)
+bytes-drop zero _ p = p
+bytes-drop (suc _) [] _ = tt
+bytes-drop (suc n) (_ ∷ a) p = bytes-drop n a p.1
+
+pub bytes-zeros : (n : ℕ) → AllBytes (zeros n)
+unfolding replicate
+bytes-zeros zero = tt
+bytes-zeros (suc n) = (omega, bytes-zeros n)
+
+digit : (x a b : ℕ) → x < 256 → bit_xor (x + 256 * a) (0 + 256 * b) ≡ x + 256 * bit_xor a b
+digit x a b small =
+    let left : x + 256 * a ≡ bit_xor (a * 2 ^ 8) x = omega ∙ sym (mul-two-pow-bit_xor 8 a x small) in
+    let right : 0 + 256 * b ≡ b * 2 ^ 8 = omega in
+    ap₂ bit_xor left right ∙ bit_xor_assoc (a * 2 ^ 8) x (b * 2 ^ 8)
+    ∙ ap (bit_xor (a * 2 ^ 8)) (bit_xor_comm x (b * 2 ^ 8)) ∙ sym (bit_xor_assoc (a * 2 ^ 8) (b * 2 ^ 8) x)
+    ∙ ap (λ n. bit_xor n x) (sym (bit_xor-mul-two-pow 8 a b)) ∙ mul-two-pow-bit_xor 8 (bit_xor a b) x small ∙ omega
+
+pub value-append :
+    (a b : List ℕ) → AllBytes a
+    → of_little_endian (a ++ b) ≡ bit_xor (of_little_endian a) (of_little_endian (zeros (length a) ++ b))
+unfolding replicate
+value-append [] b _ = sym (zero-bit_xor (of_little_endian b))
+value-append (x ∷ a) b p =
+    ap (λ n. x + 256 * n) (value-append a b p.1)
+    ∙ sym (digit x (of_little_endian a) (of_little_endian (zeros (length a) ++ b)) p.0)
+
+pub value-zeros : (n : ℕ) (b : List ℕ) → of_little_endian (zeros n ++ b) ≡ of_little_endian b * 256 ^ n
+unfolding replicate
+value-zeros zero b = omega
+value-zeros (suc n) b =
+    ap (λ k. 0 + 256 * k) (value-zeros n b) ∙ grind only (pow_next n)
+  where
+    pow_next : (n : ℕ) → 256 ^ suc n ≡ 256 ^ n * 256
+    pow_next n = omega
+
+window : (i : ℕ) (a b : List ℕ) → take 8 (drop i (a ++ b)) ≡ take 8 (drop i a) ++ take (8 - (length a - i)) (drop (i - length a) b)
+window i a b = rw (drop-append i a b, take-append 8 (drop i a) (drop (i - length a) b), length-drop i a) refl
+
+pub word-append :
+    (a b : List ℕ) (i : ℕ) → AllBytes a → word_at (a ++ b) i ≡ bit_xor (word_at a i) (word_at (zeros (length a) ++ b) i)
+word-append a b i bytes =
+    let left : List ℕ = take 8 (drop (8 * i) a) in
+    let right : List ℕ = take (8 - (length a - 8 * i)) (drop (8 * i - length a) b) in
+    let size : length left ≡ min 8 (length a - 8 * i) = length-take 8 (drop (8 * i) a) ∙ ap (min 8) (length-drop (8 * i) a) in
+    let same : zeros (length left) ≡ take 8 (drop (8 * i) (zeros (length a))) =
+        ap zeros size ∙ sym (take-replicate 8 (length a - 8 * i) 0) ∙ ap (take 8) (sym (drop-replicate (8 * i) (length a) 0)) in
+    let other : take 8 (drop (8 * i) (zeros (length a) ++ b)) ≡ zeros (length left) ++ right =
+        window (8 * i) (zeros (length a)) b
+        ∙ ap (λ n. take 8 (drop (8 * i) (zeros (length a))) ++ take (8 - (n - 8 * i)) (drop (8 * i - n) b)) (length-replicate (length a) 0)
+        ∙ ap (λ l. l ++ right) (sym same) in
+    ap of_little_endian (window (8 * i) a b)
+    ∙ value-append left right (bytes-take 8 (drop (8 * i) a) (bytes-drop (8 * i) a bytes))
+    ∙ ap (λ l. bit_xor (of_little_endian left) (of_little_endian l)) (sym other)
+
+pub word-none : (a : List ℕ) (i : ℕ) → length a ≤ 8 * i → word_at a i ≡ 0
+word-none a i short = ap (λ l. of_little_endian (take 8 l)) (drop_of_length-le a short)
+
+value-only_zeros : (n : ℕ) → of_little_endian (zeros n) ≡ 0
+unfolding replicate
+value-only_zeros zero = refl
+value-only_zeros (suc n) = ap (λ k. 0 + 256 * k) (value-only_zeros n)
+
+pub word-zeros : (n i : ℕ) → word_at (zeros n) i ≡ 0
+word-zeros n i =
+    ap (λ l. of_little_endian (take 8 l)) (drop-replicate (8 * i) n 0)
+    ∙ ap of_little_endian (take-replicate 8 (n - 8 * i) 0) ∙ value-only_zeros (min 8 (n - 8 * i))
+
+pub word-one_here : (p x : ℕ) → word_at (zeros p ++ (x ∷ [])) (p / 8) ≡ x * 256 ^ (p % 8)
+word-one_here p x =
+    let gap : p - 8 * (p / 8) ≡ p % 8 = omega in
+    let size : length (zeros p) ≡ p = length-replicate p 0 in
+    let front : take 8 (drop (8 * (p / 8)) (zeros p)) ≡ zeros (p % 8) =
+        ap (take 8) (drop-replicate (8 * (p / 8)) p 0) ∙ take-replicate 8 (p - 8 * (p / 8)) 0 ∙ ap zeros omega in
+    let back : take (8 - (length (zeros p) - 8 * (p / 8))) (drop (8 * (p / 8) - length (zeros p)) (x ∷ [])) ≡ x ∷ [] =
+        ap₂ (λ m n. take m (drop n (x ∷ []))) {y = 8 - p % 8} {v = 0} (omega size) (omega size)
+        ∙ take_of_length-le (x ∷ []) omega in
+    ap of_little_endian (window (8 * (p / 8)) (zeros p) (x ∷ []) ∙ ap₂ (λ l m. l ++ m) front back)
+    ∙ value-zeros (p % 8) (x ∷ []) ∙ ap (λ n. n * 256 ^ (p % 8)) omega
+
+pub word-one_elsewhere : (p x i : ℕ) → (i < p / 8) ⊎ (p / 8 < i) → word_at (zeros p ++ (x ∷ [])) i ≡ 0
+word-one_elsewhere p x i (inl before) =
+    let size : length (zeros p) ≡ p = length-replicate p 0 in
+    ap of_little_endian (
+        window (8 * i) (zeros p) (x ∷ [])
+        ∙ ap (λ n. take 8 (drop (8 * i) (zeros p)) ++ take n (drop (8 * i - length (zeros p)) (x ∷ []))) {y = 0} (omega size)
+        ∙ append_nil (take 8 (drop (8 * i) (zeros p)))) ∙ word-zeros p i
+  where
+    append_nil : (l : List ℕ) → l ++ [] ≡ l
+    append_nil [] = refl
+    append_nil (y ∷ l) = ap (λ z. y ∷ z) (append_nil l)
+word-one_elsewhere p x i (inr after) =
+    let size : length (zeros p) ≡ p = length-replicate p 0 in
+    word-none (zeros p ++ (x ∷ [])) i (rw length-append (omega size))
+
+pub word-take : (m i : ℕ) (a : List ℕ) → i < m → word_at (take (8 * m) a) i ≡ word_at a i
+word-take m i a inside =
+    ap (λ l. of_little_endian (take 8 l)) (drop-take (8 * i) (8 * m) a)
+    ∙ ap of_little_endian (take-take 8 (8 * m - 8 * i) (drop (8 * i) a) ∙ ap (λ n. take n (drop (8 * i) a)) {y = 8} omega)

@@ -1,0 +1,271 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Batches ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_set_other, at_set_same, has_some, same_or_not
+from Rattle.keccak.crate.needs use
+    many-hash_chunk-loop-count-init-goal, many-hash_chunk-loop-index-preserved-goal, many-hash_chunk-loop-slot-preserved-goal,
+    many-hash_chunk-loop-way-2-preserved-goal, many-hash_chunk-loop-way-preserved-goal, many-hash_chunk-returns-goal,
+    many-hash_in_chunks-loop-at-preserved-goal, many-hash_in_chunks-returns-goal, many-hash_in_turn-loop-index-preserved-goal,
+    many-hash_in_turn-returns-goal, many-pad-returns-clause-padded-goal, narrow-hash-loop-way-preserved-goal, narrow-hash-returns-goal,
+    narrow-hash_padded-loop-way-preserved-goal, narrow-hash_padded-returns-goal
+from Rattle.keccak.crate.proofs.Orders use
+    Filled, Hole, Named, Settled, at_map, hole-closed, hole-moved, named-all, named-next, settled-all, settled-next, target-late,
+    target-length
+from Rattle.keccak.crate.proofs.Places use all-first, begun-all, begun-chunk, begun-set, first-set, hash-padded, hash-plain, padded
+from Rattle.keccak.specs use hash_of, keccak, padding, sponge, zeros
+from RattleGenerated.Prelude use List, Some, drop, eqb, inl, inr, length, not, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length-map, length-set, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub narrow-hash-loop-way-preserved {𝓁} : narrow-hash-loop-way-preserved-goal {𝓁}
+narrow-hash-loop-way-preserved known =
+    let way : ℕ = known.loop-way.way in
+    (omega only (known.way.is, known.loop-way-test.is),
+     first-set known.loop-way.out (map (λ input. keccak input.now) known.args.inputs.now) way known.way.result known.keccak256-out.result
+         (at_bound known.loop-way.out way known.element-out.is)
+         (at_map (λ input. keccak input.now) known.args.inputs.now way known.element-inputs.is ∙ ap (λ h. Some h) (sym known.keccak256-out.ensures.value))
+         known.way.is known.loop-way.invariant.1)
+
+pub narrow-hash-returns {𝓁} : narrow-hash-returns-goal {𝓁}
+narrow-hash-returns known =
+    all-first known.args.out.new (map (λ input. keccak input.now) known.args.inputs.now) 8 (ap length known.end-out ∙ known.ranges-loop-way.out-length)
+        (length-map known.args.inputs.now (λ input. keccak input.now) ∙ known.ranges.inputs-length)
+        (λ j low. ap (λ l. get_elem? l j) known.end-out ∙ known.loop-way.invariant.1 j (omega only (known.loop-way-test.is, low)))
+
+pub narrow-hash_padded-loop-way-preserved {𝓁} : narrow-hash_padded-loop-way-preserved-goal {𝓁}
+narrow-hash_padded-loop-way-preserved known =
+    let way : ℕ = known.loop-way.way in
+    (omega only (known.way.is, known.loop-way-test.is),
+     first-set known.loop-way.out (map (λ input. sponge input.now) known.args.inputs.now) way known.way.result known.keccak256_padded-out.result
+         (at_bound known.loop-way.out way known.element-out.is)
+         (at_map (λ input. sponge input.now) known.args.inputs.now way known.element-inputs.is ∙ ap (λ h. Some h) (sym known.keccak256_padded-out.ensures.value))
+         known.way.is known.loop-way.invariant.1)
+
+pub narrow-hash_padded-returns {𝓁} : narrow-hash_padded-returns-goal {𝓁}
+narrow-hash_padded-returns known =
+    all-first known.args.out.new (map (λ input. sponge input.now) known.args.inputs.now) 8 (ap length known.end-out ∙ known.ranges-loop-way.out-length)
+        (length-map known.args.inputs.now (λ input. sponge input.now) ∙ known.ranges.inputs-length)
+        (λ j low. ap (λ l. get_elem? l j) known.end-out ∙ known.loop-way.invariant.1 j (omega only (known.loop-way-test.is, low)))
+
+pub many-hash_in_turn-loop-index-preserved {𝓁} : many-hash_in_turn-loop-index-preserved-goal {𝓁}
+many-hash_in_turn-loop-index-preserved generics known =
+    let i : ℕ = known.loop-index.index in
+    let inv : _ = known.loop-index.invariant in
+    let inputs : List _ = known.args.inputs.now in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let inside : i < length known.loop-index.out = at_bound known.loop-index.out i known.element-out.is in
+    let right : get_elem? (map f inputs) i ≡ Some known.if-ne0.value = elim known.if-ne0.branch [
+        inl way ↦
+          at_map f inputs i way.element-inputs.is
+          ∙ ap (λ h. Some h) (hash-padded generics.PADDED way.element-inputs.value.now way.if-ne0.is
+              ∙ sym way.keccak256_padded-out.ensures.value ∙ sym way.value-is)
+      | inr way ↦
+          at_map f inputs i way.element-inputs.is
+          ∙ ap (λ h. Some h) (hash-plain generics.PADDED way.element-inputs.value.now way.if-ne0.is
+              ∙ sym way.keccak256-out.ensures.value ∙ sym way.value-is)
+      ] in
+    let next : _ = begun-set known.loop-index.out (map f inputs) known.args.out.old i known.index.result known.if-ne0.value
+        inside right known.index.is (inv.4, inv.5) in
+    (inv.0, omega only (known.index.is, known.loop-index-test.is), omega only (known.index.is, inside, inv.3),
+     length-set known.loop-index.out i known.if-ne0.value ∙ inv.3, next.0, next.1)
+
+pub many-hash_in_turn-returns {𝓁} : many-hash_in_turn-returns-goal {𝓁}
+many-hash_in_turn-returns generics known =
+    let inv : _ = known.loop-index.invariant in
+    let inputs : List _ = known.args.inputs.now in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let n : known.loop-index.index ≡ length (map f inputs) = sym (length-map inputs f ∙ omega only (inv.0, inv.1, known.loop-index-test.is)) in
+    known.end-out ∙ begun-all known.loop-index.out (map f inputs) known.args.out.old known.loop-index.index n (inv.4, inv.5)
+    ∙ ap (λ k. map f inputs ++ drop k known.args.out.old) (length-map inputs f)
+
+pub many-hash_in_chunks-loop-at-preserved {𝓁} : many-hash_in_chunks-loop-at-preserved-goal {𝓁}
+many-hash_in_chunks-loop-at-preserved generics known =
+    let at : ℕ = known.loop-at.at in
+    let end : ℕ = known.if-sub-lt64.end in
+    let inv : _ = known.loop-at.invariant in
+    let inputs : List _ = known.args.inputs.now in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let low : end ≤ known.len-count.result = elim known.if-sub-lt64.branch [
+        inl way ↦ omega only (way.end-is) | inr way ↦ omega only (way.end-is, way.end.is, way.if-sub-lt64.is) ] in
+    let fits : _ = known.checked_subslice-2.ensures.fits in
+    let picks : _ = known.checked_subslice-2.ensures.picks in
+    let next : _ = begun-chunk f inputs known.checked_subslice.result.now known.loop-at.out known.args.out.old
+        known.checked_subslice-2.result.old known.checked_subslice-2.result.new known.borrow-checked_subslice.new at end
+        fits.0 (omega only (low, inv.0)) fits.1 known.checked_subslice.ensures.picks picks.0
+        (known.end-value ∙ known.hash_chunk.ensures.value) picks.1 (inv.4, inv.5) in
+    (inv.0, low, omega only (fits.1, inv.3), known.borrow-checked_subslice.length ∙ inv.3, next.0, next.1)
+
+pub many-hash_in_chunks-returns {𝓁} : many-hash_in_chunks-returns-goal {𝓁}
+many-hash_in_chunks-returns generics known =
+    let inv : _ = known.loop-at.invariant in
+    let inputs : List _ = known.args.inputs.now in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let n : known.loop-at.at ≡ length (map f inputs) = sym (length-map inputs f ∙ omega only (inv.0, inv.1, known.loop-at-test.is)) in
+    known.end-out ∙ begun-all known.loop-at.out (map f inputs) known.args.out.old known.loop-at.at n (inv.4, inv.5)
+    ∙ ap (λ k. map f inputs ++ drop k known.args.out.old) (length-map inputs f)
+
+pub many-pad-returns-clause-padded {𝓁} : many-pad-returns-clause-padded-goal {𝓁}
+many-pad-returns-clause-padded known =
+    let old : List ℕ = known.args.message.old in
+    let n : ℕ = known.args.length in
+    let part : _ = known.checked_subslice.result in
+    let picks : _ = known.checked_subslice.ensures.picks in
+    let filled : part.new ≡ zeros (length (drop n (take known.end.result old))) =
+        equal_copies (zeros (length part.old)) part.new known.fill.ensures.value ∙ ap (λ l. zeros (length l)) picks.0 in
+    padded old known.borrow-checked_subslice.new known.args.message.new n known.end.result known.element-message-2.value known.end.is
+        known.checked_subslice.ensures.fits.1
+        (picks.1 ∙ ap (λ l. (take n (take known.end.result old) ++ l) ++ drop known.end.result old) filled)
+        known.element-message-2.is known.end-message
+    ∙ ap (λ e. take n old ++ padding n ++ drop e old) known.end.is
+
+pub many-hash_chunk-loop-slot-preserved {𝓁} : many-hash_chunk-loop-slot-preserved-goal {𝓁}
+many-hash_chunk-loop-slot-preserved generics known =
+    let order : List ℕ = known.loop-slot.order in
+    let slot : ℕ = known.loop-slot.slot in
+    let x : ℕ = known.element-order.value in
+    subst (λ s. Hole (set order slot x) known.loop-index.index s) (sym known.slot.is)
+        (hole-moved order known.loop-index.index slot x known.loop-slot.invariant known.if-slot-gt0.is
+            (at_bound order slot known.element-order-2.is) known.element-order.is)
+
+pub many-hash_chunk-loop-index-preserved {𝓁} : many-hash_chunk-loop-index-preserved-goal {𝓁}
+many-hash_chunk-loop-index-preserved generics known =
+    let order : List ℕ = known.loop-slot.order in
+    let slot : ℕ = known.loop-slot.slot in
+    let n : ℕ = known.loop-index.index in
+    (known.loop-index.invariant.0, omega only (known.index.is, known.loop-index-test.is),
+     subst (λ m. Filled (set order slot n) m) (sym known.index.is)
+         (hole-closed order n slot known.loop-slot.invariant (at_bound order slot known.element-order.is)))
+
+-- The results in their places, then the rest of the old output.
+target-of : (f-inputs : List (List ℕ)) (n : ℕ) (old : List (List ℕ)) → n ≡ length f-inputs
+    → f-inputs ++ drop (length f-inputs) old ≡ f-inputs ++ drop n old
+target-of results n old is = ap (λ k. results ++ drop k old) (sym is)
+
+pub many-hash_chunk-loop-count-init {𝓁} : many-hash_chunk-loop-count-init-goal {𝓁}
+many-hash_chunk-loop-count-init generics known =
+    let inputs : List _ = known.args.inputs.now in
+    let old : List (List ℕ) = known.args.out.old in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let size : length inputs ≡ length (map f inputs) = sym (length-map inputs f) in
+    let whole : _ = target-of (map f inputs) (length inputs) old size in
+    let n : _ = known.loop-index.invariant.0 in
+    (omega,
+     (λ fits.
+        (sym (ap length (sym whole) ∙ target-length (map f inputs) old (omega only (size, fits))),
+         (λ j late. target-late (map f inputs) old j (omega only (size, n, late)) ∙ ap (λ l. get_elem? l j) whole),
+         λ k i low. absurd (omega only low))),
+     λ k i low. absurd (omega only low))
+
+pub many-hash_chunk-loop-way-preserved {𝓁} : many-hash_chunk-loop-way-preserved-goal {𝓁}
+many-hash_chunk-loop-way-preserved generics known =
+    let order : List ℕ = known.loop-index.order in
+    let at : ℕ = known.loop-count.at in
+    let way : ℕ = known.loop-way.way in
+    let group : List _ = known.loop-way.group in
+    let x : _ = known.element-inputs.value in
+    (omega only (known.way.is, known.loop-way-test.is),
+     λ w i low found. elim (same_or_not w way) [
+        inl here ↦
+          let same : Some known.element-order.value ≡ Some i =
+              sym known.element-order.is ∙ ap (λ v. get_elem? order (at + v)) (sym here) ∙ found in
+          ap (get_elem? (set group way x)) here ∙ at_set_same group way x (at_bound group way known.element-group.is)
+          ∙ sym known.element-inputs.is ∙ ap (get_elem? known.args.inputs.now) (unwrapped same)
+      | inr there ↦
+          at_set_other group way w x there ∙ known.loop-way.invariant.1 w i (grind only (low, known.way.is, there)) found
+      ])
+  where
+    unwrapped : {a b : ℕ} → Some a ≡ Some b → a ≡ b
+    unwrapped e = cc
+
+-- A place of the target, from the place of the input.
+target-at : {A : Type 0} (f : A → List ℕ) (inputs : List A) (old : List (List ℕ)) (i : ℕ) {x : A} (value : List ℕ)
+    → get_elem? inputs i ≡ Some x → f x ≡ value → get_elem? (map f inputs ++ drop (length inputs) old) i ≡ Some value
+target-at f inputs old i value found is =
+    at_front (map f inputs) (drop (length inputs) old) i (omega only (length-map inputs f, at_bound inputs i found))
+    ∙ at_map f inputs i found ∙ ap (λ h. Some h) is
+
+pub many-hash_chunk-loop-way-2-preserved {𝓁} : many-hash_chunk-loop-way-2-preserved-goal {𝓁}
+many-hash_chunk-loop-way-2-preserved generics known =
+    let inputs : List _ = known.args.inputs.now in
+    let old : List (List ℕ) = known.args.out.old in
+    let order : List ℕ = known.loop-index.order in
+    let out : List (List ℕ) = known.loop-way-2.out in
+    let at : ℕ = known.loop-count.at in
+    let way : ℕ = known.loop-way-2.way in
+    let i : ℕ = known.element-order.value in
+    let value : List ℕ = known.element-hashes.value in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let inv : _ = known.loop-way-2.invariant in
+    let next : at + way + 1 ≡ at + known.way.result = omega only (known.way.is) in
+    let inside : i < length old =
+        omega only (at_bound out i known.element-out.is, known.loop-way-2.out-keeps_length, known.loop-count.out-keeps_length) in
+    let slot : way < length known.loop-way.group =
+        omega only (at_bound known.if-ne0.hashes way known.element-hashes.is, known.ranges-if-ne0.hashes-length, known.ranges-loop-way.group-length) in
+    let it : _ = has_some known.loop-way.group way slot in
+    let taken : get_elem? inputs i ≡ Some it.0 =
+        sym (known.loop-way.invariant.1 way i (omega only (known.loop-way-2-test.is, known.loop-way-test.is)) known.element-order.is) ∙ it.1 in
+    let is : f it.0 ≡ value = elim known.if-ne0.branch [
+        inl padded ↦
+          hash-padded generics.PADDED it.0.now padded.if-ne0.is
+          ∙ unwrapped (sym (at_map (λ input. sponge input.now) known.loop-way.group way it.1)
+              ∙ ap (λ l. get_elem? l way) (sym padded.hash_padded.ensures.value ∙ sym padded.hashes-is) ∙ known.element-hashes.is)
+      | inr plain ↦
+          hash-plain generics.PADDED it.0.now plain.if-ne0.is
+          ∙ unwrapped (sym (at_map (λ input. keccak input.now) known.loop-way.group way it.1)
+              ∙ ap (λ l. get_elem? l way) (sym plain.hash.ensures.value ∙ sym plain.hashes-is) ∙ known.element-hashes.is)
+      ] in
+    (omega only (known.way.is, known.loop-way-2-test.is),
+     (λ fits.
+        subst (λ n. Settled (set out i value) (map f inputs ++ drop (length inputs) old) order known.len-count.result n) next
+            (settled-next out (map f inputs ++ drop (length inputs) old) order known.len-count.result (at + way) i value
+                (inv.1 fits) known.element-order.is (target-at f inputs old i value taken is))),
+     subst (λ n. Named order n (length old)) next (named-next order (at + way) (length old) i inv.2 known.element-order.is inside))
+  where
+    unwrapped : {a b : List ℕ} → Some a ≡ Some b → a ≡ b
+    unwrapped e = cc
+
+pub many-hash_chunk-returns {𝓁} : many-hash_chunk-returns-goal {𝓁}
+many-hash_chunk-returns generics known =
+    let inputs : List _ = known.args.inputs.now in
+    let old : List (List ℕ) = known.args.out.old in
+    let order : List ℕ = known.loop-index.order in
+    let out : List (List ℕ) = known.loop-count.out in
+    let at : ℕ = known.loop-count.at in
+    let count : ℕ = known.len-count.result in
+    let f : _ → List ℕ = λ input. hash_of (not (eqb generics.PADDED 0)) input.now in
+    let target : List (List ℕ) = map f inputs ++ drop (length inputs) old in
+    let inv : _ = known.loop-count.invariant in
+    let start : _ = known.loop-index.invariant in
+    let filled : Filled order count = subst (λ n. Filled order n) (omega only (start.1, known.loop-index-test.is)) start.2 in
+    known.end-out ∙ elim known.if-at-count.branch [
+      inl one ↦
+        let i : ℕ = one.element-order.value in
+        let value : List ℕ = one.if-ne0-then-at-count.value in
+        let last : at + 1 ≡ count = omega only (one.if-at-count.is, known.loop-count-test.is) in
+        let inside : i < length old = omega only (at_bound out i one.element-out.is, known.loop-count.out-keeps_length) in
+        let is : f one.element-inputs.value ≡ value = elim one.if-ne0-then-at-count.branch [
+            inl padded ↦
+              hash-padded generics.PADDED one.element-inputs.value.now padded.if-ne0-then-at-count.is
+              ∙ sym padded.keccak256_padded-out.ensures.value ∙ sym padded.value-is
+          | inr plain ↦
+              hash-plain generics.PADDED one.element-inputs.value.now plain.if-ne0-then-at-count.is
+              ∙ sym plain.keccak256-out.ensures.value ∙ sym plain.value-is
+          ] in
+        let named : Named order count (length old) =
+            subst (λ n. Named order n (length old)) last (named-next order at (length old) i inv.2 one.element-order.is inside) in
+        let fits : length inputs ≤ length old = omega only (named-all order count (length old) named filled, start.0) in
+        one.out-is
+        ∙ settled-all (set out i value) target order count
+            (subst (λ n. Settled (set out i value) target order count n) last
+                (settled-next out target order count at i value (inv.1 fits) one.element-order.is
+                    (target-at f inputs old i value one.element-inputs.is is)))
+            filled
+    | inr none ↦
+        let last : at ≡ count = omega only (none.if-at-count.is, inv.0) in
+        let named : Named order count (length old) = subst (λ n. Named order n (length old)) last inv.2 in
+        let fits : length inputs ≤ length old = omega only (named-all order count (length old) named filled, start.0) in
+        none.out-is
+        ∙ settled-all out target order count (subst (λ n. Settled out target order count n) last (inv.1 fits)) filled
+    ]

@@ -1,0 +1,115 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Sizes ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.keccak.crate.proofs.Steps use next
+from Rattle.keccak.crate.needs use
+    message-keccak256_20-returns-goal, message-keccak256_32-returns-goal, message-keccak256_64-returns-goal, message-whole-returns-goal
+from Rattle.keccak.crate.proofs.Outputs use digits-value, rejoined
+from Rattle.keccak.crate.proofs.Words use all_bytes
+from Rattle.keccak.specs use AllBytes, bytes_of, keccak, last_block, little_endian, of_little_endian, padding, sponge
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], bit_or, drop, inl, inr, length, refl, take, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_or_comm, mul-two-pow-bit_or
+from native.List use length-drop, replicate, take-append-drop, take_of_length-le
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+whole : {A : Type 0} (now : A → List ℕ) (n : ℕ) (input : List ℕ) (value : Option A)
+    → length input ≡ n → Gets (n ≤ length input) (λ it. now it ≡ take n input) value → elim value [ Some it ↦ now it ≡ input | None ↦ ⊤ ]
+whole now n input None _ _ = tt
+whole now n input (Some it) size gets = gets.1 ∙ take_of_length-le input {i = n} (omega only size)
+
+pub message-whole-returns {𝓁} : message-whole-returns-goal {𝓁}
+message-whole-returns generics known =
+    let input : List ℕ = known.args.«data».now in
+    elim known.if-len.branch [
+      inl way ↦
+        subst (λ v. elim v [ Some it ↦ it.now ≡ input | None ↦ ⊤ ]) (sym way.value-is)
+            (whole (λ it. it.now) generics.N input way.first_chunk.result (sym known.len.ensures.value ∙ way.if-len.is) way.first_chunk.ensures.value)
+    | inr way ↦ subst (λ v. elim v [ Some it ↦ it.now ≡ input | None ↦ ⊤ ]) (sym way.value-is) tt
+    ]
+
+pub message-keccak256_32-returns {𝓁} : message-keccak256_32-returns-goal {𝓁}
+unfolding keccak replicate
+message-keccak256_32-returns known =
+    let input : List ℕ = known.args.«data».now in
+    let seen : List ℕ = known.as_slice-bytes.result.now in
+    let same : seen ≡ input = known.as_slice-bytes.ensures.value in
+    let size : length seen ≡ 32 = ap length same ∙ known.ranges.data-length in
+    let words : List ℕ =
+        known.load_lane.result ∷ known.load_lane-2.result ∷ known.load_lane-3.result ∷ known.load_lane-4.result ∷ [] in
+    let front : bytes_of words ≡ input =
+        ap bytes_of (
+            ap₂ (λ a b. a ∷ b) known.load_lane.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-2.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-3.ensures.value
+            (ap (λ a. a ∷ []) known.load_lane-4.ensures.value))))
+        ∙ rejoined 4 0 seen (all_bytes seen known.as_slice-bytes.range-items) (omega only size)
+        ∙ take_of_length-le seen {i = 32} (omega only size) ∙ same in
+    let shape : last_block words 1 ≡ bytes_of words ++ padding 32 = refl in
+    known.keccak256_words.ensures.value omega
+    ∙ ap sponge (shape ∙ ap₂ (λ l n. l ++ padding n) front (sym known.ranges.data-length))
+
+pub message-keccak256_64-returns {𝓁} : message-keccak256_64-returns-goal {𝓁}
+unfolding keccak replicate
+message-keccak256_64-returns known =
+    let input : List ℕ = known.args.«data».now in
+    let seen : List ℕ = known.as_slice-bytes.result.now in
+    let same : seen ≡ input = known.as_slice-bytes.ensures.value in
+    let size : length seen ≡ 64 = ap length same ∙ known.ranges.data-length in
+    let words : List ℕ =
+        known.load_lane.result ∷ known.load_lane-2.result ∷ known.load_lane-3.result ∷ known.load_lane-4.result ∷ known.load_lane-5.result ∷ known.load_lane-6.result ∷ known.load_lane-7.result ∷ known.load_lane-8.result ∷ [] in
+    let front : bytes_of words ≡ input =
+        ap bytes_of (
+            ap₂ (λ a b. a ∷ b) known.load_lane.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-2.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-3.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-4.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-5.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-6.ensures.value
+            (ap₂ (λ a b. a ∷ b) known.load_lane-7.ensures.value
+            (ap (λ a. a ∷ []) known.load_lane-8.ensures.value))))))))
+        ∙ rejoined 8 0 seen (all_bytes seen known.as_slice-bytes.range-items) (omega only size)
+        ∙ take_of_length-le seen {i = 64} (omega only size) ∙ same in
+    let shape : last_block words 1 ≡ bytes_of words ++ padding 64 = refl in
+    known.keccak256_words.ensures.value omega
+    ∙ ap sponge (shape ∙ ap₂ (λ l n. l ++ padding n) front (sym known.ranges.data-length))
+
+pub message-keccak256_20-returns {𝓁} : message-keccak256_20-returns-goal {𝓁}
+unfolding keccak replicate
+message-keccak256_20-returns known =
+    let input : List ℕ = known.args.«data».now in
+    let seen : List ℕ = known.as_slice-bytes.result.now in
+    let same : seen ≡ input = known.as_slice-bytes.ensures.value in
+    let size : length seen ≡ 20 = ap length same ∙ known.ranges.data-length in
+    let bytes : AllBytes seen = all_bytes seen known.as_slice-bytes.range-items in
+    let words : List ℕ = known.load_lane.result ∷ known.load_lane-2.result ∷ [] in
+    let a : ℕ = known.element-bytes.value in
+    let b : ℕ = known.element-bytes-2.value in
+    let c : ℕ = known.element-bytes-3.value in
+    let d : ℕ = known.element-bytes-4.value in
+    let four : List ℕ = a ∷ b ∷ c ∷ d ∷ [] in
+    let last : ℕ = known.from_le_bytes-last.result in
+    let tail : ℕ = bit_or last (1 * 2 ^ 32 % 2 ^ 64) in
+    let end : take 4 (drop 16 seen) ≡ four =
+        next seen 16 17 3 refl known.element-bytes.is ∙ ap (λ l. a ∷ l) (next seen 17 18 2 refl known.element-bytes-2.is
+        ∙ ap (λ l. b ∷ l) (next seen 18 19 1 refl known.element-bytes-3.is ∙ ap (λ l. c ∷ l) (next seen 19 20 0 refl known.element-bytes-4.is))) in
+    let sum : tail ≡ of_little_endian (four ++ (1 ∷ 0 ∷ 0 ∷ 0 ∷ [])) =
+        bit_or_comm last (1 * 2 ^ 32) ∙ mul-two-pow-bit_or 32 1 last known.from_le_bytes-last.range
+        ∙ omega only (known.from_le_bytes-last.ensures.value.0) in
+    let digits : little_endian 8 tail ≡ four ++ (1 ∷ 0 ∷ 0 ∷ 0 ∷ []) =
+        ap (little_endian 8) sum
+        ∙ digits-value (four ++ (1 ∷ 0 ∷ 0 ∷ 0 ∷ []))
+            (known.ranges-bytes.value, (known.ranges-bytes-2.value, (known.ranges-bytes-3.value, (known.ranges-bytes-4.value, (omega, (omega, (omega, (omega, tt)))))))) in
+    let front : bytes_of words ++ four ≡ input =
+        ap₂ (λ l m. l ++ m)
+            (ap bytes_of (
+                ap₂ (λ a b. a ∷ b) known.load_lane.ensures.value
+            (ap (λ a. a ∷ []) known.load_lane-2.ensures.value))
+             ∙ rejoined 2 0 seen bytes (omega only size))
+            (sym end ∙ take_of_length-le (drop 16 seen) {i = 4} (omega only (length-drop 16 seen, size)))
+        ∙ take-append-drop 16 seen ∙ same in
+    let shape : last_block words tail ≡ (bytes_of words ++ four) ++ padding 20 =
+        ap (λ l. ((bytes_of words ++ l) ++ replicate 111 0) ++ (128 ∷ [])) digits in
+    known.keccak256_words.ensures.value omega
+    ∙ ap sponge (shape ∙ ap₂ (λ l n. l ++ padding n) front (sym known.ranges.data-length))

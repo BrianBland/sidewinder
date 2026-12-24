@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Permutations ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keccak.crate.needs use permutation-keccak_f1600-returns-goal
+from Rattle.keccak.specs use permute, rounds
+from RattleGenerated.Prelude use ◌≡◌
+from std.Path use ap, ◌∙◌
+
+pub permutation-keccak_f1600-returns {𝓁} : permutation-keccak_f1600-returns-goal {𝓁}
+unfolding permute
+permutation-keccak_f1600-returns known =
+    let all : known.loop-index.index ≡ 24 = omega only (known.loop-index.invariant.0, known.loop-index-test.is) in
+    known.end-state ∙ known.loop-index.invariant.1 ∙ ap (λ n. rounds n known.args.state.old) all

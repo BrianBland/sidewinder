@@ -1,0 +1,133 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keccak.crate.given use
+    many-hash_chunk-given, many-hash_in_chunks-given, many-hash_in_turn-given, narrow-hash-given, narrow-hash_padded-given,
+    permutation-keccak_f1600-given, plain-absorb_block-given, plain-absorb_blocks-given, plain-absorb_remainder-given,
+    plain-keccak256_words-given, plain-squeeze-given, stream-impl-Keccak256-update-given
+from Rattle.keccak.crate.proofs.Orders use Filled, Hole, Named, Settled
+from Rattle.keccak.specs use absorb, bytes_of, hash_of, inject, keccak, rounds, sponge, zeros
+from RattleGenerated.Source use bool_parameter
+from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, replicate
+from std.List use map
+
+abbrev pub permutation-keccak_f1600 {𝓁} : permutation-keccak_f1600-given {𝓁, _}
+permutation-keccak_f1600 = record {
+  loop-index = λ now. (now.index ≤ 24) × (now.lanes ≡ rounds now.index now.args.state.old);
+  loop-index-measure = λ now. 24 - now.index;
+}
+
+abbrev pub plain-absorb_block {𝓁} : plain-absorb_block-given {𝓁, _}
+plain-absorb_block = record {
+  loop-lane = λ now. (now.lane ≤ 17) × (now.state.old ≡ inject now.args.state.old (take (8 * now.lane) (drop now.at now.«data».now)));
+  loop-lane-measure = λ now. 17 - now.lane;
+}
+
+abbrev pub plain-absorb_blocks {𝓁} : plain-absorb_blocks-given {𝓁, _}
+plain-absorb_blocks = record {
+  loop-length = λ now.
+      (now.length ≡ length now.«data».now) × (now.start ≤ now.at) × ((now.at ≤ now.length) ⊎ (now.at ≡ now.start))
+      × ((now.at - now.start) % 136 ≡ 0)
+      × (absorb ((now.length - now.at) / 136) now.state.old (drop now.at now.«data».now)
+          ≡ absorb ((now.length - now.start) / 136) now.args.state.old (drop now.start now.«data».now));
+  loop-length-measure = λ now. now.length - now.at;
+}
+
+abbrev pub plain-absorb_remainder {𝓁} : plain-absorb_remainder-given {𝓁, _}
+plain-absorb_remainder = record {
+  loop-length = λ now.
+      (now.length ≡ length now.«data».now) × (now.at ≡ now.start + 8 * now.lane) × ((now.at ≤ now.length) ⊎ (now.at ≡ now.start))
+      × (now.state.old ≡ inject now.args.state.old (take (8 * now.lane) (drop now.start now.«data».now)));
+  loop-length-measure = λ now. now.length - now.at;
+  loop-at = λ now.
+      (now.length ≡ length now.«data».now) × (now.at ≡ now.start + now.position) × (now.at ≤ now.length)
+      × (now.state.old ≡ inject now.args.state.old (take now.position (drop now.start now.«data».now)));
+  loop-at-measure = λ now. now.length - now.at;
+}
+
+abbrev pub plain-squeeze {𝓁} : plain-squeeze-given {𝓁, _}
+plain-squeeze = record {
+  loop-lane = λ now. (now.lane ≤ 4) × (take (8 * now.lane) now.digest ≡ take (8 * now.lane) (bytes_of now.state.now));
+  loop-lane-measure = λ now. 4 - now.lane;
+  loop-index = λ now.
+      (now.index ≤ 8)
+      × (take (8 * now.lane + now.index) now.digest ≡ take (8 * now.lane) (bytes_of now.state.now) ++ take now.index now.bytes);
+  loop-index-measure = λ now. 8 - now.index;
+}
+
+abbrev pub plain-keccak256_words {𝓁} : (generics : _) → plain-keccak256_words-given {𝓁, _} generics
+plain-keccak256_words generics = record {
+  loop-index = λ now.
+      (now.index ≤ generics.N) × (now.index ≤ 16) × (now.state ≡ take now.index now.words.now ++ replicate (25 - now.index) 0);
+  loop-index-measure = λ now. 16 - now.index;
+}
+
+abbrev pub stream-impl-Keccak256-update {𝓁} : stream-impl-Keccak256-update-given {𝓁, _}
+stream-impl-Keccak256-update = record {
+  loop-at = λ now.
+      (now.length ≡ length now.«data».now) × (now.at ≤ now.length) × (now.position ≡ now.args.self.old.position + now.at)
+      × (now.position ≤ 136)
+      × (now.state ≡ inject now.args.self.old.state (zeros now.args.self.old.position ++ take now.at now.«data».now));
+  loop-at-measure = λ now. now.length - now.at;
+}
+
+abbrev pub narrow-hash {𝓁} : narrow-hash-given {𝓁, _}
+narrow-hash = record {
+  loop-way = λ now.
+      (now.way ≤ 8) × ((j : ℕ) → j < now.way → get_elem? now.out.old j ≡ get_elem? (map (λ input. keccak input.now) now.inputs.now) j);
+  loop-way-measure = λ now. 8 - now.way;
+}
+
+abbrev pub narrow-hash_padded {𝓁} : narrow-hash_padded-given {𝓁, _}
+narrow-hash_padded = record {
+  loop-way = λ now.
+      (now.way ≤ 8) × ((j : ℕ) → j < now.way → get_elem? now.out.old j ≡ get_elem? (map (λ input. sponge input.now) now.inputs.now) j);
+  loop-way-measure = λ now. 8 - now.way;
+}
+
+abbrev pub many-hash_in_turn {𝓁} : (generics : _) → many-hash_in_turn-given {𝓁, _} generics
+many-hash_in_turn generics = record {
+  loop-index = λ now.
+      (now.count ≡ length now.inputs.now) × (now.index ≤ now.count) × (now.index ≤ length now.args.out.old)
+      × (length now.out.old ≡ length now.args.out.old)
+      × ((j : ℕ) → j < now.index
+          → get_elem? now.out.old j ≡ get_elem? (map (λ input. hash_of (bool_parameter {0} generics.PADDED) input.now) now.inputs.now) j)
+      × ((j : ℕ) → now.index ≤ j → get_elem? now.out.old j ≡ get_elem? now.args.out.old j);
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub many-hash_in_chunks {𝓁} : (generics : _) → many-hash_in_chunks-given {𝓁, _} generics
+many-hash_in_chunks generics = record {
+  loop-at = λ now.
+      (now.count ≡ length now.inputs.now) × (now.at ≤ now.count) × (now.at ≤ length now.args.out.old)
+      × (length now.out.old ≡ length now.args.out.old)
+      × ((j : ℕ) → j < now.at
+          → get_elem? now.out.old j ≡ get_elem? (map (λ input. hash_of (bool_parameter {0} generics.PADDED) input.now) now.inputs.now) j)
+      × ((j : ℕ) → now.at ≤ j → get_elem? now.out.old j ≡ get_elem? now.args.out.old j);
+  loop-at-measure = λ now. now.count - now.at;
+}
+
+abbrev pub many-hash_chunk {𝓁} : (generics : _) → many-hash_chunk-given {𝓁, _} generics
+many-hash_chunk generics = record {
+  loop-index = λ now. (now.count ≡ length now.inputs.now) × (now.index ≤ now.count) × Filled now.order now.index;
+  loop-index-measure = λ now. now.count - now.index;
+  loop-slot = λ now. Hole now.order now.index now.slot;
+  loop-slot-measure = λ now. now.slot;
+  loop-count = λ now.
+      (now.at ≤ now.count)
+      × (length now.inputs.now ≤ length now.args.out.old
+          → Settled now.out.old (map (λ input. hash_of (bool_parameter {0} generics.PADDED) input.now) now.inputs.now ++ drop (length now.inputs.now) now.args.out.old) now.order now.count now.at)
+      × Named now.order now.at (length now.args.out.old);
+  loop-count-measure = λ now. now.count - now.at;
+  loop-way = λ now.
+      (now.way ≤ now.take)
+      × ((w i : ℕ) → w < now.way → get_elem? now.order (now.at + w) ≡ Some i → get_elem? now.group w ≡ get_elem? now.inputs.now i);
+  loop-way-measure = λ now. now.take - now.way;
+  loop-way-2 = λ now.
+      (now.way ≤ now.take)
+      × (length now.inputs.now ≤ length now.args.out.old
+          → Settled now.out.old (map (λ input. hash_of (bool_parameter {0} generics.PADDED) input.now) now.inputs.now ++ drop (length now.inputs.now) now.args.out.old) now.order now.count (now.at + now.way))
+      × Named now.order (now.at + now.way) (length now.args.out.old);
+  loop-way-2-measure = λ now. now.take - now.way;
+}

@@ -1,0 +1,18 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], ℕ, ◌∷◌, ◌≡◌
+from native.List use get_elem?, get_or
+from std.Path use ap, ◌∙◌
+
+pub seen : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → x ≡ get_or list i 0
+seen [] _ found = grind
+seen (_ ∷ _) zero found = grind
+seen (_ ∷ rest) (suc i) found = seen rest i found
+
+pub both : (f : ℕ → ℕ → ℕ) {a b c d : ℕ} → a ≡ b → c ≡ d → f a c ≡ f b d
+both f {a} {b} {c} {d} p q = ap (λ x. f x c) p ∙ ap (f b) q
+
+pub all_three : (f : ℕ → ℕ → ℕ → ℕ) {a b c d e g : ℕ} → a ≡ b → c ≡ d → e ≡ g → f a c e ≡ f b d g
+all_three f {a} {b} {c} {d} {e} {g} p q r = both (λ x y. f x y e) p q ∙ ap (f b d) r
+
+pub joined : {x y : ℕ} {xs ys : List ℕ} → x ≡ y → xs ≡ ys → x ∷ xs ≡ y ∷ ys
+joined {x} {y} {xs} {ys} p q = ap (λ z. z ∷ xs) p ∙ ap (λ z. y ∷ z) q

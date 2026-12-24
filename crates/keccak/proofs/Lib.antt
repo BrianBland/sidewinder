@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Batches
+pub mod Blocks
+pub mod Hashes
+pub mod Lists
+pub mod Mixing
+pub mod Orders
+pub mod Outputs
+pub mod Permutations
+pub mod Places
+pub mod Rounds
+pub mod Sizes
+pub mod Steps
+pub mod Vectors
+pub mod Words
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+
+pub ruleset default_tactic = (auto, with_elements)

@@ -179,7 +179,7 @@ def text(op):
 
 
 def source(ops):
-    lines = ["use core::arch::asm;", "use core::arch::x86_64::__m512i;", "", "use crate::ROUND_CONSTANTS;", "", "#[inline(always)]",
+    lines = ["use core::arch::asm;", "use core::arch::x86_64::__m512i;", "", "use crate::permutation::ROUND_CONSTANTS;", "", "#[inline(always)]",
              "pub unsafe fn permute(state: &mut [__m512i; 25]) {", "    unsafe {", "        asm!("]
     lines.append('            "2:",')
     lines += [f'            "{text(op)}",' for op in ops]
