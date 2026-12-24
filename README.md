@@ -59,7 +59,7 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 ## What "proved" means
 
 - Rattle's verifier proves memory safety for the portable build of 77 of the 85 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
-- Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the encodings of transactions, headers and receipts, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, the undoing of a reverted call, and the fork schedule do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
+- Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the root of a Merkle Patricia trie, the encodings of transactions, headers and receipts, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, the undoing of a reverted call, and the fork schedule do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
 - The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 
 ## Quickstart
