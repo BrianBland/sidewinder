@@ -914,6 +914,33 @@ fn a_fee_for_an_account_that_the_transaction_destroys_is_burned_on_every_path() 
     }
 }
 
+#[test]
+fn a_run_made_for_another_chain_is_refused() {
+    let vector = BLOCKS.last().unwrap();
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let info = crate::l1_info_from_first_transaction(&transactions);
+    let (sender, asker): (Address, Address) = ([0x71; 20], [0x72; 20]);
+    let state = || {
+        let mut db = prestate(vector);
+        db.set_account(&sender, U256::from_u128(1 << 100), 0);
+        let _ = db.set_code(&asker, &[0x46, 0x5f, 0x55]);
+        db
+    };
+    let input = block_input(vector, &transactions);
+    let raw = body_of(&Sent { kind: 0, chain: 0, nonce: 0, tip: 0, cap: input.base_fee.low_u128(), gas: 200_000, to: asker, value: 0, data: false });
+    let natives = NoNatives;
+    let open = |chain_id| BlockExecutor::new(&chainspec::ChainConfig { chain_id, ..chainspec::BASE_MAINNET.clone() }, state(), &natives, &input, info).ok().unwrap();
+    for (made_for, kept) in [(8453, true), (84532, false)] {
+        let (mut here, there) = (open(8453), open(made_for));
+        let mut machine = evm::Machine::new(there.context().spec);
+        let (speculation, _) = crate::speculate(&mut machine, there.context(), &natives, state(), &raw, Some(&sender));
+        assert!(speculation.result.as_ref().is_ok_and(|outcome| outcome.success));
+        assert_eq!(speculation.stamp.admits(here.context()), kept);
+        assert_eq!(here.commit(speculation), kept);
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 struct Sheet {
     balance: U256,

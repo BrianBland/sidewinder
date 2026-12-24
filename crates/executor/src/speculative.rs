@@ -89,6 +89,7 @@ pub struct Speculation {
 #[derive(Clone)]
 pub struct ContextStamp {
     pub reads: u8,
+    pub chain_id: u64,
     pub fork: Fork,
     pub spec: Spec,
     pub block: BlockEnv,
@@ -97,7 +98,7 @@ pub struct ContextStamp {
 
 impl ContextStamp {
     pub fn of(context: &BlockContext, reads: u8) -> ContextStamp {
-        ContextStamp { reads, fork: context.fork, spec: context.spec, block: context.block.clone(), l1_info: context.l1_info }
+        ContextStamp { reads, chain_id: context.chain_id, fork: context.fork, spec: context.spec, block: context.block.clone(), l1_info: context.l1_info }
     }
 
     pub fn admits(&self, context: &BlockContext) -> bool {
@@ -108,7 +109,8 @@ impl ContextStamp {
             (None, None) => true,
             _ => false,
         };
-        fees && self.fork == context.fork
+        fees && self.chain_id == context.chain_id
+            && self.fork == context.fork
             && self.spec == context.spec
             && then.basefee == now.basefee
             && then.coinbase == now.coinbase
