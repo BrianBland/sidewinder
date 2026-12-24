@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌
+from Rattle.record.specs use each, joined, map
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- Rows of things that are read in one way only.
+abbrev pub Only : {A : Type 0} → (A → List ℕ) → (A → Type 0) → Type 0
+Only {A} f P = (c d : A) (x y : List ℕ) → P c → P d → f c ++ x ≡ f d ++ y → (c ≡ d) × (x ≡ y)
+
+pub joined-end : {A : Type 0} (f : A → List ℕ) (l : List A) (it : A) → joined f (l ++ (it ∷ [])) ≡ joined f l ++ f it
+unfolding joined
+joined-end f [] it = append-nil (f it)
+joined-end f (x ∷ l) it = ap (λ r. f x ++ r) (joined-end f l it) ∙ sym (append_assoc (f x) (joined f l) (f it))
+
+pub each-end : {A : Type 0} (P : A → Type 0) (l : List A) (it : A) → each P l → P it → each P (l ++ (it ∷ []))
+each-end P [] it _ is = (is, tt)
+each-end P (x ∷ l) it all is = (all.0, each-end P l it all.1 is)
+
+pub map-end : {A B : Type 0} (f : A → B) (l : List A) (it : A) → map f (l ++ (it ∷ [])) ≡ map f l ++ (f it ∷ [])
+map-end f [] it = refl
+map-end f (x ∷ l) it = ap (λ r. f x ∷ r) (map-end f l it)
+
+pub map-length : {A B : Type 0} (f : A → B) (l : List A) → length (map f l) ≡ length l
+map-length f [] = refl
+map-length f (x ∷ l) = omega (map-length f l)
+
+-- What was read is the start of what is there, and the next of it comes first.
+pub row-next : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) → Only f P → (read all : List A) (tail rest : List ℕ) → each P read → each P all
+    → joined f all ++ rest ≡ joined f read ++ tail → length read < length all
+    → (it : A) × (more : List A) × P it × (tail ≡ f it ++ (joined f more ++ rest))
+unfolding joined
+row-next f P only [] [] tail rest _ _ same few = absurd omega
+row-next f P only (r ∷ read) [] tail rest _ _ same few = absurd omega
+row-next f P only [] (c ∷ all) tail rest _ fine same _ = (c, all, fine.0, sym same ∙ append_assoc (f c) (joined f all) rest)
+row-next f P only (r ∷ read) (c ∷ all) tail rest one fine same few =
+    let next = only c r (joined f all ++ rest) (joined f read ++ tail) fine.0 one.0
+          (sym (append_assoc (f c) (joined f all) rest) ∙ same ∙ append_assoc (f r) (joined f read) tail) in
+    row-next f P only read all tail rest one.1 fine.1 next.1 (omega few)
+
+pub rows-only : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) → Only f P → (read all : List A) (tail rest : List ℕ) → each P read → each P all
+    → joined f all ++ rest ≡ joined f read ++ tail → length read ≡ length all → (all ≡ read) × (rest ≡ tail)
+unfolding joined
+rows-only f P only [] [] tail rest _ _ same _ = (refl, same)
+rows-only f P only [] (c ∷ all) tail rest _ _ same size = absurd omega
+rows-only f P only (r ∷ read) [] tail rest _ _ same size = absurd omega
+rows-only f P only (r ∷ read) (c ∷ all) tail rest one fine same size =
+    let next = only c r (joined f all ++ rest) (joined f read ++ tail) fine.0 one.0
+          (sym (append_assoc (f c) (joined f all) rest) ∙ same ∙ append_assoc (f r) (joined f read) tail) in
+    let more = rows-only f P only read all tail rest one.1 fine.1 next.1 (omega size) in
+    (ap (λ x. x ∷ all) next.0 ∙ ap (λ l. r ∷ l) more.0, more.1)

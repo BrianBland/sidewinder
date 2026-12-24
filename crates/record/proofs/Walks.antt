@@ -1,0 +1,35 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleGenerated.Prelude use List, [], length, refl, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.record.crate.proofs.Rows use Only, each-end, joined-end, row-next, rows-only
+from Rattle.record.specs use Passed, Reading, ahead, each, joined
+from native.List use length-append
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- A reader that went past some things of a kind, one after the other.
+abbrev pub Walked : {A : Type 0} → (A → List ℕ) → (A → Type 0) → Reading → Reading → ℕ → List A → Type 0
+Walked f P from_ to count l = (length l ≡ count) × each P l × Passed (joined f) l from_ to
+
+pub walk-start : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) (r : Reading) → Walked f P r r 0 []
+unfolding joined
+walk-start f P r = (refl, tt, (refl, λ fits. fits, omega))
+
+pub walk-on : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) (one two three : Reading) (count : ℕ) (l : List A) (it : A)
+    → Walked f P one two count l → P it → Passed f it two three → Walked f P one three (count + 1) (l ++ (it ∷ []))
+walk-on f P one two three count l it so is past =
+    (length-append l (it ∷ []) ∙ omega so.0, each-end P l it so.1 is,
+     (so.2.0 ∙ ap (λ t. joined f l ++ t) past.0 ∙ sym (append_assoc (joined f l) (f it) (ahead three)) ∙ ap (λ t. t ++ ahead three) (sym (joined-end f l it)),
+     λ fits. past.1 (so.2.1 fits), omega (so.2.2, past.2)))
+
+-- If the reader refuses the next one, there were not as many.
+pub walk-ends : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) → Only f P → (one two : Reading) (count : ℕ) (l all : List A) (rest : List ℕ)
+    → Walked f P one two count l → count < length all → each P all → ahead one ≡ joined f all ++ rest
+    → ((it : A) (rest : List ℕ) → P it → ahead two ≡ f it ++ rest → ⊥) → ⊥
+walk-ends f P only one two count l all rest so few fine there never =
+    let next = row-next f P only l all (ahead two) rest so.1 fine (sym there ∙ so.2.0) (omega (few, so.0)) in
+    never next.0 (joined f next.1 ++ rest) next.2 next.3
+
+pub walk-only : {A : Type 0} (f : A → List ℕ) (P : A → Type 0) → Only f P → (one two : Reading) (count : ℕ) (l all : List A) (rest : List ℕ)
+    → Walked f P one two count l → length all ≡ count → each P all → ahead one ≡ joined f all ++ rest → (all ≡ l) × (rest ≡ ahead two)
+walk-only f P only one two count l all rest so size fine there =
+    rows-only f P only l all (ahead two) rest so.1 fine (sym there ∙ so.2.0) (so.0 ∙ sym size)

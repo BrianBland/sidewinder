@@ -9,7 +9,7 @@ from Rattle.page.crate.needs use
     leaf-insert-returns-goal, leaf-insert-returns-then-free_bytes-add-goal, leaf-remove-returns-goal,
     leaf-replace-returns-goal, leaf-replace-returns-then-add-len-goal,
     leaf-replace-returns-then-old_len-len-goal
-from Rattle.page.crate.proofs.Bytes use span-all, span-whole, splice-between
+from Rattle.page.specs.Lemmas.Bytes use span-all, span-whole, splice-between
 from Rattle.page.crate.proofs.Layout use entry_lengths
 from Rattle.page.crate.proofs.Packing use Packed, packed-end, packed-next, packed-room
 from Rattle.page.crate.proofs.Places use picked, picked_first

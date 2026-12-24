@@ -1,0 +1,98 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Closings ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.page.specs use narrow_sum
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.record.crate.needs use
+    frame-begin-returns-goal, frame-finish-loop-out-init-goal, frame-finish-loop-out-preserved-goal,
+    frame-finish-returns-clause-closes-goal, frame-hash-returns-goal, frame-parent-returns-goal,
+    frame-record_checksum-returns-goal, frame-skipped-returns-goal
+from Rattle.page.specs.Lemmas.Bytes use number-span, number-two
+from Rattle.record.crate.proofs.Extents use between, length-span
+from Rattle.record.crate.proofs.Frames use sealed-kind, sealed-length, sealed-lsn, sealed-record, sealed-skipped, sum-small
+from Rattle.record.crate.proofs.Seals use sealing
+from Rattle.record.specs use IsRecord, body_of, digits, number, sealed, span, splice
+from native.List use drop, get_elem?, length, length-append, length-drop, length-replicate, replicate, set, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+zeros-more : (n : ℕ) → replicate {A = ℕ} n 0 ++ (0 ∷ []) ≡ replicate (n + 1) 0
+unfolding replicate
+zeros-more zero = refl
+zeros-more (suc n) = let next : suc (n + 1) ≡ suc n + 1 = omega in ap (λ l. 0 ∷ l) (zeros-more n) ∙ ap (λ m. replicate {A = ℕ} m 0) next
+
+zeros-none : (l : List ℕ) → l ≡ l ++ replicate 0 0
+unfolding replicate
+zeros-none l = sym (append-nil l)
+
+pub frame-begin-returns {𝓁} : frame-begin-returns-goal {𝓁}
+unfolding replicate
+frame-begin-returns known =
+    let h = known.args.hash.now in let p = known.args.parent.now in let b = digits 8 known.args.block in let c = digits 4 0 in
+    let z = replicate 32 0 in
+    let o1 : known.borrow-extend_from_slice.new ≡ z = equal_appends known.extend_from_slice.ensures.value ∙ ap (λ l. l ++ known.as_slice.result.now) known.clear.ensures.empties ∙ known.as_slice.ensures.value in
+    let o2 : known.borrow-push_u64.new ≡ z ++ b = known.push_u64.ensures.value ∙ ap (λ l. l ++ b) o1 in
+    let o3 = equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ l. l ++ known.as_slice-2.result.now) o2 ∙ ap (λ l. (z ++ b) ++ l) known.as_slice-2.ensures.value ∙ append_assoc z b h in
+    let o4 = equal_appends known.extend_from_slice-3.ensures.value ∙ ap (λ l. l ++ known.as_slice-3.result.now) o3 ∙ ap (λ l. (z ++ (b ++ h)) ++ l) known.as_slice-3.ensures.value
+          ∙ append_assoc z (b ++ h) p ∙ ap (λ l. z ++ l) (append_assoc b h p) in
+    let o5 = known.push_u32.ensures.value ∙ ap (λ l. l ++ c) o4 in
+    known.push_u32-2.ensures.value ∙ ap (λ l. l ++ c) o5 ∙ append_assoc (z ++ (b ++ (h ++ p))) c c ∙ append_assoc z (b ++ (h ++ p)) (c ++ c)
+      ∙ ap (λ l. z ++ l) (append_assoc b (h ++ p) (c ++ c) ∙ ap (λ l. b ++ l) (append_assoc h p (c ++ c)))
+
+pub frame-record_checksum-returns {𝓁} : frame-record_checksum-returns-goal {𝓁}
+frame-record_checksum-returns known =
+    let r = known.args.record.now in
+    let one = known.checksum.ensures.value ∙ ap narrow_sum known.checked_subslice.ensures.picks in
+    let two = known.rotate_left.ensures.value ∙ ap (λ s. rotate_left 64 s 17) (known.checksum-2.ensures.value
+          ∙ ap narrow_sum (known.checked_subslice-2.ensures.picks ∙ between r 32 known.args.body_len (32 + known.args.body_len) refl)) in
+    ap (λ a. bit_xor a known.rotate_left.result) one ∙ ap (λ b. bit_xor (narrow_sum (take 24 r)) b) two
+
+pub frame-skipped-returns {𝓁} : frame-skipped-returns-goal {𝓁}
+frame-skipped-returns known = known.from_le_bytes.ensures.value.0 ∙ sym (number-two known.args.record.now 5 known.element-record.is known.element-record-2.is)
+
+pub frame-hash-returns {𝓁} : frame-hash-returns-goal {𝓁}
+frame-hash-returns known = known.checked_subslice.ensures.picks ∙ between known.args.record.now 40 32 72 refl
+
+pub frame-parent-returns {𝓁} : frame-parent-returns-goal {𝓁}
+frame-parent-returns known = known.checked_subslice.ensures.picks ∙ between known.args.record.now 72 32 104 refl
+
+pub frame-finish-loop-out-init {𝓁} : frame-finish-loop-out-init-goal {𝓁}
+frame-finish-loop-out-init known =
+    let o = known.args.out.old in let len = known.body_len.result in
+    let one = known.as_mut_slice.ensures.after ∙ known.end-value ∙ known.put_u32.ensures.value ∙ ap (λ b. splice b 0 (digits 4 0x4c415743)) known.as_mut_slice.ensures.before in
+    let two = sym known.deref_mut.ensures.after ∙ known.end-value-2 ∙ ap (λ b. set b 4 known.args.kind) (known.deref_mut.ensures.before ∙ one) in
+    let three = known.as_mut_slice-2.ensures.after ∙ known.end-value-3 ∙ known.put_u32-2.ensures.value ∙ ap (λ b. splice b 8 (digits 4 (len % 2 ^ 32))) (known.as_mut_slice-2.ensures.before ∙ two) in
+    let lsn = known.as_slice.ensures.value ∙ known.to_le_bytes.ensures.value in
+    let four = known.as_mut_slice-3.ensures.after ∙ known.end-value-4 ∙ known.write.ensures.value ∙ ap (λ p. splice known.as_mut_slice-3.result.old 16 p) lsn
+          ∙ ap (λ b. splice b 16 (digits 8 known.args.lsn)) (known.as_mut_slice-3.ensures.before ∙ three) in
+    let sum = known.record_checksum-sum.ensures.value ∙ ap (λ r. bit_xor (narrow_sum (take 24 r)) (rotate_left 64 (narrow_sum (span r 32 len)) 17)) known.as_slice-2.ensures.value in
+    let five = known.as_mut_slice-4.ensures.after ∙ known.end-value-5 ∙ known.write-2.ensures.value
+          ∙ ap (λ p. splice known.as_mut_slice-4.result.old 24 p) (known.as_slice-3.ensures.value ∙ known.to_le_bytes-2.ensures.value)
+          ∙ ap (λ b. splice b 24 (digits 8 known.record_checksum-sum.result)) known.as_mut_slice-4.ensures.before in
+    let done = sealing o _ _ known.args.kind known.args.lsn len known.record_checksum-sum.result (omega (known.sub-body_len.passed, known.len.ensures.value))
+          (known.body_len.is ∙ ap (λ n. n - 32) known.len.ensures.value) four sum five in
+    (0, omega, done.0 ∙ zeros-none _, done.1)
+
+pub frame-finish-loop-out-preserved {𝓁} : frame-finish-loop-out-preserved-goal {𝓁}
+frame-finish-loop-out-preserved known =
+    let o = known.args.out.old in let so = known.loop-out.invariant in
+    let long : 32 ≤ length o = omega (known.sub-body_len.passed, known.len.ensures.value) in
+    let size = ap length so.2 ∙ sealed-length known.args.kind (span o 5 3) (span o 12 4) known.args.lsn (drop 32 o) (replicate so.0 0) (length-span o 5 3 (omega long)) (length-span o 12 4 (omega long)) in
+    (so.0 + 1, omega (so.1, size, known.len-2.ensures.value, known.loop-out-test.is, length-drop 32 o, length-replicate {A = ℕ} so.0 0, long),
+     known.push.ensures.value ∙ ap (λ l. l ++ (0 ∷ [])) so.2 ∙ append_assoc _ (replicate so.0 0) (0 ∷ [])
+       ∙ ap (λ z. sealed known.args.kind (span o 5 3) (span o 12 4) known.args.lsn (drop 32 o) ++ z) (zeros-more so.0), so.3)
+
+pub frame-finish-returns-clause-closes {𝓁} : frame-finish-returns-clause-closes-goal {𝓁}
+frame-finish-returns-clause-closes known kinds long short =
+    let o = known.args.out.old in let so = known.loop-out.invariant in let k = known.args.kind in let lsn = known.args.lsn in
+    let three = length-span o 5 3 (omega long) in let four = length-span o 12 4 (omega long) in
+    let more = replicate so.0 0 in let body = drop 32 o in
+    let size : length body ≡ length o - 32 = length-drop 32 o in
+    let it = sealed-record k (span o 5 3) (span o 12 4) lsn body more three four kinds (omega (size, long)) (omega (size, short)) (sum-small k (span o 5 3) (span o 12 4) lsn body more three four known.record_checksum-sum.result known.record_checksum-sum.range so.3) in
+    subst (λ r. IsRecord r × (body_of r ≡ body) × (get_elem? r 4 ≡ some k) × (number r 5 2 ≡ number o 5 2) × (number r 16 8 ≡ lsn)) (sym (known.end-out ∙ so.2))
+      (it.0, it.1, sealed-kind k (span o 5 3) (span o 12 4) lsn body more three four,
+       sym (number-span _ 5 3 0 2 omega) ∙ ap (λ l. number l 0 2) (sealed-skipped k (span o 5 3) (span o 12 4) lsn body more three four) ∙ number-span o 5 3 0 2 omega,
+       sealed-lsn k (span o 5 3) (span o 12 4) lsn body more three four known.ranges.lsn)

@@ -1,0 +1,131 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.page.specs use digits, little, number, span, splice
+from Rattle.page.specs.Lemmas.Bytes use Small, small-span, span-span
+from Rattle.record.crate.proofs.Extents use between, length-span
+from Rattle.record.crate.proofs.Frames use over, small-number
+from Rattle.record.crate.proofs.Pieces use cover, part
+from Rattle.record.crate.proofs.Rows use map-length
+from Rattle.record.crate.proofs.Sections use digits-length
+from Rattle.record.specs use Change, Code, IsBody, IsChange, IsSection, Section, body_len, body_of, body_start, code_bytes, each, joined, map, section_bytes, swap, swapped
+from native.List use drop-drop, drop_left, length-append, length-drop, length-replicate, length-take, replicate
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Bytes are the digits of the number that they are read as.
+pub digits-little : (l : List ℕ) → Small l → digits (length l) (little l) ≡ l
+digits-little [] _ = refl
+digits-little (x ∷ l) small =
+    let first : x < 256 = small 0 x refl in
+    let low : (x + 256 * little l) % 256 ≡ x = omega in
+    let high : (x + 256 * little l) / 256 ≡ little l = omega in
+    ap (λ y. y ∷ digits (length l) ((x + 256 * little l) / 256)) low
+      ∙ ap (λ m. x ∷ m) (ap (digits (length l)) high ∙ digits-little l (λ i y is. small (suc i) y is))
+
+pub digits-number : (b : List ℕ) (at n : ℕ) → Small b → at + n ≤ length b → digits n (number b at n) ≡ span b at n
+unfolding number
+digits-number b at n small fits =
+    let size = length-span b at n fits in
+    ap (λ k. digits k (little (span b at n))) (sym size) ∙ digits-little (span b at n) (small-span b at n small)
+
+pub fixed-length : (b c s : ℕ) (h p : List ℕ) → length h ≡ 32 → length p ≡ 32 → length (body_start b h p c s) ≡ 80
+fixed-length b c s h p hs ps =
+    omega (length-append (digits 8 b) (h ++ (p ++ (digits 4 c ++ digits 4 s))), digits-length 8 b, length-append h (p ++ (digits 4 c ++ digits 4 s)), hs,
+      length-append p (digits 4 c ++ digits 4 s), ps, length-append (digits 4 c) (digits 4 s), digits-length 4 c, digits-length 4 s)
+
+pub fixed-laid : (b c s : ℕ) (h p t : List ℕ) → body_start b h p c s ++ t ≡ digits 8 b ++ (h ++ (p ++ (digits 4 c ++ (digits 4 s ++ t))))
+fixed-laid b c s h p t =
+    append_assoc (digits 8 b) (h ++ (p ++ (digits 4 c ++ digits 4 s))) t ∙ ap (λ l. digits 8 b ++ l) (append_assoc h (p ++ (digits 4 c ++ digits 4 s)) t
+      ∙ ap (λ l. h ++ l) (append_assoc p (digits 4 c ++ digits 4 s) t ∙ ap (λ l. p ++ l) (append_assoc (digits 4 c) (digits 4 s) t)))
+
+-- The counts are written into the fixed part of the body.
+pub counted : (x front h p t : List ℕ) (b c s c2 s2 : ℕ) → length front ≡ 32 → length h ≡ 32 → length p ≡ 32 → x ≡ front ++ (body_start b h p c s ++ t)
+    → splice (splice x 104 (digits 4 c2)) 108 (digits 4 s2) ≡ front ++ (body_start b h p c2 s2 ++ t)
+counted x front h p t b c s c2 s2 size hs ps is =
+    let lead = front ++ (digits 8 b ++ (h ++ p)) in
+    let gather : (l : List ℕ) → front ++ (digits 8 b ++ (h ++ (p ++ l))) ≡ lead ++ l =
+          λ l. ap (λ m. front ++ m) (ap (λ m. digits 8 b ++ m) (sym (append_assoc h p l)) ∙ sym (append_assoc (digits 8 b) (h ++ p) l)) ∙ sym (append_assoc front (digits 8 b ++ (h ++ p)) l) in
+    let long : length lead ≡ 104 = omega (length-append front (digits 8 b ++ (h ++ p)), size, length-append (digits 8 b) (h ++ p), digits-length 8 b, length-append h p, hs, ps) in
+    let one = over x lead (digits 4 c) (digits 4 s ++ t) (digits 4 c2) 104 (is ∙ ap (λ m. front ++ m) (fixed-laid b c s h p t) ∙ gather _) (sym long) (digits-length 4 c ∙ sym (digits-length 4 c2)) in
+    let two = over _ (lead ++ digits 4 c2) (digits 4 s) t (digits 4 s2) 108 (one ∙ sym (append_assoc lead (digits 4 c2) (digits 4 s ++ t)))
+          (omega (length-append lead (digits 4 c2), long, digits-length 4 c2)) (digits-length 4 s ∙ sym (digits-length 4 s2)) in
+    two ∙ append_assoc lead (digits 4 c2) (digits 4 s2 ++ t) ∙ sym (gather _) ∙ ap (λ m. front ++ m) (sym (fixed-laid b c2 s2 h p t))
+
+-- An empty header with the count of blocks that were skipped.
+abbrev pub blank : List ℕ → List ℕ
+blank two = replicate 5 0 ++ (two ++ replicate 25 0)
+
+pub blank-length : (two : List ℕ) → length two ≡ 2 → length (blank two) ≡ 32
+blank-length two size = omega (length-append (replicate 5 0) (two ++ replicate 25 0), length-append two (replicate 25 0), size, length-replicate {A = ℕ} 5 0, length-replicate {A = ℕ} 25 0)
+
+pub marked-blank : (x two t : List ℕ) → length two ≡ 2 → x ≡ replicate 32 0 ++ t → splice x 5 two ≡ blank two ++ t
+unfolding replicate
+marked-blank x two t size is =
+    over x (replicate 5 0) (0 ∷ 0 ∷ []) (replicate 25 0 ++ t) two 5 is refl (sym size) ∙ ap (λ l. replicate 5 0 ++ l) (sym (append_assoc two (replicate 25 0) t))
+      ∙ sym (append_assoc (replicate 5 0) (two ++ replicate 25 0) t)
+
+pub blank-marked : (two t : List ℕ) → length two ≡ 2 → span (blank two ++ t) 5 2 ≡ two
+blank-marked two t size =
+    part (blank two ++ t) (replicate 5 0) two (replicate 25 0 ++ t) 5 2
+      (append_assoc (replicate 5 0) (two ++ replicate 25 0) t ∙ ap (λ l. replicate 5 0 ++ l) (append_assoc two (replicate 25 0) t)) (sym (length-replicate {A = ℕ} 5 0)) (sym size)
+
+-- The bytes that the reader of a body starts at.
+pub behind-fixed : (r : List ℕ) → drop 112 (take (32 + body_len r) r) ≡ drop 80 (body_of r)
+behind-fixed r = sym (drop-drop 80 32 (take (32 + body_len r) r)) ∙ ap (drop 80) (between r 32 (body_len r) (32 + body_len r) refl)
+
+pub body-opened : (r : List ℕ) (b : ℕ) (h p : List ℕ) (codes : List Code) (sections : List Section) → IsBody (body_of r) b h p codes sections
+    → drop 112 (take (32 + body_len r) r) ≡ joined code_bytes codes ++ joined section_bytes sections
+body-opened r b h p codes sections is =
+    behind-fixed r ∙ ap (drop 80) is.7 ∙ ap (λ n. drop n (body_start b h p (length codes) (length sections) ++ (joined code_bytes codes ++ joined section_bytes sections)))
+        (sym (fixed-length b (length codes) (length sections) h p is.1 is.2))
+      ∙ drop_left (body_start b h p (length codes) (length sections)) _
+
+-- The whole record in the order in which it is read.
+pub record-laid : (r : List ℕ) (b : ℕ) (h p : List ℕ) (codes : List Code) (sections : List Section) → IsBody (body_of r) b h p codes sections
+    → (t : List ℕ) × (r ≡ take 32 r ++ (body_start b h p (length codes) (length sections) ++ t))
+unfolding span
+record-laid r b h p codes sections is =
+    ((joined code_bytes codes ++ joined section_bytes sections) ++ drop (32 + body_len r) r,
+     cover r 0 32 ∙ ap (λ l. take 32 r ++ l) (cover r 32 (body_len r) ∙ ap (λ l. l ++ drop (32 + body_len r) r) is.7
+       ∙ append_assoc (body_start b h p (length codes) (length sections)) _ _))
+
+pub counts-read : (x front h p t : List ℕ) (b c s : ℕ) → length front ≡ 32 → length h ≡ 32 → length p ≡ 32 → c < 2 ^ 32 → s < 2 ^ 32
+    → x ≡ front ++ (body_start b h p c s ++ t) → (number x 104 4 ≡ c) × (number x 108 4 ≡ s)
+counts-read x front h p t b c s size hs ps c_small s_small is =
+    let lead = front ++ (digits 8 b ++ (h ++ p)) in
+    let gather : (l : List ℕ) → front ++ (digits 8 b ++ (h ++ (p ++ l))) ≡ lead ++ l =
+          λ l. ap (λ m. front ++ m) (ap (λ m. digits 8 b ++ m) (sym (append_assoc h p l)) ∙ sym (append_assoc (digits 8 b) (h ++ p) l)) ∙ sym (append_assoc front (digits 8 b ++ (h ++ p)) l) in
+    let long : length lead ≡ 104 = omega (length-append front (digits 8 b ++ (h ++ p)), size, length-append (digits 8 b) (h ++ p), digits-length 8 b, length-append h p, hs, ps) in
+    let whole = is ∙ ap (λ m. front ++ m) (fixed-laid b c s h p t) ∙ gather _ in
+    (small-number x lead (digits 4 s ++ t) 104 4 c c_small whole (sym long),
+     small-number x (lead ++ digits 4 c) t 108 4 s s_small (whole ∙ sym (append_assoc lead (digits 4 c) (digits 4 s ++ t))) (omega (length-append lead (digits 4 c), long, digits-length 4 c)))
+
+-- A body starts with its fixed part, whatever the bytes are.
+pub body-built : (r : List ℕ) (c s : ℕ) → Small r → 112 ≤ length r → 80 ≤ body_len r → c ≡ number r 104 4 → s ≡ number r 108 4
+    → body_of r ≡ body_start (number r 32 8) (span r 40 32) (span r 72 32) c s ++ drop 80 (body_of r)
+body-built r c s small long full c_is s_is =
+    let b = body_of r in let n = body_len r in
+    let piece : (at many : ℕ) → at + many ≤ 80 → span b at many ≡ span r (32 + at) many = λ at many fits. span-span r 32 n at many (omega (fits, full)) in
+    let one = piece 0 8 omega ∙ sym (digits-number r 32 8 small (omega long)) in
+    let four = piece 72 4 omega ∙ sym (digits-number r 104 4 small (omega long)) ∙ ap (digits 4) (sym c_is) in
+    let five = piece 76 4 omega ∙ sym (digits-number r 108 4 small (omega long)) ∙ ap (digits 4) (sym s_is) in
+    cover b 0 8 ∙ ap (λ l. l ++ drop 8 b) one ∙ ap (λ l. digits 8 (number r 32 8) ++ l) (cover b 8 32 ∙ ap (λ l. l ++ drop 40 b) (piece 8 32 omega) ∙ ap (λ l. span r 40 32 ++ l)
+        (cover b 40 32 ∙ ap (λ l. l ++ drop 72 b) (piece 40 32 omega) ∙ ap (λ l. span r 72 32 ++ l)
+          (cover b 72 4 ∙ ap (λ l. l ++ drop 76 b) four ∙ ap (λ l. digits 4 c ++ l) (cover b 76 4 ∙ ap (λ l. l ++ drop 80 b) five))))
+      ∙ sym (fixed-laid (number r 32 8) c s (span r 40 32) (span r 72 32) (drop 80 b))
+
+pub body-least : (r h p t : List ℕ) (b c s : ℕ) → length h ≡ 32 → length p ≡ 32 → body_of r ≡ body_start b h p c s ++ t → (112 ≤ length r) × (80 ≤ body_len r)
+unfolding span
+body-least r h p t b c s hs ps is =
+    let size = sym (length-take (body_len r) (drop 32 r)) ∙ ap length is ∙ length-append (body_start b h p c s) t in
+    let fixed = fixed-length b c s h p hs ps in let left = length-drop 32 r in
+    (omega (size, fixed, left), omega (size, fixed))
+
+pub each-change : (l : List Change) → each IsChange l → each IsChange (map swapped l)
+each-change [] _ = tt
+each-change (it ∷ l) all = ((all.0.0, all.0.2, all.0.1), each-change l all.1)
+
+pub each-section : (l : List Section) → each IsSection l → each IsSection (map swap l)
+each-section [] _ = tt
+each-section (it ∷ l) all =
+    ((all.0.0, omega, all.0.3, all.0.2, subst (λ n. n < 2 ^ 32) (sym (map-length swapped it.slots)) all.0.4, each-change it.slots all.0.5), each-section l all.1)

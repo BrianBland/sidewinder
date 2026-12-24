@@ -10,7 +10,7 @@ from Rattle.page.crate.needs use
     bytes-get_u16-returns-goal, bytes-get_u64-loop-i-init-goal, bytes-get_u64-loop-i-preserved-goal,
     bytes-key32-returns-goal, bytes-put_u16-returns-goal, bytes-put_u64-loop-i-init-goal,
     bytes-put_u64-loop-i-preserved-goal, bytes-write-returns-goal
-from Rattle.page.crate.proofs.Bytes use
+from Rattle.page.specs.Lemmas.Bytes use
     Small, number-none, number-step, number-two, number-under, put_next, put_pair, shifted_in, splice-between,
     splice-none
 from Rattle.page.specs.Lemmas.Order use neither_less

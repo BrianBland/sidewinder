@@ -1,6 +1,6 @@
-from Prim.Native.Nat use min, ℕ, ◌+◌, ◌*◌, ◌≤◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
-from Rattle.page.specs use little, number, span
+from Rattle.page.specs use digits, little, number, span
 from native.List use drop, drop_left, get_elem?, length, length-append, length-take, take, take-take, take_left
 from std.List use List, ◌++◌, ◌∷◌
 from std.Option use some
@@ -14,6 +14,21 @@ number-four b at x y z w one two three four =
     let row : drop at b ≡ x ∷ y ∷ z ∷ w ∷ drop (at + 4) b =
           grind only (drop_at b at one, drop_at b (at + 1) two, drop_at b (at + 2) three, drop_at b (at + 3) four) in
     ap (λ l. little (take 4 l)) row ∙ omega
+
+pub digits-four : (b : List ℕ) (at x y z w r : ℕ) → get_elem? b at ≡ some x → get_elem? b (at + 1) ≡ some y
+    → get_elem? b (at + 2) ≡ some z → get_elem? b (at + 3) ≡ some w → ((i x : ℕ) → get_elem? b i ≡ some x → x < 256)
+    → r ≡ number b at 4 → span b at 4 ≡ digits 4 r
+unfolding span
+digits-four b at x y z w r one two three four small is =
+    let row : drop at b ≡ x ∷ y ∷ z ∷ w ∷ drop (at + 4) b =
+          grind only (drop_at b at one, drop_at b (at + 1) two, drop_at b (at + 2) three, drop_at b (at + 3) four) in
+    let x_small = small at x one in let y_small = small (at + 1) y two in let z_small = small (at + 2) z three in let w_small = small (at + 3) w four in
+    let value : r ≡ x + 256 * (y + 256 * (z + 256 * (w + 0))) = is ∙ number-four b at x y z w one two three four in
+    let a : r % 256 ≡ x = omega in
+    let c : r / 256 % 256 ≡ y = omega in
+    let d : r / 256 / 256 % 256 ≡ z = omega in
+    let e : r / 256 / 256 / 256 % 256 ≡ w = omega in
+    ap (take 4) row ∙ grind only (a, c, d, e)
 
 pub number-eight : (b : List ℕ) (at x0 x1 x2 x3 x4 x5 x6 x7 : ℕ) → get_elem? b at ≡ some x0 → get_elem? b (at + 1) ≡ some x1
     → get_elem? b (at + 2) ≡ some x2 → get_elem? b (at + 3) ≡ some x3 → get_elem? b (at + 4) ≡ some x4 → get_elem? b (at + 5) ≡ some x5

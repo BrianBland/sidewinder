@@ -1,5 +1,5 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.page.crate.proofs.Bytes use length-span, number-pair, span-span
+from Rattle.page.specs.Lemmas.Bytes use length-span, number-pair, span-span
 from Rattle.page.crate.proofs.Changes use copied, insert_steps, keeps, remove_steps
 from Rattle.page.crate.proofs.Layout use
     at_entries, entry_lengths, inserted-entries, inserted-formed, outside, removed-entries, removed-formed,

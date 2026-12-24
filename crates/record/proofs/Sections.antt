@@ -1,0 +1,116 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from Rattle.page.specs.Lemmas.Bytes use little-digits
+from Rattle.record.crate.proofs.Rows use Only, rows-only
+from Rattle.record.crate.proofs.Slots use change-only, cut, short-only
+from Rattle.record.specs use IsChange, IsCode, IsSection, Section, change_bytes, code_bytes, digits, flag_byte, is_there, joined, little, section_bytes, short_if
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub digits-length : (many n : ℕ) → length (digits many n) ≡ many
+digits-length zero n = refl
+digits-length (suc many) n = omega (digits-length many (n / 256))
+
+pub digits-only : (many n m : ℕ) → n < 2 ^ (8 * many) → m < 2 ^ (8 * many) → digits many n ≡ digits many m → n ≡ m
+digits-only many n m one two same = sym (little-digits many n one) ∙ ap little same ∙ little-digits many m two
+
+-- A number, then what follows it.
+pub number-first : (many n m : ℕ) (x y : List ℕ) → n < 2 ^ (8 * many) → m < 2 ^ (8 * many) → digits many n ++ x ≡ digits many m ++ y → (n ≡ m) × (x ≡ y)
+number-first many n m x y one two same =
+    let parts = cut (digits many n) (digits many m) x y (digits-length many n ∙ sym (digits-length many m)) same in
+    (digits-only many n m one two parts.0, parts.1)
+
+pub code-only : Only code_bytes IsCode
+code-only (h, c) (i, d) x y one two same =
+    let left = append_assoc h (digits 4 (length c) ++ c) x ∙ ap (λ t. h ++ t) (append_assoc (digits 4 (length c)) c x) in
+    let right = append_assoc i (digits 4 (length d) ++ d) y ∙ ap (λ t. i ++ t) (append_assoc (digits 4 (length d)) d y) in
+    let hashes = cut h i (digits 4 (length c) ++ (c ++ x)) (digits 4 (length d) ++ (d ++ y)) (one.0 ∙ sym two.0) (sym left ∙ same ∙ right) in
+    let sizes = number-first 4 (length c) (length d) (c ++ x) (d ++ y) one.1 two.1 hashes.1 in
+    let codes = cut c d x y sizes.0 sizes.1 in
+    (grind only (hashes.0, codes.0), codes.1)
+
+-- The flags in the byte.
+pub flag-one : (a o n : Bool) (more : ℕ) → flag_byte a o n more % 2 ≡ cond a 1 0
+flag-one true true true more = omega
+flag-one true true false more = omega
+flag-one true false true more = omega
+flag-one true false false more = omega
+flag-one false true true more = omega
+flag-one false true false more = omega
+flag-one false false true more = omega
+flag-one false false false more = omega
+
+pub flag-two : (a o n : Bool) (more : ℕ) → flag_byte a o n more / 2 % 2 ≡ cond o 1 0
+flag-two true true true more = omega
+flag-two true true false more = omega
+flag-two true false true more = omega
+flag-two true false false more = omega
+flag-two false true true more = omega
+flag-two false true false more = omega
+flag-two false false true more = omega
+flag-two false false false more = omega
+
+pub flag-four : (a o n : Bool) (more : ℕ) → flag_byte a o n more / 4 % 2 ≡ cond n 1 0
+flag-four true true true more = omega
+flag-four true true false more = omega
+flag-four true false true more = omega
+flag-four true false false more = omega
+flag-four false true true more = omega
+flag-four false true false more = omega
+flag-four false false true more = omega
+flag-four false false false more = omega
+
+pub flag-more : (a o n : Bool) (more : ℕ) → flag_byte a o n more / 8 ≡ more
+flag-more true true true more = omega
+flag-more true true false more = omega
+flag-more true false true more = omega
+flag-more true false false more = omega
+flag-more false true true more = omega
+flag-more false true false more = omega
+flag-more false false true more = omega
+flag-more false false false more = omega
+
+-- A flag as a number.
+abbrev pub bit : Bool → ℕ
+bit it = cond it 1 0
+
+pub bit-only : (a b : Bool) → bit a ≡ bit b → a ≡ b
+bit-only true true _ = refl
+bit-only false false _ = refl
+bit-only true false no_way = absurd omega
+bit-only false true no_way = absurd omega
+
+pub flags-only : (a o n b p m : Bool) (more many : ℕ) → flag_byte a o n more ≡ flag_byte b p m many → (a ≡ b) × (o ≡ p) × (n ≡ m) × (more ≡ many)
+flags-only a o n b p m more many same =
+    (bit-only a b (sym (flag-one a o n more) ∙ ap (λ x. x % 2) same ∙ flag-one b p m many),
+     bit-only o p (sym (flag-two a o n more) ∙ ap (λ x. x / 2 % 2) same ∙ flag-two b p m many),
+     bit-only n m (sym (flag-four a o n more) ∙ ap (λ x. x / 4 % 2) same ∙ flag-four b p m many),
+     sym (flag-more a o n more) ∙ ap (λ x. x / 8) same ∙ flag-more b p m many)
+
+pub short_if-only : (c d : Option (List ℕ)) (x y : List ℕ) → is_there c ≡ is_there d → short_if c ++ x ≡ short_if d ++ y → (c ≡ d) × (x ≡ y)
+short_if-only None None x y _ same = (refl, same)
+short_if-only None (Some d) x y there _ = absurd (let no : ⊥ = grind only there in no)
+short_if-only (Some c) None x y there _ = absurd (let no : ⊥ = grind only there in no)
+short_if-only (Some c) (Some d) x y _ same = let both = short-only c d x y same in (ap (λ v. Some v) both.0, both.1)
+
+-- A section's bytes with what follows, piece after piece.
+pub section-laid : (s : Section) (x : List ℕ) → section_bytes s ++ x
+    ≡ s.key ++ (flag_byte s.account (is_there s.old) (is_there s.new) s.more ∷ (short_if s.old ++ (short_if s.new ++ (digits 4 (length s.slots) ++ (joined change_bytes s.slots ++ x)))))
+unfolding section_bytes
+section-laid s x = append_assoc s.key _ x ∙ ap (λ t. s.key ++ (flag_byte s.account (is_there s.old) (is_there s.new) s.more ∷ t))
+    (append_assoc (short_if s.old) _ x ∙ ap (λ t. short_if s.old ++ t) (append_assoc (short_if s.new) _ x
+      ∙ ap (λ t. short_if s.new ++ t) (append_assoc (digits 4 (length s.slots)) (joined change_bytes s.slots) x)))
+
+pub section-is : (a b : Section) → a.key ≡ b.key → a.account ≡ b.account → a.old ≡ b.old → a.new ≡ b.new → a.more ≡ b.more → a.slots ≡ b.slots → a ≡ b
+section-is a b one two three four five six = grind
+
+pub section-only : Only section_bytes IsSection
+section-only s t x y one two same =
+    let keys = cut s.key t.key _ _ (one.0 ∙ sym two.0) (sym (section-laid s x) ∙ same ∙ section-laid t y) in
+    let rest = cut (flag_byte s.account (is_there s.old) (is_there s.new) s.more ∷ []) (flag_byte t.account (is_there t.old) (is_there t.new) t.more ∷ []) _ _ refl keys.1 in
+    let flags = flags-only s.account (is_there s.old) (is_there s.new) t.account (is_there t.old) (is_there t.new) s.more t.more (grind only rest.0) in
+    let olds = short_if-only s.old t.old _ _ flags.1 rest.1 in
+    let news = short_if-only s.new t.new _ _ flags.2 olds.1 in
+    let sizes = number-first 4 (length s.slots) (length t.slots) _ _ one.4 two.4 news.1 in
+    let slots = rows-only change_bytes IsChange change-only t.slots s.slots y x two.5 one.5 sizes.1 (sym sizes.0) in
+    (section-is s t keys.0 flags.0 olds.0 news.0 flags.3 slots.0, slots.1)

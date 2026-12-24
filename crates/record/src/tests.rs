@@ -3,6 +3,11 @@ use crate::account::{
     encode_account,
 };
 use crate::blob::{SlotIter, blob_entry, blob_push, blob_search, merge_blob};
+use crate::frame::{
+    BODY_FIXED, KIND_APPLY, KIND_UNWIND, MAX_BODY, RECORD_HEADER, RECORD_MAGIC, begin, block, body, code_count, finish, hash, header_body_len, kind,
+    lsn, padded_len, parent, push_short, section_count, set_counts, set_skipped, skipped, valid, whole,
+};
+use crate::invert::{FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, invert};
 use crate::number::{append, get_u32, push_u32, push_u64, put_u32};
 use crate::read::Reader;
 use crate::word::{decode_word, encode_word};
@@ -267,4 +272,164 @@ fn a_reader_stops_at_the_end() {
     assert!(reader.take(0) == Some([].as_slice()) && reader.take(usize::MAX).is_none());
     let mut beyond = Reader::new(&bytes, 11);
     assert!(beyond.take(0).is_none() && beyond.u8().is_none() && beyond.at() == 11 && !beyond.done());
+}
+
+struct Written {
+    key: u8,
+    flags: u8,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    slots: Vec<(u8, Vec<u8>, Vec<u8>)>,
+}
+
+fn push_section(out: &mut Vec<u8>, it: &Written) {
+    out.extend_from_slice(&slot(it.key));
+    out.push(it.flags);
+    if it.flags & FLAG_OLD != 0 {
+        push_short(out, &it.old);
+    }
+    if it.flags & FLAG_NEW != 0 {
+        push_short(out, &it.new);
+    }
+    push_u32(out, it.slots.len() as u32);
+    let mut at = 0;
+    while at < it.slots.len() {
+        push_change(out, &slot(it.slots[at].0), &it.slots[at].1, &it.slots[at].2);
+        at += 1;
+    }
+}
+
+fn some_sections(state: &mut u64) -> Vec<Written> {
+    let mut out = Vec::new();
+    let mut key = 0u8;
+    while key < 6 {
+        let word = next(state);
+        let mut slots = Vec::new();
+        let mut at = 0u8;
+        while (at as u64) < word % 5 {
+            let old = if next(state) % 3 == 0 { Vec::new() } else { some_value(state) };
+            let new = if next(state) % 3 == 0 { Vec::new() } else { some_value(state) };
+            slots.push((at * 9, old, new));
+            at += 1;
+        }
+        out.push(Written { key: key * 40, flags: (word >> 32) as u8 & 7, old: vec![key; 3 + key as usize * 19], new: vec![9u8; 1 + key as usize], slots });
+        key += 1;
+    }
+    out
+}
+
+fn record_of(codes: &[Vec<u8>], sections: &[Written], back: bool) -> Vec<u8> {
+    let mut out = vec![0x77u8; 3];
+    begin(&mut out, 0x0102_0304_0506_0708, &[0xa1u8; 32], &[0xb2u8; 32]);
+    set_skipped(&mut out, 0x1234);
+    let mut at = 0;
+    while at < codes.len() {
+        out.extend_from_slice(&[at as u8; 32]);
+        push_u32(&mut out, codes[at].len() as u32);
+        out.extend_from_slice(&codes[at]);
+        at += 1;
+    }
+    at = 0;
+    while at < sections.len() {
+        let it = &sections[at];
+        if back {
+            let flags = it.flags & FLAG_ACCOUNT | (it.flags & FLAG_OLD) << 1 | (it.flags & FLAG_NEW) >> 1;
+            let mut slots = Vec::new();
+            let mut one = 0;
+            while one < it.slots.len() {
+                slots.push((it.slots[one].0, it.slots[one].2.clone(), it.slots[one].1.clone()));
+                one += 1;
+            }
+            push_section(&mut out, &Written { key: it.key, flags, old: it.new.clone(), new: it.old.clone(), slots });
+        } else {
+            push_section(&mut out, it);
+        }
+        at += 1;
+    }
+    set_counts(&mut out, codes.len() as u32, sections.len() as u32);
+    out
+}
+
+#[test]
+fn a_finished_record_is_read_back() {
+    let mut state = 0x0fed_cba9_8765_4321u64;
+    let mut round = 0;
+    while round < 12 {
+        let sections = some_sections(&mut state);
+        let mut record = record_of(&[vec![1u8; round], Vec::new()], &sections, false);
+        let body_bytes = record[RECORD_HEADER..].to_vec();
+        finish(&mut record, KIND_UNWIND, 0x1122_3344_5566_7788);
+        assert!(record.len() % 8 == 0 && record.len() == padded_len(body_bytes.len()));
+        assert!(record[0..4] == *b"CWAL" && record[4] == 2 && record[5..7] == [0x34u8, 0x12]);
+        assert!(valid(&record) && header_body_len(&record) == Some(body_bytes.len()));
+        assert!(whole(&record)[RECORD_HEADER..] == body_bytes && body(&record).at() == RECORD_HEADER + BODY_FIXED);
+        assert!(kind(&record) == KIND_UNWIND && lsn(&record) == 0x1122_3344_5566_7788 && skipped(&record) == 0x1234);
+        assert!(block(&record) == 0x0102_0304_0506_0708 && *hash(&record) == [0xa1u8; 32] && *parent(&record) == [0xb2u8; 32]);
+        assert!(code_count(&record) == 2 && section_count(&record) == 6);
+        let covered = RECORD_HEADER + body_bytes.len();
+        let mut at = 0;
+        while at < record.len() {
+            record[at] ^= 1 << (at % 8);
+            assert!(valid(&record) == (at >= covered));
+            record[at] ^= 1 << (at % 8);
+            at += 1;
+        }
+        assert!(!valid(&record[0..covered - 1]) && valid(&record[0..covered]));
+        round += 1;
+    }
+}
+
+#[test]
+fn a_header_names_a_body_of_some_size() {
+    let mut header = vec![0u8; RECORD_HEADER];
+    put_u32(&mut header, 0, RECORD_MAGIC);
+    header[4] = KIND_APPLY;
+    let mut sizes = vec![(BODY_FIXED - 1, false), (BODY_FIXED, true), (MAX_BODY, true), (MAX_BODY + 1, false)];
+    while let Some((size, fine)) = sizes.pop() {
+        put_u32(&mut header, 8, size as u32);
+        assert!(header_body_len(&header) == if fine { Some(size) } else { None });
+    }
+    put_u32(&mut header, 8, 80);
+    assert!(header_body_len(&header[0..31]).is_none() && !valid(&header));
+    header[4] = 3;
+    assert!(header_body_len(&header).is_none());
+}
+
+#[test]
+fn the_inverse_swaps_old_and_new() {
+    let mut state = 0x2468_ace0_1357_9bdfu64;
+    let mut round = 0;
+    while round < 40 {
+        let sections = some_sections(&mut state);
+        let mut record = record_of(&[vec![5u8; round], vec![6u8; 3]], &sections, false);
+        finish(&mut record, KIND_APPLY, 7);
+        let mut back = vec![1u8, 2];
+        assert!(invert(&record, &mut back) == Some(()));
+        assert!(back == record_of(&[], &sections, true));
+        finish(&mut back, KIND_UNWIND, 8);
+        let mut again = Vec::new();
+        assert!(invert(&back, &mut again) == Some(()) && again == record_of(&[], &sections, false));
+        round += 1;
+    }
+}
+
+#[test]
+fn the_inverse_of_a_broken_body_is_none() {
+    let mut state = 0x0bad_cafe_1234_5678u64;
+    let mut sections = some_sections(&mut state);
+    sections[0].flags = 7;
+    sections[5].slots.push((200, vec![1u8], vec![2u8]));
+    let record = record_of(&[vec![5u8; 20]], &sections, false);
+    let mut out = Vec::new();
+    let mut len = RECORD_HEADER + BODY_FIXED;
+    while len <= record.len() + 1 {
+        let mut cut = record.clone();
+        cut.resize(record.len() + 9, 0);
+        put_u32(&mut cut, 8, (len - RECORD_HEADER) as u32);
+        assert!(invert(&cut, &mut out).is_some() == (len == record.len()));
+        len += 1;
+    }
+    let mut short = record.clone();
+    put_u32(&mut short, 8, 40);
+    assert!(invert(&short, &mut out).is_none());
 }

@@ -1,0 +1,135 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Inverses ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.record.crate.needs use
+    invert-invert-copy_from_slice-2-allowed-goal, invert-invert-copy_from_slice-allowed-goal,
+    invert-invert-returns-clause-some-goal, invert-invert-returns-in_err-invert_sections-clause-none-goal,
+    invert-invert-returns-in_err-skip_codes-clause-none-goal, invert-invert-returns-then-not-done-clause-none-goal
+from Rattle.record.crate.proofs.Bodies use
+    behind-fixed, blank, blank-length, blank-marked, body-built, body-least, body-opened, counted, counts-read, digits-number, each-section, marked-blank, record-laid
+from Rattle.record.crate.proofs.Extents use length-span
+from Rattle.record.crate.proofs.Rows use map-length, rows-only
+from Rattle.record.crate.proofs.Sections use code-only, digits-length, section-only
+from Rattle.record.specs use Code, IsBody, IsCode, IsSection, Reading, Section, ahead, body_len, body_of, body_start, code_bytes, digits, joined, map, number, section_bytes, span, splice, swap
+from native.List use drop, drop_left, drop_of_length-le, length, length-drop, length-take, replicate, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+opened : (r : List ℕ) (from_ : Reading) → from_.bytes ≡ take (32 + body_len r) r → from_.at ≡ 112 → ahead from_ ≡ drop 112 (take (32 + body_len r) r)
+opened r from_ bytes at = ap (λ b. drop from_.at b) bytes ∙ ap (λ n. drop n (take (32 + body_len r) r)) at
+
+-- What the reader of a body stands at, if the bytes are one.
+mod _ (r : List ℕ) (block : ℕ) (hash parent : List ℕ) (codes : List Code) (sections : List Section) (is : IsBody (body_of r) block hash parent codes sections)
+    (from_ : Reading) (bytes : from_.bytes ≡ take (32 + body_len r) r) (at : from_.at ≡ 112) where
+  starts : ahead from_ ≡ joined code_bytes codes ++ joined section_bytes sections
+  starts = opened r from_ bytes at ∙ body-opened r block hash parent codes sections is
+
+  least : (112 ≤ length r) × (80 ≤ body_len r)
+  least = body-least r hash parent (joined code_bytes codes ++ joined section_bytes sections) block (length codes) (length sections) is.1 is.2 is.7
+
+  counts : (number r 104 4 ≡ length codes) × (number r 108 4 ≡ length sections)
+  counts =
+      let it = record-laid r block hash parent codes sections is in
+      let front : length (take 32 r) ≡ 32 = omega (length-take 32 r, least.0) in
+      counts-read r (take 32 r) hash parent it.0 block (length codes) (length sections) front is.1 is.2 is.3 is.4 it.1
+
+  within : from_.at ≤ length from_.bytes
+  within = omega (at, ap length bytes ∙ length-take (32 + body_len r) r, least)
+
+at_least : (n m : ℕ) → (n ≤ m) ⊎ (m < n)
+at_least zero m = inl omega
+at_least (suc n) zero = inr omega
+at_least (suc n) (suc m) = elim (at_least n m) [
+      | inl is ↦ inl (omega is)
+      | inr is ↦ inr (omega is)
+    ]
+
+pub invert-invert-copy_from_slice-allowed {𝓁} : invert-invert-copy_from_slice-allowed-goal {𝓁}
+unfolding replicate
+invert-invert-copy_from_slice-allowed known other = elim (at_least 72 (length known.args.record.now)) [
+      | inl long ↦ absurd (other (sym (ap length known.hash.ensures.value ∙ length-span known.args.record.now 40 32 long)))
+      | inr short ↦ inl (omega short)
+    ]
+
+pub invert-invert-copy_from_slice-2-allowed {𝓁} : invert-invert-copy_from_slice-2-allowed-goal {𝓁}
+unfolding replicate
+invert-invert-copy_from_slice-2-allowed known other = elim (at_least 104 (length known.args.record.now)) [
+      | inl long ↦ absurd (other (sym (ap length known.parent.ensures.value ∙ length-span known.args.record.now 72 32 long)))
+      | inr short ↦ inl (omega short)
+    ]
+
+pub invert-invert-returns-in_err-skip_codes-clause-none {𝓁} : invert-invert-returns-in_err-skip_codes-clause-none-goal {𝓁}
+invert-invert-returns-in_err-skip_codes-clause-none known _ block hash parent codes sections is =
+    let r = known.args.record.now in let r0 = known.body-reader.result in let e = known.body-reader.ensures.value in
+    known.skip_codes.ensures.none known.in_err-skip_codes.is codes (joined section_bytes sections)
+      (sym (known.code_count.ensures.value ∙ (counts r block hash parent codes sections is r0 e.0 e.1).0)) is.5 (starts r block hash parent codes sections is r0 e.0 e.1)
+
+no-codes : (block : ℕ) (h p : List ℕ) (sections : List Section) (tail : List ℕ)
+    → body_start block h p 0 (length sections) ++ tail ≡ body_start block h p 0 (length sections) ++ (joined code_bytes [] ++ tail)
+unfolding joined
+no-codes block h p sections tail = refl
+
+pub invert-invert-returns-in_err-invert_sections-clause-none {𝓁} : invert-invert-returns-in_err-invert_sections-clause-none-goal {𝓁}
+invert-invert-returns-in_err-invert_sections-clause-none known _ block hash parent codes sections is =
+    let r = known.args.record.now in let r0 = known.body-reader.result in let e = known.body-reader.ensures.value in
+    let one = known.skip_codes.ensures.some known.in_ok-skip_codes.is in
+    let many = counts r block hash parent codes sections is r0 e.0 e.1 in
+    let split = rows-only code_bytes IsCode code-only one.0 codes _ (joined section_bytes sections) one.2 is.5 (sym (starts r block hash parent codes sections is r0 e.0 e.1) ∙ one.3.0)
+          (one.1 ∙ known.code_count.ensures.value ∙ many.0) in
+    known.invert_sections.ensures.none known.in_err-invert_sections.is sections [] (sym (known.section_count-sections.ensures.value ∙ many.1)) is.6
+      (sym split.1 ∙ sym (append-nil (joined section_bytes sections)))
+
+pub invert-invert-returns-then-not-done-clause-none {𝓁} : invert-invert-returns-then-not-done-clause-none-goal {𝓁}
+invert-invert-returns-then-not-done-clause-none known _ block hash parent codes sections is =
+    let r = known.args.record.now in let r0 = known.body-reader.result in let e = known.body-reader.ensures.value in
+    let one = known.skip_codes.ensures.some known.in_ok-skip_codes.is in
+    let many = counts r block hash parent codes sections is r0 e.0 e.1 in
+    let split = rows-only code_bytes IsCode code-only one.0 codes _ (joined section_bytes sections) one.2 is.5 (sym (starts r block hash parent codes sections is r0 e.0 e.1) ∙ one.3.0)
+          (one.1 ∙ known.code_count.ensures.value ∙ many.0) in
+    let two = known.invert_sections.ensures.some known.in_ok-invert_sections.is in let r2 = known.borrow-invert_sections.new in
+    let last = rows-only section_bytes IsSection section-only two.0 sections _ [] two.2 is.6 (append-nil _ ∙ split.1 ∙ two.3.0)
+          (two.1 ∙ known.section_count-sections.ensures.value ∙ many.1) in
+    let end = two.3.1 (one.3.1 (within r block hash parent codes sections is r0 e.0 e.1)) in
+    let stands : r2.at ≡ length r2.bytes = omega (end, sym (length-drop r2.at r2.bytes) ∙ sym (ap length last.1)) in
+    absurd (let no : ⊥ = grind only (known.if-not-done.is, known.done.ensures.value, stands) in no)
+
+pub invert-invert-returns-clause-some {𝓁} : invert-invert-returns-clause-some-goal {𝓁}
+invert-invert-returns-clause-some known _ =
+    let r = known.args.record.now in let r0 = known.body-reader.result in let e = known.body-reader.ensures.value in
+    let one = known.skip_codes.ensures.some known.in_ok-skip_codes.is in let two = known.invert_sections.ensures.some known.in_ok-invert_sections.is in
+    let r2 = known.borrow-invert_sections.new in let codes = one.0 in let sections = two.0 in
+    let stands : r2.at ≡ length r2.bytes = grind only (known.if-not-done.is, known.done.ensures.value) in
+    let same : r2.bytes ≡ take (32 + body_len r) r = known.invert_sections.ensures.keeps ∙ known.skip_codes.ensures.keeps ∙ e.0 in
+    let size = ap length same ∙ length-take (32 + body_len r) r in
+    let long : 112 ≤ length r = omega (stands, size, e.1, one.3.2, two.3.2) in
+    let full : 80 ≤ body_len r = omega (stands, size, e.1, one.3.2, two.3.2) in
+    let nothing : ahead r2 ≡ [] = drop_of_length-le r2.bytes (omega stands) in
+    let rest = sym (behind-fixed r) ∙ sym (opened r r0 e.0 e.1) ∙ one.3.0 ∙ ap (λ l. joined code_bytes codes ++ l) (two.3.0 ∙ ap (λ l. joined section_bytes sections ++ l) nothing ∙ append-nil _) in
+    let block = number r 32 8 in let h = span r 40 32 in let p = span r 72 32 in
+    let hs = length-span r 40 32 (omega long) in let ps = length-span r 72 32 (omega long) in
+    let codes_are = one.1 ∙ known.code_count.ensures.value in let sections_are = two.1 ∙ known.section_count-sections.ensures.value in
+    let body = body-built r (length codes) (length sections) known.ranges.record-items long full codes_are sections_are
+          ∙ ap (λ l. body_start block h p (length codes) (length sections) ++ l) rest in
+    let block_small = subst (λ n. n < 2 ^ 64) known.block.ensures.value known.block.range in
+    let codes_small = subst (λ n. n < 2 ^ 32) (sym one.1) known.code_count.range in
+    let count = known.section_count-sections.result in
+    let sections_small = subst (λ n. n < 2 ^ 32) (sym two.1) known.section_count-sections.range in
+    let two_bytes = digits 2 known.skipped.result in let two_length = digits-length 2 known.skipped.result in
+    let mark = ap (digits 2) known.skipped.ensures.value ∙ digits-number r 5 2 known.ranges.record-items (omega long) in
+    let turned = map swap sections in let tail = joined section_bytes turned in
+    let o1 = known.begin.ensures.value ∙ ap (λ b. replicate 32 0 ++ body_start b known.borrow-copy_from_slice.new known.borrow-copy_from_slice-2.new 0 0) known.block.ensures.value
+          ∙ ap (λ x. replicate 32 0 ++ body_start block x known.borrow-copy_from_slice-2.new 0 0) (known.copy_from_slice.ensures.value ∙ known.hash.ensures.value)
+          ∙ ap (λ x. replicate 32 0 ++ body_start block h x 0 0) (known.copy_from_slice-2.ensures.value ∙ known.parent.ensures.value) in
+    let o2 = known.as_mut_slice.ensures.after ∙ known.end-value ∙ known.set_skipped.ensures.value
+          ∙ marked-blank _ two_bytes _ two_length (known.as_mut_slice.ensures.before ∙ o1) in
+    let o3 = two.4 ∙ ap (λ l. l ++ tail) o2 ∙ append_assoc (blank two_bytes) (body_start block h p 0 0) tail in
+    let out = known.set_counts.ensures.value ∙ counted _ (blank two_bytes) h p tail block 0 0 0 count (blank-length two_bytes two_length) hs ps o3 in
+    let count_is : count ≡ length turned = sym two.1 ∙ sym (map-length swap sections) in
+    let back : drop 32 known.args.out.new ≡ body_start block h p 0 (length turned) ++ tail =
+          ap (drop 32) out ∙ ap (λ n. drop n (blank two_bytes ++ (body_start block h p 0 count ++ tail))) (sym (blank-length two_bytes two_length))
+            ∙ drop_left (blank two_bytes) _ ∙ ap (λ n. body_start block h p 0 n ++ tail) count_is in
+    (block, h, p, codes, sections, (block_small, hs, ps, codes_small, sections_small, one.2, two.2, body),
+     ap (λ o. span o 5 2) out ∙ blank-marked two_bytes _ two_length ∙ mark,
+     (block_small, hs, ps, omega, subst (λ n. n < 2 ^ 32) count_is known.section_count-sections.range, tt, each-section sections two.2, back ∙ no-codes block h p turned tail))

@@ -1,0 +1,122 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, bit_and, bit_or, drop, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.page.specs use digits, span
+from Rattle.record.crate.proofs.Extents use length-span, span-next
+from Rattle.record.crate.proofs.Pieces use cover
+from Rattle.record.crate.proofs.Runs use short-ahead
+from Rattle.record.crate.proofs.Sections use flag-four, flag-one, flag-two
+from Rattle.record.specs use Reading, ahead, flag_byte, short
+from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit_def
+from native.List use get_elem?, length-append, length-drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What the methods of a reader say, as the bytes that are still in front of it.
+abbrev pub Stays : Reading → Reading → Type 0
+Stays old new = old.at ≤ length old.bytes → new.at ≤ length new.bytes
+
+moved : (old new : Reading) (at : ℕ) → new.bytes ≡ old.bytes → new.at ≡ at → ahead new ≡ drop at old.bytes
+moved old new at keeps is = ap (λ b. drop new.at b) keeps ∙ ap (λ n. drop n old.bytes) is
+
+pub took : (old new : Reading) (n : ℕ) (p : List ℕ) → new.bytes ≡ old.bytes → old.at + n ≤ length old.bytes → p ≡ span old.bytes old.at n → new.at ≡ old.at + n
+    → (length p ≡ n) × (ahead old ≡ p ++ ahead new) × (new.at ≤ length new.bytes)
+took old new n p keeps fits is at =
+    (ap length is ∙ length-span old.bytes old.at n fits,
+     cover old.bytes old.at n ∙ ap (λ l. l ++ drop (old.at + n) old.bytes) (sym is) ∙ ap (λ l. p ++ l) (sym (moved old new (old.at + n) keeps at)),
+     omega (at, ap length keeps, fits))
+
+pub refused : (old : Reading) (n : ℕ) (q rest : List ℕ) → length old.bytes < old.at + n → (0 < n) ⊎ (old.at ≤ length old.bytes) → length q ≡ n → ahead old ≡ q ++ rest → ⊥
+refused old n q rest over some size there =
+    let left = sym (length-drop old.at old.bytes) ∙ ap length there ∙ length-append q rest in
+    absurd (elim some [
+      | inl it ↦ omega (left, over, it, size)
+      | inr it ↦ omega (left, over, it, size)
+    ])
+
+pub took-number : (old new : Reading) (v : ℕ) → new.bytes ≡ old.bytes → old.at + 4 ≤ length old.bytes → new.at ≡ old.at + 4 → span old.bytes old.at 4 ≡ digits 4 v
+    → (ahead old ≡ digits 4 v ++ ahead new) × (new.at ≤ length new.bytes)
+took-number old new v keeps fits at is = let it = took old new 4 (digits 4 v) keeps fits (sym is) at in (it.1, it.2)
+
+pub took-byte : (old new : Reading) (x : ℕ) → new.bytes ≡ old.bytes → get_elem? old.bytes old.at ≡ Some x → new.at ≡ old.at + 1 → ahead old ≡ x ∷ ahead new
+unfolding span
+took-byte old new x keeps is at =
+    cover old.bytes old.at 1 ∙ ap (λ l. l ++ drop (old.at + 1) old.bytes) (span-next old.bytes old.at x 0 is) ∙ ap (λ l. x ∷ l) (sym (moved old new (old.at + 1) keeps at))
+
+pub took-short : (old new : Reading) (p : List ℕ) → new.bytes ≡ old.bytes → get_elem? old.bytes old.at ≡ Some (length p) → old.at + 1 + length p ≤ length old.bytes
+    → p ≡ span old.bytes (old.at + 1) (length p) → new.at ≡ old.at + 1 + length p → (ahead old ≡ short p ++ ahead new) × (new.at ≤ length new.bytes)
+took-short old new p keeps head fits is at =
+    (short-ahead old.bytes p old.at head is ∙ ap (λ l. short p ++ l) (sym (moved old new (old.at + 1 + length p) keeps at)), omega (at, ap length keeps, fits))
+
+-- The flags by the masks.
+by-mask : (k x : ℕ) (b : Bool) → x / 2 ^ k % 2 ≡ cond b 1 0 → bit_and x (2 ^ k) ≡ cond b (2 ^ k) 0
+by-mask k x b is = bit_and-two-pow k x ∙ ap (λ t. cond t (2 ^ k) 0) (test_bit_def x k ∙ bit b is) where
+  bit : (b : Bool) → x / 2 ^ k % 2 ≡ cond b 1 0 → eqb (x / 2 ^ k % 2) 1 ≡ b
+  bit true is = ap (λ n. eqb n 1) is
+  bit false is = ap (λ n. eqb n 1) is
+
+pub mask-one : (a o n : Bool) (more : ℕ) → bit_and (flag_byte a o n more) 1 ≡ cond a 1 0
+mask-one a o n more = bit_and-two-pow-sub-one 1 (flag_byte a o n more) ∙ flag-one a o n more
+
+pub mask-two : (a o n : Bool) (more : ℕ) → bit_and (flag_byte a o n more) 2 ≡ cond o 2 0
+mask-two a o n more = by-mask 1 (flag_byte a o n more) o (flag-two a o n more)
+
+pub mask-four : (a o n : Bool) (more : ℕ) → bit_and (flag_byte a o n more) 4 ≡ cond n 4 0
+mask-four a o n more = by-mask 2 (flag_byte a o n more) n (flag-four a o n more)
+
+pub there-old : (a o n : Bool) (more f : ℕ) → f ≡ flag_byte a o n more → not (eqb (bit_and f 2) 0) ≡ o
+there-old a o n more f is = ap (λ f. not (eqb (bit_and f 2) 0)) is ∙ ap (λ m. not (eqb m 0)) (mask-two a o n more) ∙ by o where
+  by : (o : Bool) → not (eqb (cond o 2 0) 0) ≡ o
+  by true = refl
+  by false = refl
+
+pub there-new : (a o n : Bool) (more f : ℕ) → f ≡ flag_byte a o n more → not (eqb (bit_and f 4) 0) ≡ n
+there-new a o n more f is = ap (λ f. not (eqb (bit_and f 4) 0)) is ∙ ap (λ m. not (eqb m 0)) (mask-four a o n more) ∙ by n where
+  by : (o : Bool) → not (eqb (cond o 4 0) 0) ≡ o
+  by true = refl
+  by false = refl
+
+a_bit : (n : ℕ) → n < 2 → (b : Bool) × (n ≡ cond b 1 0)
+a_bit zero _ = (false, refl)
+a_bit (suc zero) _ = (true, refl)
+a_bit (suc (suc n)) no_way = absurd omega
+
+-- Each byte is made of flags.
+pub flags-of : (f : ℕ) → f < 256 → (a : Bool) × (o : Bool) × (n : Bool) × (more : ℕ) × (more < 32) × (f ≡ flag_byte a o n more)
+flags-of f small =
+    let a = a_bit (f % 2) omega in let o = a_bit (f / 2 % 2) omega in let n = a_bit (f / 4 % 2) omega in
+    (a.0, o.0, n.0, f / 8, omega small, sum a.0 o.0 n.0 a.1 o.1 n.1) where
+  sum : (a o n : Bool) → f % 2 ≡ cond a 1 0 → f / 2 % 2 ≡ cond o 1 0 → f / 4 % 2 ≡ cond n 1 0 → f ≡ flag_byte a o n (f / 8)
+  sum true true true one two four = omega (one, two, four)
+  sum true true false one two four = omega (one, two, four)
+  sum true false true one two four = omega (one, two, four)
+  sum true false false one two four = omega (one, two, four)
+  sum false true true one two four = omega (one, two, four)
+  sum false true false one two four = omega (one, two, four)
+  sum false false true one two four = omega (one, two, four)
+  sum false false false one two four = omega (one, two, four)
+
+-- What `turned` puts together from the masks.
+abbrev pub Added : (flags mask add was now : ℕ) → Type 0
+Added flags mask add was now = ((bit_and flags mask ≢ 0) × (now ≡ bit_or was add)) ⊎ ((bit_and flags mask ≡ 0) × (now ≡ was))
+
+added : (b : Bool) (mask m add was now : ℕ) → 0 < m → bit_and mask m ≡ cond b m 0 → Added mask m add was now → now ≡ cond b (bit_or was add) was
+added true mask m add was now _ is (inl (_, it)) = it
+added true mask m add was now some is (inr (none, _)) = absurd (omega (some, is, none))
+added false mask m add was now _ is (inl (other, _)) = absurd (other is)
+added false mask m add was now _ is (inr (_, it)) = it
+
+pub turned-is : (a o n : Bool) (more f one two three : ℕ) → f ≡ flag_byte a o n more → one ≡ bit_and f 1 → Added f 2 4 one two → Added f 4 2 two three
+    → three ≡ flag_byte a n o 0
+turned-is a o n more f one two three is one_is two_is three_is =
+    let x = one_is ∙ ap (λ f. bit_and f 1) is ∙ mask-one a o n more in
+    let y = added o f 2 4 one two omega (ap (λ f. bit_and f 2) is ∙ mask-two a o n more) two_is ∙ ap (λ v. cond o (bit_or v 4) v) x in
+    let z = added n f 4 2 two three omega (ap (λ f. bit_and f 4) is ∙ mask-four a o n more) three_is ∙ ap (λ v. cond n (bit_or v 2) v) y in
+    z ∙ all a o n where
+  all : (a o n : Bool) → cond n (bit_or (cond o (bit_or (cond a 1 0) 4) (cond a 1 0)) 2) (cond o (bit_or (cond a 1 0) 4) (cond a 1 0)) ≡ flag_byte a n o 0
+  all true true true = refl
+  all true true false = refl
+  all true false true = refl
+  all true false false = refl
+  all false true true = refl
+  all false true false = refl
+  all false false true = refl
+  all false false false = refl

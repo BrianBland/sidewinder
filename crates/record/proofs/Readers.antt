@@ -3,7 +3,7 @@ mod Readers ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take
-from Rattle.page.specs use little, number, span
+from Rattle.page.specs use digits, little, number, span
 from Rattle.record.crate.needs use
     read-impl-Reader-a-short-returns-clause-some-goal, read-impl-Reader-a-take-returns-clause-some-goal,
     read-impl-Reader-a-u32-get_u32-allowed-goal, read-impl-Reader-a-u32-returns-clause-some-goal,
@@ -62,7 +62,9 @@ read-impl-Reader-a-u32-returns-clause-some known value got = elim known.match-ta
           let it = known.take.ensures.some way.in-Some.field-0 way.in-Some.is in
           (it.0,
            sym (some_inj.0 (sym way.value-is ∙ got)) ∙ way.get_u32.ensures.value ∙ ap (λ p. number p 0 4) it.1
-             ∙ number-span known.args.self.old.bytes known.args.self.old.at 4, it.2)
+             ∙ number-span known.args.self.old.bytes known.args.self.old.at 4, it.2,
+           sym (ap (λ p. span p 0 4) it.1 ∙ span-whole known.args.self.old.bytes known.args.self.old.at 4) ∙ way.get_u32.ensures.digits
+             ∙ ap (digits 4) (some_inj.0 (sym way.value-is ∙ got)))
       | inr way ↦ absurd (let no : ⊥ = grind only (sym way.value-is ∙ got) in no)
     ]
 

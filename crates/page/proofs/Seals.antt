@@ -1,6 +1,6 @@
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use rotate_left
-from Rattle.page.crate.proofs.Bytes use number-byte, number-digits
+from Rattle.page.specs.Lemmas.Bytes use number-byte, number-digits
 from Rattle.page.crate.proofs.Changes use keeps, same_page
 from Rattle.page.crate.proofs.Layout use outside, same_number
 from Rattle.page.specs use

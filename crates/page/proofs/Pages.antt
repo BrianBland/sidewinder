@@ -16,7 +16,7 @@ from Rattle.page.crate.needs use
     leaf-set_id-returns-clause-leaves-goal, leaf-set_lsn-returns-clause-leaves-goal,
     leaf-set_next-returns-clause-leaves-goal, leaf-skip-returns-goal, leaf-used_bytes-sub-2-allowed-goal,
     leaf-value_at-returns-goal
-from Rattle.page.crate.proofs.Bytes use
+from Rattle.page.specs.Lemmas.Bytes use
     length-span, low_bits, number-one, splice-between, splice-more, splice-none
 from Rattle.page.crate.proofs.Changes use copied, init_steps, insert_steps, keeps, remove_steps, same_after_field
 from Rattle.page.crate.proofs.Layout use

@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, has_some
 from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
-from Rattle.page.crate.proofs.Bytes use Small, length-span, small-span
+from Rattle.page.specs.Lemmas.Bytes use Small, length-span, small-span
 from Rattle.page.specs use less, little, number, span
 from native.Bool use eqb, ltb
 from native.Nat use add-mul-mod_self_left, div-add-mod, mod-eq_of_lt, mod-lt, mul-le-mul_left, pow-add

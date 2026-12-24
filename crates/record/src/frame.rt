@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+use crate::number::{get_u32, push_u32, push_u64, put_u32, read_u64};
+use crate::read::Reader;
+use page::bytes::write;
+use page::sum::checksum;
+
+ghost { from native.List use get_elem?, replicate };
+ghost { from Rattle.core.specs.Numbers.Bits use rotate_left };
+ghost { from Prim.Native.Nat use bit_xor };
+
+pub const RECORD_MAGIC: u32 = 0x4c41_5743;
+pub const RECORD_HEADER: usize = 32;
+pub const BODY_FIXED: usize = 80;
+pub const KIND_APPLY: u8 = 1;
+pub const KIND_UNWIND: u8 = 2;
+pub const MAX_BODY: usize = 1 << 30;
+
+const AT_MAGIC: usize = 0;
+const AT_KIND: usize = 4;
+const AT_SKIPPED: usize = 5;
+const AT_BODY_LEN: usize = 8;
+const AT_LSN: usize = 16;
+const AT_CHECKSUM: usize = 24;
+const AT_BLOCK: usize = 32;
+const AT_HASH: usize = 40;
+const AT_PARENT: usize = 72;
+const AT_CODES: usize = 104;
+const AT_SECTIONS: usize = 108;
+
+#[total]
+pub fn begin(out: &mut Vec<u8>, block: u64, hash: &[u8; 32], parent: &[u8; 32])
+    ensures { out.new ≡ replicate 32 0 ++ specs.body_start block hash.now parent.now 0 0 }
+{
+    out.clear();
+    out.extend_from_slice([0u8; 32].as_slice());
+    push_u64(out, block);
+    out.extend_from_slice(hash.as_slice());
+    out.extend_from_slice(parent.as_slice());
+    push_u32(out, 0);
+    push_u32(out, 0);
+}
+
+#[total]
+pub fn push_short(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { length bytes.now < 256 → out.new ≡ out.old ++ specs.short bytes.now }
+{
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
+}
+
+pub fn set_counts(out: &mut Vec<u8>, codes: u32, sections: u32)
+    ensures { out.new ≡ specs.splice (specs.splice out.old 104 (specs.digits 4 codes)) 108 (specs.digits 4 sections) }
+    total_if { ⊤ }
+    panics_only_if { length out.old < 112 }
+{
+    put_u32(out.as_mut_slice(), AT_CODES, codes);
+    put_u32(out.as_mut_slice(), AT_SECTIONS, sections);
+}
+
+fn record_checksum(record: &[u8], body_len: usize) -> u64
+    ensures { result ≡ bit_xor (specs.narrow_sum (take 24 record.now)) (rotate_left 64 (specs.narrow_sum (specs.span record.now 32 body_len)) 17) }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 32 + body_len }
+{
+    checksum(&record[0..AT_CHECKSUM]) ^ checksum(&record[RECORD_HEADER..RECORD_HEADER + body_len]).rotate_left(17)
+}
+
+pub fn finish(out: &mut Vec<u8>, kind: u8, lsn: u64)
+    ensures value {
+        (zeros : ℕ) × (zeros < 8) × (length out.new % 8 ≡ 0)
+            × (out.new ≡ specs.sealed kind (specs.span out.old 5 3) (specs.span out.old 12 4) lsn (drop 32 out.old) ++ replicate zeros 0)
+    }
+    ensures closes {
+        (kind ≡ 1 ⊎ kind ≡ 2) → 112 ≤ length out.old → length out.old ≤ 32 + 2 ^ 30
+            → specs.IsRecord out.new × (specs.body_of out.new ≡ drop 32 out.old)
+            × (get_elem? out.new 4 ≡ Some kind) × (specs.number out.new 5 2 ≡ specs.number out.old 5 2) × (specs.number out.new 16 8 ≡ lsn)
+    }
+    total_if { ⊤ }
+    panics_only_if { length out.old < 32 }
+{
+    let body_len = out.len() - RECORD_HEADER;
+    put_u32(out.as_mut_slice(), AT_MAGIC, RECORD_MAGIC);
+    out[AT_KIND] = kind;
+    put_u32(out.as_mut_slice(), AT_BODY_LEN, body_len as u32);
+    write(out.as_mut_slice(), AT_LSN, lsn.to_le_bytes().as_slice());
+    let sum = record_checksum(out.as_slice(), body_len);
+    write(out.as_mut_slice(), AT_CHECKSUM, sum.to_le_bytes().as_slice());
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+}
+
+#[total]
+pub fn header_body_len(header: &[u8]) -> Option<usize>
+    ensures some { (len : _) → result ≡ Some len → specs.IsHeader header.now × (len ≡ specs.body_len header.now) }
+    ensures none { result ≡ None → specs.IsHeader header.now → ⊥ }
+{
+    if header.len() < RECORD_HEADER || get_u32(header, AT_MAGIC) != RECORD_MAGIC {
+        return None;
+    }
+    let kind = header[AT_KIND];
+    let body_len = get_u32(header, AT_BODY_LEN) as usize;
+    if (kind != KIND_APPLY && kind != KIND_UNWIND) || body_len < BODY_FIXED || body_len > MAX_BODY {
+        return None;
+    }
+    Some(body_len)
+}
+
+pub fn padded_len(body_len: usize) -> usize
+    ensures { (result % 8 ≡ 0) × (32 + body_len ≤ result) × (result < 40 + body_len) }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ usize_bits ≤ body_len + 39 }
+{
+    (RECORD_HEADER + body_len + 7) / 8 * 8
+}
+
+#[total]
+pub fn valid(record: &[u8]) -> bool
+    ensures accepts { result ≡ true → specs.IsRecord record.now }
+    ensures refuses { result ≡ false → specs.IsRecord record.now → ⊥ }
+{
+    match header_body_len(record) {
+        Some(body_len) => {
+            record.len() >= RECORD_HEADER + body_len && read_u64(record, AT_CHECKSUM) == record_checksum(record, body_len)
+        }
+        None => false,
+    }
+}
+
+pub fn kind(record: &[u8]) -> u8
+    ensures { get_elem? record.now 4 ≡ Some result }
+    total_if { ⊤ }
+    panics_only_if { length record.now ≤ 4 }
+{
+    record[AT_KIND]
+}
+
+pub fn lsn(record: &[u8]) -> u64
+    ensures { result ≡ specs.number record.now 16 8 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 24 }
+{
+    read_u64(record, AT_LSN)
+}
+
+pub fn block(record: &[u8]) -> u64
+    ensures { result ≡ specs.number record.now 32 8 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 40 }
+{
+    read_u64(record, AT_BLOCK)
+}
+
+pub fn skipped(record: &[u8]) -> u16
+    ensures { result ≡ specs.number record.now 5 2 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 7 }
+{
+    u16::from_le_bytes([record[AT_SKIPPED], record[AT_SKIPPED + 1]])
+}
+
+pub fn set_skipped(record: &mut [u8], skipped: u16)
+    ensures { record.new ≡ specs.splice record.old 5 (specs.digits 2 skipped) }
+    total_if { ⊤ }
+    panics_only_if { length record.old < 7 }
+{
+    write(record, AT_SKIPPED, skipped.to_le_bytes().as_slice());
+}
+
+pub fn hash(record: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.span record.now 40 32 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 72 }
+{
+    &record[AT_HASH..AT_HASH + 32]
+}
+
+pub fn parent(record: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.span record.now 72 32 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 104 }
+{
+    &record[AT_PARENT..AT_PARENT + 32]
+}
+
+pub fn code_count(record: &[u8]) -> u32
+    ensures { result ≡ specs.number record.now 104 4 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 108 }
+{
+    get_u32(record, AT_CODES)
+}
+
+pub fn section_count(record: &[u8]) -> u32
+    ensures { result ≡ specs.number record.now 108 4 }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 112 }
+{
+    get_u32(record, AT_SECTIONS)
+}
+
+pub fn whole(record: &[u8]) -> &[u8]
+    ensures { result.now ≡ take (32 + specs.body_len record.now) record.now }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 12 ⊎ length record.now < 32 + specs.body_len record.now }
+{
+    &record[0..RECORD_HEADER + get_u32(record, AT_BODY_LEN) as usize]
+}
+
+pub fn body(record: &[u8]) -> Reader<'_>
+    ensures { (result.bytes ≡ take (32 + specs.body_len record.now) record.now) × (result.at ≡ 112) }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 12 ⊎ length record.now < 32 + specs.body_len record.now }
+{
+    Reader::new(whole(record), RECORD_HEADER + BODY_FIXED)
+}

@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
-from Rattle.page.crate.proofs.Bytes use length-span, length-splice, span-after, span-before, span-whole
+from Rattle.page.specs.Lemmas.Bytes use length-span, length-splice, span-after, span-before, span-whole
 from Rattle.page.crate.proofs.Tables use
     at_table, changed_table, inserted_table, removed_table, same_table, weight-insert, weight-remove, weight-set
 from Rattle.page.specs use

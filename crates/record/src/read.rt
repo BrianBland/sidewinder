@@ -61,6 +61,7 @@ impl<'a> Reader<'a> {
         ensures some {
             (value : _) → result ≡ Some value → (self.old.at + 4 ≤ length self.old.bytes)
                 × (value ≡ specs.number self.old.bytes self.old.at 4) × (self.new.at ≡ self.old.at + 4)
+                × (specs.span self.old.bytes self.old.at 4 ≡ specs.digits 4 value)
         }
         ensures none { result ≡ None → (length self.old.bytes < self.old.at + 4) × (self.new.at ≡ self.old.at) }
     {

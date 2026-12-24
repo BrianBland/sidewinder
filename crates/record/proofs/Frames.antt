@@ -1,0 +1,119 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.page.specs use digits, little, number, span, splice
+from Rattle.page.specs.Lemmas.Bytes use little-digits
+from Rattle.record.crate.proofs.Pieces use part
+from Rattle.record.crate.proofs.Sections use digits-length
+from Rattle.record.specs use IsRecord, body_len, body_of, frame_sum, header_start, sealed
+from native.List use drop_left, get_elem?, length-append, take_left
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Writing over a piece of a list that is laid out in pieces.
+pub over : (b before p rest q : List ℕ) (at : ℕ) → b ≡ before ++ (p ++ rest) → at ≡ length before → length p ≡ length q
+    → splice b at q ≡ before ++ (q ++ rest)
+unfolding splice
+over b before p rest q at is at_is size =
+    let front : take at b ≡ before = ap (take at) is ∙ ap (λ n. take n (before ++ (p ++ rest))) at_is ∙ take_left before (p ++ rest) in
+    let size2 : at + length q ≡ length (before ++ p) = omega (at_is, size, length-append before p) in
+    let back : drop (at + length q) b ≡ rest =
+          ap (drop (at + length q)) (is ∙ sym (append_assoc before p rest)) ∙ ap (λ n. drop n ((before ++ p) ++ rest)) size2 ∙ drop_left (before ++ p) rest in
+    ap (λ l. l ++ (q ++ drop (at + length q) b)) front ∙ ap (λ l. before ++ (q ++ l)) back
+
+pub number-part : (b before p rest : List ℕ) (at n : ℕ) → b ≡ before ++ (p ++ rest) → at ≡ length before → n ≡ length p → number b at n ≡ little p
+unfolding number
+number-part b before p rest at n is at_is n_is = ap little (part b before p rest at n is at_is n_is)
+
+pub element-part : (b before rest : List ℕ) (x at : ℕ) → b ≡ before ++ (x ∷ rest) → at ≡ length before → get_elem? b at ≡ Some x
+element-part b [] rest x at is at_is = ap (λ l. get_elem? l at) is ∙ ap (λ n. get_elem? (x ∷ rest) n) at_is
+element-part b (y ∷ before) rest x zero is at_is = absurd omega
+element-part b (y ∷ before) rest x (suc at) is at_is = ap (λ l. get_elem? l (suc at)) is ∙ element-part (before ++ (x ∷ rest)) before rest x at refl (omega at_is)
+
+pub small-number : (b before rest : List ℕ) (at many n : ℕ) → n < 2 ^ (8 * many) → b ≡ before ++ (digits many n ++ rest) → at ≡ length before → number b at many ≡ n
+small-number b before rest at many n small is at_is =
+    number-part b before (digits many n) rest at many is at_is (sym (digits-length many n)) ∙ little-digits many n small
+
+-- The pieces of a sealed record, with what stands behind it.
+mod _ (kind : ℕ) (skipped spare : List ℕ) (lsn : ℕ) (body more : List ℕ) (three : length skipped ≡ 3) (four : length spare ≡ 4) where
+  abbrev pub start : List ℕ
+  start = header_start kind skipped spare (length body) lsn
+  pub sum : ℕ
+  sum = frame_sum start body
+  pub sum-small : (n : ℕ) → n < 2 ^ 64 → n ≡ frame_sum start body → sum < 2 ^ 64
+  unfolding sum
+  sum-small n small is = subst (λ n. n < 2 ^ 64) is small
+  abbrev pub all : List ℕ
+  all = sealed kind skipped spare lsn body ++ more
+
+  pub start-length : length start ≡ 24
+  start-length =
+      length-append (digits 4 0x4c415743) (kind ∷ (skipped ++ (digits 4 (length body) ++ (spare ++ digits 8 lsn))))
+        ∙ omega (digits-length 4 0x4c415743, length-append skipped (digits 4 (length body) ++ (spare ++ digits 8 lsn)),
+            length-append (digits 4 (length body)) (spare ++ digits 8 lsn), length-append spare (digits 8 lsn), digits-length 4 (length body),
+            digits-length 8 lsn, three, four)
+
+  laid : all ≡ start ++ (digits 8 sum ++ (body ++ more))
+  unfolding sealed sum
+  laid = append_assoc start (digits 8 sum ++ body) more ∙ ap (λ l. start ++ l) (append_assoc (digits 8 sum) body more)
+
+  abbrev pub rest : List ℕ
+  rest = digits 8 sum ++ (body ++ more)
+
+  -- The header, opened as far as the lsn.
+  opened : all ≡ digits 4 0x4c415743 ++ (kind ∷ (skipped ++ (digits 4 (length body) ++ (spare ++ (digits 8 lsn ++ rest)))))
+  opened = laid ∙ append_assoc (digits 4 0x4c415743) (kind ∷ (skipped ++ (digits 4 (length body) ++ (spare ++ digits 8 lsn)))) rest
+    ∙ ap (λ l. digits 4 0x4c415743 ++ (kind ∷ l)) (append_assoc skipped (digits 4 (length body) ++ (spare ++ digits 8 lsn)) rest
+      ∙ ap (λ l. skipped ++ l) (append_assoc (digits 4 (length body)) (spare ++ digits 8 lsn) rest
+        ∙ ap (λ l. digits 4 (length body) ++ l) (append_assoc spare (digits 8 lsn) rest)))
+
+  pub sealed-magic : number all 0 4 ≡ 0x4c415743
+  sealed-magic = small-number all [] _ 0 4 0x4c415743 omega opened refl
+
+  pub sealed-kind : get_elem? all 4 ≡ Some kind
+  sealed-kind = element-part all (digits 4 0x4c415743) _ kind 4 opened refl
+
+  to_skipped : all ≡ (digits 4 0x4c415743 ++ (kind ∷ [])) ++ (skipped ++ (digits 4 (length body) ++ (spare ++ (digits 8 lsn ++ rest))))
+  to_skipped = opened ∙ sym (append_assoc (digits 4 0x4c415743) (kind ∷ []) _)
+
+  to_len : all ≡ ((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) ++ (digits 4 (length body) ++ (spare ++ (digits 8 lsn ++ rest)))
+  to_len = to_skipped ∙ sym (append_assoc (digits 4 0x4c415743 ++ (kind ∷ [])) skipped _)
+
+  pub sealed-skipped : span all 5 3 ≡ skipped
+  sealed-skipped = part all (digits 4 0x4c415743 ++ (kind ∷ [])) skipped _ 5 3 to_skipped refl (sym three)
+
+  pub sealed-len : length body < 2 ^ 32 → body_len all ≡ length body
+  sealed-len small = small-number all ((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) _ 8 4 (length body) small to_len (omega (length-append (digits 4 0x4c415743 ++ (kind ∷ [])) skipped, three))
+
+  to_lsn : all ≡ (((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) ++ (digits 4 (length body) ++ spare)) ++ (digits 8 lsn ++ rest)
+  to_lsn = to_len ∙ ap (λ l. ((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) ++ l) (sym (append_assoc (digits 4 (length body)) spare _)) ∙ sym (append_assoc ((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) _ _)
+
+  pub sealed-lsn : lsn < 2 ^ 64 → number all 16 8 ≡ lsn
+  sealed-lsn small = small-number all (((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) ++ (digits 4 (length body) ++ spare)) rest 16 8 lsn small to_lsn
+      (omega (length-append ((digits 4 0x4c415743 ++ (kind ∷ [])) ++ skipped) (digits 4 (length body) ++ spare), length-append (digits 4 0x4c415743 ++ (kind ∷ [])) skipped, three,
+        length-append (digits 4 (length body)) spare, digits-length 4 (length body), four))
+
+  pub sealed-sum : sum < 2 ^ 64 → number all 24 8 ≡ sum
+  sealed-sum small = small-number all start (body ++ more) 24 8 sum small laid (sym start-length)
+
+  pub sealed-body : span all 32 (length body) ≡ body
+  sealed-body = part all (start ++ digits 8 sum) body more 32 (length body) (laid ∙ sym (append_assoc start (digits 8 sum) (body ++ more)))
+      (omega (length-append start (digits 8 sum), start-length, digits-length 8 sum)) refl
+
+  pub sealed-start : take 24 all ≡ start
+  sealed-start = ap (take 24) laid ∙ ap (λ n. take n (start ++ rest)) (sym start-length) ∙ take_left start rest
+
+  pub sealed-length : length all ≡ 32 + length body + length more
+  sealed-length = ap length laid ∙ length-append start (digits 8 sum ++ (body ++ more)) ∙ omega (start-length, length-append (digits 8 sum) (body ++ more), digits-length 8 sum, length-append body more)
+
+  -- A record that was sealed is one that the reader takes.
+  pub sealed-record : (kind ≡ 1) ⊎ (kind ≡ 2) → 80 ≤ length body → length body ≤ 2 ^ 30 → sum < 2 ^ 64 → IsRecord all × (body_of all ≡ body)
+  unfolding sum
+  sealed-record known long short under =
+      let len = sealed-len (omega short) in
+      let there : body_of all ≡ body = ap (λ n. span all 32 n) len ∙ sealed-body in
+      let one : (get_elem? all 4 ≡ Some 1) ⊎ (get_elem? all 4 ≡ Some 2) = elim known [
+            | inl is ↦ inl (sealed-kind ∙ ap (λ k. Some k) is)
+            | inr is ↦ inr (sealed-kind ∙ ap (λ k. Some k) is)
+          ] in
+      (((omega sealed-length, sealed-magic, one, omega (len, long), omega (len, short)), omega (len, sealed-length),
+        sealed-sum under ∙ ap (λ s. frame_sum s body) (sym sealed-start) ∙ ap (λ b. frame_sum (take 24 all) b) (sym there)), there)

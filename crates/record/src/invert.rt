@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+use crate::frame::{begin, block, body, code_count, hash, parent, push_short, section_count, set_counts, set_skipped, skipped};
+use crate::number::push_u32;
+use crate::read::Reader;
+
+pub const FLAG_ACCOUNT: u8 = 1;
+pub const FLAG_OLD: u8 = 2;
+pub const FLAG_NEW: u8 = 4;
+
+#[total]
+fn skip_code(reader: &mut Reader) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some { result ≡ Some tt → (code : specs.Code) × specs.IsCode code × specs.Passed specs.code_bytes code reader.old reader.new }
+    ensures none { result ≡ None → (code : specs.Code) (rest : List ℕ) → specs.IsCode code → specs.ahead reader.old ≡ specs.code_bytes code ++ rest → ⊥ }
+{
+    reader.take(32)?;
+    let len = reader.u32()? as usize;
+    reader.take(len)?;
+    Some(())
+}
+
+#[total]
+fn skip_codes(reader: &mut Reader, count: u32) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        result ≡ Some tt → (codes : List specs.Code) × (length codes ≡ count) × specs.each specs.IsCode codes
+            × specs.Passed (specs.joined specs.code_bytes) codes reader.old reader.new
+    }
+    ensures none {
+        result ≡ None → (codes : List specs.Code) (rest : List ℕ) → length codes ≡ count → specs.each specs.IsCode codes
+            → specs.ahead reader.old ≡ specs.joined specs.code_bytes codes ++ rest → ⊥
+    }
+{
+    let mut code = 0u32;
+    while code < count {
+        skip_code(reader)?;
+        code += 1;
+    }
+    Some(())
+}
+
+#[total]
+fn invert_slot(reader: &mut Reader, out: &mut Vec<u8>) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        result ≡ Some tt → (slot : specs.Change) × specs.IsChange slot × specs.Passed specs.change_bytes slot reader.old reader.new
+            × (out.new ≡ out.old ++ specs.change_bytes (specs.swapped slot))
+    }
+    ensures none { result ≡ None → (slot : specs.Change) (rest : List ℕ) → specs.IsChange slot → specs.ahead reader.old ≡ specs.change_bytes slot ++ rest → ⊥ }
+{
+    out.extend_from_slice(reader.take(32)?);
+    let old = reader.short()?;
+    let new = reader.short()?;
+    push_short(out, new);
+    push_short(out, old);
+    Some(())
+}
+
+#[total]
+fn invert_slots(reader: &mut Reader, out: &mut Vec<u8>, count: u32) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        result ≡ Some tt → (slots : List specs.Change) × (length slots ≡ count) × specs.each specs.IsChange slots
+            × specs.Passed (specs.joined specs.change_bytes) slots reader.old reader.new
+            × (out.new ≡ out.old ++ specs.joined specs.change_bytes (specs.map specs.swapped slots))
+    }
+    ensures none {
+        result ≡ None → (slots : List specs.Change) (rest : List ℕ) → length slots ≡ count → specs.each specs.IsChange slots
+            → specs.ahead reader.old ≡ specs.joined specs.change_bytes slots ++ rest → ⊥
+    }
+{
+    let mut slot = 0u32;
+    while slot < count {
+        invert_slot(reader, out)?;
+        slot += 1;
+    }
+    Some(())
+}
+
+#[total]
+fn short_if<'a>(reader: &mut Reader<'a>, there: bool) -> Option<Option<&'a [u8]>>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        (value : _) → result ≡ Some value → (specs.is_there (specs.mapped value λ it. it.now) ≡ there) × specs.IsShort (specs.mapped value λ it. it.now)
+            × specs.Passed specs.short_if (specs.mapped value λ it. it.now) reader.old reader.new
+    }
+    ensures none {
+        result ≡ None → (value : Option (List ℕ)) (rest : List ℕ) → specs.is_there value ≡ there → specs.IsShort value
+            → specs.ahead reader.old ≡ specs.short_if value ++ rest → ⊥
+    }
+{
+    if there { Some(Some(reader.short()?)) } else { Some(None) }
+}
+
+#[total]
+fn push_short_if(out: &mut Vec<u8>, value: Option<&[u8]>)
+    ensures { specs.IsShort (specs.mapped value λ it. it.now) → out.new ≡ out.old ++ specs.short_if (specs.mapped value λ it. it.now) }
+{
+    if let Some(bytes) = value {
+        push_short(out, bytes);
+    }
+}
+
+#[total]
+fn turned(flags: u8) -> u8
+    ensures { (account old new : Bool) (more : ℕ) → flags ≡ specs.flag_byte account old new more → result ≡ specs.flag_byte account new old 0 }
+{
+    let mut out = flags & FLAG_ACCOUNT;
+    if flags & FLAG_OLD != 0 {
+        out |= FLAG_NEW;
+    }
+    if flags & FLAG_NEW != 0 {
+        out |= FLAG_OLD;
+    }
+    out
+}
+
+#[total]
+fn invert_section(reader: &mut Reader, out: &mut Vec<u8>) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        result ≡ Some tt → (section : specs.Section) × specs.IsSection section × specs.Passed specs.section_bytes section reader.old reader.new
+            × (out.new ≡ out.old ++ specs.section_bytes (specs.swap section))
+    }
+    ensures none {
+        result ≡ None → (section : specs.Section) (rest : List ℕ) → specs.IsSection section → specs.ahead reader.old ≡ specs.section_bytes section ++ rest → ⊥
+    }
+{
+    out.extend_from_slice(reader.take(32)?);
+    let flags = reader.u8()?;
+    out.push(turned(flags));
+    let old = short_if(reader, flags & FLAG_OLD != 0)?;
+    let new = short_if(reader, flags & FLAG_NEW != 0)?;
+    push_short_if(out, new);
+    push_short_if(out, old);
+    let slots = reader.u32()?;
+    push_u32(out, slots);
+    invert_slots(reader, out, slots)
+}
+
+#[total]
+fn invert_sections(reader: &mut Reader, out: &mut Vec<u8>, count: u32) -> Option<()>
+    ensures keeps { reader.new.bytes ≡ reader.old.bytes }
+    ensures some {
+        result ≡ Some tt → (sections : List specs.Section) × (length sections ≡ count) × specs.each specs.IsSection sections
+            × specs.Passed (specs.joined specs.section_bytes) sections reader.old reader.new
+            × (out.new ≡ out.old ++ specs.joined specs.section_bytes (specs.map specs.swap sections))
+    }
+    ensures none {
+        result ≡ None → (sections : List specs.Section) (rest : List ℕ) → length sections ≡ count → specs.each specs.IsSection sections
+            → specs.ahead reader.old ≡ specs.joined specs.section_bytes sections ++ rest → ⊥
+    }
+{
+    let mut section = 0u32;
+    while section < count {
+        invert_section(reader, out)?;
+        section += 1;
+    }
+    Some(())
+}
+
+pub fn invert(record: &[u8], out: &mut Vec<u8>) -> Option<()>
+    ensures some {
+        result ≡ Some tt → (block : ℕ) × (hash : List ℕ) × (parent : List ℕ) × (codes : List specs.Code) × (sections : List specs.Section)
+            × specs.IsBody (specs.body_of record.now) block hash parent codes sections
+            × (specs.span out.new 5 2 ≡ specs.span record.now 5 2)
+            × specs.IsBody (drop 32 out.new) block hash parent [] (specs.map specs.swap sections)
+    }
+    ensures none {
+        result ≡ None → (block : ℕ) (hash parent : List ℕ) (codes : List specs.Code) (sections : List specs.Section)
+            → specs.IsBody (specs.body_of record.now) block hash parent codes sections → ⊥
+    }
+    total_if { ⊤ }
+    panics_only_if { length record.now < 112 ⊎ length record.now < 32 + specs.body_len record.now }
+{
+    let mut hash_bytes = [0u8; 32];
+    hash_bytes.copy_from_slice(hash(record));
+    let mut parent_bytes = [0u8; 32];
+    parent_bytes.copy_from_slice(parent(record));
+    begin(out, block(record), &hash_bytes, &parent_bytes);
+    set_skipped(out.as_mut_slice(), skipped(record));
+    let mut reader = body(record);
+    skip_codes(&mut reader, code_count(record))?;
+    let sections = section_count(record);
+    invert_sections(&mut reader, out, sections)?;
+    if !reader.done() {
+        return None;
+    }
+    set_counts(out, 0, sections);
+    Some(())
+}

@@ -1,5 +1,5 @@
 from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.page.crate.proofs.Bytes use length-span, span-span
+from Rattle.page.specs.Lemmas.Bytes use length-span, span-span
 from Rattle.page.crate.proofs.Tables use length-table
 from Rattle.page.specs use
     absorbed, after, folded, halves, lane, lanes_after, little, mix, number, span, table, wide_keys

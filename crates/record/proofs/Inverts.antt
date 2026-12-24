@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Inverts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.record.crate.needs use
+    invert-invert_sections-loop-section-init-goal, invert-invert_sections-loop-section-preserved-goal,
+    invert-invert_sections-returns-in_err-invert_section-clause-none-goal, invert-invert_slots-loop-slot-init-goal,
+    invert-invert_slots-loop-slot-preserved-goal, invert-invert_slots-returns-in_err-invert_slot-clause-none-goal,
+    invert-skip_codes-loop-code-init-goal, invert-skip_codes-loop-code-preserved-goal,
+    invert-skip_codes-returns-in_err-skip_code-clause-none-goal
+from Rattle.record.crate.proofs.Rows use joined-end, map-end
+from Rattle.record.crate.proofs.Sections use code-only, section-only
+from Rattle.record.crate.proofs.Slots use change-only
+from Rattle.record.crate.proofs.Walks use Walked, walk-ends, walk-on, walk-start
+from Rattle.record.specs use IsChange, IsCode, IsSection, change_bytes, code_bytes, joined, map, section_bytes, swap, swapped
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a loop wrote grows by the inverse of what it read.
+written : {A : Type 0} (f : A → List ℕ) (g : A → A) (l : List A) (it : A) (first out next : List ℕ) → out ≡ first ++ joined f (map g l) → next ≡ out ++ f (g it)
+    → next ≡ first ++ joined f (map g (l ++ (it ∷ [])))
+written f g l it first out next so step =
+    step ∙ ap (λ o. o ++ f (g it)) so ∙ append_assoc first (joined f (map g l)) (f (g it))
+      ∙ ap (λ t. first ++ t) (sym (joined-end f (map g l) (g it)) ∙ ap (joined f) (sym (map-end g l it)))
+
+unwritten : {A : Type 0} (f : A → List ℕ) (g : A → A) (out : List ℕ) → out ≡ out ++ joined f (map g [])
+unfolding joined
+unwritten f g out = sym (append-nil out)
+
+pub invert-skip_codes-loop-code-init {𝓁} : invert-skip_codes-loop-code-init-goal {𝓁}
+invert-skip_codes-loop-code-init known = (omega, refl, ([], walk-start code_bytes IsCode known.args.reader.old))
+
+pub invert-skip_codes-loop-code-preserved {𝓁} : invert-skip_codes-loop-code-preserved-goal {𝓁}
+invert-skip_codes-loop-code-preserved known =
+    let so = known.loop-code.invariant in let it = known.skip_code.ensures.some known.in_ok-skip_code.is in
+    (omega (known.loop-code-test.is, known.code.is), known.skip_code.ensures.keeps ∙ so.1, (so.2.0 ++ (it.0 ∷ []),
+     subst (λ n. Walked code_bytes IsCode known.args.reader.old known.borrow-skip_code.new n (so.2.0 ++ (it.0 ∷ []))) (sym known.code.is)
+       (walk-on code_bytes IsCode known.args.reader.old known.loop-code.reader known.borrow-skip_code.new known.loop-code.code so.2.0 it.0 so.2.1 it.1 it.2)))
+
+pub invert-skip_codes-returns-in_err-skip_code-clause-none {𝓁} : invert-skip_codes-returns-in_err-skip_code-clause-none-goal {𝓁}
+invert-skip_codes-returns-in_err-skip_code-clause-none known _ all rest size fine there =
+    let so = known.loop-code.invariant in
+    walk-ends code_bytes IsCode code-only known.args.reader.old known.loop-code.reader known.loop-code.code so.2.0 all rest so.2.1
+      (omega (known.loop-code-test.is, size)) fine there (known.skip_code.ensures.none known.in_err-skip_code.is)
+
+pub invert-invert_slots-loop-slot-init {𝓁} : invert-invert_slots-loop-slot-init-goal {𝓁}
+invert-invert_slots-loop-slot-init known = (omega, refl, ([], walk-start change_bytes IsChange known.args.reader.old, unwritten change_bytes swapped known.args.out.old))
+
+pub invert-invert_slots-loop-slot-preserved {𝓁} : invert-invert_slots-loop-slot-preserved-goal {𝓁}
+invert-invert_slots-loop-slot-preserved known =
+    let so = known.loop-slot.invariant in let it = known.invert_slot.ensures.some known.in_ok-invert_slot.is in
+    (omega (known.loop-slot-test.is, known.slot.is), known.invert_slot.ensures.keeps ∙ so.1, (so.2.0 ++ (it.0 ∷ []),
+     subst (λ n. Walked change_bytes IsChange known.args.reader.old known.borrow-invert_slot-2.new n (so.2.0 ++ (it.0 ∷ []))) (sym known.slot.is)
+       (walk-on change_bytes IsChange known.args.reader.old known.loop-slot.reader known.borrow-invert_slot-2.new known.loop-slot.slot so.2.0 it.0 so.2.1 it.1 it.2),
+     written change_bytes swapped so.2.0 it.0 known.args.out.old known.loop-slot.out _ so.2.2 it.3))
+
+pub invert-invert_slots-returns-in_err-invert_slot-clause-none {𝓁} : invert-invert_slots-returns-in_err-invert_slot-clause-none-goal {𝓁}
+invert-invert_slots-returns-in_err-invert_slot-clause-none known _ all rest size fine there =
+    let so = known.loop-slot.invariant in
+    walk-ends change_bytes IsChange change-only known.args.reader.old known.loop-slot.reader known.loop-slot.slot so.2.0 all rest so.2.1
+      (omega (known.loop-slot-test.is, size)) fine there (known.invert_slot.ensures.none known.in_err-invert_slot.is)
+
+pub invert-invert_sections-loop-section-init {𝓁} : invert-invert_sections-loop-section-init-goal {𝓁}
+invert-invert_sections-loop-section-init known = (omega, refl, ([], walk-start section_bytes IsSection known.args.reader.old, unwritten section_bytes swap known.args.out.old))
+
+pub invert-invert_sections-loop-section-preserved {𝓁} : invert-invert_sections-loop-section-preserved-goal {𝓁}
+invert-invert_sections-loop-section-preserved known =
+    let so = known.loop-section.invariant in let it = known.invert_section.ensures.some known.in_ok-invert_section.is in
+    (omega (known.loop-section-test.is, known.section.is), known.invert_section.ensures.keeps ∙ so.1, (so.2.0 ++ (it.0 ∷ []),
+     subst (λ n. Walked section_bytes IsSection known.args.reader.old known.borrow-invert_section-2.new n (so.2.0 ++ (it.0 ∷ []))) (sym known.section.is)
+       (walk-on section_bytes IsSection known.args.reader.old known.loop-section.reader known.borrow-invert_section-2.new known.loop-section.section so.2.0 it.0 so.2.1 it.1 it.2),
+     written section_bytes swap so.2.0 it.0 known.args.out.old known.loop-section.out _ so.2.2 it.3))
+
+pub invert-invert_sections-returns-in_err-invert_section-clause-none {𝓁} : invert-invert_sections-returns-in_err-invert_section-clause-none-goal {𝓁}
+invert-invert_sections-returns-in_err-invert_section-clause-none known _ all rest size fine there =
+    let so = known.loop-section.invariant in
+    walk-ends section_bytes IsSection section-only known.args.reader.old known.loop-section.reader known.loop-section.section so.2.0 all rest so.2.1
+      (omega (known.loop-section-test.is, size)) fine there (known.invert_section.ensures.none known.in_err-invert_section.is)

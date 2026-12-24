@@ -66,6 +66,7 @@ pub fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)>
 }
 
 #[total]
+#[total]
 pub fn blob_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>>
     ensures {
         (slots : _) → specs.IsBlob blob.now slots → (found : _) × (result ≡ Some found) × (specs.mapped found (λ it. it.now) ≡ specs.held slots slot_key.now)
@@ -87,6 +88,7 @@ pub fn blob_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a
 }
 
 #[total]
+#[total]
 pub fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8])
     ensures { length value.now < 256 → out.new ≡ out.old ++ specs.slot_bytes (key.now, value.now) }
 {
@@ -95,6 +97,7 @@ pub fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8])
     out.extend_from_slice(value);
 }
 
+#[total]
 #[total]
 pub fn merge_blob(old: &[u8], changes: &mut SlotIter, out: &mut Vec<u8>) -> Option<usize>
     ensures {

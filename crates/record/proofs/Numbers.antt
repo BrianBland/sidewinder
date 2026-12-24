@@ -4,12 +4,12 @@ mod Numbers ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.record.crate.needs use
-    number-append-returns-clause-rest-goal, number-append-returns-goal, number-get_u32-returns-goal,
-    number-read_u64-returns-goal, word-decode_word-returns-clause-complete-goal,
+    number-append-returns-clause-rest-goal, number-append-returns-goal, number-get_u32-returns-clause-digits-goal,
+    number-get_u32-returns-goal, number-read_u64-returns-goal, word-decode_word-returns-clause-complete-goal,
     word-decode_word-returns-clause-sound-goal, word-decode_word-returns-then-bytes-eq0-clause-complete-goal,
     word-encode_word-returns-clause-size-goal, word-encode_word-returns-goal,
     word-trimmed_start-loop-start-preserved-goal, word-trimmed_start-returns-goal
-from Rattle.record.crate.proofs.Bytes use laid-back, laid-front, number-eight, number-four
+from Rattle.record.crate.proofs.Bytes use digits-four, laid-back, laid-front, number-eight, number-four
 from Rattle.record.crate.proofs.Scalars use each, read_word, trim-done, trim-end, trim-next, whole_digits
 from Rattle.record.specs use word
 from Rattle.rlp.specs use all_bytes, scalar, trimmed
@@ -26,6 +26,10 @@ number-get_u32-returns known =
     known.from_le_bytes.ensures.value.0
       ∙ sym (number-four known.args.bytes.now known.args.at _ _ _ _ known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is known.element-bytes-4.is)
 
+pub number-get_u32-returns-clause-digits {𝓁} : number-get_u32-returns-clause-digits-goal {𝓁}
+number-get_u32-returns-clause-digits known =
+    digits-four known.args.bytes.now known.args.at _ _ _ _ _ known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is known.element-bytes-4.is
+      known.ranges.bytes-items (number-get_u32-returns known)
 
 pub number-read_u64-returns {𝓁} : number-read_u64-returns-goal {𝓁}
 number-read_u64-returns known =

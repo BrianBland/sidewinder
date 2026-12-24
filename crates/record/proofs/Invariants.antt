@@ -1,10 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.record.crate.given use blob-blob_search-given, blob-merge_blob-given, word-trimmed_start-given
+from Rattle.record.crate.given use blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
 from Rattle.record.crate.proofs.Loops use Merging, Searching, coming, reach, waiting
-from Rattle.record.specs use IsBlob, IsRun, mapped, trimmed
-from RattleGenerated.Prelude use [], drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.record.crate.proofs.Walks use Walked
+from Rattle.record.specs use Change, Code, IsBlob, IsChange, IsCode, IsRun, IsSection, Section, change_bytes, code_bytes, frame_sum, header_start, joined, map, mapped, sealed, section_bytes, span, swap, swapped, trimmed
+from native.List use replicate
+from RattleGenerated.Prelude use List, [], drop, length, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub word-trimmed_start {𝓁} : word-trimmed_start-given {𝓁, _}
 word-trimmed_start = record {
@@ -26,4 +28,35 @@ blob-merge_blob = record {
       × ((slots : _) (todo : _) (rest : _) → IsBlob now.old.now slots → IsRun now.args.changes.old todo rest
         → Merging now.old.now slots todo rest now.args.changes.old.failed now.changes.old (mapped now.change λ it. (it.0.now, it.1.now)) now.out.old now.count now.at);
   merge-measure = λ now. (length now.old - now.at) + now.changes.left + waiting (mapped now.change λ _. ([], []));
+}
+
+abbrev pub frame-finish {𝓁} : frame-finish-given {𝓁, _}
+frame-finish = record {
+  loop-out = λ now. (zeros : _) × (zeros ≤ (8 - length now.args.out.old % 8) % 8)
+      × (now.out.old ≡ sealed now.kind (span now.args.out.old 5 3) (span now.args.out.old 12 4) now.lsn (drop 32 now.args.out.old) ++ replicate zeros 0)
+      × (now.sum ≡ frame_sum (header_start now.kind (span now.args.out.old 5 3) (span now.args.out.old 12 4) (length (drop 32 now.args.out.old)) now.lsn) (drop 32 now.args.out.old));
+  loop-out-measure = λ now. (8 - length now.out % 8) % 8;
+}
+
+abbrev pub invert-skip_codes {𝓁} : invert-skip_codes-given {𝓁, _}
+invert-skip_codes = record {
+  loop-code = λ now. (now.code ≤ now.count) × (now.reader.old.bytes ≡ now.args.reader.old.bytes)
+      × ((l : List Code) × Walked code_bytes IsCode now.args.reader.old now.reader.old now.code l);
+  loop-code-measure = λ now. now.count - now.code;
+}
+
+abbrev pub invert-invert_slots {𝓁} : invert-invert_slots-given {𝓁, _}
+invert-invert_slots = record {
+  loop-slot = λ now. (now.slot ≤ now.count) × (now.reader.old.bytes ≡ now.args.reader.old.bytes)
+      × ((l : List Change) × Walked change_bytes IsChange now.args.reader.old now.reader.old now.slot l
+        × (now.out.old ≡ now.args.out.old ++ joined change_bytes (map swapped l)));
+  loop-slot-measure = λ now. now.count - now.slot;
+}
+
+abbrev pub invert-invert_sections {𝓁} : invert-invert_sections-given {𝓁, _}
+invert-invert_sections = record {
+  loop-section = λ now. (now.section ≤ now.count) × (now.reader.old.bytes ≡ now.args.reader.old.bytes)
+      × ((l : List Section) × Walked section_bytes IsSection now.args.reader.old now.reader.old now.section l
+        × (now.out.old ≡ now.args.out.old ++ joined section_bytes (map swap l)));
+  loop-section-measure = λ now. now.count - now.section;
 }

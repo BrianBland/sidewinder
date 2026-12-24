@@ -1,0 +1,44 @@
+from Rattle.record.specs use Applied, Change, Got, Had, Section, Store, each, map, swap, swapped
+from RattleGenerated.Prelude use List, [], refl, true, ℕ, ◌∷◌, ◌≡◌, ◌≢◌
+from std.Path use ap, sym, ◌∙◌
+
+-- The inverse of a record, applied after it: each account and slot that the record names holds again what it held, and
+-- what it does not name was never touched.
+pub undone : (sections : List Section) (before middle end : Store) → each (Had before) sections
+    → Applied sections before middle → Applied (map swap sections) middle end
+    → each (Had end) sections
+        × ((key : List ℕ) → each (λ it. it.account ≡ true → it.key ≢ key) sections → end.accounts key ≡ before.accounts key)
+        × ((key slot : List ℕ) → each (λ it. it.key ≡ key → each (λ change. change.0 ≢ slot) it.slots) sections
+            → end.slots key slot ≡ before.slots key slot)
+undone sections before middle end _ there back =
+    (all sections back.0,
+     λ key other. back.1 key (others key sections other) ∙ there.1 key other,
+     λ key slot other. back.2 key slot (free key slot sections other) ∙ there.2 key slot other) where
+  slots : (at : List ℕ) (l : List Change) → each (λ slot. end.slots at slot.0 ≡ slot.2) (map swapped l) → each (λ slot. end.slots at slot.0 ≡ slot.1) l
+  slots at [] _ = tt
+  slots at (it ∷ l) got = (got.0, slots at l got.1)
+  all : (l : List Section) → each (Got end) (map swap l) → each (Had end) l
+  all [] _ = tt
+  all (it ∷ l) got = ((got.0.0, slots it.key it.slots got.0.1), all l got.1)
+  others : (key : List ℕ) (l : List Section) → each (λ it. it.account ≡ true → it.key ≢ key) l → each (λ it. it.account ≡ true → it.key ≢ key) (map swap l)
+  others key [] _ = tt
+  others key (it ∷ l) other = (other.0, others key l other.1)
+  unnamed : (slot : List ℕ) (l : List Change) → each (λ change. change.0 ≢ slot) l → each (λ change. change.0 ≢ slot) (map swapped l)
+  unnamed slot [] _ = tt
+  unnamed slot (it ∷ l) other = (other.0, unnamed slot l other.1)
+  free : (key slot : List ℕ) (l : List Section) → each (λ it. it.key ≡ key → each (λ change. change.0 ≢ slot) it.slots) l
+      → each (λ it. it.key ≡ key → each (λ change. change.0 ≢ slot) it.slots) (map swap l)
+  free key slot [] _ = tt
+  free key slot (it ∷ l) other = (λ same. unnamed slot it.slots (other.0 same), free key slot l other.1)
+
+swapped-twice : (l : List Change) → map swapped (map swapped l) ≡ l
+swapped-twice [] = refl
+swapped-twice (it ∷ l) = ap (λ l. it ∷ l) (swapped-twice l)
+
+-- Inverted twice, sections are what they were, but for flags that no writer sets.
+pub swap-twice : (l : List Section) → each (λ it. it.more ≡ 0) l → map swap (map swap l) ≡ l
+swap-twice [] _ = refl
+swap-twice (it ∷ l) plain =
+    ap (λ s. (record { key = it.key; account = it.account; old = it.old; new = it.new; more = 0; slots = s } ∷ map swap (map swap l))) (swapped-twice it.slots)
+      ∙ ap (λ m. (record { key = it.key; account = it.account; old = it.old; new = it.new; more = m; slots = it.slots } ∷ map swap (map swap l))) (sym plain.0)
+      ∙ ap (λ l. it ∷ l) (swap-twice l plain.1)

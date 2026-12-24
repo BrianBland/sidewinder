@@ -1,12 +1,15 @@
-from Prim.Native.Nat use suc, zero
-from Rattle.core.specs.Numbers.Bits use big_endian
+from Prim.Native.Nat use bit_xor, suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian, rotate_left
 from Rattle.record.types use account-AccountValue as AccountValue, account-Locator as Locator, blob-SlotIter as SlotIter
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
+from native.List use get_elem?
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
-pub from Rattle.page.specs use Ascending, Entry, digits, held, less, little, number, span, splice
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+pub from Rattle.page.specs use Ascending, Entry, digits, held, less, little, narrow_sum, number, span, splice
 pub from Rattle.rlp.specs use scalar, trimmed
+
+pub mod Lemmas
 
 -- A 256-bit word as a number. In the store a word is its bytes from the highest one that isn't zero on: the
 -- scalar of the Yellow Paper, appendix B.
@@ -111,7 +114,6 @@ abbrev pub updates : List Change → List Entry
 updates [] = []
 updates (it ∷ rest) = (it.0, it.2) ∷ updates rest
 
-
 -- The changes that are left in a run of slots, and the bytes behind them.
 abbrev pub IsUpdate : Change → Type 0
 IsUpdate it = IsChange it × (length it.2 ≤ 32)
@@ -119,3 +121,121 @@ IsUpdate it = IsChange it × (length it.2 ≤ 32)
 abbrev pub IsRun : SlotIter Reading → List Change → List ℕ → Type 0
 IsRun it changes rest = (it.left ≡ length changes) × each IsUpdate changes × Ascending (updates changes)
     × (drop it.reader.at it.reader.bytes ≡ joined change_bytes changes ++ rest)
+
+-- docs/STORE.md, "record": a header of 32 bytes and a body, then zeros up to a multiple of eight. The number of
+-- the version is the magic word, and the checksum covers the 24 bytes before it and the body.
+abbrev pub short : List ℕ → List ℕ
+short bytes = length bytes ∷ bytes
+
+abbrev pub header_start : (kind : ℕ) (skipped spare : List ℕ) (len lsn : ℕ) → List ℕ
+header_start kind skipped spare len lsn = digits 4 0x4c415743 ++ (kind ∷ (skipped ++ (digits 4 len ++ (spare ++ digits 8 lsn))))
+
+abbrev pub frame_sum : List ℕ → List ℕ → ℕ
+frame_sum start body = bit_xor (narrow_sum start) (rotate_left 64 (narrow_sum body) 17)
+
+unfoldable pub sealed : (kind : ℕ) (skipped spare : List ℕ) (lsn : ℕ) (body : List ℕ) → List ℕ
+sealed kind skipped spare lsn body =
+    header_start kind skipped spare (length body) lsn ++ (digits 8 (frame_sum (header_start kind skipped spare (length body) lsn) body) ++ body)
+
+-- The same from the side of a reader. A record that is longer than its header says has other bytes behind it.
+abbrev pub body_len : List ℕ → ℕ
+body_len bytes = number bytes 8 4
+
+abbrev pub body_of : List ℕ → List ℕ
+body_of bytes = span bytes 32 (body_len bytes)
+
+abbrev pub IsHeader : List ℕ → Type 0
+IsHeader bytes = (32 ≤ length bytes) × (number bytes 0 4 ≡ 0x4c415743) × (get_elem? bytes 4 ≡ Some 1 ⊎ get_elem? bytes 4 ≡ Some 2)
+    × (80 ≤ body_len bytes) × (body_len bytes ≤ 2 ^ 30)
+
+abbrev pub IsRecord : List ℕ → Type 0
+IsRecord bytes = IsHeader bytes × (32 + body_len bytes ≤ length bytes)
+    × (number bytes 24 8 ≡ frame_sum (take 24 bytes) (body_of bytes))
+
+-- docs/STORE.md, "body": the block, its hash and its parent's, how many codes and sections follow, and these.
+abbrev pub body_start : (block : ℕ) (hash parent : List ℕ) (codes sections : ℕ) → List ℕ
+body_start block hash parent codes sections = digits 8 block ++ (hash ++ (parent ++ (digits 4 codes ++ digits 4 sections)))
+
+-- docs/STORE.md, "codes": a hash, the length in four bytes, the code.
+abbrev pub Code : Type 0
+Code = List ℕ × List ℕ
+
+abbrev pub code_bytes : Code → List ℕ
+code_bytes (hash, code) = hash ++ (digits 4 (length code) ++ code)
+
+abbrev pub IsCode : Code → Type 0
+IsCode (hash, code) = (length hash ≡ 32) × (length code < 2 ^ 32)
+
+-- docs/STORE.md, "sections": what a block did to an account and its slots. The flags say whether the account itself was
+-- touched, and whether its old and its new record follow. `more` is the flags that no writer sets.
+pub record Section : Type 0 where
+  pub key : List ℕ
+  pub account : Bool
+  pub old : Option (List ℕ)
+  pub new : Option (List ℕ)
+  pub more : ℕ
+  pub slots : List Change
+
+abbrev pub is_there : Option (List ℕ) → Bool
+is_there None = false
+is_there (Some _) = true
+
+abbrev pub short_if : Option (List ℕ) → List ℕ
+short_if None = []
+short_if (Some bytes) = short bytes
+
+abbrev pub IsShort : Option (List ℕ) → Type 0
+IsShort None = ⊤
+IsShort (Some bytes) = length bytes < 256
+
+abbrev pub flag_byte : (account old new : Bool) → ℕ → ℕ
+flag_byte account old new more = cond account 1 0 + cond old 2 0 + cond new 4 0 + 8 * more
+
+unfoldable pub section_bytes : Section → List ℕ
+section_bytes it = it.key ++ (flag_byte it.account (is_there it.old) (is_there it.new) it.more
+    ∷ (short_if it.old ++ (short_if it.new ++ (digits 4 (length it.slots) ++ joined change_bytes it.slots))))
+
+abbrev pub IsSection : Section → Type 0
+IsSection it = (length it.key ≡ 32) × (it.more < 32) × IsShort it.old × IsShort it.new × (length it.slots < 2 ^ 32) × each IsChange it.slots
+
+-- The inverse: old and new change places.
+abbrev pub swapped : Change → Change
+swapped it = (it.0, it.2, it.1)
+
+abbrev pub map {ℓ} : {A B : Type ℓ} → (A → B) → List A → List B
+map _ [] = []
+map f (it ∷ rest) = f it ∷ map f rest
+
+abbrev pub swap : Section → Section
+swap it = record it { old = it.new; new = it.old; more = 0; slots = map swapped it.slots }
+
+abbrev pub IsBody : List ℕ → (block : ℕ) (hash parent : List ℕ) → List Code → List Section → Type 0
+IsBody body block hash parent codes sections = (block < 2 ^ 64) × (length hash ≡ 32) × (length parent ≡ 32)
+    × (length codes < 2 ^ 32) × (length sections < 2 ^ 32) × each IsCode codes × each IsSection sections
+    × (body ≡ body_start block hash parent (length codes) (length sections) ++ (joined code_bytes codes ++ joined section_bytes sections))
+
+-- The bytes in front of a reader, and that it went past those of `it` and no further than the end.
+abbrev pub ahead : Reading → List ℕ
+ahead it = drop it.at it.bytes
+
+abbrev pub Passed {ℓ} : {A : Type ℓ} → (A → List ℕ) → A → Reading → Reading → Type 0
+Passed f it from to = (ahead from ≡ f it ++ ahead to) × (from.at ≤ length from.bytes → to.at ≤ length to.bytes) × (from.at ≤ to.at)
+
+-- What a record does to a store: the accounts by key, and the value of a slot, which is no bytes where there is none.
+-- Each account and slot it names gets the new value, and all others stay.
+pub record Store : Type 0 where
+  pub accounts : List ℕ → Option (List ℕ)
+  pub slots : (account slot : List ℕ) → List ℕ
+
+abbrev pub Had : Store → Section → Type 0
+Had it section = (section.account ≡ true → it.accounts section.key ≡ section.old)
+    × each (λ slot. it.slots section.key slot.0 ≡ slot.1) section.slots
+
+abbrev pub Got : Store → Section → Type 0
+Got it section = (section.account ≡ true → it.accounts section.key ≡ section.new)
+    × each (λ slot. it.slots section.key slot.0 ≡ slot.2) section.slots
+
+abbrev pub Applied : List Section → Store → Store → Type 0
+Applied sections from to = each (Got to) sections
+    × ((key : List ℕ) → each (λ it. it.account ≡ true → it.key ≢ key) sections → to.accounts key ≡ from.accounts key)
+    × ((key slot : List ℕ) → each (λ it. it.key ≡ key → each (λ change. change.0 ≢ slot) it.slots) sections → to.slots key slot ≡ from.slots key slot)

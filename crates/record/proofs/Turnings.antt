@@ -1,0 +1,149 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Turnings ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.record.crate.needs use
+    invert-invert_section-returns-clause-none-goal, invert-invert_section-returns-clause-some-goal,
+    invert-invert_section-returns-in_err-flags-clause-none-goal,
+    invert-invert_section-returns-in_err-new-clause-none-goal,
+    invert-invert_section-returns-in_err-old-clause-none-goal,
+    invert-invert_section-returns-in_err-slots-clause-none-goal,
+    invert-invert_section-returns-in_err-take-clause-none-goal
+from Rattle.record.crate.proofs.Rows use map-length
+from Rattle.record.crate.proofs.Sections use digits-length, number-first, section-laid, short_if-only
+from Rattle.record.crate.proofs.Slots use cut
+from Rattle.record.crate.proofs.Views use flags-of, refused, there-new, there-old, took, took-byte, took-number
+from Rattle.record.specs use Change, IsSection, Reading, Section, ahead, change_bytes, digits, flag_byte, is_there, joined, map, mapped, section_bytes, short_if, swap, swapped
+from native.Bool use eqb
+from native.List use drop, length
+from std.Bool use not
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is left of a section behind its key, its flags, its records and their count.
+abbrev pub flag_of : Section → ℕ
+flag_of s = flag_byte s.account (is_there s.old) (is_there s.new) s.more
+
+abbrev pub behind_count : Section → List ℕ → List ℕ
+behind_count s rest = joined change_bytes s.slots ++ rest
+abbrev pub behind_new : Section → List ℕ → List ℕ
+behind_new s rest = digits 4 (length s.slots) ++ behind_count s rest
+abbrev pub behind_old : Section → List ℕ → List ℕ
+behind_old s rest = short_if s.new ++ behind_new s rest
+abbrev pub behind_flags : Section → List ℕ → List ℕ
+behind_flags s rest = short_if s.old ++ behind_old s rest
+
+first-byte : (x y : ℕ) (l r : List ℕ) → x ∷ l ≡ y ∷ r → (x ≡ y) × (l ≡ r)
+first-byte x y l r same = (grind only same, grind only same)
+
+-- The inverse in the order in which it is written.
+swap-laid : (s : Section) (flags count : ℕ) → flags ≡ flag_byte s.account (is_there s.new) (is_there s.old) 0 → count ≡ length s.slots
+    → ((((s.key ++ (flags ∷ [])) ++ short_if s.new) ++ short_if s.old) ++ digits 4 count) ++ joined change_bytes (map swapped s.slots) ≡ section_bytes (swap s)
+unfolding section_bytes
+swap-laid s flags count flags_are count_is =
+    let tail = joined change_bytes (map swapped s.slots) in
+    append_assoc (((s.key ++ (flags ∷ [])) ++ short_if s.new) ++ short_if s.old) (digits 4 count) tail
+      ∙ append_assoc ((s.key ++ (flags ∷ [])) ++ short_if s.new) (short_if s.old) (digits 4 count ++ tail)
+      ∙ append_assoc (s.key ++ (flags ∷ [])) (short_if s.new) (short_if s.old ++ (digits 4 count ++ tail))
+      ∙ append_assoc s.key (flags ∷ []) (short_if s.new ++ (short_if s.old ++ (digits 4 count ++ tail)))
+      ∙ ap (λ f. s.key ++ (f ∷ (short_if s.new ++ (short_if s.old ++ (digits 4 count ++ tail))))) flags_are
+      ∙ ap (λ n. s.key ++ (flag_byte s.account (is_there s.new) (is_there s.old) 0 ∷ (short_if s.new ++ (short_if s.old ++ (digits 4 n ++ tail)))))
+          (count_is ∙ sym (map-length swapped s.slots))
+
+pub invert-invert_section-returns-in_err-take-clause-none {𝓁} : invert-invert_section-returns-in_err-take-clause-none-goal {𝓁}
+invert-invert_section-returns-in_err-take-clause-none known _ s rest is there =
+    let r0 = known.args.reader.old in
+    refused r0 32 s.key _ (known.take.ensures.none known.in_err-take.is).0 (inl omega) is.0 (there ∙ section-laid s rest)
+
+pub invert-invert_section-returns-in_err-flags-clause-none {𝓁} : invert-invert_section-returns-in_err-flags-clause-none-goal {𝓁}
+invert-invert_section-returns-in_err-flags-clause-none known _ s rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let keys = cut _ s.key _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ section-laid s rest) in
+    refused r1 1 (flag_of s ∷ []) (behind_flags s rest) (omega (known.u8-flags.ensures.none known.in_err-flags.is).0) (inl omega) refl keys.1
+
+pub invert-invert_section-returns-in_err-old-clause-none {𝓁} : invert-invert_section-returns-in_err-old-clause-none-goal {𝓁}
+invert-invert_section-returns-in_err-old-clause-none known _ s rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u8.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let b = known.u8-flags.ensures.some _ known.in_ok-flags.is in let two = took-byte r1 r2 known.in_ok-flags.field-0 known.u8-flags.ensures.keeps b.0 b.1 in
+    let keys = cut _ s.key _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ section-laid s rest) in
+    let flags = first-byte _ _ _ _ (sym two ∙ keys.1) in
+    known.short_if-old.ensures.none known.in_err-old.is s.old (behind_old s rest) (sym (there-old s.account (is_there s.old) (is_there s.new) s.more _ flags.0)) is.2 flags.1
+
+pub invert-invert_section-returns-in_err-new-clause-none {𝓁} : invert-invert_section-returns-in_err-new-clause-none-goal {𝓁}
+invert-invert_section-returns-in_err-new-clause-none known _ s rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u8.new in
+    let r3 = known.borrow-short_if.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let b = known.u8-flags.ensures.some _ known.in_ok-flags.is in let two = took-byte r1 r2 known.in_ok-flags.field-0 known.u8-flags.ensures.keeps b.0 b.1 in
+    let three = known.short_if-old.ensures.some _ known.in_ok-old.is in
+    let keys = cut _ s.key _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ section-laid s rest) in
+    let flags = first-byte _ _ _ _ (sym two ∙ keys.1) in
+    let olds = short_if-only _ s.old _ _ (three.0 ∙ there-old s.account (is_there s.old) (is_there s.new) s.more _ flags.0) (sym three.2.0 ∙ flags.1) in
+    known.short_if-new.ensures.none known.in_err-new.is s.new (behind_new s rest) (sym (there-new s.account (is_there s.old) (is_there s.new) s.more _ flags.0)) is.3 olds.1
+
+pub invert-invert_section-returns-in_err-slots-clause-none {𝓁} : invert-invert_section-returns-in_err-slots-clause-none-goal {𝓁}
+invert-invert_section-returns-in_err-slots-clause-none known _ s rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u8.new in
+    let r3 = known.borrow-short_if.new in let r4 = known.borrow-short_if-2.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let b = known.u8-flags.ensures.some _ known.in_ok-flags.is in let two = took-byte r1 r2 known.in_ok-flags.field-0 known.u8-flags.ensures.keeps b.0 b.1 in
+    let three = known.short_if-old.ensures.some _ known.in_ok-old.is in
+    let four = known.short_if-new.ensures.some _ known.in_ok-new.is in
+    let keys = cut _ s.key _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ section-laid s rest) in
+    let flags = first-byte _ _ _ _ (sym two ∙ keys.1) in
+    let olds = short_if-only _ s.old _ _ (three.0 ∙ there-old s.account (is_there s.old) (is_there s.new) s.more _ flags.0) (sym three.2.0 ∙ flags.1) in
+    let news = short_if-only _ s.new _ _ (four.0 ∙ there-new s.account (is_there s.old) (is_there s.new) s.more _ flags.0) (sym four.2.0 ∙ olds.1) in
+    refused r4 4 (digits 4 (length s.slots)) (behind_count s rest) (known.u32-slots.ensures.none known.in_err-slots.is).0 (inl omega) (digits-length 4 (length s.slots)) news.1
+
+pub invert-invert_section-returns-clause-none {𝓁} : invert-invert_section-returns-clause-none-goal {𝓁}
+invert-invert_section-returns-clause-none known got s rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u8.new in
+    let r3 = known.borrow-short_if.new in let r4 = known.borrow-short_if-2.new in let r5 = known.borrow-u32.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let b = known.u8-flags.ensures.some _ known.in_ok-flags.is in let two = took-byte r1 r2 known.in_ok-flags.field-0 known.u8-flags.ensures.keeps b.0 b.1 in
+    let three = known.short_if-old.ensures.some _ known.in_ok-old.is in
+    let four = known.short_if-new.ensures.some _ known.in_ok-new.is in
+    let c = known.u32-slots.ensures.some _ known.in_ok-slots.is in let five = took-number r4 r5 known.in_ok-slots.field-0 known.u32-slots.ensures.keeps c.0 c.2 c.3 in
+    let keys = cut _ s.key _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ section-laid s rest) in
+    let flags = first-byte _ _ _ _ (sym two ∙ keys.1) in
+    let olds = short_if-only _ s.old _ _ (three.0 ∙ there-old s.account (is_there s.old) (is_there s.new) s.more _ flags.0) (sym three.2.0 ∙ flags.1) in
+    let news = short_if-only _ s.new _ _ (four.0 ∙ there-new s.account (is_there s.old) (is_there s.new) s.more _ flags.0) (sym four.2.0 ∙ olds.1) in
+    let sizes = number-first 4 _ (length s.slots) _ _ known.ranges-value-field-0-5.value is.4 (sym five.0 ∙ news.1) in
+    known.invert_slots.ensures.none got s.slots rest (sym sizes.0) is.5 sizes.1
+
+pub invert-invert_section-returns-clause-some {𝓁} : invert-invert_section-returns-clause-some-goal {𝓁}
+invert-invert_section-returns-clause-some known got =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u8.new in
+    let r3 = known.borrow-short_if.new in let r4 = known.borrow-short_if-2.new in let r5 = known.borrow-u32.new in
+    let r6 = known.args.reader.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let one = took r0 r1 32 known.in_ok-take.field-0.now known.take.ensures.keeps a.0 a.1 a.2 in
+    let b = known.u8-flags.ensures.some _ known.in_ok-flags.is in let two = took-byte r1 r2 known.in_ok-flags.field-0 known.u8-flags.ensures.keeps b.0 b.1 in
+    let three = known.short_if-old.ensures.some _ known.in_ok-old.is in
+    let four = known.short_if-new.ensures.some _ known.in_ok-new.is in
+    let c = known.u32-slots.ensures.some _ known.in_ok-slots.is in let five = took-number r4 r5 known.in_ok-slots.field-0 known.u32-slots.ensures.keeps c.0 c.2 c.3 in
+    let six = known.invert_slots.ensures.some got in let fl = flags-of known.in_ok-flags.field-0 known.ranges-value-field-0-2.value in
+    let old = (mapped known.in_ok-old.field-0 (λ it. it.now)) in let new = (mapped known.in_ok-new.field-0 (λ it. it.now)) in
+    let old_there : is_there old ≡ fl.1 = three.0 ∙ there-old fl.0 fl.1 fl.2 fl.3 _ fl.5 in
+    let new_there : is_there new ≡ fl.2 = four.0 ∙ there-new fl.0 fl.1 fl.2 fl.3 _ fl.5 in
+    let s : Section = record { key = known.in_ok-take.field-0.now; account = fl.0; old = old; new = new; more = fl.3; slots = six.0 } in
+    let byte : known.in_ok-flags.field-0 ≡ flag_of s = fl.5 ∙ ap (λ b. flag_byte fl.0 b fl.2 fl.3) (sym old_there) ∙ ap (λ b. flag_byte fl.0 (is_there old) b fl.3) (sym new_there) in
+    let size : known.in_ok-slots.field-0 ≡ length six.0 = sym six.1 in
+    let read : ahead r0 ≡ section_bytes s ++ ahead known.args.reader.new =
+          one.1 ∙ ap (λ l. s.key ++ l) (two ∙ ap (λ b. b ∷ ahead r2) byte ∙ ap (λ l. flag_of s ∷ l) (three.2.0 ∙ ap (λ l. short_if old ++ l) (four.2.0 ∙ ap (λ l. short_if new ++ l)
+            (five.0 ∙ ap (λ n. digits 4 n ++ ahead r5) size ∙ ap (λ l. digits 4 (length six.0) ++ l) six.3.0))))
+            ∙ sym (section-laid s _) in
+    let turned = known.turned.ensures.value fl.0 (is_there old) (is_there new) fl.3 byte in
+    let out = known.args.out.old in
+    let o1 = equal_appends known.extend_from_slice.ensures.value in
+    let o2 = known.push.ensures.value ∙ ap (λ l. l ++ (known.turned.result ∷ [])) o1 ∙ append_assoc out s.key _ in
+    let o3 = known.push_short_if.ensures.value four.1 ∙ ap (λ l. l ++ short_if new) o2 ∙ append_assoc out _ (short_if new) in
+    let o4 = known.push_short_if-2.ensures.value three.1 ∙ ap (λ l. l ++ short_if old) o3 ∙ append_assoc out _ (short_if old) in
+    let o5 = known.push_u32.ensures.value ∙ ap (λ l. l ++ digits 4 known.in_ok-slots.field-0) o4 ∙ append_assoc out _ (digits 4 known.in_ok-slots.field-0) in
+    let o6 = six.4 ∙ ap (λ l. l ++ joined change_bytes (map swapped six.0)) o5 ∙ append_assoc out _ (joined change_bytes (map swapped six.0)) in
+    (s, (one.0, fl.4, three.1, four.1, subst (λ n. n < 2 ^ 32) size known.ranges-value-field-0-5.value, six.2), (read, λ _. six.3.1 five.1, omega (a.2, b.1, three.2.2, four.2.2, c.2, six.3.2)),
+     o6 ∙ ap (λ l. out ++ l) (swap-laid s known.turned.result known.in_ok-slots.field-0 turned size))

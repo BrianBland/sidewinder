@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Passes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.record.crate.needs use
+    frame-push_short-returns-goal, invert-invert_slot-returns-clause-some-goal,
+    invert-invert_slot-returns-in_err-new-clause-none-goal, invert-invert_slot-returns-in_err-old-clause-none-goal,
+    invert-push_short_if-returns-goal, invert-short_if-returns-clause-some-goal,
+    invert-short_if-returns-in_err-short-clause-none-goal, invert-skip_code-returns-clause-some-goal,
+    invert-skip_code-returns-in_err-take-2-clause-none-goal, invert-turned-returns-goal
+from Rattle.record.crate.proofs.Runs use no-short
+from Rattle.record.crate.proofs.Sections use number-first
+from Rattle.record.crate.proofs.Slots use cut, short-only
+from Rattle.record.crate.proofs.Views use refused, took, took-number, took-short, turned-is
+from Rattle.record.specs use Change, IsShort, Passed, Reading, ahead, change_bytes, code_bytes, digits, is_there, mapped, short, short_if
+from native.List use drop, length
+from std.Bool use Bool
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+change-laid : (c : Change) (x : List ℕ) → change_bytes c ++ x ≡ c.0 ++ (short c.1 ++ (short c.2 ++ x))
+change-laid (k, o, n) x = append_assoc k (short o ++ short n) x ∙ ap (λ l. k ++ l) (append_assoc (short o) (short n) x)
+
+-- What `short_if` says of its result.
+abbrev pub Shorted : Reading → Reading → Bool → Option (List ℕ) → Type 0
+Shorted from_ to there value = (is_there value ≡ there) × IsShort value × Passed short_if value from_ to
+
+pub invert-skip_code-returns-clause-some {𝓁} : invert-skip_code-returns-clause-some-goal {𝓁}
+invert-skip_code-returns-clause-some known _ =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u32.new in let r3 = known.args.reader.new in
+    let h = known.in_ok-take.field-0.now in let n = known.in_ok-u32.field-0 in let c = known.in_ok-take-2.field-0.now in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let b = known.u32.ensures.some _ known.in_ok-u32.is in
+    let d = known.take-2.ensures.some _ known.in_ok-take-2.is in
+    let one = took r0 r1 32 h known.take.ensures.keeps a.0 a.1 a.2 in
+    let two = took-number r1 r2 n known.u32.ensures.keeps b.0 b.2 b.3 in
+    let three = took r2 r3 known.len.result c known.take-2.ensures.keeps d.0 d.1 d.2 in
+    let size : length c ≡ n = three.0 ∙ known.len.is in
+    ((h, c), (one.0, omega (size, known.ranges-value-field-0-2.value)),
+     (one.1 ∙ ap (λ l. h ++ l) (two.0 ∙ ap (λ l. digits 4 n ++ l) three.1 ∙ ap (λ n. digits 4 n ++ (c ++ drop r3.at r3.bytes)) (sym size) ∙ sym (append_assoc (digits 4 (length c)) c _))
+        ∙ sym (append_assoc h (digits 4 (length c) ++ c) _), λ _. three.2, omega (a.2, b.2, d.2)))
+
+pub invert-skip_code-returns-in_err-take-2-clause-none {𝓁} : invert-skip_code-returns-in_err-take-2-clause-none-goal {𝓁}
+invert-skip_code-returns-in_err-take-2-clause-none known _ (h, c) rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-u32.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let b = known.u32.ensures.some _ known.in_ok-u32.is in
+    let one = took r0 r1 32 _ known.take.ensures.keeps a.0 a.1 a.2 in
+    let two = took-number r1 r2 _ known.u32.ensures.keeps b.0 b.2 b.3 in
+    let hashes = cut _ h _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ append_assoc h (digits 4 (length c) ++ c) rest ∙ ap (λ l. h ++ l) (append_assoc (digits 4 (length c)) c rest)) in
+    let sizes = number-first 4 _ (length c) _ _ known.ranges-value-field-0-2.value is.1 (sym two.0 ∙ hashes.1) in
+    refused r2 known.len.result c rest (known.take-2.ensures.none known.in_err-take-2.is).0 (inr two.1) (sym sizes.0 ∙ sym known.len.is) sizes.1
+
+pub invert-invert_slot-returns-clause-some {𝓁} : invert-invert_slot-returns-clause-some-goal {𝓁}
+invert-invert_slot-returns-clause-some known _ =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-short.new in let r3 = known.args.reader.new in
+    let k = known.in_ok-take.field-0.now in let o = known.in_ok-old.field-0.now in let n = known.in_ok-new.field-0.now in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let b = known.short-old.ensures.some _ known.in_ok-old.is in
+    let c = known.short-new.ensures.some _ known.in_ok-new.is in
+    let one = took r0 r1 32 k known.take.ensures.keeps a.0 a.1 a.2 in
+    let two = took-short r1 r2 o known.short-old.ensures.keeps b.0 b.1 b.2 b.3 in
+    let three = took-short r2 r3 n known.short-new.ensures.keeps c.0 c.1 c.2 c.3 in
+    ((k, o, n), (one.0, b.4, c.4),
+     (one.1 ∙ ap (λ l. k ++ l) (two.0 ∙ ap (λ l. short o ++ l) three.0) ∙ sym (change-laid (k, o, n) _), λ _. three.1, omega (a.2, b.3, c.3)),
+     known.push_short-2.ensures.value b.4 ∙ ap (λ l. l ++ short o) (known.push_short.ensures.value c.4 ∙ ap (λ l. l ++ short n) (equal_appends known.extend_from_slice.ensures.value))
+       ∙ append_assoc (known.args.out.old ++ k) (short n) (short o) ∙ append_assoc known.args.out.old k (short n ++ short o))
+
+pub invert-invert_slot-returns-in_err-old-clause-none {𝓁} : invert-invert_slot-returns-in_err-old-clause-none-goal {𝓁}
+invert-invert_slot-returns-in_err-old-clause-none known _ (k, o, n) rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in
+    let one = took r0 r1 32 _ known.take.ensures.keeps a.0 a.1 a.2 in
+    let keys = cut _ k _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ change-laid (k, o, n) rest) in
+    no-short r1.bytes o _ r1.at keys.1 (known.short-old.ensures.none known.in_err-old.is)
+
+pub invert-invert_slot-returns-in_err-new-clause-none {𝓁} : invert-invert_slot-returns-in_err-new-clause-none-goal {𝓁}
+invert-invert_slot-returns-in_err-new-clause-none known _ (k, o, n) rest is there =
+    let r0 = known.args.reader.old in let r1 = known.borrow-take.new in let r2 = known.borrow-short.new in
+    let a = known.take.ensures.some _ known.in_ok-take.is in let b = known.short-old.ensures.some _ known.in_ok-old.is in
+    let one = took r0 r1 32 _ known.take.ensures.keeps a.0 a.1 a.2 in
+    let two = took-short r1 r2 _ known.short-old.ensures.keeps b.0 b.1 b.2 b.3 in
+    let keys = cut _ k _ _ (one.0 ∙ sym is.0) (sym one.1 ∙ there ∙ change-laid (k, o, n) rest) in
+    let olds = short-only _ o _ _ (sym two.0 ∙ keys.1) in
+    no-short r2.bytes n _ r2.at olds.1 (known.short-new.ensures.none known.in_err-new.is)
+
+pub invert-short_if-returns-in_err-short-clause-none {𝓁} : invert-short_if-returns-in_err-short-clause-none-goal {𝓁}
+invert-short_if-returns-in_err-short-clause-none known _ (some v) rest there is ahead_is =
+    no-short known.args.reader.old.bytes v rest known.args.reader.old.at ahead_is (known.short.ensures.none known.in_err-short.is)
+invert-short_if-returns-in_err-short-clause-none known _ none rest there is ahead_is = absurd (let no : ⊥ = grind only (there, known.if-there.is) in no)
+
+pub invert-short_if-returns-clause-some {𝓁} : invert-short_if-returns-clause-some-goal {𝓁}
+invert-short_if-returns-clause-some known value got = elim known.if-there.branch [
+      | inl way ↦
+          let v = way.in_ok-short.field-0 in
+          let it = way.short.ensures.some v way.in_ok-short.is in
+          let past = took-short known.args.reader.old known.args.reader.new v.now way.short.ensures.keeps it.0 it.1 it.2 it.3 in
+          subst (Shorted known.args.reader.old known.args.reader.new known.args.there) (ap (λ v. mapped v (λ it. it.now)) (some_inj.0 (sym way.value-is ∙ got)))
+            (sym way.if-there.is, it.4, (past.0, λ _. past.1, omega it.3))
+      | inr way ↦
+          subst (Shorted known.args.reader.old known.args.reader.new known.args.there) (ap (λ v. mapped v (λ it. it.now)) (some_inj.0 (sym way.value-is ∙ got)))
+            (sym way.if-there.is, tt, (ap ahead (sym way.end-reader), λ fits. subst (λ r. r.at ≤ length r.bytes) (sym way.end-reader) fits, omega (ap (λ r. r.at) way.end-reader)))
+    ]
+
+pub invert-turned-returns {𝓁} : invert-turned-returns-goal {𝓁}
+invert-turned-returns known a o n more is =
+    turned-is a o n more known.args.flags known.out.result known.if-flags-ne0.out known.if-flags-ne0-2.out is known.out.is
+      (elim known.if-flags-ne0.branch [
+        | inl way ↦ inl (way.if-flags-ne0.is, way.out-is ∙ way.out-2.is)
+        | inr way ↦ inr (way.if-flags-ne0.is, way.out-is)
+      ])
+      (elim known.if-flags-ne0-2.branch [
+        | inl way ↦ inl (way.if-flags-ne0-2.is, way.out-is ∙ way.out-2.is)
+        | inr way ↦ inr (way.if-flags-ne0-2.is, way.out-is)
+      ])
+
+pub frame-push_short-returns {𝓁} : frame-push_short-returns-goal {𝓁}
+frame-push_short-returns known small =
+    let bytes = known.args.bytes.now in
+    let size : known.len.result % 2 ^ 8 ≡ length bytes = omega (known.len.ensures.value, small) in
+    equal_appends known.extend_from_slice.ensures.value ∙ ap (λ o. o ++ bytes) (known.push.ensures.value ∙ ap (λ n. known.args.out.old ++ (n ∷ [])) size)
+      ∙ append_assoc known.args.out.old (length bytes ∷ []) bytes
+
+pub invert-push_short_if-returns {𝓁} : invert-push_short_if-returns-goal {𝓁}
+invert-push_short_if-returns known small = elim known.after-match-value.branch [
+      | inl way ↦
+          let there = ap (λ v. mapped v (λ it. it.now)) way.in-Some.is in
+          way.push_short.ensures.value (subst IsShort there small) ∙ ap (λ v. known.args.out.old ++ short_if v) (sym there)
+      | inr way ↦
+          way.end-out ∙ sym (append-nil known.args.out.old) ∙ ap (λ v. known.args.out.old ++ short_if (mapped v (λ it. it.now))) (sym way.in-None.is)
+    ]

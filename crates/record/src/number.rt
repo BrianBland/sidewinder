@@ -5,6 +5,7 @@ use page::bytes::write;
 pub fn get_u32(bytes: &[u8], at: usize) -> u32
     ensures fits { at + 4 ≤ length bytes.now }
     ensures value { result ≡ specs.number bytes.now at 4 }
+    ensures digits { specs.span bytes.now at 4 ≡ specs.digits 4 result }
     total_if { ⊤ }
     panics_only_if { length bytes.now < at + 4 }
 {

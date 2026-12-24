@@ -249,7 +249,7 @@ pub number-byte : (bytes : List ℕ) (at x : ℕ) → at ≤ length bytes → nu
 unfolding number
 number-byte bytes at x fits = ap little (span-whole bytes at [ x ] 1 refl fits) ∙ (let sum : x + 256 * 0 ≡ x = omega in sum)
 
-little-digits : (many n : ℕ) → n < 2 ^ (8 * many) → little (digits many n) ≡ n
+pub little-digits : (many n : ℕ) → n < 2 ^ (8 * many) → little (digits many n) ≡ n
 little-digits zero n small = omega small
 little-digits (suc many) n small =
     let sum : 8 * suc many ≡ 8 * many + 8 = omega in
@@ -263,7 +263,7 @@ unfolding number
 number-digits bytes at n small fits =
     ap little (span-whole bytes at (digits 8 n) 8 refl fits) ∙ little-digits 8 n small
 
-little-zeros : (many : ℕ) → little (replicate many 0) ≡ 0
+pub little-zeros : (many : ℕ) → little (replicate many 0) ≡ 0
 unfolding replicate
 little-zeros zero = refl
 little-zeros (suc many) = omega (little-zeros many)

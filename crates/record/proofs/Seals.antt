@@ -1,0 +1,87 @@
+from Prim.Native.Nat use bit_xor, suc, zero
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌-◌, ◌%◌, ◌++◌, ◌/◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.page.specs use digits, narrow_sum, span, splice
+from Rattle.record.crate.proofs.Extents use length-span
+from Rattle.record.crate.proofs.Frames use over, start-length
+from Rattle.record.crate.proofs.Pieces use cover, part
+from Rattle.record.crate.proofs.Sections use digits-length
+from Rattle.record.specs use frame_sum, header_start, sealed
+from native.List use length-append, length-drop, set, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub set-part : (b before rest : List ℕ) (x y at : ℕ) → b ≡ before ++ (x ∷ rest) → at ≡ length before → set b at y ≡ before ++ (y ∷ rest)
+set-part b [] rest x y at is at_is = ap (λ l. set l at y) is ∙ ap (λ n. set (x ∷ rest) n y) at_is
+set-part b (z ∷ before) rest x y zero is at_is = absurd omega
+set-part b (z ∷ before) rest x y (suc at) is at_is = ap (λ l. set l (suc at) y) is ∙ ap (λ l. z ∷ l) (set-part (before ++ (x ∷ rest)) before rest x y at refl (omega at_is))
+
+-- Digits that a cast took off were not written.
+pub digits-cast : (n : ℕ) → digits 4 (n % 2 ^ 32) ≡ digits 4 n
+digits-cast n =
+    let one : n % 2 ^ 32 % 256 ≡ n % 256 = omega in
+    let two : n % 2 ^ 32 / 256 % 256 ≡ n / 256 % 256 = omega in
+    let three : n % 2 ^ 32 / 256 / 256 % 256 ≡ n / 256 / 256 % 256 = omega in
+    let four : n % 2 ^ 32 / 256 / 256 / 256 % 256 ≡ n / 256 / 256 / 256 % 256 = omega in
+    grind only (one, two, three, four)
+
+one-long : (l : List ℕ) → length l ≡ 1 → (x : ℕ) × (l ≡ x ∷ [])
+one-long [] no_way = absurd omega
+one-long (x ∷ []) _ = (x, refl)
+one-long (x ∷ y ∷ l) no_way = absurd omega
+
+-- What `finish` writes over the start of a record, before the checksum.
+pub headed : (o : List ℕ) (kind len lsn : ℕ) → 32 ≤ length o
+    → splice (splice (set (splice o 0 (digits 4 0x4c415743)) 4 kind) 8 (digits 4 len)) 16 (digits 8 lsn)
+      ≡ header_start kind (span o 5 3) (span o 12 4) len lsn ++ (span o 24 8 ++ drop 32 o)
+headed o kind len lsn long =
+    let a = span o 0 4 in let b = span o 5 3 in let c = span o 8 4 in let d = span o 12 4 in let e = span o 16 8 in let t = span o 24 8 ++ drop 32 o in
+    let k = one-long (span o 4 1) (length-span o 4 1 (omega long)) in
+    let m = digits 4 0x4c415743 in
+    let b3 = length-span o 5 3 (omega long) in let c4 = length-span o 8 4 (omega long) in let d4 = length-span o 12 4 (omega long) in
+    let e8 = length-span o 16 8 (omega long) in let a4 = length-span o 0 4 (omega long) in
+    let from5 : drop 5 o ≡ b ++ (c ++ (d ++ (e ++ t))) =
+          cover o 5 3 ∙ ap (λ l. b ++ l) (cover o 8 4 ∙ ap (λ l. c ++ l) (cover o 12 4 ∙ ap (λ l. d ++ l) (cover o 16 8 ∙ ap (λ l. e ++ l) (cover o 24 8)))) in
+    let whole : o ≡ [] ++ (a ++ (k.0 ∷ (b ++ (c ++ (d ++ (e ++ t)))))) =
+          cover o 0 4 ∙ ap (λ l. a ++ l) (cover o 4 1 ∙ ap (λ l. l ++ drop 5 o) k.1 ∙ ap (λ l. k.0 ∷ l) from5) in
+    let one = over o [] a (k.0 ∷ (b ++ (c ++ (d ++ (e ++ t))))) m 0 whole refl (a4 ∙ sym (digits-length 4 0x4c415743)) in
+    let two = set-part _ m (b ++ (c ++ (d ++ (e ++ t)))) k.0 kind 4 one refl in
+    let split : m ++ (kind ∷ (b ++ (c ++ (d ++ (e ++ t))))) ≡ ((m ++ (kind ∷ [])) ++ b) ++ (c ++ (d ++ (e ++ t))) =
+          sym (append_assoc m (kind ∷ []) (b ++ (c ++ (d ++ (e ++ t))))) ∙ sym (append_assoc (m ++ (kind ∷ [])) b (c ++ (d ++ (e ++ t)))) in
+    let three = over _ ((m ++ (kind ∷ [])) ++ b) c (d ++ (e ++ t)) (digits 4 len) 8 (two ∙ split) (omega (length-append (m ++ (kind ∷ [])) b, b3)) (c4 ∙ sym (digits-length 4 len)) in
+    let split2 : ((m ++ (kind ∷ [])) ++ b) ++ (digits 4 len ++ (d ++ (e ++ t))) ≡ (((m ++ (kind ∷ [])) ++ b) ++ (digits 4 len ++ d)) ++ (e ++ t) =
+          ap (λ l. ((m ++ (kind ∷ [])) ++ b) ++ l) (sym (append_assoc (digits 4 len) d (e ++ t))) ∙ sym (append_assoc ((m ++ (kind ∷ [])) ++ b) (digits 4 len ++ d) (e ++ t)) in
+    let four = over _ (((m ++ (kind ∷ [])) ++ b) ++ (digits 4 len ++ d)) e t (digits 8 lsn) 16 (three ∙ split2)
+          (omega (length-append ((m ++ (kind ∷ [])) ++ b) (digits 4 len ++ d), length-append (m ++ (kind ∷ [])) b, b3, length-append (digits 4 len) d, digits-length 4 len, d4))
+          (e8 ∙ sym (digits-length 8 lsn)) in
+    let end : (((m ++ (kind ∷ [])) ++ b) ++ (digits 4 len ++ d)) ++ (digits 8 lsn ++ t) ≡ header_start kind b d len lsn ++ t =
+          append_assoc ((m ++ (kind ∷ [])) ++ b) (digits 4 len ++ d) (digits 8 lsn ++ t)
+            ∙ append_assoc (m ++ (kind ∷ [])) b ((digits 4 len ++ d) ++ (digits 8 lsn ++ t))
+            ∙ append_assoc m (kind ∷ []) (b ++ ((digits 4 len ++ d) ++ (digits 8 lsn ++ t)))
+            ∙ ap (λ l. m ++ (kind ∷ l)) (ap (λ l. b ++ l) (append_assoc (digits 4 len) d (digits 8 lsn ++ t)
+                ∙ ap (λ l. digits 4 len ++ l) (sym (append_assoc d (digits 8 lsn) t)) ∙ sym (append_assoc (digits 4 len) (d ++ digits 8 lsn) t))
+              ∙ sym (append_assoc b (digits 4 len ++ (d ++ digits 8 lsn)) t))
+            ∙ sym (append_assoc m (kind ∷ (b ++ (digits 4 len ++ (d ++ digits 8 lsn)))) t) in
+    four ∙ end
+
+-- And the checksum behind it.
+pub sealing : (o s4 s5 : List ℕ) (kind lsn len sum : ℕ) → 32 ≤ length o → len ≡ length o - 32
+    → s4 ≡ splice (splice (set (splice o 0 (digits 4 0x4c415743)) 4 kind) 8 (digits 4 (len % 2 ^ 32))) 16 (digits 8 lsn)
+    → sum ≡ bit_xor (narrow_sum (take 24 s4)) (rotate_left 64 (narrow_sum (span s4 32 len)) 17) → s5 ≡ splice s4 24 (digits 8 sum)
+    → (s5 ≡ sealed kind (span o 5 3) (span o 12 4) lsn (drop 32 o)) × (sum ≡ frame_sum (header_start kind (span o 5 3) (span o 12 4) (length (drop 32 o)) lsn) (drop 32 o))
+unfolding sealed
+sealing o s4 s5 kind lsn len sum long len_is four sum_is five =
+    let body = drop 32 o in
+    let size : len ≡ length body = len_is ∙ sym (length-drop 32 o) in
+    let start = header_start kind (span o 5 3) (span o 12 4) (length body) lsn in
+    let start_length = start-length kind (span o 5 3) (span o 12 4) lsn body [] (length-span o 5 3 (omega long)) (length-span o 12 4 (omega long)) in
+    let head : s4 ≡ start ++ (span o 24 8 ++ body) =
+          four ∙ ap (λ l. splice (splice (set (splice o 0 (digits 4 0x4c415743)) 4 kind) 8 l) 16 (digits 8 lsn)) (digits-cast len ∙ ap (digits 4) size) ∙ headed o kind (length body) lsn long in
+    let before : take 24 s4 ≡ start = ap (take 24) head ∙ ap (λ n. take n (start ++ (span o 24 8 ++ body))) (sym start_length) ∙ take_left start (span o 24 8 ++ body) in
+    let old_sum = length-span o 24 8 (omega long) in
+    let behind : span s4 32 len ≡ body =
+          part s4 (start ++ span o 24 8) body [] 32 len (head ∙ ap (λ l. start ++ (span o 24 8 ++ l)) (sym (append-nil body)) ∙ sym (append_assoc start (span o 24 8) (body ++ [])))
+            (omega (length-append start (span o 24 8), start_length, old_sum)) size in
+    let total : sum ≡ frame_sum start body = sum_is ∙ ap (λ a. bit_xor (narrow_sum a) (rotate_left 64 (narrow_sum (span s4 32 len)) 17)) before
+          ∙ ap (λ b. bit_xor (narrow_sum start) (rotate_left 64 (narrow_sum b) 17)) behind in
+    (five ∙ over s4 start (span o 24 8) body (digits 8 sum) 24 head (sym start_length) (old_sum ∙ sym (digits-length 8 sum)) ∙ ap (λ n. start ++ (digits 8 n ++ body)) total, total)

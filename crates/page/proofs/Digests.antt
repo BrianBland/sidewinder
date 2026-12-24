@@ -11,7 +11,7 @@ from Rattle.page.crate.needs use
     sum-absorb-swap-preserved-goal, sum-checksum-returns-goal, sum-checksum-tail-init-goal,
     sum-checksum-tail-preserved-goal, sum-mix-returns-goal, sum-wide_sum-blocks-init-goal,
     sum-wide_sum-blocks-preserved-goal, sum-wide_sum-rest-preserved-goal, sum-wide_sum-returns-goal
-from Rattle.page.crate.proofs.Bytes use number-none, number-one, number-step, number-under, shifted_in
+from Rattle.page.specs.Lemmas.Bytes use number-none, number-one, number-step, number-under, shifted_in
 from Rattle.page.crate.proofs.Changes use keeps
 from Rattle.page.crate.proofs.Folds use block_step, little_same, narrow_end, padded, rest_step, wide_end, word_step
 from Rattle.page.crate.proofs.Places use picked, picked_first, set_one
