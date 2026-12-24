@@ -2,7 +2,11 @@
 use crate::U256;
 use crate::U512;
 
-pub fn short_be(bytes: &[u8]) -> u64 {
+pub fn short_be(bytes: &[u8]) -> u64
+    ensures { result ≡ specs.of_big_endian (take 8 bytes.now) }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
     let count = bytes.len() as u32;
     match (bytes.first_chunk::<8>(), bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
         (Some(all), _, _) => return u64::from_be_bytes(*all),
@@ -11,7 +15,8 @@ pub fn short_be(bytes: &[u8]) -> u64 {
     }
     match (bytes.first_chunk::<2>(), bytes.last_chunk::<2>()) {
         (Some(first), Some(last)) => (u16::from_be_bytes(*first) as u64) << (8 * (count - 2)) | u16::from_be_bytes(*last) as u64,
-        _ => bytes.first().map_or(0, |byte| *byte as u64),
+        _ if bytes.len() > 0 => bytes[0] as u64,
+        _ => 0,
     }
 }
 
@@ -89,25 +94,31 @@ impl U256 {
         }
     }
 
-    pub fn from_be_slice(bytes: &[u8]) -> U256 {
+    pub fn from_be_slice(bytes: &[u8]) -> U256
+        ensures { length bytes.now ≤ 32 → specs.value result ≡ specs.of_big_endian bytes.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         if let Some(whole) = bytes.as_array::<32>() {
             return U256::from_be_bytes(whole);
         }
-        let mut limbs = [0u64; 4];
-        let mut rest = bytes;
-        for limb in limbs.iter_mut() {
-            match rest.split_last_chunk::<8>() {
-                Some((front, last)) => {
-                    *limb = u64::from_be_bytes(*last);
-                    rest = front;
-                }
-                None => {
-                    *limb = short_be(rest);
-                    break;
-                }
-            }
-        }
-        U256(limbs)
+        let Some((rest, first)) = bytes.split_last_chunk::<8>() else {
+            return U256([short_be(bytes), 0, 0, 0]);
+        };
+        let first = u64::from_be_bytes(*first);
+        let Some((rest, second)) = rest.split_last_chunk::<8>() else {
+            return U256([first, short_be(rest), 0, 0]);
+        };
+        let second = u64::from_be_bytes(*second);
+        let Some((rest, third)) = rest.split_last_chunk::<8>() else {
+            return U256([first, second, short_be(rest), 0]);
+        };
+        let third = u64::from_be_bytes(*third);
+        let fourth = match rest.last_chunk::<8>() {
+            Some(last) => u64::from_be_bytes(*last),
+            None => short_be(rest),
+        };
+        U256([first, second, third, fourth])
     }
 
     pub fn try_from_be_slice(bytes: &[u8]) -> Option<U256> {

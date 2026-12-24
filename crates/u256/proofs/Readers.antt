@@ -1,0 +1,111 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Readers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.u256.crate.needs use
+    convert-impl-U256-from_be_slice-returns-goal, convert-impl-U256-from_be_slice-returns-in-Some-goal,
+    convert-short_be-returns-goal, convert-short_be-returns-in-Some-2-goal
+from Rattle.u256.crate.proofs.Reading use Bytes, cut_eight, overlapped
+from native.List use drop, get_elem?, length, take, take_of_length-le
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+whole_8 : (l : List ℕ) → length l ≤ 8 → take 8 l ≡ l
+whole_8 l small = grind (take_of_length-le l small)
+
+one_byte : (l : List ℕ) (x : ℕ) → length l ≤ 1 → get_elem? l 0 ≡ some x → x ≡ of_big_endian (take 8 l)
+one_byte [] x _ at = absurd grind
+one_byte (y ∷ []) x _ at = grind
+one_byte (y ∷ z ∷ l) x small _ = absurd omega
+
+no_byte : (l : List ℕ) → length l ≤ 0 → 0 ≡ of_big_endian (take 8 l)
+no_byte [] _ = refl
+no_byte (y ∷ l) small = absurd omega
+
+under : (l : List ℕ) (n : ℕ) → (suc n ≤ length l → ⊥) → length l ≤ n
+under l n few = grind
+
+-- Two reads of `k` bytes, from the front and from the back, that meet or overlap.
+two_reads : (l front back : List ℕ) (k count a b : ℕ) → Bytes l → k ≤ 4 → k ≤ length l → length l ≤ 2 * k
+    → count ≡ length l % 2 ^ 32 → a ≡ of_big_endian front → front ≡ take k l → b ≡ of_big_endian back
+    → back ≡ drop (length l - k) l
+    → bit_or (a * 2 ^ (8 * (count - k)) % 2 ^ 64) b ≡ of_big_endian (take 8 l)
+two_reads l front back k count a b each most enough small count_is a_is front_is b_is back_is =
+    let e = length l - k in
+    let shift : count - k ≡ e = omega in
+    ap (λ n. bit_or (a * 2 ^ (8 * n) % 2 ^ 64) b) shift
+      ∙ ap (λ n. bit_or (n * 2 ^ (8 * e) % 2 ^ 64) b) (a_is ∙ ap of_big_endian front_is)
+      ∙ ap (bit_or (of_big_endian (take k l) * 2 ^ (8 * e) % 2 ^ 64)) (b_is ∙ ap of_big_endian back_is)
+      ∙ overlapped l k e each omega omega most ∙ ap of_big_endian (sym (whole_8 l omega))
+
+pub convert-short_be-returns-in-Some-2 {𝓁} : convert-short_be-returns-in-Some-2-goal {𝓁}
+convert-short_be-returns-in-Some-2 known =
+    let l = known.args.bytes.now in
+    let few = subst (Gets (8 ≤ length l) (λ it. it.now ≡ take 8 l)) known.in-None.is known.first_chunk.ensures.value in
+    let front = subst (Gets (4 ≤ length l) (λ it. it.now ≡ take 4 l)) known.in-Some-2.is known.first_chunk-2.ensures.value in
+    let back = subst (Gets (4 ≤ length l) (λ it. it.now ≡ drop (length l - 4) l)) known.in-Some-3.is known.last_chunk.ensures.value in
+    let less = under l 7 few in
+    two_reads l known.in-Some-2.field-0.now known.in-Some-3.field-0.now 4 known.count.result
+      known.from_be_bytes-in-Some.result known.from_be_bytes-in-Some-2.result known.ranges.bytes-items omega front.0
+      omega (known.count.is ∙ ap (λ n. n % 2 ^ 32) known.len.ensures.value) known.from_be_bytes-in-Some.ensures.value.0 front.1
+      known.from_be_bytes-in-Some-2.ensures.value.0 back.1
+
+pub convert-short_be-returns {𝓁} : convert-short_be-returns-goal {𝓁}
+convert-short_be-returns known =
+    let l = known.args.bytes.now in
+    let few = subst (Gets (8 ≤ length l) (λ it. it.now ≡ take 8 l)) known.in-None.is known.first_chunk.ensures.value in
+    let count_is : known.count.result ≡ length l % 2 ^ 32 = known.count.is ∙ ap (λ n. n % 2 ^ 32) known.len.ensures.value in
+    let tiny : length l ≤ 3 = elim known.not-in-Some.branch [
+      | inl way ↦ (let none = subst (Gets (4 ≤ length l) (λ it. it.now ≡ take 4 l)) way.in-None-2.is known.first_chunk-2.ensures.value in under l 3 none)
+      | inr way ↦ (let none = subst (Gets (4 ≤ length l) (λ it. it.now ≡ drop (length l - 4) l)) way.in-None-3.is known.last_chunk.ensures.value in under l 3 none)
+    ] in
+    elim known.after-match-2.branch [
+      | inl way ↦
+          (let front = subst (Gets (2 ≤ length l) (λ it. it.now ≡ take 2 l)) way.in-Some-4.is known.first_chunk-3.ensures.value in
+          let back = subst (Gets (2 ≤ length l) (λ it. it.now ≡ drop (length l - 2) l)) way.in-Some-5.is known.last_chunk-2.ensures.value in
+          way.value-is ∙ two_reads l way.in-Some-4.field-0.now way.in-Some-5.field-0.now 2 known.count.result
+            way.from_be_bytes-in-Some-3.result way.from_be_bytes-in-Some-4.result known.ranges.bytes-items omega front.0 omega count_is
+            way.from_be_bytes-in-Some-3.ensures.value.0 front.1 way.from_be_bytes-in-Some-4.ensures.value.0 back.1)
+      | inr (inl way) ↦
+          (let one : length l ≤ 1 = elim way.not-in-Some-2.branch [
+            | inl at ↦ (let none = subst (Gets (2 ≤ length l) (λ it. it.now ≡ take 2 l)) at.in-None-4.is known.first_chunk-3.ensures.value in under l 1 none)
+            | inr at ↦ (let none = subst (Gets (2 ≤ length l) (λ it. it.now ≡ drop (length l - 2) l)) at.in-None-5.is known.last_chunk-2.ensures.value in under l 1 none)
+          ] in way.value-is ∙ one_byte l way.element-bytes.value one way.element-bytes.is)
+      | inr (inr way) ↦ way.value-is ∙ no_byte l (omega (way.len-else.ensures.value, way.if-len-gt0.is))
+    ]
+
+pub convert-impl-U256-from_be_slice-returns-in-Some {𝓁} : convert-impl-U256-from_be_slice-returns-in-Some-goal {𝓁}
+convert-impl-U256-from_be_slice-returns-in-Some known fits =
+    let whole = subst (Gets (length known.args.bytes.now ≡ 32) (λ it. it.now ≡ known.args.bytes.now)) known.in-Some.is
+          known.as_array.ensures.value in
+    known.from_be_bytes.ensures.value ∙ ap of_big_endian whole.1
+
+
+pub convert-impl-U256-from_be_slice-returns {𝓁} : convert-impl-U256-from_be_slice-returns-goal {𝓁}
+convert-impl-U256-from_be_slice-returns known fits =
+    let a = known.args.bytes.now in
+    let one = known.in-Some-split_last_chunk in let two = known.in-Some-split_last_chunk-2 in let three = known.in-Some-split_last_chunk-3 in
+    let b = one.field-0.0.now in let c = two.field-0.0.now in let d = three.field-0.0.now in
+    let gets1 = subst (Gets (8 ≤ length a) (λ it. (it.0.now ≡ take (length a - 8) a) × (it.1.now ≡ drop (length a - 8) a)))
+          one.is known.split_last_chunk-rest.ensures.value in
+    let gets2 = subst (Gets (8 ≤ length b) (λ it. (it.0.now ≡ take (length b - 8) b) × (it.1.now ≡ drop (length b - 8) b)))
+          two.is known.split_last_chunk-rest-2.ensures.value in
+    let gets3 = subst (Gets (8 ≤ length c) (λ it. (it.0.now ≡ take (length c - 8) c) × (it.1.now ≡ drop (length c - 8) c)))
+          three.is known.split_last_chunk-rest-3.ensures.value in
+    let cut1 = cut_eight a b one.field-0.1.now gets1.0 gets1.1.0 gets1.1.1 in
+    let cut2 = cut_eight b c two.field-0.1.now gets2.0 gets2.1.0 gets2.1.1 in
+    let cut3 = cut_eight c d three.field-0.1.now gets3.0 gets3.1.0 gets3.1.1 in
+    let short : length d ≤ 8 = omega (cut1.0, cut2.0, cut3.0, fits) in
+    let last : known.match-last_chunk.fourth ≡ of_big_endian d = elim known.match-last_chunk.branch [
+      | inl way ↦
+          (let got = subst (Gets (8 ≤ length d) (λ it. it.now ≡ drop (length d - 8) d)) way.in-Some-last_chunk.is known.last_chunk.ensures.value in
+          let none : length d - 8 ≡ 0 = omega short in
+          way.fourth-is ∙ way.from_be_bytes-fourth.ensures.value.0 ∙ ap of_big_endian (got.1 ∙ ap (λ n. drop n d) none))
+      | inr way ↦ way.fourth-is ∙ way.short_be-fourth.ensures.value ∙ ap of_big_endian (whole_8 d short)
+    ] in
+    omega (known.from_be_bytes-first.ensures.value.0, known.from_be_bytes-second.ensures.value.0,
+      known.from_be_bytes-third.ensures.value.0, last, cut1.1, cut2.1, cut3.1)

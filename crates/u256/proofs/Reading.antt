@@ -1,0 +1,107 @@
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from native.Bits use bit_or-mul-two-pow, bit_or_assoc, digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.List use drop, get_elem?, length, length-append, length-drop, length-take, take, take-add, take-append-drop
+from native.Nat use mod-eq_of_lt, mul-add-mod_self_right, mul-le-mul_right, pow-add
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (i x : ℕ) → get_elem? l i ≡ some x → x < 256
+
+pub bytes-tail : (x : ℕ) (l : List ℕ) → Bytes (x ∷ l) → Bytes l
+bytes-tail x l each i y at = each (suc i) y at
+
+pub wide_is : (k : ℕ) → 256 ^ k ≡ 2 ^ (8 * k)
+wide_is zero = refl
+wide_is (suc k) =
+    let split : 8 * suc k ≡ 8 + 8 * k = omega in
+    let two : 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k) = ap (λ n. 2 ^ n) split ∙ pow-add 2 8 (8 * k) in
+    grind only (two, wide_is k, pow-add 256 1 k)
+
+pub big-append : (a b : List ℕ) → of_big_endian (a ++ b) ≡ of_big_endian a * 256 ^ length b + of_big_endian b
+big-append [] b = omega
+big-append (x ∷ a) b = grind (big-append a b, length-append a b, pow-add 256 (length a) (length b))
+
+pub big-below : (l : List ℕ) → Bytes l → of_big_endian l < 256 ^ length l
+big-below [] each = omega
+big-below (x ∷ l) each =
+    let rest = big-below l (bytes-tail x l each) in
+    let top : x < 256 = each 0 x refl in
+    let split : 256 ^ suc (length l) ≡ 256 * 256 ^ length l = grind (pow-add 256 1 (length l)) in
+    omega (rest, split, mul-le-mul_right (256 ^ length l) top)
+
+pub bytes-drop : (l : List ℕ) (k : ℕ) → Bytes l → Bytes (drop k l)
+bytes-drop l zero each = each
+bytes-drop [] (suc k) each = each
+bytes-drop (y ∷ l) (suc k) each = bytes-drop l k (bytes-tail y l each)
+
+pub bytes-take : (l : List ℕ) (k : ℕ) → Bytes l → Bytes (take k l)
+bytes-take l zero each i x at = absurd grind
+bytes-take [] (suc k) each i x at = absurd grind
+bytes-take (y ∷ l) (suc k) each zero x at = each 0 x at
+bytes-take (y ∷ l) (suc k) each (suc i) x at = bytes-take l k (bytes-tail y l each) i x at
+
+-- Two halves that share `m` low digits, the upper one moved up: together they are the whole.
+pub joined : (a c s j : ℕ) → c < 2 ^ s → bit_or (a * 2 ^ s) (a % 2 ^ j * 2 ^ s + c) ≡ a * 2 ^ s + c
+joined a c s j small =
+    let part = a % 2 ^ j in
+    let or_part : bit_or a part ≡ a = eq_of_test_bit-eq (bit_or a part) a (λ i. simp digit_laws grind) in
+    ap (bit_or (a * 2 ^ s)) (sym (mul-two-pow-bit_or s part c small))
+      ∙ sym (bit_or_assoc (a * 2 ^ s) (part * 2 ^ s) c)
+      ∙ ap (λ n. bit_or n c) (sym (bit_or-mul-two-pow s a part) ∙ ap (λ n. n * 2 ^ s) or_part)
+      ∙ mul-two-pow-bit_or s a c small
+
+pub halves : (p m q : List ℕ) → Bytes m → Bytes q → length p ≡ length q
+    → bit_or (of_big_endian (p ++ m) * 2 ^ (8 * length q)) (of_big_endian (m ++ q)) ≡ of_big_endian (p ++ (m ++ q))
+halves p m q each_m each_q same =
+    let a = of_big_endian (p ++ m) in let c = of_big_endian q in let s = 8 * length q in
+    let small : c < 2 ^ s = omega (big-below q each_q, wide_is (length q)) in
+    let mid : of_big_endian m < 2 ^ (8 * length m) = omega (big-below m each_m, wide_is (length m)) in
+    let low : a % 2 ^ (8 * length m) ≡ of_big_endian m =
+          ap (λ n. n % 2 ^ (8 * length m)) (big-append p m ∙ ap (λ w. of_big_endian p * w + of_big_endian m) (wide_is (length m)))
+            ∙ grind (mul-add-mod_self_right (of_big_endian p) (2 ^ (8 * length m)) (of_big_endian m), mod-eq_of_lt mid) in
+    let back : of_big_endian (m ++ q) ≡ a % 2 ^ (8 * length m) * 2 ^ s + c =
+          big-append m q ∙ grind only (low, wide_is (length q)) in
+    let all : of_big_endian (p ++ (m ++ q)) ≡ a * 2 ^ s + c =
+          ap of_big_endian (sym (append_assoc p m q)) ∙ big-append (p ++ m) q ∙ grind only (wide_is (length q)) in
+    ap (bit_or (a * 2 ^ s)) back ∙ joined a c s (8 * length m) small ∙ sym all
+
+pub overlapped : (l : List ℕ) (k e : ℕ) → Bytes l → length l ≡ k + e → e ≤ k → k ≤ 4
+    → bit_or (of_big_endian (take k l) * 2 ^ (8 * e) % 2 ^ 64) (of_big_endian (drop e l)) ≡ of_big_endian l
+overlapped l k e each long small most =
+    let p = take e l in let r = drop e l in let m = take (k - e) r in let q = drop (k - e) r in
+    let lp : length p ≡ e = grind (length-take) in
+    let lr : length r ≡ k = grind (length-drop) in
+    let lq : length q ≡ e = grind (length-drop) in
+    let parts : k ≡ e + (k - e) = omega in
+    let front : take k l ≡ p ++ m = ap (λ n. take n l) parts ∙ take-add e (k - e) l in
+    let back : m ++ q ≡ r = take-append-drop (k - e) r in
+    let whole : p ++ (m ++ q) ≡ l = ap (λ x. p ++ x) back ∙ take-append-drop e l in
+    let long_k : length (take k l) ≡ k = grind (length-take) in
+    let bound : of_big_endian (take k l) < 256 ^ k =
+          subst (λ n. of_big_endian (take k l) < 256 ^ n) long_k (big-below (take k l) (bytes-take l k each)) in
+    let high : of_big_endian (take k l) * 2 ^ (8 * e) < 2 ^ 64 = no_wrap (of_big_endian (take k l)) k e most small bound in
+    ap (λ n. bit_or n (of_big_endian r)) (mod-eq_of_lt high)
+      ∙ grind only (halves p m q (bytes-take r (k - e) (bytes-drop l e each)) (bytes-drop r (k - e) (bytes-drop l e each))
+          (lp ∙ sym lq), front, back, whole, lq)
+  where
+    no_wrap : (a k e : ℕ) → k ≤ 4 → e ≤ k → a < 256 ^ k → a * 2 ^ (8 * e) < 2 ^ 64
+    no_wrap a k e most small bound =
+        let upper : suc a ≤ 2 ^ (8 * k) = omega (bound, wide_is k) in
+        omega (mul-le-mul_right (2 ^ (8 * e)) upper, pow-add 2 (8 * k) (8 * e), two-pow-pos (8 * e),
+          two-pow-le-two-pow (8 * k + 8 * e) 64 omega)
+
+-- The last eight bytes split off.
+pub cut_eight : (rest front last : List ℕ) → 8 ≤ length rest → front ≡ take (length rest - 8) rest
+    → last ≡ drop (length rest - 8) rest
+    → (length front + 8 ≡ length rest) × (of_big_endian rest ≡ of_big_endian last + 2 ^ 64 * of_big_endian front)
+cut_eight rest front last long is_front is_last =
+    let size : length last ≡ 8 = ap length is_last ∙ grind (length-drop) in
+    let short : length front ≡ length rest - 8 = ap length is_front ∙ grind (length-take) in
+    let both : rest ≡ front ++ last =
+          sym (take-append-drop (length rest - 8) rest) ∙ sym (ap (λ x. x ++ last) is_front ∙ ap (λ x. take (length rest - 8) rest ++ x) is_last) in
+    (omega,
+     ap of_big_endian both ∙ big-append front last
+       ∙ ap (λ n. of_big_endian front * 256 ^ n + of_big_endian last) size ∙ omega)
