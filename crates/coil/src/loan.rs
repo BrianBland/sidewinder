@@ -130,12 +130,15 @@ impl Loan {
         *locked(&self.lens) = None;
     }
 
-    pub fn requests(&self, out: &mut Vec<u64>) -> bool {
-        let asked = self.waiting.load(Ordering::Relaxed) && self.waiting.swap(false, Ordering::AcqRel);
-        if asked {
-            out.append(&mut *locked(&self.asked));
+    pub fn requests(&self, out: &mut Vec<u64>, most: usize) -> bool {
+        if most == 0 || !self.waiting.load(Ordering::Acquire) {
+            return false;
         }
-        asked
+        let mut asked = locked(&self.asked);
+        let left = asked.len().saturating_sub(most);
+        out.extend(asked.drain(left..));
+        self.waiting.store(left > 0, Ordering::Release);
+        true
     }
 
     pub fn stir(&self) {
@@ -221,8 +224,10 @@ impl<'a> LentLeaves<'a> {
     }
 
     fn send(&self, pages: &[u64]) {
-        locked(&self.loan.asked).extend_from_slice(pages);
+        let mut asked = locked(&self.loan.asked);
+        asked.extend_from_slice(pages);
         self.loan.waiting.store(true, Ordering::Release);
+        drop(asked);
         (self.ring)();
     }
 
@@ -271,8 +276,10 @@ impl<'a> LentLeaves<'a> {
             let now = sys::time::monotonic_nanos();
             if now > again {
                 again = now + ASK_AGAIN_NANOS;
-                let missing: Vec<u64> = self.asked.iter().copied().collect();
-                self.send(missing.as_slice());
+                if !self.loan.waiting.load(Ordering::Acquire) {
+                    let missing: Vec<u64> = self.asked.iter().copied().collect();
+                    self.send(missing.as_slice());
+                }
             }
             if now - began > GIVE_UP_NANOS {
                 return Err(Error::Corrupt(CORRUPT_PAGE));

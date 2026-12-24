@@ -3613,13 +3613,7 @@ fn a_chain_of_conflicting_calls_ends_as_in_order_and_the_caller_takes_part() {
 #[test]
 fn workers_rest_while_the_caller_is_quicker_alone_and_the_block_ends_as_in_order() {
     let mover: Address = [0xe6; 20];
-    let code: Vec<u8> = vec![
-        0x5f, 0x54, 0x60, 0x0a, 0x5b, 0x90, 0x60, 0x01, 0x01, 0x80, 0x80, 0x61, 0x10, 0x00, 0x01, 0x55, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x5f, 0x55, 0x00,
-    ];
-    let mut stage = stage(&[(mover, code, vec![(0, 7)])], &[mover; 60]);
-    for slot in 0..1_000u64 {
-        stage.state.storage.insert((mover, U256::from_u64(0x1000 + slot).0), U256::ZERO);
-    }
+    let stage = hand_over_hand();
     let expected = serial_output(&stage);
     let moved = ordered(&expected.state).0.into_iter().find(|account| account.0 == mover).unwrap();
     assert_eq!(moved.2.len(), 601);
@@ -3635,6 +3629,99 @@ fn workers_rest_while_the_caller_is_quicker_alone_and_the_block_ends_as_in_order
         }
     }
     assert!(rests > 0);
+}
+
+struct Busy<S> {
+    inner: S,
+}
+
+impl<S: Source> Source for Busy<S> {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        self.inner.storage(address, slot)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.inner.progress(wait)
+    }
+
+    fn chores(&mut self) -> bool {
+        true
+    }
+}
+
+fn hand_over_hand() -> Stage {
+    let mover: Address = [0xe6; 20];
+    let code: Vec<u8> = vec![
+        0x5f, 0x54, 0x60, 0x0a, 0x5b, 0x90, 0x60, 0x01, 0x01, 0x80, 0x80, 0x61, 0x10, 0x00, 0x01, 0x55, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x5f, 0x55, 0x00,
+    ];
+    let mut stage = stage(&[(mover, code, vec![(0, 7)])], &[mover; 60]);
+    for slot in 0..1_000u64 {
+        stage.state.storage.insert((mover, U256::from_u64(0x1000 + slot).0), U256::ZERO);
+    }
+    stage
+}
+
+#[test]
+fn a_caller_that_always_has_reads_to_watch_still_takes_its_part() {
+    let stage = hand_over_hand();
+    let expected = serial_output(&stage);
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
+    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let mut rests: u32 = 0;
+    for workers in [1usize, 4, 8] {
+        for seed in 0..4u64 {
+            crew.base().clear();
+            let source = RefCell::new(Busy { inner: JitterSource::new(&stage.state, seed) });
+            let result = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &thread_lanes(), &input, workers, 0);
+            let Ok((output, report)) = result else { panic!("{workers} workers, seed {seed}") };
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+            rests += report.rests;
+        }
+    }
+    assert!(rests > 0);
+}
+
+#[test]
+fn the_workers_of_a_stride_go_on_where_a_block_would_let_them_rest() {
+    let stage = hand_over_hand();
+    let expected = serial_output(&stage);
+    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
+    input.senders = Senders::Known(stage.senders.as_slice());
+    let blocks = [input];
+    let natives = [Activated(false)];
+    let crew = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    for workers in [1usize, 4, 8] {
+        for seed in 0..4u64 {
+            crew.base().clear();
+            let source = RefCell::new(Busy { inner: JitterSource::new(&stage.state, seed) });
+            let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
+            let Ok(plan) = crate::Plan::new(&chainspec::BASE_MAINNET, &blocks, &natives) else { panic!("plan") };
+            let mut sealed = Vec::new();
+            let result = crate::execute_stride(&chainspec::BASE_MAINNET, &crew, &source, &blocks, &natives, plan, workers, below, |_, _, diff, receipts| sealed.push((diff, receipts)));
+            let Ok(stride) = result else { panic!("{workers} workers, seed {seed}") };
+            assert_eq!(stride.report.rests, 0);
+            let (diff, pending) = sealed.pop().unwrap();
+            let output = pending.finish(diff);
+            assert_eq!(output.receipts_root, expected.receipts_root);
+            assert_eq!(ordered(&output.state), ordered(&expected.state));
+        }
+    }
 }
 
 #[test]

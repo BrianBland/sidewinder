@@ -292,6 +292,10 @@ impl<S: Source, L: Lanes> Settler for Front<'_, S, L> {
         types::gas_limit_of(self.transactions[tx as usize]).is_some_and(|gas| gas <= LEAD_GAS)
     }
 
+    fn rests(&self) -> bool {
+        true
+    }
+
     fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation> {
         let raw = self.transactions[tx as usize];
         self.lane.begin();

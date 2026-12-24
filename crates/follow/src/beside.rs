@@ -4,6 +4,8 @@ use coil::{ChangeSet, Error, LentLeaves, Loan, Store};
 use rootd::RootState;
 
 const LEND_LIMIT_NANOS: u64 = 5_000_000_000;
+const READS_BESIDE: u32 = 192;
+const READS_ALONE: u32 = 448;
 
 pub struct Beside {
     loan: Loan,
@@ -51,8 +53,12 @@ impl Beside {
     }
 
     pub fn serve(&self, store: &mut Store) -> Result<(), Error> {
+        self.start(store, READS_BESIDE)
+    }
+
+    fn start(&self, store: &mut Store, depth: u32) -> Result<(), Error> {
         let mut pages = Vec::new();
-        if self.loan.requests(&mut pages) {
+        if self.loan.requests(&mut pages, depth.saturating_sub(store.reads_inflight()) as usize) {
             for page in pages {
                 if !store.start_page(page)? {
                     break;
@@ -69,7 +75,7 @@ impl Beside {
     fn see_through(&self, store: &mut Store) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         while !self.done() {
-            self.serve(store)?;
+            self.start(store, READS_ALONE)?;
             store.prefetch_poll(false)?;
             if store.starving() {
                 self.recall(store)?;

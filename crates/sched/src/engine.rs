@@ -584,6 +584,10 @@ pub trait Settler {
         false
     }
 
+    fn rests(&self) -> bool {
+        false
+    }
+
     fn run(&mut self, _memory: &Memory, _tx: u32, _sender: Option<&Address>) -> Option<Speculation> {
         None
     }
@@ -916,8 +920,10 @@ impl Board {
             self.memory.settle(cursor.next);
         }
         let lessons = self.memory.lessons();
-        let turn = if !moved {
-            if rested { cursor.solo.blocked() } else { Turn::Stay }
+        let turn = if !settler.rests() {
+            Turn::Stay
+        } else if !moved {
+            if rested || cursor.solo.on() { cursor.solo.blocked() } else { Turn::Stay }
         } else if lessons != cursor.lessons {
             cursor.lessons = lessons;
             cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
@@ -960,7 +966,8 @@ impl Board {
             cursor.seen = Some(landed);
         }
         let unseen = cursor.asked.is_some_and(|(tx, incarnation)| tx == cursor.next && self.upheld(tx, incarnation));
-        if !unseen && (!rested || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled())) {
+        let free = rested || cursor.solo.on();
+        if !unseen && (!free || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled())) {
             return false;
         }
         match self.lead(cursor, settler) {

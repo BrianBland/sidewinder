@@ -688,6 +688,54 @@ fn a_cold_check_of_relaid_accounts_asks_for_the_next_accounts_pages_ahead() {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn a_state_root_beside_execution_asks_for_its_pages_in_portions() {
+    let prefix = prefix(33);
+    remove_files(prefix.as_slice());
+    let mut config = store_config();
+    config.ring_entries = 256;
+    let mut store = Store::create(prefix.as_slice(), config.clone()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let owners = |every: usize, bump: u64| {
+        let slots: Vec<(u64, u64)> = (0..600u64).step_by(every).map(|slot| (slot, slot + bump)).collect();
+        let accounts = (0..60u8).map(|owner| account([0x40 + owner; 20], bump, 1, KECCAK_EMPTY, slots.as_slice())).collect();
+        StateDiff { accounts, destroyed: vec![], code: vec![] }
+    };
+    let first = owners(1, 1);
+    model.apply(&first);
+    let expected = model.root();
+    assert_eq!(step(&mut store, &mut roots, &first, 1, &expected), Ok(expected));
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let second = owners(5, 2);
+    model.apply(&second);
+    let beside = crate::Beside::new();
+    let mut changes = ChangeSet::new();
+    changes_from_diff(&second, &mut changes);
+    let mut most = 0u32;
+    let root = std::thread::scope(|scope| {
+        let job = scope.spawn(|| beside.work_out(&mut roots, &mut changes, 2, &|| {}, |_| {}));
+        while !beside.done() {
+            let _ = beside.lend(&mut store);
+            beside.serve(&mut store).unwrap();
+            most = most.max(store.reads_inflight());
+            store.prefetch_poll(false).unwrap();
+            if store.starving() {
+                beside.recall(&mut store).unwrap();
+            }
+        }
+        beside.attend(&mut store).unwrap();
+        job.join().unwrap().unwrap()
+    });
+    assert_eq!(root, model.root());
+    let read = store.stats().page_prefetches;
+    assert!(read > 400 && most > 0 && most <= 192, "{read} pages, {most} at once");
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn roots_of(model: &Model, address: &Address) -> [u8; 32] {
     let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
     for (slot, value) in model.accounts.get(address).unwrap().1.iter() {
