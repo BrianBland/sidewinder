@@ -5036,6 +5036,34 @@ fn first_slots_of_a_stride_read_their_pages_together() {
     }
     assert!(read > 2000, "only {} pages were not in memory", read);
     assert!(alone * 20 < read, "{} of {} pages read alone", alone, read);
+    let earlier = held.clone();
+    for round in 0..3 {
+        changes.clear();
+        for index in (round * 7..held.len()).step_by(40) {
+            held[index] = rng.word();
+            changes.set_slot(&address(index), &slot, held[index]);
+        }
+        let end = stride_after(&store, 5);
+        store.commit_stride(&end, &mut changes).unwrap();
+    }
+    drop(store);
+    let mut store = Store::open(&path, config).unwrap();
+    let replayed = store.stats();
+    assert!(replayed.page_reads > 300 && replayed.page_misses * 20 < replayed.page_reads, "{} of {} pages read alone", replayed.page_misses, replayed.page_reads);
+    for (index, value) in held.iter().enumerate() {
+        assert_eq!(store.storage(&address(index), &slot).unwrap(), *value);
+    }
+    store.checkpoint().unwrap();
+    let before = store.stats();
+    for _ in 0..3 {
+        store.unwind().unwrap();
+    }
+    let after = store.stats();
+    let (read, alone) = (after.page_reads - before.page_reads, after.page_misses - before.page_misses);
+    assert!(read > 300 && alone * 20 < read, "{} of {} pages read alone", alone, read);
+    for (index, value) in earlier.iter().enumerate() {
+        assert_eq!(store.storage(&address(index), &slot).unwrap(), *value);
+    }
     drop(store);
     remove_files(&path);
 }

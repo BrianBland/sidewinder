@@ -354,6 +354,26 @@ impl<'a> Section<'a> {
     }
 }
 
+pub(crate) fn starts_of(bytes: &[u8]) -> Option<Vec<usize>> {
+    let mut reader = record::body(bytes);
+    for _ in 0..record::code_count(bytes) {
+        reader.take(32)?;
+        let len = reader.u32()? as usize;
+        reader.take(len)?;
+    }
+    let mut starts = Vec::new();
+    for _ in 0..record::section_count(bytes) {
+        starts.push(reader.at());
+        let mut slots = Section::read(&mut reader)?.slots;
+        while slots.next().is_some() {}
+        if slots.failed {
+            return None;
+        }
+        reader = slots.reader;
+    }
+    if reader.done() { Some(starts) } else { None }
+}
+
 pub(crate) enum Progress {
     Whole,
     Slots { bytes: u64, rest: Vec<usize> },

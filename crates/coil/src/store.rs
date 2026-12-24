@@ -7,7 +7,7 @@ use crate::codec::{
     wide_sum,
     decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
 };
-use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share};
+use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share, starts_of};
 use crate::hot::{HotAccount, HotCache};
 use crate::lens::{Find, Lens, Stripe, stripes};
 use crate::lull::{Lull, Reading};
@@ -44,6 +44,8 @@ pub const POOLED_PAGES: u64 = 1024;
 const ACCOUNT_LEAST_BYTES: u64 = 48;
 const SLOT_LEAST_BYTES: u64 = 40;
 const POOLED_SHARE: u64 = 64;
+const TOGETHER_BYTES: usize = 4096;
+const REPLAY_HANDS: usize = 8;
 const HURRY: u64 = 16;
 const AHEAD: u64 = 32;
 pub const MAX_BITS: u8 = 32;
@@ -1220,7 +1222,9 @@ impl Store {
             store.small = store.format(page::KIND_SMALL, small.size)?;
             store.checkpoint_inner(FAULT_NONE)?;
         } else {
+            store.hands = std::thread::available_parallelism().map_or(1, |count| count.get()).min(REPLAY_HANDS);
             store.replay()?;
+            store.hands = 1;
         }
         store.open_nanos[3] = sys::time::monotonic_nanos() - layer_done;
         Ok(store)
@@ -2876,6 +2880,14 @@ impl Store {
         self.maintain(lsn)
     }
 
+    fn apply_again(&mut self, bytes: &[u8], lsn: u64) -> Result<(), Error> {
+        if bytes.len() < TOGETHER_BYTES {
+            return self.apply_record(bytes, lsn);
+        }
+        let starts = need(starts_of(bytes), CORRUPT_RECORD)?;
+        self.apply_shared(record::whole(bytes), starts.as_slice(), lsn)
+    }
+
     fn adopt(&mut self, bytes: &[u8]) {
         let number = record::block(bytes);
         if record::kind(bytes) == KIND_APPLY {
@@ -3030,7 +3042,7 @@ impl Store {
         record::finish(out, KIND_UNWIND, lsn);
         self.poisoned = true;
         self.append(out.as_slice())?;
-        self.apply_record(out.as_slice(), lsn)?;
+        self.apply_again(out.as_slice(), lsn)?;
         self.adopt(out.as_slice());
         self.undo_pop();
         self.late.clear();
@@ -3123,7 +3135,7 @@ impl Store {
                 self.undo_pop();
             }
             if lsn > self.lsn {
-                self.apply_record(bytes.as_slice(), lsn)?;
+                self.apply_again(bytes.as_slice(), lsn)?;
                 self.adopt(bytes.as_slice());
                 if self.config.checkpoint_dirty_pages > 0 && self.pool.dirty_pages() >= self.config.checkpoint_dirty_pages {
                     self.checkpoint_inner(FAULT_NONE)?;
