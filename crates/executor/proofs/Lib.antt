@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.executor.crate.needs use fees-times_gas-returns-goal
+from Rattle.executor.specs use limbs_val, u256_val
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+
+limbs_val_4 : (xs : List ℕ) (a0 a1 a2 a3 : ℕ)
+    → length xs ≡ 4
+    → get_elem? xs 0 ≡ Some a0
+    → get_elem? xs 1 ≡ Some a1
+    → get_elem? xs 2 ≡ Some a2
+    → get_elem? xs 3 ≡ Some a3
+    → limbs_val xs ≡ a0 + a1 * 2 ^ 64 + a2 * 2 ^ 128 + a3 * 2 ^ 192
+limbs_val_4 (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) _ _ _ _ _ h0 h1 h2 h3 = grind only (h0, h1, h2, h3)
+limbs_val_4 [] _ _ _ _ hl _ _ _ _ = grind only hl
+limbs_val_4 (_ ∷ []) _ _ _ _ hl _ _ _ _ = grind only hl
+limbs_val_4 (_ ∷ _ ∷ []) _ _ _ _ hl _ _ _ _ = grind only hl
+limbs_val_4 (_ ∷ _ ∷ _ ∷ []) _ _ _ _ hl _ _ _ _ = grind only hl
+limbs_val_4 (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ _ _ _ hl _ _ _ _ = grind only hl
+
+pub fees-times_gas-returns {𝓁} : fees-times_gas-returns-goal {𝓁}
+fees-times_gas-returns known =
+  let a0 = known.element-price-field-0.value in
+  let a1 = known.element-price-field-0-2.value in
+  let a2 = known.element-price-field-0-3.value in
+  let a3 = known.element-price-field-0-4.value in
+  let g = known.args.gas in
+  let pv : u256_val known.args.price ≡ a0 + a1 * 2 ^ 64 + a2 * 2 ^ 128 + a3 * 2 ^ 192 =
+    limbs_val_4 known.args.price.field-0 a0 a1 a2 a3
+      known.ranges.price-field-0-length
+      known.element-price-field-0.is
+      known.element-price-field-0-2.is
+      known.element-price-field-0-3.is
+      known.element-price-field-0-4.is in
+  let p0 : known.mul-p0.result ≡ a0 * g = grind only (known.mul-p0.ensures.value, known.g.is) in
+  let p1 : known.add-p1.result ≡ a1 * g + known.mul-p0.result / 2 ^ 64 =
+    grind only (known.add-p1.ensures.value, known.mul.ensures.value, known.shr.ensures.value, known.g.is) in
+  let p2 : known.add-p2.result ≡ a2 * g + known.add-p1.result / 2 ^ 64 =
+    grind only (known.add-p2.ensures.value, known.mul-2.ensures.value, known.shr-2.ensures.value, known.g.is) in
+  let p3 : known.add-p3.result ≡ a3 * g + known.add-p2.result / 2 ^ 64 =
+    grind only (known.add-p3.ensures.value, known.mul-3.ensures.value, known.shr-3.ensures.value, known.g.is) in
+  let c3 : known.shr-4.result ≡ known.add-p3.result / 2 ^ 64 =
+    grind only known.shr-4.ensures.value in
+  let expand : (a0 + a1 * 2 ^ 64 + a2 * 2 ^ 128 + a3 * 2 ^ 192) * g
+      ≡ known.l0.result + known.l1.result * 2 ^ 64 + known.l2.result * 2 ^ 128 + known.l3.result * 2 ^ 192 + known.shr-4.result * 2 ^ 256 =
+    omega only (p0, p1, p2, p3, c3, known.l0.is, known.l1.is, known.l2.is, known.l3.is) in
+  elim known.if-shr-ne0.branch [
+    inl ovf ↦ grind only (ovf.value-is, ovf.if-shr-ne0.is, pv, expand)
+  | inr ok ↦ grind only (ok.value-is, ok.if-shr-ne0.is, pv, expand)
+  ]

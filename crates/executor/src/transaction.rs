@@ -143,19 +143,9 @@ pub struct BlockContext {
     pub l1_info: Option<L1BlockInfo>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FeeCredits {
-    pub tip: U256,
-    pub l1: U256,
-    pub base: U256,
-    pub operator: U256,
-}
-
-impl FeeCredits {
-    pub fn none() -> FeeCredits {
-        FeeCredits { tip: U256::ZERO, l1: U256::ZERO, base: U256::ZERO, operator: U256::ZERO }
-    }
-}
+pub use crate::fees::FeeCredits;
+pub(crate) use crate::fees::checked_add;
+pub(crate) use crate::fees::times_gas;
 
 #[derive(Clone)]
 pub struct TxOutcome {
@@ -169,38 +159,9 @@ pub struct TxOutcome {
     pub output: Vec<u8>,
 }
 
-pub(crate) fn times_gas(price: U256, gas: u64) -> Option<U256> {
-    let (product, carry) = price.mul_u64(gas);
-    if carry != 0 {
-        None
-    } else {
-        Some(product)
-    }
-}
-
-pub(crate) fn checked_add(left: U256, right: U256) -> Option<U256> {
-    let (sum, overflowed) = left.overflowing_add(right);
-    if overflowed {
-        None
-    } else {
-        Some(sum)
-    }
-}
-
 fn settle_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> u64 {
-    let mut used = gas_limit - gas_left;
-    let mut refund: u64 = 0;
-    if refund_counter > 0 {
-        refund = refund_counter as u64;
-    }
-    if refund > used / 5 {
-        refund = used / 5;
-    }
-    used -= refund;
-    if used < floor {
-        used = floor;
-    }
-    used
+    let positive_refund = if refund_counter > 0 { refund_counter as u64 } else { 0 };
+    crate::fees::settle_gas_nat(gas_limit, gas_left, positive_refund, floor)
 }
 
 fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Transaction) {
@@ -395,17 +356,15 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
 }
 
 pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
-    credit(journal, coinbase, fees.tip);
-    credit(journal, &chainspec::L1_FEE_VAULT, fees.l1);
-    credit(journal, &chainspec::BASE_FEE_VAULT, fees.base);
-    credit(journal, &chainspec::OPERATOR_FEE_VAULT, fees.operator);
+    for entry in crate::fees::vault_credits(*coinbase, fees) {
+        credit(journal, &entry.recipient, entry.amount);
+    }
 }
 
 pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits) {
-    credit_commit(journal, coinbase, fees.tip);
-    credit_commit(journal, &chainspec::L1_FEE_VAULT, fees.l1);
-    credit_commit(journal, &chainspec::BASE_FEE_VAULT, fees.base);
-    credit_commit(journal, &chainspec::OPERATOR_FEE_VAULT, fees.operator);
+    for entry in crate::fees::vault_credits(*coinbase, fees) {
+        credit_commit(journal, &entry.recipient, entry.amount);
+    }
 }
 
 fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
@@ -516,31 +475,19 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     } else {
         U256::ZERO
     };
-    let additional_cost = match checked_add(l1_cost, operator_charge) {
-        Some(cost) => cost,
+    let required = match crate::fees::compute_required(l1_cost, operator_charge, tx.max_fee_per_gas, tx.gas_limit, tx.value) {
+        Some(charge) => charge,
         None => return Err(TxError::InsufficientFunds),
     };
-    let max_gas_cost = match times_gas(tx.max_fee_per_gas, tx.gas_limit) {
-        Some(cost) => cost,
-        None => return Err(TxError::InsufficientFunds),
-    };
-    let max_spend = match checked_add(max_gas_cost, tx.value) {
-        Some(cost) => cost,
-        None => return Err(TxError::InsufficientFunds),
-    };
-    let required = match checked_add(additional_cost, max_spend) {
-        Some(cost) => cost,
-        None => return Err(TxError::InsufficientFunds),
-    };
-    if !journal.covers(sender_account, required) {
+    if !journal.covers(sender_account, required.required) {
         return Err(TxError::InsufficientFunds);
     }
-    let gas_cost = match times_gas(gas_price, tx.gas_limit) {
-        Some(cost) => cost,
+    let upfront_debit = match crate::fees::compute_upfront_debit(required.additional_cost, gas_price, tx.gas_limit) {
+        Some(debit) => debit,
         None => return Err(TxError::InsufficientFunds),
     };
     journal.touch(sender_account);
-    journal.debit(sender_account, additional_cost.add(gas_cost));
+    journal.debit(sender_account, upfront_debit);
     if !tx.is_create() {
         journal.set_nonce(sender_account, nonce + 1);
     }
@@ -558,31 +505,10 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
         refund_counter += result.gas_refund;
     }
     let gas_used = settle_gas(tx.gas_limit, result.gas_left, refund_counter, intrinsic.floor);
-    let mut reimbursement = match times_gas(gas_price, tx.gas_limit - gas_used) {
-        Some(amount) => amount,
-        None => U256::ZERO,
-    };
-    if context.fork.has(Feature::OperatorFee) {
-        let refund = l1fee::operator_fee_refund(info, tx.gas_limit, gas_used, context.fork);
-        reimbursement = reimbursement.add(U256::from_u128(refund));
-    }
+    let settled = crate::fees::settle_fees(info, context.fork, tx.raw, l1_cost, base_fee, gas_price, tx.gas_limit, gas_used);
     let sender_account = journal.load_account(sender);
-    journal.credit(sender_account, reimbursement);
-    let tip = gas_price.sub(base_fee);
-    let tip_amount = match times_gas(tip, gas_used) {
-        Some(amount) => amount,
-        None => U256::ZERO,
-    };
-    let base_fee_amount = match times_gas(base_fee, gas_used) {
-        Some(amount) => amount,
-        None => U256::ZERO,
-    };
-    let operator_amount = if context.fork.has(Feature::OperatorFee) {
-        U256::from_u128(l1fee::operator_fee(info, gas_used, context.fork))
-    } else {
-        U256::ZERO
-    };
-    let fees = FeeCredits { tip: tip_amount, l1: l1_cost, base: base_fee_amount, operator: operator_amount };
+    journal.credit(sender_account, settled.reimbursement);
+    let fees = settled.fees;
     let deferred = if defer_fee_credits {
         Some(fees)
     } else {

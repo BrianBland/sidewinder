@@ -730,3 +730,93 @@ fn senders_that_arrive_during_the_block_leave_the_same_block() {
         }
     }
 }
+
+#[test]
+fn lane_max_trips_fits_u128() {
+    let max_per_trip = (crate::fees::LANE_PRICE_LIMIT - 1) * (crate::fees::LANE_TRANSFER_GAS as u128);
+    let prior_trips = crate::fees::LANE_MAX_TRIPS - 1;
+    let prior = crate::fees::Owed {
+        tip: (prior_trips as u128) * max_per_trip,
+        l1: (prior_trips as u128) * (crate::fees::LANE_PRICE_LIMIT - 1),
+        base: (prior_trips as u128) * max_per_trip,
+        operator: (prior_trips as u128) * (crate::fees::LANE_PRICE_LIMIT - 1),
+    };
+    let next = crate::fees::lane_accumulate(
+        prior,
+        max_per_trip,
+        crate::fees::LANE_PRICE_LIMIT - 1,
+        max_per_trip,
+        crate::fees::LANE_PRICE_LIMIT - 1,
+    );
+    assert_eq!(next.base, (crate::fees::LANE_MAX_TRIPS as u128) * max_per_trip);
+    assert_eq!(next.tip, (crate::fees::LANE_MAX_TRIPS as u128) * max_per_trip);
+}
+
+#[test]
+fn credit_fees_routes_to_each_vault_and_handles_aliasing() {
+    let fees = crate::FeeCredits {
+        tip: U256::from_u64(11),
+        l1: U256::from_u64(22),
+        base: U256::from_u64(33),
+        operator: U256::from_u64(44),
+    };
+    let coinbase = [0xab; 20];
+    let mut journal = evm::Journal::new(InMemoryDb::new());
+    crate::credit_fees(&mut journal, &coinbase, &fees);
+    let c = journal.load_account(&coinbase);
+    let l1 = journal.load_account(&chainspec::L1_FEE_VAULT);
+    let base = journal.load_account(&chainspec::BASE_FEE_VAULT);
+    let op = journal.load_account(&chainspec::OPERATOR_FEE_VAULT);
+    assert_eq!(journal.balance(c), fees.tip);
+    assert_eq!(journal.balance(l1), fees.l1);
+    assert_eq!(journal.balance(base), fees.base);
+    assert_eq!(journal.balance(op), fees.operator);
+
+    let mut aliased = evm::Journal::new(InMemoryDb::new());
+    crate::credit_fees(&mut aliased, &chainspec::BASE_FEE_VAULT, &fees);
+    let base_a = aliased.load_account(&chainspec::BASE_FEE_VAULT);
+    assert_eq!(aliased.balance(base_a), fees.tip.add(fees.base));
+}
+
+#[test]
+fn compute_required_and_settle_fees_conserve_wei() {
+    let none = crate::fees::compute_required(U256::MAX, U256::ONE, U256::ZERO, 21_000, U256::ZERO);
+    assert!(none.is_none());
+    let none2 = crate::fees::compute_required(U256::ZERO, U256::ZERO, U256::MAX, 2, U256::ZERO);
+    assert!(none2.is_none());
+
+    let info = l1fee::L1BlockInfo {
+        version: l1fee::L1InfoVersion::Jovian,
+        number: 1,
+        time: 1,
+        sequence_number: 0,
+        base_fee: [0u8; 32],
+        block_hash: [0u8; 32],
+        batcher_hash: [0u8; 32],
+        l1_fee_overhead: [0u8; 32],
+        l1_fee_scalar: [0u8; 32],
+        blob_base_fee: [0u8; 32],
+        base_fee_scalar: 1,
+        blob_base_fee_scalar: 1,
+        operator_fee_scalar: 500,
+        operator_fee_constant: 1000,
+        da_footprint_gas_scalar: 400,
+        empty_ecotone_scalars: false,
+    };
+    let l1_cost = U256::from_u64(12_345);
+    let gas_limit = 100_000u64;
+    let gas_used = 42_000u64;
+    let base_fee = U256::from_u64(1_000_000_000);
+    let gas_price = U256::from_u64(1_500_000_000);
+    let raw = [0x02u8, 0xc0];
+    let op_charge = U256::from_u128(l1fee::operator_fee_charge(&info, &raw, gas_limit, chainspec::Fork::Jovian));
+    let req = crate::fees::compute_required(l1_cost, op_charge, gas_price, gas_limit, U256::from_u64(999)).unwrap();
+    let upfront = crate::fees::compute_upfront_debit(req.additional_cost, gas_price, gas_limit).unwrap();
+    let settled = crate::fees::settle_fees(&info, chainspec::Fork::Jovian, &raw, l1_cost, base_fee, gas_price, gas_limit, gas_used);
+    let sum = settled.reimbursement
+        .add(settled.fees.tip)
+        .add(settled.fees.base)
+        .add(settled.fees.l1)
+        .add(settled.fees.operator);
+    assert_eq!(sum, upfront);
+}

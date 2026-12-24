@@ -1,5 +1,6 @@
 mod block;
 mod deployer;
+mod fees;
 mod lane;
 mod receipt;
 mod roll;
