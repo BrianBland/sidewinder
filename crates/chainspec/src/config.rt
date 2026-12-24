@@ -311,11 +311,22 @@ impl ChainConfig {
         }
     }
 
-    pub fn is_activation_block(&self, fork: Fork, timestamp: u64, parent_timestamp: u64) -> bool {
+    #[total]
+    pub fn is_activation_block(&self, fork: Fork, timestamp: u64, parent_timestamp: u64) -> bool
+        ensures { result ≡ (specs.fork_is_active self.now fork timestamp && not (specs.fork_is_active self.now fork parent_timestamp)) }
+    {
         self.is_active(fork, timestamp) && !self.is_active(fork, parent_timestamp)
     }
 
-    pub fn fork_at(&self, timestamp: u64) -> Fork {
+    #[total]
+    pub fn fork_at(&self, timestamp: u64) -> Fork
+        ensures value { result ≡ specs.fork_at_spec self.now timestamp }
+        ensures active { specs.fork_is_active self.now result timestamp ≡ true }
+        ensures execution { specs.fork_is_execution result ≡ true }
+        ensures highest {
+            (f : types.fork-Fork) → specs.fork_is_execution f ≡ true → specs.fork_is_active self.now f timestamp ≡ true → specs.fork_rank f ≤ specs.fork_rank result
+        }
+    {
         if reached(self.everest_timestamp, timestamp) {
             Fork::Everest
         } else if reached(self.denim_timestamp, timestamp) {
@@ -347,15 +358,24 @@ impl ChainConfig {
         }
     }
 
-    pub fn evm_spec(&self, timestamp: u64) -> EvmSpec {
+    #[total]
+    pub fn evm_spec(&self, timestamp: u64) -> EvmSpec
+        ensures { result ≡ specs.fork_evm_spec (specs.fork_at_spec self.now timestamp) }
+    {
         self.fork_at(timestamp).evm_spec()
     }
 
-    pub fn is_feature_active(&self, feature: Feature, timestamp: u64) -> bool {
+    #[total]
+    pub fn is_feature_active(&self, feature: Feature, timestamp: u64) -> bool
+        ensures { result ≡ specs.fork_is_active self.now (specs.feature_fork feature) timestamp }
+    {
         self.is_active(feature.fork(), timestamp)
     }
 
-    pub fn is_feature_activation_block(&self, feature: Feature, timestamp: u64, parent_timestamp: u64) -> bool {
+    #[total]
+    pub fn is_feature_activation_block(&self, feature: Feature, timestamp: u64, parent_timestamp: u64) -> bool
+        ensures { result ≡ (specs.fork_is_active self.now (specs.feature_fork feature) timestamp && not (specs.fork_is_active self.now (specs.feature_fork feature) parent_timestamp)) }
+    {
         self.is_activation_block(feature.fork(), timestamp, parent_timestamp)
     }
 

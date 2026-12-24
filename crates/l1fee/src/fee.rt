@@ -45,12 +45,16 @@ pub fn tx_estimated_size_fjord_from_fastlz_size(fastlz_size: u32) -> u64
     }
 }
 
-pub fn fastlz_size(raw_tx: &[u8]) -> u32 {
+#[total]
+pub fn fastlz_size(raw_tx: &[u8]) -> u32
+    ensures { result ≡ specs.flz_u32_spec raw_tx.now }
+{
     fastlz::flz_compress_len(raw_tx)
 }
 
+#[total]
 pub fn tx_estimated_size_fjord(raw_tx: &[u8]) -> u64
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.fjord_estimated_size_spec flz) }
+    ensures { result ≡ specs.fjord_estimated_size_spec (specs.flz_u32_spec raw_tx.now) }
 {
     tx_estimated_size_fjord_from_fastlz_size(fastlz_size(raw_tx))
 }
@@ -82,8 +86,9 @@ pub fn data_gas_from_fastlz_size(fastlz_size: u32) -> u64
     tx_estimated_size_fjord_from_fastlz_size(fastlz_size).saturating_mul(NON_ZERO_BYTE_COST) / MILLION
 }
 
+#[total]
 pub fn data_gas(raw_tx: &[u8], fork: Fork) -> u64
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.data_gas_for_flz_spec raw_tx.now fork flz) }
+    ensures { result ≡ specs.data_gas_spec raw_tx.now fork }
 {
     if fork.has(Feature::FastLzL1Fees) {
         return data_gas_from_fastlz_size(fastlz::flz_compress_len(raw_tx));
@@ -159,8 +164,9 @@ fn fjord_fee(scaled: Wide, fastlz_size: u32) -> Wide
         .div_u64(TRILLION)
 }
 
+#[total]
 fn data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (specs.wide_val result ≡ specs.data_fee_for_flz_spec info.now raw_tx.now fork flz) }
+    ensures { specs.wide_val result ≡ specs.data_fee_spec info.now raw_tx.now fork }
 {
     if is_fee_exempt(raw_tx) {
         return Wide::from_u64(0);
@@ -178,14 +184,16 @@ fn data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> Wide
     bedrock_fee(info, raw_tx, fork)
 }
 
+#[total]
 pub fn l1_data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> [u8; 32]
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.be_bytes_n 32 (specs.data_fee_for_flz_spec info.now raw_tx.now fork flz)) }
+    ensures { result ≡ specs.be_bytes_n 32 (specs.data_fee_spec info.now raw_tx.now fork) }
 {
     data_fee(info, raw_tx, fork).to_be_bytes()
 }
 
+#[total]
 pub fn l1_data_fee_u128(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.sat128 (specs.data_fee_for_flz_spec info.now raw_tx.now fork flz)) }
+    ensures { result ≡ specs.sat128 (specs.data_fee_spec info.now raw_tx.now fork) }
 {
     data_fee(info, raw_tx, fork).to_u128_saturating()
 }
@@ -204,8 +212,9 @@ pub fn l1_data_fee_from_fastlz_size(info: &L1BlockInfo, raw_tx: &[u8], fastlz_si
     fjord_fee(scaled, fastlz_size).to_be_bytes()
 }
 
+#[total]
 pub fn l1_gas_used(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.sat128 (specs.sat256 (specs.data_gas_for_flz_spec raw_tx.now fork flz + specs.info_overhead info.now))) }
+    ensures { result ≡ specs.sat128 (specs.sat256 (specs.data_gas_spec raw_tx.now fork + specs.info_overhead info.now)) }
 {
     Wide::from_u64(data_gas(raw_tx, fork)).saturating_add(overhead(info)).to_u128_saturating()
 }
@@ -244,8 +253,9 @@ pub fn operator_fee_refund(info: &L1BlockInfo, gas_limit: u64, gas_spent: u64, f
     operator_fee(info, gas_limit, fork).saturating_sub(operator_fee(info, gas_spent, fork))
 }
 
+#[total]
 pub fn tx_additional_cost(info: &L1BlockInfo, raw_tx: &[u8], gas_limit: u64, fork: Fork) -> [u8; 32]
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.be_bytes_n 32 (specs.tx_additional_cost_for_flz_spec info.now raw_tx.now gas_limit fork flz)) }
+    ensures { result ≡ specs.be_bytes_n 32 (specs.tx_additional_cost_spec info.now raw_tx.now gas_limit fork) }
 {
     let mut cost = data_fee(info, raw_tx, fork);
     if fork.has(Feature::OperatorFee) {
@@ -261,8 +271,9 @@ pub fn da_footprint_from_fastlz_size(fastlz_size: u32, da_footprint_gas_scalar: 
     (tx_estimated_size_fjord_from_fastlz_size(fastlz_size) / MILLION).saturating_mul(da_footprint_gas_scalar as u64)
 }
 
+#[total]
 pub fn da_footprint(raw_tx: &[u8], da_footprint_gas_scalar: u16) -> u64
-    ensures { (flz : ℕ) × (flz < 2 ^ 32) × (result ≡ specs.da_footprint_spec flz da_footprint_gas_scalar) }
+    ensures { result ≡ specs.da_footprint_spec (specs.flz_u32_spec raw_tx.now) da_footprint_gas_scalar }
 {
     da_footprint_from_fastlz_size(fastlz::flz_compress_len(raw_tx), da_footprint_gas_scalar)
 }

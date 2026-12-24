@@ -418,3 +418,59 @@ fn additional_cost_adds_the_operator_fee_from_isthmus() {
     let before_isthmus = crate::l1_data_fee(&info, raw, Fork::Holocene);
     assert!(same_bytes(&crate::tx_additional_cost(&info, raw, gas, Fork::Holocene), &before_isthmus));
 }
+
+#[test]
+fn same_fees_checks_all_eleven_fee_fields() {
+    let base = info_at(INFO_CASES.len() - 1);
+    let mut non_fee = base;
+    non_fee.number = base.number.wrapping_add(1);
+    non_fee.time = base.time.wrapping_add(1);
+    non_fee.sequence_number = base.sequence_number.wrapping_add(1);
+    non_fee.block_hash[0] ^= 1;
+    non_fee.batcher_hash[0] ^= 1;
+    assert!(base.same_fees(&non_fee));
+
+    let mut changed = base;
+    changed.version = L1InfoVersion::Bedrock;
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.base_fee[31] ^= 1;
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.l1_fee_overhead[0] ^= 1;
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.l1_fee_scalar[31] ^= 1;
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.blob_base_fee[31] ^= 1;
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.base_fee_scalar = base.base_fee_scalar.wrapping_add(1);
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.blob_base_fee_scalar = base.blob_base_fee_scalar.wrapping_add(1);
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.operator_fee_scalar = base.operator_fee_scalar.wrapping_add(1);
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.operator_fee_constant = base.operator_fee_constant.wrapping_add(1);
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.da_footprint_gas_scalar = base.da_footprint_gas_scalar.wrapping_add(1);
+    assert!(!base.same_fees(&changed));
+
+    let mut changed = base;
+    changed.empty_ecotone_scalars = !base.empty_ecotone_scalars;
+    assert!(!base.same_fees(&changed));
+}

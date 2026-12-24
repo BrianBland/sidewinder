@@ -1,5 +1,6 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.chainspec.specs use fork_has
+from Rattle.fastlz.specs use flz_compress_len_spec
 from Rattle.chainspec.types use
     ActualL1SignatureBytes, BlobAwareL1Fees, DaFootprint, FastLzL1Fees, OperatorFee,
     ScaledOperatorFees,
@@ -153,6 +154,45 @@ tx_additional_cost_for_flz_spec info bs gas_limit fork flz =
 
 abbrev pub da_footprint_spec : ℕ → ℕ → ℕ
 da_footprint_spec flz scalar = (fjord_estimated_size_spec flz / 1000000) * scalar
+
+abbrev pub flz_u32_spec : List ℕ → ℕ
+flz_u32_spec bs = flz_compress_len_spec bs % 2 ^ 32
+
+abbrev pub data_gas_spec : List ℕ → Fork → ℕ
+data_gas_spec bs fork = data_gas_for_flz_spec bs fork (flz_u32_spec bs)
+
+abbrev pub data_fee_spec : L1BlockInfo → List ℕ → Fork → ℕ
+data_fee_spec info bs fork = data_fee_for_flz_spec info bs fork (flz_u32_spec bs)
+
+abbrev pub tx_additional_cost_spec : L1BlockInfo → List ℕ → ℕ → Fork → ℕ
+tx_additional_cost_spec info bs gas_limit fork =
+  tx_additional_cost_for_flz_spec info bs gas_limit fork (flz_u32_spec bs)
+
+abbrev pub same_fee_fields : L1BlockInfo → L1BlockInfo → Type 0
+same_fee_fields a b =
+  (a.version ≡ b.version)
+  × (a.base_fee ≡ b.base_fee)
+  × (a.l1_fee_overhead ≡ b.l1_fee_overhead)
+  × (a.l1_fee_scalar ≡ b.l1_fee_scalar)
+  × (a.blob_base_fee ≡ b.blob_base_fee)
+  × (a.base_fee_scalar ≡ b.base_fee_scalar)
+  × (a.blob_base_fee_scalar ≡ b.blob_base_fee_scalar)
+  × (a.operator_fee_scalar ≡ b.operator_fee_scalar)
+  × (a.operator_fee_constant ≡ b.operator_fee_constant)
+  × (a.da_footprint_gas_scalar ≡ b.da_footprint_gas_scalar)
+  × (a.empty_ecotone_scalars ≡ b.empty_ecotone_scalars)
+
+abbrev pub same_fees_sound : L1BlockInfo → L1BlockInfo → Type 0
+same_fees_sound a b =
+  (raw : List ℕ) (gas gas_limit gas_spent : ℕ) (fork : Fork) →
+    (fee_scaled_spec a ≡ fee_scaled_spec b)
+    × (data_fee_spec a raw fork ≡ data_fee_spec b raw fork)
+    × (operator_fee_spec a gas fork ≡ operator_fee_spec b gas fork)
+    × (operator_fee_charge_spec a raw gas_limit fork ≡ operator_fee_charge_spec b raw gas_limit fork)
+    × (operator_fee_refund_spec a gas_limit gas_spent fork ≡ operator_fee_refund_spec b gas_limit gas_spent fork)
+    × (tx_additional_cost_spec a raw gas_limit fork ≡ tx_additional_cost_spec b raw gas_limit fork)
+    × (da_footprint_spec (flz_u32_spec raw) a.da_footprint_gas_scalar ≡ da_footprint_spec (flz_u32_spec raw) b.da_footprint_gas_scalar)
+    × (info_overhead a ≡ info_overhead b)
 
 abbrev pub tariff_none_ok : L1BlockInfo → Fork → Type 0
 tariff_none_ok info fork =

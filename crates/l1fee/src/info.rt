@@ -44,19 +44,47 @@ pub struct L1BlockInfo {
     pub empty_ecotone_scalars: bool,
 }
 
+#[total]
+fn same_word(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures { (result ≡ true → left.now ≡ right.now) × (left.now ≡ right.now → result ≡ true) }
+{
+    let mut index = 0;
+    while index < 32 {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 impl L1BlockInfo {
-    pub fn same_fees(&self, other: &L1BlockInfo) -> bool {
-        self.version == other.version
-            && self.base_fee == other.base_fee
-            && self.l1_fee_overhead == other.l1_fee_overhead
-            && self.l1_fee_scalar == other.l1_fee_scalar
-            && self.blob_base_fee == other.blob_base_fee
+    #[total]
+    pub fn same_fees(&self, other: &L1BlockInfo) -> bool
+        ensures exact {
+            (result ≡ true → specs.same_fee_fields self.now other.now)
+            × (specs.same_fee_fields self.now other.now → result ≡ true)
+        }
+        ensures sound {
+            result ≡ true → specs.same_fees_sound self.now other.now
+        }
+    {
+        let same_empty = if self.empty_ecotone_scalars {
+            other.empty_ecotone_scalars
+        } else {
+            !other.empty_ecotone_scalars
+        };
+        self.version.rank() == other.version.rank()
+            && same_word(&self.base_fee, &other.base_fee)
+            && same_word(&self.l1_fee_overhead, &other.l1_fee_overhead)
+            && same_word(&self.l1_fee_scalar, &other.l1_fee_scalar)
+            && same_word(&self.blob_base_fee, &other.blob_base_fee)
             && self.base_fee_scalar == other.base_fee_scalar
             && self.blob_base_fee_scalar == other.blob_base_fee_scalar
             && self.operator_fee_scalar == other.operator_fee_scalar
             && self.operator_fee_constant == other.operator_fee_constant
             && self.da_footprint_gas_scalar == other.da_footprint_gas_scalar
-            && self.empty_ecotone_scalars == other.empty_ecotone_scalars
+            && same_empty
     }
 }
 

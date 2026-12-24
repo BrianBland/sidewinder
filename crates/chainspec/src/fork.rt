@@ -97,7 +97,10 @@ impl Fork {
         self.rank() >= other.rank()
     }
 
-    pub fn is_execution(self) -> bool {
+    #[total]
+    pub fn is_execution(self) -> bool
+        ensures { result ≡ specs.fork_is_execution self }
+    {
         match self {
             Fork::Delta => false,
             Fork::PectraBlobSchedule => false,
@@ -105,7 +108,10 @@ impl Fork {
         }
     }
 
-    pub fn evm_spec(self) -> EvmSpec {
+    #[total]
+    pub fn evm_spec(self) -> EvmSpec
+        ensures { result ≡ specs.fork_evm_spec self }
+    {
         match self {
             Fork::Bedrock => EvmSpec::Merge,
             Fork::Regolith => EvmSpec::Merge,

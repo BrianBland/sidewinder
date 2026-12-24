@@ -32,8 +32,10 @@ from Rattle.chainspec.types use
     InvalidTimestampMillisPart,
     MissingSelector,
     NonZeroPadding,
+    fork-EvmSpec as EvmSpec,
     fork-Feature as Feature,
-    fork-Fork as Fork
+    fork-Fork as Fork,
+    Cancun, Merge, Osaka, Prague, Shanghai
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
     max, min, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
@@ -186,6 +188,46 @@ fork_activation c Everest = c.everest_timestamp
 abbrev pub fork_is_active : ChainConfig → Fork → ℕ → Bool
 fork_is_active _ Bedrock _ = true
 fork_is_active c f ts = reached_opt (fork_activation c f) ts
+
+abbrev pub fork_is_execution : Fork → Bool
+fork_is_execution Delta = false
+fork_is_execution PectraBlobSchedule = false
+fork_is_execution _ = true
+
+abbrev pub fork_evm_spec : Fork → EvmSpec
+fork_evm_spec Bedrock = Merge
+fork_evm_spec Regolith = Merge
+fork_evm_spec Canyon = Shanghai
+fork_evm_spec Delta = Shanghai
+fork_evm_spec Ecotone = Cancun
+fork_evm_spec Fjord = Cancun
+fork_evm_spec Granite = Cancun
+fork_evm_spec Holocene = Cancun
+fork_evm_spec PectraBlobSchedule = Cancun
+fork_evm_spec Isthmus = Prague
+fork_evm_spec Jovian = Prague
+fork_evm_spec Azul = Osaka
+fork_evm_spec Beryl = Osaka
+fork_evm_spec Cobalt = Osaka
+fork_evm_spec Denim = Osaka
+fork_evm_spec Everest = Osaka
+
+abbrev pub fork_at_spec : ChainConfig → ℕ → Fork
+fork_at_spec c ts =
+  cond (reached_opt c.everest_timestamp ts) Everest
+    (cond (reached_opt c.denim_timestamp ts) Denim
+      (cond (reached_opt c.cobalt_timestamp ts) Cobalt
+        (cond (reached_opt c.beryl_timestamp ts) Beryl
+          (cond (reached_opt c.azul_timestamp ts) Azul
+            (cond (leb c.jovian_timestamp ts) Jovian
+              (cond (leb c.isthmus_timestamp ts) Isthmus
+                (cond (leb c.holocene_timestamp ts) Holocene
+                  (cond (leb c.granite_timestamp ts) Granite
+                    (cond (leb c.fjord_timestamp ts) Fjord
+                      (cond (leb c.ecotone_timestamp ts) Ecotone
+                        (cond (leb c.canyon_timestamp ts) Canyon
+                          (cond (leb c.regolith_timestamp ts) Regolith
+                            Bedrock))))))))))))
 
 abbrev pub default_base_fee_params : ChainConfig → ℕ → BaseFeeParams
 default_base_fee_params c ts =

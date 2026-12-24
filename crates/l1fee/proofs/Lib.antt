@@ -19,6 +19,7 @@ from Rattle.l1fee.crate.needs use
     info-load_u64-returns-goal,
     info-load_word-loop-index-preserved-goal,
     info-parse_ecotone_layout-returns-goal,
+    info-same_word-loop-index-preserved-goal,
     wide-impl-Wide-div_u64-loop-step-preserved-goal,
     wide-impl-Wide-from_be_bytes-loop-index-preserved-goal,
     wide-impl-Wide-from_be_bytes-loop-limb-preserved-goal,
@@ -633,3 +634,13 @@ info-parse_ecotone_layout-returns known =
     known.load_u64.ensures.value, known.load_u64-2.ensures.value, known.load_u64-3.ensures.value,
     known.load_word.ensures.value, known.load_word-2.ensures.value, known.load_word-3.ensures.value,
     known.load_word-4.ensures.value)
+
+pub info-same_word-loop-index-preserved {𝓁} : info-same_word-loop-index-preserved-goal {𝓁}
+info-same_word-loop-index-preserved known =
+  let idx = known.loop-index.index in
+  let l_next : take (idx + 1) known.args.left.now ≡ take idx known.args.left.now ++ [ known.element-left.value ] =
+    take_next known.args.left.now idx known.element-left.is in
+  let r_next : take (idx + 1) known.args.right.now ≡ take idx known.args.right.now ++ [ known.element-right.value ] =
+    take_next known.args.right.now idx known.element-right.is in
+  (omega only (known.index.is, known.loop-index-test.is),
+   grind only (known.index.is, l_next, r_next, known.loop-index.invariant.1, known.if-left-right.is))

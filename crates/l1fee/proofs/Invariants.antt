@@ -4,6 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.l1fee.crate.given use
     fee-calldata_tokens-given,
     info-load_word-given,
+    info-same_word-given,
     wide-impl-Wide-div_u64-given,
     wide-impl-Wide-from_be_bytes-given,
     wide-impl-Wide-saturating_add-given,
@@ -90,5 +91,13 @@ info-load_word = record {
   loop-index = λ now.
     (now.index ≤ 32)
     × (take now.index now.word ≡ take now.index (drop now.at now.data.now));
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub info-same_word {𝓁} : info-same_word-given {𝓁, _}
+info-same_word = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.left.now ≡ take now.index now.right.now);
   loop-index-measure = λ now. 32 - now.index;
 }
