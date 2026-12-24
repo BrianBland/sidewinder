@@ -34,12 +34,12 @@ use u256::slot::whole;
 use u256::U256;
 
 use crate::ledger::Reads;
-use crate::memory::compose;
+use crate::view::compose;
 use crate::memory::location_address;
 use crate::memory::Location;
 use crate::memory::empty_slot;
 use crate::memory::AccountShard;
-use crate::memory::AccountView;
+use crate::view::AccountView;
 use crate::cast::Cast;
 use crate::climbers::Climbers;
 use crate::memory::SlotShard;

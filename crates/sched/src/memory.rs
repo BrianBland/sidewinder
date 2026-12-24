@@ -1,11 +1,7 @@
 use keyed::HashMap;
 
-use evm::AccountInfo;
 use evm::Address;
 use evm::B256;
-use evm::FIELD_BALANCE;
-use evm::FIELD_CODE;
-use evm::FIELD_NONCE;
 use executor::AccountWrite;
 use executor::SlotDelta;
 use executor::SlotWrite;
@@ -19,6 +15,9 @@ use crate::timeline::Resolved;
 use crate::versions::Entry;
 use crate::versions::Landed;
 use crate::versions::Versions;
+use crate::view::credits_from;
+use crate::view::view_of;
+use crate::view::AccountView;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Location {
@@ -50,17 +49,6 @@ pub struct AccountCell {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AccountView {
-    pub balance: Option<U256>,
-    pub credit: U256,
-    pub nonce: Option<u64>,
-    pub code: Option<B256>,
-    pub written: bool,
-    pub estimates: u8,
-    pub blocker: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SlotView {
     pub value: Option<U256>,
     pub delta: U256,
@@ -86,40 +74,6 @@ fn new_cell() -> AccountCell {
     }
 }
 
-pub fn compose(base: Option<AccountInfo>, view: &AccountView) -> Option<AccountInfo> {
-    if !view.written {
-        return base;
-    }
-    let mut info = match base {
-        Some(info) => info,
-        None => AccountInfo::empty(),
-    };
-    match view.balance {
-        Some(balance) => {
-            info.balance = balance;
-        }
-        None => {}
-    }
-    info.balance = info.balance.add(view.credit);
-    match view.nonce {
-        Some(nonce) => {
-            info.nonce = nonce;
-        }
-        None => {}
-    }
-    match view.code {
-        Some(code) => {
-            info.code_hash = code;
-        }
-        None => {}
-    }
-    if info.is_empty() {
-        None
-    } else {
-        Some(info)
-    }
-}
-
 impl AccountShard {
     pub fn new() -> AccountShard {
         AccountShard { accounts: HashMap::default() }
@@ -134,60 +88,9 @@ impl AccountShard {
             Some(cell) => cell,
             None => return None,
         };
-        let mut view = AccountView {
-            balance: None,
-            credit: U256::ZERO,
-            nonce: None,
-            code: None,
-            written: false,
-            estimates: 0,
-            blocker: 0,
-        };
-        let mut credits_from: u32 = 0;
-        match cell.balance.below(tx) {
-            Some(entry) => {
-                view.balance = Some(entry.value);
-                view.written = true;
-                credits_from = entry.tx;
-                if entry.estimate {
-                    view.estimates |= FIELD_BALANCE;
-                    view.blocker = entry.tx;
-                }
-            }
-            None => {}
-        }
-        let credited = cell.credit.range(credits_from, tx);
-        if credited.any {
-            view.credit = credited.sum;
-            view.written = true;
-        }
-        if let Some(blocker) = credited.estimate {
-            view.estimates |= FIELD_BALANCE;
-            view.blocker = blocker;
-        }
-        match cell.nonce.below(tx) {
-            Some(entry) => {
-                view.nonce = Some(entry.value.low_u64());
-                view.written = true;
-                if entry.estimate {
-                    view.estimates |= FIELD_NONCE;
-                    view.blocker = entry.tx;
-                }
-            }
-            None => {}
-        }
-        match cell.code.below(tx) {
-            Some(entry) => {
-                view.code = Some(entry.value.to_be_bytes());
-                view.written = true;
-                if entry.estimate {
-                    view.estimates |= FIELD_CODE;
-                    view.blocker = entry.tx;
-                }
-            }
-            None => {}
-        }
-        Some(view)
+        let balance = cell.balance.below(tx);
+        let credited = cell.credit.range(credits_from(&balance), tx);
+        Some(view_of(&balance, &credited, &cell.nonce.below(tx), &cell.code.below(tx)))
     }
 
     pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>, changed: &mut dyn FnMut(Location)) {

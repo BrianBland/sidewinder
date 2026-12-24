@@ -2,11 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
-    timeline-impl-Timeline-lower_bound-given, timeline-impl-Timeline-resolve-given
-from Rattle.sched.specs use Ordered, before, plus, settle, since
+    timeline-impl-Timeline-credited-given, timeline-impl-Timeline-lower_bound-given, timeline-impl-Timeline-resolve-given
+from Rattle.sched.specs use Ordered, before, plus, settle, since, total
 from Rattle.sched.types use timeline-Entry as Entry
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use Some, length, take, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, false, length, take, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 
 abbrev pub timeline-impl-Timeline-lower_bound {𝓁} : timeline-impl-Timeline-lower_bound-given {𝓁, _}
@@ -28,4 +28,15 @@ timeline-impl-Timeline-resolve = record {
         → plus (settle base (since now.floor (take now.position now.self.now.entries))) (value now.sum)
           ≡ settle base (since now.floor (before now.tx now.self.now.entries)));
   loop-position-measure = λ now. now.position;
+}
+
+abbrev pub timeline-impl-Timeline-credited {𝓁} : timeline-impl-Timeline-credited-given {𝓁, _}
+timeline-impl-Timeline-credited = record {
+  loop-position = λ now.
+    (now.position-initial ≤ now.position) × (now.position ≤ length now.self.now.entries)
+    × (now.position-initial < now.position → now.position ≤ now.end)
+    × (Ordered now.self.now.entries
+        → value now.credited.sum ≡ total (since now.from (take now.position now.self.now.entries)))
+    × (now.credited.any ≡ false → value now.credited.sum ≡ 0);
+  loop-position-measure = λ now. now.end - now.position;
 }

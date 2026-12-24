@@ -1,0 +1,130 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs use From, Ordered, balance_at, before, latest, of, or_entry, plus, since, start_of, total
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.sched.specs.Lemmas.Timeline use from_less, since_snoc
+from Rattle.sched.types use timeline-Entry as Entry
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?, lengths
+from std.Path use ap, sym, ◌∙◌
+
+pub total_small : (es : List Entry) → total es < 2 ^ 256
+total_small [] = omega
+total_small (e ∷ es) = grind
+
+pub plus_assoc : (a b c : ℕ) → plus (plus a b) c ≡ plus a (plus b c)
+plus_assoc a b c = grind
+
+pub total_snoc : (es : List Entry) (e : Entry) → total (es ++ e ∷ []) ≡ plus (total es) (value e.value)
+total_snoc [] e = grind
+total_snoc (x ∷ es) e = grind (total_snoc es e, plus_assoc (value x.value) (total es) (value e.value))
+
+pub latest_snoc : (es : List Entry) (e : Entry) → latest (es ++ e ∷ []) ≡ Some e
+latest_snoc [] e = refl
+latest_snoc (_ ∷ []) e = refl
+latest_snoc (_ ∷ y ∷ es) e = latest_snoc (y ∷ es) e
+
+pub before_low : (t low : ℕ) (es : List Entry) → From low es → t ≤ low → before t es ≡ []
+before_low t low [] _ _ = refl
+before_low t low (x ∷ es) sorted near =
+    grind (sorted.0, near, before_low t (suc x.tx) es sorted.1 (omega only (sorted.0, near)))
+
+pub of_low : (t low : ℕ) (es : List Entry) → From low es → t < low → of t es ≡ None
+of_low t low [] _ _ = refl
+of_low t low (x ∷ es) sorted near =
+    grind (sorted.0, near, of_low t (suc x.tx) es sorted.1 (omega only (sorted.0, near)))
+
+pub of_is : (t : ℕ) (es : List Entry) (e : Entry) → of t es ≡ Some e → e.tx ≡ t
+of_is t [] e at = absurd (grind only at)
+of_is t (x ∷ es) e at = grind (at, of_is t es e)
+
+pub before_same : (t : ℕ) (es : List Entry) → of t es ≡ None → before (suc t) es ≡ before t es
+before_same t [] _ = refl
+before_same t (x ∷ es) none = grind (none, before_same t es)
+
+pub before_more : (t low : ℕ) (es : List Entry) (e : Entry)
+    → From low es → of t es ≡ Some e → before (suc t) es ≡ before t es ++ e ∷ []
+before_more t low [] e _ at = absurd (grind only at)
+before_more t low (x ∷ es) e sorted at =
+    grind (at, before_more t (suc x.tx) es e sorted.1, before_low (suc t) (suc x.tx) es sorted.1, before_low t (suc x.tx) es sorted.1)
+
+pub since_all : (t : ℕ) (es : List Entry) → since t (before t es) ≡ []
+since_all t [] = refl
+since_all t (x ∷ es) = grind (since_all t es)
+
+abbrev pub Early : ℕ → List Entry → Type 0
+Early _ [] = ⊤
+Early t (e ∷ rest) = (e.tx < t) × Early t rest
+
+pub before_early : (t : ℕ) (es : List Entry) → Early t (before t es)
+before_early t [] = tt
+before_early t (x ∷ es) = go (before_early t es) (ltb x.tx t) refl
+  where
+    go : Early t (before t es) → (less : Bool) → ltb x.tx t ≡ less → Early t (cond less (x ∷ before t es) (before t es))
+    go rest true is = (grind only is, rest)
+    go rest false _ = rest
+
+pub start_early : (t : ℕ) (es : List Entry) → Early t es → start_of (latest es) ≤ t
+start_early t [] _ = omega
+start_early t (x ∷ []) low = omega only (low.0)
+start_early t (_ ∷ y ∷ es) low = start_early t (y ∷ es) low.1
+
+pub owed_step : (from t : ℕ) (paid : List Entry) → Ordered paid → from ≤ t
+    → total (since from (before (suc t) paid)) ≡ plus (total (since from (before t paid))) (or_entry 0 (of t paid))
+owed_step from t paid sorted near = go (of t paid) refl
+  where
+    go : (seen : Option Entry) → of t paid ≡ seen
+        → total (since from (before (suc t) paid)) ≡ plus (total (since from (before t paid))) (or_entry 0 seen)
+    go None at = grind (before_same t paid at, total_small (since from (before t paid)))
+    go (Some e) at =
+        let is : e.tx ≡ t = of_is t paid e at in
+        let late : from ≤ e.tx = omega only (is, near) in
+        ap (λ (it : List Entry). total (since from it)) (before_more t 0 paid e sorted at)
+        ∙ ap (λ (it : List Entry). total it) (since_snoc from (before t paid) e late)
+        ∙ total_snoc (since from (before t paid)) e
+
+pub balance_split : (base : ℕ) (set paid : List Entry) (t : ℕ) → Ordered set → Ordered paid
+    → balance_at base set paid t
+      ≡ plus (or_entry base (latest (before t set))) (total (since (start_of (latest (before t set))) (before t paid)))
+balance_split base set paid zero set_sorted paid_sorted =
+    grind (before_low 0 0 set set_sorted omega, before_low 0 0 paid paid_sorted omega)
+balance_split base set paid (suc t) set_sorted paid_sorted =
+    go (balance_split base set paid t set_sorted paid_sorted) (of t set) refl
+  where
+    go : balance_at base set paid t
+          ≡ plus (or_entry base (latest (before t set))) (total (since (start_of (latest (before t set))) (before t paid)))
+        → (seen : Option Entry) → of t set ≡ seen
+        → plus (or_entry (balance_at base set paid t) seen) (or_entry 0 (of t paid))
+          ≡ plus (or_entry base (latest (before (suc t) set)))
+              (total (since (start_of (latest (before (suc t) set))) (before (suc t) paid)))
+    go held None at =
+        let same = before_same t set at in
+        let from = start_of (latest (before t set)) in
+        let step = owed_step from t paid paid_sorted (start_early t (before t set) (before_early t set)) in
+        let shift = plus_assoc (or_entry base (latest (before t set))) (total (since from (before t paid))) (or_entry 0 (of t paid)) in
+        grind only (same, held, step, shift)
+    go held (Some e) at =
+        let is : e.tx ≡ t = of_is t set e at in
+        let more = before_more t 0 set e set_sorted at in
+        let last = latest_snoc (before t set) e in
+        let step = owed_step t t paid paid_sorted (omega) in
+        let gone = since_all t paid in
+        grind (is, more, last, step, gone)
+
+pub since_early : (t : ℕ) (es : List Entry) (k : ℕ)
+    → ((i : ℕ) (e : Entry) → i < k → get_elem? es i ≡ Some e → e.tx < t) → since t (take k es) ≡ []
+since_early t [] k _ = grind (elements, lengths)
+since_early t (x ∷ es) zero _ = grind (elements)
+since_early t (x ∷ es) (suc k) early =
+    let here : x.tx < t = early 0 x omega refl in
+    let rest : since t (take k es) ≡ [] = since_early t es k (λ i e less at. early (suc i) e (omega only less) (grind only at)) in
+    grind (here, rest, elements)
+
+pub paid_step : (from : ℕ) (es : List Entry) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e → from ≤ e.tx
+    → total (since from (take (i + 1) es)) ≡ plus (total (since from (take i es))) (value e.value)
+paid_step from es i e at late =
+    let more : take (i + 1) es ≡ take i es ++ e ∷ [] = grind (elements, lengths, take_next, at) in
+    ap (λ (it : List Entry). total (since from it)) more
+    ∙ ap (λ (it : List Entry). total it) (since_snoc from (take i es) e late)
+    ∙ total_snoc (since from (take i es)) e

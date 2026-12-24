@@ -1,5 +1,6 @@
 use u256::U256;
 
+use crate::timeline::Credited;
 use crate::versions::Versions;
 
 const SPAN: u32 = 64;
@@ -12,13 +13,6 @@ struct Chunk {
     rounds: Vec<u32>,
     values: Vec<U256>,
     sum: U256,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Credited {
-    pub sum: U256,
-    pub any: bool,
-    pub estimate: Option<u32>,
 }
 
 pub struct Credits {
@@ -163,18 +157,7 @@ impl Credits {
             return credited;
         }
         if !self.promoted {
-            let mut position = self.small.lower_bound(from);
-            let end = self.small.lower_bound(to);
-            while position < end {
-                let entry = self.small.at(position);
-                credited.sum = credited.sum.add(entry.value);
-                credited.any = true;
-                if entry.estimate {
-                    credited.estimate = Some(entry.tx);
-                }
-                position += 1;
-            }
-            return credited;
+            return self.small.credited(from, to);
         }
         let mut position = match self.find(from - from % SPAN) {
             Ok(position) => position,

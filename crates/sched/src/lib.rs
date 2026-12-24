@@ -13,6 +13,7 @@ mod solo;
 mod state;
 mod stride;
 mod timeline;
+mod view;
 
 mod versions;
 
@@ -29,7 +30,8 @@ pub use climbers::{Climb, Climber, Climbers, Steps};
 pub use crew::Crew;
 pub use engine::{speculate_all, speculate_served, Report, Serve, Settler, Unserved};
 pub use park::{AheadStats, Fetch, Lens, ParkStats, Sight, Parked, Server, Settled, Source, Warm};
-pub use memory::{compose, AccountShard, AccountView, Location, SlotShard, SlotView};
+pub use memory::{AccountShard, Location, SlotShard, SlotView};
+pub use view::{compose, AccountView};
 pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
 pub use solo::Habit;

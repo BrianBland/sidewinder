@@ -22,6 +22,13 @@ pub struct Resolved {
     pub absolute_blocker: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Credited {
+    pub sum: U256,
+    pub any: bool,
+    pub estimate: Option<u32>,
+}
+
 pub struct Timeline {
     entries: Vec<Entry>,
 }
@@ -124,6 +131,29 @@ impl Timeline {
             sum = sum.add(entry.value);
         }
         Resolved { value: None, sum, blocker, absolute_blocker: None }
+    }
+
+    #[total]
+    pub fn credited(&self, from: u32, to: u32) -> Credited
+        ensures sum {
+            specs.Ordered self.now.entries
+              → specs.value result.sum ≡ specs.total (specs.since from (specs.before to self.now.entries))
+        }
+        ensures none { result.any ≡ false → specs.value result.sum ≡ 0 }
+    {
+        let mut credited = Credited { sum: U256([0, 0, 0, 0]), any: false, estimate: None };
+        let mut position = self.lower_bound(from);
+        let end = self.lower_bound(to);
+        while position < end {
+            let entry = &self.entries[position];
+            credited.sum = credited.sum.add(entry.value);
+            credited.any = true;
+            if entry.estimate {
+                credited.estimate = Some(entry.tx);
+            }
+            position += 1;
+        }
+        credited
     }
 
     #[total]

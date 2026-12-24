@@ -1,6 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.sched.types use timeline-Entry as Entry, timeline-Resolved as Resolved
-from Rattle.u256.specs use value
+pub from Rattle.executor.specs use blank, shown
+pub from Rattle.u256.specs use of_big_endian, value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, not, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
@@ -54,3 +55,40 @@ swept t round (x ∷ rest) = cond (eqb x.tx t && not (eqb x.round round)) rest (
 abbrev pub told : List Entry → List (ℕ × Bool × U256)
 told [] = []
 told (e ∷ rest) = (e.tx, e.delta, e.value) ∷ told rest
+
+abbrev pub total : List Entry → ℕ
+total [] = 0
+total (e ∷ rest) = plus (value e.value) (total rest)
+
+abbrev pub of : ℕ → List Entry → Option Entry
+of _ [] = None
+of t (e ∷ rest) = cond (eqb e.tx t) (Some e) (of t rest)
+
+abbrev pub or_value : ℕ → Option U256 → ℕ
+or_value held None = held
+or_value _ (Some it) = value it
+
+abbrev pub or_entry : ℕ → Option Entry → ℕ
+or_entry held None = held
+or_entry _ (Some e) = value e.value
+
+abbrev pub or_else : {A : Type 0} → A → Option A → A
+or_else held None = held
+or_else _ (Some it) = it
+
+abbrev pub start_of : Option Entry → ℕ
+start_of None = 0
+start_of (Some e) = e.tx
+
+-- A balance after the first t transactions of a block: each one may set it, and then has its credits paid.
+abbrev pub balance_at : ℕ → List Entry → List Entry → ℕ → ℕ
+balance_at base _ _ zero = plus base 0
+balance_at base set paid (suc t) = plus (or_entry (balance_at base set paid t) (of t set)) (or_entry 0 (of t paid))
+
+abbrev pub nonce_seen : Option Entry → Option ℕ → Type 0
+nonce_seen None seen = seen ≡ None
+nonce_seen (Some e) seen = seen ≡ Some (value e.value % 2 ^ 64)
+
+abbrev pub code_seen : Option Entry → Option (List ℕ) → Type 0
+code_seen None seen = seen ≡ None
+code_seen (Some e) seen = elim seen [ None ↦ ⊥ | Some it ↦ of_big_endian it ≡ value e.value ]

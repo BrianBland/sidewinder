@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use evm::AccountInfo;
+use evm::B256;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_NONCE;
+use evm::KECCAK_EMPTY;
+use u256::U256;
+
+use crate::timeline::Credited;
+use crate::timeline::Entry;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccountView {
+    pub balance: Option<U256>,
+    pub credit: U256,
+    pub nonce: Option<u64>,
+    pub code: Option<B256>,
+    pub written: bool,
+    pub estimates: u8,
+    pub blocker: u32,
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn credits_from(balance: &Option<Entry>) -> u32
+    ensures { result ≡ specs.start_of balance.now }
+{
+    match balance {
+        Some(entry) => entry.tx,
+        None => 0,
+    }
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn view_of(balance: &Option<Entry>, credited: &Credited, nonce: &Option<Entry>, code: &Option<Entry>) -> AccountView
+    ensures balance {
+        (t : ℕ) (set paid : List types.timeline-Entry) → specs.Ordered set → specs.Ordered paid
+          → balance.now ≡ specs.latest (specs.before t set)
+          → specs.value credited.now.sum ≡ specs.total (specs.since (specs.start_of balance.now) (specs.before t paid))
+          → (credited.now.any ≡ false → specs.value credited.now.sum ≡ 0)
+          → (base : ℕ) → specs.plus (specs.or_value base result.balance) (specs.value result.credit) ≡ specs.balance_at base set paid t
+    }
+    ensures nonce { specs.nonce_seen nonce.now result.nonce }
+    ensures code { specs.code_seen code.now result.code }
+    ensures written {
+        result.written ≡ false → (balance.now ≡ None) × (credited.now.any ≡ false) × (nonce.now ≡ None) × (code.now ≡ None)
+    }
+{
+    let mut view = AccountView {
+        balance: None,
+        credit: U256([0, 0, 0, 0]),
+        nonce: None,
+        code: None,
+        written: false,
+        estimates: 0,
+        blocker: 0,
+    };
+    if let Some(entry) = balance {
+        view.balance = Some(entry.value);
+        view.written = true;
+        if entry.estimate {
+            view.estimates |= FIELD_BALANCE;
+            view.blocker = entry.tx;
+        }
+    }
+    if credited.any {
+        view.credit = credited.sum;
+        view.written = true;
+    }
+    if let Some(blocker) = credited.estimate {
+        view.estimates |= FIELD_BALANCE;
+        view.blocker = blocker;
+    }
+    if let Some(entry) = nonce {
+        view.nonce = Some(entry.value.low_u64());
+        view.written = true;
+        if entry.estimate {
+            view.estimates |= FIELD_NONCE;
+            view.blocker = entry.tx;
+        }
+    }
+    if let Some(entry) = code {
+        view.code = Some(entry.value.to_be_bytes());
+        view.written = true;
+        if entry.estimate {
+            view.estimates |= FIELD_CODE;
+            view.blocker = entry.tx;
+        }
+    }
+    view
+}
+
+#[total]
+#[inline(always)]
+pub fn compose(base: Option<AccountInfo>, view: &AccountView) -> Option<AccountInfo>
+    ensures untouched { view.now.written ≡ false → result ≡ base }
+    ensures balance {
+        view.now.written ≡ true → specs.value (specs.shown result).balance
+          ≡ specs.plus (specs.or_value (specs.value (specs.shown base).balance) view.now.balance) (specs.value view.now.credit)
+    }
+    ensures nonce { view.now.written ≡ true → (specs.shown result).nonce ≡ specs.or_else (specs.shown base).nonce view.now.nonce }
+    ensures code { view.now.written ≡ true → (specs.shown result).code_hash ≡ specs.or_else (specs.shown base).code_hash view.now.code }
+    ensures alive { view.now.written ≡ true → (info : _) → result ≡ Some info → specs.blank info ≡ false }
+{
+    if !view.written {
+        return base;
+    }
+    let mut info = match base {
+        Some(info) => info,
+        None => AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY },
+    };
+    if let Some(balance) = view.balance {
+        info.balance = balance;
+    }
+    info.balance = info.balance.add(view.credit);
+    if let Some(nonce) = view.nonce {
+        info.nonce = nonce;
+    }
+    if let Some(code) = view.code {
+        info.code_hash = code;
+    }
+    if executor::blank(&info) { None } else { Some(info) }
+}

@@ -2,6 +2,7 @@ use u256::U256;
 
 use crate::cast::Cast;
 use crate::climbers::Steps;
+use crate::timeline::Credited;
 use crate::timeline::Resolved;
 use crate::timeline::Timeline;
 pub use crate::timeline::Entry;
@@ -58,6 +59,10 @@ impl Versions {
     #[inline(always)]
     pub fn resolve(&self, tx: u32, floor: u32) -> Resolved {
         self.entries.resolve(tx, floor)
+    }
+
+    pub fn credited(&self, from: u32, to: u32) -> Credited {
+        self.entries.credited(from, to)
     }
 
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool {

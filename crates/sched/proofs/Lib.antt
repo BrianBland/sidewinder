@@ -4,6 +4,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.sched.crate.needs use
+    timeline-impl-Timeline-credited-loop-position-init-goal, timeline-impl-Timeline-credited-loop-position-preserved-goal,
+    timeline-impl-Timeline-credited-returns-clause-sum-goal,
     timeline-impl-Timeline-below-returns-goal, timeline-impl-Timeline-insert-returns-clause-ordered-goal,
     timeline-impl-Timeline-insert-returns-clause-placed-goal,
     timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered-goal,
@@ -16,14 +18,15 @@ from Rattle.sched.crate.needs use
     timeline-impl-Timeline-resolve-returns-goal, timeline-impl-Timeline-resolve-returns-then-not-delta-goal,
     timeline-impl-Timeline-sweep-returns-clause-swept-goal,
     timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered-goal,
-    timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal, view-view_of-returns-clause-balance-goal
 from Prim.Native.Nat use suc
 from Rattle.sched.specs use before, plus, settle, since, swept
 from Rattle.sched.specs.Lemmas.Timeline use
     before_take, high_side, in_order, latest_take, low_side, placed_from, placed_insert, placed_set, plus_first,
     plus_none, plus_shift, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
+from Rattle.sched.specs.Lemmas.View use balance_split, paid_step, since_early
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use [], inl, inr, refl, take, true, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use [], inl, inr, refl, take, true, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use elements, lengths
 from std.List use append-nil, append_assoc
 from std.Path use sym, ◌∙◌
@@ -191,3 +194,52 @@ timeline-impl-Timeline-sweep-returns-clause-swept known sorted =
               ]
         ]) in
     grind (kept)
+
+pub view-view_of-returns-clause-balance {𝓁} : view-view_of-returns-clause-balance-goal {𝓁}
+view-view_of-returns-clause-balance known t set paid set_sorted paid_sorted held sum none base =
+    let split = balance_split base set paid t set_sorted paid_sorted in
+    grind (split, held, sum, none)
+
+pub timeline-impl-Timeline-credited-loop-position-init {𝓁} : timeline-impl-Timeline-credited-loop-position-init-goal {𝓁}
+timeline-impl-Timeline-credited-loop-position-init known =
+    (grind, grind, λ less. absurd (omega only less),
+     λ sorted. grind (since_early known.args.from known.args.self.now.entries known.lower_bound-position.result
+         (known.lower_bound-position.ensures.early sorted)),
+     grind)
+
+pub timeline-impl-Timeline-credited-loop-position-preserved {𝓁} :
+    timeline-impl-Timeline-credited-loop-position-preserved-goal {𝓁}
+timeline-impl-Timeline-credited-loop-position-preserved known =
+    let inv = known.loop-position.invariant in
+    (grind, grind, grind,
+     λ sorted.
+       let e = known.element-value.value in
+       let late = known.lower_bound-position.ensures.late sorted known.loop-position.position e inv.0 (grind) in
+       let step = paid_step known.args.from known.args.self.now.entries known.loop-position.position e (grind) late in
+       let held = inv.3 sorted in
+       grind (step, held),
+     grind)
+
+pub timeline-impl-Timeline-credited-returns-clause-sum {𝓁} : timeline-impl-Timeline-credited-returns-clause-sum-goal {𝓁}
+timeline-impl-Timeline-credited-returns-clause-sum known sorted =
+    let inv = known.loop-position.invariant in
+    let es = known.args.self.now.entries in
+    let first = known.lower_bound-position.result in
+    let last = known.lower_bound-end.result in
+    let held = inv.3 sorted in
+    let splits = known.lower_bound-end.ensures.splits sorted in
+    let early = known.lower_bound-position.ensures.early sorted in
+    let after : last ≤ known.loop-position.position = known.loop-position-test.is in
+    let begun : (first < known.loop-position.position) ⊎ (known.loop-position.position ≡ first) = omega only inv.0 in
+    let cases : (known.loop-position.position ≡ last) ⊎ ((known.loop-position.position ≡ first) × (last < first)) =
+        elim begun [
+            inl more ↦ inl (omega only (inv.2 more, after))
+          | inr still ↦ omega only (still, after)
+          ] in
+    elim cases [
+        inl same ↦ grind only (same, held, splits)
+      | inr past ↦
+          let none = since_early known.args.from es first early in
+          let gone = since_early known.args.from es last (λ i e less at. early i e (omega only (less, past.1)) at) in
+          grind (past.0, held, splits, none, gone)
+      ]
