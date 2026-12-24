@@ -6309,17 +6309,20 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
         store.share_strides(hands, 8);
         let mut slots: BTreeMap<u64, U256> = BTreeMap::new();
         let mut homes = [0u64; 4];
-        for round in 0..96u64 {
+        let mut left = [0u64; 4];
+        for round in 0..98u64 {
             changes.clear();
             changes.set_account(&owner, &random_account(&mut rng, true));
-            let phase = round % 8;
+            let phase = round % 14;
             let (keep, more) = match phase {
-                0..4 => (usize::MAX, 200 + rng.below(1500)),
+                0..4 | 8 | 9 | 11 | 12 => (usize::MAX, 200 + rng.below(1500)),
                 4 => (2, 0),
-                5 => (0, 0),
+                5 | 13 => (0, 0),
                 6 => (0, 3),
-                _ => (usize::MAX, 12),
+                7 => (usize::MAX, 12),
+                _ => (9, 0),
             };
+            let sown_before = store.sieve_stats().filters > 0;
             let leaving: Vec<u64> = slots.keys().skip(keep).copied().collect();
             for slot in leaving {
                 changes.set_slot(&owner, &sieve_slot(slot), U256::ZERO);
@@ -6333,6 +6336,9 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
             store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
             let home = store.storage_home(&key).unwrap();
             homes[home as usize] += 1;
+            if sown_before && phase >= 4 {
+                left[home as usize] += 1;
+            }
             let sown = store.sieve_stats();
             assert!(home == LOCATOR_EXTENT || sown.filters == 0, "a filter is left for home {} in round {}: {:?}", home, round, sown);
             store.checkpoint().unwrap();
@@ -6354,10 +6360,127 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
         }
         let stats = store.sieve_stats();
         assert!(homes.iter().all(|seen| *seen >= 12), "{:?}", homes);
+        assert!(left[LOCATOR_NONE as usize] >= 2 && left[LOCATOR_INLINE as usize] >= 2 && left[LOCATOR_SMALL as usize] >= 2, "{:?}", left);
         assert!(stats.built >= 12 && stats.dropped >= 12 && stats.answered > 100, "{:?}", stats);
         drop(store);
         remove_files(&path);
     }
+}
+
+fn sized_word(len: usize, salt: u8) -> U256 {
+    let mut bytes = [0u8; 32];
+    for at in 32 - len..32 {
+        bytes[at] = 0x80 | salt.wrapping_add(at as u8);
+    }
+    U256::from_be_bytes(&bytes)
+}
+
+fn sized_slot(index: usize, low: bool) -> [u8; 32] {
+    let mut slot = [0u8; 32];
+    let number = if low { index as u64 } else { 0x7700_0000 + index as u64 };
+    slot[24..32].copy_from_slice(&number.to_be_bytes());
+    slot
+}
+
+fn put_sized(store: &mut Store, number: &mut u64, owner: &[u8; 20], low: bool, lens: &[usize]) -> usize {
+    let mut changes = ChangeSet::new();
+    let mut coded = 0usize;
+    for (index, len) in lens.iter().enumerate() {
+        let slot = sized_slot(index, low);
+        changes.set_slot(owner, &slot, if *len == 0 { U256::ZERO } else { sized_word(*len, index as u8) });
+        if *len > 0 {
+            coded += ::record::coded::coded_len(&keccak::keccak256_32(&slot), *len);
+        }
+    }
+    *number += 1;
+    store.commit(&block_info(*number), &mut changes).unwrap();
+    for (index, len) in lens.iter().enumerate() {
+        let word = if *len == 0 { U256::ZERO } else { sized_word(*len, index as u8) };
+        assert_eq!(store.storage(owner, &sized_slot(index, low)).unwrap(), word, "slot {} of {:?}", index, lens);
+    }
+    coded
+}
+
+fn widen(lens: &mut [usize], from: usize, to: usize) {
+    let mut coded = from;
+    let mut at = 0usize;
+    while coded < to {
+        assert!(at < lens.len() * 31);
+        if lens[at % lens.len()] < 32 {
+            lens[at % lens.len()] += 1;
+            coded += 1;
+        }
+        at += 1;
+    }
+}
+
+#[test]
+fn a_storage_changes_its_home_exactly_at_the_documented_sizes() {
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.account_bits = 0;
+    let mut store = Store::create(&path, config).unwrap();
+    let (first, second) = ([0x46u8; 20], [0x47u8; 20]);
+    let mut changes = ChangeSet::new();
+    let mut rng = Rng(0x51de);
+    changes.set_account(&first, &random_account(&mut rng, true));
+    changes.set_account(&second, &random_account(&mut rng, true));
+    store.commit(&block_info(1), &mut changes).unwrap();
+    let mut number = 1u64;
+    let key = keccak::keccak256_20(&first);
+
+    let mut lens = vec![1usize; 6];
+    let coded = put_sized(&mut store, &mut number, &first, false, &lens);
+    assert_eq!(coded, 6 * 35);
+    widen(&mut lens, coded, 224);
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 224);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_INLINE);
+    lens[5] += 1;
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 225);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_SMALL);
+    lens[5] -= 1;
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 224);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_INLINE);
+
+    lens.resize(40, 1);
+    let coded = 224 + 34 * 35;
+    widen(&mut lens, coded, 1536);
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 1536);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_SMALL);
+    lens[39] += 1;
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 1537);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_EXTENT);
+    lens[39] -= 1;
+    assert_eq!(put_sized(&mut store, &mut number, &first, false, &lens), 1536);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_EXTENT);
+    for len in lens.iter_mut().skip(4) {
+        *len = 0;
+    }
+    assert!(put_sized(&mut store, &mut number, &first, false, &lens) <= 224);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_INLINE);
+
+    let key = keccak::keccak256_20(&second);
+    let mut lens = vec![1usize; 64];
+    let coded = put_sized(&mut store, &mut number, &second, true, &lens);
+    assert!(coded + 35 <= 1536, "{} bytes for the first 64 slots", coded);
+    if coded <= 224 {
+        widen(&mut lens, coded, 300);
+        assert_eq!(put_sized(&mut store, &mut number, &second, true, &lens), 300);
+    }
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_SMALL);
+    lens.push(1);
+    assert!(put_sized(&mut store, &mut number, &second, true, &lens) <= 1536);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_EXTENT);
+
+    drop(store);
+    let mut store = Store::open(&path, config).unwrap();
+    assert_eq!(store.storage_home(&keccak::keccak256_20(&first)).unwrap(), LOCATOR_INLINE);
+    assert_eq!(store.storage_home(&key).unwrap(), LOCATOR_EXTENT);
+    for (index, len) in lens.iter().enumerate() {
+        assert_eq!(store.storage(&second, &sized_slot(index, true)).unwrap(), sized_word(*len, index as u8));
+    }
+    drop(store);
+    remove_files(&path);
 }
 
 #[test]
