@@ -43,6 +43,10 @@ impl Locator {
     pub fn none() -> Locator {
         Locator { kind: LOCATOR_NONE, bits: 0, base: 0, count: 0 }
     }
+
+    pub fn moved(&self, from: &Locator) -> bool {
+        self.kind != from.kind || (self.kind == LOCATOR_EXTENT && (self.base != from.base || self.bits != from.bits))
+    }
 }
 
 pub fn get_u32(bytes: &[u8], at: usize) -> u32 {

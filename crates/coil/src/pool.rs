@@ -106,6 +106,25 @@ impl Index {
             at = (at + 1) & self.mask;
         }
     }
+
+    pub(crate) fn settled(&self, page: u64) -> Option<usize> {
+        let mut at = self.home(page);
+        loop {
+            let frame = self.table[at].load(Ordering::Relaxed);
+            if frame == NO_FRAME {
+                return None;
+            }
+            let frame = frame as usize;
+            if self.page_of[frame].load(Ordering::Relaxed) == page {
+                return if self.state[frame].load(Ordering::Relaxed) & (VALID | FROZEN) == VALID { Some(frame) } else { None };
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    pub(crate) unsafe fn own(&self, frame: usize) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.arena.as_ptr().add(frame * PAGE_SIZE), PAGE_SIZE) }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -559,6 +578,11 @@ impl Pool {
     }
 
     pub fn view(&self) -> &Index {
+        &self.index
+    }
+
+    pub(crate) fn sole(&self) -> &Index {
+        assert!(!self.lent, "a lent page does not change");
         &self.index
     }
 

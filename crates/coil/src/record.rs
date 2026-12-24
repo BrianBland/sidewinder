@@ -64,6 +64,10 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     pub fn done(&self) -> bool {
         self.at == self.bytes.len()
     }
@@ -167,9 +171,12 @@ pub fn section_count(record: &[u8]) -> u32 {
     get_u32(record, AT_SECTIONS)
 }
 
+pub fn whole(record: &[u8]) -> &[u8] {
+    &record[0..RECORD_HEADER + get_u32(record, AT_BODY_LEN) as usize]
+}
+
 pub fn body(record: &[u8]) -> Reader<'_> {
-    let body_len = get_u32(record, AT_BODY_LEN) as usize;
-    Reader::new(&record[0..RECORD_HEADER + body_len], RECORD_HEADER + BODY_FIXED)
+    Reader::new(whole(record), RECORD_HEADER + BODY_FIXED)
 }
 
 pub fn invert(record: &[u8], out: &mut Vec<u8>) -> Option<()> {

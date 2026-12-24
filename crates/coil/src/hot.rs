@@ -7,6 +7,7 @@ use u256::U256;
 use crate::approach::{GROUP, touch};
 use crate::changes::SlotChange;
 use crate::codec::{AccountValue, Locator, get_u64, key32, put_u64, wide_sum};
+use crate::hands::share;
 use crate::io::{Error, io, path, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR};
 
@@ -51,6 +52,19 @@ pub struct HotCache {
 
 pub fn zero_bytes(word: u64) -> u64 {
     !(((word & !HIGH) + !HIGH) | word) & HIGH
+}
+
+fn account_hash(keyed: &Keyed, address: &[u8; 20]) -> u64 {
+    let mut hasher = keyed.build_hasher();
+    hasher.write(address.as_slice());
+    hasher.finish()
+}
+
+fn slot_hash(keyed: &Keyed, address: &[u8; 20], slot: &[u8; 32]) -> u64 {
+    let mut hasher = keyed.build_hasher();
+    hasher.write(address.as_slice());
+    hasher.write(slot.as_slice());
+    hasher.finish()
 }
 
 fn tag_of(hash: u64) -> u8 {
@@ -176,20 +190,59 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
     }
 
     fn put(&mut self, hash: u64, key: &K, value: V) {
-        if let Some((set, way)) = self.find(hash, key) {
-            self.heads[set].refer(way);
-            self.entries[set * WAYS + way].1 = value;
+        self.parts(1)[0].put(hash, key, value);
+    }
+
+    fn parts(&mut self, count: usize) -> Vec<Part<'_, K, V>> {
+        let sets = self.heads.len();
+        let (mut heads, mut entries) = (self.heads.as_mut_slice(), self.entries.as_mut_slice());
+        let mut parts = Vec::with_capacity(count);
+        let mut first = 0usize;
+        for part in 1..=count {
+            let own = sets * part / count - first;
+            let (mine, others) = std::mem::take(&mut heads).split_at_mut(own);
+            let (held, rest) = std::mem::take(&mut entries).split_at_mut(own * WAYS);
+            parts.push(Part { sets, first, heads: mine, entries: held, generation: self.generation });
+            (heads, entries) = (others, rest);
+            first += own;
+        }
+        parts
+    }
+}
+
+struct Part<'a, K: Copy + Eq, V: Copy> {
+    sets: usize,
+    first: usize,
+    heads: &'a mut [Head],
+    entries: &'a mut [(K, V)],
+    generation: u32,
+}
+
+impl<'a, K: Copy + Eq, V: Copy> Part<'a, K, V> {
+    fn put(&mut self, hash: u64, key: &K, value: V) {
+        let set = (((hash as u128 * self.sets as u128) >> 64) as usize).wrapping_sub(self.first);
+        if set >= self.heads.len() {
             return;
         }
-        let set = self.set_of(hash);
         let head = &mut self.heads[set];
+        let entries = &mut self.entries[set * WAYS..(set + 1) * WAYS];
         if head.generation != self.generation {
             *head = Head::new(self.generation);
+        }
+        let mut same = zero_bytes(head.tags ^ (tag_of(hash) as u64).wrapping_mul(LOW));
+        while same != 0 {
+            let way = (same.trailing_zeros() / 8) as usize;
+            if entries[way].0 == *key {
+                head.refer(way);
+                entries[way].1 = value;
+                return;
+            }
+            same &= same - 1;
         }
         let way = head.victim();
         head.tag(way, tag_of(hash));
         *head.referenced.get_mut() &= !(1 << way);
-        self.entries[set * WAYS + way] = (*key, value);
+        entries[way] = (*key, value);
     }
 }
 
@@ -349,16 +402,11 @@ impl HotCache {
     }
 
     fn account_hash(&self, address: &[u8; 20]) -> u64 {
-        let mut hasher = self.keyed.build_hasher();
-        hasher.write(address.as_slice());
-        hasher.finish()
+        account_hash(&self.keyed, address)
     }
 
     fn slot_hash(&self, address: &[u8; 20], slot: &[u8; 32]) -> u64 {
-        let mut hasher = self.keyed.build_hasher();
-        hasher.write(address.as_slice());
-        hasher.write(slot.as_slice());
-        hasher.finish()
+        slot_hash(&self.keyed, address, slot)
     }
 
     pub fn account(&self, address: &[u8; 20]) -> Option<HotAccount> {
@@ -392,5 +440,18 @@ impl HotCache {
     pub fn put_slot(&mut self, address: &[u8; 20], slot: &[u8; 32], value: U256) {
         let hash = self.slot_hash(address, slot);
         self.slots.put(hash, &(*address, *slot), value);
+    }
+
+    pub fn put_changes(&mut self, hands: usize, accounts: &[([u8; 20], HotAccount)], slots: &[SlotChange]) {
+        let keyed = &self.keyed;
+        let parts: Vec<_> = self.accounts.parts(hands).into_iter().zip(self.slots.parts(hands)).collect();
+        share(hands, parts, |(mut held, mut values)| {
+            for (address, account) in accounts {
+                held.put(account_hash(keyed, address), address, *account);
+            }
+            for change in slots {
+                values.put(slot_hash(keyed, &change.address, &change.slot), &(change.address, change.slot), change.value);
+            }
+        });
     }
 }

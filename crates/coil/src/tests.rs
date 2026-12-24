@@ -168,9 +168,13 @@ fn random_account(rng: &mut Rng, rich: bool) -> AccountValue {
 }
 
 fn build_block(rng: &mut Rng, model: &mut Model, universe: &Universe, changes: &mut ChangeSet, zero_percent: u64) {
+    let operations = 3 + rng.below(14);
+    build_changes(rng, model, universe, changes, zero_percent, operations);
+}
+
+fn build_changes(rng: &mut Rng, model: &mut Model, universe: &Universe, changes: &mut ChangeSet, zero_percent: u64, operations: u64) {
     changes.clear();
     let mut touched: BTreeSet<usize> = BTreeSet::new();
-    let operations = 3 + rng.below(14);
     let mut operation = 0;
     while operation < operations {
         operation += 1;
@@ -4885,6 +4889,130 @@ fn a_stride_unwinds_to_its_parent_after_wal_replay() {
     assert_eq!(store.storage(&address, &ZERO).unwrap(), U256::ONE);
     drop(store);
     remove_files(&path);
+}
+
+fn stride_after(store: &Store, blocks: u64) -> BlockInfo {
+    let head = store.head();
+    BlockInfo { parent_hash: head.hash, ..block_info(head.number + blocks) }
+}
+
+#[test]
+fn a_stride_of_four_threads_refreshes_the_cached_accounts_and_slots() {
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.hot_account_sets = 64;
+    config.hot_slot_sets = 4096;
+    let mut store = Store::create(&path, config).unwrap();
+    store.share_strides(4, 7);
+    let mut rng = Rng(0xca11);
+    let mut accounts: BTreeMap<[u8; 20], AccountValue> = BTreeMap::new();
+    let mut slots: BTreeMap<([u8; 20], [u8; 32]), U256> = BTreeMap::new();
+    let mut changes = ChangeSet::new();
+    for _ in 0..30 {
+        changes.clear();
+        let holders: BTreeSet<u64> = (0..40).map(|_| rng.below(90)).collect();
+        for holder in holders {
+            let address = [holder as u8 + 1; 20];
+            if !accounts.contains_key(&address) || rng.below(3) == 0 {
+                let value = random_account(&mut rng, true);
+                changes.set_account(&address, &value);
+                accounts.insert(address, value);
+            }
+            for _ in 0..rng.below(20) {
+                let slot = [rng.below(40) as u8; 32];
+                let value = if rng.below(4) == 0 { U256::ZERO } else { rng.word() };
+                changes.set_slot(&address, &slot, value);
+                slots.insert((address, slot), value);
+            }
+        }
+        let end = stride_after(&store, 5);
+        store.commit_stride(&end, &mut changes).unwrap();
+        let before = store.stats();
+        for (address, value) in accounts.iter() {
+            assert_eq!(store.account(address).unwrap(), Some(*value));
+        }
+        for ((address, slot), value) in slots.iter() {
+            assert_eq!(store.storage(address, slot).unwrap(), *value);
+        }
+        let after = store.stats();
+        assert!((after.hot_slot_hits - before.hot_slot_hits) * 10 > slots.len() as u64 * 9);
+        assert!((after.hot_account_hits - before.hot_account_hits) * 10 > accounts.len() as u64 * 9);
+        let again = stride_after(&store, 2);
+        store.commit_stride(&again, &mut changes).unwrap();
+        assert_eq!(crate::record::section_count(store.last_record()), 0);
+    }
+    drop(store);
+    remove_files(&path);
+}
+
+fn strides_by_four(seed: u64) {
+    let mut rng = Rng(0x57a1 + seed);
+    let (alone, by_four) = (fresh_prefix(), fresh_prefix());
+    let mut config = small_config();
+    config.pool_pages = 224;
+    config.account_bits = 4;
+    config.small_bits = 3;
+    config.sieve_bytes = 1 << 18;
+    config.sieve_heat = 1;
+    let mut stores = [Store::create(&alone, config).unwrap(), Store::create(&by_four, config).unwrap()];
+    stores[0].record_relaid(true);
+    stores[1].record_relaid(true);
+    let universe = universe(seed ^ 0x1d, 500);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut earlier = Vec::new();
+    for round in 0..40u64 {
+        stores[1].share_strides(4, 1 + rng.below(60) as usize);
+        let before = model.clone();
+        let (zeros, operations) = (10 + rng.below(50), 1 + rng.below(400));
+        build_changes(&mut rng, &mut model, &universe, &mut changes, zeros, operations);
+        let end = stride_after(&stores[0], 2 + rng.below(30));
+        for store in stores.iter_mut() {
+            store.commit_stride(&end, &mut changes).unwrap();
+        }
+        assert!(stores[0].last_record() == stores[1].last_record(), "seed {} round {}", seed, round);
+        assert_eq!(stores[0].weights(), stores[1].weights());
+        let [one, four] = [0, 1].map(|at: usize| {
+            let (mut keys, segments) = stores[at].take_relaid();
+            keys.sort_unstable();
+            (keys, segments)
+        });
+        assert_eq!(one, four);
+        check(&mut stores[1], &model, &universe, &mut rng);
+        earlier.push(before);
+        match rng.below(6) {
+            0 => {
+                for store in stores.iter_mut() {
+                    store.unwind().unwrap();
+                }
+                model = earlier.pop().unwrap();
+                check(&mut stores[1], &model, &universe, &mut rng);
+            }
+            1 => stores[1].checkpoint().unwrap(),
+            2 => {
+                let [first, second] = stores;
+                drop(second);
+                stores = [first, Store::open(&by_four, config).unwrap()];
+                stores[1].take_relaid();
+                stores[1].record_relaid(true);
+                check(&mut stores[1], &model, &universe, &mut rng);
+            }
+            _ => {}
+        }
+    }
+    drop(stores);
+    remove_files(&alone);
+    remove_files(&by_four);
+}
+
+#[test]
+fn strides_written_by_four_threads_leave_the_record_and_state_of_one() {
+    std::thread::scope(|scope| {
+        for seed in 0..8 {
+            scope.spawn(move || strides_by_four(seed));
+        }
+    });
 }
 
 #[test]

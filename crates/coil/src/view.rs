@@ -20,7 +20,7 @@ pub struct StoreRead<'a> {
     small: Segment,
 }
 
-fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
+pub(crate) fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
     let count = page::count(bytes);
     page::next(bytes) != 0 && (count == 0 || compare(suffix, page::key_at(bytes, count - 1)) > 0)
 }
@@ -88,6 +88,11 @@ impl<'a> StoreRead<'a> {
             },
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn small(&self, account_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
+        let small = self.small;
+        self.find(&small, account_key)
     }
 
     pub fn slot(&self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {

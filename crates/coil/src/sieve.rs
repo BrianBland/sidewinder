@@ -297,6 +297,12 @@ impl Sieve {
         self.filters = filters;
     }
 
+    pub fn follows(&self, account: &[u8; 32]) -> bool {
+        self.filters.contains_key(account)
+            || self.pending.as_ref().is_some_and(|(target, _)| target == account)
+            || self.building.as_ref().is_some_and(|build| build.account == *account)
+    }
+
     pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32], fresh: bool) {
         if let Some(filter) = self.filters.get_mut(account) {
             if fresh && filter.crowded_by(slot) && !self.outgrown.contains(account) {

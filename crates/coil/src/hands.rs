@@ -1,0 +1,571 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::changes::{AccountChange, SlotChange};
+use crate::codec::{ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, decode_account, encode_account, encode_word, key32, push_u32, put_u32};
+use crate::hot::HotCache;
+use crate::io::{CORRUPT_RECORD, CORRUPT_SEGMENT, Error};
+use crate::page;
+use crate::pool::Index;
+use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, Reader};
+use crate::segment::Segment;
+use crate::sieve::{ACCOUNTS, Sieve};
+use crate::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS, SlotIter, ZERO_KEY, merge_blob, misshapen};
+use crate::view::{Miss, StoreRead};
+
+pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn(I) -> T + Sync) -> Vec<T> {
+    if hands < 2 || items.len() < 2 {
+        return items.into_iter().map(work).collect();
+    }
+    let count = items.len();
+    let items: Vec<Mutex<Option<I>>> = items.into_iter().map(|item| Mutex::new(Some(item))).collect();
+    let next = AtomicUsize::new(0);
+    let take = || {
+        let mut done: Vec<(usize, T)> = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            if at >= count {
+                return done;
+            }
+            if let Some(item) = items[at].lock().ok().and_then(|mut item| item.take()) {
+                done.push((at, work(item)));
+            }
+        }
+    };
+    let mut done = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..hands.min(count)).filter_map(|_| std::thread::Builder::new().name("hand".to_string()).spawn_scoped(scope, &take).ok()).collect();
+        let mut done = take();
+        for helper in helpers {
+            done.extend(helper.join().expect("a thread of the commit panicked"));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Cut {
+    pub account: usize,
+    pub slot: usize,
+}
+
+pub(crate) fn goes_on(slots: &[SlotChange], at: usize) -> bool {
+    at > 0 && at < slots.len() && slots[at - 1].account_key == slots[at].account_key
+}
+
+pub(crate) fn cut_at(accounts: &[AccountChange], slots: &[SlotChange], weight: usize) -> Cut {
+    let (mut low, mut high) = (0usize, slots.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        let before = accounts.partition_point(|change| change.key < slots[middle].account_key);
+        if middle + before < weight {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let least = if low == 0 { 0 } else { accounts.partition_point(|change| change.key <= slots[low - 1].account_key) };
+    let most = if low == slots.len() {
+        accounts.len()
+    } else if goes_on(slots, low) {
+        least
+    } else {
+        accounts.partition_point(|change| change.key < slots[low].account_key)
+    };
+    Cut { account: weight.saturating_sub(low).clamp(least, most), slot: low }
+}
+
+pub(crate) enum Halt {
+    Need(u64),
+    Span([u8; 32]),
+    Failed(Error),
+}
+
+impl From<Miss> for Halt {
+    fn from(miss: Miss) -> Halt {
+        match miss {
+            Miss::Need(page) => Halt::Need(page),
+            Miss::Corrupt => Halt::Failed(Error::Corrupt(CORRUPT_SEGMENT)),
+        }
+    }
+}
+
+struct Open {
+    key: [u8; 32],
+    locator: Locator,
+    exists_after: bool,
+    deleting: bool,
+    scanned: bool,
+    asked: bool,
+    lead: bool,
+    flags: u8,
+    start: usize,
+    count_at: usize,
+    count: u32,
+}
+
+pub(crate) struct Piece {
+    bytes: Vec<u8>,
+    at: Cut,
+    end: Cut,
+    open: Option<Open>,
+    lead: Option<(usize, u32)>,
+    passes: bool,
+    starts: Vec<usize>,
+    expanded: bool,
+    finished: bool,
+}
+
+impl Piece {
+    pub fn new(bytes: Vec<u8>, at: Cut, end: Cut) -> Piece {
+        Piece { bytes, at, end, open: None, lead: None, passes: false, starts: Vec::new(), expanded: false, finished: false }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+}
+
+fn close(open: Open, out: &mut Vec<u8>, starts: &mut Vec<usize>) {
+    if open.flags == 0 && open.count == 0 {
+        out.truncate(open.start);
+    } else {
+        put_u32(out.as_mut_slice(), open.count_at, open.count);
+        starts.push(open.start);
+    }
+}
+
+pub(crate) fn join(pieces: Vec<Piece>, out: &mut Vec<u8>) -> (Vec<usize>, bool) {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut open: Option<Open> = None;
+    let mut expanded = false;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        expanded |= piece.expanded;
+        if index == 0 {
+            *out = piece.bytes;
+            starts = piece.starts;
+            open = piece.open;
+            continue;
+        }
+        let mut from = 0usize;
+        if let Some((bytes, count)) = piece.lead {
+            out.extend_from_slice(&piece.bytes[..bytes]);
+            from = bytes;
+            if let Some(open) = open.as_mut() {
+                open.count += count;
+            }
+            if piece.passes {
+                continue;
+            }
+        }
+        if let Some(open) = open.take() {
+            close(open, out, &mut starts);
+        }
+        let to = out.len();
+        out.extend_from_slice(&piece.bytes[from..]);
+        starts.extend(piece.starts.iter().map(|start| start - from + to));
+        open = piece.open.map(|open| Open { start: open.start - from + to, count_at: open.count_at - from + to, ..open });
+    }
+    if let Some(open) = open {
+        close(open, out, &mut starts);
+    }
+    (starts, expanded)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Scribe<'a> {
+    pub read: StoreRead<'a>,
+    pub hot: &'a HotCache,
+    pub accounts: &'a [AccountChange],
+    pub slots: &'a [SlotChange],
+}
+
+impl<'a> Scribe<'a> {
+    fn begin(&self, piece: &mut Piece) -> Result<Open, Halt> {
+        let Cut { account, slot } = piece.at;
+        let (accounts, slots) = (self.accounts, self.slots);
+        let lead = piece.bytes.is_empty() && piece.lead.is_none() && goes_on(slots, slot);
+        let from_account = !lead && account < accounts.len() && (slot >= slots.len() || accounts[account].key <= slots[slot].account_key);
+        let key = if from_account { accounts[account].key } else { slots[slot].account_key };
+        let change = if from_account {
+            Some(&accounts[account])
+        } else if lead && account > 0 && accounts[account - 1].key == key {
+            Some(&accounts[account - 1])
+        } else {
+            None
+        };
+        let current = self.read.account(&key)?;
+        let wanted = change.map(|change| change.value);
+        let locator = current.map_or(Locator::none(), |(_, locator)| locator);
+        let exists_after = wanted.map_or(current.is_some(), |wanted| wanted.is_some());
+        let mut open = Open {
+            key,
+            locator,
+            exists_after,
+            deleting: wanted.is_some_and(|wanted| wanted.is_none()),
+            scanned: lead,
+            asked: false,
+            lead,
+            flags: 0,
+            start: piece.bytes.len(),
+            count_at: 0,
+            count: 0,
+        };
+        piece.at.account += from_account as usize;
+        if lead {
+            return Ok(open);
+        }
+        if let Some(wanted) = wanted {
+            if current.map(|(value, _)| value) != wanted {
+                open.flags = FLAG_ACCOUNT | if current.is_some() { FLAG_OLD } else { 0 } | if wanted.is_some() { FLAG_NEW } else { 0 };
+            }
+        }
+        let out = &mut piece.bytes;
+        out.extend_from_slice(key.as_slice());
+        out.push(open.flags);
+        if open.flags != 0 {
+            let mut encoded = [0u8; ACCOUNT_MAX];
+            for value in [current.map(|(value, _)| value), wanted.flatten()].into_iter().flatten() {
+                let len = encode_account(&value, &Locator::none(), &mut encoded);
+                record::push_short(out, &encoded[0..len]);
+            }
+        }
+        open.count_at = out.len();
+        push_u32(out, 0);
+        Ok(open)
+    }
+
+    fn wipe(&self, piece: &mut Piece, open: &mut Open) -> Result<(), Halt> {
+        let start = piece.bytes.len();
+        let (out, count) = (&mut piece.bytes, &mut open.count);
+        let mut word = [0u8; 32];
+        let scanned = self.read.scan_storage(&open.key, &ZERO_KEY, None, |slot_key, value| {
+            out.extend_from_slice(slot_key.as_slice());
+            let len = encode_word(value, &mut word);
+            record::push_short(out, &word[0..len]);
+            out.push(0);
+            *count += 1;
+            true
+        });
+        match scanned {
+            Ok(()) => {
+                open.scanned = true;
+                piece.expanded = true;
+                Ok(())
+            }
+            Err(miss) => {
+                out.truncate(start);
+                *count = 0;
+                let asked = std::mem::replace(&mut open.asked, true);
+                if asked { Err(miss.into()) } else { Err(Halt::Span(open.key)) }
+            }
+        }
+    }
+
+    fn slot(&self, piece: &mut Piece, open: &mut Open, change: &SlotChange) -> Result<(), Halt> {
+        if open.deleting {
+            return if change.value.is_zero() { Ok(()) } else { Err(Halt::Failed(Error::InvalidChange)) };
+        }
+        let cached = if change.plain { self.hot.slot(&change.address, &change.slot) } else { None };
+        let old = match cached {
+            Some(value) => value,
+            None => self.read.slot(&open.locator, &open.key, &change.slot_key)?,
+        };
+        if old == change.value {
+            return Ok(());
+        }
+        if !open.exists_after {
+            return Err(Halt::Failed(Error::OrphanStorage));
+        }
+        let mut word = [0u8; 32];
+        piece.bytes.extend_from_slice(change.slot_key.as_slice());
+        for value in [old, change.value] {
+            let len = encode_word(value, &mut word);
+            record::push_short(&mut piece.bytes, &word[0..len]);
+        }
+        open.count += 1;
+        Ok(())
+    }
+
+    fn section(&self, piece: &mut Piece, open: &mut Open) -> Result<(), Halt> {
+        if open.deleting && !open.scanned && open.locator.kind != LOCATOR_NONE {
+            self.wipe(piece, open)?;
+        }
+        while piece.at.slot < piece.end.slot && self.slots[piece.at.slot].account_key == open.key {
+            self.slot(piece, open, &self.slots[piece.at.slot])?;
+            piece.at.slot += 1;
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, piece: &mut Piece) -> Result<(), Halt> {
+        loop {
+            let mut open = match piece.open.take() {
+                Some(open) => open,
+                None if piece.at == piece.end => {
+                    piece.finished = true;
+                    return Ok(());
+                }
+                None => self.begin(piece)?,
+            };
+            if let Err(halt) = self.section(piece, &mut open) {
+                piece.open = Some(open);
+                return Err(halt);
+            }
+            let unended = piece.at.slot == piece.end.slot && piece.end.slot < self.slots.len() && self.slots[piece.end.slot].account_key == open.key;
+            if open.lead {
+                piece.lead = Some((piece.bytes.len(), open.count));
+                piece.passes = unended;
+            } else if unended {
+                piece.open = Some(open);
+            } else {
+                close(open, &mut piece.bytes, &mut piece.starts);
+            }
+            if unended {
+                piece.finished = true;
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(crate) struct Section<'a> {
+    pub key: [u8; 32],
+    pub flags: u8,
+    pub new: Option<&'a [u8]>,
+    pub slots: SlotIter<'a>,
+}
+
+impl<'a> Section<'a> {
+    pub fn read(reader: &mut Reader<'a>) -> Option<Section<'a>> {
+        let key = key32(reader.take(32)?);
+        let flags = reader.u8()?;
+        if flags & FLAG_OLD != 0 {
+            reader.short()?;
+        }
+        let new = if flags & FLAG_NEW != 0 { Some(reader.short()?) } else { None };
+        let left = reader.u32()?;
+        Some(Section { key, flags, new, slots: SlotIter { reader: *reader, left, failed: false } })
+    }
+
+    pub fn deletes(&self) -> bool {
+        self.flags & FLAG_ACCOUNT != 0 && self.new.is_none()
+    }
+}
+
+pub(crate) enum Progress {
+    Whole,
+    Slots { count: u64, rest: Vec<usize> },
+    Located(Locator),
+}
+
+pub(crate) struct Order {
+    pub start: usize,
+    pub progress: Progress,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sown {
+    pub account: [u8; 32],
+    pub key: [u8; 32],
+    pub fresh: bool,
+}
+
+pub(crate) struct Tally {
+    pub frames: Vec<u32>,
+    pub left: Vec<Order>,
+    pub sown: Vec<Sown>,
+    pub relaid: Vec<[u8; 32]>,
+    pub account_bytes: i64,
+    pub small_bytes: i64,
+    merged: Vec<u8>,
+}
+
+impl Tally {
+    pub fn new() -> Tally {
+        Tally { frames: Vec::new(), left: Vec::new(), sown: Vec::new(), relaid: Vec::new(), account_bytes: 0, small_bytes: 0, merged: Vec::new() }
+    }
+}
+
+pub(crate) enum Edited {
+    Put { fresh: bool, grown: i64 },
+    Removed,
+    Absent,
+    Left,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Editor<'a> {
+    pub index: &'a Index,
+    pub read: StoreRead<'a>,
+    pub sieve: &'a Sieve,
+    pub accounts: Segment,
+    pub small: Segment,
+    pub record: &'a [u8],
+    pub lsn: u64,
+}
+
+impl<'a> Editor<'a> {
+    fn edit(&self, frames: &mut Vec<u32>, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
+        let suffix = &key[segment.skip()..32];
+        let mut id = segment.page_of(key);
+        let mut first = true;
+        loop {
+            let frame = match self.index.settled(id) {
+                Some(frame) => frame,
+                None => return Ok(Edited::Left),
+            };
+            let bytes = unsafe { self.index.own(frame) };
+            if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
+                return Err(Error::Corrupt(CORRUPT_SEGMENT));
+            }
+            if crate::view::beyond(bytes, suffix) {
+                id = page::next(bytes);
+                first = false;
+                continue;
+            }
+            let (found, at) = page::search_near(bytes, suffix, segment.fraction(key));
+            let edited = match value {
+                None if !found => return Ok(Edited::Absent),
+                None if page::count(bytes) == 1 && (!first || page::next(bytes) != 0) => return Ok(Edited::Left),
+                None => {
+                    page::remove(bytes, at);
+                    Edited::Removed
+                }
+                Some(value) => {
+                    let removed = if found { page::entry_bytes(bytes, at) } else { 0 };
+                    let done = if found { page::replace(bytes, at, value) } else { page::insert(bytes, at, suffix, value) };
+                    if !done {
+                        return Ok(Edited::Left);
+                    }
+                    Edited::Put { fresh: !found, grown: (suffix.len() + 4 + value.len()) as i64 - removed as i64 }
+                }
+            };
+            page::set_lsn(bytes, self.lsn);
+            if frames.last() != Some(&(frame as u32)) {
+                frames.push(frame as u32);
+            }
+            return Ok(edited);
+        }
+    }
+
+    pub fn extent(&self, tally: &mut Tally, account: &[u8; 32], extent: &Segment, count: &mut u64, rest: &mut Vec<usize>, slots: &mut SlotIter<'a>) -> Result<(), Error> {
+        let sown = self.sieve.follows(account);
+        loop {
+            let at = slots.reader.at();
+            let (key, new) = match slots.next() {
+                Some(change) => change,
+                None => break,
+            };
+            let key = key32(key);
+            match self.edit(&mut tally.frames, extent, &key, if new.is_empty() { None } else { Some(new) })? {
+                Edited::Put { fresh, .. } => {
+                    *count += fresh as u64;
+                    if sown {
+                        tally.sown.push(Sown { account: *account, key, fresh });
+                    }
+                }
+                Edited::Removed => *count -= 1,
+                Edited::Absent => {}
+                Edited::Left => rest.push(at),
+            }
+        }
+        if slots.failed { Err(Error::Corrupt(CORRUPT_RECORD)) } else { Ok(()) }
+    }
+
+    fn slots(&self, tally: &mut Tally, account: &[u8; 32], old: Locator, slots: &mut SlotIter<'a>) -> Result<Progress, Error> {
+        if old.kind == LOCATOR_EXTENT {
+            let extent = Segment { base: old.base, bits: old.bits, kind: page::KIND_SLOT };
+            let (mut count, mut rest) = (old.count, Vec::new());
+            self.extent(tally, account, &extent, &mut count, &mut rest, slots)?;
+            return Ok(if rest.is_empty() && !misshapen(&extent, count) { Progress::Located(Locator { count, ..old }) } else { Progress::Slots { count, rest } });
+        }
+        let blob = if old.kind == LOCATOR_SMALL {
+            match self.read.small(account) {
+                Ok(Some(blob)) => blob,
+                Ok(None) | Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+                Err(Miss::Need(_)) => return Ok(Progress::Whole),
+            }
+        } else {
+            &[]
+        };
+        let mut merged = std::mem::take(&mut tally.merged);
+        let count = merge_blob(blob, slots, &mut merged);
+        if slots.failed {
+            return Err(Error::Corrupt(CORRUPT_RECORD));
+        }
+        let progress = match count {
+            None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            Some(0) if old.kind == LOCATOR_NONE => Progress::Located(old),
+            Some(count) if count > 0 && count <= SMALL_MAX_SLOTS && merged.len() <= SMALL_MAX_BYTES => match self.edit(&mut tally.frames, &self.small, account, Some(merged.as_slice()))? {
+                Edited::Put { grown, .. } => {
+                    tally.small_bytes += grown;
+                    Progress::Located(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 })
+                }
+                _ => Progress::Whole,
+            },
+            Some(_) => Progress::Whole,
+        };
+        tally.merged = merged;
+        Ok(progress)
+    }
+
+    pub fn section(&self, tally: &mut Tally, order: Order) -> Result<(), Error> {
+        let mut section = match Section::read(&mut Reader::new(self.record, order.start)) {
+            Some(section) => section,
+            None => return Err(Error::Corrupt(CORRUPT_RECORD)),
+        };
+        let current = match self.read.account(&section.key) {
+            Ok(current) => current,
+            Err(Miss::Need(_)) => {
+                tally.left.push(order);
+                return Ok(());
+            }
+            Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+        };
+        if section.deletes() || (current.is_none() && section.new.is_none()) {
+            tally.left.push(order);
+            return Ok(());
+        }
+        let (mut value, old) = current.unwrap_or((AccountValue::empty(), Locator::none()));
+        if let Some(new) = section.new {
+            value = match decode_account(new) {
+                Some((value, _)) => value,
+                None => return Err(Error::Corrupt(CORRUPT_RECORD)),
+            };
+        }
+        let progress = match order.progress {
+            Progress::Whole if section.slots.left == 0 => Progress::Located(old),
+            Progress::Whole => self.slots(tally, &section.key, old, &mut section.slots)?,
+            progress => progress,
+        };
+        let locator = match progress {
+            Progress::Located(locator) => locator,
+            progress => {
+                tally.left.push(Order { start: order.start, progress });
+                return Ok(());
+            }
+        };
+        if current != Some((value, locator)) {
+            let mut encoded = [0u8; ACCOUNT_MAX];
+            let len = encode_account(&value, &locator, &mut encoded);
+            match self.edit(&mut tally.frames, &self.accounts, &section.key, Some(&encoded[0..len]))? {
+                Edited::Put { fresh, grown } => {
+                    tally.account_bytes += grown;
+                    if self.sieve.follows(&ACCOUNTS) {
+                        tally.sown.push(Sown { account: ACCOUNTS, key: section.key, fresh });
+                    }
+                }
+                _ => {
+                    tally.left.push(Order { start: order.start, progress: Progress::Located(locator) });
+                    return Ok(());
+                }
+            }
+        }
+        if locator.moved(&old) {
+            tally.relaid.push(section.key);
+        }
+        Ok(())
+    }
+}

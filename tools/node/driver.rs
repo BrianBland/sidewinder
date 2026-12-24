@@ -99,6 +99,7 @@ const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
 const STRIDE_SPARES: usize = 1 << 16;
+const STRIDE_GRAIN: usize = 1024;
 const MERGE_BREATH: std::time::Duration = std::time::Duration::from_millis(1);
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -3787,6 +3788,7 @@ fn main() {
     }
     if let Some(run) = coil_run.as_mut().filter(|_| stride > 1) {
         run.store.keep_spares(STRIDE_SPARES);
+        run.store.share_strides(run.parallel, STRIDE_GRAIN);
     }
     let mut retry_through = 0;
     let mut warm_strides = false;

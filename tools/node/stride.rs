@@ -524,6 +524,7 @@ impl Replay {
         run.hashes = hashes.clone();
         run.parallel = parallel;
         run.runahead = parallel > 0;
+        run.store.share_strides(parallel, 16);
         let codes = changes.codes.iter().map(|code| code.hash).collect();
         Replay { run, codes, batches: 0, blocks: 0, turns: 0, windows: 0 }
     }

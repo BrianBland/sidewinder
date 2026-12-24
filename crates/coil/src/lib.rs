@@ -6,6 +6,7 @@ pub mod code;
 pub mod codec;
 pub mod directory;
 pub mod frontier;
+mod hands;
 pub mod hot;
 pub mod io;
 pub mod lens;
