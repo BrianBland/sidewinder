@@ -5,7 +5,7 @@ mod diff;
 mod merge;
 mod world;
 
-use keyed::{same_hash, HashMap};
+use keyed::{same_address, same_hash, HashMap};
 use std::rc::Rc;
 use u256::{slot::whole, U256};
 
@@ -359,6 +359,7 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Loaded it.now address.now self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         match self.held_account(address) {
             Some(position) => position,
@@ -372,6 +373,7 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Loaded it.now address.now self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let (db_info, from_base) = self.db.basic_from_base(address);
         let read_index = self.reads.accounts.len();
@@ -380,14 +382,21 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    pub fn peek_account_info(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    pub fn peek_account_info(&self, address: &Address) -> Option<Option<AccountInfo>>
+        ensures seen { (base : specs.Base) → specs.or_else (base.info address.now) result ≡ specs.now_info base self.now.world address.now }
+    {
         let position = self.held_account(address)?;
         let account = self.world.account(position);
         Some(if account.exists { Some(account.info) } else { None })
     }
 
     #[inline]
-    pub fn peek_slot(&self, account: usize, key: U256) -> Option<U256> {
+    pub fn peek_slot(&self, account: usize, key: U256) -> Option<U256>
+        ensures seen {
+            (base : specs.Base) (a : _) → get_elem? self.now.world.accounts account ≡ Some a
+              → specs.or_else (base.word a.address key.field-0) result ≡ (specs.slot_of base a key.field-0).present
+        }
+    {
         let entry = self.world.account(account);
         if let Some(position) = entry.find(key) {
             return Some(entry.slots[position].present);
@@ -399,23 +408,47 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    pub fn db_basic(&mut self, address: &Address) -> Option<AccountInfo> {
+    pub fn db_basic(&mut self, address: &Address) -> Option<AccountInfo>
+        ensures world { self.new.world ≡ self.old.world }
+        ensures read {
+            (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
+              → (result ≡ it.now.info address.now) × (D-Database.state self.new.db ≡ Some it)
+        }
+    {
         self.db.basic(address)
     }
 
     #[inline]
-    pub fn db_storage(&mut self, address: &Address, key: &U256) -> U256 {
+    pub fn db_storage(&mut self, address: &Address, key: &U256) -> U256
+        ensures world { self.new.world ≡ self.old.world }
+        ensures read {
+            (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
+              → (result ≡ it.now.word address.now key.now.field-0) × (D-Database.state self.new.db ≡ Some it)
+        }
+    {
         let key = whole(*key);
         self.db.storage(address, &key)
     }
 
     #[inline]
-    pub fn db_basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
+    pub fn db_basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo>
+        ensures world { self.new.world ≡ self.old.world }
+        ensures read {
+            (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → base ≡ it.beneath.info address.now
+              → (result ≡ it.now.info address.now) × (D-Database.state self.new.db ≡ Some it)
+        }
+    {
         self.db.basic_since(address, base)
     }
 
     #[inline]
-    pub fn db_storage_since(&mut self, address: &Address, key: &U256, base: U256) -> U256 {
+    pub fn db_storage_since(&mut self, address: &Address, key: &U256, base: U256) -> U256
+        ensures world { self.new.world ≡ self.old.world }
+        ensures read {
+            (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → base ≡ it.beneath.word address.now key.now.field-0
+              → (result ≡ it.now.word address.now key.now.field-0) × (D-Database.state self.new.db ≡ Some it)
+        }
+    {
         let key = whole(*key);
         self.db.storage_since(address, &key, base)
     }
@@ -594,11 +627,32 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn balance_observed(&self, account: usize) -> bool {
-        let read_index = self.world.account(account).read_index;
-        if read_index < self.reads.accounts.len() && self.reads.accounts[read_index].address == self.world.account(account).address {
-            return (self.reads.accounts[read_index].fields & FIELD_BALANCE) != 0;
+        match self.record_at(account) {
+            Some(place) => (self.reads.accounts[place].fields & FIELD_BALANCE) != 0,
+            None => true,
         }
-        true
+    }
+
+    #[inline(always)]
+    fn record_at(&self, account: usize) -> Option<usize>
+        ensures there { specs.HasAccount account self.now.world }
+        ensures found {
+            (a : _) (i : ℕ) → get_elem? self.now.world.accounts account ≡ Some a → result ≡ Some i
+              → (i ≡ a.read_index)
+                × ((r : _) × (get_elem? self.now.reads.accounts i ≡ Some r) × (specs.record_of self.now.reads a ≡ Some r))
+        }
+        ensures missing {
+            (a : _) → get_elem? self.now.world.accounts account ≡ Some a → result ≡ None → specs.record_of self.now.reads a ≡ None
+        }
+    {
+        let holder = self.world.account(account);
+        if holder.read_index < self.reads.accounts.len()
+            && same_address(&self.reads.accounts[holder.read_index].address, &holder.address)
+        {
+            Some(holder.read_index)
+        } else {
+            None
+        }
     }
 
     pub fn covers(&mut self, account: usize, amount: U256) -> bool
@@ -607,18 +661,20 @@ impl<D: Database> Journal<D> {
         ensures world { self.new.world ≡ self.old.world }
         ensures enough { result ≡ leb (specs.value amount) (specs.balance_at account self.old.world) }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told {
+            (result ≡ true → specs.Floored (specs.value amount) account self.old.world self.new.reads)
+              × (result ≡ false → specs.Told 1 account self.old.world self.new.reads)
+        }
     {
         let Some(floor) = self.world.floor(account, amount) else {
             self.observe(account, FIELD_BALANCE);
             return false;
         };
-        let read_index = self.world.account(account).read_index;
-        if read_index < self.reads.accounts.len() && self.reads.accounts[read_index].address == self.world.account(account).address {
-            if self.reads.accounts[read_index].floor.lt(floor) {
-                self.reads.accounts[read_index].floor = floor;
+        if let Some(place) = self.record_at(account) {
+            if self.reads.accounts[place].floor.lt(floor) {
+                self.reads.accounts[place].floor = floor;
             }
-        } else {
-            self.observe(account, FIELD_BALANCE);
         }
         true
     }
@@ -628,6 +684,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures moved { specs.Rebalanced (λ before. specs.minus before (specs.value amount)) account self.old.world self.new.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.debit(account, amount);
     }
@@ -636,12 +693,12 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures world { self.new.world ≡ self.old.world }
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures reads { self.new.reads ≡ specs.marked fields (get_elem? self.old.world.accounts account) self.old.reads }
+        ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
-        let read_index = self.world.account(account).read_index;
-        if read_index < self.reads.accounts.len() {
-            if self.reads.accounts[read_index].address == self.world.account(account).address {
-                self.reads.accounts[read_index].fields |= fields;
-            }
+        if let Some(place) = self.record_at(account) {
+            self.reads.accounts[place].fields |= fields;
         }
     }
 
@@ -653,6 +710,7 @@ impl<D: Database> Journal<D> {
                 × (specs.account_place address.now self.new.world ≡ Some result.0) × (D-Database.state self.new.db ≡ Some it)
         }
         ensures led { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → specs.Led it.now self.old.world self.new.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let account = self.load_account(address);
         (account, self.warm_account(account))
@@ -667,6 +725,7 @@ impl<D: Database> Journal<D> {
             (a : _) → get_elem? self.old.world.accounts account ≡ Some a → result ≡ not (eqb a.warm_tx self.old.world.tx)
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.warm_account(account)
     }
@@ -685,6 +744,7 @@ impl<D: Database> Journal<D> {
                 × (D-Database.state self.new.db ≡ Some it)
         }
         ensures led { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → specs.Led it.now self.old.world self.new.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let account = self.load_account(address);
         let slot = self.slot_position(account, key);
@@ -703,6 +763,8 @@ impl<D: Database> Journal<D> {
             (a : _) → get_elem? self.old.world.accounts account ≡ Some a → result ≡ a.info.balance
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 1 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_BALANCE);
         self.world.account(account).info.balance
@@ -716,6 +778,8 @@ impl<D: Database> Journal<D> {
             (a : _) → get_elem? self.old.world.accounts account ≡ Some a → result ≡ a.info.nonce
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 2 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_NONCE);
         self.world.account(account).info.nonce
@@ -728,12 +792,17 @@ impl<D: Database> Journal<D> {
             (a : _) → get_elem? self.old.world.accounts account ≡ Some a → result ≡ a.info.code_hash
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 4 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_CODE);
         self.world.account(account).info.code_hash
     }
 
-    pub fn is_empty(&mut self, account: usize) -> bool {
+    pub fn is_empty(&mut self, account: usize) -> bool
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 8 account self.old.world self.new.reads }
+    {
         self.observe(account, FIELD_LIVE);
         self.world.account(account).info.is_empty()
     }
@@ -746,6 +815,8 @@ impl<D: Database> Journal<D> {
             (a : _) → get_elem? self.old.world.accounts account ≡ Some a → result ≡ (a.exists || a.touched)
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 7 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_ALL);
         self.world.account(account).exists || self.world.account(account).touched
@@ -769,6 +840,8 @@ impl<D: Database> Journal<D> {
         }
         ensures there { specs.HasAccount account self.old.world }
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 4 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_CODE);
         let cached: Option<Rc<Bytecode>> = match &self.world.account(account).code {
@@ -796,6 +869,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.step (specs.touch account) self.old.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.touch(account);
     }
@@ -805,6 +879,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.run (specs.with_mark account (specs.set_balance account balance)) self.old.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let balance = whole(balance);
         self.touch(account);
@@ -817,6 +892,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures moved { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old.world self.new.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.observe(account, FIELD_BALANCE);
         self.world.credit(account, amount);
@@ -827,11 +903,15 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures moved { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old.world self.new.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.credit(account, amount);
     }
 
-    pub fn sub_balance(&mut self, account: usize, amount: U256) -> bool {
+    pub fn sub_balance(&mut self, account: usize, amount: U256) -> bool
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 1 account self.old.world self.new.reads }
+    {
         self.observe(account, FIELD_BALANCE);
         if self.world.account(account).info.balance.lt(amount) {
             return false;
@@ -840,7 +920,9 @@ impl<D: Database> Journal<D> {
         true
     }
 
-    pub fn transfer(&mut self, from: usize, to: usize, amount: U256) -> bool {
+    pub fn transfer(&mut self, from: usize, to: usize, amount: U256) -> bool
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         self.touch(to);
         if amount.is_zero() {
             return true;
@@ -855,7 +937,9 @@ impl<D: Database> Journal<D> {
         true
     }
 
-    pub fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256) {
+    pub fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         self.world.ferry(from, to, spent, value);
     }
 
@@ -864,6 +948,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.run (specs.with_mark account (specs.set_nonce account nonce)) self.old.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.touch(account);
         self.observe(account, FIELD_NONCE);
@@ -875,6 +960,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.run (specs.with_mark account (specs.set_code account code_hash code)) self.old.world }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.touch(account);
         self.observe(account, FIELD_CODE);
@@ -888,6 +974,7 @@ impl<D: Database> Journal<D> {
             self.new.world ≡ specs.run (specs.with_mark account (specs.set_code account specs.empty_code_hash self.old.empty_code)) self.old.world
         }
         ensures there { specs.HasAccount account self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let code = Rc::clone(&self.empty_code);
         self.set_code(account, KECCAK_EMPTY, code);
@@ -901,6 +988,8 @@ impl<D: Database> Journal<D> {
                     × ((check_storage ≡ false) ⊎ (it.surveys ≡ true) → specs.Collides it.now check_storage a → result ≡ true))
                 × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures told { specs.Told 7 account self.old.world self.new.reads }
     {
         self.observe(account, FIELD_ALL);
         if self.world.account(account).info.nonce != 0 || !same_hash(&self.world.account(account).info.code_hash, &KECCAK_EMPTY) {
@@ -927,7 +1016,9 @@ impl<D: Database> Journal<D> {
         self.db.has_storage(&address)
     }
 
-    pub fn mark_created(&mut self, account: usize) {
+    pub fn mark_created(&mut self, account: usize)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         self.world.open_contract(account);
         self.observe(account, FIELD_NONCE);
     }
@@ -952,6 +1043,7 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Fetched it.now account key self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         match self.held_slot(account, key) {
             Some(position) => position,
@@ -974,6 +1066,7 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Fetched it.now account key self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let key = whole(key);
         let (value, from_base) = if self.world.account(account).storage_cleared {
@@ -996,6 +1089,7 @@ impl<D: Database> Journal<D> {
             (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → result ≡ not (eqb s.accessed_tx (specs.u32 self.old.world.tx))
         }
         ensures there { specs.HasSlot account slot self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.warm_slot(account, slot)
     }
@@ -1006,6 +1100,7 @@ impl<D: Database> Journal<D> {
               → (let slot = specs.seen_slot it.now account key.field-0 self.old.world in
                   (result.0 ≡ slot.present) × (result.1 ≡ not (eqb slot.accessed_tx (specs.u32 self.old.world.tx)))) × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let slot = self.slot_position(account, key);
         self.sload_at(account, slot)
@@ -1019,6 +1114,7 @@ impl<D: Database> Journal<D> {
             (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → result ≡ (s.present, not (eqb s.accessed_tx (specs.u32 self.old.world.tx)))
         }
         ensures there { specs.HasSlot account slot self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let loaded = self.world.sload(account, slot);
         if self.tracing {
@@ -1030,6 +1126,10 @@ impl<D: Database> Journal<D> {
     #[inline(never)]
     fn observe_slot(&mut self, account: usize, slot: usize)
         ensures db { self.new.db ≡ self.old.db }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures there { specs.HasSlot account slot self.old.world }
+        ensures world { (self.new.world ≡ self.old.world) ⊎ (self.new.world ≡ specs.step (specs.set_tag account slot 4294967295) self.old.world) }
+        ensures marked { (s : _) → specs.slot_at_place account slot self.new.world ≡ Some s → s.tag ≢ 0 }
     {
         let tag = self.world.account(account).slots[slot].tag;
         if tag == TAG_NONE {
@@ -1039,7 +1139,9 @@ impl<D: Database> Journal<D> {
         }
     }
 
-    pub fn sload_traced(&mut self, account: usize, key: U256) -> (U256, bool, u32) {
+    pub fn sload_traced(&mut self, account: usize, key: U256) -> (U256, bool, u32)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         let slot = self.slot_position(account, key);
         let cold = self.warm_slot_at(account, slot);
         let mut tag = TAG_NONE;
@@ -1068,6 +1170,7 @@ impl<D: Database> Journal<D> {
                   (result.present ≡ slot.present) × (result.cold ≡ not (eqb slot.accessed_tx (specs.u32 self.old.world.tx)))
                     × (result.original ≡ cond (eqb slot.accessed_tx (specs.u32 self.old.world.tx)) slot.original slot.present)) × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let slot = self.slot_position(account, key);
         self.sstore_at(account, slot, value)
@@ -1082,6 +1185,7 @@ impl<D: Database> Journal<D> {
                 × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.world.tx)) s.original s.present)
         }
         ensures there { specs.HasSlot account slot self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         if self.tracing {
             return self.store_concrete(account, slot, value);
@@ -1099,7 +1203,9 @@ impl<D: Database> Journal<D> {
                 × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.world.tx)) s.original s.present)
         }
         ensures there { specs.HasSlot account slot self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
+        self.observe_slot(account, slot);
         let tag = self.world.account(account).slots[slot].tag;
         let symbol = origin_of(tag);
         self.trace_pin(symbol);
@@ -1116,6 +1222,7 @@ impl<D: Database> Journal<D> {
                 × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.world.tx)) s.original s.present)
         }
         ensures there { specs.HasSlot account slot self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.sstore(account, slot, value, tag)
     }
@@ -1128,7 +1235,9 @@ impl<D: Database> Journal<D> {
         self.predicates.as_slice()
     }
 
-    fn symbol_at(&mut self, account: usize, slot: usize) -> u32 {
+    fn symbol_at(&mut self, account: usize, slot: usize) -> u32
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         let tag = self.world.account(account).slots[slot].tag;
         if tag != TAG_NONE {
             return origin_of(tag);
@@ -1153,6 +1262,8 @@ impl<D: Database> Journal<D> {
     pub fn trace_pin(&mut self, tag: u32)
         ensures db { self.new.db ≡ self.old.db }
         ensures world { self.new.world ≡ self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+        ensures reads { self.new.reads ≡ self.old.reads }
     {
         if tag != TAG_NONE && (tag & TAG_OVERWRITTEN) == 0 {
             self.symbols[(tag - 1) as usize].pinned = true;
@@ -1163,7 +1274,9 @@ impl<D: Database> Journal<D> {
         tag != TAG_NONE && (tag & TAG_OVERWRITTEN) == 0 && !self.symbols[(tag - 1) as usize].pinned
     }
 
-    pub fn trace_test(&mut self, symbol: u32, test: Test, x: U256, y: Side, holds: bool) {
+    pub fn trace_test(&mut self, symbol: u32, test: Test, x: U256, y: Side, holds: bool)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         if !self.trace_live(symbol) {
             return;
         }
@@ -1175,7 +1288,9 @@ impl<D: Database> Journal<D> {
         self.predicates.push(Predicate { symbol, test, offset: x.sub(base), operand, same, holds });
     }
 
-    fn trace_equal(&mut self, symbol: u32, left: Side, right: Side) {
+    fn trace_equal(&mut self, symbol: u32, left: Side, right: Side)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         match (left, right) {
             (Side::Affine(x), Side::Concrete(y)) | (Side::Concrete(y), Side::Affine(x)) => {
                 self.trace_test(symbol, Test::Eq, x, Side::Concrete(y), x == y);
@@ -1184,14 +1299,18 @@ impl<D: Database> Journal<D> {
         }
     }
 
-    fn trace_zero(&mut self, symbol: u32, side: Side) {
+    fn trace_zero(&mut self, symbol: u32, side: Side)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         match side {
             Side::Affine(x) => self.trace_test(symbol, Test::IsZero, x, Side::Concrete(U256::ZERO), x.is_zero()),
             Side::Concrete(_) => {}
         }
     }
 
-    pub fn trace_store(&mut self, account: usize, key: U256, value: U256, value_tag: u32) -> SstoreState {
+    pub fn trace_store(&mut self, account: usize, key: U256, value: U256, value_tag: u32) -> SstoreState
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         let slot = self.slot_position(account, key);
         if !self.tracing {
             let tag = self.world.account(account).slots[slot].tag;
@@ -1227,12 +1346,16 @@ impl<D: Database> Journal<D> {
         self.world.transient(address, key)
     }
 
-    pub fn tstore(&mut self, address: &Address, key: U256, value: U256) {
+    pub fn tstore(&mut self, address: &Address, key: U256, value: U256)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         let position = self.world.load_transient(address, key);
         self.world.store_transient(position, value);
     }
 
-    pub fn log(&mut self, log: Log) {
+    pub fn log(&mut self, log: Log)
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
+    {
         self.world.emit(log);
     }
 
@@ -1245,6 +1368,7 @@ impl<D: Database> Journal<D> {
         ensures db { self.new.db ≡ self.old.db }
         ensures taken { result ≡ self.old.world.logs }
         ensures left { self.new.world ≡ record self.old.world { logs = [] } }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.take_logs()
     }
@@ -1252,6 +1376,7 @@ impl<D: Database> Journal<D> {
     pub fn selfdestruct(&mut self, account: usize, beneficiary: usize, always: bool)
         ensures db { self.new.db ≡ self.old.db }
         ensures gone { specs.Ended account beneficiary (always || specs.created_now account self.old.world) self.old.world self.new.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let balance = self.balance(account);
         let gained = whole(self.world.account(beneficiary).info.balance.add(balance));
@@ -1288,6 +1413,7 @@ impl<D: Database> Journal<D> {
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old.world }
+        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.revert(checkpoint);
     }

@@ -1,0 +1,459 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Records ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use
+    journal-impl-Journal-D-observe-returns-clause-kept-goal,
+    journal-impl-Journal-D-covers-returns-else-floor-clause-told-goal,
+    journal-impl-Journal-D-covers-returns-clause-kept-goal,
+    journal-impl-Journal-D-covers-returns-clause-told-goal,
+    journal-impl-Journal-D-store_concrete-returns-clause-seen-goal,
+    journal-impl-Journal-D-trace_store-returns-clause-kept-goal,
+    journal-impl-Journal-D-transfer-returns-clause-kept-goal,
+    journal-impl-Journal-D-sub_balance-returns-then-lt-clause-told-goal,
+    journal-impl-Journal-D-sub_balance-returns-clause-told-goal,
+    journal-impl-Journal-D-sub_balance-returns-clause-kept-goal,
+    journal-impl-Journal-D-has_collision-returns-then-not-same_hash-clause-told-goal,
+    journal-impl-Journal-D-has_collision-returns-then-not-check_storage-clause-told-goal,
+    journal-impl-Journal-D-has_collision-returns-then-storage_cleared-clause-told-goal,
+    journal-impl-Journal-D-has_collision-returns-clause-told-goal,
+    journal-impl-Journal-D-has_collision-returns-then-not-is_zero-clause-told-goal,
+    journal-impl-Journal-D-sload_at-returns-clause-kept-goal,
+    journal-impl-Journal-D-observe_slot-returns-clause-kept-goal,
+    journal-impl-Journal-D-observe_slot-returns-clause-marked-goal,
+    journal-impl-Journal-D-sload_traced-returns-clause-kept-goal,
+    journal-impl-Journal-D-sstore_at-returns-clause-kept-goal,
+    journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept-goal,
+    journal-impl-Journal-D-symbol_at-returns-clause-kept-goal,
+    journal-impl-Journal-D-selfdestruct-returns-clause-kept-goal,
+    journal-impl-Journal-D-fetch_slot-returns-clause-kept-goal,
+    journal-impl-Journal-D-observe-returns-clause-reads-goal,
+    journal-impl-Journal-D-peek_account_info-returns-in_err-position-clause-seen-goal,
+    journal-impl-Journal-D-peek_account_info-returns-clause-seen-goal,
+    journal-impl-Journal-D-peek_slot-returns-in-Some-clause-seen-goal,
+    journal-impl-Journal-D-peek_slot-returns-then-storage_cleared-clause-seen-goal,
+    journal-impl-Journal-D-peek_slot-returns-clause-seen-goal,
+    journal-impl-Journal-D-fetch_account-returns-clause-kept-goal,
+    journal-impl-Journal-D-balance-returns-clause-kept-goal,
+    journal-impl-Journal-D-nonce-returns-clause-kept-goal,
+    journal-impl-Journal-D-code_hash-returns-clause-kept-goal,
+    journal-impl-Journal-D-is_empty-returns-clause-kept-goal,
+    journal-impl-Journal-D-exists_in_state-returns-clause-kept-goal,
+    journal-impl-Journal-D-balance-returns-clause-told-goal,
+    journal-impl-Journal-D-nonce-returns-clause-told-goal,
+    journal-impl-Journal-D-code_hash-returns-clause-told-goal,
+    journal-impl-Journal-D-is_empty-returns-clause-told-goal,
+    journal-impl-Journal-D-exists_in_state-returns-clause-told-goal,
+    journal-impl-Journal-D-touch-returns-clause-kept-goal,
+    journal-impl-Journal-D-debit-returns-clause-kept-goal,
+    journal-impl-Journal-D-credit-returns-clause-kept-goal,
+    journal-impl-Journal-D-add_balance-returns-clause-kept-goal,
+    journal-impl-Journal-D-warm_account-returns-clause-kept-goal,
+    journal-impl-Journal-D-warm_slot_at-returns-clause-kept-goal,
+    journal-impl-Journal-D-set_balance-returns-clause-kept-goal,
+    journal-impl-Journal-D-set_nonce-returns-clause-kept-goal,
+    journal-impl-Journal-D-set_code-returns-clause-kept-goal,
+    journal-impl-Journal-D-mark_created-returns-clause-kept-goal,
+    journal-impl-Journal-D-log-returns-clause-kept-goal,
+    journal-impl-Journal-D-store_at-returns-clause-kept-goal,
+    journal-impl-Journal-D-revert-returns-clause-kept-goal,
+    journal-impl-Journal-D-tstore-returns-clause-kept-goal,
+    journal-impl-Journal-D-ferry-returns-clause-kept-goal,
+    journal-impl-Journal-D-take_logs-returns-clause-kept-goal,
+    journal-impl-Journal-D-code-returns-in-Some-clause-kept-goal,
+    journal-impl-Journal-D-code-returns-clause-kept-goal,
+    journal-impl-Journal-D-code-returns-in-Some-clause-told-goal,
+    journal-impl-Journal-D-code-returns-clause-told-goal
+from Rattle.evm.specs use
+    Account, Files_op, Grows, HasAccount, Kept, World, account_place, act, adjust, done, fleeting_place, floor_in, fresh_account, fresh_slot, held_word, is_account, is_slot, is_some, open_contract, or_else, slot_at_place, slot_of, slot_place, u32, unchanged, value,
+    unless_held, zero_word
+from Rattle.evm.specs.Lemmas.Composites use placed
+from Rattle.evm.specs.Lemmas.Filing use found_by, none_by
+from Rattle.evm.specs.Lemmas.Keeping use
+    chain, contract_there, ends, floored, floored_kept, floored_right, floored_told, grows_self, grows_storage, item_there, kept_cut, kept_ended, kept_ferried, kept_loaded, kept_marked, kept_moved, kept_revert, kept_run, kept_slot, kept_store, kept_transient, last_one, marked_found, marked_missing, one_op,
+    retagged, same_all, set_adjusted, tagged, told
+from Rattle.evm.specs.Op use
+    emit, load_account, load_code, load_slot, set_balance, set_code, set_nonce, set_tag, store_transient, touch, warm_account, warm_slot
+from Rattle.evm.types use journal-Slot as Slot, types-AccountInfo as AccountInfo
+from RattleGenerated.Prelude use List, [], None, Option, Some, cond, eqb, false, inl, inr, length, ltb, not, ℕ, ◌≡◌, ◌≤◌
+from native.List use elements, get_elem?
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev told_info : Account → Option AccountInfo
+told_info a = cond a.exists (Some a.info) None
+
+fresh_told : (address : List ℕ) (o : Option AccountInfo) → told_info (fresh_account address o 0) ≡ o
+fresh_told _ None = refl
+fresh_told _ (Some _) = refl
+
+pub journal-impl-Journal-D-fetch_account-returns-clause-kept {𝓁} : journal-impl-Journal-D-fetch_account-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-fetch_account-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) 
+      (kept_loaded (account_place known.args.address.now known.args.self.old.world) known.args.self.old.reads _ _ known.args.self.old.world known.borrow-load_account.new
+        (ap (λ l. record known.args.self.old.reads { accounts = l }) known.push.ensures.value)
+        (known.load_account.ensures.step
+          ∙ ap (λ n. unless_held (account_place known.args.address.now known.args.self.old.world)
+                (load_account known.args.address.now known.basic_from_base-db_info.result.0 n) known.args.self.old.world) known.len-read_index.ensures.value)
+        known.load_account.ensures.room)
+
+pub journal-impl-Journal-D-balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-balance-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-balance-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-nonce-returns-clause-kept {𝓁} : journal-impl-Journal-D-nonce-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-nonce-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-code_hash-returns-clause-kept {𝓁} : journal-impl-Journal-D-code_hash-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-code_hash-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-is_empty-returns-clause-kept {𝓁} : journal-impl-Journal-D-is_empty-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-is_empty-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-exists_in_state-returns-clause-kept {𝓁} : journal-impl-Journal-D-exists_in_state-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-exists_in_state-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-balance-returns-clause-told {𝓁} : journal-impl-Journal-D-balance-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-balance-returns-clause-told generics known =
+    told 1 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-nonce-returns-clause-told {𝓁} : journal-impl-Journal-D-nonce-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-nonce-returns-clause-told generics known =
+    told 2 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-code_hash-returns-clause-told {𝓁} : journal-impl-Journal-D-code_hash-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-code_hash-returns-clause-told generics known =
+    told 4 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-is_empty-returns-clause-told {𝓁} : journal-impl-Journal-D-is_empty-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-is_empty-returns-clause-told generics known =
+    told 8 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-exists_in_state-returns-clause-told {𝓁} : journal-impl-Journal-D-exists_in_state-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-exists_in_state-returns-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-touch-returns-clause-kept {𝓁} : journal-impl-Journal-D-touch-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-touch-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (touch known.args.account) known.touch.ensures.step tt tt)
+
+pub journal-impl-Journal-D-debit-returns-clause-kept {𝓁} : journal-impl-Journal-D-debit-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-debit-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_run (act (touch known.args.account) (act (set_balance known.args.account known.debit.ensures.moved.balance) done)) _ _ _ known.debit.ensures.moved.step (tt, (tt, tt)) (tt, (tt, tt)))
+
+pub journal-impl-Journal-D-credit-returns-clause-kept {𝓁} : journal-impl-Journal-D-credit-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-credit-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_run (act (touch known.args.account) (act (set_balance known.args.account known.credit.ensures.moved.balance) done)) _ _ _ known.credit.ensures.moved.step (tt, (tt, tt)) (tt, (tt, tt)))
+
+pub journal-impl-Journal-D-add_balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-add_balance-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-add_balance-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.observe.ensures.kept (kept_run (act (touch known.args.account) (act (set_balance known.args.account known.credit.ensures.moved.balance) done)) _ _ _ known.credit.ensures.moved.step (tt, (tt, tt)) (tt, (tt, tt))))
+
+pub journal-impl-Journal-D-warm_account-returns-clause-kept {𝓁} : journal-impl-Journal-D-warm_account-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-warm_account-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (warm_account known.args.account) known.warm_account.ensures.step tt tt)
+
+pub journal-impl-Journal-D-warm_slot_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-warm_slot_at-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-warm_slot_at-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (warm_slot known.args.account known.args.slot) known.warm_slot.ensures.step tt tt)
+
+pub journal-impl-Journal-D-set_balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-set_balance-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-set_balance-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain (chain known.touch.ensures.kept known.observe.ensures.kept) (one_op (set_balance known.args.account known.whole-balance.result) known.set_balance.ensures.step tt tt))
+
+pub journal-impl-Journal-D-set_nonce-returns-clause-kept {𝓁} : journal-impl-Journal-D-set_nonce-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-set_nonce-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain (chain known.touch.ensures.kept known.observe.ensures.kept) (one_op (set_nonce known.args.account known.args.nonce) known.set_nonce.ensures.step tt tt))
+
+pub journal-impl-Journal-D-set_code-returns-clause-kept {𝓁} : journal-impl-Journal-D-set_code-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-set_code-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain (chain known.touch.ensures.kept known.observe.ensures.kept) (one_op (set_code known.args.account known.args.code_hash known.args.code) known.set_code.ensures.step tt tt))
+
+pub journal-impl-Journal-D-log-returns-clause-kept {𝓁} : journal-impl-Journal-D-log-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-log-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (emit known.args.log) known.emit.ensures.step tt tt)
+
+pub journal-impl-Journal-D-store_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-store_at-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-store_at-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_store known.args.account known.args.slot known.args.value known.args.tag (unchanged known.args.account known.args.slot known.args.value known.args.self.old.world) known.sstore.ensures.step)
+
+pub journal-impl-Journal-D-revert-returns-clause-kept {𝓁} : journal-impl-Journal-D-revert-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-revert-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_revert known.args.checkpoint.undo_len known.args.checkpoint.logs_len _ _ _ known.revert.ensures.value)
+
+pub journal-impl-Journal-D-tstore-returns-clause-kept {𝓁} : journal-impl-Journal-D-tstore-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-tstore-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain (kept_transient (fleeting_place known.args.address.now known.args.key.field-0 known.args.self.old.world) known.args.address.now known.args.key.field-0 known.load_transient-position.ensures.step) (one_op (store_transient known.load_transient-position.result known.args.value) known.store_transient.ensures.step tt tt))
+
+pub journal-impl-Journal-D-ferry-returns-clause-kept {𝓁} : journal-impl-Journal-D-ferry-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-ferry-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_ferried known.args.from known.args.to known.ferry.ensures.value.left known.ferry.ensures.value.balance known.ferry.ensures.value.step)
+
+pub journal-impl-Journal-D-take_logs-returns-clause-kept {𝓁} : journal-impl-Journal-D-take_logs-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-take_logs-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (kept_cut [] known.take_logs.ensures.left)
+
+pub journal-impl-Journal-D-code-returns-in-Some-clause-kept {𝓁} : journal-impl-Journal-D-code-returns-in-Some-clause-kept-goal {𝓁}
+journal-impl-Journal-D-code-returns-in-Some-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-code-returns-clause-kept {𝓁} : journal-impl-Journal-D-code-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-code-returns-clause-kept generics known = ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.observe.ensures.kept (one_op (load_code known.args.account known.clone-2.result) known.load_code.ensures.step tt tt))
+
+pub journal-impl-Journal-D-code-returns-in-Some-clause-told {𝓁} : journal-impl-Journal-D-code-returns-in-Some-clause-told-goal {𝓁}
+journal-impl-Journal-D-code-returns-in-Some-clause-told generics known =
+    told 4 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-code-returns-clause-told {𝓁} : journal-impl-Journal-D-code-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-code-returns-clause-told generics known =
+    told 4 known.args.account known.args.self.old.world known.args.self.old.reads _ ((ap (λ j. j.reads) known.end-self) ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-mark_created-returns-clause-kept {𝓁} : journal-impl-Journal-D-mark_created-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-mark_created-returns-clause-kept generics known =
+    chain (kept_run (open_contract known.args.account) _ _ _ known.open_contract.ensures.value (tt, (tt, (tt, tt)))
+      (tt, (contract_there known.args.account known.args.self.old.world (subst (HasAccount known.args.account) known.open_contract.ensures.value known.observe.ensures.there), (tt, tt)))) known.observe.ensures.kept
+
+pub journal-impl-Journal-D-transfer-returns-clause-kept {𝓁} : journal-impl-Journal-D-transfer-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-transfer-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.touch.ensures.kept (chain known.covers.ensures.kept
+      (kept_moved known.args.from known.args.to known.carry.ensures.value.left known.carry.ensures.value.gained known.carry.ensures.value.step)))
+
+pub journal-impl-Journal-D-sub_balance-returns-then-lt-clause-told {𝓁} : journal-impl-Journal-D-sub_balance-returns-then-lt-clause-told-goal {𝓁}
+journal-impl-Journal-D-sub_balance-returns-then-lt-clause-told generics known =
+    told 1 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-sub_balance-returns-clause-told {𝓁} : journal-impl-Journal-D-sub_balance-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-sub_balance-returns-clause-told generics known =
+    told 1 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-sub_balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-sub_balance-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-sub_balance-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.observe.ensures.kept
+      (kept_run (act (touch known.args.account) (act (set_balance known.args.account known.debit.ensures.moved.balance) done)) _ _ _ known.debit.ensures.moved.step (tt, (tt, tt)) (tt, (tt, tt))))
+
+pub journal-impl-Journal-D-has_collision-returns-then-not-same_hash-clause-told {𝓁} : journal-impl-Journal-D-has_collision-returns-then-not-same_hash-clause-told-goal {𝓁}
+journal-impl-Journal-D-has_collision-returns-then-not-same_hash-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-has_collision-returns-then-not-check_storage-clause-told {𝓁} : journal-impl-Journal-D-has_collision-returns-then-not-check_storage-clause-told-goal {𝓁}
+journal-impl-Journal-D-has_collision-returns-then-not-check_storage-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-has_collision-returns-then-storage_cleared-clause-told {𝓁} : journal-impl-Journal-D-has_collision-returns-then-storage_cleared-clause-told-goal {𝓁}
+journal-impl-Journal-D-has_collision-returns-then-storage_cleared-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.loop-index.invariant.3)
+
+pub journal-impl-Journal-D-has_collision-returns-clause-told {𝓁} : journal-impl-Journal-D-has_collision-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-has_collision-returns-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ (ap (λ j. j.reads) known.end-self ∙ known.loop-index.invariant.3)
+
+pub journal-impl-Journal-D-has_collision-returns-then-not-is_zero-clause-told {𝓁} : journal-impl-Journal-D-has_collision-returns-then-not-is_zero-clause-told-goal {𝓁}
+journal-impl-Journal-D-has_collision-returns-then-not-is_zero-clause-told generics known =
+    told 7 known.args.account known.args.self.old.world known.args.self.old.reads _ 
+      (ap (λ j. j.reads) known.end-self
+        ∙ elim known.if-tracing.branch [ inl way ↦ ap (λ j. j.reads) way.self-is ∙ way.trace_pin.ensures.reads | inr way ↦ ap (λ j. j.reads) way.self-is ]
+        ∙ known.loop-index.invariant.3)
+
+pub journal-impl-Journal-D-sload_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-sload_at-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-sload_at-returns-clause-kept generics known =
+    elim known.if-tracing.branch [
+        inl way ↦ chain (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt) way.observe_slot.ensures.kept
+      | inr way ↦ ends (ap (λ j. j.reads) way.end-self) (ap (λ j. j.world) way.end-self) (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt)
+    ]
+
+pub journal-impl-Journal-D-observe_slot-returns-clause-kept {𝓁} : journal-impl-Journal-D-observe_slot-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-observe_slot-returns-clause-kept generics known =
+    elim known.if-tag-eq0.branch [
+        inl way ↦ ends (ap (λ j. j.reads) way.end-self) (ap (λ j. j.world) way.end-self) (one_op (set_tag known.args.account known.args.slot 4294967295) way.set_tag.ensures.step tt tt)
+      | inr way ↦ way.trace_pin.ensures.kept
+    ]
+
+pub journal-impl-Journal-D-observe_slot-returns-clause-marked {𝓁} : journal-impl-Journal-D-observe_slot-returns-clause-marked-goal {𝓁}
+journal-impl-Journal-D-observe_slot-returns-clause-marked generics known s there =
+    elim known.if-tag-eq0.branch [
+        inl way ↦
+          let now = tagged known.args.account known.args.slot 4294967295 known.args.self.old.world s way.set_tag.ensures.allowed
+            (ap (slot_at_place known.args.account known.args.slot) (sym (ap (λ j. j.world) way.end-self ∙ way.set_tag.ensures.step)) ∙ there) in
+          λ zero_. absurd (omega (now, zero_))
+      | inr way ↦
+          let same_ : known.element-value.value ≡ s = some-injective _ _
+            (sym (placed known.args.account known.args.slot known.args.self.old.world _ known.element-value.value known.account.ensures.value
+                (subst (λ l. get_elem? l known.args.slot ≡ Some known.element-value.value) (known.deref.ensures.value ∙ ap (λ t. t.slots) (sym known.fields_of-value.is)) known.element-value.is))
+              ∙ ap (slot_at_place known.args.account known.args.slot) (sym way.trace_pin.ensures.world) ∙ there) in
+          λ zero_. way.if-tag-eq0.is (ap (λ t. t.tag) same_ ∙ zero_)
+    ]
+
+pub journal-impl-Journal-D-sload_traced-returns-clause-kept {𝓁} : journal-impl-Journal-D-sload_traced-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-sload_traced-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.slot_position-slot.ensures.kept (chain known.warm_slot_at-cold.ensures.kept
+      (elim known.if-tracing.branch [
+          inl way ↦ ends (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is) way.symbol_at.ensures.kept
+        | inr way ↦ same_all (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is)
+      ])))
+
+pub journal-impl-Journal-D-sstore_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-sstore_at-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-sstore_at-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self)
+      (kept_store known.args.account known.args.slot known.args.value _ (unchanged known.args.account known.args.slot known.args.value known.args.self.old.world) known.sstore.ensures.step)
+
+pub journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept {𝓁} : journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept-goal {𝓁}
+journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (set_tag known.args.account known.args.slot 4294967295) known.set_tag.ensures.step tt tt)
+
+pub journal-impl-Journal-D-symbol_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-symbol_at-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-symbol_at-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (set_tag known.args.account known.args.slot known.symbol.result) known.set_tag-2.ensures.step tt tt)
+
+pub journal-impl-Journal-D-selfdestruct-returns-clause-kept {𝓁} : journal-impl-Journal-D-selfdestruct-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-selfdestruct-returns-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain known.balance-balance.ensures.kept (kept_ended known.args.account known.args.beneficiary known.whole-gained.result _ known.selfdestruct.ensures.value))
+
+pub journal-impl-Journal-D-fetch_slot-returns-clause-kept {𝓁} : journal-impl-Journal-D-fetch_slot-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-fetch_slot-returns-clause-kept generics known =
+    kept_slot (slot_place known.args.account known.whole-key.result.field-0 known.args.self.old.world) known.args.self.old.reads known.args.self.new.reads
+      known.args.account known.whole-key.result known.if-storage_cleared.value-field-0 known.if-storage_cleared.value-field-1 known.args.self.old.world known.args.self.new.world
+      (subst (Grows known.args.self.old.reads) (sym reads_) grown)
+      filed (ap (λ j. j.world) known.end-self ∙ known.load_slot.ensures.step) known.load_slot.ensures.allowed
+  where
+    reads_ : known.args.self.new.reads ≡ record known.args.self.old.reads { storage = known.if-storage_cleared.self-reads-storage }
+    reads_ = ap (λ j. j.reads) known.end-self
+    grown : Grows known.args.self.old.reads (record known.args.self.old.reads { storage = known.if-storage_cleared.self-reads-storage })
+    grown = elim known.if-storage_cleared.branch [
+        inl way ↦ subst (λ l. Grows known.args.self.old.reads (record known.args.self.old.reads { storage = l })) (sym way.self-reads-storage-is) (grows_self known.args.self.old.reads)
+      | inr way ↦ subst (λ l. Grows known.args.self.old.reads (record known.args.self.old.reads { storage = l })) (sym (way.self-reads-storage-is ∙ way.push.ensures.value)) (grows_storage known.args.self.old.reads _)
+    ]
+    filed : Files_op known.args.self.new.reads (load_slot known.args.account known.whole-key.result known.if-storage_cleared.value-field-0 known.if-storage_cleared.value-field-1) known.args.self.old.world
+    filed a found = elim known.if-storage_cleared.branch [
+        inl way ↦ inl (ap (λ t. t.storage_cleared) (some-injective _ _ (sym found ∙ known.account.ensures.value)) ∙ ap (λ t. t.storage_cleared) known.fields_of-value.is ∙ way.if-storage_cleared.is)
+      | inr way ↦ inr (length known.args.self.old.reads.storage, _,
+          ap (λ t. get_elem? t.storage (length known.args.self.old.reads.storage)) reads_
+            ∙ ap (λ l. get_elem? l (length known.args.self.old.reads.storage)) (way.self-reads-storage-is ∙ way.push.ensures.value)
+            ∙ last_one known.args.self.old.reads.storage _,
+          ap (λ t. t.address) (sym way.fields_of-value-2.is ∙ some-injective _ _ (sym way.account-address.ensures.value ∙ found)), refl, sym way.value-field-0-is)
+    ]
+
+pub journal-impl-Journal-D-observe-returns-clause-reads {𝓁} : journal-impl-Journal-D-observe-returns-clause-reads-goal {𝓁}
+journal-impl-Journal-D-observe-returns-clause-reads generics known =
+    let a = item_there known.args.self.old.world.accounts known.args.account known.record_at.ensures.there in
+    ap (λ j. j.reads) known.end-self
+      ∙ elim known.after-match-record_at.branch [
+          inl way ↦
+            let hit = known.record_at.ensures.found a.0 way.in-Some.field-0 a.1 way.in-Some.is in
+            let there = ap (λ l. get_elem? l way.in-Some.field-0) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+            ap (λ l. record known.args.self.old.reads { accounts = l }) (way.self-reads-accounts-is ∙ grind only (way.deref_mut.ensures, way.end-value))
+              ∙ marked_found known.args.fields way.in-Some.field-0 known.args.account known.args.self.old.reads _ a.0 way.element-value.value hit.1.0 a.1 hit.0 there hit.1.2
+        | inr way ↦
+            ap (λ l. record known.args.self.old.reads { accounts = l }) way.self-reads-accounts-is
+              ∙ marked_missing known.args.fields known.args.self.old.reads _ a.0 a.1 (known.record_at.ensures.missing a.0 a.1 way.in-None.is)
+      ]
+
+pub journal-impl-Journal-D-peek_account_info-returns-in_err-position-clause-seen {𝓁} : journal-impl-Journal-D-peek_account_info-returns-in_err-position-clause-seen-goal {𝓁}
+journal-impl-Journal-D-peek_account_info-returns-in_err-position-clause-seen generics known base =
+    sym (ap (λ o. told_info (or_else (fresh_account known.args.address.now (base.info known.args.address.now) 0) o))
+          (none_by (is_account known.args.address.now) known.args.self.now.world.accounts (sym known.held_account-position.ensures.place ∙ known.in_err-position.is))
+      ∙ fresh_told known.args.address.now (base.info known.args.address.now))
+
+pub journal-impl-Journal-D-peek_account_info-returns-clause-seen {𝓁} : journal-impl-Journal-D-peek_account_info-returns-clause-seen-goal {𝓁}
+journal-impl-Journal-D-peek_account_info-returns-clause-seen generics known base =
+    ap (or_else (base.info known.args.address.now)) (ap Some (elim known.if-exists.branch [
+        inl way ↦ way.value-is ∙ ap (λ t. Some t.info) (sym known.fields_of-account.is) ∙ sym (ap (λ b. cond b (Some known.account-account.result.now.info) None) (ap (λ t. t.exists) known.fields_of-account.is ∙ way.if-exists.is))
+      | inr way ↦ way.value-is ∙ sym (ap (λ b. cond b (Some known.account-account.result.now.info) None) (ap (λ t. t.exists) known.fields_of-account.is ∙ way.if-exists.is))
+    ]))
+      ∙ sym (ap (λ o. told_info (or_else (fresh_account known.args.address.now (base.info known.args.address.now) 0) o))
+          (found_by (is_account known.args.address.now) known.args.self.now.world.accounts known.in_ok-position.field-0 _
+            (sym known.held_account-position.ensures.place ∙ known.in_ok-position.is) known.account-account.ensures.value))
+
+pub journal-impl-Journal-D-peek_slot-returns-in-Some-clause-seen {𝓁} : journal-impl-Journal-D-peek_slot-returns-in-Some-clause-seen-goal {𝓁}
+journal-impl-Journal-D-peek_slot-returns-in-Some-clause-seen generics known base a found =
+    let same_ = some-injective _ _ (sym known.account-entry.ensures.value ∙ found) in
+    subst (λ t. known.element-value.value.present ≡ (slot_of base t known.args.key.field-0).present) same_
+      (sym (ap (λ o. (or_else (fresh_slot (record { field-0 = known.args.key.field-0 }) (held_word base known.account-entry.result.now known.args.key.field-0) false) o).present)
+        (found_by (is_slot known.args.key.field-0) known.account-entry.result.now.slots known.in-Some.field-0 known.element-value.value
+          (sym known.find.ensures.place ∙ known.in-Some.is)
+          (subst (λ l. get_elem? l known.in-Some.field-0 ≡ Some known.element-value.value) (known.deref.ensures.value ∙ ap (λ t. t.slots) (sym known.fields_of-entry.is)) known.element-value.is))))
+
+pub journal-impl-Journal-D-peek_slot-returns-then-storage_cleared-clause-seen {𝓁} : journal-impl-Journal-D-peek_slot-returns-then-storage_cleared-clause-seen-goal {𝓁}
+journal-impl-Journal-D-peek_slot-returns-then-storage_cleared-clause-seen generics known base a found =
+    let same_ = some-injective _ _ (sym known.account-entry.ensures.value ∙ found) in
+    subst (λ t. zero_word ≡ (slot_of base t known.args.key.field-0).present) same_
+      (sym (ap (λ o. (or_else (fresh_slot (record { field-0 = known.args.key.field-0 }) (held_word base known.account-entry.result.now known.args.key.field-0) false) o).present)
+          (none_by (is_slot known.args.key.field-0) known.account-entry.result.now.slots (sym known.find.ensures.place ∙ known.in-None.is))
+        ∙ ap (λ b. cond b zero_word (base.word known.account-entry.result.now.address known.args.key.field-0)) (ap (λ t. t.storage_cleared) known.fields_of-entry.is ∙ known.if-storage_cleared.is)))
+
+pub journal-impl-Journal-D-peek_slot-returns-clause-seen {𝓁} : journal-impl-Journal-D-peek_slot-returns-clause-seen-goal {𝓁}
+journal-impl-Journal-D-peek_slot-returns-clause-seen generics known base a found =
+    let same_ = some-injective _ _ (sym known.account-entry.ensures.value ∙ found) in
+    subst (λ t. base.word t.address known.args.key.field-0 ≡ (slot_of base t known.args.key.field-0).present) same_
+      (sym (ap (λ o. (or_else (fresh_slot (record { field-0 = known.args.key.field-0 }) (held_word base known.account-entry.result.now known.args.key.field-0) false) o).present)
+          (none_by (is_slot known.args.key.field-0) known.account-entry.result.now.slots (sym known.find.ensures.place ∙ known.in-None.is))
+        ∙ ap (λ b. cond b zero_word (base.word known.account-entry.result.now.address known.args.key.field-0)) (ap (λ t. t.storage_cleared) known.fields_of-entry.is ∙ known.if-storage_cleared.is)))
+
+pub journal-impl-Journal-D-observe-returns-clause-kept {𝓁} : journal-impl-Journal-D-observe-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-observe-returns-clause-kept generics known =
+    ends refl (ap (λ j. j.world) known.end-self)
+      (kept_marked known.args.fields known.args.self.old.world (get_elem? known.args.self.old.world.accounts known.args.account) known.args.self.old.reads known.args.self.new.reads
+        (journal-impl-Journal-D-observe-returns-clause-reads generics known))
+
+pub journal-impl-Journal-D-covers-returns-else-floor-clause-told {𝓁} : journal-impl-Journal-D-covers-returns-else-floor-clause-told-goal {𝓁}
+journal-impl-Journal-D-covers-returns-else-floor-clause-told generics known =
+    (λ bad. absurd (grind only bad),
+      λ _. told 1 known.args.account known.args.self.old.world known.args.self.old.reads _ known.observe.ensures.reads)
+
+pub journal-impl-Journal-D-covers-returns-clause-kept {𝓁} : journal-impl-Journal-D-covers-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-covers-returns-clause-kept generics known =
+    ends refl (ap (λ j. j.world) known.end-self) (elim known.after-match-record_at.branch [
+        inl way ↦ elim way.if-lt.branch [
+            inl up ↦
+              let there = ap (λ l. get_elem? l way.in-Some-record_at.field-0) (sym up.deref_mut.ensures.before) ∙ up.element-value-2.is in
+              let first = ap (λ l. get_elem? l way.in-Some-record_at.field-0) (sym way.deref.ensures.value) ∙ way.element-value.is in
+              let same_ : way.element-value.value ≡ up.element-value-2.value = some-injective _ _ (sym first ∙ there) in
+              floored_kept known.args.self.old.reads known.args.self.new.reads known.args.self.old.world way.in-Some-record_at.field-0 known.in-Some.field-0 up.element-value-2.value there
+                (subst (λ t. value t.floor ≤ value known.in-Some.field-0) same_ (grind_qf (way.lt.ensures.value, up.if-lt.is)))
+                (ap (λ j. j.reads) known.end-self ∙ ap (λ l. record known.args.self.old.reads { accounts = l }) (way.self-reads-accounts-is ∙ up.self-reads-accounts-is ∙ grind only (up.deref_mut.ensures, up.end-value)
+                  ∙ set_adjusted known.args.self.old.reads.accounts way.in-Some-record_at.field-0 (floored known.in-Some.field-0) up.element-value-2.value
+                      (ap (λ l. get_elem? l way.in-Some-record_at.field-0) (sym up.deref_mut.ensures.before) ∙ up.element-value-2.is)))
+          | inr up ↦ same_all (ap (λ j. j.reads) known.end-self ∙ ap (λ l. record known.args.self.old.reads { accounts = l }) (way.self-reads-accounts-is ∙ up.self-reads-accounts-is)) refl
+        ]
+      | inr way ↦ same_all (ap (λ j. j.reads) known.end-self ∙ ap (λ l. record known.args.self.old.reads { accounts = l }) way.self-reads-accounts-is) refl
+    ])
+
+pub journal-impl-Journal-D-covers-returns-clause-told {𝓁} : journal-impl-Journal-D-covers-returns-clause-told-goal {𝓁}
+journal-impl-Journal-D-covers-returns-clause-told generics known =
+    let a = item_there known.args.self.old.world.accounts known.args.account known.record_at.ensures.there in
+    (λ _. elim known.after-match-record_at.branch [
+        inl way ↦
+          let hit = known.record_at.ensures.found a.0 way.in-Some-record_at.field-0 a.1 way.in-Some-record_at.is in
+          let first = ap (λ l. get_elem? l way.in-Some-record_at.field-0) (sym way.deref.ensures.value) ∙ way.element-value.is in
+          let here : way.element-value.value ≡ hit.1.0 = some-injective _ _ (sym first ∙ hit.1.1) in
+          floored_told (value known.args.amount) known.args.account known.args.self.old.world known.args.self.old.reads known.args.self.new.reads a.0 known.in-Some.field-0 way.lt.result a.1
+            ((known.floor-floor.ensures.holds known.in-Some.field-0 known.in-Some.is).1 ∙ ap (floor_in (value known.args.amount)) a.1)
+            (λ it found. way.lt.ensures.value ∙ ap (λ t. ltb (value t.floor) (value known.in-Some.field-0)) (here ∙ some-injective _ _ (sym hit.1.2 ∙ found)))
+            (ap (λ j. j.reads) known.end-self ∙ elim way.if-lt.branch [
+                inl up ↦ ap (λ l. record known.args.self.old.reads { accounts = l }) (way.self-reads-accounts-is ∙ up.self-reads-accounts-is ∙ grind only (up.deref_mut.ensures, up.end-value)
+                  ∙ set_adjusted known.args.self.old.reads.accounts way.in-Some-record_at.field-0 (floored known.in-Some.field-0) up.element-value-2.value
+                      (ap (λ l. get_elem? l way.in-Some-record_at.field-0) (sym up.deref_mut.ensures.before) ∙ up.element-value-2.is))
+                  ∙ ap (λ n. record known.args.self.old.reads { accounts = adjust n (floored known.in-Some.field-0) known.args.self.old.reads.accounts }) hit.0
+                  ∙ ap (λ b. cond b (record known.args.self.old.reads { accounts = adjust a.0.read_index (floored known.in-Some.field-0) known.args.self.old.reads.accounts }) known.args.self.old.reads) (sym up.if-lt.is)
+              | inr up ↦ ap (λ l. record known.args.self.old.reads { accounts = l }) (way.self-reads-accounts-is ∙ up.self-reads-accounts-is)
+                  ∙ ap (λ b. cond b (record known.args.self.old.reads { accounts = adjust a.0.read_index (floored known.in-Some.field-0) known.args.self.old.reads.accounts }) known.args.self.old.reads) (sym up.if-lt.is)
+            ])
+      | inr way ↦
+          floored_right (value known.args.amount) known.args.account known.args.self.old.world known.args.self.old.reads known.args.self.new.reads a.0 a.1
+            (ap (λ j. j.reads) known.end-self ∙ ap (λ l. record known.args.self.old.reads { accounts = l }) way.self-reads-accounts-is) (known.record_at.ensures.missing a.0 a.1 way.in-None-record_at.is)
+    ], λ bad. absurd (grind only bad))
+
+pub journal-impl-Journal-D-store_concrete-returns-clause-seen {𝓁} : journal-impl-Journal-D-store_concrete-returns-clause-seen-goal {𝓁}
+journal-impl-Journal-D-store_concrete-returns-clause-seen generics known s there =
+    elim known.observe_slot.ensures.world [
+        inl same_ ↦ by known.args.self.old.world s (known.trace_pin.ensures.world ∙ same_) there
+      | inr put_ ↦ by _ (record s { tag = 4294967295 }) (known.trace_pin.ensures.world ∙ put_)
+          (retagged known.args.account known.args.slot 4294967295 known.args.self.old.world s there)
+    ]
+  where
+    by : (v : World) (t : Slot) → known.borrow-trace_pin.new.world ≡ v → slot_at_place known.args.account known.args.slot v ≡ Some t
+        → (known.store_at.result.present ≡ t.present) × (known.store_at.result.cold ≡ not (eqb t.accessed_tx (u32 v.tx)))
+          × (known.store_at.result.original ≡ cond (eqb t.accessed_tx (u32 v.tx)) t.original t.present)
+    by v t is = subst (λ u. slot_at_place known.args.account known.args.slot u ≡ Some t
+        → (known.store_at.result.present ≡ t.present) × (known.store_at.result.cold ≡ not (eqb t.accessed_tx (u32 u.tx)))
+          × (known.store_at.result.original ≡ cond (eqb t.accessed_tx (u32 u.tx)) t.original t.present)) is (known.store_at.ensures.seen t)
+
+pub journal-impl-Journal-D-trace_store-returns-clause-kept {𝓁} : journal-impl-Journal-D-trace_store-returns-clause-kept-goal {𝓁}
+journal-impl-Journal-D-trace_store-returns-clause-kept generics known =
+    chain known.slot_position-slot.ensures.kept (chain known.symbol_at-symbol.ensures.kept (chain live (chain after known.store_at-2.ensures.kept)))
+  where
+    live : Kept known.borrow-symbol_at.new.reads known.borrow-symbol_at.new.world known.if-trace_live.self.reads known.if-trace_live.self.world
+    live = elim known.if-trace_live.branch [
+        inl way ↦ ends (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is) (elim way.if-not-eq.branch [
+            inl pin ↦ ends (ap (λ j. j.reads) pin.self-is) (ap (λ j. j.world) pin.self-is) pin.trace_pin.ensures.kept
+          | inr on ↦ ends (ap (λ j. j.reads) on.self-is) (ap (λ j. j.world) on.self-is)
+              (chain on.trace_equal.ensures.kept (chain on.trace_equal-else-not-eq.ensures.kept (chain on.trace_zero.ensures.kept on.trace_zero-else-not-eq.ensures.kept)))
+        ])
+      | inr way ↦ same_all (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is)
+    ]
+    after : Kept known.if-trace_live.self.reads known.if-trace_live.self.world known.after-if-value_tag-symbol.self.reads known.after-if-value_tag-symbol.self.world
+    after = elim known.after-if-value_tag-symbol.branch [
+        inl way ↦ same_all (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is)
+      | inr way ↦ ends (ap (λ j. j.reads) way.self-is) (ap (λ j. j.world) way.self-is) way.trace_pin-else-value_tag-symbol.ensures.kept
+    ]

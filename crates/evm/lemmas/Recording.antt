@@ -1,0 +1,770 @@
+from Rattle.evm.specs use Undo
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
+from Rattle.evm.specs use
+    Account, Acts, Allowed, Base, Cut, Cuts, Filed_account, Filed_slots, Files, Files_op, Grows, HasAccount, HasRead, Op, Possible, Recorded, World, account_at, act, adjust, call, done, fresh_account, fresh_slot, leave, noted, on_account, on_slot, revert, rewind, run, step, u32, undone, unless, with_slot
+from Rattle.evm.specs.Op use
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, adjust_twice, at_adjust
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-Slot as Slot, types-AccountInfo as AccountInfo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.evm.specs.Lemmas.Composites use u32_small
+from native.List use elements, get_elem?, length-append, length-map, lengths, take-append-drop, take-append_of_le, take-length, take-nil
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- What the records speak about: of an account the name, the place of its record, what was loaded, whether its storage
+-- was wiped, and of its slots the key and the word that was loaded. Only a creation and its undoing change any of it.
+pub record Shape : Type 0 where
+  pub address : List ℕ
+  pub read_index : ℕ
+  pub db_info : Option AccountInfo
+  pub cleared : Bool
+  pub slots : List (U256 × U256)
+
+abbrev pub slot_shape : Slot → U256 × U256
+slot_shape s = (s.key, s.db_value)
+
+abbrev pub shape : Account → Shape
+shape a = record {
+    address = a.address; read_index = a.read_index; db_info = a.db_info; cleared = a.storage_cleared; slots = map slot_shape a.slots
+}
+
+abbrev pub shapes : World → List Shape
+shapes w = map shape w.accounts
+
+abbrev pub restored : Bool → ℕ → Shape → Shape
+restored cleared count s = record s { cleared = cleared; slots = cond cleared s.slots (take count s.slots) }
+
+abbrev pub unshaped_one : Undo → List Shape → List Shape
+unshaped_one (Created i _ cleared count) l = adjust i (restored cleared count) l
+unshaped_one _ l = l
+
+abbrev pub unshaped : List Undo → List Shape → List Shape
+unshaped [] l = l
+unshaped (entry ∷ rest) l = unshaped_one entry (unshaped rest l)
+
+pub adjust_same : {A B : Type 0} (view : A → B) (f : A → A) → ((x : A) → view (f x) ≡ view x) → (i : ℕ) (l : List A)
+    → map view (adjust i f l) ≡ map view l
+adjust_same view f same_ i [] = refl
+adjust_same view f same_ zero (x ∷ rest) = ap (λ y. y ∷ map view rest) (same_ x)
+adjust_same view f same_ (suc i) (x ∷ rest) = ap (λ l. view x ∷ l) (adjust_same view f same_ i rest)
+
+pub adjust_view : {A B : Type 0} (view : A → B) (f : A → A) (g : B → B) → ((x : A) → view (f x) ≡ g (view x)) → (i : ℕ) (l : List A)
+    → map view (adjust i f l) ≡ adjust i g (map view l)
+adjust_view view f g same_ i [] = refl
+adjust_view view f g same_ zero (x ∷ rest) = ap (λ y. y ∷ map view rest) (same_ x)
+adjust_view view f g same_ (suc i) (x ∷ rest) = ap (λ l. view x ∷ l) (adjust_view view f g same_ i rest)
+
+pub map_take : {A B : Type 0} (view : A → B) (n : ℕ) (l : List A) → map view (take n l) ≡ take n (map view l)
+map_take view zero l = refl
+map_take view (suc n) [] = refl
+map_take view (suc n) (x ∷ rest) = ap (λ l. view x ∷ l) (map_take view n rest)
+
+pub same_slot : (i j : ℕ) (f : Slot → Slot) → ((s : Slot) → slot_shape (f s) ≡ slot_shape s) → (w : World)
+    → shapes (account_at i (with_slot j f) w) ≡ shapes w
+same_slot i j f same_ w =
+    adjust_same shape (with_slot j f) (λ a. ap (λ l. record (shape a) { slots = l }) (adjust_same slot_shape f same_ j a.slots)) i w.accounts
+
+pub undone_shape : (entry : Undo) (w : World) → shapes (undone entry w) ≡ unshaped_one entry (shapes w)
+undone_shape (AccountWarmed i) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (SlotWarmed i j) w = same_slot i j _ (λ _. refl) w
+undone_shape (Balance i _) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (Nonce i _) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (Code i _) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (Storage i j _ _) w = same_slot i j _ (λ _. refl) w
+undone_shape (Transient _ _) w = refl
+undone_shape (Touched i) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (Destroyed i) w = adjust_same shape _ (λ _. refl) i w.accounts
+undone_shape (Created i tx cleared count) w =
+    adjust_view shape (λ a. record a { created_tx = tx; storage_cleared = cleared; slots = cond cleared a.slots (take count a.slots) })
+      (restored cleared count) (one cleared) i w.accounts
+  where
+    one : (b : Bool) (a : Account)
+        → shape (record a { created_tx = tx; storage_cleared = b; slots = cond b a.slots (take count a.slots) }) ≡ restored b count (shape a)
+    one true a = refl
+    one false a = ap (λ l. record (shape a) { cleared = false; slots = l }) (map_take slot_shape count a.slots)
+
+pub rewind_shape : (us : List Undo) (w : World) → shapes (rewind us w) ≡ unshaped us (shapes w)
+rewind_shape [] w = refl
+rewind_shape (entry ∷ rest) w = undone_shape entry (rewind rest w) ∙ ap (unshaped_one entry) (rewind_shape rest w)
+
+pub unshaped_append : (xs ys : List Undo) (l : List Shape) → unshaped (xs ++ ys) l ≡ unshaped xs (unshaped ys l)
+unshaped_append [] ys l = refl
+unshaped_append (x ∷ rest) ys l = ap (unshaped_one x) (unshaped_append rest ys l)
+
+abbrev pub map_option : {A B : Type 0} → (A → B) → Option A → Option B
+map_option f None = None
+map_option f (Some x) = Some (f x)
+
+pub at_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → get_elem? (map f l) i ≡ Some (f x)
+at_map f [] i x found = absurd (grind only found)
+at_map f (y ∷ rest) zero x found = ap (λ o. map_option f o) found
+at_map f (y ∷ rest) (suc i) x found = at_map f rest i x found
+
+pub from_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (y : B)
+    → get_elem? (map f l) i ≡ Some y → (x : A) × (get_elem? l i ≡ Some x) × (y ≡ f x)
+from_map f [] i y found = absurd (grind only found)
+from_map f (x ∷ rest) zero y found = (x, refl, some-injective _ _ (sym found))
+from_map f (x ∷ rest) (suc i) y found = from_map f rest i y found
+
+pub map_append : {A B : Type 0} (f : A → B) (xs ys : List A) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map_append f [] ys = refl
+map_append f (x ∷ rest) ys = ap (λ l. f x ∷ l) (map_append f rest ys)
+
+pub elsewhere : {A : Type 0} (i k : ℕ) (f : A → A) (l : List A) → k ≢ i → get_elem? (adjust i f l) k ≡ get_elem? l k
+elsewhere i k f [] _ = refl
+elsewhere zero zero f (x ∷ rest) apart = absurd (apart refl)
+elsewhere zero (suc k) f (x ∷ rest) _ = refl
+elsewhere (suc i) zero f (x ∷ rest) _ = refl
+elsewhere (suc i) (suc k) f (x ∷ rest) apart = elsewhere i k f rest (λ e. apart (ap suc e))
+
+-- An element past the end is the one that was put there.
+pub in_append : {A : Type 0} (xs : List A) (y z : A) (i : ℕ) → get_elem? (xs ++ [ y ]) i ≡ Some z → (get_elem? xs i ≡ Some z) ⊎ (z ≡ y)
+in_append [] y z zero found = inr (some-injective _ _ (sym found))
+in_append [] y z (suc i) found = absurd (grind only found)
+in_append (x ∷ rest) y z zero found = inl found
+in_append (x ∷ rest) y z (suc i) found = in_append rest y z i found
+
+pub adjust_nothing : {A : Type 0} (i : ℕ) (f : A → A) (l : List A) (x : A) → get_elem? l i ≡ Some x → f x ≡ x → adjust i f l ≡ l
+adjust_nothing i f [] x _ _ = refl
+adjust_nothing zero f (y ∷ rest) x found same_ =
+    ap (λ z. z ∷ rest) (ap f (some-injective _ _ found) ∙ same_ ∙ sym (some-injective _ _ found))
+adjust_nothing (suc i) f (y ∷ rest) x found same_ = ap (λ l. y ∷ l) (adjust_nothing i f rest x found same_)
+
+pub before_end : {A : Type 0} (xs ys : List A) (z : A) (i : ℕ) → get_elem? xs i ≡ Some z → get_elem? (xs ++ ys) i ≡ Some z
+before_end [] ys z i found = absurd (grind only found)
+before_end (x ∷ rest) ys z zero found = found
+before_end (x ∷ rest) ys z (suc i) found = before_end rest ys z i found
+
+pub at_option : {A : Type 0} (i : ℕ) (f : A → A) (l : List A) → get_elem? (adjust i f l) i ≡ map_option f (get_elem? l i)
+at_option i f [] = refl
+at_option zero f (x ∷ rest) = refl
+at_option (suc i) f (x ∷ rest) = at_option i f rest
+
+pub at_same : {A : Type 0} (i : ℕ) (f : A → A) (m l : List A) → get_elem? m i ≡ get_elem? l i
+    → get_elem? (adjust i f m) i ≡ get_elem? (adjust i f l) i
+at_same i f m l same_ = at_option i f m ∙ ap (map_option f) same_ ∙ sym (at_option i f l)
+
+-- What the records need of a step, whatever state is below.
+abbrev pub Placed : Op → World → Type 0
+Placed (create i) w = HasAccount i w
+Placed (load_account _ _ _) w = length w.accounts < 2 ^ 32
+Placed (load_slot i _ _ _) w = HasAccount i w
+Placed _ _ = ⊤
+
+abbrev pub AllPlaced : Acts → World → Type 0
+AllPlaced done _ = ⊤
+AllPlaced (act op rest) w = Placed op w × AllPlaced rest (step op w)
+AllPlaced (call inner success rest) w = AllPlaced inner w × AllPlaced rest (leave success w (run inner w))
+
+pub placed : (base : Base) (op : Op) (w : World) → Allowed base op w → Placed op w
+placed base (touch _) w _ = tt
+placed base (set_balance _ _) w _ = tt
+placed base (set_nonce _ _) w _ = tt
+placed base (set_code _ _ _) w _ = tt
+placed base (warm_account _) w _ = tt
+placed base (warm_slot _ _) w _ = tt
+placed base (store _ _ _ _) w _ = tt
+placed base (store_transient _ _) w _ = tt
+placed base (create i) w there = there
+placed base (destroy _) w _ = tt
+placed base (emit _) w _ = tt
+placed base (load_account _ _ _) w allowed = allowed.1
+placed base (load_code _ _) w _ = tt
+placed base (load_slot i _ _ _) w allowed = at_bound w.accounts i allowed.1
+placed base (load_transient _ _) w _ = tt
+placed base (set_tag _ _ _) w _ = tt
+
+pub all_placed : (base : Base) (acts : Acts) (w : World) → Possible base acts w → AllPlaced acts w
+all_placed base done w _ = tt
+all_placed base (act op rest) w can = (placed base op w can.0, all_placed base rest (step op w) can.1)
+all_placed base (call inner success rest) w can =
+    (all_placed base inner w can.0, all_placed base rest (leave success w (run inner w)) can.1)
+
+mod _ (reads : ReadSet) where
+  abbrev pub Sourced : Shape → U256 × U256 → Type 0
+  Sourced s p = (s.cleared ≡ true) ⊎ HasRead reads s.address p.0.field-0 p.1
+
+  abbrev pub Sources : List Shape → Type 0
+  Sources l = (i j : ℕ) (s : Shape) (p : U256 × U256) → get_elem? l i ≡ Some s → get_elem? s.slots j ≡ Some p → Sourced s p
+
+  abbrev pub Fits : Undo → List Shape → Type 0
+  Fits (Created i _ _ count) l = (s : Shape) × (get_elem? l i ≡ Some s) × (count ≤ length s.slots)
+  Fits _ _ = ⊤
+
+  -- The sources are there after each number of steps back.
+  abbrev pub Backed : List Undo → List Shape → Type 0
+  Backed [] l = Sources l
+  Backed (entry ∷ rest) l = Backed rest l × Fits entry (unshaped rest l) × Sources (unshaped (entry ∷ rest) l)
+
+  pub backed_all : (us : List Undo) (l : List Shape) → Backed us l → Sources (unshaped us l)
+  backed_all [] l held = held
+  backed_all (entry ∷ rest) l held = held.2
+
+  pub backed_drop : (n : ℕ) (us : List Undo) (l : List Shape) → Backed us l → Sources (unshaped (drop n us) l)
+  backed_drop zero us l held = backed_all us l held
+  backed_drop (suc n) [] l held = held
+  backed_drop (suc n) (entry ∷ rest) l held = backed_drop n rest l held.0
+
+  pub backed_rest : (xs ys : List Undo) (l : List Shape) → Backed (xs ++ ys) l → Backed xs (unshaped ys l)
+  backed_rest [] ys l held = backed_all ys l held
+  backed_rest (x ∷ rest) ys l held =
+      (backed_rest rest ys l held.0, subst (Fits x) (unshaped_append rest ys l) held.1,
+        subst (λ m. Sources (unshaped_one x m)) (unshaped_append rest ys l) held.2)
+
+  pub backed_append : (xs ys : List Undo) (l old : List Shape) → unshaped ys l ≡ old → Backed xs old → Backed ys l → Backed (xs ++ ys) l
+  backed_append [] ys l old back held more = more
+  backed_append (x ∷ rest) ys l old back held more =
+      let same_ : unshaped (rest ++ ys) l ≡ unshaped rest old = unshaped_append rest ys l ∙ ap (unshaped rest) back in
+      (backed_append rest ys l old back held.0 more, subst (Fits x) (sym same_) held.1,
+        subst (λ m. Sources (unshaped_one x m)) (sym same_) held.2)
+
+  -- Undos that leave all of this alone.
+  abbrev pub Mute : List Undo → Type 0
+  Mute us = (l : List Shape) → (unshaped us l ≡ l) × (Sources l → Backed us l)
+
+  pub mute_none : Mute []
+  mute_none l = (refl, λ held. held)
+
+  pub mute_noted : {A : Type 0} (note : A → List Undo) → ((a : A) → Mute (note a)) → (o : Option A) → Mute (noted note o)
+  mute_noted note each None = mute_none
+  mute_noted note each (Some a) = each a
+
+  pub mute_unless : (b : Bool) (entry : Undo) → Mute [ entry ] → Mute (unless b entry)
+  mute_unless true entry one = mute_none
+  mute_unless false entry one = one
+
+  pub backed_mute : (us more : List Undo) (l : List Shape) → Mute more → Backed us l → Backed (us ++ more) l
+  backed_mute us more l mute held = backed_append us more l l (mute l).0 held ((mute l).1 (top us l held))
+    where
+      top : (us : List Undo) (l : List Shape) → Backed us l → Sources l
+      top [] l held = held
+      top (_ ∷ rest) l held = top rest l held.0
+
+  pub backed_now : (us : List Undo) (l : List Shape) → Backed us l → Sources l
+  backed_now [] l held = held
+  backed_now (_ ∷ rest) l held = backed_now rest l held.0
+
+  pub adjust_append : {A : Type 0} (i : ℕ) (f : A → A) (l : List A) (x : A)
+      → (y : A) × (adjust i f (l ++ [ x ]) ≡ adjust i f l ++ [ y ]) × ((y ≡ x) ⊎ (y ≡ f x))
+  adjust_append zero f [] x = (f x, refl, inr refl)
+  adjust_append (suc i) f [] x = (x, refl, inl refl)
+  adjust_append zero f (y ∷ rest) x = (x, refl, inl refl)
+  adjust_append (suc i) f (y ∷ rest) x =
+      let more = adjust_append i f rest x in
+      (more.0, ap (λ l. y ∷ l) more.1, more.2)
+
+  pub empty_stays : (cleared : Bool) (count : ℕ) (s : Shape) → s.slots ≡ [] → (restored cleared count s).slots ≡ []
+  empty_stays true count s none = none
+  empty_stays false count s none = ap (take count) none ∙ take-nil count
+
+  abbrev pub Pushed : List Shape → List Shape → Type 0
+  Pushed l m = (s : Shape) × (m ≡ l ++ [ s ]) × (s.slots ≡ [])
+
+  pub pushed_one : (entry : Undo) (l m : List Shape) → Pushed l m → Pushed (unshaped_one entry l) (unshaped_one entry m)
+  pushed_one (Created i _ cleared count) l m (s, is, none) =
+      let more = adjust_append i (restored cleared count) l s in
+      (more.0, ap (adjust i (restored cleared count)) is ∙ more.1,
+        elim more.2 [
+            inl e ↦ ap (λ t. t.slots) e ∙ none
+          | inr e ↦ ap (λ t. t.slots) e ∙ empty_stays cleared count s none
+          ])
+  pushed_one (AccountWarmed _) l m p = p
+  pushed_one (SlotWarmed _ _) l m p = p
+  pushed_one (Balance _ _) l m p = p
+  pushed_one (Nonce _ _) l m p = p
+  pushed_one (Code _ _) l m p = p
+  pushed_one (Storage _ _ _ _) l m p = p
+  pushed_one (Transient _ _) l m p = p
+  pushed_one (Touched _) l m p = p
+  pushed_one (Destroyed _) l m p = p
+
+  pub pushed_all : (us : List Undo) (l m : List Shape) → Pushed l m → Pushed (unshaped us l) (unshaped us m)
+  pushed_all [] l m p = p
+  pushed_all (x ∷ rest) l m p = pushed_one x (unshaped rest l) (unshaped rest m) (pushed_all rest l m p)
+
+  pub sources_pushed : (l m : List Shape) → Pushed l m → Sources l → Sources m
+  sources_pushed l m (s, is, none) held i j t p at_ here =
+      elim (in_append l s t i (ap (λ k. get_elem? k i) (sym is) ∙ at_)) [
+          inl old ↦ held i j t p old here
+        | inr new ↦ absurd (nothing j (ap (λ k. get_elem? k j) (sym none ∙ ap (λ u. u.slots) (sym new)) ∙ here))
+        ]
+    where
+      nothing : (j : ℕ) → get_elem? [] j ≡ Some p → ⊥
+      nothing j found = grind only found
+
+  pub fits_pushed : (entry : Undo) (l m : List Shape) → Pushed l m → Fits entry l → Fits entry m
+  fits_pushed (Created i _ _ count) l m (s, is, _) fits =
+      (fits.0, ap (λ k. get_elem? k i) is ∙ before_end l [ s ] fits.0 i fits.1, fits.2)
+  fits_pushed (AccountWarmed _) l m _ _ = tt
+  fits_pushed (SlotWarmed _ _) l m _ _ = tt
+  fits_pushed (Balance _ _) l m _ _ = tt
+  fits_pushed (Nonce _ _) l m _ _ = tt
+  fits_pushed (Code _ _) l m _ _ = tt
+  fits_pushed (Storage _ _ _ _) l m _ _ = tt
+  fits_pushed (Transient _ _) l m _ _ = tt
+  fits_pushed (Touched _) l m _ _ = tt
+  fits_pushed (Destroyed _) l m _ _ = tt
+
+  pub backed_pushed : (us : List Undo) (l m : List Shape) → Pushed l m → Backed us l → Backed us m
+  backed_pushed [] l m p held = sources_pushed l m p held
+  backed_pushed (x ∷ rest) l m p held =
+      (backed_pushed rest l m p held.0, fits_pushed x (unshaped rest l) (unshaped rest m) (pushed_all rest l m p) held.1,
+        sources_pushed (unshaped (x ∷ rest) l) (unshaped (x ∷ rest) m) (pushed_all (x ∷ rest) l m p) held.2)
+
+  abbrev pub with_pair : U256 × U256 → Shape → Shape
+  with_pair p s = record s { slots = s.slots ++ [ p ] }
+
+  -- The second list is the first with one more slot in the account at this place, which has its source, or without it.
+  pub record Widened (i : ℕ) (p : U256 × U256) (l m : List Shape) : Type 0 where
+    pub rest : (k : ℕ) → k ≢ i → get_elem? m k ≡ get_elem? l k
+    pub old : Shape
+    pub new : Shape
+    pub was : get_elem? l i ≡ Some old
+    pub is : get_elem? m i ≡ Some new
+    pub how : (new ≡ old) ⊎ ((new ≡ with_pair p old) × Sourced old p)
+
+  pub widened_one : (entry : Undo) (i : ℕ) (p : U256 × U256) (l m : List Shape)
+      → Fits entry l → Widened i p l m → Widened i p (unshaped_one entry l) (unshaped_one entry m)
+  widened_one (Created k _ cleared count) i p l m (s, found, below) w =
+      elim (same_or_not i k) [
+          inr apart ↦ record {
+            rest = λ j other. off j other;
+            old = w.old;
+            new = w.new;
+            was = elsewhere k i (restored cleared count) l apart ∙ w.was;
+            is = elsewhere k i (restored cleared count) m apart ∙ w.is;
+            how = w.how
+          }
+        | inl e ↦ record {
+            rest = λ j other. off j other;
+            old = restored cleared count w.old;
+            new = restored cleared count w.new;
+            was = subst (λ j. get_elem? (adjust j (restored cleared count) l) i ≡ _) e (at_adjust i (restored cleared count) l w.old w.was);
+            is = subst (λ j. get_elem? (adjust j (restored cleared count) m) i ≡ _) e (at_adjust i (restored cleared count) m w.new w.is);
+            how =
+              again cleared w.how
+                (subst (λ t. count ≤ length t.slots) (some-injective _ _ (sym found ∙ ap (get_elem? l) (sym e) ∙ w.was)) below)
+          }
+        ]
+    where
+      off : (j : ℕ) → j ≢ i
+          → get_elem? (adjust k (restored cleared count) m) j ≡ get_elem? (adjust k (restored cleared count) l) j
+      off j other =
+          elim (same_or_not j k) [
+              inr apart ↦
+                elsewhere k j (restored cleared count) m apart ∙ w.rest j other ∙ sym (elsewhere k j (restored cleared count) l apart)
+            | inl e ↦
+                absurd_or_same j other e
+            ]
+        where
+          absurd_or_same : (j : ℕ) → j ≢ i → j ≡ k
+              → get_elem? (adjust k (restored cleared count) m) j ≡ get_elem? (adjust k (restored cleared count) l) j
+          absurd_or_same j other e =
+              subst (λ n. get_elem? (adjust n (restored cleared count) m) j ≡ get_elem? (adjust n (restored cleared count) l) j) e
+                (at_same j (restored cleared count) m l (w.rest j other))
+      again : (b : Bool) → (w.new ≡ w.old) ⊎ ((w.new ≡ with_pair p w.old) × Sourced w.old p) → count ≤ length w.old.slots
+          → (restored b count w.new ≡ restored b count w.old)
+            ⊎ ((restored b count w.new ≡ with_pair p (restored b count w.old)) × Sourced (restored b count w.old) p)
+      again b (inl e) _ = inl (ap (restored b count) e)
+      again true (inr (e, _)) _ = inr (ap (restored true count) e, inl refl)
+      again false (inr (e, _)) short =
+          inl (ap (restored false count) e
+            ∙ ap (λ l. record w.old { cleared = false; slots = l }) (take-append_of_le count w.old.slots [ p ] short))
+  widened_one (AccountWarmed _) i p l m _ w = w
+  widened_one (SlotWarmed _ _) i p l m _ w = w
+  widened_one (Balance _ _) i p l m _ w = w
+  widened_one (Nonce _ _) i p l m _ w = w
+  widened_one (Code _ _) i p l m _ w = w
+  widened_one (Storage _ _ _ _) i p l m _ w = w
+  widened_one (Transient _ _) i p l m _ w = w
+  widened_one (Touched _) i p l m _ w = w
+  widened_one (Destroyed _) i p l m _ w = w
+
+  pub widened_all : (us : List Undo) (i : ℕ) (p : U256 × U256) (l m : List Shape)
+      → Backed us l → Widened i p l m → Widened i p (unshaped us l) (unshaped us m)
+  widened_all [] i p l m _ w = w
+  widened_all (x ∷ rest) i p l m held w =
+      widened_one x i p (unshaped rest l) (unshaped rest m) held.1 (widened_all rest i p l m held.0 w)
+
+  pub sources_widened : (i : ℕ) (p : U256 × U256) (l m : List Shape) → Widened i p l m → Sources l → Sources m
+  sources_widened i p l m w held k j t q at_ here =
+      elim (same_or_not k i) [
+          inr apart ↦ held k j t q (sym (w.rest k apart) ∙ at_) here
+        | inl e ↦ this w.how (some-injective _ _ (sym at_ ∙ ap (get_elem? m) e ∙ w.is))
+        ]
+    where
+      old_one : get_elem? w.old.slots j ≡ Some q → Sourced w.old q
+      old_one found = held i j w.old q w.was found
+      this : (w.new ≡ w.old) ⊎ ((w.new ≡ with_pair p w.old) × Sourced w.old p) → t ≡ w.new → Sourced t q
+      this (inl same_) is = subst (λ s. Sourced s q) (sym (is ∙ same_)) (old_one (ap (λ s. get_elem? s.slots j) (sym (is ∙ same_)) ∙ here))
+      this (inr (more, from)) is =
+          subst (λ s. Sourced s q) (sym (is ∙ more))
+            (elim (in_append w.old.slots p q j (ap (λ s. get_elem? s.slots j) (sym (is ∙ more)) ∙ here)) [
+                inl found ↦ old_one found
+              | inr e ↦ subst (Sourced w.old) (sym e) from
+              ])
+
+  pub fits_widened : (entry : Undo) (i : ℕ) (p : U256 × U256) (l m : List Shape) → Widened i p l m → Fits entry l → Fits entry m
+  fits_widened (Created k _ _ count) i p l m w (s, found, below) =
+      elim (same_or_not k i) [
+          inr apart ↦ (s, w.rest k apart ∙ found, below)
+        | inl e ↦
+            (w.new, ap (get_elem? m) e ∙ w.is,
+              longer w.how (subst (λ t. count ≤ length t.slots) (some-injective _ _ (sym found ∙ ap (get_elem? l) e ∙ w.was)) below))
+        ]
+    where
+      longer : (w.new ≡ w.old) ⊎ ((w.new ≡ with_pair p w.old) × Sourced w.old p) → count ≤ length w.old.slots → count ≤ length w.new.slots
+      longer (inl same_) short = subst (λ t. count ≤ length t.slots) (sym same_) short
+      longer (inr (more, _)) short =
+          subst (λ t. count ≤ length t.slots) (sym more) (rw (length-append w.old.slots [ p ]) (omega only short))
+  fits_widened (AccountWarmed _) i p l m _ _ = tt
+  fits_widened (SlotWarmed _ _) i p l m _ _ = tt
+  fits_widened (Balance _ _) i p l m _ _ = tt
+  fits_widened (Nonce _ _) i p l m _ _ = tt
+  fits_widened (Code _ _) i p l m _ _ = tt
+  fits_widened (Storage _ _ _ _) i p l m _ _ = tt
+  fits_widened (Transient _ _) i p l m _ _ = tt
+  fits_widened (Touched _) i p l m _ _ = tt
+  fits_widened (Destroyed _) i p l m _ _ = tt
+
+  pub backed_widened : (us : List Undo) (i : ℕ) (p : U256 × U256) (l m : List Shape) → Widened i p l m → Backed us l → Backed us m
+  backed_widened [] i p l m w held = sources_widened i p l m w held
+  backed_widened (x ∷ rest) i p l m w held =
+      let below = widened_all rest i p l m held.0 w in
+      (backed_widened rest i p l m w held.0, fits_widened x i p (unshaped rest l) (unshaped rest m) below held.1,
+        sources_widened i p (unshaped (x ∷ rest) l) (unshaped (x ∷ rest) m) (widened_one x i p (unshaped rest l) (unshaped rest m) held.1 below)
+          held.2)
+
+  pub backed_created : (us : List Undo) (i at tx : ℕ) (l : List Shape) (s : Shape)
+      → at ≡ i → get_elem? l i ≡ Some s → Backed us l
+      → Backed (us ++ [ Created at tx s.cleared (length s.slots) ]) (adjust i (λ t. record t { cleared = true }) l)
+  backed_created us i at tx l s same_ found held =
+      backed_append us [ entry ] (adjust i wiped l) l back held
+        (now, (wiped s, ap (get_elem? (adjust i wiped l)) same_ ∙ at_adjust i wiped l s found, omega),
+          subst Sources (sym back) (backed_now us l held))
+    where
+      entry : Undo
+      entry = Created at tx s.cleared (length s.slots)
+      wiped : Shape → Shape
+      wiped t = record t { cleared = true }
+      whole : (b : Bool) (t : Shape) → t.cleared ≡ b → restored b (length t.slots) (wiped t) ≡ t
+      whole true t is = ap (λ c. record t { cleared = c }) (sym is)
+      whole false t is = ap (λ c. record t { cleared = c; slots = take (length t.slots) t.slots }) (sym is) ∙ ap (λ k. record t { slots = k }) (take-length t.slots)
+      back : unshaped_one entry (adjust i wiped l) ≡ l
+      back =
+          ap (λ k. adjust k (restored s.cleared (length s.slots)) (adjust i wiped l)) same_
+            ∙ adjust_twice i (restored s.cleared (length s.slots)) wiped l
+            ∙ adjust_nothing i _ l s found (whole s.cleared s refl)
+      now : Sources (adjust i wiped l)
+      now k j t p at_ here =
+          elim (same_or_not k i) [
+              inr apart ↦ backed_now us l held k j t p (sym (elsewhere i k wiped l apart) ∙ at_) here
+            | inl e ↦
+                inl (ap (λ u. u.cleared)
+                  (some-injective _ _ (sym at_ ∙ ap (get_elem? (adjust i wiped l)) e ∙ at_adjust i wiped l s found)))
+            ]
+
+  abbrev pub ticket : Shape → List ℕ × ℕ × Option AccountInfo
+  ticket s = (s.address, s.read_index, s.db_info)
+
+  pub tickets_kept : (us : List Undo) (l : List Shape) → map ticket (unshaped us l) ≡ map ticket l
+  tickets_kept [] l = refl
+  tickets_kept (x ∷ rest) l = one x (unshaped rest l) ∙ tickets_kept rest l
+    where
+      one : (entry : Undo) (l : List Shape) → map ticket (unshaped_one entry l) ≡ map ticket l
+      one (Created i _ cleared count) l = adjust_same ticket (restored cleared count) (λ _. refl) i l
+      one (AccountWarmed _) l = refl
+      one (SlotWarmed _ _) l = refl
+      one (Balance _ _) l = refl
+      one (Nonce _ _) l = refl
+      one (Code _ _) l = refl
+      one (Storage _ _ _ _) l = refl
+      one (Transient _ _) l = refl
+      one (Touched _) l = refl
+      one (Destroyed _) l = refl
+
+  abbrev pub Named : List ℕ × ℕ × Option AccountInfo → Type 0
+  Named t = (r : AccountRead) × (get_elem? reads.accounts t.1 ≡ Some r) × (r.address ≡ t.0) × (r.info ≡ t.2)
+
+  -- What is kept from step to step.
+  pub record Told_of (us : List Undo) (l : List Shape) : Type 0 where
+    pub named : (i : ℕ) (t : List ℕ × ℕ × Option AccountInfo) → get_elem? (map ticket l) i ≡ Some t → Named t
+    pub backed : Backed us l
+    pub room : length l ≤ 2 ^ 32
+
+  abbrev pub Known : World → Type 0
+  Known w = Told_of w.undo (shapes w)
+
+  pub same_length : (us : List Undo) (l : List Shape) → length (unshaped us l) ≡ length l
+  same_length us l = sym (length-map (unshaped us l) ticket) ∙ ap length (tickets_kept us l) ∙ length-map l ticket
+
+  pub known_back : (n logs : ℕ) (w : World) → Known w → Known (revert n logs w)
+  known_back n logs w k =
+      let is : shapes (rewind (drop n w.undo) w) ≡ unshaped (drop n w.undo) (shapes w) = rewind_shape (drop n w.undo) w in
+      subst (Told_of (take n w.undo)) (sym is) record {
+        named = λ i t found. k.named i t (ap (λ m. get_elem? m i) (sym (tickets_kept (drop n w.undo) (shapes w))) ∙ found);
+        backed =
+          backed_rest (take n w.undo) (drop n w.undo) (shapes w)
+            (subst (λ us. Backed us (shapes w)) (sym (take-append-drop n w.undo)) k.backed);
+        room = subst (λ m. m ≤ 2 ^ 32) (sym (same_length (drop n w.undo) (shapes w))) k.room
+      }
+
+  -- A step that changes nothing the records speak about.
+  pub known_mute : (w v : World) (more : List Undo) → v.undo ≡ w.undo ++ more → shapes v ≡ shapes w → Mute more → Known w → Known v
+  known_mute w v more undo is mute k =
+      subst (λ us. Told_of us (shapes v)) (sym undo) (subst (Told_of (w.undo ++ more)) (sym is) record {
+        named = k.named;
+        backed = backed_mute w.undo more (shapes w) mute k.backed;
+        room = k.room
+      })
+
+  pub mute_account : (i : ℕ) (f : Account → Account) (note : Account → List Undo) (w : World)
+      → ((a : Account) → shape (f a) ≡ shape a) → ((a : Account) → Mute (note a)) → Known w → Known (on_account i f note w)
+  mute_account i f note w same_ mute k =
+      known_mute w (on_account i f note w) (noted note (get_elem? w.accounts i)) refl (adjust_same shape f same_ i w.accounts)
+        (mute_noted note mute (get_elem? w.accounts i)) k
+
+  pub mute_slot : (i j : ℕ) (f : Slot → Slot) (note : Slot → List Undo) (w : World)
+      → ((s : Slot) → slot_shape (f s) ≡ slot_shape s) → ((s : Slot) → Mute (note s)) → Known w → Known (on_slot i j f note w)
+  mute_slot i j f note w same_ mute k =
+      mute_account i (with_slot j f) (λ a. noted note (get_elem? a.slots j)) w
+        (λ a. ap (λ l. record (shape a) { slots = l }) (adjust_same slot_shape f same_ j a.slots))
+        (λ a. mute_noted note mute (get_elem? a.slots j)) k
+
+  pub quiet : (entry : Undo) → ((l : List Shape) → unshaped_one entry l ≡ l) → ((l : List Shape) → Fits entry l) → Mute [ entry ]
+  quiet entry same_ fits l = (same_ l, λ held. (held, fits l, subst Sources (sym (same_ l)) held))
+
+  pub known_loaded : (address : List ℕ) (loaded : Option AccountInfo) (place : ℕ) (w : World)
+      → Files_op reads (load_account address loaded place) w → length w.accounts < 2 ^ 32
+      → Known w → Known (step (load_account address loaded place) w)
+  known_loaded address loaded place w filed room k =
+      subst (Told_of w.undo) (sym (map_append shape w.accounts [ fresh_account address loaded place ])) record {
+        named = λ i t found.
+          elim (in_append (map ticket (shapes w)) (address, place, loaded) t i
+              (ap (λ l. get_elem? l i) (sym (map_append ticket (shapes w) [ s ])) ∙ found)) [
+              inl old ↦ k.named i t old
+            | inr new ↦ subst Named (sym new) filed
+            ];
+        backed = backed_pushed w.undo (shapes w) (shapes w ++ [ s ]) (s, refl, refl) k.backed;
+        room = rw (length-append (shapes w) [ s ]) (rw (length-map w.accounts shape) (omega only room))
+      }
+    where
+      s : Shape
+      s = shape (fresh_account address loaded place)
+
+  pub known_slot : (i : ℕ) (key v : U256) (from_base : Bool) (w : World) (a : Account)
+      → get_elem? w.accounts i ≡ Some a → Files_op reads (load_slot i key v from_base) w
+      → Known w → Known (step (load_slot i key v from_base) w)
+  known_slot i key v from_base w a found filed k = record {
+        named = λ j t at_. k.named j t (ap (λ l. get_elem? l j) (sym names) ∙ at_);
+        backed = backed_widened w.undo i (key, v) (shapes w) (shapes new) wide k.backed;
+        room =
+          subst (λ n. n ≤ 2 ^ 32)
+            (sym (length-map new.accounts shape ∙ adjust_length i change w.accounts ∙ sym (length-map w.accounts shape))) k.room
+      }
+    where
+      change : Account → Account
+      change b = record b { slots = b.slots ++ [ fresh_slot key v from_base ] }
+      new : World
+      new = step (load_slot i key v from_base) w
+      moved : shapes new ≡ adjust i (with_pair (key, v)) (shapes w)
+      moved =
+          adjust_view shape change (with_pair (key, v))
+            (λ b. ap (λ l. record (shape b) { slots = l }) (map_append slot_shape b.slots [ fresh_slot key v from_base ])) i w.accounts
+      names : map ticket (shapes new) ≡ map ticket (shapes w)
+      names = ap (map ticket) moved ∙ adjust_same ticket (with_pair (key, v)) (λ _. refl) i (shapes w)
+      wide : Widened i (key, v) (shapes w) (shapes new)
+      wide = record {
+          rest = λ j apart. ap (λ l. get_elem? l j) moved ∙ elsewhere i j (with_pair (key, v)) (shapes w) apart;
+          old = shape a;
+          new = with_pair (key, v) (shape a);
+          was = at_map shape w.accounts i a found;
+          is =
+            ap (λ l. get_elem? l i) moved
+              ∙ at_adjust i (with_pair (key, v)) (shapes w) (shape a) (at_map shape w.accounts i a found);
+          how = inr (refl, filed a found)
+        }
+
+  pub small_place : (i n : ℕ) → i < n → n ≤ 2 ^ 32 → u32 i ≡ i
+  small_place i n below room = u32_small i (omega only (below, room))
+
+  pub known_created : (i : ℕ) (w : World) → HasAccount i w → Known w → Known (step (create i) w)
+  known_created i w there k =
+      let it = has_some w.accounts i there in
+      let a : Account = it.0 in
+      let found : get_elem? w.accounts i ≡ Some a = it.1 in
+      let fits : u32 i ≡ i =
+        small_place i (length w.accounts) there (subst (λ n. n ≤ 2 ^ 32) (length-map w.accounts shape) k.room) in
+      let moved : shapes (step (create i) w) ≡ adjust i (λ t. record t { cleared = true }) (shapes w) =
+        adjust_view shape (λ b. record b { created_tx = w.tx; storage_cleared = true }) (λ t. record t { cleared = true }) (λ _. refl) i
+          w.accounts in
+      let undo : (step (create i) w).undo ≡ w.undo ++ [ Created (u32 i) a.created_tx a.storage_cleared (length (shape a).slots) ] =
+        ap (λ o. w.undo ++ noted (λ b. [ Created (u32 i) b.created_tx b.storage_cleared (length b.slots) ]) o) found
+          ∙ ap (λ n. w.undo ++ [ Created (u32 i) a.created_tx a.storage_cleared n ]) (sym (length-map a.slots slot_shape)) in
+      subst (λ us. Told_of us (shapes (step (create i) w))) (sym undo)
+        (subst (Told_of (w.undo ++ [ Created (u32 i) a.created_tx a.storage_cleared (length (shape a).slots) ])) (sym moved) record {
+          named = λ j t at_.
+            k.named j t (ap (λ l. get_elem? l j) (sym (adjust_same ticket (λ t. record t { cleared = true }) (λ _. refl) i (shapes w))) ∙ at_);
+          backed =
+            backed_created w.undo i (u32 i) a.created_tx (shapes w) (shape a) fits (at_map shape w.accounts i a found) k.backed;
+          room = subst (λ n. n ≤ 2 ^ 32) (sym (adjust_length i (λ t. record t { cleared = true }) (shapes w))) k.room
+        })
+
+  pub known_step : (op : Op) (w : World) → Files_op reads op w → Placed op w → Known w → Known (step op w)
+  known_step (touch i) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. mute_unless a.touched _ (quiet (Touched (u32 i)) (λ _. refl) (λ _. tt))) k
+  known_step (set_balance i v) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. mute_unless _ _ (quiet (Balance (u32 i) a.info.balance) (λ _. refl) (λ _. tt))) k
+  known_step (set_nonce i n) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. mute_unless _ _ (quiet (Nonce (u32 i) a.info.nonce) (λ _. refl) (λ _. tt))) k
+  known_step (set_code i hash code) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. quiet (Code (u32 i) (a.info.code_hash, a.code)) (λ _. refl) (λ _. tt)) k
+  known_step (warm_account i) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. mute_unless _ _ (quiet (AccountWarmed (u32 i)) (λ _. refl) (λ _. tt))) k
+  known_step (warm_slot i j) w _ _ k =
+      mute_slot i j _ _ w (λ s. once (eqb s.accessed_tx (u32 w.tx)) s) (λ s. mute_unless _ _ (quiet (SlotWarmed (u32 i) (u32 j)) (λ _. refl) (λ _. tt))) k
+    where
+      once : (b : Bool) (s : Slot)
+          → slot_shape (cond b s (record s { accessed_tx = u32 w.tx; original = s.present })) ≡ slot_shape s
+      once true s = refl
+      once false s = refl
+  known_step (store i j v tag) w _ _ k =
+      mute_slot i j _ _ w (λ _. refl) (λ s. mute_unless _ _ (quiet (Storage (u32 i) (u32 j) s.tag s.present) (λ _. refl) (λ _. tt))) k
+  known_step (store_transient p v) w _ _ k =
+      known_mute w (step (store_transient p v) w) _ refl refl
+        (mute_noted _ (λ s. mute_unless _ _ (quiet (Transient (u32 p) s.present) (λ _. refl) (λ _. tt))) (get_elem? w.fleeting p)) k
+  known_step (create i) w _ there k = known_created i w there k
+  known_step (destroy i) w _ _ k =
+      mute_account i _ _ w (λ _. refl) (λ a. mute_unless a.destroyed _ (quiet (Destroyed (u32 i)) (λ _. refl) (λ _. tt))) k
+  known_step (emit entry) w _ _ k = k
+  known_step (load_account address loaded place) w filed room k = known_loaded address loaded place w filed room k
+  known_step (load_code i code) w _ _ k =
+      subst (Told_of w.undo) (sym (adjust_same shape (λ a. record a { code = Some code }) (λ _. refl) i w.accounts)) k
+  known_step (load_slot i key v from_base) w filed there k =
+      let it = has_some w.accounts i there in known_slot i key v from_base w it.0 it.1 filed k
+  known_step (load_transient address key) w _ _ k = k
+  known_step (set_tag i j tag) w _ _ k = subst (Told_of w.undo) (sym (same_slot i j (λ s. record s { tag = tag }) (λ _. refl) w)) k
+
+  pub known_run : (acts : Acts) (w : World) → Files reads acts w → AllPlaced acts w → Known w → Known (run acts w)
+  known_run done w _ _ k = k
+  known_run (act op rest) w filed can k = known_run rest (step op w) filed.1 can.1 (known_step op w filed.0 can.0 k)
+  known_run (call inner success rest) w filed can k =
+      known_run rest (leave success w (run inner w)) filed.1 can.1 (left success (known_run inner w filed.0 can.0 k))
+    where
+      left : (b : Bool) → Known (run inner w) → Known (leave b w (run inner w))
+      left true k = k
+      left false k = known_back (length w.undo) (length w.logs) (run inner w) k
+
+  pub sources_of : (w : World) → Filed_slots reads w → Sources (shapes w)
+  sources_of w held i j s p at_ here =
+      let one = from_map shape w.accounts i s at_ in
+      let two = from_map slot_shape one.0.slots j p (ap (λ t. get_elem? t.slots j) (sym one.2) ∙ here) in
+      subst (λ t. Sourced t p) (sym one.2) (subst (Sourced (shape one.0)) (sym two.2) (held i j one.0 two.0 one.1 two.1))
+
+  pub slots_of : (w : World) → Sources (shapes w) → Filed_slots reads w
+  slots_of w held i j a s at_ here = held i j (shape a) (slot_shape s) (at_map shape w.accounts i a at_) (at_map slot_shape a.slots j s here)
+
+  pub fits_of : (entry : Undo) (w : World) → Cut entry w → Fits entry (shapes w)
+  fits_of (Created i _ _ count) w (a, found, below) =
+      (shape a, at_map shape w.accounts i a found, rw (length-map a.slots slot_shape) below)
+  fits_of (AccountWarmed _) w _ = tt
+  fits_of (SlotWarmed _ _) w _ = tt
+  fits_of (Balance _ _) w _ = tt
+  fits_of (Nonce _ _) w _ = tt
+  fits_of (Code _ _) w _ = tt
+  fits_of (Storage _ _ _ _) w _ = tt
+  fits_of (Transient _ _) w _ = tt
+  fits_of (Touched _) w _ = tt
+  fits_of (Destroyed _) w _ = tt
+
+  pub cut_of : (entry : Undo) (w : World) → Fits entry (shapes w) → Cut entry w
+  cut_of (Created i _ _ count) w (s, found, below) =
+      let one = from_map shape w.accounts i s found in
+      (one.0, one.1, subst (λ n. count ≤ n) (ap (λ t. length t.slots) one.2 ∙ length-map one.0.slots slot_shape) below)
+  cut_of (AccountWarmed _) w _ = tt
+  cut_of (SlotWarmed _ _) w _ = tt
+  cut_of (Balance _ _) w _ = tt
+  cut_of (Nonce _ _) w _ = tt
+  cut_of (Code _ _) w _ = tt
+  cut_of (Storage _ _ _ _) w _ = tt
+  cut_of (Transient _ _) w _ = tt
+  cut_of (Touched _) w _ = tt
+  cut_of (Destroyed _) w _ = tt
+
+  pub backed_of : (us : List Undo) (w : World) → Cuts us w → ((n : ℕ) → Filed_slots reads (rewind (drop n us) w)) → Backed us (shapes w)
+  backed_of [] w _ held = sources_of w (held 0)
+  backed_of (x ∷ rest) w cuts held =
+      (backed_of rest w cuts.0 (λ n. held (suc n)),
+        subst (Fits x) (rewind_shape rest w) (fits_of x (rewind rest w) cuts.1),
+        subst Sources (rewind_shape (x ∷ rest) w) (sources_of (rewind (x ∷ rest) w) (held 0)))
+
+  pub cuts_of : (us : List Undo) (w : World) → Backed us (shapes w) → Cuts us w
+  cuts_of [] w _ = tt
+  cuts_of (x ∷ rest) w held = (cuts_of rest w held.0, cut_of x (rewind rest w) (subst (Fits x) (sym (rewind_shape rest w)) held.1))
+
+  pub known_of : (w : World) → Recorded reads w → Known w
+  known_of w r = record {
+      named = λ i t found.
+        let one = from_map ticket (shapes w) i t found in
+        let two = from_map shape w.accounts i one.0 one.1 in
+        subst Named (sym (one.2 ∙ ap ticket two.2)) (r.accounts i two.0 two.1);
+      backed = backed_of w.undo w r.cuts r.slots;
+      room = rw (length-map w.accounts shape) r.room
+    }
+
+  pub recorded_of : (w : World) → Known w → Recorded reads w
+  recorded_of w k = record {
+      accounts = λ i a found. k.named i (ticket (shape a)) (at_map ticket (shapes w) i (shape a) (at_map shape w.accounts i a found));
+      slots = λ n.
+        slots_of (rewind (drop n w.undo) w)
+          (subst Sources (sym (rewind_shape (drop n w.undo) w)) (backed_drop n w.undo (shapes w) k.backed));
+      cuts = cuts_of w.undo w k.backed;
+      room = subst (λ n. n ≤ 2 ^ 32) (length-map w.accounts shape) k.room
+    }
+
+  -- Whatever a transaction does, its calls that were given up included, all that its journal holds of the state below
+  -- keeps its record, if every load left one.
+  pub recorded_run : (base : Base) (acts : Acts) (w : World)
+      → Recorded reads w → Files reads acts w → Possible base acts w → Recorded reads (run acts w)
+  recorded_run base acts w r filed can = recorded_of (run acts w) (known_run acts w filed (all_placed base acts w can) (known_of w r))
+
+pub read_grows : (r s : ReadSet) → Grows r s → (address key : List ℕ) (v : U256) → HasRead r address key v → HasRead s address key v
+read_grows r s g address key v (i, it, found, named, key_is, value_is) = (i, it, g.storage i it found, named, key_is, value_is)
+
+pub sources_grow : (r s : ReadSet) → Grows r s → (l : List Shape) → Sources r l → Sources s l
+sources_grow r s g l held i j t p at_ here =
+    elim (held i j t p at_ here) [ inl e ↦ inl e | inr read ↦ inr (read_grows r s g t.address p.0.field-0 p.1 read) ]
+
+pub backed_grow : (r s : ReadSet) → Grows r s → (us : List Undo) (l : List Shape) → Backed r us l → Backed s us l
+backed_grow r s g [] l held = sources_grow r s g l held
+backed_grow r s g (x ∷ rest) l held =
+    (backed_grow r s g rest l held.0, fits_same x (unshaped rest l) held.1, sources_grow r s g (unshaped (x ∷ rest) l) held.2)
+  where
+    fits_same : (entry : Undo) (l : List Shape) → Fits r entry l → Fits s entry l
+    fits_same (Created _ _ _ _) l fits = fits
+    fits_same (AccountWarmed _) l _ = tt
+    fits_same (SlotWarmed _ _) l _ = tt
+    fits_same (Balance _ _) l _ = tt
+    fits_same (Nonce _ _) l _ = tt
+    fits_same (Code _ _) l _ = tt
+    fits_same (Storage _ _ _ _) l _ = tt
+    fits_same (Transient _ _) l _ = tt
+    fits_same (Touched _) l _ = tt
+    fits_same (Destroyed _) l _ = tt
+
+pub known_grow : (r s : ReadSet) → Grows r s → (w : World) → Known r w → Known s w
+known_grow r s g w k = record {
+    named = λ i t found.
+      let it = k.named i t found in
+      let more = g.accounts t.1 it.0 it.1 in
+      (more.0, more.1, more.2.0 ∙ it.2, more.2.1 ∙ it.3);
+    backed = backed_grow r s g w.undo (shapes w) k.backed;
+    room = k.room
+  }

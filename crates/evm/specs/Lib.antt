@@ -1,11 +1,12 @@
-from Prim.Native.Nat use min, suc, zero
+from Prim.Native.Nat use bit_or, min, suc, zero
 pub from Rattle.evm.specs.Instructions use
     Analysed, Block, Destination, Instruction, Ranked, Run, below, ends, lit, width
 from Rattle.evm.types use auth-Authorization as Authorization
 pub from Rattle.evm.types.auth-AuthOutcome use Applied, Invalid
 from Rattle.evm.types use
-    journal-AccountDiff as AccountDiff, journal-Fleeting as Fleeting, journal-Slot as Slot,
-    journal-StateDiff as StateDiffOf, journal-Undo as UndoOf, types-AccountInfo as AccountInfo,
+    journal-AccountDiff as AccountDiff, journal-AccountRead as AccountRead, journal-Fleeting as Fleeting,
+    journal-ReadSet as ReadSet, journal-Slot as Slot, journal-StateDiff as StateDiffOf, journal-StorageRead as StorageRead,
+    journal-Undo as UndoOf, types-AccountInfo as AccountInfo,
     types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
@@ -20,7 +21,7 @@ from Rattle.keyed.types use Keyed, places-Places as Places
 pub from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, not, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌,
+    Bool, List, None, Option, Some, ℕ, [], bit_and, cond, drop, eqb, false, length, ltb, not, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌,
     ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?
 from std.List use map, reverse
@@ -631,6 +632,13 @@ slot_of base a key =
     or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false)
       (find_by (is_slot key) a.slots)
 
+-- What a transaction finds in the state: what the journal holds, or else what is below it.
+abbrev pub now_info : Base → World → List ℕ → Option AccountInfo
+now_info base w address = let a = account_of base w address in cond a.exists (Some a.info) None
+
+abbrev pub now_word : Base → World → (address key : List ℕ) → U256
+now_word base w address key = (slot_of base (account_of base w address) key).present
+
 pub record Face : Type 0 where
   pub balance : U256
   pub nonce : ℕ
@@ -1123,3 +1131,96 @@ Refused base chain it signed w v =
     (Same base w v × ((WellFormed chain it → ⊥) ⊎ signed None))
       ⊎ (authority : List ℕ) × Turned base authority warm w v × WellFormed chain it × signed (Some authority)
           × (((face base w authority).nonce ≢ it.nonce) ⊎ (open_code (face base w authority).code ≡ false))
+
+-- What a run has read of the state below it: one record for each account and each slot that it took from there. A
+-- record of an account says which of its fields the run has looked at, and which balance it needs at least.
+
+-- The record of an account in hand. A journal that has given its records away has none for the accounts it still holds.
+abbrev pub record_in : Option AccountRead → List ℕ → Option AccountRead
+record_in None _ = None
+record_in (Some r) address = cond (same r.address address) (Some r) None
+
+abbrev pub record_of : ReadSet → Account → Option AccountRead
+record_of reads a = record_in (get_elem? reads.accounts a.read_index) a.address
+
+abbrev pub Looked : (fields field : ℕ) → Type 0
+Looked fields field = bit_and fields field ≢ 0
+
+-- All these fields are marked in the record of the account, if it has one.
+abbrev pub Told : (fields i : ℕ) → World → ReadSet → Type 0
+Told fields i w reads =
+    (a : Account) (r : AccountRead) → get_elem? w.accounts i ≡ Some a → record_of reads a ≡ Some r
+    → (field : ℕ) → Looked fields field → Looked r.fields field
+
+-- The record asks for a balance from which the amount can still be paid, after all that the account has gained and paid.
+abbrev pub Floored : (amount i : ℕ) → World → ReadSet → Type 0
+Floored amount i w reads =
+    (a : Account) (r : AccountRead) → get_elem? w.accounts i ≡ Some a → record_of reads a ≡ Some r
+    → floor_in amount (Some a) ≤ value r.floor
+
+abbrev pub Stronger : (old new : AccountRead) → Type 0
+Stronger old new =
+    (new.address ≡ old.address) × (new.info ≡ old.info) × (new.from_base ≡ old.from_base)
+    × ((field : ℕ) → Looked old.fields field → Looked new.fields field) × (value old.floor ≤ value new.floor)
+
+-- No record is lost, moved or weakened.
+pub record Grows (old new : ReadSet) : Type 0 where
+  pub accounts : (i : ℕ) (r : AccountRead) → get_elem? old.accounts i ≡ Some r
+      → (s : AccountRead) × (get_elem? new.accounts i ≡ Some s) × Stronger r s
+  pub storage : (i : ℕ) (r : StorageRead) → get_elem? old.storage i ≡ Some r → get_elem? new.storage i ≡ Some r
+
+abbrev pub HasRead : ReadSet → (address key : List ℕ) → U256 → Type 0
+HasRead reads address key v =
+    (i : ℕ) × (r : StorageRead) × (get_elem? reads.storage i ≡ Some r) × (r.address ≡ address) × (r.slot.field-0 ≡ key) × (r.value ≡ v)
+
+abbrev pub Filed_account : ReadSet → Account → Type 0
+Filed_account reads a =
+    (r : AccountRead) × (get_elem? reads.accounts a.read_index ≡ Some r) × (r.address ≡ a.address) × (r.info ≡ a.db_info)
+
+-- A slot over storage that was wiped is zero whatever the state holds.
+abbrev pub Filed_slots : ReadSet → World → Type 0
+Filed_slots reads w =
+    (i j : ℕ) (a : Account) (s : Slot) → get_elem? w.accounts i ≡ Some a → get_elem? a.slots j ≡ Some s
+    → (a.storage_cleared ≡ true) ⊎ HasRead reads a.address s.key.field-0 s.db_value
+
+-- An undo of a creation keeps no more slots than the account has when its turn comes.
+abbrev pub Cut : Undo → World → Type 0
+Cut (Created i _ _ count) w = (a : Account) × (get_elem? w.accounts i ≡ Some a) × (count ≤ length a.slots)
+Cut _ _ = ⊤
+
+abbrev pub Cuts : List Undo → World → Type 0
+Cuts [] _ = ⊤
+Cuts (entry ∷ rest) w = Cuts rest w × Cut entry (rewind rest w)
+
+-- All that the journal holds of the state below has its record, and would still have it if any of its open calls were
+-- given up.
+pub record Recorded (reads : ReadSet) (w : World) : Type 0 where
+  pub accounts : (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → Filed_account reads a
+  pub slots : (n : ℕ) → Filed_slots reads (rewind (drop n w.undo) w)
+  pub cuts : Cuts w.undo w
+  pub room : length w.accounts ≤ 2 ^ 32
+
+-- Each load of these steps has left its record.
+abbrev pub Files_op : ReadSet → Op → World → Type 0
+Files_op reads (load_account address loaded place) _ =
+    (r : AccountRead) × (get_elem? reads.accounts place ≡ Some r) × (r.address ≡ address) × (r.info ≡ loaded)
+Files_op reads (load_slot i key v _) w =
+    (a : Account) → get_elem? w.accounts i ≡ Some a → (a.storage_cleared ≡ true) ⊎ HasRead reads a.address key.field-0 v
+Files_op _ _ _ = ⊤
+
+abbrev pub Files : ReadSet → Acts → World → Type 0
+Files _ done _ = ⊤
+Files reads (act op rest) w = Files_op reads op w × Files reads rest (step op w)
+Files reads (call inner success rest) w = Files reads inner w × Files reads rest (leave success w (run inner w))
+
+-- The account's record with these fields marked, if it has one.
+abbrev pub marked : ℕ → Option Account → ReadSet → ReadSet
+marked _ None reads = reads
+marked fields (Some a) reads =
+    cond (is_some (record_of reads a))
+      (record reads { accounts = adjust a.read_index (λ r. record r { fields = bit_or r.fields fields }) reads.accounts }) reads
+
+-- One call of the journal: its records only grow, and what had its record before has one after.
+pub record Kept (r : ReadSet) (w : World) (s : ReadSet) (v : World) : Type 0 where
+  pub grows : Grows r s
+  pub recorded : Recorded r w → Recorded s v

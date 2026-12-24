@@ -1,0 +1,335 @@
+from Rattle.evm.specs use Bytecode
+from Prim.Native.Nat use bit_or, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.evm.specs use
+    Account, Acts, Files, Files_op, Floored, Grows, HasAccount, Kept, Looked, Op, Stronger, Told, World, act, adjust, call, done, fresh_account, leave, marked, record_in, record_of, revert, is_some, account_at, floor_in, open_contract, slot_at_place, with_slot, HasSlot, Slot, gained, paid, run, same, selfdestruct, sstore, step, then, transfer, unless_held, value, zero_word
+from Rattle.evm.specs.Op use
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+from Rattle.evm.specs.Lemmas.Composites use opened, placed, slot_exists
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
+from Rattle.evm.specs.Lemmas.Recording use
+    AllPlaced, Known, Placed, adjust_same, at_option, before_end, elsewhere, known_back, known_grow, known_of, known_run, known_step, map_option, recorded_of, shape, Told_of
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead, types-Log as Log
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, bit_and, inl, inr, length, ltb, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.u256.types use U256
+from native.Bits use bit_and-bit_or_distrib_right, bit_or-eq-zero_iff
+from native.List use elements, get_elem?, length-append, set
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub stronger_self : (r : AccountRead) → Stronger r r
+stronger_self r = (refl, refl, refl, λ _ looked. looked, omega)
+
+pub grows_self : (r : ReadSet) → Grows r r
+grows_self r = record { accounts = λ i it found. (it, found, stronger_self it); storage = λ _ _ found. found }
+
+pub grows_then : (r s t : ReadSet) → Grows r s → Grows s t → Grows r t
+grows_then r s t g h = record {
+    accounts = λ i it found.
+      let one = g.accounts i it found in
+      let two = h.accounts i one.0 one.1 in
+      (two.0, two.1, (two.2.0 ∙ one.2.0, two.2.1 ∙ one.2.1, two.2.2 ∙ one.2.2, λ field looked. two.2.3 field (one.2.3 field looked),
+        omega only (one.2.4, two.2.4)));
+    storage = λ i it found. h.storage i it (g.storage i it found)
+  }
+
+pub kept_self : (r : ReadSet) (w : World) → Kept r w r w
+kept_self r w = record { grows = grows_self r; recorded = λ held. held }
+
+pub kept_then : (r s t : ReadSet) (w v u : World) → Kept r w s v → Kept s v t u → Kept r w t u
+kept_then r s t w v u one two = record { grows = grows_then r s t one.grows two.grows; recorded = λ held. two.recorded (one.recorded held) }
+
+pub kept_known : (r s : ReadSet) (w v : World) → Grows r s → (Known s w → Known s v) → Kept r w s v
+kept_known r s w v g move = record { grows = g; recorded = λ held. recorded_of s v (move (known_grow r s g w (known_of r w held))) }
+
+pub kept_grown : (r s : ReadSet) (w : World) → Grows r s → Kept r w s w
+kept_grown r s w g = kept_known r s w w g (λ k. k)
+
+-- One element changed, for the stronger.
+pub grows_at : (r : ReadSet) (i : ℕ) (f : AccountRead → AccountRead) → ((it : AccountRead) → Stronger it (f it))
+    → Grows r (record r { accounts = adjust i f r.accounts })
+grows_at r i f up = record {
+    accounts = λ k it found.
+      elim (same_or_not k i) [
+          inl e ↦
+            (f it,
+              subst (λ j. get_elem? (adjust i f r.accounts) j ≡ Some (f it)) (sym e)
+                (at_adjust i f r.accounts it (subst (λ j. get_elem? r.accounts j ≡ Some it) e found)), up it)
+        | inr apart ↦ (it, elsewhere i k f r.accounts apart ∙ found, stronger_self it)
+        ];
+    storage = λ _ _ found. found
+  }
+
+pub grows_account : (r : ReadSet) (it : AccountRead) → Grows r (record r { accounts = r.accounts ++ [ it ] })
+grows_account r it = record {
+    accounts = λ i s found. (s, before_end r.accounts [ it ] s i found, stronger_self s);
+    storage = λ _ _ found. found
+  }
+
+pub grows_storage : (r : ReadSet) (it : StorageRead) → Grows r (record r { storage = r.storage ++ [ it ] })
+grows_storage r it = record {
+    accounts = λ i s found. (s, found, stronger_self s);
+    storage = λ i s found. before_end r.storage [ it ] s i found
+  }
+
+pub looked_left : (fields more field : ℕ) → Looked fields field → Looked (bit_or fields more) field
+looked_left fields more field looked none =
+    looked ((bit_or-eq-zero_iff (bit_and fields field) (bit_and more field)).0 (sym (bit_and-bit_or_distrib_right fields more field) ∙ none)).0
+
+pub looked_right : (fields more field : ℕ) → Looked more field → Looked (bit_or fields more) field
+looked_right fields more field looked none =
+    looked ((bit_or-eq-zero_iff (bit_and fields field) (bit_and more field)).0 (sym (bit_and-bit_or_distrib_right fields more field) ∙ none)).1
+
+abbrev pub marking : ℕ → AccountRead → AccountRead
+marking fields r = record r { fields = bit_or r.fields fields }
+
+abbrev pub floored : U256 → AccountRead → AccountRead
+floored floor r = record r { floor = floor }
+
+pub marking_up : (fields : ℕ) (r : AccountRead) → Stronger r (marking fields r)
+marking_up fields r = (refl, refl, refl, looked_left r.fields fields, omega)
+
+pub grows_marked : (fields : ℕ) (o : Option Account) (r : ReadSet) → Grows r (marked fields o r)
+grows_marked fields None r = grows_self r
+grows_marked fields (Some a) r = by (is_some (record_of r a))
+  where
+    by : (b : Bool) → Grows r (cond b (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r)
+    by true = grows_at r a.read_index (marking fields) (marking_up fields)
+    by false = grows_self r
+
+pub record_in_changed : (f : AccountRead → AccountRead) (o : Option AccountRead) (address : List ℕ)
+    → ((r : AccountRead) → (f r).address ≡ r.address) → record_in (map_option f o) address ≡ map_option f (record_in o address)
+record_in_changed f None address _ = refl
+record_in_changed f (Some r) address named =
+    ap (λ n. cond (same n address) (Some (f r)) None) (named r) ∙ out (same r.address address)
+  where
+    out : (b : Bool) → cond b (Some (f r)) None ≡ map_option f (cond b (Some r) None)
+    out true = refl
+    out false = refl
+
+pub record_of_changed : (r : ReadSet) (a : Account) (f : AccountRead → AccountRead)
+    → ((it : AccountRead) → (f it).address ≡ it.address)
+    → record_of (record r { accounts = adjust a.read_index f r.accounts }) a ≡ map_option f (record_of r a)
+record_of_changed r a f named =
+    ap (λ o. record_in o a.address) (at_option a.read_index f r.accounts)
+      ∙ record_in_changed f (get_elem? r.accounts a.read_index) a.address named
+
+pub told_marked : (fields : ℕ) (r : ReadSet) (a : Account) (s : AccountRead)
+    → record_of (marked fields (Some a) r) a ≡ Some s → (field : ℕ) → Looked fields field → Looked s.fields field
+told_marked fields r a s found field looked = by (record_of r a) refl
+  where
+    by : (o : Option AccountRead) → record_of r a ≡ o → Looked s.fields field
+    by None is =
+        absurd (grind only (sym is ∙ ap (λ b. record_of (cond b (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r) a) (sym (ap is_some is)) ∙ found))
+    by (Some it) is =
+        let new : Some (marking fields it) ≡ Some s =
+          sym (ap (map_option (marking fields)) is) ∙ sym (record_of_changed r a (marking fields) (λ _. refl))
+            ∙ ap (λ b. record_of (cond b (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r) a) (sym (ap is_some is)) ∙ found in
+        subst (λ t. Looked t.fields field) (some-injective _ _ new) (looked_right it.fields fields field looked)
+
+pub told : (fields i : ℕ) (w : World) (r s : ReadSet) → s ≡ marked fields (get_elem? w.accounts i) r → Told fields i w s
+told fields i w r s is a it here found field looked =
+    told_marked fields r a it (ap (λ o. record_of (marked fields o r) a) (sym here) ∙ ap (λ t. record_of t a) (sym is) ∙ found) field looked
+
+-- A record keeps what it was told while the world changes elsewhere: only the name and the place of the record count.
+pub kept_marked : (fields : ℕ) (w : World) (o : Option Account) (r s : ReadSet) → s ≡ marked fields o r → Kept r w s w
+kept_marked fields w o r s is = subst (λ t. Kept r w t w) (sym is) (kept_grown r (marked fields o r) w (grows_marked fields o r))
+
+pub kept_run : (acts : Acts) (r : ReadSet) (w v : World) → v ≡ run acts w → Files r acts w → AllPlaced acts w → Kept r w r v
+kept_run acts r w v is filed can =
+    subst (λ u. Kept r w r u) (sym is) (kept_known r r w (run acts w) (grows_self r) (known_run r acts w filed can))
+
+pub kept_revert : (n logs : ℕ) (r : ReadSet) (w v : World) → v ≡ revert n logs w → Kept r w r v
+kept_revert n logs r w v is =
+    subst (λ u. Kept r w r u) (sym is) (kept_known r r w (revert n logs w) (grows_self r) (known_back r n logs w))
+
+-- An account that was read: its record is the last one.
+pub last_one : {A : Type 0} (l : List A) (x : A) → get_elem? (l ++ [ x ]) (length l) ≡ Some x
+last_one [] x = refl
+last_one (_ ∷ rest) x = last_one rest x
+
+pub kept_loaded : (place : Option ℕ) (r s : ReadSet) (it : AccountRead) (w v : World)
+    → s ≡ record r { accounts = r.accounts ++ [ it ] }
+    → v ≡ unless_held place (load_account it.address it.info (length r.accounts)) w
+    → length v.accounts < 2 ^ 32
+    → Kept r w s v
+kept_loaded place r s it w v read is room =
+    subst (λ t. Kept r w t v) (sym read) (subst (λ u. Kept r w _ u) (sym is) (by place (subst (λ u. length u.accounts < 2 ^ 32) is room)))
+  where
+    new : ReadSet
+    new = record r { accounts = r.accounts ++ [ it ] }
+    by : (p : Option ℕ) → length (unless_held p (load_account it.address it.info (length r.accounts)) w).accounts < 2 ^ 32
+        → Kept r w new (unless_held p (load_account it.address it.info (length r.accounts)) w)
+    by None room =
+        kept_known r new w _ (grows_account r it)
+          (known_step new (load_account it.address it.info (length r.accounts)) w (it, last_one r.accounts it, refl, refl)
+            (omega (length-append w.accounts [ fresh_account it.address it.info (length r.accounts) ], room)))
+    by (Some _) _ = kept_grown r new w (grows_account r it)
+
+-- A slot that was read, or that lies over storage that was wiped.
+pub kept_slot : (place : Option ℕ) (r s : ReadSet) (i : ℕ) (key value_ : U256) (from_base : Bool) (w v : World)
+    → Grows r s
+    → Files_op s (load_slot i key value_ from_base) w
+    → v ≡ unless_held place (load_slot i key value_ from_base) w
+    → HasAccount i w
+    → Kept r w s v
+kept_slot place r s i key value_ from_base w v grows filed is there = subst (λ u. Kept r w s u) (sym is) (by place)
+  where
+    by : (p : Option ℕ) → Kept r w s (unless_held p (load_slot i key value_ from_base) w)
+    by None = kept_known r s w _ grows (known_step s (load_slot i key value_ from_base) w filed there)
+    by (Some _) = kept_grown r s w grows
+
+pub floored_kept : (r s : ReadSet) (w : World) (i : ℕ) (floor : U256) (it : AccountRead)
+    → get_elem? r.accounts i ≡ Some it → value it.floor ≤ value floor
+    → s ≡ record r { accounts = adjust i (floored floor) r.accounts } → Kept r w s w
+floored_kept r s w i floor it found up is =
+    subst (λ t. Kept r w t w) (sym is) (kept_grown r _ w record {
+      accounts = λ k jt here.
+        elim (same_or_not k i) [
+            inl e ↦
+              let same_ : it ≡ jt = some-injective _ _ (sym found ∙ ap (get_elem? r.accounts) (sym e) ∙ here) in
+              (floored floor jt,
+                subst (λ j. get_elem? (adjust i (floored floor) r.accounts) j ≡ Some (floored floor jt)) (sym e)
+                  (at_adjust i (floored floor) r.accounts jt (subst (λ j. get_elem? r.accounts j ≡ Some jt) e here)),
+                (refl, refl, refl, λ _ looked. looked, subst (λ t. value t.floor ≤ value floor) same_ up))
+          | inr apart ↦ (jt, elsewhere i k (floored floor) r.accounts apart ∙ here, stronger_self jt)
+          ];
+      storage = λ _ _ found. found
+    })
+
+pub chain : {r s t : ReadSet} {w v u : World} → Kept r w s v → Kept s v t u → Kept r w t u
+chain {r} {s} {t} {w} {v} {u} one two = kept_then r s t w v u one two
+
+pub ends : {r s t : ReadSet} {w v u : World} → t ≡ s → u ≡ v → Kept r w s v → Kept r w t u
+ends {r} {s} {t} {w} {v} {u} reads world kept = subst (λ x. Kept r w x u) (sym reads) (subst (λ x. Kept r w s x) (sym world) kept)
+
+pub same_all : {r s : ReadSet} {w v : World} → s ≡ r → v ≡ w → Kept r w s v
+same_all {r} {s} {w} {v} reads world = ends reads world (kept_self r w)
+
+pub one_op : (op : Op) {r : ReadSet} {w v : World} → v ≡ step op w → Files_op r op w → Placed op w → Kept r w r v
+one_op op {r} {w} {v} is filed there = kept_run (act op done) r w v is (filed, tt) (there, tt)
+
+pub kept_store : (i j : ℕ) (v : U256) (tag : ℕ) (idle : Bool) {r : ReadSet} {w u : World} → u ≡ run (sstore i j v tag idle) w → Kept r w r u
+kept_store i j v tag true {r} {w} {u} is = kept_run (sstore i j v tag true) r w u is (tt, (tt, tt)) (tt, (tt, tt))
+kept_store i j v tag false {r} {w} {u} is = kept_run (sstore i j v tag false) r w u is (tt, (tt, (tt, tt))) (tt, (tt, (tt, tt)))
+
+pub kept_ferried : (i j : ℕ) (left balance : U256) {r : ReadSet} {w v : World}
+    → v ≡ account_at j (gained balance) (account_at i (paid left) w) → Kept r w r v
+kept_ferried i j left balance {r} {w} {v} is =
+    ends refl is (kept_known r r w _ (grows_self r) (λ k.
+      subst (Told_of r w.undo)
+        (sym (adjust_same shape (gained balance) (λ _. refl) j (adjust i (paid left) w.accounts) ∙ adjust_same shape (paid left) (λ _. refl) i w.accounts)) k))
+
+pub kept_ended : (i heir : ℕ) (gained_ : U256) (gone : Bool) {r : ReadSet} {w v : World} → v ≡ run (selfdestruct i heir gained_ gone) w → Kept r w r v
+kept_ended i heir gained_ gone {r} {w} {v} is = by (eqb i heir) gone (is ∙ ap (λ b. run (parts b gone) w) refl)
+  where
+    parts : Bool → Bool → Acts
+    parts same_ gone =
+        act (touch heir) (then (cond same_ done (transfer i heir zero_word gained_)) (cond gone (act (touch i) (act (set_balance i zero_word) (act (destroy i) done))) done))
+    by : (a b : Bool) → v ≡ run (parts a b) w → Kept r w r v
+    by true true is = kept_run (parts true true) r w v is (tt, (tt, (tt, (tt, tt)))) (tt, (tt, (tt, (tt, tt))))
+    by true false is = kept_run (parts true false) r w v is (tt, tt) (tt, tt)
+    by false true is = kept_run (parts false true) r w v is (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))) (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt))))))))
+    by false false is = kept_run (parts false false) r w v is (tt, (tt, (tt, (tt, (tt, tt))))) (tt, (tt, (tt, (tt, (tt, tt)))))
+
+pub kept_transient : (place : Option ℕ) (address key : List ℕ) {r : ReadSet} {w v : World} → v ≡ unless_held place (load_transient address key) w → Kept r w r v
+kept_transient None address key is = one_op (load_transient address key) is tt tt
+kept_transient (Some _) address key is = same_all refl is
+
+pub kept_code : (o : Option Account) (i : ℕ) (code : Bytecode) {r : ReadSet} {w v : World} → v ≡ step (load_code i code) w → Kept r w r v
+kept_code o i code is = one_op (load_code i code) is tt tt
+
+-- A record that was found, or that the account does not have.
+pub floored_right : (amount i : ℕ) (w : World) (r s : ReadSet) (a : Account) → get_elem? w.accounts i ≡ Some a → s ≡ r → record_of r a ≡ None → Floored amount i w s
+floored_right amount i w r s a found is none b it here there =
+    absurd (nothing (sym none ∙ ap (record_of r) (some-injective _ _ (sym found ∙ here)) ∙ ap (λ t. record_of t b) (sym is) ∙ there))
+  where
+    nothing : None ≡ Some it → ⊥
+    nothing e = grind only e
+
+pub floored_told : (amount i : ℕ) (w : World) (r s : ReadSet) (a : Account) (floor : U256) (up : Bool)
+    → get_elem? w.accounts i ≡ Some a → value floor ≡ floor_in amount (Some a)
+    → ((it : AccountRead) → record_of r a ≡ Some it → up ≡ ltb (value it.floor) (value floor))
+    → s ≡ cond up (record r { accounts = adjust a.read_index (floored floor) r.accounts }) r
+    → Floored amount i w s
+floored_told amount i w r s a floor up found right test is b jt here there =
+    subst (λ c. floor_in amount (Some c) ≤ value jt.floor) (some-injective _ _ (sym found ∙ here)) (by up refl)
+  where
+    same_ : a ≡ b
+    same_ = some-injective _ _ (sym found ∙ here)
+    held : record_of s a ≡ Some jt
+    held = ap (record_of s) same_ ∙ there
+    by : (u : Bool) → up ≡ u → floor_in amount (Some a) ≤ value jt.floor
+    by true e =
+        let new = sym (record_of_changed r a (floored floor) (λ _. refl)) ∙ ap (λ c. record_of (cond c (record r { accounts = adjust a.read_index (floored floor) r.accounts }) r) a) (sym e) ∙ ap (λ t. record_of t a) (sym is) ∙ held in
+        reach (record_of r a) new
+      where
+        reach : (o : Option AccountRead) → map_option (floored floor) o ≡ Some jt → floor_in amount (Some a) ≤ value jt.floor
+        reach None bad = absurd (grind only bad)
+        reach (Some it) e = subst (λ t. floor_in amount (Some a) ≤ value t.floor) (some-injective _ _ e) (omega only right)
+    by false e =
+        let old : record_of r a ≡ Some jt = ap (λ c. record_of (cond c (record r { accounts = adjust a.read_index (floored floor) r.accounts }) r) a) (sym e) ∙ ap (λ t. record_of t a) (sym is) ∙ held in
+        grind_qf (test jt old, e, right)
+
+pub kept_cut : (logs : List Log) {r : ReadSet} {w v : World} → v ≡ record w { logs = logs } → Kept r w r v
+kept_cut logs {r} {w} {v} is = ends refl is (kept_known r r w _ (grows_self r) (λ k. k))
+
+pub kept_moved : (i j : ℕ) (left gained_ : U256) {r : ReadSet} {w v : World} → v ≡ run (transfer i j left gained_) w → Kept r w r v
+kept_moved i j left gained_ {r} {w} {v} is =
+    kept_run (transfer i j left gained_) r w v is (tt, (tt, (tt, (tt, tt)))) (tt, (tt, (tt, (tt, tt))))
+
+pub set_adjusted : {A : Type 0} (l : List A) (i : ℕ) (f : A → A) (x : A) → get_elem? l i ≡ Some x → set l i (f x) ≡ adjust i f l
+set_adjusted [] _ _ _ bad = absurd (grind only bad)
+set_adjusted (y ∷ rest) zero f x there = ap (λ t. f t ∷ rest) (sym (some-injective _ _ there))
+set_adjusted (y ∷ rest) (suc i) f x there = ap (λ l. y ∷ l) (set_adjusted rest i f x there)
+
+-- What `observe` writes, with the record found where the account says it is.
+pub marked_found : (fields at i : ℕ) (r : ReadSet) (o : Option Account) (a : Account) (it kept_ : AccountRead)
+    → o ≡ Some a → at ≡ a.read_index → get_elem? r.accounts at ≡ Some it → record_of r a ≡ Some kept_
+    → record r { accounts = set r.accounts at (marking fields it) } ≡ marked fields o r
+marked_found fields at i r o a it kept_ is place there found =
+    ap (λ l. record r { accounts = l }) (set_adjusted r.accounts at (marking fields) it there)
+      ∙ ap (λ n. record r { accounts = adjust n (marking fields) r.accounts }) place
+      ∙ sym (ap (λ k. cond (is_some k) (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r) found)
+      ∙ sym (ap (λ q. marked fields q r) is)
+
+pub marked_missing : (fields : ℕ) (r : ReadSet) (o : Option Account) (a : Account)
+    → o ≡ Some a → record_of r a ≡ None → r ≡ marked fields o r
+marked_missing fields r o a is missing =
+    sym (ap (λ k. cond (is_some k) (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r) missing)
+      ∙ sym (ap (λ q. marked fields q r) is)
+
+pub tagged : (i j tag : ℕ) (w : World) (s : Slot) → HasSlot i j w → slot_at_place i j (step (set_tag i j tag) w) ≡ Some s → s.tag ≡ tag
+tagged i j tag w s has there =
+    let old = slot_exists i j w has in
+    let at = opened i j w old.0 old.1 in
+    let f : Slot → Slot = λ t. record t { tag = tag } in
+    ap (λ t. t.tag) (some-injective _ _ (sym there
+      ∙ placed i j (step (set_tag i j tag) w) (with_slot j f at.0) (f old.0) (at_adjust i (with_slot j f) w.accounts at.0 at.1)
+          (at_adjust j f at.0.slots old.0 at.2)))
+
+pub contract_there : (i : ℕ) (w : World) → HasAccount i (run (open_contract i) w) → HasAccount i (step (touch i) w)
+contract_there i w there =
+    omega (there, adjust_length i touching w.accounts, adjust_length i creating (step (touch i) w).accounts,
+      adjust_length i counting (step (create i) (step (touch i) w)).accounts)
+  where
+    touching : Account → Account
+    touching a = record a { touched = true }
+    creating : Account → Account
+    creating a = record a { created_tx = (step (touch i) w).tx; storage_cleared = true }
+    counting : Account → Account
+    counting a = record a { info = record a.info { nonce = 1 } }
+
+pub item_there : {A : Type 0} (l : List A) (i : ℕ) → i < length l → (x : A) × (get_elem? l i ≡ Some x)
+item_there [] _ bad = absurd (omega bad)
+item_there (x ∷ _) zero _ = (x, refl)
+item_there (_ ∷ rest) (suc i) there = item_there rest i (omega there)
+
+pub retagged : (i j tag : ℕ) (w : World) (s : Slot) → slot_at_place i j w ≡ Some s
+    → slot_at_place i j (step (set_tag i j tag) w) ≡ Some (record s { tag = tag })
+retagged i j tag w s there =
+    let at = opened i j w s there in
+    let f : Slot → Slot = λ t. record t { tag = tag } in
+    placed i j (step (set_tag i j tag) w) (with_slot j f at.0) (f s) (at_adjust i (with_slot j f) w.accounts at.0 at.1)
+      (at_adjust j f at.0.slots s at.2)

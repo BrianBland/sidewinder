@@ -13,7 +13,7 @@ from Rattle.evm.types use journal-Slot as Slot
 from Rattle.evm.specs use address_tag, value, changed_names, is_dry, merged_all, places_of, rewritten, rewritten_all
 from Rattle.evm.specs use
     Account, Apart, Undoable, account_diff, below, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
-    key_tag, marks, revert, slot_diff, slot_name, still_marked, unstamped
+    key_tag, marked, marks, revert, slot_diff, slot_name, still_marked, unstamped
 from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
 from Rattle.evm.specs.Lemmas.Runs use Covered, Scanned
@@ -178,4 +178,5 @@ journal-impl-Journal-D-has_collision generics = record {
       × (now.self.old.db ≡ now.args.self.old.db)
       × ((a : Account) (j : ℕ) (s : Slot) → get_elem? now.args.self.old.world.accounts now.account ≡ Some a → j < now.index
           → get_elem? a.slots j ≡ Some s → value s.present ≡ 0)
+      × (now.self.old.reads ≡ marked 7 (get_elem? now.args.self.old.world.accounts now.account) now.args.self.old.reads)
 }

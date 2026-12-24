@@ -626,6 +626,21 @@ fn run_script(journal: &mut crate::Journal<crate::InMemoryDb>) -> (Vec<StoreSeen
     (seen, e, finals)
 }
 
+#[test]
+fn a_store_that_is_given_up_leaves_its_slot_read() {
+    let keys = script_keys();
+    let mut journal = crate::Journal::new(script_db(&script_keys()));
+    journal.set_tracing(true);
+    let account = journal.load_account(&SCRIPT_OWNER);
+    let checkpoint = journal.checkpoint();
+    let _ = journal.sstore(account, keys[0], U256::from_u64(9));
+    journal.revert(checkpoint);
+    let (value, _, tag) = journal.sload_traced(account, keys[0]);
+    assert!(value == keys[0]);
+    assert!(!journal.trace_live(tag));
+    assert!(journal.symbols().iter().all(|symbol| symbol.pinned));
+}
+
 fn admitted(base: U256, predicates: &[crate::Predicate]) -> Vec<U256> {
     let mut candidates: Vec<U256> = vec![
         U256::ZERO,
