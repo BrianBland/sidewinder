@@ -616,23 +616,14 @@ impl Machine {
                 self.begin_call(journal, env, precompiles, natives, &parent, &request)
             }
             None => {
-                if message.input.len() > self.spec.max_initcode_size {
-                    Begin::Finished(Outcome {
-                        status: ExitStatus::Halt(HaltReason::InitcodeSizeLimit),
-                        gas_left: 0,
-                        refund: 0,
-                        created: None,
-                    })
-                } else {
-                    let request = CreateRequest {
-                        gas_limit: message.gas_limit,
-                        value: message.value,
-                        initcode_offset: 0,
-                        initcode_len: message.input.len(),
-                        salt: None,
-                    };
-                    self.begin_create(journal, &parent, &request)
-                }
+                let request = CreateRequest {
+                    gas_limit: message.gas_limit,
+                    value: message.value,
+                    initcode_offset: 0,
+                    initcode_len: message.input.len(),
+                    salt: None,
+                };
+                self.begin_create(journal, &parent, &request)
             }
         };
         if let Begin::Finished(outcome) = begin {

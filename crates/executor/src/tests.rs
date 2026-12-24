@@ -462,6 +462,57 @@ fn deposit_receipts_carry_a_version_from_canyon_on() {
     assert!(roots[0] != roots[1]);
 }
 
+fn long_frame(base: u8, payload: &[u8]) -> Vec<u8> {
+    let size = payload.len();
+    let mut out: Vec<u8> = vec![base + 58, (size >> 16) as u8, (size >> 8) as u8, size as u8];
+    if size < 1 << 16 {
+        out = vec![base + 57, (size >> 8) as u8, size as u8];
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn creating_deposit(input: &[u8], gas_limit: u64) -> Vec<u8> {
+    let mut fields: Vec<u8> = vec![0xa0];
+    fields.extend_from_slice(&[3u8; 32]);
+    fields.push(0x94);
+    fields.extend_from_slice(&[0x55; 20]);
+    fields.extend_from_slice(&[0x80, 0x80, 0x80]);
+    rlp_number(&mut fields, gas_limit as u128);
+    fields.push(0x80);
+    fields.extend_from_slice(&long_frame(0x80, input));
+    let mut out: Vec<u8> = vec![0x7e];
+    out.extend_from_slice(&long_frame(0xc0, &fields));
+    out
+}
+
+#[test]
+fn a_deposit_may_carry_initcode_of_any_size() {
+    let far: usize = 70_000;
+    for size in [49_152usize, 49_153, 120_000] {
+        let mut initcode = vec![0u8; size];
+        if size > far {
+            initcode[0..5].copy_from_slice(&[0x62, 0x01, 0x11, 0x70, 0x56]);
+            initcode[far..far + 6].copy_from_slice(&[0x5b, 0x60, 0x01, 0x60, 0x00, 0xf3]);
+        } else {
+            initcode[0..5].copy_from_slice(&[0x60, 0x01, 0x60, 0x00, 0xf3]);
+        }
+        let body = creating_deposit(&initcode, 10_000_000);
+        let transactions = [body.as_slice()];
+        for timestamp in [chainspec::BASE_MAINNET.canyon_timestamp + 2, chainspec::BASE_MAINNET.jovian_timestamp + 2, chainspec::BASE_MAINNET.denim_timestamp.unwrap() + 2] {
+            let mut block = bare_block_at(timestamp, 9_101_520);
+            block.transactions = &transactions;
+            let output = match execute_block(&chainspec::BASE_MAINNET, InMemoryDb::new(), &NoNatives, &block) {
+                Ok((output, _)) => output,
+                Err(error) => panic!("deposit refused {:?}", error),
+            };
+            assert!(output.receipts[0].success, "{} bytes at {}", size, timestamp);
+            assert!(output.receipts[0].gas_used < 10_000_000);
+            assert!(output.state.code.len() == 1 && output.state.code[0].1.bytes() == [0u8]);
+        }
+    }
+}
+
 fn rlp_list(fields: &[&[u8]]) -> Vec<u8> {
     let mut payload: Vec<u8> = Vec::new();
     for field in fields {

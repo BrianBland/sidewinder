@@ -263,9 +263,6 @@ fn execute_deposit<D: Database, N: NativeSet>(
     if tx.gas_limit < intrinsic.standard || tx.gas_limit < intrinsic.floor {
         valid = false;
     }
-    if tx.is_create() && input.len() > context.spec.max_initcode_size {
-        valid = false;
-    }
     let mut halted = !valid;
     let mut success = false;
     let mut gas_used = tx.gas_limit;
